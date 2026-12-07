@@ -233,8 +233,50 @@ impl VmContext {
     }
 }
 
+/// One thread's installed context and the [`enter`] scopes open on it.
+///
+/// Methods return the context they displace: dropping one can run host code
+/// that reads this state again, so the caller drops it after the borrow ends.
+struct TlsContextState {
+    current: Option<Arc<VmContext>>,
+    /// Open scopes, outermost first: each guard's token and the context its
+    /// drop restores.
+    frames: Vec<(u64, Option<Arc<VmContext>>)>,
+    next_token: u64,
+}
+
+impl TlsContextState {
+    const fn new() -> Self {
+        Self {
+            current: None,
+            frames: Vec::new(),
+            next_token: 0,
+        }
+    }
+
+    fn enter(&mut self, context: Arc<VmContext>) -> u64 {
+        let token = self.next_token;
+        self.next_token += 1;
+        let previous = self.current.replace(context);
+        self.frames.push((token, previous));
+        token
+    }
+
+    fn exit(&mut self, token: u64) -> Option<Arc<VmContext>> {
+        let index = self.frames.iter().rposition(|(open, _)| *open == token)?;
+        let (_, previous) = self.frames.remove(index);
+        // With a scope still open inside this one, that scope now restores what
+        // this one would have, and the installed context stays.
+        let restored_by = match self.frames.get_mut(index) {
+            Some((_, inner_previous)) => inner_previous,
+            None => &mut self.current,
+        };
+        core::mem::replace(restored_by, previous)
+    }
+}
+
 thread_local! {
-    static CURRENT: RefCell<Option<Arc<VmContext>>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<TlsContextState> = const { RefCell::new(TlsContextState::new()) };
     static STANDALONE_OS_MONITOR: crate::os_monitor::OsMonitorState =
         crate::os_monitor::OsMonitorState::default();
 }
@@ -252,23 +294,34 @@ static FALLBACK: OnceLock<Arc<VmSettings>> = OnceLock::new();
 /// When called from inside a [`with_current_services`] callback on the same
 /// thread, which still borrows the installed context.
 pub fn install(context: Option<Arc<VmContext>>) -> Option<Arc<VmContext>> {
+    with_state_mut(|state| core::mem::replace(&mut state.current, context))
+}
+
+fn with_state_mut<R>(f: impl FnOnce(&mut TlsContextState) -> R) -> R {
     CURRENT.with(|slot| {
-        let mut slot = slot
+        let mut state = slot
             .try_borrow_mut()
             .expect("a VM context cannot be installed while a services callback borrows it");
-        core::mem::replace(&mut *slot, context)
+        f(&mut state)
     })
 }
 
 /// Install `context` on this thread until the returned guard drops, which
 /// restores the previous context, including during unwinding.
 ///
+/// Guards normally drop innermost first. If an outer guard drops while an inner
+/// one is open, the inner context stays installed, and the inner guard then
+/// restores what the outer guard would have.
+///
 /// # Panics
 ///
 /// As [`install`].
 #[must_use = "the context is uninstalled when the guard drops"]
 pub fn enter(context: Arc<VmContext>) -> ContextGuard {
-    ContextGuard(install(Some(context)), PhantomData)
+    ContextGuard {
+        token: with_state_mut(|state| state.enter(context)),
+        _not_send: PhantomData,
+    }
 }
 
 /// Restores the previously installed context when dropped; see [`enter`].
@@ -284,11 +337,15 @@ pub fn enter(context: Arc<VmContext>) -> ContextGuard {
 /// let guard = vm_settings::enter(context);
 /// std::thread::spawn(move || drop(guard));
 /// ```
-pub struct ContextGuard(Option<Arc<VmContext>>, PhantomData<*const ()>);
+pub struct ContextGuard {
+    token: u64,
+    _not_send: PhantomData<*const ()>,
+}
 
 impl Drop for ContextGuard {
     fn drop(&mut self) {
-        install(self.0.take());
+        let displaced = with_state_mut(|state| state.exit(self.token));
+        drop(displaced);
     }
 }
 
@@ -296,7 +353,7 @@ impl Drop for ContextGuard {
 /// works on the same VM's behalf.
 #[must_use]
 pub fn current_context() -> Option<Arc<VmContext>> {
-    CURRENT.with(|slot| slot.borrow().clone())
+    CURRENT.with(|slot| slot.borrow().current.clone())
 }
 
 /// Run `f` against the current VM's scalar settings.
@@ -322,8 +379,11 @@ pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmSettings) -> R) -> R {
 /// [`current_services`] instead when it may enter another VM.
 pub fn with_current_services<R>(f: impl FnOnce(Option<&VmServices>) -> R) -> R {
     CURRENT.with(|slot| {
-        let current = slot.borrow();
-        f(current.as_ref().map(|current| current.services.as_ref()))
+        let state = slot.borrow();
+        f(state
+            .current
+            .as_ref()
+            .map(|current| current.services.as_ref()))
     })
 }
 
@@ -335,6 +395,7 @@ pub fn with_current_services<R>(f: impl FnOnce(Option<&VmServices>) -> R) -> R {
 pub fn with_current_os_monitor<R>(f: impl FnOnce(&crate::os_monitor::OsMonitorState) -> R) -> R {
     let installed = CURRENT.with(|slot| {
         slot.borrow()
+            .current
             .as_ref()
             .map(|current| Arc::clone(&current.os_monitor))
     });
@@ -350,6 +411,7 @@ pub fn with_current_os_monitor<R>(f: impl FnOnce(&crate::os_monitor::OsMonitorSt
 pub fn current_io_accounting() -> Option<Arc<crate::io_accounting::IoAccounting>> {
     CURRENT.with(|slot| {
         slot.borrow()
+            .current
             .as_ref()
             .map(|current| Arc::clone(&current.io_accounting))
     })
@@ -361,6 +423,7 @@ pub fn current_io_accounting() -> Option<Arc<crate::io_accounting::IoAccounting>
 pub fn current() -> Option<Arc<VmSettings>> {
     CURRENT.with(|slot| {
         slot.borrow()
+            .current
             .as_ref()
             .map(|current| Arc::clone(&current.settings))
     })
@@ -372,6 +435,7 @@ pub fn current() -> Option<Arc<VmSettings>> {
 pub fn current_services() -> Option<Arc<VmServices>> {
     CURRENT.with(|slot| {
         slot.borrow()
+            .current
             .as_ref()
             .map(|current| Arc::clone(&current.services))
     })
@@ -383,6 +447,7 @@ pub fn current_services() -> Option<Arc<VmServices>> {
 pub fn current_halt_callback() -> Option<VmHaltCallback> {
     CURRENT.with(|slot| {
         slot.borrow()
+            .current
             .as_ref()
             .and_then(|current| current.halt_callback.get().cloned())
     })
@@ -477,5 +542,73 @@ mod tests {
         });
         assert!(caught.is_err());
         assert!(current_context().is_some_and(|current| Arc::ptr_eq(&current, &first)));
+    }
+
+    fn is_current(context: &Arc<VmContext>) -> bool {
+        current_context().is_some_and(|current| Arc::ptr_eq(&current, context))
+    }
+
+    #[test]
+    fn guards_dropped_out_of_order_keep_the_innermost_open_context() {
+        let contexts = [context(), context(), context()];
+        let [outer, middle, inner] = contexts
+            .each_ref()
+            .map(|context| enter(Arc::clone(context)));
+
+        drop(outer);
+        assert!(is_current(&contexts[2]), "two inner guards are still open");
+        drop(inner);
+        assert!(is_current(&contexts[1]));
+        drop(middle);
+        assert!(current_context().is_none());
+        for context in &contexts {
+            assert_eq!(Arc::strong_count(context), 1, "no scope kept its context");
+        }
+    }
+
+    #[test]
+    fn a_guard_restores_past_a_context_installed_inside_it() {
+        let outer = context();
+        let _outer = enter(Arc::clone(&outer));
+        let entered = enter(context());
+        let replaced = install(Some(context()));
+        assert!(replaced.is_some());
+        drop(entered);
+        assert!(is_current(&outer));
+    }
+
+    /// Dropping a context's last handle runs host code, which may use the
+    /// thread's context again.
+    #[test]
+    fn a_context_dropped_by_a_guard_can_use_the_thread_context() {
+        struct EntersOnDrop(Arc<AtomicU8>);
+
+        impl Drop for EntersOnDrop {
+            fn drop(&mut self) {
+                let other = context();
+                let _entered = enter(Arc::clone(&other));
+                assert!(is_current(&other));
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn watched(dropped: &Arc<AtomicU8>) -> Arc<VmContext> {
+            let context = context();
+            let on_drop = EntersOnDrop(Arc::clone(dropped));
+            context.set_halt_callback(Arc::new(move |_| {
+                let _ = &on_drop;
+            }));
+            context
+        }
+
+        let dropped = Arc::new(AtomicU8::new(0));
+        let outer = enter(watched(&dropped));
+        let inner = enter(watched(&dropped));
+        // Out of order: the inner scope held the outer context's last handle.
+        drop(outer);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        drop(inner);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert!(current_context().is_none());
     }
 }

@@ -370,7 +370,7 @@ pub struct CoreCallbackDrainReport {
     pub panicked_callbacks: usize,
 }
 
-type CallbackSendHook = Box<dyn FnMut(RawWord, DetachedTermSlab) -> bool + Send>;
+type CallbackSendHook = Arc<dyn Fn(RawWord, DetachedTermSlab) -> bool + Send + Sync>;
 type VmIsAliveHook = Arc<dyn Fn(RawWord) -> bool + Send + Sync>;
 type VmWhereisHook = Arc<dyn Fn(&str) -> Option<RawWord> + Send + Sync>;
 
@@ -750,6 +750,11 @@ impl CoreResourceDomain {
     }
 
     /// Install an optional custom delivery sink for `Env::send` inside resource callbacks.
+    ///
+    /// The sink runs with no domain lock held, so it may call back into this
+    /// domain, and several threads may run it at once. A send that already
+    /// picked up the previous sink still finishes there. The sink decides
+    /// whether the target is alive to receive the message.
     pub fn set_callback_send_hook(&self, hook: Option<CallbackSendHook>) {
         let prev = {
             let mut guard = self
@@ -762,6 +767,8 @@ impl CoreResourceDomain {
     }
 
     /// Install VM-wide liveness and registered-name lookup hooks for dirty NIFs and callbacks.
+    ///
+    /// Both hooks run with no domain lock held, so they may call back into this domain.
     pub fn set_vm_process_hooks(
         &self,
         is_alive: Option<VmIsAliveHook>,
@@ -811,11 +818,12 @@ impl CoreResourceDomain {
         {
             return true;
         }
-        self.vm_is_alive_hook
+        let hook = self
+            .vm_is_alive_hook
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|hook| hook(pid_raw))
+            .clone();
+        hook.is_some_and(|hook| hook(pid_raw))
     }
 
     pub(crate) fn whereis_name(&self, name: &str) -> Option<RawWord> {
@@ -828,29 +836,43 @@ impl CoreResourceDomain {
         {
             return Some(pid);
         }
-        self.vm_whereis_hook
+        let hook = self
+            .vm_whereis_hook
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|hook| hook(name))
+            .clone();
+        hook.and_then(|hook| hook(name))
     }
 
     pub(crate) fn send_from_callback(&self, target_pid: RawWord, slab: DetachedTermSlab) -> bool {
         if !self.is_pid_alive(target_pid) {
             return false;
         }
-        if let Some(hook) = self
+        let hook = self
             .callback_send_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-        {
-            return hook(target_pid, slab);
+            .clone();
+        match hook {
+            Some(hook) => hook(target_pid, slab),
+            None => self.push_callback_outbox(target_pid, slab),
         }
-        self.callback_outbox
+    }
+
+    /// Queue `slab` in the default outbox, or drop it once the domain closed.
+    fn push_callback_outbox(&self, target_pid: RawWord, slab: DetachedTermSlab) -> bool {
+        let mut outbox = self
+            .callback_outbox
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((target_pid, slab));
+            .unwrap_or_else(|e| e.into_inner());
+        // `close_and_drain` empties the outbox under this lock after it sets
+        // `closed`, so a message pushed here is never stranded by the close.
+        if self.closed.load(AtomicOrd::Acquire) {
+            drop(outbox);
+            drop(slab);
+            return false;
+        }
+        outbox.push((target_pid, slab));
         true
     }
 
@@ -1161,6 +1183,9 @@ impl CoreResourceDomain {
     /// Mark this domain closed and drain all pending cold-table finalizers and queued
     /// callbacks. Any resource whose final drop happens afterwards runs its destructor
     /// synchronously on a standalone detached `Env`.
+    ///
+    /// Messages still in the default outbox are discarded, and later sends to it fail,
+    /// including those from queued callbacks this drain runs.
     pub(crate) fn close_and_drain(&self) {
         {
             let _queue = self
@@ -1169,6 +1194,9 @@ impl CoreResourceDomain {
                 .unwrap_or_else(|e| e.into_inner());
             self.closed.store(true, AtomicOrd::Release);
         }
+        // Dropped before the drain, so resources that only these messages held
+        // are finalized by it.
+        drop(self.take_callback_outbox());
         let _ = self.drain_callbacks_without_arc(usize::MAX);
     }
 
@@ -2505,11 +2533,38 @@ pub fn core_rustler_add_i64_probe<'call>(
 
 #[cfg(test)]
 mod runtime_hook_tests {
-    use super::CoreResourceDomain;
+    use super::{CoreResourceDomain, Env, LocalPid, Resource, ResourceArc};
+    use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
     use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
-    use dreamvm_core_word::AtomTable;
-    use std::sync::Arc;
+    use dreamvm_core_heap::region::RegionOwner;
+    use dreamvm_core_word::{AtomTable, RawWord};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex, Weak};
+
+    const TARGET: RawWord = RawWord::pid(10, 1);
+
+    fn slab() -> DetachedTermSlab {
+        RegionOwner::with_capacity(8, 8)
+            .with_heap_mut(|heap| DetachedTermSlab::from_heap(heap, RawWord::small(1)))
+            .expect("valid heap")
+            .0
+            .expect("immediate term")
+    }
+
+    /// Fails instead of hanging when `f` deadlocks.
+    fn bounded<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(f());
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the domain call must finish without deadlock")
+    }
+
+    fn upgrade(domain: &Weak<CoreResourceDomain>) -> Arc<CoreResourceDomain> {
+        domain.upgrade().expect("the test holds the domain")
+    }
 
     #[test]
     fn set_callback_send_hook_drops_previous_hook_outside_lock() {
@@ -2536,16 +2591,173 @@ mod runtime_hook_tests {
             ran: Arc::clone(&ran),
         };
 
-        domain.set_callback_send_hook(Some(Box::new(move |_pid, _slab| {
+        domain.set_callback_send_hook(Some(Arc::new(move |_pid, _slab| {
             let _ = &guard;
             true
         })));
         // Replacing the hook drops the previous closure after releasing the mutex.
-        domain.set_callback_send_hook(Some(Box::new(|_pid, _slab| false)));
+        domain.set_callback_send_hook(Some(Arc::new(|_pid, _slab| false)));
 
         assert!(
             ran.load(Ordering::SeqCst),
             "previous callback send hook must drop cleanly outside the mutex"
         );
+    }
+
+    /// Each hook replaces itself, which needs the lock its slot lives behind.
+    #[test]
+    fn hooks_run_unlocked_and_may_replace_themselves() {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        let (alive, whereis, send) = (
+            Arc::downgrade(&domain),
+            Arc::downgrade(&domain),
+            Arc::downgrade(&domain),
+        );
+        domain.set_vm_process_hooks(
+            Some(Arc::new(move |pid| {
+                upgrade(&alive).set_vm_process_hooks(None, None);
+                pid == TARGET
+            })),
+            None,
+        );
+        domain.set_callback_send_hook(Some(Arc::new(move |pid, slab| {
+            let domain = upgrade(&send);
+            domain.set_callback_send_hook(None);
+            domain.register_live_pid(pid);
+            // With the hook gone, the nested send lands in the outbox.
+            domain.send_from_callback(pid, slab)
+        })));
+        bounded({
+            let domain = Arc::clone(&domain);
+            move || assert!(domain.send_from_callback(TARGET, slab()))
+        });
+        assert_eq!(domain.take_callback_outbox().len(), 1);
+
+        domain.set_vm_process_hooks(
+            None,
+            Some(Arc::new(move |_| {
+                upgrade(&whereis).set_vm_process_hooks(None, None);
+                Some(TARGET)
+            })),
+        );
+        let found = bounded({
+            let domain = Arc::clone(&domain);
+            move || domain.whereis_name("name")
+        });
+        assert_eq!(found, Some(TARGET));
+    }
+
+    #[test]
+    fn the_send_hook_decides_delivery_after_the_liveness_check() {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        domain.register_live_pid(TARGET);
+        // The target died after the domain last heard of it.
+        domain.set_callback_send_hook(Some(Arc::new(|_, _| false)));
+        assert!(domain.is_pid_alive(TARGET));
+        assert!(!domain.send_from_callback(TARGET, slab()));
+        assert!(domain.take_callback_outbox().is_empty());
+    }
+
+    #[test]
+    fn a_domain_closed_after_the_liveness_check_refuses_the_message() {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        let closing = Arc::downgrade(&domain);
+        domain.set_vm_process_hooks(
+            Some(Arc::new(move |_| {
+                upgrade(&closing).close_and_drain();
+                true
+            })),
+            None,
+        );
+        let sent = bounded({
+            let domain = Arc::clone(&domain);
+            move || domain.send_from_callback(TARGET, slab())
+        });
+        assert!(!sent);
+        assert!(domain.take_callback_outbox().is_empty());
+    }
+
+    #[test]
+    fn sends_racing_a_close_never_strand_a_message() {
+        bounded(|| {
+            for _ in 0..500 {
+                let domain = CoreResourceDomain::with_bootstrap_atoms();
+                domain.register_live_pid(TARGET);
+                let start = Barrier::new(3);
+                std::thread::scope(|scope| {
+                    for _ in 0..2 {
+                        scope.spawn(|| {
+                            let message = slab();
+                            start.wait();
+                            domain.send_from_callback(TARGET, message);
+                        });
+                    }
+                    start.wait();
+                    domain.close_and_drain();
+                });
+                assert!(domain.take_callback_outbox().is_empty());
+                assert!(!domain.send_from_callback(TARGET, slab()));
+            }
+        });
+    }
+
+    /// Its destructor sends `next`, if any, and records whether that worked.
+    struct Chained {
+        next: Option<ResourceArc<Chained>>,
+        target: LocalPid,
+        log: Arc<Mutex<Vec<Option<bool>>>>,
+    }
+
+    impl Resource for Chained {
+        const IMPLEMENTS_DESTRUCTOR: bool = true;
+
+        fn destructor(self, env: Env<'_>) {
+            let sent = self
+                .next
+                .clone()
+                .map(|next| env.send(&self.target, next).is_ok());
+            self.log.lock().unwrap().push(sent);
+        }
+    }
+
+    /// Drops a resource whose destructor sends another one, runs `before_close`,
+    /// closes the domain, and returns what both destructors recorded.
+    fn close_with_chain(before_close: impl FnOnce(&Arc<CoreResourceDomain>)) -> Vec<Option<bool>> {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        domain.register_resource_type::<Chained>();
+        let target = domain.register_live_pid(TARGET);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let link = |next| {
+            domain.alloc_resource_arc(Chained {
+                next,
+                target: target.clone(),
+                log: Arc::clone(&log),
+            })
+        };
+        drop(link(Some(link(None))));
+        before_close(&domain);
+        bounded({
+            let domain = Arc::clone(&domain);
+            move || domain.close_and_drain()
+        });
+        assert!(domain.take_callback_outbox().is_empty());
+        log.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn close_finalizes_resources_held_only_by_discarded_messages() {
+        let log = close_with_chain(|domain| {
+            domain.drain_callbacks();
+        });
+        assert_eq!(log, [Some(true), None]);
+    }
+
+    #[test]
+    fn a_callback_queued_before_close_still_runs_but_cannot_send() {
+        let log = close_with_chain(|domain| {
+            // One step: the finalizer queues the destructor without running it.
+            domain.drain_callbacks_up_to(1);
+        });
+        assert_eq!(log, [Some(false), None]);
     }
 }

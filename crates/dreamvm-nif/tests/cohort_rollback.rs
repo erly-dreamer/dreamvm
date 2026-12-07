@@ -1,0 +1,205 @@
+#![forbid(unsafe_code)]
+
+//! `encode_cohort_onto_owner` is all-or-nothing: a failed or panicking encode
+//! leaves the target heap, its binaries, its resource custody, and the caller's
+//! roots as they were.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::cold_resources::{SharedColdResourceTable, alloc_cold_handle_in_heap};
+use dreamvm_core_heap::region::RegionOwner;
+use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_nif::core_codec::{BeamCohortEncode, MAX_BEAM_COHORT_ARITY};
+use dreamvm_nif::imports::ImportArgBuilder;
+use dreamvm_nif::{
+    BeamEncode, Bytes, CoreEncodeError, Resource, TermSink, encode_cohort_onto_owner,
+};
+
+const UNTOUCHED: [RawWord; MAX_BEAM_COHORT_ARITY] = [RawWord::small(77); MAX_BEAM_COHORT_ARITY];
+
+struct Panics;
+
+impl BeamEncode for Panics {
+    fn encode_beam<S: TermSink>(&self, _sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        panic!("encoder failed")
+    }
+}
+
+/// Encodes `C` but declares `ARITY` arguments.
+struct Declares<const ARITY: usize, C>(C);
+
+impl<const ARITY: usize, C: BeamCohortEncode> BeamCohortEncode for Declares<ARITY, C> {
+    const ARITY: usize = ARITY;
+
+    fn encode_cohort<S: TermSink>(
+        &self,
+        sink: &mut S,
+        out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+    ) -> Result<usize, CoreEncodeError> {
+        self.0.encode_cohort(sink, out)
+    }
+
+    fn encode_into_import_builder(
+        &self,
+        builder: &mut ImportArgBuilder<'_>,
+    ) -> Result<(), CoreEncodeError> {
+        self.0.encode_into_import_builder(builder)
+    }
+}
+
+struct Fixture {
+    atoms: AtomTable,
+    table: SharedColdResourceTable,
+    owner: RegionOwner,
+    live_binary: RawWord,
+}
+
+/// The reversible state of a heap.
+#[derive(Debug, PartialEq)]
+struct Snapshot {
+    young: Vec<RawWord>,
+    young_len: usize,
+    binaries: usize,
+    binary_bytes: usize,
+    custody: usize,
+    needs_gc: bool,
+}
+
+impl Fixture {
+    /// A heap of `young` words that already holds a live off-heap binary and a
+    /// live resource term, and collects once more binaries arrive.
+    fn new(young: usize) -> Self {
+        let table = SharedColdResourceTable::new();
+        let live = table.alloc_resource(1_u32);
+        let mut owner = RegionOwner::with_capacity(young, 16);
+        let (live_binary, _) = owner
+            .with_heap_mut(|heap| {
+                alloc_cold_handle_in_heap(heap, &live);
+                alloc_binary_raw(heap, &[9; 100])
+            })
+            .unwrap();
+        owner.bin_vheap_limit = owner.bin_vheap_young;
+        Self {
+            atoms: AtomTable::with_bootstrap(),
+            table,
+            owner,
+            live_binary,
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            young: self.owner.young[..self.owner.young_top].to_vec(),
+            young_len: self.owner.young.len(),
+            binaries: self.owner.offheap_bin_count(),
+            binary_bytes: self.owner.bin_vheap_young,
+            custody: self.owner.cold.len(),
+            needs_gc: self.owner.needs_gc,
+        }
+    }
+
+    fn encode<C: BeamCohortEncode>(
+        &mut self,
+        cohort: &C,
+        out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+    ) -> Result<usize, CoreEncodeError> {
+        encode_cohort_onto_owner(
+            cohort,
+            &mut self.owner,
+            &self.atoms,
+            Some(&self.table),
+            None,
+            "nonode@nohost",
+            0,
+            out,
+        )
+    }
+
+    #[track_caller]
+    fn assert_rolls_back<C: BeamCohortEncode>(
+        &mut self,
+        cohort: &C,
+        expected: Option<CoreEncodeError>,
+    ) {
+        let before = self.snapshot();
+        let mut out = UNTOUCHED;
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.encode(cohort, &mut out)));
+        assert_eq!(outcome.ok().map(Result::unwrap_err), expected);
+        assert_eq!(self.snapshot(), before);
+        assert_eq!(out, UNTOUCHED);
+        self.owner
+            .with_turn_read(self.live_binary, |read, binary| {
+                assert_eq!(read_binary(read, binary).unwrap().as_slice(), [9; 100]);
+            })
+            .unwrap();
+    }
+}
+
+fn parts() -> (Bytes, Resource<u64>) {
+    (
+        Bytes::from(vec![5; 200]),
+        Resource::new_unregistered(42_u64),
+    )
+}
+
+#[test]
+fn a_failed_argument_rolls_back_earlier_binaries_and_resources() {
+    // The small heap spills into overflow scratch before the failure.
+    for young in [256, 8] {
+        let mut fixture = Fixture::new(young);
+        let (bytes, resource) = parts();
+        let cohort = (bytes, resource, vec![1_i64; 32], f64::NAN);
+        fixture.assert_rolls_back(&cohort, Some(CoreEncodeError::NonFiniteFloat));
+        // Besides the fixture's own resource, only the Rust handle holds a slot.
+        assert_eq!(fixture.table.live_count(), 2);
+        drop(cohort);
+        assert_eq!(fixture.table.live_count(), 1);
+    }
+}
+
+#[test]
+fn a_panicking_argument_rolls_back_during_the_unwind() {
+    for young in [256, 8] {
+        let mut fixture = Fixture::new(young);
+        let (bytes, resource) = parts();
+        fixture.assert_rolls_back(&(bytes, resource, vec![1_i64; 32], Panics), None);
+    }
+}
+
+#[test]
+fn a_root_count_other_than_the_declared_arity_is_refused() {
+    let mut fixture = Fixture::new(256);
+    let limit = Some(CoreEncodeError::SystemLimit);
+    fixture.assert_rolls_back(&Declares::<3, _>(parts()), limit);
+    fixture.assert_rolls_back(&Declares::<1, _>(parts()), limit);
+    fixture.assert_rolls_back(&Declares::<17, _>(parts()), limit);
+}
+
+#[test]
+fn a_cohort_encodes_after_a_rollback_and_publishes_absorbed_roots() {
+    let mut fixture = Fixture::new(8);
+    let (bytes, resource) = parts();
+    fixture.assert_rolls_back(
+        &(bytes.clone(), f64::INFINITY),
+        Some(CoreEncodeError::NonFiniteFloat),
+    );
+    let before = fixture.snapshot();
+    let mut out = UNTOUCHED;
+    assert_eq!(fixture.encode(&(bytes, resource, 3_i64), &mut out), Ok(3));
+    assert_eq!(out[3..], UNTOUCHED[3..]);
+    assert_eq!(out[2].as_small(), Some(3));
+    let after = fixture.snapshot();
+    assert_eq!(after.binaries, before.binaries + 1);
+    assert_eq!(after.custody, before.custody + 1);
+    assert!(
+        after.needs_gc,
+        "the new binary crossed the collection limit"
+    );
+    fixture
+        .owner
+        .with_turn_read(out[0], |read, binary| {
+            assert_eq!(read_binary(read, binary).unwrap().as_slice(), [5; 200]);
+        })
+        .unwrap();
+}

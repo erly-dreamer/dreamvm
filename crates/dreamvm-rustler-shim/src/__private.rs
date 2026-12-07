@@ -1121,10 +1121,7 @@ fn attach_core_rustler_vm_impl(
         Some(Arc::clone(&callbacks.is_alive)),
         Some(Arc::clone(&callbacks.whereis)),
     );
-    let send_cb = Arc::clone(&callbacks.send_slab);
-    domain.set_callback_send_hook(Some(Box::new(move |target_pid, slab| {
-        send_cb(target_pid, slab)
-    })));
+    domain.set_callback_send_hook(Some(Arc::clone(&callbacks.send_slab)));
 
     let state = Arc::new(AttachedCoreVmState {
         domain,

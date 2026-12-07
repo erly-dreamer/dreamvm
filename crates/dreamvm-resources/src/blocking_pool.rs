@@ -31,7 +31,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
-    Arc, Mutex, OnceLock, RwLock,
+    Arc, Mutex, MutexGuard, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
 };
@@ -238,12 +238,15 @@ impl<T> FallbackTaskState<T> {
         }
     }
 
+    fn lock_inner(&self) -> MutexGuard<'_, FallbackTaskInner<T>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn complete(&self, result: Result<T, FallbackTaskError>) {
         let wake = {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut inner = self.lock_inner();
             inner.result = Some(result);
             self.finished.store(true, Ordering::Release);
             inner.waker.take()
@@ -251,6 +254,45 @@ impl<T> FallbackTaskState<T> {
         if let Some(waker) = wake {
             waker.wake();
         }
+    }
+
+    /// Takes the result, or registers `caller` to be woken when it arrives.
+    ///
+    /// Cloning or dropping a waker runs executor code that may take this
+    /// state's lock, so both happen with the lock released. `clone_waker` is
+    /// `Waker::clone`; a test substitutes its own to observe that.
+    fn poll_result(
+        &self,
+        caller: &Waker,
+        clone_waker: impl FnOnce(&Waker) -> Waker,
+    ) -> Poll<Result<T, FallbackTaskError>> {
+        let wakes_caller = |registered: &Option<Waker>| {
+            registered
+                .as_ref()
+                .is_some_and(|waker| waker.will_wake(caller))
+        };
+        {
+            let mut inner = self.lock_inner();
+            if let Some(result) = inner.result.take() {
+                return Poll::Ready(result);
+            }
+            // Re-polls from the same task keep the registered waker.
+            if wakes_caller(&inner.waker) {
+                return Poll::Pending;
+            }
+        }
+        let waker = clone_waker(caller);
+        let mut inner = self.lock_inner();
+        // The job may have completed meanwhile, with this waker not yet there.
+        let result = inner.result.take();
+        let unused = if result.is_some() || wakes_caller(&inner.waker) {
+            Some(waker)
+        } else {
+            inner.waker.replace(waker)
+        };
+        drop(inner);
+        drop(unused);
+        result.map_or(Poll::Pending, Poll::Ready)
     }
 }
 
@@ -271,26 +313,7 @@ impl<T> Future for FallbackTask<T> {
     type Output = Result<T, FallbackTaskError>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut inner = self
-            .state
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(result) = inner.result.take() {
-            return Poll::Ready(result);
-        }
-        // Re-polls from the same task keep the registered waker instead of
-        // cloning and dropping an equivalent one on every pending poll. A
-        // displaced waker moves out under the lock and drops only after the
-        // lock is released: its destructor may acquire the same task-state
-        // lock.
-        let displaced = match &inner.waker {
-            Some(waker) if waker.will_wake(context.waker()) => None,
-            _ => inner.waker.replace(context.waker().clone()),
-        };
-        drop(inner);
-        drop(displaced);
-        Poll::Pending
+        self.state.poll_result(context.waker(), Waker::clone)
     }
 }
 
@@ -611,6 +634,31 @@ mod tests {
             Pin::new(&mut task).poll(&mut context),
             Poll::Pending
         ));
+    }
+
+    /// A waker's clone runs executor code, so `poll` clones with the task-state
+    /// lock free, and a job that completes during the clone is not missed even
+    /// though it found no waker to wake.
+    #[test]
+    fn poll_clones_the_waker_unlocked_and_rechecks_the_result() {
+        let state = FallbackTaskState::new();
+        let polled = state.poll_result(Waker::noop(), |waker| {
+            assert!(
+                state.inner.try_lock().is_ok(),
+                "the task-state lock is free during the clone"
+            );
+            state.complete(Ok(7_u32));
+            waker.clone()
+        });
+        assert_eq!(polled, Poll::Ready(Ok(7)));
+    }
+
+    #[test]
+    fn repoll_from_the_same_task_does_not_clone_again() {
+        let state = FallbackTaskState::<u32>::new();
+        assert!(state.poll_result(Waker::noop(), Waker::clone).is_pending());
+        let repolled = state.poll_result(Waker::noop(), |_| panic!("cloned a registered waker"));
+        assert!(repolled.is_pending());
     }
 
     #[test]

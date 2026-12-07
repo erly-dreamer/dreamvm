@@ -34,6 +34,7 @@ use core::fmt;
 use core::hash::BuildHasher;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
+use std::mem::DropGuard;
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
@@ -6098,6 +6099,12 @@ impl_beam_cohort_encode!(
 /// young heap (`OverflowScratch` fallback if full) without staging through ASTs or slabs,
 /// writing the encoded values into `out[..len]` and returning `len` in scalar registers.
 ///
+/// `out` is written only on success, but a failed or panicking encode leaves the
+/// terms it already built on the calling process's heap, where they are ordinary
+/// garbage. Nothing here undoes effects the native call has committed: messages
+/// and signals it sent, a continuation it handed over by trapping, or resources
+/// it published into a shared table.
+///
 /// # Errors
 ///
 /// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
@@ -6133,11 +6140,33 @@ pub fn encode_cohort_to_bif_ctx<'call, C: BeamCohortEncode>(
 
 /// Encode a [`BeamCohortEncode`] argument list directly into `owner`'s `SPACE_YOUNG`
 /// heap (`OverflowScratch` fallback absorbed in place) with zero AST staging,
-/// writing the encoded roots into `out[..len]` and returning `len` in scalar registers.
+/// writing the encoded roots into `out[..C::ARITY]` and returning `C::ARITY` in
+/// scalar registers.
+///
+/// # Rollback boundary
+///
+/// The call is all-or-nothing for `owner` and `out`. If an argument fails to
+/// encode, `cohort` reports a root count other than `C::ARITY`, or an encoder
+/// panics, `owner` returns to its state before the call: the young cursor and
+/// capacity, off-heap binaries, resource custody, and the pending-collection
+/// flag. `out` is written only after every argument succeeded.
+///
+/// That works because a synchronous encode never collects, sends, or traps.
+/// The rollback does not reach anything outside `owner`:
+///
+/// - atoms and node names stay interned;
+/// - a resource published into `resources` keeps its slot there while a Rust
+///   handle to the resource lives;
+/// - an encoder's own side effects, such as messages it sent, stay done.
+///
+/// Encoding inside a native call ([`encode_cohort_to_bif_ctx`], [`BifCtxSink`],
+/// or a Rustler `Env`) has no rollback of its own.
 ///
 /// # Errors
 ///
-/// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
+/// Returns [`CoreEncodeError`] if any argument fails validation or heap limits,
+/// and [`CoreEncodeError::SystemLimit`] if `C::ARITY` exceeds
+/// [`MAX_BEAM_COHORT_ARITY`] or `cohort` reports a different root count.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_cohort_onto_owner<C: BeamCohortEncode>(
     cohort: &C,
@@ -6149,30 +6178,38 @@ pub fn encode_cohort_onto_owner<C: BeamCohortEncode>(
     creation: u32,
     out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
 ) -> Result<usize, CoreEncodeError> {
+    let Some(out) = out.get_mut(..C::ARITY) else {
+        return Err(CoreEncodeError::SystemLimit);
+    };
     let from = owner.young_top;
-    let mut err = None;
-    let mut len = 0usize;
-    let res = owner.with_heap_mut(|h| {
-        let mut sink = HeapMutSink::new(h, atoms).with_local_node(local_node, creation);
-        if let Some(res) = resources {
-            sink = sink.with_shared_cold_table(res);
-        }
-        if let Some(n) = nodes {
-            sink = sink.with_node_table(n);
-        }
-        match cohort.encode_cohort(&mut sink, out) {
-            Ok(n) => len = n,
-            Err(e) => err = Some(e),
-        }
+    let mark = owner.young_mark();
+    let mut rollback = DropGuard::new(owner, move |owner: &mut RegionOwner| {
+        let rewound = owner.rewind_young(mark);
+        debug_assert!(rewound, "a cohort encode never collects");
     });
-    if let Some(e) = err {
-        return Err(e);
+    let mut staged = [RawWord::NIL; MAX_BEAM_COHORT_ARITY];
+    let (encoded, overflow) = rollback
+        .with_heap_mut(|h| {
+            let mut sink = HeapMutSink::new(h, atoms).with_local_node(local_node, creation);
+            if let Some(res) = resources {
+                sink = sink.with_shared_cold_table(res);
+            }
+            if let Some(n) = nodes {
+                sink = sink.with_node_table(n);
+            }
+            cohort.encode_cohort(&mut sink, &mut staged)
+        })
+        .ok_or(CoreEncodeError::SystemLimit)?;
+    if encoded? != C::ARITY {
+        return Err(CoreEncodeError::SystemLimit);
     }
-    let ((), overflow) = res.ok_or(CoreEncodeError::SystemLimit)?;
+    let roots = &mut staged[..C::ARITY];
     if let Some(ov) = overflow {
-        owner.absorb_overflow(ov, from, &mut out[..len]);
+        rollback.absorb_overflow(ov, from, roots);
     }
-    Ok(len)
+    DropGuard::dismiss(rollback);
+    out.copy_from_slice(roots);
+    Ok(C::ARITY)
 }
 
 // ---------------------------------------------------------------------------
