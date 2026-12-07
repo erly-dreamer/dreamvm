@@ -25,7 +25,7 @@ use dreamvm_core_word::{HeaderWord, RawWord, TAG_MASK};
 pub const ABI_STAMP_MAGIC: [u8; 8] = *b"DRMDEV01";
 
 /// Current `.dreamvm_abi_stamp` wire revision.
-pub const ABI_STAMP_FORMAT_VERSION: u32 = 3;
+pub const ABI_STAMP_FORMAT_VERSION: u32 = 4;
 
 /// Enabled `dreamvm-host-runtime` features that change type layouts across the
 /// dev-reload boundary (comma-separated, sorted). A leaf `cdylib` must be
@@ -50,7 +50,7 @@ const _: () = assert!(
 );
 
 /// Current `DreamDevHostVtable` wire revision.
-pub const DEV_HOST_VTABLE_VERSION: u32 = 4;
+pub const DEV_HOST_VTABLE_VERSION: u32 = 5;
 
 /// Symbol name exported by every `dreamvm_dev_reload` leaf `cdylib` carrying its `64 B` [`AbiStamp`].
 pub const ABI_STAMP_SYMBOL: &str = "__DREAMVM_ABI_STAMP";
@@ -235,7 +235,7 @@ const fn blake3_16(input: &[u8]) -> [u8; 16] {
 
 const DEV_ABI_LAYOUT_BYTES: usize = DEV_ABI_LAYOUT_WORD_COUNT * 8;
 const DEV_ABI_CONSTANTS_BYTES: usize = DEV_ABI_CONSTANTS_WORD_COUNT * 8;
-const REBORROWED_RUST_LAYOUT_WORDS: usize = 12;
+const REBORROWED_RUST_LAYOUT_WORDS: usize = 16;
 const REBORROWED_RUST_LAYOUT_BYTES: usize = REBORROWED_RUST_LAYOUT_WORDS * 8;
 const CORE_WORD_DIGEST_INPUT_BYTES: usize = 40 + 16 + 16 + REBORROWED_RUST_LAYOUT_BYTES;
 
@@ -259,8 +259,9 @@ const fn reborrowed_rust_layout_words() -> [u64; REBORROWED_RUST_LAYOUT_WORDS] {
         use core::mem::{align_of, size_of};
         use std::sync::Arc;
 
+        use dreamvm_core_bif::dev_abi::DevLiveViewProvider;
         use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
-        use dreamvm_core_heap::region::TrackedBinBox;
+        use dreamvm_core_heap::region::{OffHeapBinTable, TrackedBinBox};
         use dreamvm_core_word::{AtomTable, NodeIdentityTable};
         use dreamvm_resources::core_resource::CoreResourceOwner;
 
@@ -277,6 +278,10 @@ const fn reborrowed_rust_layout_words() -> [u64; REBORROWED_RUST_LAYOUT_WORDS] {
             align_of::<TrackedBinBox>() as u64,
             size_of::<Arc<TrackedBinBox>>() as u64,
             align_of::<Arc<TrackedBinBox>>() as u64,
+            size_of::<OffHeapBinTable>() as u64,
+            align_of::<OffHeapBinTable>() as u64,
+            size_of::<DevLiveViewProvider>() as u64,
+            align_of::<DevLiveViewProvider>() as u64,
         ]
     }
     #[cfg(not(feature = "beam-core"))]
@@ -981,8 +986,14 @@ pub struct DreamDevHostVtable {
     /// Registers a `#[beam_module]` import declaration for dangling-import verification.
     pub submit_beam_import:
         extern "C" fn(ctx: *mut c_void, module: DevStaticStr, function: DevStaticStr, arity: u32),
-    /// Registers a `dreamvm-liveview` view's static template fingerprint.
+    /// Registers a `dreamvm-liveview` view name and its static template fingerprint.
     pub submit_liveview: extern "C" fn(ctx: *mut c_void, view_name: DevStaticStr, fingerprint: u64),
+    /// Registers the [`DevLiveViewProvider`](dreamvm_core_bif::dev_abi::DevLiveViewProvider)
+    /// serving this leaf's views. `provider` must stay valid for the process lifetime.
+    pub submit_liveview_provider: extern "C" fn(
+        ctx: *mut c_void,
+        provider: *const dreamvm_core_bif::dev_abi::DevLiveViewProvider,
+    ),
     /// Registers a `dreamvm::register_service!` type (a pointer to its
     /// `CompiledNativeChildRegistration`) so BEAM code can start it.
     pub submit_native_child: extern "C" fn(ctx: *mut c_void, registration: *const c_void),
@@ -1293,11 +1304,11 @@ mod tests {
     }
 
     #[test]
-    fn abi_stamp_v3_and_vtable_v4_fold_dev_abi_subdigests() {
-        assert_eq!(ABI_STAMP_FORMAT_VERSION, 3);
-        assert_eq!(DEV_HOST_VTABLE_VERSION, 4);
-        assert_eq!(AbiStamp::HOST.format_version, 3);
-        assert_eq!(AbiStamp::HOST.vtable_version, 4);
+    fn abi_stamp_v4_and_vtable_v5_fold_dev_abi_subdigests() {
+        assert_eq!(ABI_STAMP_FORMAT_VERSION, 4);
+        assert_eq!(DEV_HOST_VTABLE_VERSION, 5);
+        assert_eq!(AbiStamp::HOST.format_version, 4);
+        assert_eq!(AbiStamp::HOST.vtable_version, 5);
         assert_eq!(AbiStamp::HOST.core_word_digest, core_word_abi_digest());
         let rust_layouts = reborrowed_rust_layout_words();
         #[cfg(feature = "beam-core")]

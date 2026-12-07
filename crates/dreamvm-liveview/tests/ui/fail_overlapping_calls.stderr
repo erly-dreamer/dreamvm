@@ -1,0 +1,9 @@
+error[E0499]: cannot borrow `*ctx` as mutable more than once at a time
+  --> tests/ui/fail_overlapping_calls.rs:35:22
+   |
+34 |         let first = ctx.sleep(Duration::ZERO);
+   |                     --- first mutable borrow occurs here
+35 |         let second = ctx.sleep(Duration::ZERO);
+   |                      ^^^ second mutable borrow occurs here
+36 |         first.await?;
+   |         ----- first borrow later used here

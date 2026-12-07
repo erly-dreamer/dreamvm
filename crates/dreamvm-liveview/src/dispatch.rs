@@ -1,27 +1,34 @@
-//! Scoped linked callbacks and bounded prepared Phoenix descriptors over `CoreBifEnv`.
+//! `dreamvm_liveview` BIFs: scoped argument projection, callback dispatch, and
+//! bounded Phoenix descriptors.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::render::{ContentContext, DynamicValue as D, Prepared};
-use crate::view::Navigation;
+use crate::view::{Navigation, Step, StepFn, StepFuture};
 use crate::{
-    Assigns, Dynamic, EventOutcome, Field, HostError, HostProtocol, InternalRoute, LiveEvent,
-    LiveView, Payload, ProjectionBudget, RowKey, Value, ViewAction, ViewCtx, ViewError, ViewReady,
+    Assigns, Dynamic, EventOutcome, InternalRoute, LiveEvent, LiveView, LiveViewError, MountCtx,
+    Payload, ProjectionBudget, RowKey, Value, ViewCtx, ViewError, ViewReady, ViewStep,
 };
+use dreamvm::__private::core_bif::dev_abi::{DevLiveViewCallback, liveview_router};
 use dreamvm::__private::core_bif::{
-    BifErr, BifRet, BifVal, CoreBifEnv, CoreBifFn, CoreBifRegistration,
+    BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration, PreparedReentrantBox,
+    ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
 };
+use dreamvm::__private::core_heap::region::OffHeapBinTable;
 use dreamvm::__private::core_word::erly_bridge::local_raw_word_to_erly_pid;
-use dreamvm::__private::core_word::{ATOM_FALSE, ATOM_TRUE, RawWord};
+use dreamvm::__private::core_word::{ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord};
+use dreamvm::__private::reentrant::{
+    AsyncBifStartArgs, BifAsyncCtx, BifCallError, ReentrantLowerCallError as _, TypedBifOut,
+    box_async_task, unreachable_reentrant_bif_stub,
+};
 use dreamvm::__private::{BifCtxSink, CachedAtomKey, TurnByteScratch};
 use dreamvm::codec::raw::{TermSink, TurnDecoder};
-use dreamvm::codec::{Decode, EncodeError};
+use dreamvm::codec::{Decode, Encode, EncodeError};
 use dreamvm::prelude::{Atom, Pid, atom};
 
 static ATOM_NIL: CachedAtomKey = CachedAtomKey::new("nil");
-static ATOM_HOST: CachedAtomKey = CachedAtomKey::new("host");
 static ATOM_READY: CachedAtomKey = CachedAtomKey::new("ready");
 static ATOM_PATCH: CachedAtomKey = CachedAtomKey::new("patch");
 static ATOM_NAVIGATE: CachedAtomKey = CachedAtomKey::new("navigate");
@@ -63,26 +70,140 @@ type Fields = Vec<(&'static str, Value)>;
 type Pushes = Vec<(String, Vec<(String, Value)>)>;
 type Reply = Option<Vec<(String, Value)>>;
 
-enum Action {
-    Ready {
-        reply: Reply,
-        fields: Fields,
-        pushes: Pushes,
-        navigation: Option<Navigation>,
-    },
-    Host {
-        service: &'static str,
-        timeout: i64,
-        request: Value,
-        continuation: Value,
-    },
+/// Completed callback, encoded as `{ready, Reply, Assigns, Pushes, Navigation}`.
+struct Action {
+    reply: Reply,
+    fields: Fields,
+    pushes: Pushes,
+    navigation: Option<Navigation>,
 }
 
-type Callback = for<'ctx, 'call, 'vm> fn(
-    &CoreBifEnv<'ctx, 'call, 'vm>,
-    &[BifVal<'call>],
-    &ViewCtx<'_>,
-) -> Result<Action, ViewError>;
+impl Encode for Action {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
+        encode_action(sink, self)
+    }
+}
+
+/// Callback after its arguments were projected. Owns everything it needs, so
+/// no heap borrow is live while it runs.
+struct Started {
+    connected: bool,
+    step: StartedStep,
+}
+
+enum StartedStep {
+    Ready(Action),
+    Async(StepFn<Action>),
+}
+
+impl Started {
+    async fn finish(self, bif: BifAsyncCtx<'_>) -> Result<Action, BifCallError> {
+        let result = match self.step {
+            StartedStep::Ready(action) => return Ok(action),
+            StartedStep::Async(step) => step(&mut ViewCtx::new(bif, self.connected)).await,
+        };
+        result.map_err(|err| match err {
+            LiveViewError::View(err) => BifCallError::Bif(view_err_to_bif_err(err)),
+            LiveViewError::Beam(err) => err,
+        })
+    }
+}
+
+fn run_async<F>(step: F) -> StartedStep
+where
+    F: for<'ctx, 'inv> FnOnce(&'ctx mut ViewCtx<'inv>) -> StepFuture<'ctx, Action> + Send + 'static,
+{
+    StartedStep::Async(Box::new(step))
+}
+
+/// The caller's heap and argument words, lent for one synchronous projection.
+#[derive(Clone, Copy)]
+pub(crate) struct TurnArgs<'a> {
+    pub(crate) spaces: [&'a [RawWord]; 4],
+    pub(crate) overflow: &'a [RawWord],
+    pub(crate) bins: &'a OffHeapBinTable,
+    pub(crate) atoms: &'a AtomTable,
+    args: &'a [RawWord],
+}
+
+impl<'a> TurnArgs<'a> {
+    fn from_env(env: &'a CoreBifEnv<'_, '_, '_>, args: &'a [RawWord]) -> Self {
+        let heap = &env.ctx.heap;
+        let young_limit = heap.young_top.min(heap.young.len());
+        Self {
+            spaces: [
+                heap.young.get(..young_limit).unwrap_or(&[]),
+                heap.old,
+                heap.lit,
+                &[],
+            ],
+            overflow: heap
+                .overflow
+                .as_ref()
+                .map_or(&[][..], |ov| ov.words.as_slice()),
+            bins: heap.bins,
+            atoms: env.atoms,
+            args,
+        }
+    }
+
+    fn arg(&self, index: usize) -> Result<RawWord, ViewError> {
+        self.args
+            .get(index)
+            .copied()
+            .ok_or(ViewError::ProjectionRefused)
+    }
+
+    #[inline(always)]
+    fn payload(
+        &self,
+        index: usize,
+        budget: &'a ProjectionBudget,
+    ) -> Result<Payload<'a>, ViewError> {
+        Ok(Payload::from_turn(self, self.arg(index)?, budget))
+    }
+
+    fn text(&self, index: usize, b: &ProjectionBudget) -> Result<String, ViewError> {
+        self.with_text(index, b, |text| {
+            let mut out = String::new();
+            out.try_reserve(text.len())
+                .map_err(|_| ViewError::AllocationRefused)?;
+            out.push_str(text);
+            Ok(out)
+        })
+    }
+
+    fn with_text<R>(
+        &self,
+        index: usize,
+        b: &ProjectionBudget,
+        read: impl FnOnce(&str) -> Result<R, ViewError>,
+    ) -> Result<R, ViewError> {
+        b.nodes(1)?;
+        Payload::from_turn(self, self.arg(index)?, b)
+            .value_ref()
+            .with_binary_bytes_bounded(b.limits.binary_bytes.min(b.remaining_bytes()), |bytes| {
+                b.bytes(bytes.len())?;
+                read(std::str::from_utf8(bytes).map_err(|_| ViewError::InvalidField)?)
+            })?
+            .ok_or(ViewError::InvalidField)?
+    }
+
+    fn boolean(&self, index: usize) -> Result<bool, ViewError> {
+        match self.arg(index)?.as_atom() {
+            Some(ATOM_TRUE) => Ok(true),
+            Some(ATOM_FALSE) => Ok(false),
+            _ => Err(ViewError::InvalidField),
+        }
+    }
+}
+
+fn raw_args<const N: usize>(args: &[BifVal<'_>]) -> Result<[RawWord; N], BifErr> {
+    let args: &[BifVal<'_>; N] = args.try_into().map_err(|_| BifErr::BadArity)?;
+    Ok(args.each_ref().map(|arg| arg.raw()))
+}
+
+type Callback = for<'a> fn(TurnArgs<'a>, &MountCtx<'a>) -> Result<StartedStep, ViewError>;
 
 /// Immutable dispatch metadata. It retains compiled functions, never socket state.
 #[derive(Clone, Copy)]
@@ -93,35 +214,12 @@ pub struct Registration {
     event: Callback,
     info: Callback,
     params: Callback,
-    resume: Callback,
     render: fn(Payload<'_>, bool, &ProjectionBudget) -> Result<Vec<Dynamic>, ViewError>,
 }
 
 inventory::collect!(Registration);
 
-static HAS_DEV_LIVEVIEWS: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-static DEV_LIVEVIEWS: std::sync::LazyLock<
-    std::sync::RwLock<std::collections::HashMap<&'static str, &'static Registration>>,
-> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
-
-/// Atomically installs or updates a hot-reloaded `LiveView` registration (`ADR 0066`).
-#[doc(hidden)]
-pub fn upsert_dev_liveview(registration: &'static Registration) {
-    DEV_LIVEVIEWS
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(registration.name, registration);
-    HAS_DEV_LIVEVIEWS.store(true, core::sync::atomic::Ordering::Release);
-}
-
 impl Registration {
-    /// Returns `(view_name, static_template_fingerprint)`.
-    #[must_use]
-    pub fn fingerprint(&self) -> (&'static str, u64) {
-        let (_, fp, _, _) = (self.template)();
-        (self.name, fp)
-    }
     /// Erase a typed view's immutable callbacks without retaining an instance.
     pub const fn of<V: LiveView>() -> Self {
         Self {
@@ -130,67 +228,50 @@ impl Registration {
                 let t = V::template();
                 (t.statics, t.fingerprint, t.root, t.context)
             },
-            mount: |env, args, ctx| {
-                let params = make_payload(env, args, 1, ctx.budget())?;
-                let session = make_payload(env, args, 2, ctx.budget())?;
-                let connect = make_payload(env, args, 3, ctx.budget())?;
-                finish::<V>(V::mount(params, session, connect, ctx)?, false)
+            mount: |turn, ctx| {
+                let params = turn.payload(1, ctx.budget)?;
+                let session = turn.payload(2, ctx.budget)?;
+                let connect = turn.payload(3, ctx.budget)?;
+                finish_step(V::mount(params, session, connect, ctx)?)
             },
-            event: |env, args, ctx| {
-                let name = text(env, args, 1, ctx.budget())?;
-                let payload = make_payload(env, args, 2, ctx.budget())?;
-                let source = make_payload(env, args, 3, ctx.budget())?;
-                let event = V::Event::decode(&name, payload, ctx.budget())?;
-                let assigns = V::Assigns::decode(source, ctx.budget())?;
-                finish::<V>(V::handle_event(event, assigns, ctx)?, true)
+            event: |turn, ctx| {
+                let name = turn.text(1, ctx.budget)?;
+                let payload = turn.payload(2, ctx.budget)?;
+                let source = turn.payload(3, ctx.budget)?;
+                let event = V::Event::decode(&name, payload, ctx.budget)?;
+                let assigns = V::Assigns::decode(source, ctx.budget)?;
+                Ok(run_async(move |ctx| {
+                    Box::pin(async move {
+                        Ok(ready(V::handle_event(event, assigns, ctx).await?, true)?)
+                    })
+                }))
             },
-            info: |env, args, ctx| {
-                let msg_payload = make_payload(env, args, 1, ctx.budget())?;
-                let info = match msg_payload.assign::<V::Info>("__dreamvm_value__") {
+            info: |turn, ctx| {
+                let message = turn.payload(1, ctx.budget)?;
+                let info = match message.assign::<V::Info>("__dreamvm_value__") {
                     Ok(info) => info,
                     Err(ViewError::UnknownEvent) => {
-                        return Ok(Action::Ready {
+                        return Ok(StartedStep::Ready(Action {
                             reply: None,
                             fields: Vec::new(),
                             pushes: Vec::new(),
                             navigation: None,
-                        });
+                        }));
                     }
                     Err(e) => return Err(e),
                 };
-                let assigns =
-                    V::Assigns::decode(make_payload(env, args, 2, ctx.budget())?, ctx.budget())?;
-                finish::<V>(V::handle_info(info, assigns, ctx)?, false)
+                let assigns = V::Assigns::decode(turn.payload(2, ctx.budget)?, ctx.budget)?;
+                Ok(run_async(move |ctx| {
+                    Box::pin(
+                        async move { Ok(ready(V::handle_info(info, assigns, ctx).await?, false)?) },
+                    )
+                }))
             },
-            params: |env, args, ctx| {
-                let route = InternalRoute::parse(text(env, args, 2, ctx.budget())?)?;
-                let assigns =
-                    V::Assigns::decode(make_payload(env, args, 3, ctx.budget())?, ctx.budget())?;
-                let params = make_payload(env, args, 1, ctx.budget())?;
-                finish::<V>(V::handle_params(params, route, assigns, ctx)?, false)
-            },
-            resume: |env, args, ctx| {
-                let allow_reply = boolean(args, 5)?;
-                let cont =
-                    make_payload(env, args, 1, ctx.budget())?
-                        .assign::<<V::Host as HostProtocol>::Continuation>("__dreamvm_value__")?;
-                let original = if nil(env, args, 3, ctx.budget())? {
-                    None
-                } else {
-                    Some(V::Assigns::decode(
-                        make_payload(env, args, 3, ctx.budget())?,
-                        ctx.budget(),
-                    )?)
-                };
-                let result_payload = make_payload(env, args, 2, ctx.budget())?;
-                let error = result_payload.assign::<Option<HostError>>("__dreamvm_error__")?;
-                let reply = match error {
-                    Some(e) => Err(e),
-                    None => result_payload
-                        .assign::<<V::Host as HostProtocol>::Reply>("__dreamvm_value__")
-                        .map_err(|_| HostError::InvalidReply),
-                };
-                ready(V::resume_host(cont, reply, original, ctx)?, allow_reply)
+            params: |turn, ctx| {
+                let route = InternalRoute::parse(turn.text(2, ctx.budget)?)?;
+                let assigns = V::Assigns::decode(turn.payload(3, ctx.budget)?, ctx.budget)?;
+                let params = turn.payload(1, ctx.budget)?;
+                finish_step(V::handle_params(params, route, assigns, ctx)?)
             },
             render: |source, track, b| {
                 let template = V::template();
@@ -221,45 +302,13 @@ impl Registration {
     }
 }
 
-fn finish<V: LiveView>(action: ViewAction<V>, event: bool) -> Result<Action, ViewError> {
-    match action {
-        ViewAction::Ready(result) => ready(result, event),
-        ViewAction::Host {
-            request,
-            continuation,
-        } => {
-            let services = V::Host::SERVICES;
-            if services.len() > 8 {
-                return Err(ViewError::HostUnavailable);
-            }
-            let selected = services
-                .get(V::Host::service_index(&request))
-                .ok_or(ViewError::HostUnavailable)?;
-            for service in services {
-                if service.name.is_empty()
-                    || service.name.chars().count() > 255
-                    || service.timeout.is_zero()
-                    || service.timeout.subsec_nanos() % 1_000_000 != 0
-                    // OTP receive-after accepts at most 2^32-1 milliseconds.
-                    || u32::try_from(service.timeout.as_millis()).is_err()
-                {
-                    return Err(ViewError::HostUnavailable);
-                }
-            }
-            let service = selected.name;
-            let timeout = i64::try_from(selected.timeout.as_millis())
-                .map_err(|_| ViewError::HostUnavailable)?;
-            let b = ProjectionBudget::default();
-            b.nodes(6)?;
-            b.bytes(service.len())?;
-            Ok(Action::Host {
-                service,
-                timeout,
-                request: request.write(&b)?,
-                continuation: continuation.write(&b)?,
-            })
+fn finish_step<A: Assigns + Send>(step: ViewStep<A>) -> Result<StartedStep, ViewError> {
+    Ok(match step.0 {
+        Step::Ready(result) => StartedStep::Ready(ready(result, false)?),
+        Step::Async(step) => {
+            run_async(move |ctx| Box::pin(async move { Ok(ready(step(ctx).await?, false)?) }))
         }
-    }
+    })
 }
 
 fn ready<A: Assigns>(result: ViewReady<A>, event: bool) -> Result<Action, ViewError> {
@@ -286,7 +335,7 @@ fn ready<A: Assigns>(result: ViewReady<A>, event: bool) -> Result<Action, ViewEr
         admit_text(route.as_str(), &b)?;
         b.nodes(3)?;
     }
-    Ok(Action::Ready {
+    Ok(Action {
         reply,
         fields,
         pushes: result.effects.pushes,
@@ -356,60 +405,6 @@ pub(crate) fn admit_value(v: &Value, b: &ProjectionBudget) -> Result<(), ViewErr
     }
 }
 
-#[inline(always)]
-fn make_payload<'a>(
-    env: &'a CoreBifEnv<'_, '_, '_>,
-    args: &[BifVal<'_>],
-    index: usize,
-    budget: &'a ProjectionBudget,
-) -> Result<Payload<'a>, ViewError> {
-    let raw = args.get(index).ok_or(ViewError::ProjectionRefused)?.raw();
-    Ok(Payload::from_env(env, raw, budget))
-}
-
-fn text(
-    env: &CoreBifEnv<'_, '_, '_>,
-    args: &[BifVal<'_>],
-    index: usize,
-    b: &ProjectionBudget,
-) -> Result<String, ViewError> {
-    b.nodes(1)?;
-    let raw = args.get(index).ok_or(ViewError::ProjectionRefused)?.raw();
-    let v = Payload::from_env(env, raw, b).value_ref();
-    v.with_binary_bytes_bounded(b.limits.binary_bytes.min(b.remaining_bytes()), |bytes| {
-        b.bytes(bytes.len())?;
-        let text = std::str::from_utf8(bytes).map_err(|_| ViewError::InvalidField)?;
-        let mut out = String::new();
-        out.try_reserve(text.len())
-            .map_err(|_| ViewError::AllocationRefused)?;
-        out.push_str(text);
-        Ok(out)
-    })?
-    .ok_or(ViewError::InvalidField)?
-}
-
-fn nil(
-    env: &CoreBifEnv<'_, '_, '_>,
-    args: &[BifVal<'_>],
-    index: usize,
-    b: &ProjectionBudget,
-) -> Result<bool, ViewError> {
-    let raw = args.get(index).ok_or(ViewError::ProjectionRefused)?.raw();
-    Payload::from_env(env, raw, b)
-        .value_ref()
-        .as_atom()
-        .map(|v| v.is_some_and(|a| a.as_str() == "nil"))
-}
-
-fn boolean(args: &[BifVal<'_>], index: usize) -> Result<bool, ViewError> {
-    let raw = args.get(index).ok_or(ViewError::ProjectionRefused)?.raw();
-    match raw.as_atom() {
-        Some(ATOM_TRUE) => Ok(true),
-        Some(ATOM_FALSE) => Ok(false),
-        _ => Err(ViewError::InvalidField),
-    }
-}
-
 fn view_index() -> &'static HashMap<&'static str, Option<&'static Registration>> {
     VIEW_INDEX.get_or_init(|| {
         let mut map: HashMap<&'static str, Option<&'static Registration>> = HashMap::new();
@@ -422,32 +417,39 @@ fn view_index() -> &'static HashMap<&'static str, Option<&'static Registration>>
     })
 }
 
-fn find(
-    env: &CoreBifEnv<'_, '_, '_>,
-    args: &[BifVal<'_>],
-    b: &ProjectionBudget,
-) -> Result<&'static Registration, ViewError> {
-    b.nodes(1)?;
-    let raw = args.first().ok_or(ViewError::ProjectionRefused)?.raw();
-    let v = Payload::from_env(env, raw, b).value_ref();
-    v.with_binary_bytes_bounded(b.limits.binary_bytes.min(b.remaining_bytes()), |bytes| {
-        b.bytes(bytes.len())?;
-        let key = std::str::from_utf8(bytes).map_err(|_| ViewError::InvalidField)?;
-        if HAS_DEV_LIVEVIEWS.load(core::sync::atomic::Ordering::Acquire)
-            && let Some(&dev_entry) = DEV_LIVEVIEWS
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(key)
-        {
-            return Ok(dev_entry);
-        }
+fn find(turn: &TurnArgs<'_>, b: &ProjectionBudget) -> Result<&'static Registration, ViewError> {
+    turn.with_text(0, b, |key| {
         view_index()
             .get(key)
             .copied()
             .flatten()
             .ok_or(ViewError::UnknownView)
-    })?
-    .ok_or(ViewError::InvalidField)?
+    })
+}
+
+/// Projects `callback`'s arguments under one input budget.
+fn start_view(
+    callback: DevLiveViewCallback,
+    view: &Registration,
+    turn: TurnArgs<'_>,
+    pid: &Pid,
+    budget: &ProjectionBudget,
+) -> Result<Started, ViewError> {
+    let (run, connected) = match callback {
+        DevLiveViewCallback::Mount => (view.mount, turn.boolean(4)?),
+        DevLiveViewCallback::HandleEvent => (view.event, true),
+        DevLiveViewCallback::HandleInfo => (view.info, true),
+        DevLiveViewCallback::HandleParams => (view.params, turn.boolean(4)?),
+    };
+    let ctx = MountCtx {
+        pid,
+        connected,
+        budget,
+    };
+    Ok(Started {
+        connected,
+        step: run(turn, &ctx)?,
+    })
 }
 
 fn caller_pid(env: &CoreBifEnv<'_, '_, '_>) -> Pid {
@@ -480,13 +482,13 @@ fn caller_pid(env: &CoreBifEnv<'_, '_, '_>) -> Pid {
         .unwrap_or_else(|_| Pid::new(fallback, 0, 0, 0))
 }
 
-fn encode_value<S: TermSink>(sink: &mut S, v: Value) -> Result<RawWord, EncodeError> {
+fn encode_value<S: TermSink>(sink: &mut S, v: &Value) -> Result<RawWord, EncodeError> {
     match v {
-        Value::Integer(n) => sink.write_i64(n),
-        Value::Unsigned(n) => sink.write_u64(n),
-        Value::Float(n) => sink.write_f64(n),
+        Value::Integer(n) => sink.write_i64(*n),
+        Value::Unsigned(n) => sink.write_u64(*n),
+        Value::Float(n) => sink.write_f64(*n),
         Value::Text(s) => sink.write_binary(s.as_bytes()),
-        Value::Bool(b) => Ok(RawWord::atom(if b { ATOM_TRUE } else { ATOM_FALSE })),
+        Value::Bool(b) => Ok(RawWord::atom(if *b { ATOM_TRUE } else { ATOM_FALSE })),
         Value::Atom(name) => intern_static_key(sink, name),
         Value::Nil => sink.intern_cached_atom(&ATOM_NIL),
         Value::Record(fields) => encode_fields(sink, fields),
@@ -512,7 +514,7 @@ fn encode_value<S: TermSink>(sink: &mut S, v: Value) -> Result<RawWord, EncodeEr
         }
         Value::List(values) => {
             let mut tail = RawWord::nil();
-            for val in values.into_iter().rev() {
+            for val in values.iter().rev() {
                 let head = encode_value(sink, val)?;
                 tail = sink.write_cons(head, tail)?;
             }
@@ -521,7 +523,10 @@ fn encode_value<S: TermSink>(sink: &mut S, v: Value) -> Result<RawWord, EncodeEr
     }
 }
 
-fn encode_fields<S: TermSink>(sink: &mut S, fields: Fields) -> Result<RawWord, EncodeError> {
+fn encode_fields<S: TermSink>(
+    sink: &mut S,
+    fields: &[(&'static str, Value)],
+) -> Result<RawWord, EncodeError> {
     if fields.len() <= 32 {
         let mut pairs = [(RawWord::NIL, RawWord::NIL); 32];
         let mut len = 0usize;
@@ -548,10 +553,10 @@ fn encode_fields<S: TermSink>(sink: &mut S, fields: Fields) -> Result<RawWord, E
 
 fn encode_pairs<S: TermSink>(
     sink: &mut S,
-    pairs: Vec<(String, Value)>,
+    pairs: &[(String, Value)],
 ) -> Result<RawWord, EncodeError> {
     let mut tail = RawWord::nil();
-    for (key, v) in pairs.into_iter().rev() {
+    for (key, v) in pairs.iter().rev() {
         let kw = sink.write_binary(key.as_bytes())?;
         let vw = encode_value(sink, v)?;
         let tup = sink.write_tuple(&[kw, vw])?;
@@ -560,56 +565,34 @@ fn encode_pairs<S: TermSink>(
     Ok(tail)
 }
 
-fn encode_action<S: TermSink>(sink: &mut S, action: Action) -> Result<RawWord, EncodeError> {
-    match action {
-        Action::Host {
-            service,
-            timeout,
-            request,
-            continuation,
-        } => {
-            let tag = sink.intern_cached_atom(&ATOM_HOST)?;
-            let service = intern_static_key(sink, service)?;
-            let timeout = sink.write_i64(timeout)?;
-            let request = encode_value(sink, request)?;
-            let cont = encode_value(sink, continuation)?;
-            sink.write_tuple(&[tag, service, timeout, request, cont])
-        }
-        Action::Ready {
-            reply,
-            fields,
-            pushes,
-            navigation,
-        } => {
-            let tag = sink.intern_cached_atom(&ATOM_READY)?;
-            let reply = match reply {
-                Some(v) => encode_pairs(sink, v)?,
-                None => sink.intern_cached_atom(&ATOM_NIL)?,
-            };
-            let fields = encode_fields(sink, fields)?;
-            let mut pushes_tail = RawWord::nil();
-            for (name, payload) in pushes.into_iter().rev() {
-                let nw = sink.write_binary(name.as_bytes())?;
-                let pw = encode_pairs(sink, payload)?;
-                let tup = sink.write_tuple(&[nw, pw])?;
-                pushes_tail = sink.write_cons(tup, pushes_tail)?;
-            }
-            let navigation = match navigation {
-                None => sink.intern_cached_atom(&ATOM_NIL)?,
-                Some(navigation) => {
-                    let (kind_key, to, replace) = match navigation {
-                        Navigation::Patch(to, replace) => (&ATOM_PATCH, to, replace),
-                        Navigation::Navigate(to, replace) => (&ATOM_NAVIGATE, to, replace),
-                    };
-                    let kind = sink.intern_cached_atom(kind_key)?;
-                    let to = sink.write_binary(to.as_str().as_bytes())?;
-                    let replace = RawWord::atom(if replace { ATOM_TRUE } else { ATOM_FALSE });
-                    sink.write_tuple(&[kind, to, replace])?
-                }
-            };
-            sink.write_tuple(&[tag, reply, fields, pushes_tail, navigation])
-        }
+fn encode_action<S: TermSink>(sink: &mut S, action: &Action) -> Result<RawWord, EncodeError> {
+    let tag = sink.intern_cached_atom(&ATOM_READY)?;
+    let reply = match &action.reply {
+        Some(pairs) => encode_pairs(sink, pairs)?,
+        None => sink.intern_cached_atom(&ATOM_NIL)?,
+    };
+    let fields = encode_fields(sink, &action.fields)?;
+    let mut pushes = RawWord::nil();
+    for (name, payload) in action.pushes.iter().rev() {
+        let name = sink.write_binary(name.as_bytes())?;
+        let payload = encode_pairs(sink, payload)?;
+        let push = sink.write_tuple(&[name, payload])?;
+        pushes = sink.write_cons(push, pushes)?;
     }
+    let navigation = match &action.navigation {
+        None => sink.intern_cached_atom(&ATOM_NIL)?,
+        Some(navigation) => {
+            let (kind_key, to, replace) = match navigation {
+                Navigation::Patch(to, replace) => (&ATOM_PATCH, to, *replace),
+                Navigation::Navigate(to, replace) => (&ATOM_NAVIGATE, to, *replace),
+            };
+            let kind = sink.intern_cached_atom(kind_key)?;
+            let to = sink.write_binary(to.as_str().as_bytes())?;
+            let replace = RawWord::atom(if replace { ATOM_TRUE } else { ATOM_FALSE });
+            sink.write_tuple(&[kind, to, replace])?
+        }
+    };
+    sink.write_tuple(&[tag, reply, fields, pushes, navigation])
 }
 
 fn encode_statics<S: TermSink>(sink: &mut S, segments: &[&str]) -> Result<RawWord, EncodeError> {
@@ -659,7 +642,7 @@ fn encode_dynamic<S: TermSink>(sink: &mut S, v: Dynamic) -> Result<RawWord, Enco
                     RowKey::Integer(v) => sink.write_i64(v)?,
                     RowKey::Text(v) => sink.write_binary(v.as_bytes())?,
                 };
-                let snapshot = encode_value(sink, snapshot)?;
+                let snapshot = encode_value(sink, &snapshot)?;
                 let dyns = encode_dynamics(sink, dyns)?;
                 let tup = sink.write_tuple(&[key, snapshot, dyns])?;
                 entries_tail = sink.write_cons(tup, entries_tail)?;
@@ -702,63 +685,25 @@ const fn view_err_to_bif_err(err: ViewError) -> BifErr {
         | ViewError::InvalidContext
         | ViewError::DuplicateKey
         | ViewError::InvalidRoute
-        | ViewError::MultipleNavigation
-        | ViewError::HostUnavailable => BifErr::BadArg,
-    }
-}
-
-fn invoke<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-    which: fn(&Registration) -> Callback,
-    connected: bool,
-) -> BifRet<'call> {
-    let budget = ProjectionBudget::default();
-    let view = match find(env, args, &budget) {
-        Ok(view) => view,
-        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
-    };
-    let pid = caller_pid(env);
-    let ctx = ViewCtx {
-        pid: &pid,
-        connected,
-        budget: &budget,
-    };
-    let result = match which(view)(env, args, &ctx) {
-        Ok(result) => result,
-        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
-    };
-    let mut sink = BifCtxSink::new(env.ctx, env.atoms);
-    match encode_action(&mut sink, result) {
-        Ok(raw) => BifRet::ok(BifVal::from_raw_unchecked_call(raw)),
-        Err(err) => BifRet::err(encode_err_to_bif_err(err)),
+        | ViewError::MultipleNavigation => BifErr::BadArg,
     }
 }
 
 // ============================================================================
-// Direct `CoreBifRegistration` Entry Points (`8 B` `BifRet<'call>` in `%rax`)
+// `dreamvm_liveview` BIFs called by the shipped Phoenix adapter
 // ============================================================================
 
-/// `dreamvm_liveview:template/1`, called by the shipped Phoenix adapter.
-///
-/// stability: internal
-fn cbif_liveview_template<'ctx, 'call, 'vm>(
+fn template_header<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
+    view: &Registration,
+    budget: &ProjectionBudget,
+    render_gen: Option<u64>,
 ) -> BifRet<'call> {
-    if args.len() != 1 {
-        return BifRet::err(BifErr::BadArity);
-    }
-    let budget = ProjectionBudget::default();
-    let view = match find(env, args, &budget) {
-        Ok(view) => view,
-        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
-    };
     let (segments, fingerprint, root, context) = (view.template)();
     if context != ContentContext::Html {
         return BifRet::err(BifErr::BadArg);
     }
-    if let Err(err) = crate::render::metadata(segments, &budget) {
+    if let Err(err) = crate::render::metadata(segments, budget) {
         return BifRet::err(view_err_to_bif_err(err));
     }
     let mut sink = BifCtxSink::new(env.ctx, env.atoms);
@@ -766,7 +711,13 @@ fn cbif_liveview_template<'ctx, 'call, 'vm>(
         let segments = encode_statics(&mut sink, segments)?;
         let fingerprint = sink.write_i64(fingerprint as i64)?;
         let root = RawWord::atom(if root { ATOM_TRUE } else { ATOM_FALSE });
-        sink.write_tuple(&[segments, fingerprint, root])
+        match render_gen {
+            None => sink.write_tuple(&[segments, fingerprint, root]),
+            Some(render_gen) => {
+                let render_gen = sink.write_u64(render_gen)?;
+                sink.write_tuple(&[segments, fingerprint, root, render_gen])
+            }
+        }
     })();
     match built {
         Ok(raw) => BifRet::ok(BifVal::from_raw_unchecked_call(raw)),
@@ -774,108 +725,65 @@ fn cbif_liveview_template<'ctx, 'call, 'vm>(
     }
 }
 
-/// `dreamvm_liveview:mount/5`, called by the shipped Phoenix adapter.
+/// `dreamvm_liveview:template/1` returns `{Statics, Fingerprint, Root}`.
 ///
 /// stability: internal
-fn cbif_liveview_mount<'ctx, 'call, 'vm>(
+fn cbif_liveview_template<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    if args.len() != 5 {
-        return BifRet::err(BifErr::BadArity);
-    }
-    let Ok(connected) = boolean(args, 4) else {
-        return BifRet::err(BifErr::BadArg);
+    let raw = match raw_args::<1>(args) {
+        Ok(raw) => raw,
+        Err(err) => return BifRet::err(err),
     };
-    invoke(env, args, |v| v.mount, connected)
-}
-
-/// `dreamvm_liveview:handle_event/4`, called by the shipped Phoenix adapter.
-///
-/// stability: internal
-fn cbif_liveview_handle_event<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    if args.len() != 4 {
-        return BifRet::err(BifErr::BadArity);
-    }
-    invoke(env, args, |v| v.event, true)
-}
-
-/// `dreamvm_liveview:handle_info/3`, called by the shipped Phoenix adapter.
-///
-/// stability: internal
-fn cbif_liveview_handle_info<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    if args.len() != 3 {
-        return BifRet::err(BifErr::BadArity);
-    }
-    invoke(env, args, |v| v.info, true)
-}
-
-/// `dreamvm_liveview:handle_params/5`, called by the shipped Phoenix adapter.
-///
-/// stability: internal
-fn cbif_liveview_handle_params<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    if args.len() != 5 {
-        return BifRet::err(BifErr::BadArity);
-    }
-    let Ok(connected) = boolean(args, 4) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    invoke(env, args, |v| v.params, connected)
-}
-
-/// `dreamvm_liveview:resume_host/6`, called by the shipped Phoenix adapter.
-///
-/// stability: internal
-fn cbif_liveview_resume_host<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    if args.len() != 6 {
-        return BifRet::err(BifErr::BadArity);
-    }
-    let Ok(connected) = boolean(args, 4) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    invoke(env, args, |v| v.resume, connected)
-}
-
-/// `dreamvm_liveview:render_dynamics/3`, called by the shipped Phoenix adapter.
-///
-/// stability: internal
-fn cbif_liveview_render_dynamics<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    if args.len() != 3 {
-        return BifRet::err(BifErr::BadArity);
-    }
     let budget = ProjectionBudget::default();
-    let track = match boolean(args, 2) {
-        Ok(track) => track,
-        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
+    let found = find(&TurnArgs::from_env(env, &raw), &budget);
+    match (found, liveview_router()) {
+        (Ok(view), _) => template_header(env, view, &budget, None),
+        (Err(ViewError::UnknownView), Some(router)) => (router.template)(env, args),
+        (Err(err), _) => BifRet::err(view_err_to_bif_err(err)),
+    }
+}
+
+/// `dreamvm_liveview:template_for_render/1` returns
+/// `{Statics, Fingerprint, Root, RenderGen}`. Passing `RenderGen` back to
+/// `render_dynamics_paired/4` renders with the code these statics came from.
+///
+/// stability: internal
+fn cbif_liveview_template_for_render<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let raw = match raw_args::<1>(args) {
+        Ok(raw) => raw,
+        Err(err) => return BifRet::err(err),
     };
-    let view = match find(env, args, &budget) {
-        Ok(view) => view,
-        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
-    };
+    let budget = ProjectionBudget::default();
+    let found = find(&TurnArgs::from_env(env, &raw), &budget);
+    match (found, liveview_router()) {
+        (Ok(view), _) => template_header(env, view, &budget, Some(LINKED_RENDER_GEN)),
+        (Err(ViewError::UnknownView), Some(router)) => (router.template_for_render)(env, args),
+        (Err(err), _) => BifRet::err(view_err_to_bif_err(err)),
+    }
+}
+
+/// `RenderGen` of a view compiled into this executable.
+const LINKED_RENDER_GEN: u64 = 0;
+
+fn render_view<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    view: &Registration,
+    raw: &[RawWord],
+    budget: &ProjectionBudget,
+) -> BifRet<'call> {
     let values = {
-        let source = match make_payload(env, args, 1, &budget) {
-            Ok(source) => source,
-            Err(err) => return BifRet::err(view_err_to_bif_err(err)),
-        };
-        match (view.render)(source, track, &budget) {
-            Ok(values) => values,
-            Err(err) => return BifRet::err(view_err_to_bif_err(err)),
-        }
+        let turn = TurnArgs::from_env(env, raw);
+        turn.boolean(2)
+            .and_then(|track| (view.render)(turn.payload(1, budget)?, track, budget))
+    };
+    let values = match values {
+        Ok(values) => values,
+        Err(err) => return BifRet::err(view_err_to_bif_err(err)),
     };
     let mut sink = BifCtxSink::new(env.ctx, env.atoms);
     match encode_dynamics(&mut sink, values) {
@@ -884,136 +792,303 @@ fn cbif_liveview_render_dynamics<'ctx, 'call, 'vm>(
     }
 }
 
-/// Non-generic `--emit=asm` probe entry point for `dreamvm_liveview:handle_event/4`
-/// returning single-register `BifRet<'call>` (`8 B` in `%rax`).
-#[inline(never)]
-pub fn core_liveview_handle_event_probe<'ctx, 'call, 'vm>(
+/// `dreamvm_liveview:render_dynamics/3` renders with the newest code.
+///
+/// stability: internal
+fn cbif_liveview_render_dynamics<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    cbif_liveview_handle_event(env, args)
+    let raw = match raw_args::<3>(args) {
+        Ok(raw) => raw,
+        Err(err) => return BifRet::err(err),
+    };
+    let budget = ProjectionBudget::default();
+    let found = find(&TurnArgs::from_env(env, &raw), &budget);
+    match (found, liveview_router()) {
+        (Ok(view), _) => render_view(env, view, &raw, &budget),
+        (Err(ViewError::UnknownView), Some(router)) => (router.render_dynamics)(env, args),
+        (Err(err), _) => BifRet::err(view_err_to_bif_err(err)),
+    }
 }
 
-/// Resolves one of the `dreamvm_liveview` `CoreBifRegistration` entry points by `(function, arity)`.
-#[must_use]
-pub fn lookup_core_liveview_bif(function: &str, arity: u32) -> Option<CoreBifFn> {
-    inventory::iter::<CoreBifRegistration>
-        .into_iter()
-        .find(|reg| {
-            reg.module == "dreamvm_liveview" && reg.function == function && reg.arity == arity
+/// `dreamvm_liveview:render_dynamics_paired/4` renders with the code that
+/// `template_for_render/1` described.
+///
+/// stability: internal
+fn cbif_liveview_render_dynamics_paired<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let raw = match raw_args::<4>(args) {
+        Ok(raw) => raw,
+        Err(err) => return BifRet::err(err),
+    };
+    if raw[3] != RawWord::small(LINKED_RENDER_GEN as i64) {
+        return liveview_router().map_or(BifRet::err(BifErr::BadArg), |router| {
+            (router.render_dynamics_paired)(env, args)
+        });
+    }
+    let budget = ProjectionBudget::default();
+    match find(&TurnArgs::from_env(env, &raw), &budget) {
+        Ok(view) => render_view(env, view, &raw[..3], &budget),
+        Err(err) => BifRet::err(view_err_to_bif_err(err)),
+    }
+}
+
+/// Starts `DevLiveViewCallback::ALL[CALLBACK]` on the calling Phoenix process.
+///
+/// stability: internal
+fn start_linked<'ctx, 'call, 'vm, const CALLBACK: usize>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    caller: RawWord,
+    _dylib_gen: u32,
+    _dev_entry_id: u64,
+) -> Result<PreparedReentrantBox, ReentrantStartErr> {
+    let callback = DevLiveViewCallback::ALL[CALLBACK];
+    if args.len() != callback.name_arity().1 as usize {
+        return Err(ReentrantStartErr::Fast(BifErr::BadArity));
+    }
+    let mut raw = [RawWord::NIL; 5];
+    for (word, arg) in raw.iter_mut().zip(args) {
+        *word = arg.raw();
+    }
+    let budget = ProjectionBudget::default();
+    let found = {
+        let turn = TurnArgs::from_env(env, &raw[..args.len()]);
+        match find(&turn, &budget) {
+            Ok(view) => Some(start_view(callback, view, turn, &caller_pid(env), &budget)),
+            Err(ViewError::UnknownView) => None,
+            Err(err) => Some(Err(err)),
+        }
+    };
+    let started = match (found, liveview_router()) {
+        (Some(started), _) => started.map_err(start_err)?,
+        (None, Some(router)) => return (router.start)(callback, env, args, caller),
+        (None, None) => return Err(start_err(ViewError::UnknownView)),
+    };
+    Ok(box_async_task(move |start: AsyncBifStartArgs| {
+        Box::pin(async move {
+            let (atoms, resources) = (start.atoms(), start.resources());
+            let result = {
+                let mut brand = ();
+                started
+                    .finish(BifAsyncCtx::new_branded(start, &mut brand))
+                    .await
+            };
+            (&&TypedBifOut::new(result)).lower_reentrant_bif_ret(&atoms, &resources, None)
         })
-        .map(|reg| reg.func)
+    }))
 }
 
-inventory::submit! {
-    CoreBifRegistration {
-        module: "dreamvm_liveview",
-        function: "template",
-        arity: 1,
-        base_cost: 1,
-        capability: None,
-        is_public: true,
-        wants_process: false,
-        func: cbif_liveview_template,
-        reentrant: None,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: module_path!(),
-    }
+const fn start_err(err: ViewError) -> ReentrantStartErr {
+    ReentrantStartErr::Fast(view_err_to_bif_err(err))
 }
 
-inventory::submit! {
-    CoreBifRegistration {
-        module: "dreamvm_liveview",
-        function: "mount",
-        arity: 5,
-        base_cost: 1,
-        capability: None,
-        is_public: true,
-        wants_process: true,
-        func: cbif_liveview_mount,
-        reentrant: None,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: module_path!(),
-    }
+/// `register_bif!(kind, implementation, module, function, arity)`, the argument
+/// order `cargo xtask surface-inventory` reads. A `callback` runs on the calling
+/// process and may await; a `direct` implementation returns immediately.
+macro_rules! register_bif {
+    (direct, $func:expr, $module:literal, $function:literal, $arity:literal) => {
+        register_bif!(@submit $module, $function, $arity, $func, None::<ReentrantBifEntry>);
+    };
+    (callback, $start:expr, $module:literal, $function:literal, $arity:literal) => {
+        register_bif!(
+            @submit
+            $module,
+            $function,
+            $arity,
+            unreachable_reentrant_bif_stub,
+            Some(ReentrantBifEntry {
+                schedule: ReentrantBifSchedule::Async,
+                start: $start,
+                error_info_module: None,
+                dev_entry_id: 0,
+            })
+        );
+    };
+    (@submit $module:literal, $function:literal, $arity:literal, $func:expr, $start:expr) => {
+        inventory::submit! {
+            CoreBifRegistration {
+                module: $module,
+                function: $function,
+                arity: $arity,
+                base_cost: 1,
+                capability: None,
+                is_public: true,
+                wants_process: $start.is_some(),
+                func: $func,
+                reentrant: $start,
+                native_impl: env!("CARGO_PKG_NAME"),
+                origin: module_path!(),
+            }
+        }
+    };
 }
 
-inventory::submit! {
-    CoreBifRegistration {
-        module: "dreamvm_liveview",
-        function: "handle_event",
-        arity: 4,
-        base_cost: 1,
-        capability: None,
-        is_public: true,
-        wants_process: true,
-        func: cbif_liveview_handle_event,
-        reentrant: None,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: module_path!(),
-    }
-}
+register_bif!(
+    direct,
+    cbif_liveview_template,
+    "dreamvm_liveview",
+    "template",
+    1
+);
+register_bif!(
+    direct,
+    cbif_liveview_template_for_render,
+    "dreamvm_liveview",
+    "template_for_render",
+    1
+);
+register_bif!(
+    direct,
+    cbif_liveview_render_dynamics,
+    "dreamvm_liveview",
+    "render_dynamics",
+    3
+);
+register_bif!(
+    direct,
+    cbif_liveview_render_dynamics_paired,
+    "dreamvm_liveview",
+    "render_dynamics_paired",
+    4
+);
+register_bif!(callback, start_linked::<0>, "dreamvm_liveview", "mount", 5);
+register_bif!(
+    callback,
+    start_linked::<1>,
+    "dreamvm_liveview",
+    "handle_event",
+    4
+);
+register_bif!(
+    callback,
+    start_linked::<2>,
+    "dreamvm_liveview",
+    "handle_info",
+    3
+);
+register_bif!(
+    callback,
+    start_linked::<3>,
+    "dreamvm_liveview",
+    "handle_params",
+    5
+);
 
-inventory::submit! {
-    CoreBifRegistration {
-        module: "dreamvm_liveview",
-        function: "handle_info",
-        arity: 3,
-        base_cost: 1,
-        capability: None,
-        is_public: true,
-        wants_process: true,
-        func: cbif_liveview_handle_info,
-        reentrant: None,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: module_path!(),
-    }
-}
+/// Entry points the host calls when this crate is hot-reloaded as part of a
+/// leaf library.
+#[allow(unexpected_cfgs)]
+mod leaf {
+    #[cfg(all(
+        unix,
+        dreamvm_dev_reload,
+        any(debug_assertions, dreamvm_force_dev_reload)
+    ))]
+    mod entries {
 
-inventory::submit! {
-    CoreBifRegistration {
-        module: "dreamvm_liveview",
-        function: "handle_params",
-        arity: 5,
-        base_cost: 1,
-        capability: None,
-        is_public: true,
-        wants_process: true,
-        func: cbif_liveview_handle_params,
-        reentrant: None,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: module_path!(),
-    }
-}
+        use super::super::*;
+        use dreamvm::__private::core_bif::dev_abi::{
+            DevLiveViewProvider, DevLiveViewProviderFactory,
+        };
+        use dreamvm::__private::host_runtime::dev_reload::{
+            DevScopedArgDecoder, DevScopedAsyncEntry, make_scoped_async_reg,
+        };
+        use dreamvm::__private::reentrant::dev_leaf::{
+            DevLeafAsyncFactory, DevLeafAsyncStartArgs, DevLeafBifMeta, box_dev_leaf_async,
+            dev_leaf_lower_outcome,
+        };
 
-inventory::submit! {
-    CoreBifRegistration {
-        module: "dreamvm_liveview",
-        function: "resume_host",
-        arity: 6,
-        base_cost: 1,
-        capability: None,
-        is_public: true,
-        wants_process: true,
-        func: cbif_liveview_resume_host,
-        reentrant: None,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: module_path!(),
-    }
-}
+        struct ScopedCallback<const CALLBACK: usize>;
 
-inventory::submit! {
-    CoreBifRegistration {
-        module: "dreamvm_liveview",
-        function: "render_dynamics",
-        arity: 3,
-        base_cost: 1,
-        capability: None,
-        is_public: true,
-        wants_process: false,
-        func: cbif_liveview_render_dynamics,
-        reentrant: None,
-        native_impl: env!("CARGO_PKG_NAME"),
-        origin: module_path!(),
+        impl<const CALLBACK: usize> DevScopedAsyncEntry for ScopedCallback<CALLBACK> {
+            const ARITY: usize = DevLiveViewCallback::ALL[CALLBACK].name_arity().1 as usize;
+
+            fn start(
+                dec: &DevScopedArgDecoder<'_>,
+            ) -> Result<DevLeafAsyncFactory, ReentrantStartErr> {
+                let started = dec
+                    .with_turn_args(|lent| {
+                        let turn = TurnArgs {
+                            spaces: lent.spaces,
+                            overflow: lent.overflow,
+                            bins: lent.bins,
+                            atoms: lent.atoms,
+                            args: lent.args,
+                        };
+                        let budget = ProjectionBudget::default();
+                        let view = find(&turn, &budget)?;
+                        let callback = DevLiveViewCallback::ALL[CALLBACK];
+                        start_view(callback, view, turn, dec.caller_pid(), &budget)
+                    })
+                    .map_err(start_err)?;
+                Ok(box_dev_leaf_async(move |start: DevLeafAsyncStartArgs| {
+                    Box::pin(async move {
+                        let result = {
+                            let mut brand = ();
+                            started
+                                .finish(BifAsyncCtx::new_dev_leaf_branded(start, &mut brand))
+                                .await
+                        };
+                        dev_leaf_lower_outcome(move |atoms, resources| {
+                            (&&TypedBifOut::new(result))
+                                .lower_reentrant_bif_ret(atoms, resources, None)
+                        })
+                    })
+                }))
+            }
+        }
+
+        fn template_for_render<'ctx, 'call, 'vm>(
+            env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+            args: &[BifVal<'call>],
+            render_gen: u64,
+        ) -> BifRet<'call> {
+            let raw = match raw_args::<1>(args) {
+                Ok(raw) => raw,
+                Err(err) => return BifRet::err(err),
+            };
+            let budget = ProjectionBudget::default();
+            match find(&TurnArgs::from_env(env, &raw), &budget) {
+                Ok(view) => template_header(env, view, &budget, Some(render_gen)),
+                Err(err) => BifRet::err(view_err_to_bif_err(err)),
+            }
+        }
+
+        const fn meta(callback: DevLiveViewCallback) -> DevLeafBifMeta {
+            let (function, arity) = callback.name_arity();
+            DevLeafBifMeta {
+                module: "dreamvm_liveview",
+                function,
+                arity,
+                base_cost: 1,
+                is_public: true,
+                error_info_module: None,
+                native_impl: env!("CARGO_PKG_NAME"),
+                origin: module_path!(),
+            }
+        }
+
+        inventory::submit! {
+            DevLiveViewProviderFactory {
+                build: || {
+                    let [mount, event, info, params] = DevLiveViewCallback::ALL.map(meta);
+                    DevLiveViewProvider {
+                        template: cbif_liveview_template,
+                        template_for_render,
+                        render_dynamics: cbif_liveview_render_dynamics,
+                        lifecycle: [
+                            make_scoped_async_reg::<ScopedCallback<0>>(mount),
+                            make_scoped_async_reg::<ScopedCallback<1>>(event),
+                            make_scoped_async_reg::<ScopedCallback<2>>(info),
+                            make_scoped_async_reg::<ScopedCallback<3>>(params),
+                        ],
+                    }
+                },
+            }
+        }
     }
 }
 
@@ -1066,12 +1141,12 @@ mod tests {
         owner
             .with_bif_ctx(|ctx| {
                 let mut sink = BifCtxSink::new(ctx, &atoms);
-                let err = encode_value(&mut sink, Value::Atom(OVERLONG_ATOM))
+                let err = encode_value(&mut sink, &Value::Atom(OVERLONG_ATOM))
                     .expect_err("256-character atom name must fail encoding");
                 assert_eq!(err, EncodeError::AtomTooLong);
                 assert_eq!(encode_err_to_bif_err(err), BifErr::BadArg);
 
-                let nan_err = encode_value(&mut sink, Value::Float(f64::NAN))
+                let nan_err = encode_value(&mut sink, &Value::Float(f64::NAN))
                     .expect_err("NaN float must fail encoding");
                 assert_eq!(nan_err, EncodeError::NonFiniteFloat);
                 assert_eq!(encode_err_to_bif_err(nan_err), BifErr::BadArg);

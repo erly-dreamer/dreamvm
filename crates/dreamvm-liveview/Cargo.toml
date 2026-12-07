@@ -12,5 +12,12 @@ dreamvm = { path = "../dreamvm", version = "0.1.0-dev", default-features = false
 dreamvm-liveview-macro = { path = "../dreamvm-liveview-macro", version = "0.1.0-dev" }
 inventory.workspace = true
 
+[dev-dependencies]
+dreamvm = { path = "../dreamvm", default-features = false, features = ["dev-reload"] }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["dev-reload-builder"] }
+erly-beam = { workspace = true }
+tempfile = { workspace = true }
+trybuild = { workspace = true }
+
 [lints]
 workspace = true

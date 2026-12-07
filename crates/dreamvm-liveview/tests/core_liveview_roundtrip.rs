@@ -1,10 +1,11 @@
 //! End-to-end round-trip tests for `dreamvm-liveview`, invoking the registered
-//! `dreamvm_liveview` CoreBIF entry points directly through `CoreBifEnv`:
+//! `dreamvm_liveview` CoreBIF entry points directly through `CoreBifEnv`. A callback that
+//! can suspend starts on the forged heap and finishes on a real VM process. Covered here:
 //! - Canonical runtime `AtomIndex` map key ordering (`#[derive(Assigns)]` with unsorted fields),
 //! - `> 32`-key `HDR_HAMT_NODE` fallback for both atom-keyed assigns and binary-keyed client payloads,
 //! - Full signed `i64` range (`i64::MIN..=i64::MAX`) asserting both the decoded value and its
 //!   `TAG_SMALL` or boxed `HDR_BIG_INT` representation,
-//! - `ViewAction::Ready` (`:ready` 5-tuple including reply, push and navigation shapes),
+//! - The `:ready` 5-tuple (including reply, push and navigation shapes),
 //!   `EventOutcome::NoReply` (`nil`), and `EventOutcome::Reply` pairs,
 //! - HTML-escaped `render_dynamics` with `__changed__` map tracking and `[]` rejection
 //!   (the tracked `nil`-atom input is covered separately by `scalar_roundtrip.rs`),
@@ -14,7 +15,8 @@
 
 use dreamvm::__private::TurnByteScratch;
 use dreamvm::__private::core_bif::{
-    BifCtx, BifErr, BifVal, CoreBifEnv, CoreBifFn, RegionOwnerBifExt,
+    BifCtx, BifErr, BifVal, CoreBifEnv, CoreBifRegistration, PreparedReentrantBox,
+    ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr, RegionOwnerBifExt,
 };
 use dreamvm::__private::core_heap::RegionOwner;
 use dreamvm::__private::core_heap::binary::{alloc_binary_raw, read_binary};
@@ -28,8 +30,13 @@ use dreamvm::__private::core_word::{
 };
 use dreamvm::codec::raw::TurnDecoder;
 use dreamvm::codec::{Decode, Encode};
-use dreamvm_liveview::lookup_core_liveview_bif;
+use dreamvm::imports::{ImportError, beam_module};
+use dreamvm::prelude::{Atom, OwnedTerm, Vm, VmConfig};
 use dreamvm_liveview::prelude::*;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 // Deliberately declared out of lexical order (`zebra`, `alpha`, `flag`).
 #[derive(Assigns, Clone, Debug, PartialEq, Eq)]
@@ -61,7 +68,6 @@ impl LiveView for DashboardView {
     type Assigns = DashboardAssigns;
     type Event = DashboardEvent;
     type Info = DashboardEvent;
-    type Host = NoHost;
 
     fn template() -> &'static Template<DashboardAssigns> {
         heex!(
@@ -74,8 +80,8 @@ impl LiveView for DashboardView {
         params: Payload<'_>,
         session: Payload<'_>,
         _connect: Payload<'_>,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
         let initial = params.get::<i64>("initial")?;
         let title = session.get_str("title")?;
         let flag = params.get::<bool>("flag")?;
@@ -93,66 +99,130 @@ impl LiveView for DashboardView {
                 ],
             )?;
         }
-        Ok(ViewAction::Ready(ready))
+        Ok(ViewStep::from(ready))
     }
 
-    fn handle_event(
+    async fn handle_event(
         event: DashboardEvent,
         mut assigns: DashboardAssigns,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         match event {
-            DashboardEvent::Noop => Ok(ViewAction::ready(assigns)),
+            DashboardEvent::Noop => Ok(ViewReady::new(assigns)),
             DashboardEvent::ToggleFlag => {
                 assigns.flag = !assigns.flag;
-                Ok(ViewAction::ready(assigns))
+                Ok(ViewReady::new(assigns))
             }
             DashboardEvent::Bump { delta } => {
                 assigns.zebra = assigns.zebra.wrapping_add(delta);
                 let zebra = assigns.zebra;
-                Ok(ViewAction::Ready(
+                Ok(
                     ViewReady::new(assigns)
                         .push_event("bumped", [("zebra", Value::from(zebra))])?,
-                ))
+                )
             }
             DashboardEvent::RenameAndReply { label, code } => {
                 assigns.alpha = label;
-                Ok(ViewAction::Ready(ViewReady::new(assigns).reply([
+                Ok(ViewReady::new(assigns).reply([
                     ("status", Value::from("updated")),
                     ("code", Value::from(code)),
-                ])?))
+                ])?)
             }
-            DashboardEvent::EmptyReply => Ok(ViewAction::Ready(
-                ViewReady::new(assigns).reply(std::iter::empty::<(&str, Value)>())?,
-            )),
+            DashboardEvent::EmptyReply => {
+                Ok(ViewReady::new(assigns).reply(std::iter::empty::<(&str, Value)>())?)
+            }
         }
     }
 
-    fn handle_info(
+    async fn handle_info(
         info: DashboardEvent,
         mut assigns: DashboardAssigns,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         if matches!(info, DashboardEvent::ToggleFlag) {
             assigns.flag = !assigns.flag;
             let flag = assigns.flag;
-            return Ok(ViewAction::Ready(
-                ViewReady::new(assigns)
-                    .push_event("info_toggled", [("flag", Value::from(flag))])?,
-            ));
+            return Ok(ViewReady::new(assigns)
+                .push_event("info_toggled", [("flag", Value::from(flag))])?);
         }
-        Ok(ViewAction::ready(assigns))
+        Ok(ViewReady::new(assigns))
     }
 }
 
 register_live_view!(DashboardView);
+
+fn lookup_core_liveview_bif(function: &str, arity: u32) -> Option<&'static CoreBifRegistration> {
+    inventory::iter::<CoreBifRegistration>
+        .into_iter()
+        .find(|reg| {
+            reg.module == "dreamvm_liveview" && reg.function == function && reg.arity == arity
+        })
+}
+
+/// Callbacks started on a forged heap, waiting for `liveview_probe:finish/1`.
+static STARTED: Mutex<Option<HashMap<u64, PreparedReentrantBox>>> = Mutex::new(None);
+static PROBE_VM: LazyLock<Vm> =
+    LazyLock::new(|| Vm::start_blocking(VmConfig::new()).expect("probe VM"));
+
+#[beam_module("liveview_probe")]
+mod probe {
+    #[import]
+    pub(super) fn finish(id: u64) -> OwnedTerm;
+}
+
+inventory::submit! {
+    CoreBifRegistration {
+        module: "liveview_probe",
+        function: "finish",
+        arity: 1,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: true,
+        func: dreamvm::__private::reentrant::unreachable_reentrant_bif_stub,
+        reentrant: Some(ReentrantBifEntry {
+            schedule: ReentrantBifSchedule::Async,
+            start: |_, args, _, _, _| {
+                let id = args[0].raw().as_small().and_then(|id| u64::try_from(id).ok());
+                id.and_then(|id| STARTED.lock().unwrap().as_mut()?.remove(&id))
+                    .ok_or(ReentrantStartErr::Fast(BifErr::BadArg))
+            },
+            error_info_module: None,
+            dev_entry_id: 0,
+        }),
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    }
+}
+
+/// Runs a started callback to completion on a VM process.
+fn finish_on_vm(started: PreparedReentrantBox) -> Result<OwnedTerm, BifErr> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    STARTED
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .insert(id, started);
+    match probe::finish_blocking(PROBE_VM.node(), id, Duration::from_secs(5)) {
+        Ok(action) => Ok(action),
+        Err(ImportError::Raised(raised)) => {
+            match raised.reason.as_atom().as_ref().map(Atom::as_str) {
+                Some("badarg") => Err(BifErr::BadArg),
+                Some("system_limit") => Err(BifErr::SystemLimit),
+                _ => panic!("unexpected callback exception: {raised:?}"),
+            }
+        }
+        Err(err) => panic!("callback did not finish: {err}"),
+    }
+}
 
 fn invoke_core_bif<'call>(
     ctx: &mut BifCtx<'call>,
     atoms: &AtomTable,
     ets: &EtsRegistry,
     self_pid: RawWord,
-    bif: CoreBifFn,
+    bif: &CoreBifRegistration,
     raw_args: &[RawWord],
 ) -> Result<RawWord, BifErr> {
     let mut env = CoreBifEnv::with_defaults(ctx, self_pid, atoms, ets);
@@ -161,7 +231,17 @@ fn invoke_core_bif<'call>(
         .copied()
         .map(BifVal::from_raw_unchecked_call)
         .collect();
-    bif(&mut env, &vals).into_result().map(BifVal::raw)
+    let Some(entry) = bif.reentrant else {
+        return (bif.func)(&mut env, &vals).into_result().map(BifVal::raw);
+    };
+    let started = match (entry.start)(&mut env, &vals, self_pid, 0, entry.dev_entry_id) {
+        Ok(started) => started,
+        Err(ReentrantStartErr::Fast(err)) => return Err(err),
+        Err(ReentrantStartErr::Panicked(msg)) => panic!("callback panicked: {msg}"),
+    };
+    let action = finish_on_vm(started)?;
+    let mut sink = dreamvm::__private::BifCtxSink::new(ctx, atoms);
+    Ok(action.encode_beam(&mut sink).expect("copy action back"))
 }
 
 fn decode_utf8_from_owner(owner: &RegionOwner, raw: RawWord) -> String {
@@ -833,7 +913,6 @@ impl LiveView for ZetaAlphaView {
     type Assigns = ZetaAlphaAssigns;
     type Event = ZetaAlphaEvent;
     type Info = ZetaAlphaEvent;
-    type Host = NoHost;
 
     fn template() -> &'static Template<ZetaAlphaAssigns> {
         heex!(ZetaAlphaAssigns, "<div>{@alpha}:{@zeta}</div>")
@@ -843,24 +922,24 @@ impl LiveView for ZetaAlphaView {
         params: Payload<'_>,
         _session: Payload<'_>,
         _connect: Payload<'_>,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(ZetaAlphaAssigns {
+        _ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
+        Ok(ViewStep::ready(ZetaAlphaAssigns {
             alpha: params.get_str("alpha")?,
             zeta: params.get::<i64>("zeta")?,
         }))
     }
 
-    fn handle_event(
+    async fn handle_event(
         event: ZetaAlphaEvent,
         mut assigns: ZetaAlphaAssigns,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         match event {
             ZetaAlphaEvent::AddZeta { delta } => {
                 assigns.zeta += delta;
                 assigns.alpha = format!("{}+{}", assigns.alpha, assigns.zeta);
-                Ok(ViewAction::ready(assigns))
+                Ok(ViewReady::new(assigns))
             }
         }
     }
@@ -1200,25 +1279,7 @@ enum StaticEvent {
     AllocFail,
 }
 
-static RESUME_INVOCATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[derive(LiveEvent, Encode, Decode, Clone, Debug)]
-enum ProbeReq {
-    Ping,
-}
-impl dreamvm::messaging::Request for ProbeReq {
-    type Reply = ProbeReq;
-}
-struct ProbeHost;
-impl HostProtocol for ProbeHost {
-    type Request = ProbeReq;
-    type Reply = ProbeReq;
-    type Continuation = ProbeReq;
-    const SERVICES: &'static [HostService] = &[HostService::new(
-        "probe_service",
-        std::time::Duration::from_millis(100),
-    )];
-}
+static BOUNDARY_MOUNTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct StaticAndBoundaryView;
 impl LiveView for StaticAndBoundaryView {
@@ -1226,7 +1287,6 @@ impl LiveView for StaticAndBoundaryView {
     type Assigns = EmptyAssigns;
     type Event = StaticEvent;
     type Info = StaticEvent;
-    type Host = ProbeHost;
 
     fn template() -> &'static Template<EmptyAssigns> {
         heex!(EmptyAssigns, "<p>static only</p>")
@@ -1236,94 +1296,68 @@ impl LiveView for StaticAndBoundaryView {
         _: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(EmptyAssigns {}))
+        _: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
+        BOUNDARY_MOUNTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(ViewStep::ready(EmptyAssigns {}))
     }
 
-    fn handle_event(
+    async fn handle_event(
         event: StaticEvent,
         assigns: EmptyAssigns,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         match event {
-            StaticEvent::Ping => Ok(ViewAction::ready(assigns)),
-            StaticEvent::LimitFail => Err(ViewError::LimitExceeded),
-            StaticEvent::AllocFail => Err(ViewError::AllocationRefused),
+            StaticEvent::Ping => Ok(ViewReady::new(assigns)),
+            StaticEvent::LimitFail => Err(ViewError::LimitExceeded.into()),
+            StaticEvent::AllocFail => Err(ViewError::AllocationRefused.into()),
         }
-    }
-
-    fn resume_host(
-        _: ProbeReq,
-        _: Result<ProbeReq, HostError>,
-        _: Option<EmptyAssigns>,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewReady<EmptyAssigns>, ViewError> {
-        RESUME_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(ViewReady::new(EmptyAssigns {}))
     }
 }
 register_live_view!(StaticAndBoundaryView);
 
 #[test]
-fn linked_dispatch_validates_resume_mode_static_assigns_unit_payload_and_limit_errors() {
+fn linked_dispatch_validates_connected_flag_static_assigns_unit_payload_and_limit_errors() {
     let atoms = AtomTable::with_bootstrap();
     let ets = EtsRegistry::new();
     let self_pid = RawWord::local_pid(0, 1, 21);
 
     let event_bif = lookup_core_liveview_bif("handle_event", 4).unwrap();
-    let resume_bif = lookup_core_liveview_bif("resume_host", 6).unwrap();
+    let mount_bif = lookup_core_liveview_bif("mount", 5).unwrap();
     let render_bif = lookup_core_liveview_bif("render_dynamics", 3).unwrap();
     let tpl_bif = lookup_core_liveview_bif("template", 1).unwrap();
 
     let mut owner = RegionOwner::with_capacity(4096, 64);
 
-    // 1. Linked resume_host validates `allow_reply` boolean BEFORE running `resume_host`.
-    RESUME_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
-    let resume_err = owner
-        .with_bif_ctx(|ctx| {
-            let key_w = alloc_binary_raw(&mut ctx.heap, b"core_static_and_boundary");
-            let cont_w = alloc_flatmap_pairs_raw(
-                &mut ctx.heap,
-                &[(
-                    RawWord::atom(atoms.intern("__dreamvm_value__")),
-                    RawWord::atom(atoms.intern("ping")),
-                )],
-            )
-            .unwrap();
-            let result_w = alloc_flatmap_pairs_raw(
-                &mut ctx.heap,
-                &[(
-                    RawWord::atom(atoms.intern("__dreamvm_value__")),
-                    RawWord::atom(atoms.intern("ping")),
-                )],
-            )
-            .unwrap();
-            let orig_w = RawWord::atom(atoms.intern("nil"));
-            invoke_core_bif(
-                ctx,
-                &atoms,
-                &ets,
-                self_pid,
-                resume_bif,
-                &[
-                    key_w,
-                    cont_w,
-                    result_w,
-                    orig_w,
-                    RawWord::atom(ATOM_TRUE),
-                    RawWord::small(99), // invalid non-boolean allow_reply
-                ],
-            )
-        })
-        .unwrap()
-        .0;
-    assert_eq!(resume_err, Err(BifErr::BadArg));
+    // 1. Linked mount validates the `connected` boolean BEFORE running the callback.
+    let mut mount_with_connected = |connected: RawWord| {
+        owner
+            .with_bif_ctx(|ctx| {
+                let key_w = alloc_binary_raw(&mut ctx.heap, b"core_static_and_boundary");
+                let empty_map = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+                invoke_core_bif(
+                    ctx,
+                    &atoms,
+                    &ets,
+                    self_pid,
+                    mount_bif,
+                    &[key_w, empty_map, empty_map, empty_map, connected],
+                )
+            })
+            .unwrap()
+            .0
+    };
     assert_eq!(
-        RESUME_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "resume_host callback must not run when allow_reply is not a boolean"
+        mount_with_connected(RawWord::small(99)),
+        Err(BifErr::BadArg)
     );
+    assert_eq!(
+        BOUNDARY_MOUNTS.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "mount callback must not run when connected is not a boolean"
+    );
+    assert!(mount_with_connected(RawWord::atom(ATOM_TRUE)).is_ok());
+    assert_eq!(BOUNDARY_MOUNTS.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // 2. Static template render_dynamics still rejects non-map assigns.
     let static_render_bad = owner
@@ -1427,7 +1461,6 @@ impl LiveView for SubBinView {
     type Assigns = SingleStrAssign;
     type Event = SubBinEvent;
     type Info = SubBinEvent;
-    type Host = NoHost;
 
     fn template() -> &'static Template<SingleStrAssign> {
         heex!(SingleStrAssign, "<p>{@text}</p>")
@@ -1437,12 +1470,12 @@ impl LiveView for SubBinView {
         params: Payload<'_>,
         session: Payload<'_>,
         _: Payload<'_>,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
         let mode = session.get_str("mode")?;
         if mode == "oob_key" {
             let err = params.get_str("needle").unwrap_err();
-            return Ok(ViewAction::ready(SingleStrAssign {
+            return Ok(ViewStep::ready(SingleStrAssign {
                 text: err.to_string(),
             }));
         }
@@ -1454,20 +1487,20 @@ impl LiveView for SubBinView {
             let err = params
                 .get_with_budget::<KeyedRows<SingleStrAssign>>("rows", &wide)
                 .unwrap_err();
-            return Ok(ViewAction::ready(SingleStrAssign {
+            return Ok(ViewStep::ready(SingleStrAssign {
                 text: err.to_string(),
             }));
         }
         let val = params.get_str("shifted_key")?;
-        Ok(ViewAction::ready(SingleStrAssign { text: val }))
+        Ok(ViewStep::ready(SingleStrAssign { text: val }))
     }
 
-    fn handle_event(
+    async fn handle_event(
         _: SubBinEvent,
         a: SingleStrAssign,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(a))
+        _: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
+        Ok(ViewReady::new(a))
     }
 }
 register_live_view!(SubBinView);

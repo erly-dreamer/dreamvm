@@ -52,7 +52,6 @@ impl LiveView for FormView {
     type Assigns = State;
     type Event = Event;
     type Info = Event;
-    type Host = NoHost;
     fn template() -> &'static Template<State> {
         heex!(State, "<p>{@label}</p>")
     }
@@ -60,8 +59,8 @@ impl LiveView for FormView {
         params: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
         let mode = params.get_str("mode")?;
         let mut limits = Limits::default();
         match mode.as_str() {
@@ -88,17 +87,17 @@ impl LiveView for FormView {
             Ok(_) => "admitted".to_owned(),
             Err(error) => error.to_string(),
         };
-        Ok(ViewAction::ready(State {
+        Ok(ViewStep::ready(State {
             label,
             draft: None,
             pid: ctx.pid().to_string(),
         }))
     }
-    fn handle_event(
+    async fn handle_event(
         event: Event,
         _: State,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         HANDLED.fetch_add(1, Ordering::SeqCst);
         let draft = match event {
             Event::Submit { draft } => Some(draft),
@@ -109,7 +108,7 @@ impl LiveView for FormView {
             .as_ref()
             .map_or("absent", |draft| &draft.label)
             .to_owned();
-        Ok(ViewAction::ready(State {
+        Ok(ViewReady::new(State {
             label,
             draft,
             pid: ctx.pid().to_string(),

@@ -39,7 +39,6 @@ impl LiveView for StructuralView {
     type Assigns = Page;
     type Event = Event;
     type Info = Event;
-    type Host = NoHost;
     fn template() -> &'static Template<Page> {
         heex!(
             Page,
@@ -50,15 +49,19 @@ impl LiveView for StructuralView {
         _: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(Page {
+        _: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
+        Ok(ViewStep::ready(Page {
             detail: None,
             rows: KeyedRows::empty(),
         }))
     }
-    fn handle_event(_: Event, a: Page, _: &ViewCtx<'_>) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(a))
+    async fn handle_event(
+        _: Event,
+        a: Page,
+        _: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
+        Ok(ViewReady::new(a))
     }
 }
 register_live_view!(StructuralView);

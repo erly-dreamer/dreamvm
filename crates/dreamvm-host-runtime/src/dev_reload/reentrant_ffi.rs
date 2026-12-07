@@ -50,6 +50,12 @@ mod raw {
         let b = unsafe { slice(s.ptr, s.len)? };
         core::str::from_utf8(b).ok().map(Some)
     }
+    unsafe fn turn_parts(v: &Turn) -> Option<br::TurnParts<'_>> {
+        let w = v.word_slices();
+        let [y, o, l, ovf, args] = w.map(|(p, n)| unsafe { slice(p.cast(), n) });
+        let bins = unsafe { rref(v.bins_ptr)? };
+        Some(br::TurnParts([y?, o?, l?, &[]], ovf?, bins, args?))
+    }
     fn set_ops(o: &Ops) -> impl Drop {
         let prev = ACTIVE_OPS.with(|c| c.replace(o));
         br::defer(move || ACTIVE_OPS.with(|c| c.set(prev)))
@@ -59,8 +65,9 @@ mod raw {
             let e = rpre(p)?;
             let o = rops(e.host)?;
             let tv = slice(e.args_ptr.cast(), e.args_len)?;
+            let turn = turn_parts(&e.turn);
             let _g = set_ops(o);
-            Some(br::leaf_start_safe::<E>(o, tv))
+            Some(br::leaf_start_safe::<E>(o, tv, turn))
         })
     }
     pub unsafe extern "C" fn leaf_resume<const K: u8>(t: Ctx, i: ResIn, op: *const Ops) -> Step {
@@ -75,12 +82,7 @@ mod raw {
         br::submit_guarded(c, || unsafe {
             let r = rpre(rp)?;
             let q = |d| rstr(d).map(Option::unwrap_or_default);
-            let ss = (
-                q(r.module)?,
-                q(r.function)?,
-                q(r.native_impl)?,
-                q(r.origin)?,
-            );
+            let ss = [r.module, r.function, r.native_impl, r.origin].map(q);
             br::stage_reentrant_reg(q(cn)?, r, ss, rstr(r.error_info_module)?)
         });
     }
@@ -183,7 +185,7 @@ pub(super) fn invoke_host(c: &mut HCtx<'_>, call: br::HostInvoke<'_>) -> br::Hos
     match call {
         br::HostInvoke::Start(f, a) => {
             let vs = br::collect_views(a);
-            let r = br::host_start_guard(vm, || unsafe { f(&mut br::start_env(&vs, &o)) });
+            let r = br::host_start_guard(vm, || unsafe { f(&mut br::start_env(a, &vs, &o)) });
             br::HostInvokeOut::Start(r)
         }
         br::HostInvoke::Resume(f, r) => {

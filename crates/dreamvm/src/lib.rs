@@ -220,6 +220,17 @@ pub mod __private {
             TypedBifNodeCtx, TypedBifOut, TypedBifRaiseError, make_typed_bif_decoder,
         };
     }
+    /// Traits for SDK crates that lend `#[import(process)]` calls a context
+    /// wrapping [`BifAsyncCtx`](crate::bif::BifAsyncCtx).
+    #[cfg(feature = "beam-core")]
+    #[doc(hidden)]
+    pub mod imports {
+        pub use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+        pub use dreamvm_nif::imports::{
+            AsyncProcessImportHost, BeamModuleImportDeclaration, ImportArgBuilder, ImportArgPack,
+            ImportArgumentEncoder, ImportReply, PrepareProcessImportHost,
+        };
+    }
     #[cfg(feature = "tokio")]
     pub use tokio;
 }

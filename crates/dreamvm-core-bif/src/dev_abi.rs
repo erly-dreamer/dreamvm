@@ -27,11 +27,17 @@ use dreamvm_core_word::{
     TAG_OVERFLOW, TAG_SMALL, TAG_TUPLE,
 };
 
-use crate::BifErr;
-use crate::registry::ReentrantBifSchedule;
+use std::sync::OnceLock;
+
+use dreamvm_core_word::RawWord;
+
+use crate::registry::{
+    CoreBifEnv, CoreBifFn, PreparedReentrantBox, ReentrantBifSchedule, ReentrantStartErr,
+};
+use crate::{BifErr, BifRet, BifVal};
 
 /// Wire schema version for [`DevHostOps`] and the reentrant `dreamvm dev` C-ABI.
-pub const DEV_ABI_SCHEMA_VERSION: u32 = 1;
+pub const DEV_ABI_SCHEMA_VERSION: u32 = 2;
 
 /// Static UTF-8 slice descriptor passed across `#[repr(C)]` dev-reload ABI boundaries.
 #[repr(C)]
@@ -434,6 +440,95 @@ pub struct DevHostOps {
         extern "C" fn(host_ctx: *mut c_void, key: DevOwnedSlab, val: DevOwnedSlab) -> DevStepOut,
 }
 
+/// How the host hands call arguments to a leaf's [`DevStartFn`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DevStartMode {
+    /// Every argument is copied into a detached [`DevSlabView`] first.
+    DetachedSlabs = 0,
+    /// The leaf reads the caller's heap in place through [`DevTurnView`], so
+    /// an argument field it never projects is neither copied nor charged.
+    ScopedTurn = 1,
+}
+
+impl DevStartMode {
+    /// Decodes a raw `u8` discriminant into [`DevStartMode`].
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::DetachedSlabs),
+            1 => Some(Self::ScopedTurn),
+            _ => None,
+        }
+    }
+}
+
+/// Borrowed view of the calling process's heap for a [`DevStartMode::ScopedTurn`] start.
+///
+/// Valid only until [`DevStartFn`] returns: the caller's heap may move or be
+/// written as soon as the leaf yields control.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DevTurnView {
+    /// Live young-generation words.
+    pub young_ptr: *const u64,
+    /// Number of words at `young_ptr`.
+    pub young_len: usize,
+    /// Old-generation words.
+    pub old_ptr: *const u64,
+    /// Number of words at `old_ptr`.
+    pub old_len: usize,
+    /// Literal-pool words.
+    pub lit_ptr: *const u64,
+    /// Number of words at `lit_ptr`.
+    pub lit_len: usize,
+    /// Words spilled past the young generation during this turn.
+    pub overflow_ptr: *const u64,
+    /// Number of words at `overflow_ptr`.
+    pub overflow_len: usize,
+    /// `*const OffHeapBinTable` under the same-`rustc` pinned ABI stamp.
+    pub bins_ptr: *const c_void,
+    /// Raw argument words, pointing into the spaces above.
+    pub args_ptr: *const u64,
+    /// Number of words at `args_ptr`.
+    pub args_len: usize,
+}
+
+impl DevTurnView {
+    /// Returns a null view, passed to [`DevStartMode::DetachedSlabs`] starts.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            young_ptr: null(),
+            young_len: 0,
+            old_ptr: null(),
+            old_len: 0,
+            lit_ptr: null(),
+            lit_len: 0,
+            overflow_ptr: null(),
+            overflow_len: 0,
+            bins_ptr: null(),
+            args_ptr: null(),
+            args_len: 0,
+        }
+    }
+
+    /// Word slices as `[young, old, lit, overflow, args]`.
+    #[inline]
+    #[must_use]
+    pub const fn word_slices(&self) -> [(*const u64, usize); 5] {
+        [
+            (self.young_ptr, self.young_len),
+            (self.old_ptr, self.old_len),
+            (self.lit_ptr, self.lit_len),
+            (self.overflow_ptr, self.overflow_len),
+            (self.args_ptr, self.args_len),
+        ]
+    }
+}
+
 /// Borrowed input environment passed to [`DevStartFn`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -446,6 +541,8 @@ pub struct DevStartEnv {
     pub args_len: usize,
     /// Call-scoped pointer to the host callback table.
     pub host: *const DevHostOps,
+    /// Caller-heap view for [`DevStartMode::ScopedTurn`]; null otherwise.
+    pub turn: DevTurnView,
 }
 
 /// Result returned from [`DevStartFn`].
@@ -543,8 +640,10 @@ pub struct DevReentrantBifRegistration {
     pub schedule: u8,
     /// Whether BEAM resolves this entry via external MFA lookup (`true`) or private NIF stub (`false`).
     pub is_public: bool,
+    /// Encoded [`DevStartMode`] discriminant.
+    pub start_mode: u8,
     /// Explicit zero padding.
-    pub _pad: [u8; 2],
+    pub _pad: [u8; 1],
     /// Optional `error_info` companion module name (`ptr.is_null()` encodes `None`).
     pub error_info_module: DevStaticStr,
     /// Declaring Cargo package name.
@@ -572,11 +671,129 @@ inventory::collect!(DevReentrantBifFactory);
 const fn assert_sync<T: Sync>() {}
 const _: () = assert_sync::<DevReentrantBifFactory>();
 
+/// `dreamvm_liveview` callback that may suspend its Phoenix process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevLiveViewCallback {
+    /// `dreamvm_liveview:mount/5`.
+    Mount = 0,
+    /// `dreamvm_liveview:handle_event/4`.
+    HandleEvent = 1,
+    /// `dreamvm_liveview:handle_info/3`.
+    HandleInfo = 2,
+    /// `dreamvm_liveview:handle_params/5`.
+    HandleParams = 3,
+}
+
+impl DevLiveViewCallback {
+    /// Every callback, in [`DevLiveViewProvider::lifecycle`] order.
+    pub const ALL: [Self; 4] = [
+        Self::Mount,
+        Self::HandleEvent,
+        Self::HandleInfo,
+        Self::HandleParams,
+    ];
+
+    /// BEAM function name and arity.
+    #[must_use]
+    pub const fn name_arity(self) -> (&'static str, u32) {
+        match self {
+            Self::Mount => ("mount", 5),
+            Self::HandleEvent => ("handle_event", 4),
+            Self::HandleInfo => ("handle_info", 3),
+            Self::HandleParams => ("handle_params", 5),
+        }
+    }
+}
+
+/// Name of a LiveView compiled into the host executable. A loaded leaf crate
+/// may not register the same name.
+#[derive(Clone, Copy)]
+pub struct HostStaticLiveViewName {
+    /// Registered view name.
+    pub name: &'static str,
+}
+
+inventory::collect!(HostStaticLiveViewName);
+
+/// One LiveView registered by a leaf crate.
+#[derive(Clone, Copy)]
+pub struct DevLiveViewSpec {
+    /// Registered view name.
+    pub name: &'static str,
+    /// Phoenix fingerprint of the view's static template segments.
+    pub fingerprint: fn() -> u64,
+}
+
+inventory::collect!(DevLiveViewSpec);
+
+/// Encodes a view's `{Statics, Fingerprint, Root, RenderGen}` template header.
+pub type DevTemplateForRenderFn = for<'ctx, 'call, 'vm> fn(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    render_gen: u64,
+) -> BifRet<'call>;
+
+/// Entry points of the `dreamvm-liveview` copy linked into one leaf crate.
+/// They serve every view that crate registers.
+#[derive(Clone, Copy)]
+pub struct DevLiveViewProvider {
+    /// `template/1`.
+    pub template: CoreBifFn,
+    /// `template_for_render/1`, given the generation the host selected.
+    pub template_for_render: DevTemplateForRenderFn,
+    /// `render_dynamics/3`.
+    pub render_dynamics: CoreBifFn,
+    /// Suspendable callbacks in [`DevLiveViewCallback::ALL`] order.
+    pub lifecycle: [DevReentrantBifRegistration; 4],
+}
+
+/// `Sync` link-time factory for a leaf's [`DevLiveViewProvider`].
+#[derive(Clone, Copy)]
+pub struct DevLiveViewProviderFactory {
+    /// Builds the provider.
+    pub build: fn() -> DevLiveViewProvider,
+}
+
+inventory::collect!(DevLiveViewProviderFactory);
+
+/// Host entry points serving views that loaded leaf crates registered.
+pub struct LiveViewRouter {
+    /// `template/1`.
+    pub template: CoreBifFn,
+    /// `template_for_render/1`.
+    pub template_for_render: CoreBifFn,
+    /// `render_dynamics/3`.
+    pub render_dynamics: CoreBifFn,
+    /// `render_dynamics_paired/4`.
+    pub render_dynamics_paired: CoreBifFn,
+    /// Starts one suspendable callback.
+    pub start: for<'ctx, 'call, 'vm> fn(
+        callback: DevLiveViewCallback,
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        args: &[BifVal<'call>],
+        caller_pid: RawWord,
+    ) -> Result<PreparedReentrantBox, ReentrantStartErr>,
+}
+
+static LIVEVIEW_ROUTER: OnceLock<&'static LiveViewRouter> = OnceLock::new();
+
+/// Returns the router once a leaf crate has registered a view. A host that
+/// links `dreamvm-liveview` itself asks it for names it does not know.
+#[must_use]
+pub fn liveview_router() -> Option<&'static LiveViewRouter> {
+    LIVEVIEW_ROUTER.get().copied()
+}
+
+/// Installs the process's router. Later calls have no effect.
+pub fn install_liveview_router(router: &'static LiveViewRouter) {
+    let _ = LIVEVIEW_ROUTER.set(router);
+}
+
 /// Number of `u64` words returned by [`dev_abi_layout_words`] (`<= 128`, fits one 1024-byte BLAKE3 chunk).
-pub const DEV_ABI_LAYOUT_WORD_COUNT: usize = 109;
+pub const DEV_ABI_LAYOUT_WORD_COUNT: usize = 124;
 
 /// Number of `u64` words returned by [`dev_abi_constants_words`] (`<= 128`, fits one 1024-byte BLAKE3 chunk).
-pub const DEV_ABI_CONSTANTS_WORD_COUNT: usize = 101;
+pub const DEV_ABI_CONSTANTS_WORD_COUNT: usize = 104;
 
 const _: () = assert!(
     DEV_ABI_LAYOUT_WORD_COUNT * size_of::<u64>() <= 1024,
@@ -662,13 +879,28 @@ pub const fn dev_abi_layout_words() -> [u64; DEV_ABI_LAYOUT_WORD_COUNT] {
         offset_of!(DevHostOps, thread_sleep) as u64,
         offset_of!(DevHostOps, thread_pdict_get) as u64,
         offset_of!(DevHostOps, thread_pdict_put) as u64,
-        // DevStartEnv (6)
+        // DevTurnView (13)
+        size_of::<DevTurnView>() as u64,
+        align_of::<DevTurnView>() as u64,
+        offset_of!(DevTurnView, young_ptr) as u64,
+        offset_of!(DevTurnView, young_len) as u64,
+        offset_of!(DevTurnView, old_ptr) as u64,
+        offset_of!(DevTurnView, old_len) as u64,
+        offset_of!(DevTurnView, lit_ptr) as u64,
+        offset_of!(DevTurnView, lit_len) as u64,
+        offset_of!(DevTurnView, overflow_ptr) as u64,
+        offset_of!(DevTurnView, overflow_len) as u64,
+        offset_of!(DevTurnView, bins_ptr) as u64,
+        offset_of!(DevTurnView, args_ptr) as u64,
+        offset_of!(DevTurnView, args_len) as u64,
+        // DevStartEnv (7)
         size_of::<DevStartEnv>() as u64,
         align_of::<DevStartEnv>() as u64,
         offset_of!(DevStartEnv, struct_size) as u64,
         offset_of!(DevStartEnv, args_ptr) as u64,
         offset_of!(DevStartEnv, args_len) as u64,
         offset_of!(DevStartEnv, host) as u64,
+        offset_of!(DevStartEnv, turn) as u64,
         // DevStartOut (6)
         size_of::<DevStartOut>() as u64,
         align_of::<DevStartOut>() as u64,
@@ -696,7 +928,7 @@ pub const fn dev_abi_layout_words() -> [u64; DEV_ABI_LAYOUT_WORD_COUNT] {
         offset_of!(DevStepOut, aux_u64) as u64,
         offset_of!(DevStepOut, slab_a) as u64,
         offset_of!(DevStepOut, slab_b) as u64,
-        // DevReentrantBifRegistration (15)
+        // DevReentrantBifRegistration (17)
         size_of::<DevReentrantBifRegistration>() as u64,
         align_of::<DevReentrantBifRegistration>() as u64,
         offset_of!(DevReentrantBifRegistration, struct_size) as u64,
@@ -706,6 +938,7 @@ pub const fn dev_abi_layout_words() -> [u64; DEV_ABI_LAYOUT_WORD_COUNT] {
         offset_of!(DevReentrantBifRegistration, base_cost) as u64,
         offset_of!(DevReentrantBifRegistration, schedule) as u64,
         offset_of!(DevReentrantBifRegistration, is_public) as u64,
+        offset_of!(DevReentrantBifRegistration, start_mode) as u64,
         offset_of!(DevReentrantBifRegistration, _pad) as u64,
         offset_of!(DevReentrantBifRegistration, error_info_module) as u64,
         offset_of!(DevReentrantBifRegistration, native_impl) as u64,
@@ -765,6 +998,10 @@ pub const fn dev_abi_constants_words() -> [u64; DEV_ABI_CONSTANTS_WORD_COUNT] {
         ReentrantBifSchedule::Async as u64,
         ReentrantBifSchedule::Fiber as u64,
         ReentrantBifSchedule::Thread as u64,
+        // DevStartMode size and discriminants (3)
+        size_of::<DevStartMode>() as u64,
+        DevStartMode::DetachedSlabs as u64,
+        DevStartMode::ScopedTurn as u64,
         // BifErr discriminants (6)
         BifErr::BadArg as u64,
         BifErr::BadArity as u64,
@@ -861,6 +1098,12 @@ mod tests {
             assert_eq!(kind as u32, v);
         }
         assert_eq!(DevResumeKind::from_u32(10), None);
+
+        for v in 0..=1 {
+            let mode = DevStartMode::from_u8(v).expect("valid DevStartMode");
+            assert_eq!(mode as u8, v);
+        }
+        assert_eq!(DevStartMode::from_u8(2), None);
     }
 
     #[test]

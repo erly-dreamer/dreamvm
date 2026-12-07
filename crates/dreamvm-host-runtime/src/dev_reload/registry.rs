@@ -149,6 +149,7 @@ struct StagedCollector {
     services: Vec<(&'static str, &'static str, u64, bool)>,
     imports: Vec<(&'static str, &'static str, u32)>,
     liveviews: Vec<(&'static str, u64)>,
+    liveview_providers: Vec<&'static dreamvm_core_bif::dev_abi::DevLiveViewProvider>,
     #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
     native_children: Vec<&'static crate::CompiledNativeChildRegistration>,
 }
@@ -396,6 +397,7 @@ impl DevReloadRegistry {
                 submit_service_layout: submit_service_layout_cb,
                 submit_beam_import: submit_beam_import_cb,
                 submit_liveview: submit_liveview_cb,
+                submit_liveview_provider: submit_liveview_provider_cb,
                 submit_native_child: submit_native_child_cb,
                 host_rustler_dispatch_fn: guard.rustler_dispatch_fn,
                 host_rustler_register_module_fn: guard.rustler_register_module_fn,
@@ -429,6 +431,25 @@ impl DevReloadRegistry {
 
             let mut updated_bifs = Vec::with_capacity(staged.bifs.len());
             let mut touched_modules = Vec::new();
+            #[cfg(feature = "beam-core")]
+            match crate::dev_reload::liveview::publish(
+                crate_name,
+                next_gen,
+                &staged.liveviews,
+                &staged.liveview_providers,
+            ) {
+                Ok(routes) if routes.is_empty() => {}
+                Ok(routes) => {
+                    touched_modules.push(crate::dev_reload::liveview::MODULE.to_owned());
+                    updated_bifs.extend(routes);
+                }
+                Err(reason) => {
+                    let _ = std::fs::remove_file(&pinned_path);
+                    return Err(DevReloadError::Loader(format!(
+                        "cannot load LiveViews from `{crate_name}`: {reason}"
+                    )));
+                }
+            }
             // A leaf links its own copy of the runtime crates; their BIFs
             // keep the host's compiled-in slots and are not reported.
             for (pkg_name, reg) in &staged.bifs {
@@ -448,6 +469,7 @@ impl DevReloadRegistry {
                         dylib_gen: next_gen,
                         schedule: r.schedule,
                         error_info_module: r.error_info_module,
+                        start_mode: r.start_mode,
                         start_fn: r.start_fn,
                         resume_fn: r.resume_fn,
                         drop_fn: r.drop_fn,
@@ -559,15 +581,18 @@ impl DevReloadRegistry {
                 service_actions.push(action);
             }
 
-            let mut changed_liveviews = Vec::new();
-            for &(view_name, fp) in &staged.liveviews {
-                let prev = history
-                    .liveview_fingerprints
-                    .insert(view_name.to_owned(), fp);
-                if prev != Some(fp) {
-                    changed_liveviews.push((view_name.to_owned(), fp));
-                }
-            }
+            let fingerprints: HashMap<String, u64> = staged
+                .liveviews
+                .iter()
+                .map(|&(view_name, fp)| (view_name.to_owned(), fp))
+                .collect();
+            let mut changed_liveviews: Vec<(String, u64)> = fingerprints
+                .iter()
+                .filter(|(name, fp)| history.liveview_fingerprints.get(*name) != Some(*fp))
+                .map(|(name, fp)| (name.clone(), *fp))
+                .collect();
+            changed_liveviews.sort();
+            history.liveview_fingerprints = fingerprints;
             let published_info = LoadedDevCrateInfo {
                 crate_name: crate_name.to_owned(),
                 current_gen: history.current_gen,
@@ -818,6 +843,20 @@ extern "C" fn submit_liveview_cb(ctx: *mut c_void, view_name: DevStaticStr, fing
         return;
     };
     with_collector(ctx, |c| c.liveviews.push((v, fingerprint)));
+}
+
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+extern "C" fn submit_liveview_provider_cb(
+    ctx: *mut c_void,
+    provider: *const dreamvm_core_bif::dev_abi::DevLiveViewProvider,
+) {
+    if let Some(provider) = crate::dev_reload::dlopen_ffi::pinned_registration(provider) {
+        with_collector(ctx, |c| c.liveview_providers.push(provider));
+    }
 }
 
 /// Copies `bytes`, the library `built_cdylib`, to a file no earlier load in

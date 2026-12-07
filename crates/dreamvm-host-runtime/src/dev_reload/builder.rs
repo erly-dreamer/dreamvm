@@ -649,7 +649,8 @@ pub extern "C" fn __dreamvm_dev_register(
     let reg_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
         let crate_str = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static({pkg_lit:?});
         for reg in ::dreamvm_resources::inventory::iter::<dreamvm_core_bif::CoreBifRegistration> {{
-            if reg.reentrant.is_some() {{
+            // `dreamvm_liveview` calls reach this leaf through its provider below.
+            if reg.reentrant.is_some() || reg.module == "dreamvm_liveview" {{
                 continue;
             }}
             (vtable.submit_bif)(vtable.collector_ctx, crate_str, core::ptr::from_ref(reg));
@@ -695,6 +696,14 @@ pub extern "C" fn __dreamvm_dev_register(
                 slayout.layout_hash,
                 slayout.supports_state_migration,
             );
+        }}
+        for view in ::dreamvm_resources::inventory::iter::<dreamvm_core_bif::dev_abi::DevLiveViewSpec> {{
+            let name = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static(view.name);
+            (vtable.submit_liveview)(vtable.collector_ctx, name, (view.fingerprint)());
+        }}
+        for factory in ::dreamvm_resources::inventory::iter::<dreamvm_core_bif::dev_abi::DevLiveViewProviderFactory> {{
+            let provider: &'static _ = Box::leak(Box::new((factory.build)()));
+            (vtable.submit_liveview_provider)(vtable.collector_ctx, core::ptr::from_ref(provider));
         }}
         dreamvm_host_runtime::dev_reload::submit_native_children(vtable);
         {rustler_glue}

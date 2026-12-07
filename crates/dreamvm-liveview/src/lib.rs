@@ -50,8 +50,6 @@ mod render;
 mod view;
 
 pub use budget::{Limits, MapLookupBudget, ProjectionBudget};
-#[doc(hidden)]
-pub use dispatch::{core_liveview_handle_event_probe, lookup_core_liveview_bif};
 pub use dreamvm_liveview_macro::{Assigns, Field, LiveEvent, heex, heex_svg};
 pub use field::{Field, Value};
 pub use html::{AttributeNumber, AttributeText, InternalRoute, SvgNumber, Translate, ViewBox};
@@ -60,7 +58,6 @@ pub use inventory;
 pub use render::{Component, ComponentAssigns, Dynamic, KeyedRows, RenderField, RowKey, Template};
 pub use view::*;
 
-use dreamvm::__private::core_bif::CoreBifEnv;
 use dreamvm::__private::core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm::__private::core_heap::flatmap::{MAX_FLATMAP_ARITY, find_atom_key_fast};
 use dreamvm::__private::core_heap::hamt::{binary_key_hash, immediate_key_hash};
@@ -99,8 +96,6 @@ pub enum ViewError {
     InvalidRoute,
     /// More than one navigation was selected.
     MultipleNavigation,
-    /// An optional host callback was requested on a view with no host.
-    HostUnavailable,
 }
 
 impl std::fmt::Display for ViewError {
@@ -122,7 +117,6 @@ impl std::fmt::Display for ViewError {
             Self::MultipleNavigation => {
                 "at most one push_patch or push_navigate is allowed per turn"
             }
-            Self::HostUnavailable => "ViewAction::Host requested on a LiveView with NoHost",
         })
     }
 }
@@ -605,27 +599,18 @@ pub struct Payload<'call> {
 }
 
 impl<'call> Payload<'call> {
-    pub(crate) fn from_env(
-        env: &'call CoreBifEnv<'_, '_, '_>,
+    /// View argument `root`, a word addressing the spaces lent by `turn`.
+    pub(crate) const fn from_turn(
+        turn: &dispatch::TurnArgs<'call>,
         root: RawWord,
         budget: &'call ProjectionBudget,
     ) -> Self {
-        let young_limit = env.ctx.heap.young_top.min(env.ctx.heap.young.len());
-        let young_ro = env.ctx.heap.young.get(..young_limit).unwrap_or(&[]);
-        let old_ro = env.ctx.heap.old;
-        let lit_ro = env.ctx.heap.lit;
-        let ovf_ro = env
-            .ctx
-            .heap
-            .overflow
-            .as_ref()
-            .map_or(&[][..], |ov| ov.words.as_slice());
         Self {
             value: MapValueRef {
-                spaces: [young_ro, old_ro, lit_ro, &[]],
-                overflow: ovf_ro,
-                bins: env.ctx.heap.bins,
-                atoms: env.atoms,
+                spaces: turn.spaces,
+                overflow: turn.overflow,
+                bins: turn.bins,
+                atoms: turn.atoms,
                 raw: root,
             },
             budget,
@@ -782,10 +767,10 @@ pub trait LiveEvent: Field {
 pub mod prelude {
     pub use crate::{
         Assigns, AttributeNumber, AttributeText, Component, ComponentAssigns, Dynamic,
-        EventOutcome, Field, HostEnvelope, HostError, HostProtocol, HostService, InternalRoute,
-        KeyedRows, Limits, LiveEvent, LiveView, Never, NoEvent, NoHost, NoInfo, Payload,
-        ProjectionBudget, RowKey, SvgNumber, Template, Translate, Value, ViewAction, ViewBox,
-        ViewCtx, ViewEffects, ViewError, ViewReady, heex, heex_svg, register_live_view,
+        EventOutcome, Field, InternalRoute, KeyedRows, Limits, LiveEvent, LiveView, LiveViewError,
+        MountCtx, Never, NoEvent, NoInfo, Payload, ProjectionBudget, RowKey, SvgNumber, Template,
+        Translate, Value, ViewBox, ViewCtx, ViewEffects, ViewError, ViewReady, ViewStep, heex,
+        heex_svg, register_live_view,
     };
 }
 
@@ -794,12 +779,42 @@ pub mod prelude {
 macro_rules! register_live_view {
     ($view:ty) => {
         $crate::inventory::submit! { $crate::__private::Registration::of::<$view>() }
+        $crate::__register_view_name!($view);
+    };
+}
+
+/// Tells `dreamvm dev` which names the host executable already serves.
+#[cfg(not(dreamvm_dev_reload))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __register_view_name {
+    ($view:ty) => {
+        $crate::inventory::submit! {
+            $crate::__private::HostStaticLiveViewName {
+                name: <$view as $crate::LiveView>::NAME,
+            }
+        }
+    };
+}
+
+/// Tells the host which names this hot-reloaded crate serves.
+#[cfg(dreamvm_dev_reload)]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __register_view_name {
+    ($view:ty) => {
+        $crate::inventory::submit! {
+            $crate::__private::DevLiveViewSpec {
+                name: <$view as $crate::LiveView>::NAME,
+                fingerprint: || <$view as $crate::LiveView>::template().fingerprint(),
+            }
+        }
     };
 }
 
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::dispatch::{Registration, upsert_dev_liveview};
+    pub use crate::dispatch::Registration;
     pub use crate::field::{
         enum_field, enum_record, enum_tag, enum_unit, read_atom_field, read_named_field,
         write_named_field,
@@ -809,6 +824,7 @@ pub mod __private {
         attribute_view_box,
     };
     pub use crate::render::{ContentContext, Slot, project_slot, render_content, render_text};
+    pub use dreamvm::__private::core_bif::dev_abi::{DevLiveViewSpec, HostStaticLiveViewName};
 }
 
 /// Shipped Elixir companion source and precompiled `.beam` modules for

@@ -21,7 +21,6 @@ impl LiveView for RouteView {
     type Assigns = Routes;
     type Event = Event;
     type Info = Event;
-    type Host = NoHost;
     fn template() -> &'static Template<Routes> {
         heex!(
             Routes,
@@ -32,18 +31,18 @@ impl LiveView for RouteView {
         _: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(Routes {
+        _: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
+        Ok(ViewStep::ready(Routes {
             destination: InternalRoute::parse("/")?,
         }))
     }
-    fn handle_event(
+    async fn handle_event(
         _: Event,
         assigns: Routes,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(assigns))
+        _: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
+        Ok(ViewReady::new(assigns))
     }
 }
 register_live_view!(RouteView);

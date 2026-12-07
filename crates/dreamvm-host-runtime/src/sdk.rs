@@ -2567,6 +2567,13 @@ impl ServiceContext<'_> {
         self.node
     }
 
+    /// The process whose call this turn is handling. `None` in a cast or info
+    /// turn, and after [`take_reply_to`](Self::take_reply_to).
+    #[must_use]
+    pub fn client_pid(&self) -> Option<&Pid> {
+        self.current_from.as_ref().map(|from| &from.client_pid)
+    }
+
     /// Takes the active caller [`ReplyTo`] handle when returning [`TypedCallReply::NoReply`].
     pub fn take_reply_to(&mut self) -> Option<ReplyTo> {
         self.current_from.take()
@@ -2989,6 +2996,13 @@ impl SerializedServiceContext<'_> {
     #[must_use]
     pub const fn node(&self) -> &Node {
         self.node
+    }
+
+    /// The process whose call this turn is handling. `None` in a cast or info
+    /// turn, and after [`take_reply_to`](Self::take_reply_to).
+    #[must_use]
+    pub fn client_pid(&self) -> Option<&Pid> {
+        self.current_from.as_ref().map(|from| &from.client_pid)
     }
 
     /// Takes the active caller [`ReplyTo`] handle when returning [`TypedCallReply::NoReply`].

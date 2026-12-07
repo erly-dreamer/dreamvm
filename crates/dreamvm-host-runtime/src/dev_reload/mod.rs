@@ -24,6 +24,13 @@ mod dlopen_ffi;
 pub mod listener_handoff {
     pub use crate::dev_handoff::*;
 }
+#[cfg(all(
+    unix,
+    feature = "beam-core",
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+mod liveview;
 pub mod precompiled;
 #[cfg(all(
     unix,
@@ -61,6 +68,16 @@ pub use listener_handoff::{recv_listener_scm_rights, send_listener_scm_rights};
 pub use precompiled::{
     ForeignNifClassification, PrecompiledNifDiagnostic, classify_nif_artifact,
     infer_package_from_nif_path,
+};
+#[cfg(all(
+    unix,
+    feature = "beam-core",
+    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+#[doc(hidden)]
+pub use reentrant_bridge::{
+    DevScopedArgDecoder, DevScopedAsyncEntry, ScopedTurnArgs, make_scoped_async_reg,
 };
 pub use registry::{
     DevCrateReloadReport, DevReloadError, DevReloadRegistry, LoadedDevCrateInfo,

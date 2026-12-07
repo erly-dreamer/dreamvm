@@ -25,7 +25,6 @@ impl LiveView for ScalarView {
     type Assigns = Counter;
     type Event = Event;
     type Info = Event;
-    type Host = NoHost;
     fn template() -> &'static Template<Counter> {
         heex!(Counter, "<p>{@count}</p>")
     }
@@ -33,28 +32,26 @@ impl LiveView for ScalarView {
         params: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
         let count = params
             .get_str("count")?
             .parse()
             .map_err(|_| ViewError::InvalidField)?;
-        Ok(ViewAction::ready(Counter { count }))
+        Ok(ViewStep::ready(Counter { count }))
     }
-    fn handle_event(
+    async fn handle_event(
         event: Event,
         mut assigns: Counter,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         if matches!(event, Event::EmptyReply) {
-            return Ok(ViewAction::Ready(
-                ViewReady::new(assigns).reply(std::iter::empty::<(&str, Value)>())?,
-            ));
+            return Ok(ViewReady::new(assigns).reply(std::iter::empty::<(&str, Value)>())?);
         }
         if let Event::Set { count } = event {
             assigns.count = count.parse().map_err(|_| ViewError::InvalidField)?;
         }
-        Ok(ViewAction::ready(assigns))
+        Ok(ViewReady::new(assigns))
     }
 }
 register_live_view!(ScalarView);
@@ -64,7 +61,6 @@ impl LiveView for LimitView {
     type Assigns = Counter;
     type Event = Event;
     type Info = Event;
-    type Host = NoHost;
     fn template() -> &'static Template<Counter> {
         ScalarView::template()
     }
@@ -72,8 +68,8 @@ impl LiveView for LimitView {
         params: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
         let kind = params.get_str("kind")?;
         let limit = ProjectionBudget::new(Limits {
             candidate_pairs: 0,
@@ -87,10 +83,14 @@ impl LiveView for LimitView {
         if !matches!(result, Err(ViewError::LimitExceeded)) {
             return Err(ViewError::InvalidField);
         }
-        Ok(ViewAction::ready(Counter { count: 1 }))
+        Ok(ViewStep::ready(Counter { count: 1 }))
     }
-    fn handle_event(_: Event, a: Counter, _: &ViewCtx<'_>) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(a))
+    async fn handle_event(
+        _: Event,
+        a: Counter,
+        _: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
+        Ok(ViewReady::new(a))
     }
 }
 register_live_view!(LimitView);

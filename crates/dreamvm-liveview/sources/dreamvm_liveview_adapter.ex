@@ -75,26 +75,28 @@ defmodule DreamVM.LiveView.Adapter do
   def __mount__(key, params, session, socket) do
     connected = Phoenix.LiveView.connected?(socket)
     connect_params = Phoenix.LiveView.get_connect_params(socket) || %{}
-    action = :dreamvm_liveview.mount(key, params, session, connect_params, connected)
-    {nil, updates, pushes, navigation} = finish(key, action, nil, connected, false)
+    {:ready, nil, updates, pushes, navigation} =
+      :dreamvm_liveview.mount(key, params, session, connect_params, connected)
     socket = update_socket(socket, updates, pushes, navigation)
     {:ok, Phoenix.Component.assign(socket, %{__dreamvm_view__: key, __dreamvm_connected__: connected})}
   end
 
   def render(assigns) do
     key = Map.fetch!(assigns, :__dreamvm_view__)
-    {statics, fingerprint, root} = :dreamvm_liveview.template(key)
+    # Phoenix may call the closure after a code reload. `render_gen` keeps it on
+    # the native code these statics came from.
+    {statics, fingerprint, root, render_gen} = :dreamvm_liveview.template_for_render(key)
     rendered(statics, fingerprint, root, fn track ->
       # One native preparation owns every selected nested subtree and row.
-      :dreamvm_liveview.render_dynamics(key, assigns, track)
+      :dreamvm_liveview.render_dynamics_paired(key, assigns, track, render_gen)
       |> Enum.map(&prepare_dynamic/1)
     end)
   end
 
   def handle_event(event, payload, socket) do
     key = Map.fetch!(socket.assigns, :__dreamvm_view__)
-    action = :dreamvm_liveview.handle_event(key, event, payload, socket.assigns)
-    {reply, updates, pushes, navigation} = finish(key, action, socket.assigns, true, true)
+    {:ready, reply, updates, pushes, navigation} =
+      :dreamvm_liveview.handle_event(key, event, payload, socket.assigns)
     socket = update_socket(socket, updates, pushes, navigation)
     case reply do
       nil -> {:noreply, socket}
@@ -104,8 +106,8 @@ defmodule DreamVM.LiveView.Adapter do
 
   def handle_info(message, socket) do
     key = Map.fetch!(socket.assigns, :__dreamvm_view__)
-    action = :dreamvm_liveview.handle_info(key, %{__dreamvm_value__: message}, socket.assigns)
-    {nil, updates, pushes, navigation} = finish(key, action, socket.assigns, true, false)
+    {:ready, nil, updates, pushes, navigation} =
+      :dreamvm_liveview.handle_info(key, %{__dreamvm_value__: message}, socket.assigns)
     {:noreply, update_socket(socket, updates, pushes, navigation)}
   end
 
@@ -116,30 +118,9 @@ defmodule DreamVM.LiveView.Adapter do
     route = (parsed.path || "/") <>
       if(parsed.query, do: "?" <> parsed.query, else: "") <>
       if(parsed.fragment, do: "#" <> parsed.fragment, else: "")
-    action = :dreamvm_liveview.handle_params(key, params, route, socket.assigns, connected)
-    {nil, updates, pushes, navigation} = finish(key, action, socket.assigns, connected, false)
+    {:ready, nil, updates, pushes, navigation} =
+      :dreamvm_liveview.handle_params(key, params, route, socket.assigns, connected)
     {:noreply, update_socket(socket, updates, pushes, navigation)}
-  end
-
-  defp finish(_key, {:ready, reply, updates, pushes, navigation}, _original, _connected, allow_reply) do
-    if !allow_reply && reply != nil, do: raise(ArgumentError, "only event callbacks may acknowledge an event")
-    {reply, updates, pushes, navigation}
-  end
-  defp finish(key, {:host, service, timeout, request, continuation}, original, connected, allow_reply)
-       when is_atom(service) and is_integer(timeout) and timeout > 0 do
-    # The subscriber comes from the actual callback process, never client input.
-    result = try do
-      %{__dreamvm_value__: GenServer.call(service, {self(), request}, timeout)}
-    catch
-      :exit, {:timeout, _} -> %{__dreamvm_error__: :timeout}
-      :exit, _ -> %{__dreamvm_error__: :server_down}
-    end
-    # This call is outside try: a failed Rust continuation follows Phoenix lifecycle.
-    # Its return must be Ready, so one callback cannot recursively issue host calls.
-    {:ready, reply, updates, pushes, navigation} =
-      :dreamvm_liveview.resume_host(key, %{__dreamvm_value__: continuation}, result,
-        original, connected, allow_reply)
-    finish(key, {:ready, reply, updates, pushes, navigation}, original, connected, allow_reply)
   end
 
   defp update_socket(socket, updates, pushes, navigation) when is_map(updates) and is_list(pushes) do

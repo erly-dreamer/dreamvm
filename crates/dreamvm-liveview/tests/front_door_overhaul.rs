@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::time::Duration;
 
-use dreamvm::imports::beam_module;
+use dreamvm::bif::BifCallError;
+use dreamvm::imports::{ImportError, beam_module};
 use dreamvm::prelude::*;
 use dreamvm_liveview::adapter::{ADAPTER_BEAM, ADAPTER_EX, LIVEVIEW_BEAM};
 use dreamvm_liveview::prelude::*;
@@ -81,7 +82,6 @@ impl LiveView for PrimitiveView {
     type Assigns = PrimitiveAssigns;
     type Event = PrimitiveEvent;
     type Info = ServerNotice;
-    type Host = NoHost;
 
     fn template() -> &'static Template<PrimitiveAssigns> {
         heex!(
@@ -94,8 +94,8 @@ impl LiveView for PrimitiveView {
         params: Payload<'_>,
         _session: Payload<'_>,
         _connect: Payload<'_>,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
         let initial_tag = params.get_str("tag").unwrap_or_else(|_| "init".to_owned());
         let _ = ContinuationState {
             attempt: 1,
@@ -109,7 +109,7 @@ impl LiveView for PrimitiveView {
             x: 4,
             width: 42.5,
         };
-        Ok(ViewAction::ready(PrimitiveAssigns {
+        Ok(ViewStep::ready(PrimitiveAssigns {
             small_i8: -8,
             small_i16: -16,
             mid_i32: -32,
@@ -127,32 +127,30 @@ impl LiveView for PrimitiveView {
         }))
     }
 
-    fn handle_event(
+    async fn handle_event(
         event: PrimitiveEvent,
         mut assigns: PrimitiveAssigns,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         match event {
             PrimitiveEvent::AddTag { tag } => {
                 assigns.tags.push(tag);
-                Ok(ViewAction::ready(assigns))
+                Ok(ViewReady::new(assigns))
             }
             PrimitiveEvent::Ack => {
                 let count = assigns.counts.len();
-                Ok(ViewAction::Ready(
-                    ViewReady::new(assigns)
-                        .reply([("count", count)])?
-                        .push_event("acked", [("ratio", 0.75_f64)])?,
-                ))
+                Ok(ViewReady::new(assigns)
+                    .reply([("count", count)])?
+                    .push_event("acked", [("ratio", 0.75_f64)])?)
             }
         }
     }
 
-    fn handle_info(
+    async fn handle_info(
         info: ServerNotice,
         mut assigns: PrimitiveAssigns,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         match info {
             ServerNotice::Reset => {
                 assigns.counts.clear();
@@ -163,7 +161,7 @@ impl LiveView for PrimitiveView {
                 assigns.ratio = ratio;
             }
         }
-        Ok(ViewAction::ready(assigns))
+        Ok(ViewReady::new(assigns))
     }
 }
 
@@ -176,7 +174,6 @@ impl LiveView for ReadOnlyView {
     type Assigns = MetricsRow;
     type Event = NoEvent;
     type Info = NoInfo;
-    type Host = NoHost;
 
     fn template() -> &'static Template<MetricsRow> {
         MetricsRow::template()
@@ -186,9 +183,9 @@ impl LiveView for ReadOnlyView {
         _: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(MetricsRow {
+        _: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
+        Ok(ViewStep::ready(MetricsRow {
             id: "static".into(),
             index: 1,
             retries: 0,
@@ -198,11 +195,11 @@ impl LiveView for ReadOnlyView {
         }))
     }
 
-    fn handle_event(
+    async fn handle_event(
         event: NoEvent,
         _: MetricsRow,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         match event {}
     }
 }
@@ -255,7 +252,6 @@ fn error_types_have_human_readable_display_and_error_impls() {
         ViewError::DuplicateKey,
         ViewError::InvalidRoute,
         ViewError::MultipleNavigation,
-        ViewError::HostUnavailable,
     ];
     for err in view_errors {
         let rendered = err.to_string();
@@ -269,14 +265,14 @@ fn error_types_have_human_readable_display_and_error_impls() {
     }
 
     for err in [
-        HostError::Timeout,
-        HostError::ServerDown,
-        HostError::InvalidReply,
+        LiveViewError::from(ViewError::InvalidRoute),
+        LiveViewError::from(BifCallError::Cancelled),
+        LiveViewError::from(ImportError::VmStopped),
     ] {
         let rendered = err.to_string();
         assert!(!rendered.is_empty());
         assert_ne!(rendered, format!("{err:?}"));
-        let _: &dyn Error = &err;
+        assert!(err.source().is_some());
     }
 
     let visitor_err: ListVisitError<ViewError> = ListVisitError::Visitor(ViewError::InvalidField);
@@ -515,4 +511,21 @@ fn shipped_adapter_beam_modules_load_and_export_use_macro_and_mount_view() {
     );
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// The adapter consumes `{ready, ...}` directly, so a stale `.beam` still
+/// calling the removed continuation BIF would fail only at run time.
+#[test]
+fn shipped_adapter_beam_imports_no_host_continuation() {
+    let beam = erly_beam::ParsedBeam::parse(ADAPTER_BEAM).unwrap();
+    let imports: Vec<(String, u32)> = beam
+        .imports()
+        .unwrap()
+        .iter()
+        .filter(|import| import.module.as_str() == "dreamvm_liveview")
+        .map(|import| (import.name.as_str().to_owned(), import.arity))
+        .collect();
+    assert!(imports.contains(&("template_for_render".to_owned(), 1)));
+    assert!(imports.contains(&("render_dynamics_paired".to_owned(), 4)));
+    assert!(!imports.contains(&("resume_host".to_owned(), 6)));
 }

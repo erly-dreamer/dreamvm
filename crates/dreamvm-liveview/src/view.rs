@@ -1,13 +1,26 @@
-//! Owned callback actions on the original Phoenix caller.
+//! Callback results and contexts for a view running on its Phoenix process.
 
+use std::borrow::Borrow;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use crate::{
     Assigns, Field, InternalRoute, LiveEvent, Payload, ProjectionBudget, Template, Value, ViewError,
 };
+use dreamvm::__private::imports::{
+    AsyncProcessImportHost, BeamModuleImportDeclaration, DetachedTermSlab, ImportArgBuilder,
+    ImportArgPack, ImportArgumentEncoder, ImportReply, PrepareProcessImportHost,
+};
+use dreamvm::__private::nif::core_codec::BeamCohortEncode;
+use dreamvm::bif::{BeamRaised, BifAsyncCtx, BifCallError};
 use dreamvm::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder};
 use dreamvm::codec::{Decode, DecodeError, Encode, EncodeError};
-use dreamvm::prelude::Pid;
+use dreamvm::imports::ImportError;
+use dreamvm::messaging::Request;
+use dreamvm::process::{Mfa, Pid, ProcessDest};
+use dreamvm::resources::ResourceOwner;
 
 /// Optional acknowledgement of a client event.
 #[derive(Debug)]
@@ -15,8 +28,7 @@ pub enum EventOutcome {
     /// No client reply.
     NoReply,
     /// String-keyed bounded payload pairs. Each value may be a scalar, record,
-    /// tuple, or bounded list, and only event callbacks (and their host
-    /// resumes) may set this outcome.
+    /// tuple, or bounded list. Only [`LiveView::handle_event`] may reply.
     Reply(Vec<(String, Value)>),
 }
 
@@ -108,12 +120,12 @@ impl ViewEffects {
     }
 }
 
-/// Final callback result. No intermediate host-stage changes are published.
+/// Final callback result. Phoenix sees nothing until the callback returns it.
 #[derive(Debug)]
 pub struct ViewReady<A> {
     /// Complete typed application assigns; Phoenix compares assigned values.
     pub assigns: A,
-    /// Event acknowledgement, permitted only for handle_event/resume thereof.
+    /// Event acknowledgement, permitted only from [`LiveView::handle_event`].
     pub event_reply: EventOutcome,
     /// Ordered framework effects.
     pub effects: ViewEffects,
@@ -179,77 +191,82 @@ impl<A> ViewReady<A> {
     }
 }
 
-/// Exactly one bounded host exchange or a completed callback.
-pub enum ViewAction<V: LiveView> {
-    /// Publish the final assigns/effects and optional acknowledgement.
-    Ready(ViewReady<V::Assigns>),
-    /// Ask the fixed VM-local service; temporary callback assigns are discarded.
-    Host {
-        /// Bounded admission or snapshot request.
-        request: <V::Host as HostProtocol>::Request,
-        /// Finite app continuation, encoded as ordinary bounded BEAM data.
-        continuation: <V::Host as HostProtocol>::Continuation,
-    },
+/// Failure of a callback that can call BEAM code.
+///
+/// Returning either variant raises in the Phoenix process before any assign or
+/// effect is published.
+#[derive(Debug)]
+pub enum LiveViewError {
+    /// Field, limit, or application failure, raised as `badarg` or `system_limit`.
+    View(ViewError),
+    /// BEAM exceptions keep their class, reason, and stacktrace. A
+    /// [`ViewCtx::call`] timeout raises `exit(timeout)`.
+    Beam(BifCallError),
 }
 
-impl<V: LiveView> ViewAction<V> {
-    /// Complete a callback without additional effects.
-    pub fn ready(assigns: V::Assigns) -> Self {
-        Self::Ready(ViewReady::new(assigns))
-    }
-
-    /// Select the only host exchange permitted by this callback.
-    pub fn host(
-        request: <V::Host as HostProtocol>::Request,
-        continuation: <V::Host as HostProtocol>::Continuation,
-    ) -> Self {
-        Self::Host {
-            request,
-            continuation,
+impl fmt::Display for LiveViewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::View(err) => err.fmt(f),
+            Self::Beam(err) => err.fmt(f),
         }
     }
 }
 
-/// One compiled service capability in the executing VM.
-#[derive(Clone, Copy, Debug)]
-pub struct HostService {
-    /// Static service name selected at compile time. Dispatch validates the
-    /// declaration and emits the descriptor; the adapter then resolves the
-    /// name through `GenServer.call` to the process registered under it.
-    pub name: &'static str,
-    /// Whole-millisecond admission/snapshot deadline in `1..=u32::MAX`, matching OTP.
-    pub timeout: Duration,
-}
-
-impl HostService {
-    /// Declare a capability; the Host action validates its name and deadline.
-    #[must_use]
-    pub const fn new(name: &'static str, timeout: Duration) -> Self {
-        Self { name, timeout }
+impl std::error::Error for LiveViewError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::View(err) => Some(err),
+            Self::Beam(err) => Some(err),
+        }
     }
 }
 
-/// Typed protocol to a finite set of compiled services in the executing VM.
-pub trait HostProtocol: Send + Sync + 'static {
-    /// Native service request; its wire shape must match the bounded Field codec.
-    type Request: Field + for<'a> Decode<'a> + dreamvm::messaging::Request<Reply = Self::Reply>;
-    /// Native service reply. Linked LiveView resume projects it through the
-    /// bounded `Field` codec before arbitrary decoding; a native SDK caller
-    /// awaiting a `HostEnvelope<Q>` call receives it through the ordinary
-    /// native decoder.
-    type Reply: Field + Encode + for<'a> Decode<'a>;
-    /// Finite serializable continuation value (typically an enum), never a
-    /// retained Rust closure. Only the bounded `Field` contract is required.
-    type Continuation: Field;
-    /// At most eight compiled capabilities; NoHost uses the empty list.
-    const SERVICES: &'static [HostService];
-    /// Pure request-to-capability selection. No dynamic address is accepted.
-    fn service_index(_request: &Self::Request) -> usize {
-        0
+impl From<ViewError> for LiveViewError {
+    fn from(err: ViewError) -> Self {
+        Self::View(err)
     }
 }
 
-/// Uninhabited protocol value used by views with no host service, server info, or client events.
+impl From<BifCallError> for LiveViewError {
+    fn from(err: BifCallError) -> Self {
+        Self::Beam(err)
+    }
+}
+
+impl From<ImportError> for LiveViewError {
+    fn from(err: ImportError) -> Self {
+        Self::Beam(err.into())
+    }
+}
+
+pub(crate) type StepFuture<'ctx, T> =
+    Pin<Box<dyn Future<Output = Result<T, LiveViewError>> + Send + 'ctx>>;
+pub(crate) type StepFn<T> =
+    Box<dyn for<'ctx, 'inv> FnOnce(&'ctx mut ViewCtx<'inv>) -> StepFuture<'ctx, T> + Send>;
+
+/// Result of [`LiveView::mount`] or [`LiveView::handle_params`].
+pub struct ViewStep<A>(pub(crate) Step<A>);
+
+pub(crate) enum Step<A> {
+    Ready(ViewReady<A>),
+    Async(StepFn<ViewReady<A>>),
+}
+
+impl<A> ViewStep<A> {
+    /// Finish the callback with no outgoing effects.
+    pub fn ready(assigns: A) -> Self {
+        ViewReady::new(assigns).into()
+    }
+}
+
+impl<A> From<ViewReady<A>> for ViewStep<A> {
+    fn from(ready: ViewReady<A>) -> Self {
+        Self(Step::Ready(ready))
+    }
+}
+
+/// Uninhabited message type for views with no server info or client events.
 #[derive(crate::LiveEvent)]
 pub enum Never {}
 
@@ -271,125 +288,338 @@ impl<'a> Decode<'a> for Never {
         _: BrandWord<'turn>,
     ) -> Result<Self, DecodeError> {
         Err(DecodeError::WrongType {
-            expected: "no host message",
+            expected: "no message",
             actual: "term",
         })
     }
 }
 
-/// No host service. Selecting Host is impossible through its uninhabited request.
-pub struct NoHost;
-
-impl HostProtocol for NoHost {
-    type Request = Never;
-    type Reply = Never;
-    type Continuation = Never;
-    const SERVICES: &'static [HostService] = &[];
-}
-
-/// Finite host failure. A timeout does not establish that admission failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::Field)]
-pub enum HostError {
-    /// No acknowledged reply by the declared deadline.
-    Timeout,
-    /// Service exited or was unavailable.
-    ServerDown,
-    /// Recognized reply failed bounded shape validation.
-    InvalidReply,
-}
-
-impl std::fmt::Display for HostError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Timeout => "host service call timed out",
-            Self::ServerDown => "host service is unavailable or exited",
-            Self::InvalidReply => "host service reply failed Field validation",
-        })
-    }
-}
-
-impl std::error::Error for HostError {}
-
-/// Service request envelope as delivered by the shipped BEAM companion adapter.
-/// Decoding validates the envelope shape only; it cannot establish provenance.
-pub struct HostEnvelope<Q> {
-    /// Original connected channel/static-render process address.
-    pub subscriber: Pid,
-    /// Typed application request.
-    pub request: Q,
-}
-
-impl<Q: Encode> Encode for HostEnvelope<Q> {
-    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
-        (&self.subscriber, &self.request).encode_beam(sink)
-    }
-}
-
-impl<Q: dreamvm::messaging::Request> dreamvm::messaging::Request for HostEnvelope<Q> {
-    type Reply = Q::Reply;
-}
-
-impl dreamvm::messaging::Request for Never {
+impl Request for Never {
     type Reply = Never;
 }
 
-impl<'a, Q: Decode<'a>> Decode<'a> for HostEnvelope<Q> {
-    fn decode_beam<'turn>(
-        dec: &TurnDecoder<'a, 'turn>,
-        word: BrandWord<'turn>,
-    ) -> Result<Self, DecodeError> {
-        let (subscriber, request) = <(Pid, Q) as Decode<'a>>::decode_beam(dec, word)?;
-        Ok(Self {
-            subscriber,
-            request,
-        })
-    }
-}
-
-/// Read-only context for the actual Phoenix caller. No effect can be queued here.
-pub struct ViewCtx<'a> {
+/// Read-only context for [`LiveView::mount`] and [`LiveView::handle_params`].
+///
+/// Those callbacks borrow the Phoenix process's heap, so they cannot call BEAM
+/// code directly. Copy out what the call needs and return
+/// [`async_step`](Self::async_step).
+pub struct MountCtx<'a> {
     pub(crate) pid: &'a Pid,
     pub(crate) connected: bool,
     pub(crate) budget: &'a ProjectionBudget,
 }
 
-impl ViewCtx<'_> {
-    /// Original callback process; connected callbacks use the channel itself.
+impl MountCtx<'_> {
+    /// The Phoenix process running this callback. Once connected, this is the
+    /// LiveView channel process that receives `handle_info` messages.
     #[must_use]
-    pub fn pid(&self) -> &Pid {
-        self.pid
+    pub fn pid(&self) -> Pid {
+        self.pid.clone()
     }
 
-    /// Distinguish dead render from a connected socket mount.
+    /// `false` during the initial HTTP render, `true` once the socket connects.
     #[must_use]
-    pub fn connected(&self) -> bool {
+    pub const fn connected(&self) -> bool {
         self.connected
     }
 
-    /// Shared operation ledger for all declared payload projections.
+    /// Shared ledger for every field this callback decodes.
     #[must_use]
-    pub fn budget(&self) -> &ProjectionBudget {
+    pub const fn budget(&self) -> &ProjectionBudget {
         self.budget
+    }
+
+    /// Finish the callback with no outgoing effects.
+    pub fn ready<A>(&self, assigns: A) -> ViewStep<A> {
+        ViewStep::ready(assigns)
+    }
+
+    /// Finish the callback in an async step that can call BEAM code and
+    /// services. `step` owns everything it captures.
+    ///
+    /// ```
+    /// # use dreamvm_liveview::prelude::*;
+    /// # use std::time::Duration;
+    /// # #[derive(Assigns)]
+    /// # struct Page { ready: bool }
+    /// # fn mount(ctx: &MountCtx<'_>) -> ViewStep<Page> {
+    /// ctx.async_step(|ctx| Box::pin(async move {
+    ///     ctx.sleep(Duration::from_millis(1)).await?;
+    ///     Ok(ViewReady::new(Page { ready: true }))
+    /// }))
+    /// # }
+    /// ```
+    pub fn async_step<A, F>(&self, step: F) -> ViewStep<A>
+    where
+        A: Assigns + Send + 'static,
+        F: for<'ctx, 'inv> FnOnce(
+                &'ctx mut ViewCtx<'inv>,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<ViewReady<A>, LiveViewError>> + Send + 'ctx>,
+            > + Send
+            + 'static,
+    {
+        ViewStep(Step::Async(Box::new(step)))
     }
 }
 
-/// Typed callbacks on Phoenix's original process. Callbacks perform bounded local
-/// work; Host requests return admission/published data, never native I/O completion.
+/// Async callback context running on the original Phoenix process.
+///
+/// Every call made here has the LiveView's own pid as its caller, so
+/// `Phoenix.PubSub.subscribe` subscribes the LiveView itself. While a call is
+/// pending the process handles no other event or message. If the process exits,
+/// the callback future is dropped and publishes nothing.
+///
+/// The context cannot outlive its callback or be shared between threads.
+pub struct ViewCtx<'inv> {
+    bif: BifAsyncCtx<'inv>,
+    connected: bool,
+    budget: ProjectionBudget,
+}
+
+impl<'inv> ViewCtx<'inv> {
+    pub(crate) fn new(bif: BifAsyncCtx<'inv>, connected: bool) -> Self {
+        Self {
+            bif,
+            connected,
+            budget: ProjectionBudget::default(),
+        }
+    }
+
+    /// The Phoenix process running this callback.
+    #[must_use]
+    pub fn pid(&self) -> Pid {
+        self.bif.pid()
+    }
+
+    /// `false` during the initial HTTP render, `true` once the socket connects.
+    #[must_use]
+    pub const fn connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Fresh ledger for values this callback builds.
+    #[must_use]
+    pub const fn budget(&self) -> &ProjectionBudget {
+        &self.budget
+    }
+
+    /// Resource owner tied to the Phoenix process's lifetime.
+    #[must_use]
+    pub const fn resource_owner(&self) -> &ResourceOwner {
+        self.bif.resource_owner()
+    }
+
+    /// Whether the Phoenix process has exited or the VM is stopping.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.bif.is_cancelled()
+    }
+
+    /// The underlying BIF context, for helpers shared with `#[bif]` functions.
+    pub const fn bif(&mut self) -> &mut BifAsyncCtx<'inv> {
+        &mut self.bif
+    }
+
+    /// Call a service and wait for its reply, as `GenServer.call/3` does. The
+    /// service sees this process as its caller. A timeout does not cancel work
+    /// the service accepted, and a late reply is discarded.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] on timeout, service exit, or codec failure.
+    pub fn call<Req: Request>(
+        &mut self,
+        dest: impl Into<ProcessDest>,
+        req: Req,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Req::Reply, BifCallError>> + Send + '_ {
+        self.bif.call(dest, req, timeout)
+    }
+
+    /// Send a message without waiting.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] for an unregistered name or codec failure.
+    pub fn send<M: Encode>(
+        &mut self,
+        dest: impl Into<ProcessDest>,
+        msg: M,
+    ) -> Result<(), BifCallError> {
+        self.bif.send(dest, msg)
+    }
+
+    /// Call `module:function(args)` on this process. Use `apply_typed_caught`
+    /// when the arguments have different Rust types.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError::Raised`] if the function raises. Propagating it
+    /// with `?` raises the same exception in Phoenix.
+    pub fn apply<A, Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> impl Future<Output = Result<Resp, BifCallError>> + Send + '_
+    where
+        A: Encode,
+        Resp: for<'de> Decode<'de>,
+    {
+        self.bif.apply(module, function, args)
+    }
+
+    /// Like [`apply`](Self::apply), returning a BEAM exception as `Ok(Err(_))`.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] for failures other than a raised exception.
+    pub fn apply_caught<A, Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+    ) -> impl Future<Output = Result<Result<Resp, BeamRaised>, BifCallError>> + Send + '_
+    where
+        A: Encode,
+        Resp: for<'de> Decode<'de>,
+    {
+        self.bif.apply_caught(module, function, args)
+    }
+
+    /// Call `target` with a tuple of differently typed arguments, returning a
+    /// BEAM exception as `Ok(Err(_))`.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] for failures other than a raised exception.
+    pub fn apply_typed_caught<Resp, Args>(
+        &mut self,
+        target: impl Borrow<Mfa>,
+        args: Args,
+    ) -> impl Future<Output = Result<Result<Resp, BeamRaised>, BifCallError>> + Send + '_
+    where
+        Args: BeamCohortEncode,
+        Resp: for<'de> Decode<'de>,
+    {
+        self.bif.apply_typed_caught(target, args)
+    }
+
+    /// Call a BEAM fun on this process.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError::Raised`] if the fun raises.
+    pub fn call_fun<F, Args, Resp>(
+        &mut self,
+        fun: &F,
+        args: Args,
+    ) -> impl Future<Output = Result<Resp, BifCallError>> + Send + '_
+    where
+        F: Encode,
+        Args: BeamCohortEncode,
+        Resp: for<'de> Decode<'de>,
+    {
+        self.bif.call_fun(fun, args)
+    }
+
+    /// Like [`call_fun`](Self::call_fun), returning a BEAM exception as `Ok(Err(_))`.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] for failures other than a raised exception.
+    pub fn call_fun_caught<F, Args, Resp>(
+        &mut self,
+        fun: &F,
+        args: Args,
+    ) -> impl Future<Output = Result<Result<Resp, BeamRaised>, BifCallError>> + Send + '_
+    where
+        F: Encode,
+        Args: BeamCohortEncode,
+        Resp: for<'de> Decode<'de>,
+    {
+        self.bif.call_fun_caught(fun, args)
+    }
+
+    /// Wait without blocking a scheduler thread.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError::Cancelled`] if the process exited or the VM stopped.
+    pub fn sleep(
+        &mut self,
+        duration: Duration,
+    ) -> impl Future<Output = Result<(), BifCallError>> + Send + '_ {
+        self.bif.sleep(duration)
+    }
+
+    /// Read this process's dictionary. `Ok(None)` means the key is absent.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] on codec failure or cancellation.
+    pub fn pdict_get<K, V>(
+        &mut self,
+        key: K,
+    ) -> impl Future<Output = Result<Option<V>, BifCallError>> + Send + '_
+    where
+        K: Encode,
+        V: for<'de> Decode<'de>,
+    {
+        self.bif.pdict_get(key)
+    }
+
+    /// Write this process's dictionary, returning the previous value.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] on codec failure or cancellation.
+    pub fn pdict_put<K, V, Prev>(
+        &mut self,
+        key: K,
+        val: V,
+    ) -> impl Future<Output = Result<Option<Prev>, BifCallError>> + Send + '_
+    where
+        K: Encode,
+        V: Encode,
+        Prev: for<'de> Decode<'de>,
+    {
+        self.bif.pdict_put(key, val)
+    }
+}
+
+impl ImportArgumentEncoder for ViewCtx<'_> {
+    fn begin_import_args(&self, arity: usize) -> Result<ImportArgBuilder<'_>, ImportError> {
+        self.bif.begin_import_args(arity)
+    }
+
+    fn encode_import_arg<T: Encode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
+        self.bif.encode_import_arg(value)
+    }
+}
+
+impl PrepareProcessImportHost for ViewCtx<'_> {}
+
+impl AsyncProcessImportHost for ViewCtx<'_> {
+    fn invoke_process_import(
+        &mut self,
+        registration: &'static BeamModuleImportDeclaration,
+        args: ImportArgPack,
+    ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
+        self.bif.invoke_process_import(registration, args)
+    }
+}
+
+/// Typed callbacks on Phoenix's original process.
+///
+/// Implement the async callbacks as ordinary `async fn`s. One that never awaits
+/// finishes in the same turn.
 pub trait LiveView: Send + Sync + Sized + 'static {
-    /// Session-selected immutable view key.
+    /// Name that `use DreamVM.LiveView, view: "..."` selects.
     const NAME: &'static str;
     /// Socket-owned application assigns.
-    type Assigns: Assigns;
+    type Assigns: Assigns + Send + 'static;
     /// Client event protocol (browser numbers remain string fields).
-    type Event: LiveEvent;
+    type Event: LiveEvent + Send + 'static;
     /// Ordinary atom or `{tag, record}` server messages.
-    type Info: Field;
-    /// VM-local service protocol or NoHost.
-    type Host: HostProtocol;
+    type Info: Field + Send + 'static;
     /// Compiled checked template.
     fn template() -> &'static Template<Self::Assigns>;
 
-    /// Build initial socket assigns. Dead render must not subscribe or replay effects.
+    /// Build initial socket assigns. Phoenix runs this twice: for the HTTP
+    /// render and again when the socket connects. Subscribe only when
+    /// [`MountCtx::connected`] is true.
     ///
     /// # Errors
     /// Returns the application callback or bounded field error; Phoenix handles it through its ordinary callback failure lifecycle.
@@ -397,30 +627,30 @@ pub trait LiveView: Send + Sync + Sized + 'static {
         params: Payload<'_>,
         session: Payload<'_>,
         connect_params: Payload<'_>,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError>;
+        ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError>;
 
     /// Handle one declared browser event with owned temporary assigns.
     ///
     /// # Errors
-    /// Returns the application callback or bounded field error before assign/effect publication.
-    fn handle_event(
+    /// Returns the callback's error before any assign or effect is published.
+    fn handle_event<'ctx, 'inv>(
         event: Self::Event,
         assigns: Self::Assigns,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError>;
+        ctx: &'ctx mut ViewCtx<'inv>,
+    ) -> impl Future<Output = Result<ViewReady<Self::Assigns>, LiveViewError>> + Send + 'ctx;
 
     /// Handle a declared server notification. Unknown tags are ignored by dispatch.
     ///
     /// # Errors
-    /// Returns a recognized-message or application callback error; unknown tags are ignored before dispatch.
-    fn handle_info(
+    /// Returns the callback's error before any assign or effect is published.
+    fn handle_info<'ctx, 'inv>(
         info: Self::Info,
         assigns: Self::Assigns,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &'ctx mut ViewCtx<'inv>,
+    ) -> impl Future<Output = Result<ViewReady<Self::Assigns>, LiveViewError>> + Send + 'ctx {
         let _ = (info, ctx);
-        Ok(ViewAction::ready(assigns))
+        std::future::ready(Ok(ViewReady::new(assigns)))
     }
 
     /// Handle Phoenix's initial route and live patches without rerunning mount.
@@ -431,23 +661,9 @@ pub trait LiveView: Send + Sync + Sized + 'static {
         params: Payload<'_>,
         route: InternalRoute,
         assigns: Self::Assigns,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        let _ = (params, route, ctx);
-        Ok(ViewAction::ready(assigns))
-    }
-
-    /// Complete the single host exchange. This return type cannot request another.
-    ///
-    /// # Errors
-    /// Returns the application continuation error; the default returns [`ViewError::HostUnavailable`].
-    fn resume_host(
-        continuation: <Self::Host as HostProtocol>::Continuation,
-        reply: Result<<Self::Host as HostProtocol>::Reply, HostError>,
-        original: Option<Self::Assigns>,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewReady<Self::Assigns>, ViewError> {
-        let _ = (continuation, reply, original, ctx);
-        Err(ViewError::HostUnavailable)
+        ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
+        let _ = (params, route);
+        Ok(ctx.ready(assigns))
     }
 }

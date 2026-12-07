@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Safe host and leaf state machines for the `dev_reload` v4 3-op C-ABI (`#![forbid(unsafe_code)]`).
+//! Safe host and leaf state machines for the `dev_reload` 3-op C-ABI (`#![forbid(unsafe_code)]`).
 //!
 //! All raw-pointer reads, writes, and the five `unsafe extern "C" fn` entrypoints are confined to
 //! the narrow audited sibling module [`super::reentrant_ffi`] (`< 200` LOC). Every opaque handle
@@ -29,7 +29,8 @@ use dreamvm_core_actor::{BoundaryOutcome, FiberCoroutine, FiberCtx, FiberStep, S
 use dreamvm_core_bif::dev_abi::{
     DEV_ABI_SCHEMA_VERSION, DevBinView, DevColdEntry, DevDropFn, DevHostOps, DevOwnedSlab,
     DevReentrantBifRegistration, DevResumeFn, DevResumeIn, DevResumeKind, DevSlabView, DevStartEnv,
-    DevStartFn, DevStartOut, DevStaticStr, DevStatus, DevStepKind, DevStepOut, DevWaker,
+    DevStartFn, DevStartMode, DevStartOut, DevStaticStr, DevStatus, DevStepKind, DevStepOut,
+    DevTurnView, DevWaker,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::{
@@ -39,7 +40,7 @@ use dreamvm_core_heap::binary::alloc_binary_raw;
 use dreamvm_core_heap::cold_resources::{ColdHandleId, ColdKind, SharedColdResourceTable};
 use dreamvm_core_heap::quota::IsolateQuotaAccount;
 use dreamvm_core_heap::region::{
-    RegionOwner, TrackedBinBox, decode_header_layout, try_alloc_tracked_bin_box,
+    OffHeapBinTable, RegionOwner, TrackedBinBox, decode_header_layout, try_alloc_tracked_bin_box,
 };
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec, Processes};
 use dreamvm_core_word::erly_bridge::{intern_atom_checked, local_raw_word_to_erly_pid};
@@ -96,7 +97,7 @@ pub(super) mod ffi_types {
         DEV_ABI_SCHEMA_VERSION as SCHEMA_V, DevBinView, DevColdEntry, DevHostOps as Ops,
         DevOwnedSlab as Owned, DevReentrantBifRegistration as Reg, DevResumeIn as ResIn,
         DevSlabView as View, DevStartEnv as Env, DevStartOut as Out, DevStaticStr as Str,
-        DevStatus, DevStepOut as Step,
+        DevStatus, DevStepOut as Step, DevTurnView as Turn,
     };
     pub(in crate::dev_reload) use dreamvm_core_heap::cold_resources::SharedColdResourceTable as ColdTab;
     pub(in crate::dev_reload) use dreamvm_resources::core_resource::CoreResourceOwner;
@@ -506,6 +507,7 @@ pub(crate) struct DevGenerationRecord {
     pub(crate) dylib_gen: u32,
     pub(crate) schedule: ReentrantBifSchedule,
     pub(crate) error_info_module: Option<&'static str>,
+    pub(crate) start_mode: DevStartMode,
     pub(crate) start_fn: DevStartFn,
     pub(crate) resume_fn: DevResumeFn,
     pub(crate) drop_fn: DevDropFn,
@@ -523,6 +525,7 @@ pub(crate) struct StagedDevReentrantBif {
     pub(crate) error_info_module: Option<&'static str>,
     pub(crate) native_impl: &'static str,
     pub(crate) origin: &'static str,
+    pub(crate) start_mode: DevStartMode,
     pub(crate) start_fn: DevStartFn,
     pub(crate) resume_fn: DevResumeFn,
     pub(crate) drop_fn: DevDropFn,
@@ -552,14 +555,16 @@ fn get_dev_reentrant_gen(id: u64) -> Option<Arc<DevGenerationRecord>> {
 pub(super) fn stage_reentrant_reg(
     pkg: &'static str,
     reg: DevReentrantBifRegistration,
-    strs: (&'static str, &'static str, &'static str, &'static str),
+    strs: [Option<&'static str>; 4],
     error_info_module: Option<&'static str>,
 ) -> Option<StagedDevReentrantBif> {
     if reg.arity > 255 {
         return None;
     }
     let schedule = ReentrantBifSchedule::from_u8(reg.schedule)?;
-    let (module, function, native_impl, origin) = strs;
+    let start_mode = DevStartMode::from_u8(reg.start_mode)?;
+    let [module, function, native_impl, origin] = strs;
+    let (module, function, native_impl, origin) = (module?, function?, native_impl?, origin?);
     Some(StagedDevReentrantBif {
         pkg,
         module,
@@ -571,6 +576,7 @@ pub(super) fn stage_reentrant_reg(
         error_info_module,
         native_impl,
         origin,
+        start_mode,
         start_fn: reg.start_fn,
         resume_fn: reg.resume_fn,
         drop_fn: reg.drop_fn,
@@ -1516,16 +1522,63 @@ pub(super) fn guard_status(f: impl FnOnce() -> u32) -> u32 {
     c_guard(f, |_| DevStatus::Panicked as u32)
 }
 
-pub(super) fn collect_views(args: &[PinnedDevSlab]) -> Vec<DevSlabView> {
-    args.iter().map(PinnedDevSlab::view).collect()
+/// Call arguments in the form the leaf's [`DevStartMode`] asks for.
+pub(super) enum HostStartArgs<'a> {
+    Slabs(Vec<PinnedDevSlab>),
+    Turn(HostTurnView<'a>),
 }
 
-pub(super) fn start_env(vs: &[DevSlabView], ops: &DevHostOps) -> DevStartEnv {
+/// [`DevTurnView`] tied to the heap borrow its pointers come from.
+pub(super) struct HostTurnView<'a> {
+    raw: DevTurnView,
+    _heap: core::marker::PhantomData<&'a [RawWord]>,
+}
+
+impl<'a> HostTurnView<'a> {
+    fn new(env: &'a CoreBifEnv<'_, '_, '_>, args: &'a [RawWord]) -> Self {
+        let heap = &env.ctx.heap;
+        let young = heap.young.get(..heap.young_top).unwrap_or(&heap.young[..]);
+        let overflow = heap.overflow.as_ref().map_or(&[][..], |o| &o.words[..]);
+        Self {
+            raw: DevTurnView {
+                young_ptr: young.as_ptr().cast(),
+                young_len: young.len(),
+                old_ptr: heap.old.as_ptr().cast(),
+                old_len: heap.old.len(),
+                lit_ptr: heap.lit.as_ptr().cast(),
+                lit_len: heap.lit.len(),
+                overflow_ptr: overflow.as_ptr().cast(),
+                overflow_len: overflow.len(),
+                bins_ptr: ptr::from_ref::<OffHeapBinTable>(heap.bins).cast(),
+                args_ptr: args.as_ptr().cast(),
+                args_len: args.len(),
+            },
+            _heap: core::marker::PhantomData,
+        }
+    }
+}
+
+pub(super) fn collect_views(args: &HostStartArgs<'_>) -> Vec<DevSlabView> {
+    match args {
+        HostStartArgs::Slabs(slabs) => slabs.iter().map(PinnedDevSlab::view).collect(),
+        HostStartArgs::Turn(_) => Vec::new(),
+    }
+}
+
+pub(super) fn start_env(
+    args: &HostStartArgs<'_>,
+    vs: &[DevSlabView],
+    ops: &DevHostOps,
+) -> DevStartEnv {
     DevStartEnv {
         struct_size: size_of::<DevStartEnv>(),
         args_ptr: if vs.is_empty() { null() } else { vs.as_ptr() },
         args_len: vs.len(),
         host: ptr::from_ref(ops),
+        turn: match args {
+            HostStartArgs::Slabs(_) => DevTurnView::empty(),
+            HostStartArgs::Turn(turn) => turn.raw,
+        },
     }
 }
 
@@ -2312,7 +2365,7 @@ impl ResumeArgs<'_> {
 }
 
 pub(super) enum HostInvoke<'a> {
-    Start(DevStartFn, &'a [PinnedDevSlab]),
+    Start(DevStartFn, &'a HostStartArgs<'a>),
     Resume(DevResumeFn, ResumeArgs<'a>),
 }
 
@@ -2473,6 +2526,29 @@ fn terminal_step_out_to_outcome(
     }
 }
 
+fn detach_start_args<'call>(
+    env: &CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> Result<Vec<PinnedDevSlab>, ReentrantStartErr> {
+    let vm_table_id = env.resources.table_id() as u64;
+    let mut slabs = Vec::with_capacity(args.len());
+    for &arg in args {
+        let raw = arg.raw();
+        if !raw.is_direct_ptr() && raw.tag() != TAG_OVERFLOW {
+            slabs.push(PinnedDevSlab::immediate(raw, vm_table_id));
+        } else {
+            let slab = DetachedTermSlab::from_heap(&env.ctx.heap, raw)
+                .map_err(|_| ReentrantStartErr::Fast(BifErr::SystemLimit))?;
+            let det =
+                slab_to_detached_term(&slab).ok_or(ReentrantStartErr::Fast(BifErr::SystemLimit))?;
+            let pinned = PinnedDevSlab::try_from_detached(det, vm_table_id, false)
+                .map_err(|_| ReentrantStartErr::Fast(BifErr::SystemLimit))?;
+            slabs.push(pinned);
+        }
+    }
+    Ok(slabs)
+}
+
 /// Canonical host `ReentrantStartFn` wired into every dev-reloaded reentrant `CoreBifRegistration`.
 pub(crate) fn host_dev_reentrant_start<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -2483,22 +2559,14 @@ pub(crate) fn host_dev_reentrant_start<'ctx, 'call, 'vm>(
 ) -> Result<PreparedReentrantBox, ReentrantStartErr> {
     let record =
         get_dev_reentrant_gen(dev_entry_id).ok_or(ReentrantStartErr::Fast(BifErr::BadArg))?;
-    let vm_table_id = env.resources.table_id() as u64;
-    let mut arg_slabs = Vec::with_capacity(args.len());
-    for &arg in args {
-        let raw = arg.raw();
-        if !raw.is_direct_ptr() && raw.tag() != TAG_OVERFLOW {
-            arg_slabs.push(PinnedDevSlab::immediate(raw, vm_table_id));
-        } else {
-            let slab = DetachedTermSlab::from_heap(&env.ctx.heap, raw)
-                .map_err(|_| ReentrantStartErr::Fast(BifErr::SystemLimit))?;
-            let det =
-                slab_to_detached_term(&slab).ok_or(ReentrantStartErr::Fast(BifErr::SystemLimit))?;
-            let pinned = PinnedDevSlab::try_from_detached(det, vm_table_id, false)
-                .map_err(|_| ReentrantStartErr::Fast(BifErr::SystemLimit))?;
-            arg_slabs.push(pinned);
+    let raw_args: Vec<RawWord>;
+    let start_args = match record.start_mode {
+        DevStartMode::DetachedSlabs => HostStartArgs::Slabs(detach_start_args(env, args)?),
+        DevStartMode::ScopedTurn => {
+            raw_args = args.iter().map(|arg| arg.raw()).collect();
+            HostStartArgs::Turn(HostTurnView::new(env, &raw_args))
         }
-    }
+    };
     if dreamvm_core_heap::quota::is_current_isolate_terminated() {
         return Err(ReentrantStartErr::Fast(BifErr::SystemLimit));
     }
@@ -2516,12 +2584,13 @@ pub(crate) fn host_dev_reentrant_start<'ctx, 'call, 'vm>(
             resources: env.resources,
         },
     };
-    let HostInvokeOut::Start(mut out) =
-        ffi::invoke_host(&mut ops_ctx, HostInvoke::Start(record.start_fn, &arg_slabs))
-    else {
+    let HostInvokeOut::Start(mut out) = ffi::invoke_host(
+        &mut ops_ctx,
+        HostInvoke::Start(record.start_fn, &start_args),
+    ) else {
         return Err(ReentrantStartErr::Fast(BifErr::BadArg));
     };
-    drop(arg_slabs);
+    drop(start_args);
 
     match DevStatus::from_u32(out.status) {
         Some(DevStatus::Ok) if !out.state.is_null() => {
@@ -3863,8 +3932,24 @@ pub trait DevLeafThreadEntry: 'static {
     fn start(dec: &DevLeafArgDecoder<'_>) -> Result<DevLeafThreadFn, ReentrantStartErr>;
 }
 
+/// Entry trait for a dev-reloaded async BIF that projects its arguments from
+/// the caller's heap in place ([`DevStartMode::ScopedTurn`]).
+#[doc(hidden)]
+pub trait DevScopedAsyncEntry: 'static {
+    /// Expected BEAM argument count.
+    const ARITY: usize;
+    /// Projects owned values out of the caller's heap and returns the boxed
+    /// future factory, which cannot borrow from `dec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReentrantStartErr`] when projection fails.
+    fn start(dec: &DevScopedArgDecoder<'_>) -> Result<DevLeafAsyncFactory, ReentrantStartErr>;
+}
+
 pub(super) trait SealedLeafStart: 'static {
     const ARITY: usize;
+    const MODE: DevStartMode = DevStartMode::DetachedSlabs;
     fn start_and_insert(
         dec: &DevLeafArgDecoder<'_>,
         meta: DevLeafMeta,
@@ -3881,17 +3966,45 @@ impl<E: DevLeafAsyncEntry> SealedLeafStart for AsyncAdapter<E> {
         owner: Option<CoreResourceOwner>,
     ) -> Result<usize, Result<ReentrantStartErr, DevStatus>> {
         let factory = E::start(dec).map_err(Ok)?;
-        ASYNC_STATES
-            .try_insert(DevLeafAsyncState {
-                stage: AsyncLeafStage::Unstarted {
-                    factory,
-                    meta,
-                    owner,
-                },
-                slot: Arc::new(Mutex::new(DevLeafAsyncSlot::default())),
-            })
-            .map_err(Err)
+        insert_async_state(factory, meta, owner)
     }
+}
+
+struct ScopedAsyncAdapter<E>(core::marker::PhantomData<fn() -> E>);
+impl<E: DevScopedAsyncEntry> SealedLeafStart for ScopedAsyncAdapter<E> {
+    const ARITY: usize = E::ARITY;
+    const MODE: DevStartMode = DevStartMode::ScopedTurn;
+    fn start_and_insert(
+        dec: &DevLeafArgDecoder<'_>,
+        meta: DevLeafMeta,
+        owner: Option<CoreResourceOwner>,
+    ) -> Result<usize, Result<ReentrantStartErr, DevStatus>> {
+        let turn = dec.turn.ok_or(Err(DevStatus::AbiError))?;
+        let scoped = DevScopedArgDecoder {
+            turn,
+            atoms: dec.atoms,
+            caller_pid: meta.pid(),
+        };
+        let factory = E::start(&scoped).map_err(Ok)?;
+        insert_async_state(factory, meta, owner)
+    }
+}
+
+fn insert_async_state(
+    factory: DevLeafAsyncFactory,
+    meta: DevLeafMeta,
+    owner: Option<CoreResourceOwner>,
+) -> Result<usize, Result<ReentrantStartErr, DevStatus>> {
+    ASYNC_STATES
+        .try_insert(DevLeafAsyncState {
+            stage: AsyncLeafStage::Unstarted {
+                factory,
+                meta,
+                owner,
+            },
+            slot: Arc::new(Mutex::new(DevLeafAsyncSlot::default())),
+        })
+        .map_err(Err)
 }
 
 #[cfg(feature = "fiber")]
@@ -3946,7 +4059,8 @@ fn build_reg(
         base_cost: meta.base_cost,
         schedule: schedule as u8,
         is_public: meta.is_public,
-        _pad: [0u8; 2],
+        start_mode: DevStartMode::DetachedSlabs as u8,
+        _pad: [0],
         error_info_module: meta
             .error_info_module
             .map_or_else(DevStaticStr::empty, DevStaticStr::from_static),
@@ -3969,6 +4083,24 @@ pub fn make_async_reg<E: DevLeafAsyncEntry>(meta: DevLeafBifMeta) -> DevReentran
         ffi::leaf_resume::<LEAF_KIND_ASYNC>,
         leaf_drop_async_cb,
     )
+}
+
+/// Builds a [`DevReentrantBifRegistration`] for a [`DevScopedAsyncEntry`] (safe for `#![forbid(unsafe_code)]` crates).
+#[doc(hidden)]
+#[must_use]
+pub fn make_scoped_async_reg<E: DevScopedAsyncEntry>(
+    meta: DevLeafBifMeta,
+) -> DevReentrantBifRegistration {
+    DevReentrantBifRegistration {
+        start_mode: DevStartMode::ScopedTurn as u8,
+        ..build_reg(
+            meta,
+            ReentrantBifSchedule::Async,
+            ffi::leaf_start::<ScopedAsyncAdapter<E>>,
+            ffi::leaf_resume::<LEAF_KIND_ASYNC>,
+            leaf_drop_async_cb,
+        )
+    }
 }
 
 /// Builds a [`DevReentrantBifRegistration`] for a `schedule = "fiber"` reentrant BIF (safe for `#![forbid(unsafe_code)]` crates).
@@ -4162,6 +4294,60 @@ fn decode_resume_in(
     }
 }
 
+/// Borrowed `(spaces, overflow, bins, args)` rebuilt from a [`DevTurnView`].
+#[derive(Clone, Copy)]
+pub(super) struct TurnParts<'a>(
+    pub(super) [&'a [RawWord]; 4],
+    pub(super) &'a [RawWord],
+    pub(super) &'a OffHeapBinTable,
+    pub(super) &'a [RawWord],
+);
+
+/// Caller-heap view lent to [`DevScopedArgDecoder::with_turn_args`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ScopedTurnArgs<'call> {
+    /// Young, old, literal, and detached spaces, indexed by `SpaceId`.
+    pub spaces: [&'call [RawWord]; 4],
+    /// Words spilled past the young generation during this turn.
+    pub overflow: &'call [RawWord],
+    /// The caller's off-heap binary table.
+    pub bins: &'call OffHeapBinTable,
+    /// The VM's atom table.
+    pub atoms: &'call AtomTable,
+    /// Raw argument words.
+    pub args: &'call [RawWord],
+}
+
+/// Lends a [`DevStartMode::ScopedTurn`] start its caller's heap.
+#[doc(hidden)]
+pub struct DevScopedArgDecoder<'a> {
+    turn: TurnParts<'a>,
+    atoms: &'a AtomTable,
+    caller_pid: Pid,
+}
+
+impl DevScopedArgDecoder<'_> {
+    /// Runs `f` over the caller's heap. `R` cannot name `'call`, so every
+    /// borrow of the heap ends before the leaf can poll or re-enter BEAM.
+    pub fn with_turn_args<R>(&self, f: impl for<'call> FnOnce(ScopedTurnArgs<'call>) -> R) -> R {
+        let TurnParts(spaces, overflow, bins, args) = self.turn;
+        f(ScopedTurnArgs {
+            spaces,
+            overflow,
+            bins,
+            atoms: self.atoms,
+            args,
+        })
+    }
+
+    /// The calling BEAM process.
+    #[must_use]
+    pub fn caller_pid(&self) -> &Pid {
+        &self.caller_pid
+    }
+}
+
 /// One-shot call-scoped argument decoder passed to macro-generated `dev_reload` leaf starts.
 #[doc(hidden)]
 pub struct DevLeafArgDecoder<'a> {
@@ -4170,6 +4356,7 @@ pub struct DevLeafArgDecoder<'a> {
     nodes: Option<&'a NodeIdentityTable>,
     resources: &'a SharedColdResourceTable,
     local: Option<(Atom, u32)>,
+    turn: Option<TurnParts<'a>>,
 }
 
 impl DevLeafArgDecoder<'_> {
@@ -4224,10 +4411,15 @@ pub fn dev_leaf_lower_outcome(
 pub(super) fn leaf_start_safe<E: SealedLeafStart>(
     ops: &DevHostOps,
     arg_views: &[ffi::TrustedView<true>],
+    turn: Option<TurnParts<'_>>,
 ) -> DevStartOut {
     c_guard(
         || {
-            if arg_views.len() != E::ARITY {
+            let arg_count = match E::MODE {
+                DevStartMode::DetachedSlabs => arg_views.len(),
+                DevStartMode::ScopedTurn => turn.map_or(0, |TurnParts(.., args)| args.len()),
+            };
+            if arg_count != E::ARITY {
                 return start_err(DevStatus::BadArg, BifErr::BadArg as u8);
             }
             let Some(out) = ffi::with_active_ops(|active| {
@@ -4255,6 +4447,7 @@ pub(super) fn leaf_start_safe<E: SealedLeafStart>(
                     nodes,
                     resources,
                     local,
+                    turn,
                 };
                 match E::start_and_insert(&decoder, meta, owner) {
                     Ok(tok) => DevStartOut {

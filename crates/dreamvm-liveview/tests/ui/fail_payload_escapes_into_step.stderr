@@ -1,0 +1,123 @@
+error[E0277]: `Cell<usize>` cannot be shared between threads safely
+  --> tests/ui/fail_payload_escapes_into_step.rs:25:27
+   |
+25 |           Ok(ctx.async_step(move |ctx| {
+   |  ________________----------_^
+   | |                |
+   | |                required by a bound introduced by this call
+26 | |             Box::pin(async move {
+27 | |                 ctx.sleep(Duration::ZERO).await?;
+28 | |                 let title = params.get::<String>("title")?;
+29 | |                 Ok(ViewReady::new(Page { title }))
+30 | |             })
+31 | |         }))
+   | |_________^ `Cell<usize>` cannot be shared between threads safely
+   |
+   = help: within `ProjectionBudget`, the trait `Sync` is not implemented for `Cell<usize>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
+note: required because it appears within the type `ProjectionBudget`
+  --> src/budget.rs
+   |
+   | pub struct ProjectionBudget {
+   |            ^^^^^^^^^^^^^^^^
+   = note: required for `&ProjectionBudget` to implement `Send`
+note: required because it appears within the type `dreamvm_liveview::Payload<'_>`
+  --> src/lib.rs
+   |
+   | pub struct Payload<'call> {
+   |            ^^^^^^^
+note: required because `params` is used within this closure
+  --> tests/ui/fail_payload_escapes_into_step.rs:28:29
+   |
+28 |                 let title = params.get::<String>("title")?;
+   |                             ^^^^^^
+note: required by a bound in `dreamvm_liveview::MountCtx::<'_>::async_step`
+  --> src/view.rs
+   |
+   | impl MountCtx<'_> {
+...
+   |     pub fn async_step<A, F>(&self, step: F) -> ViewStep<A>
+...
+   |             > + Send
+   |                 ^^^^ required by this bound in `MountCtx::<'_>::async_step`
+
+error[E0277]: `Cell<bool>` cannot be shared between threads safely
+  --> tests/ui/fail_payload_escapes_into_step.rs:25:27
+   |
+25 |           Ok(ctx.async_step(move |ctx| {
+   |  ________________----------_^
+   | |                |
+   | |                required by a bound introduced by this call
+26 | |             Box::pin(async move {
+27 | |                 ctx.sleep(Duration::ZERO).await?;
+28 | |                 let title = params.get::<String>("title")?;
+29 | |                 Ok(ViewReady::new(Page { title }))
+30 | |             })
+31 | |         }))
+   | |_________^ `Cell<bool>` cannot be shared between threads safely
+   |
+   = help: within `ProjectionBudget`, the trait `Sync` is not implemented for `Cell<bool>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicBool` instead
+note: required because it appears within the type `ProjectionBudget`
+  --> src/budget.rs
+   |
+   | pub struct ProjectionBudget {
+   |            ^^^^^^^^^^^^^^^^
+   = note: required for `&ProjectionBudget` to implement `Send`
+note: required because it appears within the type `dreamvm_liveview::Payload<'_>`
+  --> src/lib.rs
+   |
+   | pub struct Payload<'call> {
+   |            ^^^^^^^
+note: required because `params` is used within this closure
+  --> tests/ui/fail_payload_escapes_into_step.rs:28:29
+   |
+28 |                 let title = params.get::<String>("title")?;
+   |                             ^^^^^^
+note: required by a bound in `dreamvm_liveview::MountCtx::<'_>::async_step`
+  --> src/view.rs
+   |
+   | impl MountCtx<'_> {
+...
+   |     pub fn async_step<A, F>(&self, step: F) -> ViewStep<A>
+...
+   |             > + Send
+   |                 ^^^^ required by this bound in `MountCtx::<'_>::async_step`
+
+error: future cannot be sent between threads safely
+  --> tests/ui/fail_payload_escapes_into_step.rs:26:13
+   |
+26 | /             Box::pin(async move {
+27 | |                 ctx.sleep(Duration::ZERO).await?;
+28 | |                 let title = params.get::<String>("title")?;
+29 | |                 Ok(ViewReady::new(Page { title }))
+30 | |             })
+   | |______________^ future created by async block is not `Send`
+   |
+   = help: within `ProjectionBudget`, the trait `Sync` is not implemented for `Cell<usize>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicUsize` instead
+note: captured value is not `Send`
+  --> tests/ui/fail_payload_escapes_into_step.rs:28:29
+   |
+28 |                 let title = params.get::<String>("title")?;
+   |                             ^^^^^^ has type `dreamvm_liveview::Payload<'_>` which is not `Send`
+   = note: required for the cast from `Pin<Box<{async block@$DIR/tests/ui/fail_payload_escapes_into_step.rs:26:22: 26:32}>>` to `Pin<Box<dyn Future<Output = Result<dreamvm_liveview::ViewReady<support::Page>, dreamvm_liveview::LiveViewError>> + Send>>`
+
+error: future cannot be sent between threads safely
+  --> tests/ui/fail_payload_escapes_into_step.rs:26:13
+   |
+26 | /             Box::pin(async move {
+27 | |                 ctx.sleep(Duration::ZERO).await?;
+28 | |                 let title = params.get::<String>("title")?;
+29 | |                 Ok(ViewReady::new(Page { title }))
+30 | |             })
+   | |______________^ future created by async block is not `Send`
+   |
+   = help: within `ProjectionBudget`, the trait `Sync` is not implemented for `Cell<bool>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicBool` instead
+note: captured value is not `Send`
+  --> tests/ui/fail_payload_escapes_into_step.rs:28:29
+   |
+28 |                 let title = params.get::<String>("title")?;
+   |                             ^^^^^^ has type `dreamvm_liveview::Payload<'_>` which is not `Send`
+   = note: required for the cast from `Pin<Box<{async block@$DIR/tests/ui/fail_payload_escapes_into_step.rs:26:22: 26:32}>>` to `Pin<Box<dyn Future<Output = Result<dreamvm_liveview::ViewReady<support::Page>, dreamvm_liveview::LiveViewError>> + Send>>`
