@@ -27,16 +27,24 @@ impl CookieHome {
         Self { home, xdg_config }
     }
 
+    /// The cookie file's content, under the rules `auth` applies to it.
+    fn read(&self) -> Result<erly_epmd::cookie::Cookie, erly_epmd::cookie::CookieError> {
+        erly_epmd::cookie::read_default_with(self.home.as_deref(), self.xdg_config.as_deref())
+    }
+
     /// Whether a missing cookie file selects the empty cookie, and it is missing.
     pub(super) fn uses_empty_cookie(&self, mode: CookieMode) -> bool {
         mode == CookieMode::WarnIfMissing
-            && matches!(
-                erly_epmd::cookie::read_default_with(
-                    self.home.as_deref(),
-                    self.xdg_config.as_deref()
-                ),
-                Err(erly_epmd::cookie::CookieError::NotFound)
-            )
+            && matches!(self.read(), Err(erly_epmd::cookie::CookieError::NotFound))
+    }
+
+    /// Whether other users can access the cookie file, which `auth` refuses.
+    #[cfg(feature = "distribution")]
+    pub(super) fn is_shared(&self) -> bool {
+        matches!(
+            self.read(),
+            Err(erly_epmd::cookie::CookieError::BadPermissions { .. })
+        )
     }
 }
 
@@ -259,10 +267,7 @@ pub(super) fn resolve_configured_cookie(
 ) -> Result<String, DaemonError> {
     let cookie = match config.cookie.clone() {
         Some(explicit) => explicit,
-        None => match erly_epmd::cookie::read_default_with(
-            home.home.as_deref(),
-            home.xdg_config.as_deref(),
-        ) {
+        None => match home.read() {
             Ok(cookie) => {
                 // The search may have taken the home path or the XDG path,
                 // so the note names no path.

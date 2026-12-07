@@ -338,7 +338,6 @@ pub fn flag_operands_are_text(flag: &str) -> bool {
         "-emu_flavor",
         "-proto_dist",
         "-dist_listen",
-        "-root",
         "-elixir_root",
     ];
     flag.starts_with('+') || TEXT_FLAGS.contains(&flag)

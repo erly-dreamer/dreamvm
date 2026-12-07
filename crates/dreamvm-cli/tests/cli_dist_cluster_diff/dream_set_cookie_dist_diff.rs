@@ -388,6 +388,73 @@ fn flag_shaped_and_home_cookies_agree_between_auth_and_the_wire() {
     }
 }
 
+/// `auth` and the wire hold one cookie after the cookie file changes and `auth`
+/// restarts. A private file is read again, as in OTP. `auth` refuses a file that
+/// other users can read, so it keeps the value the host accepted with a warning.
+#[test]
+fn a_changed_cookie_file_never_splits_auth_from_the_wire() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let otp_root = support::otp_root().expect("pinned OTP distribution support");
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private changed-file EPMD");
+    let cookie = "peer_cookie";
+    let peer = format!("changed_cookie_peer_{}", std::process::id());
+    let _peer = PeerGuard::start(&otp_root, epmd_port, &peer, cookie).expect("start peer");
+    for (file_mode, cookie_mode, at_boot, replacement) in [
+        (0o600, "auto-mint", "other", cookie),
+        (0o644, "auto-mint", cookie, "other"),
+        (0o644, "warn-if-missing", cookie, "other"),
+    ] {
+        let home = support::tempdir("changed-cookie-home");
+        write_home_cookie(&home, at_boot);
+        let file = home.join(".erlang.cookie");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(file_mode))
+            .expect("set cookie file mode");
+        let expression = format!(
+            "Boot=erlang:get_cookie(), ok=file:write_file(\"{}\", \"{replacement}\"), \
+             ok=supervisor:terminate_child(net_sup,auth), \
+             {{ok,_}}=supervisor:restart_child(net_sup,auth), \
+             [_,Host]=string:split(atom_to_list(node()),\"@\"), \
+             io:format(\"CK=~p~n\",[{{Boot,erlang:get_cookie(), \
+                                      net_adm:ping(list_to_atom(\"{peer}@\" ++ Host))}}]), halt().",
+            file.display()
+        );
+        let mut command = Command::new(support::dream_bin());
+        for variable in [
+            "DREAMVM_COOKIE",
+            "ERL_COOKIE",
+            "RELEASE_COOKIE",
+            "ERL_OTP29_FLAGS",
+            "ERL_FLAGS",
+            "ERL_AFLAGS",
+            "ERL_ZFLAGS",
+        ] {
+            command.env_remove(variable);
+        }
+        let name = format!("changed_cookie_{}", std::process::id());
+        let output = support::output_bounded(
+            command
+                .args(["erl", "+S", "2:2", "-noshell", "-sname", &name, "-home"])
+                .arg(home.as_os_str())
+                .args(["-eval", &expression])
+                .env("DREAMVM_COOKIE_MODE", cookie_mode)
+                .env("ERL_EPMD_PORT", epmd_port.to_string())
+                .env("DREAMVM_OTP_ROOT", &otp_root)
+                .current_dir(&home),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            ck_lines(&String::from_utf8_lossy(&output.stdout)),
+            [format!("{{{at_boot},{cookie},pong}}")],
+            "{file_mode:o} {cookie_mode}: {:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// The constant OTP peer: an idle `erl -sname` node holding the private cookie
 /// the nodes under test have to reach by reconfiguring themselves.
 struct PeerGuard {

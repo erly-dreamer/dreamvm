@@ -70,8 +70,14 @@ fn compile_probe(otp_root: &Path, directory: &Path) {
     let source = directory.join("launch_probe.erl");
     std::fs::write(
         &source,
-        "-module(launch_probe).\n-export([main/1]).\n\
-         main(Args) -> io:format(\"OUT=~w~n\", [Args]), halt().\n",
+        "-module(launch_probe).\n-export([main/1, '--'/1, '\\\\--'/1]).\n\
+         main(Args) -> report(main, Args).\n\
+         '--'(Args) -> report(plain, Args).\n\
+         '\\\\--'(Args) -> report(escaped, Args).\n\
+         report(Function, Args) ->\n\
+             {current_stacktrace, Stack} = process_info(self(), current_stacktrace),\n\
+             Cached = lists:any(fun(Frame) -> element(2, Frame) =:= run_cached_erl end, Stack),\n\
+             io:format(\"CACHED=~w~nOUT=~w~n\", [Cached, {Function, Args}]), halt().\n",
     )
     .expect("write probe source");
     let compiled = run(Command::new(support::tool_bin(otp_root, "erlc"))
@@ -116,6 +122,27 @@ fn arguments_that_are_not_utf8_reach_the_guest_byte_for_byte() {
         line.contains("{ok,yes}") && line.contains("[118,254]") && line.ends_with("[[120,255]]}"),
         "{line}"
     );
+
+    // So does the OTP root, from `-root` and from `DREAMVM_OTP_ROOT`.
+    let root = raw.join("otp");
+    std::os::unix::fs::symlink(&otp_root, &root).expect("link the OTP root");
+    let root_expression = "{ok,[[Root]]}=init:get_argument(root), Root=code:root_dir(), \
+                      true=lists:prefix(Root, code:lib_dir(stdlib)), \
+                      io:format(\"OUT=~w~n\", [Root]), halt().";
+    let expected = format!("{:?}", root.as_os_str().as_bytes()).replace(", ", ",");
+    for option in ["-root", "DREAMVM_OTP_ROOT"] {
+        let [_, mut dream] = launchers(&otp_root);
+        if option == "-root" {
+            dream.env_remove("DREAMVM_OTP_ROOT").arg(option).arg(&root);
+        } else {
+            dream.env(option, &root);
+        }
+        let output = run(dream
+            .args(["-noshell", "-eval", root_expression])
+            .env("LC_ALL", "C"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(result_line(option, &stdout, &text(&output)), expected);
+    }
 
     // The daemon's own options carry the same bytes.
     let vm_args = raw.join("vm.args");
@@ -202,20 +229,42 @@ fn vm_args_option_and_args_file_are_the_same_flag_source() {
     }
 }
 
+/// The snapshots under a private `XDG_CACHE_HOME`, with their write times.
+fn boot_snapshots(cache: &Path) -> Vec<(OsString, std::time::SystemTime)> {
+    let Ok(users) = std::fs::read_dir(cache.join("dreamvm/boot-cache")) else {
+        return Vec::new();
+    };
+    users
+        .flat_map(|user| std::fs::read_dir(user.expect("cache entry").path()).expect("user cache"))
+        .map(|snapshot| {
+            let snapshot = snapshot.expect("snapshot entry");
+            let written = snapshot.metadata().and_then(|meta| meta.modified());
+            (snapshot.file_name(), written.expect("snapshot write time"))
+        })
+        .collect()
+}
+
 #[test]
 fn terminal_s_passes_both_separator_spellings_as_otp_does() {
     let otp_root = support::otp_root().expect("pinned OTP");
     let directory = support::tempdir("terminal-s-separators");
     compile_probe(&otp_root, &directory);
     let tail = ["-S", "launch_probe", "main", "a", "--", "\\--", "b"];
-
-    let outputs = launchers(&otp_root)
-        .map(|mut launcher| run(launcher.arg("-pa").arg(&directory).args(tail)));
-    assert_eq!(
-        same_line("-S", &outputs),
-        "[[97],[45,45],[45,45],[98]]",
-        "OTP gives the program `--` for both spellings"
-    );
+    let tails = [
+        (&tail[..], "{main,[[97],[45,45],[45,45],[98]]}"),
+        // In the function's place, both spellings name `'\\--'`.
+        (
+            &["-S", "launch_probe", "--", "--", "a"],
+            "{escaped,[[45,45],[97]]}",
+        ),
+        (&["-S", "launch_probe", "\\--"], "{escaped,[]}"),
+    ];
+    // The probe loads from the working directory: a `-pa` would bypass the boot cache.
+    for (tail, expected) in tails {
+        let outputs = launchers(&otp_root)
+            .map(|mut launcher| run(launcher.arg("-noshell").args(tail).current_dir(&directory)));
+        assert_eq!(same_line("-S", &outputs), expected, "{tail:?}");
+    }
 
     // After an earlier source's `-extra`, OTP takes `-S` and its tail as plain arguments.
     let expression = "io:format(\"OUT=~p~n\", [init:get_plain_arguments()]), halt().";
@@ -227,15 +276,20 @@ fn terminal_s_passes_both_separator_spellings_as_otp_does() {
     });
     let plain = same_line("-extra before -S", &outputs);
 
-    // The embedded OTP boots from its snapshot the second time.
+    // The embedded OTP boots from the snapshot that the cold boot stores.
     let cache = directory.join("cache");
+    let mut stored = Vec::new();
     for boot in ["cold", "cached", "uncached"] {
         let dream = |extra: &str| {
             let [_, mut dream] = launchers(&otp_root);
             dream
                 .env_remove("DREAMVM_OTP_ROOT")
+                .env_remove("DREAMVM_BOOT_CACHE_DIR")
                 .env("XDG_CACHE_HOME", &cache)
-                .env("ERL_AFLAGS", extra);
+                // A `.erlang` in the home directory would bypass the cache.
+                .env("HOME", &*directory)
+                .env("ERL_AFLAGS", extra)
+                .current_dir(&directory);
             if boot == "uncached" {
                 dream.env("DREAMVM_NO_BOOT_CACHE", "1");
             } else {
@@ -249,13 +303,22 @@ fn terminal_s_passes_both_separator_spellings_as_otp_does() {
         let stdout = String::from_utf8_lossy(&after_extra.stdout);
         assert_eq!(stdout.trim(), format!("OUT={plain}"), "{boot}");
 
-        let mut started = dream("");
-        let started = run(started.arg("-pa").arg(&directory).args(tail));
-        assert_eq!(
-            String::from_utf8_lossy(&started.stdout).lines().last(),
-            Some("OUT=[[97],[45,45],[45,45],[98]]"),
-            "{boot}"
-        );
+        for (tail, expected) in tails {
+            let started = run(dream("").arg("-noshell").args(tail));
+            assert_eq!(
+                String::from_utf8_lossy(&started.stdout).trim(),
+                format!("CACHED={}\nOUT={expected}", boot != "uncached"),
+                "{boot} {tail:?}: {}",
+                text(&started)
+            );
+        }
+        let snapshots = boot_snapshots(&cache);
+        assert_eq!(snapshots.len(), 1, "{boot}");
+        if boot == "cold" {
+            stored = snapshots;
+        } else {
+            assert_eq!(snapshots, stored, "{boot}: the snapshot was replaced");
+        }
     }
 }
 

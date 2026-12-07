@@ -132,7 +132,7 @@ fn lossy(text: &OsStr) -> String {
 /// A `-S` argument as `erlexec` passes it to `init`, which reads a bare `--` as
 /// the end of a flag source. `init` turns `\--` into `--`, so like OTP the
 /// program sees `--` for both spellings.
-fn escaped(argument: &OsStr) -> OsString {
+pub(super) fn escaped(argument: &OsStr) -> OsString {
     if argument == "--" {
         "\\--".into()
     } else {

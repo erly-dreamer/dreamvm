@@ -206,7 +206,7 @@ fn run_core_node_inner(
         ),
     ));
 
-    let (code_path, otp_root_str, elixir_present) = build_core_daemon_code_path(
+    let (code_path, otp_root, elixir_present) = build_core_daemon_code_path(
         &args,
         &config,
         release_layout.is_some(),
@@ -241,16 +241,18 @@ fn run_core_node_inner(
     let jit_startup_grace = launch_state
         .elixir_cli_startup
         .then(|| Arc::new(AtomicBool::new(true)));
-    let bindir = boot_bindir(Path::new(&otp_root_str), &bundle);
+    let bindir = boot_bindir(&otp_root, &bundle);
     let mut guest = assemble_guest_args(
         &args,
-        &otp_root_str,
+        &otp_root,
         &bindir,
         release_layout.as_ref(),
         daemon && !args.shell,
         &default_progname,
     )?;
     let cookie_home = CookieHome::of_guest(&guest, &environment);
+    #[cfg(feature = "distribution")]
+    let config = with_policy_cookie(config, &cookie_home)?;
     select_guest_cookie(&mut guest.flags, &config, &cookie_home);
     select_guest_node(&mut guest, &args, selected_node.as_deref(), &config)?;
 
@@ -610,7 +612,7 @@ fn run_core_node_inner(
         prewarm_boot_and_elixir_modules(
             &vm,
             &code_path,
-            &otp_root_str,
+            &otp_root,
             &guest,
             launch_state.elixir_cli_startup
                 && args.vm_args.is_none()
@@ -797,7 +799,7 @@ fn build_core_daemon_code_path(
     has_release_layout: bool,
     bundle: &RuntimeBundle,
     env_tuples: &[EnvTuple],
-) -> Result<(CodePath, String, bool), DaemonError> {
+) -> Result<(CodePath, PathBuf, bool), DaemonError> {
     let launch = args.launch_flags()?;
     let dirs = vm_args_code_dirs(&launch.flags);
     let sources = CodePathSources {
@@ -822,13 +824,7 @@ fn build_core_daemon_code_path(
             .is_some()
         || bundle.has_otp();
 
-    let explicit_root_storage = extract_root_from_args(args)?;
-    let explicit_root = args.otp_root.as_deref().or_else(|| {
-        explicit_root_storage
-            .as_deref()
-            .filter(|r| Path::new(r).join("bin").is_dir() || Path::new(r).join("lib").is_dir())
-    });
-    let configured_otp_source = explicit_root.is_some()
+    let configured_otp_source = explicit_otp_root(args)?.is_some()
         || std::env::var_os("DREAMVM_OTP_ROOT").is_some_and(|v| !v.is_empty())
         || config.toolchain_otp_root.is_some()
         || bundle.has_otp();
@@ -864,12 +860,13 @@ fn build_core_daemon_code_path(
     };
 
     let mut embedded_otp = None;
-    let mut otp_root_str = EMBEDDED_OTP_ROOT.to_owned();
+    let mut otp_root = PathBuf::from(EMBEDDED_OTP_ROOT);
     if let Some(source) = otp_source {
         let ebins = match source {
             OtpSource::OnDisk(root) => {
-                otp_root_str = root.to_string_lossy().into_owned();
-                otp_lib_ebins_on_disk(&root).unwrap_or_default()
+                let ebins = otp_lib_ebins_on_disk(&root).unwrap_or_default();
+                otp_root = root;
+                ebins
             }
             OtpSource::Embedded(embedded) => {
                 let e = embedded.lib_ebin_dirs();
@@ -919,7 +916,7 @@ fn build_core_daemon_code_path(
         "dreamvm daemon: code path = {} search-path entries (on-demand loading enabled)",
         path.get_path().len()
     );
-    Ok((path, otp_root_str, elixir_present))
+    Ok((path, otp_root, elixir_present))
 }
 
 /// Install the per-VM settings the emulator flags select, as `erl_init.c`
@@ -982,6 +979,26 @@ fn seed_vm_settings(
     }
 }
 
+/// Settle the cookie of a node named at boot where DREAM's cookie policy and
+/// `auth` disagree about the cookie file: `auth` refuses one that other users
+/// can access, and creates a missing one.
+///
+/// The one value read here then serves the host and, through
+/// [`select_guest_cookie`], the guest. Any other file stays `auth`'s to read,
+/// because OTP reads it again when `auth` restarts. Every handshake asks `auth`,
+/// so a file that changes after the host read it cannot split the two.
+#[cfg(feature = "distribution")]
+fn with_policy_cookie(config: VmConfig, home: &CookieHome) -> Result<VmConfig, DaemonError> {
+    let differs = config.node.is_some()
+        && config.cookie.is_none()
+        && (home.is_shared() || home.uses_empty_cookie(config.security.cookie_mode));
+    if !differs {
+        return Ok(config);
+    }
+    let cookie = Some(resolve_configured_cookie(&config, home)?);
+    Ok(VmConfig { cookie, ..config })
+}
+
 /// Give OTP's `auth` the cookie the host resolved.
 ///
 /// `auth:init_cookie/0` reads only the flags and the home cookie file. When the
@@ -1011,7 +1028,7 @@ fn select_guest_cookie(flags: &mut Vec<GuestFlag>, config: &VmConfig, home: &Coo
 ///
 /// Kernel starts distribution only from the `-name` / `-sname` flags
 /// (`erl_distribution:start_link/0`). When `selected` came from elsewhere
-/// (`--name`, `DREAMVM_NODE`, `dreamvm.toml`), its flag replaces them all, so
+/// (`--name`, `--sname`, `DREAMVM_NODE`, `dreamvm.toml`), its flag replaces them all, so
 /// `node()` is the name this VM listens under. `config` has it qualified.
 fn select_guest_node(
     guest: &mut GuestArgs,
@@ -1023,7 +1040,8 @@ fn select_guest_node(
         return Ok(());
     };
     let selected = selected.map(|name| (name, config.node_name_mode));
-    if launch_node(&args.launch_flags()?.flags) != selected {
+    let explicit = args.name.is_some() || args.sname.is_some();
+    if explicit || launch_node(&args.launch_flags()?.flags) != selected {
         guest
             .flags
             .retain(|(name, _)| !matches!(name.as_str(), "-name" | "-sname"));
@@ -1085,7 +1103,7 @@ fn add_boot_flags(
 /// The guest's boot arguments from the launch's flags and DREAM's own options.
 fn assemble_guest_args(
     args: &DaemonArgs,
-    otp_root: &str,
+    otp_root: &Path,
     bindir: &Path,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
     headless: bool,
@@ -1299,9 +1317,10 @@ pub(super) fn is_app_ebin(path: &Path, app: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('-'))
 }
 
-pub(super) fn extract_root_from_args(args: &DaemonArgs) -> Result<Option<String>, DaemonError> {
-    if let Some(root) = args.otp_root.as_deref() {
-        return Ok(Some(root.to_owned()));
+/// `--otp-root`, else the last `-root` when it names a runtime tree.
+fn explicit_otp_root(args: &DaemonArgs) -> Result<Option<PathBuf>, DaemonError> {
+    if args.otp_root.is_some() {
+        return Ok(args.otp_root.clone());
     }
     Ok(args
         .launch_flags()?
@@ -1310,7 +1329,8 @@ pub(super) fn extract_root_from_args(args: &DaemonArgs) -> Result<Option<String>
         .iter()
         .rev()
         .filter(|flag| flag.name == "-root")
-        .find_map(|flag| flag.text(0).map(str::to_owned)))
+        .find_map(|flag| flag.args.first().map(PathBuf::from))
+        .filter(|root| root.join("bin").is_dir() || root.join("lib").is_dir()))
 }
 
 pub(super) fn resolve_otp_source(
@@ -1318,22 +1338,16 @@ pub(super) fn resolve_otp_source(
     config_otp_root: Option<&Path>,
     bundle: &RuntimeBundle,
 ) -> Result<OtpSource, DaemonError> {
-    let explicit_storage = extract_root_from_args(args)?;
-    let explicit = args.otp_root.as_deref().or_else(|| {
-        explicit_storage
-            .as_deref()
-            .filter(|r| Path::new(r).join("bin").is_dir() || Path::new(r).join("lib").is_dir())
-    });
-    resolve_otp_source_opt(explicit, config_otp_root, bundle)
+    resolve_otp_source_opt(explicit_otp_root(args)?.as_deref(), config_otp_root, bundle)
 }
 
 pub(super) fn resolve_otp_source_opt(
-    otp_root: Option<&str>,
+    otp_root: Option<&Path>,
     config_otp_root: Option<&Path>,
     bundle: &RuntimeBundle,
 ) -> Result<OtpSource, DaemonError> {
-    if let Some(raw) = otp_root {
-        if raw == "auto" {
+    if let Some(p) = otp_root {
+        if p == Path::new("auto") {
             return discover_otp_root_auto()
                 .map(OtpSource::OnDisk)
                 .ok_or_else(|| {
@@ -1344,18 +1358,19 @@ pub(super) fn resolve_otp_source_opt(
                     )
                 });
         }
-        let p = PathBuf::from(raw);
         if !p.is_dir() {
             return Err(DaemonError::usage(format!(
-                "--otp-root {raw}: not a directory (and not the literal `auto`)"
+                "--otp-root {}: not a directory (and not the literal `auto`)",
+                p.display()
             )));
         }
-        if !dreamvm_host_runtime::toolchain_discovery::is_valid_otp_root(&p) {
+        if !dreamvm_host_runtime::toolchain_discovery::is_valid_otp_root(p) {
             return Err(DaemonError::usage(format!(
-                "--otp-root {raw}: not a valid OTP installation root (missing lib/kernel-*/ebin and lib/stdlib-*/ebin)"
+                "--otp-root {}: not a valid OTP installation root (missing lib/kernel-*/ebin and lib/stdlib-*/ebin)",
+                p.display()
             )));
         }
-        let abs = std::path::absolute(&p).unwrap_or(p);
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
         return Ok(OtpSource::OnDisk(abs));
     }
 
@@ -2104,7 +2119,7 @@ fn capture_standard_boot_snapshot(
     prewarm_boot_and_elixir_modules(
         &vm,
         &code_path,
-        EMBEDDED_OTP_ROOT,
+        Path::new(EMBEDDED_OTP_ROOT),
         capture_args,
         profile == boot_cache::BootCacheProfile::Elixir,
     );
@@ -2142,7 +2157,7 @@ fn capture_standard_boot_snapshot(
 fn prewarm_boot_and_elixir_modules(
     vm: &dreamvm_host_runtime::core_vm::VmIsolate,
     code_path: &dreamvm_core_code::CodePath,
-    otp_root_str: &str,
+    otp_root: &Path,
     guest: &GuestArgs,
     include_elixir_cohort: bool,
 ) {
@@ -2162,7 +2177,7 @@ fn prewarm_boot_and_elixir_modules(
             "releases/{}/no_dot_erlang.script",
             dreamvm_core_code::SUPPORTED_OTP_RELEASE
         );
-        let script_path = Path::new(otp_root_str).join(script_rel);
+        let script_path = otp_root.join(script_rel);
         let script_cow = code_path
             .read_loader_virtual_file_cow(&script_path)
             .or_else(|| {
@@ -2518,6 +2533,47 @@ mod tests {
                 "-setcookie old -setcookie peer@h theirs -setcookie -nocookie -noshell"
             );
         }
+    }
+
+    /// The file changes after the host read it.
+    #[cfg(all(unix, feature = "distribution"))]
+    #[test]
+    fn a_cookie_file_auth_refuses_is_read_once_for_host_and_guest() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".erlang.cookie");
+        std::fs::write(&file, "-first").unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mut guest = GuestArgs {
+            flags: vec![guest_flag("-home", [home.path()])],
+            ..GuestArgs::default()
+        };
+        let environment = dreamvm_resources::env_store::EnvStore::default();
+        let cookie_home = CookieHome::of_guest(&guest, &environment);
+        let named = VmConfig {
+            node: Some("n@h".to_owned()),
+            ..VmConfig::default()
+        };
+
+        // `auth` reads a private file itself, and an unnamed VM needs no cookie yet.
+        set_mode(0o600);
+        let private = with_policy_cookie(named.clone(), &cookie_home).unwrap();
+        assert_eq!(private.cookie, None);
+        set_mode(0o644);
+        let unnamed = with_policy_cookie(VmConfig::default(), &cookie_home).unwrap();
+        assert_eq!(unnamed.cookie, None);
+
+        let config = with_policy_cookie(named, &cookie_home).unwrap();
+        std::fs::write(&file, "second").unwrap();
+        select_guest_cookie(&mut guest.flags, &config, &cookie_home);
+        assert!(guest.flags[0] == guest_flag("-setcookie", [InitArg::value("-first")]));
+        assert_eq!(
+            resolve_configured_cookie(&config, &cookie_home).unwrap(),
+            "-first"
+        );
     }
 
     #[test]

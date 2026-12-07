@@ -95,4 +95,7 @@ pub use sys_config::{
     describe_redacted_term, otp_config_path_os, parse_sys_config, render_sys_config,
     strip_otp_config_suffix, sys_config_allows_includes,
 };
-pub use vm_args::{VmArgs, VmArgsError, VmFlag, parse_vm_args, tokenize_erlexec_bytes};
+pub use vm_args::{
+    VmArgs, VmArgsError, VmFlag, flag_operands_are_public, is_sensitive_field, parse_vm_args,
+    tokenize_erlexec_bytes,
+};

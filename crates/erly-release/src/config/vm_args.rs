@@ -1,6 +1,7 @@
 //! `vm.args` parser and typed model.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 
 use thiserror::Error;
 
@@ -13,7 +14,11 @@ pub struct VmArgs {
 }
 
 /// One flag entry from a `vm.args` file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` output shows only arguments that cannot be secrets: those of
+/// `+` flags and [`flag_operands_are_public`] flags, and `-env` values under a
+/// name that is not [sensitive](is_sensitive_field).
+#[derive(Clone, PartialEq, Eq)]
 pub struct VmFlag {
     /// 1-based source line.
     pub line: u32,
@@ -31,6 +36,86 @@ impl VmFlag {
     pub fn text(&self, index: usize) -> Option<&str> {
         self.args.get(index)?.to_str()
     }
+}
+
+impl fmt::Debug for VmFlag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { line, name, args } = self;
+        let shown = if name == "-env" {
+            match args.first() {
+                Some(variable) if is_sensitive_field(&variable.to_string_lossy()) => 1,
+                _ => 2,
+            }
+        } else if name.starts_with('+') || flag_operands_are_public(name) {
+            // A line can hold a second flag, such as `-name n@h -setcookie secret`.
+            args.iter()
+                .position(|arg| arg.as_encoded_bytes().starts_with(b"-"))
+                .unwrap_or(args.len())
+        } else {
+            0
+        };
+        let args: Vec<&OsStr> = args
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                if index < shown {
+                    arg.as_os_str()
+                } else {
+                    OsStr::new("<redacted>")
+                }
+            })
+            .collect();
+        f.debug_struct("VmFlag")
+            .field("line", line)
+            .field("name", name)
+            .field("args", &args)
+            .finish()
+    }
+}
+
+/// Whether a setting, flag, or environment variable name identifies a secret.
+///
+/// Diagnostics and `Debug` output replace the value of a sensitive name with
+/// `<redacted>`. Matching ignores case, so `node.cookie`, `-setcookie`, and
+/// `RELEASE_COOKIE` all qualify.
+#[must_use]
+pub fn is_sensitive_field(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "cookie",
+        "password",
+        "secret",
+        "token",
+        "private_key",
+        "credential",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
+}
+
+/// Whether the operands of the `-` flag `name` are names or paths, which
+/// diagnostics may show. Those of any other `-` flag may hold a secret.
+#[must_use]
+pub fn flag_operands_are_public(name: &str) -> bool {
+    matches!(
+        name,
+        "-args_file"
+            | "-bindir"
+            | "-boot"
+            | "-boot_var"
+            | "-config"
+            | "-configfd"
+            | "-home"
+            | "-mode"
+            | "-name"
+            | "-pa"
+            | "-path"
+            | "-progname"
+            | "-pz"
+            | "-root"
+            | "-sname"
+            | "-start_epmd"
+    )
 }
 
 impl VmArgs {
@@ -347,6 +432,27 @@ mod tests {
         let shown = format!("{err} {err:?}");
         assert!(shown.contains("line 2"), "{shown}");
         assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    #[test]
+    fn debug_output_hides_arguments_that_may_be_secrets() {
+        let args = parse(
+            "-setcookie hunter2\n-setcookie peer@h -hunter2\n-env API_TOKEN hunter2\n\
+             -env MODE -visible-value hunter2\n-eval set_cookie(hunter2)\n\
+             -name visible@h -setcookie hunter2\n+P 4096 -setcookie hunter2\n",
+        )
+        .unwrap();
+        let shown = format!("{args:?} {args:#?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        for visible in [
+            "-setcookie",
+            "API_TOKEN",
+            "-visible-value",
+            "visible@h",
+            "4096",
+        ] {
+            assert!(shown.contains(visible), "{visible}: {shown}");
+        }
     }
 
     #[test]

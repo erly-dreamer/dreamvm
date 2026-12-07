@@ -32,11 +32,11 @@ below explicit CLI flags). See the
 | `vm.args` flag | Support | Default / range | `dreamvm.toml` equivalent | Notes |
 | --- | --- | --- | --- | --- |
 | `+P N` | HONORED | `1,048,576` (`1,024..=134,217,727`) | `[limits] max_processes` | Rounded up to power of two except at max; `+P legacy` / `+Plegacy` accepted as no-op; malformed values fail startup. |
-| `+Q N` | HONORED | `65,536` (`1,024..=134,217,727`) | `[limits] max_ports` (host/SDK config; `daemon` reads `+Q`) | Also ensure OS `ulimit -n` / `LimitNOFILE` is at least as large; `+Q legacy` accepted as no-op. |
+| `+Q N` | HONORED | `65,536` (`1,024..=134,217,727`) | `[limits] max_ports` | Also ensure OS `ulimit -n` / `LimitNOFILE` is at least as large; `+Q legacy` accepted as no-op. |
 | `+S N` / `+S N:M` | PARTIAL | Host CPUs (`1..=1,024`) | `[vm] schedulers` (total only) | Accepts `:M`, `N:`, `0`, and negative deltas; see [Scheduler topology](#scheduler-topology-s). |
-| `+t N` | HONORED | `1,048,576` (`8,192..=2,147,483,647`) | `[limits] max_atoms` (host/SDK config; `daemon` reads `+t`) | Fixed at startup; exhaustion raises catchable `error:system_limit` instead of aborting the VM. |
+| `+t N` | HONORED | `1,048,576` (`8,192..=2,147,483,647`) | `[limits] max_atoms` | Fixed at startup; exhaustion raises catchable `error:system_limit` instead of aborting the VM. |
 | `+e N` | HONORED | `65,536` (`1..=2,147,483,647`) | `[limits] max_ets_tables` | Maximum concurrent ETS tables. |
-| `+A N` | HONORED | `1` (or `ERL_THREAD_POOL_SIZE`, `1..=1,024`) | `[vm] async_threads` (host/SDK config; `daemon` reads `+A` / `ERL_THREAD_POOL_SIZE`) | Sets daemon async I/O Tokio worker count; out-of-range `+A` fails startup while env is clamped. |
+| `+A N` | HONORED | `1` (or `ERL_THREAD_POOL_SIZE`, `1..=1,024`) | `[vm] async_threads` | Sets daemon async I/O Tokio worker count; out-of-range `+A` fails startup while env is clamped. |
 | `+zdbbl N` | HONORED | `1,024` KiB | `vm.args` / trailing flags only | Per-connection distribution send busy limit; suspends senders and emits `{monitor, Pid, busy_dist_port, Node}`. |
 | `+Bd` / `+Bi` / `+Bc` | STORED | `+Bd` | `vm.args` / trailing flags only | Readable via `erlang:system_info(break_ignored)`; daemons still handle both `SIGTERM` and `SIGINT` gracefully. |
 | `+W i\|w\|e` | HONORED | `w` | `vm.args` / trailing flags only | Controls legacy `error_logger:warning_map/0` (`w` warning, `e` error, `i` info). |

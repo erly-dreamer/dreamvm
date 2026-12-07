@@ -279,7 +279,7 @@ pub struct DaemonArgs {
     /// discovers the installation through `erl` on PATH. If omitted, DREAM
     /// uses `DREAMVM_OTP_ROOT`, then the OTP runtime embedded in this executable.
     #[cfg_attr(feature = "cli", arg(long = "otp-root", value_name = "DIR|auto"))]
-    pub otp_root: Option<String>,
+    pub otp_root: Option<PathBuf>,
 
     /// Path to an OTP `vm.args` file (`-args_file` equivalent).
     #[cfg_attr(feature = "cli", arg(long = "vm-args", value_name = "FILE"))]
@@ -515,24 +515,6 @@ fn shown_value<'a>(name: &str, value: &'a OsStr) -> std::borrow::Cow<'a, str> {
 /// operands of `+` flags and of `-` flags that hold a name or a path, and `-env`
 /// values under a name that is not sensitive. Everything else may be a secret.
 fn redacted_tokens(tokens: &[impl AsRef<OsStr>]) -> Vec<String> {
-    const PLAIN_FLAGS: &[&str] = &[
-        "-args_file",
-        "-bindir",
-        "-boot",
-        "-boot_var",
-        "-config",
-        "-configfd",
-        "-home",
-        "-mode",
-        "-name",
-        "-pa",
-        "-path",
-        "-progname",
-        "-pz",
-        "-root",
-        "-sname",
-        "-start_epmd",
-    ];
     let mut shown = Vec::with_capacity(tokens.len());
     let mut plain = false;
     while let Some(token) = tokens.get(shown.len()) {
@@ -570,7 +552,7 @@ fn redacted_tokens(tokens: &[impl AsRef<OsStr>]) -> Vec<String> {
         } else {
             let emulator = token.starts_with('+');
             if !emulator {
-                plain = PLAIN_FLAGS.contains(&&*token);
+                plain = erly_release::config::flag_operands_are_public(&token);
             }
             let show = emulator || plain;
             shown.push(token.into_owned());
@@ -866,7 +848,7 @@ type OtpInventory = (Vec<PathBuf>, Option<EmbeddedArchive>, Option<PathBuf>);
 /// or its `lib` directory cannot be listed, rather than a partial inventory.
 #[cfg(feature = "cli")]
 pub(crate) fn discover_otp_ebins_for_core_vm(
-    otp_root: Option<&str>,
+    otp_root: Option<&Path>,
     config_otp_root: Option<&Path>,
     bundle: &RuntimeBundle,
 ) -> Result<OtpInventory, DaemonError> {
@@ -1196,7 +1178,7 @@ mod tests {
         let bundle = RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::default());
 
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o311)).unwrap();
-        let result = discover_otp_ebins_for_core_vm(Some(&root_text), None, &bundle);
+        let result = discover_otp_ebins_for_core_vm(Some(&root), None, &bundle);
         let listable = std::fs::read_dir(&root).is_ok();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         // A privileged user can still list the root; only judge the unprivileged case.

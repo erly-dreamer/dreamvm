@@ -1274,14 +1274,15 @@ fn config_effective_validates_release_files_as_startup_does() {
         std::fs::write(version.join("sys.config"), sys_config).unwrap();
     };
     let run = |args: &[&str]| {
-        dreamvm_cli()
-            .current_dir(dir.path())
-            .env("DREAMVM_RELEASE_ROOT", dir.path())
-            // An explicit log level does not excuse a broken `sys.config`.
-            .env("DREAMVM_LOG_LEVEL", "error")
-            .args(args)
-            .output()
-            .unwrap()
+        crate::support::output_bounded(
+            std::process::Command::new(crate::support::dream_bin())
+                .current_dir(dir.path())
+                .env("DREAMVM_RELEASE_ROOT", dir.path())
+                // An explicit log level does not excuse a broken `sys.config`.
+                .env("DREAMVM_LOG_LEVEL", "error")
+                .args(args),
+            std::time::Duration::from_secs(10),
+        )
     };
     let effective = ["config", "effective", "--json"];
     let check = ["daemon", "--check"];
@@ -1292,6 +1293,7 @@ fn config_effective_validates_release_files_as_startup_does() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["settings"]["limits.max_processes"]["value"], 4096);
     assert_eq!(json["settings"]["vm.schedulers"]["value"], 4);
+    assert_eq!(json["settings"]["vm.dirty_cpu_schedulers"]["value"], 4);
     assert!(run(&check).status.success());
 
     for (vm_args, sys_config) in [

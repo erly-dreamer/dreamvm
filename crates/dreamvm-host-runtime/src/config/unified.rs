@@ -1071,25 +1071,7 @@ pub struct UnifiedDreamToml {
     pub targets: BTreeMap<String, ConfigOverlay>,
 }
 
-/// Whether a setting, flag, or environment variable name identifies a secret.
-///
-/// Diagnostics, `Debug` output, and `dreamvm config effective` replace the
-/// value of a sensitive name with `<redacted>`. Matching ignores case, so
-/// `node.cookie`, `-setcookie`, and `RELEASE_COOKIE` all qualify.
-#[must_use]
-pub fn is_sensitive_field(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    [
-        "cookie",
-        "password",
-        "secret",
-        "token",
-        "private_key",
-        "credential",
-    ]
-    .iter()
-    .any(|word| key.contains(word))
-}
+pub use erly_release::config::is_sensitive_field;
 
 /// What kind of mistake a [`RedactedTomlError`] reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3366,9 +3348,15 @@ impl ResolvedDreamConfig {
     ) {
         let scheduler_flags =
             !vm_flags.scheduler_ops.is_empty() || vm_flags.scheduler_percentages.is_some();
-        // `+S` and `+SP` also move the default dirty CPU scheduler count.
-        let dirty_cpu_flags =
-            !vm_flags.dirty_cpu_ops.is_empty() || vm_flags.dirty_cpu_percentages.is_some();
+        // `+S` and `+SP` also cap the dirty CPU scheduler count. A configured
+        // count they leave alone keeps its source.
+        let dirty_cpu_flags = !vm_flags.dirty_cpu_ops.is_empty()
+            || vm_flags.dirty_cpu_percentages.is_some()
+            || scheduler_flags
+                && self.entries.iter().any(|entry| {
+                    entry.key == "vm.dirty_cpu_schedulers"
+                        && entry.json != EffectiveJsonValue::Uint(dirty_cpu_schedulers as u64)
+                });
         for (key, value) in [
             ("limits.max_processes", vm_flags.max_processes),
             ("limits.max_atoms", vm_flags.atom_table_size),

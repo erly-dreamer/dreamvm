@@ -595,12 +595,25 @@ fn explicit_daemon_name_replaces_every_launch_name_flag() {
             &["-sname", "dreamflag"][..],
             &["-name", "dreamflag@127.0.0.1", "-sname", "dreamother"],
             &["-sname", "dreamflag", "word", "-sname", "dreamother"],
+            // The first group already selects the same node.
+            &[
+                &option[1..],
+                name,
+                "-name",
+                "dreamother@127.0.0.1",
+                "-sname",
+                "dreamother",
+            ],
         ] {
             let output = support::output_bounded(
                 Command::new(support::dream_bin())
                     .args(["daemon", option, name, "--"])
                     .args(flags)
-                    .args(["-eval", "io:format(\"NODE=~s~n\",[node()]),halt()."])
+                    .args([
+                        "-eval",
+                        "io:format(\"NODE=~s ~0p~n\",[node(), \
+                           [init:get_argument(F) || F <- [name, sname]]]),halt().",
+                    ])
                     .env("ERL_EPMD_PORT", &epmd_port)
                     .env("DREAMVM_OTP_ROOT", &otp_root)
                     .env("DREAMVM_LOG", "off")
@@ -608,8 +621,16 @@ fn explicit_daemon_name_replaces_every_launch_name_flag() {
                 Duration::from_secs(20),
             );
             let stdout = String::from_utf8_lossy(&output.stdout);
+            let groups = format!("{{ok,[[\"{name}\"]]}}");
+            let groups = if option == "--name" {
+                format!("[{groups},error]")
+            } else {
+                format!("[error,{groups}]")
+            };
             assert!(
-                stdout.lines().any(|line| line == format!("NODE={name}")),
+                stdout
+                    .lines()
+                    .any(|line| line == format!("NODE={name} {groups}")),
                 "{option} {flags:?}: {:?}\nstdout={stdout}\nstderr={}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr)

@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::DaemonArgs;
 use super::DaemonLaunchState;
-use super::guest_args::GuestArgs;
+use super::guest_args::{GuestArgs, escaped};
 use crate::core_engine::{
     dev_mode_hooks_active, has_static_boot_snapshot, runner_support_modules_fingerprint,
 };
@@ -328,12 +328,15 @@ pub(super) fn parse_guest_args(guest: &GuestArgs) -> Option<ParsedBootArgs> {
         }
     }
     if let Some(arguments) = guest.running_s() {
-        // `init` replaces `\--` with `--`.
         let words: Option<Vec<String>> = arguments
             .iter()
-            .map(|word| Some(if word == "\\--" { "--" } else { word.to_str()? }.to_owned()))
+            .map(|word| escaped(word).into_string().ok())
             .collect();
-        let (module, function, args) = mfa(words?)?;
+        let (module, function, mut args) = mfa(words?)?;
+        // `init` turns `\--` back into `--` in the function's arguments only.
+        for arg in args.iter_mut().filter(|arg| *arg == "\\--") {
+            "--".clone_into(arg);
+        }
         parsed
             .start_instructions
             .push(ErlStartInstruction::TerminalS {
@@ -811,6 +814,22 @@ mod tests {
                 args: text(&["--", "--", "-extra"]),
             })
         );
+
+        // In the function's place, both name the atom `'\\--'`.
+        for separator in ["--", "\\--"] {
+            let guest = GuestArgs {
+                terminal_s: Some(["tool", separator, separator].map(Into::into).into()),
+                ..GuestArgs::default()
+            };
+            assert_eq!(
+                parse_guest_args(&guest).unwrap().start_instructions,
+                [ErlStartInstruction::TerminalS {
+                    module: "tool".to_owned(),
+                    function: "\\--".to_owned(),
+                    args: text(&["--"]),
+                }]
+            );
+        }
 
         guest.extra = vec!["x".into()];
         let parsed = parse_guest_args(&guest).unwrap();

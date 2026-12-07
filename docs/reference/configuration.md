@@ -209,16 +209,15 @@ Several `[vm]` and `[limits]` settings are resolved into
 `dreamvm config effective` for host/SDK configuration consumers while
 `dreamvm daemon` reads OTP runtime flags or relies on the service manager:
 
-- For the async I/O worker pool, `dreamvm daemon` reads `+A <N>` (in `vm.args`
-  or trailing `--` arguments) or `ERL_THREAD_POOL_SIZE`
-  (defaulting to `1` when unset); `[vm] async_threads` is resolved in
-  `dreamvm config effective` for host/SDK consumers.
-- For live node atom, port, and default process heap caps, `dreamvm daemon`
-  reads `+t <N>` (atom limit), `+Q <N>` (port limit), and `+hmax` /
-  `erlang:system_flag(max_heap_size, ...)` (default per-process max heap);
-  `[limits] max_atoms`, `[limits] max_ports`, and
-  `[limits] default_max_heap_words` are resolved in `dreamvm config effective`
-  for host/SDK configuration consumers.
+- `[vm] async_threads`, `[limits] max_atoms`, and `[limits] max_ports` set the
+  running VM's values when the launch has no `+A <N>`, `+t <N>`, or `+Q <N>`
+  flag (in `vm.args` or trailing `--` arguments). `async_threads` and
+  `max_ports` in turn override an inherited `ERL_THREAD_POOL_SIZE` and
+  `ERL_MAX_PORTS`. With none of these set, the VM starts `1` async thread.
+- For the default process heap cap, `dreamvm daemon` reads `+hmax` /
+  `erlang:system_flag(max_heap_size, ...)`; `[limits] default_max_heap_words`
+  is resolved in `dreamvm config effective` for host/SDK configuration
+  consumers.
 - `[vm] shutdown_timeout` is resolved in `dreamvm config effective` for host/SDK
   consumers; `dreamvm daemon` parses `--shutdown-time` for OTP compatibility
   while its `SIGTERM` drain relies on `init:stop/0` and the service manager's
@@ -233,14 +232,14 @@ Several `[vm]` and `[limits]` settings are resolved into
 | `vm.schedulers` | `1..=1024` | logical CPUs | Normal scheduler thread count (`+S`). Sets total and starts all online; use `+S N:M` in `vm.args` when initial online count differs. |
 | `vm.dirty_cpu_schedulers` | `1..=1024` | matches `schedulers` | Dirty CPU scheduler thread count (`+SDcpu`). |
 | `vm.dirty_io_schedulers` | `1..=1024` | `10` | Dirty I/O scheduler thread count (`+SDio`). |
-| `vm.async_threads` | `1..=1024` | `4` | Async worker count resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, pass `+A <N>` or `ERL_THREAD_POOL_SIZE`). |
+| `vm.async_threads` | `1..=1024` | `4` | Async worker count (`+A`). A VM where nothing sets it starts `1`. |
 | `vm.slice_reductions` | integer `>= 1` or `"cooperative"` | `4000` | Preemption reduction slice budget per scheduler turn (`"cooperative"` disables reduction preemption). |
 | `vm.shutdown_timeout` | duration (`"10s"`, `"500ms"`) | `"10s"` | Graceful shutdown timeout resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, enforce the hard OS deadline via `TimeoutStopSec=` / `terminationGracePeriodSeconds`). |
 | `limits.max_memory` | byte size (`"2GiB"`, `"512MiB"`, or integer) | unlimited (`0`) | Hard origin-accounted memory ceiling across heaps, binaries, ETS, atoms, and code. |
 | `limits.max_processes` | `1024..=134217727` | `1048576` | Process table limit (`+P`, rounded up to power of two except at maximum). |
-| `limits.max_atoms` | `8192..=2147483647` | `1048576` | Atom table limit resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, pass `+t <N>`). |
+| `limits.max_atoms` | `8192..=2147483647` | `1048576` | Atom table limit (`+t`). |
 | `limits.max_ets_tables` | `1..=2147483647` | `65536` | ETS table limit (`+e`). |
-| `limits.max_ports` | `1024..=134217727` | `65536` | Port table limit resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, pass `+Q <N>`). |
+| `limits.max_ports` | `1024..=134217727` | `65536` | Port table limit (`+Q`). |
 | `limits.default_max_heap_words` | integer | `0` | Default per-actor `max_heap_size` in words (`0` means unbounded) resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, pass `+hmax` or call `erlang:system_flag(max_heap_size, ...)`). |
 
 ### `[node]` and `[node.tls]`
@@ -278,7 +277,7 @@ topology, and TLS/mTLS transport.
 | 4 | `ERL_COOKIE` | Ignored; the search continues |
 | 5 | `[node] cookie` | The empty cookie (`''`) |
 | 6 | `[node] cookie_file` | |
-| 7 | `RELEASE_COOKIE` | Ignored; the search continues |
+| 7 | `RELEASE_COOKIE`. `dreamvm erl` and the other `erl`-family commands read it only when they launch a release | Ignored; the search continues |
 | 8 | The release's `releases/COOKIE` file | |
 | 9 | `.erlang.cookie` in the `-home` directory (`$HOME` by default), then `$XDG_CONFIG_HOME/erlang/.erlang.cookie` (`$HOME/.config` when unset) | |
 
@@ -289,6 +288,12 @@ topology, and TLS/mTLS transport.
 | `"auto-mint"` | Silently mint or reuse `$HOME/.erlang.cookie`. Default for local development. |
 | `"warn-if-missing"` | Log a warning and use the empty authentication cookie; only peers with an empty cookie can connect. |
 | `"fail-if-missing"` | Log an error and refuse to start. Recommended for production deployments. |
+
+If other users can access the cookie file, a node named at startup refuses to
+start under `"fail-if-missing"`; the other modes log a warning and use the
+file's value. OTP's `auth` would refuse that file, so it receives the value as
+`-setcookie`, which `init:get_arguments/0` then includes. A node started later
+with `net_kernel:start/2` refuses such a file as OTP does.
 
 **EPMD modes (`[node] epmd_mode`):**
 
