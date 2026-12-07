@@ -412,7 +412,8 @@ impl OffHeapBinTable {
     /// Invariant: caller (`RegionOwner::rewind_young`) must ensure no collection or
     /// sweep has run since `rewind_mark` was captured, so `mark_free_head` leads through
     /// the exact chain of reused slots up to `self.free_head` and all slots at
-    /// `mark_len..` were newly pushed.
+    /// `mark_len..` were newly pushed. `HeapMut::rewind` is the second caller and
+    /// holds the same no-intervening-collection invariant.
     pub(crate) fn rewind_to(&mut self, (mark_free_head, mark_len): (u32, usize)) {
         let mut cur = mark_free_head;
         while cur != self.free_head {
@@ -1693,8 +1694,9 @@ impl<'a> HeapMut<'a> {
 
     /// Boxes `elems` as a tuple. The arity is not checked: the caller must keep it
     /// within OTP's `MAX_ARITYVAL`, `(1 << 24) - 1`, as guest-facing builders do
-    /// (`dreamvm_core_bif::term_ops::MAX_TUPLE_ARITY`). A larger arity overflows the header's
-    /// 24-bit element index that tuple-element instructions rebuild.
+    /// (`dreamvm_core_bif::term_ops::MAX_TUPLE_ARITY`). That limit is OTP's, and the
+    /// bytecode's 24-bit tuple-element operand cannot index past it; the tuple header
+    /// itself stores the arity in a 49-bit payload.
     pub fn alloc_tuple(&mut self, elems: &[RawWord]) -> RawWord {
         if elems.is_empty() {
             return RawWord::EMPTY_TUPLE;

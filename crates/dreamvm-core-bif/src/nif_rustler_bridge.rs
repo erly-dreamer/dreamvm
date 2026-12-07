@@ -2987,8 +2987,8 @@ impl<'a, 'b> CopyDst<'a, 'b> {
 
 /// Whether two of `pairs`' keys are exactly equal, given each key's `(hash, index)`.
 /// Equal keys hash alike, so a duplicate is only searched for within a run of equal
-/// hashes: each run is ordered by exact term order and checked beside its neighbours,
-/// which stays `O(n log n)` however many distinct keys collide.
+/// hashes: each run is ordered by exact term order and only keys that order together
+/// are compared, which stays `O(n log n)` however many distinct keys collide.
 fn has_duplicate_key(
     heap: &HeapMut<'_>,
     atoms: &AtomTable,
@@ -3000,9 +3000,22 @@ fn has_duplicate_key(
         if run.len() < 2 {
             return false;
         }
-        run.sort_by(|a, b| beam_cmp_in_heap(heap, Some(atoms), pairs[a.1].0, pairs[b.1].0, true));
-        run.array_windows::<2>()
-            .any(|[a, b]| beam_eq_exact_in_heap(heap, Some(atoms), pairs[a.1].0, pairs[b.1].0))
+        let order = |a: &(u64, usize), b: &(u64, usize)| {
+            beam_cmp_in_heap(heap, Some(atoms), pairs[a.1].0, pairs[b.1].0, true)
+        };
+        run.sort_by(order);
+        // Distinct keys can still compare equal in term order (two match contexts over
+        // one binary), which may separate exactly equal keys: `[A, B, A]`. Each maximal
+        // sub-run of order-equal keys is therefore checked pairwise; a sub-run of one
+        // key costs nothing.
+        run.chunk_by(|a, b| order(a, b) == Ordering::Equal)
+            .any(|equal| {
+                equal.iter().enumerate().any(|(i, a)| {
+                    equal[i + 1..].iter().any(|b| {
+                        beam_eq_exact_in_heap(heap, Some(atoms), pairs[a.1].0, pairs[b.1].0)
+                    })
+                })
+            })
     })
 }
 
@@ -4876,6 +4889,33 @@ mod tests {
             let mixed = [one, (float_one, RawWord::nil())];
             assert!(!check(&mixed, &one_run));
             assert!(check(&[mixed[0], mixed[1], one], &one_run));
+        });
+    }
+
+    /// Two distinct match contexts over one binary order together without being
+    /// exactly equal, so a sort can leave `[A, B, A]` with its equal keys apart.
+    #[test]
+    fn duplicate_detection_sees_equal_keys_split_by_order_equal_ones() {
+        use dreamvm_core_heap::bs_match::bs_start_match_raw;
+
+        let mut arena = DetachedArena::new();
+        arena.run(|env| {
+            let mut st = env.0.state.borrow_mut();
+            let bin = alloc_binary_raw(&mut st.heap, &[1, 2, 3, 4]);
+            let a = bs_start_match_raw(&mut st.heap, bin).unwrap();
+            let b = bs_start_match_raw(&mut st.heap, bin).unwrap();
+            assert_ne!(a, b);
+            let nil = RawWord::nil();
+            let check = |keys: &[RawWord]| {
+                let pairs: Vec<(RawWord, RawWord)> = keys.iter().map(|&k| (k, nil)).collect();
+                let mut hashed: Vec<(u64, usize)> = (0..pairs.len()).map(|i| (7, i)).collect();
+                has_duplicate_key(&st.heap, st.atoms, &pairs, &mut hashed)
+            };
+            assert!(!check(&[a, b]));
+            // Whatever order the sort leaves them in, the repeated key is found.
+            assert!(check(&[a, b, a]));
+            assert!(check(&[b, a, b]));
+            assert!(check(&[a, b, b]));
         });
     }
 

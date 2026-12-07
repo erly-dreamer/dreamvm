@@ -10581,6 +10581,8 @@ impl SchedulerShard {
     }
 
     /// Runs up to one runnable actor turn on this scheduler shard. Returns `true` if a turn ran.
+    /// Stepping from inside a running turn on the same thread is unsupported: the nested
+    /// turn panics on `TurnScope::open`.
     pub fn step_one_turn(&mut self, reduction_budget: u32) -> bool {
         self.step_one_turn_with(reduction_budget, None)
     }
@@ -10598,6 +10600,9 @@ impl SchedulerShard {
         }
     }
 
+    /// As [`Self::step_one_turn`], with a custom BEAM callback. Stepping from inside a
+    /// running turn on the same thread is unsupported: the nested turn panics on
+    /// `TurnScope::open`.
     pub fn step_one_turn_with<'a>(
         &mut self,
         reduction_budget: u32,
@@ -15646,7 +15651,8 @@ impl SimCluster {
     }
 
     /// Executes a single simulated cluster step (advancing virtual timers if needed), returning
-    /// `true` iff a turn executed or timers advanced.
+    /// `true` iff a turn executed or timers advanced. Stepping from inside a running turn
+    /// on the same thread is unsupported: the nested turn panics on `TurnScope::open`.
     pub fn step_one_cluster_turn(&mut self, reduction_budget: u32) -> bool {
         loop {
             for shard in &mut self.shards {
