@@ -1766,6 +1766,203 @@ pub struct SpawnMemOpts {
     /// The process traps exits from its first turn. BEAM processes set it with
     /// `process_flag/2`; Rust homes request it at spawn.
     pub trap_exit: bool,
+    /// `{async_dist, true}`.
+    pub async_dist: bool,
+}
+
+/// What a process's slot says about it from the moment the process is visible.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NewProcess {
+    /// `process_info(_, parent)`, `None` for `undefined`.
+    pub parent: Option<RawWord>,
+    /// `process_info(_, initial_call)`, `None` for a fun.
+    pub initial_call: Option<(u32, u32, u8)>,
+    pub max_heap: MaxHeapSize,
+    pub off_heap_message_queue: bool,
+}
+
+/// The atoms [`parse_monitor_opts`] compares with.
+#[derive(Clone, Copy, Debug)]
+pub struct MonitorOptAtoms {
+    pub priority: u32,
+    pub alias: u32,
+    pub explicit_unalias: u32,
+    pub demonitor: u32,
+    pub reply_demonitor: u32,
+    pub tag: u32,
+}
+
+impl MonitorOptAtoms {
+    /// Atoms no option matches.
+    pub const NONE: Self = Self {
+        priority: u32::MAX,
+        alias: u32::MAX,
+        explicit_unalias: u32::MAX,
+        demonitor: u32::MAX,
+        reply_demonitor: u32::MAX,
+        tag: u32::MAX,
+    };
+
+    #[must_use]
+    pub fn intern(atoms: &AtomTable) -> Self {
+        Self {
+            priority: atoms.intern("priority"),
+            alias: atoms.intern("alias"),
+            explicit_unalias: atoms.intern("explicit_unalias"),
+            demonitor: atoms.intern("demonitor"),
+            reply_demonitor: atoms.intern("reply_demonitor"),
+            tag: atoms.intern("tag"),
+        }
+    }
+}
+
+/// When the alias a monitor creates stops working.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorAlias {
+    /// Only `unalias/1` removes it.
+    ExplicitUnalias,
+    /// The monitor's end removes it.
+    Demonitor,
+    /// So does the first message sent through it, which also ends the monitor.
+    ReplyDemonitor,
+}
+
+/// The options of `erlang:monitor/3` and of a spawn's `{monitor, Opts}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MonitorOpts {
+    pub alias: Option<MonitorAlias>,
+    /// `{tag, Tag}`: the term that replaces `'DOWN'`, on the heap the options were read from.
+    pub tag: Option<RawWord>,
+    /// The `'DOWN'` message is a priority message.
+    pub priority: bool,
+}
+
+/// Reads monitor options as `erts_monitor_opts` (`bif.c`) does, or `None` for a bad option.
+pub fn parse_monitor_opts(
+    heap: &RegionOwner,
+    atoms: &MonitorOptAtoms,
+    opts: RawWord,
+) -> Option<MonitorOpts> {
+    let mut parsed = MonitorOpts::default();
+    if opts.is_nil() {
+        return Some(parsed);
+    }
+    heap.with_turn_read(opts, |read, mut rest| {
+        while rest.raw().tag() == TAG_CONS {
+            let (opt, tail) = read.as_cons(rest)?;
+            rest = tail;
+            if opt.raw().as_atom() == Some(atoms.priority) {
+                parsed.priority = true;
+                continue;
+            }
+            if read.tuple_arity(opt)? != 2 {
+                return None;
+            }
+            let key = read.tuple_element_1based(opt, 1)?.as_atom()?;
+            let value = read.tuple_element_1based(opt, 2)?;
+            if key == atoms.tag {
+                parsed.tag = Some(value.raw());
+            } else if key == atoms.alias {
+                let mode = value.as_atom()?;
+                parsed.alias = Some(if mode == atoms.reply_demonitor {
+                    MonitorAlias::ReplyDemonitor
+                } else if mode == atoms.demonitor {
+                    MonitorAlias::Demonitor
+                } else if mode == atoms.explicit_unalias {
+                    MonitorAlias::ExplicitUnalias
+                } else {
+                    return None;
+                });
+            } else {
+                return None;
+            }
+        }
+        rest.raw().is_nil().then_some(parsed)
+    })
+    .flatten()
+}
+
+/// The `node_type` option of `net_kernel:monitor_nodes/2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoreNodeTypeOpt {
+    /// No `node_type` option given (admits visible peers only; omits `node_type` from info).
+    #[default]
+    None,
+    /// `node_type => visible`
+    Visible,
+    /// `node_type => hidden`
+    Hidden,
+    /// `node_type => all`
+    All,
+}
+
+impl CoreNodeTypeOpt {
+    /// Whether a subscription hears about a peer that is visible or hidden.
+    #[must_use]
+    pub const fn admits(self, peer_visible: bool) -> bool {
+        match self {
+            Self::None | Self::Visible => peer_visible,
+            Self::Hidden => !peer_visible,
+            Self::All => true,
+        }
+    }
+}
+
+/// Subscription options for `net_kernel:monitor_nodes/1,2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CoreMonitorNodesOpts {
+    /// Emit `Info` as an OTP map (`#{...}`) instead of a proplist (`[{...}]`).
+    pub info_map: bool,
+    /// Include `connection_id`.
+    pub conn_id: bool,
+    /// Node visibility filter and `node_type` inclusion.
+    pub node_type: CoreNodeTypeOpt,
+    /// Include `nodedown_reason` on `nodedown` events.
+    pub reason: bool,
+}
+
+impl CoreMonitorNodesOpts {
+    /// `net_kernel:monitor_nodes(true)` (`{nodeup, Node}` / `{nodedown, Node}` for visible peers).
+    #[must_use]
+    pub const fn bare() -> Self {
+        Self {
+            info_map: false,
+            conn_id: false,
+            node_type: CoreNodeTypeOpt::None,
+            reason: false,
+        }
+    }
+
+    /// Proplist `{nodeup|nodedown, Node, InfoList}` options (`[{node_type, ...}, ...]`).
+    #[must_use]
+    pub const fn info_list(node_type: CoreNodeTypeOpt, reason: bool) -> Self {
+        Self {
+            info_map: false,
+            conn_id: false,
+            node_type,
+            reason,
+        }
+    }
+
+    /// Map `{nodeup|nodedown, Node, InfoMap}` options (`#{node_type => ..., ...}`).
+    #[must_use]
+    pub const fn info_map(node_type: CoreNodeTypeOpt, reason: bool) -> Self {
+        Self {
+            info_map: true,
+            conn_id: false,
+            node_type,
+            reason,
+        }
+    }
+
+    /// Whether messages carry no `Info`.
+    #[must_use]
+    pub const fn is_bare(self) -> bool {
+        !self.info_map
+            && !self.conn_id
+            && !self.reason
+            && matches!(self.node_type, CoreNodeTypeOpt::None)
+    }
 }
 
 pub struct PendingSpawn {
@@ -1808,6 +2005,30 @@ pub enum SpawnReplyMode {
     ErrorOnly,
     /// `{reply, success_only}`: deliver `{spawn_reply, ..., ok, Pid}` only.
     SuccessOnly,
+}
+
+impl SpawnReplyMode {
+    /// The value of a `{reply, _}` option.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "yes" => Self::Yes,
+            "no" => Self::No,
+            "error_only" => Self::ErrorOnly,
+            "success_only" => Self::SuccessOnly,
+            _ => return None,
+        })
+    }
+
+    #[must_use]
+    pub const fn reports_success(self) -> bool {
+        matches!(self, Self::Yes | Self::SuccessOnly)
+    }
+
+    #[must_use]
+    pub const fn reports_error(self) -> bool {
+        matches!(self, Self::Yes | Self::ErrorOnly)
+    }
 }
 
 /// The `{ReplyTag, ReqRef, ok, Child}` message a [`PendingSpawn`] owes its requester.
@@ -2012,6 +2233,8 @@ pub const PROC_FLAG_SUSPENDED: u32 = 1 << 7;
 pub const PROC_FLAG_PRIORITY_MESSAGES: u32 = 1 << 8;
 /// Spawned by `erts_internal:spawn_system_process/3` (`erts_internal:is_system_process/1`).
 pub const PROC_FLAG_SYSTEM: u32 = 1 << 9;
+/// `process_flag(async_dist, true)`: a busy connection does not suspend the process.
+pub const PROC_FLAG_ASYNC_DIST: u32 = 1 << 10;
 
 const _: () = {
     let fields = [
@@ -2022,6 +2245,7 @@ const _: () = {
         PROC_FLAG_SUSPENDED,
         PROC_FLAG_PRIORITY_MESSAGES,
         PROC_FLAG_SYSTEM,
+        PROC_FLAG_ASYNC_DIST,
     ];
     let mut seen = 0u32;
     let mut i = 0;
@@ -2535,6 +2759,7 @@ impl PidSlot {
         sched_id: u16,
         slot_idx: u32,
         quota: Option<&Arc<IsolateQuotaAccount>>,
+        new: &NewProcess,
     ) {
         let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
         inbox.signals.clear();
@@ -2544,18 +2769,20 @@ impl PidSlot {
             Ordering::Relaxed,
         );
         self.publish_code_position(Some((u64::MAX, None)), ParkedFrames::NONE);
-        self.initial_call_mf.store(0, Ordering::Relaxed);
-        self.initial_call_arity.store(0, Ordering::Relaxed);
+        let (module, function, arity) = new.initial_call.unwrap_or_default();
+        self.set_initial_call(module, function, arity);
         self.total_heap_words.store(0, Ordering::Relaxed);
         self.minor_gc_count.store(0, Ordering::Relaxed);
         self.msg_queue_len.store(0, Ordering::Relaxed);
         self.pending_signals.store(0, Ordering::Relaxed);
         self.proc_flags_bits.store(0, Ordering::Relaxed);
         self.max_heap_packed
-            .store(MaxHeapSize::DEFAULT.pack(), Ordering::Relaxed);
-        self.off_heap_message_queue.store(false, Ordering::Relaxed);
+            .store(new.max_heap.pack(), Ordering::Relaxed);
+        self.off_heap_message_queue
+            .store(new.off_heap_message_queue, Ordering::Relaxed);
         self.native_origin_slot.store(0, Ordering::Relaxed);
-        self.parent_pid.store(0, Ordering::Relaxed);
+        self.parent_pid
+            .store(new.parent.map_or(0, |parent| parent.0), Ordering::Relaxed);
         self.wait_bucket
             .store(crate::WaitBucket::RunQueueWait as u8, Ordering::Relaxed);
         self.wait_since_ns.store(0, Ordering::Relaxed);
@@ -3511,11 +3738,12 @@ impl SchedulerShardDir {
     pub(crate) fn reserve_slot(
         &self,
         quota: Option<&Arc<IsolateQuotaAccount>>,
+        new: &NewProcess,
     ) -> (RawWord, u32, Arc<PidSlot>) {
         let popped = self.free_slots.lock().unwrap().pop();
         if let Some((slot_idx, generation)) = popped {
             let slot_arc = Arc::clone(&self.slots.read().unwrap()[slot_idx as usize]);
-            slot_arc.activate(generation, self.sched_id, slot_idx, quota);
+            slot_arc.activate(generation, self.sched_id, slot_idx, quota, new);
             let pid = RawWord::local_pid(self.sched_id, generation, slot_idx);
             return (pid, slot_idx, slot_arc);
         }
@@ -3523,7 +3751,7 @@ impl SchedulerShardDir {
         let slot_idx = guard.len() as u32;
         let generation = 1u16;
         let slot_arc = Arc::new(PidSlot::new_empty());
-        slot_arc.activate(generation, self.sched_id, slot_idx, quota);
+        slot_arc.activate(generation, self.sched_id, slot_idx, quota, new);
         guard.push(Arc::clone(&slot_arc));
         let pid = RawWord::local_pid(self.sched_id, generation, slot_idx);
         (pid, slot_idx, slot_arc)
@@ -3549,10 +3777,11 @@ impl SchedulerShardDir {
         }
         free_guard.retain(|&(idx, _)| idx != slot_idx);
         let slot_arc = Arc::clone(&slots_guard[slot_idx as usize]);
-        slot_arc.activate(generation, self.sched_id, slot_idx, quota);
-        if let Some((m, f, a)) = initial_call {
-            slot_arc.set_initial_call(m, f, a);
-        }
+        let new = NewProcess {
+            initial_call,
+            ..NewProcess::default()
+        };
+        slot_arc.activate(generation, self.sched_id, slot_idx, quota, &new);
     }
 
     /// Reserves an index here for a process another scheduler's pid names, which
@@ -4212,17 +4441,16 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Ok(atoms.intern("ignored"))
     }
 
-    /// `net_kernel:monitor_nodes/1,2`.
+    /// `net_kernel:monitor_nodes/1,2` with options the caller has validated. A node that
+    /// can never be distributed sees no other node come or go, so the default accepts.
     fn dist_monitor_nodes(
         &self,
         caller_pid: RawWord,
         flag: bool,
-        opts: &[RawWord],
-        heap: &RegionOwner,
-        atoms: &AtomTable,
+        opts: CoreMonitorNodesOpts,
     ) -> Result<(), u32> {
         if let Some(delegate) = self.dist_delegate() {
-            return delegate.dist_monitor_nodes(caller_pid, flag, opts, heap, atoms);
+            return delegate.dist_monitor_nodes(caller_pid, flag, opts);
         }
         Ok(())
     }
@@ -5822,17 +6050,23 @@ impl PidSlotDirectory {
     /// `process_count` and `process_limit` report.
     #[inline]
     pub fn try_reserve_pid_round_robin(&self) -> Option<(u16, RawWord, u32)> {
-        self.try_reserve_pid(None)
+        self.try_reserve_pid(None, &NewProcess::default())
     }
 
     /// [`Self::try_reserve_pid_round_robin`] for a process bound to scheduler
     /// `sched_id` (0-based) by `{scheduler, N}`.
     #[inline]
     pub fn try_reserve_pid_on(&self, sched_id: u16) -> Option<(u16, RawWord, u32)> {
-        self.try_reserve_pid(Some(sched_id))
+        self.try_reserve_pid(Some(sched_id), &NewProcess::default())
     }
 
-    fn try_reserve_pid(&self, sched_id: Option<u16>) -> Option<(u16, RawWord, u32)> {
+    /// Reserves the pid of `new`, on scheduler `sched_id` (0-based) or round robin, or
+    /// returns `None` at the process limit.
+    pub fn try_reserve_pid(
+        &self,
+        sched_id: Option<u16>,
+        new: &NewProcess,
+    ) -> Option<(u16, RawWord, u32)> {
         let quota = with_current_isolate_quota(Arc::clone);
         if quota
             .as_ref()
@@ -5849,7 +6083,7 @@ impl PidSlotDirectory {
             return None;
         }
         let sched_id = sched_id.unwrap_or_else(|| self.next_round_robin_scheduler());
-        Some(self.reserve_admitted_pid_on(sched_id, quota.as_ref()))
+        Some(self.reserve_admitted_pid_on(sched_id, quota.as_ref(), new))
     }
 
     /// Reserves a pid without consulting the process limit.
@@ -5884,7 +6118,7 @@ impl PidSlotDirectory {
     /// Reserves a pid on `sched_id` without consulting the process limit.
     pub fn reserve_pid_on(&self, sched_id: u16) -> (u16, RawWord, u32) {
         self.live_actors.fetch_add(1, Ordering::AcqRel);
-        self.reserve_admitted_pid_on(sched_id, None)
+        self.reserve_admitted_pid_on(sched_id, None, &NewProcess::default())
     }
 
     /// Advances with every pid reservation, queued spawn, control item or
@@ -5922,10 +6156,11 @@ impl PidSlotDirectory {
         &self,
         sched_id: u16,
         quota: Option<&Arc<IsolateQuotaAccount>>,
+        new: &NewProcess,
     ) -> (u16, RawWord, u32) {
         let shard = &self.shards[(sched_id as usize) % self.shards.len()];
         shard.note_idle_change();
-        let (pid, slot_idx, _) = shard.reserve_slot(quota);
+        let (pid, slot_idx, _) = shard.reserve_slot(quota, new);
         (shard.sched_id, pid, slot_idx)
     }
 
@@ -9641,7 +9876,7 @@ mod message_copy_tests {
         assert!(!slot.set_off_heap_message_queue(true));
         assert!(slot.is_off_heap_message_queue());
 
-        slot.activate(2, 0, 0, None);
+        slot.activate(2, 0, 0, None, &NewProcess::default());
         assert_eq!(slot.parent_pid(), None);
         assert!(!slot.is_off_heap_message_queue());
     }
@@ -9837,7 +10072,7 @@ mod message_copy_tests {
         );
         assert_eq!(slot.current_mfa(), Some((high_mod, high_fun, -1)));
 
-        slot.activate(2, 0, 0, None);
+        slot.activate(2, 0, 0, None, &NewProcess::default());
         assert_eq!(slot.current_mfa(), None);
     }
 

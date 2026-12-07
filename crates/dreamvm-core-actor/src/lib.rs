@@ -318,22 +318,24 @@ pub use homes::{
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, BirthWatcher, CopyLiteralsPhase,
-    CopyLiteralsReplies, CopyLiteralsRequest, CoreSubsystemHooks, DebugControlOp, DetachedTerm,
-    LingeringCodeProcess, MalformedTerm, MaxHeapSize, MultiScheduling, NativeKind, NativePending,
-    NativeProcess, PROC_FLAG_NATIVE_KIND_MASK, PROC_FLAG_NATIVE_KIND_SHIFT,
-    PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES,
-    PROC_FLAG_SUSPENDED, PROC_FLAG_SYSTEM, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn,
-    PendingSpawnReply, PidReservationGuard, PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab,
-    SchedulerDoorbell, SchedulerShardDir, SignalEnvelope, SignalFoldResult, SlabCustody,
-    SocketMonitorAttach, SpawnCustody, SpawnMemOpts, SpawnReplyMode, SpawnTarget, SuspendSignal,
-    TermTooLarge, alias_gen_tag, alias_matches_generation, alias_matches_pid, alloc_kernel_ref_id,
-    alloc_local_ref_on_owner, alloc_local_ref_parts_on_owner, cancel_all_call_waits,
+    CopyLiteralsReplies, CopyLiteralsRequest, CoreMonitorNodesOpts, CoreNodeTypeOpt,
+    CoreSubsystemHooks, DebugControlOp, DetachedTerm, LingeringCodeProcess, MalformedTerm,
+    MaxHeapSize, MonitorAlias, MonitorOptAtoms, MonitorOpts, MultiScheduling, NativeKind,
+    NativePending, NativeProcess, NewProcess, PROC_FLAG_ASYNC_DIST, PROC_FLAG_NATIVE_KIND_MASK,
+    PROC_FLAG_NATIVE_KIND_SHIFT, PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT,
+    PROC_FLAG_PRIORITY_MESSAGES, PROC_FLAG_SUSPENDED, PROC_FLAG_SYSTEM, PROC_FLAG_TRAP_EXIT,
+    PROC_FLAG_WAITING, PendingSpawn, PendingSpawnReply, PidReservationGuard, PidSlot,
+    PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
+    SignalEnvelope, SignalFoldResult, SlabCustody, SocketMonitorAttach, SpawnCustody, SpawnMemOpts,
+    SpawnReplyMode, SpawnTarget, SuspendSignal, TermTooLarge, alias_gen_tag,
+    alias_matches_generation, alias_matches_pid, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    alloc_local_ref_parts_on_owner, cancel_all_call_waits,
     cancel_call_waits_for_activation_in_turn, enqueue_down_object_tuple,
     enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
     enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
     fold_signal_into_actor, mod_id_bloom_mask, monitor_node_when_not_alive, pack_alias_ref_id_ext,
-    pack_alias_ref_id_for_pid, pack_proc_flags, prepare_call_wait_submission, read_local_ref_id,
-    read_local_ref_parts, release_suspend_on_exit, retire_call_wait_timeout,
+    pack_alias_ref_id_for_pid, pack_proc_flags, parse_monitor_opts, prepare_call_wait_submission,
+    read_local_ref_id, read_local_ref_parts, release_suspend_on_exit, retire_call_wait_timeout,
     retire_cancelled_call_wait_in_turn, send_tagged_reply, unpack_alias_ref_gen,
     unpack_alias_ref_id,
 };
@@ -2871,6 +2873,8 @@ pub struct ColdSuspendedState {
     /// `process_flag(message_queue_data, off_heap)`.
     pub off_heap_message_queue: bool,
     pub min_heap_size: u64,
+    /// `process_flag(async_dist, true)`.
+    pub async_dist: bool,
     /// `process_flag(fullsweep_after, N)`; `None` follows the VM default.
     pub fullsweep_after: Option<u32>,
     pub min_bin_vheap_size: u64,
@@ -3035,6 +3039,7 @@ impl ColdSuspendedState {
                 max_heap: kernel::MaxHeapSize::DEFAULT,
                 off_heap_message_queue: false,
                 min_heap_size: 233,
+                async_dist: false,
                 fullsweep_after: None,
                 min_bin_vheap_size: 46_422,
                 hibernated: None,
@@ -3177,6 +3182,7 @@ impl ColdSuspendedState {
             && self.max_heap == kernel::MaxHeapSize::DEFAULT
             && !self.off_heap_message_queue
             && self.min_heap_size == 233
+            && !self.async_dist
             && self.fullsweep_after.is_none()
             && self.min_bin_vheap_size == 46_422
             && self.hibernated.is_none()
@@ -3297,6 +3303,7 @@ impl ColdSuspendedState {
                 max_heap: self.max_heap,
                 off_heap_message_queue: self.off_heap_message_queue,
                 min_heap_size: self.min_heap_size,
+                async_dist: self.async_dist,
                 fullsweep_after: self.fullsweep_after,
                 min_bin_vheap_size: self.min_bin_vheap_size,
                 hibernated: self.hibernated,
@@ -6413,7 +6420,7 @@ mod tests {
         // Grow shard 0 past its initial 8-slot capacity dynamically.
         let mut pids = Vec::new();
         for _ in 0..20 {
-            let (pid, _, slot) = dir.shards[0].reserve_slot(None);
+            let (pid, _, slot) = dir.shards[0].reserve_slot(None, &kernel::NewProcess::default());
             assert_eq!(slot.pending_signal_len(), 0);
             pids.push(pid);
         }

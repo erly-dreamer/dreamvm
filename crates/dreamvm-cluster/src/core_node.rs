@@ -35,11 +35,11 @@ use crate::topology::{
     select_worker_core_uplinks,
 };
 use dreamvm_core_actor::DetachedSeqTraceToken;
-use dreamvm_core_actor::MonitorEntry;
 use dreamvm_core_actor::kernel::{
     DetachedTerm, PendingSpawn, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope,
     SlabCustody, SpawnMemOpts, SpawnTarget,
 };
+use dreamvm_core_actor::{MonitorEntry, NewProcess};
 use dreamvm_core_heap::etf_wire::{
     DIST_HEADER_TAG, DetachedEtfSlab, EXT_KIND_PID, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr,
     MAX_ETF_BYTES, ScalarPair, VmIdentity, decode_etf_v131_to_detached,
@@ -582,88 +582,7 @@ impl CoreNodeDownCause {
     }
 }
 
-/// `node_type` option for `net_kernel:monitor_nodes/2`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CoreNodeTypeOpt {
-    /// No `node_type` option given (admits visible peers only; omits `node_type` from info).
-    #[default]
-    None,
-    /// `node_type => visible`
-    Visible,
-    /// `node_type => hidden`
-    Hidden,
-    /// `node_type => all`
-    All,
-}
-
-impl CoreNodeTypeOpt {
-    fn admits(self, peer_visible: bool) -> bool {
-        match self {
-            Self::None | Self::Visible => peer_visible,
-            Self::Hidden => !peer_visible,
-            Self::All => true,
-        }
-    }
-
-    fn include_key(self) -> bool {
-        !matches!(self, Self::None)
-    }
-}
-
-/// Subscription options for `net_kernel:monitor_nodes/1,2`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CoreMonitorNodesOpts {
-    /// Emit `Info` as an OTP map (`#{...}`) instead of a proplist (`[{...}]`).
-    pub info_map: bool,
-    /// Include `connection_id`.
-    pub conn_id: bool,
-    /// Node visibility filter and `node_type` inclusion.
-    pub node_type: CoreNodeTypeOpt,
-    /// Include `nodedown_reason` on `nodedown` events.
-    pub reason: bool,
-}
-
-impl CoreMonitorNodesOpts {
-    /// `net_kernel:monitor_nodes(true)` (`{nodeup, Node}` / `{nodedown, Node}` for visible peers).
-    #[must_use]
-    pub const fn bare() -> Self {
-        Self {
-            info_map: false,
-            conn_id: false,
-            node_type: CoreNodeTypeOpt::None,
-            reason: false,
-        }
-    }
-
-    /// Proplist `{nodeup|nodedown, Node, InfoList}` options (`[{node_type, ...}, ...]`).
-    #[must_use]
-    pub const fn info_list(node_type: CoreNodeTypeOpt, reason: bool) -> Self {
-        Self {
-            info_map: false,
-            conn_id: false,
-            node_type,
-            reason,
-        }
-    }
-
-    /// Map `{nodeup|nodedown, Node, InfoMap}` options (`#{node_type => ..., ...}`).
-    #[must_use]
-    pub const fn info_map(node_type: CoreNodeTypeOpt, reason: bool) -> Self {
-        Self {
-            info_map: true,
-            conn_id: false,
-            node_type,
-            reason,
-        }
-    }
-
-    const fn is_bare(self) -> bool {
-        !self.info_map
-            && !self.conn_id
-            && !self.reason
-            && matches!(self.node_type, CoreNodeTypeOpt::None)
-    }
-}
+pub use dreamvm_core_actor::{CoreMonitorNodesOpts, CoreNodeTypeOpt};
 
 /// Non-delivery coordinator events surfaced by peer tasks for runtime consumers.
 #[derive(Debug)]
@@ -7608,10 +7527,16 @@ fn handle_inbound_beam_spawn_request(
     let bound_scheduler = opts.scheduler.map_or(0, |n| n as u16);
     // `dist.c` answers a DOP_SPAWN_REQUEST that `erl_create_process` cannot admit with
     // an `error, system_limit` spawn reply.
-    let reserved = match bound_scheduler {
-        0 => shared.dir.try_reserve_pid_round_robin(),
-        n => shared.dir.try_reserve_pid_on(n - 1),
+    let new = NewProcess {
+        initial_call: u8::try_from(arity)
+            .ok()
+            .map(|arity| (module_atom, function_atom, arity)),
+        off_heap_message_queue: opts.off_heap_message_queue,
+        ..NewProcess::default()
     };
+    let reserved = shared
+        .dir
+        .try_reserve_pid(bound_scheduler.checked_sub(1), &new);
     let Some((sched_id, child_pid, slot_idx)) = reserved else {
         send_emulator_error_to_logger(shared, &group_leader, "Too many processes\n");
         refuse(core_peer, shared.atoms.intern("system_limit"));
@@ -7641,9 +7566,6 @@ fn handle_inbound_beam_spawn_request(
     );
     let peer_word = core_peer.peer_link_word(&shared.atoms);
     let initial_monitor = mon_tag.map(|tag| MonitorEntry::pid(tag, peer_word));
-    if let (Ok(arity_u8), Some(slot)) = (u8::try_from(arity), shared.dir.slot_for_pid(child_pid)) {
-        slot.set_initial_call(module_atom, function_atom, arity_u8);
-    }
     shared.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
         slot_idx,
@@ -8821,7 +8743,7 @@ fn build_node_lifecycle_term(
         );
         count += 1;
     }
-    if opts.node_type.include_key()
+    if opts.node_type != CoreNodeTypeOpt::None
         && let Some(slot) = raw_pairs.get_mut(count)
     {
         let vis_atom = atoms.intern(if visible { "visible" } else { "hidden" });
@@ -8965,6 +8887,43 @@ mod tests {
             dir,
         )
         .unwrap()
+    }
+
+    impl CoreDreamNode {
+        /// A node whose connection to `peer` is busy and takes `capacity` more commands
+        /// while the returned receiver lives.
+        pub(crate) fn with_busy_peer(peer: &NodeName, capacity: usize) -> (Self, impl Sized) {
+            let node = test_node("local@localhost");
+            let (cmd_tx, cmd_rx) = mpsc::channel(capacity);
+            let handle = CorePeerHandle {
+                peer_name: peer.clone(),
+                connection_id: 1,
+                peer_slot: NodeSlot(1),
+                peer_creation: 4,
+                direction: CorePeerDirection::Outbound,
+                visible: true,
+                negotiated_dflags: DFlags::default(),
+                max_tx_queue_bytes: 0,
+                wire_tx_bytes: Arc::default(),
+                pending_cmd_bytes: Arc::default(),
+                closed: Arc::default(),
+                cmd_tx,
+                busy_senders: Arc::default(),
+                #[cfg(feature = "quic")]
+                quic_stats: None,
+            };
+            let entry = PeerPoolEntry {
+                handle,
+                shutdown: None,
+                task: None,
+            };
+            node.shared
+                .peers
+                .lock()
+                .unwrap()
+                .insert(peer.clone(), entry);
+            (node, cmd_rx)
+        }
     }
 
     #[test]

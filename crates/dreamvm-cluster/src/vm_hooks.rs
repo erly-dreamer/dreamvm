@@ -67,8 +67,8 @@ use dreamvm_core_actor::kernel::{
     CoreCookieReply, CoreDistStartRequest, ERR_SENDER_SUSPENDED, SpawnSeqTrace,
 };
 use dreamvm_core_actor::{
-    CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm, PidSlotDirectory, SignalEnvelope,
-    alloc_kernel_ref_id,
+    CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm, MonitorOptAtoms, PROC_FLAG_ASYNC_DIST,
+    PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id, parse_monitor_opts,
 };
 use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, VmIdentity};
 use dreamvm_core_heap::region::RegionOwner;
@@ -80,9 +80,9 @@ use dreamvm_core_word::{
 use erly_symbols::NodeName;
 
 use crate::core_node::{
-    CoreCookieResolver, CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts,
-    CoreNodeTypeOpt, CorePeerCmd, CorePeerResolver, DistNodeError, MAX_MONITOR_NODES_SUBS,
-    MAX_PEER_CMD_QUEUE, MAX_WIRE_FRAME_BYTES, NodeVisibility, TxAdmission, estimate_cmd_bytes,
+    CoreCookieResolver, CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts, CorePeerCmd,
+    CorePeerResolver, DistNodeError, MAX_MONITOR_NODES_SUBS, MAX_PEER_CMD_QUEUE,
+    MAX_WIRE_FRAME_BYTES, NodeVisibility, TxAdmission, estimate_cmd_bytes,
     estimate_detached_term_bytes,
 };
 use crate::{EpmdLease, EpmdOwnership};
@@ -1186,6 +1186,10 @@ impl NodeVmHooks {
         nosuspend: bool,
         make_cmd: impl FnOnce() -> CorePeerCmd,
     ) -> Result<&'static str, u32> {
+        // `async_dist` queues past the busy limit. Only a full command queue suspends.
+        let is_async = self.dir.slot_for_pid(caller_pid).is_some_and(|slot| {
+            slot.proc_flags_bits.load(Ordering::Acquire) & PROC_FLAG_ASYNC_DIST != 0
+        });
         let mut cmd;
         if !self.is_up(node, peer) {
             // The not-connected path needs the command up front: its byte
@@ -1216,13 +1220,13 @@ impl NodeVmHooks {
                 }
                 ConnectionAdmission::Full(_) => return Err(self.dist.atoms.intern("system_limit")),
             }
-            if let Some(status) = self.busy_status(node, peer, caller_pid, nosuspend) {
+            if !is_async && let Some(status) = self.busy_status(node, peer, caller_pid, nosuspend) {
                 return status;
             }
         } else {
             // A busy connection refuses the send without it, so detach the
             // payload only once the send can proceed.
-            if let Some(status) = self.busy_status(node, peer, caller_pid, nosuspend) {
+            if !is_async && let Some(status) = self.busy_status(node, peer, caller_pid, nosuspend) {
                 return status;
             }
             cmd = make_cmd();
@@ -1613,17 +1617,9 @@ impl CoreSubsystemHooks for NodeVmHooks {
         &self,
         caller_pid: RawWord,
         flag: bool,
-        opts: &[RawWord],
-        heap: &RegionOwner,
-        atoms: &AtomTable,
+        opts: CoreMonitorNodesOpts,
     ) -> Result<(), u32> {
-        if let [map_w] = *opts
-            && let Some(parsed) = parse_monitor_nodes_map(heap, atoms, map_w)?
-        {
-            return self.dist.monitor_nodes(caller_pid, flag, parsed);
-        }
-        let parsed = parse_monitor_nodes_list(heap, atoms, opts)?;
-        self.dist.monitor_nodes(caller_pid, flag, parsed)
+        self.dist.monitor_nodes(caller_pid, flag, opts)
     }
 
     fn dist_monitor_node(
@@ -2393,35 +2389,33 @@ impl CoreSubsystemHooks for NodeVmHooks {
                     reply_tag_det = Some(DetachedTerm::from_owner(heap, value));
                 }
                 Some("reply") => {
-                    reply_mode = match value.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
-                        Some("yes") => OutboundSpawnReplyMode::Yes,
-                        Some("no") => OutboundSpawnReplyMode::No,
-                        Some("error_only") => OutboundSpawnReplyMode::ErrorOnly,
-                        Some("success_only") => OutboundSpawnReplyMode::SuccessOnly,
-                        _ if is_spawn_opt => return Err(ATOM_BADARG),
-                        _ => {
-                            invalid_value = true;
-                            break;
-                        }
-                    };
                     if is_spawn_opt {
                         return Err(ATOM_BADARG);
                     }
-                }
-                Some("monitor") => match parse_monitor_opts(heap, atoms, value) {
-                    Some(tag) => {
-                        if tag.is_some() {
-                            monitor_tag_det = tag;
-                        }
-                        mon_opt = true;
-                        add_monitor = true;
-                    }
-                    None if is_spawn_opt => return Err(ATOM_BADARG),
-                    None => {
+                    let name = value.as_atom().and_then(|a| atoms.resolve(a));
+                    let Some(mode) = name.and_then(|name| OutboundSpawnReplyMode::from_name(&name))
+                    else {
                         invalid_value = true;
                         break;
+                    };
+                    reply_mode = mode;
+                }
+                Some("monitor") => {
+                    match parse_monitor_opts(heap, &MonitorOptAtoms::intern(atoms), value) {
+                        Some(monitor) => {
+                            if let Some(tag) = monitor.tag {
+                                monitor_tag_det = Some(DetachedTerm::from_owner(heap, tag));
+                            }
+                            mon_opt = true;
+                            add_monitor = true;
+                        }
+                        None if is_spawn_opt => return Err(ATOM_BADARG),
+                        None => {
+                            invalid_value = true;
+                            break;
+                        }
                     }
-                },
+                }
                 Some("link") => {
                     if !link_opts_valid(heap, atoms, value) {
                         if is_spawn_opt {
@@ -2629,132 +2623,6 @@ impl CoreSubsystemHooks for NodeVmHooks {
         });
         Ok((req_ref_id, mon_opt))
     }
-}
-
-/// The list form of `net_kernel:monitor_nodes/2` options, as the wrapper in
-/// `lib/kernel/src/net_kernel.erl` folds it: bare `nodedown_reason` and
-/// `connection_id`, and `{node_type, visible | hidden | all}`, which may repeat
-/// only with the same value. Booleans are map-form only, so a tuple such as
-/// `{connection_id, false}` is an unknown option.
-fn parse_monitor_nodes_list(
-    heap: &RegionOwner,
-    atoms: &AtomTable,
-    opts: &[RawWord],
-) -> Result<CoreMonitorNodesOpts, u32> {
-    let mut parsed = CoreMonitorNodesOpts::bare();
-    for &opt in opts {
-        if let Some(a_id) = opt.as_atom() {
-            match atoms.resolve(a_id).as_deref() {
-                Some("nodedown_reason") => parsed.reason = true,
-                Some("connection_id") => parsed.conn_id = true,
-                _ => return Err(ATOM_BADARG),
-            }
-            continue;
-        }
-        let kv = heap
-            .with_turn_read(opt, |read, bw| {
-                if read.tuple_arity(bw)? != 2 {
-                    return None;
-                }
-                Some((
-                    read.tuple_element_1based(bw, 1)?.as_atom()?,
-                    read.tuple_element_1based(bw, 2)?.as_atom()?,
-                ))
-            })
-            .flatten()
-            .ok_or(ATOM_BADARG)?;
-        let node_type = match (
-            atoms.resolve(kv.0).as_deref(),
-            atoms.resolve(kv.1).as_deref(),
-        ) {
-            (Some("node_type"), Some("visible")) => CoreNodeTypeOpt::Visible,
-            (Some("node_type"), Some("hidden")) => CoreNodeTypeOpt::Hidden,
-            (Some("node_type"), Some("all")) => CoreNodeTypeOpt::All,
-            _ => return Err(ATOM_BADARG),
-        };
-        if parsed.node_type != CoreNodeTypeOpt::None && parsed.node_type != node_type {
-            return Err(ATOM_BADARG);
-        }
-        parsed.node_type = node_type;
-    }
-    Ok(parsed)
-}
-
-/// `net_kernel:monitor_nodes/2` with an options map: the checks of `dist.c:6740-6800`,
-/// returning `Ok(None)` when `map_w` is not a map. The map selects map-shaped `Info`
-/// unless it carries `list => true`, and every key must be one OTP knows.
-fn parse_monitor_nodes_map(
-    heap: &RegionOwner,
-    atoms: &AtomTable,
-    map_w: RawWord,
-) -> Result<Option<CoreMonitorNodesOpts>, u32> {
-    let Some(pairs) = heap
-        .with_turn_read(map_w, |read, bw| {
-            let hdr = read.space_slice(bw.raw().0).get(bw.raw().ptr_index())?.0;
-            let sub = hdr & HDR_SUBTAG_MASK;
-            (sub == dreamvm_core_word::HDR_FLATMAP || sub == dreamvm_core_word::HDR_HAMT_NODE)
-                .then(|| dreamvm_core_heap::term_cmp::collect_map_pairs(read, map_w))
-        })
-        .flatten()
-    else {
-        return Ok(None);
-    };
-    let mut parsed = CoreMonitorNodesOpts::info_map(CoreNodeTypeOpt::None, false);
-    let name = |w: RawWord| w.as_atom().and_then(|a| atoms.resolve(a));
-    for (k, v) in pairs {
-        match (name(k).as_deref(), name(v).as_deref()) {
-            (Some("connection_id"), Some(b @ ("true" | "false"))) => parsed.conn_id = b == "true",
-            (Some("node_type"), Some("visible")) => parsed.node_type = CoreNodeTypeOpt::Visible,
-            (Some("node_type"), Some("hidden")) => parsed.node_type = CoreNodeTypeOpt::Hidden,
-            (Some("node_type"), Some("all")) => parsed.node_type = CoreNodeTypeOpt::All,
-            (Some("nodedown_reason"), Some(b @ ("true" | "false"))) => {
-                parsed.reason = b == "true";
-            }
-            _ => return Err(ATOM_BADARG),
-        }
-    }
-    Ok(Some(parsed))
-}
-
-/// `erts_monitor_opts/2` (`bif.c:697`): `Some(tag)` for a valid `{monitor, Opts}` list,
-/// `None` when OTP answers `~0`.
-fn parse_monitor_opts(
-    heap: &mut RegionOwner,
-    atoms: &AtomTable,
-    opts: RawWord,
-) -> Option<Option<DetachedTerm>> {
-    let items = unpack_proper_list_owner(heap, opts)?;
-    let mut tag = None;
-    for item in items {
-        if item.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("priority") {
-            continue;
-        }
-        let (key, value) = heap
-            .with_turn_read(item, |read, bw| {
-                if read.tuple_arity(bw)? != 2 {
-                    return None;
-                }
-                Some((
-                    read.tuple_element_1based(bw, 1)?.raw(),
-                    read.tuple_element_1based(bw, 2)?.raw(),
-                ))
-            })
-            .flatten()?;
-        match key.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
-            Some("alias") => {
-                let mode = value.as_atom().and_then(|a| atoms.resolve(a));
-                if !matches!(
-                    mode.as_deref(),
-                    Some("explicit_unalias" | "demonitor" | "reply_demonitor")
-                ) {
-                    return None;
-                }
-            }
-            Some("tag") => tag = Some(DetachedTerm::from_owner(heap, value)),
-            _ => return None,
-        }
-    }
-    Some(tag)
 }
 
 /// `erts_link_opts/2` (`bif.c:670`): a proper list of `priority` atoms.
@@ -3434,63 +3302,26 @@ mod tests {
     }
 
     #[test]
-    fn monitor_nodes_list_options_follow_the_otp_wrapper() {
+    fn async_dist_queues_on_a_busy_connection() {
         let hooks = hooks();
-        let pid = RawWord::pid(1, 0);
-        let atoms = &hooks.dist.atoms;
-        let mut heap = RegionOwner::with_capacity(64, 8);
-        let atom = |name: &str| RawWord::atom(atoms.intern(name));
-        let mut pair =
-            |key: &str, value: &str| alloc_tuple_on_owner(&mut heap, &[atom(key), atom(value)]);
-        let visible = pair("node_type", "visible");
-        let also_visible = pair("node_type", "visible");
-        let hidden = pair("node_type", "hidden");
-        let connection_false = pair("connection_id", "false");
-        let reason_false = pair("nodedown_reason", "false");
-        let list_map = heap
-            .with_heap_mut(|h| {
-                dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(
-                    h,
-                    &[(atom("list"), atom("true"))],
-                )
+        let peer = NodeName::parse("peer@localhost").unwrap();
+        let (node, _commands) = CoreDreamNode::with_busy_peer(&peer, 2);
+        let node = Arc::new(node);
+        let (_, pid, _) = hooks.dir.try_reserve_pid_round_robin().unwrap();
+        let send = || {
+            hooks.send_remote(&node, &peer, pid, false, false, || {
+                CorePeerCmd::RawRoutedFrames {
+                    sender: crate::core_dist::SenderKey::Anonymous,
+                    bodies: vec![vec![]],
+                }
             })
-            .and_then(|(res, _)| res.ok())
-            .unwrap();
-        let refused = Err(ATOM_BADARG);
-
-        // Conflicting repeats, and booleans outside the map form, are refused
-        // before anything is registered.
-        for opts in [
-            &[visible, hidden][..],
-            &[connection_false],
-            &[reason_false],
-            &[list_map],
-        ] {
-            assert_eq!(
-                hooks.dist_monitor_nodes(pid, true, opts, &heap, atoms),
-                refused
-            );
-        }
-        assert!(lock_dist(&hooks.dist.state).node_monitors.is_empty());
-
-        // The same value may repeat, beside the bare options.
-        let ok = hooks.dist_monitor_nodes(
-            pid,
-            true,
-            &[
-                visible,
-                also_visible,
-                atom("connection_id"),
-                atom("nodedown_reason"),
-            ],
-            &heap,
-            atoms,
-        );
-        assert_eq!(ok, Ok(()));
-        let subs = lock_dist(&hooks.dist.state).node_monitors.clone();
-        assert_eq!(subs.len(), 1);
-        assert_eq!(subs[0].1.node_type, CoreNodeTypeOpt::Visible);
-        assert!(subs[0].1.conn_id && subs[0].1.reason && !subs[0].1.info_map);
+        };
+        assert_eq!(send(), Err(ERR_SENDER_SUSPENDED));
+        let slot = hooks.dir.slot_for_pid(pid).unwrap();
+        slot.proc_flags_bits
+            .fetch_or(PROC_FLAG_ASYNC_DIST, Ordering::Release);
+        assert_eq!([send(), send()], [Ok("ok"); 2]);
+        assert_eq!(send(), Err(ERR_SENDER_SUSPENDED), "the queue is full");
     }
 
     #[test]
@@ -3498,13 +3329,12 @@ mod tests {
         let hooks = hooks();
         let pid = RawWord::pid(1, 0);
         let atoms = &hooks.dist.atoms;
-        let heap = RegionOwner::with_capacity(8, 8);
         let limit = crate::MAX_MONITOR_NODES_SUBS;
         lock_dist(&hooks.dist.state)
             .node_monitors
             .resize(limit, (pid, CoreMonitorNodesOpts::bare()));
         assert_eq!(
-            hooks.dist_monitor_nodes(pid, true, &[], &heap, atoms),
+            hooks.dist_monitor_nodes(pid, true, CoreMonitorNodesOpts::bare()),
             Err(atoms.intern("system_limit"))
         );
         assert_eq!(lock_dist(&hooks.dist.state).node_monitors.len(), limit);

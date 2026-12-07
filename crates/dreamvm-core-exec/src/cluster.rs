@@ -15,14 +15,15 @@ use dreamvm_core_actor::trace_registry::ShardControl;
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, CopyLiteralsPhase, CopyLiteralsReplies,
-    CopyLiteralsRequest, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind, FlightRing,
-    Hibernation, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry,
-    OriginMonitor, OutboundMsg, PendingSpawn, PidSlotDirectory, PortControlWait, ServiceHome,
-    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SocketMonitorAttach, SpawnMemOpts,
-    SpawnRefusal, SpawnTarget, SuspendSignal, TermTooLarge, ThreadBridge, ThreadCtx,
-    ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
-    TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id, fold_signal_into_actor,
-    gate_bits, read_local_ref_id, send_tagged_reply,
+    CopyLiteralsRequest, CoreMonitorNodesOpts, CoreNodeTypeOpt, DetachedTerm, ExecutionHome,
+    FiberCoroutine, FlightKind, FlightRing, Hibernation, HomeTag, LocalTimerWheel, MaxHeapSize,
+    MigrationError, MonitorAlias, MonitorEntry, MonitorOptAtoms, MonitorOpts, NewProcess,
+    OriginMonitor, OutboundMsg, PROC_FLAG_ASYNC_DIST, PendingSpawn, PidSlotDirectory,
+    PortControlWait, ServiceHome, ServiceHomeObj, SignalEnvelope, SignalFoldResult,
+    SocketMonitorAttach, SpawnMemOpts, SpawnRefusal, SpawnReplyMode, SpawnTarget, SuspendSignal,
+    TermTooLarge, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool,
+    TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
+    fold_signal_into_actor, gate_bits, parse_monitor_opts, read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -1738,13 +1739,8 @@ struct ClusterFastAtoms {
     f_link: u32,
     f_unlink: u32,
     // Hot option atoms for `monitor/3`, `demonitor/2`, `alias/1`, `send/3`
-    o_priority: u32,
-    o_alias: u32,
-    o_explicit_unalias: u32,
-    o_demonitor: u32,
-    o_reply_demonitor: u32,
+    monitor: MonitorOptAtoms,
     o_reply: u32,
-    o_tag: u32,
     o_flush: u32,
     o_info: u32,
     o_noconnect: u32,
@@ -1763,13 +1759,8 @@ impl ClusterFastAtoms {
             f_unalias: u32::MAX,
             f_link: u32::MAX,
             f_unlink: u32::MAX,
-            o_priority: u32::MAX,
-            o_alias: u32::MAX,
-            o_explicit_unalias: u32::MAX,
-            o_demonitor: u32::MAX,
-            o_reply_demonitor: u32::MAX,
+            monitor: MonitorOptAtoms::NONE,
             o_reply: u32::MAX,
-            o_tag: u32::MAX,
             o_flush: u32::MAX,
             o_info: u32::MAX,
             o_noconnect: u32::MAX,
@@ -1789,13 +1780,8 @@ impl ClusterFastAtoms {
         self.f_unalias = atoms.intern("unalias");
         self.f_link = atoms.intern("link");
         self.f_unlink = atoms.intern("unlink");
-        self.o_priority = atoms.intern("priority");
-        self.o_alias = atoms.intern("alias");
-        self.o_explicit_unalias = atoms.intern("explicit_unalias");
-        self.o_demonitor = atoms.intern("demonitor");
-        self.o_reply_demonitor = atoms.intern("reply_demonitor");
+        self.monitor = MonitorOptAtoms::intern(atoms);
         self.o_reply = atoms.intern("reply");
-        self.o_tag = atoms.intern("tag");
         self.o_flush = atoms.intern("flush");
         self.o_info = atoms.intern("info");
         self.o_noconnect = atoms.intern("noconnect");
@@ -2101,22 +2087,23 @@ pub fn try_eval_kernel_bif<'code>(
                     None,
                 )));
             }
-            Some(spawn_fun_with_opts(
-                env,
-                kctx,
-                pc,
-                *reds,
-                fun_w,
-                do_link,
-                do_mon,
-                None,
-                SpawnMemOpts::default(),
-                kctx.default_young_cap,
-            ))
+            let opts = SpawnOpts {
+                link: do_link.then_some(false),
+                monitor: do_mon.then(MonitorOpts::default),
+                ..SpawnOpts::new(kctx.default_young_cap)
+            };
+            let (code, term) = spawned_fun(env, fun_w);
+            let call = SpawnCall {
+                code,
+                term,
+                opts,
+                opts_term: None,
+                is_request: false,
+            };
+            Some(spawn_process(env, kctx, pc, *reds, call))
         }
         ("spawn_opt", 2) => {
             let fun_w = env.regs[0];
-            let opts_w = env.regs[1];
             // `spawn_opt/2` checks the callable before reading the options.
             if !is_spawn_fun_or_mf(env.heap, fun_w) {
                 return Some(Err(crate::beam_ops::raise_bif_cause(
@@ -2127,12 +2114,9 @@ pub fn try_eval_kernel_bif<'code>(
                     None,
                 )));
             }
-            let Some((do_link, do_mon, mon_tag, mem_opts, y_cap)) = parse_spawn_opts(
-                env,
-                opts_w,
-                kctx.default_young_cap,
-                kctx.dir.num_schedulers(),
-            ) else {
+            let (code, term) = spawned_fun(env, fun_w);
+            let opts_w = env.regs[1];
+            let Some(opts) = parse_spawn_opts(env, kctx, opts_w, false).filter(|o| !o.bad) else {
                 return Some(Err(crate::beam_ops::raise_bif_cause(
                     env,
                     pc,
@@ -2141,35 +2125,26 @@ pub fn try_eval_kernel_bif<'code>(
                     Some("badopt"),
                 )));
             };
-            Some(spawn_fun_with_opts(
-                env, kctx, pc, *reds, fun_w, do_link, do_mon, mon_tag, mem_opts, y_cap,
-            ))
+            let call = SpawnCall {
+                code,
+                term,
+                opts,
+                opts_term: Some(opts_w),
+                is_request: false,
+            };
+            Some(spawn_process(env, kctx, pc, *reds, call))
         }
         ("spawn", 3) | ("spawn_link", 3) | ("spawn_monitor", 3) => {
-            let do_link = fname == "spawn_link";
-            let do_mon = fname == "spawn_monitor";
-            Some(spawn_mfa_with_opts(
-                env,
-                kctx,
-                pc,
-                *reds,
-                env.regs[0],
-                env.regs[1],
-                env.regs[2],
-                do_link,
-                do_mon,
-                None,
-                SpawnMemOpts::default(),
-                kctx.default_young_cap,
-            ))
+            let opts = SpawnOpts {
+                link: (fname == "spawn_link").then_some(false),
+                monitor: (fname == "spawn_monitor").then(MonitorOpts::default),
+                ..SpawnOpts::new(kctx.default_young_cap)
+            };
+            Some(spawn_mfa(env, kctx, pc, *reds, opts, None))
         }
         ("spawn_opt", 4) => {
-            let Some((do_link, do_mon, mon_tag, mem_opts, y_cap)) = parse_spawn_opts(
-                env,
-                env.regs[3],
-                kctx.default_young_cap,
-                kctx.dir.num_schedulers(),
-            ) else {
+            let opts_w = env.regs[3];
+            let Some(opts) = parse_spawn_opts(env, kctx, opts_w, false).filter(|o| !o.bad) else {
                 return Some(Err(crate::beam_ops::raise_bif_cause(
                     env,
                     pc,
@@ -2178,20 +2153,7 @@ pub fn try_eval_kernel_bif<'code>(
                     Some("badopt"),
                 )));
             };
-            Some(spawn_mfa_with_opts(
-                env,
-                kctx,
-                pc,
-                *reds,
-                env.regs[0],
-                env.regs[1],
-                env.regs[2],
-                do_link,
-                do_mon,
-                mon_tag,
-                mem_opts,
-                y_cap,
-            ))
+            Some(spawn_mfa(env, kctx, pc, *reds, opts, Some(opts_w)))
         }
         ("link", 1 | 2) => Some(eval_link_bif(env, kctx, pc, *reds, arity)),
         ("resume_process", 1) => Some(eval_resume_process_bif(env, kctx, pc, *reds)),
@@ -2250,74 +2212,25 @@ pub fn try_eval_kernel_bif<'code>(
             let kind = env.regs[0];
             let raw_target = env.regs[1];
             // `monitor_3` parses the options before `monitor` looks at the type (bif.c).
-            let mut alias_mode: u8 = 0; // 0 = none, 1 = explicit_unalias, 2 = demonitor, 3 = reply_demonitor
-            let mut alias_prio = false;
-            // `{tag, Tag}`: the term that replaces `'DOWN'` in the down message.
-            let mut tag_word: Option<RawWord> = None;
-            if arity == 3 {
-                let opts_w = env.regs[2];
-                if !opts_w.is_nil() {
-                    let fa = env.atoms.map(ClusterFastAtoms::get);
-                    let max_steps =
-                        (env.heap.young_top + env.heap.old_top + env.heap.lit.len()) / 2 + 1;
-                    let parsed = env
-                        .heap
-                        .with_turn_read(opts_w, |read, _| {
-                            let fa = fa?;
-                            let mut cur = opts_w;
-                            let mut steps = 0usize;
-                            while cur.tag() == TAG_CONS {
-                                if steps >= max_steps {
-                                    return None;
-                                }
-                                steps += 1;
-                                let (h, t) =
-                                    read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
-                                let opt = h.raw();
-                                cur = t.raw();
-                                if let Some(id) = opt.as_atom() {
-                                    if id == fa.o_priority {
-                                        alias_prio = true;
-                                        continue;
-                                    }
-                                    return None;
-                                }
-                                if read.tuple_arity(h)? != 2 {
-                                    return None;
-                                }
-                                let k_atom = read.tuple_element_1based(h, 1)?.as_atom()?;
-                                let v_word = read.tuple_element_1based(h, 2)?.raw();
-                                if k_atom == fa.o_alias {
-                                    let v_atom = v_word.as_atom()?;
-                                    alias_mode = if v_atom == fa.o_reply_demonitor {
-                                        3
-                                    } else if v_atom == fa.o_demonitor {
-                                        2
-                                    } else if v_atom == fa.o_explicit_unalias {
-                                        1
-                                    } else {
-                                        return None;
-                                    };
-                                } else if k_atom == fa.o_tag {
-                                    tag_word = Some(v_word);
-                                } else {
-                                    return None;
-                                }
-                            }
-                            cur.is_nil().then_some(())
-                        })
-                        .flatten();
-                    if parsed.is_none() {
-                        return Some(Err(crate::beam_ops::raise_bif_cause(
-                            env,
-                            pc,
-                            *reds,
-                            RawWord::atom(ATOM_BADARG),
-                            Some("badopt"),
-                        )));
-                    }
-                }
-            }
+            let opts = if arity == 2 {
+                MonitorOpts::default()
+            } else if let Some(opts) = env.atoms.and_then(|atoms| {
+                let atoms = ClusterFastAtoms::get(atoms).monitor;
+                parse_monitor_opts(env.heap, &atoms, env.regs[2])
+            }) {
+                opts
+            } else {
+                return Some(Err(crate::beam_ops::raise_bif_cause(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_BADARG),
+                    Some("badopt"),
+                )));
+            };
+            let down_tag = opts
+                .tag
+                .unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_DOWN));
             if kind != RawWord::atom(ATOM_PROCESS) {
                 if kind == RawWord::atom(ATOM_PORT) {
                     // `monitor(port, Port | Name | {Name, LocalNode})` (`monitor_2` in bif.c).
@@ -2362,10 +2275,10 @@ pub fn try_eval_kernel_bif<'code>(
                             env,
                             kctx,
                             mon_ref_id,
-                            RawWord::atom(dreamvm_core_word::ATOM_DOWN),
+                            down_tag,
                             ATOM_PORT,
                             name,
-                            false,
+                            opts.priority,
                         )));
                     };
                     let profile = crate::trace_ops::before_port_signal(env, kctx, port);
@@ -2377,13 +2290,12 @@ pub fn try_eval_kernel_bif<'code>(
                         }
                         // Both live and already-closed ports route a `Down` signal back to
                         // `env.self_pid`, so register the outbound entry for ownership checks.
-                        ensure_cold_state(env.cold_suspended)
-                            .outbound_monitors
-                            .push(OriginMonitor {
-                                monitor_ref: mon_ref_id,
-                                target: port,
-                                name,
-                            });
+                        let origin = OriginMonitor {
+                            monitor_ref: mon_ref_id,
+                            target: port,
+                            name,
+                        };
+                        add_outbound_monitor(env, origin, &opts);
                     }
                     let ref_w = alloc_local_ref_gc(env, mon_ref_id);
                     return Some(Ok(ref_w));
@@ -2417,18 +2329,9 @@ pub fn try_eval_kernel_bif<'code>(
                             slot_idx,
                             generation,
                         }) => {
-                            let tag = tag_word.map(|tag| DetachedTerm::from_owner(env.heap, tag));
-                            let cold = ensure_cold_state(env.cold_suspended);
-                            cold.outbound_monitors.push(OriginMonitor::by_id(
-                                mon_ref_id,
-                                pack_socket_mon_sentinel(slot_idx, generation),
-                            ));
-                            if alias_prio {
-                                cold.prio_monitors.push(mon_ref_id);
-                            }
-                            if let Some(tag) = tag {
-                                cold.monitor_tags.push((mon_ref_id, tag));
-                            }
+                            let socket = pack_socket_mon_sentinel(slot_idx, generation);
+                            let origin = OriginMonitor::by_id(mon_ref_id, socket);
+                            add_outbound_monitor(env, origin, &opts);
                             let ref_w = alloc_local_ref_gc(env, mon_ref_id);
                             return Some(Ok(ref_w));
                         }
@@ -2436,11 +2339,11 @@ pub fn try_eval_kernel_bif<'code>(
                             return Some(Ok(enqueue_immediate_down(
                                 env,
                                 mon_ref_id,
-                                tag_word.unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_DOWN)),
+                                down_tag,
                                 atoms.intern("socket"),
                                 socket,
                                 kctx.dir.atom_noproc,
-                                alias_prio,
+                                opts.priority,
                             )));
                         }
                         Err(err_a) => {
@@ -2486,40 +2389,6 @@ pub fn try_eval_kernel_bif<'code>(
                     Some("badtype"),
                 )));
             }
-            let alloc_mon_or_alias_ref_id = |dir: &PidSlotDirectory,
-                                             self_pid: RawWord,
-                                             cold_suspended: &mut Option<
-                Box<dreamvm_core_actor::ColdSuspendedState, OriginAlloc<Processes>>,
-            >,
-                                             reply_demonitor_target: Option<RawWord>|
-             -> u64 {
-                if alias_mode != 0 {
-                    let cold = ensure_cold_state(cold_suspended);
-                    let mut ref_id =
-                        dir.pack_local_alias_ref(self_pid, alias_mode == 3, alias_prio);
-                    for _ in 0..65_536 {
-                        if !cold.active_aliases.contains(&ref_id) {
-                            break;
-                        }
-                        ref_id = dir.pack_local_alias_ref(self_pid, alias_mode == 3, alias_prio);
-                    }
-                    cold.active_aliases.push(ref_id);
-                    if alias_mode == 1 {
-                        cold.explicit_unalias_aliases.push(ref_id);
-                    }
-                    // A reply through a `reply_demonitor` alias demonitors this target:
-                    // a local pid, or `NIL` for a monitor on another node.
-                    if alias_mode == 3
-                        && let Some(target) = reply_demonitor_target
-                        && target != self_pid
-                    {
-                        cold.monitor_reply_demonitor.push((ref_id, target));
-                    }
-                    ref_id
-                } else {
-                    alloc_kernel_ref_id()
-                }
-            };
             let is_ext_pid = external_id_kind_of(env.heap, raw_target)
                 == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID);
             // A pid of this node's earlier incarnation names no process (`noproc`);
@@ -2538,16 +2407,16 @@ pub fn try_eval_kernel_bif<'code>(
                 None
             };
             if let Some(reason) = immediate_reason {
-                let mon_ref_id =
-                    alloc_mon_or_alias_ref_id(kctx.dir, env.self_pid, env.cold_suspended, None);
-                if alias_mode >= 2
-                    && let Some(cold) = env.cold_suspended.as_mut()
+                let mon_ref_id = alloc_monitor_ref_id(env, kctx.dir, &opts, None);
+                if matches!(
+                    opts.alias,
+                    Some(MonitorAlias::Demonitor | MonitorAlias::ReplyDemonitor)
+                ) && let Some(cold) = env.cold_suspended.as_mut()
                 {
                     cold.active_aliases.retain(|&r| r != mon_ref_id);
                     cold.monitor_reply_demonitor
                         .retain(|&(r, _)| r != mon_ref_id);
                 }
-                let down_tag = tag_word.unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_DOWN));
                 return Some(Ok(enqueue_immediate_down(
                     env,
                     mon_ref_id,
@@ -2555,22 +2424,17 @@ pub fn try_eval_kernel_bif<'code>(
                     ATOM_PROCESS,
                     raw_target,
                     reason,
-                    alias_prio,
+                    opts.priority,
                 )));
             }
             if is_ext_pid {
-                let mon_ref_id = alloc_mon_or_alias_ref_id(
-                    kctx.dir,
-                    env.self_pid,
-                    env.cold_suspended,
-                    Some(RawWord::NIL),
-                );
+                let mon_ref_id = alloc_monitor_ref_id(env, kctx.dir, &opts, Some(RawWord::NIL));
                 if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                     if let Err(err_a) = subs.dist_monitor_remote(
                         env.self_pid,
                         raw_target,
                         mon_ref_id,
-                        tag_word,
+                        opts.tag,
                         env.heap,
                         atoms,
                     ) {
@@ -2660,17 +2524,13 @@ pub fn try_eval_kernel_bif<'code>(
                                 RawWord::atom(ATOM_BADARG),
                             )));
                         }
-                        let mon_ref_id = alloc_mon_or_alias_ref_id(
-                            kctx.dir,
-                            env.self_pid,
-                            env.cold_suspended,
-                            Some(RawWord::NIL),
-                        );
+                        let mon_ref_id =
+                            alloc_monitor_ref_id(env, kctx.dir, &opts, Some(RawWord::NIL));
                         if let Err(err_a) = subs.dist_monitor_remote(
                             env.self_pid,
                             raw_target,
                             mon_ref_id,
-                            tag_word,
+                            opts.tag,
                             env.heap,
                             atoms,
                         ) {
@@ -2705,44 +2565,32 @@ pub fn try_eval_kernel_bif<'code>(
                         RawWord::atom(ATOM_BADARG),
                     )));
                 };
-            let mon_ref_id =
-                alloc_mon_or_alias_ref_id(kctx.dir, env.self_pid, env.cold_suspended, resolved_pid);
+            let mon_ref_id = alloc_monitor_ref_id(env, kctx.dir, &opts, resolved_pid);
             if let Some(target) = resolved_pid {
                 if target != env.self_pid {
-                    if alias_prio {
-                        ensure_cold_state(env.cold_suspended)
-                            .prio_monitors
-                            .push(mon_ref_id);
-                    }
-                    ensure_cold_state(env.cold_suspended)
-                        .outbound_monitors
-                        .push(OriginMonitor {
-                            monitor_ref: mon_ref_id,
-                            target,
-                            name: named_target_atom,
-                        });
+                    let origin = OriginMonitor {
+                        monitor_ref: mon_ref_id,
+                        target,
+                        name: named_target_atom,
+                    };
+                    add_outbound_monitor(env, origin, &opts);
                     kctx.events.push(KernelTurnEvent::Monitor {
                         target,
                         monitor_ref: mon_ref_id,
                         named_target_atom,
                     });
-                    if let Some(tag) = tag_word {
-                        let tag = dreamvm_core_actor::DetachedTerm::from_owner(env.heap, tag);
-                        ensure_cold_state(env.cold_suspended)
-                            .monitor_tags
-                            .push((mon_ref_id, tag));
-                    }
                 }
             } else {
                 // Unregistered name -> immediate `{'DOWN', Ref, process, {Name, Node}, noproc}`
-                if alias_mode >= 2
-                    && let Some(cold) = env.cold_suspended.as_mut()
+                if matches!(
+                    opts.alias,
+                    Some(MonitorAlias::Demonitor | MonitorAlias::ReplyDemonitor)
+                ) && let Some(cold) = env.cold_suspended.as_mut()
                 {
                     cold.active_aliases.retain(|&r| r != mon_ref_id);
                     cold.monitor_reply_demonitor
                         .retain(|&(r, _)| r != mon_ref_id);
                 }
-                let down_tag = tag_word.unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_DOWN));
                 return Some(Ok(enqueue_named_noproc_down(
                     env,
                     kctx,
@@ -2750,7 +2598,7 @@ pub fn try_eval_kernel_bif<'code>(
                     down_tag,
                     ATOM_PROCESS,
                     named_target_atom,
-                    alias_prio,
+                    opts.priority,
                 )));
             }
             let ref_w = alloc_local_ref_gc(env, mon_ref_id);
@@ -2919,9 +2767,9 @@ pub fn try_eval_kernel_bif<'code>(
                                 // The last of `reply` and `explicit_unalias` wins (`alias_1` in bif.c).
                                 if id == fa.o_reply {
                                     reply_only = true;
-                                } else if id == fa.o_priority {
+                                } else if id == fa.monitor.priority {
                                     priority = true;
-                                } else if id == fa.o_explicit_unalias {
+                                } else if id == fa.monitor.explicit_unalias {
                                     reply_only = false;
                                 } else {
                                     return None;
@@ -3019,7 +2867,7 @@ pub fn try_eval_kernel_bif<'code>(
                                     noconnect = true;
                                 } else if id == fa.o_nosuspend {
                                     nosuspend = true;
-                                } else if id == fa.o_priority {
+                                } else if id == fa.monitor.priority {
                                     prio = true;
                                 } else {
                                     return None;
@@ -4267,7 +4115,14 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            let Some((target_sched, child_pid, slot_idx)) = kctx.dir.try_reserve_pid_round_robin()
+            let arity = raw_args.len();
+            let mem_opts = SpawnMemOpts {
+                system: true,
+                ..SpawnMemOpts::default()
+            };
+            let code = SpawnedCode::Mfa(m_atom, f_atom, arity);
+            let Some((target_sched, child_pid, slot_idx)) =
+                reserve_spawn_pid(env, kctx.dir, &mem_opts, code)
             else {
                 return Some(Err(raise_process_table_full(env, kctx, pc, reds)));
             };
@@ -4280,18 +4135,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             {
                 let _ = cs.literal_area_collector.set(child_pid);
             }
-            let arity = raw_args.len();
             let det_args = DetachedTerm::from_owner_sharing_literals(env.heap, env.regs[2]);
-            // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`
-            // and records the spawning parent for `process_info(_, parent)`.
-            if let Some(slot) = kctx.dir.slot_for_pid(child_pid) {
-                if env.self_pid.as_pid().is_some() {
-                    slot.set_parent_pid(env.self_pid);
-                }
-                if let Ok(arity) = u8::try_from(arity) {
-                    slot.set_initial_call(m_atom, f_atom, arity);
-                }
-            }
             let trace = spawn_trace(env, kctx.dir, false);
             note_inherited_tracers(kctx.dir, child_pid, &trace);
             if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
@@ -4322,10 +4166,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 initial_monitor: None,
                 young_cap: kctx.default_young_cap,
                 old_cap: kctx.default_old_cap,
-                mem_opts: SpawnMemOpts {
-                    system: true,
-                    ..SpawnMemOpts::default()
-                },
+                mem_opts,
                 group_leader: parent_group_leader(env),
                 dictionary: Vec::new(),
                 trace,
@@ -4842,259 +4683,43 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             }
         }
         ("spawn_request", 4) => {
-            let (Some(m_atom), Some(f_atom), Some(raw_args), Some(opts)) = (
+            let (Some(m_atom), Some(f_atom), Some(raw_args)) = (
                 env.regs[0].as_atom(),
                 env.regs[1].as_atom(),
                 unpack_proper_list(env.heap, env.regs[2]),
-                unpack_proper_list(env.heap, env.regs[3]),
             ) else {
                 return Some(Ok(RawWord::atom(ATOM_BADARG)));
             };
-            let badopt = atoms.intern("badopt");
-            let mut do_link = false;
-            let mut do_mon = false;
-            let mut mon_tag: Option<DetachedTerm> = None;
-            let mut reply_mode: u8 = 0; // 0 = yes, 1 = no, 2 = error_only, 3 = success_only
-            let mut reply_tag = RawWord::atom(atoms.intern("spawn_reply"));
-            let mut mem_opts = SpawnMemOpts::default();
-            let mut y_cap = kctx.default_young_cap;
-            let mut min_heap = crate::beam_ops::system_min_heap_size(env);
-            let mut bad_opt = false;
-            for opt in opts {
-                if let Some(a_id) = opt.as_atom() {
-                    match atoms.resolve(a_id).as_deref() {
-                        Some("link") => do_link = true,
-                        Some("monitor") => do_mon = true,
-                        _ => {
-                            bad_opt = true;
-                            continue;
-                        }
-                    }
-                    continue;
-                }
-                let kv = env
-                    .heap
-                    .with_turn_read(opt, |read, bw| {
-                        if read.tuple_arity(bw)? != 2 {
-                            return None;
-                        }
-                        Some((
-                            read.tuple_element_1based(bw, 1)?.as_atom()?,
-                            read.tuple_element_1based(bw, 2)?.raw(),
-                        ))
-                    })
-                    .flatten();
-                let Some((k_a, v_w)) = kv else {
-                    bad_opt = true;
-                    continue;
-                };
-                match atoms.resolve(k_a).as_deref() {
-                    Some("reply") => {
-                        reply_mode = match v_w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
-                            Some("yes") => 0,
-                            Some("no") => 1,
-                            Some("error_only") => 2,
-                            Some("success_only") => 3,
-                            _ => {
-                                bad_opt = true;
-                                continue;
-                            }
-                        };
-                    }
-                    Some("reply_tag") => {
-                        reply_tag = v_w;
-                    }
-                    Some("monitor") => {
-                        let Some(tag) = spawn_monitor_tag(env, atoms, v_w) else {
-                            bad_opt = true;
-                            continue;
-                        };
-                        // `{tag, Tag}` replaces `'DOWN'` in the monitor's message.
-                        if let Some(tag) = tag {
-                            mon_tag = Some(DetachedTerm::from_owner(env.heap, tag));
-                        }
-                        do_mon = true;
-                    }
-                    Some("max_heap_size") => {
-                        let base = crate::beam_ops::system_max_heap_size(env);
-                        let Some(max_heap) = parse_max_heap_opt(env, v_w, base) else {
-                            bad_opt = true;
-                            continue;
-                        };
-                        mem_opts.max_heap = Some(max_heap);
-                    }
-                    Some("min_bin_vheap_size") => {
-                        let Some(w) = v_w.as_small().filter(|&n| n >= 0) else {
-                            bad_opt = true;
-                            continue;
-                        };
-                        mem_opts.min_bin_vheap_size = w as u64;
-                    }
-                    Some("min_heap_size") => {
-                        let Some(w) = v_w.as_small().filter(|&n| n >= 0) else {
-                            bad_opt = true;
-                            continue;
-                        };
-                        y_cap = next_otp_heap_size(w as usize);
-                        min_heap = spawn_min_heap_size(env, w as usize);
-                        mem_opts.min_heap_size = min_heap as u64;
-                    }
-                    Some("message_queue_data") => {
-                        let Some(off_heap) = parse_message_queue_data(atoms, v_w) else {
-                            bad_opt = true;
-                            continue;
-                        };
-                        mem_opts.off_heap_message_queue = off_heap;
-                    }
-                    Some("scheduler") => {
-                        let Some(n) = parse_bound_scheduler(v_w, kctx.dir.num_schedulers()) else {
-                            bad_opt = true;
-                            continue;
-                        };
-                        mem_opts.bound_scheduler = n;
-                    }
-                    Some("priority") => {
-                        let Some(level) = v_w
-                            .as_atom()
-                            .and_then(|a| atoms.resolve(a))
-                            .and_then(|n| dreamvm_core_actor::ProcessPriority::from_name(&n))
-                        else {
-                            bad_opt = true;
-                            continue;
-                        };
-                        mem_opts.priority = level;
-                    }
-                    Some("fullsweep_after") => {
-                        let Some(n) = parse_spawn_fullsweep_after(v_w) else {
-                            bad_opt = true;
-                            continue;
-                        };
-                        mem_opts.fullsweep_after = Some(n);
-                    }
-                    Some("tag") => {}
-                    _ => {
-                        bad_opt = true;
-                        continue;
-                    }
-                }
-            }
-            bad_opt |= !max_heap_fits_min_heap(mem_opts.max_heap, min_heap);
-            let req_ref_id = alloc_kernel_ref_id();
-            // `erts_internal:spawn_request/4` (`bif.c`) parses every option and answers
-            // a bad one asynchronously, honouring `reply` and `reply_tag`.
-            if bad_opt {
+            let opts_w = env.regs[3];
+            let Some(opts) = parse_spawn_opts(env, kctx, opts_w, true) else {
+                return Some(Ok(RawWord::atom(atoms.intern("badopt"))));
+            };
+            let (reply, reply_tag) = (opts.reply, opts.reply_tag);
+            // A bad option is answered asynchronously, honouring `reply` and `reply_tag`.
+            if opts.bad {
+                let badopt = atoms.intern("badopt");
                 return Some(Ok(spawn_request_error_reply(
-                    env, req_ref_id, reply_tag, reply_mode, badopt,
+                    env, kctx, reply, reply_tag, badopt,
                 )));
             }
-            let Some((target_sched, child_pid, slot_idx)) =
-                reserve_spawn_pid(env, kctx.dir, &mem_opts)
-            else {
-                // `erl_create_process` fails an asynchronous request with an
-                // `{Tag, Ref, error, system_limit}` reply unless `reply` suppresses errors.
-                crate::beam_ops::report_emulator_error(env, kctx, "Too many processes");
-                return Some(Ok(spawn_request_error_reply(
-                    env,
-                    req_ref_id,
-                    reply_tag,
-                    reply_mode,
-                    atoms.intern("system_limit"),
-                )));
+            let call = SpawnCall {
+                code: SpawnedCode::Mfa(m_atom, f_atom, raw_args.len()),
+                term: env.regs[2],
+                opts,
+                opts_term: Some(opts_w),
+                is_request: true,
             };
-            let initial_link = if do_link {
-                if !kctx.links.contains(&child_pid) {
-                    kctx.links.push(child_pid);
+            Some(Ok(match create_process(env, kctx, call) {
+                Some((_, Some(ref_id))) => alloc_local_ref_gc(env, ref_id),
+                _ => {
+                    let system_limit = atoms.intern("system_limit");
+                    let ref_w =
+                        spawn_request_error_reply(env, kctx, reply, reply_tag, system_limit);
+                    env.saved_words.push(ref_w);
+                    crate::beam_ops::report_emulator_error(env, kctx, "Too many processes");
+                    env.saved_words.pop().unwrap_or(ref_w)
                 }
-                Some(env.self_pid)
-            } else {
-                None
-            };
-            let arity = raw_args.len();
-            let det_args = DetachedTerm::from_owner_sharing_literals(env.heap, env.regs[2]);
-            let initial_monitor = if do_mon {
-                ensure_cold_state(env.cold_suspended)
-                    .outbound_monitors
-                    .push(OriginMonitor::by_id(req_ref_id, child_pid));
-                if let Some(tag) = mon_tag {
-                    ensure_cold_state(env.cold_suspended)
-                        .monitor_tags
-                        .push((req_ref_id, tag));
-                }
-                Some(MonitorEntry::pid(req_ref_id, env.self_pid))
-            } else {
-                None
-            };
-            let trace = spawn_trace(env, kctx.dir, initial_link.is_some());
-            env.saved_words.push(reply_tag);
-            crate::trace_ops::emit_spawn_traces(
-                env,
-                kctx,
-                child_pid,
-                crate::trace_ops::SpawnedCode::Mfa(m_atom, f_atom, env.regs[2]),
-                initial_link.is_some(),
-                &trace,
-            );
-            let reply_tag = env.saved_words.pop().unwrap_or(reply_tag);
-            // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`
-            // and records the spawning parent for `process_info(_, parent)`.
-            if let Some(slot) = kctx.dir.slot_for_pid(child_pid) {
-                if env.self_pid.as_pid().is_some() {
-                    slot.set_parent_pid(env.self_pid);
-                }
-                if let Ok(arity) = u8::try_from(arity) {
-                    slot.set_initial_call(m_atom, f_atom, arity);
-                }
-            }
-            note_inherited_tracers(kctx.dir, child_pid, &trace);
-            if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
-                && let Some(hop) = crate::provenance::prepare_causal_hop(
-                    env.cold_suspended,
-                    env.self_pid,
-                    child_pid,
-                    kctx.dir,
-                    env.timer_wheel.current_ms.saturating_mul(1_000_000),
-                    "spawn_request",
-                )
-            {
-                let _ = kctx
-                    .dir
-                    .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
-            }
-            kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
-                pid: child_pid,
-                slot_idx,
-                target: SpawnTarget::BeamMfa {
-                    mod_atom: m_atom,
-                    fun_atom: f_atom,
-                    args: det_args,
-                    arity,
-                },
-                initial_link,
-                initial_remote_link: None,
-                initial_monitor,
-                young_cap: y_cap,
-                old_cap: kctx.default_old_cap,
-                mem_opts,
-                group_leader: parent_group_leader(env),
-                dictionary: Vec::new(),
-                trace,
-                seq_token: None,
-                spawn_reply: None,
-            });
-            env.saved_words.push(reply_tag);
-            let ref_w = alloc_local_ref_gc(env, req_ref_id);
-            let tag_restored = env.saved_words.pop().unwrap_or(reply_tag);
-            if matches!(reply_mode, 0 | 3) {
-                env.saved_words.push(ref_w);
-                let msg = alloc_tuple_gc(
-                    env,
-                    &[tag_restored, ref_w, RawWord::atom(ATOM_OK), child_pid],
-                );
-                let ref_restored = env.saved_words.pop().unwrap_or(ref_w);
-                env.mailbox.push_back(msg);
-                return Some(Ok(ref_restored));
-            }
-            Some(Ok(ref_w))
+            }))
         }
         ("dist_spawn_request", 4) => {
             let Some(node_atom) = env.regs[0].as_atom() else {
@@ -5124,11 +4749,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 Some("spawn_request") => false,
                 _ => return Some(Ok(RawWord::atom(ATOM_BADARG))),
             };
-            let gl = env
-                .heap
-                .group_leader_opt()
-                .or_else(|| kctx.dir.whereis_name(atoms.intern("user")))
-                .unwrap_or(env.self_pid);
+            let gl = group_leader_word(env, kctx.dir);
             let opts_w = env.regs[2];
             let Some(subs) = kctx.dir.subsystems() else {
                 return Some(Ok(RawWord::atom(ATOM_BADARG)));
@@ -5170,6 +4791,181 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
     }
 }
 
+/// Reads the options of `net_kernel:monitor_nodes/2`, or returns the `Reason` of its
+/// `{error, Reason}` (`check_options/1`, `net_kernel.erl`).
+fn parse_monitor_nodes_opts(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    opts: RawWord,
+) -> Result<CoreMonitorNodesOpts, RawWord> {
+    if opts.is_nil() || opts.tag() == TAG_CONS {
+        return parse_monitor_nodes_list(env, atoms, opts);
+    }
+    if crate::beam_ops::eval_type_test(env.heap, dreamvm_core_code::TypeTestKind::Map, opts) {
+        return parse_monitor_nodes_map(env, atoms, opts);
+    }
+    Err(reason_pair(env, atoms, "invalid_options", opts))
+}
+
+/// `{Name, Value}`.
+fn reason_pair(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    name: &str,
+    value: RawWord,
+) -> RawWord {
+    alloc_tuple_gc(env, &[RawWord::atom(atoms.intern(name)), value])
+}
+
+fn node_type_opt(atoms: &AtomTable, value: RawWord) -> Option<CoreNodeTypeOpt> {
+    Some(match atoms.resolve(value.as_atom()?)?.as_str() {
+        "visible" => CoreNodeTypeOpt::Visible,
+        "hidden" => CoreNodeTypeOpt::Hidden,
+        "all" => CoreNodeTypeOpt::All,
+        _ => return None,
+    })
+}
+
+/// The list form: `nodedown_reason`, `connection_id` and `{node_type, Type}`, which may
+/// repeat with the same type.
+fn parse_monitor_nodes_list(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    opts: RawWord,
+) -> Result<CoreMonitorNodesOpts, RawWord> {
+    let node_type_key = RawWord::atom(atoms.intern("node_type"));
+    let reason_key = RawWord::atom(atoms.intern("nodedown_reason"));
+    let conn_id_key = RawWord::atom(atoms.intern("connection_id"));
+    let mut node_type = None;
+    let mut mismatch = None;
+    let mut rest = Vec::new();
+    let is_proper = opts.is_nil()
+        || env
+            .heap
+            .with_turn_read(opts, |read, mut list| {
+                while list.raw().tag() == TAG_CONS {
+                    let (opt, tail) = read.as_cons(list)?;
+                    list = tail;
+                    let value = (read.tuple_arity(opt) == Some(2)
+                        && read.tuple_element_1based(opt, 1)?.raw() == node_type_key)
+                        .then(|| read.tuple_element_1based(opt, 2))
+                        .flatten()
+                        .map(|value| value.raw());
+                    let opt = opt.raw();
+                    match (value, node_type) {
+                        (None, _) => rest.push(opt),
+                        (Some(value), None) => node_type = Some((opt, value)),
+                        (Some(value), Some((first, seen))) => {
+                            if !dreamvm_core_heap::term_cmp::term_eq_exact(
+                                read,
+                                Some(atoms),
+                                value,
+                                seen,
+                            ) {
+                                mismatch = Some([opt, first]);
+                                return None;
+                            }
+                        }
+                    }
+                }
+                list.raw().is_nil().then_some(())
+            })
+            .flatten()
+            .is_some();
+    if let Some(opts) = mismatch {
+        let opts = alloc_list(env.heap, &opts);
+        return Err(reason_pair(env, atoms, "option_value_mismatch", opts));
+    }
+    if !is_proper {
+        let clause = reason_pair(env, atoms, "function_clause", RawWord::nil());
+        let exit = reason_pair(env, atoms, "EXIT", clause);
+        return Err(reason_pair(env, atoms, "internal_error", exit));
+    }
+    let mut parsed = CoreMonitorNodesOpts::bare();
+    // Taking an option out of the list reverses what is left of it.
+    if let Some((opt, value)) = node_type {
+        let Some(node_type) = node_type_opt(atoms, value) else {
+            return Err(reason_pair(env, atoms, "bad_option_value", opt));
+        };
+        parsed.node_type = node_type;
+        rest.reverse();
+    }
+    if rest.contains(&reason_key) {
+        parsed.reason = true;
+        rest.retain(|&opt| opt != reason_key);
+        rest.reverse();
+    }
+    if rest.iter().all(|&opt| opt == conn_id_key) {
+        parsed.conn_id = !rest.is_empty();
+        return Ok(parsed);
+    }
+    let rest = alloc_list(env.heap, &rest);
+    Err(reason_pair(env, atoms, "unknown_options", rest))
+}
+
+/// The map form: `connection_id` and `nodedown_reason` with a boolean, and `node_type`.
+fn parse_monitor_nodes_map(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    opts: RawWord,
+) -> Result<CoreMonitorNodesOpts, RawWord> {
+    let mut rest = env
+        .heap
+        .with_turn_read(opts, |read, _| collect_map_pairs(read, opts))
+        .unwrap_or_default();
+    let mut parsed = CoreMonitorNodesOpts::info_map(CoreNodeTypeOpt::None, false);
+    let as_bool = |value: RawWord| match value.as_atom() {
+        Some(ATOM_TRUE) => Some(true),
+        Some(ATOM_FALSE) => Some(false),
+        _ => None,
+    };
+    for name in ["connection_id", "nodedown_reason", "node_type"] {
+        let key = RawWord::atom(atoms.intern(name));
+        let Some(at) = rest.iter().position(|&(k, _)| k == key) else {
+            continue;
+        };
+        let (_, value) = rest.remove(at);
+        let is_valid = match name {
+            "connection_id" => as_bool(value).map(|on| parsed.conn_id = on),
+            "nodedown_reason" => as_bool(value).map(|on| parsed.reason = on),
+            _ => node_type_opt(atoms, value).map(|node_type| parsed.node_type = node_type),
+        }
+        .is_some();
+        if !is_valid {
+            let bad = alloc_map_gc(env, atoms, &[(key, value)]);
+            return Err(reason_pair(env, atoms, "bad_option_value", bad));
+        }
+    }
+    if rest.is_empty() {
+        return Ok(parsed);
+    }
+    let rest = alloc_map_gc(env, atoms, &rest);
+    Err(reason_pair(env, atoms, "unknown_options", rest))
+}
+
+/// A map of `pairs`, whose keys are distinct.
+fn alloc_map_gc(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    pairs: &[(RawWord, RawWord)],
+) -> RawWord {
+    use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_with_atoms_raw;
+    let built = env.heap.with_heap_mut(|heap| {
+        alloc_flatmap_pairs_with_atoms_raw(heap, Some(atoms), pairs).unwrap_or_else(|_| {
+            dreamvm_core_heap::hamt::alloc_hamt_from_pairs(heap, Some(atoms), pairs)
+        })
+    });
+    let Some((map, overflow)) = built else {
+        return RawWord::nil();
+    };
+    let Some(overflow) = overflow else {
+        return map;
+    };
+    env.saved_words.push(map);
+    crate::interp::gc_turn_roots(env, Some(&overflow), 0);
+    env.saved_words.pop().unwrap_or(map)
+}
+
 /// `is_node_name` (`dist.c:815`): `Name@Host` with a non-empty name of
 /// `[A-Za-z0-9_-]`, a non-empty host, and exactly one `@`.
 fn is_node_name(text: &str) -> bool {
@@ -5204,46 +5000,27 @@ pub fn try_eval_net_kernel_bif<'code>(
             } else {
                 return Some(Ok(RawWord::atom(ATOM_ERROR)));
             };
-            let opts = if arity == 2 {
-                if let Some(list) = unpack_proper_list(env.heap, env.regs[1]) {
-                    list
-                } else if crate::beam_ops::eval_type_test(
-                    env.heap,
-                    dreamvm_core_code::TypeTestKind::Map,
-                    env.regs[1],
-                ) {
-                    let map_w = env.regs[1];
-                    let pairs = env
-                        .heap
-                        .with_turn_read(map_w, |read, _| {
-                            dreamvm_core_heap::term_cmp::collect_map_pairs(read, map_w)
-                        })
-                        .unwrap_or_default();
-                    let list_atom = RawWord::atom(atoms.intern("list"));
-                    if pairs.iter().any(|(k, _)| *k == list_atom) {
-                        return Some(Ok(RawWord::atom(ATOM_ERROR)));
-                    }
-                    // A map selects map-shaped `Info` (`dist.c:6740`), so the hook
-                    // receives the map itself rather than its pairs.
-                    vec![map_w]
-                } else {
-                    return Some(Ok(RawWord::atom(ATOM_ERROR)));
-                }
+            let opts = if arity == 1 {
+                CoreMonitorNodesOpts::bare()
             } else {
-                Vec::new()
+                match parse_monitor_nodes_opts(env, atoms, env.regs[1]) {
+                    Ok(opts) => opts,
+                    Err(reason) => {
+                        let error = [RawWord::atom(ATOM_ERROR), reason];
+                        return Some(Ok(alloc_tuple_gc(env, &error)));
+                    }
+                }
             };
-            if let Some(subs) = kctx.dir.subsystems() {
-                match subs.dist_monitor_nodes(env.self_pid, flag, &opts, env.heap, atoms) {
-                    Ok(()) => Some(Ok(RawWord::atom(ATOM_OK))),
-                    Err(err_a) => {
-                        let tup =
-                            alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(err_a)]);
-                        Some(Ok(tup))
-                    }
+            let refused = kctx
+                .dir
+                .subsystems()
+                .and_then(|subs| subs.dist_monitor_nodes(env.self_pid, flag, opts).err());
+            Some(Ok(match refused {
+                None => RawWord::atom(ATOM_OK),
+                Some(reason) => {
+                    alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), RawWord::atom(reason)])
                 }
-            } else {
-                Some(Ok(RawWord::atom(ATOM_OK)))
-            }
+            }))
         }
         ("longnames", 0) => {
             let res = match kctx.dir.subsystems().and_then(|s| s.dist_longnames()) {
@@ -6095,108 +5872,136 @@ pub(crate) fn parse_max_heap_opt(
         .flatten()
 }
 
-/// The `tag` of `spawn_opt`'s `{monitor, MonitorOpts}`: `Some(Some(Tag))` for a
-/// `{tag, Tag}` option, `Some(None)` without one, and `None` for an improper option list.
-fn spawn_monitor_tag(
-    env: &InterpTurnEnv<'_, '_>,
-    atoms: &AtomTable,
-    opts: RawWord,
-) -> Option<Option<RawWord>> {
-    let mut tag = None;
-    for opt in unpack_proper_list(env.heap, opts)? {
-        let pair = env
-            .heap
-            .with_turn_read(opt, |read, bw| {
-                if read.tuple_arity(bw)? != 2 {
-                    return None;
-                }
-                Some((
-                    read.tuple_element_1based(bw, 1)?.as_atom()?,
-                    read.tuple_element_1based(bw, 2)?.raw(),
-                ))
-            })
-            .flatten();
-        if let Some((key, value)) = pair
-            && atoms.resolve(key).as_deref() == Some("tag")
-        {
-            tag = Some(value);
-        }
-    }
-    Some(tag)
+/// A spawn's options as `erts_parse_spawn_opts` (`erl_process.c`) reads them.
+struct SpawnOpts {
+    /// Whether the spawn links, `Some(true)` with a priority link.
+    link: Option<bool>,
+    monitor: Option<MonitorOpts>,
+    /// Which outcomes of a `spawn_request` are reported.
+    reply: SpawnReplyMode,
+    /// `{reply_tag, Tag}`, on the caller's heap.
+    reply_tag: Option<RawWord>,
+    mem: SpawnMemOpts,
+    young_cap: usize,
+    /// One of the options is bad. The others are read all the same.
+    bad: bool,
 }
 
-fn parse_spawn_opts(
-    env: &InterpTurnEnv<'_, '_>,
-    opts_w: RawWord,
-    default_young_cap: usize,
-    schedulers: usize,
-) -> Option<(bool, bool, Option<RawWord>, SpawnMemOpts, usize)> {
-    let opts = unpack_proper_list(env.heap, opts_w)?;
-    let atoms = env.atoms?;
-    let mut do_link = false;
-    let mut do_mon = false;
-    let mut mon_tag = None;
-    let mut mem_opts = SpawnMemOpts::default();
-    let mut y_cap = default_young_cap;
-    let mut min_heap = crate::beam_ops::system_min_heap_size(env);
-    for opt in opts {
-        if let Some(a_id) = opt.as_atom() {
-            match atoms.resolve(a_id)?.as_str() {
-                "link" => do_link = true,
-                "monitor" => do_mon = true,
-                _ => return None,
-            }
-            continue;
-        }
-        let kv = env
-            .heap
-            .with_turn_read(opt, |read, bw| {
-                if read.tuple_arity(bw)? != 2 {
-                    return None;
-                }
-                Some((
-                    read.tuple_element_1based(bw, 1)?.as_atom()?,
-                    read.tuple_element_1based(bw, 2)?.raw(),
-                ))
-            })
-            .flatten()?;
-        match atoms.resolve(kv.0)?.as_str() {
-            "max_heap_size" => {
-                let base = crate::beam_ops::system_max_heap_size(env);
-                mem_opts.max_heap = Some(parse_max_heap_opt(env, kv.1, base)?);
-            }
-            "min_bin_vheap_size" => {
-                let w = kv.1.as_small().filter(|&n| n >= 0)? as u64;
-                mem_opts.min_bin_vheap_size = w;
-            }
-            "min_heap_size" => {
-                let w = kv.1.as_small().filter(|&n| n >= 0)? as usize;
-                y_cap = next_otp_heap_size(w);
-                min_heap = spawn_min_heap_size(env, w);
-                mem_opts.min_heap_size = min_heap as u64;
-            }
-            "message_queue_data" => {
-                mem_opts.off_heap_message_queue = parse_message_queue_data(atoms, kv.1)?;
-            }
-            "monitor" => {
-                do_mon = true;
-                mon_tag = spawn_monitor_tag(env, atoms, kv.1)?;
-            }
-            "scheduler" => mem_opts.bound_scheduler = parse_bound_scheduler(kv.1, schedulers)?,
-            "priority" => {
-                mem_opts.priority =
-                    kv.1.as_atom()
-                        .and_then(|a| atoms.resolve(a))
-                        .and_then(|n| dreamvm_core_actor::ProcessPriority::from_name(&n))?;
-            }
-            "fullsweep_after" => {
-                mem_opts.fullsweep_after = Some(parse_spawn_fullsweep_after(kv.1)?);
-            }
-            _ => return None,
+impl SpawnOpts {
+    fn new(young_cap: usize) -> Self {
+        Self {
+            link: None,
+            monitor: None,
+            reply: SpawnReplyMode::Yes,
+            reply_tag: None,
+            mem: SpawnMemOpts::default(),
+            young_cap,
+            bad: false,
         }
     }
-    max_heap_fits_min_heap(mem_opts.max_heap, min_heap)
-        .then_some((do_link, do_mon, mon_tag, mem_opts, y_cap))
+}
+
+/// Reads a spawn's option list, or returns `None` when it is not a proper list. Only a
+/// `spawn_request` takes `reply` and `reply_tag`.
+fn parse_spawn_opts(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    opts_w: RawWord,
+    is_request: bool,
+) -> Option<SpawnOpts> {
+    let list = unpack_proper_list(env.heap, opts_w)?;
+    let atoms = env.atoms?;
+    let mut opts = SpawnOpts::new(kctx.default_young_cap);
+    let mut min_heap = crate::beam_ops::system_min_heap_size(env);
+    for opt in list {
+        let is_valid = if let Some(name) = opt.as_atom() {
+            match atoms.resolve(name).as_deref() {
+                Some("link") => {
+                    opts.link.get_or_insert(false);
+                    true
+                }
+                Some("monitor") => {
+                    opts.monitor = Some(MonitorOpts::default());
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            parse_spawn_opt_pair(env, kctx, atoms, opt, is_request, &mut opts, &mut min_heap)
+                .is_some()
+        };
+        opts.bad |= !is_valid;
+    }
+    opts.bad |= !max_heap_fits_min_heap(opts.mem.max_heap, min_heap);
+    Some(opts)
+}
+
+/// Reads one `{Name, Value}` option, or returns `None` for a bad one.
+fn parse_spawn_opt_pair(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    atoms: &AtomTable,
+    opt: RawWord,
+    is_request: bool,
+    opts: &mut SpawnOpts,
+    min_heap: &mut usize,
+) -> Option<()> {
+    let (name, value) = env
+        .heap
+        .with_turn_read(opt, |read, bw| {
+            if read.tuple_arity(bw)? != 2 {
+                return None;
+            }
+            Some((
+                read.tuple_element_1based(bw, 1)?.as_atom()?,
+                read.tuple_element_1based(bw, 2)?.raw(),
+            ))
+        })
+        .flatten()?;
+    let value_name = || atoms.resolve(value.as_atom()?);
+    match atoms.resolve(name)?.as_str() {
+        "link" => opts.link = Some(parse_priority_opts(env, value)?),
+        "monitor" => {
+            let names = ClusterFastAtoms::get(atoms).monitor;
+            opts.monitor = Some(parse_monitor_opts(env.heap, &names, value)?);
+        }
+        "reply" if is_request => opts.reply = SpawnReplyMode::from_name(&value_name()?)?,
+        "reply_tag" if is_request => opts.reply_tag = Some(value),
+        "priority" => {
+            opts.mem.priority = dreamvm_core_actor::ProcessPriority::from_name(&value_name()?)?;
+        }
+        "async_dist" => {
+            opts.mem.async_dist = match value {
+                w if w == RawWord::atom(ATOM_TRUE) => true,
+                w if w == RawWord::atom(ATOM_FALSE) => false,
+                _ => return None,
+            };
+        }
+        "message_queue_data" => {
+            opts.mem.off_heap_message_queue = parse_message_queue_data(atoms, value)?;
+        }
+        "min_heap_size" => {
+            let words = value.as_small().filter(|&n| n >= 0)? as usize;
+            opts.young_cap = next_otp_heap_size(words);
+            *min_heap = spawn_min_heap_size(env, words);
+            opts.mem.min_heap_size = *min_heap as u64;
+        }
+        "max_heap_size" => {
+            let base = crate::beam_ops::system_max_heap_size(env);
+            opts.mem.max_heap = Some(parse_max_heap_opt(env, value, base)?);
+        }
+        "min_bin_vheap_size" => {
+            opts.mem.min_bin_vheap_size = value.as_small().filter(|&n| n >= 0)? as u64;
+        }
+        "fullsweep_after" => {
+            opts.mem.fullsweep_after = Some(parse_spawn_fullsweep_after(value)?);
+        }
+        "scheduler" => {
+            opts.mem.bound_scheduler = parse_bound_scheduler(value, kctx.dir.num_schedulers())?;
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 /// Reads a nonnegative small integer, saturating at the process setting's limit.
@@ -6265,33 +6070,27 @@ fn parse_bound_scheduler(value: RawWord, schedulers: usize) -> Option<u16> {
     (0..=schedulers as i64).contains(&n).then_some(n as u16)
 }
 
-/// Reserves the pid of a new process: on its bound scheduler, or round robin.
-///
-/// The reserved slot publishes the new process's `max_heap_size` and
-/// `message_queue_data` at once, as OTP's synchronous spawn does, so a
-/// `process_info` that races the child's first turn reads its settings.
+/// Reserves the pid of a new process: on its bound scheduler, or round robin. Whoever
+/// sees the pid from then on reads the process's settings with it.
 #[inline]
 fn reserve_spawn_pid(
     env: &InterpTurnEnv<'_, '_>,
     dir: &PidSlotDirectory,
     mem_opts: &SpawnMemOpts,
+    code: SpawnedCode,
 ) -> Option<(u16, RawWord, u32)> {
-    let reserved = match mem_opts.bound_scheduler {
-        0 => dir.try_reserve_pid_round_robin(),
-        n => dir.try_reserve_pid_on(n - 1),
-    }?;
-    if let Some(slot) = dir.slot_for_pid(reserved.1) {
-        if env.self_pid.as_pid().is_some() {
-            slot.set_parent_pid(env.self_pid);
-        }
-        let max_heap = mem_opts
+    let new = NewProcess {
+        parent: env.self_pid.as_pid().map(|_| env.self_pid),
+        initial_call: match code {
+            SpawnedCode::Mfa(m, f, arity) => u8::try_from(arity).ok().map(|arity| (m, f, arity)),
+            SpawnedCode::Fun => None,
+        },
+        max_heap: mem_opts
             .max_heap
-            .unwrap_or_else(|| crate::beam_ops::system_max_heap_size(env));
-        slot.max_heap_packed
-            .store(max_heap.pack(), Ordering::Release);
-        slot.set_off_heap_message_queue(mem_opts.off_heap_message_queue);
-    }
-    Some(reserved)
+            .unwrap_or_else(|| crate::beam_ops::system_max_heap_size(env)),
+        off_heap_message_queue: mem_opts.off_heap_message_queue,
+    };
+    dir.try_reserve_pid(mem_opts.bound_scheduler.checked_sub(1), &new)
 }
 
 /// The reference `spawn_request` returns for a request that fails before a process
@@ -6299,30 +6098,31 @@ fn reserve_spawn_pid(
 /// (`erts_send_local_spawn_reply`, `erl_process.c`).
 fn spawn_request_error_reply(
     env: &mut InterpTurnEnv<'_, '_>,
-    req_ref_id: u64,
-    reply_tag: RawWord,
-    reply_mode: u8,
+    kctx: &KernelTurnCtx<'_>,
+    reply: SpawnReplyMode,
+    reply_tag: Option<RawWord>,
     reason_atom: u32,
 ) -> RawWord {
-    env.saved_words.push(reply_tag);
-    let ref_w = alloc_local_ref_gc(env, req_ref_id);
-    let tag = env.saved_words.pop().unwrap_or(reply_tag);
-    if !matches!(reply_mode, 0 | 2) {
+    let tag = reply_tag.unwrap_or_else(|| spawn_reply_atom(env));
+    env.saved_words.push(tag);
+    let ref_w = alloc_local_ref_gc(env, alloc_kernel_ref_id());
+    let tag = env.saved_words.pop().unwrap_or(tag);
+    if !reply.reports_error() {
         return ref_w;
     }
     env.saved_words.push(ref_w);
-    let msg = alloc_tuple_gc(
-        env,
-        &[
-            tag,
-            ref_w,
-            RawWord::atom(ATOM_ERROR),
-            RawWord::atom(reason_atom),
-        ],
-    );
+    let reason = RawWord::atom(reason_atom);
+    let msg = alloc_tuple_gc(env, &[tag, ref_w, RawWord::atom(ATOM_ERROR), reason]);
     let ref_w = env.saved_words.pop().unwrap_or(ref_w);
-    env.mailbox.push_back(msg);
+    env.mailbox
+        .push_back_preserving(msg, kctx.dir.seq_tokens_used());
     ref_w
+}
+
+fn spawn_reply_atom(env: &InterpTurnEnv<'_, '_>) -> RawWord {
+    env.atoms.map_or(RawWord::NIL, |atoms| {
+        RawWord::atom(atoms.intern("spawn_reply"))
+    })
 }
 
 /// `erl_create_process` when `alloc_process` finds the process table full: log
@@ -6347,164 +6147,334 @@ fn parent_group_leader(env: &mut InterpTurnEnv<'_, '_>) -> Option<DetachedTerm> 
     Some(DetachedTerm::from_owner(env.heap, leader))
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Spawns a fun or module/function tuple admitted by the Erlang wrapper.
-fn spawn_fun_with_opts(
+/// The process's group leader. One started outside Erlang has `user`, or `init` before
+/// `user` runs.
+fn group_leader_word(env: &InterpTurnEnv<'_, '_>, dir: &PidSlotDirectory) -> RawWord {
+    let registered = |name| dir.whereis_name(env.atoms?.intern(name));
+    env.heap
+        .group_leader_opt()
+        .or_else(|| registered("user"))
+        .or_else(|| registered("init"))
+        .unwrap_or(env.self_pid)
+}
+
+/// What a spawned process runs.
+#[derive(Clone, Copy)]
+enum SpawnedCode {
+    /// Module, function and arity.
+    Mfa(u32, u32, usize),
+    /// A fun, which OTP starts with `erlang:apply(Fun, [])`.
+    Fun,
+}
+
+struct SpawnCall {
+    code: SpawnedCode,
+    /// The argument list or the fun, on the caller's heap.
+    term: RawWord,
+    opts: SpawnOpts,
+    /// The option list as the caller wrote it. Without one, `spawn_link` and
+    /// `spawn_monitor` imply theirs.
+    opts_term: Option<RawWord>,
+    /// `spawn_request`: the caller hears the outcome in a message.
+    is_request: bool,
+}
+
+/// What `spawn(Fun)` runs: the fun, or `erlang:apply({M, F}, [])` for a `{M, F}` tuple.
+fn spawned_fun(env: &mut InterpTurnEnv<'_, '_>, fun_w: RawWord) -> (SpawnedCode, RawWord) {
+    match env.atoms {
+        Some(atoms) if fun_w.tag() == TAG_TUPLE => (
+            SpawnedCode::Mfa(dreamvm_core_word::ATOM_ERLANG, atoms.intern("apply"), 2),
+            apply_args(env, fun_w),
+        ),
+        _ => (SpawnedCode::Fun, fun_w),
+    }
+}
+
+/// `[Fun, []]`.
+fn apply_args(env: &mut InterpTurnEnv<'_, '_>, fun_w: RawWord) -> RawWord {
+    env.saved_words.push(fun_w);
+    let tail = alloc_cons_gc(env, RawWord::nil(), RawWord::nil());
+    let fun_w = env.saved_words.pop().unwrap_or(fun_w);
+    alloc_cons_gc(env, fun_w, tail)
+}
+
+/// `spawn/3`, `spawn_link/3`, `spawn_monitor/3` and `spawn_opt/4`.
+fn spawn_mfa(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
     reds: u32,
-    fun_w: RawWord,
-    do_link: bool,
-    do_mon: bool,
-    mon_tag: Option<RawWord>,
-    mem_opts: SpawnMemOpts,
-    young_cap: usize,
+    opts: SpawnOpts,
+    opts_term: Option<RawWord>,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    if fun_w.tag() == TAG_TUPLE {
-        let Some(atoms) = env.atoms else {
-            return Err(raise_beam_error(
-                env,
-                pc,
-                reds,
-                ATOM_ERROR,
-                RawWord::atom(ATOM_BADARG),
-            ));
-        };
-        // OTP starts the child at `erlang:apply({M,F}, [])`.
-        env.saved_words.extend(mon_tag);
-        env.saved_words.push(fun_w);
-        let tail = alloc_cons_gc(env, RawWord::nil(), RawWord::nil());
-        let fun_w = env.saved_words.pop().unwrap_or(fun_w);
-        let args = alloc_cons_gc(env, fun_w, tail);
-        let mon_tag = mon_tag.map(|tag| env.saved_words.pop().unwrap_or(tag));
-        return spawn_mfa_with_opts(
+    let (Some(m_atom), Some(f_atom), Some(raw_args)) = (
+        env.regs[0].as_atom(),
+        env.regs[1].as_atom(),
+        unpack_proper_list(env.heap, env.regs[2]),
+    ) else {
+        return Err(raise_beam_error(
             env,
-            kctx,
             pc,
             reds,
-            RawWord::atom(dreamvm_core_word::ATOM_ERLANG),
-            RawWord::atom(atoms.intern("apply")),
-            args,
-            do_link,
-            do_mon,
-            mon_tag,
-            mem_opts,
-            young_cap,
-        );
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let call = SpawnCall {
+        code: SpawnedCode::Mfa(m_atom, f_atom, raw_args.len()),
+        term: env.regs[2],
+        opts,
+        opts_term,
+        is_request: false,
+    };
+    spawn_process(env, kctx, pc, reds, call)
+}
+
+/// Creates a process and returns its pid, or `{Pid, Ref}` when the caller monitors it.
+fn spawn_process(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+    call: SpawnCall,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let monitors = call.opts.monitor.is_some();
+    match create_process(env, kctx, call) {
+        Some((child, Some(ref_id))) if monitors => Ok(alloc_pid_ref_pair_gc(env, child, ref_id)),
+        Some((child, _)) => Ok(child),
+        None => Err(raise_process_table_full(env, kctx, pc, reds)),
     }
-    // `{monitor, [{tag, Tag}]}`: the `DOWN` message leads with `Tag`, kept detached
-    // across the allocations below.
-    let mon_tag = mon_tag.map(|tag| DetachedTerm::from_owner(env.heap, tag));
-    let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(env, kctx.dir, &mem_opts)
-    else {
-        return Err(raise_process_table_full(env, kctx, pc, reds));
-    };
-    let det_fun = DetachedTerm::from_owner_sharing_literals(env.heap, fun_w);
-    let initial_link = if do_link {
-        if !kctx.links.contains(&child_pid) {
-            kctx.links.push(child_pid);
+}
+
+/// Creates a process as `erl_create_process` (`erl_process.c`) does. Everything the child
+/// can be observed by is in place before its scheduler learns of it: its links and monitors,
+/// its sequential trace token, and the reply to a `spawn_request`, which its exit signals
+/// therefore follow.
+///
+/// Returns the child and the reference that names its monitor or request, or `None` when
+/// the process table is full.
+fn create_process(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    call: SpawnCall,
+) -> Option<(RawWord, Option<u64>)> {
+    let SpawnCall {
+        code,
+        term,
+        opts,
+        opts_term,
+        is_request,
+    } = call;
+    let parent = env.self_pid;
+    let (target_sched, child, slot_idx) = reserve_spawn_pid(env, kctx.dir, &opts.mem, code)?;
+    let target = {
+        let term = DetachedTerm::from_owner_sharing_literals(env.heap, term);
+        match code {
+            SpawnedCode::Mfa(mod_atom, fun_atom, arity) => SpawnTarget::BeamMfa {
+                mod_atom,
+                fun_atom,
+                args: term,
+                arity,
+            },
+            SpawnedCode::Fun => SpawnTarget::BeamClosure { fun: term },
         }
-        Some(env.self_pid)
-    } else {
-        None
     };
-    let mut fun_reloc = fun_w;
-    let (initial_monitor, ret_word) = if do_mon {
-        let mon_ref_id = alloc_kernel_ref_id();
-        ensure_cold_state(env.cold_suspended)
-            .outbound_monitors
-            .push(OriginMonitor::by_id(mon_ref_id, child_pid));
-        env.saved_words.push(fun_w);
-        let pair = alloc_pid_ref_pair_gc(env, child_pid, mon_ref_id);
-        fun_reloc = env.saved_words.pop().unwrap_or(fun_w);
-        if let Some(tag) = mon_tag {
-            ensure_cold_state(env.cold_suspended)
-                .monitor_tags
-                .push((mon_ref_id, tag));
+    let is_linked = opts.link.is_some();
+    if let Some(priority) = opts.link {
+        if !kctx.links.contains(&child) {
+            kctx.links.push(child);
         }
-        (Some(MonitorEntry::pid(mon_ref_id, env.self_pid)), pair)
-    } else {
-        (None, child_pid)
+        if priority {
+            ensure_cold_state(env.cold_suspended).prio_links.push(child);
+        }
+    }
+    let seq = crate::trace_ops::begin_seq_spawn(env, kctx);
+    let ref_id = match &opts.monitor {
+        Some(monitor) => Some(alloc_monitor_ref_id(env, kctx.dir, monitor, Some(child))),
+        None => (is_request || seq.is_some()).then(alloc_kernel_ref_id),
     };
-    let trace = spawn_trace(env, kctx.dir, initial_link.is_some());
-    env.saved_words.push(ret_word);
-    env.saved_words.push(fun_reloc);
-    crate::trace_ops::emit_spawn_traces(
-        env,
-        kctx,
-        child_pid,
-        crate::trace_ops::SpawnedCode::Fun(fun_reloc),
-        initial_link.is_some(),
-        &trace,
-    );
-    fun_reloc = env.saved_words.pop().unwrap_or(fun_reloc);
-    let ret_word = env.saved_words.pop().unwrap_or(ret_word);
-    note_inherited_tracers(kctx.dir, child_pid, &trace);
+    if let (Some(monitor), Some(ref_id)) = (&opts.monitor, ref_id) {
+        add_outbound_monitor(env, OriginMonitor::by_id(ref_id, child), monitor);
+    }
+
+    let trace = spawn_trace(env, kctx.dir, is_linked);
+    let has_seq_tracer = seq.as_ref().is_some_and(|seq| seq.tracer.is_some());
+    let is_traced =
+        has_seq_tracer || !trace.is_empty() || (*kctx.gates & gate_bits::TRACE_PROCS) != 0;
+    // The tag stays rooted at `roots`, the traced call's arguments and options behind it.
+    let roots = env.saved_words.len();
+    let reply_tag = opts.reply_tag.unwrap_or_else(|| {
+        if is_request || is_traced {
+            spawn_reply_atom(env)
+        } else {
+            RawWord::NIL
+        }
+    });
+    env.saved_words.push(reply_tag);
+    if is_traced {
+        env.saved_words
+            .extend([term, opts_term.unwrap_or(RawWord::nil())]);
+        if opts_term.is_none()
+            && let Some(atoms) = env.atoms
+            && let Some(implied) = match (is_linked, opts.monitor.is_some()) {
+                (true, _) => Some("link"),
+                (_, true) => Some("monitor"),
+                _ => None,
+            }
+        {
+            env.saved_words[roots + 2] =
+                alloc_cons_gc(env, RawWord::atom(atoms.intern(implied)), RawWord::nil());
+        }
+        let (m, f, arity) = trace_spawn_call(env, code, is_request, roots + 1);
+        if let (Some(seq), Some(ref_id)) = (&seq, ref_id) {
+            let leader = group_leader_word(env, kctx.dir);
+            let request = (ref_id, leader, (m, f, arity));
+            crate::trace_ops::trace_seq_spawn_request(env, kctx, seq, child, request, roots);
+        }
+        let args = env.saved_words[roots + 1];
+        crate::trace_ops::emit_spawn_traces(env, kctx, child, (m, f, args), is_linked, &trace);
+    }
+    note_inherited_tracers(kctx.dir, child, &trace);
+
+    let seq_token = seq.as_ref().map(|seq| seq.child_token(env, child));
+    let replies = if is_request {
+        opts.reply.reports_success()
+    } else {
+        has_seq_tracer
+    };
+    if replies && let Some(ref_id) = ref_id {
+        let ref_w = alloc_local_ref_gc(env, ref_id);
+        let fields = [env.saved_words[roots], ref_w, RawWord::atom(ATOM_OK), child];
+        let reply = alloc_tuple_gc(env, &fields);
+        if let Some(seq) = &seq {
+            crate::trace_ops::trace_seq_spawn_reply(env, kctx, seq, child, reply, !is_request);
+        }
+        if is_request {
+            let token = seq_token.as_ref().map(|(_, _, token)| token.clone());
+            env.mailbox.push_back_with_seq(reply, token);
+        }
+    }
+    if !is_request && let Some(seq) = &seq {
+        seq.absorb_reply(env);
+    }
+    env.saved_words.truncate(roots);
+
     if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
         && let Some(hop) = crate::provenance::prepare_causal_hop(
             env.cold_suspended,
-            env.self_pid,
-            child_pid,
+            parent,
+            child,
             kctx.dir,
             env.timer_wheel.current_ms.saturating_mul(1_000_000),
-            "spawn_fun",
+            match code {
+                _ if is_request => "spawn_request",
+                SpawnedCode::Mfa(..) => "spawn_mfa",
+                SpawnedCode::Fun => "spawn_fun",
+            },
         )
     {
         let _ = kctx
             .dir
-            .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
+            .send_signal(child, SignalEnvelope::InitCausalToken { token: hop });
     }
+    let initial_monitor = opts
+        .monitor
+        .and(ref_id)
+        .map(|ref_id| MonitorEntry::pid(ref_id, parent));
     kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
-        pid: child_pid,
+        pid: child,
         slot_idx,
-        target: SpawnTarget::BeamClosure { fun: det_fun },
-        initial_link,
+        target,
+        initial_link: is_linked.then_some(parent),
         initial_remote_link: None,
         initial_monitor,
-        young_cap,
+        young_cap: opts.young_cap,
         old_cap: kctx.default_old_cap,
-        mem_opts,
+        mem_opts: opts.mem,
         group_leader: parent_group_leader(env),
         dictionary: Vec::new(),
         trace,
-        seq_token: None,
+        seq_token,
         spawn_reply: None,
     });
-    if let Some(atoms) = env.atoms
-        && ((*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
-            || env
-                .cold_suspended
-                .as_ref()
-                .is_some_and(|c| c.seq_token.is_some()))
-    {
-        let erl_a = atoms.intern("erlang");
-        let app_a = atoms.intern("apply");
-        env.saved_words.push(ret_word);
-        env.saved_words.push(fun_reloc);
-        let nil_cons = alloc_cons_gc(env, RawWord::nil(), RawWord::nil());
-        let fw_r = env.saved_words.pop().unwrap_or(fun_reloc);
-        env.saved_words.push(nil_cons);
-        env.saved_words.push(fw_r);
-        let fw_r2 = env.saved_words.pop().unwrap_or(fw_r);
-        let nc = env.saved_words.pop().unwrap_or(RawWord::nil());
-        let args_list = alloc_cons_gc(env, fw_r2, nc);
-        let rw = env.saved_words.pop().unwrap_or(ret_word);
-        env.saved_words.push(rw);
-        crate::trace_ops::emit_spawn_seq_trace(
-            env,
-            kctx,
-            child_pid,
-            erl_a,
-            app_a,
-            2,
-            RawWord::nil(),
-            args_list,
-        );
-        let rw_final = env.saved_words.pop().unwrap_or(rw);
-        return Ok(rw_final);
+    Some((child, ref_id))
+}
+
+/// The call a spawn's trace events report: OTP starts a fun with `erlang:apply/2` and a
+/// request with `erts_internal:spawn_init/1`. Its argument list replaces the spawned term
+/// at `root` in the saved words.
+fn trace_spawn_call(
+    env: &mut InterpTurnEnv<'_, '_>,
+    code: SpawnedCode,
+    is_request: bool,
+    root: usize,
+) -> (u32, u32, usize) {
+    let intern = |env: &InterpTurnEnv<'_, '_>, name| env.atoms.map_or(0, |a| a.intern(name));
+    match code {
+        SpawnedCode::Mfa(m, f, _) if is_request => {
+            let mfa = [RawWord::atom(m), RawWord::atom(f), env.saved_words[root]];
+            let mfa = alloc_tuple_gc(env, &mfa);
+            env.saved_words[root] = alloc_cons_gc(env, mfa, RawWord::nil());
+            (intern(env, "erts_internal"), intern(env, "spawn_init"), 1)
+        }
+        SpawnedCode::Mfa(m, f, arity) => (m, f, arity),
+        SpawnedCode::Fun => {
+            env.saved_words[root] = apply_args(env, env.saved_words[root]);
+            (dreamvm_core_word::ATOM_ERLANG, intern(env, "apply"), 2)
+        }
     }
-    Ok(ret_word)
+}
+
+/// The reference id of a new monitor, which is also an alias when `opts` ask for one. A
+/// reply through a `reply_demonitor` alias demonitors `reply_target`: a local pid, or `NIL`
+/// for a monitor on another node.
+fn alloc_monitor_ref_id(
+    env: &mut InterpTurnEnv<'_, '_>,
+    dir: &PidSlotDirectory,
+    opts: &MonitorOpts,
+    reply_target: Option<RawWord>,
+) -> u64 {
+    let Some(alias) = opts.alias else {
+        return alloc_kernel_ref_id();
+    };
+    let self_pid = env.self_pid;
+    let is_one_shot = alias == MonitorAlias::ReplyDemonitor;
+    let cold = ensure_cold_state(env.cold_suspended);
+    let mut ref_id = dir.pack_local_alias_ref(self_pid, is_one_shot, opts.priority);
+    for _ in 0..65_536 {
+        if !cold.active_aliases.contains(&ref_id) {
+            break;
+        }
+        ref_id = dir.pack_local_alias_ref(self_pid, is_one_shot, opts.priority);
+    }
+    cold.active_aliases.push(ref_id);
+    if alias == MonitorAlias::ExplicitUnalias {
+        cold.explicit_unalias_aliases.push(ref_id);
+    }
+    if is_one_shot
+        && let Some(target) = reply_target
+        && target != self_pid
+    {
+        cold.monitor_reply_demonitor.push((ref_id, target));
+    }
+    ref_id
+}
+
+/// Records a monitor the process made, with the tag and priority of its `'DOWN'` message.
+fn add_outbound_monitor(
+    env: &mut InterpTurnEnv<'_, '_>,
+    origin: OriginMonitor,
+    opts: &MonitorOpts,
+) {
+    let tag = opts.tag.map(|tag| DetachedTerm::from_owner(env.heap, tag));
+    let cold = ensure_cold_state(env.cold_suspended);
+    if opts.priority {
+        cold.prio_monitors.push(origin.monitor_ref);
+    }
+    if let Some(tag) = tag {
+        cold.monitor_tags.push((origin.monitor_ref, tag));
+    }
+    cold.outbound_monitors.push(origin);
 }
 
 /// `{ConnId, Ref}` as a distribution handle: the connection id and the
@@ -6595,146 +6565,6 @@ fn alloc_pid_ref_pair_gc(
     env.heap.young[top + 4] = ref_w;
     env.heap.young_top = top + 5;
     RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_mfa_with_opts(
-    env: &mut InterpTurnEnv<'_, '_>,
-    kctx: &mut KernelTurnCtx<'_>,
-    pc: usize,
-    reds: u32,
-    mod_w: RawWord,
-    fun_w: RawWord,
-    args_w: RawWord,
-    do_link: bool,
-    do_mon: bool,
-    mon_tag: Option<RawWord>,
-    mem_opts: SpawnMemOpts,
-    young_cap: usize,
-) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    // `{monitor, [{tag, Tag}]}`: the `DOWN` message leads with `Tag`, kept detached
-    // across the allocations below.
-    let mon_tag = mon_tag.map(|tag| DetachedTerm::from_owner(env.heap, tag));
-    let (Some(m_atom), Some(f_atom), Some(raw_args)) = (
-        mod_w.as_atom(),
-        fun_w.as_atom(),
-        unpack_proper_list(env.heap, args_w),
-    ) else {
-        return Err(raise_beam_error(
-            env,
-            pc,
-            reds,
-            ATOM_ERROR,
-            RawWord::atom(ATOM_BADARG),
-        ));
-    };
-    let Some((target_sched, child_pid, slot_idx)) = reserve_spawn_pid(env, kctx.dir, &mem_opts)
-    else {
-        return Err(raise_process_table_full(env, kctx, pc, reds));
-    };
-    let initial_link = if do_link {
-        if !kctx.links.contains(&child_pid) {
-            kctx.links.push(child_pid);
-        }
-        Some(env.self_pid)
-    } else {
-        None
-    };
-    let arity_u8 = raw_args.len() as u8;
-    let arity = raw_args.len();
-    let det_args = DetachedTerm::from_owner_sharing_literals(env.heap, args_w);
-    let mut args_reloc = args_w;
-    let (initial_monitor, ret_word) = if do_mon {
-        let mon_ref_id = alloc_kernel_ref_id();
-        ensure_cold_state(env.cold_suspended)
-            .outbound_monitors
-            .push(OriginMonitor::by_id(mon_ref_id, child_pid));
-        env.saved_words.push(args_w);
-        let pair = alloc_pid_ref_pair_gc(env, child_pid, mon_ref_id);
-        args_reloc = env.saved_words.pop().unwrap_or(args_w);
-        if let Some(tag) = mon_tag {
-            ensure_cold_state(env.cold_suspended)
-                .monitor_tags
-                .push((mon_ref_id, tag));
-        }
-        (Some(MonitorEntry::pid(mon_ref_id, env.self_pid)), pair)
-    } else {
-        (None, child_pid)
-    };
-    let trace = spawn_trace(env, kctx.dir, initial_link.is_some());
-    env.saved_words.push(ret_word);
-    env.saved_words.push(args_reloc);
-    crate::trace_ops::emit_spawn_traces(
-        env,
-        kctx,
-        child_pid,
-        crate::trace_ops::SpawnedCode::Mfa(m_atom, f_atom, args_reloc),
-        initial_link.is_some(),
-        &trace,
-    );
-    args_reloc = env.saved_words.pop().unwrap_or(args_reloc);
-    let ret_word = env.saved_words.pop().unwrap_or(ret_word);
-    // `erl_create_process` keeps the spawn MFA for `process_info(_, initial_call)`.
-    if let (Ok(arity), Some(slot)) = (u8::try_from(arity), kctx.dir.slot_for_pid(child_pid)) {
-        slot.set_initial_call(m_atom, f_atom, arity);
-    }
-    note_inherited_tracers(kctx.dir, child_pid, &trace);
-    if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
-        && let Some(hop) = crate::provenance::prepare_causal_hop(
-            env.cold_suspended,
-            env.self_pid,
-            child_pid,
-            kctx.dir,
-            env.timer_wheel.current_ms.saturating_mul(1_000_000),
-            "spawn_mfa",
-        )
-    {
-        let _ = kctx
-            .dir
-            .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
-    }
-    kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
-        pid: child_pid,
-        slot_idx,
-        target: SpawnTarget::BeamMfa {
-            mod_atom: m_atom,
-            fun_atom: f_atom,
-            args: det_args,
-            arity,
-        },
-        initial_link,
-        initial_remote_link: None,
-        initial_monitor,
-        young_cap,
-        old_cap: kctx.default_old_cap,
-        mem_opts,
-        group_leader: parent_group_leader(env),
-        dictionary: Vec::new(),
-        trace,
-        seq_token: None,
-        spawn_reply: None,
-    });
-    if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
-        || env
-            .cold_suspended
-            .as_ref()
-            .is_some_and(|c| c.seq_token.is_some())
-    {
-        env.saved_words.push(ret_word);
-        crate::trace_ops::emit_spawn_seq_trace(
-            env,
-            kctx,
-            child_pid,
-            m_atom,
-            f_atom,
-            arity_u8,
-            RawWord::nil(),
-            args_reloc,
-        );
-        let rw_final = env.saved_words.pop().unwrap_or(ret_word);
-        return Ok(rw_final);
-    }
-    Ok(ret_word)
 }
 
 /// Whether `term` is a 2-tuple whose first element is the atom `tag`.
@@ -6994,7 +6824,8 @@ fn eval_process_flag(
             Ok(bool_word(was))
         }
         "async_dist" => {
-            if val_w != RawWord::atom(ATOM_TRUE) && val_w != RawWord::atom(ATOM_FALSE) {
+            let on = val_w == RawWord::atom(ATOM_TRUE);
+            if !on && val_w != RawWord::atom(ATOM_FALSE) {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -7003,7 +6834,18 @@ fn eval_process_flag(
                     RawWord::atom(ATOM_BADARG),
                 ));
             }
-            Ok(RawWord::atom(ATOM_FALSE))
+            // The distribution reads the flag when this turn sends.
+            if let Some(slot) = kctx.dir.slot_for_pid(env.self_pid) {
+                if on {
+                    slot.proc_flags_bits
+                        .fetch_or(PROC_FLAG_ASYNC_DIST, Ordering::AcqRel);
+                } else {
+                    slot.proc_flags_bits
+                        .fetch_and(!PROC_FLAG_ASYNC_DIST, Ordering::AcqRel);
+                }
+            }
+            let cold = ensure_cold_state(env.cold_suspended);
+            Ok(bool_word(core::mem::replace(&mut cold.async_dist, on)))
         }
         "fullsweep_after" => {
             let Some(n) = val_w.as_small().and_then(|n| u32::try_from(n).ok()) else {
@@ -7878,8 +7720,7 @@ fn eval_one_process_info_item(
             }
             // The magic references the process heap holds; DREAM lists none.
             "magic_ref" => RawWord::nil(),
-            // `process_flag(async_dist, _)` is accepted but not kept.
-            "async_dist" => RawWord::atom(ATOM_FALSE),
+            "async_dist" => bool_word(env.cold_suspended.as_ref().is_some_and(|c| c.async_dist)),
             "parent" => kctx
                 .dir
                 .slot_for_pid(target)
@@ -8020,12 +7861,7 @@ fn eval_one_process_info_item(
             }
             "current_stacktrace" if hibernated_without_stack(env) => RawWord::nil(),
             "current_stacktrace" => crate::beam_ops::build_current_stacktrace(env, pc),
-            "group_leader" => env
-                .heap
-                .group_leader_opt()
-                .or_else(|| kctx.dir.whereis_name(atoms.intern("user")))
-                .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
-                .unwrap_or(env.self_pid),
+            "group_leader" => group_leader_word(env, kctx.dir),
             "priority" => RawWord::atom(
                 atoms.intern(
                     env.cold_suspended
@@ -9764,6 +9600,9 @@ impl SchedulerShard {
                     ensure_cold_state(&mut actor.exec.cold_suspended).bound_scheduler =
                         req.mem_opts.bound_scheduler;
                 }
+                if req.mem_opts.async_dist {
+                    ensure_cold_state(&mut actor.exec.cold_suspended).async_dist = true;
+                }
                 if req.mem_opts.system {
                     ensure_cold_state(&mut actor.exec.cold_suspended).system_process = true;
                 }
@@ -9852,6 +9691,9 @@ impl SchedulerShard {
                 }
                 self.sync_pid_slot_telemetry(&actor, slot_idx);
                 self.slots[slot_idx as usize] = Some(actor);
+                if let Some(reply) = &req.spawn_reply {
+                    self.send_spawn_reply(req.pid, reply);
+                }
                 self.run_queue.push_back(slot_idx);
                 if self.profile.is_some() {
                     self.emit_profile_proc(slot_idx, true);
@@ -9859,6 +9701,9 @@ impl SchedulerShard {
                 self.drain_signals_for_slot(slot_idx);
             }
             Err(undef_reason) => {
+                if let Some(reply) = &req.spawn_reply {
+                    self.send_spawn_reply(req.pid, reply);
+                }
                 self.terminated_count = self.terminated_count.wrapping_add(1);
                 self.dir.shards[self.sched_id as usize].note_exit_started();
                 // The pid could be registered and own ports and tables from its
@@ -9914,6 +9759,37 @@ impl SchedulerShard {
                 self.finalize_exit(slot_idx, req.pid, record, None);
             }
         }
+    }
+
+    /// Sends the `{Tag, Ref, ok, Child}` a spawn owes its requester, ahead of every signal
+    /// the child sends.
+    fn send_spawn_reply(&mut self, child: RawWord, reply: &dreamvm_core_actor::PendingSpawnReply) {
+        if !reply.reply_mode.reports_success() {
+            return;
+        }
+        let mut heap = RegionOwner::with_capacity(16, 0);
+        let tag = reply.reply_tag.materialize_into(&mut heap);
+        let ref_w = dreamvm_core_actor::alloc_local_ref_on_owner(&mut heap, reply.req_ref_id);
+        heap.reserve_young(5);
+        let top = heap.young_top;
+        let fields = [tag, ref_w, RawWord::atom(ATOM_OK), child];
+        heap.young[top] = RawWord::tuple_header(fields.len());
+        heap.young[top + 1..top + 5].copy_from_slice(&fields);
+        heap.young_top = top + 5;
+        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top);
+        let payload = DetachedTerm::from_owner(&mut heap, tuple);
+        let signal = match reply.reply_seq_token.clone() {
+            Some(seq_token) => SignalEnvelope::TracedMessage {
+                from: child,
+                payload,
+                seq_token,
+            },
+            None => SignalEnvelope::Message {
+                from: child,
+                payload,
+            },
+        };
+        self.route_signal(reply.requester_pid, signal);
     }
 
     /// Copies the fun of a `spawn(Fun)` onto its child's heap.
@@ -10284,7 +10160,8 @@ impl SchedulerShard {
                 | (u32::from(actor.priority_messages())
                     * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES)
                 | (u32::from(cold.is_some_and(|c| c.system_process))
-                    * dreamvm_core_actor::PROC_FLAG_SYSTEM);
+                    * dreamvm_core_actor::PROC_FLAG_SYSTEM)
+                | (u32::from(cold.is_some_and(|c| c.async_dist)) * PROC_FLAG_ASYNC_DIST);
         if ps.proc_flags_bits.load(Ordering::Relaxed) != flags {
             ps.proc_flags_bits.store(flags, Ordering::Release);
         }

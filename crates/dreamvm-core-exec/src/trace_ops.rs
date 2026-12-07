@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use dreamvm_core_actor::{
     ActorSeqToken, DetachedSeqTraceToken, DetachedTerm, ReturnHookAction, ReturnTrace,
-    ReturnTraceHook, SignalEnvelope, TurnOutcome, actor_trace_flags, alloc_kernel_ref_id,
-    alloc_local_ref_on_owner, apply_trace_flags, gate_bits,
+    ReturnTraceHook, TurnOutcome, actor_trace_flags, apply_trace_flags, gate_bits,
     seq_trace_flags::{
         SEQ_MON_TS, SEQ_PRINT, SEQ_RECEIVE, SEQ_SEND, SEQ_STRICT_MON_TS, SEQ_TIMESTAMP,
     },
@@ -637,15 +636,6 @@ fn seq_trace_hidden(env: &InterpTurnEnv<'_, '_>) -> bool {
     env.cold_suspended.as_deref().is_some_and(|c| c.sensitive)
 }
 
-/// What a spawned process runs, as its spawn trace events name it.
-#[derive(Clone, Copy)]
-pub enum SpawnedCode {
-    /// `{M, F, Args}`, with `Args` on the parent's heap.
-    Mfa(u32, u32, RawWord),
-    /// A fun, named `{erlang, apply, [Fun, []]}`.
-    Fun(RawWord),
-}
-
 /// The trace events of a spawn (`erl_create_process`, erl_process.c). A parent
 /// traced with `procs` reports `{trace, Parent, spawn, Child, Mfa}`, then `link`
 /// for a linked spawn; a child that starts traced with `procs` reports
@@ -655,7 +645,7 @@ pub fn emit_spawn_traces(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
     child: RawWord,
-    code: SpawnedCode,
+    (module, function, args): (u32, u32, RawWord),
     linked: bool,
     child_trace: &[dreamvm_core_actor::InheritedTracer],
 ) {
@@ -671,25 +661,8 @@ pub fn emit_spawn_traces(
     let Some(atoms) = env.atoms else {
         return;
     };
-    let mfa = match code {
-        SpawnedCode::Mfa(m, f, args) => {
-            alloc_tuple_gc(env, &[RawWord::atom(m), RawWord::atom(f), args])
-        }
-        SpawnedCode::Fun(fun) => {
-            env.saved_words.push(fun);
-            let tail = alloc_cons_gc(env, RawWord::nil(), RawWord::nil());
-            let fun = env.saved_words.pop().unwrap_or(fun);
-            let args = alloc_cons_gc(env, fun, tail);
-            alloc_tuple_gc(
-                env,
-                &[
-                    RawWord::atom(atoms.intern("erlang")),
-                    RawWord::atom(atoms.intern("apply")),
-                    args,
-                ],
-            )
-        }
-    };
+    let mfa = [RawWord::atom(module), RawWord::atom(function), args];
+    let mfa = alloc_tuple_gc(env, &mfa);
     let atom = |name| RawWord::atom(atoms.intern(name));
     let parent = env.self_pid;
     let mut traces = Vec::new();
@@ -2742,209 +2715,165 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
     }
 }
 
-/// Executes OTP 29's synthetic `spawn_request` + `spawn_reply` `seq_trace` handshake when a
-/// parent with an active `seq_token` spawns `child_pid`.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_spawn_seq_trace(
-    env: &mut InterpTurnEnv<'_, '_>,
-    kctx: &mut KernelTurnCtx<'_>,
-    child_pid: RawWord,
-    mod_atom: u32,
-    fun_atom: u32,
-    arity: u8,
-    opts_list_w: RawWord,
-    args_list_w: RawWord,
-) {
-    if (*kctx.gates & gate_bits::SEQ_CAUSAL) == 0
-        && env
-            .cold_suspended
-            .as_ref()
-            .is_none_or(|c| c.seq_token.is_none())
-    {
-        return;
+/// The sequentially traced side of a spawn (`erl_create_process`, `erl_process.c`). The
+/// request travels from parent to child as the parent's next message, the reply back as the
+/// child's first.
+pub struct SeqSpawn {
+    flags: u8,
+    reset_epoch: u64,
+    /// The parent's last count and the request's serial.
+    lastcnt: u64,
+    serial: u64,
+    /// The system sequential tracer, when it takes the spawn's events.
+    pub tracer: Option<RawWord>,
+}
+
+impl SeqSpawn {
+    const fn reply_serial(&self) -> u64 {
+        self.serial.wrapping_add(1)
     }
-    let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
-    let Some(parent_tok) = env.cold_suspended.as_ref().and_then(|c| c.seq_token) else {
-        return;
-    };
-    let Some(atoms) = env.atoms else {
-        return;
-    };
 
-    let (l0, s1) = {
-        let cold = env.cold_suspended.as_mut().unwrap();
-        cold.seq_trace_clock = cold.seq_trace_clock.wrapping_add(1);
-        (cold.seq_trace_lastcnt, cold.seq_trace_clock)
-    };
-    let s2 = s1.saturating_add(1);
+    /// The clock, last count and token `child` starts with. It has sent its reply, whether
+    /// or not anyone asked for one.
+    pub fn child_token(
+        &self,
+        env: &mut InterpTurnEnv<'_, '_>,
+        child: RawWord,
+    ) -> (u64, u64, DetachedSeqTraceToken) {
+        let label = self.label(env);
+        let token = DetachedSeqTraceToken {
+            flags: self.flags,
+            label: DetachedTerm::from_owner(env.heap, label),
+            serial: self.reply_serial(),
+            sender: DetachedTerm::immediate(child),
+            lastcnt: self.serial,
+            reset_epoch: self.reset_epoch,
+        };
+        (self.reply_serial(), self.serial, token)
+    }
 
-    // The request and reply only appear in trace events, so they are built
-    // only for a system sequential tracer that takes `send` or `receive`.
-    let seq_tracer = kctx
-        .dir
-        .get_system_seq_tracer()
-        .filter(|&tr| tr != env.self_pid && !seq_trace_hidden(env))
-        .filter(|_| parent_tok.flags & (SEQ_SEND | SEQ_RECEIVE) != 0);
-    let (label_final, handshake) = match seq_tracer {
-        None => (parent_tok.label, None),
-        Some(_) => {
-            let (label, req, reply) = spawn_handshake_terms(
-                env,
-                atoms,
-                parent_tok.label,
-                child_pid,
-                (mod_atom, fun_atom, arity),
-                opts_list_w,
-                args_list_w,
-            );
-            (label, Some((req, reply)))
-        }
-    };
-
-    let det_label = DetachedTerm::from_owner(env.heap, label_final);
-    let child_init_tok = DetachedSeqTraceToken {
-        flags: parent_tok.flags,
-        label: det_label,
-        serial: s2,
-        sender: DetachedTerm::immediate(child_pid),
-        lastcnt: s1,
-        reset_epoch: cur_ep,
-    };
-    let _ = kctx.dir.send_signal(
-        child_pid,
-        SignalEnvelope::InitSeqToken {
-            clock: s2,
-            lastcnt: s1,
-            token: child_init_tok,
-        },
-    );
-
-    // Update parent's own token & counters after receiving synthetic `spawn_reply`.
-    {
+    /// A synchronous spawn counts the reply as received; the parent's token stays the
+    /// request's.
+    pub fn absorb_reply(&self, env: &mut InterpTurnEnv<'_, '_>) {
         let cold = ensure_cold_state(env.cold_suspended);
-        cold.seq_reset_epoch = cur_ep;
-        cold.seq_trace_clock = s2;
-        cold.seq_trace_lastcnt = s2;
-        cold.seq_token = Some(ActorSeqToken {
-            flags: parent_tok.flags,
-            label: label_final,
-            serial: s2,
-            sender: child_pid,
-            lastcnt: s1,
-        });
+        cold.seq_trace_clock = self.reply_serial();
+        cold.seq_trace_lastcnt = self.reply_serial();
     }
 
-    let (Some(seq_tracer), Some((req_tup, reply_tup))) = (seq_tracer, handshake) else {
-        return;
-    };
-    // The request travels parent to child, the reply child to parent.
-    let events = [
-        (SEQ_SEND, "send", l0, s1, env.self_pid, child_pid, req_tup),
-        (
-            SEQ_RECEIVE,
-            "receive",
-            l0,
-            s1,
-            env.self_pid,
-            child_pid,
-            req_tup,
-        ),
-        (SEQ_SEND, "send", s1, s2, child_pid, env.self_pid, reply_tup),
-        (
-            SEQ_RECEIVE,
-            "receive",
-            s1,
-            s2,
-            child_pid,
-            env.self_pid,
-            reply_tup,
-        ),
-    ];
-    for (flag, kind, lastcnt, serial, from, to, msg) in events {
-        if parent_tok.flags & flag == 0 {
-            continue;
+    /// The parent's label, where its last collection left it.
+    fn label(&self, env: &InterpTurnEnv<'_, '_>) -> RawWord {
+        env.cold_suspended
+            .as_ref()
+            .and_then(|cold| cold.seq_token)
+            .map_or(RawWord::NIL, |token| token.label)
+    }
+
+    fn report(
+        &self,
+        env: &mut InterpTurnEnv<'_, '_>,
+        kctx: &mut KernelTurnCtx<'_>,
+        (kind, flag): (&str, u8),
+        counters: (u64, u64),
+        (from, to): (RawWord, RawWord),
+        msg: RawWord,
+    ) {
+        let (Some(tracer), Some(atoms)) = (self.tracer, env.atoms) else {
+            return;
+        };
+        if self.flags & flag == 0 {
+            return;
         }
-        let event = build_seq_trace_event_detached(
-            env.heap,
-            atoms,
-            parent_tok.flags,
-            label_final,
-            kind,
-            lastcnt,
-            serial,
-            from,
-            to,
-            msg,
+        let label = self.label(env);
+        let (lastcnt, serial) = counters;
+        let payload = build_seq_trace_event_detached(
+            env.heap, atoms, self.flags, label, kind, lastcnt, serial, from, to, msg,
         );
         flush_gc_traces(env, kctx.events);
         kctx.events.push(KernelTurnEvent::TraceDeliver {
-            tracer: seq_tracer,
-            payload: event,
+            tracer,
+            payload,
             has_scheduler_id: None,
         });
     }
 }
 
-/// The `{spawn_request, ...}` and `{spawn_reply, ...}` messages OTP's spawn
-/// handshake carries, with `label` relocated across their allocation.
-fn spawn_handshake_terms(
+/// Advances the token of a process about to spawn, or returns `None` without one.
+pub fn begin_seq_spawn(
     env: &mut InterpTurnEnv<'_, '_>,
-    atoms: &AtomTable,
-    label: RawWord,
-    child_pid: RawWord,
-    (mod_atom, fun_atom, arity): (u32, u32, u8),
-    opts_list_w: RawWord,
-    args_list_w: RawWord,
-) -> (RawWord, RawWord, RawWord) {
-    let req_ref_id = alloc_kernel_ref_id();
-    let saved_mark = env.saved_words.len();
-    env.saved_words.push(label);
-    env.saved_words.push(opts_list_w);
-    env.saved_words.push(args_list_w);
+    kctx: &mut KernelTurnCtx<'_>,
+) -> Option<SeqSpawn> {
+    env.cold_suspended.as_ref()?.seq_token?;
+    let reset_epoch = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
+    let is_hidden = seq_trace_hidden(env);
+    let cold = env.cold_suspended.as_mut()?;
+    let token = cold.seq_token.as_mut()?;
+    cold.seq_trace_clock = cold.seq_trace_clock.wrapping_add(1);
+    token.serial = cold.seq_trace_clock;
+    token.lastcnt = cold.seq_trace_lastcnt;
+    token.sender = env.self_pid;
+    let tracer = (!is_hidden && token.flags & (SEQ_SEND | SEQ_RECEIVE) != 0)
+        .then(|| kctx.dir.get_system_seq_tracer())
+        .flatten()
+        .filter(|&tracer| tracer != env.self_pid);
+    Some(SeqSpawn {
+        flags: token.flags,
+        reset_epoch,
+        lastcnt: token.lastcnt,
+        serial: token.serial,
+        tracer,
+    })
+}
 
-    let req_ref_w = alloc_local_ref_on_owner(env.heap, req_ref_id);
-    env.saved_words.push(req_ref_w);
-    let mfa_tup = alloc_tuple_gc(
-        env,
-        &[
-            RawWord::atom(mod_atom),
-            RawWord::atom(fun_atom),
-            RawWord::small(arity as i64),
-        ],
-    );
-    let req_ref_reloc = env.saved_words[saved_mark + 3];
-    let opts_reloc = env.saved_words[saved_mark + 1];
-    let args_reloc = env.saved_words[saved_mark + 2];
-    let spawn_req_atom = RawWord::atom(atoms.intern("spawn_request"));
-    let spawn_rep_atom = RawWord::atom(atoms.intern("spawn_reply"));
-    let req_tup = alloc_tuple_gc(
-        env,
-        &[
-            spawn_req_atom,
-            req_ref_reloc,
-            env.self_pid,
-            env.self_pid,
-            mfa_tup,
-            opts_reloc,
-            spawn_rep_atom,
-            args_reloc,
-        ],
-    );
-    env.saved_words.push(req_tup);
-    let req_ref_reloc2 = env.saved_words[saved_mark + 3];
-    let reply_tup = alloc_tuple_gc(
-        env,
-        &[
-            spawn_rep_atom,
-            req_ref_reloc2,
-            RawWord::atom(ATOM_OK),
-            child_pid,
-        ],
-    );
-    let req_tup_final = env.saved_words.pop().unwrap_or(req_tup);
-    let label_final = env.saved_words[saved_mark];
-    env.saved_words.truncate(saved_mark);
-    (label_final, req_tup_final, reply_tup)
+/// Reports `{spawn_request, Ref, Parent, GroupLeader, {M, F, Arity}, Opts, Tag, Args}` as
+/// sent and received. `roots` indexes the saved words that hold `Tag`, `Args` and `Opts`.
+pub(crate) fn trace_seq_spawn_request(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    seq: &SeqSpawn,
+    child: RawWord,
+    (ref_id, leader, (module, function, arity)): (u64, RawWord, (u32, u32, usize)),
+    roots: usize,
+) {
+    let (Some(_), Some(atoms)) = (seq.tracer, env.atoms) else {
+        return;
+    };
+    let parent = env.self_pid;
+    env.saved_words.push(leader);
+    let ref_w = crate::cluster::alloc_local_ref_gc(env, ref_id);
+    env.saved_words.push(ref_w);
+    let mfa = [
+        RawWord::atom(module),
+        RawWord::atom(function),
+        RawWord::small(arity as i64),
+    ];
+    let mfa = alloc_tuple_gc(env, &mfa);
+    let ref_w = env.saved_words.pop().unwrap_or(ref_w);
+    let leader = env.saved_words.pop().unwrap_or(leader);
+    let [tag, args, opts] = [0, 1, 2].map(|i| env.saved_words[roots + i]);
+    let name = RawWord::atom(atoms.intern("spawn_request"));
+    let request = alloc_tuple_gc(env, &[name, ref_w, parent, leader, mfa, opts, tag, args]);
+    let counters = (seq.lastcnt, seq.serial);
+    for kind in [("send", SEQ_SEND), ("receive", SEQ_RECEIVE)] {
+        seq.report(env, kctx, kind, counters, (parent, child), request);
+    }
+}
+
+/// Reports the child's `reply` as sent, and as received by a synchronous spawn. The caller
+/// of `spawn_request` receives it like any other message.
+pub(crate) fn trace_seq_spawn_reply(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    seq: &SeqSpawn,
+    child: RawWord,
+    reply: RawWord,
+    is_received: bool,
+) {
+    let ends = (child, env.self_pid);
+    let counters = (seq.serial, seq.reply_serial());
+    seq.report(env, kctx, ("send", SEQ_SEND), counters, ends, reply);
+    if is_received {
+        seq.report(env, kctx, ("receive", SEQ_RECEIVE), counters, ends, reply);
+    }
 }
 
 /// Evaluates trace, `seq_trace`, `system_flag`, `erts_internal`, and process-registry BIFs.

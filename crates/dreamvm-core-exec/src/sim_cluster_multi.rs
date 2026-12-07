@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_core_actor::kernel::SpawnSeqTrace;
 use dreamvm_core_actor::{
-    CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm, PendingSpawn, RemoteLink,
-    SignalEnvelope, SpawnMemOpts, SpawnTarget, TurnOutcome,
+    CoreMonitorNodesOpts, CoreNodeTypeOpt, CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm,
+    MonitorOptAtoms, NewProcess, PendingSpawn, RemoteLink, SignalEnvelope, SpawnMemOpts,
+    SpawnTarget, TurnOutcome, parse_monitor_opts,
 };
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_heap::binary::read_binary;
@@ -195,7 +196,9 @@ struct FabricState {
     pending_advance_ms: u64,
     next_seq: u64,
     endpoints: Vec<NodeEndpoint>,
-    connected: BTreeSet<(usize, usize)>,
+    /// The connected pairs and the `connection_id` of each connection.
+    connected: BTreeMap<(usize, usize), u64>,
+    last_connection_id: u64,
     links: BTreeMap<(usize, usize), LinkPolicy>,
     /// Per-sender directed-pair `(from_node, to_node, sender_pid_raw)` last scheduled arrival (`ms`),
     /// guaranteeing strict causal FIFO across PID sends, registered-name sends, and remote `exit/2`
@@ -204,7 +207,7 @@ struct FabricState {
     in_flight: Vec<InFlightFrame>,
     /// `(watcher_node, watched_node) -> Vec<watcher_pid>` for `erlang:monitor_node/2` & `net_kernel:monitor_nodes/1`.
     node_watchers: BTreeMap<(usize, usize), Vec<RawWord>>,
-    monitor_all_nodes: BTreeMap<usize, BTreeSet<u64>>,
+    monitor_all_nodes: BTreeMap<usize, Vec<(RawWord, CoreMonitorNodesOpts)>>,
     proc_monitors: Vec<RemoteProcMonitor>,
     proc_links: Vec<RemoteProcLink>,
     fs_faults: BTreeMap<(usize, String), FsFaultKind>,
@@ -219,12 +222,14 @@ pub(crate) struct FabricSnapshot {
     virtual_ms: u64,
     pending_advance_ms: u64,
     next_seq: u64,
-    connected: BTreeSet<(usize, usize)>,
+    /// The connected pairs and the `connection_id` of each connection.
+    connected: BTreeMap<(usize, usize), u64>,
+    last_connection_id: u64,
     links: BTreeMap<(usize, usize), LinkPolicy>,
     flow_last_arrival_ms: BTreeMap<(usize, usize, u64), u64>,
     in_flight: Vec<InFlightFrame>,
     node_watchers: BTreeMap<(usize, usize), Vec<RawWord>>,
-    monitor_all_nodes: BTreeMap<usize, BTreeSet<u64>>,
+    monitor_all_nodes: BTreeMap<usize, Vec<(RawWord, CoreMonitorNodesOpts)>>,
     proc_monitors: Vec<RemoteProcMonitor>,
     proc_links: Vec<RemoteProcLink>,
     fs_faults: BTreeMap<(usize, String), FsFaultKind>,
@@ -243,7 +248,7 @@ impl FabricState {
             return false;
         }
         let key = if a < b { (a, b) } else { (b, a) };
-        self.connected.contains(&key)
+        self.connected.contains_key(&key)
     }
 
     fn policy(&self, from: usize, to: usize) -> LinkPolicy {
@@ -261,41 +266,68 @@ impl FabricState {
             return false;
         }
         let key = if from < to { (from, to) } else { (to, from) };
-        self.connected.insert(key);
-        self.emit_nodeup(from, to);
-        self.emit_nodeup(to, from);
+        self.last_connection_id += 1;
+        self.connected.insert(key, self.last_connection_id);
+        let event = ("nodeup", self.last_connection_id, None);
+        self.notify_node_monitors(from, to, event);
+        self.notify_node_monitors(to, from, event);
         true
     }
 
-    fn emit_nodeup(&self, observer_idx: usize, peer_idx: usize) {
-        let Some(watchers) = self.monitor_all_nodes.get(&observer_idx) else {
-            return;
-        };
-        if watchers.is_empty() {
-            return;
-        }
+    /// Tells the `net_kernel:monitor_nodes/1,2` subscribers of `observer_idx` that
+    /// `peer_idx` came up or went down. Every simulated node is visible.
+    fn notify_node_monitors(
+        &self,
+        observer_idx: usize,
+        peer_idx: usize,
+        (event, connection_id, down_reason): (&str, u64, Option<&str>),
+    ) {
         let obs = &self.endpoints[observer_idx];
-        let peer_name = &self.endpoints[peer_idx].name;
-        let nodeup_a = obs.atoms.intern("nodeup");
-        let peer_a = obs.atoms.intern(peer_name);
-        let payload = build_detached_tuple(&[RawWord::atom(nodeup_a), RawWord::atom(peer_a)]);
-        for &pid_raw in watchers {
+        let atom = |name: &str| RawWord::atom(obs.atoms.intern(name));
+        let peer = atom(&self.endpoints[peer_idx].name);
+        let subscriptions = self.monitor_all_nodes.get(&observer_idx);
+        for &(pid, opts) in subscriptions.into_iter().flatten() {
+            if !opts.node_type.admits(true) {
+                continue;
+            }
+            let payload = if opts.is_bare() {
+                build_detached_tuple(&[atom(event), peer])
+            } else {
+                let mut info = Vec::with_capacity(3);
+                if opts.conn_id {
+                    let id = RawWord::small(connection_id as i64);
+                    info.push((atom("connection_id"), id));
+                }
+                if opts.reason
+                    && let Some(reason) = down_reason
+                {
+                    info.push((atom("nodedown_reason"), atom(reason)));
+                }
+                if opts.node_type != CoreNodeTypeOpt::None {
+                    info.push((atom("node_type"), atom("visible")));
+                }
+                let mut owner = RegionOwner::with_capacity(64, 2);
+                let info = node_info_on_owner(&mut owner, &info, opts.info_map);
+                let message = alloc_tuple_on_owner(&mut owner, &[atom(event), peer, info]);
+                DetachedTerm::from_owner(&mut owner, message)
+            };
             let _ = obs.dir.send_signal(
-                RawWord(pid_raw),
+                pid,
                 SignalEnvelope::Message {
-                    from: RawWord::atom(peer_a),
-                    payload: payload.clone(),
+                    from: peer,
+                    payload,
                 },
             );
         }
     }
 
-    fn reset_connection(&mut self, a: usize, b: usize) -> bool {
+    /// Drops the connection between `a` and `b`, whose node monitors hear `reason`.
+    fn reset_connection(&mut self, a: usize, b: usize, reason: &str) -> bool {
         if a == b || a >= self.endpoints.len() || b >= self.endpoints.len() {
             return false;
         }
         let key = if a < b { (a, b) } else { (b, a) };
-        let was_connected = self.connected.remove(&key);
+        let connection_id = self.connected.remove(&key);
 
         // Drop all in-flight frames across `(a, b)` and `(b, a)` and clear causal flow watermarks!
         let before = self.in_flight.len();
@@ -306,15 +338,21 @@ impl FabricState {
         self.flow_last_arrival_ms
             .retain(|&(fn_i, tn_i, _), _| !((fn_i == a && tn_i == b) || (fn_i == b && tn_i == a)));
 
-        if was_connected {
-            self.notify_nodedown_side(a, b);
-            self.notify_nodedown_side(b, a);
+        if let Some(connection_id) = connection_id {
+            let event = ("nodedown", connection_id, Some(reason));
+            self.notify_nodedown_side(a, b, event);
+            self.notify_nodedown_side(b, a, event);
             self.notify_pair_link_exits(a, b);
         }
-        was_connected
+        connection_id.is_some()
     }
 
-    fn notify_nodedown_side(&mut self, observer_idx: usize, peer_idx: usize) {
+    fn notify_nodedown_side(
+        &mut self,
+        observer_idx: usize,
+        peer_idx: usize,
+        event: (&str, u64, Option<&str>),
+    ) {
         let peer_name = self.endpoints[peer_idx].name.clone();
         let obs_atoms = Arc::clone(&self.endpoints[observer_idx].atoms);
         let obs_cs = self.endpoints[observer_idx].code_view.current();
@@ -339,18 +377,8 @@ impl FabricState {
             }
         }
 
-        // 2. Persistent `net_kernel:monitor_nodes/1` subscribers:
-        if let Some(subs) = self.monitor_all_nodes.get(&observer_idx) {
-            for &pid_raw in subs {
-                let _ = obs_dir.send_signal(
-                    RawWord(pid_raw),
-                    SignalEnvelope::Message {
-                        from: RawWord::atom(peer_a),
-                        payload: nodedown_msg.clone(),
-                    },
-                );
-            }
-        }
+        // 2. Persistent `net_kernel:monitor_nodes/1,2` subscribers:
+        self.notify_node_monitors(observer_idx, peer_idx, event);
 
         // 3. Active remote process monitors (`{'DOWN', Ref, process, Target, noconnection}`):
         let mut remaining_mons = Vec::with_capacity(self.proc_monitors.len());
@@ -504,7 +532,8 @@ impl SimNetFabric {
                 pending_advance_ms: 0,
                 next_seq: 1,
                 endpoints: Vec::new(),
-                connected: BTreeSet::new(),
+                connected: BTreeMap::new(),
+                last_connection_id: 0,
                 links: BTreeMap::new(),
                 flow_last_arrival_ms: BTreeMap::new(),
                 in_flight: Vec::new(),
@@ -566,7 +595,7 @@ impl SimNetFabric {
         ) else {
             return false;
         };
-        st.reset_connection(a, b)
+        st.reset_connection(a, b, "connection_closed")
     }
 
     /// Configures one-way propagation delay and causal-FIFO-bounded jitter (`ms`).
@@ -674,6 +703,7 @@ impl SimNetFabric {
             pending_advance_ms: st.pending_advance_ms,
             next_seq: st.next_seq,
             connected: st.connected.clone(),
+            last_connection_id: st.last_connection_id,
             links: st.links.clone(),
             flow_last_arrival_ms: st.flow_last_arrival_ms.clone(),
             in_flight: st.in_flight.clone(),
@@ -695,6 +725,7 @@ impl SimNetFabric {
         st.pending_advance_ms = snap.pending_advance_ms;
         st.next_seq = snap.next_seq;
         st.connected.clone_from(&snap.connected);
+        st.last_connection_id = snap.last_connection_id;
         st.links.clone_from(&snap.links);
         st.flow_last_arrival_ms
             .clone_from(&snap.flow_last_arrival_ms);
@@ -1059,7 +1090,7 @@ impl CoreSubsystemHooks for SimNodeHooks {
         let Some(peer_idx) = st.node_idx_by_name(&peer_name) else {
             return Ok(ATOM_FALSE);
         };
-        let disconnected = st.reset_connection(self.node_idx, peer_idx);
+        let disconnected = st.reset_connection(self.node_idx, peer_idx, "disconnect");
         Ok(if disconnected { ATOM_TRUE } else { ATOM_FALSE })
     }
 
@@ -1067,19 +1098,17 @@ impl CoreSubsystemHooks for SimNodeHooks {
         &self,
         caller_pid: RawWord,
         flag: bool,
-        _opts: &[RawWord],
-        _heap: &RegionOwner,
-        _atoms: &AtomTable,
+        opts: CoreMonitorNodesOpts,
     ) -> Result<(), u32> {
         let Some(fabric) = self.fabric.upgrade() else {
             return Ok(());
         };
         let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
-        let set = st.monitor_all_nodes.entry(self.node_idx).or_default();
+        let subscriptions = st.monitor_all_nodes.entry(self.node_idx).or_default();
         if flag {
-            set.insert(caller_pid.0);
+            subscriptions.push((caller_pid, opts));
         } else {
-            set.remove(&caller_pid.0);
+            subscriptions.retain(|&subscription| subscription != (caller_pid, opts));
         }
         Ok(())
     }
@@ -1654,6 +1683,8 @@ impl CoreSubsystemHooks for SimNodeHooks {
         let raw_opts = unpack_proper_list(heap, opts_list_word).ok_or(ATOM_BADARG)?;
         let mut want_link = false;
         let mut want_monitor = false;
+        let mut monitor_tag = None;
+        let mut is_bad_opt = false;
         for opt in raw_opts {
             if let Some(a) = opt.as_atom() {
                 match atoms.resolve(a).as_deref() {
@@ -1661,18 +1692,31 @@ impl CoreSubsystemHooks for SimNodeHooks {
                     Some("monitor") => want_monitor = true,
                     _ => {}
                 }
-            } else if let Some(k_str) = heap
+            } else if let Some((name, value)) = heap
                 .with_turn_read(opt, |read, bw| {
-                    (read.tuple_arity(bw)? == 2)
-                        .then(|| read.tuple_element_1based(bw, 1)?.as_atom())
-                        .flatten()
+                    if read.tuple_arity(bw)? != 2 {
+                        return None;
+                    }
+                    Some((
+                        read.tuple_element_1based(bw, 1)?.as_atom()?,
+                        read.tuple_element_1based(bw, 2)?.raw(),
+                    ))
                 })
                 .flatten()
-                .and_then(|a| atoms.resolve(a))
             {
-                match k_str.as_str() {
-                    "link" => want_link = true,
-                    "monitor" => want_monitor = true,
+                match atoms.resolve(name).as_deref() {
+                    Some("link") => want_link = true,
+                    Some("monitor") => {
+                        let names = MonitorOptAtoms::intern(atoms);
+                        match parse_monitor_opts(heap, &names, value) {
+                            Some(opts) => {
+                                want_monitor = true;
+                                monitor_tag = opts.tag.or(monitor_tag);
+                            }
+                            None if is_spawn_opt => return Err(ATOM_BADARG),
+                            None => is_bad_opt = true,
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1691,6 +1735,14 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 .ok_or(ATOM_BADARG)?;
         let pid_a_etf = encode_word_on_owner(heap, caller_pid, atoms, &cs.nodes, &local_vm_id)
             .ok_or(ATOM_BADARG)?;
+
+        let tag_etf = match monitor_tag {
+            Some(tag) => Some(
+                encode_word_on_owner(heap, tag, atoms, &cs.nodes, &local_vm_id)
+                    .ok_or(ATOM_BADARG)?,
+            ),
+            None => None,
+        };
 
         let fabric = self.fabric.upgrade().ok_or(ATOM_BADARG)?;
         let mut st = fabric.lock().unwrap_or_else(|e| e.into_inner());
@@ -1722,6 +1774,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
             );
         };
 
+        if is_bad_opt {
+            send_err_reply(atoms.intern("badopt"));
+            return Ok((req_ref_id, false));
+        }
         let Some(peer_name) = atoms.resolve(node_atom) else {
             send_err_reply(noconn_a);
             return Ok((req_ref_id, want_monitor));
@@ -1748,12 +1804,16 @@ impl CoreSubsystemHooks for SimNodeHooks {
             return Ok((req_ref_id, want_monitor));
         };
 
-        let (sched_id, child_pid, slot_idx) = peer_dir.reserve_pid_round_robin();
         let peer_m_atom = peer_atoms.intern(&mod_str);
         let peer_f_atom = peer_atoms.intern(&fun_str);
-        if let Some(ps) = peer_dir.slot_for_pid(child_pid) {
-            ps.set_initial_call(peer_m_atom, peer_f_atom, arity);
-        }
+        let new = NewProcess {
+            initial_call: Some((peer_m_atom, peer_f_atom, arity)),
+            ..NewProcess::default()
+        };
+        let Some((sched_id, child_pid, slot_idx)) = peer_dir.try_reserve_pid(None, &new) else {
+            send_err_reply(atoms.intern("system_limit"));
+            return Ok((req_ref_id, want_monitor));
+        };
 
         let peer_vm_id = peer_cs.local_vm_identity();
         let mut child_tmp = RegionOwner::with_capacity(16, 2);
@@ -1838,7 +1898,7 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 target_node: peer_idx,
                 target_etf: pid_b_etf.clone(),
                 target_pid: Some(child_pid),
-                tag_etf: None,
+                tag_etf,
             });
         }
 
@@ -2252,7 +2312,9 @@ impl MultiNodeSimCluster {
                             .nodes
                             .intern(&peer_name, peer_creation);
                         if i < j {
-                            st.connected.insert((i, j));
+                            st.last_connection_id += 1;
+                            let connection_id = st.last_connection_id;
+                            st.connected.insert((i, j), connection_id);
                         }
                     }
                 }
@@ -3430,6 +3492,29 @@ fn mix_digest(digest: &mut u64, val: u64) {
     }
 }
 
+/// The `Info` of a node monitor's message, as a map or a property list.
+fn node_info_on_owner(
+    owner: &mut RegionOwner,
+    info: &[(RawWord, RawWord)],
+    is_map: bool,
+) -> RawWord {
+    if is_map {
+        return owner
+            .with_heap_mut(|heap| dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(heap, info))
+            .and_then(|(map, _)| map.ok())
+            .unwrap_or(RawWord::nil());
+    }
+    let mut list = RawWord::nil();
+    for &(key, value) in info.iter().rev() {
+        let pair = alloc_tuple_on_owner(owner, &[key, value]);
+        let cell = owner.alloc_young(2);
+        owner.young[cell] = pair;
+        owner.young[cell + 1] = list;
+        list = RawWord::direct(TAG_CONS, SPACE_YOUNG, cell);
+    }
+    list
+}
+
 fn build_detached_tuple(elems: &[RawWord]) -> DetachedTerm {
     let mut owner = RegionOwner::with_capacity(elems.len() + 8, 2);
     owner.reserve_young(elems.len() + 1);
@@ -3676,6 +3761,54 @@ mod tests {
         };
         assert!(fabric.upgrade().is_none(), "simulation retained its fabric");
         assert!(dirs.iter().all(|dir| dir.upgrade().is_none()));
+    }
+
+    #[test]
+    fn node_monitors_get_the_info_they_asked_for() {
+        let sim = MultiNodeSimCluster::new(&["left", "right"], 1, 1);
+        let dir = &sim.nodes[0].dir;
+        let hooks = dir.subsystems().unwrap();
+        let (_, pid, _) = dir.try_reserve_pid(None, &NewProcess::default()).unwrap();
+        let all = CoreMonitorNodesOpts {
+            conn_id: true,
+            ..CoreMonitorNodesOpts::info_list(CoreNodeTypeOpt::All, true)
+        };
+        let map = CoreMonitorNodesOpts::info_map(CoreNodeTypeOpt::None, true);
+        let hidden = CoreMonitorNodesOpts::info_list(CoreNodeTypeOpt::Hidden, false);
+        let stopped = CoreMonitorNodesOpts::info_list(CoreNodeTypeOpt::Visible, false);
+        for opts in [CoreMonitorNodesOpts::bare(), all, map, hidden, stopped] {
+            hooks.dist_monitor_nodes(pid, true, opts).unwrap();
+        }
+        hooks.dist_monitor_nodes(pid, false, stopped).unwrap();
+
+        let right = sim.fabric.inner.lock().unwrap().endpoints[1].name.clone();
+        let left = sim.fabric.inner.lock().unwrap().endpoints[0].name.clone();
+        assert!(sim.fabric.reset_link(&left, &right));
+        let mut signals = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        dir.slot_for_pid(pid).unwrap().drain_into(&mut signals);
+        let messages: Vec<String> = signals
+            .iter()
+            .map(|signal| match signal {
+                SignalEnvelope::Message { payload, .. } => {
+                    erlang_text(payload, &sim.nodes[0].atoms)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let down = |info: &str| format!("{{nodedown,{right}{info}}}").replace('"', "");
+        assert_eq!(
+            messages
+                .iter()
+                .map(|text| text.replace('\'', ""))
+                .collect::<Vec<_>>(),
+            [
+                down(""),
+                down(
+                    ",[{connection_id,1},{nodedown_reason,connection_closed},{node_type,visible}]"
+                ),
+                down(",#{nodedown_reason=>connection_closed}"),
+            ]
+        );
     }
 
     fn probe_failure(kind: SimFailureKind, turns: usize) -> SimProbeFailure {
