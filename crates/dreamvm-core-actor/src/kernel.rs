@@ -6406,6 +6406,9 @@ impl PidSlotDirectory {
         pid: RawWord,
         residual: Vec<SignalEnvelope, OriginAlloc<Processes>>,
     ) {
+        // Linkers already answered `noproc`, until they unlink: a link between two
+        // processes is one, so a repeated stale link request adds no second exit.
+        let mut answered_links: Vec<RawWord> = Vec::new();
         for sig in residual {
             match sig {
                 SignalEnvelope::Monitor {
@@ -6424,17 +6427,21 @@ impl PidSlotDirectory {
                     );
                 }
                 SignalEnvelope::Link { from } => {
-                    let _ = self.send_signal(
-                        from,
-                        SignalEnvelope::Exit {
-                            from: pid,
-                            reason: DetachedTerm::immediate(RawWord::atom(self.atom_noproc)),
-                            linked: true,
-                            direct_kill: false,
-                            seq_token: None,
-                        },
-                    );
+                    if !answered_links.contains(&from) {
+                        answered_links.push(from);
+                        let _ = self.send_signal(
+                            from,
+                            SignalEnvelope::Exit {
+                                from: pid,
+                                reason: DetachedTerm::immediate(RawWord::atom(self.atom_noproc)),
+                                linked: true,
+                                direct_kill: false,
+                                seq_token: None,
+                            },
+                        );
+                    }
                 }
+                SignalEnvelope::Unlink { from, .. } => answered_links.retain(|&p| p != from),
                 // A suspend request becomes the suspender's monitor-down: it forgets the
                 // hold silently (`erts_proc_exit_handle_monitor`, `ERTS_MON_TYPE_SUSPEND`).
                 SignalEnvelope::Suspend(SuspendSignal::Monitor { suspender }) => {
@@ -6491,7 +6498,6 @@ impl PidSlotDirectory {
                 | SignalEnvelope::SetTrace { .. }
                 | SignalEnvelope::TraceChanged
                 | SignalEnvelope::InitSeqToken { .. }
-                | SignalEnvelope::Unlink { .. }
                 | SignalEnvelope::Demonitor { .. }
                 | SignalEnvelope::Down { .. }
                 | SignalEnvelope::SocketDown { .. }
@@ -9753,6 +9759,41 @@ mod kernel_tests {
         assert_eq!(dir.live_actors.load(Ordering::Relaxed), 1);
         let (_, _, other) = dir.reserve_pid_on(0);
         assert_ne!(other, reused);
+    }
+
+    #[test]
+    fn stale_link_requests_to_an_exited_process_get_one_noproc_exit_until_unlinked() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, exiting, _) = dir.reserve_pid_on(0);
+        let (_, linker, _) = dir.reserve_pid_on(0);
+        let (_, other, _) = dir.reserve_pid_on(0);
+        let mut residual = Vec::new_in(OriginAlloc::new());
+        // `linker` links twice back to back, then unlinks and links again; `other` links once.
+        residual.push(SignalEnvelope::Link { from: linker });
+        residual.push(SignalEnvelope::Link { from: linker });
+        residual.push(SignalEnvelope::Link { from: other });
+        residual.push(SignalEnvelope::Unlink {
+            from: linker,
+            unlink_id: 0,
+        });
+        residual.push(SignalEnvelope::Link { from: linker });
+        dir.answer_signals_after_exit(exiting, residual);
+
+        let noproc_exits = |pid: RawWord| {
+            let mut inbox = Vec::new_in(OriginAlloc::new());
+            dir.slot_for_pid(pid).unwrap().drain_into(&mut inbox);
+            assert!(inbox.iter().all(|sig| matches!(
+                sig,
+                SignalEnvelope::Exit {
+                    from,
+                    linked: true,
+                    ..
+                } if *from == exiting
+            )));
+            inbox.len()
+        };
+        assert_eq!(noproc_exits(linker), 2);
+        assert_eq!(noproc_exits(other), 1);
     }
 
     #[test]

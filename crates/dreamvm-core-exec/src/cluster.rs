@@ -10567,9 +10567,10 @@ impl SchedulerShard {
         let mut unfolded: Vec<SignalEnvelope, OriginAlloc<Processes>> =
             Vec::new_in(OriginAlloc::new());
         let mut any_woke = false;
-        // Trace events of collections other processes requested, and whether one of
-        // them reached `max_heap_size` with `kill`.
-        let mut gc_request_events: Vec<KernelTurnEvent> = Vec::new();
+        // Trace events of collections other processes requested, each collection's reply
+        // after its own events (OTP's system task replies once the collection ran), and
+        // whether one of them reached `max_heap_size` with `kill`.
+        let mut gc_request_events: Vec<GcRequestWork> = Vec::new();
         let mut max_heap_killed = false;
         if has_sigs {
             let mut batch =
@@ -10646,18 +10647,13 @@ impl SchedulerShard {
                             };
                             let (_, killed, events) =
                                 collect_on_request(actor, major, scope).unwrap_or_default();
-                            gc_request_events.extend(events);
                             // OTP answers once the collection request ran, even when
                             // `max_heap_size` killed the process in it.
                             let _ = reply_false;
-                            let reply = reply_true;
-                            let _ = self.dir.send_signal(
-                                requester,
-                                SignalEnvelope::Message {
-                                    from: actor.hot.pid,
-                                    payload: reply,
-                                },
-                            );
+                            gc_request_events.push(GcRequestWork {
+                                events,
+                                reply: Some((requester, actor.hot.pid, reply_true)),
+                            });
                             if killed {
                                 max_heap_killed = true;
                                 term_reason = Some(DetachedTerm::immediate(RawWord::atom(
@@ -10697,7 +10693,10 @@ impl SchedulerShard {
                             };
                             let (survived, events) =
                                 answer_copy_literals(actor, requester, phase, *request, scope);
-                            gc_request_events.extend(events);
+                            gc_request_events.push(GcRequestWork {
+                                events,
+                                reply: None,
+                            });
                             if !survived {
                                 max_heap_killed = true;
                                 term_reason = Some(DetachedTerm::immediate(RawWord::atom(
@@ -10788,8 +10787,15 @@ impl SchedulerShard {
             .and_then(Option::as_ref)
             .map(|a| a.hot.pid)
         {
-            for ev in gc_request_events {
-                self.dispatch_turn_event(slot_idx, pid, ev);
+            for work in gc_request_events {
+                for ev in work.events {
+                    self.dispatch_turn_event(slot_idx, pid, ev);
+                }
+                if let Some((requester, from, payload)) = work.reply {
+                    let _ = self
+                        .dir
+                        .send_signal(requester, SignalEnvelope::Message { from, payload });
+                }
             }
         }
         if max_heap_killed {
@@ -11809,11 +11815,10 @@ impl SchedulerShard {
                     dreamvm_core_code::unpack_cow_debug_break_trap_payload(outcome.payload)
                 {
                     let now_ms = self.timer_wheel.current_ms;
-                    let holder = self
-                        .code_server
-                        .debugger
-                        .registered()
-                        .map_or(pid, |(d, _)| d);
+                    // One observation of the registration serves both the lease holder and
+                    // the notification recipient.
+                    let debugger = self.code_server.debugger.registered();
+                    let holder = debugger.map_or(pid, |(d, _)| d);
                     let lease_id = self.dir.debug_freezes.register_lease(
                         dreamvm_core_actor::FreezeScope::Process,
                         holder,
@@ -11846,12 +11851,15 @@ impl SchedulerShard {
                     if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
                         self.sync_pid_slot_telemetry(actor, slot_idx);
                     }
-                    if let (Some((dbg_pid, _)), Some((m_a, f_a, ar))) =
-                        (self.code_server.debugger.registered(), hit_mfa)
+                    if let (Some((dbg_pid, _)), Some((m_a, f_a, ar))) = (debugger, hit_mfa)
                         && dbg_pid != pid
                         && self.dir.is_alive(dbg_pid)
                     {
                         let mut scratch = dreamvm_core_heap::RegionOwner::with_capacity(32, 8);
+                        // The lease id is an unsigned 64-bit counter: encode it exactly.
+                        let lease_w = scratch
+                            .with_heap_mut(|h| dreamvm_core_heap::bigint::from_u64(h, lease_id))
+                            .map_or(RawWord::small(0), |(w, _)| w);
                         let mfa_base = scratch.alloc_young(4);
                         scratch.young[mfa_base] = RawWord::tuple_header(3);
                         scratch.young[mfa_base + 1] = RawWord::atom(m_a);
@@ -11869,7 +11877,7 @@ impl SchedulerShard {
                         scratch.young[ev_base + 2] = pid;
                         scratch.young[ev_base + 3] = mfa_w;
                         scratch.young[ev_base + 4] = RawWord::small(i64::from(hit_line));
-                        scratch.young[ev_base + 5] = RawWord::small(lease_id as i64);
+                        scratch.young[ev_base + 5] = lease_w;
                         let ev_w = RawWord::direct(
                             dreamvm_core_word::TAG_TUPLE,
                             dreamvm_core_word::SPACE_YOUNG,
@@ -11904,6 +11912,13 @@ impl SchedulerShard {
                 {
                     let (new_tag, new_home, outcome_slot) = match staged.payload {
                         dreamvm_core_actor::NativeEntryPayload::AsyncFun { factory } => {
+                            // The home's framework allocations belong to the invoking
+                            // process, as its callback's own do.
+                            let origin_slot = self
+                                .dir
+                                .slot_for_pid(actor.hot.pid)
+                                .map_or(0, |s| s.native_origin_slot());
+                            let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
                             let slot = Arc::new(Mutex::new(None));
                             let mut fh =
                                 (factory)(actor.hot.pid, Arc::clone(&self.dir), Arc::clone(&slot));
@@ -12000,6 +12015,21 @@ impl SchedulerShard {
                     }
                     actor.hot.status = ActorStatus::Runnable;
                     self.run_queue.push_back(slot_idx);
+                } else if self
+                    .slots
+                    .get(slot_idx as usize)
+                    .is_some_and(Option::is_some)
+                {
+                    // The entry was announced without a staged start: the process has
+                    // nowhere to run, so it exits instead of waiting forever.
+                    let reason = self.atoms.intern("internal_error");
+                    self.terminate_actor(
+                        slot_idx,
+                        true,
+                        None,
+                        None,
+                        DetachedTerm::immediate(RawWord::atom(reason)),
+                    );
                 }
                 if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
                     self.sync_pid_slot_telemetry(actor, slot_idx);
@@ -13742,6 +13772,12 @@ impl SchedulerShard {
                 reset_epoch,
             }
         });
+        // The allocation scope of the actor's final drop: read before liveness ends, since
+        // the directory stops resolving the pid to its slot then.
+        let origin_slot = self
+            .dir
+            .slot_for_pid(pid)
+            .map_or(0, |s| s.native_origin_slot());
         // Liveness ends and the process's timers go now; signals still queued for
         // it are answered once its links and monitors have heard of the exit.
         let queued = self.dir.begin_exit(pid);
@@ -13766,10 +13802,6 @@ impl SchedulerShard {
         } else {
             Vec::new()
         };
-        let origin_slot = self
-            .dir
-            .slot_for_pid(pid)
-            .map_or(0, |s| s.native_origin_slot());
         crate::polyglot::drop_contained(origin_slot, actor);
         for linked_pid in links {
             let _ = self.dir.send_signal(
@@ -14199,7 +14231,8 @@ pub enum SnapshotActorError {
     NonBeamHome { pid: RawWord },
     /// A resident actor has a live `HDR_MATCH_CTX` bitstring match cursor on its heap.
     LiveMatchContextOnHeap { pid: RawWord, word_idx: usize },
-    /// A resident actor is mid-trap (`ParkedBif` / same-pid continuation) rather than parked cleanly.
+    /// A resident actor is mid-trap (`ParkedBif` / same-pid continuation) rather than parked
+    /// cleanly, or holds a sequential-trace token the boot image cannot carry.
     TransientSuspensionActive { pid: RawWord },
     /// A resident actor migrated off its home scheduler shard prior to snapshot capture.
     MigratedSlotUnsupported { pid: RawWord },
@@ -14719,13 +14752,14 @@ impl SimCluster {
         }
         let rand_seed_key = self.atoms.lookup("rand_seed").map(RawWord::atom);
         let lit_snap = self.code_server.literal_pool().snapshot();
-        let mut out = Vec::new();
-        for shard in &mut self.shards {
-            let sched_id = shard.sched_id;
+        // Establish the whole roster's eligibility before any resident is compacted, so a
+        // refusal leaves every actor as it was.
+        let mut roster: Vec<(usize, u32, u16)> = Vec::new();
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
             let mut active = shard.active_slot_indices.clone();
             active.sort_unstable();
             for slot_idx in active {
-                let Some(Some(actor)) = shard.slots.get_mut(slot_idx as usize) else {
+                let Some(Some(actor)) = shard.slots.get(slot_idx as usize) else {
                     continue;
                 };
                 if matches!(
@@ -14738,9 +14772,11 @@ impl SimCluster {
                 let Some((p_sched, generation, p_slot)) = pid.as_pid() else {
                     return Err(SnapshotActorError::NonBeamHome { pid });
                 };
-                if p_sched != sched_id || p_slot != slot_idx {
+                if p_sched != shard.sched_id || p_slot != slot_idx {
                     return Err(SnapshotActorError::MigratedSlotUnsupported { pid });
-                };
+                }
+                // A sequential-trace token has no place in the boot image, which would
+                // restore the actor without it.
                 if let Some(cold) = actor.exec.cold_suspended.as_ref()
                     && (cold.parked_bif.is_some()
                         || !cold.caller_frames.is_empty()
@@ -14748,10 +14784,26 @@ impl SimCluster {
                         || cold.pending_service_step.is_some()
                         || cold.process_info_wait.is_some()
                         || cold.port_control_wait.is_some()
-                        || !cold.call_waits.is_empty())
+                        || !cold.call_waits.is_empty()
+                        || cold.seq_token.is_some())
                 {
                     return Err(SnapshotActorError::TransientSuspensionActive { pid });
                 }
+                if !matches!(actor.exec.home, ExecutionHome::Beam(_)) {
+                    return Err(SnapshotActorError::NonBeamHome { pid });
+                }
+                roster.push((shard_idx, slot_idx, generation));
+            }
+        }
+        let mut out = Vec::new();
+        for (shard_idx, slot_idx, generation) in roster {
+            let shard = &mut self.shards[shard_idx];
+            let sched_id = shard.sched_id;
+            {
+                let Some(Some(actor)) = shard.slots.get_mut(slot_idx as usize) else {
+                    continue;
+                };
+                let pid = actor.hot.pid;
                 let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                     return Err(SnapshotActorError::NonBeamHome { pid });
                 };
@@ -14761,7 +14813,6 @@ impl SimCluster {
                 let saved_words = &mut beam.saved_words;
                 let mailbox = &mut actor.exec.mailbox;
                 let msg_head = actor.hot.msg_head;
-                let cold_suspended = &mut actor.exec.cold_suspended;
                 if let Err(word_idx) = actor.exec.heap.compact_into_old_for_snapshot(|relocate| {
                     for r in hot_x.iter_mut() {
                         relocate(r);
@@ -14773,12 +14824,6 @@ impl SimCluster {
                         relocate(r);
                     }
                     mailbox.visit_live_roots_mut(msg_head, relocate);
-                    if let Some(cold) = cold_suspended.as_deref_mut()
-                        && let Some(tok) = cold.seq_token.as_mut()
-                    {
-                        relocate(&mut tok.label);
-                        relocate(&mut tok.sender);
-                    }
                 }) {
                     return Err(SnapshotActorError::LiveMatchContextOnHeap { pid, word_idx });
                 }
@@ -15077,6 +15122,21 @@ impl SimCluster {
         self.spawn_beam_mfa_with(mod_name, fun_name, args, SpawnMemOpts::default())
     }
 
+    /// [`Self::spawn_beam_mfa`] for a host call that must respect the process limit:
+    /// `Err(SpawnRefusal::ProcessLimit)` at `+P`, with no process created.
+    pub fn try_spawn_beam_mfa(
+        &mut self,
+        mod_name: &str,
+        fun_name: &str,
+        args: &[DetachedTerm],
+    ) -> Result<RawWord, SpawnRefusal> {
+        let reserved = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
+        Ok(self.enqueue_beam_mfa(reserved, mod_name, fun_name, args, SpawnMemOpts::default()))
+    }
+
     /// Spawns one of the system processes boot starts (`erl_system_process_otp`),
     /// which `erts_internal:is_system_process/1` reports, at `priority`.
     pub fn spawn_system_beam_mfa(
@@ -15101,13 +15161,24 @@ impl SimCluster {
         args: &[DetachedTerm],
         mem_opts: SpawnMemOpts,
     ) -> RawWord {
-        let mod_atom = self.atoms.intern(mod_name);
-        let fun_atom = self.atoms.intern(fun_name);
-        let (sched_id, pid, slot_idx) = if mem_opts.system {
+        let reserved = if mem_opts.system {
             self.dir.reserve_pid_local_or_round_robin(0)
         } else {
             self.dir.reserve_pid_round_robin()
         };
+        self.enqueue_beam_mfa(reserved, mod_name, fun_name, args, mem_opts)
+    }
+
+    fn enqueue_beam_mfa(
+        &mut self,
+        (sched_id, pid, slot_idx): (u16, RawWord, u32),
+        mod_name: &str,
+        fun_name: &str,
+        args: &[DetachedTerm],
+        mem_opts: SpawnMemOpts,
+    ) -> RawWord {
+        let mod_atom = self.atoms.intern(mod_name);
+        let fun_atom = self.atoms.intern(fun_name);
         if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), self.dir.slot_for_pid(pid)) {
             slot.set_initial_call(mod_atom, fun_atom, arity);
         }
@@ -15138,7 +15209,27 @@ impl SimCluster {
     }
 
     pub fn spawn_rust_async(&mut self, body: Box<dyn AsyncActorBody>) -> RawWord {
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let reserved = self.dir.reserve_pid_round_robin();
+        self.enqueue_rust_async(reserved, body)
+    }
+
+    /// [`Self::spawn_rust_async`] for a host call that must respect the process limit.
+    pub fn try_spawn_rust_async(
+        &mut self,
+        body: Box<dyn AsyncActorBody>,
+    ) -> Result<RawWord, SpawnRefusal> {
+        let reserved = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
+        Ok(self.enqueue_rust_async(reserved, body))
+    }
+
+    fn enqueue_rust_async(
+        &mut self,
+        (sched_id, pid, slot_idx): (u16, RawWord, u32),
+        body: Box<dyn AsyncActorBody>,
+    ) -> RawWord {
         self.watch_result(pid);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -15870,8 +15961,10 @@ impl SimCluster {
     }
 
     /// Executes a single simulated cluster step (advancing virtual timers if needed), returning
-    /// `true` iff a turn executed or timers advanced. Stepping from inside a running turn
-    /// on the same thread is unsupported: the nested turn panics on `TurnScope::open`.
+    /// `true` iff a turn executed, timers advanced, or a queue entry that was no longer
+    /// runnable was dropped while other runnable work remained: `false` means no work is
+    /// available. Stepping from inside a running turn on the same thread is unsupported:
+    /// the nested turn panics on `TurnScope::open`.
     pub fn step_one_cluster_turn(&mut self, reduction_budget: u32) -> bool {
         let _sim_clock_guard = self.enter_sim_clock();
         loop {
@@ -15912,7 +16005,10 @@ impl SimCluster {
         }
         let pick = (self.next_u64() as usize) % ready_scheds.len();
         let sched_idx = ready_scheds[pick];
+        // A popped entry whose process is no longer runnable (a suspend leaves its queue
+        // entry behind) runs nothing, yet it was progress: the queue is shorter.
         self.shards[sched_idx].step_one_turn(reduction_budget)
+            || self.shards.iter().any(|s| !s.run_queue.is_empty())
     }
 
     /// Mutates the shared `CodeServer` between cluster turns without locking during hot turns.
@@ -16429,6 +16525,10 @@ impl PoolWorkerSpawner {
                 dreamvm_core_actor::kernel::scheduler_thread::enter(i as u32 + 1);
                 let mut local_factory_ver = 0u64;
                 let mut local_subs_epoch = 0u64;
+                // The hooks whose start this thread ran, so replacement, removal and
+                // thread exit stop that owner and no other.
+                let mut started_hooks: Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>> =
+                    None;
                 let mut local_runner: Option<CustomBeamRunner> = None;
                 let mut code_ev_buf: Vec<CodeEvent> = Vec::with_capacity(8);
 
@@ -16439,7 +16539,11 @@ impl PoolWorkerSpawner {
                     }
                     let se = dir_c.subsystems_epoch();
                     if se != local_subs_epoch {
-                        if let Some(subs) = dir_c.subsystems() {
+                        if let Some(previous) = started_hooks.take() {
+                            previous.on_scheduler_thread_stop(i as u16);
+                        }
+                        started_hooks = dir_c.subsystems();
+                        if let Some(subs) = &started_hooks {
                             subs.on_scheduler_thread_start(i as u16);
                         }
                         local_subs_epoch = se;
@@ -16596,7 +16700,7 @@ impl PoolWorkerSpawner {
                     }
                 }
                 shard.slots.clear();
-                if let Some(subs) = dir_c.subsystems() {
+                if let Some(subs) = started_hooks.take() {
                     subs.on_scheduler_thread_stop(i as u16);
                 }
             })
@@ -17077,6 +17181,21 @@ impl MultiSchedulerPool {
         self.spawn_beam_mfa_with(mod_name, fun_name, args, SpawnMemOpts::default())
     }
 
+    /// [`Self::spawn_beam_mfa`] for a host call that must respect the process limit:
+    /// `Err(SpawnRefusal::ProcessLimit)` at `+P`, with no process created.
+    pub fn try_spawn_beam_mfa(
+        &self,
+        mod_name: &str,
+        fun_name: &str,
+        args: &[DetachedTerm],
+    ) -> Result<RawWord, SpawnRefusal> {
+        let reserved = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
+        Ok(self.enqueue_beam_mfa(reserved, mod_name, fun_name, args, SpawnMemOpts::default()))
+    }
+
     /// Spawns one of the system processes boot starts (`erl_system_process_otp`),
     /// which `erts_internal:is_system_process/1` reports, at `priority`.
     pub fn spawn_system_beam_mfa(
@@ -17101,13 +17220,24 @@ impl MultiSchedulerPool {
         args: &[DetachedTerm],
         mem_opts: SpawnMemOpts,
     ) -> RawWord {
-        let mod_atom = self.atoms.intern(mod_name);
-        let fun_atom = self.atoms.intern(fun_name);
-        let (sched_id, pid, slot_idx) = if mem_opts.system {
+        let reserved = if mem_opts.system {
             self.dir.reserve_pid_local_or_round_robin(0)
         } else {
             self.dir.reserve_pid_round_robin()
         };
+        self.enqueue_beam_mfa(reserved, mod_name, fun_name, args, mem_opts)
+    }
+
+    fn enqueue_beam_mfa(
+        &self,
+        (sched_id, pid, slot_idx): (u16, RawWord, u32),
+        mod_name: &str,
+        fun_name: &str,
+        args: &[DetachedTerm],
+        mem_opts: SpawnMemOpts,
+    ) -> RawWord {
+        let mod_atom = self.atoms.intern(mod_name);
+        let fun_atom = self.atoms.intern(fun_name);
         if let (Ok(arity), Some(slot)) = (u8::try_from(args.len()), self.dir.slot_for_pid(pid)) {
             slot.set_initial_call(mod_atom, fun_atom, arity);
         }
@@ -17138,7 +17268,27 @@ impl MultiSchedulerPool {
     }
 
     pub fn spawn_rust_async(&self, body: Box<dyn AsyncActorBody>) -> RawWord {
-        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let reserved = self.dir.reserve_pid_round_robin();
+        self.enqueue_rust_async(reserved, body)
+    }
+
+    /// [`Self::spawn_rust_async`] for a host call that must respect the process limit.
+    pub fn try_spawn_rust_async(
+        &self,
+        body: Box<dyn AsyncActorBody>,
+    ) -> Result<RawWord, SpawnRefusal> {
+        let reserved = self
+            .dir
+            .try_reserve_pid_round_robin()
+            .ok_or(SpawnRefusal::ProcessLimit)?;
+        Ok(self.enqueue_rust_async(reserved, body))
+    }
+
+    fn enqueue_rust_async(
+        &self,
+        (sched_id, pid, slot_idx): (u16, RawWord, u32),
+        body: Box<dyn AsyncActorBody>,
+    ) -> RawWord {
         self.watch_result(pid);
         self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
@@ -17464,7 +17614,9 @@ impl MultiSchedulerPool {
         true
     }
 
-    pub fn shutdown_and_join(&mut self) {
+    /// Stops the scheduler threads and waits for them. Returns how many of them ended in a
+    /// panic rather than a clean stop, so a caller reporting a drained VM can tell.
+    pub fn shutdown_and_join(&mut self) -> usize {
         let handles = {
             let mut guard = self
                 .worker_spawner
@@ -17479,15 +17631,17 @@ impl MultiSchedulerPool {
         for shard in &self.dir.shards {
             shard.doorbell.notify();
         }
-        for handle in handles {
-            let _ = handle.join();
-        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join())
+            .filter(Result::is_err)
+            .count()
     }
 }
 
 impl Drop for MultiSchedulerPool {
     fn drop(&mut self) {
-        self.shutdown_and_join();
+        let _ = self.shutdown_and_join();
     }
 }
 
@@ -19672,6 +19826,14 @@ fn initial_call_word(
 /// collection sizing, trace events and `max_heap_size` check of its own collections.
 /// Returns the words reclaimed, whether `max_heap_size` killed the process, and the
 /// trace events to deliver.
+/// What a collection another process requested leaves for after the signal batch, in the
+/// order OTP's system task performs it: the collection's trace events, then its reply to
+/// `(requester, from, payload)`.
+struct GcRequestWork {
+    events: Vec<KernelTurnEvent>,
+    reply: Option<(RawWord, RawWord, DetachedTerm)>,
+}
+
 fn collect_on_request(
     actor: &mut Actor,
     major: bool,
