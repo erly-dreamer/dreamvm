@@ -78,6 +78,10 @@ pub enum EffectError {
     /// The destination is a process on another node.
     #[error("remote destinations require distribution")]
     RemoteUnsupported,
+    /// No process is registered under the destination name, which OTP raises
+    /// as `badarg` for `Name ! Message`.
+    #[error("no process is registered as {0}")]
+    NotRegistered(Atom),
     /// The timer reference was not created by this VM.
     #[error("timer {0:?} does not belong to this VM")]
     ForeignTimer(Ref),
@@ -535,32 +539,48 @@ impl Context<'_> {
 
     /// `erlang:send(Destination, Message)` to a local pid or registered name.
     ///
-    /// Like OTP, a dead pid or an unregistered name drops the message, and a
-    /// pid on another node is reached through distribution.
+    /// Like OTP, a message to a dead pid is dropped, an unregistered name is an
+    /// error (`badarg` in OTP), and a pid on another node is reached through
+    /// distribution.
     ///
     /// # Errors
     ///
-    /// Returns [`EffectError`] for an invalid or unbuildable send, or a pid on
-    /// another node when this VM has no distribution.
+    /// Returns [`EffectError::NotRegistered`] for a name nothing is registered
+    /// under, and [`EffectError`] for an invalid or unbuildable send, or a pid
+    /// on another node when this VM has no distribution.
     pub fn send(&mut self, destination: &EtfTerm, message: &EtfTerm) -> Result<(), EffectError> {
         let dest = self.destination(destination)?;
         let inner = self.inner()?;
-        let payload = term_to_detached(&inner, message)?;
         let route = match inner.send_route(&dest) {
             Ok(route) => route,
+            Err(SendError::NotRegistered { name }) => return Err(EffectError::NotRegistered(name)),
             Err(SendError::Destination(_)) => return Err(EffectError::RemoteUnsupported),
-            Err(_) => return Ok(()),
+            Err(SendError::VmStopped) => return Err(EffectError::VmStopped),
+            // Raw destinations are pids and plain names: no `global`/`via` lookup runs
+            // and nothing is encoded while routing.
+            Err(SendError::Encode(_) | SendError::Resolve(_)) => {
+                return Err(EffectError::InvalidDestination(destination.clone()));
+            }
         };
+        // Routing comes first, as in OTP: an unregistered name is `badarg` and a dead
+        // pid drops the message whatever the message holds. Only a send that has
+        // somewhere to go builds its payload.
+        let mut unbuildable = None;
         let _ = inner.deliver(
             self.raw_pid,
             route,
-            || Ok(payload),
+            || {
+                term_to_detached(&inner, message).map_err(|err| {
+                    unbuildable = Some(err);
+                    SendError::VmStopped
+                })
+            },
             |to, payload| {
                 self.sent.push(to, payload);
                 Ok(())
             },
         );
-        Ok(())
+        unbuildable.map_or(Ok(()), |err| Err(err.into()))
     }
 
     /// Sends `message` to this service; it arrives after the current callback.
@@ -936,9 +956,9 @@ impl<G: Hibernate> HibernationMode<G::State> for WithHibernation<G> {
 // Driver
 // ============================================================================
 
-/// Internal message re-arming the idle hibernation check.
+/// Payload of the idle-hibernation check timer.
 const HIBERNATE_TICK: &str = "$dreamvm_gen_hibernate";
-/// Internal `{Tag, Generation}` receive-timeout message.
+/// Payload of the receive-timeout timer.
 const TIMEOUT_TICK: &str = "$dreamvm_gen_timeout";
 
 enum Slot<S, D> {
@@ -956,6 +976,14 @@ enum PendingApply<S> {
         ImportResume<S, Action<S>>,
         &'static BeamModuleImportDeclaration,
     ),
+}
+
+/// A fired timer of this server's own.
+enum Tick {
+    Hibernate,
+    Timeout,
+    /// The tick of a timer cancelled after it fired.
+    Stale,
 }
 
 enum Message {
@@ -985,16 +1013,18 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     apply_arguments: ImportArgPack,
     /// A continuation to run before the next message, one per step.
     pending_continue: Option<EtfTerm>,
-    /// Generation of the armed receive timeout; 0 when none is armed.
-    timeout_generation: u64,
     /// The receive timeout to re-arm after a system message.
     timeout_ms: Option<u64>,
-    /// The host timer carrying the armed receive timeout, cancelled when the
-    /// timeout is superseded or cleared.
+    /// The armed receive timeout. Its tick arrives as `{timeout, Ref, Tick}` with this
+    /// timer's own reference, so only a tick of the armed timer is a timeout; it is
+    /// cancelled when the timeout is superseded or cleared.
     timeout_timer: Option<Ref>,
-    /// The host timer carrying the armed idle-hibernation check, cancelled on drop
-    /// or when dormant so idle checks never pile up.
+    /// The armed idle-hibernation check, identified like `timeout_timer`, cancelled on
+    /// drop or when dormant so idle checks never pile up.
     hibernate_timer: Option<Ref>,
+    /// Timers cancelled after they fired, whose tick is still on its way to the
+    /// mailbox. The tick is dropped on arrival rather than handed to `handle_info`.
+    stale_ticks: Vec<Ref>,
     suspended: bool,
     /// What [`GenServer::trap_exit`] answered once at start.
     trap_exit: bool,
@@ -1036,10 +1066,10 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             pending_apply: None,
             apply_arguments: ImportArgPack::empty(),
             pending_continue,
-            timeout_generation: 0,
             timeout_ms: None,
             timeout_timer: None,
             hibernate_timer: None,
+            stale_ticks: Vec::new(),
             suspended: false,
             trap_exit: G::trap_exit(),
             sent: TurnSends::default(),
@@ -1071,44 +1101,49 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
 
     fn arm_timeout(&mut self, after_ms: u64) -> Result<(), String> {
         self.cancel_timeout();
-        self.timeout_generation = alloc_kernel_ref_id();
         self.timeout_ms = Some(after_ms);
-        let tick = EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known(TIMEOUT_TICK)),
-            integer_term(self.timeout_generation),
-        ]);
+        self.timeout_timer = self.arm_tick(TIMEOUT_TICK, Duration::from_millis(after_ms))?;
+        Ok(())
+    }
+
+    /// Arms a timer that delivers `{timeout, TimerRef, Tick}` to this process, or
+    /// nothing once the VM has stopped.
+    fn arm_tick(&self, tick: &str, after: Duration) -> Result<Option<Ref>, String> {
         let inner = &self.node.core.inner;
-        let payload = term_to_slab(inner, &tick).map_err(|err| err.to_string())?;
-        match inner.timers.arm_for_host(
-            FiberDest::RawPid(self.raw_pid),
-            Duration::from_millis(after_ms),
-            payload,
-            false,
-        ) {
-            Ok(timer) => {
-                self.timeout_timer = Some(timer);
-                Ok(())
-            }
+        let payload = term_to_slab(inner, &EtfTerm::Atom(Atom::known(tick)))
+            .map_err(|err| err.to_string())?;
+        match inner
+            .timers
+            .arm_for_host(FiberDest::RawPid(self.raw_pid), after, payload, true)
+        {
+            Ok(timer) => Ok(Some(timer)),
             Err(crate::core_host::homes::HostTimerError::Stopped)
                 if inner.stopped.load(std::sync::atomic::Ordering::Acquire) =>
             {
-                Ok(())
+                Ok(None)
             }
             Err(err) => Err(err.to_string()),
         }
     }
 
+    /// Cancels one of this server's timers. A timer that already fired has put its tick
+    /// in flight, which the mailbox must drop when it arrives.
+    fn cancel_tick(&mut self, timer: Ref) {
+        if let Ok(None) = self.node.core.inner.timers.cancel_timer(&timer) {
+            self.stale_ticks.push(timer);
+        }
+    }
+
     fn cancel_timeout(&mut self) {
-        self.timeout_generation = 0;
         self.timeout_ms = None;
         if let Some(timer) = self.timeout_timer.take() {
-            let _ = self.node.core.inner.timers.cancel_timer(&timer);
+            self.cancel_tick(timer);
         }
     }
 
     fn cancel_hibernate_timer(&mut self) {
         if let Some(timer) = self.hibernate_timer.take() {
-            let _ = self.node.core.inner.timers.cancel_timer(&timer);
+            self.cancel_tick(timer);
         }
     }
 
@@ -1118,16 +1153,8 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         }
         if let HibernateAfter::After(idle) = self.hibernate_after {
             let remaining = idle.saturating_sub(self.last_activity.elapsed());
-            let inner = &self.node.core.inner;
-            if let Ok(payload) = term_to_slab(inner, &EtfTerm::Atom(Atom::known(HIBERNATE_TICK)))
-                && let Ok(timer) = inner.timers.arm_for_host(
-                    FiberDest::RawPid(self.raw_pid),
-                    remaining,
-                    payload,
-                    false,
-                )
-            {
-                self.hibernate_timer = Some(timer);
+            if let Ok(timer) = self.arm_tick(HIBERNATE_TICK, remaining) {
+                self.hibernate_timer = timer;
             }
         }
     }
@@ -1512,40 +1539,76 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         ])
     }
 
+    /// Which of this server's own timers `term` is the tick of, consuming that timer.
+    /// Anything else, including a lookalike from another process, is an ordinary
+    /// message.
+    fn internal_tick(&mut self, term: &EtfTerm) -> Option<Tick> {
+        let EtfTerm::Tuple(elems) = term else {
+            return None;
+        };
+        let [
+            EtfTerm::Atom(tag),
+            EtfTerm::Reference(timer),
+            EtfTerm::Atom(tick),
+        ] = elems.as_slice()
+        else {
+            return None;
+        };
+        if tag.as_str() != "timeout" {
+            return None;
+        }
+        if let Some(at) = self.stale_ticks.iter().position(|stale| stale == timer) {
+            self.stale_ticks.swap_remove(at);
+            return Some(Tick::Stale);
+        }
+        match tick.as_str() {
+            TIMEOUT_TICK
+                if self.timeout_timer.as_ref() == Some(timer)
+                    && matches!(self.node.core.inner.timers.read_timer(timer), Ok(None)) =>
+            {
+                self.timeout_timer = None;
+                Some(Tick::Timeout)
+            }
+            HIBERNATE_TICK
+                if self.hibernate_timer.as_ref() == Some(timer)
+                    && matches!(self.node.core.inner.timers.read_timer(timer), Ok(None)) =>
+            {
+                self.hibernate_timer = None;
+                Some(Tick::Hibernate)
+            }
+            _ => None,
+        }
+    }
+
     /// Classifies one mailbox message; `None` for an internal tick to drop.
     fn classify(&mut self, heap: &mut RegionOwner, msg: RawWord, gen_call: u32) -> Option<Message> {
         let inner = Arc::clone(&self.node.core.inner);
         let term = term_from_heap(heap, &inner, msg).ok()?;
-        match &term {
-            EtfTerm::Atom(a) if a.as_str() == HIBERNATE_TICK => {
-                self.hibernate_timer = None;
-                if self.last_activity.elapsed()
-                    >= match self.hibernate_after {
-                        HibernateAfter::After(idle) => idle,
-                        HibernateAfter::Never => Duration::MAX,
+        if let Some(tick) = self.internal_tick(&term) {
+            match tick {
+                Tick::Hibernate => {
+                    if self.last_activity.elapsed()
+                        >= match self.hibernate_after {
+                            HibernateAfter::After(idle) => idle,
+                            HibernateAfter::Never => Duration::MAX,
+                        }
+                    {
+                        // Only working state hibernates; a dormant slot stays as it is.
+                        match std::mem::replace(&mut self.slot, Slot::Gone) {
+                            Slot::Active(state) => self.hibernate(state),
+                            other => self.slot = other,
+                        }
+                    } else {
+                        self.arm_hibernate_check();
                     }
-                {
-                    // Only working state hibernates; a dormant slot stays as it is.
-                    match std::mem::replace(&mut self.slot, Slot::Gone) {
-                        Slot::Active(state) => self.hibernate(state),
-                        other => self.slot = other,
-                    }
-                } else {
-                    self.arm_hibernate_check();
                 }
-                return None;
-            }
-            EtfTerm::Tuple(elems)
-                if elems.len() == 2
-                    && matches!(&elems[0], EtfTerm::Atom(a) if a.as_str() == TIMEOUT_TICK) =>
-            {
-                if term_u64(&elems[1]) != Some(self.timeout_generation) || self.suspended {
-                    return None;
+                Tick::Timeout if !self.suspended => {
+                    self.cancel_timeout();
+                    return Some(Message::Info(EtfTerm::Atom(Atom::known("timeout"))));
                 }
-                self.cancel_timeout();
-                return Some(Message::Info(EtfTerm::Atom(Atom::known("timeout"))));
+                Tick::Timeout | Tick::Stale => {}
             }
-            _ => {}
+            return None;
         }
         let system = inner.atoms.intern("system");
         if let Some((tag_atom, from, request)) = call_parts(heap, &inner, msg, gen_call, system) {
@@ -2079,19 +2142,6 @@ fn integer_term(value: u64) -> EtfTerm {
     }
 }
 
-fn term_u64(term: &EtfTerm) -> Option<u64> {
-    match term {
-        EtfTerm::SmallInteger(v) => Some(u64::from(*v)),
-        EtfTerm::Integer(v) => u64::try_from(*v).ok(),
-        EtfTerm::BigInt(big) if big.sign == erly_etf::Sign::Positive && big.digits.len() <= 8 => {
-            let mut bytes = [0u8; 8];
-            bytes[..big.digits.len()].copy_from_slice(&big.digits);
-            Some(u64::from_le_bytes(bytes))
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod timeout_timer_tests {
     use std::time::Duration;
@@ -2319,6 +2369,174 @@ mod timeout_timer_tests {
         let _ = vm.stop_blocking();
     }
 
+    /// Records what reaches `handle_info`, and answers `take` with that record.
+    struct Recorder;
+
+    impl GenServer for Recorder {
+        type State = Vec<&'static str>;
+
+        fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+            Ok(Vec::new())
+        }
+
+        fn handle_call(
+            state: Self::State,
+            call: Call,
+            context: &mut Context<'_>,
+        ) -> CallReply<Self::State> {
+            let ok = EtfTerm::Atom(Atom::known("ok"));
+            let atom = |name: &str| EtfTerm::Atom(Atom::known(name));
+            match &call.request {
+                EtfTerm::Atom(a) if a.as_str() == "arm" => call.reply_timeout(ok, state, 60_000),
+                EtfTerm::Atom(a) if a.as_str() == "arm_short" => call.reply_timeout(ok, state, 30),
+                EtfTerm::Atom(a) if a.as_str() == "nap" => call.reply_hibernate(ok, state),
+                EtfTerm::Atom(a) if a.as_str() == "forge" => {
+                    // Everything another process could send that looks like a tick.
+                    let me = EtfTerm::Pid(context.self_pid());
+                    context
+                        .start_timer(&me, &atom(TIMEOUT_TICK), 0)
+                        .expect("timer");
+                    context
+                        .start_timer(&me, &atom(HIBERNATE_TICK), 0)
+                        .expect("timer");
+                    context.send_self(&atom(HIBERNATE_TICK)).expect("send");
+                    context
+                        .send_self(&EtfTerm::Tuple(vec![atom(TIMEOUT_TICK), EtfTerm::Nil]))
+                        .expect("send");
+                    call.reply(ok, state)
+                }
+                EtfTerm::Atom(a) if a.as_str() == "take" => {
+                    let mut seen = state.clone();
+                    seen.sort_unstable();
+                    let seen = Atom::from_utf8(seen.join(",").as_bytes()).expect("atom");
+                    call.reply(EtfTerm::Atom(seen), state)
+                }
+                _ => call.reply(ok, state),
+            }
+        }
+
+        fn handle_cast(
+            state: Self::State,
+            _message: EtfTerm,
+            _context: &mut Context<'_>,
+        ) -> Action<Self::State> {
+            Action::Continue { state }
+        }
+
+        fn handle_info(
+            mut state: Self::State,
+            message: EtfTerm,
+            _context: &mut Context<'_>,
+        ) -> Action<Self::State> {
+            state.push(match &message {
+                EtfTerm::Atom(a) if a.as_str() == "timeout" => "timeout",
+                EtfTerm::Atom(a) if a.as_str() == HIBERNATE_TICK => "bare_hibernate",
+                EtfTerm::Tuple(elems) if elems.len() == 2 => "pair_timeout",
+                EtfTerm::Tuple(elems)
+                    if matches!(elems.last(), Some(EtfTerm::Atom(a)) if a.as_str() == TIMEOUT_TICK) =>
+                {
+                    "timer_timeout"
+                }
+                EtfTerm::Tuple(_) => "timer_hibernate",
+                _ => "other",
+            });
+            Action::Continue { state }
+        }
+    }
+
+    impl Hibernate for Recorder {
+        type Dormant = Vec<&'static str>;
+
+        fn hibernate(state: Self::State) -> Self::Dormant {
+            state
+        }
+
+        fn resume(dormant: Self::Dormant) -> Result<Self::State, EtfTerm> {
+            Ok(dormant)
+        }
+    }
+
+    /// Starts a [`Recorder`] that would hibernate after an hour idle.
+    fn start_recorder(vm: &Vm) -> crate::sdk::ProcessHandle {
+        vm.node()
+            .spawn_service_blocking(ServiceSpec::hibernating_gen_server::<Recorder>(
+                EtfTerm::Nil,
+                HibernateAfter::After(Duration::from_secs(3600)),
+            ))
+            .expect("raw service starts")
+    }
+
+    /// Calls `service` with `what` until its answer satisfies `done`.
+    fn ask_until(
+        service: &crate::sdk::ProcessHandle,
+        what: &'static str,
+        done: impl Fn(&str) -> bool,
+    ) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let answer = service
+                .call_blocking(Ask(what), Duration::from_secs(5))
+                .expect("call");
+            if done(answer.as_str()) {
+                return answer.as_str().to_owned();
+            }
+            assert!(Instant::now() < deadline, "no expected answer: {answer:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Another process cannot drive the timer controls: a message shaped like a
+    /// tick is an ordinary message, and no timer is armed or lost by it.
+    #[test]
+    fn a_message_shaped_like_a_timer_tick_is_an_ordinary_message() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let service = start_recorder(&vm);
+        let timers = &vm.node().core.inner.timers;
+        assert_eq!(timers.armed_count(), 1, "the hibernation check is armed");
+        let _ = ask_until(&service, "forge", |_| true);
+        let seen = ask_until(&service, "take", |seen| seen.split(',').count() == 4);
+        assert_eq!(
+            seen,
+            "bare_hibernate,pair_timeout,timer_hibernate,timer_timeout"
+        );
+        assert_eq!(
+            timers.armed_count(),
+            1,
+            "the lookalikes neither armed nor released a timer"
+        );
+        let _ = vm.stop_blocking();
+    }
+
+    /// The receive timeout reaches `handle_info` once, for the armed timer.
+    #[test]
+    fn an_armed_receive_timeout_fires_once() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let service = start_recorder(&vm);
+        let timers = &vm.node().core.inner.timers;
+        let _ = ask_until(&service, "arm_short", |_| true);
+        // Any message would clear the timeout, so wait on the timer alone.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while timers.armed_count() != 1 {
+            assert!(Instant::now() < deadline, "the timeout fires");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(ask_until(&service, "take", |_| true), "timeout");
+        let _ = vm.stop_blocking();
+    }
+
+    /// Hibernating cancels the idle check, and waking re-arms exactly one.
+    #[test]
+    fn hibernating_cancels_the_idle_check_and_waking_arms_one() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let service = start_recorder(&vm);
+        let timers = &vm.node().core.inner.timers;
+        let _ = ask_until(&service, "nap", |_| true);
+        assert_eq!(timers.armed_count(), 0, "a dormant server arms no check");
+        let _ = ask_until(&service, "plain", |_| true);
+        assert_eq!(timers.armed_count(), 1, "waking arms one check");
+        let _ = vm.stop_blocking();
+    }
+
     /// A reply the VM cannot build stops the server with `system_limit`
     /// instead of leaving its caller without an answer.
     #[test]
@@ -2335,5 +2553,80 @@ mod timeout_timer_tests {
             "{answer:?}"
         );
         let _ = vm.stop_blocking();
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::sdk::{ServiceSpec, Vm, VmConfig};
+
+    /// Answers each call with how `Context::send` to the named destination went.
+    struct Sender;
+
+    impl GenServer for Sender {
+        type State = ();
+
+        fn init(_args: EtfTerm) -> Result<(), EtfTerm> {
+            Ok(())
+        }
+
+        fn handle_call(state: (), call: Call, context: &mut Context<'_>) -> CallReply<()> {
+            let destination = match &call.request {
+                EtfTerm::Atom(a) if a.as_str() == "to_unregistered_name" => {
+                    EtfTerm::Atom(Atom::known("nobody_is_registered_as_this"))
+                }
+                _ => EtfTerm::Pid(context.self_pid()),
+            };
+            let outcome = match context.send(&destination, &EtfTerm::Nil) {
+                Ok(()) => "ok",
+                Err(EffectError::NotRegistered(_)) => "not_registered",
+                Err(_) => "other_error",
+            };
+            call.reply(EtfTerm::Atom(Atom::known(outcome)), state)
+        }
+
+        fn handle_cast(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+            Action::Continue { state }
+        }
+
+        fn handle_info(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+            Action::Continue { state }
+        }
+    }
+
+    struct Ask(&'static str);
+
+    impl dreamvm_nif::core_codec::BeamEncode for Ask {
+        fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
+            &self,
+            sink: &mut S,
+        ) -> Result<RawWord, dreamvm_nif::core_codec::CoreEncodeError> {
+            Atom::known(self.0).encode_beam(sink)
+        }
+    }
+
+    impl dreamvm_nif::Request for Ask {
+        type Reply = Atom;
+    }
+
+    /// OTP raises `badarg` for `Name ! Message` when nothing is registered as
+    /// `Name`; only a send to a dead pid drops the message silently.
+    #[test]
+    fn a_send_to_an_unregistered_name_is_an_error_not_a_silent_drop() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let service = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::gen_server::<Sender>(EtfTerm::Nil))
+            .expect("raw service starts");
+        let ask = |what| {
+            service
+                .call_blocking(Ask(what), Duration::from_secs(5))
+                .expect("call")
+        };
+        assert_eq!(ask("to_unregistered_name").as_str(), "not_registered");
+        assert_eq!(ask("to_own_pid").as_str(), "ok");
     }
 }

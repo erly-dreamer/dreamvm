@@ -222,24 +222,36 @@ fn open_log_file(path: &Path) -> Option<Arc<File>> {
 /// Build the env filter: `DREAMVM_LOG` > `RUST_LOG` > `default_directive`.
 ///
 /// Empty or whitespace-only `DREAMVM_LOG` / `RUST_LOG` values are ignored so
-/// `DREAMVM_LOG=""` falls through to `RUST_LOG` rather than silencing it.
+/// `DREAMVM_LOG=""` falls through to `RUST_LOG` rather than silencing it. A
+/// value that is not a valid filter is reported on stderr and falls through
+/// the same way.
 fn build_filter_from(
     dream_log: Option<&str>,
     rust_log: Option<&str>,
     default_directive: &str,
 ) -> EnvFilter {
-    if let Some(dl) = dream_log.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(f) = EnvFilter::try_new(dl)
-    {
+    if let Some(f) = parse_override("DREAMVM_LOG", dream_log) {
         return f;
     }
-    if let Some(rl) = rust_log.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(f) = EnvFilter::try_new(rl)
-    {
+    if let Some(f) = parse_override("RUST_LOG", rust_log) {
         return f;
     }
     let directive = otp_level_directive(default_directive).unwrap_or(default_directive);
     EnvFilter::try_new(directive).unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
+/// The filter an override variable asks for; `None` when it is unset, empty or
+/// invalid. An invalid value is named on stderr, the one channel that reaches the
+/// operator before the subscriber is installed.
+fn parse_override(var: &str, value: Option<&str>) -> Option<EnvFilter> {
+    let value = value.map(str::trim).filter(|s| !s.is_empty())?;
+    match EnvFilter::try_new(value) {
+        Ok(filter) => Some(filter),
+        Err(e) => {
+            eprintln!("dreamvm: ignoring invalid {var} filter {value:?} ({e})");
+            None
+        }
+    }
 }
 
 fn build_filter(default_directive: &str) -> EnvFilter {
@@ -401,6 +413,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_invalid_override_falls_through_to_the_next_rung() {
+        use tracing_subscriber::filter::LevelFilter;
+
+        let bad = "dreamvm=not_a_level";
+        assert!(parse_override("DREAMVM_LOG", Some(bad)).is_none());
+        assert_eq!(
+            build_filter_from(Some(bad), Some("debug"), "error").max_level_hint(),
+            Some(LevelFilter::DEBUG),
+            "an invalid DREAMVM_LOG yields to RUST_LOG"
+        );
+        assert_eq!(
+            build_filter_from(Some(bad), Some(bad), "error").max_level_hint(),
+            Some(LevelFilter::ERROR),
+            "two invalid overrides yield to the default"
+        );
+    }
+
     // `open_log_file` is tested directly with explicit paths (the crate's
     // pattern for env-sensitive code: factor the env read out so the logic
     // is testable without mutating process-global env). The DREAMVM_LOG_FILE
@@ -450,7 +480,7 @@ mod tests {
             .join("vm.log");
         assert!(
             open_log_file(&path).is_none(),
-            "an unwritable path must degrade to None (stdout fallback), not error"
+            "an unwritable path must degrade to None (stderr fallback), not error"
         );
         assert!(!path.exists());
     }

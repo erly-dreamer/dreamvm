@@ -15,7 +15,7 @@ pub use dreamvm_core_bif::{
 use dreamvm_core_code::{
     ApplicationBundle, ApplicationBundleError, CodePath, EmbeddedApplication, EmbeddedArchive,
 };
-use dreamvm_core_exec::cluster::ClusterFuelStep;
+use dreamvm_core_exec::cluster::{ClusterFuelStep, SimCluster};
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::quota::IsolateQuotaKind;
 use dreamvm_core_heap::region::RegionOwner;
@@ -67,6 +67,31 @@ fn cached_base_frozen_atoms() -> Result<Arc<FrozenAtomBase>, ScriptSandboxError>
             detail: detail.clone(),
         })),
     }
+}
+
+/// Kill-and-drain rounds a retirement may take. Each round retires the processes the
+/// previous one revealed, such as spawns that were still queued when it began.
+const RETIRE_ROUNDS: usize = 16;
+
+/// The pids of every actor the cluster still holds.
+fn live_actor_pids(sim: &SimCluster) -> Vec<RawWord> {
+    let mut pids = Vec::new();
+    for shard in &sim.shards {
+        for &slot_idx in &shard.active_slot_indices {
+            if let Some(Some(actor)) = shard.slots.get(slot_idx as usize) {
+                pids.push(actor.hot.pid);
+            }
+        }
+    }
+    pids
+}
+
+/// Whether any scheduler still holds a spawn that has not yet become an actor.
+fn has_queued_spawns(sim: &SimCluster) -> bool {
+    sim.dir
+        .shards
+        .iter()
+        .any(|shard| shard.has_pending_spawns())
 }
 
 /// Errors returned when building a [`ScriptSandbox`].
@@ -943,35 +968,13 @@ impl ScriptSandbox {
 
     /// Kills and reaps any residual BEAM processes and drains cold resource finalizers so live
     /// actor heaps and off-heap binaries are reclaimed immediately.
-    pub fn reset_heap(&mut self) {
-        let iso_st = self.vm.isolate_state().cloned();
-        let kill_atom = self.vm.atoms().intern("kill");
-        let kill_term = DetachedTerm::immediate(RawWord::atom(kill_atom));
-        let mut run_reset = || {
-            if let Some(sim) = self.vm.sim_cluster_mut() {
-                let mut live_pids = Vec::new();
-                for shard in &sim.shards {
-                    for &slot_idx in &shard.active_slot_indices {
-                        if let Some(Some(actor)) = shard.slots.get(slot_idx as usize) {
-                            live_pids.push(actor.hot.pid);
-                        }
-                    }
-                }
-                for pid in live_pids {
-                    let _ = sim.exit_external(pid, kill_term.clone());
-                }
-                sim.set_target_actor(None);
-                let _ = sim.run_with_fuel_and_quota(10_000, None);
-                sim.clear_completed_records();
-                sim.clear_halt_status();
-            }
-            self.vm.drain_resource_finalizers();
-        };
-        if let Some(st) = iso_st {
-            st.enter_scope(run_reset);
-        } else {
-            run_reset();
-        }
+    ///
+    /// Returns `true` once every process and queued spawn is gone. Retirement delivers
+    /// kill signals without running guest code, so it also succeeds on a sandbox the
+    /// memory quota has terminated; every further call there is refused without
+    /// starting a process.
+    pub fn reset_heap(&mut self) -> bool {
+        self.retire(None)
     }
 
     fn eval_call_detached<Args: ScriptCallArgs>(
@@ -981,6 +984,11 @@ impl ScriptSandbox {
         args: &Args,
         max_fuel_reds: u64,
     ) -> Result<DetachedTerm, ScriptEvalError> {
+        // A terminated sandbox schedules nothing, so every call is refused with the
+        // reason that terminated it, ahead of any other check.
+        if let Some(err) = self.terminated_error() {
+            return Err(err);
+        }
         if module.is_empty() || module.chars().count() > 255 {
             return Err(ScriptEvalError::InvalidInput(format!(
                 "invalid BEAM module name {module:?}"
@@ -1032,7 +1040,15 @@ impl ScriptSandbox {
         let before_refusals = self.counters.memory_refusals.load(Ordering::Relaxed);
         let before_atom_exhaustions = self.counters.atom_exhaustions.load(Ordering::Relaxed);
 
-        let det_args = self.encode_args_detached(args, &cs, &atoms)?;
+        let det_args = match self.encode_args_detached(args, &cs, &atoms) {
+            Ok(det) => det,
+            Err(err) => {
+                if let Some(term_err) = self.terminated_error() {
+                    return Err(term_err);
+                }
+                return Err(err);
+            }
+        };
 
         let pid = if let Some(st) = self.vm.isolate_state().cloned() {
             st.enter_scope(|| {
@@ -1082,11 +1098,10 @@ impl ScriptSandbox {
             }
             ClusterFuelStep::QuotaTerminated { .. } => {
                 self.cleanup_failed_call(pid);
-                if hit_atom_exhaust {
-                    Err(ScriptEvalError::AtomLimitExceeded)
-                } else {
-                    Err(ScriptEvalError::MemoryQuotaExceeded)
-                }
+                // The latched reason, so the next call reports the same one.
+                Err(self
+                    .terminated_error()
+                    .unwrap_or(ScriptEvalError::MemoryQuotaExceeded))
             }
             ClusterFuelStep::Halted { status, .. } => {
                 self.cleanup_failed_call(pid);
@@ -1148,6 +1163,22 @@ impl ScriptSandbox {
                 let mut owner = RegionOwner::with_literals(64, 16, cs.global_literals());
                 let word = exported.materialize_into(&mut owner);
                 let system_limit_atom = atoms.lookup("system_limit");
+
+                // A call that ended because the quota terminated the sandbox reports
+                // the reason every later call will.
+                let quota_killed = cls_atom == ATOM_EXIT
+                    && word
+                        .as_atom()
+                        .is_some_and(|a| atoms.lookup("killed") == Some(a));
+                let system_limit = cls_atom == ATOM_ERROR
+                    && atoms
+                        .lookup("system_limit")
+                        .is_some_and(|sys| word.as_atom() == Some(sys));
+                if (quota_killed || system_limit)
+                    && let Some(err) = self.terminated_error()
+                {
+                    return Err(err);
+                }
 
                 // A raised reason too large for the quota kills the process.
                 if hit_mem_refusal
@@ -1246,29 +1277,70 @@ impl ScriptSandbox {
     }
 
     fn cleanup_failed_call(&mut self, pid: RawWord) {
-        self.reap_actor(pid);
+        let retired = self.retire(Some(pid));
+        debug_assert!(retired, "a failed call's process must be retired");
         if self.policy().surface != SandboxSurface::PureScript {
-            self.reset_heap();
+            let reset = self.reset_heap();
+            debug_assert!(reset, "a failed call's children must be retired");
         }
     }
 
-    fn reap_actor(&mut self, pid: RawWord) {
+    /// Kills `only`, or every process when `None`, and drops every completion record.
+    ///
+    /// The kills are serviced by draining signals and queued spawns, never by
+    /// scheduling, so no guest code runs and a quota-terminated sandbox retires too.
+    /// Returns whether the targets, and every spawn still queued, are gone.
+    fn retire(&mut self, only: Option<RawWord>) -> bool {
         let iso_st = self.vm.isolate_state().cloned();
-        let kill_term = DetachedTerm::immediate(RawWord::atom(self.vm.atoms().intern("kill")));
-        let run_reap = || {
-            if let Some(sim) = self.vm.sim_cluster_mut() {
-                let _ = sim.exit_external(pid, kill_term);
+        let mut run_retire = || {
+            let retired = self.vm.sim_cluster_mut().is_none_or(|sim| {
                 sim.set_target_actor(None);
-                let _ = sim.run_with_fuel_and_quota(1_000, None);
-                sim.discard_completed_record(pid);
-            }
+                let settled = |sim: &SimCluster| {
+                    !has_queued_spawns(sim)
+                        && live_actor_pids(sim)
+                            .iter()
+                            .all(|pid| only.is_some_and(|only| only != *pid))
+                };
+                for _ in 0..RETIRE_ROUNDS {
+                    // Queued spawns become actors first, so the kill reaches them.
+                    for shard in &mut sim.shards {
+                        shard.drain_spawns_and_signals();
+                    }
+                    if settled(sim) {
+                        break;
+                    }
+                    let targets = match only {
+                        Some(pid) => vec![pid],
+                        None => live_actor_pids(sim),
+                    };
+                    for pid in targets {
+                        sim.abort_call_actor(pid);
+                    }
+                }
+                sim.clear_completed_records();
+                sim.clear_halt_status();
+                settled(sim)
+            });
             self.vm.drain_resource_finalizers();
+            retired
         };
         if let Some(st) = iso_st {
-            st.enter_scope(run_reap);
+            st.enter_scope(run_retire)
         } else {
-            run_reap();
+            run_retire()
         }
+    }
+
+    /// The error every call returns once the memory quota has terminated the sandbox.
+    fn terminated_error(&self) -> Option<ScriptEvalError> {
+        let account = &self.vm.isolate_state()?.quota_account;
+        account.is_terminated_by_quota().then(|| {
+            if account.last_refusal_kind() == Some(IsolateQuotaKind::AtomBytes) {
+                ScriptEvalError::AtomLimitExceeded
+            } else {
+                ScriptEvalError::MemoryQuotaExceeded
+            }
+        })
     }
 
     fn check_top_level_mfa(&self, module: &str, function: &str, arity: u8) -> TopLevelMfaCheck {
@@ -1461,5 +1533,189 @@ try_blocked_mfas() ->
             ),
             "expected NetEgressDenied audit for gen_tcp:connect/3, got {events:?}"
         );
+    }
+
+    const OUTCOME_PROBE: &str = r#"-module(sb_outcome_probe).
+-export([spin/0, wait_forever/0, bomb/0, noop/0, leave_child/0, atom_bomb/1]).
+
+spin() -> spin().
+wait_forever() -> receive never_sent -> ok end.
+bomb() -> binary:copy(<<0>>, 4 * 1024 * 1024).
+noop() -> 1.
+leave_child() ->
+    _ = spawn(fun() -> receive never_sent -> ok end end),
+    ok.
+atom_bomb(N) -> atom_bomb(N, <<0:(200 * 8)>>).
+atom_bomb(0, _) -> ok;
+atom_bomb(N, Pad) ->
+    _ = binary_to_atom(<<Pad/binary, N:32>>, latin1),
+    atom_bomb(N - 1, Pad).
+"#;
+
+    fn live(sb: &mut ScriptSandbox) -> usize {
+        live_actor_pids(sb.vm.sim_cluster_mut().expect("single-scheduler sandbox")).len()
+    }
+
+    #[test]
+    fn fuel_exhaustion_reports_the_budget_the_policy_enforced() {
+        let beam = compile_erl("sb_outcome_probe", OUTCOME_PROBE);
+        let mut sb = ScriptSandbox::builder()
+            .with_beam_module_named("sb_outcome_probe", beam)
+            .with_policy(SandboxPolicy {
+                max_fuel: Some(2_000),
+                ..SandboxPolicy::pure_script()
+            })
+            .build()
+            .expect("build");
+        // Asking for more than the policy allows spends, and reports, the policy's cap.
+        assert_eq!(
+            sb.eval_call::<_, OwnedTerm>("sb_outcome_probe", "spin", (), 1_000_000),
+            Err(ScriptEvalError::FuelExhausted { budget_reds: 2_000 })
+        );
+        // Asking for less keeps the smaller budget.
+        assert_eq!(
+            sb.eval_call::<_, OwnedTerm>("sb_outcome_probe", "spin", (), 500),
+            Err(ScriptEvalError::FuelExhausted { budget_reds: 500 })
+        );
+        assert_eq!(live(&mut sb), 0, "an exhausted call's process is retired");
+    }
+
+    #[test]
+    fn a_call_that_goes_quiescent_with_fuel_left_is_blocked_not_fuel_exhausted() {
+        let beam = compile_erl("sb_outcome_probe", OUTCOME_PROBE);
+        let mut sb = ScriptSandbox::builder()
+            .with_beam_module_named("sb_outcome_probe", beam)
+            .build()
+            .expect("build");
+        assert_eq!(
+            sb.eval_call::<_, OwnedTerm>("sb_outcome_probe", "wait_forever", (), 1_000_000),
+            Err(ScriptEvalError::Blocked)
+        );
+        assert_eq!(live(&mut sb), 0, "a blocked call's process is retired");
+    }
+
+    #[test]
+    fn reset_heap_reports_that_it_retired_the_processes_it_found() {
+        let beam = compile_erl("sb_outcome_probe", OUTCOME_PROBE);
+        let mut sb = ScriptSandbox::builder()
+            .with_surface(SandboxSurface::SupervisedActors)
+            .with_beam_module_named("sb_outcome_probe", beam)
+            .build()
+            .expect("build");
+        let ok: erly_symbols::Atom = sb
+            .eval_call("sb_outcome_probe", "leave_child", (), 50_000)
+            .expect("leave_child");
+        assert_eq!(ok.as_str(), "ok");
+        assert_eq!(
+            live(&mut sb),
+            1,
+            "the child outlives the call that spawned it"
+        );
+        assert!(sb.reset_heap(), "the child was retired");
+        assert_eq!(live(&mut sb), 0);
+        assert!(sb.reset_heap(), "nothing left to retire is retired");
+    }
+
+    #[test]
+    fn a_sandbox_the_quota_terminated_refuses_calls_without_spawning_processes() {
+        let beam = compile_erl("sb_outcome_probe", OUTCOME_PROBE);
+        let mut sb = ScriptSandbox::builder()
+            .with_beam_module_named("sb_outcome_probe", beam)
+            .with_memory_quota(IsolateMemoryQuota {
+                max_total_bytes: 512 * 1024,
+                max_binary_bytes: 128 * 1024,
+                on_exhaustion: ExhaustionPolicy::TerminateIsolate,
+                ..IsolateMemoryQuota::default()
+            })
+            .build()
+            .expect("build");
+        assert_eq!(
+            sb.eval_call::<_, OwnedTerm>("sb_outcome_probe", "bomb", (), 100_000),
+            Err(ScriptEvalError::MemoryQuotaExceeded)
+        );
+        // Counts spawned processes, including any still queued to start.
+        let spawned = |sb: &mut ScriptSandbox| {
+            sb.vm
+                .sim_cluster_mut()
+                .expect("single-scheduler sandbox")
+                .dir
+                .live_actors
+                .load(Ordering::Acquire)
+        };
+        assert_eq!(
+            spawned(&mut sb),
+            0,
+            "the terminating call's process is retired"
+        );
+        for _ in 0..8 {
+            assert_eq!(
+                sb.eval_call::<_, i64>("sb_outcome_probe", "noop", (), 100_000),
+                Err(ScriptEvalError::MemoryQuotaExceeded)
+            );
+        }
+        assert_eq!(
+            spawned(&mut sb),
+            0,
+            "refused calls must not leave processes behind"
+        );
+        // Every call is refused, whatever else is wrong with it.
+        assert_eq!(
+            sb.eval_call::<_, i64>("sb_outcome_probe", "no_such_fun", (), 100_000),
+            Err(ScriptEvalError::MemoryQuotaExceeded)
+        );
+        assert_eq!(
+            sb.eval_call::<_, i64>("sb_outcome_probe", "noop", (), 0),
+            Err(ScriptEvalError::MemoryQuotaExceeded)
+        );
+        assert!(sb.reset_heap(), "retirement needs no guest code to run");
+    }
+
+    #[test]
+    fn a_quota_terminated_sandbox_reports_the_same_reason_on_every_call() {
+        let beam = compile_erl("sb_outcome_probe", OUTCOME_PROBE);
+        let mut sb = ScriptSandbox::builder()
+            .with_surface(SandboxSurface::SupervisedActors)
+            .with_beam_module_named("sb_outcome_probe", beam)
+            .with_atom_delta_limit(1_000_000)
+            .with_memory_quota(IsolateMemoryQuota {
+                max_total_bytes: 512 * 1024,
+                max_binary_bytes: 128 * 1024,
+                on_exhaustion: ExhaustionPolicy::TerminateIsolate,
+                ..IsolateMemoryQuota::default()
+            })
+            .build()
+            .expect("build");
+        let terminating = sb.eval_call::<_, OwnedTerm>(
+            "sb_outcome_probe",
+            "atom_bomb",
+            (100_000_i64,),
+            5_000_000,
+        );
+        assert_eq!(terminating, Err(ScriptEvalError::AtomLimitExceeded));
+        assert_eq!(
+            sb.eval_call::<_, OwnedTerm>("sb_outcome_probe", "noop", (), 100_000),
+            terminating,
+            "the call after termination reports the terminating call's reason"
+        );
+    }
+
+    #[test]
+    fn retirement_releases_spawns_that_are_still_queued() {
+        let beam = compile_erl("sb_outcome_probe", OUTCOME_PROBE);
+        let mut sb = ScriptSandbox::builder()
+            .with_surface(SandboxSurface::SupervisedActors)
+            .with_beam_module_named("sb_outcome_probe", beam)
+            .build()
+            .expect("build");
+        let sim = sb.vm.sim_cluster_mut().expect("single-scheduler sandbox");
+        // Reserve spawns the cluster has not yet turned into actors.
+        for _ in 0..3 {
+            sim.spawn_beam_mfa("sb_outcome_probe", "wait_forever", &[]);
+        }
+        assert!(has_queued_spawns(sim), "the spawns are queued");
+        assert!(sb.reset_heap());
+        let sim = sb.vm.sim_cluster_mut().expect("single-scheduler sandbox");
+        assert!(!has_queued_spawns(sim));
+        assert_eq!(sim.dir.live_actors.load(Ordering::Acquire), 0);
     }
 }

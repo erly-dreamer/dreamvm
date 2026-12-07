@@ -61,6 +61,15 @@ pub enum CallbackError {
     /// Requested arity exceeds BEAM's `0..=255` function arity bound.
     #[error("arity {0} exceeds BEAM's 255-argument limit")]
     ArityOutOfRange(usize),
+    /// The argument type fixes no arity at compile time (`Vec<OwnedTerm>` or a
+    /// custom [`FunArgs`] with `STATIC_ARITY = None`). Use a fixed-arity tuple
+    /// argument type such as `(A,)` or `(A, B)`; a shared `'static` closure
+    /// that takes `Vec<OwnedTerm>` can name its arity with [`Node::fun_arity`].
+    #[error(
+        "argument type has no static arity; use a fixed-arity tuple such as (A,) or (A, B), \
+         or Node::fun_arity for a shared 'static closure over Vec<OwnedTerm>"
+    )]
+    ArityNotStatic,
     /// Rejects incoming arguments as `error:badarg`.
     #[error("badarg")]
     BadArg,
@@ -95,7 +104,9 @@ impl dreamvm_nif::typed_bif::TypedBifRaiseError for CallbackError {
     fn into_bif_err(self) -> dreamvm_core_bif::BifErr {
         match self {
             Self::VmStopped => dreamvm_core_bif::BifErr::SystemLimit,
-            Self::ArityOutOfRange(_) | Self::BadArg => dreamvm_core_bif::BifErr::BadArg,
+            Self::ArityOutOfRange(_) | Self::ArityNotStatic | Self::BadArg => {
+                dreamvm_core_bif::BifErr::BadArg
+            }
             Self::Raise { .. } | Self::Host { .. } | Self::Eval(_) => {
                 dreamvm_core_bif::BifErr::BadArg
             }
@@ -131,67 +142,38 @@ impl CallbackError {
         heap: &mut RegionOwner,
         inner: &CoreNodeInner,
     ) -> NativeCallableResult {
+        fn raise<T: BeamEncode>(
+            inner: &CoreNodeInner,
+            heap: &mut RegionOwner,
+            class_atom: u32,
+            reason: &T,
+        ) -> NativeCallableResult {
+            raised_or_system_limit(class_atom, inner.encode_on(reason, heap), &inner.atoms)
+        }
         match self {
             Self::VmStopped => NativeCallableResult::Closed,
-            Self::ArityOutOfRange(_) | Self::BadArg => NativeCallableResult::Raised {
-                class_atom: ATOM_ERROR,
-                reason: RawWord::atom(ATOM_BADARG),
-            },
-            Self::Raise { class, reason } => {
-                let class_atom = match class {
-                    ExceptionClass::Error => ATOM_ERROR,
-                    ExceptionClass::Exit => ATOM_EXIT,
-                    ExceptionClass::Throw => ATOM_THROW,
-                };
-                let reason_w = inner
-                    .encode_on(&reason, heap)
-                    .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
+            Self::ArityOutOfRange(_) | Self::ArityNotStatic | Self::BadArg => {
                 NativeCallableResult::Raised {
-                    class_atom,
-                    reason: reason_w,
+                    class_atom: ATOM_ERROR,
+                    reason: RawWord::atom(ATOM_BADARG),
                 }
             }
+            Self::Raise { class, reason } => raise(inner, heap, class_atom_of(class), &reason),
             Self::Host { op, detail } => {
                 let tup = (
                     Atom::from_utf8(b"host_error").expect("atom"),
                     Atom::from_utf8(op.as_bytes()).unwrap_or_else(|_| Atom::known("host")),
                     dreamvm_nif::Bytes::from(detail.into_bytes()),
                 );
-                let reason_w = inner
-                    .encode_on(&tup, heap)
-                    .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
-                NativeCallableResult::Raised {
-                    class_atom: ATOM_ERROR,
-                    reason: reason_w,
-                }
+                raise(inner, heap, ATOM_ERROR, &tup)
             }
-            Self::Eval(eval_err) => match eval_err {
-                EvalError::Raised { class, reason, .. } => {
-                    let class_atom = match class {
-                        ExceptionClass::Error => ATOM_ERROR,
-                        ExceptionClass::Exit => ATOM_EXIT,
-                        ExceptionClass::Throw => ATOM_THROW,
-                    };
-                    let reason_w = inner
-                        .encode_on(&reason, heap)
-                        .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
-                    NativeCallableResult::Raised {
-                        class_atom,
-                        reason: reason_w,
-                    }
-                }
-                other => {
-                    let msg = dreamvm_nif::Bytes::from(other.to_string().into_bytes());
-                    let tup = (Atom::known("eval_error"), msg);
-                    let reason_w = inner
-                        .encode_on(&tup, heap)
-                        .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
-                    NativeCallableResult::Raised {
-                        class_atom: ATOM_ERROR,
-                        reason: reason_w,
-                    }
-                }
-            },
+            Self::Eval(EvalError::Raised { class, reason, .. }) => {
+                raise(inner, heap, class_atom_of(class), &reason)
+            }
+            Self::Eval(other) => {
+                let msg = dreamvm_nif::Bytes::from(other.to_string().into_bytes());
+                raise(inner, heap, ATOM_ERROR, &(Atom::known("eval_error"), msg))
+            }
         }
     }
 
@@ -203,21 +185,16 @@ impl CallbackError {
             stacktrace,
         }) = self
         {
-            let class_atom = match class {
-                ExceptionClass::Error => ATOM_ERROR,
-                ExceptionClass::Exit => ATOM_EXIT,
-                ExceptionClass::Throw => ATOM_THROW,
+            let Ok(reason_w) = inner.encode_on(&reason, &mut temp) else {
+                return async_system_limit(&inner.atoms);
             };
-            let reason_w = inner
-                .encode_on(&reason, &mut temp)
-                .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
             let reason_det = DetachedTerm::from_owner(&mut temp, reason_w);
             let trace_w = inner
                 .encode_on(&stacktrace, &mut temp)
                 .unwrap_or(RawWord::nil());
             let trace_det = DetachedTerm::from_owner(&mut temp, trace_w);
             return AsyncFunOutcome::Raised {
-                class_atom,
+                class_atom: class_atom_of(class),
                 reason: reason_det,
                 stacktrace: Some(trace_det),
                 error_info_module: None,
@@ -241,6 +218,44 @@ impl CallbackError {
                 error_info_module: None,
             },
         }
+    }
+}
+
+const fn class_atom_of(class: ExceptionClass) -> u32 {
+    match class {
+        ExceptionClass::Error => ATOM_ERROR,
+        ExceptionClass::Exit => ATOM_EXIT,
+        ExceptionClass::Throw => ATOM_THROW,
+    }
+}
+
+/// The exception `class_atom:reason` once `reason` is encoded.
+///
+/// A reason that cannot be encoded is lost, so the callback raises
+/// `error:system_limit`, the way every other encoding failure in a callback
+/// surfaces. The requested class does not survive: a `throw` or `exit` whose
+/// reason was replaced would hand a caller's `catch` a value nobody threw.
+fn raised_or_system_limit(
+    class_atom: u32,
+    encoded: Result<RawWord, CoreEncodeError>,
+    atoms: &AtomTable,
+) -> NativeCallableResult {
+    match encoded {
+        Ok(reason) => NativeCallableResult::Raised { class_atom, reason },
+        Err(_) => NativeCallableResult::Raised {
+            class_atom: ATOM_ERROR,
+            reason: RawWord::atom(atoms.intern("system_limit")),
+        },
+    }
+}
+
+/// `error:system_limit` for an async callback.
+fn async_system_limit(atoms: &AtomTable) -> AsyncFunOutcome {
+    AsyncFunOutcome::Raised {
+        class_atom: ATOM_ERROR,
+        reason: DetachedTerm::immediate(RawWord::atom(atoms.intern("system_limit"))),
+        stacktrace: None,
+        error_info_module: None,
     }
 }
 
@@ -1377,6 +1392,8 @@ where
 enum ScopeReply {
     Returned(DetachedTermSlab),
     Err(CallbackError),
+    /// The callback's return value could not be encoded (`error:system_limit`).
+    SystemLimit,
     Panicked(String),
     Busy,
     Closed,
@@ -1713,6 +1730,7 @@ impl NativeCallableObj for ScopedProxyCallable {
                             AsyncFunOutcome::Returned(DetachedTerm::from_owner(&mut temp, root))
                         }
                         ScopeReply::Err(cb_err) => cb_err.into_async_outcome(&inner_arc),
+                        ScopeReply::SystemLimit => async_system_limit(&inner_arc.atoms),
                         ScopeReply::Panicked(msg) => {
                             let tup = (
                                 Atom::known("rust_panic"),
@@ -1771,8 +1789,10 @@ impl<'scope> CallbackScope<'scope> {
     ///
     /// # Errors
     ///
-    /// Returns [`CallbackError::VmStopped`] if the VM has stopped or [`CallbackError::ArityOutOfRange`]
-    /// if static arity is absent.
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped or
+    /// [`CallbackError::ArityNotStatic`] when `Args::STATIC_ARITY` is absent. A scoped
+    /// closure takes a fixed-arity tuple such as `(A,)` or `(A, B)`; only a shared
+    /// `'static` closure can take `Vec<OwnedTerm>` through [`Node::fun_arity`].
     pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,
@@ -1784,7 +1804,7 @@ impl<'scope> CallbackScope<'scope> {
         if inner.stopped.load(Ordering::Acquire) {
             return Err(CallbackError::VmStopped);
         }
-        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityOutOfRange(256))?;
+        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityNotStatic)?;
         let inner_arc = Arc::clone(inner);
         let handler: ScopedHandler<'scope> = Box::new(move |slabs: &[DetachedTermSlab]| {
             let mut temp = RegionOwner::with_capacity(64, 8);
@@ -1821,7 +1841,7 @@ impl<'scope> CallbackScope<'scope> {
                     inner_arc.creation(),
                 ) {
                     Ok(slab) => ScopeReply::Returned(slab),
-                    Err(_) => ScopeReply::Err(CallbackError::BadArg),
+                    Err(_) => ScopeReply::SystemLimit,
                 },
                 Ok(Err(cb_err)) => ScopeReply::Err(cb_err),
                 Err(payload) => {
@@ -1905,7 +1925,7 @@ impl Node {
         if inner.stopped.load(Ordering::Acquire) {
             return Err(CallbackError::VmStopped);
         }
-        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityOutOfRange(256))?;
+        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityNotStatic)?;
         let callable: Arc<dyn NativeCallableObj> = Arc::new(SharedFnCallable {
             arity,
             uniq: alloc_uniq128(inner.resources.table_id()),
@@ -1931,7 +1951,7 @@ impl Node {
     /// # Errors
     ///
     /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
-    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// [`CallbackError::ArityNotStatic`] when `Args::STATIC_ARITY` is absent
     /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
     /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
@@ -1985,7 +2005,7 @@ impl Node {
     /// # Errors
     ///
     /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
-    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// [`CallbackError::ArityNotStatic`] when `Args::STATIC_ARITY` is absent
     /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
     /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun_async<Args, Out, R, F, Fut>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
@@ -2000,7 +2020,7 @@ impl Node {
         if inner.stopped.load(Ordering::Acquire) {
             return Err(CallbackError::VmStopped);
         }
-        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityOutOfRange(256))?;
+        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityNotStatic)?;
         let wrapped: BoxedAsyncCb<Args, Out> = Arc::new(move |ctx, args| {
             let fut = f(ctx, args);
             Box::pin(async move { fut.await.into_callback_result() })
@@ -2025,7 +2045,7 @@ impl Node {
     /// # Errors
     ///
     /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
-    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// [`CallbackError::ArityNotStatic`] when `Args::STATIC_ARITY` is absent
     /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
     /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun_mut<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
@@ -2039,7 +2059,7 @@ impl Node {
         if inner.stopped.load(Ordering::Acquire) {
             return Err(CallbackError::VmStopped);
         }
-        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityOutOfRange(256))?;
+        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityNotStatic)?;
         let callable: Arc<dyn NativeCallableObj> = Arc::new(MutFnCallable {
             arity,
             uniq: alloc_uniq128(inner.resources.table_id()),
@@ -2061,7 +2081,7 @@ impl Node {
     /// # Errors
     ///
     /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
-    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// [`CallbackError::ArityNotStatic`] when `Args::STATIC_ARITY` is absent
     /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
     /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun_once<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
@@ -2075,7 +2095,7 @@ impl Node {
         if inner.stopped.load(Ordering::Acquire) {
             return Err(CallbackError::VmStopped);
         }
-        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityOutOfRange(256))?;
+        let arity = Args::STATIC_ARITY.ok_or(CallbackError::ArityNotStatic)?;
         let callable: Arc<dyn NativeCallableObj> = Arc::new(OnceFnCallable {
             arity,
             uniq: alloc_uniq128(inner.resources.table_id()),
@@ -2198,7 +2218,7 @@ impl AsyncCtx {
     /// # Errors
     ///
     /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
-    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// [`CallbackError::ArityNotStatic`] when `Args::STATIC_ARITY` is absent
     /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
     /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
@@ -2219,7 +2239,7 @@ impl ServiceContext<'_> {
     /// # Errors
     ///
     /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
-    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// [`CallbackError::ArityNotStatic`] when `Args::STATIC_ARITY` is absent
     /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
     /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
@@ -2230,5 +2250,416 @@ impl ServiceContext<'_> {
         F: Fn(Args) -> R + Send + Sync + 'static,
     {
         self.node().fun_with_creator(self.raw_pid(), f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+
+    use dreamvm_core_word::AtomTable;
+
+    use super::*;
+    use crate::sdk::{Vm, VmConfig};
+
+    /// Runs `f` on its own thread and fails the test when it has not returned
+    /// in ten seconds, so a deadlock reports itself instead of hanging.
+    fn finishes<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("deadlocked: a capture was dropped while its custody lock was held")
+    }
+
+    fn start_vm() -> Vm {
+        Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots")
+    }
+
+    /// A capture whose destructor re-enters its own fun's control handle, as
+    /// any owner of shared state that closes the fun when it goes away would.
+    struct ReentrantCapture {
+        control: Arc<OnceLock<FunControl>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for ReentrantCapture {
+        fn drop(&mut self) {
+            if let Some(control) = self.control.get() {
+                control.close();
+                let _ = control.is_closed();
+            }
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct Probe {
+        control: Arc<OnceLock<FunControl>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Probe {
+        fn new() -> Self {
+            Self {
+                control: Arc::new(OnceLock::new()),
+                dropped: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn capture(&self) -> ReentrantCapture {
+            ReentrantCapture {
+                control: Arc::clone(&self.control),
+                dropped: Arc::clone(&self.dropped),
+            }
+        }
+
+        /// Hands the capture its fun's control handle and closes that fun.
+        fn close_from<A, O>(&self, fun: &Fun<A, O>) {
+            assert!(self.control.set(fun.control()).is_ok());
+            let control = fun.control();
+            finishes(move || control.close());
+            assert!(
+                self.dropped.load(Ordering::SeqCst),
+                "close must release the capture before it returns"
+            );
+            assert!(fun.control().is_closed());
+        }
+    }
+
+    #[test]
+    fn closing_a_shared_fun_drops_its_capture_outside_the_body_lock() {
+        let vm = start_vm();
+        let probe = Probe::new();
+        let capture = probe.capture();
+        let fun = vm
+            .node()
+            .fun(move |(): ()| {
+                let _keep = &capture;
+                0_i64
+            })
+            .expect("fun");
+        probe.close_from(&fun);
+    }
+
+    #[test]
+    fn closing_an_async_fun_drops_its_capture_outside_the_body_lock() {
+        let vm = start_vm();
+        let probe = Probe::new();
+        let capture = probe.capture();
+        let fun = vm
+            .node()
+            .fun_async(move |_ctx, (): ()| {
+                let _keep = &capture;
+                async { 0_i64 }
+            })
+            .expect("fun_async");
+        probe.close_from(&fun);
+    }
+
+    #[test]
+    fn closing_an_idle_mutable_fun_drops_its_capture_outside_the_state_lock() {
+        let vm = start_vm();
+        let probe = Probe::new();
+        let capture = probe.capture();
+        let fun = vm
+            .node()
+            .fun_mut(move |(): ()| {
+                let _keep = &capture;
+                0_i64
+            })
+            .expect("fun_mut");
+        probe.close_from(&fun);
+    }
+
+    #[test]
+    fn closing_an_unused_one_shot_fun_drops_its_capture_outside_the_state_lock() {
+        let vm = start_vm();
+        let probe = Probe::new();
+        let capture = probe.capture();
+        let fun = vm
+            .node()
+            .fun_once(move |(): ()| {
+                let _keep = &capture;
+                0_i64
+            })
+            .expect("fun_once");
+        probe.close_from(&fun);
+    }
+
+    #[test]
+    fn a_mutable_fun_closed_by_its_own_body_drops_its_capture_outside_the_state_lock() {
+        let vm = start_vm();
+        let node = vm.node().clone();
+        let probe = Probe::new();
+        let capture = probe.capture();
+        let control = Arc::clone(&probe.control);
+        let fun = node
+            .fun_mut(move |(): ()| {
+                let _keep = &capture;
+                // Closing while the body runs retires the capture when the call returns.
+                if let Some(control) = control.get() {
+                    control.close();
+                }
+                0_i64
+            })
+            .expect("fun_mut");
+        assert!(probe.control.set(fun.control()).is_ok());
+
+        let callable = Arc::clone(&fun.callable);
+        let inner = Arc::clone(&node.core.inner);
+        let returned = finishes(move || {
+            let mut heap = RegionOwner::with_capacity(64, 8);
+            matches!(
+                callable.invoke(
+                    RawWord::nil(),
+                    &[],
+                    &mut heap,
+                    &inner.atoms,
+                    &inner.resources
+                ),
+                NativeCallableResult::Returned(_)
+            )
+        });
+        assert!(returned, "the running call still returns its value");
+        assert!(probe.dropped.load(Ordering::SeqCst));
+        assert!(fun.control().is_closed());
+    }
+
+    /// A scoped handler whose capture locks the slot table when it drops.
+    struct TableCapture {
+        table: Arc<OnceLock<Arc<ScopeSlotTable<'static>>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for TableCapture {
+        fn drop(&mut self) {
+            if let Some(table) = self.table.get() {
+                drop(table.lock());
+            }
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A one-slot table whose handler `body` runs with the table in hand.
+    fn table_with_handler(
+        body: impl Fn(&ScopeSlotTable<'static>) + Send + 'static,
+    ) -> (Arc<ScopeSlotTable<'static>>, Arc<AtomicBool>) {
+        let table = Arc::new(ScopeSlotTable::new());
+        let cell = Arc::new(OnceLock::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let capture = TableCapture {
+            table: Arc::clone(&cell),
+            dropped: Arc::clone(&dropped),
+        };
+        let body_table = Arc::clone(&cell);
+        table.register(
+            0,
+            Box::new(move |_slabs: &[DetachedTermSlab]| {
+                let _keep = &capture;
+                if let Some(table) = body_table.get() {
+                    body(table);
+                }
+                ScopeReply::Closed
+            }),
+        );
+        assert!(cell.set(Arc::clone(&table)).is_ok());
+        (table, dropped)
+    }
+
+    /// Breaks the table's own reference cycle once a test is done with it.
+    fn forget(table: &ScopeSlotTable<'static>) {
+        table.clear_all();
+    }
+
+    #[test]
+    fn scope_teardown_drops_captured_handlers_outside_the_slot_table_lock() {
+        let (table, dropped) = table_with_handler(|_| {});
+        let t = Arc::clone(&table);
+        finishes(move || t.clear_all());
+        assert!(dropped.load(Ordering::SeqCst));
+        forget(&table);
+    }
+
+    #[test]
+    fn closing_an_idle_scoped_slot_drops_its_handler_outside_the_slot_table_lock() {
+        let (table, dropped) = table_with_handler(|_| {});
+        let t = Arc::clone(&table);
+        finishes(move || t.close_slot(0));
+        assert!(dropped.load(Ordering::SeqCst));
+        forget(&table);
+    }
+
+    #[test]
+    fn a_scoped_slot_closed_during_its_call_drops_its_handler_outside_the_slot_table_lock() {
+        let (table, dropped) = table_with_handler(|table| table.close_slot(0));
+        assert!(table.dispatch(0).is_ok());
+        let t = Arc::clone(&table);
+        let reply = finishes(move || matches!(t.run_slot(0, &[]), ScopeReply::Closed));
+        assert!(reply);
+        assert!(dropped.load(Ordering::SeqCst));
+        forget(&table);
+    }
+
+    #[test]
+    fn scope_gate_fence_waits_for_every_admitted_call_and_refuses_later_ones() {
+        let gate = Arc::new(ScopeGate::new());
+        assert!(gate.try_enter());
+        let draining = Arc::clone(&gate);
+        let drain = std::thread::spawn(move || draining.fence_and_drain());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !gate.is_closed() {
+            assert!(std::time::Instant::now() < deadline, "fence never closed");
+            std::thread::yield_now();
+        }
+        assert!(!gate.try_enter(), "admission after the fence");
+        assert!(!drain.is_finished(), "drain returned with a call admitted");
+        gate.leave();
+        drain.join().expect("drain thread");
+        assert!(!gate.try_enter());
+    }
+
+    #[test]
+    fn scope_gate_admits_nothing_that_the_drain_has_not_waited_for() {
+        for _ in 0..200 {
+            let gate = Arc::new(ScopeGate::new());
+            let active = Arc::new(AtomicUsize::new(0));
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    let gate = Arc::clone(&gate);
+                    let active = Arc::clone(&active);
+                    std::thread::spawn(move || {
+                        while gate.try_enter() {
+                            active.fetch_add(1, Ordering::SeqCst);
+                            std::thread::yield_now();
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            gate.leave();
+                        }
+                    })
+                })
+                .collect();
+            std::thread::yield_now();
+            gate.fence_and_drain();
+            assert_eq!(
+                active.load(Ordering::SeqCst),
+                0,
+                "a call was running when the drain returned"
+            );
+            for worker in workers {
+                worker.join().expect("worker");
+            }
+        }
+    }
+
+    /// A value the codec cannot write.
+    struct Unencodable;
+
+    impl BeamEncode for Unencodable {
+        fn encode_beam<S: TermSink>(&self, _sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+            Err(CoreEncodeError::SystemLimit)
+        }
+    }
+
+    #[test]
+    fn a_scoped_fun_whose_result_cannot_be_encoded_reports_system_limit_not_badarg() {
+        let vm = start_vm();
+        vm.node().with_callback_scope(|scope| {
+            let unencodable = scope.fun(|(): ()| Unencodable).expect("fun");
+            let wants_one_arg = scope.fun(|(x,): (i64,)| x).expect("fun");
+            let table = &scope.table;
+            assert!(table.dispatch(0).is_ok());
+            assert!(
+                matches!(table.run_slot(0, &[]), ScopeReply::SystemLimit),
+                "an output encoding failure is system_limit"
+            );
+            // The input side keeps `badarg`.
+            assert!(table.dispatch(1).is_ok());
+            assert!(matches!(
+                table.run_slot(1, &[]),
+                ScopeReply::Err(CallbackError::BadArg)
+            ));
+            drop((unencodable, wants_one_arg));
+        });
+    }
+
+    #[test]
+    fn an_argument_type_without_a_static_arity_is_not_reported_as_an_out_of_range_arity() {
+        let vm = start_vm();
+        let node = vm.node();
+        let not_static = |what: &str, err: Option<CallbackError>| {
+            let err = err.unwrap_or_else(|| panic!("{what} must refuse a dynamic argument type"));
+            assert!(
+                matches!(err, CallbackError::ArityNotStatic),
+                "{what}: {err:?}"
+            );
+            let message = err.to_string();
+            assert!(!message.contains("exceeds"), "{what}: {message}");
+            // Scoped callers cannot use `Node::fun_arity`, so a tuple comes first.
+            assert!(
+                message.contains("(A,)") && message.contains("Node::fun_arity"),
+                "{what}: {message}"
+            );
+        };
+        not_static("fun", node.fun(|_: Vec<OwnedTerm>| 0_i64).err());
+        not_static("fun_mut", node.fun_mut(|_: Vec<OwnedTerm>| 0_i64).err());
+        not_static("fun_once", node.fun_once(|_: Vec<OwnedTerm>| 0_i64).err());
+        not_static(
+            "fun_async",
+            node.fun_async(|_ctx, _: Vec<OwnedTerm>| async { 0_i64 })
+                .err(),
+        );
+        node.with_callback_scope(|scope| {
+            not_static("scope.fun", scope.fun(|_: Vec<OwnedTerm>| 0_i64).err());
+        });
+
+        // A known arity beyond BEAM's limit is the out-of-range case.
+        let too_big = node
+            .fun_arity(256, |_| 0_i64)
+            .expect_err("256 arguments are refused");
+        assert!(matches!(too_big, CallbackError::ArityOutOfRange(256)));
+        assert!(node.fun_arity(255, |_| 0_i64).is_ok());
+    }
+
+    #[test]
+    fn an_exception_whose_reason_cannot_be_encoded_raises_system_limit_with_class_error() {
+        let atoms = AtomTable::new();
+        let system_limit = atoms.intern("system_limit");
+        for class_atom in [ATOM_ERROR, ATOM_EXIT, ATOM_THROW] {
+            let raised =
+                raised_or_system_limit(class_atom, Err(CoreEncodeError::SystemLimit), &atoms);
+            let NativeCallableResult::Raised { class_atom, reason } = raised else {
+                panic!("an unencodable reason still raises");
+            };
+            assert_eq!(
+                class_atom, ATOM_ERROR,
+                "a lost reason cannot keep its class"
+            );
+            assert_eq!(reason, RawWord::atom(system_limit));
+        }
+        let reason = RawWord::small(7);
+        let kept = raised_or_system_limit(ATOM_THROW, Ok(reason), &atoms);
+        assert!(matches!(
+            kept,
+            NativeCallableResult::Raised { class_atom, reason: r }
+                if class_atom == ATOM_THROW && r == reason
+        ));
+    }
+
+    #[test]
+    fn a_callback_error_raises_its_chosen_class_and_reason() {
+        let vm = start_vm();
+        let node = vm.node();
+        let mut heap = RegionOwner::with_capacity(64, 8);
+        let err = CallbackError::Raise {
+            class: ExceptionClass::Throw,
+            reason: OwnedTerm::from_atom(Atom::known("nope")),
+        };
+        let NativeCallableResult::Raised { class_atom, reason } =
+            err.into_callable_result(&mut heap, &node.core.inner)
+        else {
+            panic!("a raise raises");
+        };
+        assert_eq!(class_atom, ATOM_THROW);
+        assert_eq!(reason, RawWord::atom(node.core.inner.atoms.intern("nope")));
     }
 }

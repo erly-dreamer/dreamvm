@@ -100,7 +100,12 @@ assert_eq!(fact_5, 120);
 - `remaining_atom_delta()`: query remaining dynamic atom capacity before hitting
   `ScriptEvalError::AtomLimitExceeded`.
 - `reset_heap()`: terminate and reap any residual processes and drain resource
-  finalizers immediately.
+  finalizers immediately. Returns `true` once every process and queued spawn is
+  gone. A sandbox the memory quota terminated never schedules guest code
+  again, but retirement still succeeds there because it delivers kill signals
+  without running guest code. Every call on a terminated sandbox returns the
+  error that terminated it, `MemoryQuotaExceeded` or `AtomLimitExceeded`,
+  before any other check and without starting a process.
 - `policy()` / `has_jit()`: inspect the active `SandboxPolicy` and JIT status.
 
 ### `ScriptEvalError`

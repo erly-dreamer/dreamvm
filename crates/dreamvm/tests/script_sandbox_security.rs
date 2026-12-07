@@ -531,7 +531,10 @@ fn memory_atom_fuel_and_safe_binary_to_term_bombs_are_contained() {
     );
 
     // 3. Resetting heap leaves the sandbox healthy for normal calls.
-    mem_sandbox.reset_heap();
+    assert!(
+        mem_sandbox.reset_heap(),
+        "every residual process is retired"
+    );
     let recovered: i64 = mem_sandbox
         .eval_call("sec_probe", "allowed_helper", (32_i64,), 50_000)
         .expect("sandbox remains healthy after bombs");
