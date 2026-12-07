@@ -3,6 +3,7 @@
 //! drivers behind `gen_tcp` and `gen_udp`.
 
 pub mod core_inet;
+pub(crate) mod fd_custody;
 pub mod inet_drv_ctl;
 mod net_nif;
 pub(crate) mod raw_sockopt;
@@ -18,4 +19,5 @@ mod socket_ioctl;
 mod socket_nif;
 
 pub use core_inet::*;
+pub use fd_custody::FdCustodyTable;
 pub use resolve::{ResolverIdentity, resolver_identity};
