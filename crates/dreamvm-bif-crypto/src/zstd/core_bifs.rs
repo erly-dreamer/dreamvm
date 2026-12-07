@@ -7,6 +7,7 @@
 //! other than the creating process raises `not_on_controlling_process`), then
 //! the remaining arguments.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
@@ -35,8 +36,13 @@ use super::backend::{
 
 /// A compression or decompression context and the process that created it.
 /// Closing it takes the inner context, leaving `None`.
+///
+/// The owner and the closed flag sit outside the mutex, so a foreign caller or a
+/// call on a closed context is refused without waiting for a dirty job that is
+/// holding the context.
 struct CtxRes<C> {
     owner_pid: RawWord,
+    closed: AtomicBool,
     inner: Mutex<Option<C>>,
 }
 
@@ -396,7 +402,7 @@ fn encode_codec_outcome(
 /// `get_zstd_context` does: anything but an open context of this kind is
 /// `badarg`, and only then does a foreign caller raise
 /// `not_on_controlling_process`. The table guard is released before the
-/// caller locks the context to work on it.
+/// caller locks the context to work on it. Neither check locks the context.
 fn ctx_res<C: Send + 'static>(
     env: &CoreBifEnv<'_, '_, '_>,
     handle_w: RawWord,
@@ -404,7 +410,7 @@ fn ctx_res<C: Send + 'static>(
     let res = env
         .get_resource_arc::<CtxRes<C>>(handle_w)
         .ok_or(ResErr::Badarg)?;
-    if res.lock().is_none() {
+    if res.closed.load(Ordering::Acquire) {
         return Err(ResErr::Badarg);
     }
     let caller = env.self_pid;
@@ -443,6 +449,7 @@ fn init_ctx<'call, C: Send + 'static>(
     };
     let cold = env.resources.alloc_resource(CtxRes {
         owner_pid: env.self_pid,
+        closed: AtomicBool::new(false),
         inner: Mutex::new(Some(ctx)),
     });
     let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
@@ -763,7 +770,9 @@ fn ctx_op<'call, C: Send + 'static>(
         return BifRet::err(BifErr::BadArity);
     };
     let res = ctx_or_raise!(env, C, ctx_v.raw());
-    op(&mut res.lock());
+    let mut inner = res.lock();
+    op(&mut inner);
+    res.closed.store(inner.is_none(), Ordering::Release);
     ok_atom()
 }
 
@@ -1050,6 +1059,29 @@ macro_rules! submit_zstd {
             }
         }
     };
+}
+
+// These run as dirty CPU jobs that park their caller, so they run only through
+// synchronized dispatch.
+inventory::submit! {
+    dreamvm_core_bif::CoreBifParksCaller {
+        module: "zstd",
+        function: "load_compress_dictionary_nif",
+        arity: 2,
+    }
+}
+inventory::submit! {
+    dreamvm_core_bif::CoreBifParksCaller {
+        module: "zstd",
+        function: "load_decompress_dictionary_nif",
+        arity: 2,
+    }
+}
+inventory::submit! {
+    dreamvm_core_bif::CoreBifParksCaller { module: "zstd", function: "create_cdict_nif", arity: 2 }
+}
+inventory::submit! {
+    dreamvm_core_bif::CoreBifParksCaller { module: "zstd", function: "create_ddict_nif", arity: 1 }
 }
 
 submit_zstd!("init_compress_nif", 0, 20, cbif_init_compress);
@@ -1493,6 +1525,47 @@ mod tests {
                         RawWord::atom(atoms.intern("not_on_controlling_process"))
                     );
                     env.self_pid = RawWord::local_pid(0, 0, 1);
+                }
+            })
+            .unwrap();
+    }
+
+    /// A foreign caller, or a call on a closed context, is refused without
+    /// taking the context lock, so it never waits for a dirty job holding it;
+    /// a closed context stays `badarg` for the foreign caller, as in OTP.
+    #[test]
+    fn owner_and_closed_checks_do_not_wait_for_the_context_lock() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(8192, 256);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let zctx = call(&mut env, cbif_init_compress as CbifFn, &[]).unwrap();
+                let res = env.get_resource_arc::<CtxRes<CompressCtx>>(zctx).unwrap();
+                {
+                    // Locking again on this thread would deadlock.
+                    let _held = res.lock();
+                    env.self_pid = RawWord::local_pid(0, 0, 2);
+                    assert!(matches!(
+                        ctx_res::<CompressCtx>(&env, zctx),
+                        Err(ResErr::NotOwner)
+                    ));
+                }
+                env.self_pid = RawWord::local_pid(0, 0, 1);
+                call(&mut env, cbif_compress_close as CbifFn, &[zctx]).unwrap();
+                {
+                    let _held = res.lock();
+                    assert!(matches!(
+                        ctx_res::<CompressCtx>(&env, zctx),
+                        Err(ResErr::Badarg)
+                    ));
+                    env.self_pid = RawWord::local_pid(0, 0, 2);
+                    assert!(matches!(
+                        ctx_res::<CompressCtx>(&env, zctx),
+                        Err(ResErr::Badarg)
+                    ));
                 }
             })
             .unwrap();

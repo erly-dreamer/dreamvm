@@ -2515,6 +2515,9 @@ impl DirectBinOut {
                     std::sync::Arc::new(dreamvm_core_heap::region::TrackedBinBox::from(vec));
                 Ok(alloc_shared_refc_bin_raw(heap, shared))
             }
+            Self::Owned(vec) if vec.len() > dreamvm_core_bif::term_ops::MAX_BINARY_BYTES => {
+                Err(dreamvm_core_heap::HeapErr::SystemLimit)
+            }
             Self::Owned(vec) => try_alloc_binary_raw(heap, &vec),
         }
     }

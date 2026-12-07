@@ -67,7 +67,9 @@
 //! salt. DREAM preserves that order. The job allocates its output once, before
 //! the first round, and reuses fixed digest-sized buffers for every round.
 
+use crate::cipher_selected::DirectBinOut;
 use dreamvm_core_heap::OriginAlloc;
+use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm_core_heap::region::TrackedBinVec;
 use hmac::digest::OutputSizeUser;
 use hmac::digest::core_api::BlockSizeUser;
@@ -312,14 +314,15 @@ fn copy_fallibly(bytes: &[u8]) -> Result<Vec<u8>, WorkError> {
 /// instead advances the job a bounded amount of work per scheduler turn. Work
 /// is counted in rounds, one round being two hash compressions: an HMAC round,
 /// or two compressions of the password or salt being hashed. The output is
-/// reserved in full, as tracked binary memory, before any work runs, so it
-/// counts against the isolate while the job is parked and the finished key
-/// moves into the heap without a copy.
+/// reserved in full before any work runs. A key over the on-heap binary limit is
+/// tracked binary memory, so it counts against the isolate while the job is
+/// parked and moves into the heap without a copy; a smaller key is an ordinary
+/// buffer, as it becomes a heap binary and never an off-heap quota charge.
 pub(crate) struct Job {
     prf: Box<dyn Prf>,
     rounds: u32,
     /// The key, filled one finished block at a time into its reserved space.
-    out: TrackedBinVec,
+    out: KeyBuf,
     out_len: usize,
     /// Index of the output block being derived.
     block: usize,
@@ -332,6 +335,36 @@ pub(crate) struct Job {
 }
 
 const MAX_DIGEST_LEN: usize = 64;
+
+/// The key under construction.
+enum KeyBuf {
+    /// At most [`ON_HEAP_BIN_LIMIT`] bytes: published as a heap binary.
+    Heap(Vec<u8>),
+    /// Larger: the quota-charged backing the published binary keeps.
+    Tracked(TrackedBinVec),
+}
+
+impl KeyBuf {
+    fn with_capacity(len: usize) -> Result<Self, WorkError> {
+        if len <= ON_HEAP_BIN_LIMIT {
+            let mut out = Vec::new();
+            out.try_reserve_exact(len)
+                .map_err(|_| WorkError::Allocation)?;
+            return Ok(Self::Heap(out));
+        }
+        let mut out: TrackedBinVec = Vec::new_in(OriginAlloc::new());
+        out.try_reserve_exact(len)
+            .map_err(|_| WorkError::Allocation)?;
+        Ok(Self::Tracked(out))
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(v) => v,
+            Self::Tracked(v) => v,
+        }
+    }
+}
 
 impl Job {
     /// A request of at most this many iterations and bytes of output runs on
@@ -369,9 +402,7 @@ impl Job {
             return Err(WorkError::LowLevel);
         }
         let out_len = usize::try_from(out_len).map_err(|_| WorkError::Allocation)?;
-        let mut out: TrackedBinVec = Vec::new_in(OriginAlloc::new());
-        out.try_reserve_exact(out_len)
-            .map_err(|_| WorkError::Allocation)?;
+        let out = KeyBuf::with_capacity(out_len)?;
         let salt = copy_fallibly(salt)?;
         let prf: Box<dyn Prf> = match digest {
             Digest::Sha1 => Box::new(PrfSha1::new(password, salt)?),
@@ -396,7 +427,7 @@ impl Job {
 
     /// Whether every output byte has been derived.
     pub(crate) fn is_done(&self) -> bool {
-        self.out.len() >= self.out_len
+        self.out.as_slice().len() >= self.out_len
     }
 
     /// Runs at most `max_rounds` rounds of work and returns how many it ran.
@@ -438,20 +469,30 @@ impl Job {
 
     /// Appends the finished block's `T` to the output and starts the next.
     fn finish_block(&mut self) {
-        let len = self.prf.digest_len().min(self.out_len - self.out.len());
-        self.out.extend_from_slice(&self.t[..len]);
+        let len = self
+            .prf
+            .digest_len()
+            .min(self.out_len - self.out.as_slice().len());
+        let block = &self.t[..len];
+        match &mut self.out {
+            KeyBuf::Heap(v) => v.extend_from_slice(block),
+            KeyBuf::Tracked(v) => v.extend_from_slice(block),
+        }
         self.block += 1;
         self.done = 0;
     }
 
     /// The derived key. Complete only once [`Self::is_done`].
     pub(crate) fn key(&self) -> &[u8] {
-        &self.out
+        self.out.as_slice()
     }
 
-    /// Moves the derived key's tracked backing out, leaving the job empty.
-    pub(crate) fn take_key(&mut self) -> TrackedBinVec {
-        core::mem::replace(&mut self.out, Vec::new_in(OriginAlloc::new()))
+    /// Moves the derived key out, leaving the job empty.
+    pub(crate) fn take_key(&mut self) -> DirectBinOut {
+        match core::mem::replace(&mut self.out, KeyBuf::Heap(Vec::new())) {
+            KeyBuf::Heap(v) => DirectBinOut::Owned(v),
+            KeyBuf::Tracked(v) => DirectBinOut::Tracked(v),
+        }
     }
 }
 

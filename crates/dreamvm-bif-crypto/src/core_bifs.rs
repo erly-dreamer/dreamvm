@@ -1529,10 +1529,10 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for SlicedPbkdf2 {
         if !self.job.is_done() {
             return CoreYieldStep::BudgetExhausted { reductions };
         }
-        match publish_tracked_output(&mut ctx.heap, self.job.take_key()) {
+        match self.job.take_key().alloc_on_heap(&mut ctx.heap) {
             Ok(result) => CoreYieldStep::Complete { result, reductions },
-            Err(err) => CoreYieldStep::Failed {
-                err,
+            Err(_) => CoreYieldStep::Failed {
+                err: BifErr::SystemLimit,
                 culprit: RawWord::nil(),
                 reductions,
             },
@@ -3005,16 +3005,21 @@ fn try_ng_crypto_one_time_nif_5_fast<'call>(
         }
         let fast_name =
             CRYPTO_ATOM_TLS.with(|c| c.borrow_mut().resolve_fast_stream(env.atoms, cipher_atom));
-        if let Some(name) = fast_name
-            && let Some(out) = run_one_time_cipher_direct(
+        let direct = match fast_name {
+            Some(name) => match run_one_time_cipher_direct(
                 name,
                 key_view.as_slice(),
                 iv_view.as_ref().map(|v| v.as_slice()),
                 iv_is_undef,
                 data,
-            )
-            .ok()?
-        {
+            ) {
+                Ok(out) => out,
+                Err(CipherFailure::Allocation) => return Some(BifRet::err(BifErr::SystemLimit)),
+                Err(_) => return None,
+            },
+            None => None,
+        };
+        if let Some(out) = direct {
             out
         } else {
             let options = CipherOptions {
@@ -3033,7 +3038,11 @@ fn try_ng_crypto_one_time_nif_5_fast<'call>(
                     )
                 })?
                 .ok()?;
-            crate::cipher_selected::DirectBinOut::Owned(run_one_time_cipher(state, data).ok()?)
+            match run_one_time_cipher(state, data) {
+                Ok(out) => crate::cipher_selected::DirectBinOut::Owned(out),
+                Err(CipherFailure::Allocation) => return Some(BifRet::err(BifErr::SystemLimit)),
+                Err(_) => return None,
+            }
         }
     };
     let Ok(w) = direct_out.alloc_on_heap(&mut env.ctx.heap) else {
@@ -3122,7 +3131,11 @@ fn try_aead_cipher_nif_7_fast<'call>(
             c.borrow_mut()
                 .resolve_aead(env.atoms, cipher_atom, key.len())
         })?;
-        aead_run_direct(algo, key, iv, data, aad, &tag).ok()?
+        match aead_run_direct(algo, key, iv, data, aad, &tag) {
+            Ok(out) => out,
+            Err(CipherFailure::Allocation) => return Some(BifRet::err(BifErr::SystemLimit)),
+            Err(_) => return None,
+        }
     };
     match out {
         AeadDirectOutput::Encrypted { ciphertext, tag } => {
@@ -3213,10 +3226,20 @@ fn try_aead_cipher_nif_4_fast<'call>(
                 } else {
                     Some(data.len().checked_sub(state.tag_len)?)
                 };
-                state
-                    .run_appended_direct(iv_view.as_slice(), data, aad_view.as_slice(), split)
-                    .ok()
+                match state.run_appended_direct(
+                    iv_view.as_slice(),
+                    data,
+                    aad_view.as_slice(),
+                    split,
+                ) {
+                    Ok(out) => Some(Ok(out)),
+                    Err(CipherFailure::Allocation) => Some(Err(())),
+                    Err(_) => None,
+                }
             })??
+    };
+    let Ok(out) = out else {
+        return Some(BifRet::err(BifErr::SystemLimit));
     };
     match out {
         AeadAppendedDirectOutput::Bytes(bytes) => {
@@ -3380,6 +3403,14 @@ register_crypto_bif!(
     false
 );
 register_crypto_bif!(cbif_mac_nif_4, impl_mac_nif, "mac_nif", 4, 50, false);
+// A dirty CPU job that parks its caller, so it runs only through synchronized dispatch.
+inventory::submit! {
+    dreamvm_core_bif::CoreBifParksCaller {
+        module: "crypto",
+        function: "rsa_generate_key_nif",
+        arity: 2,
+    }
+}
 register_crypto_bif!(
     cbif_rsa_generate_key_nif_2,
     impl_rsa_generate_key_nif,
@@ -4320,7 +4351,7 @@ mod zero_copy_aead_tests {
         use dreamvm_core_heap::binary::alloc_binary_raw;
         use dreamvm_core_heap::ets::EtsRegistry;
         use dreamvm_core_heap::quota::{
-            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+            IsolateMemoryQuota, IsolateQuotaAccount, IsolateQuotaAuditEvent, with_isolate_quota,
         };
         use dreamvm_core_heap::region::RegionOwner;
         use dreamvm_core_word::{ATOM_TRUE, AtomTable};
@@ -4371,6 +4402,57 @@ mod zero_copy_aead_tests {
                     assert_eq!(one_time(&mut env), Err(BifErr::SystemLimit));
                     assert_eq!(aead(&mut env), Err(BifErr::SystemLimit));
                 });
+                // A refusal inside a direct fast path is final: the helper answers
+                // `system_limit` itself, recording one refusal, instead of declining
+                // and letting the untracked ordinary path run the cipher and refuse again.
+                let state_args = |enc: bool| {
+                    [
+                        gcm,
+                        key,
+                        RawWord::small(16),
+                        RawWord::atom(if enc { ATOM_TRUE } else { ATOM_FALSE }),
+                    ]
+                };
+                let state = {
+                    let args: Vec<BifVal<'_>> = state_args(true)
+                        .iter()
+                        .map(|w| BifVal::from_raw_unchecked_call(*w))
+                        .collect();
+                    cbif_aead_cipher_init_nif_4(&mut env, &args)
+                        .into_result()
+                        .unwrap()
+                        .raw()
+                };
+                type Fast =
+                    for<'a> fn(&mut CoreBifEnv<'_, 'a, '_>, &[BifVal<'a>]) -> Option<BifRet<'a>>;
+                let fast_paths: [(Fast, Vec<RawWord>); 3] = [
+                    (try_ng_crypto_one_time_nif_5_fast, one_time_args.to_vec()),
+                    (try_aead_cipher_nif_7_fast, aead_args.to_vec()),
+                    (try_aead_cipher_nif_4_fast, vec![state, iv, payload, aad]),
+                ];
+                for (fast, args) in fast_paths {
+                    let refusals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let counted = std::sync::Arc::clone(&refusals);
+                    let counting = IsolateQuotaAccount::new(IsolateMemoryQuota {
+                        max_binary_bytes: 32,
+                        ..IsolateMemoryQuota::default()
+                    });
+                    counting.set_audit_hook(Some(std::sync::Arc::new(move |event| {
+                        if matches!(event, IsolateQuotaAuditEvent::MemoryHardRefusal { .. }) {
+                            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    })));
+                    let args: Vec<BifVal<'_>> = args
+                        .iter()
+                        .map(|w| BifVal::from_raw_unchecked_call(*w))
+                        .collect();
+                    let ret = with_isolate_quota(Some(&counting), || fast(&mut env, &args));
+                    assert_eq!(
+                        ret.map(|r| r.into_result().map(|_| ())),
+                        Some(Err(BifErr::SystemLimit))
+                    );
+                    assert_eq!(refusals.load(std::sync::atomic::Ordering::SeqCst), 1);
+                }
                 // A result that fits is charged once: 192 bytes of headroom hold a
                 // 128-byte result (the output is admitted before it is allocated and
                 // moves into the heap without a second charge).
