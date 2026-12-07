@@ -142,7 +142,9 @@ pub(crate) const SDK_CRATES: [(&str, &str); 4] = [
 ];
 
 /// Adds `[patch.crates-io]` entries for `wanted` to `<cargo_dir>/.cargo/config.toml`, pointing at
-/// `<source_root>/crates/...`, and seeds `Cargo.lock` from `bundled_lock` when absent.
+/// `<source_root>/crates/...`, and seeds `Cargo.lock` from `bundled_lock` when the Cargo workspace
+/// that contains `cargo_dir` has none. A member directory seeds the workspace root's lock, where Cargo
+/// reads and writes it, never a lock of its own.
 ///
 /// An entry the config already has is the project's and is left as written. The config is edited
 /// in place, so its comments and layout survive, and replaced in one rename. A lock another writer
@@ -157,9 +159,10 @@ pub(crate) fn ensure_cargo_sdk_patch_config(
         write_patch_entries(cargo_dir, source_root, wanted)?;
     }
 
-    let lock_path = cargo_dir.join("Cargo.lock");
+    let lock_dir = cargo_workspace_root(cargo_dir)?;
+    let lock_path = lock_dir.join("Cargo.lock");
     if !lock_path.exists() {
-        let mut seed = tempfile::NamedTempFile::new_in(cargo_dir)
+        let mut seed = tempfile::NamedTempFile::new_in(&lock_dir)
             .map_err(|e| format!("cannot stage {}: {e}", lock_path.display()))?;
         let bundled = std::fs::read(bundled_lock)
             .map_err(|e| format!("cannot read {}: {e}", bundled_lock.display()))?;
@@ -186,6 +189,27 @@ pub(crate) fn ensure_cargo_sdk_patch_config(
         }
     }
     Ok(())
+}
+
+/// The root of the Cargo workspace that contains `cargo_dir`, where Cargo keeps the shared
+/// `Cargo.lock`. Cargo reports it, so `[workspace]` members, `package.workspace` keys and
+/// ancestor lookup resolve as they do for `cargo build`.
+fn cargo_workspace_root(cargo_dir: &Path) -> Result<PathBuf, String> {
+    let cargo_dir = std::path::absolute(cargo_dir)
+        .map_err(|e| format!("cannot resolve {}: {e}", cargo_dir.display()))?;
+    let manifest = cargo_dir.join("Cargo.toml");
+    cargo_metadata::MetadataCommand::new()
+        .manifest_path(&manifest)
+        .current_dir(&cargo_dir)
+        .no_deps()
+        .exec()
+        .map(|metadata| metadata.workspace_root.into_std_path_buf())
+        .map_err(|e| {
+            format!(
+                "cannot locate the Cargo workspace root of {}: {e}",
+                manifest.display()
+            )
+        })
 }
 
 fn write_patch_entries(
@@ -340,6 +364,11 @@ fn sdk_patches_needed(cargo_dir: &Path) -> Result<Vec<(&'static str, &'static st
         .collect())
 }
 
+/// Makes sure `.gitignore` ignores the project-root directory `entry` (written `/name/`).
+///
+/// The directory counts as ignored when the last `.gitignore` line that names it (as `name`,
+/// `name/`, `/name` or `/name/`) is not a `!` negation, because the last matching rule decides.
+/// Otherwise `entry` is appended, which also overrides an earlier negation.
 pub(crate) fn ensure_gitignore_line(project_root: &Path, entry: &str) -> Result<(), String> {
     let gitignore_path = project_root.join(".gitignore");
     let existing = if gitignore_path.exists() {
@@ -348,11 +377,17 @@ pub(crate) fn ensure_gitignore_line(project_root: &Path, entry: &str) -> Result<
     } else {
         String::new()
     };
-    let trimmed_entry = entry.trim_matches('/');
-    let present = existing.lines().any(|line| {
-        let t = line.trim().trim_matches('/');
-        t == trimmed_entry
-    });
+    let name = entry.trim_matches('/');
+    let present = existing
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| match line.strip_prefix('!') {
+            Some(pattern) => Some((true, pattern)),
+            None => (!line.starts_with('#')).then_some((false, line)),
+        })
+        // A slash inside the pattern names a nested path, not this directory.
+        .rfind(|(_, pattern)| pattern.trim_matches('/') == name)
+        .is_some_and(|(negated, _)| !negated);
     if !present {
         let mut updated = existing;
         if !updated.is_empty() && !updated.ends_with('\n') {
@@ -616,5 +651,65 @@ mod tests {
         std::fs::write(native.join(".cargo/config"), "").unwrap();
         ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM).unwrap();
         assert!(patches(&native).contains_key("dreamvm"));
+    }
+
+    #[test]
+    fn a_member_manifest_seeds_the_workspace_root_lock_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("native");
+        std::fs::create_dir_all(native.join("src")).unwrap();
+        std::fs::write(native.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            native.join("Cargo.toml"),
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"native\"]\n",
+        )
+        .unwrap();
+        let lock = dir.path().join("bundled.lock");
+        std::fs::write(&lock, "# lock\n").unwrap();
+
+        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("Cargo.lock")).unwrap(),
+            "# lock\n"
+        );
+        assert!(
+            !native.join("Cargo.lock").exists(),
+            "Cargo never reads a member's own lock"
+        );
+    }
+
+    #[test]
+    fn gitignore_lines_are_judged_by_the_rule_that_wins() {
+        let ignored = |existing: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            if !existing.is_empty() {
+                std::fs::write(dir.path().join(".gitignore"), existing).unwrap();
+            }
+            ensure_gitignore_line(dir.path(), "/.dreamvm/").unwrap();
+            std::fs::read_to_string(dir.path().join(".gitignore")).unwrap()
+        };
+        // An existing ignore of the root directory is left alone, in any spelling.
+        for existing in ["/.dreamvm/\n", "/.dreamvm\n", ".dreamvm/\n", ".dreamvm\n"] {
+            assert_eq!(ignored(existing), existing);
+        }
+        // A later negation of the directory leaves it tracked, so the rule is added again.
+        assert_eq!(
+            ignored("/.dreamvm/\n!/.dreamvm/\n"),
+            "/.dreamvm/\n!/.dreamvm/\n/.dreamvm/\n"
+        );
+        // A negation followed by a fresh ignore is already effective.
+        assert_eq!(
+            ignored("!.dreamvm/\n.dreamvm/\n"),
+            "!.dreamvm/\n.dreamvm/\n"
+        );
+        // Comments and nested paths are not the root directory.
+        assert_eq!(ignored("# /.dreamvm/\n"), "# /.dreamvm/\n/.dreamvm/\n");
+        assert_eq!(ignored("docs/.dreamvm/\n"), "docs/.dreamvm/\n/.dreamvm/\n");
+        assert_eq!(ignored(""), "/.dreamvm/\n");
     }
 }

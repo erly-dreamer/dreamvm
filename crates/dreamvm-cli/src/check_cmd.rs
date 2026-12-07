@@ -327,6 +327,13 @@ fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String
     let roots = match project {
         _ if !args.paths.is_empty() => args.paths.clone(),
         Some(project) => {
+            // A declared code path that is not there is an error, not an optional root to skip.
+            if let Some(missing) = project.missing_code_paths().first() {
+                return Err(format!(
+                    "configured project.code_paths entry {} is not a directory",
+                    missing.display()
+                ));
+            }
             if !project.has_beam_code() {
                 return Ok(EXIT_SUCCESS);
             }

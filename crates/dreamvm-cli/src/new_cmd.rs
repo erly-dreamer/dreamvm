@@ -132,21 +132,22 @@ fn create_project(path: &Path, name: &str, template: Template) -> Result<(), Str
     if matches!(template, Template::Erlang) {
         validate_erlang_application_name(name)?;
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {
-            return Err(format!("destination already exists: {}", path.display()));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "cannot inspect destination {}: {error}",
-                path.display()
-            ));
-        }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
-
-    std::fs::create_dir_all(path)
-        .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+    // `create_dir` fails when anything, even an empty directory, is already there, so the
+    // directory the rollback below removes is always one this call created.
+    std::fs::create_dir(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("destination already exists: {}", path.display())
+        } else {
+            format!("cannot create {}: {error}", path.display())
+        }
+    })?;
 
     let result = match template {
         Template::Native => create_native_project(path, name),
@@ -155,10 +156,20 @@ fn create_project(path: &Path, name: &str, template: Template) -> Result<(), Str
         Template::Gleam => create_gleam_project(path, name),
     };
 
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(path);
+    result.map_err(|error| roll_back_destination(path, error))
+}
+
+/// Remove the half-written project at `path` and return `error`; when the removal fails too,
+/// say so, because the leftover directory makes a retry report "destination already exists".
+fn roll_back_destination(path: &Path, error: String) -> String {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => error,
+        Err(cleanup) => format!(
+            "{error}; the partly written project could not be removed ({cleanup}), \
+             so delete {} before trying again",
+            path.display()
+        ),
     }
-    result
 }
 
 fn create_native_project(path: &Path, name: &str) -> Result<(), String> {
@@ -361,6 +372,12 @@ fn test_rs(package_name: &str) -> String {
                  std::time::Duration::from_secs(2),\n\
              )?;\n\
              assert_eq!(reply, CalculatorReply::Sum(42));\n\
+         \n\
+             let reply = calculator.call_blocking(\n\
+                 CalculatorCall::Add(i64::MAX, 1),\n\
+                 std::time::Duration::from_secs(2),\n\
+             )?;\n\
+             assert_eq!(reply, CalculatorReply::Overflow);\n\
              Ok(())\n\
          }}\n"
     )
@@ -407,6 +424,8 @@ pub enum CalculatorCall {
 pub enum CalculatorReply {
     /// The result of an addition.
     Sum(i64),
+    /// The sum does not fit in an `i64`.
+    Overflow,
 }
 
 /// A stateless typed service.
@@ -425,7 +444,10 @@ impl HandleCall<CalculatorCall> for Calculator {
         _context: &mut ServiceContext<'_>,
     ) -> TypedCallReply<CalculatorReply, Self> {
         let CalculatorCall::Add(left, right) = request;
-        TypedCallReply::Reply(CalculatorReply::Sum(left + right))
+        TypedCallReply::Reply(
+            left.checked_add(right)
+                .map_or(CalculatorReply::Overflow, CalculatorReply::Sum),
+        )
     }
 }
 "#;
@@ -512,7 +534,7 @@ fn erlang_module(app: &str) -> String {
         "-module({app}).\n\
          -export([run/0]).\n\
          \n\
-         -spec run() -> {{count, integer()}}.\n\
+         -spec run() -> {{count, integer()}} | overflow.\n\
          run() ->\n\
          \x20   {{ok, Counter}} = dreamvm_native:spawn_link(dreamvm_counter, [], counter),\n\
          \x20   gen_server:call(Counter, {{increment, 42}}).\n"
@@ -572,6 +594,7 @@ fn gleam_module() -> String {
 
 pub type CounterReply {
   Count(Int)
+  Overflow
 }
 
 type NativeModule {
@@ -654,6 +677,8 @@ enum CounterCall {
 #[derive(Clone, Decode, Encode)]
 enum CounterReply {
     Count(i64),
+    /// The count would not fit in an `i64`; the count is left as it was.
+    Overflow,
 }
 
 struct Counter(i64);
@@ -675,8 +700,11 @@ impl HandleCall<CounterCall> for Counter {
         _context: &mut ServiceContext<'_>,
     ) -> TypedCallReply<CounterReply, Self> {
         let CounterCall::Increment(by) = request;
-        self.0 += by;
-        TypedCallReply::Reply(CounterReply::Count(self.0))
+        let Some(total) = self.0.checked_add(by) else {
+            return TypedCallReply::Reply(CounterReply::Overflow);
+        };
+        self.0 = total;
+        TypedCallReply::Reply(CounterReply::Count(total))
     }
 }
 
@@ -717,6 +745,60 @@ mod tests {
         assert!(manifest.contains(".dreamvm/source/dreamvm/crates/dreamvm"));
         assert!(manifest.contains(".dreamvm/source/dreamvm/crates/dreamvm-test"));
         assert!(!manifest.contains(env!("CARGO_MANIFEST_DIR")));
+    }
+
+    #[test]
+    fn an_existing_destination_is_never_acquired_or_removed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dest = root.path().join("occupied");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), "mine").unwrap();
+        let error = create_project(&dest, "occupied", Template::Gleam)
+            .expect_err("an occupied destination is refused");
+        assert!(error.contains("destination already exists"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("keep.txt")).unwrap(),
+            "mine"
+        );
+
+        // An empty directory is occupied too: the starter owns only what it creates.
+        let empty = root.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let error = create_project(&empty, "empty", Template::Gleam)
+            .expect_err("an empty directory is refused");
+        assert!(error.contains("destination already exists"), "{error}");
+        assert!(empty.is_dir());
+    }
+
+    #[test]
+    fn a_failed_rollback_is_reported_with_the_generation_error() {
+        let root = tempfile::tempdir().expect("tempdir");
+        // `remove_dir_all` cannot remove a regular file, whoever runs the test.
+        let stuck = root.path().join("stuck");
+        std::fs::write(&stuck, "not a directory").unwrap();
+        let message = roll_back_destination(&stuck, "cannot write README.md".to_owned());
+        assert!(message.starts_with("cannot write README.md; "), "{message}");
+        assert!(message.contains("could not be removed"), "{message}");
+        let cause = std::fs::remove_dir_all(&stuck).unwrap_err().to_string();
+        assert!(message.contains(&cause), "{message} lacks {cause}");
+        assert!(message.contains(&stuck.display().to_string()), "{message}");
+
+        let removable = root.path().join("removable");
+        std::fs::create_dir(&removable).unwrap();
+        assert_eq!(roll_back_destination(&removable, "boom".to_owned()), "boom");
+        assert!(!removable.exists());
+    }
+
+    #[test]
+    fn starter_services_answer_overflow_instead_of_wrapping_or_panicking() {
+        assert!(LIB_RS.contains("checked_add"));
+        assert!(LIB_RS.contains("CalculatorReply::Overflow"));
+        assert!(test_rs("probe").contains("CalculatorCall::Add(i64::MAX, 1)"));
+        assert!(MIXED_NATIVE_RS.contains("checked_add"));
+        assert!(MIXED_NATIVE_RS.contains("CounterReply::Overflow"));
+        assert!(!MIXED_NATIVE_RS.contains("self.0 += by"));
+        assert!(gleam_module().contains("Overflow"));
+        assert!(erlang_module("probe").contains("| overflow"));
     }
 
     #[test]

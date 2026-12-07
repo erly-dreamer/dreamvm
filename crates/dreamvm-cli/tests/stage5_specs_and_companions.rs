@@ -94,6 +94,48 @@ fn check_rejects_a_path_no_selected_phase_reads() {
     }
 }
 
+/// A `[project].code_paths` entry that is not a directory is reported, not dropped from the
+/// roots the specs check reads.
+#[test]
+fn check_specs_reports_a_declared_code_path_that_is_missing() {
+    let tmp = support::tempdir("stage5-check-missing-code-path");
+    fs::create_dir_all(tmp.join("present_ebin")).unwrap();
+    fs::write(
+        tmp.join("dreamvm.toml"),
+        "[project]\nruntime = \"minimal\"\ncode_paths = [\"present_ebin\", \"absent_ebin\"]\n",
+    )
+    .unwrap();
+    let mut check = Command::new(support::dream_bin());
+    check.args(["check", "--specs"]).current_dir(&tmp);
+    let out = output_bounded(&mut check, Duration::from_secs(30));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("configured project.code_paths entry") && stderr.contains("absent_ebin"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("present_ebin"), "{stderr}");
+}
+
+/// A manifest that does not parse is reported, not replaced by default discovery.
+#[test]
+fn check_reports_a_manifest_that_does_not_parse() {
+    let tmp = support::tempdir("stage5-check-bad-manifest");
+    fs::write(
+        tmp.join("dreamvm.toml"),
+        "[project\nruntime = \"minimal\"\n",
+    )
+    .unwrap();
+    for phase in ["--only-config", "--specs", "--lint"] {
+        let mut check = Command::new(support::dream_bin());
+        check.args(["check", phase]).current_dir(&tmp);
+        let out = output_bounded(&mut check, Duration::from_secs(30));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{phase}: {stderr}");
+        assert!(stderr.contains("dreamvm.toml"), "{phase}: {stderr}");
+    }
+}
+
 #[test]
 fn check_specs_verifies_stamps_and_reports_behaviour_mismatch_on_real_beams() {
     let tmp = support::tempdir("stage5-check-specs");
