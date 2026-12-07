@@ -132,6 +132,13 @@ impl From<CoreBootError> for BootError {
                     std::io::Error::other(format!("failed to load .beam module: {load_err:?}")),
                 ))),
             )),
+            #[cfg(feature = "beam-core")]
+            CoreBootError::SupportModuleLoad { module, error } => Self::Beam(Box::new(
+                BeamBootError::runtime_service(SupportModuleLoadError { module, error }),
+            )),
+            CoreBootError::NativeChildHostAlreadyAttached => Self::Beam(Box::new(
+                BeamBootError::new(BeamBootStage::RuntimeService, err.to_string()),
+            )),
             CoreBootError::MemoryLimitExceeded {
                 used_bytes,
                 limit_bytes,
@@ -144,6 +151,32 @@ impl From<CoreBootError> for BootError {
         }
     }
 }
+
+/// An embedded support module failed to load at VM boot. It is the source of a
+/// [`BeamBootStage::RuntimeService`] error; recover it with
+/// [`BeamBootError::downcast_runtime_service_ref`].
+#[cfg(feature = "beam-core")]
+#[derive(Debug)]
+pub struct SupportModuleLoadError {
+    /// The support module's name.
+    pub module: &'static str,
+    /// The loader's failure.
+    pub error: dreamvm_core_code::beam_loader::BeamLoadError,
+}
+
+#[cfg(feature = "beam-core")]
+impl fmt::Display for SupportModuleLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "failed to load embedded support module `{}`: {:?}",
+            self.module, self.error
+        )
+    }
+}
+
+#[cfg(feature = "beam-core")]
+impl std::error::Error for SupportModuleLoadError {}
 
 /// The BEAM startup stage that failed.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -370,5 +403,41 @@ impl std::error::Error for BeamBootError {
             return Some(e.as_ref());
         }
         None
+    }
+}
+
+#[cfg(all(test, feature = "beam-core"))]
+mod tests {
+    use super::*;
+    use dreamvm_core_code::beam_loader::BeamLoadError;
+
+    #[test]
+    fn a_support_module_load_failure_keeps_its_module_and_loader_error() {
+        let BootError::Beam(beam) = BootError::from(CoreBootError::SupportModuleLoad {
+            module: "dreamvm_native",
+            error: BeamLoadError::ObsoleteAtomTable,
+        }) else {
+            panic!("a support module failure is a BEAM boot error");
+        };
+        assert_eq!(beam.stage(), BeamBootStage::RuntimeService);
+        let source = beam
+            .downcast_runtime_service_ref::<SupportModuleLoadError>()
+            .expect("the typed source survives the SDK boundary");
+        assert_eq!(source.module, "dreamvm_native");
+        assert!(matches!(source.error, BeamLoadError::ObsoleteAtomTable));
+        assert!(
+            beam.detail().contains("dreamvm_native"),
+            "{}",
+            beam.detail()
+        );
+    }
+
+    #[test]
+    fn a_second_native_child_host_is_a_runtime_service_error() {
+        let BootError::Beam(beam) = BootError::from(CoreBootError::NativeChildHostAlreadyAttached)
+        else {
+            panic!("an attach conflict is a BEAM boot error");
+        };
+        assert_eq!(beam.stage(), BeamBootStage::RuntimeService);
     }
 }

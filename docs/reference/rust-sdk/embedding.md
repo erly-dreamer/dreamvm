@@ -24,7 +24,10 @@ VM alive, and operations on a stopped VM return `VmStopped`.
   Dropping `Vm` without calling `stop` tears down immediately without waiting
   for the cooperative drain.
 - `Vm::run(config, f).await` / `Vm::run_blocking(config, f)`: scope a VM to one
-  closure and guarantee bounded `stop` on both `Ok` and `Err` returns:
+  closure and guarantee bounded `stop` on both `Ok` and `Err` returns. The
+  async `run` returns the closure's result with the stop's
+  `Result<ShutdownOutcome, ShutdownError>`, so a failed shutdown task stays
+  distinct from a `TimedOut` drain:
 
 ```rust
 use dreamvm::prelude::*;
@@ -97,7 +100,9 @@ see [Borrow a process on the caller's task](process-homes.md#borrow-a-process-on
 - `BootError::Beam(BeamBootError)`: BEAM boot failure classified by
   `BeamBootError::stage()` (`BeamBootStage`) and typed accessors such as
   `as_kernel_application_source()` (`AppKeysLoadError`) and
-  `as_application_boot_source()` (`BootExecError`):
+  `as_application_boot_source()` (`BootExecError`). An embedded support
+  module that fails to load stops the boot at `BeamBootStage::RuntimeService`;
+  `detail()` names the module and the loader's reason:
 
 ```rust
 use dreamvm::codec::OwnedTerm;
@@ -135,7 +140,11 @@ Requires `beam-core` (or default `full`).
 `<app>/ebin` subdirectories, and `start_application` / `start_applications`
 boot `kernel` and `stdlib` followed by each named application via
 `application:ensure_all_started/1` (shutting them down in reverse order during
-`Vm::stop`):
+`Vm::stop`). A library directory that does not exist adds nothing, so an
+optional library can be absent; one that exists but cannot be read makes the
+start fail with a `BootError`. When an application refuses to start, the ones
+that started before it are stopped through their own `stop/1` callbacks, as
+`Vm::stop` would stop them, before `Vm::start` returns the error:
 
 ```rust,no_run
 use std::path::Path;

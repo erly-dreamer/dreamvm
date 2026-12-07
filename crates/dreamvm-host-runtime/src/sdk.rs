@@ -33,8 +33,9 @@ use dreamvm_core_code::{
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_NORMAL, ATOM_UNDEFINED, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_TUPLE, erly_bridge::erly_pid_to_local_raw_word,
+    ATOM_NORMAL, ATOM_UNDEFINED, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderWord, RawWord,
+    SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    erly_bridge::{EXT_ID_KIND_PID, erly_pid_to_local_raw_word},
 };
 #[cfg(feature = "beam-core")]
 use dreamvm_nif::BeamException;
@@ -3796,14 +3797,18 @@ fn handled_message(heap: &RegionOwner, msg: RawWord, atom_gen_call: u32) -> Hand
                 let from = read.tuple_element_1based(bw, 2)?;
                 let client = read.tuple_element_1based(from, 1)?.raw();
                 let request = read.tuple_element_1based(bw, 3)?.raw();
-                Some([
-                    request,
-                    if client.as_pid().is_some() {
-                        client
-                    } else {
-                        undefined
-                    },
-                ])
+                // A caller on another node is a boxed external pid on this heap.
+                let is_pid = client.as_pid().is_some()
+                    || (client.tag() == TAG_BOXED
+                        && read
+                            .space_slice(client.0)
+                            .get(client.ptr_index())
+                            .is_some_and(|hdr| {
+                                let hdr = HeaderWord(hdr.0);
+                                hdr.subtag_raw() == HDR_EXTERNAL_ID
+                                    && hdr.flags() == EXT_ID_KIND_PID
+                            }));
+                Some([request, if is_pid { client } else { undefined }])
             })
         })
         .flatten()
@@ -4626,22 +4631,22 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                     && (ref_id & ALIAS_REF_FLAG) != 0
                 {
                     sent.push(SentTo::Alias(ref_id), det);
+                } else if tag_ref_id.is_none() && n.send_external_alias_reply(self_pid, &det) {
+                    // An external `[alias | Ref]` tag wins over a local caller pid.
                 } else if client_raw.as_pid().is_some() {
                     sent.push(SentTo::Process(client_raw), det);
-                } else {
-                    // A caller whose word is a boxed pid (another node's) gets
-                    // its reply routed by its decoded pid, as a raw service's
-                    // in-turn reply does; an unreachable caller drops it.
-                    if let Ok(route) = n.send_route(&ProcessDest::pid(route_client)) {
-                        let _ = n.deliver(
-                            self_pid,
-                            route,
-                            || Ok(det),
-                            |to, message| {
-                                n.send_detached(crate::core_host::homes::local_pid(to), message)
-                            },
-                        );
-                    }
+                // A caller whose word is a boxed pid (another node's) gets
+                // its reply routed by its decoded pid, as a raw service's
+                // in-turn reply does; an unreachable caller drops it.
+                } else if let Ok(route) = n.send_route(&ProcessDest::pid(route_client)) {
+                    let _ = n.deliver(
+                        self_pid,
+                        route,
+                        || Ok(det),
+                        |to, message| {
+                            n.send_detached(crate::core_host::homes::local_pid(to), message)
+                        },
+                    );
                 }
             };
         let stop_reason_opt = match stop_reason_opt {
@@ -5795,6 +5800,38 @@ fn with_serialized_sync_ctx<R>(
     (out, next_from)
 }
 
+/// Whether `msg` is the `DOWN` of a monitor in `flushed`, which a service removed
+/// while it was active; the marker is spent. OTP turns a `DOWN` signal into a
+/// message only while its monitor is in the observer's table. Only the complete
+/// `{'DOWN', Ref, process, Object, Reason}` notification spends a marker, as
+/// `ServiceMonitors::forget_down` retires a monitor only by it; an ordinary
+/// message that starts like one is delivered.
+fn drop_flushed_down(
+    flushed: &mut dreamvm_core_actor::FlushedMonitorSet,
+    heap: &RegionOwner,
+    msg: RawWord,
+) -> bool {
+    if flushed.is_empty() || msg.tag() != TAG_TUPLE {
+        return false;
+    }
+    heap.with_turn_read(msg, |read, word| {
+        if read.tuple_arity(word)? != 5 {
+            return None;
+        }
+        let tag = read.tuple_element_1based(word, 1)?;
+        if tag.raw() != RawWord::atom(dreamvm_core_word::ATOM_DOWN)
+            || read.tuple_element_1based(word, 3)?.raw()
+                != RawWord::atom(dreamvm_core_word::ATOM_PROCESS)
+        {
+            return None;
+        }
+        Some(read.tuple_element_1based(word, 2)?.raw())
+    })
+    .flatten()
+    .and_then(|reference| dreamvm_core_actor::read_local_ref_id(heap, reference))
+    .is_some_and(|id| flushed.take(id))
+}
+
 fn run_serialized_terminate<S: TypedGenServer>(
     service: S,
     reason: OwnedTerm,
@@ -5874,8 +5911,17 @@ async fn query_self_is_sensitive(
                     .await;
             }
         }
-        matches!(info, Ok((_, ref v)) if v.as_str() == "undefined")
+        !sensitivity_probe_is_clear(&info)
     }
+}
+
+/// Whether the `process_info(Self, {dictionary, Key})` answer read the probe
+/// value back, which a process that is not sensitive allows. Redacted
+/// (`undefined`) or unavailable inspection leaves the process's sensitivity
+/// unknown, so the caller treats it as sensitive.
+#[cfg(feature = "beam-core")]
+fn sensitivity_probe_is_clear<E>(info: &Result<((Atom, Atom), Atom), E>) -> bool {
+    matches!(info, Ok((_, value)) if value.as_str() == "true")
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5928,10 +5974,18 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
         .map(|p| (p, atom_exit));
 
     let mut state = SerializedState::new(initial_service, hibernation);
+    // Bounded, as the stepped home's: monitor churn of live targets cannot grow it.
+    let mut flushed_monitors = dreamvm_core_actor::FlushedMonitorSet::new_in_proc();
     let mut suspended = false;
     let mut timeout_deadline: Option<(Duration, Instant)> = None;
 
     loop {
+        // A `DOWN` still in flight for a monitor a callback removed while it
+        // was active is not delivered, as the stepped home drops it. Every
+        // turn, a timeout's included, can remove one.
+        for monitor in mon_state.monitors.take_flushed() {
+            flushed_monitors.insert(monitor);
+        }
         let wait_ev = if suspended {
             WaitEvent::Msg(
                 core_ctx
@@ -6022,6 +6076,9 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
         let mut heap = RegionOwner::with_capacity(64, 16);
         let msg = msg_det.materialize_into(&mut heap);
         mon_state.monitors.forget_down(&heap, msg);
+        if drop_flushed_down(&mut flushed_monitors, &heap, msg) {
+            continue;
+        }
 
         if msg.tag() == TAG_TUPLE
             && let Some((from, request)) =
@@ -6340,6 +6397,9 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     return core_ctx.raise_exit_detached(reason_det).await;
                 };
 
+                // The caller's decoded pid outlives the turn, so the reply to a
+                // caller whose pid word is another node's routes by it.
+                let client_pid = reply_to.client_pid.clone();
                 let (mut dispatched_opt, mut remaining_from) = {
                     let mut cx = SerializedServiceContext {
                         async_ctx: &core_ctx,
@@ -6413,7 +6473,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                                         reply_message(&mut tmp, tag_w, reply_w)
                                     }
                                 };
-                                core_ctx.send_reply_raw(tag_ref_id, client_raw, det);
+                                core_ctx.send_reply_raw(tag_ref_id, client_raw, &client_pid, det);
                             }
                         };
 
@@ -6858,18 +6918,57 @@ impl SubtreeTracker {
             .push(pid);
     }
 
-    fn remove_pid(&self, pid: RawWord) {
-        self.pids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|&p| p != pid);
-    }
-
     fn record_sub(&self, sub: SubtreeTracker) {
         self.children
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(sub);
+    }
+
+    /// Forgets a child that is gone: its pid and, for a supervisor, its subtree,
+    /// so restarts do not grow the records. A subtree that still has a live
+    /// process stays recorded, so this tracker's owner can still kill it, and
+    /// so does an instance that is itself still alive: a nested supervisor that
+    /// outlived its shutdown can restart children into its subtree.
+    fn remove_instance(&self, node: &Node, pid: RawWord, sub: Option<&SubtreeTracker>) {
+        if node.core.is_alive_raw(pid) {
+            return;
+        }
+        self.pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&p| p != pid);
+        if let Some(sub) = sub
+            && !sub.any_alive(node)
+        {
+            self.children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|child| !Arc::ptr_eq(&child.pids, &sub.pids));
+        }
+    }
+
+    /// Retires an exited child whose running entry was already detached (for
+    /// example after a timed-out shutdown wait), and prunes any recorded child
+    /// subtree that now has no live processes.
+    fn retire_exited(&self, node: &Node, exited_pid: &Pid) {
+        self.pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&p| {
+                node.core.is_alive_raw(p) || node.core.inner.raw_to_erly_pid(p) != *exited_pid
+            });
+        self.children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|child| child.any_alive(node));
+    }
+
+    /// Whether any process of this subtree is alive.
+    fn any_alive(&self, node: &Node) -> bool {
+        let mut pids = Vec::new();
+        self.collect_subtree_pids(&mut pids);
+        pids.iter().any(|&pid| node.core.is_alive_raw(pid))
     }
 
     /// Kills every process of this subtree, the deepest subtrees first, and
@@ -6899,6 +6998,30 @@ impl SubtreeTracker {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+    }
+}
+
+/// How a supervisor tree answered a stop's [`SupCommand::ShutdownTree`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeShutdown {
+    /// The supervisor replied within the deadline.
+    Replied,
+    /// The supervisor exited within the deadline without replying.
+    Gone,
+    /// The deadline passed. A supervisor kills what is left at the deadline and
+    /// replies, so a reply at the deadline is also this.
+    TimedOut,
+}
+
+/// Waits for the reply to a [`SupCommand::ShutdownTree`] until `deadline`.
+fn await_tree_shutdown(reply: &mpsc::Receiver<()>, deadline: ShutdownDeadline) -> TreeShutdown {
+    let answer = reply.recv_timeout(deadline.time_left());
+    if deadline.time_left().is_zero() || answer == Err(mpsc::RecvTimeoutError::Timeout) {
+        TreeShutdown::TimedOut
+    } else if answer.is_ok() {
+        TreeShutdown::Replied
+    } else {
+        TreeShutdown::Gone
     }
 }
 
@@ -8045,7 +8168,11 @@ fn shutdown_sup_entry_until<H: SupHost>(
     let child_pid = inst.handle.pid();
     let child_raw = inst.handle.raw_pid();
     if !node.core.is_alive_raw(child_raw) {
-        tracker.remove_pid(child_raw);
+        // A supervisor that exited first may have left its children running.
+        if let Some(ref sub) = inst.nested_tracker {
+            settle_subtree(host, node, sub, deadline);
+        }
+        tracker.remove_instance(node, child_raw, inst.nested_tracker.as_ref());
         return;
     }
 
@@ -8079,7 +8206,7 @@ fn shutdown_sup_entry_until<H: SupHost>(
     while node.core.is_alive_raw(child_raw) && Instant::now() < settle_dl {
         host.sup_sleep(Duration::from_millis(1));
     }
-    tracker.remove_pid(child_raw);
+    tracker.remove_instance(node, child_raw, inst.nested_tracker.as_ref());
 }
 
 fn wait_for_child_exit<H: SupHost>(
@@ -8099,8 +8226,14 @@ fn wait_for_child_exit<H: SupHost>(
     let deadline = Instant::now().checked_add(timeout);
     loop {
         if !node.core.is_alive_raw(target_raw) {
-            // Drain any already-queued EXIT message for `target_pid`.
-            while let Some(delivery) = host.sup_try_recv() {
+            // Drain the already-queued EXIT message for `target_pid`, a bounded
+            // part of the mailbox at a time so traffic that keeps arriving
+            // cannot hold off the restart retry. An exit left behind is
+            // ignored by the supervisor loop as one of an unknown child.
+            for _ in 0..STASH_RECEIVED_LIMIT {
+                let Some(delivery) = host.sup_try_recv() else {
+                    break;
+                };
                 stashed.extend(SupDeferred::from_delivery(delivery).filter(|d| !is_target_exit(d)));
             }
             return true;
@@ -8226,14 +8359,26 @@ fn run_supervisor<H: SupHost>(
 
     let mut restart_history: VecDeque<Instant> = VecDeque::new();
 
+    // Set after a command, so the mailbox gets a turn before the next one.
+    let mut mailbox_turn = false;
     loop {
         // 1. Drain stashed deliveries/commands FIFO before pulling new commands or
         //    blocking on the mailbox so no later event can overtake an earlier one.
+        //    Commands keep their order, and a child exit waits behind at most one
+        //    command, however many are queued.
         let next = if let Some(deferred) = stashed.pop_front() {
             deferred
+        } else if mailbox_turn && let Some(delivery) = host.sup_try_recv() {
+            mailbox_turn = false;
+            let Some(deferred) = SupDeferred::from_delivery(delivery) else {
+                continue;
+            };
+            deferred
         } else if let Ok(cmd) = inbox.commands.try_recv() {
+            mailbox_turn = true;
             SupDeferred::Command(cmd)
         } else {
+            mailbox_turn = false;
             let Some(delivery) = host.sup_recv() else {
                 return Ok(());
             };
@@ -8436,12 +8581,15 @@ fn run_supervisor<H: SupHost>(
                     return Err(SupExit::Term(reason_term));
                 }
 
-                // Find the child entry matching `exited_pid`; ignore unrelated linked processes!
+                // Find the child entry matching `exited_pid`; if its running
+                // entry was already detached (for example after a timed-out
+                // shutdown wait), retire any retained tracker record for it.
                 let Some(crashed_idx) = entries.iter().position(|e| {
                     e.running
                         .as_ref()
                         .is_some_and(|inst| inst.handle.pid() == exited_pid)
                 }) else {
+                    tracker.retire_exited(&node, &exited_pid);
                     continue;
                 };
 
@@ -8456,7 +8604,7 @@ fn run_supervisor<H: SupHost>(
                         let deadline = node.shutdown_track.stop_deadline();
                         settle_subtree(host, &node, sub, deadline);
                     }
-                    tracker.remove_pid(old_raw);
+                    tracker.remove_instance(&node, old_raw, old_inst.nested_tracker.as_ref());
                 }
 
                 let restart_policy = entries[crashed_idx].child.restart;
@@ -8587,18 +8735,33 @@ fn run_supervisor<H: SupHost>(
             }
         }
         entries[failed_idx].restarting = true;
-        // Queue the retry behind everything already received, as supervisor.erl casts
+        // Queue the retry behind what was already received, as supervisor.erl casts
         // `try_again_restart` to itself, so an earlier parent exit or call goes first.
-        while let Some(delivery) = host.sup_try_recv() {
-            stashed.extend(SupDeferred::from_delivery(delivery));
-        }
-        while let Ok(cmd) = inbox.commands.try_recv() {
-            stashed.push_back(SupDeferred::Command(cmd));
-        }
+        stash_received(host, &inbox, &mut stashed);
         stashed.push_back(SupDeferred::RetryRestart {
             id: entries[failed_idx].child.id.clone(),
         });
         host.sup_sleep(Duration::from_millis(2));
+    }
+}
+
+/// How many deliveries, and as many commands, [`stash_received`] takes in one pass.
+const STASH_RECEIVED_LIMIT: usize = 64;
+
+/// Moves the deliveries and commands the supervisor already received to
+/// `stashed`, so a restart retry queues behind them. The mailbox and the
+/// commands alternate, so a pending exit is not behind a command backlog, and
+/// the pass stops at [`STASH_RECEIVED_LIMIT`] of each, so a sender that keeps
+/// up cannot hold the retry off. The rest is taken in turn from the queues.
+fn stash_received<H: SupHost>(host: &mut H, inbox: &SupInbox, stashed: &mut SupStashed) {
+    for _ in 0..STASH_RECEIVED_LIMIT {
+        let delivery = host.sup_try_recv();
+        let command = inbox.commands.try_recv().ok();
+        if delivery.is_none() && command.is_none() {
+            break;
+        }
+        stashed.extend(delivery.and_then(SupDeferred::from_delivery));
+        stashed.extend(command.map(SupDeferred::Command));
     }
 }
 
@@ -8925,11 +9088,7 @@ impl ProcessHandle {
         if inner.stopped.load(Ordering::Acquire) {
             return Err(IntrospectionError::VmStopped);
         }
-        let raw = self.core.raw_pid();
-        if !inner.dir.is_alive(raw) {
-            return Ok(None);
-        }
-        let Some((sc, _, slot_idx)) = raw.as_pid() else {
+        let Some((sc, generation, slot_idx)) = self.core.raw_pid().as_pid() else {
             return Ok(None);
         };
         let Some(slot) = inner
@@ -8940,7 +9099,12 @@ impl ProcessHandle {
         else {
             return Ok(None);
         };
-        Ok(Some(ProcessSummary {
+        // A slot is reused once its process exits, so the counters are this
+        // process's only if the slot still holds its generation after they are read.
+        if !slot.matches_live(generation) {
+            return Ok(None);
+        }
+        let summary = ProcessSummary {
             pid: self.core.pid(),
             alive: true,
             message_queue_len: slot.msg_queue_len.load(Ordering::Acquire),
@@ -8949,7 +9113,8 @@ impl ProcessHandle {
             trap_exit: (slot.proc_flags_bits.load(Ordering::Acquire)
                 & dreamvm_core_actor::PROC_FLAG_TRAP_EXIT)
                 != 0,
-        }))
+        };
+        Ok(slot.matches_live(generation).then_some(summary))
     }
 
     /// Async twin of [`Self::summary_blocking`].
@@ -8995,11 +9160,19 @@ impl VmShutdownTrack {
             .push(pid);
     }
 
-    fn record_top_supervisor(&self, sup: SupervisorHandle) {
-        self.top_supervisors
+    /// Records `sup` for the VM's stop to shut down. Once the stop has begun it
+    /// takes the recorded supervisors under this same lock, so a supervisor
+    /// that finishes starting after that is refused and handed back.
+    fn record_top_supervisor(&self, sup: SupervisorHandle) -> Result<(), SupervisorHandle> {
+        let mut sups = self
+            .top_supervisors
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(sup);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.stop_deadline.get().is_some() {
+            return Err(sup);
+        }
+        sups.push(sup);
+        Ok(())
     }
 }
 
@@ -9800,6 +9973,10 @@ impl Node {
             None => Ok(()),
             Some(ReplyRoute::Alias(alias)) => {
                 let _ = inner.dir.send_alias_reply(RawWord::nil(), alias, message);
+                Ok(())
+            }
+            Some(ReplyRoute::ExternalAlias) => {
+                inner.send_external_alias_reply(RawWord::nil(), &message);
                 Ok(())
             }
             Some(ReplyRoute::Process(route)) => inner.deliver(
@@ -10649,8 +10826,16 @@ impl Node {
                     tracker,
                     running,
                 };
-                if parent_raw.is_none() {
-                    self.shutdown_track.record_top_supervisor(handle.clone());
+                if parent_raw.is_none()
+                    && let Err(late) = self.shutdown_track.record_top_supervisor(handle.clone())
+                {
+                    // The VM's stop already took its supervisors, so nothing
+                    // else would stop this tree.
+                    let mut pids = Vec::new();
+                    late.tracker.collect_subtree_pids(&mut pids);
+                    pids.push(late.process.raw_pid());
+                    kill_all(self, &pids);
+                    return Err(SpecError::VmStopped);
                 }
                 Ok(handle)
             }
@@ -12859,9 +13044,55 @@ pub struct LimitError {
     pub max: u64,
 }
 
+/// Adds a `VmConfig::library_dir` to `cp`: a directory of `.beam` files itself,
+/// or an OTP-style `lib` directory by each application's `ebin`. A directory
+/// that does not exist adds nothing, so an optional library can be absent; one
+/// that exists but cannot be read, or whose entries cannot, is an error.
+#[cfg(feature = "beam-core")]
+fn add_library_dir(cp: &mut CodePath, lib_dir: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(lib_dir) {
+        Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>()?,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(source),
+    };
+    if entries
+        .iter()
+        .any(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("beam"))
+    {
+        cp.add_pathz(lib_dir.to_path_buf());
+        return Ok(());
+    }
+    for entry in entries {
+        let ebin = entry.path().join("ebin");
+        if ebin.is_dir() {
+            cp.add_pathz(ebin);
+        }
+    }
+    cp.add_pathz(lib_dir.to_path_buf());
+    Ok(())
+}
+
+/// The OTP installation root for a `kernel` application's `ebin` directory, when
+/// it sits in the conventional `<root>/lib/kernel-<vsn>/ebin` layout.
+#[cfg(feature = "beam-core")]
+fn otp_root_of_kernel_ebin(ebin: &Path) -> Option<std::path::PathBuf> {
+    fn named(path: &Path) -> Option<&str> {
+        path.file_name().and_then(|name| name.to_str())
+    }
+    let application = ebin.parent()?;
+    let lib = application.parent()?;
+    (named(ebin) == Some("ebin")
+        && named(application).is_some_and(|name| name == "kernel" || name.starts_with("kernel-"))
+        && named(lib) == Some("lib"))
+    .then(|| lib.parent().map(Path::to_path_buf))
+    .flatten()
+}
+
 /// The flags `erlexec` puts before the user's: `-root`, `-bindir`, and
 /// `-progname`, then `-home` when `HOME` is set. `root` is the installation
-/// whose `lib` holds `kernel`; OTP's code server reads it at startup. `bindir`
+/// whose `lib` holds `kernel`, found from a `kernel.app` in the conventional
+/// `<root>/lib/kernel-<vsn>/ebin` layout; with `kernel` anywhere else the three
+/// flags are left out. OTP's code server reads `root` at startup. `bindir`
 /// is [`dreamvm_core_code::otp_bindir`], where kernel finds `inet_gethost`.
 #[cfg(feature = "beam-core")]
 fn erlexec_flags(
@@ -12873,7 +13104,7 @@ fn erlexec_flags(
         // <root>/lib/kernel-<vsn>/ebin/kernel.app
         let kernel_app = dir.join("kernel.app");
         (kernel_app.is_file() || code_path.embedded_read_file(&kernel_app).is_some())
-            .then(|| dir.ancestors().nth(3).map(Path::to_path_buf))
+            .then(|| otp_root_of_kernel_ebin(dir))
             .flatten()
     });
     if let Some(root) = root {
@@ -13052,10 +13283,20 @@ fn boot_applications(
         }
     }
 
-    let script = crate::raw_gen_server::owned_term(&node.core.inner, &list(script));
     let failed = |source: crate::boot_error::BootExecError| {
         beam_error(BeamBootError::application_boot(source))
     };
+    let inner = &node.core.inner;
+    let script = crate::raw_gen_server::term_to_slab(inner, &list(script))
+        .map_err(|e| failed(crate::boot_error::BootExecError::Script(Box::new(e))))?;
+    let script = OwnedTerm::from_vm_slab(
+        script,
+        Arc::clone(&inner.atoms),
+        Some(Arc::clone(&inner.resources)),
+        Some(Arc::clone(&inner.nodes)),
+        inner.node_atom.clone(),
+        inner.creation(),
+    );
     // init runs the script, so the kernel processes it starts are init's.
     let result: OwnedTerm = node
         .eval_blocking(
@@ -13243,25 +13484,15 @@ impl Vm {
                 cp.add_embedded_archive(archive);
             }
             for lib_dir in &config.library_dirs {
-                if lib_dir.join("erlang.beam").is_file()
-                    || std::fs::read_dir(lib_dir).is_ok_and(|mut d| {
-                        d.any(|entry| {
-                            entry.is_ok_and(|e| {
-                                e.path().extension().and_then(|s| s.to_str()) == Some("beam")
-                            })
-                        })
-                    })
-                {
-                    cp.add_pathz(lib_dir.clone());
-                } else if let Ok(entries) = std::fs::read_dir(lib_dir) {
-                    for entry in entries.flatten() {
-                        let ebin = entry.path().join("ebin");
-                        if ebin.is_dir() {
-                            cp.add_pathz(ebin);
-                        }
-                    }
-                    cp.add_pathz(lib_dir.clone());
-                }
+                add_library_dir(&mut cp, lib_dir).map_err(|source| {
+                    BootError::Beam(Box::new(BeamBootError::new(
+                        BeamBootStage::ApplicationBoot,
+                        format!(
+                            "cannot read the library directory `{}`: {source}",
+                            lib_dir.display()
+                        ),
+                    )))
+                })?;
             }
             // An Elixir VM finds the public `DreamVM` modules whichever Elixir it runs.
             if matches!(cp.resolve_module_name_cow("elixir"), Ok(Some(_))) {
@@ -13318,8 +13549,14 @@ impl Vm {
         // The applications booted below may start Rust children through
         // `dreamvm_native:spawn_link/2,3`.
         #[cfg(feature = "beam-core")]
-        let native_children = runs_beam
-            .then(|| crate::native_children::NativeChildHost::register(node.clone(), None));
+        let native_children = if runs_beam {
+            Some(crate::native_children::NativeChildHost::register(
+                node.clone(),
+                None,
+            )?)
+        } else {
+            None
+        };
         #[cfg(feature = "beam-core")]
         let host_init = if runs_beam {
             Some(
@@ -13339,14 +13576,24 @@ impl Vm {
                 .collect();
             match application_code_path {
                 Some(code_path) if !applications.is_empty() => {
-                    node.core.inner.run_with_memory_quota(|| {
+                    let booted = node.core.inner.run_with_memory_quota(|| {
                         boot_applications(
                             &node,
                             &code_path,
                             &applications,
                             config.logger_level.as_deref(),
                         )
-                    })?;
+                    });
+                    if let Err(refusal) = booted {
+                        // The applications that started before the refusal stop as
+                        // a graceful stop stops them, before the core retires.
+                        node.core
+                            .inner
+                            .shutdown_host_init(ShutdownDeadline::from_timeout(Some(
+                                drain_timeout,
+                            )));
+                        return Err(refusal);
+                    }
                     true
                 }
                 _ => false,
@@ -13435,20 +13682,26 @@ impl Vm {
 
     /// Starts an embedded [`Vm`] from `config`, executes `body(node)` asynchronously,
     /// and guarantees bounded graceful [`Self::stop`] on both `Ok` and early `?` `Err`
-    /// returns, surfacing `(R, ShutdownOutcome)`.
+    /// returns, surfacing the body's result and the stop's result.
+    ///
+    /// The body's result is returned even when the stop's background task
+    /// fails; that failure is the second element's [`ShutdownError`], distinct
+    /// from [`ShutdownOutcome::TimedOut`], which reports an expired drain.
     ///
     /// # Errors
     ///
     /// Returns [`BootError`] if VM startup fails.
-    pub async fn run<F, R>(config: VmConfig, body: F) -> Result<(R, ShutdownOutcome), BootError>
+    pub async fn run<F, R>(
+        config: VmConfig,
+        body: F,
+    ) -> Result<(R, Result<ShutdownOutcome, ShutdownError>), BootError>
     where
         F: AsyncFnOnce(Node) -> R,
     {
         let vm = Self::start(config).await?;
         let node = vm.node().clone();
         let out = body(node).await;
-        let shutdown = vm.stop().await.unwrap_or(ShutdownOutcome::TimedOut);
-        Ok((out, shutdown))
+        Ok((out, vm.stop().await))
     }
 
     /// Blocking twin of [`Self::run`]: starts an embedded [`Vm`], executes `body(node)`,
@@ -13545,12 +13798,16 @@ impl Vm {
                     .is_ok()
                 {
                     let _ = sup.process.send_blocking(());
-                    let replied = rx.recv_timeout(deadline.time_left()).is_ok();
-                    // At the deadline the supervisor kills what is left and replies.
-                    if !replied || deadline.time_left().is_zero() {
+                    let answer = await_tree_shutdown(&rx, deadline);
+                    if answer == TreeShutdown::TimedOut {
                         sup_timed_out = true;
                         kill_tree(&sup, &mut killed);
                     } else {
+                        if answer == TreeShutdown::Gone {
+                            // The supervisor exited within the deadline without
+                            // replying; sweep what its tree left.
+                            kill_tree(&sup, &mut killed);
+                        }
                         let settle =
                             Instant::now() + deadline.time_left().min(Duration::from_millis(100));
                         while sup.process.is_alive() && Instant::now() < settle {
@@ -14508,5 +14765,520 @@ mod call_deadline_tests {
         let result = &outcomes[0].result;
         assert!(matches!(result, Err(CallError::Timeout)), "{result:?}");
         let _ = vm.stop_blocking();
+    }
+}
+
+#[cfg(test)]
+mod supervisor_shutdown_tests {
+    use super::*;
+
+    /// A child that traps exits and never exits by itself.
+    fn stubborn_child(id: &str) -> Child {
+        Child::process(Atom::known(id), || {
+            ProcessSpec::async_task(|mut ctx| async move {
+                ctx.ready();
+                while ctx.recv::<OwnedTerm>().await.is_some() {}
+                Ok(())
+            })
+            .trap_exit(true)
+        })
+        .shutdown(Shutdown::Infinity)
+    }
+
+    /// A child that stops when its supervisor asks it to.
+    fn obedient_child(id: &str) -> Child {
+        Child::process(Atom::known(id), || {
+            ProcessSpec::async_task(|mut ctx| async move {
+                ctx.ready();
+                while ctx.recv::<OwnedTerm>().await.is_some() {}
+                Ok(())
+            })
+        })
+    }
+
+    fn native_vm() -> Vm {
+        Vm::start_blocking(VmConfig::new().native_only().schedulers(1)).expect("VM boots")
+    }
+
+    /// A supervisor that finishes starting after the VM's stop took its
+    /// supervisors is refused and its tree stopped, rather than recorded where
+    /// nothing would stop it.
+    #[test]
+    fn supervisor_started_after_the_stop_took_its_supervisors_is_refused() {
+        let vm = native_vm();
+        let node = vm.node();
+        node.shutdown_track
+            .stop_deadline
+            .set(ShutdownDeadline::Unbounded)
+            .expect("not stopping yet");
+        let live_before = node.core.inner.dir.process_count();
+
+        let late =
+            node.spawn_supervisor_blocking(SupervisorSpec::new().child(stubborn_child("leaf")));
+
+        assert!(matches!(late, Err(SpecError::VmStopped)));
+        assert!(
+            node.shutdown_track
+                .top_supervisors
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "the drained tracker takes no supervisor"
+        );
+        let settle = Instant::now() + Duration::from_secs(5);
+        while node.core.inner.dir.process_count() > live_before && Instant::now() < settle {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(node.core.inner.dir.process_count(), live_before);
+    }
+
+    /// Restarting a nested supervisor replaces its tracker rather than adding to it.
+    #[test]
+    fn nested_supervisor_restarts_leave_one_tracker() {
+        let vm = native_vm();
+        let node = vm.node();
+        let nested = Child::supervisor(
+            Atom::known("nested"),
+            SupervisorSpec::new().child(obedient_child("leaf")),
+        );
+        let top = node
+            .spawn_supervisor_blocking(SupervisorSpec::new().child(nested))
+            .expect("starts");
+        let nested_trackers = || top.tracker.children.lock().unwrap().len();
+        assert_eq!(nested_trackers(), 1);
+        for _ in 0..3 {
+            top.terminate_child_blocking(Atom::known("nested"))
+                .expect("terminates");
+            assert_eq!(
+                nested_trackers(),
+                0,
+                "a stopped nested supervisor is forgotten"
+            );
+            top.restart_child_blocking(Atom::known("nested"))
+                .expect("restarts");
+            assert_eq!(nested_trackers(), 1);
+        }
+    }
+
+    /// A process that traps exits and never exits by itself.
+    fn spawn_stubborn(node: &Node) -> ProcessHandle {
+        node.spawn_process_blocking(
+            ProcessSpec::async_task(|mut ctx| async move {
+                ctx.ready();
+                while ctx.recv::<OwnedTerm>().await.is_some() {}
+                Ok(())
+            })
+            .trap_exit(true),
+        )
+        .expect("spawns")
+    }
+
+    /// A nested supervisor that exited before its parent shut its entry down may
+    /// have left children running: they are killed, not forgotten with the
+    /// record of their supervisor.
+    #[test]
+    fn shutting_down_an_exited_nested_supervisor_kills_its_leftover_children() {
+        let vm = native_vm();
+        let node = vm.node().clone();
+        let gone = node
+            .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+                ctx.ready();
+                Ok(())
+            }))
+            .expect("spawns");
+        gone.wait_timeout_blocking(Duration::from_secs(5))
+            .expect("exits");
+        let leftover = spawn_stubborn(&node);
+        let leftover_raw = leftover.raw_pid();
+        assert!(node.core.is_alive_raw(leftover_raw));
+
+        let nested = SubtreeTracker::new();
+        nested.record_pid(leftover_raw);
+        let tracker = SubtreeTracker::new();
+        tracker.record_pid(gone.raw_pid());
+        tracker.record_sub(nested.clone());
+        let mut entry = SupEntry {
+            child: obedient_child("nested"),
+            running: Some(StartedChildInstance {
+                handle: gone,
+                nested_tracker: Some(nested),
+            }),
+            restarting: false,
+        };
+        shutdown_sup_entry_until(
+            &mut ScriptedHost(VecDeque::new()),
+            &node,
+            &tracker,
+            &mut entry,
+            &mut SupStashed::new(),
+            ShutdownDeadline::Unbounded,
+        );
+
+        assert!(!node.core.is_alive_raw(leftover_raw), "the child is killed");
+        assert!(tracker.children.lock().unwrap().is_empty());
+    }
+
+    /// A nested subtree with a process still alive stays recorded under its
+    /// parent, which can still kill it; once nothing lives it is forgotten.
+    #[test]
+    fn a_nested_subtree_stays_recorded_while_any_process_of_it_lives() {
+        let vm = native_vm();
+        let node = vm.node().clone();
+        let straggler = spawn_stubborn(&node);
+        let nested = SubtreeTracker::new();
+        nested.record_pid(straggler.raw_pid());
+        let tracker = SubtreeTracker::new();
+        let dead_supervisor = RawWord::local_pid(0, 99, 0);
+        tracker.record_pid(dead_supervisor);
+        tracker.record_sub(nested.clone());
+
+        tracker.remove_instance(&node, dead_supervisor, Some(&nested));
+        assert!(tracker.pids.lock().unwrap().is_empty());
+        assert_eq!(tracker.children.lock().unwrap().len(), 1, "a live record");
+        let mut reachable = Vec::new();
+        tracker.collect_subtree_pids(&mut reachable);
+        assert_eq!(reachable, [straggler.raw_pid()]);
+
+        nested.brutal_kill_all(&node);
+        wait_for_exits(&node, &[straggler.raw_pid()], ShutdownDeadline::Unbounded);
+        tracker.remove_instance(&node, dead_supervisor, Some(&nested));
+        assert!(tracker.children.lock().unwrap().is_empty());
+    }
+
+    /// A nested supervisor that is still alive keeps its own pid and subtree
+    /// recorded, so its parent can still kill it.
+    #[test]
+    fn a_live_nested_supervisor_stays_recorded() {
+        let vm = native_vm();
+        let node = vm.node().clone();
+        let live_supervisor = spawn_stubborn(&node);
+        let nested = SubtreeTracker::new();
+        let tracker = SubtreeTracker::new();
+        tracker.record_pid(live_supervisor.raw_pid());
+        tracker.record_sub(nested.clone());
+
+        tracker.remove_instance(&node, live_supervisor.raw_pid(), Some(&nested));
+        assert_eq!(*tracker.pids.lock().unwrap(), [live_supervisor.raw_pid()]);
+        assert_eq!(tracker.children.lock().unwrap().len(), 1);
+        assert_eq!(tracker.brutal_kill_all(&node), [live_supervisor.raw_pid()]);
+
+        wait_for_exits(
+            &node,
+            &[live_supervisor.raw_pid()],
+            ShutdownDeadline::Unbounded,
+        );
+        // When the delayed EXIT arrives after entry.running was already taken,
+        // the supervisor loop retires the retained record via `retire_exited`.
+        tracker.retire_exited(&node, &live_supervisor.pid());
+        assert!(tracker.pids.lock().unwrap().is_empty());
+        assert!(tracker.children.lock().unwrap().is_empty());
+    }
+
+    /// Once the child is gone, draining the supervisor's mailbox of what is
+    /// already queued takes a bounded part of it, so a sender that keeps up
+    /// cannot hold off a failed restart's retry.
+    #[test]
+    fn waiting_for_a_dead_child_drains_a_bounded_part_of_the_mailbox() {
+        let vm = native_vm();
+        let node = vm.node().clone();
+        let other = node.core.inner.raw_to_erly_pid(RawWord::local_pid(0, 9, 0));
+        let backlog = STASH_RECEIVED_LIMIT * 4;
+        let mut host = ScriptedHost(
+            (0..backlog)
+                .map(|_| Delivery::Exit {
+                    pid: other.clone(),
+                    reason_atom: Some("shutdown".to_owned()),
+                    reason: OwnedTerm::from_atom(Atom::known("shutdown")),
+                })
+                .collect(),
+        );
+        let dead_raw = RawWord::local_pid(0, 99, 0);
+        let dead = node.core.inner.raw_to_erly_pid(dead_raw);
+        let mut stashed = SupStashed::new();
+
+        assert!(wait_for_child_exit(
+            &mut host,
+            &node,
+            &dead,
+            dead_raw,
+            Duration::from_secs(1),
+            &mut stashed
+        ));
+        assert_eq!(stashed.len(), STASH_RECEIVED_LIMIT);
+        assert_eq!(host.0.len(), backlog - STASH_RECEIVED_LIMIT);
+    }
+
+    #[test]
+    fn a_supervisor_that_exits_without_replying_is_not_a_timed_out_tree() {
+        let deadline = ShutdownDeadline::from_timeout(Some(Duration::from_secs(30)));
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(()).unwrap();
+        assert_eq!(await_tree_shutdown(&rx, deadline), TreeShutdown::Replied);
+
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        drop(tx);
+        assert_eq!(await_tree_shutdown(&rx, deadline), TreeShutdown::Gone);
+
+        let (_tx, rx) = mpsc::sync_channel::<()>(1);
+        let short = ShutdownDeadline::from_timeout(Some(Duration::from_millis(20)));
+        assert_eq!(await_tree_shutdown(&rx, short), TreeShutdown::TimedOut);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(()).unwrap();
+        let expired = ShutdownDeadline::from_timeout(Some(Duration::ZERO));
+        assert_eq!(
+            await_tree_shutdown(&rx, expired),
+            TreeShutdown::TimedOut,
+            "a reply at the deadline is the supervisor killing what was left"
+        );
+    }
+
+    /// Plays a fixed mailbox to a supervisor loop.
+    struct ScriptedHost(VecDeque<Delivery<OwnedTerm>>);
+
+    impl SupHost for ScriptedHost {
+        fn sup_raw_pid(&self) -> RawWord {
+            RawWord::local_pid(0, 1, 0)
+        }
+        fn sup_sleep(&mut self, duration: Duration) {
+            std::thread::sleep(duration);
+        }
+        fn sup_try_recv(&mut self) -> Option<Delivery<OwnedTerm>> {
+            self.0.pop_front()
+        }
+        fn sup_recv_timeout(
+            &mut self,
+            _timeout: Duration,
+        ) -> Result<Delivery<OwnedTerm>, RecvTimeout> {
+            self.0.pop_front().ok_or(RecvTimeout)
+        }
+        fn sup_recv(&mut self) -> Option<Delivery<OwnedTerm>> {
+            self.0.pop_front()
+        }
+        fn with_ready_wait<R>(
+            &mut self,
+            _node: &Node,
+            _stashed: &mut SupStashed,
+            f: impl FnOnce(&mut ReadyWait<'_, '_>) -> R,
+        ) -> R {
+            f(&mut ReadyWait::Thread)
+        }
+    }
+
+    /// A restart retry queues behind what the supervisor already received, but
+    /// a backlog of commands is taken a bounded part at a time, with the
+    /// mailbox's exit among the first.
+    #[test]
+    fn a_restart_retry_takes_a_bounded_share_of_a_command_backlog() {
+        let vm = native_vm();
+        let node = vm.node().clone();
+        let parent = node.core.inner.raw_to_erly_pid(RawWord::local_pid(0, 9, 0));
+        let exit = Delivery::Exit {
+            pid: parent,
+            reason_atom: Some("shutdown".to_owned()),
+            reason: OwnedTerm::from_atom(Atom::known("shutdown")),
+        };
+        let mut host = ScriptedHost(VecDeque::from([exit]));
+        let (cmd_tx, commands) = mpsc::channel();
+        let backlog = STASH_RECEIVED_LIMIT * 4;
+        for _ in 0..backlog {
+            let (reply, _answered) = crate::oneshot::channel();
+            cmd_tx
+                .send(SupCommand::WhichChildren { reply })
+                .expect("queued");
+        }
+        let inbox = SupInbox {
+            commands,
+            running: Arc::new(AtomicBool::new(true)),
+        };
+        let mut stashed = SupStashed::new();
+
+        stash_received(&mut host, &inbox, &mut stashed);
+
+        assert!(
+            matches!(stashed[0], SupDeferred::Exit { .. }),
+            "the mailbox's exit is first, not behind the commands"
+        );
+        let stashed_commands = stashed
+            .iter()
+            .filter(|d| matches!(d, SupDeferred::Command(_)))
+            .count();
+        assert_eq!(stashed_commands, STASH_RECEIVED_LIMIT);
+        assert_eq!(
+            inbox.commands.try_iter().count(),
+            backlog - STASH_RECEIVED_LIMIT,
+            "the rest wait their turn in the queue"
+        );
+    }
+
+    /// A queue of commands does not hold off the supervisor's mailbox: its
+    /// parent's exit is handled after one command, not after all fifty.
+    #[test]
+    fn queued_commands_do_not_starve_the_supervisor_mailbox() {
+        let vm = native_vm();
+        let node = vm.node().clone();
+        let parent = RawWord::local_pid(0, 9, 0);
+        let exit = Delivery::Exit {
+            pid: node.core.inner.raw_to_erly_pid(parent),
+            reason_atom: Some("shutdown".to_owned()),
+            reason: OwnedTerm::from_atom(Atom::known("shutdown")),
+        };
+        let mut host = ScriptedHost(VecDeque::from([exit]));
+        let (cmd_tx, commands) = mpsc::channel();
+        let replies: Vec<_> = (0..50)
+            .map(|_| {
+                let (reply, answered) = crate::oneshot::channel();
+                cmd_tx
+                    .send(SupCommand::WhichChildren { reply })
+                    .expect("queued");
+                answered
+            })
+            .collect();
+        let inbox = SupInbox {
+            commands,
+            running: Arc::new(AtomicBool::new(true)),
+        };
+        let (startup_tx, _startup_rx) = ReadySender::channel(None);
+
+        let _ = run_supervisor(
+            &mut host,
+            node,
+            Some(parent),
+            SupervisorSpec::new(),
+            SubtreeTracker::new(),
+            inbox,
+            startup_tx,
+        );
+
+        let answered = replies
+            .into_iter()
+            .map(crate::oneshot::OneshotReceiver::blocking_recv)
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!(answered, 1, "the exit is handled after the first command");
+    }
+}
+
+#[cfg(test)]
+mod boot_discovery_tests {
+    use super::*;
+
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn a_failed_sensitivity_probe_is_not_clear() {
+        let key = Atom::known("$dreamvm_sensitive_probe");
+        let read_back: Result<_, ()> = Ok((
+            (Atom::known("dictionary"), key.clone()),
+            Atom::known("true"),
+        ));
+        assert!(sensitivity_probe_is_clear(&read_back));
+        let redacted: Result<_, ()> =
+            Ok(((Atom::known("dictionary"), key), Atom::known("undefined")));
+        assert!(!sensitivity_probe_is_clear(&redacted));
+        assert!(!sensitivity_probe_is_clear::<()>(&Err(())));
+    }
+
+    #[cfg(feature = "beam-core")]
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dreamvm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn library_dirs_add_ebins_or_flat_beams_and_report_unreadable_roots() {
+        let root = scratch("library-dirs");
+        let lib = root.join("lib");
+        std::fs::create_dir_all(lib.join("app_a-1/ebin")).unwrap();
+        std::fs::create_dir_all(lib.join("app_b-1")).unwrap();
+        let flat = root.join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join("m.beam"), b"").unwrap();
+
+        let mut cp = CodePath::new();
+        add_library_dir(&mut cp, &lib).unwrap();
+        assert_eq!(cp.get_path(), [lib.join("app_a-1/ebin"), lib.clone()]);
+
+        let mut cp = CodePath::new();
+        add_library_dir(&mut cp, &flat).unwrap();
+        assert_eq!(cp.get_path(), [flat]);
+
+        let mut cp = CodePath::new();
+        add_library_dir(&mut cp, &root.join("absent")).unwrap();
+        assert!(cp.get_path().is_empty(), "an absent directory is optional");
+
+        let file = root.join("not_a_dir");
+        std::fs::write(&file, b"").unwrap();
+        let err = add_library_dir(&mut cp, &file).expect_err("a file cannot be listed");
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn otp_root_needs_the_conventional_kernel_layout() {
+        let root = |path: &str| otp_root_of_kernel_ebin(Path::new(path));
+        assert_eq!(
+            root("/otp/lib/kernel-10.0/ebin"),
+            Some(std::path::PathBuf::from("/otp"))
+        );
+        assert_eq!(
+            root("/a/b/c/ebin"),
+            None,
+            "three ancestors are not a layout"
+        );
+        assert_eq!(root("/otp/lib/stdlib-6.0/ebin"), None);
+        assert_eq!(root("/otp/lib/kernel_backup/ebin"), None);
+        assert_eq!(
+            root("/otp/lib/kernel/ebin"),
+            Some(std::path::PathBuf::from("/otp")),
+            "an unversioned kernel directory is the kernel application"
+        );
+        assert_eq!(root("/otp/lib/kernel-10.0/beams"), None);
+        assert_eq!(root("/otp/libs/kernel-10.0/ebin"), None);
+    }
+
+    #[test]
+    fn a_stopped_services_remote_client_is_reported() {
+        let nodes = dreamvm_core_word::NodeIdentityTable::new();
+        let remote = Pid::new(Atom::known("other@host"), 5, 0, 3);
+        let words = dreamvm_core_word::erly_bridge::erly_pid_to_external_words(&nodes, &remote);
+        let mut heap = RegionOwner::with_capacity(32, 8);
+        heap.reserve_young(2);
+        let at = heap.young_top;
+        heap.young[at] = words[0];
+        heap.young[at + 1] = words[1];
+        heap.young_top = at + 2;
+        let client = RawWord::direct(TAG_BOXED, SPACE_YOUNG, at);
+        let tag = RawWord::atom(ATOM_NORMAL);
+        let from = alloc_tuple_on_owner(&mut heap, &[client, tag]);
+        let gen_call = 77;
+        let request = RawWord::atom(ATOM_UNDEFINED);
+        let msg = alloc_tuple_on_owner(&mut heap, &[RawWord::atom(gen_call), from, request]);
+
+        let Handled::Words([handled_request, handled_client]) =
+            handled_message(&heap, msg, gen_call)
+        else {
+            panic!("a turn's words");
+        };
+        assert_eq!(handled_request, request);
+        assert_eq!(
+            handled_client, client,
+            "the remote caller is not `undefined`"
+        );
+
+        // A boxed word that is not a pid is not a client.
+        let not_pid = RawWord::direct(TAG_BOXED, SPACE_YOUNG, at);
+        heap.young[at] = RawWord::local_ref_header();
+        heap.young[at + 1] = RawWord(1);
+        let from = alloc_tuple_on_owner(&mut heap, &[not_pid, tag]);
+        let msg = alloc_tuple_on_owner(&mut heap, &[RawWord::atom(gen_call), from, request]);
+        let Handled::Words([_, handled_client]) = handled_message(&heap, msg, gen_call) else {
+            panic!("a turn's words");
+        };
+        assert_eq!(handled_client, RawWord::atom(ATOM_UNDEFINED));
     }
 }

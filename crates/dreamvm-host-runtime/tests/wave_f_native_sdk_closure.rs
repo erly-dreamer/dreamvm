@@ -732,7 +732,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
     .await
     .expect("Vm::run boots");
     assert_eq!(early_res, Err("early_abort"));
-    assert_eq!(early_stop, ShutdownOutcome::Drained);
+    assert_eq!(early_stop.unwrap(), ShutdownOutcome::Drained);
 
     // Also verify `dreamvm_host_runtime::core_vm::VmIsolate::run` drains cleanly on both `Ok` and `Err`:
     let (core_ok, core_stop) = dreamvm_host_runtime::core_vm::VmIsolate::run(
@@ -915,7 +915,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
     .expect("Vm::run boots");
 
     assert_eq!(body_res, Ok(77));
-    assert_eq!(stop_res, ShutdownOutcome::Drained);
+    assert_eq!(stop_res.unwrap(), ShutdownOutcome::Drained);
 }
 
 // ============================================================================

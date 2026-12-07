@@ -235,11 +235,20 @@ fn host_key(atoms: &AtomTable) -> usize {
 impl NativeChildHost {
     /// Makes `node` the target of `dreamvm_native:spawn_link/2,3` calls on its VM.
     ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBootError::NativeChildHostAlreadyAttached`] when a live
+    /// host already serves this VM: a VM has one host, and replacing it would
+    /// strand the first owner's registration.
+    ///
     /// # Panics
     ///
     /// Panics when a linked registration claims one of `vm_children`'s types:
     /// which child BEAM code starts under that atom would otherwise be ambiguous.
-    pub(crate) fn register(node: Node, vm_children: Option<VmNativeChildren>) -> Arc<Self> {
+    pub(crate) fn register(
+        node: Node,
+        vm_children: Option<VmNativeChildren>,
+    ) -> Result<Arc<Self>, CoreBootError> {
         if let Some(vm_children) = vm_children {
             for name in vm_children.types {
                 assert!(
@@ -255,11 +264,13 @@ impl NativeChildHost {
             vm_children,
             pending_starts: AtomicUsize::new(0),
         });
-        HOSTS
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, Arc::downgrade(&host));
-        host
+        let mut hosts = HOSTS.write().unwrap_or_else(PoisonError::into_inner);
+        if hosts.get(&key).is_some_and(|live| live.strong_count() > 0) {
+            return Err(CoreBootError::NativeChildHostAlreadyAttached);
+        }
+        hosts.insert(key, Arc::downgrade(&host));
+        drop(hosts);
+        Ok(host)
     }
 
     pub(crate) fn for_vm(atoms: &AtomTable) -> Option<Arc<Self>> {
@@ -316,7 +327,13 @@ impl NativeChildAttachment {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBootError::InvalidNodeName`] if `vm.node_name` is not a valid node name.
+    /// Returns [`CoreBootError::InvalidNodeName`] if `vm.node_name` is not a valid node name,
+    /// or [`CoreBootError::NativeChildHostAlreadyAttached`] when another
+    /// attachment still serves the same VM.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a linked registration claims one of `vm_children`'s types.
     pub fn attach(vm: AttachedVm, vm_children: VmNativeChildren) -> Result<Self, CoreBootError> {
         let attached = CoreVm::attach(vm)?;
         let config = CoreVmConfig::new();
@@ -326,7 +343,7 @@ impl NativeChildAttachment {
             config.drain_timeout_limit(),
         );
         Ok(Self {
-            host: NativeChildHost::register(node, Some(vm_children)),
+            host: NativeChildHost::register(node, Some(vm_children))?,
             _vm: attached,
         })
     }
@@ -774,4 +791,64 @@ pub(crate) fn native_child_bif_link_anchor() -> usize {
         total += crate::grain_beam::link_anchor();
     }
     total
+}
+
+#[cfg(all(test, feature = "beam-core"))]
+mod tests {
+    use super::*;
+
+    fn no_children(
+        _: &str,
+        _: &Arc<AtomTable>,
+        _: &Arc<PidSlotDirectory>,
+    ) -> Option<Box<dyn ServiceHomeObj>> {
+        None
+    }
+
+    fn attach_to(owner: &CoreVm) -> Result<NativeChildAttachment, CoreBootError> {
+        let inner = &owner.node().inner;
+        NativeChildAttachment::attach(
+            AttachedVm {
+                node_name: inner.node_atom.as_str().to_owned(),
+                creation: inner.creation(),
+                dir: Arc::clone(&inner.dir),
+                atoms: Arc::clone(&inner.atoms),
+                nodes: Arc::clone(&inner.nodes),
+                resources: (*inner.resources).clone(),
+                code_server_view: None,
+            },
+            VmNativeChildren {
+                types: &[],
+                start: no_children,
+            },
+        )
+    }
+
+    /// A VM has one native child host: a second attachment is refused with a
+    /// typed error rather than replacing the first, which would leave the first
+    /// owner's VM without the registration it still holds.
+    #[test]
+    fn second_attachment_leaves_the_live_host_registered() {
+        let owner = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let first = attach_to(&owner).unwrap();
+        let atoms = Arc::clone(&owner.node().inner.atoms);
+
+        assert!(
+            matches!(
+                attach_to(&owner),
+                Err(CoreBootError::NativeChildHostAlreadyAttached)
+            ),
+            "a live host must not be replaced"
+        );
+
+        let served = NativeChildHost::for_vm(&atoms).expect("the first host stays registered");
+        assert!(Arc::ptr_eq(&served, &first.host));
+        drop(served);
+        drop(first);
+        assert!(
+            NativeChildHost::for_vm(&atoms).is_none(),
+            "dropping the attachment retires its registration"
+        );
+        let _ = owner.stop();
+    }
 }

@@ -88,3 +88,61 @@ fn a_refused_start_is_a_typed_boot_error_with_the_otp_reason() {
         "the descriptor supplies no application argument, got {start_args:?}"
     );
 }
+
+/// An application that started before another one refused is stopped through
+/// its own `stop/1` callback, as a graceful stop would, rather than dropped.
+#[test]
+fn a_refused_start_stops_the_applications_that_started_before_it() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let work = tempfile::tempdir().expect("tempdir");
+    let ebin = work.path().join("lib/boot_stop_probe_app-1/ebin");
+    std::fs::create_dir_all(&ebin).expect("ebin");
+    let marker = work.path().join("stopped");
+    std::fs::write(
+        ebin.join("boot_stop_probe_app.erl"),
+        "-module(boot_stop_probe_app).\n\
+         -behaviour(application).\n\
+         -export([start/2, stop/1]).\n\
+         start(_Type, _Args) -> {ok, spawn_link(fun() -> receive never -> ok end end)}.\n\
+         stop(_State) ->\n\
+             {ok, Marker} = application:get_env(boot_stop_probe_app, marker),\n\
+             ok = file:write_file(Marker, <<\"stopped\">>).\n",
+    )
+    .expect("source");
+    std::fs::write(
+        ebin.join("boot_stop_probe_app.app"),
+        format!(
+            "{{application, boot_stop_probe_app,\n \
+             [{{description, \"Records its own stop\"}},\n  {{vsn, \"1\"}},\n  \
+             {{modules, [boot_stop_probe_app]}},\n  {{registered, []}},\n  \
+             {{applications, [kernel, stdlib]}},\n  \
+             {{env, [{{marker, {marker:?}}}]}},\n  \
+             {{mod, {{boot_stop_probe_app, []}}}}]}}.\n"
+        ),
+    )
+    .expect("app file");
+    let compiled = std::process::Command::new(otp.executable("erlc").expect("erlc"))
+        .arg("-o")
+        .arg(&ebin)
+        .arg(ebin.join("boot_stop_probe_app.erl"))
+        .status()
+        .expect("erlc");
+    assert!(compiled.success(), "erlc compiles the probe application");
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let error = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp_lib())
+            .library_dir(work.path().join("lib"))
+            .library_dir(fixtures)
+            .start_application("boot_stop_probe_app")
+            .start_application("boot_refusing_app"),
+    )
+    .err()
+    .expect("the second application refuses to start");
+    assert!(matches!(error, BootError::Beam(_)), "{error:?}");
+    assert_eq!(
+        std::fs::read(&marker).expect("the first application ran its stop callback"),
+        b"stopped"
+    );
+}

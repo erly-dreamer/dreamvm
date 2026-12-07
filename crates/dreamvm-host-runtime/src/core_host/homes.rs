@@ -467,6 +467,20 @@ pub enum CoreBootError {
     #[cfg(feature = "beam-core")]
     #[error("failed to load .beam module: {0:?}")]
     BeamLoad(BeamLoadError),
+    /// An embedded support module failed to load, so the VM cannot run BEAM
+    /// code reliably (`feature = "beam-core"`).
+    #[cfg(feature = "beam-core")]
+    #[error("failed to load embedded support module `{module}`: {error:?}")]
+    SupportModuleLoad {
+        /// The support module's name.
+        module: &'static str,
+        /// The loader's failure.
+        error: BeamLoadError,
+    },
+    /// Another native child host already serves the VM this host would attach
+    /// to; drop that attachment first.
+    #[error("a native child host already serves this VM; drop its attachment first")]
+    NativeChildHostAlreadyAttached,
     /// VM boot exceeded the configured `max_memory` byte ceiling.
     #[error(
         "VM memory usage ({used_bytes} bytes) exceeds configured max_memory limit ({limit_bytes} bytes)"
@@ -492,6 +506,15 @@ pub enum CoreShutdownOutcome {
         /// The halt status.
         status: i32,
     },
+}
+
+/// The blocking task stopping a [`CoreVm`] failed, so how the stop ended is
+/// unknown. It is not [`CoreShutdownOutcome::TimedOut`], which reports a drain
+/// that ran out of time.
+#[derive(Debug, thiserror::Error)]
+#[error("the VM's shutdown task failed: {reason}")]
+pub struct CoreShutdownError {
+    reason: String,
 }
 
 /// Errors produced by [`CoreAsyncCtx::recv_timeout`] and [`CoreThreadCtx::recv`].
@@ -545,6 +568,10 @@ pub enum CoreRegisterError {
     /// Name is already bound or process already owns a name.
     #[error("name '{0}' is already registered or process already has a name")]
     Conflict(String),
+    /// The calling process has exited, as an OS thread's callback can outlive
+    /// its process; a dead process owns no name.
+    #[error("the calling process has exited")]
+    ProcessExited,
 }
 
 // ============================================================================
@@ -619,6 +646,32 @@ pub(crate) enum SendRoute {
     Remote(RemoteDest),
 }
 
+/// The external reference of a call's reply `tag` when it is `[alias | Ref]`
+/// (or the `multi_call` form `[[alias | Ref] | _]`) and `Ref` was minted on
+/// another node.
+fn external_alias_ref<'turn>(
+    read: &dreamvm_core_heap::TurnRead<'_, 'turn>,
+    tag: dreamvm_core_word::BrandWord<'turn>,
+    alias_atom: u32,
+) -> Option<RawWord> {
+    let (head, tail) = read.as_cons(tag)?;
+    let reference = if head.as_atom() == Some(alias_atom) {
+        tail
+    } else {
+        let (inner_head, inner_tail) = read.as_cons(head)?;
+        (inner_head.as_atom() == Some(alias_atom)).then_some(inner_tail)?
+    };
+    let raw = reference.raw();
+    if raw.tag() != TAG_BOXED {
+        return None;
+    }
+    let header = read.space_slice(raw.0).get(raw.ptr_index())?.0;
+    let external_ref = (header & HDR_SUBTAG_MASK) == dreamvm_core_word::HDR_EXTERNAL_ID
+        && dreamvm_core_word::HeaderWord(header).flags() & 0b11
+            == dreamvm_core_heap::etf_wire::EXT_KIND_REF;
+    external_ref.then_some(raw)
+}
+
 /// The process a [`SendRoute::Local`] destination names.
 pub(crate) fn local_pid(to: SentTo) -> RawWord {
     match to {
@@ -631,6 +684,9 @@ pub(crate) fn local_pid(to: SentTo) -> RawWord {
 pub(crate) enum ReplyRoute {
     /// The caller's reply alias, which drops a reply after the call gave up.
     Alias(u64),
+    /// A reply alias minted on another node, reached through distribution so
+    /// that node drops a reply after the call gave up.
+    ExternalAlias,
     /// The caller's pid.
     Process(SendRoute),
 }
@@ -1034,7 +1090,13 @@ struct HostTimerInner {
     worker: Option<JoinHandle<()>>,
     deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
     active: HashMap<u64, ActiveHostTimer>,
+    /// The size `active` reaches before the next sweep for timers whose
+    /// destination exited.
+    sweep_at: usize,
 }
+
+/// Timers armed before the first sweep for timers whose destination exited.
+const TIMER_SWEEP_FLOOR: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HostTimerError {
@@ -1078,6 +1140,7 @@ impl HostTimerService {
                 worker: None,
                 deadlines: BinaryHeap::new(),
                 active: HashMap::new(),
+                sweep_at: TIMER_SWEEP_FLOOR,
             }),
             cvar: Condvar::new(),
         })
@@ -1110,14 +1173,57 @@ impl HostTimerService {
         )
     }
 
-    /// Whether `entry` is addressed to a process that has exited. OTP cancels
-    /// a timer whose destination pid exits (`erlang:send_after/3`); a timer
-    /// addressed to a name is kept.
-    fn dest_exited(&self, entry: &ActiveHostTimer) -> bool {
-        !matches!(entry.dest, FiberDest::Named(_))
+    /// Whether `dest` is a process that has exited. OTP cancels a timer whose
+    /// destination pid exits (`erlang:send_after/3`); a timer addressed to a
+    /// name is kept.
+    fn dest_exited(&self, dest: &FiberDest) -> bool {
+        !matches!(dest, FiberDest::Named(_))
             && self
-                .resolve_dest(&entry.dest)
+                .resolve_dest(dest)
                 .is_none_or(|raw| !self.dir.is_alive(raw))
+    }
+
+    /// Drops the timers whose destination process exited, with their payloads,
+    /// as OTP cancels them with the process. The sweep runs each time the
+    /// active timers double, so a timer to an exited process cannot pile up
+    /// past twice the live timers while its delay runs out. A native-only VM
+    /// installs no kernel exit hooks and an attached one borrows its owning
+    /// runtime's, so only a VM that boots its own BEAM subsystems cancels by
+    /// [`Self::cancel_for_pid`] at the exit; the others rely on this sweep.
+    fn sweep_exited_destinations(&self, g: &mut HostTimerInner) {
+        if g.active.len() < g.sweep_at {
+            return;
+        }
+        g.active.retain(|_, entry| !self.dest_exited(&entry.dest));
+        Self::compact_deadlines(g);
+        g.sweep_at = g.active.len().saturating_mul(2).max(TIMER_SWEEP_FLOOR);
+    }
+
+    /// Drops the timers addressed to the process `pid`, with their payloads,
+    /// as OTP cancels them when the process exits (`erts_cancel_bif_timers` in `erts_continue_exit_process`),
+    /// so a quiet VM does not hold them until their delay runs out. A timer
+    /// to a registered name is kept.
+    #[cfg(feature = "beam-core")]
+    fn cancel_for_pid(&self, pid: RawWord) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.stopped || g.active.is_empty() {
+            return;
+        }
+        let creation = self.creation.load(Ordering::Acquire);
+        let before = g.active.len();
+        g.active.retain(|_, entry| match &entry.dest {
+            FiberDest::RawPid(raw) | FiberDest::VmPid { raw_pid: raw, .. } => *raw != pid,
+            FiberDest::Pid(epid) => {
+                erly_pid_to_local_raw_word(epid, self.local_node.as_str(), creation) != Some(pid)
+            }
+            FiberDest::Named(_) => true,
+        });
+        if g.active.len() != before {
+            Self::compact_deadlines(&mut g);
+        }
     }
 
     /// A timer's key: its kernel reference id, or `0`, which no timer has,
@@ -1262,8 +1368,17 @@ impl HostTimerService {
         if g.stopped {
             return Err(HostTimerError::Stopped);
         }
+        // A destination that exited before the timer was armed is past its
+        // exit hook's `cancel_for_pid`; the reference is still returned, as
+        // `erlang:send_after/3` does for a dead pid, but nothing is retained.
+        // The check runs under the state lock, so an exit that follows it
+        // reaches the timer through the hook.
+        if self.dest_exited(&dest) {
+            return Ok(timer_ref);
+        }
         self.ensure_worker_locked_with(&mut g, spawn_worker)
             .map_err(HostTimerError::WorkerSpawn)?;
+        self.sweep_exited_destinations(&mut g);
         g.active.insert(
             ref_id,
             ActiveHostTimer {
@@ -1297,7 +1412,7 @@ impl HostTimerService {
         if &entry.timer_ref != timer_ref {
             return Ok(None);
         }
-        if self.dest_exited(entry) {
+        if self.dest_exited(&entry.dest) {
             g.active.remove(&key);
             Self::compact_deadlines(&mut g);
             return Ok(None);
@@ -1330,7 +1445,7 @@ impl HostTimerService {
             return Ok(None);
         };
         Self::compact_deadlines(&mut g);
-        if self.dest_exited(&entry) {
+        if self.dest_exited(&entry.dest) {
             return Ok(None);
         }
         Ok(Some(
@@ -1610,12 +1725,16 @@ impl CoreNodeInner {
             .cohort_accounts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let shared = cohorts.entry(cohort_atom).or_insert_with(|| {
-            Arc::new(
-                dreamvm_alloc::NativeAccount::try_new()
-                    .unwrap_or_else(|_| dreamvm_alloc::NativeAccount::none()),
-            )
-        });
+        let shared = cohorts
+            .entry(cohort_atom)
+            .or_insert_with(|| Arc::new(dreamvm_alloc::NativeAccount::none()));
+        // An unattributed cohort (slot `0`) tries again for a lease, since origin
+        // slots free up as processes exit.
+        if shared.slot() == 0
+            && let Ok(account) = dreamvm_alloc::NativeAccount::try_new()
+        {
+            *shared = Arc::new(account);
+        }
         let slot_id = shared.slot();
         if let Some(slot) = self.dir.slot_for_pid(raw_pid) {
             slot.set_native_origin_slot(slot_id);
@@ -1795,6 +1914,9 @@ impl CoreNodeInner {
     pub(crate) fn reply_route(&self, to: &crate::fiber_types::ReplyTo) -> Option<ReplyRoute> {
         match to.tag_ref_id {
             Some(alias) if alias & ALIAS_REF_FLAG != 0 => Some(ReplyRoute::Alias(alias)),
+            // `gen:reply/2` answers an `[alias | Ref]` tag through the alias
+            // even when the caller pid is local (a forwarded call).
+            None if self.names_external_alias(&to.tag) => Some(ReplyRoute::ExternalAlias),
             _ if to.raw_client.as_pid().is_some() => Some(ReplyRoute::Process(SendRoute::Local(
                 SentTo::Process(to.raw_client),
             ))),
@@ -1803,6 +1925,72 @@ impl CoreNodeInner {
                 .ok()
                 .map(ReplyRoute::Process),
         }
+    }
+
+    /// Registers `name` for `pid`. A name that is taken, or a process that
+    /// owns one already, is a conflict; a process that exited is not.
+    pub(crate) fn register_name_for(
+        &self,
+        name: &str,
+        pid: RawWord,
+    ) -> Result<(), CoreRegisterError> {
+        let atom_id = self.atoms.intern(name);
+        if self.dir.register_name(atom_id, pid) {
+            Ok(())
+        } else if self.dir.is_alive(pid) {
+            Err(CoreRegisterError::Conflict(name.to_owned()))
+        } else {
+            Err(CoreRegisterError::ProcessExited)
+        }
+    }
+
+    /// Whether a call's reply `tag` is `[alias | Ref]` (or the `multi_call`
+    /// form `[[alias | Ref] | _]`) with `Ref` minted on another node.
+    pub(crate) fn names_external_alias(&self, tag: &DetachedTerm) -> bool {
+        let Some(alias_atom) = self.atoms.lookup("alias") else {
+            return false;
+        };
+        let mut heap = RegionOwner::with_capacity(16, 8);
+        let tag = tag.materialize_into(&mut heap);
+        heap.with_turn_read(tag, |read, bw| {
+            external_alias_ref(read, bw, alias_atom).is_some()
+        })
+        .unwrap_or(false)
+    }
+
+    /// Sends a call's reply `{Tag, Reply}` to the alias another node minted
+    /// for the call, as `gen:reply/2` does with `Alias ! {Tag, Reply}`: that
+    /// node drops it once the call timed out or the connection was lost. Like
+    /// `erlang:send/2`, it never fails, and an unconnected node drops the
+    /// message. Returns whether `Tag` names such an alias.
+    pub(crate) fn send_external_alias_reply(&self, from: RawWord, reply: &DetachedTerm) -> bool {
+        let Some(alias_atom) = self.atoms.lookup("alias") else {
+            return false;
+        };
+        let mut heap = RegionOwner::with_capacity(32, 8);
+        let message = reply.materialize_into(&mut heap);
+        let Some(alias) = heap
+            .with_turn_read(message, |read, bw| {
+                let tag = read.tuple_element_1based(bw, 1)?;
+                external_alias_ref(read, tag, alias_atom)
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        if let Some(hooks) = self.dir.subsystems() {
+            let _ = hooks.dist_send_remote_alias(
+                from,
+                alias,
+                message,
+                false,
+                false,
+                None,
+                &mut heap,
+                &self.atoms,
+            );
+        }
+        true
     }
 
     /// Hands `payload` to distribution for `to`. Like `erlang:send/2` to another
@@ -2890,19 +3078,36 @@ impl CoreAsyncCtx {
         &self.inner
     }
 
+    /// Sends a call's reply by its alias, else by an alias another node
+    /// minted, else to the caller's local pid word, else by its decoded pid.
+    /// A caller this VM cannot reach gets no reply.
     pub(crate) fn send_reply_raw(
         &self,
         tag_ref_id: Option<u64>,
         client_raw: RawWord,
+        client_pid: &ErlPid,
         det: DetachedTerm,
     ) {
         if let Some(ref_id) = tag_ref_id
             && (ref_id & dreamvm_core_actor::ALIAS_REF_FLAG) != 0
         {
             self.handle.alias_send(ref_id, det);
+        } else if tag_ref_id.is_none() && self.inner.send_external_alias_reply(self.raw_pid(), &det)
+        {
+            // An external `[alias | Ref]` tag wins over a local caller pid.
         } else if client_raw.as_pid().is_some() {
             self.handle
                 .send(dreamvm_core_actor::SentTo::Process(client_raw), det);
+        } else if let Ok(route) = self.inner.send_route(&ProcessDest::pid(client_pid.clone())) {
+            let _ = self.inner.deliver(
+                self.raw_pid(),
+                route,
+                || Ok(det),
+                |to, message| {
+                    self.handle.send(to, message);
+                    Ok(())
+                },
+            );
         }
     }
 
@@ -3065,16 +3270,7 @@ impl CoreAsyncCtx {
         if name == "undefined" {
             return Err(CoreRegisterError::InvalidName);
         }
-        let atom_id = self.inner.atoms.intern(name);
-        if self
-            .inner
-            .dir
-            .register_name(atom_id, self.handle.self_pid())
-        {
-            Ok(())
-        } else {
-            Err(CoreRegisterError::Conflict(name.to_owned()))
-        }
+        self.inner.register_name_for(name, self.handle.self_pid())
     }
 
     /// Looks up a locally registered process name.
@@ -3120,6 +3316,11 @@ impl CoreAsyncCtx {
             None => Ok(()),
             Some(ReplyRoute::Alias(alias)) => {
                 self.handle.alias_send(alias, message);
+                Ok(())
+            }
+            Some(ReplyRoute::ExternalAlias) => {
+                self.inner
+                    .send_external_alias_reply(self.raw_pid(), &message);
                 Ok(())
             }
             Some(ReplyRoute::Process(route)) => self.inner.deliver(
@@ -3570,16 +3771,7 @@ impl CoreThreadCtx<'_> {
         if name == "undefined" {
             return Err(CoreRegisterError::InvalidName);
         }
-        let atom_id = self.inner.atoms.intern(name);
-        if self
-            .inner
-            .dir
-            .register_name(atom_id, self.raw_ctx.self_pid())
-        {
-            Ok(())
-        } else {
-            Err(CoreRegisterError::Conflict(name.to_owned()))
-        }
+        self.inner.register_name_for(name, self.raw_ctx.self_pid())
     }
 
     #[cfg(test)]
@@ -3629,6 +3821,11 @@ impl CoreThreadCtx<'_> {
             None => Ok(()),
             Some(ReplyRoute::Alias(alias)) => {
                 raw_ctx.alias_send(alias, message);
+                Ok(())
+            }
+            Some(ReplyRoute::ExternalAlias) => {
+                self.inner
+                    .send_external_alias_reply(raw_ctx.self_pid(), &message);
                 Ok(())
             }
             Some(ReplyRoute::Process(route)) => self.inner.deliver(
@@ -7909,13 +8106,22 @@ impl CoreVmConfig {
         self.num_schedulers
     }
 
-    /// Sets how many schedulers are online at startup, as
-    /// `erlang:system_flag(schedulers_online, N)` would; the rest stay parked
-    /// until a later `system_flag` brings them online. Defaults to all of them.
+    /// Sets how many schedulers are online at startup; the rest stay parked
+    /// until a later `erlang:system_flag(schedulers_online, N)` brings them
+    /// online. Defaults to all of them. Like [`Self::schedulers`], a count
+    /// outside `1..=schedulers` is clamped to that range rather than refused,
+    /// where the BIF answers such a count with `badarg`.
     #[must_use]
     pub fn online_schedulers(mut self, count: usize) -> Self {
         self.online_schedulers = Some(count);
         self
+    }
+
+    /// The scheduler count online at startup: the configured one clamped to
+    /// `1..=schedulers`, or `None` for all schedulers.
+    fn startup_online_schedulers(&self) -> Option<usize> {
+        self.online_schedulers
+            .map(|count| count.clamp(1, self.num_schedulers.max(1)))
     }
 
     /// Returns the configured `ThreadTierPool` ceiling.
@@ -8488,6 +8694,10 @@ pub(crate) struct HostBeamSubsystems {
     /// Retires the grain activation of a BEAM process that exits.
     #[cfg(feature = "grains")]
     grain_exits: Arc<crate::grain_beam::GrainExitWatch>,
+    /// The VM's host timers, which a process's exit cancels the timers to. Set
+    /// once the node exists; weak, because the timers hold the directory that
+    /// holds these hooks.
+    timers: std::sync::OnceLock<std::sync::Weak<HostTimerService>>,
     /// Shared same-pid reentrant `#[bif(typed)]` admission and commit authority.
     reentrant_host: Arc<crate::reentrant_bif::ReentrantBifHost>,
 }
@@ -8576,16 +8786,27 @@ impl HostBeamSubsystems {
             CorePortErr::NoProc => self.atoms.intern("noproc"),
             CorePortErr::BadOpt => self.atoms.intern("badopt"),
             CorePortErr::SystemLimit => self.atoms.intern("system_limit"),
-            CorePortErr::Io(io_err) => {
-                let name = match io_err.kind() {
-                    std::io::ErrorKind::NotFound => "enoent",
-                    std::io::ErrorKind::PermissionDenied => "eacces",
-                    _ => "einval",
-                };
-                self.atoms.intern(name)
-            }
+            CorePortErr::Io(io_err) => self.atoms.intern(&port_io_error_name(&io_err)),
         }
     }
+}
+
+/// The `open_port/2` reason atom for a provider I/O failure: the OS error's
+/// `erl_errno_id` name, `errno_<N>` for an OS error OTP has no name for, or,
+/// for a failure that carries no OS error, the name of its kind (`einval` for
+/// kinds without one, such as an unsupported request).
+#[cfg(feature = "ports")]
+fn port_io_error_name(err: &std::io::Error) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    if let Some(code) = err.raw_os_error() {
+        return dreamvm_bif_io::errno_name(code)
+            .map_or_else(|| Cow::Owned(format!("errno_{code}")), Cow::Borrowed);
+    }
+    Cow::Borrowed(match err.kind() {
+        std::io::ErrorKind::NotFound => "enoent",
+        std::io::ErrorKind::PermissionDenied => "eacces",
+        _ => "einval",
+    })
 }
 
 /// `port_info(Port, Item)` for a port in state `info`, or `port_info(Port)`
@@ -8826,6 +9047,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         #[cfg(feature = "grains")]
         self.grain_exits.on_process_exit(dead_pid);
         dreamvm_nif::typed_bif::on_actor_exit_dirty_bif(self.resources.table_id(), dead_pid);
+        // OTP cancels the timers to a process with the process.
+        if let Some(timers) = self.timers.get().and_then(std::sync::Weak::upgrade) {
+            timers.cancel_for_pid(dead_pid);
+        }
         let _ =
             dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
         self.with_ext((), |ext| {
@@ -9214,6 +9439,22 @@ fn vm_tokio(
 
 /// Constructs the [`NativeActorPool`] for `config` and applies the configured
 /// process and scheduler limits, shared by both native startup routes.
+/// The names of [`crate::support_modules::SUPPORT_MODULES`], in order, which a
+/// failed load reports.
+#[cfg(feature = "beam-core")]
+const SUPPORT_MODULE_NAMES: [&str; 8] = [
+    "dreamvm",
+    "dreamvm_native",
+    "dreamvm_debug",
+    "dreamvm_sim",
+    "dreamvm_grain",
+    "dreamvm_host_init",
+    "dreamvm_boot_driver",
+    "dreamvm_user_io",
+];
+#[cfg(feature = "beam-core")]
+const _: () = assert!(SUPPORT_MODULE_NAMES.len() == crate::support_modules::SUPPORT_MODULES.len());
+
 fn build_native_pool(
     config: &CoreVmConfig,
     atoms: &Arc<AtomTable>,
@@ -9228,12 +9469,12 @@ fn build_native_pool(
         node_atom.as_str(),
     );
     pool.dir.set_process_limit(config.process_limit);
-    if let Some(online) = config.online_schedulers {
+    if let Some(online) = config.startup_online_schedulers() {
         pool.dir.set_online_schedulers(online);
     }
     if let Some(dcpu) = config.dirty_cpu_schedulers {
         let d_tot = dcpu.clamp(1, 1024);
-        let d_on = d_tot.min(config.online_schedulers.unwrap_or(sched_count).max(1));
+        let d_on = d_tot.min(config.startup_online_schedulers().unwrap_or(sched_count));
         pool.dir.set_dirty_cpu_schedulers(d_tot, d_on);
     }
     if let Some(dio) = config.dirty_io_schedulers {
@@ -9296,6 +9537,8 @@ impl CoreVm {
         owners.set_node_identity(node_atom.clone(), config.creation);
         #[cfg(not(feature = "beam-core"))]
         let native_pool = build_native_pool(&config, &atoms, &owners, &node_atom);
+        #[cfg(feature = "beam-core")]
+        let startup_online = config.startup_online_schedulers();
         let env_store = Arc::new(config.env_store);
         let thread_pool = ThreadTierPool::new(config.max_threads);
         let creation_cell = Arc::new(AtomicU32::new(config.creation));
@@ -9345,17 +9588,23 @@ impl CoreVm {
             }
 
             let load_opts = cs.load_options();
-            for support_beam in [
-                crate::support_modules::DREAMVM_HOST_BEAM,
+            for (module, support_beam) in [
+                ("__dreamvm_host", crate::support_modules::DREAMVM_HOST_BEAM),
                 #[cfg(feature = "logging")]
-                crate::logging::DREAMVM_LOG_HANDLER_BEAM,
+                (
+                    "dreamvm_log_handler",
+                    crate::logging::DREAMVM_LOG_HANDLER_BEAM,
+                ),
             ]
             .into_iter()
-            .chain(crate::support_modules::SUPPORT_MODULES.iter().copied())
-            {
-                if let Ok(m) = load_beam_module_with(support_beam, &atoms, load_opts) {
-                    let _ = cs.register_module(m);
-                }
+            .chain(
+                SUPPORT_MODULE_NAMES
+                    .into_iter()
+                    .zip(crate::support_modules::SUPPORT_MODULES.iter().copied()),
+            ) {
+                let m = load_beam_module_with(support_beam, &atoms, load_opts)
+                    .map_err(|error| CoreBootError::SupportModuleLoad { module, error })?;
+                let _ = cs.register_module(m);
             }
             crate::support_modules::register_dirty_typed_park(&mut cs, &atoms)
                 .map_err(CoreBootError::BeamLoad)?;
@@ -9408,12 +9657,12 @@ impl CoreVm {
                 .set_local_node_atom(atoms.intern(node_atom.as_str()));
             pool.dir.enable_real_time_clock();
             pool.dir.set_process_limit(config.process_limit);
-            if let Some(online) = config.online_schedulers {
+            if let Some(online) = startup_online {
                 pool.dir.set_online_schedulers(online);
             }
             if let Some(dcpu) = config.dirty_cpu_schedulers {
                 let d_tot = dcpu.clamp(1, 1024);
-                let d_on = d_tot.min(config.online_schedulers.unwrap_or(sched_count).max(1));
+                let d_on = d_tot.min(startup_online.unwrap_or(sched_count));
                 pool.dir.set_dirty_cpu_schedulers(d_tot, d_on);
             }
             if let Some(dio) = config.dirty_io_schedulers {
@@ -9691,6 +9940,7 @@ impl CoreVm {
                 },
                 #[cfg(feature = "grains")]
                 grain_exits,
+                timers: std::sync::OnceLock::new(),
                 reentrant_host: crate::reentrant_bif::ReentrantBifHost::new(
                     Arc::clone(&dir),
                     Arc::clone(&atoms),
@@ -9767,6 +10017,10 @@ impl CoreVm {
             node_atom.clone(),
             Arc::clone(&creation_cell),
         );
+        #[cfg(feature = "beam-core")]
+        if let Some(subsystems) = &subsystems_opt {
+            let _ = subsystems.timers.set(Arc::downgrade(&timers));
+        }
         wire_pid_liveness(&owners, &dir);
         let inner = Arc::new(CoreNodeInner {
             vm_id,
@@ -10133,7 +10387,11 @@ impl CoreVm {
         inner.creation_cell.store(creation, Ordering::Release);
         inner.owners.set_creation(creation);
         #[cfg(feature = "beam-core")]
-        if let Some(cs) = &inner.code_server {
+        if let Some(cs) = inner
+            .code_server
+            .clone()
+            .or_else(|| inner.attached_code_view.as_ref().map(|view| view.current()))
+        {
             cs.set_local_vm_identity(dreamvm_core_heap::etf_wire::VmIdentity::new(
                 &inner.atoms,
                 inner.node_atom.as_str(),
@@ -10335,7 +10593,9 @@ impl CoreVm {
     }
 
     /// Boots a [`CoreVm`] from `config`, runs `body(node)` asynchronously, and guarantees
-    /// bounded graceful [`Self::stop`] on both `Ok` and early `?` `Err` returns.
+    /// bounded graceful [`Self::stop`] on both `Ok` and early `?` `Err` returns. The
+    /// body's result is returned with the stop's: a failed shutdown task is a
+    /// [`CoreShutdownError`], not [`CoreShutdownOutcome::TimedOut`].
     ///
     /// # Errors
     ///
@@ -10343,7 +10603,7 @@ impl CoreVm {
     pub async fn run<F, R>(
         config: CoreVmConfig,
         body: F,
-    ) -> Result<(R, CoreShutdownOutcome), CoreBootError>
+    ) -> Result<(R, Result<CoreShutdownOutcome, CoreShutdownError>), CoreBootError>
     where
         F: AsyncFnOnce(CoreNode) -> R,
     {
@@ -10356,7 +10616,9 @@ impl CoreVm {
         let out = body(node).await;
         let shutdown = crate::oneshot::spawn_blocking_async(move || vm.stop())
             .await
-            .unwrap_or(CoreShutdownOutcome::TimedOut);
+            .map_err(|source| CoreShutdownError {
+                reason: source.to_string(),
+            });
         Ok((out, shutdown))
     }
 
@@ -10665,6 +10927,239 @@ mod custody_unit_tests {
             Err(HostTimerError::Stopped)
         ));
         assert!(svc.state.lock().unwrap().worker.is_none());
+    }
+
+    /// A native process that waits for messages until it is killed.
+    fn spawn_idle_process(vm: &CoreVm) -> RawWord {
+        vm.node()
+            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
+                loop {
+                    let _ = ctx.recv_raw().await;
+                }
+            }))
+            .unwrap()
+            .raw_pid()
+    }
+
+    /// Kills `pid` and waits until the directory no longer has it alive.
+    fn kill_and_await_exit(inner: &CoreNodeInner, pid: RawWord) {
+        inner.kill_raw(pid);
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while inner.dir.is_alive(pid) {
+            assert!(Instant::now() < give_up, "the process did not exit");
+            std::thread::yield_now();
+        }
+    }
+
+    fn arm_host_timer(inner: &CoreNodeInner, dest: FiberDest) {
+        let slab = encode_to_detached_slab(&1_u64, Arc::clone(&inner.atoms), None).unwrap();
+        inner
+            .timers
+            .arm_for_host(dest, Duration::from_secs(600), slab, false)
+            .unwrap();
+    }
+
+    /// A native-only VM has no exit hook, so a timer to a process that exited
+    /// is dropped, with its payload, once the armed timers double rather than
+    /// held until its delay runs out.
+    #[test]
+    fn host_timer_service_releases_timers_of_exited_destinations() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = Arc::clone(&vm.node().inner);
+        let victim = spawn_idle_process(&vm);
+        for _ in 0..TIMER_SWEEP_FLOOR {
+            arm_host_timer(&inner, FiberDest::RawPid(victim));
+        }
+        assert_eq!(
+            inner.timers.state.lock().unwrap().active.len(),
+            TIMER_SWEEP_FLOOR
+        );
+        kill_and_await_exit(&inner, victim);
+        arm_host_timer(&inner, FiberDest::Named("nobody".to_owned()));
+        {
+            let g = inner.timers.state.lock().unwrap();
+            assert_eq!(
+                g.active.len(),
+                1,
+                "timers to the exited process are released; the named one is kept"
+            );
+            assert!(g.deadlines.len() <= 1 + 64);
+        }
+        let _ = vm.stop();
+    }
+
+    /// A timer armed to a process that has already exited is not retained, so
+    /// a quiet VM does not hold its payload until the delay runs out; the
+    /// reference is still returned, as `erlang:send_after/3` does.
+    #[test]
+    fn arming_a_timer_to_an_exited_process_retains_nothing() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = Arc::clone(&vm.node().inner);
+        let victim = spawn_idle_process(&vm);
+        kill_and_await_exit(&inner, victim);
+
+        arm_host_timer(&inner, FiberDest::RawPid(victim));
+
+        let g = inner.timers.state.lock().unwrap();
+        assert!(g.active.is_empty(), "the dead pid's timer is not retained");
+        assert!(g.deadlines.is_empty());
+        assert!(
+            g.worker.is_none(),
+            "nothing was armed that needs the worker"
+        );
+        drop(g);
+        let _ = vm.stop();
+    }
+
+    /// A process's exit cancels the timers addressed to it, with their
+    /// payloads, however far off they would fire; a name's timer stays.
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn a_process_exit_cancels_the_timers_addressed_to_it() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = Arc::clone(&vm.node().inner);
+        let exiting = spawn_idle_process(&vm);
+        let other = spawn_idle_process(&vm);
+        arm_host_timer(&inner, FiberDest::RawPid(exiting));
+        arm_host_timer(&inner, FiberDest::RawPid(exiting));
+        arm_host_timer(&inner, FiberDest::RawPid(other));
+        arm_host_timer(&inner, FiberDest::Named("nobody".to_owned()));
+        assert_eq!(inner.timers.state.lock().unwrap().active.len(), 4);
+        inner.timers.cancel_for_pid(exiting);
+        {
+            let g = inner.timers.state.lock().unwrap();
+            assert_eq!(g.active.len(), 2, "only the exiting process's timers go");
+            assert!(g.deadlines.len() <= 2 + 64);
+        }
+        let _ = vm.stop();
+    }
+
+    /// A failed support-module load names the module it was loading.
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn support_module_names_match_their_beams() {
+        let atoms = AtomTable::with_bootstrap();
+        for (name, bytes) in SUPPORT_MODULE_NAMES
+            .into_iter()
+            .zip(crate::support_modules::SUPPORT_MODULES.iter().copied())
+        {
+            let module = load_beam_module(bytes, &atoms).expect("a support module loads");
+            assert_eq!(module.name_atom, atoms.intern(name), "{name}");
+        }
+    }
+
+    /// The exit hook reaches the timers: a BEAM VM releases the timers to a
+    /// killed process at once, not when their delay runs out.
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn a_killed_process_releases_its_timers_through_the_exit_hook() {
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = Arc::clone(&vm.node().inner);
+        let victim = vm
+            .node()
+            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
+                loop {
+                    let _ = ctx.recv_raw().await;
+                }
+            }))
+            .unwrap();
+        let slab = encode_to_detached_slab(&1_u64, Arc::clone(&inner.atoms), None).unwrap();
+        inner
+            .timers
+            .arm_for_host(
+                FiberDest::RawPid(victim.raw_pid()),
+                Duration::from_secs(600),
+                slab,
+                false,
+            )
+            .unwrap();
+        assert_eq!(inner.timers.state.lock().unwrap().active.len(), 1);
+        inner.kill_raw(victim.raw_pid());
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while !inner.timers.state.lock().unwrap().active.is_empty() {
+            assert!(Instant::now() < give_up, "the exit left the timer armed");
+            std::thread::yield_now();
+        }
+        let _ = vm.stop();
+    }
+
+    /// A cohort whose lease failed once is not unattributed for the VM's life.
+    #[test]
+    fn unattributed_cohort_account_is_leased_again() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let (_, pid, _) = inner.dir.try_reserve_pid_round_robin().unwrap();
+        let cohort = inner.atoms.intern("cohort_refresh_probe");
+        inner
+            .cohort_accounts
+            .lock()
+            .unwrap()
+            .insert(cohort, Arc::new(dreamvm_alloc::NativeAccount::none()));
+        let slot_id = inner.publish_cohort_account(pid, cohort);
+        assert_ne!(slot_id, 0, "a free origin slot replaces the empty entry");
+        assert_eq!(inner.publish_cohort_account(pid, cohort), slot_id);
+        let _ = vm.stop();
+    }
+
+    /// The startup count is clamped to the schedulers, as `schedulers` is to one.
+    #[test]
+    fn startup_online_schedulers_stay_within_the_schedulers() {
+        let config = CoreVmConfig::new().schedulers(2);
+        assert_eq!(config.startup_online_schedulers(), None);
+        let config = config.online_schedulers(100);
+        assert_eq!(config.startup_online_schedulers(), Some(2));
+        let config = config.online_schedulers(0);
+        assert_eq!(config.startup_online_schedulers(), Some(1));
+        let vm =
+            CoreVm::start_native(CoreVmConfig::new().schedulers(2).online_schedulers(100)).unwrap();
+        assert_eq!(vm.node().inner.dir.online_schedulers(), 2);
+        let _ = vm.stop();
+    }
+
+    #[cfg(all(feature = "ports", unix))]
+    #[test]
+    fn port_open_errors_keep_the_os_error_name() {
+        use std::io::{Error, ErrorKind};
+        let name = |err: Error| port_io_error_name(&err).into_owned();
+        // POSIX errno numbers: ENOENT, EEXIST, EMFILE.
+        assert_eq!(name(Error::from_raw_os_error(2)), "enoent");
+        assert_eq!(name(Error::from_raw_os_error(17)), "eexist");
+        assert_eq!(name(Error::from_raw_os_error(24)), "emfile");
+        assert_eq!(name(Error::from_raw_os_error(100_000)), "errno_100000");
+        assert_eq!(name(Error::from(ErrorKind::NotFound)), "enoent");
+        assert_eq!(name(Error::from(ErrorKind::PermissionDenied)), "eacces");
+        assert_eq!(name(Error::from(ErrorKind::Unsupported)), "einval");
+    }
+
+    /// Adopting a creation updates the code server of a VM another runtime owns.
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn attached_adopt_creation_updates_the_attached_code_view() {
+        let owner = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let owner_inner = &owner.node().inner;
+        let CorePoolBackend::Beam(pool) = &owner_inner.backend else {
+            panic!("a BEAM VM");
+        };
+        let view = pool
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("running pool")
+            .code_server_view();
+        let attached = CoreVm::attach(AttachedVm {
+            node_name: owner_inner.node_atom.as_str().to_owned(),
+            creation: owner_inner.creation(),
+            dir: Arc::clone(&owner_inner.dir),
+            atoms: Arc::clone(&owner_inner.atoms),
+            nodes: Arc::clone(&owner_inner.nodes),
+            resources: (*owner_inner.resources).clone(),
+            code_server_view: Some(view.clone()),
+        })
+        .unwrap();
+        attached.adopt_creation(0x0abc_def1);
+        assert_eq!(view.current().local_vm_identity().creation, 0x0abc_def1);
+        let _ = attached.stop();
+        let _ = owner.stop();
     }
 
     #[test]
@@ -10978,6 +11473,36 @@ mod custody_unit_tests {
             "{called:?}"
         );
         node.inner.kill_raw(server);
+        let _ = vm.stop();
+    }
+
+    /// An OS-thread callback can outlive its killed process; registering a
+    /// name then reports the exit, not a name conflict.
+    #[test]
+    fn a_killed_thread_process_registering_a_name_reports_its_exit() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = vm.node();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = node
+            .spawn_process(CoreProcessSpec::thread(move |ctx| {
+                let _ = go_rx.recv();
+                let _ = tx.send((ctx.register("late_name"), ctx.register("undefined")));
+                Ok(())
+            }))
+            .unwrap();
+        let pid = caller.raw_pid();
+        node.inner.kill_raw(pid);
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while node.inner.dir.is_alive(pid) {
+            assert!(Instant::now() < give_up, "the kill never took effect");
+            std::thread::yield_now();
+        }
+        go_tx.send(()).unwrap();
+        let (registered, reserved) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(registered, Err(CoreRegisterError::ProcessExited));
+        assert_eq!(reserved, Err(CoreRegisterError::InvalidName));
+        assert!(node.whereis("late_name").is_none());
         let _ = vm.stop();
     }
 

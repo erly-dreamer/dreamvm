@@ -329,3 +329,151 @@ fn two_supervisors_on_one_scheduler_share_an_async_service_spec() {
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// Asks the watcher to monitor, kill and demonitor its victim in one callback.
+struct Go;
+
+impl BeamEncode for Go {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("go").encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Go {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match Atom::decode_beam(dec, word) {
+            Ok(a) if a.as_str() == "go" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "go",
+                actual: "term",
+            }),
+        }
+    }
+}
+
+impl Request for Go {
+    type Reply = Atom;
+}
+
+/// Asks how many `DOWN`-like messages the watcher received.
+struct Received;
+
+impl BeamEncode for Received {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("received").encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Received {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match Atom::decode_beam(dec, word) {
+            Ok(a) if a.as_str() == "received" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "received",
+                actual: "term",
+            }),
+        }
+    }
+}
+
+impl Request for Received {
+    /// The plain `{'DOWN', Ref}` messages and the real `DOWN` notifications.
+    type Reply = (i64, i64);
+}
+
+/// A serialized service that counts the messages it receives: plain
+/// `{'DOWN', Ref}` tuples apart from complete `DOWN` notifications.
+struct DownWatcher {
+    victim: dreamvm_host_runtime::ProcessHandle,
+    plain: i64,
+    downs: i64,
+}
+
+impl TypedGenServer for DownWatcher {
+    type Calls = dreamvm_host_runtime::async_calls!(Go, Received);
+    type Cast = NoMessage;
+    type Info = dreamvm_nif::core_codec::OwnedTerm;
+
+    fn handle_info(
+        &mut self,
+        info: Self::Info,
+        _: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        if info.to_string().contains(",process,") {
+            self.downs += 1;
+        } else {
+            self.plain += 1;
+        }
+        dreamvm_host_runtime::TypedAction::Continue
+    }
+}
+
+impl dreamvm_host_runtime::AsyncHandleCall<Go> for DownWatcher {
+    async fn handle_call(
+        &mut self,
+        _: Go,
+        cx: &mut dreamvm_host_runtime::SerializedServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        let monitor = cx.monitor(&self.victim.pid()).expect("monitor");
+        // Queue the plain two-element tuple ahead of the kill so it reaches
+        // the mailbox before the real 5-tuple DOWN while the marker is live.
+        cx.send_self((atom("DOWN"), monitor.reference().clone()))
+            .expect("self send");
+        assert!(self.victim.exit("kill"), "the victim is alive");
+        cx.demonitor(&monitor).expect("demonitor");
+        TypedCallReply::Reply(atom("ok"))
+    }
+}
+
+impl dreamvm_host_runtime::AsyncHandleCall<Received> for DownWatcher {
+    async fn handle_call(
+        &mut self,
+        _: Received,
+        _: &mut dreamvm_host_runtime::SerializedServiceContext<'_>,
+    ) -> TypedCallReply<(i64, i64), Self> {
+        TypedCallReply::Reply((self.plain, self.downs))
+    }
+}
+
+/// A serialized service never receives the `DOWN` of a monitor it removed
+/// while the monitored process was exiting, as a stepped service does not, but
+/// it still receives a plain `{'DOWN', Ref}` message naming that monitor.
+/// Only the complete five-element notification spends the suppression.
+#[test]
+fn a_serialized_service_never_receives_a_down_after_demonitor() {
+    let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+    let node = vm.node();
+    let victim = node
+        .spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            let _ = ctx.recv::<dreamvm_nif::core_codec::OwnedTerm>();
+            Ok(())
+        }))
+        .expect("victim starts");
+    let watcher = node
+        .spawn_service_blocking(ServiceSpec::typed(move || DownWatcher {
+            victim: victim.clone(),
+            plain: 0,
+            downs: 0,
+        }))
+        .expect("watcher starts");
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        node.call_blocking(&watcher, Go, timeout).expect("go"),
+        atom("ok")
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let (plain, downs) = node
+        .call_blocking(&watcher, Received, timeout)
+        .expect("received");
+    assert_eq!(plain, 1, "the plain two-element message is delivered");
+    assert_eq!(downs, 0, "no DOWN follows a demonitor");
+    drop(watcher);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

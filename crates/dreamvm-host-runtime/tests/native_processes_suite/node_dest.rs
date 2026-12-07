@@ -319,27 +319,36 @@ fn supervisor_specs_follow_otp_validation() {
 /// reference, so neither of the immediate reply's local routes (alias, plain
 /// local pid) matches it. The reply routes by the caller's decoded pid and
 /// reaches the caller's `gen_server:call`.
-// The nodes autoload OTP's `gen_server`, which needs the BEAM runtime.
+/// Two named VMs: `vm2` serves `service` as `echoer`, and `vm1` loads the BEAM
+/// module `probe_module` compiled from `probe_source` and is connected to it.
+/// Both autoload the pinned OTP applications, which `gen_server` needs.
 #[cfg(all(feature = "cluster", feature = "beam-core"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_call_from_another_node_receives_the_typed_reply() {
+struct CrossNodePair {
+    vm1: dreamvm_host_runtime::embedded_node::NamedVm,
+    _vm2: dreamvm_host_runtime::embedded_node::NamedVm,
+    _lease: dreamvm_cluster::epmd::EpmdLease,
+}
+
+#[cfg(all(feature = "cluster", feature = "beam-core"))]
+async fn cross_node_pair(
+    cookie: &str,
+    names: (&str, &str),
+    service: ServiceSpec,
+    probe_module: &str,
+    probe_source: &str,
+) -> CrossNodePair {
     use std::net::SocketAddr;
 
     use dreamvm_cluster::epmd::{EpmdLease, EpmdStrategy};
     use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
     use dreamvm_test_toolchain::OtpInstallation;
-    use erly_symbols::NodeName;
 
     let lease = EpmdLease::start(EpmdStrategy::Private, SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .expect("isolated EPMD");
-    let cookie = "typed-foreign-reply-cookie";
     let otp = OtpInstallation::discover().expect("pinned OTP");
-    let n1 = NodeName::parse("typed_call_n1@127.0.0.1").expect("node name");
-    let n2 = NodeName::parse("typed_call_n2@127.0.0.1").expect("node name");
-
-    // The embedded VMs autoload the pinned OTP applications from its tree,
-    // which `gen_server` needs on the caller.
+    let n1 = NodeName::parse(names.0).expect("node name");
+    let n2 = NodeName::parse(names.1).expect("node name");
     let otp_lib = otp.root().join("lib");
     let vm2 = NamedVm::start(
         VmConfig::new().library_dir(&otp_lib),
@@ -348,23 +357,14 @@ async fn a_call_from_another_node_receives_the_typed_reply() {
     .await
     .expect("vm2 starts");
     vm2.node()
-        .spawn_service_blocking(ServiceSpec::typed(|| Echoer).named("echoer"))
+        .spawn_service_blocking(service)
         .expect("service starts");
 
-    // The caller is BEAM on vm1: `gen_server:call({echoer, Node2}, echo,
-    // 2000)`. Without the foreign-pid reply route the reply is dropped and the
-    // call exits with `timeout` after its 2000 ms; with it the caller receives
-    // `pong`.
-    let caller = r#"
--module(dream_cross_node_call_probe).
--export([call/2]).
-call(Name, Node) -> gen_server:call({Name, Node}, echo, 2000).
-"#;
     let tmp = tempfile::tempdir().expect("tmp");
     let ebin = tmp.path().join("ebin");
     std::fs::create_dir_all(&ebin).expect("create ebin");
-    let src = ebin.join("dream_cross_node_call_probe.erl");
-    std::fs::write(&src, caller).expect("write caller source");
+    let src = ebin.join(format!("{probe_module}.erl"));
+    std::fs::write(&src, probe_source).expect("write caller source");
     let compiled = std::process::Command::new(otp.executable("erlc").expect("erlc"))
         .arg("-o")
         .arg(&ebin)
@@ -376,17 +376,50 @@ call(Name, Node) -> gen_server:call({Name, Node}, echo, 2000).
         "erlc failed: {}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let probe = std::fs::read(ebin.join("dream_cross_node_call_probe.beam")).expect("probe beam");
+    let probe = std::fs::read(ebin.join(format!("{probe_module}.beam"))).expect("probe beam");
 
     let vm1 = NamedVm::start(
         VmConfig::new().library_dir(&otp_lib).with_beam_bytes(probe),
-        NamedNodeConfig::new(n1.clone(), cookie).epmd(EpmdStrategy::External, lease.address()),
+        NamedNodeConfig::new(n1, cookie).epmd(EpmdStrategy::External, lease.address()),
     )
     .await
     .expect("vm1 starts");
     assert!(vm1.connect(&n2).await.expect("vm1 connects"), "connected");
+    CrossNodePair {
+        vm1,
+        _vm2: vm2,
+        _lease: lease,
+    }
+}
 
-    let reply: Atom = vm1
+/// A `gen_server:call/3` from another node arrives as a `$gen_call` whose
+/// caller pid is a boxed external pid and whose tag carries that node's
+/// reference, so neither of the immediate reply's local routes (alias, plain
+/// local pid) matches it. The reply routes by the caller's decoded pid and
+/// reaches the caller's `gen_server:call`.
+// The nodes autoload OTP's `gen_server`, which needs the BEAM runtime.
+#[cfg(all(feature = "cluster", feature = "beam-core"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_from_another_node_receives_the_typed_reply() {
+    // The caller is BEAM on vm1: `gen_server:call({echoer, Node2}, echo,
+    // 2000)`. Without the foreign-pid reply route the reply is dropped and the
+    // call exits with `timeout` after its 2000 ms; with it the caller receives
+    // `pong`.
+    let pair = cross_node_pair(
+        "typed-foreign-reply-cookie",
+        ("typed_call_n1@127.0.0.1", "typed_call_n2@127.0.0.1"),
+        ServiceSpec::typed(|| Echoer).named("echoer"),
+        "dream_cross_node_call_probe",
+        r#"
+-module(dream_cross_node_call_probe).
+-export([call/2]).
+call(Name, Node) -> gen_server:call({Name, Node}, echo, 2000).
+"#,
+    )
+    .await;
+
+    let reply: Atom = pair
+        .vm1
         .node()
         .eval_blocking(
             "dream_cross_node_call_probe",
@@ -396,6 +429,104 @@ call(Name, Node) -> gen_server:call({Name, Node}, echo, 2000).
         )
         .expect("the cross-node call is answered");
     assert_eq!(reply.as_str(), "pong");
+}
+
+/// A call whose `From` names a process on the server's own node but whose tag
+/// is an `[alias | Ref]` minted on another node (a forwarded call) is answered
+/// through that alias, as `gen:reply/2` does, not sent to the local pid.
+// The nodes autoload OTP's `gen_server`, which needs the BEAM runtime.
+#[cfg(all(feature = "cluster", feature = "beam-core"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forwarded_call_with_an_external_alias_is_answered_through_the_alias() {
+    // `Forwarder` lives on the server's node, so the `$gen_call` caller pid is
+    // local there; the tag's alias belongs to the probe on vm1.
+    let pair = cross_node_pair(
+        "typed-forwarded-alias-cookie",
+        ("typed_fwd_n1@127.0.0.1", "typed_fwd_n2@127.0.0.1"),
+        ServiceSpec::typed(|| Echoer).named("fwd_echoer"),
+        "dream_cross_node_forward_probe",
+        r#"
+-module(dream_cross_node_forward_probe).
+-export([call/2]).
+call(Name, Node) ->
+    Forwarder = spawn(Node, timer, sleep, [infinity]),
+    Alias = alias([reply]),
+    {Name, Node} ! {'$gen_call', {Forwarder, [alias | Alias]}, echo},
+    receive
+        {[alias | Alias], Reply} -> {answered, Reply}
+    after 3000 -> timeout
+    end.
+"#,
+    )
+    .await;
+
+    let outcome: (Atom, Atom) = pair
+        .vm1
+        .node()
+        .eval_blocking(
+            "dream_cross_node_forward_probe",
+            "call",
+            &[atom("fwd_echoer"), atom("typed_fwd_n2@127.0.0.1")],
+            Duration::from_secs(15),
+        )
+        .expect("the probe returns");
+    assert_eq!(outcome.0.as_str(), "answered");
+    assert_eq!(outcome.1.as_str(), "pong");
+}
+
+/// Answers an `echo` call only after its caller has given up.
+#[cfg(all(feature = "cluster", feature = "beam-core"))]
+struct LateEchoer;
+
+#[cfg(all(feature = "cluster", feature = "beam-core"))]
+impl TypedGenServer for LateEchoer {
+    type Calls = Echo;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+#[cfg(all(feature = "cluster", feature = "beam-core"))]
+impl HandleCall<Echo> for LateEchoer {
+    fn handle_call(&mut self, _: Echo, _: &mut ServiceContext<'_>) -> TypedCallReply<Atom, Self> {
+        std::thread::sleep(Duration::from_millis(500));
+        TypedCallReply::Reply(atom("pong"))
+    }
+}
+
+/// The reply to a call from another node goes to the `[alias | Ref]` that
+/// call minted, as `gen:reply/2` sends it, so the caller's node drops it once
+/// the call timed out. Sent to the caller's pid instead, it would land in the
+/// caller's mailbox as a stray `{[alias | Ref], pong}`.
+// The nodes autoload OTP's `gen_server`, which needs the BEAM runtime.
+#[cfg(all(feature = "cluster", feature = "beam-core"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_reply_to_a_timed_out_call_from_another_node_is_dropped() {
+    let pair = cross_node_pair(
+        "typed-late-reply-cookie",
+        ("typed_late_n1@127.0.0.1", "typed_late_n2@127.0.0.1"),
+        ServiceSpec::typed(|| LateEchoer).named("late_echoer"),
+        "dream_cross_node_late_probe",
+        r#"
+-module(dream_cross_node_late_probe).
+-export([call/2]).
+call(Name, Node) ->
+    {'EXIT', {timeout, _}} = (catch gen_server:call({Name, Node}, echo, 100)),
+    receive _Stray -> stray after 1500 -> none end.
+"#,
+    )
+    .await;
+
+    let outcome: Atom = pair
+        .vm1
+        .node()
+        .eval_blocking(
+            "dream_cross_node_late_probe",
+            "call",
+            &[atom("late_echoer"), atom("typed_late_n2@127.0.0.1")],
+            Duration::from_secs(15),
+        )
+        .expect("the probe returns");
+    assert_eq!(outcome.as_str(), "none", "the late reply was dropped");
 }
 
 /// Takes longer to encode than the calls that send it allow.
