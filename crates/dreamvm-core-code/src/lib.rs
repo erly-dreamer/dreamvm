@@ -1996,8 +1996,8 @@ pub const JIT_STATE_REFUSED: u8 = 0xFF;
 pub const WHOLE_MODULE_IDLE: u8 = 0;
 /// A [`JitClaimToken`] holder is compiling the module.
 pub const WHOLE_MODULE_COMPILING: u8 = 1;
-/// A compiled module is being published.
-pub const WHOLE_MODULE_PUBLISHING: u8 = 2;
+/// The module's functions are published one by one, so it is not published as a whole.
+pub const WHOLE_MODULE_SPLIT: u8 = 2;
 /// The module's native entries are published.
 pub const WHOLE_MODULE_READY: u8 = 3;
 /// The module stays interpreted: it cannot be compiled, or its published entries
@@ -2041,8 +2041,29 @@ pub enum JitTierClaim {
 pub struct JitClaimToken {
     module: Arc<CodeModule>,
     claim: JitTierClaim,
-    /// [`CodeModule::jit_claim_epoch`] when claimed.
+    /// [`CodeModule::jit_epoch`] when claimed.
     epoch: u32,
+}
+
+/// What [`CodeModule`]'s `jit_state` lock guards besides the claims, native entries and
+/// owner cells, which are only written while holding it.
+#[derive(Default)]
+struct JitState {
+    /// See [`CodeModule::jit_epoch`].
+    epoch: u32,
+}
+
+/// Keeps published native code and its backing data alive.
+pub type NativeOwner = Arc<dyn core::any::Any + Send + Sync>;
+
+/// A function's native entries and the code that owns them, from one publication.
+#[derive(Clone, Copy)]
+pub struct NativeEntry<'a> {
+    /// The dispatcher.
+    pub rx: u64,
+    /// The function's fast entry, or `0`.
+    pub fast_rx: u64,
+    pub owner: &'a NativeOwner,
 }
 
 impl JitClaimToken {
@@ -2056,28 +2077,10 @@ impl JitClaimToken {
         self.claim
     }
 
-    /// Whether the compiled unit may still be published: no one else published it, and
-    /// [`CodeModule::clear_jit_entries_and_ics`] has not invalidated the claim.
+    /// The epoch to publish the compiled unit with.
     #[must_use]
-    pub fn begin_publish(&self) -> bool {
-        self.is_current()
-            && match self.claim {
-                JitTierClaim::WholeModule => self
-                    .module
-                    .whole_module_claim
-                    .compare_exchange(
-                        WHOLE_MODULE_COMPILING,
-                        WHOLE_MODULE_PUBLISHING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok(),
-                JitTierClaim::Function(idx) => self
-                    .module
-                    .func_jit_slots
-                    .get(idx)
-                    .is_some_and(|s| s.state.load(Ordering::Acquire) == JIT_STATE_COMPILING),
-            }
+    pub fn epoch(&self) -> u32 {
+        self.epoch
     }
 
     /// Ends the claim for good: the unit keeps the native code it or another compiler
@@ -2087,36 +2090,27 @@ impl JitClaimToken {
         // `Drop` finds the claim settled and leaves it.
     }
 
-    fn is_current(&self) -> bool {
-        self.module.jit_claim_epoch.load(Ordering::Acquire) == self.epoch
-    }
-
     /// Moves a claim that is still in flight to its given state.
     fn settle(&self, whole_module: u8, function: u8) {
-        if !self.is_current() {
+        let module = &self.module;
+        let state = module.lock_jit_state();
+        if state.epoch != self.epoch {
             return;
         }
-        match self.claim {
-            JitTierClaim::WholeModule => {
-                for in_flight in [WHOLE_MODULE_COMPILING, WHOLE_MODULE_PUBLISHING] {
-                    let _ = self.module.whole_module_claim.compare_exchange(
-                        in_flight,
-                        whole_module,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
-            }
-            JitTierClaim::Function(idx) => {
-                if let Some(slot) = self.module.func_jit_slots.get(idx) {
-                    let _ = slot.state.compare_exchange(
-                        JIT_STATE_COMPILING,
-                        function,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
-            }
+        let (cell, in_flight, settled) = match self.claim {
+            JitTierClaim::WholeModule => (
+                &module.whole_module_claim,
+                WHOLE_MODULE_COMPILING,
+                whole_module,
+            ),
+            JitTierClaim::Function(idx) => (
+                &module.func_jit_slots[idx].state,
+                JIT_STATE_COMPILING,
+                function,
+            ),
+        };
+        if cell.load(Ordering::Acquire) == in_flight {
+            cell.store(settled, Ordering::Release);
         }
     }
 }
@@ -2761,17 +2755,16 @@ pub struct CodeModule {
     pub type_table: type_table::LazyTypeTable,
     func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
     func_fast_rx_ptrs: Box<[AtomicU64], OriginAlloc<Code>>,
-    func_jit_keepalives:
-        Box<[std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>], OriginAlloc<Code>>,
+    func_jit_keepalives: Box<[std::sync::OnceLock<NativeOwner>], OriginAlloc<Code>>,
     pub pending_func_tierup: AtomicU32,
     module_rx_entry_ptr: AtomicU64,
-    jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
+    jit_keepalive: std::sync::OnceLock<NativeOwner>,
     /// Who may compile the module as one unit (`WHOLE_MODULE_*`). `func_jit_slots`
     /// only records when the module is warm enough to claim.
     whole_module_claim: AtomicU8,
-    /// Counts the times [`Self::clear_jit_entries_and_ics`] invalidated the claims in
-    /// flight.
-    jit_claim_epoch: AtomicU32,
+    /// Serializes claiming, publishing and retiring native code. Compiling happens
+    /// outside it, and running code reads the atomics above without it.
+    jit_state: std::sync::Mutex<JitState>,
     pub ic_count: usize,
     /// Upper bound on the X registers this module's code reads or writes, including the
     /// registers implied by function and call arities. A process entering the module keeps
@@ -2805,6 +2798,21 @@ impl CodeModule {
     #[must_use]
     pub fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    fn lock_jit_state(&self) -> std::sync::MutexGuard<'_, JitState> {
+        // Every holder leaves valid states behind, even by panicking.
+        self.jit_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Counts how often this instance's native code was retired. Code is published with
+    /// the epoch from before its compiler read the sandbox surface, and ignored when the
+    /// module was cleared since.
+    #[must_use]
+    pub fn jit_epoch(&self) -> u32 {
+        self.lock_jit_state().epoch
     }
 
     /// The whole-module compilation claim (`WHOLE_MODULE_*`).
@@ -2954,7 +2962,7 @@ impl CodeModule {
             module_rx_entry_ptr: AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
             whole_module_claim: AtomicU8::new(WHOLE_MODULE_IDLE),
-            jit_claim_epoch: AtomicU32::new(0),
+            jit_state: std::sync::Mutex::default(),
             ic_count,
             x_regs_needed: SYNTHETIC_X_REGS,
         }
@@ -2999,56 +3007,47 @@ impl CodeModule {
     }
 
     fn clone_with_ics(&self, inherit_jit: bool) -> Self {
-        let strip_jit = !inherit_jit || self.coverage.is_some();
-        let mrx = if strip_jit {
-            0
-        } else {
-            self.module_rx_entry_ptr.load(Ordering::Acquire)
-        };
-        let func_jit_slots = alloc_code_vec_with(self.func_jit_slots.len(), |i| {
-            let slot = FuncJitSlot::new();
-            if !strip_jit {
-                let src = &self.func_jit_slots[i];
-                let rx = src.rx_entry_ptr.load(Ordering::Acquire);
-                if rx != 0 && src.state.load(Ordering::Acquire) == JIT_STATE_READY {
-                    slot.rx_entry_ptr.store(rx, Ordering::Release);
-                    slot.state.store(JIT_STATE_READY, Ordering::Release);
-                }
-            }
-            slot
-        });
-        let func_fast_rx_ptrs = alloc_code_vec_with(self.func_fast_rx_ptrs.len(), |i| {
-            AtomicU64::new(if strip_jit {
-                0
-            } else {
-                self.func_fast_rx_ptrs[i].load(Ordering::Acquire)
-            })
-        });
-        let func_jit_keepalives = alloc_code_vec_with(self.func_jit_keepalives.len(), |i| {
-            let cell = std::sync::OnceLock::new();
-            if !strip_jit && let Some(ka) = self.func_jit_keepalives[i].get() {
-                let _ = cell.set(Arc::clone(ka));
-            }
-            cell
+        let inherit_jit = inherit_jit && self.coverage.is_none();
+        let func_jit_slots = alloc_code_vec_with(self.func_jit_slots.len(), |_| FuncJitSlot::new());
+        let func_fast_rx_ptrs =
+            alloc_code_vec_with(self.func_fast_rx_ptrs.len(), |_| AtomicU64::new(0));
+        let func_jit_keepalives = alloc_code_vec_with(self.func_jit_keepalives.len(), |_| {
+            std::sync::OnceLock::new()
         });
         let jit_keepalive = std::sync::OnceLock::new();
-        // A concurrent publication can fill function slots after we sample
-        // the whole-module entry. Retain its owner after reading those slots.
-        if !strip_jit && let Some(ka) = self.jit_keepalive.get() {
-            let _ = jit_keepalive.set(Arc::clone(ka));
+        let mut mrx = 0;
+        // A claim in flight belongs to this instance; the clone starts its own. Retired
+        // code stays behind, so the clone can compile what replaces it.
+        let mut whole_module_claim = WHOLE_MODULE_IDLE;
+        if inherit_jit {
+            // One publication must not be inherited in part.
+            let _state = self.lock_jit_state();
+            mrx = self.module_rx_entry_ptr.load(Ordering::Acquire);
+            let claim = self.whole_module_claim.load(Ordering::Acquire);
+            if mrx != 0 {
+                if let Some(owner) = self.jit_keepalive.get() {
+                    let _ = jit_keepalive.set(Arc::clone(owner));
+                }
+                whole_module_claim = WHOLE_MODULE_READY;
+            } else if claim == WHOLE_MODULE_REFUSED && self.jit_keepalive.get().is_none() {
+                whole_module_claim = WHOLE_MODULE_REFUSED;
+            }
+            for (i, (slot, src)) in func_jit_slots.iter().zip(&self.func_jit_slots).enumerate() {
+                let rx = src.rx_entry_ptr.load(Ordering::Acquire);
+                if rx == 0 {
+                    continue;
+                }
+                if mrx == 0 {
+                    if let Some(owner) = self.func_jit_keepalives[i].get() {
+                        let _ = func_jit_keepalives[i].set(Arc::clone(owner));
+                    }
+                    whole_module_claim = WHOLE_MODULE_SPLIT;
+                }
+                func_fast_rx_ptrs[i].store(self.fast_jit_entry(i), Ordering::Release);
+                slot.rx_entry_ptr.store(rx, Ordering::Release);
+                slot.state.store(JIT_STATE_READY, Ordering::Release);
+            }
         }
-        // A claim in flight belongs to this instance; the clone starts its own. One that
-        // inherits the owner cell without its entries has nothing left to publish into.
-        let whole_module_claim = if mrx != 0 {
-            WHOLE_MODULE_READY
-        } else if jit_keepalive.get().is_some()
-            || (!strip_jit
-                && self.whole_module_claim.load(Ordering::Acquire) == WHOLE_MODULE_REFUSED)
-        {
-            WHOLE_MODULE_REFUSED
-        } else {
-            WHOLE_MODULE_IDLE
-        };
         let line_files = alloc_code_vec_with(self.line_files.len(), |i| {
             alloc_code_slice(&self.line_files[i])
         });
@@ -3117,7 +3116,7 @@ impl CodeModule {
             module_rx_entry_ptr: AtomicU64::new(mrx),
             jit_keepalive,
             whole_module_claim: AtomicU8::new(whole_module_claim),
-            jit_claim_epoch: AtomicU32::new(0),
+            jit_state: std::sync::Mutex::default(),
             ic_count: self.ic_count,
             x_regs_needed: self.x_regs_needed,
         }
@@ -3128,15 +3127,20 @@ impl CodeModule {
     /// interpreted in this instance. Cloning without JIT artifacts frees the new
     /// instance to compile its own entries. A unit being compiled is not published;
     /// it can be claimed again.
-    /// Call between turns with native publication quiesced.
+    /// Call between turns, so that no running native code caches an entry after it.
     pub fn clear_jit_entries_and_ics(&self) {
+        let mut state = self.lock_jit_state();
+        self.clear_local_state(&mut state);
+    }
+
+    fn clear_local_state(&self, state: &mut JitState) {
+        state.epoch = state.epoch.wrapping_add(1);
         self.module_rx_entry_ptr.store(0, Ordering::Release);
-        self.jit_claim_epoch.fetch_add(1, Ordering::AcqRel);
         let whole_module = self.jit_keepalive.get().is_some();
         if whole_module {
             self.whole_module_claim
                 .store(WHOLE_MODULE_REFUSED, Ordering::Release);
-        } else if self.whole_module_claim.load(Ordering::Acquire) != WHOLE_MODULE_REFUSED {
+        } else if self.whole_module_claim.load(Ordering::Acquire) == WHOLE_MODULE_COMPILING {
             self.whole_module_claim
                 .store(WHOLE_MODULE_IDLE, Ordering::Release);
         }
@@ -3159,6 +3163,32 @@ impl CodeModule {
         for bic in &self.bif_ics {
             bic.store_raw_state(BIF_IC_UNRESOLVED);
         }
+    }
+
+    /// Clears this instance if it holds nothing but claims, and otherwise leaves it alone
+    /// and returns a copy without native code, caches or hotness. The copy stands for the
+    /// same loaded module, so both count coverage together.
+    fn cleared_or_detached(&self) -> Option<Self> {
+        let mut state = self.lock_jit_state();
+        let holds_code = self.jit_keepalive.get().is_some()
+            || self.whole_module_claim.load(Ordering::Acquire) == WHOLE_MODULE_SPLIT;
+        let holds_caches = || {
+            self.export_ics
+                .iter()
+                .any(|ic| ic.cached_epoch.load(Ordering::Acquire) != 0)
+                || self
+                    .bif_ics
+                    .iter()
+                    .any(|ic| ic.raw_state() != BIF_IC_UNRESOLVED)
+        };
+        if !holds_code && !holds_caches() {
+            self.clear_local_state(&mut state);
+            return None;
+        }
+        drop(state);
+        let mut copy = self.clone_with_fresh_ics_without_jit();
+        copy.coverage.clone_from(&self.coverage);
+        Some(copy)
     }
 
     /// Variant of [`CodeModule::clone_with_fresh_ics`] that also omits inherited JIT artifacts
@@ -3308,9 +3338,32 @@ impl CodeModule {
         self.fast_jit_entry(idx)
     }
 
+    /// The native entries for calling the `expected_arity`-argument function at
+    /// `entry_pc`, with the code that owns them. Takes no lock while there are none.
+    pub fn native_entry_for_call(
+        &self,
+        entry_pc: u32,
+        expected_arity: u8,
+    ) -> Option<NativeEntry<'_>> {
+        if self.rx_entry_for_pc(entry_pc) == 0 {
+            return None;
+        }
+        let _state = self.lock_jit_state();
+        // Cleared meanwhile, perhaps: a retired function keeps its owner.
+        let rx = self.rx_entry_for_pc(entry_pc);
+        if rx == 0 {
+            return None;
+        }
+        Some(NativeEntry {
+            rx,
+            fast_rx: self.fast_rx_entry_for_pc(entry_pc, expected_arity),
+            owner: self.jit_keepalive_for_pc(entry_pc)?,
+        })
+    }
+
     /// Lock-free borrowed access to the published native JIT artifact covering `pc`.
     #[inline]
-    pub fn jit_keepalive_for_pc(&self, pc: u32) -> Option<&Arc<dyn core::any::Any + Send + Sync>> {
+    pub fn jit_keepalive_for_pc(&self, pc: u32) -> Option<&NativeOwner> {
         if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0 {
             return self.jit_keepalive.get();
         }
@@ -3318,10 +3371,7 @@ impl CodeModule {
     }
 
     #[inline]
-    pub fn func_jit_keepalive(
-        &self,
-        func_idx: usize,
-    ) -> Option<&Arc<dyn core::any::Any + Send + Sync>> {
+    pub fn func_jit_keepalive(&self, func_idx: usize) -> Option<&NativeOwner> {
         let slot = self.func_jit_slots.get(func_idx)?;
         if slot.rx_entry_ptr.load(Ordering::Acquire) == 0 {
             return None;
@@ -3483,60 +3533,41 @@ impl CodeModule {
         }
     }
 
-    /// Atomically claims whole-module compilation once any function slot reached
-    /// `JIT_WARMUP_THRESHOLD`.
+    /// Whether whole-module compilation can be claimed: a function slot reached
+    /// `JIT_WARMUP_THRESHOLD`, and no one compiled or is compiling the module.
     #[inline]
-    fn try_claim_warmup_compile(&self) -> bool {
-        // Line-breakpoint sites run only in the interpreter, which makes the
-        // breakpoint call; an instrumented module stays interpreted.
+    fn is_whole_module_claimable(&self) -> bool {
         self.whole_module_claim.load(Ordering::Acquire) == WHOLE_MODULE_IDLE
-            && self.module_rx_entry_ptr.load(Ordering::Acquire) == 0
-            && self.debug_line_sites.is_empty()
             && self
                 .func_jit_slots
                 .iter()
                 .any(|slot| slot.state.load(Ordering::Acquire) == JIT_WARMUP_THRESHOLD)
-            && self
-                .whole_module_claim
-                .compare_exchange(
-                    WHOLE_MODULE_IDLE,
-                    WHOLE_MODULE_COMPILING,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
     }
 
-    /// Atomically claims a single function slot `func_idx` (`CAS(8 -> 9)`) for per-function JIT.
     #[inline]
-    fn try_claim_func_compile(&self, func_idx: usize) -> bool {
-        if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0
-            || !self.debug_line_sites.is_empty()
-        {
+    fn is_func_claimable(&self, func_idx: usize) -> bool {
+        self.func_jit_slots
+            .get(func_idx)
+            .is_some_and(|slot| slot.state.load(Ordering::Acquire) == JIT_WARMUP_THRESHOLD)
+    }
+
+    /// Claims function `func_idx` for per-function compilation, under the `jit_state` lock.
+    fn claim_func_compile(&self, func_idx: usize) -> bool {
+        if !self.is_func_claimable(func_idx) {
             return false;
         }
-        let Some(slot) = self.func_jit_slots.get(func_idx) else {
-            return false;
+        let fits = self
+            .function_pc_range(func_idx)
+            .is_some_and(|(start, end)| end - start <= JIT_FUNC_INSN_LIMIT);
+        let state = if fits {
+            JIT_STATE_COMPILING
+        } else {
+            JIT_STATE_REFUSED
         };
-        if slot.state.load(Ordering::Acquire) != JIT_WARMUP_THRESHOLD {
-            return false;
-        }
-        let Some((start, end)) = self.function_pc_range(func_idx) else {
-            slot.state.store(JIT_STATE_REFUSED, Ordering::Release);
-            return false;
-        };
-        if end - start > JIT_FUNC_INSN_LIMIT {
-            slot.state.store(JIT_STATE_REFUSED, Ordering::Release);
-            return false;
-        }
-        slot.state
-            .compare_exchange(
-                JIT_WARMUP_THRESHOLD,
-                JIT_STATE_COMPILING,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok()
+        self.func_jit_slots[func_idx]
+            .state
+            .store(state, Ordering::Release);
+        fits
     }
 
     /// Claims the next ready compilation unit for `pc`:
@@ -3547,20 +3578,48 @@ impl CodeModule {
     ///   can offer it again.
     #[inline]
     pub fn try_claim_tierup(self: &Arc<Self>, pc: u32) -> Option<JitClaimToken> {
+        // Line-breakpoint sites run only in the interpreter, which makes the
+        // breakpoint call; an instrumented module stays interpreted.
         if self.insns.is_empty()
             || !self.debug_line_sites.is_empty()
             || self.module_rx_entry_ptr.load(Ordering::Acquire) != 0
         {
             return None;
         }
-        // Read first, so an invalidation during the claim voids the token.
-        let epoch = self.jit_claim_epoch.load(Ordering::Acquire);
-        let claim = if self.uses_whole_module_jit() {
-            self.try_claim_warmup_compile()
-                .then_some(JitTierClaim::WholeModule)
+        // Every turn asks, so only a unit that looks ready takes the lock.
+        let (claim, epoch) = if self.uses_whole_module_jit() {
+            if !self.is_whole_module_claimable() {
+                return None;
+            }
+            let state = self.lock_jit_state();
+            if !self.is_whole_module_claimable() {
+                return None;
+            }
+            self.whole_module_claim
+                .store(WHOLE_MODULE_COMPILING, Ordering::Release);
+            (JitTierClaim::WholeModule, state.epoch)
         } else {
-            self.try_claim_warm_function(pc).map(JitTierClaim::Function)
-        }?;
+            let here = self
+                .func_slot_index_containing_pc(pc)
+                .filter(|&idx| self.is_func_claimable(idx));
+            let hinted = if here.is_none() {
+                let hinted = self.pending_func_tierup.load(Ordering::Acquire);
+                (hinted != u32::MAX).then_some(hinted as usize)
+            } else {
+                None
+            };
+            let idx = here.or(hinted)?;
+            let state = self.lock_jit_state();
+            if hinted.is_some() {
+                self.pending_func_tierup.store(u32::MAX, Ordering::Release);
+            }
+            if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0
+                || !self.claim_func_compile(idx)
+            {
+                return None;
+            }
+            (JitTierClaim::Function(idx), state.epoch)
+        };
         Some(JitClaimToken {
             module: Arc::clone(self),
             claim,
@@ -3568,21 +3627,11 @@ impl CodeModule {
         })
     }
 
-    #[inline]
-    fn try_claim_warm_function(&self, pc: u32) -> Option<usize> {
-        if let Some(idx) = self.func_slot_index_containing_pc(pc)
-            && self.try_claim_func_compile(idx)
-        {
-            return Some(idx);
-        }
-        let hinted = self.pending_func_tierup.swap(u32::MAX, Ordering::AcqRel);
-        (hinted != u32::MAX && self.try_claim_func_compile(hinted as usize))
-            .then_some(hinted as usize)
-    }
-
-    /// Publishes the whole-module dispatcher and its per-function fast entries.
+    /// Publishes the whole-module dispatcher and its per-function fast entries, compiled
+    /// at the given [`Self::jit_epoch`].
     /// The first publication claims the owner cell and returns `true`. Later
-    /// publications are ignored and return `false`.
+    /// publications are ignored and return `false`, as is one after a function was
+    /// published alone or the module was cleared.
     /// The module retains that owner for at least as long as the module lives.
     ///
     /// # Safety
@@ -3591,24 +3640,23 @@ impl CodeModule {
     /// Each nonzero fast entry must use the fast ABI for its function in this module.
     // The implementation only stores Rust values. The unsafe pointer transfers
     // responsibility for the executable-code contract to the native publisher.
-    pub const PUBLISH_JIT_RX_WITH_FAST: unsafe fn(
-        &Self,
-        u64,
-        &[u64],
-        Arc<dyn core::any::Any + Send + Sync>,
-    ) -> bool = Self::publish_jit_rx_with_fast;
+    pub const PUBLISH_JIT_RX_WITH_FAST: unsafe fn(&Self, u32, u64, &[u64], NativeOwner) -> bool =
+        Self::publish_jit_rx_with_fast;
 
     fn publish_jit_rx_with_fast(
         &self,
+        epoch: u32,
         rx_ptr: u64,
         fast_ptrs: &[u64],
-        keepalive: Arc<dyn core::any::Any + Send + Sync>,
+        keepalive: NativeOwner,
     ) -> bool {
-        if self.jit_keepalive.set(keepalive).is_err() {
+        let state = self.lock_jit_state();
+        if state.epoch != epoch
+            || self.whole_module_claim.load(Ordering::Acquire) == WHOLE_MODULE_SPLIT
+            || self.jit_keepalive.set(keepalive).is_err()
+        {
             return false;
         }
-        self.whole_module_claim
-            .store(WHOLE_MODULE_PUBLISHING, Ordering::Release);
         for (i, slot) in self.func_fast_rx_ptrs.iter().enumerate() {
             let fptr = fast_ptrs.get(i).copied().unwrap_or(0);
             slot.store(fptr, Ordering::Release);
@@ -3623,10 +3671,11 @@ impl CodeModule {
         true
     }
 
-    /// Publishes a function dispatcher and its optional fast entry, and returns
-    /// whether it did.
-    /// An out-of-range index, an occupied function owner cell, or an existing
-    /// whole-module owner causes the publication to be ignored.
+    /// Publishes a function dispatcher and its optional fast entry, compiled at the
+    /// given [`Self::jit_epoch`], and returns whether it did.
+    /// An out-of-range index, an occupied function owner cell, an existing
+    /// whole-module owner, or a module cleared since causes the publication to be
+    /// ignored.
     /// An installed owner is retained for at least as long as the module lives.
     ///
     /// # Safety
@@ -3635,20 +3684,23 @@ impl CodeModule {
     /// The dispatcher uses the JIT module ABI and a nonzero fast entry uses the fast ABI.
     pub const PUBLISH_FUNC_JIT_RX_WITH_FAST: unsafe fn(
         &Self,
+        u32,
         usize,
         u64,
         u64,
-        Arc<dyn core::any::Any + Send + Sync>,
+        NativeOwner,
     ) -> bool = Self::publish_func_jit_rx_with_fast;
 
     fn publish_func_jit_rx_with_fast(
         &self,
+        epoch: u32,
         func_idx: usize,
         rx_ptr: u64,
         fast_rx_ptr: u64,
-        keepalive: Arc<dyn core::any::Any + Send + Sync>,
+        keepalive: NativeOwner,
     ) -> bool {
-        if self.jit_keepalive.get().is_some() {
+        let state = self.lock_jit_state();
+        if state.epoch != epoch || self.jit_keepalive.get().is_some() {
             return false;
         }
         let Some(ka) = self.func_jit_keepalives.get(func_idx) else {
@@ -3657,6 +3709,8 @@ impl CodeModule {
         if ka.set(keepalive).is_err() {
             return false;
         }
+        self.whole_module_claim
+            .store(WHOLE_MODULE_SPLIT, Ordering::Release);
         if let Some(fslot) = self.func_fast_rx_ptrs.get(func_idx) {
             fslot.store(fast_rx_ptr, Ordering::Release);
         }
@@ -3670,6 +3724,7 @@ impl CodeModule {
     /// Marks `func_idx` as refused so it is never re-queued. A published function
     /// keeps its entry.
     pub fn mark_func_jit_refused(&self, func_idx: usize) {
+        let _state = self.lock_jit_state();
         if let Some(slot) = self.func_jit_slots.get(func_idx)
             && slot.state.load(Ordering::Acquire) != JIT_STATE_READY
         {
@@ -3679,7 +3734,7 @@ impl CodeModule {
 
     /// Lock-free borrowed access to the published native JIT artifact keepalive (`OnceLock::get`).
     #[inline(always)]
-    pub fn jit_keepalive_ref(&self) -> Option<&Arc<dyn core::any::Any + Send + Sync>> {
+    pub fn jit_keepalive_ref(&self) -> Option<&NativeOwner> {
         self.jit_keepalive.get()
     }
 
@@ -3964,7 +4019,7 @@ impl CodeModule {
             module_rx_entry_ptr: AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
             whole_module_claim: AtomicU8::new(WHOLE_MODULE_REFUSED),
-            jit_claim_epoch: AtomicU32::new(0),
+            jit_state: std::sync::Mutex::default(),
             ic_count: self.ic_count,
             x_regs_needed: self.x_regs_needed,
         })
@@ -5599,9 +5654,17 @@ impl CodeServer {
 
     /// Installs a host-enforced [`dreamvm_core_bif::SandboxPolicy`] on this `CodeServer`,
     /// updating the `128 B` `BifVisibilityMask` and invalidating cached inline caches and JIT
-    /// entries on loaded modules.
-    /// Call between turns with native publication quiesced.
+    /// entries on loaded modules, including those that copies of this `CodeServer` share.
+    /// Call between turns.
     pub fn set_sandbox_policy(&self, policy: dreamvm_core_bif::SandboxPolicy) {
+        self.store_sandbox_policy(policy);
+        for m in self.modules_by_id.iter().flatten() {
+            m.clear_jit_entries_and_ics();
+        }
+    }
+
+    /// Stores the policy, which every copy of this `CodeServer` shares.
+    fn store_sandbox_policy(&self, policy: dreamvm_core_bif::SandboxPolicy) {
         let trusted = policy.is_unrestricted_trusted();
         let reentrant_flags = pack_reentrant_flags(&policy);
         let has_allowed = !matches!(
@@ -5633,43 +5696,40 @@ impl CodeServer {
         self.shared
             .sandbox_is_trusted
             .store(trusted, Ordering::Release);
-        for m in self.modules_by_id.iter().flatten() {
-            m.clear_jit_entries_and_ics();
-        }
     }
 
-    /// Mutable variant of [`CodeServer::set_sandbox_policy`] that also detaches any inherited
-    /// `OnceLock` JIT artifacts from loaded [`CodeModule`]s when `surface < SupervisedActors`.
+    /// Mutable variant of [`CodeServer::set_sandbox_policy`] for a `CodeServer` whose copies
+    /// may be running. The copies share the policy, but keep their native entries and inline
+    /// caches: this `CodeServer` continues with fresh instances of the modules that have any,
+    /// which compile for the new policy. No copy starts a turn in native code compiled for
+    /// a higher surface.
     pub fn set_sandbox_policy_mut(&mut self, policy: dreamvm_core_bif::SandboxPolicy) {
-        let strip_jit = !policy.surface.allows_self();
+        // First, so that code compiled for the old policy misses its epoch.
+        self.store_sandbox_policy(policy);
         let mut replaced = false;
-        if strip_jit {
-            for idx in 0..self.modules_by_id.len() {
-                if let Some(m) = self.modules_by_id[idx].as_ref()
-                    && (m.jit_keepalive.get().is_some()
-                        || m.func_jit_keepalives.iter().any(|k| k.get().is_some()))
+        for idx in 0..self.modules_by_id.len() {
+            let Some(m) = self.modules_by_id[idx].as_ref() else {
+                continue;
+            };
+            let Some(fresh) = m.cleared_or_detached().map(Arc::new) else {
+                continue;
+            };
+            if let Some(slot) = self.slots.get_mut(&m.name_atom) {
+                for (id, module) in [&mut slot.curr, &mut slot.old, &mut slot.pending]
+                    .into_iter()
+                    .flatten()
                 {
-                    let fresh = Arc::new(m.clone_with_fresh_ics_without_jit());
-                    m.clear_jit_entries_and_ics();
-                    if let Some(slot) = self.slots.get_mut(&m.name_atom) {
-                        for (id, module) in [&mut slot.curr, &mut slot.old, &mut slot.pending]
-                            .into_iter()
-                            .flatten()
-                        {
-                            if *id as usize == idx {
-                                *module = Arc::clone(&fresh);
-                            }
-                        }
+                    if *id as usize == idx {
+                        *module = Arc::clone(&fresh);
                     }
-                    self.modules_by_id[idx] = Some(fresh);
-                    replaced = true;
                 }
             }
+            self.modules_by_id[idx] = Some(fresh);
+            replaced = true;
         }
         if replaced {
             self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         }
-        self.set_sandbox_policy(policy);
     }
 
     /// Convenience setter configuring a monotonic [`dreamvm_core_bif::SandboxSurface`] with its

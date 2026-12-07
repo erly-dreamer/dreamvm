@@ -5,7 +5,7 @@
 //! marker feature).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use dreamvm_core_actor::{
     Actor, ActorHot, ExecutionHome, LocalTimerWheel, TurnOutcome, TurnOutcomeView, XRegFile,
@@ -344,6 +344,7 @@ pub fn bind_static_aot_module(
     expected_aot_key: [u8; 32],
     artifact: StaticNativeArtifact,
 ) -> Result<Arc<CompiledModule>, JitCompileError> {
+    let epoch = module.jit_epoch();
     if module.coverage.is_some() {
         return Err(JitCompileError::NotAdmitted {
             insns: module.insns.len(),
@@ -359,7 +360,7 @@ pub fn bind_static_aot_module(
         });
     }
     let compiled = Arc::new(CompiledModule::from_static_aot(artifact));
-    if !compiled.publish_module(module)?
+    if !compiled.publish_module(module, epoch)?
         && let Some(published) = published_module(module)
     {
         return Ok(published);
@@ -385,11 +386,58 @@ pub struct TieredExecStats {
     pub helper_callouts: u64,
 }
 
+/// The module instances an engine's code cache has entries for. Artifacts do not tell
+/// when an instance is gone: copies of a module share them.
+pub(crate) struct CachedInstances {
+    modules: HashMap<u64, Weak<CodeModule>>,
+    /// The number of instances at which [`Self::sweep`] next drops the dead ones.
+    pub(crate) sweep_at: usize,
+}
+
+impl CachedInstances {
+    const MIN_SWEEP: usize = 256;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            modules: HashMap::new(),
+            sweep_at: Self::MIN_SWEEP,
+        }
+    }
+
+    pub(crate) fn insert(&mut self, module: &Arc<CodeModule>) {
+        self.modules
+            .entry(module.instance_id())
+            .or_insert_with(|| Arc::downgrade(module));
+    }
+
+    pub(crate) fn contains(&self, instance_id: u64) -> bool {
+        self.modules.contains_key(&instance_id)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Drops the dead instances once enough of them can have gathered, and returns
+    /// whether it did; the cache then drops their code. Every copied code server brings
+    /// new instances, so the cache would otherwise grow with each of them.
+    pub(crate) fn sweep(&mut self) -> bool {
+        if self.modules.len() < self.sweep_at {
+            return false;
+        }
+        self.modules.retain(|_, module| module.strong_count() > 0);
+        self.sweep_at = Self::MIN_SWEEP.max(2 * self.modules.len());
+        true
+    }
+}
+
 /// Cranelift-free, `memmap2`-free native `.text` AOT + interpreter execution engine
 /// for `aot-runtime` targets (`aarch64-apple-ios`, `musl-pid1`, W^X-locked sandboxes).
 pub struct AotRuntimeEngine {
     /// Keyed by [`CodeModule::instance_id`] and the surface the code was compiled for.
     bound_by_id: HashMap<(u64, dreamvm_core_code::SandboxSurface), Arc<CompiledModule>>,
+    instances: CachedInstances,
     preemption_enabled: bool,
 }
 
@@ -409,6 +457,7 @@ impl AotRuntimeEngine {
     pub fn new_with_preemption(preemption_enabled: bool) -> Self {
         Self {
             bound_by_id: HashMap::new(),
+            instances: CachedInstances::new(),
             preemption_enabled,
         }
     }
@@ -434,13 +483,19 @@ impl AotRuntimeEngine {
             )));
         }
         let module = code_server
-            .get_by_id(mod_id)
+            .get_arc_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
         let compiled = bind_static_aot_module(module, expected_aot_key, artifact)?;
         self.bound_by_id.insert(
             (module.instance_id(), compiled.sandbox_surface),
             Arc::clone(&compiled),
         );
+        self.instances.insert(module);
+        if self.instances.sweep() {
+            let instances = &self.instances;
+            self.bound_by_id
+                .retain(|&(instance, _), _| instances.contains(instance));
+        }
         Ok(compiled)
     }
 

@@ -80,8 +80,7 @@ impl MatchSpecJitCompiler {
         let _ = flag_builder.set("preserve_frame_pointers", "true");
         #[cfg(not(debug_assertions))]
         let _ = flag_builder.set("enable_verifier", "false");
-        let isa_builder =
-            cranelift_native::builder().map_err(JitCompileError::HostIsaUnavailable)?;
+        let isa_builder = crate::compiler::host_isa_builder()?;
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
@@ -100,6 +99,7 @@ impl MatchSpecJitCompiler {
         let _ = flag_builder.set("preserve_frame_pointers", "true");
         #[cfg(not(debug_assertions))]
         let _ = flag_builder.set("enable_verifier", "false");
+        crate::compiler::ensure_supported_jit_arch(triple.architecture)?;
         let isa_builder = cranelift_codegen::isa::lookup(triple)
             .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
         let isa = isa_builder

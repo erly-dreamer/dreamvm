@@ -73,6 +73,13 @@ const fn is_registry_bif_slot(slot: usize) -> bool {
     (slot as u64) < BIF_SLOT_ERL_SPECIAL_MIN
 }
 
+/// Whether the sandbox allows a cached BIF slot of a function [`sandbox_allows_mfa`]
+/// allows. The visibility mask covers registry slots only.
+#[inline]
+fn cached_slot_allowed(code_server: Option<&CodeServer>, slot: usize) -> bool {
+    !is_registry_bif_slot(slot) || code_server.is_none_or(|cs| cs.is_bif_slot_allowed(slot))
+}
+
 /// Returns `true` when `slot` is a `CoreBifRegistry` slot (below [`BIF_SLOT_ERL_SPECIAL_MIN`])
 /// whose entry can park the caller, is reentrant, or lies in the dynamic `dreamvm dev` range.
 #[inline]
@@ -357,10 +364,7 @@ pub fn is_ext_call_native_bif(
                         return false;
                     }
                 }
-                if code_server.is_some_and(|cs| !cs.is_bif_slot_allowed(slot)) {
-                    return false;
-                }
-                return true;
+                return cached_slot_allowed(code_server, slot);
             }
             BIF_IC_HOST_INTERCEPT => return true,
             BIF_IC_PURE_BEAM => {
@@ -1144,6 +1148,10 @@ pub enum CoreBifFailure {
     /// The BIF continues as a call to an Erlang function that returns to its
     /// caller (OTP's `BIF_TRAP` to an export).
     Trap(Box<BifTrap>),
+    /// The BIF ran and declined its arguments to its module's Erlang definition
+    /// ([`decline_call`](dreamvm_core_bif::yielding::decline_call)). The call goes on
+    /// in that definition without running the BIF again.
+    Declined,
 }
 
 /// The Erlang call a trapping BIF continues as.
@@ -1159,6 +1167,51 @@ pub struct BifTrap {
 struct ParkedExportTrap;
 
 impl dreamvm_core_actor::ParkedWork for ParkedExportTrap {}
+
+/// Marker stored in [`dreamvm_core_actor::ParkedBif::work`] while a call its BIF
+/// declined waits for the module with its Erlang definition to load or finish
+/// `on_load`.
+struct ParkedDeclinedCall;
+
+impl dreamvm_core_actor::ParkedWork for ParkedDeclinedCall {}
+
+/// Whether a call that ended the turn with `out` runs again from its instruction, which
+/// must then find its registers and stack as they were. A call parked in
+/// [`dreamvm_core_actor::ParkedBif`] resumes from there instead.
+fn trap_reruns_call(env: &InterpTurnEnv<'_, '_>, out: &TurnOutcome) -> bool {
+    out.kind == dreamvm_core_actor::TurnKind::Trap
+        && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
+        && !has_parked_bif(env)
+}
+
+fn has_parked_bif(env: &InterpTurnEnv<'_, '_>) -> bool {
+    env.cold_suspended
+        .as_ref()
+        .is_some_and(|cold| cold.parked_bif.is_some())
+}
+
+/// Parks a call that waits for a module to load, with `work` telling
+/// [`resume_parked_bif`] how it goes on.
+fn park_waiting_call(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    mfa: (u32, u32, u8),
+    is_tail: bool,
+    args: dreamvm_core_heap::ProcWordVec,
+    work: Box<dyn dreamvm_core_actor::ParkedWork>,
+) {
+    ensure_cold_state(env.cold_suspended).parked_bif = Some(dreamvm_core_actor::ParkedBif {
+        work,
+        args,
+        roots: dreamvm_core_heap::ProcWordVec::new_in(dreamvm_core_heap::OriginAlloc::new()),
+        mfa,
+        trap_mfa: mfa,
+        call_pc: pc as u32,
+        is_tail,
+        charges_return: false,
+        collect_first: false,
+    });
+}
 
 /// A yielding BIF's work, as [`dreamvm_core_actor::ParkedBif::work`] stores it.
 struct ParkedSlices(Box<dyn dreamvm_core_bif::yielding::CoreYieldingBif>);
@@ -1184,21 +1237,9 @@ fn trap_to_export(
     env.reserve_x_regs(trap.args.len());
     env.regs[..trap.args.len()].copy_from_slice(&trap.args);
     match dispatch_mfa_dynamic_with_kernel(env, pc, reds, m, f, a, is_tail, kctx) {
-        Err(out) if out.kind == dreamvm_core_actor::TurnKind::Trap => {
-            ensure_cold_state(env.cold_suspended).parked_bif =
-                Some(dreamvm_core_actor::ParkedBif {
-                    work: Box::new(ParkedExportTrap),
-                    args: trap.args,
-                    roots: dreamvm_core_heap::ProcWordVec::new_in(
-                        dreamvm_core_heap::OriginAlloc::new(),
-                    ),
-                    mfa,
-                    trap_mfa: mfa,
-                    call_pc: pc as u32,
-                    is_tail,
-                    charges_return: false,
-                    collect_first: false,
-                });
+        // The target can have parked itself, as a BIF that declined does.
+        Err(out) if out.kind == dreamvm_core_actor::TurnKind::Trap && !has_parked_bif(env) => {
+            park_waiting_call(env, pc, mfa, is_tail, trap.args, Box::new(ParkedExportTrap));
             Err(out)
         }
         other => other,
@@ -1225,6 +1266,7 @@ impl core::fmt::Debug for CoreBifFailure {
                 .finish(),
             Self::AwaitDirty => f.write_str("AwaitDirty"),
             Self::Trap(trap) => f.debug_tuple("Trap").field(&trap.mfa).finish(),
+            Self::Declined => f.write_str("Declined"),
         }
     }
 }
@@ -1535,7 +1577,7 @@ fn eval_core_bif_slot(
     slot: usize,
     args_raw: &mut [RawWord],
 ) -> Option<Result<RawWord, CoreBifFailure>> {
-    eval_core_bif_inner(env, atoms, slot, None, args_raw)
+    eval_core_bif_inner(env, atoms, slot, None, true, args_raw)
 }
 
 fn eval_core_bif_snapshot(
@@ -1545,14 +1587,17 @@ fn eval_core_bif_snapshot(
     snap: &CoreBifRowSnapshot,
     args_raw: &mut [RawWord],
 ) -> Option<Result<RawWord, CoreBifFailure>> {
-    eval_core_bif_inner(env, atoms, slot, Some(snap), args_raw)
+    eval_core_bif_inner(env, atoms, slot, Some(snap), true, args_raw)
 }
 
+/// Runs the BIF in `slot`, or the row `snap` of it. `None` when it could not run.
+/// `can_park` is whether the call site can park its caller.
 fn eval_core_bif_inner(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     slot: usize,
     snap: Option<&CoreBifRowSnapshot>,
+    can_park: bool,
     args_raw: &mut [RawWord],
 ) -> Option<Result<RawWord, CoreBifFailure>> {
     use dreamvm_core_bif::registry::{fallback_ets_registry, fallback_resource_table};
@@ -1604,6 +1649,7 @@ fn eval_core_bif_inner(
                     &wide_args
                 };
                 ctx.reductions_remaining = reductions_remaining;
+                ctx.can_park = can_park;
                 ctx.dirty_slot = dirty_slot.take();
                 let mut cenv = CoreBifEnv {
                     ctx,
@@ -1704,7 +1750,14 @@ fn eval_core_bif_inner(
         let (first, tripped, gc_helpful) =
             dreamvm_core_heap::quota::with_provisional_quota_check(|| run_once(env, args_raw));
         let ((res1, reds1), ov1) = first?;
-        if tripped && matches!(res1, Some(Err(_))) {
+        // Only a failure can come from the refused allocation; any other outcome has work
+        // that must not start twice.
+        if tripped
+            && matches!(
+                res1,
+                Some(Err(CoreBifFailure::Fast(..) | CoreBifFailure::Cold { .. }))
+            )
+        {
             if ov1.is_some() || gc_helpful {
                 let saved_base = env.saved_words.len();
                 env.saved_words.extend_from_slice(args_raw);
@@ -1726,7 +1779,10 @@ fn eval_core_bif_inner(
     } else {
         run_once(env, args_raw)?
     };
-    let outcome = res?;
+    let Some(outcome) = res else {
+        clear_bif_call_meta();
+        return Some(Err(CoreBifFailure::Declined));
+    };
     if total_reds > 1 {
         set_pending_bif_extra_reductions(total_reds - 1);
     }
@@ -1894,7 +1950,9 @@ fn eval_core_bif_inner(
                 is_nif_error,
             }))
         }
-        Err(CoreBifFailure::AwaitDirty) => Some(Err(CoreBifFailure::AwaitDirty)),
+        Err(failure @ (CoreBifFailure::AwaitDirty | CoreBifFailure::Declined)) => {
+            Some(Err(failure))
+        }
     }
 }
 
@@ -1961,12 +2019,9 @@ pub enum FastJitBifOutcome {
     /// The call spilled into `OverflowScratch` or set `needs_gc`, so the caller
     /// runs a collection (or absorbs when `gc_delayed`) with the result rooted.
     Collect(RawWord, usize, Option<dreamvm_core_heap::OverflowScratch>),
-    /// The call raised, yielded or trapped. A guard's failure arrives with its
-    /// allocations already rolled back.
+    /// The call ended without a value. The allocations of a failed guard BIF and of
+    /// one that declined are already rolled back.
     Failed(CoreBifFailure, Option<dreamvm_core_heap::OverflowScratch>),
-    /// The BIF declined its arguments to its module's Erlang definition. Its
-    /// allocations are rolled back.
-    Declined,
     /// The BIF did not run; the general call path takes the call.
     Skip,
 }
@@ -2049,11 +2104,6 @@ pub fn try_eval_jit_core_bif_site_fast(
             FastBifSite::Inline,
             args_raw,
         );
-    }
-    if CoreBifRegistry::slot_mfa(slot)
-        .is_some_and(|(m, f, a)| CoreBifRegistry::declines_to_erlang(m, f, a))
-    {
-        return FastJitBifOutcome::Skip;
     }
     let _guard_scope = GuardBifScope::enter();
     try_eval_core_bif_fast_inner(
@@ -2262,7 +2312,7 @@ fn try_eval_core_bif_fast_inner(
     let Some(outcome) = res else {
         clear_bif_call_meta();
         heap.rewind_young(mark);
-        return FastJitBifOutcome::Declined;
+        return FastJitBifOutcome::Failed(CoreBifFailure::Declined, None);
     };
     // A failed guard BIF bills nothing, leaves no `error_info` and keeps no allocation.
     // Yielded work still runs, so it keeps its words.
@@ -2305,7 +2355,7 @@ fn settle_failed_bif_overflow(
             }
             CoreBifFailure::Yield(bif) => bif.visit_roots(visit),
             CoreBifFailure::Trap(trap) => trap.args.iter_mut().for_each(visit),
-            CoreBifFailure::AwaitDirty => {}
+            CoreBifFailure::AwaitDirty | CoreBifFailure::Declined => {}
         }
     }
     let Some(ov) = overflow else {
@@ -2337,8 +2387,8 @@ fn settle_failed_bif_overflow(
 }
 
 /// Settles an external call the fast evaluator ended without a value: raises its
-/// exception, or parks or continues a call that yielded, trapped or waits on a dirty
-/// job. `env` must be synchronized with the calling actor, whose argument registers
+/// exception, or parks or continues a call that yielded, trapped, declined or waits on
+/// a dirty job. `env` must be synchronized with the calling actor, whose argument registers
 /// still hold the call's `arity <= 6` arguments; `heap_start` is `young_top` from
 /// before the call.
 #[allow(clippy::too_many_arguments)]
@@ -2389,76 +2439,16 @@ pub fn finish_jit_core_bif_failure(
     res
 }
 
-/// Continues an external call whose BIF declined it ([`FastJitBifOutcome::Declined`])
-/// in its module's Erlang definition. While that module is not loaded, the general
-/// call path loads it or raises `undef`.
-pub fn finish_jit_core_bif_declined(
-    env: &mut InterpTurnEnv<'_, '_>,
-    mut kctx: Option<&mut KernelTurnCtx<'_>>,
-    pc: usize,
-    mfa: (u32, u32, u8),
-    is_tail: bool,
-) -> Result<Option<usize>, TurnOutcome> {
-    let (module, function, arity) = mfa;
-    let mut reds = *env.reductions_left;
-    let entered = enter_erlang_definition(env, pc, &mut reds, mfa, is_tail, kctx.as_deref_mut());
-    let res = if let Some(entered) = entered {
-        save_call(
-            env,
-            dreamvm_core_actor::SavedCall::Export {
-                module,
-                function,
-                arity,
-            },
-        );
-        entered
-    } else {
-        // A negative cache entry keeps the BIF that just declined from running again.
-        let declined = BifIC::new(0);
-        declined.populate_slot(None);
-        dispatch_mfa_with_ic_kernel(
-            env,
-            pc,
-            &mut reds,
-            module,
-            function,
-            arity,
-            is_tail,
-            Some(&declined),
-            kctx,
-        )
-    };
-    if res.is_ok() {
-        *env.reductions_left = reds;
-    }
-    res
+/// How a `bif` instruction ended, in the interpreter and in native code.
+pub enum BifSiteOutcome {
+    Value(RawWord),
+    /// The guard failed: the process goes on at the site's `fail_pc`.
+    GuardFailed,
+    /// The exception handler's pc, or how the turn ended.
+    Unwound(Result<usize, TurnOutcome>),
 }
 
-/// Finishes the work of a guard BIF that yielded: a guard cannot give up the turn.
-/// `Err` is the guard's failure, which bills nothing and leaves no `error_info`.
-pub fn finish_jit_guard_yield_inline(
-    env: &mut InterpTurnEnv<'_, '_>,
-    heap_start: usize,
-    mut failure: CoreBifFailure,
-    overflow: Option<dreamvm_core_heap::OverflowScratch>,
-) -> Result<RawWord, CoreBifFailure> {
-    settle_failed_bif_overflow(env, heap_start, overflow, &mut [], &mut failure);
-    let done = {
-        let _guard_scope = GuardBifScope::enter();
-        finish_yielding_inline(env, Err(failure))
-    };
-    match done {
-        Ok(_) => charge_bif_extra_reductions(env.reductions_left, env.cold_suspended),
-        Err(_) => clear_bif_call_meta(),
-    }
-    done
-}
-
-/// Settles a `bif` instruction in a function body that the fast evaluator ended
-/// without a value. `Ok` is the result of a BIF that yielded and was finished here;
-/// `Err` is the handler's pc or the turn's outcome, as [`raise_bif_site_error`]
-/// returns it.
-///
+/// Settles a `bif` instruction whose BIF the fast evaluator ended without a value.
 /// `heap_start` is `young_top` from before the call.
 pub fn finish_jit_core_bif_site_failure(
     env: &mut InterpTurnEnv<'_, '_>,
@@ -2467,32 +2457,106 @@ pub fn finish_jit_core_bif_site_failure(
     heap_start: usize,
     mut failure: CoreBifFailure,
     overflow: Option<dreamvm_core_heap::OverflowScratch>,
-) -> Result<RawWord, Result<usize, TurnOutcome>> {
+) -> BifSiteOutcome {
     settle_failed_bif_overflow(env, heap_start, overflow, &mut [], &mut failure);
-    let done = finish_yielding_inline(env, Err(failure));
-    if done.is_ok() {
-        charge_bif_extra_reductions(env.reductions_left, env.cold_suspended);
-    } else {
-        let _ = take_bif_extra_reductions();
+    settle_bif_site(env, pc, site, Err(failure))
+}
+
+/// Settles what the BIF of a `bif` instruction returned.
+#[inline]
+fn settle_bif_site(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    site: &BifSiteDesc,
+    result: Result<RawWord, CoreBifFailure>,
+) -> BifSiteOutcome {
+    // The instruction cannot give up the turn, so it finishes any yielding work here.
+    let val = match finish_yielding_inline(env, result) {
+        Ok(val) => val,
+        Err(failure) => return fail_bif_site(env, pc, site, failure),
+    };
+    charge_bif_extra_reductions(env.reductions_left, env.cold_suspended);
+    let _ = dreamvm_core_bif::registry::take_error_cause();
+    if *env.gc_reductions != 0 {
+        crate::interp::bill_collections(env.gc_reductions, env.reductions_left, env.cold_suspended);
     }
-    let reason = match done {
-        Ok(val) => return Ok(val),
-        Err(_) if dreamvm_core_heap::quota::is_current_isolate_terminated() => {
-            *env.pc = pc as u32;
-            *env.reductions_left = 0;
-            return Err(Err(TurnOutcome::YIELD));
-        }
-        Err(CoreBifFailure::Fast(err, culprit)) => bif_err_to_reason_word(env, err, culprit),
-        Err(CoreBifFailure::Cold { reason, .. }) => reason,
-        // A `bif` instruction keeps the x registers and has no return address, so it
-        // cannot continue as a call.
-        Err(CoreBifFailure::Trap(_) | CoreBifFailure::AwaitDirty | CoreBifFailure::Yield(_)) => {
+    if crate::interp::has_isolate_quota_refusal(env) {
+        let reds = *env.reductions_left;
+        return BifSiteOutcome::Unwound(crate::interp::handle_isolate_quota_refusal(env, pc, reds));
+    }
+    if exceeds_max_heap_kill(env) {
+        *env.pc = pc as u32;
+        return BifSiteOutcome::Unwound(Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)));
+    }
+    BifSiteOutcome::Value(val)
+}
+
+/// Fails the guard, or raises in a function body with the failure's class, reason and
+/// `error_info`.
+#[cold]
+fn fail_bif_site(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    site: &BifSiteDesc,
+    failure: CoreBifFailure,
+) -> BifSiteOutcome {
+    let _ = take_bif_extra_reductions();
+    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+        clear_bif_call_meta();
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        return BifSiteOutcome::Unwound(Err(TurnOutcome::YIELD));
+    }
+    let is_guard = site.fail_pc != NO_FAIL_PC;
+    let failure = match failure {
+        CoreBifFailure::Fast(..) | CoreBifFailure::Cold { .. } if is_guard => {
             clear_bif_call_meta();
-            return Err(Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_INSN)));
+            return BifSiteOutcome::GuardFailed;
+        }
+        CoreBifFailure::Fast(..) | CoreBifFailure::Cold { .. } => failure,
+        CoreBifFailure::Declined if !is_guard => site_error(ATOM_UNDEF),
+        // The instruction keeps the x registers and has no return address, so it can
+        // neither continue as a call nor wait. Failing a guard instead would silently
+        // pick another clause.
+        CoreBifFailure::Declined
+        | CoreBifFailure::Trap(_)
+        | CoreBifFailure::AwaitDirty
+        | CoreBifFailure::Yield(_) => {
+            clear_bif_call_meta();
+            *env.pc = pc as u32;
+            return BifSiteOutcome::Unwound(Err(TurnOutcome::fault(
+                dreamvm_core_code::FAULT_BAD_INSN,
+            )));
         }
     };
-    let reds = *env.reductions_left;
-    Err(raise_bif_site_error(env, pc, reds, site, reason))
+    // Read here, after the collections the call made: those updated the operands.
+    let mut args = [RawWord::nil(); 3];
+    let args = &mut args[..usize::from(site.arity).min(3)];
+    for (arg, &op) in args.iter_mut().zip(&site.args) {
+        *arg = read_op16(env.regs, env.saved_words, env.module, op);
+    }
+    let (reds, arity) = (*env.reductions_left, args.len());
+    let raised = raise_core_bif_failure(
+        env,
+        pc,
+        reds,
+        failure,
+        site.mod_atom,
+        site.fun_atom,
+        args,
+        arity,
+    );
+    BifSiteOutcome::Unwound(raised)
+}
+
+/// `error:Reason` from a `bif` instruction no core BIF ran for.
+fn site_error(reason_atom: u32) -> CoreBifFailure {
+    dreamvm_core_bif::registry::clear_bif_call_meta();
+    CoreBifFailure::Cold {
+        class_atom: ATOM_ERROR,
+        reason: RawWord::atom(reason_atom),
+        is_nif_error: false,
+    }
 }
 
 fn resolve_public_bif_slot_ic(
@@ -2505,12 +2569,7 @@ fn resolve_public_bif_slot_ic(
 ) -> Option<usize> {
     if let Some(ic) = bif_ic {
         match ic.probe_slot() {
-            Some(Some(s)) => {
-                if env.code_server.is_some_and(|cs| !cs.is_bif_slot_allowed(s)) {
-                    return None;
-                }
-                Some(s)
-            }
+            Some(Some(s)) => cached_slot_allowed(env.code_server, s).then_some(s),
             Some(None) => {
                 if CoreBifRegistry::has_dev_overrides()
                     && env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
@@ -2571,8 +2630,10 @@ fn try_eval_mctx_erlang_bif(
 }
 
 /// Evaluates an already-resolved public BIF `slot` (including special interpreter-owned
-/// `erlang:*` slots `>= BIF_SLOT_ERL_SPECIAL_MIN`). When `known_non_parking` is `true`,
-/// skips the `parks_caller(slot)` check on the static fast path.
+/// `erlang:*` slots `>= BIF_SLOT_ERL_SPECIAL_MIN`), or returns `None` when no BIF ran.
+///
+/// With `at_call`, an external call that can park its caller and has ruled out
+/// `parks_caller(slot)`; otherwise a `bif` instruction.
 #[allow(clippy::too_many_arguments)]
 fn eval_resolved_public_bif_slot(
     env: &mut InterpTurnEnv<'_, '_>,
@@ -2582,7 +2643,7 @@ fn eval_resolved_public_bif_slot(
     arity: u8,
     slot: usize,
     args_raw: &mut [RawWord],
-    known_non_parking: bool,
+    at_call: bool,
 ) -> Option<Result<RawWord, CoreBifFailure>> {
     match slot {
         BIF_SLOT_ERL_T2B | BIF_SLOT_ERL_T2IOV => {
@@ -2612,7 +2673,7 @@ fn eval_resolved_public_bif_slot(
                 arity,
                 include_dev,
             )?;
-            let made = eval_core_bif_slot(env, atoms, raw_slot, args_raw)?;
+            let made = eval_core_bif_inner(env, atoms, raw_slot, None, at_call, args_raw)?;
             // `make_fun_3` finds or makes the export entry (`erts_export_get_or_make_stub`).
             if made.is_ok()
                 && let (Some(cs), Some(m), Some(f), Some(Ok(a))) = (
@@ -2645,7 +2706,7 @@ fn eval_resolved_public_bif_slot(
                 return Some(Ok(alloc_ascii_charlist_gc(env, &text)));
             }
             let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
-            eval_core_bif_slot(env, atoms, raw_slot, args_raw)
+            eval_core_bif_inner(env, atoms, raw_slot, None, at_call, args_raw)
         }
         BIF_SLOT_ERL_BIN2ATOM => {
             if env
@@ -2656,32 +2717,31 @@ fn eval_resolved_public_bif_slot(
                 return None;
             }
             let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
-            eval_core_bif_slot(env, atoms, raw_slot, args_raw)
+            eval_core_bif_inner(env, atoms, raw_slot, None, at_call, args_raw)
         }
         _ => {
-            if !known_non_parking
-                && is_registry_bif_slot(slot)
-                && CoreBifRegistry::parks_caller(slot)
-            {
+            if !at_call && is_registry_bif_slot(slot) && CoreBifRegistry::parks_caller(slot) {
                 let include_dev = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
                 let snap = CoreBifRegistry::snapshot_slot(slot, include_dev)?;
                 if !snap.is_public {
                     return None;
                 }
                 if snap.reentrant.is_some() {
+                    dreamvm_core_bif::registry::clear_bif_call_meta();
                     return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                 }
-                eval_core_bif_snapshot(env, atoms, slot, &snap, args_raw)
+                eval_core_bif_inner(env, atoms, slot, Some(&snap), at_call, args_raw)
             } else {
-                eval_core_bif_slot(env, atoms, slot, args_raw)
+                eval_core_bif_inner(env, atoms, slot, None, at_call, args_raw)
             }
         }
     }
 }
 
 /// Resolves `(mod_atom, fun_atom, arity)` through `16 B` `BifIC` (`O(1)` atomic load on hit)
-/// into `CoreBifRegistry`'s zero-`dyn` static function pointer table (`CORE_BIF_TABLE`).
-pub fn try_eval_core_bif_ic(
+/// into `CoreBifRegistry`'s zero-`dyn` static function pointer table (`CORE_BIF_TABLE`), and
+/// runs that BIF for a `bif` instruction. `None` when no BIF ran.
+fn eval_site_core_bif(
     env: &mut InterpTurnEnv<'_, '_>,
     mod_atom: u32,
     fun_atom: u32,
@@ -2724,14 +2784,6 @@ pub fn bif_err_to_reason_word(
     }
 }
 
-/// Evaluates `BBifCall` (`bif0..3` / `gc_bif1..3`) for Erlang guard & core BIFs.
-pub fn eval_bif_site(
-    env: &mut InterpTurnEnv<'_, '_>,
-    site: &BifSiteDesc,
-) -> Result<RawWord, RawWord> {
-    eval_bif_site_with_kernel(env, site, None)
-}
-
 /// Clears any in-flight extra reductions and `error_info` cause in thread-local metadata
 /// (`0` writes on the common non-error, `1`-reduction path).
 #[inline(always)]
@@ -2768,11 +2820,13 @@ fn queue_turn_signals(events: Option<&mut Vec<crate::cluster::KernelTurnEvent>>)
     }
 }
 
+/// Evaluates `BBifCall` (`bif0..3` / `gc_bif1..3`) for Erlang guard & core BIFs.
 pub fn eval_bif_site_with_kernel(
     env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
     site: &BifSiteDesc,
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
-) -> Result<RawWord, RawWord> {
+) -> BifSiteOutcome {
     let mut args_buf = [RawWord::nil(); 3];
     let arity_u = (site.arity as usize).min(3);
     for (i, slot) in args_buf.iter_mut().enumerate().take(arity_u) {
@@ -2781,7 +2835,7 @@ pub fn eval_bif_site_with_kernel(
     let bif_ic = env.module.bif_ics.get(site.bif_ic_idx as usize);
     let core_res = {
         let _guard_scope = GuardBifScope::enter();
-        try_eval_core_bif_ic(
+        eval_site_core_bif(
             env,
             site.mod_atom,
             site.fun_atom,
@@ -2791,43 +2845,21 @@ pub fn eval_bif_site_with_kernel(
         )
     };
     take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
-    if let Some(core_res) = core_res {
-        // A guard BIF cannot give up the turn; it finishes any yielding work here.
-        let core_res = finish_yielding_inline(env, core_res);
-        return match core_res {
-            Ok(val) => {
-                charge_bif_extra_reductions(env.reductions_left, env.cold_suspended);
-                let _ = dreamvm_core_bif::registry::take_error_cause();
-                Ok(val)
-            }
-            Err(CoreBifFailure::Yield(_)) => unreachable!("finished inline"),
-            Err(CoreBifFailure::Trap(_)) => unreachable!("no guard BIF traps to Erlang code"),
-            Err(CoreBifFailure::Fast(err, culprit)) => {
-                let _ = take_bif_extra_reductions();
-                if site.fail_pc != NO_FAIL_PC {
-                    clear_bif_call_meta();
-                    Err(RawWord::atom(ATOM_BADARG))
-                } else {
-                    Err(bif_err_to_reason_word(env, err, culprit))
-                }
-            }
-            Err(CoreBifFailure::Cold { reason, .. }) => {
-                let _ = take_bif_extra_reductions();
-                if site.fail_pc != NO_FAIL_PC {
-                    clear_bif_call_meta();
-                    Err(RawWord::atom(ATOM_BADARG))
-                } else {
-                    Err(reason)
-                }
-            }
-            Err(CoreBifFailure::AwaitDirty) => {
-                unreachable!("a dirty NIF is reached only through its NIF stub")
-            }
-        };
-    }
+    let result = core_res
+        .unwrap_or_else(|| eval_runtime_bif_site(env, site, args_buf, kctx).map_err(site_error));
+    settle_bif_site(env, pc, site, result)
+}
 
+/// The runtime's own evaluation of a `bif` instruction without a core BIF. `Err` is the
+/// atom of its `error` reason.
+fn eval_runtime_bif_site(
+    env: &mut InterpTurnEnv<'_, '_>,
+    site: &BifSiteDesc,
+    args: [RawWord; 3],
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<RawWord, u32> {
     let Some(atoms) = env.atoms else {
-        return Err(RawWord::atom(ATOM_BADARG));
+        return Err(ATOM_BADARG);
     };
     if !sandbox_allows_mfa(
         env.code_server,
@@ -2839,19 +2871,29 @@ pub fn eval_bif_site_with_kernel(
         if site.fail_pc == NO_FAIL_PC {
             notify_sandbox_mfa_denied(atoms, site.mod_atom, site.fun_atom, site.arity);
         }
-        return Err(RawWord::atom(ATOM_UNDEF));
+        return Err(ATOM_UNDEF);
     }
     if !is_erlang_atom(atoms, site.mod_atom) {
-        return if site.mod_atom == 0 || atoms.with_str(site.mod_atom, |_| ()).is_none() {
-            Err(RawWord::atom(ATOM_BADARG))
-        } else {
-            Err(RawWord::atom(ATOM_UNDEF))
-        };
+        let is_unnamed = site.mod_atom == 0 || atoms.with_str(site.mod_atom, |_| ()).is_none();
+        return Err(if is_unnamed { ATOM_BADARG } else { ATOM_UNDEF });
     }
+    eval_runtime_erlang_bif(env, atoms, site.fun_atom, site.arity, args, kctx)
+}
+
+/// The `erlang` functions the runtime evaluates without a core BIF. `Err` is the atom of
+/// the `error` reason: `undef` for a function it does not know.
+fn eval_runtime_erlang_bif(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    fun_atom: u32,
+    arity: u8,
+    args: [RawWord; 3],
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<RawWord, u32> {
     let mut inline_fun = [0u8; 64];
     let mut inline_len = 0usize;
     let mut heap_fun: Option<String> = None;
-    let found_fun = atoms.with_str(site.fun_atom, |s| {
+    let found_fun = atoms.with_str(fun_atom, |s| {
         if s.len() <= inline_fun.len() {
             inline_fun[..s.len()].copy_from_slice(s.as_bytes());
             inline_len = s.len();
@@ -2860,7 +2902,7 @@ pub fn eval_bif_site_with_kernel(
         }
     });
     if found_fun.is_none() {
-        return Err(RawWord::atom(ATOM_BADARG));
+        return Err(ATOM_BADARG);
     }
     let f_name: &str = match &heap_fun {
         Some(s) => s.as_str(),
@@ -2868,26 +2910,26 @@ pub fn eval_bif_site_with_kernel(
     };
 
     if f_name == "is_process_alive"
-        && site.arity == 1
+        && arity == 1
         && let Some(kc) = kctx
     {
-        return if args_buf[0].as_pid().is_some() {
-            Ok(bool_word(kc.dir.is_alive(args_buf[0])))
+        return if args[0].as_pid().is_some() {
+            Ok(bool_word(kc.dir.is_alive(args[0])))
         } else {
-            Err(RawWord::atom(ATOM_BADARG))
+            Err(ATOM_BADARG)
         };
     }
 
-    if f_name == "node" && (site.arity == 0 || site.arity == 1) {
+    if f_name == "node" && (arity == 0 || arity == 1) {
         let local_node = kctx
             .map(|kc| kc.dir.local_node_atom())
             .filter(|&a| a != 0)
             .or_else(|| env.atoms.map(|a| a.intern("nonode@nohost")))
             .unwrap_or(0);
-        if site.arity == 0 {
+        if arity == 0 {
             return Ok(RawWord::atom(local_node));
         }
-        let x = args_buf[0];
+        let x = args[0];
         if let Some(ext_node_atom) = resolve_external_id_node_atom(env, x) {
             return Ok(RawWord::atom(ext_node_atom));
         }
@@ -2897,27 +2939,17 @@ pub fn eval_bif_site_with_kernel(
         {
             return Ok(RawWord::atom(local_node));
         }
-        return Err(RawWord::atom(ATOM_BADARG));
+        return Err(ATOM_BADARG);
     }
 
-    match (f_name, site.arity) {
-        ("is_integer", 3) => {
-            eval_is_integer3(env, args_buf[0], args_buf[1], args_buf[2]).map_err(RawWord::atom)
-        }
-        ("is_record", 1) => Ok(bool_word(
-            read_native_rec_meta(env.heap, args_buf[0]).is_some(),
-        )),
-        ("is_record", 2) => eval_is_record2(env, args_buf[0], args_buf[1]).map_err(RawWord::atom),
-        ("is_record", 3) => {
-            eval_is_record3(env, args_buf[0], args_buf[1], args_buf[2]).map_err(RawWord::atom)
-        }
-        ("module_loaded", 1) => eval_module_loaded(env, args_buf[0]).map_err(RawWord::atom),
-        ("function_exported", 3) => {
-            eval_function_exported(env, args_buf[0], args_buf[1], args_buf[2])
-                .map_err(RawWord::atom)
-        }
-        _ => eval_erlang_op_bif(env, f_name, site.arity, args_buf[0], args_buf[1])
-            .map_err(RawWord::atom),
+    match (f_name, arity) {
+        ("is_integer", 3) => eval_is_integer3(env, args[0], args[1], args[2]),
+        ("is_record", 1) => Ok(bool_word(read_native_rec_meta(env.heap, args[0]).is_some())),
+        ("is_record", 2) => eval_is_record2(env, args[0], args[1]),
+        ("is_record", 3) => eval_is_record3(env, args[0], args[1], args[2]),
+        ("module_loaded", 1) => eval_module_loaded(env, args[0]),
+        ("function_exported", 3) => eval_function_exported(env, args[0], args[1], args[2]),
+        _ => eval_erlang_op_bif(env, f_name, arity, args[0], args[1]),
     }
 }
 
@@ -3979,31 +4011,6 @@ pub fn raise_apply_opcode_badarg(
         apply_atom,
         &[mod_reloc, fun_reloc, args_list],
         Some("erl_erts_errors"),
-    )
-}
-
-pub fn raise_bif_site_error(
-    env: &mut InterpTurnEnv<'_, '_>,
-    pc: usize,
-    reds: u32,
-    site: &BifSiteDesc,
-    reason_word: RawWord,
-) -> Result<usize, TurnOutcome> {
-    let mut args_buf = [RawWord::nil(); 3];
-    let n = (site.arity as usize).min(3);
-    for (i, slot) in args_buf.iter_mut().enumerate().take(n) {
-        *slot = read_op16(env.regs, env.saved_words, env.module, site.args[i]);
-    }
-    let err_mod = error_info_module_for(env.atoms, site.mod_atom, reason_word);
-    raise_bif_error_with_frame(
-        env,
-        pc,
-        reds,
-        reason_word,
-        site.mod_atom,
-        site.fun_atom,
-        &args_buf[..n],
-        err_mod,
     )
 }
 
@@ -5594,8 +5601,7 @@ fn exec_call_fun_impl<'code>(
             env, pc, reds, mod_atom, fun_atom, call_arity, is_tail, kctx,
         );
         if let Err(out) = &res
-            && out.kind == dreamvm_core_actor::TurnKind::Trap
-            && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
+            && trap_reruns_call(env, out)
         {
             if let Some(tail) = saved_tail {
                 env.saved_words.extend_from_slice(&tail);
@@ -5931,6 +5937,62 @@ fn enter_erlang_definition<'code>(
     Some(Ok(Some(entry_pc as usize)))
 }
 
+/// Enters the Erlang definition of a call its BIF declined, whose arguments are in the x
+/// registers; `None` when there is none. A call that has to wait for the definition's
+/// module is parked, so that it resumes here instead of calling the BIF again.
+fn enter_declined_definition(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    mfa: (u32, u32, u8),
+    is_tail: bool,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Option<Result<Option<usize>, TurnOutcome>> {
+    let entered = enter_erlang_definition(env, pc, reds, mfa, is_tail, kctx)
+        .or_else(|| trap_to_autoload(env, pc, reds, mfa.0).map(Err));
+    if let Some(Err(out)) = &entered
+        && trap_reruns_call(env, out)
+    {
+        park_declined_call(env, pc, mfa, is_tail);
+    }
+    entered
+}
+
+/// Parks a call its BIF declined, whose arguments are in the x registers.
+fn park_declined_call(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    mfa: (u32, u32, u8),
+    is_tail: bool,
+) {
+    let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
+        usize::from(mfa.2),
+        dreamvm_core_heap::OriginAlloc::new(),
+    );
+    args.extend_from_slice(&env.regs[..usize::from(mfa.2)]);
+    park_waiting_call(env, pc, mfa, is_tail, args, Box::new(ParkedDeclinedCall));
+}
+
+/// The trap of a call at `pc` that waits for this VM to load `mod_atom`; `None` when
+/// the VM does not load it.
+fn trap_to_autoload(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    mod_atom: u32,
+) -> Option<TurnOutcome> {
+    if !env.code_server?.has_autoload_candidate(mod_atom) {
+        return None;
+    }
+    *env.pc = pc as u32;
+    *env.reductions_left = 0;
+    *reds = 0;
+    Some(TurnOutcome {
+        kind: dreamvm_core_actor::TurnKind::Trap,
+        payload: dreamvm_core_code::pack_autoload_trap_payload(mod_atom),
+    })
+}
+
 /// How a yielding BIF's slices ended.
 enum YieldedSlices {
     Done(Result<RawWord, CoreBifFailure>),
@@ -6076,11 +6138,7 @@ fn finish_yielding_inline(
         let mut budget = u32::MAX;
         match run_yielding_slices(env, &mut bif, &mut budget) {
             YieldedSlices::Done(done) => return done,
-            // Such a caller cannot run Erlang code in the call's place, so
-            // the BIF's own failure stands in for the definition's.
-            YieldedSlices::Declined => {
-                return Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()));
-            }
+            YieldedSlices::Declined => return Err(CoreBifFailure::Declined),
             YieldedSlices::Unfinished | YieldedSlices::GaveUp => {}
         }
     }
@@ -6148,7 +6206,8 @@ fn park_or_finish_yielding_bif(
                             mfa.1,
                             args.as_mut_slice(),
                             arity,
-                        );
+                        )
+                        .map(Some);
                     }
                 }
             }
@@ -6177,25 +6236,12 @@ fn park_or_finish_yielding_bif(
                 args.as_mut_slice(),
                 arity,
             )
+            .map(Some)
         }
         YieldedSlices::Declined => {
-            let YieldingBif { mut args, .. } = *bif;
-            env.reserve_x_regs(args.len());
-            env.regs[..args.len()].copy_from_slice(&args);
-            if let Some(entered) = enter_erlang_definition(env, pc, reds, mfa, is_tail, kctx) {
-                return entered;
-            }
-            let arity = args.len();
-            raise_core_bif_failure(
-                env,
-                pc,
-                *reds,
-                CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()),
-                mfa.0,
-                mfa.1,
-                args.as_mut_slice(),
-                arity,
-            )
+            env.reserve_x_regs(bif.args.len());
+            env.regs[..bif.args.len()].copy_from_slice(&bif.args);
+            continue_declined_call(env, pc, reds, mfa, is_tail, kctx)
         }
         unfinished @ (YieldedSlices::Unfinished | YieldedSlices::GaveUp) => {
             let YieldingBif { work, args, roots } = *bif;
@@ -6499,6 +6545,12 @@ pub(crate) fn resume_parked_bif(
             kctx,
         ));
     }
+    if work.is::<ParkedDeclinedCall>() {
+        env.reserve_x_regs(args.len());
+        env.regs[..args.len()].copy_from_slice(&args);
+        let pc = call_pc as usize;
+        return Some(continue_declined_call(env, pc, reds, mfa, is_tail, kctx));
+    }
     let ParkedSlices(work) = *work
         .downcast::<ParkedSlices>()
         .expect("only core-exec parks a BIF call");
@@ -6670,8 +6722,7 @@ fn call_undefined_lambda<'code>(
     });
     let res = dispatch_mfa_dynamic_with_kernel(env, pc, reds, handler, lambda, 3, is_tail, kctx);
     if let Err(out) = &res
-        && out.kind == dreamvm_core_actor::TurnKind::Trap
-        && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
+        && trap_reruns_call(env, out)
     {
         if let Some(tail) = saved_tail {
             env.saved_words.extend_from_slice(&tail);
@@ -6781,10 +6832,10 @@ fn raise_core_bif_failure(
     fun_atom: u32,
     args_copy: &mut [RawWord],
     arity_u: usize,
-) -> Result<Option<usize>, TurnOutcome> {
+) -> Result<usize, TurnOutcome> {
     match failure {
-        CoreBifFailure::Yield(_) | CoreBifFailure::Trap(_) => {
-            unreachable!("a caller parks, finishes or traps a yielding BIF before raising")
+        CoreBifFailure::Yield(_) | CoreBifFailure::Trap(_) | CoreBifFailure::Declined => {
+            unreachable!("a caller parks, finishes or continues such a call before raising")
         }
         CoreBifFailure::AwaitDirty => {
             unreachable!("a dirty NIF is reached only through its NIF stub")
@@ -6808,7 +6859,6 @@ fn raise_core_bif_failure(
                 em,
                 cause.filter(|_| em.is_some()),
             )
-            .map(Some)
         }
         CoreBifFailure::Cold {
             class_atom,
@@ -6833,9 +6883,8 @@ fn raise_core_bif_failure(
                     em,
                     cause.filter(|_| em.is_some()),
                 )
-                .map(Some)
             } else {
-                raise_beam_error(env, pc, reds, class_atom, reason).map(Some)
+                raise_beam_error(env, pc, reds, class_atom, reason)
             }
         }
     }
@@ -7477,6 +7526,10 @@ fn finish_dispatched_core_bif_result(
     dirty_snap: Option<(usize, CoreBifRowSnapshot)>,
     kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
+    if matches!(core_res, Err(CoreBifFailure::Declined)) {
+        let mfa = (mod_atom, fun_atom, arity);
+        return continue_declined_call(env, pc, reds, mfa, is_tail, kctx);
+    }
     charge_bif_call(reds, env.cold_suspended);
     if dreamvm_core_heap::quota::is_current_isolate_terminated() {
         *env.pc = pc as u32;
@@ -7517,7 +7570,8 @@ fn finish_dispatched_core_bif_result(
         }
         Err(failure) => raise_core_bif_failure(
             env, pc, *reds, failure, mod_atom, fun_atom, args_slice, arity_u,
-        ),
+        )
+        .map(Some),
     }
 }
 
@@ -7680,6 +7734,8 @@ pub fn eval_nif_start_with_kernel(
         return Err(TurnOutcome::YIELD);
     }
     match core_res {
+        // The stub's own body is the Erlang definition.
+        Err(CoreBifFailure::Declined) => Ok(Some(pc + 1)),
         Err(CoreBifFailure::Yield(bif)) => {
             park_or_finish_yielding_bif(env, pc, reds, (mod_atom, fun_atom, arity), true, bif, kctx)
         }
@@ -7928,9 +7984,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 }
             }
         } else if let Some(atoms) = env.atoms
-            && env
-                .code_server
-                .is_none_or(|cs| cs.is_bif_slot_allowed(cached_slot))
+            && cached_slot_allowed(env.code_server, cached_slot)
         {
             let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
             let args_slice = args_copy.as_mut_slice();
@@ -8060,9 +8114,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     kctx,
                 );
                 if let Err(out) = &res
-                    && out.kind != dreamvm_core_actor::TurnKind::EnterNative
-                    && out.kind == dreamvm_core_actor::TurnKind::Trap
-                    && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
+                    && trap_reruns_call(env, out)
                 {
                     env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
                 }
@@ -8187,9 +8239,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     .is_some_and(|c| c.parked_on_busy_port);
                 if let Err(out) = &res
                     && out.kind != dreamvm_core_actor::TurnKind::EnterNative
-                    && (reruns
-                        || out.kind == dreamvm_core_actor::TurnKind::Trap
-                            && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none())
+                    && (reruns || trap_reruns_call(env, out))
                 {
                     env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
                 }
@@ -9205,18 +9255,18 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     // while falling through to `CodeServer` on `ATOM_UNDEF` so pure-Erlang wrappers in
     // `otp/erlang.beam` (e.g. `atom_to_binary/1`, `float_to_binary/1`) run their `.beam` body!
     if is_erlang {
-        let synth_site = BifSiteDesc {
-            mod_atom,
-            fun_atom,
-            arity,
-            live: arity,
-            dst: Reg16::x(0),
-            fail_pc: NO_FAIL_PC,
-            args: [Op16::x_reg(0), Op16::x_reg(1), Op16::x_reg(2)],
-            bif_ic_idx: u32::MAX,
-        };
+        let mut args = [RawWord::nil(); 3];
+        let n = arity_u.min(3);
+        args[..n].copy_from_slice(&args_copy[..n]);
         *env.reductions_left = *reds;
-        match eval_bif_site_with_kernel(env, &synth_site, kctx.as_deref_mut()) {
+        // The core BIFs were tried above, so a call none of them took is not tried again.
+        let evaluated = match env.atoms {
+            Some(atoms) => {
+                eval_runtime_erlang_bif(env, atoms, fun_atom, arity, args, kctx.as_deref_mut())
+            }
+            None => Err(ATOM_BADARG),
+        };
+        match evaluated {
             Ok(val) => {
                 *reds = (*env.reductions_left).saturating_sub(1);
                 if exceeds_max_heap_kill(env) {
@@ -9226,7 +9276,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 }
                 return finish_bif_call_return(env, pc, reds, val, is_tail, kctx);
             }
-            Err(reason_word) if reason_word != RawWord::atom(ATOM_UNDEF) => {
+            Err(reason_atom) if reason_atom != ATOM_UNDEF => {
+                let reason_word = RawWord::atom(reason_atom);
                 if dreamvm_core_heap::quota::is_current_isolate_terminated() {
                     *env.pc = pc as u32;
                     *env.reductions_left = 0;
@@ -9260,20 +9311,52 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     ) {
         return entered;
     }
-
-    if let Some(cs) = env.code_server
-        && cs.has_autoload_candidate(mod_atom)
-    {
-        env.regs[..arity_u].copy_from_slice(&args_copy[..arity_u]);
-        *env.pc = pc as u32;
-        *env.reductions_left = 0;
-        *reds = 0;
-        return Err(TurnOutcome {
-            kind: dreamvm_core_actor::TurnKind::Trap,
-            payload: dreamvm_core_code::pack_autoload_trap_payload(mod_atom),
-        });
+    if let Some(out) = trap_to_autoload(env, pc, reds, mod_atom) {
+        env.regs[..arity_u].copy_from_slice(args_copy);
+        return Err(out);
     }
+    let mfa = (mod_atom, fun_atom, arity);
+    call_undefined_function(env, pc, reds, mfa, is_tail, kctx)
+}
 
+/// Continues a call its BIF declined, whose arguments are in the x registers, in its
+/// Erlang definition, or as a call to an undefined function.
+fn continue_declined_call(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    mfa: (u32, u32, u8),
+    is_tail: bool,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
+    let entered = enter_declined_definition(env, pc, reds, mfa, is_tail, kctx.as_deref_mut());
+    if let Some(entered) = entered {
+        return entered;
+    }
+    let res = call_undefined_function(env, pc, reds, mfa, is_tail, kctx);
+    // Only waiting for the handler's module traps, which leaves the arguments in place.
+    if let Err(out) = &res
+        && trap_reruns_call(env, out)
+    {
+        park_declined_call(env, pc, mfa, is_tail);
+    }
+    res
+}
+
+/// Calls the function `mfa` that no loaded module defines, with its arguments in the x
+/// registers: through the process's error handler, or raising `undef`.
+fn call_undefined_function(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    (mod_atom, fun_atom, arity): (u32, u32, u8),
+    is_tail: bool,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
+    let arity_u = usize::from(arity);
+    let is_erlang = env.atoms.is_some_and(|t| is_erlang_atom(t, mod_atom));
+    let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+    let args_copy = args_copy.as_slice();
     // ERTS rewrites an undefined call to `Handler:undefined_function(Mod, Fun, ArgsList)`.
     // A custom `process_flag(error_handler, CustomMod)` (e.g. `Kernel.ErrorHandler` during
     // Elixir compilation) gets every undefined non-`erlang` call, and so does OTP's

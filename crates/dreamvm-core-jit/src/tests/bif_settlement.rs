@@ -4,13 +4,14 @@
 #![forbid(unsafe_code)]
 
 use core::cell::Cell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::JitEngine;
 use crate::module_admission::{compile_beam_src, fixture};
 use dreamvm_core_actor::{Actor, ExecutionHome, LocalTimerWheel, XRegFile};
 use dreamvm_core_bif::yielding::{
-    CoreYieldStep, CoreYieldingBif, ExcClass, decline_call, raise_cold_raw, trap_to, yield_core_bif,
+    CoreYieldStep, CoreYieldingBif, ExcClass, await_dirty_bif_ret, decline_call, raise_cold_raw,
+    raise_nif_error_raw, trap_to, yield_core_bif,
 };
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_code::beam_loader::load_beam_module;
@@ -44,30 +45,76 @@ fn fail<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> BifRet
 fn fail_big<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
     let _ = env.ctx.heap.alloc_tuple(&[RawWord::small(1); 2_000]);
+    dreamvm_core_bif::registry::set_error_cause("probe_big");
     BifRet::err(BifErr::BadArg)
 }
 
 fn raise<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
+    dreamvm_core_bif::registry::set_error_cause("probe_raise");
     raise_cold_raw(ExcClass::Error, args[0].raw())
 }
 
-/// Declines its argument unless that is 0, which lets a test resolve the call site.
-fn decline<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
+/// Raises a term it allocated outside the nursery.
+fn raise_big<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
-    if args[0].raw() == RawWord::small(0) {
-        return BifRet::ok(args[0]);
-    }
+    let _ = env.ctx.heap.alloc_tuple(&[RawWord::small(1); 2_000]);
+    let reason = env.ctx.heap.alloc_tuple(&[args[0].raw()]);
+    dreamvm_core_bif::registry::set_error_cause("probe_raise");
+    raise_cold_raw(ExcClass::Error, reason)
+}
+
+fn exit<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    count_call();
+    raise_cold_raw(ExcClass::Exit, args[0].raw())
+}
+
+fn throw<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    count_call();
+    raise_cold_raw(ExcClass::Throw, args[0].raw())
+}
+
+fn nif_error<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    count_call();
+    raise_nif_error_raw(args[0].raw())
+}
+
+fn decline<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> BifRet<'call> {
+    count_call();
     decline_call()
 }
 
-/// Traps unless its argument is 0, as [`decline`] does.
 fn trap<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
-    if args[0].raw() == RawWord::small(0) {
-        return BifRet::ok(args[0]);
-    }
     trap_to("bif_probe_calls", "trapped", &[args[0].raw()])
+}
+
+fn await_dirty<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> BifRet<'call> {
+    count_call();
+    await_dirty_bif_ret()
+}
+
+struct DeclineLater;
+
+impl CoreYieldingBif for DeclineLater {
+    fn step(
+        &mut self,
+        _: &mut BifCtx<'_>,
+        _: &AtomTable,
+        _: &mut ColdResourceTable,
+        _: &mut ProcWordVec,
+        _: u32,
+    ) -> CoreYieldStep {
+        CoreYieldStep::Decline { reductions: 1 }
+    }
+}
+
+fn decline_later<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> BifRet<'call> {
+    count_call();
+    yield_core_bif(
+        Box::new(DeclineLater),
+        ProcWordVec::new_in(OriginAlloc::new()),
+    )
 }
 
 struct Doubled;
@@ -97,12 +144,12 @@ fn yields<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> B
 }
 
 macro_rules! probes {
-    ($(($module:literal, $name:literal, $func:path)),* $(,)?) => {
+    ($(($module:literal, $name:literal / $arity:literal, $func:path)),* $(,)?) => {
         $(dreamvm_core_code::inventory::submit! {
             CoreBifRegistration {
                 module: $module,
                 function: $name,
-                arity: 1,
+                arity: $arity,
                 base_cost: 1,
                 capability: None,
                 is_public: true,
@@ -117,30 +164,51 @@ macro_rules! probes {
 }
 
 probes![
-    ("erlang", "probe_fail", fail),
-    ("erlang", "probe_fail_big", fail_big),
-    ("erlang", "probe_raise", raise),
-    ("erlang", "probe_decline", decline),
-    ("erlang", "probe_trap", trap),
-    ("erlang", "probe_yield", yields),
+    ("erlang", "probe_fail" / 1, fail),
+    ("erlang", "probe_fail_big" / 1, fail_big),
+    ("erlang", "probe_fail_big" / 3, fail_big),
+    ("erlang", "probe_raise" / 1, raise),
+    ("erlang", "probe_raise_big" / 1, raise_big),
+    ("erlang", "probe_exit" / 1, exit),
+    ("erlang", "probe_throw" / 1, throw),
+    ("erlang", "probe_nif_error" / 1, nif_error),
+    ("erlang", "probe_decline" / 1, decline),
+    ("erlang", "probe_decline_later" / 1, decline_later),
+    ("erlang", "probe_trap" / 1, trap),
+    ("erlang", "probe_await_dirty" / 1, await_dirty),
+    ("erlang", "probe_yield" / 1, yields),
+    ("bif_probe_declined", "now" / 1, decline),
+    ("bif_probe_declined", "later" / 1, decline_later),
 ];
 
-const PROBES: [&str; 5] = ["fail", "fail_big", "raise", "decline", "yield"];
+const PROBES: [&str; 12] = [
+    "fail",
+    "fail_big",
+    "raise",
+    "raise_big",
+    "exit",
+    "throw",
+    "nif_error",
+    "decline",
+    "decline_later",
+    "trap",
+    "await_dirty",
+    "yield",
+];
 
 /// `body_P(X)` and `guard_P(X)` call `erlang:probe_P/1` by `bif` instructions, which the
 /// Erlang compiler only emits for the BIFs it knows.
 fn bif_sites_source() -> String {
-    let names = [&PROBES[..], &["trap"]].concat();
-    let exports: Vec<_> = names
+    let exports: Vec<_> = PROBES
         .iter()
         .map(|p| format!("{{body_{p},1}},{{guard_{p},1}}"))
         .collect();
     let mut src = format!(
-        "{{module, bif_probe_sites}}.\n{{exports, [{}]}}.\n{{attributes, []}}.\n{{labels, {}}}.\n",
+        "{{module, bif_probe_sites}}.\n{{exports, [{},{{operands,2}}]}}.\n{{attributes, []}}.\n{{labels, {}}}.\n",
         exports.join(","),
-        names.len() * 5 + 1
+        PROBES.len() * 5 + 3
     );
-    for (i, p) in names.iter().enumerate() {
+    for (i, p) in PROBES.iter().enumerate() {
         let l = i * 5 + 1;
         src += &format!(
             "{{function, body_{p}, 1, {body}}}.
@@ -165,35 +233,80 @@ fn bif_sites_source() -> String {
             other = l + 4,
         );
     }
+    let l = PROBES.len() * 5 + 1;
+    src += &format!(
+        "{{function, operands, 2, {entry}}}.
+{{label,{l}}}.
+  {{func_info,{{atom,bif_probe_sites}},{{atom,operands}},2}}.
+{{label,{entry}}}.
+  {{allocate,1,2}}.
+  {{move,{{x,1}},{{y,0}}}}.
+  {{gc_bif,probe_fail_big,{{f,0}},1,[{{x,0}},{{y,0}},{{literal,{{lit,[1]}}}}],{{x,0}}}}.
+  {{deallocate,1}}.
+  return.
+",
+        entry = l + 1,
+    );
     src
 }
 
+/// Each function returns `ok` when its probe ended exactly as expected.
 const CALLS_SOURCE: &str = "-module(bif_probe_calls).
--export([fail/1, fail_big/1, raise/1, trap/1, yield/1, decline/1, trapped/1]).
--export([body_fail/1, body_fail_big/1, body_raise/1]).
+-export([fail/1, fail_big/1, raise/1, raise_big/1, exit/1, throw/1, nif_error/1]).
+-export([body_fail/1, body_fail_big/1, body_raise/1, body_raise_big/1, body_exit/1]).
+-export([body_throw/1, body_nif_error/1, body_operands/1]).
+-export([declined_now/1, declined_later/1, declined_tail/1, seq/1]).
+-export([trap/1, trapped/1, yield/1]).
 
--define(CAUGHT(Call), try Call catch C:R:S -> {caught, erlang:phash2({C, R, S}), info(S)} end).
+-define(CAUGHT(Call), try Call catch C:R:S -> {C, R, hd(S)} end).
+-define(INFO(Cause), [{error_info, #{module => erl_erts_errors, cause => Cause}}]).
 
-fail(X) -> result(?CAUGHT(erlang:probe_fail(X))).
-fail_big(X) -> result(?CAUGHT(erlang:probe_fail_big({X, [X]}))).
-raise(X) -> result(?CAUGHT(erlang:probe_raise({X, [X]}))).
-trap(X) -> erlang:probe_trap(X) + 1.
-yield(X) -> erlang:probe_yield(X) + 1.
+fail(X) -> is_fail(X, ?CAUGHT(erlang:probe_fail(X))).
+fail_big(X) -> T = {X, [X]}, is_fail_big([T], ?CAUGHT(erlang:probe_fail_big(T))).
+raise(X) -> T = {X, [X]}, is_raise(T, ?CAUGHT(erlang:probe_raise(T))).
+raise_big(X) -> T = {X, [X]}, is_raise_big(T, ?CAUGHT(erlang:probe_raise_big(T))).
+exit(X) -> is_class(exit, {X}, ?CAUGHT(erlang:probe_exit({X}))).
+throw(X) -> is_class(throw, {X}, ?CAUGHT(erlang:probe_throw({X}))).
+nif_error(X) -> is_nif_error({X}, ?CAUGHT(erlang:probe_nif_error({X}))).
+
+body_fail(X) -> is_fail(X, ?CAUGHT(bif_probe_sites:body_fail(X))).
+body_fail_big(X) -> T = {X, [X]}, is_fail_big([T], ?CAUGHT(bif_probe_sites:body_fail_big(T))).
+body_raise(X) -> T = {X, [X]}, is_raise(T, ?CAUGHT(bif_probe_sites:body_raise(T))).
+body_raise_big(X) -> T = {X, [X]}, is_raise_big(T, ?CAUGHT(bif_probe_sites:body_raise_big(T))).
+body_exit(X) -> is_class(exit, {X}, ?CAUGHT(bif_probe_sites:body_exit({X}))).
+body_throw(X) -> is_class(throw, {X}, ?CAUGHT(bif_probe_sites:body_throw({X}))).
+body_nif_error(X) -> is_nif_error({X}, ?CAUGHT(bif_probe_sites:body_nif_error({X}))).
+%% An x register, a y register and a literal.
+body_operands(X) -> is_fail_big([{X}, [X], {lit, [1]}], ?CAUGHT(bif_probe_sites:operands({X}, [X]))).
+
+is_fail(X, Got) ->
+    is({error, badarg, {erlang, probe_fail, [X], ?INFO(probe)}}, Got).
+is_fail_big(Args, Got) ->
+    is({error, badarg, {erlang, probe_fail_big, Args, ?INFO(probe_big)}}, Got).
+is_raise(X, Got) ->
+    is({error, X, {erlang, probe_raise, [X], ?INFO(probe_raise)}}, Got).
+is_raise_big(X, Got) ->
+    is({error, {X}, {erlang, probe_raise_big, [X], ?INFO(probe_raise)}}, Got).
+is_class(Class, X, Got) -> is({Class, X}, {element(1, Got), element(2, Got)}).
+%% `erlang:nif_error/1` gives no error_info.
+is_nif_error(X, Got) -> is({error, X, {erlang, probe_nif_error, [X], []}}, Got).
+
+is(Expected, Expected) -> ok;
+is(_, _) -> unexpected.
+
+declined_now(X) -> declined(now, X, ?CAUGHT(bif_probe_declined:now(X))).
+declined_later(X) -> declined(later, X, ?CAUGHT(bif_probe_declined:later(X))).
+declined_tail(X) -> declined(now, X, ?CAUGHT(tail(X))).
+tail(X) -> bif_probe_declined:now(X).
+
+declined(F, X, Got) -> is({error, undef, {bif_probe_declined, F, [X], []}}, Got).
+
 %% `lists:seq/2` declines a range its Erlang definition rejects.
-decline(X) -> result(?CAUGHT(lists:seq(X, 1))).
+seq(X) -> is({error, function_clause}, try lists:seq(X, 1) catch C:R -> {C, R} end).
 
-body_fail(X) -> result(?CAUGHT(bif_probe_sites:body_fail(X))).
-body_fail_big(X) -> result(?CAUGHT(bif_probe_sites:body_fail_big({X, [X]}))).
-body_raise(X) -> result(?CAUGHT(bif_probe_sites:body_raise({X, [X]}))).
-
+trap(X) -> erlang:probe_trap(X) + 1.
 trapped(X) -> X * 3.
-
-%% A small that tells both the exception with its trace and its error_info apart.
-result({caught, Hash, true}) -> Hash;
-result({caught, Hash, false}) -> -Hash.
-
-info([{_, _, _, [{error_info, _} | _]} | _]) -> true;
-info(_) -> false.
+yield(X) -> erlang:probe_yield(X) + 1.
 ";
 
 struct Vm {
@@ -206,12 +319,16 @@ impl Vm {
     fn with_probes() -> Self {
         let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
         let mut vm = Self::new();
-        for (file, src) in [
-            ("bif_probe_sites.S", bif_sites_source()),
-            ("bif_probe_calls.erl", CALLS_SOURCE.to_owned()),
-        ] {
-            let beam = compile_beam_src(file, file, &src);
-            let module = load_beam_module(&beam, &vm.atoms).expect("load probe module");
+        static BEAMS: OnceLock<[Vec<u8>; 2]> = OnceLock::new();
+        let beams = BEAMS.get_or_init(|| {
+            [
+                ("bif_probe_sites.S", bif_sites_source()),
+                ("bif_probe_calls.erl", CALLS_SOURCE.to_owned()),
+            ]
+            .map(|(file, src)| compile_beam_src(file, file, &src))
+        });
+        for beam in beams {
+            let module = load_beam_module(beam, &vm.atoms).expect("load probe module");
             vm.cs.register_module(module);
         }
         vm
@@ -241,16 +358,20 @@ impl Vm {
         [interpreted, native]
     }
 
-    /// Runs `bif_probe_sites:function(7)` natively once its call site is resolved.
-    fn resolved_native(&mut self, function: &str) -> (Ended, u32) {
-        let module = "bif_probe_sites";
-        self.run_both(module, function, &[RawWord::small(0)]);
-        let native = self
-            .jit
-            .execute_beam_mfa(&self.cs, &self.atoms, module, function, SEVEN, 128, 0)
-            .expect("compile")
-            .expect("export");
-        (Ended::from(native), CALLS.take())
+    fn run(&mut self, module: &str, function: &str, native: bool) -> (Ended, u32) {
+        CALLS.set(0);
+        let (cs, atoms) = (&self.cs, &self.atoms);
+        let result = if native {
+            let (result, stats) = self
+                .jit
+                .execute_beam_mfa_with_stats(cs, atoms, module, function, SEVEN, 128, 0)
+                .expect("compile");
+            assert!(stats.native_turns > 0, "{module}:{function} ran natively");
+            result
+        } else {
+            execute_beam_mfa(cs, atoms, module, function, SEVEN, 128, 0)
+        };
+        (Ended::from(result.expect("export")), CALLS.take())
     }
 
     /// Runs one turn of `bif_probe_sites:function(1)` and returns the collections it made
@@ -353,99 +474,120 @@ impl From<BeamExecResult> for Ended {
 
 const SEVEN: &[RawWord] = &[RawWord::small(7)];
 
-#[test]
-fn external_calls_settle_every_bif_outcome_after_one_call() {
-    let mut vm = Vm::with_probes();
-    let lists = load_beam_module(&fixture("lists"), &vm.atoms).expect("load lists");
-    vm.cs.register_module(lists);
-    let [interpreted, native] = vm.run_both("bif_probe_calls", "decline", SEVEN);
-    assert_eq!(native, interpreted);
-    assert!(matches!(native.0, Ended::Ok(_)), "{native:?}");
-    for (function, expected) in [
-        ("fail", None),
-        ("fail_big", None),
-        ("raise", None),
-        ("trap", Some(22)),
-        ("yield", Some(15)),
-    ] {
-        let [interpreted, native] = vm.run_both("bif_probe_calls", function, SEVEN);
-        assert_eq!(native, interpreted, "{function}");
-        assert_eq!(native.1, 1, "{function}");
-        match (native.0, expected) {
-            (Ended::Ok(value), Some(expected)) => assert_eq!(value.as_small(), Some(expected)),
-            (Ended::Ok(value), None) => assert!(value.as_small().is_some(), "{function}"),
-            other => panic!("{function}: {other:?}"),
+/// Runs `module:function(7)` in both engines, before and after its call sites are
+/// resolved, with and without a memory quota. Every run must make one probe call and end
+/// as the returned one did.
+fn settled(module: &str, function: &str) -> Ended {
+    let quota = IsolateQuotaAccount::new(IsolateMemoryQuota::unlimited());
+    let mut first = None;
+    for native in [false, true] {
+        for quota in [None, Some(&quota)] {
+            let mut vm = Vm::with_probes();
+            for state in ["cold", "warm"] {
+                let run = with_isolate_quota(quota, || vm.run(module, function, native));
+                let case = format!(
+                    "{function}: native {native}, {state}, quota {}",
+                    quota.is_some()
+                );
+                assert_eq!(run.1, 1, "{case}: {run:?}");
+                assert_eq!(*first.get_or_insert(run.0), run.0, "{case}");
+            }
         }
+    }
+    first.expect("ran")
+}
+
+#[test]
+fn failed_bifs_raise_the_same_exception_from_every_call_site() {
+    let ok = Ended::Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
+    for probe in [
+        "fail",
+        "fail_big",
+        "raise",
+        "raise_big",
+        "exit",
+        "throw",
+        "nif_error",
+    ] {
+        assert_eq!(settled("bif_probe_calls", probe), ok, "{probe}");
+        let body = format!("body_{probe}");
+        assert_eq!(settled("bif_probe_calls", &body), ok, "{body}");
+    }
+    assert_eq!(settled("bif_probe_calls", "body_operands"), ok);
+}
+
+#[test]
+fn external_calls_continue_a_bif_that_traps_or_yields() {
+    for (function, value) in [("trap", 22), ("yield", 15)] {
+        let expected = Ended::Ok(RawWord::small(value));
+        assert_eq!(settled("bif_probe_calls", function), expected, "{function}");
     }
 }
 
 #[test]
-fn body_bif_failures_raise_after_one_call_with_the_interpreters_trace() {
-    let mut vm = Vm::with_probes();
-    for function in ["body_fail", "body_fail_big", "body_raise"] {
-        let [interpreted, native] = vm.run_both("bif_probe_calls", function, SEVEN);
-        assert_eq!(native, interpreted, "{function}");
-        assert_eq!(native.1, 1, "{function}");
-        let Ended::Ok(trace) = native.0 else {
-            panic!("{function}: {native:?}");
-        };
-        if function == "body_fail" {
-            assert!(trace.as_small() > Some(0), "keeps its error_info");
-        }
+fn bif_instructions_settle_what_is_neither_a_value_nor_a_failure() {
+    let module = "bif_probe_sites";
+    for function in ["body_yield", "guard_yield"] {
+        let expected = Ended::Ok(RawWord::small(14));
+        assert_eq!(settled(module, function), expected, "{function}");
     }
-    let [interpreted, native] = vm.run_both("bif_probe_sites", "body_yield", SEVEN);
-    assert_eq!(native, interpreted);
-    assert_eq!(native, (Ended::Ok(RawWord::small(14)), 1));
-    let [interpreted, native] = vm.run_both("bif_probe_sites", "body_decline", SEVEN);
-    assert_eq!(native, interpreted);
-    assert_eq!(native.1, 1);
-    let native = vm.resolved_native("body_trap");
-    assert!(
-        matches!(native, (Ended::Fault(FAULT_BAD_INSN, _), 1)),
-        "{native:?}"
+    let undef = Ended::Raised(
+        RawWord::atom(dreamvm_core_word::ATOM_ERROR),
+        RawWord::atom(dreamvm_core_word::ATOM_UNDEF),
     );
-}
-
-#[test]
-fn guard_bif_outcomes_settle_after_one_call() {
-    let mut vm = Vm::with_probes();
-    let other_clause = RawWord::atom(vm.atoms.intern("other_clause"));
-    for (function, value) in [
-        ("guard_fail", other_clause),
-        ("guard_fail_big", other_clause),
-        ("guard_raise", other_clause),
-        ("guard_yield", RawWord::small(14)),
-    ] {
-        let [interpreted, native] = vm.run_both("bif_probe_sites", function, SEVEN);
-        assert_eq!(native, interpreted, "{function}");
-        assert_eq!(native, (Ended::Ok(value), 1), "{function}");
+    for function in ["body_decline", "body_decline_later"] {
+        assert_eq!(settled(module, function), undef, "{function}");
     }
     // Failing the guard would silently pick another clause.
-    for function in ["guard_decline", "guard_trap"] {
-        let native = vm.resolved_native(function);
+    for function in [
+        "body_trap",
+        "body_await_dirty",
+        "guard_trap",
+        "guard_await_dirty",
+        "guard_decline",
+        "guard_decline_later",
+    ] {
+        let ended = settled(module, function);
         assert!(
-            matches!(native, (Ended::Fault(FAULT_BAD_INSN, _), 1)),
-            "{function}: {native:?}"
+            matches!(ended, Ended::Fault(FAULT_BAD_INSN, _)),
+            "{function}: {ended:?}"
         );
     }
 }
 
 #[test]
-fn failed_bifs_settle_alike_under_an_isolate_quota() {
+fn a_failed_guard_bif_picks_the_next_clause() {
     let mut vm = Vm::with_probes();
+    let other_clause = Ended::Ok(RawWord::atom(vm.atoms.intern("other_clause")));
+    for function in ["guard_fail", "guard_fail_big", "guard_raise", "guard_exit"] {
+        for native in [false, true, false, true] {
+            let run = vm.run("bif_probe_sites", function, native);
+            assert_eq!(run, (other_clause, 1), "{function}, native {native}");
+        }
+    }
     let quota = IsolateQuotaAccount::new(IsolateMemoryQuota::unlimited());
-    for (module, function) in [
-        ("bif_probe_calls", "fail"),
-        ("bif_probe_calls", "fail_big"),
-        ("bif_probe_calls", "body_fail"),
-        ("bif_probe_calls", "body_fail_big"),
-        ("bif_probe_sites", "guard_fail"),
-        ("bif_probe_sites", "guard_fail_big"),
-    ] {
-        let free = vm.run_both(module, function, SEVEN);
-        let limited = with_isolate_quota(Some(&quota), || vm.run_both(module, function, SEVEN));
-        assert_eq!(limited[1], limited[0], "{function}");
-        assert_eq!(limited[1].0, free[1].0, "{function}");
+    let run = with_isolate_quota(Some(&quota), || {
+        vm.run("bif_probe_sites", "guard_fail_big", true)
+    });
+    assert_eq!(run, (other_clause, 1));
+}
+
+#[test]
+fn a_declined_call_without_a_definition_is_undefined_after_one_bif_call() {
+    for function in ["declined_now", "declined_later", "declined_tail"] {
+        let ok = Ended::Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
+        assert_eq!(settled("bif_probe_calls", function), ok, "{function}");
+    }
+}
+
+#[test]
+fn a_declined_call_continues_in_its_loaded_definition() {
+    let mut vm = Vm::with_probes();
+    let lists = load_beam_module(&fixture("lists"), &vm.atoms).expect("load lists");
+    vm.cs.register_module(lists);
+    for native in [false, true] {
+        let (ended, _) = vm.run("bif_probe_calls", "seq", native);
+        assert_eq!(ended, Ended::Ok(RawWord::atom(dreamvm_core_word::ATOM_OK)));
     }
 }
 

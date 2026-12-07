@@ -15,7 +15,7 @@ use dreamvm_core_code::{
     Insn, NO_FAIL_PC, NUM_F_REGS, Opcode, Reg16, TypeTestKind, pack_on_load_trap_payload,
 };
 use dreamvm_core_exec::beam_ops::{
-    CoreBifFailure, alloc_float_gc, alloc_tuple_gc, build_stacktrace, cmp_terms,
+    BifSiteOutcome, CoreBifFailure, alloc_float_gc, alloc_tuple_gc, build_stacktrace, cmp_terms,
     dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact,
     eval_bif_site_with_kernel, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
     exec_beam_bs_create_bin, exec_beam_bs_general, exec_beam_bs_get_binary,
@@ -23,9 +23,9 @@ use dreamvm_core_exec::beam_ops::{
     exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail,
     exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
     exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker, extract_trace_class,
-    raise_arith_op_error, raise_beam_error, raise_bif_site_error, raise_func_info_clause,
-    raise_or_unwind, read_exact_f64, read_local_ref_parts, read_num_as_f64, read_op16,
-    tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
+    raise_arith_op_error, raise_beam_error, raise_func_info_clause, raise_or_unwind,
+    read_exact_f64, read_local_ref_parts, read_num_as_f64, read_op16, tail_dealloc_after_call_fun,
+    tuple_arity_of, write_reg16,
 };
 use dreamvm_core_exec::cluster::{
     ERR_PORT_BUSY_PARK, KernelTurnCtx, KernelTurnEvent, emit_beam_send, flush_self_turn_signals,
@@ -116,22 +116,21 @@ pub fn tagged_export_rx_for_pc(
     expected_arity: u8,
     active_surface: dreamvm_core_code::SandboxSurface,
 ) -> u64 {
-    let surface_ok = m
-        .jit_keepalive_for_pc(entry_pc)
-        .and_then(|any| any.downcast_ref::<crate::runtime::CompiledModule>())
+    let Some(entry) = m.native_entry_for_call(entry_pc, expected_arity) else {
+        return 0;
+    };
+    let surface_ok = entry
+        .owner
+        .downcast_ref::<crate::runtime::CompiledModule>()
         .is_some_and(|c| (c.sandbox_surface as u8) <= (active_surface as u8));
     if !surface_ok {
         return 0;
     }
-    let fast = m.fast_rx_entry_for_pc(entry_pc, expected_arity);
-    if fast != 0 {
-        return (fast & !EXPORT_IC_RX_TAG_MASK) | EXPORT_IC_RX_FAST_TAG;
+    if entry.fast_rx != 0 {
+        (entry.fast_rx & !EXPORT_IC_RX_TAG_MASK) | EXPORT_IC_RX_FAST_TAG
+    } else {
+        (entry.rx & !EXPORT_IC_RX_TAG_MASK) | EXPORT_IC_RX_SYSV_TAG
     }
-    let sysv = m.rx_entry_for_pc(entry_pc);
-    if sysv != 0 {
-        return (sysv & !EXPORT_IC_RX_TAG_MASK) | EXPORT_IC_RX_SYSV_TAG;
-    }
-    0
 }
 
 #[inline(always)]
@@ -1302,19 +1301,6 @@ pub extern "C" fn rt_call_ext(
                     });
                     return finish_ext_call(actor, ctx, entry_mod_id, pc, is_tail, res);
                 }
-                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Declined => {
-                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
-                    let res = with_synced_env(actor, ctx, |env, kctx| {
-                        dreamvm_core_exec::beam_ops::finish_jit_core_bif_declined(
-                            env,
-                            kctx,
-                            pc,
-                            (ext.mod_atom, ext.fun_atom, ext.arity),
-                            is_tail,
-                        )
-                    });
-                    return finish_ext_call(actor, ctx, entry_mod_id, pc, is_tail, res);
-                }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Skip => {}
             }
         }
@@ -1366,9 +1352,12 @@ pub extern "C" fn rt_call_ext(
                 let mod_ep = cs.module_epoch_of(ext.mod_atom);
                 let ic = &env.module.export_ics[ext.export_ic_idx as usize];
                 if let Some(hit) = ic.probe(mod_ep) {
-                    if let Some(m) = cs.get_by_id(hit.0) {
+                    // A cached entry stays until clearing the module resets the cache.
+                    if ic.rx_entry() == 0
+                        && let Some(m) = cs.get_by_id(hit.0)
+                    {
                         let rx = tagged_export_rx_for_pc(m, hit.1, ext.arity, cs.sandbox_surface());
-                        if rx != 0 && ic.rx_entry() != rx {
+                        if rx != 0 {
                             crate::safe_aot_entry::populate_export_ic(ic, mod_ep, hit.0, hit.1, rx);
                         }
                     }
@@ -1718,47 +1707,14 @@ pub extern "C" fn rt_call_bif_site(
                     });
                     return relocated.0;
                 }
+                // An ordinary guard failure needs no interpreter frame: nothing the BIF
+                // allocated is left.
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(
-                    fail @ CoreBifFailure::Yield(_),
-                    ov,
-                ) if is_guard => {
-                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
-                    let settled = with_synced_env(actor, ctx, |env, _| {
-                        let done = dreamvm_core_exec::beam_ops::finish_jit_guard_yield_inline(
-                            env, heap_start, fail, ov,
-                        );
-                        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
-                            *env.pc = pc as u32;
-                            *env.reductions_left = 0;
-                            return Err(TurnOutcome::YIELD);
-                        }
-                        Ok(done.ok())
-                    });
-                    return match settled {
-                        Ok(Some(val)) => val.0,
-                        Ok(None) => SENTINEL_GUARD_FAIL,
-                        Err(out) => ctx.set_exit_outcome(out),
-                    };
-                }
-                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(fail, _) if is_guard => {
+                    CoreBifFailure::Fast(..) | CoreBifFailure::Cold { .. },
+                    _,
+                ) if is_guard && !dreamvm_core_heap::quota::is_current_isolate_terminated() => {
                     refresh_after_guard_rollback(actor, ctx);
-                    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
-                        actor.pc = pc as u32;
-                        actor.reds = 0;
-                        return ctx.set_exit_outcome(TurnOutcome::YIELD);
-                    }
-                    // A guard can neither call Erlang code nor wait; failing it would
-                    // silently pick another clause.
-                    return match fail {
-                        CoreBifFailure::Fast(..) | CoreBifFailure::Cold { .. } => {
-                            SENTINEL_GUARD_FAIL
-                        }
-                        _ => ctx.set_exit_outcome(TurnOutcome::fault(FAULT_BAD_INSN)),
-                    };
-                }
-                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Declined if is_guard => {
-                    refresh_after_guard_rollback(actor, ctx);
-                    return ctx.set_exit_outcome(TurnOutcome::fault(FAULT_BAD_INSN));
+                    return SENTINEL_GUARD_FAIL;
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(fail, ov) => {
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
@@ -1767,23 +1723,7 @@ pub extern "C" fn rt_call_bif_site(
                             env, pc, &site, heap_start, fail, ov,
                         )
                     });
-                    return match settled {
-                        Ok(val) => val.0,
-                        Err(unwind_res) => {
-                            finish_unwind_result(actor, ctx, entry_mod_id, unwind_res)
-                        }
-                    };
-                }
-                // A `bif` instruction keeps the x registers, so the Erlang definition
-                // cannot run in its place. The interpreter raises `undef` here too.
-                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Declined => {
-                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
-                    let unwind_res = with_synced_env(actor, ctx, |env, _| {
-                        let reds = *env.reductions_left;
-                        let undef = RawWord::atom(dreamvm_core_word::ATOM_UNDEF);
-                        raise_bif_site_error(env, pc, reds, &site, undef)
-                    });
-                    return finish_unwind_result(actor, ctx, entry_mod_id, unwind_res);
+                    return finish_bif_site(actor, ctx, entry_mod_id, settled);
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Skip => {}
             }
@@ -1792,40 +1732,24 @@ pub extern "C" fn rt_call_bif_site(
 
     let outcome = with_synced_env(actor, ctx, |env, kctx| {
         let Some(&site) = env.module.bif_sites.get(site_idx as usize) else {
-            return Err(Err(TurnOutcome::fault(FAULT_BAD_INSN)));
+            return BifSiteOutcome::Unwound(Err(TurnOutcome::fault(FAULT_BAD_INSN)));
         };
-        match eval_bif_site_with_kernel(env, &site, kctx) {
-            Ok(val) => {
-                if dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
-                    let reds = *env.reductions_left;
-                    Err(dreamvm_core_exec::interp::handle_isolate_quota_refusal(
-                        env, pc, reds,
-                    ))
-                } else if exceeds_max_heap_kill(env) {
-                    Err(Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED)))
-                } else {
-                    Ok(val)
-                }
-            }
-            Err(reason_word) => {
-                if dreamvm_core_heap::quota::is_current_isolate_terminated() {
-                    *env.pc = pc as u32;
-                    *env.reductions_left = 0;
-                    Err(Err(TurnOutcome::YIELD))
-                } else if site.fail_pc != NO_FAIL_PC {
-                    Err(Ok(usize::MAX))
-                } else {
-                    let reds = *env.reductions_left;
-                    Err(raise_bif_site_error(env, pc, reds, &site, reason_word))
-                }
-            }
-        }
+        eval_bif_site_with_kernel(env, pc, &site, kctx)
     });
+    finish_bif_site(actor, ctx, entry_mod_id, outcome)
+}
 
+/// Turns how a `bif` instruction ended into what native code returns.
+fn finish_bif_site(
+    actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    entry_mod_id: u32,
+    outcome: BifSiteOutcome,
+) -> u64 {
     match outcome {
-        Ok(val) => val.0,
-        Err(Ok(usize::MAX)) => SENTINEL_GUARD_FAIL,
-        Err(unwind_res) => finish_unwind_result(actor, ctx, entry_mod_id, unwind_res),
+        BifSiteOutcome::Value(val) => val.0,
+        BifSiteOutcome::GuardFailed => SENTINEL_GUARD_FAIL,
+        BifSiteOutcome::Unwound(unwound) => finish_unwind_result(actor, ctx, entry_mod_id, unwound),
     }
 }
 

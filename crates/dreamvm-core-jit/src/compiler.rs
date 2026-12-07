@@ -556,6 +556,28 @@ fn format_beam_perf_symbol(
     }
 }
 
+#[cfg(feature = "jit")]
+pub(crate) fn ensure_supported_jit_arch(arch: Architecture) -> Result<(), JitCompileError> {
+    // Cranelift asserts on big-endian AArch64.
+    if !matches!(
+        arch,
+        Architecture::X86_64 | Architecture::Aarch64(target_lexicon::Aarch64Architecture::Aarch64)
+    ) {
+        return Err(JitCompileError::CodegenError(format!(
+            "unsupported JIT target architecture `{arch}`: only x86_64 and little-endian aarch64 are supported"
+        )));
+    }
+    Ok(())
+}
+
+/// The ISA builder for the host. Looking up an unsupported host can panic, so the
+/// architecture is checked first.
+#[cfg(feature = "jit")]
+pub(crate) fn host_isa_builder() -> Result<cranelift_codegen::isa::Builder, JitCompileError> {
+    ensure_supported_jit_arch(Triple::host().architecture)?;
+    cranelift_native::builder().map_err(JitCompileError::HostIsaUnavailable)
+}
+
 /// Cranelift native compiler lowering `CodeModule::insns` to register-pinned machine code.
 #[cfg(feature = "jit")]
 pub struct JitCompiler {
@@ -568,20 +590,6 @@ pub struct JitCompiler {
 
 #[cfg(feature = "jit")]
 impl JitCompiler {
-    fn ensure_supported_jit_arch(arch: Architecture) -> Result<(), JitCompileError> {
-        // Cranelift asserts on big-endian AArch64.
-        if !matches!(
-            arch,
-            Architecture::X86_64
-                | Architecture::Aarch64(target_lexicon::Aarch64Architecture::Aarch64)
-        ) {
-            return Err(JitCompileError::CodegenError(format!(
-                "unsupported JIT target architecture `{arch}`: only x86_64 and little-endian aarch64 are supported"
-            )));
-        }
-        Ok(())
-    }
-
     pub fn new_host(want_disasm: bool) -> Result<Self, JitCompileError> {
         Self::new_host_with_preemption(want_disasm, true)
     }
@@ -599,12 +607,10 @@ impl JitCompiler {
         let _ = flag_builder.set("preserve_frame_pointers", "true");
         #[cfg(not(debug_assertions))]
         let _ = flag_builder.set("enable_verifier", "false");
-        let isa_builder =
-            cranelift_native::builder().map_err(JitCompileError::HostIsaUnavailable)?;
+        let isa_builder = host_isa_builder()?;
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
-        Self::ensure_supported_jit_arch(isa.triple().architecture)?;
         Ok(Self {
             isa,
             want_disasm,
@@ -628,12 +634,10 @@ impl JitCompiler {
         let _ = flag_builder.set("preserve_frame_pointers", "true");
         #[cfg(not(debug_assertions))]
         let _ = flag_builder.set("enable_verifier", "false");
-        let isa_builder =
-            cranelift_native::builder().map_err(JitCompileError::HostIsaUnavailable)?;
+        let isa_builder = host_isa_builder()?;
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
-        Self::ensure_supported_jit_arch(isa.triple().architecture)?;
         Ok(Self {
             isa,
             want_disasm,
@@ -650,7 +654,7 @@ impl JitCompiler {
         want_disasm: bool,
         preemption_enabled: bool,
     ) -> Result<Self, JitCompileError> {
-        Self::ensure_supported_jit_arch(triple.architecture)?;
+        ensure_supported_jit_arch(triple.architecture)?;
         #[cfg(feature = "jit")]
         crate::match_spec_jit::install_match_spec_jit_hook();
         let mut flag_builder = settings::builder();
@@ -17000,36 +17004,37 @@ struct CompiledCache {
     compiled_funcs: HashMap<(u64, usize, SandboxSurface), Arc<CompiledModule>>,
     /// What each `mod_id` was last compiled as, for lookups by `mod_id`.
     latest: HashMap<u32, CompiledKey>,
-    /// The number of units at which [`Self::sweep`] next drops those of dead modules.
-    sweep_at: usize,
+    instances: crate::runtime::CachedInstances,
 }
 
 #[cfg(feature = "jit")]
 impl CompiledCache {
-    const MIN_SWEEP: usize = 256;
-
     fn new() -> Self {
         Self {
             compiled_by_id: HashMap::new(),
             compiled_funcs: HashMap::new(),
             latest: HashMap::new(),
-            sweep_at: Self::MIN_SWEEP,
+            instances: crate::runtime::CachedInstances::new(),
         }
     }
 
-    fn insert_module(&mut self, mod_id: u32, module: &CodeModule, compiled: Arc<CompiledModule>) {
+    fn insert_module(
+        &mut self,
+        mod_id: u32,
+        module: &Arc<CodeModule>,
+        compiled: Arc<CompiledModule>,
+    ) {
         let key = (module.instance_id(), compiled.sandbox_surface);
         self.compiled_funcs
             .retain(|&(instance, _, surface), _| (instance, surface) != key);
         self.compiled_by_id.insert(key, compiled);
-        self.latest.insert(mod_id, key);
-        self.sweep();
+        self.inserted(mod_id, module, key);
     }
 
     fn insert_function(
         &mut self,
         mod_id: u32,
-        module: &CodeModule,
+        module: &Arc<CodeModule>,
         func_idx: usize,
         compiled: Arc<CompiledModule>,
     ) {
@@ -17037,30 +17042,18 @@ impl CompiledCache {
         self.compiled_by_id.remove(&key);
         self.compiled_funcs
             .insert((key.0, func_idx, key.1), compiled);
+        self.inserted(mod_id, module, key);
+    }
+
+    fn inserted(&mut self, mod_id: u32, module: &Arc<CodeModule>, key: CompiledKey) {
         self.latest.insert(mod_id, key);
-        self.sweep();
-    }
-
-    /// Drops units no module publishes and no caller holds. Every copied code server
-    /// brings new instances, so the cache would otherwise grow with each of them.
-    fn sweep(&mut self) {
-        if self.compiled_by_id.len() + self.compiled_funcs.len() < self.sweep_at {
-            return;
+        self.instances.insert(module);
+        if self.instances.sweep() {
+            let live = &self.instances;
+            self.compiled_by_id.retain(|key, _| live.contains(key.0));
+            self.compiled_funcs.retain(|key, _| live.contains(key.0));
+            self.latest.retain(|_, key| live.contains(key.0));
         }
-        self.compiled_by_id.retain(|_, c| Arc::strong_count(c) > 1);
-        self.compiled_funcs.retain(|_, c| Arc::strong_count(c) > 1);
-        let instances = self.instances();
-        self.latest.retain(|_, key| instances.contains(&key.0));
-        self.sweep_at =
-            Self::MIN_SWEEP.max(2 * (self.compiled_by_id.len() + self.compiled_funcs.len()));
-    }
-
-    fn instances(&self) -> std::collections::HashSet<u64> {
-        self.compiled_by_id
-            .keys()
-            .map(|&(instance, _)| instance)
-            .chain(self.compiled_funcs.keys().map(|&(instance, _, _)| instance))
-            .collect()
     }
 }
 
@@ -17183,7 +17176,7 @@ impl JitEngine {
             )));
         }
         let module = code_server
-            .get_by_id(mod_id)
+            .get_arc_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
         if code_server.coverage_mode() != dreamvm_core_code::CoverageMode::None {
             return Err(JitCompileError::NotAdmitted {
@@ -17211,11 +17204,12 @@ impl JitEngine {
         atoms: Option<&AtomTable>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
         let module = code_server
-            .get_by_id(mod_id)
+            .get_arc_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
+        let epoch = module.jit_epoch();
         let lits = code_server.global_literals();
         let compiler = self.compiler_for_surface(code_server.sandbox_surface())?;
-        self.get_or_compile_module_with(mod_id, module, &compiler, atoms, Some(&lits))
+        self.get_or_compile_module_with(mod_id, module, epoch, &compiler, atoms, Some(&lits))
     }
 
     /// Compiles a single BEAM function `func_idx` of `mod_id` and publishes its RX entry pointer
@@ -17237,13 +17231,15 @@ impl JitEngine {
         atoms: Option<&AtomTable>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
         let module = code_server
-            .get_by_id(mod_id)
+            .get_arc_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
+        let epoch = module.jit_epoch();
         let lits = code_server.global_literals();
         let compiler = self.compiler_for_surface(code_server.sandbox_surface())?;
         self.get_or_compile_func_module_with(
             mod_id,
             module,
+            epoch,
             func_idx,
             &compiler,
             atoms,
@@ -17270,14 +17266,15 @@ impl JitEngine {
         atoms: Option<&AtomTable>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
         let module = code_server
-            .get_by_id(mod_id)
+            .get_arc_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
+        let epoch = module.jit_epoch();
         let lits = code_server.global_literals();
         let compiler = self.compiler_for_surface(code_server.sandbox_surface())?;
         if module.uses_whole_module_jit()
             || module.module_rx_entry(core::sync::atomic::Ordering::Acquire) != 0
         {
-            self.get_or_compile_module_with(mod_id, module, &compiler, atoms, Some(&lits))
+            self.get_or_compile_module_with(mod_id, module, epoch, &compiler, atoms, Some(&lits))
         } else {
             let func_idx = module
                 .func_slot_index_containing_pc(pc)
@@ -17285,6 +17282,7 @@ impl JitEngine {
             self.get_or_compile_func_module_with(
                 mod_id,
                 module,
+                epoch,
                 func_idx,
                 &compiler,
                 atoms,
@@ -17295,10 +17293,12 @@ impl JitEngine {
 
     /// Compiles `module` (registered as `mod_id`) as a whole-module unit unless already compiled
     /// for this exact `CodeModule`, and publishes its native entry so interpreter turns switch to it.
+    /// `epoch` is the module's from before `compiler` was chosen for its surface.
     fn get_or_compile_module_with(
         &mut self,
         mod_id: u32,
-        module: &CodeModule,
+        module: &Arc<CodeModule>,
+        epoch: u32,
         compiler: &JitCompiler,
         atoms: Option<&AtomTable>,
         literal_words: Option<&[RawWord]>,
@@ -17325,7 +17325,7 @@ impl JitEngine {
         }
         let compiled =
             Arc::new(compiler.compile_module_with_context(module, atoms, literal_words)?);
-        let compiled = if compiled.publish_module(module)? {
+        let compiled = if compiled.publish_module(module, epoch)? {
             compiled
         } else {
             published().unwrap_or(compiled)
@@ -17335,10 +17335,12 @@ impl JitEngine {
         Ok(compiled)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_compile_func_module_with(
         &mut self,
         mod_id: u32,
-        module: &CodeModule,
+        module: &Arc<CodeModule>,
+        epoch: u32,
         func_idx: usize,
         compiler: &JitCompiler,
         atoms: Option<&AtomTable>,
@@ -17384,7 +17386,7 @@ impl JitEngine {
                     return Err(e);
                 }
             };
-        let compiled = if compiled.publish_function(module, func_idx)? {
+        let compiled = if compiled.publish_function(module, epoch, func_idx)? {
             compiled
         } else {
             published().unwrap_or(compiled)
@@ -17402,10 +17404,29 @@ impl JitEngine {
         mod_id: u32,
         token: JitClaimToken,
     ) -> Result<(), JitCompileError> {
-        let compiled = match token.claim() {
-            JitTierClaim::WholeModule => self.get_or_compile(code_server, mod_id),
-            JitTierClaim::Function(fi) => self.get_or_compile_function(code_server, mod_id, fi),
-        };
+        let (module, epoch) = (token.module(), token.epoch());
+        let lits = code_server.global_literals();
+        let compiled = self
+            .compiler_for_surface(code_server.sandbox_surface())
+            .and_then(|compiler| match token.claim() {
+                JitTierClaim::WholeModule => self.get_or_compile_module_with(
+                    mod_id,
+                    module,
+                    epoch,
+                    &compiler,
+                    None,
+                    Some(&lits),
+                ),
+                JitTierClaim::Function(fi) => self.get_or_compile_func_module_with(
+                    mod_id,
+                    module,
+                    epoch,
+                    fi,
+                    &compiler,
+                    None,
+                    Some(&lits),
+                ),
+            });
         token.finish();
         compiled.map(drop)
     }
@@ -17433,7 +17454,7 @@ impl JitEngine {
 
     /// The number of module instances with compiled code.
     pub fn compiled_module_count(&self) -> usize {
-        self.cache.instances().len()
+        self.cache.instances.len()
     }
 
     pub fn compiled_function_count(&self) -> usize {
@@ -18270,12 +18291,8 @@ impl Drop for CompileSenderGuard {
         let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
         let cancelled = core::mem::take(&mut st.jobs);
-        if st.in_flight == 0 {
-            self.0.settled.notify_all();
-        }
         self.0.work_ready.notify_all();
-        drop(st);
-        drop(cancelled);
+        self.0.cancel(st, cancelled);
     }
 }
 
@@ -18311,9 +18328,10 @@ impl BackgroundCompiles {
         }
     }
 
-    fn finish_one(&self) {
+    /// Counts `count` jobs in flight as done.
+    fn finish(&self, count: usize) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.in_flight = st.in_flight.saturating_sub(1);
+        st.in_flight = st.in_flight.saturating_sub(count);
         if st.jobs.is_empty() && st.in_flight == 0 {
             self.settled.notify_all();
         }
@@ -18341,11 +18359,21 @@ impl BackgroundCompiles {
             (jobs, Default::default())
         };
         st.jobs = kept;
-        if st.jobs.is_empty() && st.in_flight == 0 {
-            self.settled.notify_all();
-        }
+        self.cancel(st, cancelled);
+    }
+
+    /// Drops jobs taken off the queue, which releases their claims. They count as in
+    /// flight until then, so a waiter for `settled` finds the claims released.
+    fn cancel(
+        &self,
+        mut st: std::sync::MutexGuard<'_, CompileQueueState>,
+        cancelled: std::collections::VecDeque<CompileJob>,
+    ) {
+        let count = cancelled.len();
+        st.in_flight += count;
         drop(st);
         drop(cancelled);
+        self.finish(count);
     }
 }
 
@@ -18356,7 +18384,7 @@ struct FinishOnDrop<'a>(&'a BackgroundCompiles);
 #[cfg(feature = "jit")]
 impl Drop for FinishOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.finish_one();
+        self.0.finish(1);
     }
 }
 
@@ -18420,17 +18448,16 @@ fn execute_background_compile_job(
     });
     if let Some(compiled) = compiled.map(Arc::new) {
         let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
-        if job.token.begin_publish() {
-            match job.token.claim() {
-                JitTierClaim::WholeModule => {
-                    if let Ok(true) = compiled.publish_module(module) {
-                        eng.cache.insert_module(job.mod_id, module, compiled);
-                    }
+        let epoch = job.token.epoch();
+        match job.token.claim() {
+            JitTierClaim::WholeModule => {
+                if let Ok(true) = compiled.publish_module(module, epoch) {
+                    eng.cache.insert_module(job.mod_id, module, compiled);
                 }
-                JitTierClaim::Function(fi) => {
-                    if let Ok(true) = compiled.publish_function(module, fi) {
-                        eng.cache.insert_function(job.mod_id, module, fi, compiled);
-                    }
+            }
+            JitTierClaim::Function(fi) => {
+                if let Ok(true) = compiled.publish_function(module, epoch, fi) {
+                    eng.cache.insert_function(job.mod_id, module, fi, compiled);
                 }
             }
         }
@@ -18529,6 +18556,8 @@ impl SharedJitEngine {
         if module.coverage.is_some()
             || module.jit_keepalive_ref().is_some()
             || self.static_aot.is_empty()
+            || module.whole_module_claim(core::sync::atomic::Ordering::Acquire)
+                == dreamvm_core_code::WHOLE_MODULE_SPLIT
         {
             return false;
         }
@@ -18572,6 +18601,9 @@ impl SharedJitEngine {
                 };
                 while let Some(job) = worker_compiles.pop_next(fast_lane_only) {
                     let _finished = FinishOnDrop(&worker_compiles);
+                    // Dropped first on a panic, so its claim is released before it counts
+                    // as finished.
+                    let job = job;
                     let use_large = job.unit_insns > 1024;
                     let base = if use_large {
                         &*worker_large_compiler

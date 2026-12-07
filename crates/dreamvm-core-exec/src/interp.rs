@@ -35,17 +35,17 @@ use dreamvm_core_word::{
 };
 
 use crate::beam_ops::{
-    alloc_float_gc, alloc_tuple_gc, build_stacktrace, check_tagged_tuple, cmp_terms,
-    dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact,
+    BifSiteOutcome, alloc_float_gc, alloc_tuple_gc, build_stacktrace, check_tagged_tuple,
+    cmp_terms, dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact,
     eval_bif_site_with_kernel, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
     exec_beam_bs_create_bin, exec_beam_bs_general, exec_beam_bs_get_binary,
     exec_beam_bs_get_fast_int, exec_beam_bs_get_pos, exec_beam_bs_init_writable,
     exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail,
     exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
     exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker, extract_trace_class,
-    raise_arith_op_error, raise_beam_error, raise_bif_site_error, raise_func_info_clause,
-    raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16, read_reg16,
-    tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
+    raise_arith_op_error, raise_beam_error, raise_func_info_clause, raise_or_unwind,
+    read_exact_f64, read_num_as_f64, read_op16, read_reg16, tail_dealloc_after_call_fun,
+    tuple_arity_of, write_reg16,
 };
 use crate::cluster::{
     ERR_PORT_BUSY_PARK, KernelTurnCtx, emit_beam_send, flush_self_turn_signals, park_on_busy_port,
@@ -1937,44 +1937,16 @@ pub fn run_turn_with_kernel_osr_tracked(
                     return TurnOutcome::fault(FAULT_BAD_INSN);
                 };
                 *env.reductions_left = reds;
-                match eval_bif_site_with_kernel(env, &site, kctx.as_deref_mut()) {
-                    Ok(res) => {
-                        reds = *env.reductions_left;
-                        if *env.gc_reductions != 0 {
-                            bill_collections(env.gc_reductions, &mut reds, env.cold_suspended);
-                        }
-                        if has_isolate_quota_refusal(env) {
-                            match handle_isolate_quota_refusal(env, pc, reds) {
-                                Ok(next_pc) => {
-                                    pc = next_pc;
-                                    continue;
-                                }
-                                Err(out) => return out,
-                            }
-                        }
-                        if exceeds_max_heap_kill(env) {
-                            *env.pc = pc as u32;
-                            *env.reductions_left = reds;
-                            return TurnOutcome::fault(FAULT_MAX_HEAP_KILLED);
-                        }
+                let outcome = eval_bif_site_with_kernel(env, pc, &site, kctx.as_deref_mut());
+                reds = *env.reductions_left;
+                match outcome {
+                    BifSiteOutcome::Value(res) => {
                         write_reg16(env.regs, env.saved_words, site.dst, res);
                         pc += 1;
                     }
-                    Err(reason_word) => {
-                        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
-                            *env.pc = pc as u32;
-                            *env.reductions_left = 0;
-                            return TurnOutcome::YIELD;
-                        }
-                        if site.fail_pc != NO_FAIL_PC {
-                            pc = site.fail_pc as usize;
-                        } else {
-                            match raise_bif_site_error(env, pc, reds, &site, reason_word) {
-                                Ok(next_pc) => pc = next_pc,
-                                Err(out) => return out,
-                            }
-                        }
-                    }
+                    BifSiteOutcome::GuardFailed => pc = site.fail_pc as usize,
+                    BifSiteOutcome::Unwound(Ok(next_pc)) => pc = next_pc,
+                    BifSiteOutcome::Unwound(Err(out)) => return out,
                 }
             }
             x if x == Opcode::BFuncInfo as u8 => match raise_func_info_clause(env, pc, reds) {

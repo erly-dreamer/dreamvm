@@ -99,12 +99,14 @@ impl StaticNativeArtifact {
 }
 
 impl CompiledModule {
-    /// Publishes a host artifact compiled for this module's generation. Returns
-    /// `false` when the module already had an owner, whose entries stay.
+    /// Publishes a host artifact compiled for this module's generation at `epoch`
+    /// ([`CodeModule::jit_epoch`]). Returns `false` when the module already had an
+    /// owner, whose entries stay, or was cleared since.
     #[allow(unsafe_code)]
     pub(crate) fn publish_module(
         self: &Arc<Self>,
         module: &CodeModule,
+        epoch: u32,
     ) -> Result<bool, JitCompileError> {
         let rx = self
             .artifact
@@ -113,18 +115,21 @@ impl CompiledModule {
         let fast = self.fast_rx_addrs()?;
         // SAFETY: The host compiler or linked binder supplies the matching module.
         // Both kinds of entry and all their backing storage belong to this owner.
-        let won =
-            unsafe { (CodeModule::PUBLISH_JIT_RX_WITH_FAST)(module, rx, &fast, self.clone()) };
+        let won = unsafe {
+            (CodeModule::PUBLISH_JIT_RX_WITH_FAST)(module, epoch, rx, &fast, self.clone())
+        };
         Ok(won)
     }
 
-    /// Publishes a host artifact compiled for this function of the module. Returns
-    /// `false` when the function already had an owner, whose entries stay.
+    /// Publishes a host artifact compiled for this function of the module at `epoch`
+    /// ([`CodeModule::jit_epoch`]). Returns `false` when the function already had an
+    /// owner, whose entries stay, or the module was cleared since.
     #[cfg(feature = "jit")]
     #[allow(unsafe_code)]
     pub(crate) fn publish_function(
         self: &Arc<Self>,
         module: &CodeModule,
+        epoch: u32,
         func_idx: usize,
     ) -> Result<bool, JitCompileError> {
         let rx = self
@@ -135,7 +140,14 @@ impl CompiledModule {
         // SAFETY: The host compiler supplies the matching generation and function.
         // Both entries are derived from the owner pinned by publication.
         let won = unsafe {
-            (CodeModule::PUBLISH_FUNC_JIT_RX_WITH_FAST)(module, func_idx, rx, fast, self.clone())
+            (CodeModule::PUBLISH_FUNC_JIT_RX_WITH_FAST)(
+                module,
+                epoch,
+                func_idx,
+                rx,
+                fast,
+                self.clone(),
+            )
         };
         Ok(won)
     }

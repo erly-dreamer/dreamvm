@@ -301,3 +301,34 @@ fn three_feature_split_dependency_graphs_are_strictly_isolated() {
         "`aot-emit` without `jit` must pull 0 `cranelift-native`, got:\n{aot_emit_tree}"
     );
 }
+
+/// Copies of a module share its artifact, so the engine must watch the modules themselves.
+#[test]
+fn the_aot_engine_drops_code_of_dead_modules() {
+    let name = dreamvm_core_word::ATOM_OK;
+    let mut engine = AotRuntimeEngine::new();
+    for _ in 0..200 {
+        let mut module = dreamvm_core_code::CodeModule::new(
+            name,
+            &[dreamvm_core_code::Insn::ret(0)],
+            [],
+            &[],
+            0,
+        );
+        module.raw_sha256 = [1; 32];
+        let (key, fast_slots) = (module.raw_sha256, module.fast_jit_slots_len());
+        let mut bind = |module| {
+            let mut server = CodeServer::new();
+            let module = server.register_module(module);
+            let id = server.active_id_of(name).expect("registered");
+            let artifact = wrap_demo_static_artifact(fast_slots);
+            let bound = engine.register_static_aot(&server, id, key, artifact);
+            (module, bound.expect("bind"))
+        };
+        let (original, bound) = bind(module);
+        let (_copy, shared) = bind(original.clone_with_fresh_ics());
+        assert!(std::sync::Arc::ptr_eq(&bound, &shared));
+    }
+    // The 256th of the 400 instances swept the dead ones out.
+    assert!(engine.bound_module_count() < 256);
+}

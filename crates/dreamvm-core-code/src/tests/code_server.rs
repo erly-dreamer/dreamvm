@@ -230,7 +230,7 @@ fn policy_change_keeps_pending_code_indexes_and_epoch_together() {
     let mut server = CodeServer::new();
     let name = 7;
     let (id, pending) = server.stage_on_load(module(name), RawWord::nil()).unwrap();
-    pending.publish_jit_rx_with_fast(1, &[2], Arc::new(()));
+    assert!(pending.publish_jit_rx_with_fast(0, 1, &[2], Arc::new(())));
     let previous_view = server.clone();
     let previous_epoch = &previous_view.slots[&name].epoch;
     let epoch = previous_epoch.get();
@@ -245,21 +245,21 @@ fn policy_change_keeps_pending_code_indexes_and_epoch_together() {
     assert!(indexed.jit_keepalive_ref().is_none());
     assert_eq!(
         previous_view.get_pending(name).unwrap().rx_entry_for_pc(0),
-        0
+        1
     );
     assert_ne!(server.view_stamp(), previous_view.view_stamp());
 }
 
 #[test]
 fn clearing_native_entries_retires_occupied_compilation_slots() {
-    let code = module(7);
+    let code = Arc::new(module(7));
     let owner = Arc::new(());
-    code.publish_jit_rx_with_fast(1, &[2], owner.clone());
+    code.publish_jit_rx_with_fast(0, 1, &[2], owner.clone());
     code.clear_jit_entries_and_ics();
     for _ in 0..JIT_WARMUP_THRESHOLD {
         code.note_warmup_call(0);
     }
-    assert!(!code.try_claim_warmup_compile());
+    assert!(code.try_claim_tierup(0).is_none());
     assert_eq!(Arc::strong_count(&owner), 2);
     assert_eq!(code.rx_entry_for_pc(0), 0);
     assert_eq!(code.fast_jit_entry(0), 0);
@@ -506,8 +506,8 @@ fn a_module_clone_gets_its_own_instance_and_claim() {
     assert_ne!(clone.instance_id(), code.instance_id());
     assert_eq!(claim_of(&clone), WHOLE_MODULE_IDLE);
 
-    assert!(code.publish_jit_rx_with_fast(1, &[2], Arc::new(())));
-    assert!(!code.publish_jit_rx_with_fast(3, &[4], Arc::new(())));
+    assert!(code.publish_jit_rx_with_fast(0, 1, &[2], Arc::new(())));
+    assert!(!code.publish_jit_rx_with_fast(0, 3, &[4], Arc::new(())));
     assert_eq!(code.rx_entry_for_pc(0), 1);
     assert_eq!(claim_of(&code.clone_with_fresh_ics()), WHOLE_MODULE_READY);
     let stripped = code.clone_with_fresh_ics_without_jit();
@@ -515,5 +515,131 @@ fn a_module_clone_gets_its_own_instance_and_claim() {
 
     code.clear_jit_entries_and_ics();
     assert_eq!(claim_of(&code), WHOLE_MODULE_REFUSED);
-    assert_eq!(claim_of(&code.clone_with_fresh_ics()), WHOLE_MODULE_REFUSED);
+    // The retired code stays behind, so the clone can compile its replacement.
+    assert_eq!(claim_of(&code.clone_with_fresh_ics()), WHOLE_MODULE_IDLE);
+}
+
+#[test]
+fn lowering_the_surface_keeps_the_previous_views_native_entries() {
+    let mut server = CodeServer::new();
+    for name in [7, 8] {
+        server.register_module(module(name));
+    }
+    let owner: NativeOwner = Arc::new(());
+    let (whole, split) = (
+        Arc::clone(server.get_active(7).unwrap()),
+        Arc::clone(server.get_active(8).unwrap()),
+    );
+    assert!(whole.publish_jit_rx_with_fast(0, 1, &[2], Arc::clone(&owner)));
+    assert!(split.publish_func_jit_rx_with_fast(0, 0, 3, 4, Arc::clone(&owner)));
+    let previous_view = server.clone();
+
+    server.set_sandbox_surface_mut(dreamvm_core_bif::SandboxSurface::PureScript);
+
+    for (name, kept, rx) in [(7, whole, 1), (8, split, 3)] {
+        assert!(Arc::ptr_eq(previous_view.get_active(name).unwrap(), &kept));
+        let entry = kept.native_entry_for_call(0, 0).expect("kept entry");
+        assert_eq!((entry.rx, Arc::ptr_eq(entry.owner, &owner)), (rx, true));
+        let fresh = server.get_active(name).unwrap();
+        assert_ne!(fresh.instance_id(), kept.instance_id());
+        assert!(fresh.native_entry_for_call(0, 0).is_none());
+        assert_eq!(
+            fresh.whole_module_claim(Ordering::Acquire),
+            WHOLE_MODULE_IDLE
+        );
+    }
+}
+
+#[test]
+fn a_retired_function_has_no_native_entry() {
+    let code = module(7);
+    assert!(code.publish_func_jit_rx_with_fast(0, 0, 3, 4, Arc::new(())));
+    assert!(code.native_entry_for_call(0, 0).is_some());
+    code.clear_jit_entries_and_ics();
+    assert!(code.native_entry_for_call(0, 0).is_none());
+}
+
+#[test]
+fn clearing_while_claiming_and_publishing_leaves_no_claim_behind() {
+    for round in 0..300 {
+        let code = Arc::new(module(7));
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..20 {
+                    code.clear_jit_entries_and_ics();
+                }
+            });
+            for publishes in [false, true] {
+                let (code, start) = (&code, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..20 {
+                        for _ in 0..JIT_WARMUP_THRESHOLD {
+                            code.note_warmup_call(0);
+                        }
+                        let Some(token) = code.try_claim_tierup(0) else {
+                            continue;
+                        };
+                        if publishes && round % 2 == 0 {
+                            code.publish_jit_rx_with_fast(token.epoch(), 1, &[2], Arc::new(()));
+                        }
+                    }
+                });
+            }
+        });
+        let claim = code.whole_module_claim(Ordering::Acquire);
+        let published = code.rx_entry_for_pc(0) != 0;
+        match claim {
+            WHOLE_MODULE_READY => assert!(published),
+            // Published, then cleared.
+            WHOLE_MODULE_REFUSED => assert!(!published && code.jit_keepalive_ref().is_some()),
+            WHOLE_MODULE_IDLE => {
+                for _ in 0..JIT_WARMUP_THRESHOLD {
+                    code.note_warmup_call(0);
+                }
+                assert!(code.try_claim_tierup(0).is_some(), "claimable again");
+            }
+            other => panic!("round {round}: claim {other}"),
+        }
+    }
+}
+
+#[test]
+fn a_module_is_published_as_a_whole_or_by_function() {
+    for _ in 0..300 {
+        let code = module(7);
+        let start = std::sync::Barrier::new(3);
+        let owners: [NativeOwner; 2] = [Arc::new(1u8), Arc::new(2u8)];
+        let (whole, function, clone) = std::thread::scope(|scope| {
+            let whole = scope.spawn(|| {
+                start.wait();
+                code.publish_jit_rx_with_fast(0, 1, &[2], Arc::clone(&owners[0]))
+            });
+            let function = scope.spawn(|| {
+                start.wait();
+                code.publish_func_jit_rx_with_fast(0, 0, 3, 4, Arc::clone(&owners[1]))
+            });
+            start.wait();
+            let clone = code.clone_with_fresh_ics();
+            (whole.join().unwrap(), function.join().unwrap(), clone)
+        });
+        assert_ne!(whole, function, "exactly one publishes");
+        let (rx, owner) = if whole {
+            (1, &owners[0])
+        } else {
+            (3, &owners[1])
+        };
+        let is_winner = |code: &CodeModule, entry: NativeEntry<'_>| {
+            entry.rx == rx && code.fast_jit_entry(0) == rx + 1 && Arc::ptr_eq(entry.owner, owner)
+        };
+        let entry = code.native_entry_for_call(0, 0).expect("published");
+        assert!(is_winner(&code, entry));
+        // The clone has all of the publication or nothing.
+        match clone.native_entry_for_call(0, 0) {
+            Some(entry) => assert!(is_winner(&clone, entry)),
+            None => assert_eq!(clone.fast_jit_entry(0), 0),
+        }
+    }
 }

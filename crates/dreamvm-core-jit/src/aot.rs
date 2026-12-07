@@ -119,13 +119,13 @@ fn build_aot_isa(target_triple: Option<Triple>) -> Result<OwnedTargetIsa, JitCom
     match target_triple {
         #[cfg(feature = "jit")]
         None => {
+            // The builder looks up the host's ISA, which asserts on big-endian AArch64.
+            ensure_supported_aot_arch(Triple::host().architecture)?;
             let isa_builder =
                 cranelift_native::builder().map_err(JitCompileError::HostIsaUnavailable)?;
-            let isa = isa_builder
+            isa_builder
                 .finish(flags)
-                .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
-            ensure_supported_aot_arch(isa.triple().architecture)?;
-            Ok(isa)
+                .map_err(|e| JitCompileError::CodegenError(e.to_string()))
         }
         #[cfg(not(feature = "jit"))]
         None => {
@@ -133,11 +133,9 @@ fn build_aot_isa(target_triple: Option<Triple>) -> Result<OwnedTargetIsa, JitCom
             ensure_supported_aot_arch(host.architecture)?;
             let isa_builder = cranelift_codegen::isa::lookup(host)
                 .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
-            let isa = isa_builder
+            isa_builder
                 .finish(flags)
-                .map_err(|e| JitCompileError::CodegenError(e.to_string()))?;
-            ensure_supported_aot_arch(isa.triple().architecture)?;
-            Ok(isa)
+                .map_err(|e| JitCompileError::CodegenError(e.to_string()))
         }
         Some(triple) => {
             ensure_supported_aot_arch(triple.architecture)?;

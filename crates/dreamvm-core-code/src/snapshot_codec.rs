@@ -1873,7 +1873,7 @@ pub fn decode_module_meta(
         module_rx_entry_ptr: AtomicU64::new(0),
         jit_keepalive: std::sync::OnceLock::new(),
         whole_module_claim: core::sync::atomic::AtomicU8::new(crate::WHOLE_MODULE_IDLE),
-        jit_claim_epoch: core::sync::atomic::AtomicU32::new(0),
+        jit_state: std::sync::Mutex::default(),
         instance_id: crate::next_code_module_instance_id(),
         ic_count,
         x_regs_needed,

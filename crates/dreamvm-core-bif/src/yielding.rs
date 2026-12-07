@@ -241,8 +241,8 @@ pub fn await_dirty_bif_ret<'call>() -> BifRet<'call> {
 /// Continues the call as `work` over `roots` in later slices, which the runtime
 /// can spread across the caller's turns.
 ///
-/// The BIF yields before any side effect: a call site that cannot park the
-/// work starts the call again on the runtime's general call path.
+/// The BIF is not called again. A call site that cannot park its caller, such as
+/// a guard, runs the slices to completion within the turn.
 pub fn yield_core_bif<'call>(work: Box<dyn CoreYieldingBif>, roots: ProcWordVec) -> BifRet<'call> {
     stash_pending_cold_outcome(Box::new(BifColdOutcome::Yield { work, roots }));
     BifRet::cold_outcome()
