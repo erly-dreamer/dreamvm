@@ -336,6 +336,12 @@ fn parse_rebar3_source_tag(tag: &str) -> SourceTag {
             url: None,
             ref_: None,
         },
+        // `rebar_git_subdir_resource` sources are `{git_subdir, Url, Ref, Dir}`
+        // and `type/2` prints their kind: `git_subdir repo`.
+        "git_subdir repo" => SourceTag::Git {
+            url: None,
+            ref_: None,
+        },
         "hg repo" => SourceTag::Hg {
             url: None,
             ref_: None,

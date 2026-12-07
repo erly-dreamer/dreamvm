@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 
 use erly_etf::consult::parse_terms;
-use erly_etf::{Term, decode_string};
+use erly_etf::{Sign, Term, decode_string};
 
 use super::error::LockfileError;
 use super::types::{LockedPackage, Lockfile, PackageSource};
@@ -430,10 +430,27 @@ fn parse_git_ref(term: &Term) -> Option<String> {
     }
 }
 
+/// A dependency level: a non-negative integer that fits `u32`.
+///
+/// The consult parser carries values above `i32::MAX` as a big integer, so
+/// that variant is converted too rather than refused.
 fn parse_level(term: &Term) -> Option<u32> {
     match term {
         Term::SmallInteger(n) => Some(u32::from(*n)),
-        Term::Integer(n) if *n >= 0 => Some(*n as u32),
+        Term::Integer(n) => u32::try_from(*n).ok(),
+        Term::BigInt(big) if big.sign == Sign::Positive => {
+            // Little-endian base-256 magnitude: the low four bytes are the
+            // value and anything above them must be zero padding.
+            let (low, high) = big.digits.split_at(big.digits.len().min(4));
+            if high.iter().any(|&digit| digit != 0) {
+                return None;
+            }
+            Some(
+                low.iter()
+                    .rev()
+                    .fold(0u32, |acc, &digit| (acc << 8) | u32::from(digit)),
+            )
+        }
         _ => None,
     }
 }

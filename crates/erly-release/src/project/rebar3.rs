@@ -879,6 +879,17 @@ mod tests {
         assert_eq!(dep(&deps, "\u{e5}").requirement.as_deref(), Some("1.0"));
     }
 
+    /// `file:consult/1` decodes escape sequences in strings, so a version
+    /// requirement spelled with an escape reads as its decoded text (OTP
+    /// 29.1.2: `"1\x2E0"`, `"1\x{2E}0"` and `"1\0560"` all consult to `"1.0"`).
+    #[test]
+    fn parse_deps_decodes_string_escapes_in_requirements() {
+        for spelling in ["1\\x2E0", "1\\x{2E}0", "1\\0560", "1.\\60"] {
+            let deps = deps(&format!("{{deps, [{{cowboy, \"{spelling}\"}}]}}.\n"));
+            assert_eq!(deps[0].requirement.as_deref(), Some("1.0"), "{spelling}");
+        }
+    }
+
     #[test]
     fn parse_deps_pkg_alias_is_registry_with_version() {
         // Verbose hex form: `{dep, {pkg, hex_name}, "1.0"}`.

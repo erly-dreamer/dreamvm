@@ -325,3 +325,37 @@ fn error_bad_dep_entry_on_short_tuple() {
         "expected BadDepEntry, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Dependency level range
+// ---------------------------------------------------------------------------
+
+/// `LockedPackage::level` is a `u32`, so every level up to `u32::MAX` must
+/// parse even though the consult parser carries values above `i32::MAX` as a
+/// big integer; anything outside the field's range is a typed error.
+#[test]
+fn level_covers_the_whole_u32_range_and_rejects_the_rest() {
+    let lock = |level: &str| {
+        let input =
+            format!(r#"{{"1.2.0",[{{<<"recon">>,{{pkg,<<"recon">>,<<"2.5.6">>}},{level}}}]}}."#);
+        parse_rebar_lock(input.as_bytes())
+    };
+    for (level, expected) in [
+        ("0", 0u32),
+        ("255", 255),
+        ("2147483647", 2_147_483_647),
+        ("2147483648", 2_147_483_648),
+        ("3000000000", 3_000_000_000),
+        ("4294967295", u32::MAX),
+        ("16#FFFFFFFF", u32::MAX),
+    ] {
+        let lf = lock(level).unwrap_or_else(|e| panic!("level {level}: {e:?}"));
+        assert_eq!(lf.packages[0].level, Some(expected), "level {level}");
+    }
+    for level in ["4294967296", "99999999999999999999", "-1", "1.5", "foo"] {
+        assert!(
+            matches!(lock(level), Err(LockfileError::BadDepEntry { .. })),
+            "level {level} must be a BadDepEntry"
+        );
+    }
+}

@@ -186,6 +186,22 @@ fn rebar3_hg_repo_classified_as_hg_not_git() {
 }
 
 #[test]
+fn rebar3_git_subdir_repo_classified_as_git() {
+    // `rebar_prv_deps_tree:type/2` prints `io_lib:format("~ts repo", [Kind])`
+    // for every non-package source; a `git_subdir` dependency is a Git source.
+    let input = "└─ my_app─0.1.0 (project app)\n   └─ sub_dep─1.0.0 (git_subdir repo)\n";
+    let tree = parse_rebar3_tree(input).expect("should parse");
+    let dep = &tree.roots[0].children[0];
+    assert_eq!(
+        dep.source,
+        SourceTag::Git {
+            url: None,
+            ref_: None
+        }
+    );
+}
+
+#[test]
 fn rebar3_verbose_git_url_populates_source_url() {
     // `rebar3 tree --verbose` replaces the `git repo` marker with the bare
     // source URL (`rebar_prv_deps_tree:type/2` prints `element(2, Source)`).
