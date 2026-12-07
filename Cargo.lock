@@ -1707,8 +1707,12 @@ name = "dreamvm-liveview"
 version = "0.1.0-dev"
 dependencies = [
  "dreamvm",
+ "dreamvm-host-runtime",
  "dreamvm-liveview-macro",
+ "erly-beam",
  "inventory",
+ "tempfile",
+ "trybuild",
 ]
 
 [[package]]
