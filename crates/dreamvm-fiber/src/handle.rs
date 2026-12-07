@@ -1342,9 +1342,12 @@ impl<'y> Fiber<'y> {
     }
 
     /// Cooperatively parks the fiber for `duration` without blocking the scheduler OS thread.
+    ///
+    /// `Duration::ZERO` yields once (`delay_ms = 0`); sub-millisecond non-zero durations
+    /// round up to `1 ms` and values above `u64::MAX` milliseconds saturate to `u64::MAX`.
     pub fn sleep(&mut self, duration: Duration) {
-        let deadline = dreamvm_core_actor::instant_after(duration);
-        match self.park_or_unwind(FiberDesire::Sleep { deadline }) {
+        let delay_ms = duration_to_sleep_ms(duration);
+        match self.park_or_unwind(FiberDesire::Sleep { delay_ms }) {
             FiberResume::Slept => {}
             _ => unwind_cancelled(),
         }
@@ -2134,6 +2137,20 @@ impl FiberProcessImportHost for Fiber<'_> {
             Err(Cancelled) => Err(ImportError::VmStopped),
         }
     }
+}
+
+fn duration_to_sleep_ms(duration: Duration) -> u64 {
+    if duration.is_zero() {
+        return 0;
+    }
+    let ms = duration.as_millis();
+    let rem_nanos = duration.subsec_nanos() % 1_000_000;
+    let rounded = if rem_nanos > 0 {
+        ms.saturating_add(1)
+    } else {
+        ms
+    };
+    u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

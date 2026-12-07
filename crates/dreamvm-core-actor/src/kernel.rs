@@ -3287,6 +3287,26 @@ pub struct SpawnSeqTrace {
     pub tracer: Option<RawWord>,
 }
 
+/// Error returned by upfront admission reservation or commit for a same-pid
+/// reentrant `#[bif(typed)]` invocation.
+#[cfg(feature = "beam")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReentrantBifReserveErr {
+    /// Host does not support reentrant BIFs (for example an unattached host or a
+    /// synchronous sandbox rejecting `Thread` admission).
+    Unsupported,
+    /// Requested schedule feature is disabled (for example `Fiber` without `feature = "fiber"`).
+    FeatureDisabled,
+    /// Thread pool saturated, persistent fiber-stack quota exceeded, or OS thread spawn failed.
+    SystemLimit,
+}
+
+/// Opaque RAII admission reservation (holding a `ThreadPermit` or persistent
+/// fiber-stack quota guard). Dropping without calling
+/// [`CoreSubsystemHooks::commit_reentrant_bif`] rolls the reservation back automatically.
+#[cfg(feature = "beam")]
+pub type ReentrantReservationGuard = Box<dyn core::any::Any + Send>;
+
 /// Pluggable VM-wide runtime subsystem hooks (ports, socket monitors, distribution,
 /// OS-scheduler thread TLS bindings, and actor-exit resource cleanup) installed on
 /// [`PidSlotDirectory`] without introducing Tokio or upper-layer dependencies into `dreamvm-core-*`.
@@ -4011,6 +4031,32 @@ pub trait CoreSubsystemHooks: Send + Sync {
             atoms,
         );
         Err(ATOM_BADARG)
+    }
+
+    /// Upfront non-blocking admission reservation for a same-pid reentrant
+    /// `#[bif(typed)]`, invoked strictly before one-shot argument decoding.
+    #[cfg(feature = "beam")]
+    fn reserve_reentrant_bif(
+        &self,
+        caller_pid: RawWord,
+        schedule: dreamvm_core_bif::ReentrantBifSchedule,
+    ) -> Result<ReentrantReservationGuard, ReentrantBifReserveErr> {
+        Err(ReentrantBifReserveErr::Unsupported)
+    }
+
+    /// Commits a decoded reentrant `#[bif(typed)]` invocation together with its
+    /// upfront `reservation` into a ready execution-home payload.
+    #[cfg(feature = "beam")]
+    fn commit_reentrant_bif(
+        &self,
+        caller_pid: RawWord,
+        activation_id: u64,
+        schedule: dreamvm_core_bif::ReentrantBifSchedule,
+        reservation: ReentrantReservationGuard,
+        prepared: dreamvm_core_bif::PreparedReentrantBox,
+        mfa: (u32, u32, u8),
+    ) -> Result<crate::homes::NativeEntryPayload, ReentrantBifReserveErr> {
+        Err(ReentrantBifReserveErr::Unsupported)
     }
 }
 

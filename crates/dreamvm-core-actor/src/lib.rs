@@ -311,8 +311,9 @@ pub use homes::{
     PendingRequest, ProcessEffect, RecvFilter, RequestCancelCell, RetiredRequest,
     SavedProfileCurrent, SentTo, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, Sleep,
     SpawnRefusal, StagedNativeEntry, TerminateReport, ThreadBridge, ThreadCtx, ThreadHomeHandle,
-    ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer, alloc_activation_id,
-    decode_from_owner, is_sys_or_parent_exit_word, rust_panic_exit_reason,
+    ThreadOutboundEffect, ThreadPermit, ThreadStartGate, ThreadTierPool, TypedGenServer,
+    alloc_activation_id, alloc_native_sleep_seq, decode_from_owner, is_sys_or_parent_exit_word,
+    rust_panic_exit_reason,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, CopyLiteralsPhase,
@@ -334,6 +335,8 @@ pub use kernel::{
     retire_call_wait_timeout, retire_cancelled_call_wait_in_turn, send_tagged_reply,
     unpack_alias_ref_gen, unpack_alias_ref_id,
 };
+#[cfg(feature = "beam")]
+pub use kernel::{ReentrantBifReserveErr, ReentrantReservationGuard};
 pub use observability::{
     ActorWaitProfile, BoundaryKind, BoundaryMarker, CAUSAL_FLAG_CRASH_REPORT,
     CAUSAL_FLAG_SAMPLE_OTEL, CONTEXT_ID_LIMIT, CausalContextRecord, CausalContextRegistry,
@@ -460,7 +463,8 @@ const NO_FREE: u32 = u32::MAX;
 
 /// Standard `ActorHot::active_timer` (`receive ... after` or `AsyncActorBody::WaitTimerMs`).
 pub const TIMER_KIND_ACTOR_RECV: u8 = 0;
-/// Activation-scoped `AsyncFutureHome::sleep_timer` (`aux = activation_id as u32`).
+/// Activation-scoped `AsyncFutureHome` / `FiberHome` sleep timer (`aux = sleep_seq`,
+/// matched with exact `TimerToken`).
 pub const TIMER_KIND_NATIVE_SLEEP: u8 = 1;
 /// Shard-owned `CallWaitEntry::timer_token` (`aux = call_wait_seq`).
 pub const TIMER_KIND_CALL_DEADLINE: u8 = 2;
@@ -470,6 +474,7 @@ pub struct ExpiredTimer {
     pub pid: RawWord,
     pub kind: u8,
     pub aux: u32,
+    pub token: TimerToken,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -826,6 +831,7 @@ impl LocalTimerWheel {
                     pid: RawWord(entry.target_pid),
                     kind: entry.kind,
                     aux: entry.aux,
+                    token: TimerToken::pack(slot, idx as u32, entry.generation),
                 });
             }
         }
@@ -2727,6 +2733,19 @@ pub struct TraceChangeWait {
     pub matches: i64,
 }
 
+/// Dynamic `dreamvm dev` row snapshot pinned across `DIRTY_NIF_WAIT_TRAP` so a
+/// mid-flight hot reload switching an in-flight raw dirty NIF slot to a reentrant
+/// BIF (or retiring it) still consumes the completed Gen 1 dirty job result.
+#[cfg(feature = "beam")]
+#[derive(Clone)]
+pub struct ParkedDirtySnapshot {
+    pub slot: usize,
+    pub mod_id: u32,
+    pub pc: u32,
+    pub mfa: (u32, u32, u8),
+    pub snapshot: dreamvm_core_bif::CoreBifRowSnapshot,
+}
+
 pub struct ColdSuspendedState {
     /// `process_flag(scheduler, N)` / `{scheduler, N}` binding, `0` when unbound.
     pub bound_scheduler: u16,
@@ -2871,6 +2890,12 @@ pub struct ColdSuspendedState {
     /// Reusable per-actor dirty-BIF slot handle cached across sequential dirty
     /// calls so repeated off-scheduler jobs avoid global waker and `HashMap` locks.
     pub dirty_slot: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    /// Generation-consistent dynamic `dreamvm dev` row snapshot retained while an
+    /// actor is parked on `DIRTY_NIF_WAIT_TRAP`, so a mid-flight reload switching
+    /// the slot to a reentrant BIF (or retiring it) still consumes the completed
+    /// Gen 1 dirty job result on wake.
+    #[cfg(feature = "beam")]
+    pub parked_dirty_snapshot: Option<ParkedDirtySnapshot>,
     /// Suspender side of `suspend_process/1,2`: each suspendee and this process's
     /// outstanding suspend count on it (`ERTS_MON_TYPE_SUSPEND` origin monitors).
     pub suspendees: Vec<(RawWord, u32), OriginAlloc<Processes>>,
@@ -2978,6 +3003,8 @@ impl ColdSuspendedState {
                 dirty_nif_done: false,
                 parked_on_dirty_nif: false,
                 dirty_slot: None,
+                #[cfg(feature = "beam")]
+                parked_dirty_snapshot: None,
                 suspendees: Vec::new_in(OriginAlloc::new()),
                 suspended_by: Vec::new_in(OriginAlloc::new()),
                 suspend_prior_status: ActorStatus::Runnable,
@@ -3098,6 +3125,16 @@ impl ColdSuspendedState {
             && !self.dirty_nif_done
             && !self.parked_on_dirty_nif
             && self.dirty_slot.is_none()
+            && {
+                #[cfg(feature = "beam")]
+                {
+                    self.parked_dirty_snapshot.is_none()
+                }
+                #[cfg(not(feature = "beam"))]
+                {
+                    true
+                }
+            }
             && self.suspendees.is_empty()
             && self.suspended_by.is_empty()
             && self.suspend_timer_left.is_none()
@@ -3116,6 +3153,10 @@ impl ColdSuspendedState {
     /// `None` if an uncloneable native continuation (`ParkedBif`, `ParkedActivation`,
     /// `TraceChangeWait`, or active `CallWaitEntry`) is currently parked on this actor.
     pub fn try_clone_for_checkpoint(&self) -> Option<Box<Self, OriginAlloc<Processes>>> {
+        #[cfg(feature = "beam")]
+        let has_parked_dirty_snap = self.parked_dirty_snapshot.is_some();
+        #[cfg(not(feature = "beam"))]
+        let has_parked_dirty_snap = false;
         if !self.caller_frames.is_empty()
             || self.staged_native_entry.is_some()
             || !self.call_waits.is_empty()
@@ -3123,6 +3164,7 @@ impl ColdSuspendedState {
             || self.parked_bif.is_some()
             || self.trace_change_wait.is_some()
             || self.parked_on_dirty_nif
+            || has_parked_dirty_snap
         {
             return None;
         }
@@ -3198,6 +3240,8 @@ impl ColdSuspendedState {
                 dirty_nif_done: self.dirty_nif_done,
                 parked_on_dirty_nif: self.parked_on_dirty_nif,
                 dirty_slot: None,
+                #[cfg(feature = "beam")]
+                parked_dirty_snapshot: None,
                 suspendees: clone_proc_vec(&self.suspendees),
                 suspended_by: clone_proc_vec(&self.suspended_by),
                 suspend_prior_status: self.suspend_prior_status,
@@ -3378,6 +3422,58 @@ pub fn exchange_pdict_entry(
         }
     }
     previous.map(|word| DetachedTerm::from_owner(heap, word))
+}
+
+fn find_pdict_slot_exact(
+    heap: &RegionOwner,
+    atoms: Option<&dreamvm_core_word::AtomTable>,
+    key_w: RawWord,
+) -> Option<usize> {
+    let dict = heap.process_dict_slice();
+    if dict.is_empty() {
+        return None;
+    }
+    if !key_w.is_direct_ptr() {
+        return dict.iter().position(|&(k, _)| k == key_w);
+    }
+    heap.with_turn_read(RawWord::nil(), |read, _| {
+        dict.iter()
+            .position(|&(k, _)| dreamvm_core_heap::compare::beam_eq_exact(*read, atoms, k, key_w))
+    })
+    .flatten()
+}
+
+/// Exact (`=:=`) `get(Key)` / `put(Key, Value)` on `heap`'s process dictionary for any
+/// [`DetachedTerm`] key, distinguishing an absent key (`None`) from an explicitly stored
+/// `undefined` atom (`Some(DetachedTerm::Immediate(ATOM_UNDEFINED))`).
+pub fn exchange_pdict_entry_exact(
+    heap: &mut RegionOwner,
+    atoms: Option<&dreamvm_core_word::AtomTable>,
+    key: &DetachedTerm,
+    value: Option<&DetachedTerm>,
+) -> Option<DetachedTerm> {
+    if value.is_none() && heap.process_dict_slice().is_empty() {
+        return None;
+    }
+    let mark = heap.young_mark();
+    let key_w = key.materialize_into(heap);
+    let slot = find_pdict_slot_exact(heap, atoms, key_w);
+    let previous = slot.map(|idx| DetachedTerm::from_owner(heap, heap.process_dict_slice()[idx].1));
+    match (slot, value) {
+        (Some(idx), Some(val)) => {
+            heap.rewind_young(mark);
+            let val_w = val.materialize_into(heap);
+            heap.process_dict_vec_mut()[idx].1 = val_w;
+        }
+        (None, Some(val)) => {
+            let val_w = val.materialize_into(heap);
+            heap.process_dict_vec_mut().push((key_w, val_w));
+        }
+        (_, None) => {
+            heap.rewind_young(mark);
+        }
+    }
+    previous
 }
 
 impl SavedCall {
@@ -3595,6 +3691,33 @@ impl Actor {
     #[must_use]
     pub fn process_dict(&self) -> &[(RawWord, RawWord)] {
         self.exec.process_dict()
+    }
+
+    /// Reads `key` from this actor's process dictionary using BEAM exact equality (`=:=`).
+    ///
+    /// Pass `Some(atoms)` so loaded local closures compare equal to decoded wire funs
+    /// per BEAM `=:=`. Distinguishes an absent key (`None`) from an explicitly stored
+    /// `undefined` atom (`Some(DetachedTerm::Immediate(ATOM_UNDEFINED))`).
+    pub fn pdict_get_exact(
+        &mut self,
+        atoms: Option<&dreamvm_core_word::AtomTable>,
+        key: &DetachedTerm,
+    ) -> Option<DetachedTerm> {
+        exchange_pdict_entry_exact(&mut self.exec.heap, atoms, key, None)
+    }
+
+    /// Inserts or replaces `key => val` in this actor's process dictionary using BEAM
+    /// exact equality (`=:=`), returning the previous value (`None` when absent).
+    ///
+    /// Pass `Some(atoms)` so loaded local closures compare equal to decoded wire funs
+    /// per BEAM `=:=`.
+    pub fn pdict_put_exact(
+        &mut self,
+        atoms: Option<&dreamvm_core_word::AtomTable>,
+        key: &DetachedTerm,
+        val: &DetachedTerm,
+    ) -> Option<DetachedTerm> {
+        exchange_pdict_entry_exact(&mut self.exec.heap, atoms, key, Some(val))
     }
 
     /// Returns `true` on the actor's very first `WaitingRecv` park (`!initial_slack_compacted`)

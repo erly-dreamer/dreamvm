@@ -8542,6 +8542,7 @@ fn eval_hibernate<'code>(
             if let dreamvm_core_actor::ParkedActivation::Native(n) = act {
                 match &mut n.native {
                     ExecutionHome::RustFuture(fh) => fh.cancel_sleep_timer(env.timer_wheel),
+                    ExecutionHome::RustFiber(fib) => fib.cancel_sleep_timer(env.timer_wheel),
                     ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
                     _ => {}
                 }
@@ -8564,6 +8565,7 @@ fn eval_hibernate<'code>(
         cold.call_time_cursors.clear();
         cold.call_memory_cursors.clear();
         cold.active_wake_pending = false;
+        cold.parked_dirty_snapshot = None;
     }
     *kctx.gates &= !gate_bits::SUSPENDED_CONT;
 
@@ -11702,6 +11704,11 @@ impl SchedulerShard {
                             ),
                         );
                     }
+                    if let ExecutionHome::RustThread(th) = &mut actor.exec.home
+                        && let Some(gate) = th.start_gate.take()
+                    {
+                        gate.release_go();
+                    }
                     actor.hot.status = ActorStatus::Runnable;
                     self.run_queue.push_back(slot_idx);
                 }
@@ -13338,6 +13345,7 @@ impl SchedulerShard {
         dreamvm_core_actor::cancel_all_call_waits(&mut actor, &self.dir, &mut self.timer_wheel);
         match &mut actor.exec.home {
             ExecutionHome::RustFuture(fh) => fh.cancel_sleep_timer(&mut self.timer_wheel),
+            ExecutionHome::RustFiber(fib) => fib.cancel_sleep_timer(&mut self.timer_wheel),
             ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
             _ => {}
         }
@@ -13347,6 +13355,9 @@ impl SchedulerShard {
                     match &mut n.native {
                         ExecutionHome::RustFuture(fh) => {
                             fh.cancel_sleep_timer(&mut self.timer_wheel);
+                        }
+                        ExecutionHome::RustFiber(fib) => {
+                            fib.cancel_sleep_timer(&mut self.timer_wheel);
                         }
                         ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
                         _ => {}
@@ -13652,20 +13663,55 @@ impl SchedulerShard {
                         && actor.hot.pid == pid
                     {
                         let mut matched_act_id = None;
-                        if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home
-                            && (fh.activation_id as u32) == ev.aux
+                        match &mut actor.exec.home {
+                            ExecutionHome::RustFuture(fh)
+                                if fh.sleep_timer.is_some()
+                                    && fh.sleep_timer == ev.token
+                                    && fh.sleep_seq == ev.aux =>
+                            {
+                                fh.notify_timer_fired();
+                                matched_act_id = Some(fh.activation_id);
+                            }
+                            ExecutionHome::RustFiber(fib)
+                                if fib.sleep_timer.is_some()
+                                    && fib.sleep_timer == ev.token
+                                    && fib.sleep_seq == ev.aux =>
+                            {
+                                fib.sleep_timer = TimerToken::NONE;
+                                fib.sleep_seq = 0;
+                                fib.sleep_fired = true;
+                                matched_act_id = Some(fib.activation_id);
+                            }
+                            _ => {}
+                        }
+                        if matched_act_id.is_none()
+                            && let Some(cold) = actor.exec.cold_suspended.as_deref_mut()
                         {
-                            fh.notify_timer_fired();
-                            matched_act_id = Some(fh.activation_id);
-                        } else if let Some(cold) = actor.exec.cold_suspended.as_deref_mut() {
                             for act in &mut cold.caller_frames {
-                                if let dreamvm_core_actor::ParkedActivation::Native(n) = act
-                                    && let ExecutionHome::RustFuture(fh) = &mut n.native
-                                    && (fh.activation_id as u32) == ev.aux
-                                {
-                                    fh.notify_timer_fired();
-                                    matched_act_id = Some(fh.activation_id);
-                                    break;
+                                if let dreamvm_core_actor::ParkedActivation::Native(n) = act {
+                                    match &mut n.native {
+                                        ExecutionHome::RustFuture(fh)
+                                            if fh.sleep_timer.is_some()
+                                                && fh.sleep_timer == ev.token
+                                                && fh.sleep_seq == ev.aux =>
+                                        {
+                                            fh.notify_timer_fired();
+                                            matched_act_id = Some(fh.activation_id);
+                                            break;
+                                        }
+                                        ExecutionHome::RustFiber(fib)
+                                            if fib.sleep_timer.is_some()
+                                                && fib.sleep_timer == ev.token
+                                                && fib.sleep_seq == ev.aux =>
+                                        {
+                                            fib.sleep_timer = TimerToken::NONE;
+                                            fib.sleep_seq = 0;
+                                            fib.sleep_fired = true;
+                                            matched_act_id = Some(fib.activation_id);
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                         }

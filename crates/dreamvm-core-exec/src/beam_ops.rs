@@ -6,7 +6,10 @@ use core::cmp::Ordering;
 use dreamvm_core_actor::{
     Actor, ColdSuspendedState, LocalTimerWheel, TurnOutcome, TurnOutcomeView, XRegFile,
 };
-use dreamvm_core_bif::{BifErr, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
+use dreamvm_core_bif::{
+    BifErr, CoreBifEnv, CoreBifRegistry, CoreBifRowSnapshot, ReentrantBifEntry, ReentrantStartErr,
+    RegionOwnerBifExt,
+};
 use dreamvm_core_code::{
     BIF_IC_HOST_INTERCEPT, BIF_IC_NOT_FOUND, BIF_IC_PURE_BEAM, BIF_IC_UNRESOLVED,
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsCreateSegOp, BsGeneralOp,
@@ -66,6 +69,30 @@ const BIF_SLOT_ERL_DISPLAY: usize = 0x7FFF_0008;
 const BIF_SLOT_ERL_MAKE_FUN: usize = 0x7FFF_0009;
 
 #[inline(always)]
+const fn is_registry_bif_slot(slot: usize) -> bool {
+    (slot as u64) < BIF_SLOT_ERL_SPECIAL_MIN
+}
+
+/// Returns `true` when `slot` is a `CoreBifRegistry` slot (below [`BIF_SLOT_ERL_SPECIAL_MIN`])
+/// whose entry can park the caller, is reentrant, or lies in the dynamic `dreamvm dev` range.
+#[inline]
+#[must_use]
+pub fn bif_slot_parks_caller(slot: usize) -> bool {
+    is_registry_bif_slot(slot) && CoreBifRegistry::parks_caller(slot)
+}
+
+#[inline]
+fn slot_reentrant_allowed(cs: &CodeServer, slot: usize, include_dev: bool) -> bool {
+    if !is_registry_bif_slot(slot) || !CoreBifRegistry::parks_caller(slot) {
+        return true;
+    }
+    CoreBifRegistry::snapshot_slot(slot, include_dev).is_none_or(|snap| {
+        snap.reentrant
+            .is_none_or(|r| cs.allows_reentrant_schedule(r.schedule))
+    })
+}
+
+#[inline(always)]
 fn is_erlang_atom(atoms: &AtomTable, atom_id: u32) -> bool {
     atom_id == ATOM_ERLANG || atoms.eq_str(atom_id, "erlang")
 }
@@ -104,13 +131,13 @@ pub fn sandbox_allows_mfa(
     let include_dev = cs.is_dev_reload_enabled();
     if let Some(slot) =
         CoreBifRegistry::resolve_atoms_checked(atoms, mod_atom, fun_atom, arity, include_dev)
-        && !cs.is_bif_slot_allowed(slot)
+        && (!cs.is_bif_slot_allowed(slot) || !slot_reentrant_allowed(cs, slot, include_dev))
     {
         return false;
     }
     if let Some(slot) =
         CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity, include_dev)
-        && !cs.is_bif_slot_allowed(slot)
+        && (!cs.is_bif_slot_allowed(slot) || !slot_reentrant_allowed(cs, slot, include_dev))
     {
         return false;
     }
@@ -321,7 +348,16 @@ pub fn is_ext_call_native_bif(
     if let Some(bic) = module.bif_ics.get(ext.bif_ic_idx as usize) {
         match bic.raw_state() {
             s if s < BIF_IC_PURE_BEAM => {
-                if code_server.is_some_and(|cs| !cs.is_bif_slot_allowed(s as usize)) {
+                let slot = s as usize;
+                if is_registry_bif_slot(slot) && CoreBifRegistry::is_dynamic_dev_slot(slot) {
+                    let include_dev = code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
+                    if !CoreBifRegistry::snapshot_slot(slot, include_dev)
+                        .is_some_and(|r| r.is_public)
+                    {
+                        return false;
+                    }
+                }
+                if code_server.is_some_and(|cs| !cs.is_bif_slot_allowed(slot)) {
                     return false;
                 }
                 return true;
@@ -1469,6 +1505,26 @@ fn eval_core_bif_slot(
     slot: usize,
     args_raw: &mut [RawWord],
 ) -> Option<Result<RawWord, CoreBifFailure>> {
+    eval_core_bif_inner(env, atoms, slot, None, args_raw)
+}
+
+fn eval_core_bif_snapshot(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    slot: usize,
+    snap: &CoreBifRowSnapshot,
+    args_raw: &mut [RawWord],
+) -> Option<Result<RawWord, CoreBifFailure>> {
+    eval_core_bif_inner(env, atoms, slot, Some(snap), args_raw)
+}
+
+fn eval_core_bif_inner(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    slot: usize,
+    snap: Option<&CoreBifRowSnapshot>,
+    args_raw: &mut [RawWord],
+) -> Option<Result<RawWord, CoreBifFailure>> {
     use dreamvm_core_bif::registry::{fallback_ets_registry, fallback_resource_table};
     use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
 
@@ -1534,8 +1590,12 @@ fn eval_core_bif_slot(
                 let _active_pid_guard =
                     dreamvm_resources::core_resource::enter_active_actor_pid(self_pid.0);
                 let sample_args = poll_real_turn_sample_args(slot);
-                let (ret, total_reds, counted_overrun, warn_opt) =
-                    CoreBifRegistry::call_adaptive(slot, &mut cenv, arg_slice, sample_args);
+                let (ret, total_reds, counted_overrun, warn_opt) = match snap {
+                    Some(row) => {
+                        CoreBifRegistry::call_snapshot(slot, row, &mut cenv, arg_slice, sample_args)
+                    }
+                    None => CoreBifRegistry::call_adaptive(slot, &mut cenv, arg_slice, sample_args),
+                };
                 dirty_slot = cenv.ctx.dirty_slot.take();
                 if counted_overrun {
                     note_real_turn_sampled_overrun();
@@ -1888,6 +1948,82 @@ pub fn try_eval_jit_core_bif_fast(
     slot: usize,
     args_raw: &[RawWord],
 ) -> FastJitBifOutcome {
+    try_eval_core_bif_fast_inner(
+        heap,
+        self_pid,
+        atoms,
+        code_server,
+        slot,
+        None,
+        false,
+        args_raw,
+    )
+}
+
+/// Variant of [`try_eval_jit_core_bif_fast`] for callers that have already verified
+/// `!bif_slot_parks_caller(slot)` (avoids repeating the atomic parking-bitset load
+/// on the hot JIT probe path).
+#[inline]
+pub fn try_eval_jit_core_bif_non_parking(
+    heap: &mut RegionOwner,
+    self_pid: RawWord,
+    atoms: &AtomTable,
+    code_server: Option<&CodeServer>,
+    slot: usize,
+    args_raw: &[RawWord],
+) -> FastJitBifOutcome {
+    debug_assert!(!CoreBifRegistry::parks_caller(slot));
+    try_eval_core_bif_fast_inner(
+        heap,
+        self_pid,
+        atoms,
+        code_server,
+        slot,
+        None,
+        true,
+        args_raw,
+    )
+}
+
+/// Runs a previously captured non-reentrant [`CoreBifRowSnapshot`] directly on `heap`
+/// without re-reading `DEV_BIF_TABLE` (used by synchronous tracer-module callbacks).
+#[inline]
+pub(crate) fn try_eval_core_bif_snapshot_fast(
+    heap: &mut RegionOwner,
+    self_pid: RawWord,
+    atoms: &AtomTable,
+    code_server: Option<&CodeServer>,
+    slot: usize,
+    snap: &CoreBifRowSnapshot,
+    args_raw: &[RawWord],
+) -> FastJitBifOutcome {
+    if snap.reentrant.is_some() {
+        return FastJitBifOutcome::Skip;
+    }
+    try_eval_core_bif_fast_inner(
+        heap,
+        self_pid,
+        atoms,
+        code_server,
+        slot,
+        Some(snap),
+        false,
+        args_raw,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn try_eval_core_bif_fast_inner(
+    heap: &mut RegionOwner,
+    self_pid: RawWord,
+    atoms: &AtomTable,
+    code_server: Option<&CodeServer>,
+    slot: usize,
+    snap: Option<&CoreBifRowSnapshot>,
+    known_non_parking: bool,
+    args_raw: &[RawWord],
+) -> FastJitBifOutcome {
     use dreamvm_core_bif::registry::{fallback_ets_registry, fallback_resource_table};
     use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
 
@@ -1895,8 +2031,19 @@ pub fn try_eval_jit_core_bif_fast(
         return FastJitBifOutcome::Skip;
     }
     // A function that parks its caller changes state before its trap, which
-    // a probe would discard and run again.
-    if args_raw.len() > 6 || CoreBifRegistry::parks_caller(slot) {
+    // a probe would discard and run again. Snapshot calls allow non-reentrant
+    // dynamic dev rows (already snapshotted) while still rejecting static parking slots.
+    let skip_for_parking = if known_non_parking {
+        false
+    } else {
+        match snap {
+            Some(_) => {
+                !CoreBifRegistry::is_dynamic_dev_slot(slot) && CoreBifRegistry::parks_caller(slot)
+            }
+            None => CoreBifRegistry::parks_caller(slot),
+        }
+    };
+    if args_raw.len() > 6 || skip_for_parking {
         return FastJitBifOutcome::Skip;
     }
     if args_raw.len() == 1 && read_mctx_fields(heap, args_raw[0]).is_some() {
@@ -1948,8 +2095,18 @@ pub fn try_eval_jit_core_bif_fast(
             let _active_pid_guard =
                 dreamvm_resources::core_resource::enter_active_actor_pid(self_pid.0);
             let sample_args = poll_real_turn_sample_args(slot);
-            let (ret, total_reds, counted_overrun, warn_opt) =
-                CoreBifRegistry::call_adaptive(slot, &mut cenv, &small_args[..n], sample_args);
+            let (ret, total_reds, counted_overrun, warn_opt) = match snap {
+                Some(row) => CoreBifRegistry::call_snapshot(
+                    slot,
+                    row,
+                    &mut cenv,
+                    &small_args[..n],
+                    sample_args,
+                ),
+                None => {
+                    CoreBifRegistry::call_adaptive(slot, &mut cenv, &small_args[..n], sample_args)
+                }
+            };
             if counted_overrun {
                 note_real_turn_sampled_overrun();
             }
@@ -1966,6 +2123,9 @@ pub fn try_eval_jit_core_bif_fast(
                 match *cold {
                     BifColdOutcome::NotHandled => return (None, 1),
                     BifColdOutcome::AwaitDirty => {
+                        if snap.is_some() {
+                            return (None, 1);
+                        }
                         unreachable!("a dirty NIF is reached only through its NIF stub")
                     }
                     BifColdOutcome::Exception {
@@ -2065,32 +2225,68 @@ pub fn finish_jit_core_bif_failure(
     }
 }
 
-/// Resolves `(mod_atom, fun_atom, arity)` through `16 B` `BifIC` (`O(1)` atomic load on hit)
-/// into `CoreBifRegistry`'s zero-`dyn` static function pointer table (`CORE_BIF_TABLE`).
-pub fn try_eval_core_bif_ic(
-    env: &mut InterpTurnEnv<'_, '_>,
+fn resolve_public_bif_slot_ic(
+    env: &InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
     mod_atom: u32,
     fun_atom: u32,
     arity: u8,
-    args_raw: &mut [RawWord],
     bif_ic: Option<&BifIC>,
-) -> Option<Result<RawWord, CoreBifFailure>> {
-    // Only clear pending extra reductions here; `CoreBifRegistry::call` clears
-    // `BIF_ERROR_CAUSE` and `PENDING_COLD_OUTCOME` directly before dispatch.
-    let _ = take_bif_extra_reductions();
-    let atoms = env.atoms?;
-    if !sandbox_allows_mfa(env.code_server, atoms, mod_atom, fun_atom, arity) {
+) -> Option<usize> {
+    if let Some(ic) = bif_ic {
+        match ic.probe_slot() {
+            Some(Some(s)) => {
+                if env.code_server.is_some_and(|cs| !cs.is_bif_slot_allowed(s)) {
+                    return None;
+                }
+                Some(s)
+            }
+            Some(None) => {
+                if CoreBifRegistry::has_dev_overrides()
+                    && env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
+                    && let Some(s) =
+                        resolve_special_bif_slot(env.code_server, atoms, mod_atom, fun_atom, arity)
+                {
+                    ic.populate_slot(Some(s));
+                    Some(s)
+                } else {
+                    None
+                }
+            }
+            None => {
+                let resolved =
+                    resolve_special_bif_slot(env.code_server, atoms, mod_atom, fun_atom, arity);
+                ic.populate_slot(resolved);
+                resolved
+            }
+        }
+    } else {
+        resolve_special_bif_slot(env.code_server, atoms, mod_atom, fun_atom, arity)
+    }
+}
+
+/// OTP 29 `beam_ssa_bsm` passes live `HDR_MATCH_CTX` (`t_bs_matchable`) directly to
+/// `byte_size/1`, `bit_size/1`, `is_binary/1`, and `is_bitstring/1` without `bs_get_tail`.
+#[inline]
+fn try_eval_mctx_erlang_bif(
+    env: &InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+    args_raw: &[RawWord],
+) -> Option<RawWord> {
+    if arity != 1 {
         return None;
     }
-    // OTP 29 `beam_ssa_bsm` passes live `HDR_MATCH_CTX` (`t_bs_matchable`) directly to
-    // `byte_size/1`, `bit_size/1`, `is_binary/1`, and `is_bitstring/1` without `bs_get_tail`!
-    if arity == 1
-        && let Some(&arg0) = args_raw.first()
-        && let Some((_, bit_off, bit_lim)) = read_mctx_fields(env.heap, arg0)
-        && is_erlang_atom(atoms, mod_atom)
-    {
-        let rem_bits = bit_lim.saturating_sub(bit_off);
-        if let Some(mctx_ans) = atoms.with_str(fun_atom, |fname| match fname {
+    let &arg0 = args_raw.first()?;
+    let (_, bit_off, bit_lim) = read_mctx_fields(env.heap, arg0)?;
+    if !is_erlang_atom(atoms, mod_atom) {
+        return None;
+    }
+    let rem_bits = bit_lim.saturating_sub(bit_off);
+    atoms
+        .with_str(fun_atom, |fname| match fname {
             "byte_size" => Some(RawWord::small(((rem_bits + 7) >> 3) as i64)),
             "bit_size" => Some(RawWord::small(rem_bits as i64)),
             "is_bitstring" => Some(RawWord::atom(ATOM_TRUE)),
@@ -2100,42 +2296,24 @@ pub fn try_eval_core_bif_ic(
                 ATOM_FALSE
             })),
             _ => None,
-        }) && let Some(val) = mctx_ans
-        {
-            return Some(Ok(val));
-        }
-    }
-    let slot = if let Some(ic) = bif_ic {
-        match ic.probe_slot() {
-            Some(Some(s)) => {
-                if env.code_server.is_some_and(|cs| !cs.is_bif_slot_allowed(s)) {
-                    return None;
-                }
-                s
-            }
-            Some(None) => {
-                if CoreBifRegistry::has_dev_overrides()
-                    && env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
-                    && let Some(s) =
-                        resolve_special_bif_slot(env.code_server, atoms, mod_atom, fun_atom, arity)
-                {
-                    ic.populate_slot(Some(s));
-                    s
-                } else {
-                    return None;
-                }
-            }
-            None => {
-                let resolved =
-                    resolve_special_bif_slot(env.code_server, atoms, mod_atom, fun_atom, arity);
-                ic.populate_slot(resolved);
-                resolved?
-            }
-        }
-    } else {
-        resolve_special_bif_slot(env.code_server, atoms, mod_atom, fun_atom, arity)?
-    };
+        })
+        .flatten()
+}
 
+/// Evaluates an already-resolved public BIF `slot` (including special interpreter-owned
+/// `erlang:*` slots `>= BIF_SLOT_ERL_SPECIAL_MIN`). When `known_non_parking` is `true`,
+/// skips the `parks_caller(slot)` check on the static fast path.
+#[allow(clippy::too_many_arguments)]
+fn eval_resolved_public_bif_slot(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+    slot: usize,
+    args_raw: &mut [RawWord],
+    known_non_parking: bool,
+) -> Option<Result<RawWord, CoreBifFailure>> {
     match slot {
         BIF_SLOT_ERL_T2B | BIF_SLOT_ERL_T2IOV => {
             dreamvm_core_bif::registry::clear_bif_call_meta();
@@ -2210,8 +2388,49 @@ pub fn try_eval_core_bif_ic(
             let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
             eval_core_bif_slot(env, atoms, raw_slot, args_raw)
         }
-        _ => eval_core_bif_slot(env, atoms, slot, args_raw),
+        _ => {
+            if !known_non_parking
+                && is_registry_bif_slot(slot)
+                && CoreBifRegistry::parks_caller(slot)
+            {
+                let include_dev = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
+                let snap = CoreBifRegistry::snapshot_slot(slot, include_dev)?;
+                if !snap.is_public {
+                    return None;
+                }
+                if snap.reentrant.is_some() {
+                    return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
+                }
+                eval_core_bif_snapshot(env, atoms, slot, &snap, args_raw)
+            } else {
+                eval_core_bif_slot(env, atoms, slot, args_raw)
+            }
+        }
     }
+}
+
+/// Resolves `(mod_atom, fun_atom, arity)` through `16 B` `BifIC` (`O(1)` atomic load on hit)
+/// into `CoreBifRegistry`'s zero-`dyn` static function pointer table (`CORE_BIF_TABLE`).
+pub fn try_eval_core_bif_ic(
+    env: &mut InterpTurnEnv<'_, '_>,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+    args_raw: &mut [RawWord],
+    bif_ic: Option<&BifIC>,
+) -> Option<Result<RawWord, CoreBifFailure>> {
+    // Only clear pending extra reductions here; `CoreBifRegistry::call` clears
+    // `BIF_ERROR_CAUSE` and `PENDING_COLD_OUTCOME` directly before dispatch.
+    let _ = take_bif_extra_reductions();
+    let atoms = env.atoms?;
+    if !sandbox_allows_mfa(env.code_server, atoms, mod_atom, fun_atom, arity) {
+        return None;
+    }
+    if let Some(val) = try_eval_mctx_erlang_bif(env, atoms, mod_atom, fun_atom, arity, args_raw) {
+        return Some(Ok(val));
+    }
+    let slot = resolve_public_bif_slot_ic(env, atoms, mod_atom, fun_atom, arity, bif_ic)?;
+    eval_resolved_public_bif_slot(env, atoms, mod_atom, fun_atom, arity, slot, args_raw, false)
 }
 
 pub fn bif_err_to_reason_word(
@@ -3065,35 +3284,52 @@ pub fn raise_or_unwind(
     reason: RawWord,
     existing_trace: Option<RawWord>,
 ) -> Result<usize, TurnOutcome> {
-    if dreamvm_core_heap::quota::has_active_isolate_quota()
-        && !dreamvm_core_heap::quota::is_in_provisional_quota_check()
-    {
-        let (out, _, _) = dreamvm_core_heap::quota::with_provisional_quota_check(|| {
-            raise_or_unwind_inner(env, pc, reds, class_atom, reason, existing_trace)
-        });
-        let _ = crate::interp::take_isolate_quota_refusal(env);
-        return out;
-    }
-    raise_or_unwind_inner(env, pc, reds, class_atom, reason, existing_trace)
+    raise_or_unwind_with_kctx(env, None, pc, reds, class_atom, reason, existing_trace)
 }
 
-fn raise_or_unwind_inner(
+fn raise_or_unwind_with_kctx(
     env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
     pc: usize,
     reds: u32,
     class_atom: u32,
     reason: RawWord,
     existing_trace: Option<RawWord>,
 ) -> Result<usize, TurnOutcome> {
-    let reason = crate::trace_ops::unwind_exception_traces(env, None, class_atom, reason);
-    // Root `reason` (and `existing_trace`) in `saved_words` across stacktrace heap allocation!
+    if dreamvm_core_heap::quota::has_active_isolate_quota()
+        && !dreamvm_core_heap::quota::is_in_provisional_quota_check()
+    {
+        let (out, _, _) = dreamvm_core_heap::quota::with_provisional_quota_check(|| {
+            raise_or_unwind_inner(env, kctx, pc, reds, class_atom, reason, existing_trace)
+        });
+        let _ = crate::interp::take_isolate_quota_refusal(env);
+        return out;
+    }
+    raise_or_unwind_inner(env, kctx, pc, reds, class_atom, reason, existing_trace)
+}
+
+fn raise_or_unwind_inner(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    pc: usize,
+    reds: u32,
+    class_atom: u32,
+    reason: RawWord,
+    existing_trace: Option<RawWord>,
+) -> Result<usize, TurnOutcome> {
+    // Root `existing_trace` across `unwind_exception_traces`, which may allocate
+    // `exception_from` trace tuples and trigger Minor GC (`reason` is rooted internally
+    // and returned relocated).
     let saved_mark = env.saved_words.len();
-    env.saved_words.push(reason);
     if let Some(t) = existing_trace {
         env.saved_words.push(t);
     }
-    let raw_trace = if existing_trace.is_some() {
-        let t_reloc = env.saved_words.pop().unwrap_or(RawWord::nil());
+    let reason = crate::trace_ops::unwind_exception_traces(env, kctx, class_atom, reason);
+    let existing_trace = existing_trace.map(|t| env.saved_words.pop().unwrap_or(t));
+    debug_assert_eq!(env.saved_words.len(), saved_mark);
+    // Root `reason` in `saved_words` across stacktrace heap allocation!
+    env.saved_words.push(reason);
+    let raw_trace = if let Some(t_reloc) = existing_trace {
         wrap_raw_trace_if_needed(env, class_atom, t_reloc)
     } else {
         build_raw_trace_tuple(env, pc, class_atom)
@@ -3326,6 +3562,33 @@ pub fn raise_bif_error_frames(
     pc: usize,
     reds: u32,
     reason: RawWord,
+    mfa: (u32, u32),
+    args_slice: &[RawWord],
+    err_mod_name: Option<&str>,
+    cause: Option<&str>,
+    from_continuation: bool,
+) -> Result<usize, TurnOutcome> {
+    raise_bif_error_frames_with_kctx(
+        env,
+        None,
+        pc,
+        reds,
+        reason,
+        mfa,
+        args_slice,
+        err_mod_name,
+        cause,
+        from_continuation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raise_bif_error_frames_with_kctx(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    pc: usize,
+    reds: u32,
+    reason: RawWord,
     (mod_atom, fun_atom): (u32, u32),
     args_slice: &[RawWord],
     err_mod_name: Option<&str>,
@@ -3402,7 +3665,15 @@ pub fn raise_bif_error_frames(
     let full_frames = alloc_cons_gc(env, top_frame, rest);
     let reason_reloc = env.saved_words.pop().unwrap_or(reason);
     debug_assert_eq!(env.saved_words.len(), base);
-    raise_or_unwind(env, pc, reds, ATOM_ERROR, reason_reloc, Some(full_frames))
+    raise_or_unwind_with_kctx(
+        env,
+        kctx,
+        pc,
+        reds,
+        ATOM_ERROR,
+        reason_reloc,
+        Some(full_frames),
+    )
 }
 
 /// Raises `error:badarg` for dynamic `Opcode::BApply` (`apply` / `apply_last`) when
@@ -3519,6 +3790,18 @@ fn raise_caller_error_with_args(
     args_list: RawWord,
     extra_opts: Option<RawWord>,
 ) -> Result<usize, TurnOutcome> {
+    raise_caller_error_with_args_with_kctx(env, None, pc, reds, reason, args_list, extra_opts)
+}
+
+fn raise_caller_error_with_args_with_kctx(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    pc: usize,
+    reds: u32,
+    reason: RawWord,
+    args_list: RawWord,
+    extra_opts: Option<RawWord>,
+) -> Result<usize, TurnOutcome> {
     // The top frame reports `Args` when it is a list, and otherwise the
     // function's arity (`none`, the documented choice, or any other term), as
     // `erts_build_mfa_item` (beam_common.c) does with a non-list `Args`.
@@ -3568,7 +3851,15 @@ fn raise_caller_error_with_args(
     };
     let reason_reloc = env.saved_words.pop().unwrap_or(reason);
     debug_assert_eq!(env.saved_words.len(), base);
-    raise_or_unwind(env, pc, reds, ATOM_ERROR, reason_reloc, Some(final_frames))
+    raise_or_unwind_with_kctx(
+        env,
+        kctx,
+        pc,
+        reds,
+        ATOM_ERROR,
+        reason_reloc,
+        Some(final_frames),
+    )
 }
 
 /// The `{error_info, Map}` tuple `error/3` keeps from its options (`error_3`), or
@@ -4814,6 +5105,13 @@ fn exec_call_fun_impl<'code>(
             let reason = RawWord::atom(atoms.intern("callback_closed"));
             return raise_call_fun_error(env, pc, *reds, returns, reason);
         };
+        if callable.is_reentrant_async() && !cs.allows_reentrant_bifs() {
+            let mod_atom = (packed >> 32) as u32;
+            let fun_atom = atoms.intern(callable.name());
+            notify_sandbox_mfa_denied(atoms, mod_atom, fun_atom, call_arity);
+            *reds = reds.saturating_sub(1);
+            return raise_call_fun_error(env, pc, *reds, returns, RawWord::atom(ATOM_UNDEF));
+        }
 
         let arity_u = call_arity as usize;
         let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
@@ -4886,6 +5184,18 @@ fn exec_call_fun_impl<'code>(
                 raise_call_fun_error(env, pc, *reds, returns, reason)
             }
             dreamvm_core_heap::cold_resources::NativeCallableResult::ParkAsync(boxed_any) => {
+                if !cs.allows_reentrant_bifs() {
+                    let mod_atom = (packed >> 32) as u32;
+                    let fun_atom = atoms.intern(callable.name());
+                    notify_sandbox_mfa_denied(atoms, mod_atom, fun_atom, call_arity);
+                    return raise_call_fun_error(
+                        env,
+                        pc,
+                        *reds,
+                        returns,
+                        RawWord::atom(ATOM_UNDEF),
+                    );
+                }
                 let Ok(factory) = boxed_any.downcast::<dreamvm_core_actor::BoxedAsyncFunFactory>()
                 else {
                     let reason = RawWord::atom(atoms.intern("callback_closed"));
@@ -5003,10 +5313,12 @@ fn exec_call_fun_impl<'code>(
         }
         let saved_n = (call_arity as usize).max(4);
         let prev_regs = ArgRegs::copy_of(&env.regs[..saved_n]);
+        let saved_watermark = *env.young_stack_watermark;
         let saved_tail = tail_dealloc.map(|drop_w| {
             let keep = env.saved_words.len().saturating_sub(drop_w);
             let tail = env.saved_words[keep..].to_vec();
             env.saved_words.truncate(keep);
+            env.clamp_young_stack_watermark();
             is_tail = true;
             tail
         });
@@ -5019,6 +5331,7 @@ fn exec_call_fun_impl<'code>(
         {
             if let Some(tail) = saved_tail {
                 env.saved_words.extend_from_slice(&tail);
+                *env.young_stack_watermark = saved_watermark.min(env.saved_words.len());
             }
             env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
         }
@@ -5288,9 +5601,22 @@ fn enter_erlang_definition<'code>(
                 .get_by_id(mod_id)
                 .filter(|m| {
                     // Reject `erts/preloaded` self-recursive BIF stubs (`f(X) -> erlang:f(X)`),
-                    // which compile to `BCallOnly(entry_pc)` and would otherwise loop forever!
+                    // which compile to `BCallOnly(entry_pc)` and would otherwise loop forever,
+                    // as well as loader-patched `BCallExtOnly` entries targeting themselves if
+                    // native dispatch declined.
                     !m.insns.get(entry_pc as usize).is_some_and(|i| {
                         i.op_byte() == Opcode::BCallOnly as u8 && i.imm_u32() == entry_pc
+                    }) && !m.nif_stub_entries.iter().any(|e| {
+                        e.fun_atom == fun_atom
+                            && e.arity == arity
+                            && m.insns.get(e.pc as usize).is_some_and(|i| {
+                                i.op_byte() == Opcode::BCallExtOnly as u8
+                                    && m.ext_calls.get(i.imm_u32() as usize).is_some_and(|ext| {
+                                        ext.mod_atom == mod_atom
+                                            && ext.fun_atom == fun_atom
+                                            && ext.arity == arity
+                                    })
+                            })
                     })
                 })
                 .map(|m| (mod_id, m, entry_pc)),
@@ -5690,7 +6016,7 @@ pub(crate) fn apply_native_outcome_to_beam(
                 let st_w = st_det.materialize_into(env.heap);
                 let r_reloc = env.saved_words.pop().unwrap_or(reason_w);
                 debug_assert_eq!(env.saved_words.len(), base);
-                raise_or_unwind(env, call_pc, reds, class_atom, r_reloc, Some(st_w))
+                raise_or_unwind_with_kctx(env, kctx, call_pc, reds, class_atom, r_reloc, Some(st_w))
             } else {
                 // Native-origin exception (`BifErr`, `Codec`, or `{rust_panic, MsgBin}`):
                 let (callee_m, callee_f, _) = call_site.callee_mfa;
@@ -5704,8 +6030,9 @@ pub(crate) fn apply_native_outcome_to_beam(
                         let em = error_info_module
                             .or(site_em)
                             .or_else(|| error_info_module_for(env.atoms, callee_m, reason_w));
-                        raise_bif_error_frames(
+                        raise_bif_error_frames_with_kctx(
                             env,
+                            kctx,
                             call_pc,
                             reds,
                             reason_w,
@@ -5717,16 +6044,25 @@ pub(crate) fn apply_native_outcome_to_beam(
                         )
                     }
                     (ATOM_ERROR, dreamvm_core_actor::NativeCallSiteKind::PrivateNifStub) => {
-                        raise_bif_error_frames(
+                        let base = env.saved_words.len();
+                        let arity_u = call_site.orig_args.len();
+                        env.saved_words.extend_from_slice(&call_site.orig_args);
+                        env.saved_words.push(reason_w);
+                        let mut args_list = RawWord::nil();
+                        for i in (0..arity_u).rev() {
+                            let item = env.saved_words[base + i];
+                            args_list = alloc_cons_gc(env, item, args_list);
+                        }
+                        let reason_reloc = env.saved_words[base + arity_u];
+                        env.saved_words.truncate(base);
+                        raise_caller_error_with_args_with_kctx(
                             env,
+                            kctx,
                             call_pc,
                             reds,
-                            reason_w,
-                            (callee_m, callee_f),
-                            &call_site.orig_args,
+                            reason_reloc,
+                            args_list,
                             None,
-                            None,
-                            is_tail,
                         )
                     }
                     _ => {
@@ -5736,9 +6072,19 @@ pub(crate) fn apply_native_outcome_to_beam(
                             let trace = build_symbolic_trace(env, None, backtrace_depth(env));
                             let r_reloc = env.saved_words.pop().unwrap_or(reason_w);
                             debug_assert_eq!(env.saved_words.len(), base);
-                            raise_or_unwind(env, call_pc, reds, class_atom, r_reloc, Some(trace))
+                            raise_or_unwind_with_kctx(
+                                env,
+                                kctx,
+                                call_pc,
+                                reds,
+                                class_atom,
+                                r_reloc,
+                                Some(trace),
+                            )
                         } else {
-                            raise_or_unwind(env, call_pc, reds, class_atom, reason_w, None)
+                            raise_or_unwind_with_kctx(
+                                env, kctx, call_pc, reds, class_atom, reason_w, None,
+                            )
                         }
                     }
                 }
@@ -5925,9 +6271,12 @@ fn call_undefined_lambda<'code>(
             .and_then(|c| c.error_handler)
             .unwrap_or_else(|| atoms.intern("error_handler"));
         let lambda = atoms.intern("undefined_lambda");
-        env.code_server?
-            .resolve_export(handler, lambda, 3)
-            .map(|_| (handler, lambda))
+        let cs = env.code_server?;
+        let dev_reload = cs.is_dev_reload_enabled();
+        let has_export = cs.resolve_export(handler, lambda, 3).is_some()
+            || CoreBifRegistry::resolve_atoms_checked(atoms, handler, lambda, 3, dev_reload)
+                .is_some();
+        has_export.then_some((handler, lambda))
     });
     let Some((handler, lambda)) = handler else {
         return raise_call_fun_error(env, pc, *reds, returns, RawWord::atom(ATOM_UNDEF));
@@ -5941,10 +6290,12 @@ fn call_undefined_lambda<'code>(
     env.regs[0] = RawWord::atom(mod_atom);
     env.regs[1] = fun_word;
     env.regs[2] = args_list;
+    let saved_watermark = *env.young_stack_watermark;
     let saved_tail = tail_dealloc.map(|drop_w| {
         let keep = env.saved_words.len().saturating_sub(drop_w);
         let tail = env.saved_words[keep..].to_vec();
         env.saved_words.truncate(keep);
+        env.clamp_young_stack_watermark();
         is_tail = true;
         tail
     });
@@ -5955,6 +6306,7 @@ fn call_undefined_lambda<'code>(
     {
         if let Some(tail) = saved_tail {
             env.saved_words.extend_from_slice(&tail);
+            *env.young_stack_watermark = saved_watermark.min(env.saved_words.len());
         }
         env.regs[..saved_n].copy_from_slice(prev_regs.as_slice());
     }
@@ -6120,6 +6472,685 @@ fn raise_core_bif_failure(
     }
 }
 
+const MAX_REENTRANT_PANIC_MSG_BYTES: usize = 4096;
+
+fn truncate_reentrant_panic_msg(msg: &str) -> &str {
+    if msg.len() <= MAX_REENTRANT_PANIC_MSG_BYTES {
+        return msg;
+    }
+    let mut end = MAX_REENTRANT_PANIC_MSG_BYTES;
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    &msg[..end]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raise_reentrant_site_error(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    pc: usize,
+    reds: u32,
+    (mod_atom, fun_atom, _arity): (u32, u32, u8),
+    is_tail: bool,
+    site_kind: dreamvm_core_actor::NativeCallSiteKind,
+    reason_w: RawWord,
+    args_slice: &[RawWord],
+    err_info_mod: Option<&str>,
+    cause: Option<&str>,
+) -> Result<Option<usize>, TurnOutcome> {
+    match site_kind {
+        dreamvm_core_actor::NativeCallSiteKind::PrivateNifStub => {
+            let base = env.saved_words.len();
+            let arity_u = args_slice.len();
+            env.saved_words.extend_from_slice(args_slice);
+            env.saved_words.push(reason_w);
+            let mut args_list = RawWord::nil();
+            for i in (0..arity_u).rev() {
+                let item = env.saved_words[base + i];
+                args_list = alloc_cons_gc(env, item, args_list);
+            }
+            let reason_reloc = env.saved_words[base + arity_u];
+            env.saved_words.truncate(base);
+            raise_caller_error_with_args_with_kctx(
+                env,
+                kctx,
+                pc,
+                reds,
+                reason_reloc,
+                args_list,
+                None,
+            )
+            .map(Some)
+        }
+        _ => raise_bif_error_frames_with_kctx(
+            env,
+            kctx,
+            pc,
+            reds,
+            reason_w,
+            (mod_atom, fun_atom),
+            args_slice,
+            err_info_mod,
+            cause.filter(|_| err_info_mod.is_some()),
+            is_tail,
+        )
+        .map(Some),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raise_reentrant_panic(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    pc: usize,
+    reds: &mut u32,
+    atoms: &AtomTable,
+    mfa: (u32, u32, u8),
+    is_tail: bool,
+    site_kind: dreamvm_core_actor::NativeCallSiteKind,
+    orig_args: &mut [RawWord],
+    msg: &str,
+) -> Result<Option<usize>, TurnOutcome> {
+    let _ = crate::interp::take_isolate_quota_refusal(env);
+    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        return Err(TurnOutcome::YIELD);
+    }
+    if exceeds_max_heap_kill(env) {
+        *reds = reds.saturating_sub(1);
+        *env.pc = pc as u32;
+        *env.reductions_left = *reds;
+        return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+    }
+    *reds = reds.saturating_sub(1);
+    let truncated = truncate_reentrant_panic_msg(msg);
+    let base = env.saved_words.len();
+    env.saved_words.extend_from_slice(orig_args);
+    let bin_w = match alloc_binary_gc(env, truncated.as_bytes()) {
+        Ok(w) => w,
+        Err(out) => {
+            env.saved_words.truncate(base);
+            return Err(out);
+        }
+    };
+    let reason_w = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("rust_panic")), bin_w]);
+    orig_args.copy_from_slice(&env.saved_words[base..]);
+    env.saved_words.truncate(base);
+    raise_reentrant_site_error(
+        env, kctx, pc, *reds, mfa, is_tail, site_kind, reason_w, orig_args, None, None,
+    )
+}
+
+/// Strictly ordered one-shot admission, decode, commit, and staging path for a
+/// same-pid BEAM-reentrant `#[bif(typed)]` call (`Async`, `Fiber`, or `Thread`).
+///
+/// Never replays `(reent.start)(...)` under provisional-quota GC retry.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn stage_reentrant_bif_call(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    atoms: &AtomTable,
+    mfa: (u32, u32, u8),
+    is_tail: bool,
+    site_kind: dreamvm_core_actor::NativeCallSiteKind,
+    snap: &CoreBifRowSnapshot,
+    reent: ReentrantBifEntry,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
+    use dreamvm_core_actor::ReentrantBifReserveErr;
+    use dreamvm_core_bif::registry::{fallback_ets_registry, fallback_resource_table};
+
+    let (mod_atom, fun_atom, arity) = mfa;
+    let arity_u = arity as usize;
+
+    // 1. SandboxPolicy schedule gate (before any decode or admission mutation).
+    if env
+        .code_server
+        .is_some_and(|cs| !cs.allows_reentrant_schedule(reent.schedule))
+    {
+        notify_sandbox_mfa_denied(atoms, mod_atom, fun_atom, arity);
+        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        *reds = reds.saturating_sub(1);
+        return raise_reentrant_site_error(
+            env,
+            kctx,
+            pc,
+            *reds,
+            mfa,
+            is_tail,
+            site_kind,
+            RawWord::atom(ATOM_UNDEF),
+            args_copy.as_slice(),
+            None,
+            None,
+        );
+    }
+
+    // 2. Kernel context gate (bare interpreter without scheduler shard -> `notsup`).
+    let Some(kc_ref) = kctx.as_deref() else {
+        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        *reds = reds.saturating_sub(1);
+        return raise_reentrant_site_error(
+            env,
+            None,
+            pc,
+            *reds,
+            mfa,
+            is_tail,
+            site_kind,
+            RawWord::atom(atoms.intern("notsup")),
+            args_copy.as_slice(),
+            None,
+            None,
+        );
+    };
+
+    // 3. Cross-language activation nesting ceiling (`MAX_ACTIVATION_DEPTH = 64`).
+    let cur_depth = env
+        .cold_suspended
+        .as_deref()
+        .map_or(0, |c| c.caller_frames.len());
+    if cur_depth >= dreamvm_core_actor::MAX_ACTIVATION_DEPTH {
+        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        *reds = reds.saturating_sub(1);
+        let reason = RawWord::atom(system_limit_atom(env));
+        return raise_reentrant_site_error(
+            env,
+            kctx,
+            pc,
+            *reds,
+            mfa,
+            is_tail,
+            site_kind,
+            reason,
+            args_copy.as_slice(),
+            None,
+            None,
+        );
+    }
+
+    // 4. Clone `subs = kctx.dir.subsystems()` ONCE so reserve and commit hit the same authority.
+    let origin_slot = kc_ref
+        .dir
+        .slot_for_pid(env.self_pid)
+        .map_or(0, |s| s.native_origin_slot());
+    let Some(subs) = kc_ref.dir.subsystems() else {
+        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        *reds = reds.saturating_sub(1);
+        return raise_reentrant_site_error(
+            env,
+            kctx,
+            pc,
+            *reds,
+            mfa,
+            is_tail,
+            site_kind,
+            RawWord::atom(atoms.intern("notsup")),
+            args_copy.as_slice(),
+            None,
+            None,
+        );
+    };
+
+    // 5. Fallible `orig_args` allocation checked against active isolate quota before reserving.
+    let orig_args_bytes = arity_u.saturating_mul(core::mem::size_of::<RawWord>());
+    let quota_res = if orig_args_bytes > 0 && dreamvm_core_heap::quota::has_active_isolate_quota() {
+        let reserved = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+            acct.try_reserve_total_bytes(orig_args_bytes)
+        });
+        if matches!(reserved, Some(None)) {
+            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                return Err(TurnOutcome::YIELD);
+            }
+            let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+            *reds = reds.saturating_sub(1);
+            let reason = RawWord::atom(system_limit_atom(env));
+            return raise_reentrant_site_error(
+                env,
+                kctx,
+                pc,
+                *reds,
+                mfa,
+                is_tail,
+                site_kind,
+                reason,
+                args_copy.as_slice(),
+                None,
+                None,
+            );
+        }
+        reserved.flatten()
+    } else {
+        None
+    };
+    let mut orig_args: dreamvm_core_heap::ProcWordVec = Vec::new_in(OriginAlloc::new());
+    if orig_args.try_reserve_exact(arity_u).is_err() {
+        drop(quota_res);
+        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            return Err(TurnOutcome::YIELD);
+        }
+        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        *reds = reds.saturating_sub(1);
+        let reason = RawWord::atom(system_limit_atom(env));
+        return raise_reentrant_site_error(
+            env,
+            kctx,
+            pc,
+            *reds,
+            mfa,
+            is_tail,
+            site_kind,
+            reason,
+            args_copy.as_slice(),
+            None,
+            None,
+        );
+    }
+    orig_args.extend_from_slice(&env.regs[..arity_u]);
+    drop(quota_res);
+
+    // 6. Upfront non-blocking subsystem reservation (thread permit / persistent fiber stack quota).
+    let reservation = match subs.reserve_reentrant_bif(env.self_pid, reent.schedule) {
+        Ok(guard) => guard,
+        Err(err) => {
+            let reason_atom = match err {
+                ReentrantBifReserveErr::Unsupported | ReentrantBifReserveErr::FeatureDisabled => {
+                    atoms.intern("notsup")
+                }
+                ReentrantBifReserveErr::SystemLimit => system_limit_atom(env),
+            };
+            *reds = reds.saturating_sub(1);
+            return raise_reentrant_site_error(
+                env,
+                kctx,
+                pc,
+                *reds,
+                mfa,
+                is_tail,
+                site_kind,
+                RawWord::atom(reason_atom),
+                orig_args.as_slice(),
+                None,
+                None,
+            );
+        }
+    };
+
+    // 7. One-shot argument decode inside `with_bif_ctx` + `catch_unwind` (zero replay loop).
+    let _ = take_bif_extra_reductions();
+    dreamvm_core_bif::registry::clear_bif_call_meta();
+    let (ets_ref, res_ref, pt_ref) = match env.code_server {
+        Some(cs) => (&cs.ets, &cs.resources, Some(&cs.persistent_terms)),
+        None => (fallback_ets_registry(), fallback_resource_table(), None),
+    };
+    let self_pid = env.self_pid;
+    let reductions_remaining = *reds;
+    let schedulers = env.code_server.map_or(1, |cs| {
+        cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
+    });
+    let non_trusted_mask;
+    let (sandbox_surface, bif_visibility) = match env.code_server {
+        Some(cs) if !cs.is_sandbox_trusted() => {
+            non_trusted_mask = cs.bif_visibility_mask();
+            (cs.sandbox_surface(), &non_trusted_mask)
+        }
+        _ => (
+            dreamvm_core_bif::SandboxSurface::TrustedNode,
+            &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+        ),
+    };
+    let decode_attempt = env.heap.with_bif_ctx(|ctx| {
+        let n = orig_args.len().min(MAX_ARG);
+        let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
+        let wide_args: Vec<dreamvm_core_bif::BifVal<'_>>;
+        let arg_slice: &[dreamvm_core_bif::BifVal<'_>] = if n <= 6 {
+            for i in 0..n {
+                small_args[i] = ctx.brand_raw(orig_args[i]);
+            }
+            &small_args[..n]
+        } else {
+            wide_args = orig_args[..n].iter().map(|&w| ctx.brand_raw(w)).collect();
+            &wide_args
+        };
+        ctx.reductions_remaining = reductions_remaining;
+        ctx.can_park = false;
+        let mut cenv = CoreBifEnv {
+            ctx,
+            self_pid,
+            atoms,
+            ets: ets_ref,
+            resources: res_ref,
+            persistent_terms: pt_ref,
+            schedulers,
+            sandbox_surface,
+            bif_visibility,
+            bad_culprit: RawWord::nil(),
+        };
+        let _caught = dreamvm_resources::CaughtDispatch::new();
+        let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+        let _active_pid_guard =
+            dreamvm_resources::core_resource::enter_active_actor_pid(self_pid.0);
+        let call_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (reent.start)(
+                &mut cenv,
+                arg_slice,
+                self_pid,
+                snap.dylib_gen,
+                reent.dev_entry_id,
+            )
+        }));
+        (call_res, cenv.bad_culprit)
+    });
+    take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
+    let _ = take_bif_extra_reductions();
+
+    let Some(((call_res, mut bad_culprit), overflow)) = decode_attempt else {
+        drop(reservation);
+        dreamvm_core_bif::registry::clear_bif_call_meta();
+        *reds = reds.saturating_sub(1);
+        let reason = RawWord::atom(system_limit_atom(env));
+        return raise_reentrant_site_error(
+            env,
+            kctx,
+            pc,
+            *reds,
+            mfa,
+            is_tail,
+            site_kind,
+            reason,
+            orig_args.as_slice(),
+            None,
+            None,
+        );
+    };
+
+    if let Some(ov) = overflow {
+        let base = env.saved_words.len();
+        env.saved_words.extend_from_slice(&orig_args);
+        env.saved_words.push(bad_culprit);
+        gc_turn_roots(env, Some(&ov), 0);
+        bad_culprit = env.saved_words.pop().unwrap_or(bad_culprit);
+        orig_args.copy_from_slice(&env.saved_words[base..]);
+        env.saved_words.truncate(base);
+    }
+
+    let prepared = match call_res {
+        Ok(Ok(prepared)) => {
+            dreamvm_core_bif::registry::clear_bif_call_meta();
+            prepared
+        }
+        Ok(Err(ReentrantStartErr::Fast(bif_err))) => {
+            let cause = dreamvm_core_bif::registry::take_error_cause();
+            drop(reservation);
+            let _ = crate::interp::take_isolate_quota_refusal(env);
+            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                return Err(TurnOutcome::YIELD);
+            }
+            if exceeds_max_heap_kill(env) {
+                *reds = reds.saturating_sub(1);
+                *env.pc = pc as u32;
+                *env.reductions_left = *reds;
+                return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+            }
+            *reds = reds.saturating_sub(1);
+            let base = env.saved_words.len();
+            env.saved_words.extend_from_slice(&orig_args);
+            let reason_w = bif_err_to_reason_word(env, bif_err, bad_culprit);
+            orig_args.copy_from_slice(&env.saved_words[base..]);
+            env.saved_words.truncate(base);
+            let em = match site_kind {
+                dreamvm_core_actor::NativeCallSiteKind::ExportBif { error_info_module } => reent
+                    .error_info_module
+                    .or(error_info_module)
+                    .or_else(|| error_info_module_for(Some(atoms), mod_atom, reason_w)),
+                _ => None,
+            };
+            return raise_reentrant_site_error(
+                env,
+                kctx,
+                pc,
+                *reds,
+                mfa,
+                is_tail,
+                site_kind,
+                reason_w,
+                orig_args.as_slice(),
+                em,
+                cause,
+            );
+        }
+        Ok(Err(ReentrantStartErr::Panicked(msg))) => {
+            dreamvm_core_bif::registry::clear_bif_call_meta();
+            drop(reservation);
+            return raise_reentrant_panic(
+                env,
+                kctx,
+                pc,
+                reds,
+                atoms,
+                mfa,
+                is_tail,
+                site_kind,
+                orig_args.as_mut_slice(),
+                &msg,
+            );
+        }
+        Err(payload) => {
+            dreamvm_core_bif::registry::clear_bif_call_meta();
+            let msg_owned = {
+                let msg_str = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                truncate_reentrant_panic_msg(msg_str).to_owned()
+            };
+            {
+                let _caught = dreamvm_resources::CaughtDispatch::new();
+                let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+                crate::polyglot::dispose_panic_payload(payload);
+            }
+            drop(reservation);
+            return raise_reentrant_panic(
+                env,
+                kctx,
+                pc,
+                reds,
+                atoms,
+                mfa,
+                is_tail,
+                site_kind,
+                orig_args.as_mut_slice(),
+                &msg_owned,
+            );
+        }
+    };
+
+    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+        crate::polyglot::drop_contained(origin_slot, prepared);
+        drop(reservation);
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        return Err(TurnOutcome::YIELD);
+    }
+    if exceeds_max_heap_kill(env) {
+        crate::polyglot::drop_contained(origin_slot, prepared);
+        drop(reservation);
+        *env.pc = pc as u32;
+        *env.reductions_left = *reds;
+        return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+    }
+    if crate::interp::take_isolate_quota_refusal(env) {
+        crate::polyglot::drop_contained(origin_slot, prepared);
+        drop(reservation);
+        *reds = reds.saturating_sub(1);
+        let reason = RawWord::atom(system_limit_atom(env));
+        return raise_reentrant_site_error(
+            env,
+            kctx,
+            pc,
+            *reds,
+            mfa,
+            is_tail,
+            site_kind,
+            reason,
+            orig_args.as_slice(),
+            None,
+            None,
+        );
+    }
+
+    // 8. Commit into `NativeEntryPayload::ReadyHome` using the same `subs` handle.
+    let activation_id = dreamvm_core_actor::alloc_activation_id();
+    let payload = match subs.commit_reentrant_bif(
+        env.self_pid,
+        activation_id,
+        reent.schedule,
+        reservation,
+        prepared,
+        mfa,
+    ) {
+        Ok(payload) => payload,
+        Err(err) => {
+            let reason_atom = match err {
+                ReentrantBifReserveErr::Unsupported | ReentrantBifReserveErr::FeatureDisabled => {
+                    atoms.intern("notsup")
+                }
+                ReentrantBifReserveErr::SystemLimit => system_limit_atom(env),
+            };
+            *reds = reds.saturating_sub(1);
+            return raise_reentrant_site_error(
+                env,
+                kctx,
+                pc,
+                *reds,
+                mfa,
+                is_tail,
+                site_kind,
+                RawWord::atom(reason_atom),
+                orig_args.as_slice(),
+                None,
+                None,
+            );
+        }
+    };
+
+    // 9. Charge 1 reduction, clamp stack watermark, stage native entry, and exit turn.
+    *reds = reds.saturating_sub(1);
+    env.clamp_young_stack_watermark();
+    let completion = if is_tail {
+        dreamvm_core_actor::CallSiteCompletion::TailReturn
+    } else {
+        dreamvm_core_actor::CallSiteCompletion::NextInsn {
+            ret_pc: (pc + 1) as u32,
+        }
+    };
+    let cold = env
+        .cold_suspended
+        .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty);
+    cold.staged_native_entry = Some(dreamvm_core_actor::StagedNativeEntry {
+        call_site: dreamvm_core_actor::CommittedCallSite {
+            callee_mfa: mfa,
+            caller_mod_id: *env.active_mod_id,
+            call_pc: pc as u32,
+            completion,
+            site_kind,
+            orig_args,
+        },
+        payload,
+    });
+    *env.pc = pc as u32;
+    *env.reductions_left = *reds;
+    Err(TurnOutcome::ENTER_NATIVE)
+}
+
+#[inline]
+fn take_parked_dirty_snapshot_at(
+    cold: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+    mod_id: u32,
+    pc: usize,
+    mfa: (u32, u32, u8),
+) -> Option<(usize, CoreBifRowSnapshot)> {
+    let cold = cold.as_deref_mut()?;
+    let matches = cold
+        .parked_dirty_snapshot
+        .as_ref()
+        .is_some_and(|p| p.mod_id == mod_id && p.pc == pc as u32 && p.mfa == mfa);
+    if matches {
+        cold.parked_dirty_snapshot
+            .take()
+            .map(|p| (p.slot, p.snapshot))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_dispatched_core_bif_result(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: &mut u32,
+    (mod_atom, fun_atom, arity): (u32, u32, u8),
+    is_tail: bool,
+    args_slice: &mut [RawWord],
+    arity_u: usize,
+    core_res: Result<RawWord, CoreBifFailure>,
+    dirty_snap: Option<(usize, CoreBifRowSnapshot)>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
+    charge_bif_call(reds, env.cold_suspended);
+    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        return Err(TurnOutcome::YIELD);
+    }
+    match core_res {
+        Ok(val) => {
+            if exceeds_max_heap_kill(env) {
+                *env.pc = pc as u32;
+                *env.reductions_left = *reds;
+                return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+            }
+            finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
+        }
+        Err(CoreBifFailure::Yield(bif)) => {
+            let mfa = (mod_atom, fun_atom, arity);
+            park_or_finish_yielding_bif(env, pc, reds, mfa, is_tail, bif, kctx)
+        }
+        Err(CoreBifFailure::Trap(trap)) => trap_to_export(env, pc, reds, *trap, is_tail, kctx),
+        Err(CoreBifFailure::AwaitDirty) => {
+            if let Some((slot, snapshot)) = dirty_snap {
+                ensure_cold_state(env.cold_suspended).parked_dirty_snapshot =
+                    Some(dreamvm_core_actor::ParkedDirtySnapshot {
+                        slot,
+                        mod_id: *env.active_mod_id,
+                        pc: pc as u32,
+                        mfa: (mod_atom, fun_atom, arity),
+                        snapshot,
+                    });
+            }
+            *env.pc = pc as u32;
+            *env.reductions_left = *reds;
+            Err(TurnOutcome {
+                kind: dreamvm_core_actor::TurnKind::Trap,
+                payload: DIRTY_NIF_WAIT_TRAP,
+            })
+        }
+        Err(failure) => raise_core_bif_failure(
+            env, pc, *reds, failure, mod_atom, fun_atom, args_slice, arity_u,
+        ),
+    }
+}
+
 /// Trap payload of a process parked on its own running dirty NIF job.
 pub(crate) const DIRTY_NIF_WAIT_TRAP: u64 = u64::from_be_bytes(*b"DIRTYNIF");
 
@@ -6144,93 +7175,129 @@ pub fn eval_nif_start_with_kernel(
     let mod_atom = env.module.name_atom;
     let fun_atom = fdesc.fun_atom;
     let arity = fdesc.arity;
-    if !sandbox_allows_mfa(env.code_server, atoms, mod_atom, fun_atom, arity) {
-        notify_sandbox_mfa_denied(atoms, mod_atom, fun_atom, arity);
-        let arity_u = arity as usize;
-        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
-        *reds = reds.saturating_sub(1);
-        return raise_bif_error_frames(
-            env,
-            pc,
-            *reds,
-            RawWord::atom(ATOM_UNDEF),
-            (mod_atom, fun_atom),
-            args_copy.as_slice(),
-            None,
-            None,
-            true,
-        )
-        .map(Some);
-    }
-    // Only a dev-reload VM calls NIFs that a `dreamvm dev` crate generation registered.
-    let dev_reload = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
-    let bif_ic = env.module.bif_ics.get(bif_ic_idx);
-    let slot_opt = if let Some(ic) = bif_ic {
-        match ic.probe_slot() {
-            Some(Some(slot)) => {
-                if env
-                    .code_server
-                    .is_some_and(|cs| !cs.is_bif_slot_allowed(slot))
-                {
-                    None
-                } else {
-                    Some(slot)
-                }
-            }
-            Some(None) => {
-                if dev_reload {
-                    let resolved = CoreBifRegistry::resolve_nif_stub_atoms(
-                        atoms, mod_atom, fun_atom, arity, true,
-                    );
-                    if resolved.is_some() {
-                        ic.populate_slot(resolved);
-                    }
-                    resolved
-                } else {
-                    None
-                }
-            }
-            None => {
-                let resolved = CoreBifRegistry::resolve_nif_stub_atoms(
-                    atoms, mod_atom, fun_atom, arity, dev_reload,
-                );
-                ic.populate_slot(resolved);
-                resolved
-            }
-        }
-    } else {
-        CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity, dev_reload)
-    };
-    let Some(slot) = slot_opt else {
-        return Ok(Some(pc + 1));
-    };
-    if env
-        .code_server
-        .is_some_and(|cs| !cs.is_bif_slot_allowed(slot))
-    {
-        let arity_u = arity as usize;
-        let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
-        *reds = reds.saturating_sub(1);
-        return raise_bif_error_frames(
-            env,
-            pc,
-            *reds,
-            RawWord::atom(ATOM_UNDEF),
-            (mod_atom, fun_atom),
-            args_copy.as_slice(),
-            None,
-            None,
-            true,
-        )
-        .map(Some);
-    }
-
     let arity_u = arity as usize;
     let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
     let args_copy = args_copy.as_mut_slice();
 
-    *env.reductions_left = *reds;
-    let core_res = eval_core_bif_slot(env, atoms, slot, args_copy);
+    let (core_res, pending_dirty_snap) = if let Some((slot, snap)) = take_parked_dirty_snapshot_at(
+        env.cold_suspended,
+        *env.active_mod_id,
+        pc,
+        (mod_atom, fun_atom, arity),
+    ) {
+        // Resuming an already-admitted Gen 1 dynamic dev raw dirty NIF after
+        // `DIRTY_NIF_WAIT_TRAP`: execute the pinned snapshot even if a later hot
+        // reload retired the slot or switched it to a reentrant BIF.
+        *env.reductions_left = *reds;
+        let res = eval_core_bif_snapshot(env, atoms, slot, &snap, args_copy);
+        (res, Some((slot, snap)))
+    } else {
+        if !sandbox_allows_mfa(env.code_server, atoms, mod_atom, fun_atom, arity) {
+            notify_sandbox_mfa_denied(atoms, mod_atom, fun_atom, arity);
+            *reds = reds.saturating_sub(1);
+            return raise_bif_error_frames_with_kctx(
+                env,
+                kctx,
+                pc,
+                *reds,
+                RawWord::atom(ATOM_UNDEF),
+                (mod_atom, fun_atom),
+                args_copy,
+                None,
+                None,
+                true,
+            )
+            .map(Some);
+        }
+        // Only a dev-reload VM calls NIFs that a `dreamvm dev` crate generation registered.
+        let dev_reload = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
+        let bif_ic = env.module.bif_ics.get(bif_ic_idx);
+        let slot_opt = if let Some(ic) = bif_ic {
+            match ic.probe_slot() {
+                Some(Some(slot)) => {
+                    if env
+                        .code_server
+                        .is_some_and(|cs| !cs.is_bif_slot_allowed(slot))
+                    {
+                        None
+                    } else {
+                        Some(slot)
+                    }
+                }
+                Some(None) => {
+                    if dev_reload {
+                        let resolved = CoreBifRegistry::resolve_nif_stub_atoms(
+                            atoms, mod_atom, fun_atom, arity, true,
+                        );
+                        if resolved.is_some() {
+                            ic.populate_slot(resolved);
+                        }
+                        resolved
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    let resolved = CoreBifRegistry::resolve_nif_stub_atoms(
+                        atoms, mod_atom, fun_atom, arity, dev_reload,
+                    );
+                    ic.populate_slot(resolved);
+                    resolved
+                }
+            }
+        } else {
+            CoreBifRegistry::resolve_nif_stub_atoms(atoms, mod_atom, fun_atom, arity, dev_reload)
+        };
+        let Some(slot) = slot_opt else {
+            return Ok(Some(pc + 1));
+        };
+        if env
+            .code_server
+            .is_some_and(|cs| !cs.is_bif_slot_allowed(slot))
+        {
+            notify_sandbox_mfa_denied(atoms, mod_atom, fun_atom, arity);
+            *reds = reds.saturating_sub(1);
+            return raise_bif_error_frames_with_kctx(
+                env,
+                kctx,
+                pc,
+                *reds,
+                RawWord::atom(ATOM_UNDEF),
+                (mod_atom, fun_atom),
+                args_copy,
+                None,
+                None,
+                true,
+            )
+            .map(Some);
+        }
+        if is_registry_bif_slot(slot) && CoreBifRegistry::parks_caller(slot) {
+            let Some(snap) = CoreBifRegistry::snapshot_slot(slot, dev_reload) else {
+                return Ok(Some(pc + 1));
+            };
+            if let Some(reent) = snap.reentrant {
+                return stage_reentrant_bif_call(
+                    env,
+                    pc,
+                    reds,
+                    atoms,
+                    (mod_atom, fun_atom, arity),
+                    true,
+                    dreamvm_core_actor::NativeCallSiteKind::PrivateNifStub,
+                    &snap,
+                    reent,
+                    kctx,
+                );
+            }
+            *env.reductions_left = *reds;
+            let res = eval_core_bif_snapshot(env, atoms, slot, &snap, args_copy);
+            let keep = CoreBifRegistry::is_dynamic_dev_slot(slot).then_some((slot, snap));
+            (res, keep)
+        } else {
+            *env.reductions_left = *reds;
+            (eval_core_bif_slot(env, atoms, slot, args_copy), None)
+        }
+    };
     take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
     let Some(core_res) = core_res else {
         return Ok(Some(pc + 1));
@@ -6251,6 +7318,16 @@ pub fn eval_nif_start_with_kernel(
         // processes, signals, and exits proceed (`erl_nif.c` `schedule_dirty_*`).
         // The stub re-runs on completion and takes the job's result.
         Err(CoreBifFailure::AwaitDirty) => {
+            if let Some((slot, snapshot)) = pending_dirty_snap {
+                ensure_cold_state(env.cold_suspended).parked_dirty_snapshot =
+                    Some(dreamvm_core_actor::ParkedDirtySnapshot {
+                        slot,
+                        mod_id: *env.active_mod_id,
+                        pc: pc as u32,
+                        mfa: (mod_atom, fun_atom, arity),
+                        snapshot,
+                    });
+            }
             *env.pc = pc as u32;
             *env.reductions_left = *reds;
             Err(TurnOutcome {
@@ -6316,6 +7393,35 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     let arity_u = arity as usize;
+    // Resume an already-admitted Gen 1 dynamic dev raw dirty NIF across `DIRTY_NIF_WAIT_TRAP`
+    // even if a subsequent hot reload retired, privatized, or switched the slot to reentrant.
+    if let Some((slot, snap)) = take_parked_dirty_snapshot_at(
+        env.cold_suspended,
+        *env.active_mod_id,
+        pc,
+        (mod_atom, fun_atom, arity),
+    ) && let Some(atoms) = env.atoms
+    {
+        let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+        let args_slice = args_copy.as_mut_slice();
+        *env.reductions_left = *reds;
+        let core_res = eval_core_bif_snapshot(env, atoms, slot, &snap, args_slice);
+        take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
+        if let Some(core_res) = core_res {
+            return finish_dispatched_core_bif_result(
+                env,
+                pc,
+                reds,
+                (mod_atom, fun_atom, arity),
+                is_tail,
+                args_slice,
+                arity_u,
+                core_res,
+                Some((slot, snap)),
+                kctx,
+            );
+        }
+    }
     if let Some(cs) = env.code_server
         && !cs.is_sandbox_trusted()
         && let Some(atoms) = env.atoms
@@ -6324,8 +7430,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         notify_sandbox_mfa_denied(atoms, mod_atom, fun_atom, arity);
         let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
         *reds = reds.saturating_sub(1);
-        return raise_bif_error_frames(
+        return raise_bif_error_frames_with_kctx(
             env,
+            kctx,
             pc,
             *reds,
             RawWord::atom(ATOM_UNDEF),
@@ -6363,8 +7470,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         && is_native_bif_mfa_with_cs(env.atoms, env.code_server, mod_atom, fun_atom, arity)
     {
         let depth = env.call_frames.len() as u32 + 1;
-        // `erts_debug:breakpoint/2` never marks a BIF, so this call runs.
-        let _ = crate::trace_ops::on_call_breakpoints(
+        let hit = crate::trace_ops::on_call_breakpoints(
             env,
             kctx.as_deref_mut(),
             (mod_atom, fun_atom, arity),
@@ -6372,43 +7478,126 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             depth,
             (!is_tail).then_some(pc),
         );
+        if hit == crate::trace_ops::CallBreak::Reroute {
+            if !is_tail {
+                env.call_frames.push(CallFrame {
+                    caller_mod_id: *env.active_mod_id,
+                    ret_pc: (pc + 1) as u32,
+                    saved_base: env.saved_words.len() as u32,
+                    ret_dst: CALL_FRAME_BEAM_MARKER,
+                    saved_count: 0,
+                });
+            }
+            return enter_breakpoint_handler(
+                env,
+                pc,
+                reds,
+                (mod_atom, fun_atom, arity),
+                !is_tail,
+                kctx,
+            );
+        }
     }
 
     // Fast path: `16 B` `BifIC` already resolved to a `CoreBifRegistry` slot (`O(1)` atomic load,
-    // zero string/HashMap lookups!).
-    if bif_ic.and_then(|ic| ic.probe_slot()).flatten().is_some() {
-        let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
-        let args_slice = args_copy.as_mut_slice();
-        *env.reductions_left = *reds;
-        let core_res = try_eval_core_bif_ic(env, mod_atom, fun_atom, arity, args_slice, bif_ic);
-        take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
-        if let Some(core_res) = core_res {
-            charge_bif_call(reds, env.cold_suspended);
-            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
-                *env.pc = pc as u32;
-                *env.reductions_left = 0;
-                return Err(TurnOutcome::YIELD);
-            }
-            return match core_res {
-                Ok(val) => {
-                    if exceeds_max_heap_kill(env) {
-                        *env.pc = pc as u32;
+    // zero string/HashMap lookups!). Static non-parking slots stay on the untouched fast path;
+    // parking, reentrant, and dynamic `dreamvm dev` slots take a single consistent row snapshot.
+    let mut skip_uncached_core_bif = false;
+    if let Some(cached_slot) = bif_ic.and_then(|ic| ic.probe_slot()).flatten() {
+        if is_registry_bif_slot(cached_slot) && CoreBifRegistry::parks_caller(cached_slot) {
+            if let Some(atoms) = env.atoms
+                && env
+                    .code_server
+                    .is_none_or(|cs| cs.is_bif_slot_allowed(cached_slot))
+            {
+                let dev_reload = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
+                if let Some(snap) = CoreBifRegistry::snapshot_slot(cached_slot, dev_reload) {
+                    if snap.is_public {
+                        if let Some(reent) = snap.reentrant {
+                            return stage_reentrant_bif_call(
+                                env,
+                                pc,
+                                reds,
+                                atoms,
+                                (mod_atom, fun_atom, arity),
+                                is_tail,
+                                dreamvm_core_actor::NativeCallSiteKind::ExportBif {
+                                    error_info_module: reent.error_info_module,
+                                },
+                                &snap,
+                                reent,
+                                kctx,
+                            );
+                        }
+                        let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+                        let args_slice = args_copy.as_mut_slice();
                         *env.reductions_left = *reds;
-                        return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+                        let core_res =
+                            eval_core_bif_snapshot(env, atoms, cached_slot, &snap, args_slice);
+                        take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
+                        if let Some(core_res) = core_res {
+                            let dirty_snap = CoreBifRegistry::is_dynamic_dev_slot(cached_slot)
+                                .then_some((cached_slot, snap));
+                            return finish_dispatched_core_bif_result(
+                                env,
+                                pc,
+                                reds,
+                                (mod_atom, fun_atom, arity),
+                                is_tail,
+                                args_slice,
+                                arity_u,
+                                core_res,
+                                dirty_snap,
+                                kctx,
+                            );
+                        }
                     }
-                    finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
+                    skip_uncached_core_bif = true;
+                } else {
+                    skip_uncached_core_bif = true;
                 }
-                Err(CoreBifFailure::Yield(bif)) => {
-                    let mfa = (mod_atom, fun_atom, arity);
-                    park_or_finish_yielding_bif(env, pc, reds, mfa, is_tail, bif, kctx)
-                }
-                Err(CoreBifFailure::Trap(trap)) => {
-                    trap_to_export(env, pc, reds, *trap, is_tail, kctx)
-                }
-                Err(failure) => raise_core_bif_failure(
-                    env, pc, *reds, failure, mod_atom, fun_atom, args_slice, arity_u,
-                ),
+            }
+        } else if let Some(atoms) = env.atoms
+            && env
+                .code_server
+                .is_none_or(|cs| cs.is_bif_slot_allowed(cached_slot))
+        {
+            let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+            let args_slice = args_copy.as_mut_slice();
+            *env.reductions_left = *reds;
+            let _ = take_bif_extra_reductions();
+            let core_res = if let Some(val) =
+                try_eval_mctx_erlang_bif(env, atoms, mod_atom, fun_atom, arity, args_slice)
+            {
+                Some(Ok(val))
+            } else {
+                eval_resolved_public_bif_slot(
+                    env,
+                    atoms,
+                    mod_atom,
+                    fun_atom,
+                    arity,
+                    cached_slot,
+                    args_slice,
+                    true,
+                )
             };
+            take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
+            if let Some(core_res) = core_res {
+                return finish_dispatched_core_bif_result(
+                    env,
+                    pc,
+                    reds,
+                    (mod_atom, fun_atom, arity),
+                    is_tail,
+                    args_slice,
+                    arity_u,
+                    core_res,
+                    None,
+                    kctx,
+                );
+            }
+            skip_uncached_core_bif = true;
         }
     }
 
@@ -6501,6 +7690,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     kctx,
                 );
                 if let Err(out) = &res
+                    && out.kind != dreamvm_core_actor::TurnKind::EnterNative
                     && out.kind == dreamvm_core_actor::TurnKind::Trap
                     && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none()
                 {
@@ -6626,6 +7816,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     .as_ref()
                     .is_some_and(|c| c.parked_on_busy_port);
                 if let Err(out) = &res
+                    && out.kind != dreamvm_core_actor::TurnKind::EnterNative
                     && (reruns
                         || out.kind == dreamvm_core_actor::TurnKind::Trap
                             && dreamvm_core_code::unpack_halt_trap_payload(out.payload).is_none())
@@ -7537,54 +8728,103 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         }
     }
 
-    // Check `CoreBifRegistry` (populates `bif_ic` on first resolution for `O(1)` future hits!).
-    {
-        let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+    // Check `CoreBifRegistry` once (populates `bif_ic` on first resolution for `O(1)` future
+    // hits without re-resolving on `None` or non-parking slots across concurrent dev reload).
+    if !skip_uncached_core_bif && let Some(atoms) = env.atoms {
         let effective_ic = bif_ic.filter(|ic| ic.raw_state() != BIF_IC_HOST_INTERCEPT);
-        *env.reductions_left = *reds;
-        let core_res = try_eval_core_bif_ic(
-            env,
-            mod_atom,
-            fun_atom,
-            arity,
-            args_copy.as_mut_slice(),
-            effective_ic,
-        );
-        take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
-        if let Some(core_res) = core_res {
-            charge_bif_call(reds, env.cold_suspended);
-            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
-                *env.pc = pc as u32;
-                *env.reductions_left = 0;
-                return Err(TurnOutcome::YIELD);
-            }
-            return match core_res {
-                Ok(val) => {
-                    if exceeds_max_heap_kill(env) {
-                        *env.pc = pc as u32;
+        if let Some(val) =
+            try_eval_mctx_erlang_bif(env, atoms, mod_atom, fun_atom, arity, &env.regs[..arity_u])
+        {
+            let _ = take_bif_extra_reductions();
+            let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+            return finish_dispatched_core_bif_result(
+                env,
+                pc,
+                reds,
+                (mod_atom, fun_atom, arity),
+                is_tail,
+                args_copy.as_mut_slice(),
+                arity_u,
+                Ok(val),
+                None,
+                kctx,
+            );
+        }
+        if let Some(slot) =
+            resolve_public_bif_slot_ic(env, atoms, mod_atom, fun_atom, arity, effective_ic)
+        {
+            if is_registry_bif_slot(slot) && CoreBifRegistry::parks_caller(slot) {
+                if env
+                    .code_server
+                    .is_none_or(|cs| cs.is_bif_slot_allowed(slot))
+                {
+                    let dev_reload = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
+                    if let Some(snap) = CoreBifRegistry::snapshot_slot(slot, dev_reload)
+                        && snap.is_public
+                    {
+                        if let Some(reent) = snap.reentrant {
+                            return stage_reentrant_bif_call(
+                                env,
+                                pc,
+                                reds,
+                                atoms,
+                                (mod_atom, fun_atom, arity),
+                                is_tail,
+                                dreamvm_core_actor::NativeCallSiteKind::ExportBif {
+                                    error_info_module: reent.error_info_module,
+                                },
+                                &snap,
+                                reent,
+                                kctx,
+                            );
+                        }
+                        let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+                        let args_slice = args_copy.as_mut_slice();
                         *env.reductions_left = *reds;
-                        return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+                        let core_res = eval_core_bif_snapshot(env, atoms, slot, &snap, args_slice);
+                        take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
+                        if let Some(core_res) = core_res {
+                            let dirty_snap =
+                                CoreBifRegistry::is_dynamic_dev_slot(slot).then_some((slot, snap));
+                            return finish_dispatched_core_bif_result(
+                                env,
+                                pc,
+                                reds,
+                                (mod_atom, fun_atom, arity),
+                                is_tail,
+                                args_slice,
+                                arity_u,
+                                core_res,
+                                dirty_snap,
+                                kctx,
+                            );
+                        }
                     }
-                    finish_bif_call_return(env, pc, reds, val, is_tail, kctx)
                 }
-                Err(CoreBifFailure::Yield(bif)) => {
-                    let mfa = (mod_atom, fun_atom, arity);
-                    park_or_finish_yielding_bif(env, pc, reds, mfa, is_tail, bif, kctx)
+            } else {
+                let mut args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
+                let args_slice = args_copy.as_mut_slice();
+                *env.reductions_left = *reds;
+                let _ = take_bif_extra_reductions();
+                let core_res = eval_resolved_public_bif_slot(
+                    env, atoms, mod_atom, fun_atom, arity, slot, args_slice, true,
+                );
+                take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
+                if let Some(core_res) = core_res {
+                    return finish_dispatched_core_bif_result(
+                        env,
+                        pc,
+                        reds,
+                        (mod_atom, fun_atom, arity),
+                        is_tail,
+                        args_slice,
+                        arity_u,
+                        core_res,
+                        None,
+                        kctx,
+                    );
                 }
-                Err(CoreBifFailure::Trap(trap)) => {
-                    trap_to_export(env, pc, reds, *trap, is_tail, kctx)
-                }
-                Err(failure) => raise_core_bif_failure(
-                    env,
-                    pc,
-                    *reds,
-                    failure,
-                    mod_atom,
-                    fun_atom,
-                    args_copy.as_mut_slice(),
-                    arity_u,
-                ),
-            };
+            }
         }
     }
 
@@ -11527,7 +12767,13 @@ fn eval_function_exported(
         }
         if let Some(slot) =
             CoreBifRegistry::resolve_by_names_checked(&m_str, &f_str, ar, include_dev)
-            && !cs.is_bif_slot_allowed(slot)
+            && (!cs.is_bif_slot_allowed(slot) || !slot_reentrant_allowed(cs, slot, include_dev))
+        {
+            return Ok(bool_word(false));
+        }
+        if let Some(slot) =
+            CoreBifRegistry::resolve_nif_stub_by_names_checked(&m_str, &f_str, ar, include_dev)
+            && (!cs.is_bif_slot_allowed(slot) || !slot_reentrant_allowed(cs, slot, include_dev))
         {
             return Ok(bool_word(false));
         }

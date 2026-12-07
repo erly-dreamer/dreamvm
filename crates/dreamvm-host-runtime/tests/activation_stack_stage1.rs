@@ -1411,6 +1411,9 @@ run_fun_then_wait(F) ->
         fn is_closed(&self) -> bool {
             false
         }
+        fn is_reentrant_async(&self) -> bool {
+            true
+        }
         fn invoke(
             &self,
             _caller_pid: RawWord,

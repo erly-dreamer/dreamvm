@@ -826,6 +826,9 @@ where
             // The caller parks while its job runs off the scheduler, and the stub
             // re-runs on completion to take the result.
             Some(_) => {
+                if !env.can_park() {
+                    return dreamvm_core_bif::yielding::decline_call();
+                }
                 let caller = env.self_pid;
                 let finished = {
                     let mut calls = vm_state

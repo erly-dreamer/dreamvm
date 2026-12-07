@@ -3476,9 +3476,10 @@ fn eval_erlang_trace(
                     if state.as_pid().is_some() || state.as_port().is_some() {
                         explicit_tracer = Some(state);
                     }
-                } else if let Some(module) =
-                    module.filter(|&m| crate::tracer_module::is_tracer_module(atoms, m))
-                {
+                } else if let Some(module) = module.filter(|&m| {
+                    let include_dev = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
+                    crate::tracer_module::is_tracer_module(atoms, include_dev, m)
+                }) {
                     let state = DetachedTerm::from_owner(env.heap, state);
                     // `None`: the session was destroyed since it was looked up.
                     let Some(handle) =
@@ -4280,9 +4281,10 @@ fn meta_tracer_of(
             })
         }
         (3, module, Some(state)) => {
+            let include_dev = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
             let module = module
                 .as_atom()
-                .filter(|&m| crate::tracer_module::is_tracer_module(atoms, m))?;
+                .filter(|&m| crate::tracer_module::is_tracer_module(atoms, include_dev, m))?;
             let state = DetachedTerm::from_owner(env.heap, state);
             crate::tracer_module::intern(dir, session, true, module, state)
         }

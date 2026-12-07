@@ -148,13 +148,64 @@ impl NativeShardState {
                 TIMER_KIND_NATIVE_SLEEP => {
                     if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
                         && actor.hot.pid.as_pid().map(|(_, g, _)| g) == Some(generation)
-                        && let ExecutionHome::RustFuture(fh) = &mut actor.exec.home
-                        && (fh.activation_id as u32) == exp.aux
                     {
-                        let act_id = fh.activation_id;
-                        fh.sleep_timer = TimerToken::NONE;
-                        fh.notify_timer_fired();
-                        let _ = actor.wake_activation(act_id, &mut self.timer_wheel);
+                        let mut matched_act_id = None;
+                        match &mut actor.exec.home {
+                            ExecutionHome::RustFuture(fh)
+                                if fh.sleep_timer.is_some()
+                                    && fh.sleep_timer == exp.token
+                                    && fh.sleep_seq == exp.aux =>
+                            {
+                                fh.notify_timer_fired();
+                                matched_act_id = Some(fh.activation_id);
+                            }
+                            ExecutionHome::RustFiber(fib)
+                                if fib.sleep_timer.is_some()
+                                    && fib.sleep_timer == exp.token
+                                    && fib.sleep_seq == exp.aux =>
+                            {
+                                fib.sleep_timer = TimerToken::NONE;
+                                fib.sleep_seq = 0;
+                                fib.sleep_fired = true;
+                                matched_act_id = Some(fib.activation_id);
+                            }
+                            _ => {}
+                        }
+                        if matched_act_id.is_none()
+                            && let Some(cold) = actor.exec.cold_suspended.as_deref_mut()
+                        {
+                            for act in &mut cold.caller_frames {
+                                #[allow(irrefutable_let_patterns)]
+                                if let dreamvm_core_actor::ParkedActivation::Native(n) = act {
+                                    match &mut n.native {
+                                        ExecutionHome::RustFuture(fh)
+                                            if fh.sleep_timer.is_some()
+                                                && fh.sleep_timer == exp.token
+                                                && fh.sleep_seq == exp.aux =>
+                                        {
+                                            fh.notify_timer_fired();
+                                            matched_act_id = Some(fh.activation_id);
+                                            break;
+                                        }
+                                        ExecutionHome::RustFiber(fib)
+                                            if fib.sleep_timer.is_some()
+                                                && fib.sleep_timer == exp.token
+                                                && fib.sleep_seq == exp.aux =>
+                                        {
+                                            fib.sleep_timer = TimerToken::NONE;
+                                            fib.sleep_seq = 0;
+                                            fib.sleep_fired = true;
+                                            matched_act_id = Some(fib.activation_id);
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(act_id) = matched_act_id {
+                            let _ = actor.wake_activation(act_id, &mut self.timer_wheel);
+                        }
                     }
                 }
                 TIMER_KIND_CALL_DEADLINE => {
@@ -633,8 +684,28 @@ impl NativeShardState {
         for mut actor in self.slots.drain(..).flatten() {
             let pid = actor.hot.pid;
             cancel_all_call_waits(&mut actor, &self.dir, &mut self.timer_wheel);
-            if let ExecutionHome::RustThread(th) = &actor.exec.home {
-                th.bridge.notify_actor_terminated();
+            match &mut actor.exec.home {
+                ExecutionHome::RustFuture(fh) => fh.cancel_sleep_timer(&mut self.timer_wheel),
+                ExecutionHome::RustFiber(fib) => fib.cancel_sleep_timer(&mut self.timer_wheel),
+                ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
+                _ => {}
+            }
+            if let Some(cold) = actor.exec.cold_suspended.as_deref_mut() {
+                for act in &mut cold.caller_frames {
+                    #[allow(irrefutable_let_patterns)]
+                    if let dreamvm_core_actor::ParkedActivation::Native(n) = act {
+                        match &mut n.native {
+                            ExecutionHome::RustFuture(fh) => {
+                                fh.cancel_sleep_timer(&mut self.timer_wheel);
+                            }
+                            ExecutionHome::RustFiber(fib) => {
+                                fib.cancel_sleep_timer(&mut self.timer_wheel);
+                            }
+                            ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
+                            _ => {}
+                        }
+                    }
+                }
             }
             drop_actor_contained(actor);
             self.dir.release_pid(pid);
@@ -683,15 +754,29 @@ impl NativeShardState {
             let _ = self.timer_wheel.cancel(actor.hot.active_timer);
             actor.hot.active_timer = TimerToken::NONE;
         }
-        if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home
-            && fh.sleep_timer.is_some()
-        {
-            let _ = self.timer_wheel.cancel(fh.sleep_timer);
-            fh.sleep_timer = TimerToken::NONE;
-        }
         cancel_all_call_waits(&mut actor, &self.dir, &mut self.timer_wheel);
-        if let ExecutionHome::RustThread(th) = &actor.exec.home {
-            th.bridge.notify_actor_terminated();
+        match &mut actor.exec.home {
+            ExecutionHome::RustFuture(fh) => fh.cancel_sleep_timer(&mut self.timer_wheel),
+            ExecutionHome::RustFiber(fib) => fib.cancel_sleep_timer(&mut self.timer_wheel),
+            ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
+            _ => {}
+        }
+        if let Some(cold) = actor.exec.cold_suspended.as_deref_mut() {
+            for act in &mut cold.caller_frames {
+                #[allow(irrefutable_let_patterns)]
+                if let dreamvm_core_actor::ParkedActivation::Native(n) = act {
+                    match &mut n.native {
+                        ExecutionHome::RustFuture(fh) => {
+                            fh.cancel_sleep_timer(&mut self.timer_wheel);
+                        }
+                        ExecutionHome::RustFiber(fib) => {
+                            fib.cancel_sleep_timer(&mut self.timer_wheel);
+                        }
+                        ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
+                        _ => {}
+                    }
+                }
+            }
         }
         if let Some(core_pid) = CorePid::from_raw(actor_pid) {
             let reason_str = if normal {
@@ -1125,100 +1210,136 @@ fn drive_home_turn(
             }
         }
         ExecutionHome::RustFiber(fib) => {
-            let act_id = fib.activation_id;
-            let apply_outcome = fib.pending_resume.take();
-            let call_outcome = fib.call_outcome.take();
-            let mut outbound = Vec::new();
-            let mut popped_traces = Vec::new();
-            let step = {
-                let mut fctx = FiberCtx {
-                    self_pid: pid,
-                    activation_id: act_id,
-                    heap: &mut actor.exec.heap,
-                    cold: &mut actor.exec.cold_suspended,
-                    mailbox: &mut actor.exec.mailbox,
-                    msg_head: &mut actor.hot.msg_head,
-                    save_cursor: &mut actor.hot.save_cursor,
-                    popped_traces: &mut popped_traces,
-                    apply_outcome,
-                    call_outcome,
-                    outbound: &mut outbound,
-                    traced_sends: None,
-                };
-                fib.coro.resume(&mut fctx)
-            };
-            for (target, payload) in outbound {
-                events.push(LocalTurnEvent::Send { target, payload });
-            }
-            match step {
-                FiberStep::Yield => TurnOutcome::YIELD,
-                FiberStep::WaitRecv => {
-                    if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
-                        TurnOutcome::YIELD
-                    } else {
-                        TurnOutcome::WAITING_RECV
-                    }
+            if fib.waiting_sleep && !fib.sleep_fired {
+                TurnOutcome::WAITING_NATIVE
+            } else {
+                if fib.waiting_sleep && fib.sleep_fired {
+                    fib.waiting_sleep = false;
+                    fib.sleep_fired = false;
                 }
-                FiberStep::WaitNative => TurnOutcome::WAITING_NATIVE,
-                FiberStep::StartCall {
-                    target,
-                    req_payload,
-                    timeout_ms,
-                } => {
-                    let alias_ref = pack_alias_ref_id_for_pid(pid, true, false);
-                    let mon_ref = alloc_kernel_ref_id();
-                    pending_start_calls.push(PendingStartCall {
-                        act_id,
-                        alias_ref,
-                        mon_ref,
+                let act_id = fib.activation_id;
+                let apply_outcome = fib.pending_resume.take();
+                let call_outcome = fib.call_outcome.take();
+                let mut outbound = Vec::new();
+                let mut popped_traces = Vec::new();
+                let step = {
+                    let mut fctx = FiberCtx {
+                        self_pid: pid,
+                        activation_id: act_id,
+                        heap: &mut actor.exec.heap,
+                        cold: &mut actor.exec.cold_suspended,
+                        mailbox: &mut actor.exec.mailbox,
+                        msg_head: &mut actor.hot.msg_head,
+                        save_cursor: &mut actor.hot.save_cursor,
+                        popped_traces: &mut popped_traces,
+                        apply_outcome,
+                        call_outcome,
+                        outbound: &mut outbound,
+                        traced_sends: None,
+                    };
+                    fib.coro.resume(&mut fctx)
+                };
+                for (target, payload) in outbound {
+                    events.push(LocalTurnEvent::Send { target, payload });
+                }
+                match step {
+                    FiberStep::Yield => TurnOutcome::YIELD,
+                    FiberStep::WaitRecv => {
+                        if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
+                            TurnOutcome::YIELD
+                        } else {
+                            TurnOutcome::WAITING_RECV
+                        }
+                    }
+                    FiberStep::WaitNative => {
+                        if fib.call_outcome.is_some() {
+                            TurnOutcome::YIELD
+                        } else {
+                            TurnOutcome::WAITING_NATIVE
+                        }
+                    }
+                    FiberStep::WaitSleep { delay_ms } => {
+                        fib.cancel_sleep_timer(timer_wheel);
+                        if delay_ms == 0 {
+                            TurnOutcome::YIELD
+                        } else {
+                            let seq = dreamvm_core_actor::alloc_native_sleep_seq();
+                            let tok = timer_wheel.schedule_tagged(
+                                delay_ms,
+                                pid.0,
+                                TIMER_KIND_NATIVE_SLEEP,
+                                seq,
+                            );
+                            fib.sleep_timer = tok;
+                            fib.sleep_seq = seq;
+                            fib.waiting_sleep = true;
+                            fib.sleep_fired = false;
+                            TurnOutcome::WAITING_NATIVE
+                        }
+                    }
+                    FiberStep::StartCall {
                         target,
                         req_payload,
                         timeout_ms,
-                        sink: CallWaitSink::Fiber {
-                            activation_id: act_id,
-                        },
-                    });
-                    TurnOutcome::WAITING_NATIVE
+                    } => {
+                        let alias_ref = pack_alias_ref_id_for_pid(pid, true, false);
+                        let mon_ref = alloc_kernel_ref_id();
+                        pending_start_calls.push(PendingStartCall {
+                            act_id,
+                            alias_ref,
+                            mon_ref,
+                            target,
+                            req_payload,
+                            timeout_ms,
+                            sink: CallWaitSink::Fiber {
+                                activation_id: act_id,
+                            },
+                        });
+                        TurnOutcome::WAITING_NATIVE
+                    }
+                    FiberStep::ApplyBeam {
+                        mod_name,
+                        fun_name,
+                        args,
+                        catch_exceptions,
+                    } => {
+                        // This pool runs no BEAM code, so it answers the apply
+                        // itself; the fiber takes the answer on its next turn.
+                        let host_call = mod_name == "__dreamvm_host";
+                        let answer = match (fun_name.as_str(), args.first()) {
+                            ("set_trap_exit", Some(&enabled)) if host_call => {
+                                let prev = actor.hot.trap_exit;
+                                actor.hot.trap_exit = enabled == RawWord::atom(ATOM_TRUE);
+                                BoundaryOutcome::Returned(RawWord::atom(if prev {
+                                    ATOM_TRUE
+                                } else {
+                                    ATOM_FALSE
+                                }))
+                            }
+                            ("raise_exit", Some(&reason_w)) if host_call => {
+                                *self_term_out =
+                                    Some(DetachedTerm::from_owner(&mut actor.exec.heap, reason_w));
+                                return TurnOutcome::fault(FAULT_EXIT);
+                            }
+                            _ if catch_exceptions => BoundaryOutcome::Caught {
+                                class: RawWord::atom(ATOM_ERROR),
+                                reason: RawWord::atom(ATOM_UNDEF),
+                                stacktrace: RawWord::nil(),
+                            },
+                            _ => {
+                                *self_term_out =
+                                    Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
+                                return TurnOutcome::fault(FAULT_EXIT);
+                            }
+                        };
+                        fib.pending_resume = Some(answer);
+                        TurnOutcome::YIELD
+                    }
+                    FiberStep::Done(val) => {
+                        fib.cancel_sleep_timer(timer_wheel);
+                        TurnOutcome::completed(val)
+                    }
                 }
-                FiberStep::ApplyBeam {
-                    mod_name,
-                    fun_name,
-                    args,
-                    catch_exceptions,
-                } => {
-                    // This pool runs no BEAM code, so it answers the apply
-                    // itself; the fiber takes the answer on its next turn.
-                    let host_call = mod_name == "__dreamvm_host";
-                    let answer = match (fun_name.as_str(), args.first()) {
-                        ("set_trap_exit", Some(&enabled)) if host_call => {
-                            let prev = actor.hot.trap_exit;
-                            actor.hot.trap_exit = enabled == RawWord::atom(ATOM_TRUE);
-                            BoundaryOutcome::Returned(RawWord::atom(if prev {
-                                ATOM_TRUE
-                            } else {
-                                ATOM_FALSE
-                            }))
-                        }
-                        ("raise_exit", Some(&reason_w)) if host_call => {
-                            *self_term_out =
-                                Some(DetachedTerm::from_owner(&mut actor.exec.heap, reason_w));
-                            return TurnOutcome::fault(FAULT_EXIT);
-                        }
-                        _ if catch_exceptions => BoundaryOutcome::Caught {
-                            class: RawWord::atom(ATOM_ERROR),
-                            reason: RawWord::atom(ATOM_UNDEF),
-                            stacktrace: RawWord::nil(),
-                        },
-                        _ => {
-                            *self_term_out =
-                                Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
-                            return TurnOutcome::fault(FAULT_EXIT);
-                        }
-                    };
-                    fib.pending_resume = Some(answer);
-                    TurnOutcome::YIELD
-                }
-                FiberStep::Done(val) => TurnOutcome::completed(val),
             }
         }
         ExecutionHome::RustThread(th) => {
@@ -1482,7 +1603,8 @@ impl NativeActorPool {
                     );
                     shard.timer_wheel.set_origin(boot);
                     while !shutdown_c.load(Ordering::Acquire) {
-                        let now_ms = boot.elapsed().as_millis() as u64;
+                        let now_ms =
+                            u64::try_from(shard.timer_wheel.now().as_millis()).unwrap_or(u64::MAX);
                         shard.advance_timers_to(now_ms);
                         if shard.step_one_turn() {
                             continue;

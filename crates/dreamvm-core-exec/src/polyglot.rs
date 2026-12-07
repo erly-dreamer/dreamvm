@@ -47,7 +47,8 @@ pub(crate) fn drop_contained<T>(origin_slot: u16, value: T) {
     }
 }
 
-fn dispose_panic_payload(payload: Box<dyn core::any::Any + Send>) {
+pub(crate) fn dispose_panic_payload(payload: Box<dyn core::any::Any + Send>) {
+    let _caught = CaughtDispatch::new();
     if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         core::mem::forget(nested);
     }
@@ -228,10 +229,11 @@ fn cleanup_active_native_home_before_exit(
     events: &mut Vec<KernelTurnEvent>,
 ) {
     let act_id = actor.active_activation_id();
-    if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home {
-        fh.cancel_sleep_timer(timer_wheel);
-    } else if let ExecutionHome::RustThread(th) = &actor.exec.home {
-        th.bridge.notify_actor_terminated();
+    match &mut actor.exec.home {
+        ExecutionHome::RustFuture(fh) => fh.cancel_sleep_timer(timer_wheel),
+        ExecutionHome::RustFiber(fib) => fib.cancel_sleep_timer(timer_wheel),
+        ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
+        _ => {}
     }
     if let Some(id) = act_id {
         for (target, monitor_ref) in
@@ -801,106 +803,135 @@ fn drive_home_turn(
             }
         }
         ExecutionHome::RustFiber(fib) => {
-            let act_id = fib.activation_id;
-            let apply_outcome = fib.pending_resume.take();
-            let call_outcome = fib.call_outcome.take();
-            let mut outbound = Vec::new();
-            let mut popped_traces = Vec::new();
-            let step = {
-                let mut fctx = FiberCtx {
-                    self_pid: pid,
-                    activation_id: act_id,
-                    heap: &mut actor.exec.heap,
-                    cold: &mut actor.exec.cold_suspended,
-                    mailbox: &mut actor.exec.mailbox,
-                    msg_head: &mut actor.hot.msg_head,
-                    save_cursor: &mut actor.hot.save_cursor,
-                    popped_traces: &mut popped_traces,
-                    apply_outcome,
-                    call_outcome,
-                    outbound: &mut outbound,
-                    traced_sends,
+            if fib.waiting_sleep && !fib.sleep_fired {
+                TurnOutcome::WAITING_NATIVE
+            } else {
+                if fib.waiting_sleep && fib.sleep_fired {
+                    fib.waiting_sleep = false;
+                    fib.sleep_fired = false;
+                }
+                let act_id = fib.activation_id;
+                let apply_outcome = fib.pending_resume.take();
+                let call_outcome = fib.call_outcome.take();
+                let mut outbound = Vec::new();
+                let mut popped_traces = Vec::new();
+                let step = {
+                    let mut fctx = FiberCtx {
+                        self_pid: pid,
+                        activation_id: act_id,
+                        heap: &mut actor.exec.heap,
+                        cold: &mut actor.exec.cold_suspended,
+                        mailbox: &mut actor.exec.mailbox,
+                        msg_head: &mut actor.hot.msg_head,
+                        save_cursor: &mut actor.hot.save_cursor,
+                        popped_traces: &mut popped_traces,
+                        apply_outcome,
+                        call_outcome,
+                        outbound: &mut outbound,
+                        traced_sends,
+                    };
+                    fib.coro.resume(&mut fctx)
                 };
-                fib.coro.resume(&mut fctx)
-            };
-            record_popped_mailbox_traces(
-                sched_id,
-                pid,
-                actor.hot.home_tag as u8,
-                actor.hot.reds,
-                &mut actor.hot.gates,
-                &mut actor.exec.cold_suspended,
-                &actor.exec.heap,
-                &popped_traces,
-                flight_ring,
-                local_ring,
-                local_seq,
-                now_ns,
-                mirror_flight,
-            );
-            for (target, payload) in outbound {
-                events.push(KernelTurnEvent::Send { target, payload });
-            }
-            match step {
-                FiberStep::Yield => TurnOutcome::YIELD,
-                FiberStep::WaitRecv => {
-                    if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
-                        TurnOutcome::YIELD
-                    } else {
-                        TurnOutcome::WAITING_RECV
-                    }
+                record_popped_mailbox_traces(
+                    sched_id,
+                    pid,
+                    actor.hot.home_tag as u8,
+                    actor.hot.reds,
+                    &mut actor.hot.gates,
+                    &mut actor.exec.cold_suspended,
+                    &actor.exec.heap,
+                    &popped_traces,
+                    flight_ring,
+                    local_ring,
+                    local_seq,
+                    now_ns,
+                    mirror_flight,
+                );
+                for (target, payload) in outbound {
+                    events.push(KernelTurnEvent::Send { target, payload });
                 }
-                FiberStep::WaitNative => {
-                    if fib.call_outcome.is_some() {
-                        TurnOutcome::YIELD
-                    } else {
-                        TurnOutcome::WAITING_NATIVE
+                match step {
+                    FiberStep::Yield => TurnOutcome::YIELD,
+                    FiberStep::WaitRecv => {
+                        if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
+                            TurnOutcome::YIELD
+                        } else {
+                            TurnOutcome::WAITING_RECV
+                        }
                     }
-                }
-                FiberStep::StartCall {
-                    target,
-                    req_payload,
-                    timeout_ms,
-                } => {
-                    let alias_ref = dreamvm_core_actor::pack_alias_ref_id_for_pid(pid, true, false);
-                    let mon_ref = dreamvm_core_actor::alloc_kernel_ref_id();
-                    pending_start_calls.push(PendingStartCall {
-                        act_id,
-                        alias_ref,
-                        mon_ref,
+                    FiberStep::WaitNative => {
+                        if fib.call_outcome.is_some() {
+                            TurnOutcome::YIELD
+                        } else {
+                            TurnOutcome::WAITING_NATIVE
+                        }
+                    }
+                    FiberStep::WaitSleep { delay_ms } => {
+                        fib.cancel_sleep_timer(timer_wheel);
+                        if delay_ms == 0 {
+                            TurnOutcome::YIELD
+                        } else {
+                            let seq = dreamvm_core_actor::alloc_native_sleep_seq();
+                            let tok = timer_wheel.schedule_tagged(
+                                delay_ms,
+                                pid.0,
+                                dreamvm_core_actor::TIMER_KIND_NATIVE_SLEEP,
+                                seq,
+                            );
+                            fib.sleep_timer = tok;
+                            fib.sleep_seq = seq;
+                            fib.waiting_sleep = true;
+                            fib.sleep_fired = false;
+                            TurnOutcome::WAITING_NATIVE
+                        }
+                    }
+                    FiberStep::StartCall {
                         target,
                         req_payload,
                         timeout_ms,
-                        sink: CallWaitSink::Fiber {
-                            activation_id: act_id,
-                        },
-                    });
-                    TurnOutcome::WAITING_NATIVE
-                }
-                FiberStep::ApplyBeam {
-                    mod_name,
-                    fun_name,
-                    args,
-                    catch_exceptions,
-                } => {
-                    apply_req = Some(SamePidApply {
+                    } => {
+                        let alias_ref =
+                            dreamvm_core_actor::pack_alias_ref_id_for_pid(pid, true, false);
+                        let mon_ref = dreamvm_core_actor::alloc_kernel_ref_id();
+                        pending_start_calls.push(PendingStartCall {
+                            act_id,
+                            alias_ref,
+                            mon_ref,
+                            target,
+                            req_payload,
+                            timeout_ms,
+                            sink: CallWaitSink::Fiber {
+                                activation_id: act_id,
+                            },
+                        });
+                        TurnOutcome::WAITING_NATIVE
+                    }
+                    FiberStep::ApplyBeam {
                         mod_name,
                         fun_name,
                         args,
                         catch_exceptions,
-                    });
-                    TurnOutcome::YIELD
-                }
-                FiberStep::Done(val) => {
-                    let slot_outcome = fib
-                        .outcome_slot
-                        .as_ref()
-                        .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
-                    native_done = Some(match slot_outcome {
-                        Some(out) => NativeDone::Outcome(out),
-                        None => NativeDone::Raw(val),
-                    });
-                    TurnOutcome::completed(val)
+                    } => {
+                        apply_req = Some(SamePidApply {
+                            mod_name,
+                            fun_name,
+                            args,
+                            catch_exceptions,
+                        });
+                        TurnOutcome::YIELD
+                    }
+                    FiberStep::Done(val) => {
+                        fib.cancel_sleep_timer(timer_wheel);
+                        let slot_outcome = fib
+                            .outcome_slot
+                            .as_ref()
+                            .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
+                        native_done = Some(match slot_outcome {
+                            Some(out) => NativeDone::Outcome(out),
+                            None => NativeDone::Raw(val),
+                        });
+                        TurnOutcome::completed(val)
+                    }
                 }
             }
         }
@@ -1207,7 +1238,7 @@ fn drive_home_turn(
 fn collect_native_home_young(actor: &mut Actor) {
     if !matches!(
         actor.exec.home,
-        ExecutionHome::RustService(_) | ExecutionHome::RustThread(_)
+        ExecutionHome::RustService(_) | ExecutionHome::RustFiber(_) | ExecutionHome::RustThread(_)
     ) {
         return;
     }
@@ -1753,10 +1784,11 @@ pub fn try_resume_suspended_continuation(
             else {
                 break;
             };
-            if let ExecutionHome::RustFuture(fh) = &mut dropped_native.native {
-                fh.cancel_sleep_timer(timer_wheel);
-            } else if let ExecutionHome::RustThread(th) = &dropped_native.native {
-                th.bridge.notify_actor_terminated();
+            match &mut dropped_native.native {
+                ExecutionHome::RustFuture(fh) => fh.cancel_sleep_timer(timer_wheel),
+                ExecutionHome::RustFiber(fib) => fib.cancel_sleep_timer(timer_wheel),
+                ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
+                _ => {}
             }
             for (target, monitor_ref) in cancel_call_waits_for_activation_in_turn(
                 actor,

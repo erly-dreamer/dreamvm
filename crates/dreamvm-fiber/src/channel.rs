@@ -24,10 +24,11 @@ pub enum FiberDesire {
     },
     /// Non-blocking mailbox poll returning `FiberResume::MaybeMessage`.
     TryRecv,
-    /// Cooperative timer park until `deadline`.
+    /// Cooperative timer park for `delay_ms` milliseconds on the shard's timer wheel
+    /// (`0` yields once without arming a timer).
     Sleep {
-        /// Monotonic deadline at which to resume.
-        deadline: Instant,
+        /// Relative sleep duration in milliseconds (`0` yields once).
+        delay_ms: u64,
     },
     /// Fire-and-forget message send.
     Send {
@@ -130,8 +131,8 @@ impl std::fmt::Debug for FiberDesire {
         match self {
             Self::Recv { deadline } => f.debug_struct("Recv").field("deadline", deadline).finish(),
             Self::TryRecv => f.write_str("TryRecv"),
-            Self::Sleep { deadline } => {
-                f.debug_struct("Sleep").field("deadline", deadline).finish()
+            Self::Sleep { delay_ms } => {
+                f.debug_struct("Sleep").field("delay_ms", delay_ms).finish()
             }
             Self::Send { dest, .. } => f.debug_struct("Send").field("dest", dest).finish(),
             Self::Cast { dest, .. } => f.debug_struct("Cast").field("dest", dest).finish(),

@@ -82,6 +82,7 @@ fn a_removed_tracer_module_leaves_no_flags_behind() {
     let dir = std::env::temp_dir().join(format!("dreamvm_rm_tracer_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut sim = SimCluster::new(1, 42);
+    sim.code_server.set_dev_reload_enabled(true);
     for (name, src) in [("rm_tracer", TRACER_SRC), ("rm_tracer_probe", PROBE_SRC)] {
         let erl = dir.join(format!("{name}.erl"));
         std::fs::write(&erl, src).unwrap();

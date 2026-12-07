@@ -1015,6 +1015,9 @@ where
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+    fn is_reentrant_async(&self) -> bool {
+        true
+    }
     fn invoke(
         &self,
         _caller_pid: RawWord,
@@ -1624,6 +1627,9 @@ impl NativeCallableObj for ScopedProxyCallable {
     }
     fn is_closed(&self) -> bool {
         self.local_closed.load(Ordering::Acquire) || self.gate.is_closed()
+    }
+    fn is_reentrant_async(&self) -> bool {
+        true
     }
     fn invoke(
         &self,

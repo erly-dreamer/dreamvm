@@ -19,7 +19,7 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -410,11 +410,25 @@ impl FlatMapFieldCache {
 pub const MAX_ACTIVATION_DEPTH: usize = 64;
 
 static NEXT_ACTIVATION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_NATIVE_SLEEP_SEQ: AtomicU32 = AtomicU32::new(1);
 
 /// Allocates a non-zero monotonic activation identifier for a native execution frame.
 #[inline]
 pub fn alloc_activation_id() -> u64 {
     NEXT_ACTIVATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Allocates a non-zero monotonic sequence tag (`aux`) for `TIMER_KIND_NATIVE_SLEEP`
+/// wheel entries, skipping `0` on `u32` wraparound so active and parked native sleep
+/// timers cannot collide.
+#[inline]
+pub fn alloc_native_sleep_seq() -> u32 {
+    loop {
+        let seq = NEXT_NATIVE_SLEEP_SEQ.fetch_add(1, Ordering::Relaxed);
+        if seq != 0 {
+            return seq;
+        }
+    }
 }
 
 /// Result delivered back to a suspended Rust activation when its same-pid `.beam` call completes.
@@ -1684,6 +1698,8 @@ pub struct AsyncFutureHome {
     sleeps: Vec<(u64, u64)>,
     /// Dedicated wheel timer token for this activation's sleeps (distinct from `ActorHot::active_timer`).
     pub sleep_timer: crate::TimerToken,
+    /// Monotonic `TIMER_KIND_NATIVE_SLEEP` tag paired with `sleep_timer` (`0` when disarmed).
+    pub sleep_seq: u32,
     /// The deadline `sleep_timer` is currently armed for.
     armed_deadline: Option<u64>,
     /// Optional completion slot when this `AsyncFutureHome` backs a same-pid callback or reentrant BIF.
@@ -1805,6 +1821,7 @@ impl AsyncFutureHome {
             pinned_roots: Vec::new(),
             sleeps: Vec::new(),
             sleep_timer: crate::TimerToken::NONE,
+            sleep_seq: 0,
             armed_deadline: None,
             outcome_slot,
         }
@@ -1868,6 +1885,7 @@ impl AsyncFutureHome {
     /// The activation's dedicated sleep wheel timer fired; the next turn fires due sleeps.
     pub fn notify_timer_fired(&mut self) {
         self.sleep_timer = crate::TimerToken::NONE;
+        self.sleep_seq = 0;
         self.armed_deadline = None;
     }
 
@@ -1876,6 +1894,7 @@ impl AsyncFutureHome {
         if self.sleep_timer.is_some() {
             let _ = wheel.cancel(self.sleep_timer);
             self.sleep_timer = crate::TimerToken::NONE;
+            self.sleep_seq = 0;
             self.armed_deadline = None;
         }
     }
@@ -1910,14 +1929,15 @@ impl AsyncFutureHome {
             if self.sleep_timer.is_some() {
                 let _ = wheel.cancel(self.sleep_timer);
             }
-            self.sleep_timer = earliest.map_or(crate::TimerToken::NONE, |deadline| {
-                wheel.schedule_tagged_at(
-                    deadline,
-                    pid.0,
-                    crate::TIMER_KIND_NATIVE_SLEEP,
-                    self.activation_id as u32,
-                )
-            });
+            if let Some(deadline) = earliest {
+                let seq = alloc_native_sleep_seq();
+                self.sleep_timer =
+                    wheel.schedule_tagged_at(deadline, pid.0, crate::TIMER_KIND_NATIVE_SLEEP, seq);
+                self.sleep_seq = seq;
+            } else {
+                self.sleep_timer = crate::TimerToken::NONE;
+                self.sleep_seq = 0;
+            }
             self.armed_deadline = earliest;
         }
         fired
@@ -2668,8 +2688,13 @@ pub enum FiberStep {
     Yield,
     /// Active `RecvDemand` armed on `Actor::mailbox`.
     WaitRecv,
-    /// Parked waiting on a non-mailbox event (`Sleep`, `CallWait`, or external wake).
+    /// Parked waiting on a non-mailbox event (`CallWait` or external wake).
     WaitNative,
+    /// Parks the fiber on the shard's `LocalTimerWheel` (`TIMER_KIND_NATIVE_SLEEP`) for
+    /// `delay_ms` milliseconds (`0` yields once without arming a timer).
+    WaitSleep {
+        delay_ms: u64,
+    },
     /// Starts a shard-managed OTP `$gen_call` (`CallWaitEntry`) on this fiber's `activation_id`.
     StartCall {
         target: RawWord,
@@ -2777,6 +2802,14 @@ pub struct FiberHome {
     pub pending_resume: Option<BoundaryOutcome>,
     pub call_outcome: Option<CallWaitOutcome>,
     pub outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
+    /// Dedicated wheel timer token for `FiberStep::WaitSleep`.
+    pub sleep_timer: crate::TimerToken,
+    /// Monotonic `TIMER_KIND_NATIVE_SLEEP` tag paired with `sleep_timer` (`0` when disarmed).
+    pub sleep_seq: u32,
+    /// `true` while parked on `FiberStep::WaitSleep` awaiting timer expiration.
+    pub waiting_sleep: bool,
+    /// `true` once the armed `sleep_timer` fired and the fiber may resume.
+    pub sleep_fired: bool,
 }
 
 impl FiberHome {
@@ -2787,6 +2820,10 @@ impl FiberHome {
             pending_resume: None,
             call_outcome: None,
             outcome_slot: None,
+            sleep_timer: crate::TimerToken::NONE,
+            sleep_seq: 0,
+            waiting_sleep: false,
+            sleep_fired: false,
         }
     }
 
@@ -2801,7 +2838,22 @@ impl FiberHome {
             pending_resume: None,
             call_outcome: None,
             outcome_slot,
+            sleep_timer: crate::TimerToken::NONE,
+            sleep_seq: 0,
+            waiting_sleep: false,
+            sleep_fired: false,
         }
+    }
+
+    /// Cancels `sleep_timer` on `wheel` if armed and clears sleep wait state.
+    pub fn cancel_sleep_timer(&mut self, wheel: &mut crate::LocalTimerWheel) {
+        if self.sleep_timer.is_some() {
+            let _ = wheel.cancel(self.sleep_timer);
+            self.sleep_timer = crate::TimerToken::NONE;
+        }
+        self.sleep_seq = 0;
+        self.waiting_sleep = false;
+        self.sleep_fired = false;
     }
 }
 
@@ -3214,11 +3266,28 @@ impl ThreadBridge {
         self.to_thread_cvar.notify_all();
     }
 
-    pub fn push_from_thread(&self, eff: ThreadOutboundEffect) {
-        self.from_thread
+    fn try_push_from_thread(&self, eff: ThreadOutboundEffect) -> bool {
+        if self.actor_killed.load(Ordering::Acquire) {
+            drop(eff);
+            return false;
+        }
+        let mut out = self
+            .from_thread
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(eff);
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.actor_killed.load(Ordering::Acquire) {
+            drop(out);
+            drop(eff);
+            return false;
+        }
+        out.push_back(eff);
+        true
+    }
+
+    /// Queues an outbound effect from the worker thread unless this bridge has already
+    /// been closed (`actor_killed`), in which case `eff` is immediately refused and dropped.
+    pub fn push_from_thread(&self, eff: ThreadOutboundEffect) {
+        let _ = self.try_push_from_thread(eff);
     }
 
     /// Returns `true` if the actor has terminated or the VM shut down this bridge.
@@ -3228,11 +3297,14 @@ impl ThreadBridge {
         self.actor_killed.load(Ordering::Acquire)
     }
 
-    /// Publishes the actor's end to a thread waiting on this bridge. The flag
-    /// is written under the inbox mutex, whose predicates the waiters check
+    /// Publishes the actor's end to a thread waiting on this bridge, fences any later
+    /// `push_from_thread` calls, and drains and drops queued unread outbound effects.
+    ///
+    /// The flag is written under the inbox mutex, whose predicates the waiters check
     /// before entering their condition-variable wait, so a waiter that checked
     /// the old predicate cannot miss the notification between its check and
-    /// its wait.
+    /// its wait. Draining `from_thread` afterwards under its own lock ensures no
+    /// concurrent `push_from_thread` can remain queued after this returns.
     pub fn notify_actor_terminated(&self) {
         let inbox = self
             .to_thread
@@ -3241,6 +3313,14 @@ impl ThreadBridge {
         self.actor_killed.store(true, Ordering::Release);
         drop(inbox);
         self.to_thread_cvar.notify_all();
+        let drained = {
+            let mut out = self
+                .from_thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            core::mem::take(&mut *out)
+        };
+        drop(drained);
     }
 
     pub fn drain_from_thread(&self) -> Vec<ThreadOutboundEffect> {
@@ -3291,21 +3371,21 @@ impl ThreadCtx {
     }
 
     pub fn send(&self, to: SentTo, payload: DetachedTerm) {
-        self.bridge
-            .from_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(ThreadOutboundEffect::Send { to, payload });
-        (self.wake_sched)();
+        if self
+            .bridge
+            .try_push_from_thread(ThreadOutboundEffect::Send { to, payload })
+        {
+            (self.wake_sched)();
+        }
     }
 
     pub fn alias_send(&self, alias_ref: u64, payload: DetachedTerm) {
-        self.bridge
-            .from_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(ThreadOutboundEffect::AliasSend { alias_ref, payload });
-        (self.wake_sched)();
+        if self
+            .bridge
+            .try_push_from_thread(ThreadOutboundEffect::AliasSend { alias_ref, payload })
+        {
+            (self.wake_sched)();
+        }
     }
 
     pub fn send_encoded<T: BeamEncode>(&mut self, target: RawWord, val: &T) {
@@ -3317,12 +3397,12 @@ impl ThreadCtx {
     }
 
     pub fn effect(&self, effect: ProcessEffect) {
-        self.bridge
-            .from_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(ThreadOutboundEffect::Effect(effect));
-        (self.wake_sched)();
+        if self
+            .bridge
+            .try_push_from_thread(ThreadOutboundEffect::Effect(effect))
+        {
+            (self.wake_sched)();
+        }
     }
 
     pub fn link(&self, target: RawWord) {
@@ -3410,11 +3490,12 @@ impl ThreadCtx {
             g.pdict_done = false;
             g.pdict_reply = None;
         }
-        self.bridge
-            .from_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(ThreadOutboundEffect::Pdict { key, value });
+        if !self
+            .bridge
+            .try_push_from_thread(ThreadOutboundEffect::Pdict { key, value })
+        {
+            return None;
+        }
         (self.wake_sched)();
         let mut g = self
             .bridge
@@ -3456,15 +3537,16 @@ impl ThreadCtx {
             }
             g.call_outcome = None;
         }
-        self.bridge
-            .from_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(ThreadOutboundEffect::StartCall {
+        if !self
+            .bridge
+            .try_push_from_thread(ThreadOutboundEffect::StartCall {
                 target,
                 req_payload,
                 timeout_ms,
-            });
+            })
+        {
+            return None;
+        }
         (self.wake_sched)();
         let mut g = self
             .bridge
@@ -3611,16 +3693,17 @@ impl ThreadCtx {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .apply_outcome = None;
-        self.bridge
-            .from_thread
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(ThreadOutboundEffect::ApplyBeam {
+        if !self
+            .bridge
+            .try_push_from_thread(ThreadOutboundEffect::ApplyBeam {
                 mod_name,
                 fun_name,
                 args,
                 catch_exceptions,
-            });
+            })
+        {
+            return None;
+        }
         (self.wake_sched)();
         let mut g = self
             .bridge
@@ -3643,9 +3726,69 @@ impl ThreadCtx {
     }
 }
 
+const START_GATE_PENDING: u8 = 0;
+const START_GATE_GO: u8 = 1;
+const START_GATE_ABORT: u8 = 2;
+
+/// One-shot handoff gate holding a newly spawned OS worker until the scheduler
+/// shard attaches and commits its `ReadyHome` (`Go`), or cancelling it before
+/// user code runs if an uncommitted [`ThreadHomeHandle`] drops (`Abort`).
+#[derive(Clone, Debug)]
+pub struct ThreadStartGate {
+    inner: Arc<(Mutex<u8>, Condvar)>,
+}
+
+impl Default for ThreadStartGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThreadStartGate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(START_GATE_PENDING), Condvar::new())),
+        }
+    }
+
+    /// Releases a waiting worker to start running user code if still pending.
+    pub fn release_go(&self) {
+        let mut state = self.inner.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *state == START_GATE_PENDING {
+            *state = START_GATE_GO;
+            self.inner.1.notify_all();
+        }
+    }
+
+    /// Aborts a waiting worker if `release_go` has not already run.
+    pub fn abort(&self) {
+        let mut state = self.inner.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *state == START_GATE_PENDING {
+            *state = START_GATE_ABORT;
+            self.inner.1.notify_all();
+        }
+    }
+
+    /// Blocks until released (`true` = `Go`) or aborted (`false` = `Abort`).
+    #[must_use]
+    pub fn wait_to_start(&self) -> bool {
+        let mut state = self.inner.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while *state == START_GATE_PENDING {
+            state = self
+                .inner
+                .1
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *state == START_GATE_GO
+    }
+}
+
 pub struct ThreadHomeHandle {
     pub bridge: Arc<ThreadBridge>,
     pub outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
+    pub start_gate: Option<ThreadStartGate>,
 }
 
 impl ThreadHomeHandle {
@@ -3654,6 +3797,7 @@ impl ThreadHomeHandle {
         Self {
             bridge,
             outcome_slot: None,
+            start_gate: None,
         }
     }
 
@@ -3665,12 +3809,16 @@ impl ThreadHomeHandle {
         Self {
             bridge,
             outcome_slot,
+            start_gate: None,
         }
     }
 }
 
 impl Drop for ThreadHomeHandle {
     fn drop(&mut self) {
+        if let Some(gate) = self.start_gate.take() {
+            gate.abort();
+        }
         self.bridge.notify_actor_terminated();
     }
 }

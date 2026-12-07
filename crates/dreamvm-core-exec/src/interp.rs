@@ -1322,48 +1322,61 @@ pub fn run_turn_with_kernel_osr_tracked(
                             )
                         })
                 });
-                let resolved_target = if is_native_bif || sandbox_blocked {
-                    None
-                } else if let Some(cs) = env.code_server {
-                    let mod_ep = cs.module_epoch_of(ext.mod_atom);
-                    let ic = &env.module.export_ics[ext.export_ic_idx as usize];
-                    if let Some(hit) = ic.probe(mod_ep) {
-                        Some(hit)
-                    } else if cs.has_pending_on_load(ext.mod_atom) {
-                        match cs.resolve_export_for_caller(
-                            env.self_pid,
-                            ext.mod_atom,
-                            ext.fun_atom,
-                            ext.arity,
-                        ) {
-                            ExportLookup::Resolved { mod_id, entry_pc } => Some((mod_id, entry_pc)),
-                            ExportLookup::ParkOnLoadPending => {
-                                *env.pc = pc as u32;
-                                *env.reductions_left = 0;
-                                return TurnOutcome {
-                                    kind: dreamvm_core_actor::TurnKind::Trap,
-                                    payload: dreamvm_core_code::pack_on_load_trap_payload(
-                                        ext.mod_atom,
-                                    ),
-                                };
+                let has_parked_dirty = env
+                    .cold_suspended
+                    .as_deref()
+                    .is_some_and(|c| c.parked_dirty_snapshot.is_some());
+                let is_patched_stub = !is_native_bif
+                    && !sandbox_blocked
+                    && !env.module.nif_stub_entries.is_empty()
+                    && env.module.nif_stub_entries.iter().any(|e| {
+                        e.pc as usize == pc && e.fun_atom == ext.fun_atom && e.arity == ext.arity
+                    });
+                let resolved_target =
+                    if is_native_bif || sandbox_blocked || has_parked_dirty || is_patched_stub {
+                        None
+                    } else if let Some(cs) = env.code_server {
+                        let mod_ep = cs.module_epoch_of(ext.mod_atom);
+                        let ic = &env.module.export_ics[ext.export_ic_idx as usize];
+                        if let Some(hit) = ic.probe(mod_ep) {
+                            Some(hit)
+                        } else if cs.has_pending_on_load(ext.mod_atom) {
+                            match cs.resolve_export_for_caller(
+                                env.self_pid,
+                                ext.mod_atom,
+                                ext.fun_atom,
+                                ext.arity,
+                            ) {
+                                ExportLookup::Resolved { mod_id, entry_pc } => {
+                                    Some((mod_id, entry_pc))
+                                }
+                                ExportLookup::ParkOnLoadPending => {
+                                    *env.pc = pc as u32;
+                                    *env.reductions_left = 0;
+                                    return TurnOutcome {
+                                        kind: dreamvm_core_actor::TurnKind::Trap,
+                                        payload: dreamvm_core_code::pack_on_load_trap_payload(
+                                            ext.mod_atom,
+                                        ),
+                                    };
+                                }
+                                ExportLookup::Undef => None,
                             }
-                            ExportLookup::Undef => None,
+                        } else if let Some((target_id, entry_pc)) =
+                            cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
+                        {
+                            ic.populate(mod_ep, target_id, entry_pc);
+                            Some((target_id, entry_pc))
+                        } else {
+                            None
                         }
-                    } else if let Some((target_id, entry_pc)) =
-                        cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
-                    {
-                        ic.populate(mod_ep, target_id, entry_pc);
-                        Some((target_id, entry_pc))
+                    } else if ext.mod_atom == env.module.name_atom {
+                        env.module
+                            .find_export(ext.fun_atom, ext.arity)
+                            .map(|entry_pc| (*env.active_mod_id, entry_pc))
                     } else {
                         None
-                    }
-                } else if ext.mod_atom == env.module.name_atom {
-                    env.module
-                        .find_export(ext.fun_atom, ext.arity)
-                        .map(|entry_pc| (*env.active_mod_id, entry_pc))
-                } else {
-                    None
-                };
+                    };
 
                 if let Some((target_mod_id, entry_pc)) = resolved_target {
                     if !is_tail {

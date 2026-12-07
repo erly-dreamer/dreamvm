@@ -283,6 +283,7 @@ fn custom_module_tracer_readback_across_on_load_new_processes_and_new_ports() {
         Arc::new(dreamvm_core_code::CodeServer::new()),
         Arc::clone(&atoms),
     );
+    sim.code_server.set_dev_reload_enabled(true);
     let tracer_mod = load_beam_module(&tracer_bytes, &atoms).unwrap();
     sim.load_beam_module(tracer_mod, 4000, 400_000).unwrap();
     let module = load_beam_module(&bytes, &atoms).unwrap();

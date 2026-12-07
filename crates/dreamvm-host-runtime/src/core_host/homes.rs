@@ -3789,9 +3789,7 @@ enum StackfulWaitState {
     WaitingRecv {
         deadline: Option<Instant>,
     },
-    Sleeping {
-        deadline: Instant,
-    },
+    Sleeping,
     WaitingCallOutcome,
     WaitingApplyBeam {
         module: String,
@@ -4379,31 +4377,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         return FiberStep::WaitRecv;
                     }
                 }
-                StackfulWaitState::Sleeping { deadline } => {
-                    if Instant::now() >= deadline {
-                        self.inner
-                            .wake_queue
-                            .cancel(raw_ctx.self_pid, raw_ctx.activation_id);
-                        FiberResume::Slept
-                    } else {
-                        if self
-                            .inner
-                            .wake_queue
-                            .schedule(
-                                deadline,
-                                raw_ctx.self_pid,
-                                raw_ctx.activation_id,
-                                &self.inner.dir,
-                            )
-                            .is_err()
-                        {
-                            let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
-                            return self.emit_raise_exit_step(raw_ctx.heap, reason);
-                        }
-                        self.wait_state = StackfulWaitState::Sleeping { deadline };
-                        return FiberStep::WaitNative;
-                    }
-                }
+                StackfulWaitState::Sleeping => FiberResume::Slept,
                 StackfulWaitState::WaitingCallOutcome => match raw_ctx.call_outcome.take() {
                     Some(dreamvm_core_actor::CallWaitOutcome::Reply(reply_det)) => {
                         match detached_term_to_slab(&reply_det) {
@@ -4690,28 +4664,10 @@ impl FiberCoroutine for StackfulFiberDriver {
                             return FiberStep::WaitRecv;
                         }
                     }
-                    FiberDesire::Sleep { deadline } => {
+                    FiberDesire::Sleep { delay_ms } => {
                         self.notify_init_ready();
-                        if Instant::now() >= deadline {
-                            next_resume = FiberResume::Slept;
-                        } else {
-                            if self
-                                .inner
-                                .wake_queue
-                                .schedule(
-                                    deadline,
-                                    raw_ctx.self_pid,
-                                    raw_ctx.activation_id,
-                                    &self.inner.dir,
-                                )
-                                .is_err()
-                            {
-                                let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
-                                return self.emit_raise_exit_step(raw_ctx.heap, reason);
-                            }
-                            self.wait_state = StackfulWaitState::Sleeping { deadline };
-                            return FiberStep::WaitNative;
-                        }
+                        self.wait_state = StackfulWaitState::Sleeping;
+                        return FiberStep::WaitSleep { delay_ms };
                     }
                     FiberDesire::Send { dest, payload } => {
                         let encode = || slab_to_detached_term(&payload).ok_or(SendError::VmStopped);

@@ -1081,6 +1081,13 @@ pub trait NativeCallableObj: Send + Sync + 'static {
     fn close(&self);
     /// Whether this callable has been closed.
     fn is_closed(&self) -> bool;
+    /// Whether invoking this callable can park the caller on a same-pid async
+    /// activation (`NativeCallableResult::ParkAsync`). Checked before `invoke`
+    /// so sandbox policies with `allow_reentrant_bifs == false` reject the call
+    /// before decoding arguments.
+    fn is_reentrant_async(&self) -> bool {
+        false
+    }
     /// Invokes the native callable with `args` (`args.len() == self.arity() as usize`).
     fn invoke(
         &self,

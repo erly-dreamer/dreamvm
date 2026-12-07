@@ -35,6 +35,17 @@ pub(crate) enum Family {
 }
 
 impl Family {
+    const ALL: [Self; 8] = [
+        Self::Send,
+        Self::Receive,
+        Self::Call,
+        Self::RunningProcs,
+        Self::RunningPorts,
+        Self::GarbageCollection,
+        Self::Procs,
+        Self::Ports,
+    ];
+
     fn name(self) -> &'static str {
         match self {
             Self::Send => "send",
@@ -73,36 +84,87 @@ pub(crate) enum Verdict {
     Remove,
 }
 
-/// The NIF `module:name/arity`, when one is loaded.
-fn nif_slot(atoms: &AtomTable, module: u32, name: &str, arity: u8) -> Option<usize> {
+/// The NIF `module:name/arity`, when one is loaded in this VM's scope.
+fn nif_slot(
+    atoms: &AtomTable,
+    include_dev: bool,
+    module: u32,
+    name: &str,
+    arity: u8,
+) -> Option<usize> {
     atoms
         .with_str(module, |m| {
-            CoreBifRegistry::resolve_nif_stub_by_names(m, name, arity)
+            CoreBifRegistry::resolve_nif_stub_by_names_checked(m, name, arity, include_dev)
         })
         .flatten()
 }
 
-/// Whether `module` is a tracer module: it has the NIFs `enabled/3` and
-/// `trace/5` (`lookup_tracer_nif`, erl_trace.c).
-pub(crate) fn is_tracer_module(atoms: &AtomTable, module: u32) -> bool {
-    nif_slot(atoms, module, "enabled", 3).is_some() && nif_slot(atoms, module, "trace", 5).is_some()
+/// Returns `true` when `slot` currently resolves to a live, non-reentrant row.
+#[inline]
+fn slot_is_non_reentrant(slot: usize, include_dev: bool) -> bool {
+    CoreBifRegistry::snapshot_slot(slot, include_dev).is_some_and(|snap| snap.reentrant.is_none())
+}
+
+/// Whether `module` is a tracer module: it has synchronous, non-reentrant NIFs
+/// `enabled/3` and `trace/5` and no reentrant family override (`lookup_tracer_nif`,
+/// erl_trace.c).
+pub(crate) fn is_tracer_module(atoms: &AtomTable, include_dev: bool, module: u32) -> bool {
+    let has_required = nif_slot(atoms, include_dev, module, "enabled", 3)
+        .is_some_and(|slot| slot_is_non_reentrant(slot, include_dev))
+        && nif_slot(atoms, include_dev, module, "trace", 5)
+            .is_some_and(|slot| slot_is_non_reentrant(slot, include_dev));
+    if !has_required {
+        return false;
+    }
+    for fam in Family::ALL {
+        let fam_name = fam.name();
+        if let Some(slot) = nif_slot(
+            atoms,
+            include_dev,
+            module,
+            &format!("enabled_{fam_name}"),
+            3,
+        ) && !slot_is_non_reentrant(slot, include_dev)
+        {
+            return false;
+        }
+        if let Some(slot) = nif_slot(atoms, include_dev, module, &format!("trace_{fam_name}"), 5)
+            && !slot_is_non_reentrant(slot, include_dev)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// The callback of `kind` (`enabled` or `trace`) for `family`, falling back to
-/// the generic one when the module has no family callback.
+/// the generic one when the module has no family callback. Returns `None` if a
+/// matching callback was reloaded as reentrant (never silently bypassing a
+/// reentrant family override).
 fn callback(
     atoms: &AtomTable,
+    include_dev: bool,
     module: u32,
     kind: &str,
     family: Family,
     arity: u8,
 ) -> Option<usize> {
-    nif_slot(atoms, module, &format!("{kind}_{}", family.name()), arity)
-        .or_else(|| nif_slot(atoms, module, kind, arity))
+    if let Some(slot) = nif_slot(
+        atoms,
+        include_dev,
+        module,
+        &format!("{kind}_{}", family.name()),
+        arity,
+    ) {
+        return slot_is_non_reentrant(slot, include_dev).then_some(slot);
+    }
+    nif_slot(atoms, include_dev, module, kind, arity)
+        .filter(|&slot| slot_is_non_reentrant(slot, include_dev))
 }
 
 /// Runs the NIF at `slot` on a scratch heap with the arguments `args` puts
-/// there, for `tracee` (`erts_nif_call_function`). `None` when it fails.
+/// there, for `tracee` (`erts_nif_call_function`). `None` when it fails or when
+/// the resolved generation is reentrant.
 fn call(
     cs: &CodeServer,
     atoms: &AtomTable,
@@ -110,14 +172,20 @@ fn call(
     slot: usize,
     args: impl FnOnce(&mut RegionOwner) -> Vec<RawWord>,
 ) -> Option<RawWord> {
+    let include_dev = cs.is_dev_reload_enabled();
+    let snap = CoreBifRegistry::snapshot_slot(slot, include_dev)?;
+    if snap.reentrant.is_some() {
+        return None;
+    }
     let mut scratch = RegionOwner::with_capacity(256, 0);
     let argv = args(&mut scratch);
-    let outcome = crate::beam_ops::try_eval_jit_core_bif_fast(
+    let outcome = crate::beam_ops::try_eval_core_bif_snapshot_fast(
         &mut scratch,
         tracee,
         atoms,
         Some(cs),
         slot,
+        &snap,
         &argv,
     );
     // A tracer module's sends are not the tracee's signals; they leave at once.
@@ -148,15 +216,17 @@ pub(crate) fn enabled(
     tracee: RawWord,
 ) -> Verdict {
     let status = tag == "trace_status";
-    let answer = callback(atoms, tracer.module, "enabled", family, 3).and_then(|slot| {
-        call(cs, atoms, tracee, slot, |heap| {
-            vec![
-                RawWord::atom(atoms.intern(tag)),
-                tracer.state.materialize_into(heap),
-                tracee,
-            ]
-        })
-    });
+    let include_dev = cs.is_dev_reload_enabled();
+    let answer =
+        callback(atoms, include_dev, tracer.module, "enabled", family, 3).and_then(|slot| {
+            call(cs, atoms, tracee, slot, |heap| {
+                vec![
+                    RawWord::atom(atoms.intern(tag)),
+                    tracer.state.materialize_into(heap),
+                    tracee,
+                ]
+            })
+        });
     let name = answer
         .and_then(|w| w.as_atom())
         .and_then(|a| atoms.resolve(a));
@@ -190,7 +260,8 @@ pub(crate) fn in_use(
         return false;
     };
     // `erts_is_tracer_enabled` asks the generic `enabled/3`.
-    let answer = nif_slot(atoms, entry.module, "enabled", 3).and_then(|slot| {
+    let include_dev = cs.is_dev_reload_enabled();
+    let answer = nif_slot(atoms, include_dev, entry.module, "enabled", 3).and_then(|slot| {
         call(cs, atoms, tracee, slot, |heap| {
             vec![
                 RawWord::atom(atoms.intern("trace_status")),
@@ -334,7 +405,8 @@ pub(crate) fn deliver(
             RawWord::atom(atoms.intern(timestamp_kind(&scratch, ts))),
         ));
     }
-    let Some(slot) = callback(atoms, tracer.module, "trace", family, 5) else {
+    let include_dev = cs.is_dev_reload_enabled();
+    let Some(slot) = callback(atoms, include_dev, tracer.module, "trace", family, 5) else {
         return;
     };
     let pairs: Vec<(RawWord, RawWord)> = options

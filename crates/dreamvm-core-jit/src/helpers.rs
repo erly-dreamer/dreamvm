@@ -1138,6 +1138,7 @@ pub extern "C" fn rt_call_ext(
     {
         let raw_ic = bic.raw_state();
         if raw_ic < dreamvm_core_exec::beam_ops::BIF_SLOT_ERL_SPECIAL_MIN
+            && !dreamvm_core_exec::beam_ops::bif_slot_parks_caller(raw_ic as usize)
             && let Some(atoms) = ctx.rust_env.atoms
             && ctx.rust_env.code_server.is_none_or(|cs| {
                 cs.is_bif_slot_allowed(raw_ic as usize)
@@ -1146,7 +1147,7 @@ pub extern "C" fn rt_call_ext(
         {
             ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
             let arity_u = ext.arity as usize;
-            let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_fast(
+            let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_non_parking(
                 &mut ctx.rust_env.exec.heap,
                 actor.pid,
                 atoms,
@@ -1315,7 +1316,21 @@ pub extern "C" fn rt_call_ext(
                     })
             });
 
-            let resolved_target = if is_native_bif || sandbox_blocked {
+            let has_parked_dirty = env
+                .cold_suspended
+                .as_deref()
+                .is_some_and(|c| c.parked_dirty_snapshot.is_some());
+            let is_patched_stub = !is_native_bif
+                && !sandbox_blocked
+                && !env.module.nif_stub_entries.is_empty()
+                && env.module.nif_stub_entries.iter().any(|e| {
+                    e.pc as usize == pc && e.fun_atom == ext.fun_atom && e.arity == ext.arity
+                });
+            let resolved_target = if is_native_bif
+                || sandbox_blocked
+                || has_parked_dirty
+                || is_patched_stub
+            {
                 None
             } else if let Some(cs) = env.code_server {
                 let mod_ep = cs.module_epoch_of(ext.mod_atom);
@@ -1560,6 +1575,7 @@ pub extern "C" fn rt_call_bif_site(
     {
         let raw_ic = bic.raw_state();
         if raw_ic < dreamvm_core_exec::beam_ops::BIF_SLOT_ERL_SPECIAL_MIN
+            && !dreamvm_core_exec::beam_ops::bif_slot_parks_caller(raw_ic as usize)
             && let Some(atoms) = ctx.rust_env.atoms
             && ctx.rust_env.code_server.is_none_or(|cs| {
                 cs.is_bif_slot_allowed(raw_ic as usize)
@@ -1573,7 +1589,7 @@ pub extern "C" fn rt_call_bif_site(
             }
             let heap_start = actor.young_top as usize;
             ctx.rust_env.exec.heap.young_top = heap_start;
-            let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_fast(
+            let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_non_parking(
                 &mut ctx.rust_env.exec.heap,
                 actor.pid,
                 atoms,

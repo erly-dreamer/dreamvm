@@ -430,6 +430,7 @@ run() ->
     let probe_beam = compile_erl(&dir, "sched_flag_probe", probe_src);
 
     let mut sim = SimCluster::new(1, 23);
+    sim.code_server.set_dev_reload_enabled(true);
     load_into(&mut sim, &tracer_beam);
     load_into(&mut sim, &probe_beam);
 
