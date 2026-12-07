@@ -221,7 +221,7 @@ pub(crate) fn materialize_repo(
         ))
     };
 
-    git(&["init", "-q"])?;
+    git(&["init", "-q", object_format_arg(commit)])?;
     git(&["remote", "add", "origin", repo])?;
     git(&[
         "fetch",
@@ -250,6 +250,19 @@ pub(crate) fn materialize_repo(
     std::fs::write(&stamp, &want_stamp)
         .map_err(|error| format!("writing {}: {error}", stamp.display()))?;
     Ok(dir)
+}
+
+/// The `git init` object-format flag matching a validated commit id.
+///
+/// A SHA-256 id can only be fetched into a SHA-256 repository, and plain
+/// `git init` creates a SHA-1 one unless the user's Git config says
+/// otherwise, so the format follows the id's width.
+fn object_format_arg(commit: &str) -> &'static str {
+    if commit.len() == 64 {
+        "--object-format=sha256"
+    } else {
+        "--object-format=sha1"
+    }
 }
 
 /// Where a corpus is cached.
@@ -311,6 +324,27 @@ commit = \"aaaa\"
         assert!(dir_a.ends_with(format!("otp-{a}")));
         // A SHA-256 object id is accepted too.
         assert!(cache_dir_for(root, "otp", &"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn the_repository_object_format_follows_the_commit_id_width() {
+        assert_eq!(object_format_arg(&"a".repeat(40)), "--object-format=sha1");
+        assert_eq!(object_format_arg(&"a".repeat(64)), "--object-format=sha256");
+        for (commit, format) in [("a".repeat(40), "sha1"), ("a".repeat(64), "sha256")] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let status = Command::new("git")
+                .args(["init", "-q", object_format_arg(&commit)])
+                .current_dir(dir.path())
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git init for a {format} id");
+            let reported = Command::new("git")
+                .args(["rev-parse", "--show-object-format"])
+                .current_dir(dir.path())
+                .output()
+                .expect("git runs");
+            assert_eq!(String::from_utf8_lossy(&reported.stdout).trim(), format);
+        }
     }
 
     #[test]
