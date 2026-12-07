@@ -164,6 +164,91 @@ const VERB_MANIFEST: &[VerbDescriptor] = &[
     },
 ];
 
+/// Most distinct reads one session remembers; the oldest is evicted first.
+const MAX_READ_HISTORY: usize = 128;
+/// Longest remembered read description; longer ones are cut at a character boundary.
+const MAX_READ_ENTRY_BYTES: usize = 160;
+/// Serialized-size cap of the session summary card (tool and resource).
+const SESSION_SUMMARY_MAX_BYTES: usize = 2048;
+/// Serialized-size cap of a `summary`-tier snapshot projection (tool and resource).
+const SNAPSHOT_SUMMARY_MAX_BYTES: usize = 4096;
+
+/// Bounded record of which evidence the session has read, kept in first-read order so a
+/// compacted client sees what it read most recently. Every verb records through
+/// [`ReadHistory::record`], the one place that enforces the bounds.
+#[derive(Default)]
+struct ReadHistory(Vec<String>);
+
+impl ReadHistory {
+    /// Records one read. A repeat moves to the newest position; at capacity the oldest entry is
+    /// evicted.
+    fn record(&mut self, entry: String) {
+        let entry = entry[..entry.floor_char_boundary(MAX_READ_ENTRY_BYTES)].to_owned();
+        self.0.retain(|seen| *seen != entry);
+        if self.0.len() >= MAX_READ_HISTORY {
+            self.0.remove(0);
+        }
+        self.0.push(entry);
+    }
+
+    /// The `n` most recent entries, oldest first.
+    fn newest(&self, n: usize) -> impl Iterator<Item = &str> {
+        self.0[self.0.len().saturating_sub(n)..]
+            .iter()
+            .map(String::as_str)
+    }
+}
+
+fn json_len(value: &Value) -> usize {
+    serde_json::to_string(value).map_or(usize::MAX, |encoded| encoded.len())
+}
+
+/// [`query_crashdump_value`] with the `summary` tier held to [`SNAPSHOT_SUMMARY_MAX_BYTES`] of
+/// serialized JSON: the item limit shrinks until the projection fits, and a card that still does
+/// not fit is reduced to its identity and counts with an explicit truncation marker.
+fn query_snapshot(
+    dump: &CrashDump,
+    tier: SnapshotTier,
+    sections: &[String],
+    max_items: Option<usize>,
+) -> Value {
+    if tier != SnapshotTier::Summary {
+        return query_crashdump_value(dump, tier, sections, max_items);
+    }
+    let start = max_items.unwrap_or(10);
+    let mut limits: Vec<usize> = [start, 5, 3, 1, 0]
+        .into_iter()
+        .filter(|&limit| limit <= start)
+        .collect();
+    limits.dedup();
+    let mut size = 0;
+    for limit in limits {
+        let card = query_crashdump_value(dump, tier, sections, Some(limit));
+        size = json_len(&card);
+        if size <= SNAPSHOT_SUMMARY_MAX_BYTES {
+            return card;
+        }
+    }
+    let card = query_crashdump_value(dump, tier, sections, Some(0));
+    let mut minimal = serde_json::Map::new();
+    for key in ["magic", "version", "tier", "counts"] {
+        if let Some(value) = card.get(key) {
+            minimal.insert(key.to_owned(), value.clone());
+        }
+    }
+    minimal.insert("tier".to_owned(), json!("summary"));
+    minimal.insert(
+        "truncated".to_owned(),
+        json!({
+            "reason": "summary_max_bytes",
+            "limit_bytes": SNAPSHOT_SUMMARY_MAX_BYTES,
+            "omitted_bytes": size.saturating_sub(SNAPSHOT_SUMMARY_MAX_BYTES),
+            "next_verbs": ["dreamvm_snapshot_query(tier: 'section', sections: [...])"],
+        }),
+    );
+    Value::Object(minimal)
+}
+
 /// Stateful session backing `dreamvm mcp`.
 pub(crate) struct McpSession {
     session_id: String,
@@ -173,7 +258,7 @@ pub(crate) struct McpSession {
     dump_path: Option<PathBuf>,
     dump: Option<CrashDump>,
     beam_paths: Vec<PathBuf>,
-    sections_already_read: BTreeSet<String>,
+    sections_already_read: ReadHistory,
     pinned_findings: Vec<String>,
     planned_shadow_targets: BTreeSet<String>,
 }
@@ -205,14 +290,10 @@ impl McpSession {
             dump_path,
             dump,
             beam_paths: args.beam_paths.clone(),
-            sections_already_read: BTreeSet::new(),
+            sections_already_read: ReadHistory::default(),
             pinned_findings: Vec::new(),
             planned_shadow_targets: BTreeSet::new(),
         })
-    }
-
-    fn build_session_summary(&self) -> Value {
-        self.build_session_summary_capped(24, 8)
     }
 
     fn build_session_summary_capped(&self, max_read: usize, max_findings: usize) -> Value {
@@ -227,8 +308,7 @@ impl McpSession {
         let cid = &self.client_id[..self.client_id.floor_char_boundary(64)];
         let read_vec: Vec<&str> = self
             .sections_already_read
-            .iter()
-            .take(max_read)
+            .newest(max_read)
             .map(|s| &s[..s.floor_char_boundary(80)])
             .collect();
         let findings: Vec<&str> = self
@@ -257,22 +337,23 @@ impl McpSession {
         })
     }
 
-    fn build_session_summary_bounded_json(&self) -> String {
+    /// The session card shared by the `dreamvm_session_summary` tool and the
+    /// `dreamvm://session/summary` resource: the fullest projection whose JSON fits 2 KiB.
+    fn build_session_summary_bounded(&self) -> Value {
         for &(max_read, max_findings) in &[(24, 8), (12, 5), (8, 3), (4, 1), (0, 0)] {
             let val = self.build_session_summary_capped(max_read, max_findings);
-            let encoded = serde_json::to_string(&val).unwrap_or_default();
-            if encoded.len() <= 2048 {
-                return encoded;
+            if json_len(&val) <= SESSION_SUMMARY_MAX_BYTES {
+                return val;
             }
         }
-        String::from("{\"uri\":\"dreamvm://session/summary\"}")
+        json!({ "uri": "dreamvm://session/summary" })
     }
 
     fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, Value> {
         match name {
             "dreamvm_verb_manifest" => {
                 self.sections_already_read
-                    .insert(String::from("verb_manifest"));
+                    .record(String::from("verb_manifest"));
                 Ok(json!({
                     "verbs": VERB_MANIFEST,
                     "mode": if self.allow_mutating { "mutating" } else { "read_only" },
@@ -283,7 +364,7 @@ impl McpSession {
                     ]
                 }))
             }
-            "dreamvm_session_summary" => Ok(self.build_session_summary()),
+            "dreamvm_session_summary" => Ok(self.build_session_summary_bounded()),
             "dreamvm_incident_info" => {
                 let Some(ref dump) = self.dump else {
                     return Err(json!({
@@ -307,7 +388,7 @@ impl McpSession {
                     }));
                 };
                 self.sections_already_read
-                    .insert(format!("incident:{inc_id}:{section}"));
+                    .record(format!("incident:{inc_id}:{section}"));
                 let body = match section {
                     "summary" => json!({
                         "incident_id": inc.incident_id,
@@ -372,11 +453,21 @@ impl McpSession {
                 let Some(ref dump) = self.dump else {
                     return Err(json!({ "error": "no_snapshot_loaded" }));
                 };
-                let tier_s = args
-                    .get("tier")
-                    .and_then(Value::as_str)
-                    .unwrap_or("summary");
-                let tier = SnapshotTier::parse(tier_s).unwrap_or(SnapshotTier::Summary);
+                let tier = match args.get("tier") {
+                    None => SnapshotTier::Summary,
+                    Some(requested) => requested
+                        .as_str()
+                        .and_then(SnapshotTier::parse)
+                        .ok_or_else(|| {
+                            json!({
+                                "error": "invalid_argument",
+                                "argument": "tier",
+                                "reason": format!(
+                                    "tier must be one of the strings: summary, section, full; got {requested}"
+                                ),
+                            })
+                        })?,
+                };
                 let sections: Vec<String> = args
                     .get("sections")
                     .and_then(Value::as_array)
@@ -391,9 +482,13 @@ impl McpSession {
                     .get("max_items")
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
-                self.sections_already_read
-                    .insert(format!("snapshot:{tier_s}:{}", sections.join(",")));
-                Ok(query_crashdump_value(dump, tier, &sections, max_items))
+                let result = query_snapshot(dump, tier, &sections, max_items);
+                self.sections_already_read.record(format!(
+                    "snapshot:{}:{}",
+                    tier.as_str(),
+                    sections.join(",")
+                ));
+                Ok(result)
             }
             "dreamvm_sim_check" => {
                 let mod_name = args
@@ -434,7 +529,7 @@ impl McpSession {
                 let res =
                     run_counterfactual_sim(mod_name, fun_name, &int_args, seed, &extra_paths)?;
                 self.sections_already_read
-                    .insert(format!("sim_check:{mod_name}:{fun_name}:seed={seed}"));
+                    .record(format!("sim_check:{mod_name}:{fun_name}:seed={seed}"));
                 Ok(res)
             }
             "dreamvm_incident_annotate" => {
@@ -527,10 +622,8 @@ impl McpSession {
                 }
                 self.pinned_findings
                     .push(format!("incident #{inc_id}: {summary}"));
-                if self.sections_already_read.len() < 128 {
-                    self.sections_already_read
-                        .insert(format!("annotated:{inc_id}"));
-                }
+                self.sections_already_read
+                    .record(format!("annotated:{inc_id}"));
                 Ok(json!({
                     "status": "annotated",
                     "incident_id": inc_id,
@@ -736,23 +829,55 @@ impl McpSession {
                 }
             })),
             "resources/read" => {
-                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                    return Some(rpc_error(
+                        id_val,
+                        -32602,
+                        "invalid params: resources/read needs a string \"uri\"",
+                        Value::Null,
+                    ));
+                };
                 let text = match uri {
-                    "dreamvm://session/summary" => self.build_session_summary_bounded_json(),
-                    "dreamvm://snapshot/summary" => {
-                        let body = match self.dump {
-                            Some(ref d) => {
-                                query_crashdump_value(d, SnapshotTier::Summary, &[], None)
-                            }
-                            None => json!({ "error": "no_snapshot_loaded" }),
-                        };
-                        serde_json::to_string(&body).unwrap_or_default()
+                    "dreamvm://session/summary" => {
+                        serde_json::to_string(&self.build_session_summary_bounded())
                     }
-                    _ => serde_json::to_string(&json!({
-                        "error": "unknown_resource_uri",
-                        "uri": uri
-                    }))
-                    .unwrap_or_default(),
+                    "dreamvm://snapshot/summary" => match self.dump {
+                        Some(ref d) => serde_json::to_string(&query_snapshot(
+                            d,
+                            SnapshotTier::Summary,
+                            &[],
+                            None,
+                        )),
+                        None => {
+                            return Some(rpc_error(
+                                id_val,
+                                MCP_RESOURCE_NOT_FOUND,
+                                "no snapshot is loaded; start the server with --dump FILE",
+                                json!({ "uri": uri, "error": "no_snapshot_loaded" }),
+                            ));
+                        }
+                    },
+                    _ => {
+                        return Some(rpc_error(
+                            id_val,
+                            MCP_RESOURCE_NOT_FOUND,
+                            &format!(
+                                "unknown resource uri {uri}; resources/list names the available resources"
+                            ),
+                            json!({ "uri": uri, "error": "unknown_resource_uri" }),
+                        ));
+                    }
+                };
+                let text = match text {
+                    Ok(text) => text,
+                    Err(e) => {
+                        return Some(rpc_error(
+                            id_val,
+                            -32603,
+                            &format!("cannot encode resource {uri}: {e}"),
+                            Value::Null,
+                        ));
+                    }
                 };
                 Some(json!({
                     "jsonrpc": "2.0",
@@ -776,6 +901,17 @@ impl McpSession {
             })),
         }
     }
+}
+
+/// MCP's "resource not found" JSON-RPC error code.
+const MCP_RESOURCE_NOT_FOUND: i64 = -32002;
+
+fn rpc_error(id: Value, code: i64, message: &str, data: Value) -> Value {
+    let mut error = json!({ "code": code, "message": message });
+    if !data.is_null() {
+        error["data"] = data;
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": error })
 }
 
 fn run_counterfactual_sim(
@@ -1167,7 +1303,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err["error"], "invalid_scope");
         s.call_tool("dreamvm_debug_arm_shadow", &json!({})).unwrap();
-        assert_eq!(s.build_session_summary()["planned_shadow_count"], 1);
+        assert_eq!(s.build_session_summary_bounded()["planned_shadow_count"], 1);
     }
 
     #[test]
@@ -1277,5 +1413,174 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r["error"]["code"], -32600);
+    }
+
+    fn snapshot_text(s: &mut McpSession, args: Value) -> Result<Value, Value> {
+        s.call_tool("dreamvm_snapshot_query", &args)
+    }
+
+    #[test]
+    fn unknown_snapshot_tier_is_rejected_and_never_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), false);
+        for bad in [json!("sumary"), json!(5), json!(null)] {
+            let err = snapshot_text(&mut s, json!({ "tier": bad })).unwrap_err();
+            assert_eq!(err["error"], "invalid_argument");
+            assert_eq!(err["argument"], "tier");
+            assert!(
+                err["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("summary, section, full")
+            );
+        }
+        assert_eq!(s.sections_already_read.newest(10).count(), 0);
+        snapshot_text(
+            &mut s,
+            json!({ "tier": "section", "sections": ["modules"] }),
+        )
+        .unwrap();
+        assert_eq!(
+            s.sections_already_read.newest(10).collect::<Vec<_>>(),
+            ["snapshot:section:modules"]
+        );
+    }
+
+    #[test]
+    fn snapshot_summary_is_held_to_its_byte_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), false);
+        // Six incidents of ~0.9 KB each: five cards overflow 4 KiB, three fit.
+        let dump = s.dump.as_mut().unwrap();
+        dump.incidents.clear();
+        for id in 1..=6 {
+            let mut inc = incident(id);
+            inc.recent_senders = (0..30).map(|n| format!("<0.{n}.0>-{id:0>20}")).collect();
+            dump.incidents.push(inc);
+        }
+        let card = snapshot_text(&mut s, json!({})).unwrap();
+        assert!(
+            json_len(&card) <= SNAPSHOT_SUMMARY_MAX_BYTES,
+            "{}",
+            json_len(&card)
+        );
+        assert_eq!(card["incidents"].as_array().unwrap().len(), 3);
+        assert_eq!(card["counts"]["incidents"], 6);
+
+        // Unbounded identity text cannot fit at any item limit: only counts and a marker remain.
+        s.dump.as_mut().unwrap().slogan = "x".repeat(10_000);
+        let card = snapshot_text(&mut s, json!({ "tier": "summary" })).unwrap();
+        assert!(json_len(&card) <= SNAPSHOT_SUMMARY_MAX_BYTES);
+        assert_eq!(card["truncated"]["reason"], "summary_max_bytes");
+        assert_eq!(card["counts"]["incidents"], 6);
+        assert!(card.get("slogan").is_none());
+        // The resource route returns the same bounded projection.
+        let resource = s
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                "params": { "uri": "dreamvm://snapshot/summary" }
+            }))
+            .unwrap();
+        let text = resource["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= SNAPSHOT_SUMMARY_MAX_BYTES);
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), card);
+    }
+
+    #[test]
+    fn read_history_is_bounded_where_it_is_recorded() {
+        let mut history = ReadHistory::default();
+        for n in 0..(MAX_READ_HISTORY + 20) {
+            history.record(format!("entry-{n}-{}", "é".repeat(400)));
+        }
+        assert_eq!(history.newest(usize::MAX).count(), MAX_READ_HISTORY);
+        assert!(
+            history
+                .newest(usize::MAX)
+                .all(|e| e.len() <= MAX_READ_ENTRY_BYTES)
+        );
+        assert!(
+            history
+                .newest(usize::MAX)
+                .next()
+                .unwrap()
+                .starts_with("entry-20-")
+        );
+        // A repeat moves to the newest slot instead of growing the history.
+        history.record("entry-21-é".to_owned() + &"é".repeat(400));
+        assert_eq!(history.newest(usize::MAX).count(), MAX_READ_HISTORY);
+        assert!(history.newest(1).next().unwrap().starts_with("entry-21-"));
+    }
+
+    #[test]
+    fn every_verb_records_through_the_bounded_history_and_summary_stays_in_2kib() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), false);
+        for n in 0..300 {
+            let sections = json!([format!("{n}-{}", "s".repeat(300))]);
+            snapshot_text(&mut s, json!({ "tier": "section", "sections": sections })).unwrap();
+        }
+        assert_eq!(
+            s.sections_already_read.newest(usize::MAX).count(),
+            MAX_READ_HISTORY
+        );
+        let by_tool = s.call_tool("dreamvm_session_summary", &json!({})).unwrap();
+        assert!(
+            json_len(&by_tool) <= SESSION_SUMMARY_MAX_BYTES,
+            "{}",
+            json_len(&by_tool)
+        );
+        let resource = s
+            .handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                "params": { "uri": "dreamvm://session/summary" }
+            }))
+            .unwrap();
+        let text = resource["result"]["contents"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), by_tool);
+        // The card keeps the most recently read entries.
+        let shown = by_tool["sections_already_read"].as_array().unwrap();
+        assert!(!shown.is_empty());
+        assert!(
+            shown
+                .last()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .starts_with("snapshot:section:299-")
+        );
+    }
+
+    #[test]
+    fn resource_failures_are_json_rpc_errors_not_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), false);
+        let read = |s: &mut McpSession, params: Value| {
+            s.handle_rpc(&json!({
+                "jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": params
+            }))
+            .unwrap()
+        };
+        let unknown = read(&mut s, json!({ "uri": "dreamvm://nope" }));
+        assert!(unknown.get("result").is_none());
+        assert_eq!(unknown["error"]["code"], MCP_RESOURCE_NOT_FOUND);
+        assert_eq!(unknown["error"]["data"]["uri"], "dreamvm://nope");
+        assert!(
+            unknown["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("resources/list")
+        );
+        let missing = read(&mut s, json!({}));
+        assert_eq!(missing["error"]["code"], -32602);
+        s.dump = None;
+        let absent = read(&mut s, json!({ "uri": "dreamvm://snapshot/summary" }));
+        assert_eq!(absent["error"]["code"], MCP_RESOURCE_NOT_FOUND);
+        assert_eq!(absent["error"]["data"]["error"], "no_snapshot_loaded");
+        assert!(
+            absent["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--dump")
+        );
     }
 }
