@@ -623,16 +623,24 @@ impl CodePath {
 
     /// Read the modules OTP builds into its emulator
     /// ([`OTP_PRELOADED_MODULES`](crate::OTP_PRELOADED_MODULES)) from `dir`,
-    /// the runtime's `erts-<vsn>/ebin`, before searching the path. Nothing on
-    /// the path can then replace one, as in OTP.
+    /// the runtime's `erts-<vsn>/ebin`, and nowhere else. Nothing on the path
+    /// can then replace one, as in OTP, even one that `dir` lacks.
     pub fn set_preloaded_dir(&mut self, dir: PathBuf) {
         self.preloaded_dir = Some(dir);
     }
 
-    /// Whether `module` is read from the [preloaded](Self::set_preloaded_dir)
-    /// directory first.
+    /// Whether `module` is read only from the
+    /// [preloaded](Self::set_preloaded_dir) directory.
     pub fn is_preloaded(&self, module: &str) -> bool {
         self.preloaded_dir.is_some() && crate::OTP_PRELOADED_MODULES.contains(&module)
+    }
+
+    /// The directories and the primary archive that can supply `module`.
+    fn module_sources(&self, module: &str) -> (&[PathBuf], Option<&PrimaryArchive>) {
+        match &self.preloaded_dir {
+            Some(dir) if self.is_preloaded(module) => (std::slice::from_ref(dir), None),
+            _ => (&self.dirs, self.primary_archive.as_ref()),
+        }
     }
 
     /// Register an immutable archive under its virtual root.
@@ -1070,7 +1078,8 @@ impl CodePath {
     /// continues to later entries without probing the host at that filename.
     pub fn which(&self, module: &Atom) -> Option<PathBuf> {
         let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
-        for dir in &self.dirs {
+        let (dirs, primary_archive) = self.module_sources(module.as_str());
+        for dir in dirs {
             let candidate = dir.join(&filename);
             // Case 0: embedded virtual dir. A code-path entry under its
             // registered root resolves from the in-memory blob; the returned path
@@ -1114,7 +1123,7 @@ impl CodePath {
         // `erl_prim_loader`; mirror that with a root lookup (suffix empty ->
         // `<module>.beam`). The per-dir loop wins first for the rebar3-style
         // `<app>/ebin/` layout, so this only fires for root-level modules.
-        if let Some(archive) = &self.primary_archive
+        if let Some(archive) = primary_archive
             && self
                 .read_from_primary_archive(archive.path(), module.as_str())
                 .is_some()
@@ -1160,7 +1169,7 @@ impl CodePath {
         &self,
         module: &Atom,
     ) -> Option<(crate::EmbeddedArchive, PathBuf)> {
-        let dir = self.dirs.first()?;
+        let dir = self.module_sources(module.as_str()).0.first()?;
         let archive = self
             .embedded_archives()
             .find(|archive| archive.contains_module(dir, module.as_str()))?;
@@ -1247,11 +1256,8 @@ impl CodePath {
         };
         let is_bare_module = !module_name.contains('/') && !module_name.contains('\\');
         let mut first_error = None;
-        let preloaded_dir = self
-            .preloaded_dir
-            .as_ref()
-            .filter(|_| self.is_preloaded(module_name));
-        for dir in preloaded_dir.into_iter().chain(&self.dirs) {
+        let (dirs, primary_archive) = self.module_sources(module_name);
+        for dir in dirs {
             // Case 0: embedded virtual dir (zero PathBuf allocation on bare-module misses!).
             if is_bare_module {
                 let mut dir_is_embedded = false;
@@ -1328,7 +1334,7 @@ impl CodePath {
             }
         }
         // Case 4: primary-archive ROOT (flat `escript:create/2` archive).
-        if let Some(archive) = &self.primary_archive {
+        if let Some(archive) = primary_archive {
             match self.resolve_from_primary_archive(archive.path(), module_name) {
                 Ok(Some(bytes)) => {
                     trace_success("primary_archive", bytes.len());
@@ -2058,7 +2064,7 @@ mod tests {
     }
 
     #[test]
-    fn a_preloaded_module_comes_from_the_runtime_before_the_path() {
+    fn a_preloaded_module_comes_only_from_the_runtime() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (user, erts) = (tmp.path().join("user"), tmp.path().join("erts-1/ebin"));
         for dir in [&user, &erts] {
@@ -2074,9 +2080,14 @@ mod tests {
             let found = path.resolve_module(&atom(module)).expect("readable");
             let found = found.expect("on the path");
             assert_eq!(found.bytes, dir.as_os_str().as_encoded_bytes(), "{module}");
+            assert_eq!(path.which(&atom(module)), Some(found.filename), "{module}");
         }
-        fs::remove_file(erts.join("counters.beam")).expect("remove module");
-        assert!(path.resolve_module(&atom("counters")).unwrap().is_some());
+        for module in ["counters", "queue"] {
+            fs::remove_file(erts.join(module).with_extension("beam")).expect("remove module");
+        }
+        assert!(path.resolve_module(&atom("counters")).unwrap().is_none());
+        assert_eq!(path.which(&atom("counters")), None);
+        assert!(path.resolve_module(&atom("queue")).unwrap().is_some());
     }
 
     /// OTP strips a non-existent directory during startup assembly:

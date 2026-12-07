@@ -795,7 +795,7 @@ fn kernel_tick_options(env_tuples: &[EnvTuple]) -> (Duration, u32) {
 
 /// The `ebin` directories of an assembled executable: its own applications,
 /// then an `elixir` profile's Elixir.
-fn bundled_ebins(bundle: &RuntimeBundle) -> Vec<PathBuf> {
+pub(super) fn bundled_ebins(bundle: &RuntimeBundle) -> Vec<PathBuf> {
     let mut ebins: Vec<PathBuf> = bundle
         .applications()
         .applications()
@@ -819,7 +819,12 @@ fn standard_boot_paths(otp_ebins: &[PathBuf]) -> Vec<PathBuf> {
 
 /// The path the guest's boot script leaves in force (its last `{path, Dirs}`),
 /// or `None` when there is no script to read and `init` refuses the boot.
-fn boot_script_paths(guest: &GuestArgs, otp_root: &Path, otp: &OtpSource) -> Option<Vec<PathBuf>> {
+fn boot_script_paths(
+    guest: &GuestArgs,
+    loader_path: &[PathBuf],
+    otp_root: &Path,
+    otp: &OtpSource,
+) -> Option<Vec<PathBuf>> {
     use erly_release::boot_script::{Instruction, parse_bytes};
 
     let operand = guest
@@ -827,13 +832,13 @@ fn boot_script_paths(guest: &GuestArgs, otp_root: &Path, otp: &OtpSource) -> Opt
         .next()
         .and_then(|values| values.first())
         .map_or(DEFAULT_BOOT_OPERAND.as_ref(), InitArg::as_os_str);
-    let bytes = match (direct_boot_file(operand), otp) {
-        (Some(file), _) => std::fs::read(file).ok()?,
-        (None, OtpSource::OnDisk(_)) => std::fs::read(resolve_named_boot(operand, otp)?).ok()?,
-        (None, OtpSource::Embedded(archive)) => {
-            archive.read_file(&resolve_named_boot(operand, otp)?)?
+    let bytes = read_boot_file(operand, loader_path).or_else(|| {
+        let file = resolve_named_boot(operand, otp)?;
+        match otp {
+            OtpSource::OnDisk(_) => std::fs::read(file).ok(),
+            OtpSource::Embedded(archive) => archive.read_file(&file),
         }
-    };
+    })?;
     let script = parse_bytes(&bytes).ok()?;
     let dirs = script
         .instructions
@@ -895,13 +900,7 @@ fn launch_path_sources(
         mode,
         pa,
         pz: dirs.pz,
-        // `init` uses the first `-path`, and an empty one is none.
-        explicit_path: launch
-            .flags
-            .flags_named("-path")
-            .next()
-            .filter(|flag| !flag.args.is_empty())
-            .map(|flag| flag.args.iter().map(PathBuf::from).collect()),
+        explicit_path: explicit_path(&launch.flags),
         erl_libs: effective_beam_environment_value(args, "ERL_LIBS"),
         dream_toml_paths: config.code_paths.clone(),
         bundled_paths: bundled_ebins(bundle),
@@ -965,7 +964,9 @@ fn daemon_code_path(
     let mut sources = launch_path_sources(args, config, bundle)?;
     if let Some(otp) = &otp {
         sources.otp_lib_paths = otp.lib_ebins();
-        sources.boot_paths = boot_script_paths(guest, otp_root, otp)
+        let loader_path =
+            initial_loader_path(&args.launch_flags()?.flags, &config.code_paths, bundle);
+        sources.boot_paths = boot_script_paths(guest, &loader_path, otp_root, otp)
             .unwrap_or_else(|| standard_boot_paths(&sources.otp_lib_paths));
     }
     let path = runtime_code_path(&sources, otp, bundle);

@@ -119,6 +119,24 @@ fn configuration_files_are_accepted_and_refused_as_otp_does() {
     ]
     .concat();
     assert_same(&directory, "exec \"$@\"", &args, "error");
+    // A module level names one module or a list of them.
+    let logger = "[{module_level, debug, my_module}, {module_level, error, [m, n]}, \
+                  {proxy, #{sync_mode_qlen => 7}}]";
+    let accepted = "io:format(\"OUT=~0p~n\", [{lists:sort(logger:get_module_level()), \
+                    maps:get(sync_mode_qlen, logger:get_proxy_config())}]), halt().";
+    write(
+        &directory,
+        &[(
+            "logger.config",
+            &format!("[{{kernel, [{{logger, {logger}}}]}}]."),
+        )],
+    );
+    assert_same(
+        &directory,
+        "exec \"$@\"",
+        &["-config", "logger", "-noshell", "-eval", accepted],
+        "{[{m,error},{my_module,debug},{n,error}],7}",
+    );
 
     for refused in [
         &["-config", "custom"][..],
@@ -166,6 +184,7 @@ fn a_refused_setting_never_reaches_the_output() {
             format!("{{logger, {secret}}}"),
             format!("{{logger, [{{handler, default, logger_std_h, {secret}}}]}}"),
             format!("{{logger, [{{filters, log, [{secret}]}}]}}"),
+            format!("{{logger, [{{proxy, #{{sync_mode_qlen => {secret}}}}}]}}"),
             format!("{{logger_metadata, {secret}}}"),
             format!("{{error_logger, {secret}}}"),
         ] {
@@ -429,6 +448,15 @@ fn a_staged_runtime_config_keeps_every_include() {
         .count();
     assert_eq!(left, 0, "the staged directory is removed");
 
+    // Naming the release's file again neither bypasses the copy nor adds one.
+    let again = [&args[..], &["-config", "rel/releases/1.0.0/sys"]].concat();
+    let output = shell(&directory, "exec \"$@\"", &launcher, &again);
+    assert_eq!(line(&output), expected, "{}", text(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let config = stdout.lines().find_map(|line| line.strip_prefix("CONFIG="));
+    let config = Path::new(config.expect("a -config argument"));
+    assert!(config.starts_with(&staged), "{}", config.display());
+
     // A check stages nothing, so it needs nowhere to do it.
     let check = ["--check", "--release-root", "rel"];
     let script = "RELEASE_TMP=/dev/null/tmp exec \"$@\"";
@@ -489,8 +517,20 @@ fn every_other_source_overrides_the_release_configuration() {
             &["-configfd", "3"],
             "{{ok,option},{ok,release},3}",
         ),
-        // Files the launch passes itself are not read twice.
-        ("", &[], &["-config", same], "{{ok,release},{ok,release},2}"),
+        // The release's files keep their place when the launch names them too.
+        ("", &[], &["-config", same], "{{ok,vm},{ok,release},2}"),
+        (
+            "",
+            &[],
+            &["-config", same, "flag"],
+            "{{ok,flag},{ok,release},3}",
+        ),
+        (
+            "",
+            &["--sys-config", "rel/releases/1.0.0/sys.config"],
+            &[],
+            "{{ok,vm},{ok,release},2}",
+        ),
         (
             "",
             &[],
@@ -617,6 +657,7 @@ fn the_module_otp_would_run_is_the_one_that_runs() {
     for (place, modules) in [
         ("first", &["counters", "sofs"][..]),
         ("boot/ebin", &["counters", "sofs", "in_boot", "in_libs"]),
+        ("boot/first", &["counters", "sofs", "in_boot"]),
         ("libs/extra-1/ebin", &["in_boot", "in_guest_libs"]),
         ("host/extra-1/ebin", &["in_guest_libs", "in_host_libs"]),
         ("last", &["counters", "in_boot", "in_guest_libs"]),
@@ -625,12 +666,17 @@ fn the_module_otp_would_run_is_the_one_that_runs() {
             compile(place, module);
         }
     }
-    // A boot script with a directory of its own, named through `-boot_var`.
+    // Boot scripts with a directory of their own, named through `-boot_var`. The
+    // one in `first` hides the other when `-pa first` is given.
     let script = "{ok, B} = file:read_file(code:root_dir() ++ \"/bin/no_dot_erlang.boot\"), \
                   {script, Id, Steps} = binary_to_term(B), \
-                  Add = fun({path, P}) -> {path, P ++ [\"$PROBE/ebin\"]}; (S) -> S end, \
+                  Make = fun(File, Dir) -> \
+                  Add = fun({path, P}) -> {path, P ++ [Dir]}; (S) -> S end, \
                   New = term_to_binary({script, Id, lists:map(Add, Steps)}), \
-                  ok = file:write_file(\"custom.boot\", New), io:format(\"OUT=ok~n\"), halt().";
+                  ok = file:write_file(File, New) end, \
+                  Make(\"custom.boot\", \"$PROBE/ebin\"), \
+                  Make(\"first/custom.boot\", \"$PROBE/first\"), \
+                  io:format(\"OUT=ok~n\"), halt().";
     let otp = support::tool_bin(&otp_root, "erl");
     let otp = [otp.to_str().expect("UTF-8 path to erl")];
     let made = shell(
@@ -647,7 +693,10 @@ fn the_module_otp_would_run_is_the_one_that_runs() {
                io:format(\"OUT=~0p~n\", [[is_atom(counters:new(1, [])) | \
                [Id(M) || M <- [sofs, in_boot, in_guest_libs, in_host_libs]]]]), halt().";
     for (mode, libs) in [("interactive", "'libs/extra-1/ebin'"), ("embedded", "last")] {
-        for (first, sofs) in [(&["-pa", "first"][..], "first"), (&[], "undef")] {
+        for (first, sofs, boot) in [
+            (&["-pa", "first"][..], "first", "boot/first"),
+            (&[], "undef", "boot/ebin"),
+        ] {
             let flags = [
                 &["-noshell", "-mode", mode, "-boot", "custom"][..],
                 &["-boot_var", "PROBE", "boot", "-env", "ERL_LIBS", "libs"],
@@ -655,8 +704,28 @@ fn the_module_otp_would_run_is_the_one_that_runs() {
                 &["-pz", "last", "-eval", run],
             ]
             .concat();
-            let expected = format!("[false,{sofs},'boot/ebin',{libs},undef]");
+            let expected = format!("[false,{sofs},'{boot}',{libs},undef]");
             assert_same(&directory, "ERL_LIBS=host exec \"$@\"", &flags, &expected);
         }
     }
+
+    // A descriptor's includes are found beside the script `-boot` names, not
+    // beside the one the search found.
+    std::fs::remove_file(directory.join("custom.boot")).expect("remove boot script");
+    write(
+        &directory,
+        &[
+            ("fd", "[{kernel, [{x, fd}]}, \"inc\"]."),
+            ("inc.config", "[{kernel, [{y, named}]}]."),
+            ("first/inc.config", "[{kernel, [{y, found}]}]."),
+        ],
+    );
+    let flags = ["-noshell", "-pa", "first", "-boot", "custom", "-boot_var"];
+    let flags = [
+        &flags[..],
+        &["PROBE", "boot", "-configfd", "3", "-eval", ENV],
+    ]
+    .concat();
+    let script = "exec 3<fd; exec \"$@\"";
+    assert_same(&directory, script, &flags, "{{ok,fd},{ok,named}}");
 }

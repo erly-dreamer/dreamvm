@@ -118,6 +118,9 @@ for each application key the last source that sets it wins:
    `vm.args` first.
 3. `--sys-config FILE` options, in order.
 
+The release's file is read once, in the first place, even if a later source
+names it again.
+
 `-Application Key Value` flags, such as `-kernel logger_level info`, override
 all of them.
 

@@ -130,19 +130,39 @@ fn read_config_descriptor(descriptor: i32) -> Result<Vec<u8>, DaemonError> {
 
 /// A standard stream becomes `/dev/null` rather than closed, so that no file
 /// opened later takes its number and passes for it.
+///
+/// With no descriptor left to open `/dev/null` on, the stream is closed first
+/// and `/dev/null` takes its place.
 #[cfg(all(unix, feature = "fs"))]
 fn close_inherited_descriptor(descriptor: i32) -> std::io::Result<()> {
-    let null = || {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    if descriptor > 2 {
+        return Ok(nix::unistd::close(descriptor)?);
+    }
+    let open_null = || {
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/null")
     };
+    let null = match open_null() {
+        Ok(null) => null,
+        Err(_) => {
+            nix::unistd::close(descriptor)?;
+            open_null()?
+        }
+    };
+    if null.as_raw_fd() == descriptor {
+        // Child processes inherit a standard stream.
+        rustix::io::fcntl_setfd(&null, rustix::io::FdFlags::empty())?;
+        let _ = null.into_raw_fd();
+        return Ok(());
+    }
     match descriptor {
-        0 => rustix::stdio::dup2_stdin(null()?)?,
-        1 => rustix::stdio::dup2_stdout(null()?)?,
-        2 => rustix::stdio::dup2_stderr(null()?)?,
-        _ => nix::unistd::close(descriptor)?,
+        0 => rustix::stdio::dup2_stdin(null)?,
+        1 => rustix::stdio::dup2_stdout(null)?,
+        _ => rustix::stdio::dup2_stderr(null)?,
     }
     Ok(())
 }
@@ -237,19 +257,34 @@ pub(super) fn configfd_boot_context(
     bundle: &dreamvm_core_code::RuntimeBundle,
 ) -> Result<(PathBuf, Option<dreamvm_core_code::EmbeddedArchive>), DaemonError> {
     let directory = |boot: &Path| boot.parent().unwrap_or_else(|| Path::new(".")).to_owned();
-    let operand = effective_boot_operand(args, &args.launch_flags()?.flags)
-        .unwrap_or_else(|| DEFAULT_BOOT_OPERAND.into());
-    if let Some(boot) = direct_boot_file(&operand) {
-        return Ok((directory(&boot), None));
-    }
-    let cfg_otp_root = super::config::load_unified_for_runtime(
+    let launch = args.launch_flags()?;
+    let operand =
+        effective_boot_operand(args, &launch.flags).unwrap_or_else(|| DEFAULT_BOOT_OPERAND.into());
+    let unified = super::config::load_unified_for_runtime(
         args.manifest.as_deref(),
         args.config.as_deref(),
         args.profile.as_deref(),
         dreamvm_host_runtime::config::unified::SubcommandKind::Daemon,
     )
-    .ok()
-    .and_then(|(dir, res)| {
+    .ok();
+    let code_paths: Vec<PathBuf> = unified
+        .iter()
+        .flat_map(|(dir, res)| {
+            let anchor = |path: &PathBuf| res.anchor_path("project.code_paths", path, dir);
+            res.effective.code_paths.iter().map(anchor)
+        })
+        .collect();
+    // `init:script_name/0` is the operand itself, whichever directory of the
+    // loader's path had the file.
+    if read_boot_file(
+        &operand,
+        &initial_loader_path(&launch.flags, &code_paths, bundle),
+    )
+    .is_some()
+    {
+        return Ok((directory(Path::new(&operand)), None));
+    }
+    let cfg_otp_root = unified.and_then(|(dir, res)| {
         use dreamvm_host_runtime::config::unified::ConfigRung;
         let is_file = res
             .provenance_of("toolchain.otp_root")
@@ -660,6 +695,39 @@ mod tests {
             assert!(error.contains(problem), "{error}");
             assert!(closed, "{problem}");
         }
+    }
+
+    /// Runs itself again, with a pipe as standard input and few descriptors.
+    #[test]
+    fn standard_input_is_given_up_when_no_descriptor_is_left() {
+        const CHILD: &str = "DREAMVM_TEST_CONFIGFD_EMFILE";
+        let null = || std::fs::File::open("/dev/null");
+        if std::env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!().split_once("::").expect("a nested module");
+            let name = format!("{module}::standard_input_is_given_up_when_no_descriptor_is_left");
+            let output = std::process::Command::new("sh")
+                .args(["-c", "ulimit -n 64; exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().expect("test executable"))
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::piped())
+                .output()
+                .expect("run the test again");
+            let shown = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{output:?}");
+            assert!(shown.contains("1 passed"), "{shown}");
+            return;
+        }
+        let device = null().and_then(|file| rustix::fs::fstat(&file).map_err(Into::into));
+        let device = device.expect("stat /dev/null").st_rdev;
+        let taken: Vec<_> = std::iter::from_fn(|| null().ok()).collect();
+        let error = read_config_descriptor(0).expect_err("no descriptor to read it through");
+        let stdin = rustix::fs::fstat(std::io::stdin()).expect("standard input is open");
+        let inherited = dreamvm_bif_io::fs::is_inherited_descriptor(0);
+        drop(taken);
+        assert!(error.to_string().contains("Too many open files"), "{error}");
+        assert_eq!(stdin.st_rdev, device, "standard input is /dev/null");
+        assert_eq!(inherited, Ok(true));
     }
 
     #[test]

@@ -53,8 +53,9 @@ use erlexec::{
 #[cfg(feature = "cli")]
 use init_args::invoked_program_name;
 use init_args::{
-    DEFAULT_BOOT_OPERAND, boot_option_operand, direct_boot_file, effective_boot_operand,
-    host_part_for_bare_name, init_path, resolve_named_boot, vm_program_name,
+    DEFAULT_BOOT_OPERAND, boot_option_operand, effective_boot_operand, explicit_path,
+    host_part_for_bare_name, init_path, initial_loader_path, read_boot_file, resolve_named_boot,
+    vm_program_name,
 };
 use signals::{
     BootSigterm, UnreceivedSigterm, daemon_crash_reason, set_boot_sigterm,
@@ -973,7 +974,7 @@ fn run_inner(
 
     let release_layout = launch_state.release_layout.take();
     if let Some(layout) = release_layout.as_ref() {
-        apply_release_layout_defaults(&mut args, layout)?;
+        apply_release_layout_defaults(&mut args, layout);
         validate_beam_environment_assignments(&args.beam_env_set)?;
     }
 

@@ -86,7 +86,7 @@ pub(super) fn resolve_release_layout(
 /// Select the release's `vm.args` and `sys.config`: `RELEASE_VM_ARGS` and
 /// `RELEASE_SYS_CONFIG`, else its own files.
 ///
-/// A file the launch already passes is not selected again. An `erl`-family
+/// A `vm.args` the launch already passes is not selected again. An `erl`-family
 /// `tool` started with an `-args_file` comes from a generated release launcher,
 /// which passes exactly the files its command needs (`rpc` takes neither).
 pub(super) fn select_release_files(
@@ -133,21 +133,13 @@ fn same_file(left: &Path, right: &Path) -> bool {
 pub(super) fn apply_release_layout_defaults(
     args: &mut DaemonArgs,
     layout: &crate::release_layout::ReleaseLayout,
-) -> Result<(), DaemonError> {
+) {
+    drop_repeated_release_config(args);
     let sys_config = args
         .release_sys_config
         .as_ref()
         .unwrap_or(&layout.sys_config);
     let release_sys_config = strip_otp_config_suffix(sys_config);
-    let passed = args
-        .launch_flags()?
-        .flags
-        .flags_named("-config")
-        .flat_map(|flag| &flag.args)
-        .any(|operand| same_file(&otp_config_path_os(operand), sys_config));
-    if passed {
-        args.release_sys_config = None;
-    }
     if args.boot.is_none() {
         let raw = std::env::var_os("RELEASE_BOOT_SCRIPT")
             .filter(|value| !value.is_empty())
@@ -195,7 +187,29 @@ pub(super) fn apply_release_layout_defaults(
     ];
 
     prepend_missing_beam_environment_defaults(args, defaults);
-    Ok(())
+}
+
+/// Read the release's `sys.config` only in its own place, before every other
+/// source, when `-config` or `--sys-config` names it again.
+///
+/// A second reading would undo what `vm.args` overrides, and after Mix reboots
+/// with the configuration it wrote to the staged copy, it would undo that too.
+fn drop_repeated_release_config(args: &mut DaemonArgs) {
+    let Some(release) = &args.release_sys_config else {
+        return;
+    };
+    let other = |file: &OsStr| !same_file(&otp_config_path_os(file), release);
+    if let Some(launch) = &mut args.launch_flags {
+        launch.flags.flags.retain_mut(|flag| {
+            // Without operands, `-config` names the file `.config`.
+            if flag.name != "-config" || flag.args.is_empty() {
+                return true;
+            }
+            flag.args.retain(|file| other(file));
+            !flag.args.is_empty()
+        });
+    }
+    args.sys_config.retain(|file| other(file.as_os_str()));
 }
 
 /// Give the guest a writable copy of the release's `sys.config`, whose
@@ -550,7 +564,7 @@ pub(crate) fn resolve_for_inspection(
     apply_launch_stream(&mut args, &mut state, stream)?;
     let layout = state.release_layout;
     if let Some(layout) = &layout {
-        apply_release_layout_defaults(&mut args, layout)?;
+        apply_release_layout_defaults(&mut args, layout);
     }
     validate_beam_environment_assignments(&args.beam_env_set)?;
     let env = collect_daemon_env_tuples(&args, &load_disk_sys_configs(&args)?)?;

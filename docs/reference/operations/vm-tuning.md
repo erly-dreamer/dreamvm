@@ -43,7 +43,7 @@ below explicit CLI flags). See the
 | `+pc latin1\|unicode` | HONORED | `latin1` | `vm.args` / trailing flags only | Controls `io:printable_range/0`, `~tp`, `io_lib:printable_list/1`, and log formatting (`VmConfig::unicode_printable_range(true)` in Rust). |
 | `-shutdown_time N` | ACCEPTED | `0` (unbounded, ms) | `[vm] shutdown_timeout = "10s"` (host/SDK config) | Accepted for OTP launcher compatibility (`--shutdown-time` / `-shutdown_time`); daemon `SIGTERM` drains via `init:stop/0` and relies on `TimeoutStopSec=` / `terminationGracePeriodSeconds` as the hard wall-clock kill boundary. |
 | `-mode embedded\|interactive` | HONORED | `interactive` | `vm.args` / `-- -mode embedded` | `embedded` disables on-demand disk loading and requires `.boot` preloads. |
-| `-config PATH` | HONORED | none | `--sys-config FILE` | Appends `.config` if absent; repeatable, last value wins. Release discovery loads `releases/<vsn>/sys.config`. |
+| `-config PATH` | HONORED | none | `--sys-config FILE` | Appends `.config` if absent; repeatable, last value wins. Overrides the release's `sys.config`, which release discovery reads first; `--sys-config` files override both. |
 | `-name` / `-sname` | HONORED | `nonode@nohost` | `[node] name` | Supports `${VAR}` expansion; prefer `-name` in multi-subnet production clusters. |
 | `-setcookie COOKIE` | HONORED | `$HOME/.erlang.cookie` | `[node] cookie` | Pair with `[node] cookie_mode = "fail_if_missing"` in production. |
 | `+K true` | IGNORED | n/a | n/a | DREAM uses Tokio for host I/O. |

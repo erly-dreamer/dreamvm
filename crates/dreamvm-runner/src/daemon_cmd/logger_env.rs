@@ -3,12 +3,13 @@
 //! OTP logs a refused term and repeats it in the boot error, and the term can
 //! hold a secret. Checking first reports the mistake by its shape instead.
 //!
-//! These are the checks of `logger` and `logger_server`. What a handler or
-//! formatter module accepts as its own configuration is left to that module.
+//! These are the checks of `logger`, `logger_server` and, for the proxy,
+//! `logger_olp`. What a handler or formatter module accepts as its own
+//! configuration is left to that module.
 
 use std::collections::HashSet;
 
-use erly_etf::Term;
+use erly_etf::{Term, compare_terms};
 use erly_release::config::describe_redacted_term;
 
 use super::{DaemonError, EnvTuple};
@@ -113,7 +114,7 @@ fn check_logger(term: &Term) -> Result<(), String> {
             (Some("module_level"), [_, level, modules]) => check_module_level(level, modules),
             (Some("proxy"), [_, options]) => {
                 proxies += 1;
-                map(options).map(drop)
+                check_proxy(options)
             }
             _ => Err(expected(
                 "a handler, filters, module_level or proxy entry",
@@ -126,6 +127,58 @@ fn check_logger(term: &Term) -> Result<(), String> {
         return Err("filters and proxy can each occur only once".to_owned());
     }
     Ok(())
+}
+
+/// `logger_olp:check_opts/1`, over `logger_proxy:get_default_config/0`.
+fn check_proxy(options: &Term) -> Result<(), String> {
+    let [mut sync, mut drop, mut flush] = [500, 1000, 5000].map(Term::Integer);
+    for (key, value) in map(options)? {
+        let integer = matches!(
+            value,
+            Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_)
+        );
+        // An unknown key can be a secret too, so only a known one is named.
+        let (accepted, what) = match atom(key) {
+            Some(
+                name @ ("sync_mode_qlen"
+                | "drop_mode_qlen"
+                | "flush_qlen"
+                | "burst_limit_max_count"
+                | "burst_limit_window_time"
+                | "overload_kill_qlen"
+                | "overload_kill_mem_size"),
+            ) => (integer, format!("an integer as {name}")),
+            Some(name @ ("burst_limit_enable" | "overload_kill_enable")) => (
+                matches!(atom(value), Some("true" | "false")),
+                format!("a boolean as {name}"),
+            ),
+            Some(name @ "overload_kill_restart_after") => (
+                integer || atom(value) == Some("infinity"),
+                format!("an integer or infinity as {name}"),
+            ),
+            _ => return Err(expected("a proxy option as the key", key)),
+        };
+        if !accepted {
+            return Err(expected(&what, value));
+        }
+        match atom(key) {
+            Some("sync_mode_qlen") => sync = value.clone(),
+            Some("drop_mode_qlen") => drop = value.clone(),
+            Some("flush_qlen") => flush = value.clone(),
+            _ => {}
+        }
+    }
+    let ordered = compare_terms(&drop, &Term::Integer(1)).is_gt()
+        && compare_terms(&sync, &drop).is_le()
+        && compare_terms(&drop, &flush).is_le();
+    if ordered {
+        Ok(())
+    } else {
+        Err(
+            "expected sync_mode_qlen =< drop_mode_qlen =< flush_qlen, with drop_mode_qlen above 1"
+                .to_owned(),
+        )
+    }
 }
 
 /// `logger_server:add_handler/3`.
@@ -158,10 +211,13 @@ fn check_level(term: &Term) -> Result<(), String> {
     }
 }
 
+/// `logger:set_module_level/2`, which takes one module or a list of them.
 fn check_module_level(level: &Term, modules: &Term) -> Result<(), String> {
-    for module in list(modules)? {
-        if atom(module).is_none() {
-            return Err(expected("a list of modules", module));
+    if atom(modules).is_none() {
+        for module in list(modules)? {
+            if atom(module).is_none() {
+                return Err(expected("a module", module));
+            }
         }
     }
     check_level(level)
@@ -226,7 +282,21 @@ mod tests {
             (
                 "logger",
                 "[{filters, log, [{f, {fun logger_filters:progress/2, stop}}]}, \
-                 {module_level, debug, [m, n]}, {module_level, all, []}, {proxy, #{}}]",
+                 {module_level, debug, [m, n]}, {module_level, all, []}, \
+                 {module_level, debug, m}, {proxy, #{}}]",
+            ),
+            (
+                "logger",
+                "[{proxy, #{sync_mode_qlen => -1, drop_mode_qlen => 2, flush_qlen => 2, \
+                 burst_limit_enable => true, burst_limit_max_count => 1, \
+                 burst_limit_window_time => 1, overload_kill_enable => false, \
+                 overload_kill_qlen => 99999999999999999999, overload_kill_mem_size => 1, \
+                 overload_kill_restart_after => infinity}}]",
+            ),
+            (
+                "logger",
+                "[{proxy, #{flush_qlen => 99999999999999999999, \
+                 overload_kill_restart_after => 0}}]",
             ),
             ("logger_metadata", "#{k => v}"),
             ("logger_default_metadata", "#{}"),
@@ -269,8 +339,16 @@ mod tests {
                     "[{filters, log, [{f, {fun m:hunter2/1, SECRET}}]}]",
                 ),
                 ("logger", "[{module_level, SECRET, []}]"),
+                ("logger", "[{module_level, all, {SECRET}}]"),
                 ("logger", "[{module_level, all, [{SECRET}]}]"),
                 ("logger", "[{proxy, SECRET}]"),
+                ("logger", "[{proxy, #{SECRET => 1}}]"),
+                ("logger", "[{proxy, #{sync_mode_qlen => SECRET}}]"),
+                ("logger", "[{proxy, #{burst_limit_enable => SECRET}}]"),
+                (
+                    "logger",
+                    "[{proxy, #{overload_kill_restart_after => SECRET}}]",
+                ),
                 ("logger_metadata", "SECRET"),
                 ("logger_default_metadata", "SECRET"),
                 ("error_logger", "SECRET"),
@@ -282,6 +360,24 @@ mod tests {
                 assert!(shown.contains(&format!("kernel {name} ")), "{shown}");
                 assert!(!shown.contains("hunter2"), "{shown}");
             }
+        }
+    }
+
+    /// The levels are compared after the proxy's own defaults fill them in.
+    #[test]
+    fn proxy_levels_out_of_order_are_refused_without_their_values() {
+        for levels in [
+            "sync_mode_qlen => 471100815",
+            "drop_mode_qlen => 471100815",
+            "drop_mode_qlen => 499",
+            "flush_qlen => 999",
+            "sync_mode_qlen => 0, drop_mode_qlen => 1",
+            "drop_mode_qlen => 99999999999999999999",
+        ] {
+            let error = check("logger", &format!("[{{proxy, #{{{levels}}}}}]")).expect_err(levels);
+            let shown = format!("{error} {error:?}");
+            assert!(shown.contains("flush_qlen, with"), "{shown}");
+            assert!(!shown.contains("471100815"), "{shown}");
         }
     }
 }

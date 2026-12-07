@@ -2,14 +2,15 @@
 
 use std::ffi::OsStr;
 
+use dreamvm_core_code::vm_args_code_dirs;
+use erly_release::config::VmArgs;
+
+use super::core_daemon::bundled_ebins;
 use super::*;
 
 /// The `-boot` operand init receives for this launch: the first `-boot` flag
 /// verbatim (`lists:keyfind`), otherwise DREAM's `--boot FILE`.
-pub(super) fn effective_boot_operand(
-    args: &DaemonArgs,
-    flags: &erly_release::config::VmArgs,
-) -> Option<OsString> {
+pub(super) fn effective_boot_operand(args: &DaemonArgs, flags: &VmArgs) -> Option<OsString> {
     flags
         .flags_named("-boot")
         .next()
@@ -43,16 +44,54 @@ pub(super) fn init_path(path: &Path) -> OsString {
 /// The boot script `init` reads without a `-boot` flag.
 pub(super) const DEFAULT_BOOT_OPERAND: &str = "$ROOT/start";
 
-/// The file `<operand>.boot`, where `init:get_boot/2` looks first unless the
-/// operand starts with `$ROOT/`.
-pub(super) fn direct_boot_file(operand: &OsStr) -> Option<PathBuf> {
+/// The directories of the first `-path`, the one `init` uses. An empty one is
+/// none.
+pub(super) fn explicit_path(flags: &VmArgs) -> Option<Vec<PathBuf>> {
+    flags
+        .flags_named("-path")
+        .next()
+        .filter(|flag| !flag.args.is_empty())
+        .map(|flag| flag.args.iter().map(PathBuf::from).collect())
+}
+
+/// The path `init:start_prim_loader/3` gives the loader before it reads the boot
+/// script. `code_paths` and the bundled directories reach the guest as `-pa`
+/// flags below the launch's own.
+pub(super) fn initial_loader_path(
+    flags: &VmArgs,
+    code_paths: &[PathBuf],
+    bundle: &RuntimeBundle,
+) -> Vec<PathBuf> {
+    explicit_path(flags).unwrap_or_else(|| {
+        let dirs = vm_args_code_dirs(flags);
+        let mut path = dirs.pa;
+        path.extend_from_slice(code_paths);
+        path.extend(bundled_ebins(bundle));
+        path.extend(dirs.pz);
+        path.push(".".into());
+        path
+    })
+}
+
+/// Read `<operand>.boot`, which `init:get_boot/2` tries first unless the operand
+/// starts with `$ROOT/`. A name without a directory is searched for on
+/// `loader_path` (`erl_prim_loader:efile_get_file_from_port/3`).
+pub(super) fn read_boot_file(operand: &OsStr, loader_path: &[PathBuf]) -> Option<Vec<u8>> {
     if under_root(operand).is_some() {
         return None;
     }
-    let mut file = operand.to_owned();
-    file.push(".boot");
-    let file = PathBuf::from(file);
-    file.is_file().then_some(file)
+    let mut name = operand.to_owned();
+    name.push(".boot");
+    let read = |file: &Path| file.is_file().then(|| std::fs::read(file).ok()).flatten();
+    if name.to_string_lossy().contains(std::path::is_separator) {
+        return read(Path::new(&name));
+    }
+    loader_path.iter().find_map(|dir| {
+        let mut file = dir.as_os_str().to_owned();
+        file.push("/");
+        file.push(&name);
+        read(Path::new(&file))
+    })
 }
 
 fn under_root(operand: &OsStr) -> Option<&OsStr> {
@@ -167,5 +206,37 @@ mod tests {
             .map(OsString::from)
             .into();
         assert_eq!(operand(&args), Some("start_clean".into()));
+    }
+
+    #[test]
+    fn a_bare_boot_name_is_searched_for_on_the_initial_loader_path() {
+        let bundle = RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::default());
+        let path = |flags: &str| {
+            let tokens: Vec<OsString> = flags.split(' ').map(OsString::from).collect();
+            let (flags, _) = erl_flags_to_vm_args(&tokens);
+            initial_loader_path(&flags, &["toml".into()], &bundle)
+        };
+        let expected = ["c", "a", "b", "toml", "z", "."].map(PathBuf::from);
+        assert_eq!(path("-pa a b -pz z -pa c -path"), expected);
+        assert_eq!(
+            path("-pa a -path p q -path r"),
+            ["p", "q"].map(PathBuf::from)
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = ["absent", "first", "second"].map(|dir| tmp.path().join(dir));
+        for dir in &dirs[1..] {
+            std::fs::create_dir(dir).expect("create directory");
+            std::fs::write(dir.join("custom.boot"), dir.as_os_str().as_encoded_bytes())
+                .expect("write boot script");
+        }
+        let found = |operand: &OsStr| read_boot_file(operand, &dirs);
+        let contents = |dir: &PathBuf| Some(dir.as_os_str().as_encoded_bytes().to_vec());
+        assert_eq!(found("custom".as_ref()), contents(&dirs[1]));
+        let direct = dirs[2].join("custom");
+        assert_eq!(found(direct.as_os_str()), contents(&dirs[2]));
+        for operand in ["$ROOT/custom", "./custom", "missing"] {
+            assert_eq!(found(operand.as_ref()), None, "{operand}");
+        }
     }
 }
