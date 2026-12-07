@@ -224,7 +224,9 @@ impl ChildCommandGuard {
 
 struct ChildCommandRoot {
     path: PathBuf,
-    cleaned: std::sync::atomic::AtomicBool,
+    /// Set only once the directory is confirmed gone, so a failed removal is
+    /// retried by the next cleanup (drop or process exit).
+    cleaned: std::sync::Mutex<bool>,
 }
 
 impl ChildCommandRoot {
@@ -267,15 +269,22 @@ impl ChildCommandRoot {
         })?;
         let root = Arc::new(Self {
             path,
-            cleaned: std::sync::atomic::AtomicBool::new(false),
+            cleaned: std::sync::Mutex::new(false),
         });
         register(&root);
         Ok(root)
     }
 
     fn cleanup(&self) {
-        if !self.cleaned.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            let _ = std::fs::remove_dir_all(&self.path);
+        let mut cleaned = self
+            .cleaned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*cleaned {
+            *cleaned = match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => true,
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            };
         }
     }
 }
@@ -611,5 +620,40 @@ mod tests {
         guard.root.cleanup();
 
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_cleanup_is_retried_by_the_next_cleanup() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let environment = EnvStore::from_pairs(std::iter::empty::<(&str, &str)>());
+        let policy = ChildCommandPolicy::new()
+            .with_current_executable("mix")
+            .unwrap();
+        let guard = install_child_commands(&environment, &policy, false)
+            .unwrap()
+            .unwrap();
+        let path = guard.path().to_path_buf();
+        // A read-only directory holding a file cannot be emptied (for a
+        // non-root user), so the first removal fails part way.
+        let locked = path.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("entry"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        guard.root.cleanup();
+        if !path.exists() {
+            // Running with privileges that ignore directory modes: the first
+            // removal succeeded, so there is no `locked` left to restore.
+            return;
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        guard.root.cleanup();
+
+        assert!(
+            !path.exists(),
+            "a failed removal must not mark the root cleaned"
+        );
     }
 }

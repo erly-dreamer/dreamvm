@@ -6,7 +6,7 @@
 //! instead of an opaque loader error.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Classification of a `.so` / `.dylib` file encountered during `erlang:load_nif/2` in dev mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,10 +138,17 @@ pub fn infer_package_from_nif_path(nif_path: &str) -> String {
 /// Classifies the shared object at `nif_base_or_file` (probing `.so` and `.dylib` suffixes if omitted).
 #[must_use]
 pub fn classify_nif_artifact(nif_base_or_file: &Path) -> ForeignNifClassification {
+    // The suffix is appended to the whole stem: `with_extension` would
+    // replace the tail of a dotted stem such as `libdemo.v1`.
+    let with_suffix = |suffix: &str| {
+        let mut name = nif_base_or_file.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
     let candidates = [
         nif_base_or_file.to_path_buf(),
-        nif_base_or_file.with_extension("so"),
-        nif_base_or_file.with_extension("dylib"),
+        with_suffix(".so"),
+        with_suffix(".dylib"),
     ];
     let path_str = nif_base_or_file.to_string_lossy();
     let filename = nif_base_or_file
@@ -197,6 +204,23 @@ pub fn classify_nif_artifact(nif_base_or_file: &Path) -> ForeignNifClassificatio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suffix_probing_keeps_the_dots_of_a_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = b"\x7FELF".to_vec();
+        bytes.extend_from_slice(b"enif_alloc");
+        std::fs::write(dir.path().join("libdemo.v1.so"), bytes).unwrap();
+
+        let classification = classify_nif_artifact(&dir.path().join("libdemo.v1"));
+
+        assert_eq!(
+            classification,
+            ForeignNifClassification::ForeignCNif {
+                package: "demo".to_owned()
+            }
+        );
+    }
 
     #[test]
     fn a_nonexistent_nif_2_path_still_classifies_by_its_name() {

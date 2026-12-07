@@ -118,18 +118,18 @@ fn impl_dreamvm_native_info_0<'call>(
                 ),
                 (env.intern_atom("type")?, env.intern_atom(&ty)?),
                 (env.intern_atom("home")?, env.intern_atom(home)?),
-                (env.intern_atom("count")?, env.alloc_i64(agg.count as i64)),
+                (env.intern_atom("count")?, env.alloc_u64(agg.count)),
                 (
                     env.intern_atom("queue_depth")?,
-                    env.alloc_i64(agg.queue_depth as i64),
+                    env.alloc_u64(agg.queue_depth),
                 ),
                 (
                     env.intern_atom("vm_heap_bytes")?,
-                    env.alloc_i64(agg.vm_heap_bytes as i64),
+                    env.alloc_u64(agg.vm_heap_bytes),
                 ),
                 (
                     env.intern_atom("rust_heap_bytes")?,
-                    env.alloc_i64(agg.rust_heap_bytes as i64),
+                    env.alloc_u64(agg.rust_heap_bytes),
                 ),
             ];
             items.push(env.alloc_map_from_pairs(&pairs)?);
@@ -188,11 +188,11 @@ fn impl_dreamvm_native_info_1<'call>(
             (env.intern_atom("generation")?, env.alloc_i64(1)),
             (
                 env.intern_atom("vm_heap_bytes")?,
-                env.alloc_i64(np.vm_heap_bytes as i64),
+                env.alloc_u64(np.vm_heap_bytes),
             ),
             (
                 env.intern_atom("rust_heap_bytes")?,
-                env.alloc_i64(rust_bytes as i64),
+                env.alloc_u64(rust_bytes),
             ),
             (
                 env.intern_atom("suspend_point")?,
@@ -357,8 +357,8 @@ fn impl_dreamvm_snapshot_1<'call>(
                         break;
                     }
                 },
-                "incident_id" => match env.as_i64(v) {
-                    Some(n) if n > 0 => opts.incident_id = Some(n as u64),
+                "incident_id" => match env.as_u64(v) {
+                    Some(n) if n > 0 => opts.incident_id = Some(n),
                     _ => {
                         parse_ok = false;
                         break;
@@ -699,8 +699,11 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
     }
     let total_rust_bytes: u64 = origin_totals.values().copied().sum();
 
+    /// One eligible actor. Sorting only needs the numeric fields; the display
+    /// labels are filled in for the rows that survive the limit.
     struct ProcRow {
         pid: RawWord,
+        native: Option<NativeProcess>,
         pid_str: String,
         reg_name: Option<String>,
         status: &'static str,
@@ -779,15 +782,11 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
             let f = (packed_mfa & 0xFF_FFFF) as u32;
             Some((m, f, ar))
         };
-        let reg_name = dir
-            .registered_name_of(pid)
-            .and_then(|a| inner.atoms.resolve(a));
-        let home = np_opt.map(|np| home_atom(env, &np));
-        let native_type = np_opt.map(|np| type_label(env, &np));
         rows.push(ProcRow {
             pid,
-            pid_str: format_pid_for_dump(pid),
-            reg_name,
+            native: np_opt,
+            pid_str: String::new(),
+            reg_name: None,
             status,
             executing_us,
             vm_heap_bytes,
@@ -796,12 +795,12 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
             mailbox_len,
             mfa,
             is_native,
-            home,
-            native_type,
+            home: None,
+            native_type: None,
         });
     }
 
-    rows.sort_by(|a, b| match opts.sort {
+    let by_sort = |a: &ProcRow, b: &ProcRow| match opts.sort {
         TopSort::Executing => b
             .executing_us
             .cmp(&a.executing_us)
@@ -817,8 +816,20 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
             .cmp(&a.mailbox_len)
             .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
             .then_with(|| a.pid.0.cmp(&b.pid.0)),
-    });
-    rows.truncate(opts.limit);
+    };
+    if opts.limit < rows.len() {
+        rows.select_nth_unstable_by(opts.limit, by_sort);
+        rows.truncate(opts.limit);
+    }
+    rows.sort_by(by_sort);
+    for row in &mut rows {
+        row.pid_str = format_pid_for_dump(row.pid);
+        row.reg_name = dir
+            .registered_name_of(row.pid)
+            .and_then(|a| inner.atoms.resolve(a));
+        row.home = row.native.map(|np| home_atom(env, &np));
+        row.native_type = row.native.map(|np| type_label(env, &np));
+    }
 
     let mut total_code_bytes: u64 = 0;
     if let Some(ref server) = cs {

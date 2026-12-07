@@ -197,6 +197,9 @@ fn check_payload_extent(bytes: u64) -> Result<(), SnapshotEncodeError> {
 #[derive(Clone, Default)]
 struct SnapWriter {
     buf: Vec<u8>,
+    /// Leading bytes of `buf` reserved for a header the caller fills in
+    /// afterwards; they do not count against the payload bound.
+    header_len: usize,
     refused: Option<u64>,
 }
 
@@ -214,12 +217,22 @@ impl std::ops::DerefMut for SnapWriter {
 }
 
 impl SnapWriter {
+    /// A writer whose first `header_len` bytes are zeroed space reserved for
+    /// a header, so the finished buffer needs no second copy.
+    fn with_header(header_len: usize) -> Self {
+        Self {
+            buf: vec![0; header_len],
+            header_len,
+            refused: None,
+        }
+    }
+
     /// Whether `extra` more bytes fit; records the refusal when they do not.
     fn fits(&mut self, extra: u64) -> bool {
         if self.refused.is_some() {
             return false;
         }
-        let total = (self.buf.len() as u64).saturating_add(extra);
+        let total = ((self.buf.len() - self.header_len) as u64).saturating_add(extra);
         if check_payload_extent(total).is_err() {
             self.refused = Some(total);
             return false;
@@ -866,7 +879,8 @@ impl PrevalidatedBootImage {
     /// Returns [`SnapshotEncodeError::PayloadTooLarge`] when the encoded payload
     /// exceeds [`MAX_SNAPSHOT_PAYLOAD_BYTES`], so no length prefix was narrowed.
     pub fn try_to_bytes(&self) -> Result<Vec<u8>, SnapshotEncodeError> {
-        let mut payload = SnapWriter::default();
+        const HEADER_LEN: usize = 12 + 4 + 32;
+        let mut payload = SnapWriter::with_header(HEADER_LEN);
         payload.buf.reserve(64 * 1024);
         self.encode_envelope_into(&mut payload);
         write_words(&mut payload, self.literal_words.as_slice());
@@ -884,13 +898,11 @@ impl PrevalidatedBootImage {
             write_bytes(&mut payload, b.as_slice());
         }
 
-        let payload = payload.finish()?;
-        let digest = Sha256::digest(&payload);
-        let mut out = Vec::with_capacity(12 + 4 + 32 + payload.len());
-        out.extend_from_slice(SNAPSHOT_MAGIC);
-        out.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
-        out.extend_from_slice(&digest);
-        out.extend_from_slice(&payload);
+        let mut out = payload.finish()?;
+        let digest = Sha256::digest(&out[HEADER_LEN..]);
+        out[..12].copy_from_slice(SNAPSHOT_MAGIC);
+        out[12..16].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+        out[16..HEADER_LEN].copy_from_slice(&digest);
         Ok(out)
     }
 
@@ -2411,18 +2423,22 @@ impl VmIsolate {
             let fallback_mod = tpl.modules_by_id.iter().flatten().next().cloned();
             let mut restored_actors = Vec::with_capacity(image.actors.len());
             for a in &image.actors {
-                let mod_arc = cs_arc
-                    .get_arc_by_id(a.active_mod_id)
-                    .cloned()
-                    .or_else(|| fallback_mod.clone())
-                    .ok_or_else(|| {
-                        crate::core_vm::IsolateBootError::SnapshotDecode(
-                            SnapshotDecodeError::RehydrateFailed(format!(
-                                "missing active_mod_id={} for actor {:?}",
-                                a.active_mod_id, a.pid
-                            )),
-                        )
-                    })?;
+                // `u32::MAX` marks an actor with no code-server module (a
+                // transient trampoline actor); every other recorded id must
+                // resolve, or the actor would run another module's code.
+                let mod_arc = if a.active_mod_id == u32::MAX {
+                    fallback_mod.clone()
+                } else {
+                    cs_arc.get_arc_by_id(a.active_mod_id).cloned()
+                }
+                .ok_or_else(|| {
+                    crate::core_vm::IsolateBootError::SnapshotDecode(
+                        SnapshotDecodeError::RehydrateFailed(format!(
+                            "missing active_mod_id={} for actor {:?}",
+                            a.active_mod_id, a.pid
+                        )),
+                    )
+                })?;
                 // `None` is a free slot; a declared index must resolve.
                 let bins = a
                     .bin_slots
@@ -4640,6 +4656,50 @@ mod tests {
         assert!(
             dreamvm_core_heap::clock::monotonic_elapsed_watermark_ns() < sentinel_mono,
             "failed restore must not advance monotonic watermark"
+        );
+    }
+
+    #[test]
+    fn restore_refuses_an_actor_whose_active_module_is_not_in_the_image() {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            ..VmIsolateConfig::default()
+        });
+        vm.load_bytes(
+            crate::support_modules::DREAMVM_SIM_MODULE_BEAM,
+            "dreamvm_sim.beam",
+        )
+        .expect("load real support module");
+        let mut image = vm.capture_snapshot_before_listen().unwrap();
+        let unknown_mod_id = image.max_mod_id as u32 + 7;
+        image.actors = vec![ActorBootRecord {
+            sched_id: 0,
+            slot_idx: 1,
+            generation: 0,
+            pid: RawWord::local_pid(0, 0, 1),
+            active_mod_id: unknown_mod_id,
+            ..idle_actor()
+        }];
+
+        let restore_err = VmIsolate::from_snapshot_with_config(
+            &image,
+            VmIsolateConfig {
+                schedulers: 1,
+                multi_threaded: false,
+                ..VmIsolateConfig::default()
+            },
+        )
+        .err()
+        .expect("an unresolvable active module must fail the restore");
+
+        assert!(
+            matches!(
+                restore_err,
+                SnapshotDecodeError::RehydrateFailed(ref msg)
+                    if msg.contains(&format!("missing active_mod_id={unknown_mod_id}"))
+            ),
+            "expected a missing-module RehydrateFailed, got {restore_err:?}"
         );
     }
 }

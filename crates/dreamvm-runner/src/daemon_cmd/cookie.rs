@@ -238,6 +238,10 @@ pub(super) fn print_banner(config: &VmConfig) {
 
 /// Decide whether to embed EPMD and, if so, bind + serve the in-process erly
 /// EPMD daemon at the configured address.
+///
+/// `EpmdMode::None` registers with no EPMD, so a caller never asks for a lease
+/// then (`erl_epmd` is left out of `net_sup`); it is refused here rather than
+/// mapped to a connection to an external EPMD.
 #[cfg(feature = "distribution")]
 pub(super) async fn acquire_epmd(
     mode: EpmdMode,
@@ -247,7 +251,12 @@ pub(super) async fn acquire_epmd(
         EpmdMode::Auto => EpmdStrategy::Auto,
         EpmdMode::Embedded => EpmdStrategy::Embedded,
         EpmdMode::Private => EpmdStrategy::Private,
-        EpmdMode::External | EpmdMode::None => EpmdStrategy::External,
+        EpmdMode::External => EpmdStrategy::External,
+        EpmdMode::None => {
+            return Err(DaemonError::usage(
+                "epmd_mode \"none\" starts no EPMD, so distribution cannot register with one",
+            ));
+        }
     };
     EpmdLease::start(strategy, epmd_addr)
         .await
@@ -310,6 +319,15 @@ mod tests {
     fn write(path: &Path, bytes: &[u8], mode: u32) {
         std::fs::write(path, bytes).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(feature = "distribution")]
+    #[tokio::test]
+    async fn epmd_mode_none_is_never_an_external_epmd() {
+        // An external EPMD would be dialed at this address; `None` is refused instead.
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let error = acquire_epmd(EpmdMode::None, addr).await.err().unwrap();
+        assert!(error.to_string().contains("no EPMD"), "{error}");
     }
 
     #[test]

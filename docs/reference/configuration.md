@@ -338,7 +338,7 @@ with `net_kernel:start/2` refuses such a file as OTP does.
 | `"embedded"` | Always bind DREAM's in-process EPMD. |
 | `"external"` | Require an already-running external EPMD daemon. |
 | `"private"` | Mapped to `"embedded"` by the daemon runtime (binds an in-process EPMD). |
-| `"none"` | Mapped to `"auto"` by the daemon runtime; pair with fixed `ERL_DIST_PORT` when bypassing EPMD lookups. |
+| `"none"` | Passes `-no_epmd` for both named and unnamed boots and refuses EPMD lease acquisition; pair with fixed `ERL_DIST_PORT` when bypassing EPMD lookups. |
 
 The `dreamvm daemon --epmd-mode` CLI flag accepts `auto`, `embedded`, or
 `external`.

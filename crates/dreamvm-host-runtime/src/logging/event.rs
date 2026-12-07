@@ -53,8 +53,10 @@ pub fn from_etf_event(event: &EtfTerm) -> Option<LogEvent> {
         return None;
     };
     let level = Level::from_atom_name(atom_name(map_value(pairs, "level")?)?)?;
-    let message = map_value(pairs, "msg").map_or_else(String::new, render_msg);
-    let meta = map_value(pairs, "meta").map_or_else(Vec::new, flatten_meta);
+    // `logger:log_event()` always carries all three keys; a map missing one is
+    // not an event, so it is dropped rather than logged with an empty field.
+    let message = render_msg(map_value(pairs, "msg")?);
+    let meta = flatten_meta(map_value(pairs, "meta")?);
     Some(LogEvent::new(level, message, meta))
 }
 
@@ -256,6 +258,19 @@ mod tests {
         assert_eq!(event.level, Level::Error);
         assert_eq!(event.message, "hello");
         assert_eq!(event.meta, vec![("domain".to_owned(), "test".to_owned())]);
+    }
+
+    #[test]
+    fn etf_event_missing_a_required_key_is_not_an_event() {
+        let entry = |key: &str, value: EtfTerm| (EtfTerm::Atom(Atom::known(key)), value);
+        let level = || entry("level", EtfTerm::Atom(Atom::known("info")));
+        let msg = || entry("msg", EtfTerm::Binary(b"x".to_vec()));
+        let meta = || entry("meta", EtfTerm::Map(Vec::new()));
+
+        assert!(from_etf_event(&EtfTerm::Map(vec![level(), msg(), meta()])).is_some());
+        assert!(from_etf_event(&EtfTerm::Map(vec![level(), meta()])).is_none());
+        assert!(from_etf_event(&EtfTerm::Map(vec![level(), msg()])).is_none());
+        assert!(from_etf_event(&EtfTerm::Map(vec![msg(), meta()])).is_none());
     }
 
     fn chars(text: &str) -> Vec<EtfTerm> {

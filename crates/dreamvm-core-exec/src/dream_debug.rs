@@ -11,8 +11,8 @@ use dreamvm_core_actor::{
 use dreamvm_core_word::{ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord};
 
 use crate::beam_ops::{
-    alloc_cons_gc, alloc_flatmap_gc, alloc_tuple_gc, alloc_utf8_charlist_gc, eval_type_test,
-    raise_bif_error_with_frame,
+    alloc_cons_gc, alloc_flatmap_gc, alloc_tuple_gc, alloc_u64_gc, alloc_utf8_charlist_gc,
+    eval_type_test, raise_bif_error_with_frame,
 };
 use crate::cluster::{KernelTurnCtx, KernelTurnEvent};
 use crate::interp::InterpTurnEnv;
@@ -1310,6 +1310,9 @@ fn build_incident_map(
     inc: &dreamvm_core_actor::IncidentRecord,
 ) -> RawWord {
     let atoms = env.atoms.expect("atom table");
+    // The id is a full `u64`, a bignum above the small-integer range.
+    let id_w = alloc_u64_gc(env, inc.id.0);
+    env.saved_words.push(id_w);
     let verdict_s = inc.recent_senders_status.verdict_label();
     let verdict_w = alloc_utf8_charlist_gc(env, &verdict_s);
     env.saved_words.push(verdict_w);
@@ -1337,6 +1340,7 @@ fn build_incident_map(
     let sl = env.saved_words.pop().unwrap_or(RawWord::nil());
     let rsn = env.saved_words.pop().unwrap_or(RawWord::nil());
     let vrd = env.saved_words.pop().unwrap_or(RawWord::nil());
+    let id = env.saved_words.pop().unwrap_or(RawWord::nil());
     alloc_flatmap_gc(
         env,
         &[
@@ -1347,10 +1351,7 @@ fn build_incident_map(
             (RawWord::atom(atoms.intern("causal_ingress")), ing),
             (RawWord::atom(atoms.intern("context_id")), ctx_id_w),
             (RawWord::atom(atoms.intern("crashed_pid")), inc.crashed_pid),
-            (
-                RawWord::atom(atoms.intern("incident_id")),
-                RawWord::small(inc.id.0 as i64),
-            ),
+            (RawWord::atom(atoms.intern("incident_id")), id),
             (
                 RawWord::atom(atoms.intern("lineage_len")),
                 RawWord::small(lineage_count),
@@ -1360,6 +1361,23 @@ fn build_incident_map(
             (RawWord::atom(atoms.intern("senders_verdict")), vrd),
         ],
     )
+}
+
+/// A positive integer that fits `u64`, small or bignum.
+fn positive_u64(env: &InterpTurnEnv<'_, '_>, word: RawWord) -> Option<u64> {
+    if let Some(small) = word.as_small() {
+        return u64::try_from(small).ok().filter(|&n| n > 0);
+    }
+    env.heap
+        .with_turn_read(
+            word,
+            |read, bw| match dreamvm_core_heap::bigint::read_bigint_limbs(read, bw)? {
+                (false, limbs) if limbs.len() == 1 => Some(limbs[0]),
+                _ => None,
+            },
+        )
+        .flatten()
+        .filter(|&n| n > 0)
 }
 
 fn get_incident_info(
@@ -1402,10 +1420,8 @@ fn get_incident_info(
     }
     let found = if spec == RawWord::atom(atoms.intern("latest")) {
         kctx.dir.incidents.latest()
-    } else if let Some(id) = spec.as_small().filter(|&n| n > 0) {
-        kctx.dir
-            .incidents
-            .get(dreamvm_core_actor::IncidentId(id as u64))
+    } else if let Some(id) = positive_u64(env, spec) {
+        kctx.dir.incidents.get(dreamvm_core_actor::IncidentId(id))
     } else {
         return badarg_at(env, pc, reds, invocation, 1);
     };
@@ -1416,4 +1432,86 @@ fn get_incident_info(
         }
         None => not_found(env),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_actor::{LocalTimerWheel, MailboxQueue, XRegFile};
+    use dreamvm_core_code::{CodeModule, NUM_F_REGS};
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_word::{AtomTable, SMALL_MAX};
+
+    /// Runs `check` with the environment of a process that has an empty heap.
+    fn with_env(check: impl FnOnce(&mut InterpTurnEnv<'_, '_>)) {
+        let atoms = AtomTable::with_bootstrap();
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        let module = CodeModule::new(1, &[], vec![], &[], 0);
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut call_frames = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut saved_words = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut cold_suspended = None;
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut active_mod_id = 0u32;
+        let mut young_stack_watermark = 0usize;
+        let mut gc_reductions = 0u32;
+        let mut ic_table = [];
+        let mut env = InterpTurnEnv {
+            self_pid: RawWord::local_pid(0, 0, 1),
+            raising_bif: None,
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reductions,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module: &module,
+            active_mod_id: &mut active_mod_id,
+            code_server: None,
+            atoms: Some(&atoms),
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reds,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut young_stack_watermark,
+            ic_table: &mut ic_table,
+        };
+        check(&mut env);
+    }
+
+    #[test]
+    fn incident_ids_above_the_small_integer_range_round_trip() {
+        with_env(|env| {
+            for id in [
+                1,
+                SMALL_MAX as u64,
+                SMALL_MAX as u64 + 1,
+                i64::MAX as u64 + 1,
+                u64::MAX,
+            ] {
+                let word = alloc_u64_gc(env, id);
+                assert_eq!(positive_u64(env, word), Some(id), "id {id}");
+            }
+            // Zero and negative integers are not incident ids.
+            for rejected in [0, -1, i64::MIN] {
+                let word = crate::beam_ops::alloc_i64_gc(env, rejected);
+                assert_eq!(positive_u64(env, word), None, "value {rejected}");
+            }
+            assert_eq!(positive_u64(env, RawWord::nil()), None);
+        });
+    }
 }

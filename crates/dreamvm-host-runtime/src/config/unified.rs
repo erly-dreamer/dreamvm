@@ -225,10 +225,16 @@ impl DurationSpec {
         self.0
     }
 
-    /// Whole milliseconds.
+    /// Whole milliseconds, saturating at `u64::MAX` for a [`Duration`] longer
+    /// than that many milliseconds (a value no setting can usefully exceed).
     #[must_use]
     pub const fn as_millis(self) -> u64 {
-        self.0.as_millis() as u64
+        let ms = self.0.as_millis();
+        if ms > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            ms as u64
+        }
     }
 }
 
@@ -5726,6 +5732,55 @@ mod tests {
         assert_eq!(DurationSpec::parse("2m").unwrap().as_millis(), 120_000);
         assert_eq!(DurationSpec::parse("1h").unwrap().as_millis(), 3_600_000);
         assert!(DurationSpec::parse("10days").is_err());
+    }
+
+    #[test]
+    fn duration_spec_millis_saturate_instead_of_wrapping() {
+        let past_u64 = DurationSpec(Duration::from_secs(u64::MAX));
+        assert_eq!(past_u64.as_millis(), u64::MAX);
+        let exact = DurationSpec::from_millis(u64::MAX);
+        assert_eq!(exact.as_millis(), u64::MAX);
+        assert_eq!(DurationSpec::from_millis(1_500).as_millis(), 1_500);
+    }
+
+    #[test]
+    fn every_unified_epmd_mode_keeps_its_own_legacy_mode() {
+        for (unified, legacy) in [
+            (UnifiedEpmdMode::Auto, EpmdMode::Auto),
+            (UnifiedEpmdMode::Embedded, EpmdMode::Embedded),
+            (UnifiedEpmdMode::External, EpmdMode::External),
+            (UnifiedEpmdMode::Private, EpmdMode::Private),
+            (UnifiedEpmdMode::None, EpmdMode::None),
+        ] {
+            assert_eq!(unified.to_legacy_epmd_mode(), legacy);
+        }
+    }
+
+    #[test]
+    fn an_explicit_tls_verify_policy_without_material_is_an_error() {
+        let doc = UnifiedDreamToml::parse(
+            r#"
+            [project]
+            name = "my_app"
+            runtime = "elixir"
+            beam = { kind = "mix" }
+            start_apps = ["my_app"]
+
+            [node.tls]
+            verify = "server"
+            "#,
+        )
+        .unwrap();
+
+        let resolved = resolve_unified(&UnifiedResolveInputs {
+            base_file: Some(doc),
+            ..Default::default()
+        });
+
+        assert!(matches!(
+            resolved,
+            Err(UnifiedConfigError::IncompleteNodeTls)
+        ));
     }
 
     #[test]

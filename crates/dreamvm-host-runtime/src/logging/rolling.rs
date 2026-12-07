@@ -220,35 +220,45 @@ fn archive_path(base: &Path, n: u32) -> PathBuf {
     PathBuf::from(name)
 }
 
-impl Write for Inner {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // Roll BEFORE a write that would cross the cap, so each file stays at
-        // or below max_no_bytes (except a single line larger than the cap,
-        // which is always written whole -- we never split a log record).
-        if self.written > 0 && self.written + buf.len() as u64 > self.max_no_bytes {
+impl Inner {
+    /// Roll BEFORE a record that would cross the cap, so each file stays at
+    /// or below max_no_bytes (except a single line larger than the cap,
+    /// which is always written whole).
+    fn roll_before_record(&mut self, record_len: usize) {
+        if self.written > 0 && self.written + record_len as u64 > self.max_no_bytes {
             self.roll();
         }
+    }
+
+    fn write_fragment(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.file.write(buf)?;
         self.written += n as u64;
         Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
     }
 }
 
 /// A locked handle to the rolling file, returned by [`MakeWriter`]. Holds the
 /// mutex guard for the duration of one event write so byte accounting and a
 /// possible roll stay atomic with the write itself.
-pub struct RollingWriter<'a>(std::sync::MutexGuard<'a, Inner>);
+///
+/// The writer is one log record. Only its first `write` may roll the file:
+/// the retry of a short write (`write_all`) carries the rest of the same
+/// record, which must land in the file that holds its beginning.
+pub struct RollingWriter<'a> {
+    inner: std::sync::MutexGuard<'a, Inner>,
+    started: bool,
+}
 
 impl Write for RollingWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        if !self.started {
+            self.started = true;
+            self.inner.roll_before_record(buf.len());
+        }
+        self.inner.write_fragment(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.inner.file.flush()
     }
 }
 
@@ -258,7 +268,10 @@ impl<'a> MakeWriter<'a> for RollingFile {
         // A poisoned lock means a previous writer panicked mid-write; recover
         // the guard rather than propagate the panic into the logging path
         // (logging must never be the thing that takes down the VM).
-        RollingWriter(self.inner.lock().unwrap_or_else(|e| e.into_inner()))
+        RollingWriter {
+            inner: self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            started: false,
+        }
     }
 }
 
@@ -431,6 +444,41 @@ mod tests {
             "the next roll must not delete the archive the writer still held"
         );
         assert_eq!(fs::read(&path).expect("fresh active file"), b"second\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_retried_short_write_stays_in_the_file_holding_the_record_start() {
+        let dir = temp_dir("short");
+        let path = dir.join("vm.log");
+        let roller = RollingFile::new(&path, 10, 3).expect("open");
+        roller
+            .make_writer()
+            .write_all(
+                b"aaaaa
+",
+            )
+            .expect("write");
+
+        // The second record arrives as two fragments, as a retried short
+        // write does. The second would cross the cap, but the record began
+        // below it, so the record must not be split across files.
+        let mut w = roller.make_writer();
+        w.write_all(b"bb").expect("first fragment");
+        w.write_all(
+            b"bbbb
+",
+        )
+        .expect("second fragment");
+        drop(w);
+
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"aaaaa
+bbbbbb
+"
+        );
+        assert!(!archive_path(&path, 1).exists(), "no mid-record roll");
         let _ = fs::remove_dir_all(&dir);
     }
 

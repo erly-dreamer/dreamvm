@@ -221,9 +221,10 @@ pub fn write_crashdump_text<W: std::io::Write>(dump: &CrashDump, w: &mut W) -> s
             write_otp_mfa(&mut buf, &mfa);
             buf.push('\n');
         }
-        if let Some(qlen) = p.message_queue_len {
-            let clamped = u32::try_from(qlen).unwrap_or(u32::MAX);
-            let _ = writeln!(buf, "Message queue length: {clamped}");
+        // A length beyond the format's `u32` is omitted, not rewritten as a
+        // different count.
+        if let Some(qlen) = p.message_queue_len.and_then(|n| u32::try_from(n).ok()) {
+            let _ = writeln!(buf, "Message queue length: {qlen}");
         }
         if let Some(reds) = p.reductions {
             let _ = writeln!(buf, "Reductions: {reds}");
@@ -303,9 +304,8 @@ pub fn write_crashdump_text<W: std::io::Write>(dump: &CrashDump, w: &mut W) -> s
         buf.push_str("Scheduler Sleep Info Flags: \n");
         buf.push_str("Scheduler Sleep Info Aux Work: \n");
         buf.push_str("Current Port: \n");
-        if let Some(n) = s.run_queue_len {
-            let clamped = u32::try_from(n).unwrap_or(u32::MAX);
-            let _ = writeln!(buf, "Run Queue Normal Length: {clamped}");
+        if let Some(n) = s.run_queue_len.and_then(|n| u32::try_from(n).ok()) {
+            let _ = writeln!(buf, "Run Queue Normal Length: {n}");
         }
         buf.push_str("Run Queue Flags: \n");
         buf.push_str("Current Process: ");
@@ -830,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn crashdump_text_preserves_unknown_zero_and_clamped_process_counters() {
+    fn crashdump_text_preserves_unknown_zero_and_omits_oversized_process_counters() {
         let mut dump = representative_dump();
         dump.processes[0].message_queue_len = Some(u64::MAX);
         let text = crashdump_to_text(&dump);
@@ -852,10 +852,8 @@ mod tests {
         assert_eq!(sparse.reductions, None);
         assert_eq!(sparse.message_queue_length, None);
         assert_eq!(sparse.heap_total_words, None);
-        assert_eq!(
-            parsed.processes.processes[0].message_queue_length,
-            Some(u32::MAX)
-        );
+        // `u64::MAX` does not fit the text format's `u32`: omitted, not clamped.
+        assert_eq!(parsed.processes.processes[0].message_queue_length, None);
 
         dump.processes[0].message_queue_len = Some(0);
         dump.processes[0].reductions = Some(0);
@@ -866,6 +864,20 @@ mod tests {
         assert_eq!(zero.message_queue_length, Some(0));
         assert_eq!(zero.reductions, Some(0));
         assert_eq!(zero.heap_total_words, Some(0));
+    }
+
+    #[test]
+    fn scheduler_run_queue_len_wider_than_u32_is_omitted_not_clamped() {
+        let mut dump = representative_dump();
+        dump.schedulers[0].run_queue_len = Some(u64::from(u32::MAX));
+        let text = crashdump_to_text(&dump);
+        assert!(
+            text.contains(&format!("Run Queue Normal Length: {}\n", u32::MAX)),
+            "{text}"
+        );
+        dump.schedulers[0].run_queue_len = Some(u64::from(u32::MAX) + 1);
+        let text = crashdump_to_text(&dump);
+        assert!(!text.contains("Run Queue Normal Length:"), "{text}");
     }
 
     #[test]

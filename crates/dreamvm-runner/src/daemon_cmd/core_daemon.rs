@@ -555,12 +555,7 @@ fn run_core_node_inner(
             guest.insert_before_start_flags(guest_flag(format!("-{key}"), [port.to_string()]));
         }
     }
-    if config.dist.epmd_mode == dreamvm_host_runtime::config::EpmdMode::None
-        && config.node.is_some()
-        && !guest.has("no_epmd")
-    {
-        guest.insert_before_start_flags(guest_flag("-no_epmd", [""; 0]));
-    }
+    add_no_epmd_for_epmd_mode_none(&mut guest, &config);
     add_boot_flags(
         &mut guest,
         launch_state.otp_level_differs,
@@ -1201,6 +1196,17 @@ fn select_guest_node(
         guest.insert_before_start_flags(guest_flag(flag, [InitArg::value(node)]));
     }
     Ok(())
+}
+
+/// `epmd_mode = "none"` is `-no_epmd` for the whole boot, so a VM that boots
+/// unnamed and starts distribution later with `net_kernel:start/1,2` still
+/// registers with no EPMD.
+fn add_no_epmd_for_epmd_mode_none(guest: &mut GuestArgs, config: &VmConfig) {
+    if config.dist.epmd_mode == dreamvm_host_runtime::config::EpmdMode::None
+        && !guest.has("no_epmd")
+    {
+        guest.insert_before_start_flags(guest_flag("-no_epmd", [""; 0]));
+    }
 }
 
 /// The `-setcookie Node Cookie` pairs. `auth` ignores a node named twice.
@@ -2553,6 +2559,29 @@ pub(crate) fn halt_code_for_exit(vm: &VmIsolate, code: i32) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn epmd_mode_none_adds_no_epmd_even_for_an_unnamed_boot() {
+        let none = |name: Option<&str>| VmConfig {
+            node: name.map(str::to_owned),
+            dist: dreamvm_host_runtime::config::DistConfig {
+                epmd_mode: dreamvm_host_runtime::config::EpmdMode::None,
+                ..VmConfig::default().dist
+            },
+            ..VmConfig::default()
+        };
+        for name in [None, Some("n@h")] {
+            let mut guest = GuestArgs::default();
+            add_no_epmd_for_epmd_mode_none(&mut guest, &none(name));
+            assert!(guest.has("no_epmd"), "node {name:?}");
+            // An explicit `-no_epmd` is not repeated.
+            add_no_epmd_for_epmd_mode_none(&mut guest, &none(name));
+            assert_eq!(guest.groups("no_epmd").count(), 1, "node {name:?}");
+        }
+        let mut guest = GuestArgs::default();
+        add_no_epmd_for_epmd_mode_none(&mut guest, &VmConfig::default());
+        assert!(!guest.has("no_epmd"));
+    }
+
     use super::*;
     use std::sync::atomic::Ordering;
 

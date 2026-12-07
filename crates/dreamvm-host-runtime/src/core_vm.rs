@@ -3087,6 +3087,13 @@ impl VmIsolate {
                 )
             })
             .collect();
+        // A call with no turns to run is refused before it is dispatched.
+        if self.config.max_turns == 0 {
+            return Err(BoundedRunError::Vm(IsolateBootError::TurnLimitExceeded {
+                mfa: format!("{module}:{function}/{}", args.len()),
+                max_turns: 0,
+            }));
+        }
         let start_reds = total_dir_reductions(&self.dir);
         let start_turns = total_dir_turns(&self.dir);
         let mut idle_left = budget.max_idle;
@@ -3248,6 +3255,7 @@ impl VmIsolate {
                 pool.clear_halt_status();
                 let root_pid = pool.spawn_beam_mfa(module, function, &det_args);
                 let spawned_at = std::time::Instant::now();
+                let max_turns = self.config.max_turns as u64;
                 let res = loop {
                     let (done, halt_opt) = match &self.cluster {
                         CoreClusterBackend::Multi(pool) => {
@@ -3257,6 +3265,19 @@ impl VmIsolate {
                             (sim.has_completed_record(root_pid), sim.halt_status())
                         }
                     };
+                    // Every scheduler's turns since dispatch count against the
+                    // configured turn limit, as in the single-threaded loop. A
+                    // call that finished or halted between polls still had to
+                    // fit within `max_turns` (strictly exceeding `max_turns`
+                    // fails, while completing on the final permitted turn passes).
+                    let used_turns = total_dir_turns(&self.dir).saturating_sub(start_turns);
+                    if used_turns > max_turns {
+                        self.retire_multi_runner_bounded(root_pid);
+                        break Err(BoundedRunError::Vm(IsolateBootError::TurnLimitExceeded {
+                            mfa: format!("{module}:{function}/{}", args.len()),
+                            max_turns: self.config.max_turns,
+                        }));
+                    }
                     if let Some(status) = halt_opt {
                         break Ok(Some(status));
                     }
@@ -5620,6 +5641,33 @@ enum WorkerStop {
     Term(EtfTerm),
 }
 
+/// What `cpu_sup`'s measurement server answers for the load averages (scaled
+/// by 256) and the process count.
+#[cfg(feature = "os-mon")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoadSample {
+    avg1: i64,
+    avg5: i64,
+    avg15: i64,
+    nprocs: u64,
+}
+
+#[cfg(feature = "os-mon")]
+impl LoadSample {
+    /// Reads `/proc/loadavg` on Linux. Returns `None` when the file is
+    /// unavailable or malformed so `cpu_sup` reports `{error, timeout}` rather
+    /// than a synthetic zero or calling an infallible syscall wrapper.
+    fn read() -> Option<Self> {
+        let load = dreamvm_bif_io::os_mon::read_loadavg().ok()?;
+        Some(Self {
+            avg1: dreamvm_bif_io::os_mon::sunify(load.load1),
+            avg5: dreamvm_bif_io::os_mon::sunify(load.load5),
+            avg15: dreamvm_bif_io::os_mon::sunify(load.load15),
+            nprocs: load.total,
+        })
+    }
+}
+
 /// A monitored `cpu_sup:util` caller: its monitor and previous CPU sample.
 #[cfg(feature = "os-mon")]
 struct CpuClient {
@@ -5737,6 +5785,20 @@ impl CoreOsMonService {
         }
     }
 
+    /// The reply for a load or process-count request: the measurement, or
+    /// `{error, timeout}` when the host read failed. OTP's measurement server
+    /// leaves a failed measurement unanswered, so its caller's 5 s wait ends
+    /// as `{error, timeout}`; a failed read is never a measured zero.
+    fn load_reply(
+        load: Option<LoadSample>,
+        project: impl FnOnce(&LoadSample) -> EtfTerm,
+    ) -> EtfTerm {
+        match load {
+            Some(load) => project(&load),
+            None => EtfTerm::Tuple(vec![Self::atom_etf("error"), Self::atom_etf("timeout")]),
+        }
+    }
+
     fn atom_etf(name: &str) -> EtfTerm {
         let atom =
             Atom::from_utf8(name.as_bytes()).expect("os_mon protocol atoms are fixed valid names");
@@ -5783,9 +5845,35 @@ impl CoreOsMonService {
         }
     }
 
+    /// A non-negative integer of up to 128 bits, however it is encoded.
+    fn unsigned_128(term: &EtfTerm) -> Option<u128> {
+        match term {
+            EtfTerm::BigInt(big) if big.sign == Sign::Positive => {
+                let significant = big
+                    .digits
+                    .iter()
+                    .rposition(|&d| d != 0)
+                    .map_or(0, |i| i + 1);
+                let digits = big.digits.get(..significant).filter(|d| d.len() <= 16)?;
+                Some(
+                    digits
+                        .iter()
+                        .rev()
+                        .fold(0_u128, |value, &byte| value << 8 | u128::from(byte)),
+                )
+            }
+            _ => erly_etf::term_to_u64(term).map(u128::from),
+        }
+    }
+
+    /// The `disk_space_check_interval` in milliseconds: minutes, or a
+    /// `{Unit, Time}` pair, whose operands may be any size the result is not.
     fn disk_interval_ms(term: &EtfTerm) -> Option<u64> {
-        if let Some(minutes) = erly_etf::term_to_u64(term) {
-            return minutes.checked_mul(60_000).filter(|&v| v > 0);
+        if let Some(minutes) = Self::unsigned_128(term) {
+            return minutes
+                .checked_mul(60_000)
+                .and_then(|ms| u64::try_from(ms).ok())
+                .filter(|&v| v > 0);
         }
         let EtfTerm::Tuple(parts) = term else {
             return None;
@@ -5793,7 +5881,7 @@ impl CoreOsMonService {
         let [unit, time] = parts.as_slice() else {
             return None;
         };
-        let t = erly_etf::term_to_u64(time)?;
+        let t = Self::unsigned_128(time)?;
         let per_sec = match unit {
             EtfTerm::Atom(u) => match u.as_str() {
                 "native" | "perf_counter" | "nanosecond" | "nano_seconds" => 1_000_000_000,
@@ -5802,10 +5890,14 @@ impl CoreOsMonService {
                 "microsecond" | "micro_seconds" => 1_000_000,
                 _ => return None,
             },
-            _ => erly_etf::term_to_u64(unit).filter(|&v| v > 0)?,
+            _ => Self::unsigned_128(unit).filter(|&v| v > 0)?,
         };
-        t.checked_mul(1_000)?
-            .checked_div(per_sec)
+        // The product can exceed `u64` while the quotient fits, so only the
+        // final millisecond count is range-checked.
+        let whole = (t / per_sec).checked_mul(1_000)?;
+        let part = (t % per_sec).checked_mul(1_000)? / per_sec;
+        u64::try_from(whole.checked_add(part)?)
+            .ok()
             .filter(|&v| v > 0)
     }
 
@@ -5977,27 +6069,12 @@ impl CoreOsMonService {
         match self.kind {
             CoreOsMonKind::Cpu => {
                 if let Ok(cmd) = erly_etf::decode_string(&request) {
-                    let load = || dreamvm_bif_io::os_mon::read_loadavg().ok();
+                    let load = LoadSample::read;
                     return match cmd.as_str() {
-                        "n" => (Self::uint_etf(load().map_or(0, |s| s.total)), None),
-                        "1" => (
-                            Self::sint_etf(
-                                load().map_or(0, |s| dreamvm_bif_io::os_mon::sunify(s.load1)),
-                            ),
-                            None,
-                        ),
-                        "5" => (
-                            Self::sint_etf(
-                                load().map_or(0, |s| dreamvm_bif_io::os_mon::sunify(s.load5)),
-                            ),
-                            None,
-                        ),
-                        "f" => (
-                            Self::sint_etf(
-                                load().map_or(0, |s| dreamvm_bif_io::os_mon::sunify(s.load15)),
-                            ),
-                            None,
-                        ),
+                        "n" => (Self::load_reply(load(), |s| Self::uint_etf(s.nprocs)), None),
+                        "1" => (Self::load_reply(load(), |s| Self::sint_etf(s.avg1)), None),
+                        "5" => (Self::load_reply(load(), |s| Self::sint_etf(s.avg5)), None),
+                        "f" => (Self::load_reply(load(), |s| Self::sint_etf(s.avg15)), None),
                         "p" => (Self::sint_etf(4711), None),
                         "q" => (Self::atom_etf("ok"), Some(self.atoms.intern("normal"))),
                         _ => (Self::atom_etf("ok"), Some(self.atoms.intern("badarg"))),
@@ -6277,8 +6354,16 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
             if tag_atom != atom_gen_call && tag_atom != atom_system {
                 return None;
             }
+            // `From` is exactly `{Client, Tag}` and the reply goes to a pid.
             let from_bw = read.tuple_element_1based(bw, 2)?;
+            let from = from_bw.raw();
+            if from.tag() != TAG_TUPLE
+                || RawWord::header_payload(read.space_slice(from.0).get(from.ptr_index())?.0) != 2
+            {
+                return None;
+            }
             let client_bw = read.tuple_element_1based(from_bw, 1)?;
+            client_bw.raw().as_pid()?;
             let tag_bw = read.tuple_element_1based(from_bw, 2)?;
             let req_bw = read.tuple_element_1based(bw, 3)?;
             let alias_ref = extract_gen_reply_alias_ref(read, tag_bw.raw());
@@ -7035,6 +7120,140 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
         );
     }
 
+    /// Compiles the turn-limit probe module and returns the directory holding
+    /// its `.beam`, or `None` when no pinned OTP is installed.
+    fn compile_bounded_turns_probe() -> Option<tempfile::TempDir> {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().ok()?;
+        let erlc = otp.executable("erlc").expect("pinned erlc");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("bounded_turns_probe.erl");
+        std::fs::write(
+            &src,
+            "-module(bounded_turns_probe).\n-export([spin/0, yields/1]).\n\
+             spin() -> spin().\n\
+             yields(0) -> done;\n\
+             yields(N) -> erlang:yield(), yields(N - 1).\n",
+        )
+        .expect("write probe source");
+        let status = std::process::Command::new(&erlc)
+            .arg("-o")
+            .arg(dir.path())
+            .arg(&src)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("compile bounded_turns_probe");
+        assert!(status.success(), "erlc failed");
+        Some(dir)
+    }
+
+    fn threaded_turns_probe_vm(dir: &tempfile::TempDir, max_turns: usize) -> VmIsolate {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
+            multi_threaded: true,
+            schedulers: 2,
+            max_turns,
+            ..VmIsolateConfig::default()
+        });
+        vm.load_file(dir.path().join("bounded_turns_probe.beam"))
+            .expect("load bounded_turns_probe");
+        vm
+    }
+
+    /// Reductions and idle time are effectively unlimited, so only the
+    /// configured turn limit can end a call.
+    fn unlimited_entry_budget() -> EntryBudget {
+        EntryBudget {
+            max_reductions: u64::MAX / 2,
+            max_idle: std::time::Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn threaded_bounded_entry_stops_at_the_configured_turn_limit() {
+        let Some(dir) = compile_bounded_turns_probe() else {
+            return;
+        };
+        let mut vm = threaded_turns_probe_vm(&dir, 20);
+        let spin = vm.run_scheduled_etf_bounded(
+            "bounded_turns_probe",
+            "spin",
+            &[],
+            unlimited_entry_budget(),
+        );
+        assert!(
+            matches!(
+                spin,
+                Err(BoundedRunError::Vm(IsolateBootError::TurnLimitExceeded {
+                    max_turns: 20,
+                    ..
+                }))
+            ),
+            "expected TurnLimitExceeded, got {spin:?}"
+        );
+    }
+
+    #[test]
+    fn threaded_bounded_entry_rejects_a_finite_call_that_exceeds_the_turn_limit() {
+        let Some(dir) = compile_bounded_turns_probe() else {
+            return;
+        };
+        // The call finishes within microseconds, so soon that the caller's next
+        // poll finds it done, but each yield costs a turn: success must not be
+        // reported for a call that needed more turns than the limit allows.
+        let mut vm = threaded_turns_probe_vm(&dir, 2);
+        let args = [EtfTerm::SmallInteger(16)];
+        let finite = vm.run_scheduled_etf_bounded(
+            "bounded_turns_probe",
+            "yields",
+            &args,
+            unlimited_entry_budget(),
+        );
+        assert!(
+            matches!(
+                finite,
+                Err(BoundedRunError::Vm(IsolateBootError::TurnLimitExceeded {
+                    max_turns: 2,
+                    ..
+                }))
+            ),
+            "expected TurnLimitExceeded, got {finite:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_entry_rejects_zero_max_turns_before_dispatch() {
+        let Some(dir) = compile_bounded_turns_probe() else {
+            return;
+        };
+        for multi_threaded in [true, false] {
+            let mut vm = VmIsolate::with_config(VmIsolateConfig {
+                multi_threaded,
+                schedulers: if multi_threaded { 2 } else { 1 },
+                max_turns: 0,
+                ..VmIsolateConfig::default()
+            });
+            vm.load_file(dir.path().join("bounded_turns_probe.beam"))
+                .expect("load bounded_turns_probe");
+            // A call that would finish at once is still refused with no turns to run.
+            let args = [EtfTerm::SmallInteger(0)];
+            let refused = vm.run_scheduled_etf_bounded(
+                "bounded_turns_probe",
+                "yields",
+                &args,
+                unlimited_entry_budget(),
+            );
+            assert!(
+                matches!(
+                    refused,
+                    Err(BoundedRunError::Vm(IsolateBootError::TurnLimitExceeded {
+                        max_turns: 0,
+                        ..
+                    }))
+                ),
+                "multi_threaded={multi_threaded}: expected TurnLimitExceeded, got {refused:?}"
+            );
+        }
+    }
+
     #[test]
     fn dropping_an_isolate_closes_its_resource_table() {
         struct CountsDrops(Arc<core::sync::atomic::AtomicUsize>);
@@ -7226,6 +7445,117 @@ mod os_mon_caller_tests {
             .expect("reserved");
         heap.try_alloc_tuple(&[atom("$gen_call"), from, request])
             .expect("reserved")
+    }
+
+    /// A request whose origin is not exactly `{Pid, Tag}` is dropped: no
+    /// worker state changes and nothing is sent to the claimed client.
+    #[test]
+    fn the_cpu_worker_drops_a_request_with_a_malformed_origin() {
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let (client, _) = vm
+            .node()
+            .spawn_process_monitored(CoreProcessSpec::async_fn(|ctx| async move {
+                let _ = ctx.recv_raw().await;
+            }))
+            .unwrap();
+        let mut service = CoreOsMonService::new(
+            CoreOsMonKind::Cpu,
+            Arc::clone(&inner.atoms),
+            Arc::downgrade(&inner.dir),
+        );
+        let mut heap = RegionOwner::with_capacity(256, 16);
+        let gen_call = inner.atoms.intern("$gen_call");
+        let atoms = &inner.atoms;
+        let ping = etf_to_raw_word_on_owner(
+            &mut heap,
+            atoms,
+            &EtfTerm::List {
+                elements: vec![EtfTerm::SmallInteger(b'p')],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        );
+        heap.reserve_young(4 + 4 + 4 + 4);
+        let wrong_arity = heap
+            .try_alloc_tuple(&[client.raw_pid(), RawWord::small(1), RawWord::small(2)])
+            .expect("reserved");
+        let not_a_pid = heap
+            .try_alloc_tuple2(RawWord::small(7), RawWord::small(1))
+            .expect("reserved");
+        let good = heap
+            .try_alloc_tuple2(client.raw_pid(), RawWord::small(1))
+            .expect("reserved");
+        let mut replies = Vec::new();
+        for from in [wrong_arity, not_a_pid, good] {
+            heap.reserve_young(4);
+            let call = heap
+                .try_alloc_tuple(&[RawWord::atom(gen_call), from, ping])
+                .expect("reserved");
+            let (mut outbound, mut alias_outbound) = (Vec::new(), Vec::new());
+            let _ = service.step_message(
+                client.raw_pid(),
+                call,
+                gen_call,
+                0,
+                &mut heap,
+                &mut outbound,
+                &mut alias_outbound,
+            );
+            replies.push(outbound.len() + alias_outbound.len());
+        }
+        assert_eq!(replies, [0, 0, 1], "only a well-formed origin is answered");
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn a_failed_load_read_is_an_error_reply_not_a_zero() {
+        let reply =
+            CoreOsMonService::load_reply(None, |_| unreachable!("no measurement to project"));
+        assert_eq!(
+            reply,
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(Atom::known("error")),
+                EtfTerm::Atom(Atom::known("timeout")),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_disk_interval_converts_when_only_the_product_exceeds_u64() {
+        let unit = |name: &str| EtfTerm::Atom(Atom::known(name));
+        let interval = |unit: EtfTerm, time: u64| {
+            CoreOsMonService::disk_interval_ms(&EtfTerm::Tuple(vec![
+                unit,
+                CoreOsMonService::uint_etf(time),
+            ]))
+        };
+        // `t * 1000` overflows `u64`, but the millisecond result fits.
+        assert_eq!(interval(unit("millisecond"), u64::MAX), Some(u64::MAX),);
+        assert_eq!(
+            interval(unit("microsecond"), u64::MAX),
+            Some(u64::MAX / 1_000)
+        );
+        assert_eq!(interval(unit("second"), 3), Some(3_000));
+        // A second count whose millisecond value exceeds `u64` is refused.
+        assert_eq!(interval(unit("second"), u64::MAX), None);
+        // An operand wider than `u64` converts when the millisecond count fits.
+        let two_pow_64 = EtfTerm::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+        });
+        assert_eq!(
+            CoreOsMonService::disk_interval_ms(&EtfTerm::Tuple(vec![
+                unit("microsecond"),
+                two_pow_64.clone(),
+            ])),
+            Some(18_446_744_073_709_551)
+        );
+        assert_eq!(
+            CoreOsMonService::disk_interval_ms(&EtfTerm::Tuple(vec![unit("second"), two_pow_64])),
+            None
+        );
+        // A result that rounds to zero is not a positive interval.
+        assert_eq!(interval(unit("nanosecond"), 999_999), None);
     }
 
     /// A `cpu_sup` caller's sample lives until the caller's monitor reports it
