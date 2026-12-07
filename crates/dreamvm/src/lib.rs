@@ -462,8 +462,7 @@ pub mod bif {
     //! argument into any [`Decode`](crate::codec::Decode) type and
     //! `env.encode(&value)` encodes a Rust result onto the calling process's
     //! heap. The example below sums two `i64` operands and raises `badarith`
-    //! when the sum leaves the `i64` range; its hidden harness calls the
-    //! function directly, the way the VM does:
+    //! when the sum leaves the `i64` range:
     //!
     //! ```
     //! use dreamvm::bif::{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif};
@@ -525,10 +524,10 @@ pub mod bif {
     //! #         .expect("with_bif_ctx");
     //! #     outcome
     //! # }
-    //! assert_eq!(call_sum_pair(20, 22, 42), Ok(true));
-    //! assert_eq!(call_sum_pair(-5, 2, -3), Ok(true));
-    //! assert_eq!(call_sum_pair(i64::MAX, 1, 0), Err(BifErr::BadArith as u8));
-    //! assert_eq!(call_sum_pair(i64::MIN, -1, 0), Err(BifErr::BadArith as u8));
+    //! # assert_eq!(call_sum_pair(20, 22, 42), Ok(true));
+    //! # assert_eq!(call_sum_pair(-5, 2, -3), Ok(true));
+    //! # assert_eq!(call_sum_pair(i64::MAX, 1, 0), Err(BifErr::BadArith as u8));
+    //! # assert_eq!(call_sum_pair(i64::MIN, -1, 0), Err(BifErr::BadArith as u8));
     //! ```
     //!
     //! When keeping an unchanged NIF wrapper module, pass the generated

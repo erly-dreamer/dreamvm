@@ -779,6 +779,16 @@ fn archive_names_are_plain_relative_paths_the_runtime_accepts() {
     }
 }
 
+#[test]
+fn archive_names_enforce_the_runtime_path_depth_limit() {
+    let path_of = |depth: usize| vec!["d"; depth].join("/");
+    let name = build_support::archive_name(Path::new(&path_of(64))).unwrap();
+    assert_eq!(name, path_of(64));
+    let error = build_support::archive_name(Path::new(&path_of(65))).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("64 components"), "{error}");
+}
+
 #[cfg(unix)]
 #[test]
 fn archive_names_refuse_a_literal_backslash_component() {

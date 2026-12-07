@@ -811,10 +811,19 @@ fn add_file_selected<W: std::io::Write + std::io::Seek>(
 /// runtime refuses empty, `.`, `..` and rooted names. A component that is not
 /// UTF-8 has no faithful ZIP spelling (a lossy one could merge two distinct
 /// files into one entry name), and one containing `\` or NUL would be rejected
-/// when the runtime indexes the archive, so all are refused here.
+/// when the runtime indexes the archive, so all are refused here. So is a path
+/// deeper than the runtime's 64-component index limit.
 pub(crate) fn archive_name(relative: &Path) -> std::io::Result<String> {
+    /// Mirrors the runtime's embedded-archive index limit on path depth.
+    const MAX_PATH_COMPONENTS: usize = 64;
     let mut name = String::new();
-    for component in relative.components() {
+    for (depth, component) in relative.components().enumerate() {
+        if depth >= MAX_PATH_COMPONENTS {
+            return Err(invalid_data(format!(
+                "{} is deeper than {MAX_PATH_COMPONENTS} components and the runtime would refuse it",
+                relative.display()
+            )));
+        }
         let Component::Normal(part) = component else {
             return Err(invalid_data(format!(
                 "{} is not a plain relative path and cannot be named in an archive",

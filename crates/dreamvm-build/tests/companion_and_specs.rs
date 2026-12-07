@@ -261,6 +261,24 @@ fn companion_writer_validates_an_inferred_sole_descriptor() {
 
     #[cfg(unix)]
     {
+        use std::os::unix::ffi::OsStrExt as _;
+        // A non-UTF-8 file name must not collapse to an empty application name
+        // that a descriptor declaring `''` would then satisfy.
+        let odd = tmp.path().join("odd");
+        fs::create_dir_all(&odd).expect("create ebin");
+        let name = std::ffi::OsStr::from_bytes(b"\xff.app");
+        fs::write(
+            odd.join(name),
+            b"{application, '', [{vsn, \"1\"}, {modules, []}]}.\n",
+        )
+        .expect("write non-UTF-8 descriptor");
+        let result = write_companion_stubs_to_ebin(&odd, None, &[companion("stub")]);
+        assert!(
+            matches!(result, Err(CompanionBuildError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData),
+            "a non-UTF-8 descriptor name must be refused, got {result:?}"
+        );
+        assert!(!odd.join("stub.beam").exists());
+
         let linked = tmp.path().join("linked");
         fs::create_dir_all(&linked).expect("create ebin");
         let real = tmp.path().join("real.app");

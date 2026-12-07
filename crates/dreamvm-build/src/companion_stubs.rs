@@ -217,7 +217,16 @@ pub fn write_companion_stubs_to_ebin(
                 let expected = path
                     .file_stem()
                     .and_then(|stem| stem.to_str())
-                    .unwrap_or_default()
+                    .filter(|stem| !stem.is_empty())
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "application descriptor {} has no non-empty UTF-8 application name",
+                                path.display()
+                            ),
+                        )
+                    })?
                     .to_owned();
                 Some((path, expected))
             }
