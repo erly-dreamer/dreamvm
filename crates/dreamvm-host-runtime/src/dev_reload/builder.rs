@@ -1231,12 +1231,13 @@ mod tests {
             &mut cmd_one_token_cfg,
             Some("-D\x1fwarnings\x1f--cfg=dreamvm_dev_reload"),
             None,
+            false,
         );
         let (_, encoded4) = collect_flag_envs(&cmd_one_token_cfg);
         assert_eq!(
             encoded4,
             Some(Some(
-                "-D\x1fwarnings\x1f--cfg=dreamvm_dev_reload".to_owned()
+                "-D\x1fwarnings\x1f--cfg=dreamvm_dev_reload\x1f--check-cfg=cfg(dreamvm_dev_reload)\x1f--check-cfg=cfg(dreamvm_force_dev_reload)".to_owned()
             )),
             "an existing `--cfg=dreamvm_dev_reload` token is preserved, not duplicated"
         );
@@ -1246,11 +1247,14 @@ mod tests {
             &mut cmd_two_token_cfg,
             Some("--cfg\x1fdreamvm_dev_reload"),
             None,
+            false,
         );
         let (_, encoded5) = collect_flag_envs(&cmd_two_token_cfg);
         assert_eq!(
             encoded5,
-            Some(Some("--cfg\x1fdreamvm_dev_reload".to_owned())),
+            Some(Some(
+                "--cfg\x1fdreamvm_dev_reload\x1f--check-cfg=cfg(dreamvm_dev_reload)\x1f--check-cfg=cfg(dreamvm_force_dev_reload)".to_owned()
+            )),
             "an existing two-token `--cfg dreamvm_dev_reload` pair is preserved"
         );
 
@@ -1261,13 +1265,14 @@ mod tests {
             &mut cmd_plain_cfg,
             None,
             Some("-D warnings --cfg=dreamvm_dev_reload"),
+            false,
         );
         let (plain6, encoded6) = collect_flag_envs(&cmd_plain_cfg);
         assert_eq!(plain6, Some(None));
         assert_eq!(
             encoded6,
             Some(Some(
-                "-D\x1fwarnings\x1f--cfg=dreamvm_dev_reload".to_owned()
+                "-D\x1fwarnings\x1f--cfg=dreamvm_dev_reload\x1f--check-cfg=cfg(dreamvm_dev_reload)\x1f--check-cfg=cfg(dreamvm_force_dev_reload)".to_owned()
             ))
         );
     }
