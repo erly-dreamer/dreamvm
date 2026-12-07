@@ -1,6 +1,5 @@
 //! `dreamvm top`: live VM process, scheduler, memory, and native `OriginAlloc` inspector.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -53,8 +52,8 @@ pub struct TopArgs {
     /// Sort rows descending by `executing` time, `memory`, or `mailbox`.
     #[arg(long = "sort", value_enum, default_value_t = TopSortField::Executing)]
     pub sort: TopSortField,
-    /// Maximum number of process rows to display.
-    #[arg(long = "limit", value_name = "N", default_value_t = 50)]
+    /// Maximum number of process rows to display (at least 1).
+    #[arg(long = "limit", value_name = "N", default_value_t = 50, value_parser = parse_row_limit)]
     pub limit: usize,
     /// Emit structured JSON instead of a human-readable table.
     #[arg(long = "json")]
@@ -92,6 +91,15 @@ pub struct TopArgs {
     pub beam_paths: Vec<PathBuf>,
 }
 
+/// `--limit` must name at least one row: a live node rejects zero, so every source does.
+fn parse_row_limit(raw: &str) -> Result<usize, String> {
+    match raw.parse::<usize>() {
+        Ok(0) => Err("must be at least 1".to_owned()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(format!("{e}; expected a whole number of rows")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct TopReport {
     source: String,
@@ -104,6 +112,10 @@ struct TopReport {
     processes: Vec<TopProcess>,
     #[serde(skip_serializing_if = "Option::is_none")]
     grains: Option<TopGrains>,
+    /// Offline snapshots only: native records with no row in the snapshot's process list. They
+    /// count toward the native totals above but cannot be shown as rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_without_process_row: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -262,6 +274,13 @@ fn render_human_table(report: &TopReport) -> String {
             cur,
         );
     }
+    if let Some(n) = report.native_without_process_row.filter(|&n| n > 0) {
+        let _ = writeln!(
+            out,
+            "note: {n} native record(s) have no process row in this snapshot; they are counted \
+             in the totals but not listed"
+        );
+    }
     if let Some(ref g) = report.grains {
         let _ = writeln!(
             out,
@@ -350,9 +369,13 @@ fn report_from_local_vm(args: &TopArgs) -> Result<TopReport, (u8, String)> {
     let vm = Vm::start_blocking(VmConfig::new())
         .map_err(|e| (EXIT_EXCEPTION, format!("failed to start local VM: {e}")))?;
     let node = vm.node();
-    let _ = node.load_beam_bytes(dreamvm_host_runtime::DREAMVM_MODULE_BEAM);
+    load_beam(
+        node,
+        "the built-in dreamvm module that provides dreamvm:top/1",
+        dreamvm_host_runtime::DREAMVM_MODULE_BEAM,
+    )?;
     for dir in &args.beam_paths {
-        preload_dir_beams(node, dir);
+        preload_dir_beams(node, dir)?;
     }
     let opts: Vec<(Atom, OwnedTerm)> = vec![
         (
@@ -380,211 +403,64 @@ fn report_from_local_vm(args: &TopArgs) -> Result<TopReport, (u8, String)> {
             Duration::from_secs(10),
         )
         .map_err(|e| (EXIT_EXCEPTION, format!("local dreamvm:top/1 failed: {e}")))?;
-    decode_top_owned_term("local", &reply).map_err(|e| (crate::EXIT_INTERNAL, e))
+    let reply: Term = reply.decode().map_err(|e| {
+        (
+            crate::EXIT_INTERNAL,
+            format!("unreadable top reply from the local VM: {e}"),
+        )
+    })?;
+    decode_top_term("local", &reply).map_err(|e| (crate::EXIT_INTERNAL, e))
 }
 
-fn preload_dir_beams(node: &dreamvm_host_runtime::Node, path: &std::path::Path) {
-    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("beam") {
-        if let Ok(bytes) = std::fs::read(path) {
-            let _ = node.load_beam_bytes(&bytes);
-        }
-    } else if let Ok(rd) = std::fs::read_dir(path) {
-        for entry in rd.flatten() {
-            let ep = entry.path();
-            if ep.extension().and_then(|s| s.to_str()) == Some("beam")
-                && let Ok(bytes) = std::fs::read(&ep)
-            {
-                let _ = node.load_beam_bytes(&bytes);
-            }
-        }
-    }
+/// Loads one BEAM module into the local VM; `what` names it in the failure.
+fn load_beam(
+    node: &dreamvm_host_runtime::Node,
+    what: &str,
+    bytes: &[u8],
+) -> Result<(), (u8, String)> {
+    node.load_beam_bytes(bytes)
+        .map(drop)
+        .map_err(|e| (EXIT_EXCEPTION, format!("cannot load {what}: {e}")))
 }
 
-fn decode_top_owned_term(source: &str, term: &OwnedTerm) -> Result<TopReport, String> {
-    let map: BTreeMap<Atom, OwnedTerm> = term
-        .decode()
-        .map_err(|e| format!("expected top map from {source}: {e}"))?;
-    let get = |key: &str| map.get(&Atom::known(key));
-    let get_u64 = |key: &str| {
-        get(key)
-            .and_then(OwnedTerm::as_i64)
-            .and_then(|n| u64::try_from(n).ok())
+/// Loads every `.beam` file at `path` (one file, or the files of a directory).
+fn preload_dir_beams(
+    node: &dreamvm_host_runtime::Node,
+    path: &std::path::Path,
+) -> Result<(), (u8, String)> {
+    let usage = |e: std::io::Error| {
+        (
+            EXIT_USAGE,
+            format!("cannot read --pa path {}: {e}", path.display()),
+        )
     };
-
-    let schedulers = get("schedulers")
-        .and_then(|t| t.decode::<Vec<OwnedTerm>>().ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|item| {
-            let sm: BTreeMap<Atom, OwnedTerm> = item.decode().ok()?;
-            let su = |k: &str| {
-                sm.get(&Atom::known(k))
-                    .and_then(OwnedTerm::as_i64)
-                    .and_then(|n| u64::try_from(n).ok())
-            };
-            Some(TopScheduler {
-                id: su("id").unwrap_or(0),
-                run_queue_len: su("run_queue_len").unwrap_or(0),
-                reductions: su("reductions").unwrap_or(0),
-                turns: su("turns").unwrap_or(0),
-            })
-        })
-        .collect();
-
-    let memory = get("memory")
-        .and_then(|t| t.decode::<BTreeMap<Atom, OwnedTerm>>().ok())
-        .map(|mm| {
-            let mu = |k: &str| {
-                mm.get(&Atom::known(k))
-                    .and_then(OwnedTerm::as_i64)
-                    .and_then(|n| u64::try_from(n).ok())
-            };
-            let stripes = mm
-                .get(&Atom::known("origin_alloc_stripes"))
-                .and_then(|t| t.decode::<Vec<OwnedTerm>>().ok())
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|st| {
-                    let sm: BTreeMap<Atom, OwnedTerm> = st.decode().ok()?;
-                    let su = |k: &str| {
-                        sm.get(&Atom::known(k))
-                            .and_then(OwnedTerm::as_i64)
-                            .and_then(|n| u64::try_from(n).ok())
-                    };
-                    Some(TopStripe {
-                        slot: su("slot").unwrap_or(0),
-                        bytes: su("bytes").unwrap_or(0),
-                    })
-                })
-                .collect();
-            TopMemory {
-                processes_bytes: mu("processes_bytes").unwrap_or(0),
-                native_rust_bytes: mu("native_rust_bytes").unwrap_or(0),
-                code_bytes: mu("code_bytes").unwrap_or(0),
-                total_vm_bytes: mu("total_vm_bytes").unwrap_or(0),
-                origin_alloc_stripes: stripes,
-            }
-        })
-        .unwrap_or_default();
-
-    let processes = get("processes")
-        .and_then(|t| t.decode::<Vec<OwnedTerm>>().ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|item| {
-            let pm: BTreeMap<Atom, OwnedTerm> = item.decode().ok()?;
-            let pu = |k: &str| {
-                pm.get(&Atom::known(k))
-                    .and_then(OwnedTerm::as_i64)
-                    .and_then(|n| u64::try_from(n).ok())
-            };
-            let patom = |k: &str| {
-                pm.get(&Atom::known(k))
-                    .and_then(OwnedTerm::as_atom)
-                    .map(|a| a.as_str().to_owned())
-            };
-            let popt_atom = |k: &str| patom(k).filter(|s| s != "undefined");
-            let pid = pm
-                .get(&Atom::known("pid_str"))
-                .and_then(|t| t.decode::<String>().ok())
-                .unwrap_or_else(|| "<unknown>".to_owned());
-            let current_function = pm
-                .get(&Atom::known("current_function"))
-                .and_then(|t| t.decode::<(Atom, Atom, i64)>().ok())
-                .map(|(m, f, a)| format!("{}:{}/{}", m.as_str(), f.as_str(), a));
-            Some(TopProcess {
-                pid,
-                registered_name: popt_atom("registered_name"),
-                status: patom("status").unwrap_or_else(|| "unknown".to_owned()),
-                executing_us: pu("executing_us").unwrap_or(0),
-                memory_bytes: pu("memory_bytes").unwrap_or(0),
-                vm_heap_bytes: pu("vm_heap_bytes").unwrap_or(0),
-                rust_heap_bytes: pu("rust_heap_bytes").unwrap_or(0),
-                mailbox_len: pu("mailbox_len").unwrap_or(0),
-                current_function,
-                is_native: patom("is_native").is_some_and(|s| s == "true"),
-                home: popt_atom("home"),
-                native_type: popt_atom("native_type"),
-            })
-        })
-        .collect();
-
-    let grains = get("grains")
-        .and_then(|t| t.decode::<BTreeMap<Atom, OwnedTerm>>().ok())
-        .map(|gm| {
-            let gu = |k: &str| {
-                gm.get(&Atom::known(k))
-                    .and_then(OwnedTerm::as_i64)
-                    .and_then(|n| u64::try_from(n).ok())
-                    .unwrap_or(0)
-            };
-            let hot_grains = gm
-                .get(&Atom::known("hot_grains"))
-                .and_then(|t| t.decode::<Vec<OwnedTerm>>().ok())
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|item| {
-                    let hm: BTreeMap<Atom, OwnedTerm> = item.decode().ok()?;
-                    let hu = |k: &str| {
-                        hm.get(&Atom::known(k))
-                            .and_then(OwnedTerm::as_i64)
-                            .and_then(|n| u64::try_from(n).ok())
-                            .unwrap_or(0)
-                    };
-                    let hatom = |k: &str| {
-                        hm.get(&Atom::known(k))
-                            .and_then(OwnedTerm::as_atom)
-                            .map(|a| a.as_str().to_owned())
-                            .unwrap_or_default()
-                    };
-                    let pid = hm
-                        .get(&Atom::known("pid_str"))
-                        .and_then(|t| t.decode::<String>().ok())
-                        .unwrap_or_else(|| "none".to_owned());
-                    let executing_us = hm
-                        .get(&Atom::known("executing_us"))
-                        .or_else(|| hm.get(&Atom::known("reductions")))
-                        .and_then(OwnedTerm::as_i64)
-                        .and_then(|n| u64::try_from(n).ok())
-                        .unwrap_or(0);
-                    Some(TopHotGrain {
-                        grain_type: hatom("grain_type"),
-                        kind: hatom("kind"),
-                        pid,
-                        epoch: hu("epoch"),
-                        mailbox_len: hu("mailbox_len"),
-                        turns: hu("turns"),
-                        executing_us,
-                        memory_bytes: hu("memory_bytes"),
-                    })
-                })
-                .collect();
-            TopGrains {
-                registered_types: gu("registered_types"),
-                active_grains: gu("active_grains"),
-                forwarder_stubs: gu("forwarder_stubs"),
-                total_activations: gu("total_activations"),
-                total_passivations: gu("total_passivations"),
-                stale_epoch_kills: gu("stale_epoch_kills"),
-                active_reminders: gu("active_reminders"),
-                activations_in_flight: gu("activations_in_flight"),
-                fast_lane_restores: gu("fast_lane_restores"),
-                etf_fallback_restores: gu("etf_fallback_restores"),
-                hot_grains,
-            }
-        });
-
-    Ok(TopReport {
-        source: source.to_owned(),
-        total_processes: get_u64("total_processes").unwrap_or(0),
-        native_processes: get_u64("native_processes").unwrap_or(0),
-        total_reductions: get_u64("total_reductions").unwrap_or(0),
-        run_queue: get_u64("run_queue").unwrap_or(0),
-        memory,
-        schedulers,
-        processes,
-        grains,
-    })
+    let meta = std::fs::metadata(path).map_err(usage)?;
+    let mut files = Vec::new();
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path).map_err(usage)? {
+            files.push(entry.map_err(usage)?.path());
+        }
+        files.sort();
+    } else if path.extension().and_then(|s| s.to_str()) == Some("beam") {
+        files.push(path.to_path_buf());
+    } else {
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "--pa path {} is neither a directory nor a .beam file",
+                path.display()
+            ),
+        ));
+    }
+    for file in files
+        .iter()
+        .filter(|f| f.extension().and_then(|s| s.to_str()) == Some("beam"))
+    {
+        let bytes = std::fs::read(file)
+            .map_err(|e| (EXIT_USAGE, format!("cannot read {}: {e}", file.display())))?;
+        load_beam(node, &format!("{}", file.display()), &bytes)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -710,6 +586,20 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
         native_by_pid.insert(na.pid.as_str(), na);
     }
     let total_rust_bytes: u64 = dump.native_actors.iter().map(|n| n.rust_heap_bytes).sum();
+    // Native records are totalled from their own section; the join to process rows below only
+    // decides which rows are native, and its misses are reported rather than dropped.
+    let process_pids: std::collections::HashSet<&str> =
+        dump.processes.iter().map(|p| p.pid.as_str()).collect();
+    let native_without_process_row = dump
+        .native_actors
+        .iter()
+        .filter(|na| !process_pids.contains(na.pid.as_str()))
+        .count() as u64;
+    let native_vm_bytes = dump
+        .native_actors
+        .iter()
+        .fold(0u64, |sum, n| sum.saturating_add(n.vm_heap_bytes));
+    let mut total_vm_bytes = native_vm_bytes;
     let executing_ns_by_pid: std::collections::HashMap<&str, u64> = dump
         .wait_profiles
         .iter()
@@ -717,7 +607,6 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
         .collect();
 
     let mut rows: Vec<TopProcess> = Vec::with_capacity(dump.processes.len());
-    let mut total_vm_bytes: u64 = 0;
 
     for p in &dump.processes {
         let na = native_by_pid.get(p.pid.as_str()).copied();
@@ -726,7 +615,9 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
             .map(|n| n.vm_heap_bytes)
             .unwrap_or_else(|| p.stack_heap_words.unwrap_or(0).saturating_mul(8));
         let rust_b = na.map_or(0, |n| n.rust_heap_bytes);
-        total_vm_bytes = total_vm_bytes.saturating_add(vm_b);
+        if na.is_none() {
+            total_vm_bytes = total_vm_bytes.saturating_add(vm_b);
+        }
 
         if args.native && !is_native {
             continue;
@@ -818,182 +709,219 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
         // Crashdump snapshots do not carry live grain-host telemetry; never
         // fabricate an all-zero grain summary on `--dump --grains`.
         grains: None,
+        native_without_process_row: Some(native_without_process_row),
     })
 }
 
+/// Decodes the map `dreamvm:top/1` returns, locally or over distribution. Every field the BIF
+/// always sends is required and typed: a reply that lacks one, or carries a value of the wrong
+/// kind, is an error naming the field, never a zero or placeholder row. Only `grains`, which the
+/// BIF sends when asked and compiled in, may be absent.
 fn decode_top_term(source: &str, term: &Term) -> Result<TopReport, String> {
-    let entries =
-        as_map(term).ok_or_else(|| format!("expected top map from {source}, got {term:?}"))?;
-    let schedulers = map_get(entries, "schedulers")
-        .and_then(as_proper_list)
-        .unwrap_or(&[])
+    let top = Fields::new(term, "top reply")?;
+    let schedulers = top
+        .list("schedulers")?
         .iter()
-        .filter_map(decode_scheduler)
-        .collect();
-    let memory = map_get(entries, "memory")
-        .map(decode_memory)
-        .unwrap_or_default();
-    let processes = map_get(entries, "processes")
-        .and_then(as_proper_list)
-        .unwrap_or(&[])
+        .enumerate()
+        .map(|(i, item)| decode_scheduler(item, &format!("schedulers[{i}]")))
+        .collect::<Result<_, _>>()?;
+    let memory = decode_memory(top.get("memory")?)?;
+    let processes = top
+        .list("processes")?
         .iter()
-        .filter_map(decode_process)
-        .collect();
-    let grains = map_get(entries, "grains").and_then(decode_grains_term);
+        .enumerate()
+        .map(|(i, item)| decode_process(item, &format!("processes[{i}]")))
+        .collect::<Result<_, _>>()?;
+    let grains = top.find("grains").map(decode_grains_term).transpose()?;
 
     Ok(TopReport {
         source: source.to_owned(),
-        total_processes: map_get_u64(entries, "total_processes").unwrap_or(0),
-        native_processes: map_get_u64(entries, "native_processes").unwrap_or(0),
-        total_reductions: map_get_u64(entries, "total_reductions").unwrap_or(0),
-        run_queue: map_get_u64(entries, "run_queue").unwrap_or(0),
+        total_processes: top.u64("total_processes")?,
+        native_processes: top.u64("native_processes")?,
+        total_reductions: top.u64("total_reductions")?,
+        run_queue: top.u64("run_queue")?,
         memory,
         schedulers,
         processes,
         grains,
+        native_without_process_row: None,
     })
 }
 
-fn decode_grains_term(term: &Term) -> Option<TopGrains> {
-    let gm = as_map(term)?;
-    let gu = |k: &str| map_get_u64(gm, k).unwrap_or(0);
-    let hot_grains = map_get(gm, "hot_grains")
-        .and_then(as_proper_list)
-        .unwrap_or(&[])
+fn decode_grains_term(term: &Term) -> Result<TopGrains, String> {
+    let gm = Fields::new(term, "grains")?;
+    let hot_grains = gm
+        .list("hot_grains")?
         .iter()
-        .filter_map(|item| {
-            let hm = as_map(item)?;
-            let hu = |k: &str| map_get_u64(hm, k).unwrap_or(0);
-            let executing_us = map_get_u64(hm, "executing_us")
-                .or_else(|| map_get_u64(hm, "reductions"))
-                .unwrap_or(0);
-            Some(TopHotGrain {
-                grain_type: map_get(hm, "grain_type")
-                    .and_then(as_atom)
-                    .unwrap_or_default(),
-                kind: map_get(hm, "kind").and_then(as_atom).unwrap_or_default(),
-                pid: map_get(hm, "pid_str")
-                    .and_then(as_string)
-                    .unwrap_or_else(|| "none".to_owned()),
-                epoch: hu("epoch"),
-                mailbox_len: hu("mailbox_len"),
-                turns: hu("turns"),
-                executing_us,
-                memory_bytes: hu("memory_bytes"),
+        .enumerate()
+        .map(|(i, item)| {
+            let hm = Fields::new(item, &format!("grains.hot_grains[{i}]"))?;
+            Ok(TopHotGrain {
+                grain_type: hm.atom("grain_type")?,
+                kind: hm.atom("kind")?,
+                pid: hm.string("pid_str")?,
+                epoch: hm.u64("epoch")?,
+                mailbox_len: hm.u64("mailbox_len")?,
+                turns: hm.u64("turns")?,
+                // The grain host reports reductions as its execution measure.
+                executing_us: match hm.find("executing_us") {
+                    Some(_) => hm.u64("executing_us")?,
+                    None => hm.u64("reductions")?,
+                },
+                memory_bytes: hm.u64("memory_bytes")?,
             })
         })
-        .collect();
-    Some(TopGrains {
-        registered_types: gu("registered_types"),
-        active_grains: gu("active_grains"),
-        forwarder_stubs: gu("forwarder_stubs"),
-        total_activations: gu("total_activations"),
-        total_passivations: gu("total_passivations"),
-        stale_epoch_kills: gu("stale_epoch_kills"),
-        active_reminders: gu("active_reminders"),
-        activations_in_flight: gu("activations_in_flight"),
-        fast_lane_restores: gu("fast_lane_restores"),
-        etf_fallback_restores: gu("etf_fallback_restores"),
+        .collect::<Result<_, String>>()?;
+    Ok(TopGrains {
+        registered_types: gm.u64("registered_types")?,
+        active_grains: gm.u64("active_grains")?,
+        forwarder_stubs: gm.u64("forwarder_stubs")?,
+        total_activations: gm.u64("total_activations")?,
+        total_passivations: gm.u64("total_passivations")?,
+        stale_epoch_kills: gm.u64("stale_epoch_kills")?,
+        active_reminders: gm.u64("active_reminders")?,
+        activations_in_flight: gm.u64("activations_in_flight")?,
+        fast_lane_restores: gm.u64("fast_lane_restores")?,
+        etf_fallback_restores: gm.u64("etf_fallback_restores")?,
         hot_grains,
     })
 }
 
-fn decode_scheduler(term: &Term) -> Option<TopScheduler> {
-    let m = as_map(term)?;
-    Some(TopScheduler {
-        id: map_get_u64(m, "id").unwrap_or(0),
-        run_queue_len: map_get_u64(m, "run_queue_len").unwrap_or(0),
-        reductions: map_get_u64(m, "reductions").unwrap_or(0),
-        turns: map_get_u64(m, "turns").unwrap_or(0),
+fn decode_scheduler(term: &Term, path: &str) -> Result<TopScheduler, String> {
+    let m = Fields::new(term, path)?;
+    Ok(TopScheduler {
+        id: m.u64("id")?,
+        run_queue_len: m.u64("run_queue_len")?,
+        reductions: m.u64("reductions")?,
+        turns: m.u64("turns")?,
     })
 }
 
-fn decode_memory(term: &Term) -> TopMemory {
-    let Some(m) = as_map(term) else {
-        return TopMemory::default();
-    };
-    let origin_alloc_stripes = map_get(m, "origin_alloc_stripes")
-        .and_then(as_proper_list)
-        .unwrap_or(&[])
+fn decode_memory(term: &Term) -> Result<TopMemory, String> {
+    let m = Fields::new(term, "memory")?;
+    let origin_alloc_stripes = m
+        .list("origin_alloc_stripes")?
         .iter()
-        .filter_map(|t| {
-            let sm = as_map(t)?;
-            Some(TopStripe {
-                slot: map_get_u64(sm, "slot").unwrap_or(0),
-                bytes: map_get_u64(sm, "bytes").unwrap_or(0),
+        .enumerate()
+        .map(|(i, t)| {
+            let sm = Fields::new(t, &format!("memory.origin_alloc_stripes[{i}]"))?;
+            Ok(TopStripe {
+                slot: sm.u64("slot")?,
+                bytes: sm.u64("bytes")?,
             })
         })
-        .collect();
-    TopMemory {
-        processes_bytes: map_get_u64(m, "processes_bytes").unwrap_or(0),
-        native_rust_bytes: map_get_u64(m, "native_rust_bytes").unwrap_or(0),
-        code_bytes: map_get_u64(m, "code_bytes").unwrap_or(0),
-        total_vm_bytes: map_get_u64(m, "total_vm_bytes").unwrap_or(0),
+        .collect::<Result<_, String>>()?;
+    Ok(TopMemory {
+        processes_bytes: m.u64("processes_bytes")?,
+        native_rust_bytes: m.u64("native_rust_bytes")?,
+        code_bytes: m.u64("code_bytes")?,
+        total_vm_bytes: m.u64("total_vm_bytes")?,
         origin_alloc_stripes,
-    }
+    })
 }
 
-fn decode_process(term: &Term) -> Option<TopProcess> {
-    let m = as_map(term)?;
-    let pid = map_get(m, "pid_str")
-        .and_then(as_string)
-        .unwrap_or_else(|| "<unknown>".to_owned());
-    let registered_name = map_get(m, "registered_name").and_then(as_opt_atom);
-    let status = map_get(m, "status")
-        .and_then(as_atom)
-        .unwrap_or_else(|| "unknown".to_owned());
-    let current_function = map_get(m, "current_function").and_then(|t| match t {
+fn decode_process(term: &Term, path: &str) -> Result<TopProcess, String> {
+    let m = Fields::new(term, path)?;
+    let current_function = match m.get("current_function")? {
         Term::Tuple(elems) if elems.len() == 3 => {
-            let mod_s = as_atom(&elems[0])?;
-            let fun_s = as_atom(&elems[1])?;
-            let arity = as_u64(&elems[2])?;
-            Some(format!("{mod_s}:{fun_s}/{arity}"))
+            let (Some(module), Some(function), Some(arity)) =
+                (as_atom(&elems[0]), as_atom(&elems[1]), as_u64(&elems[2]))
+            else {
+                return Err(m.wrong("current_function", "an {Module, Function, Arity} tuple"));
+            };
+            Some(format!("{module}:{function}/{arity}"))
         }
-        _ => None,
-    });
-    let is_native = map_get(m, "is_native")
-        .and_then(as_atom)
-        .is_some_and(|s| s == "true");
+        Term::Atom(a) if a.as_str() == "undefined" => None,
+        _ => {
+            return Err(m.wrong(
+                "current_function",
+                "an {Module, Function, Arity} tuple or undefined",
+            ));
+        }
+    };
+    let is_native = match m.atom("is_native")?.as_str() {
+        "true" => true,
+        "false" => false,
+        _ => return Err(m.wrong("is_native", "true or false")),
+    };
 
-    Some(TopProcess {
-        pid,
-        registered_name,
-        status,
-        executing_us: map_get_u64(m, "executing_us").unwrap_or(0),
-        memory_bytes: map_get_u64(m, "memory_bytes").unwrap_or(0),
-        vm_heap_bytes: map_get_u64(m, "vm_heap_bytes").unwrap_or(0),
-        rust_heap_bytes: map_get_u64(m, "rust_heap_bytes").unwrap_or(0),
-        mailbox_len: map_get_u64(m, "mailbox_len").unwrap_or(0),
+    Ok(TopProcess {
+        pid: m.string("pid_str")?,
+        registered_name: m.opt_atom("registered_name")?,
+        status: m.atom("status")?,
+        executing_us: m.u64("executing_us")?,
+        memory_bytes: m.u64("memory_bytes")?,
+        vm_heap_bytes: m.u64("vm_heap_bytes")?,
+        rust_heap_bytes: m.u64("rust_heap_bytes")?,
+        mailbox_len: m.u64("mailbox_len")?,
         current_function,
         is_native,
-        home: map_get(m, "home").and_then(as_opt_atom),
-        native_type: map_get(m, "native_type").and_then(as_opt_atom),
+        home: m.opt_atom("home")?,
+        native_type: m.opt_atom("native_type")?,
     })
 }
 
-fn as_map(term: &Term) -> Option<&[(Term, Term)]> {
-    match term {
-        Term::Map(pairs) => Some(pairs.as_slice()),
-        _ => None,
+/// The atom-keyed fields of one map in a top reply, with the path used in error messages.
+struct Fields<'a> {
+    pairs: &'a [(Term, Term)],
+    path: String,
+}
+
+impl<'a> Fields<'a> {
+    fn new(term: &'a Term, path: &str) -> Result<Self, String> {
+        match term {
+            Term::Map(pairs) => Ok(Self {
+                pairs,
+                path: path.to_owned(),
+            }),
+            other => Err(format!("{path} must be a map, got {other:?}")),
+        }
     }
-}
 
-fn map_get<'a>(pairs: &'a [(Term, Term)], key: &str) -> Option<&'a Term> {
-    pairs.iter().find_map(|(k, v)| match k {
-        Term::Atom(a) if a.as_str() == key => Some(v),
-        _ => None,
-    })
-}
+    fn find(&self, key: &str) -> Option<&'a Term> {
+        self.pairs.iter().find_map(|(k, v)| match k {
+            Term::Atom(a) if a.as_str() == key => Some(v),
+            _ => None,
+        })
+    }
 
-fn map_get_u64(pairs: &[(Term, Term)], key: &str) -> Option<u64> {
-    map_get(pairs, key).and_then(as_u64)
-}
+    fn wrong(&self, key: &str, expected: &str) -> String {
+        format!("{}.{key} must be {expected}", self.path)
+    }
 
-fn as_proper_list(term: &Term) -> Option<&[Term]> {
-    match term {
-        Term::Nil => Some(&[]),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => Some(elements),
-        _ => None,
+    fn get(&self, key: &str) -> Result<&'a Term, String> {
+        self.find(key)
+            .ok_or_else(|| format!("{}.{key} is missing", self.path))
+    }
+
+    fn u64(&self, key: &str) -> Result<u64, String> {
+        as_u64(self.get(key)?).ok_or_else(|| self.wrong(key, "a non-negative integer"))
+    }
+
+    fn atom(&self, key: &str) -> Result<String, String> {
+        as_atom(self.get(key)?).ok_or_else(|| self.wrong(key, "an atom"))
+    }
+
+    /// An atom, or `undefined` for none.
+    fn opt_atom(&self, key: &str) -> Result<Option<String>, String> {
+        self.atom(key).map(|a| (a != "undefined").then_some(a))
+    }
+
+    fn string(&self, key: &str) -> Result<String, String> {
+        match self.get(key)? {
+            Term::Binary(bytes) => {
+                String::from_utf8(bytes.clone()).map_err(|_| self.wrong(key, "a UTF-8 binary"))
+            }
+            _ => Err(self.wrong(key, "a binary")),
+        }
+    }
+
+    fn list(&self, key: &str) -> Result<&'a [Term], String> {
+        match self.get(key)? {
+            Term::Nil => Ok(&[]),
+            Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => Ok(elements),
+            _ => Err(self.wrong(key, "a proper list")),
+        }
     }
 }
 
@@ -1004,25 +932,10 @@ fn as_atom(term: &Term) -> Option<String> {
     }
 }
 
-fn as_opt_atom(term: &Term) -> Option<String> {
-    match term {
-        Term::Atom(a) if a.as_str() == "undefined" => None,
-        Term::Atom(a) => Some(a.as_str().to_owned()),
-        _ => None,
-    }
-}
-
-fn as_string(term: &Term) -> Option<String> {
-    match term {
-        Term::Binary(bytes) => String::from_utf8(bytes.clone()).ok(),
-        _ => None,
-    }
-}
-
 fn as_u64(term: &Term) -> Option<u64> {
     match term {
         Term::SmallInteger(v) => Some(u64::from(*v)),
-        Term::Integer(v) if *v >= 0 => Some(*v as u64),
+        Term::Integer(v) => u64::try_from(*v).ok(),
         Term::BigInt(b) if b.sign == erly_etf::Sign::Positive => {
             b.digits.iter().rev().try_fold(0u64, |acc, &limb| {
                 acc.checked_mul(256)?.checked_add(u64::from(limb))
@@ -1115,5 +1028,219 @@ mod tests {
             cookie_for(&missing).expect_err("missing file").0,
             EXIT_USAGE
         );
+    }
+
+    fn atom(name: &str) -> Term {
+        Term::Atom(Atom::from_utf8(name.as_bytes()).expect("ASCII atom"))
+    }
+
+    fn map(pairs: Vec<(&str, Term)>) -> Term {
+        Term::Map(pairs.into_iter().map(|(k, v)| (atom(k), v)).collect())
+    }
+
+    fn int(n: u32) -> Term {
+        Term::SmallInteger(u8::try_from(n).expect("small test value"))
+    }
+
+    fn list(items: Vec<Term>) -> Term {
+        Term::List {
+            elements: items,
+            tail: Box::new(Term::Nil),
+        }
+    }
+
+    fn process_row() -> Vec<(&'static str, Term)> {
+        vec![
+            ("pid_str", Term::Binary(b"<0.42.0>".to_vec())),
+            ("registered_name", atom("undefined")),
+            ("status", atom("waiting")),
+            ("executing_us", int(1)),
+            ("memory_bytes", int(2)),
+            ("vm_heap_bytes", int(3)),
+            ("rust_heap_bytes", int(4)),
+            ("mailbox_len", int(0)),
+            ("current_function", atom("undefined")),
+            ("is_native", atom("false")),
+            ("home", atom("undefined")),
+            ("native_type", atom("undefined")),
+        ]
+    }
+
+    fn top_reply(processes: Vec<Term>) -> Vec<(&'static str, Term)> {
+        let memory = map(vec![
+            ("processes_bytes", int(1)),
+            ("native_rust_bytes", int(2)),
+            ("code_bytes", int(3)),
+            ("total_vm_bytes", int(6)),
+            (
+                "origin_alloc_stripes",
+                list(vec![map(vec![("slot", int(0)), ("bytes", int(9))])]),
+            ),
+        ]);
+        let sched = map(vec![
+            ("id", int(1)),
+            ("run_queue_len", int(0)),
+            ("reductions", int(7)),
+            ("turns", int(8)),
+        ]);
+        vec![
+            ("schedulers", list(vec![sched])),
+            ("memory", memory),
+            ("processes", list(processes)),
+            ("total_processes", int(1)),
+            ("native_processes", int(0)),
+            ("total_reductions", int(7)),
+            ("run_queue", int(0)),
+        ]
+    }
+
+    #[test]
+    fn zero_row_limit_is_a_usage_error_for_every_source() {
+        for source in [&[][..], &["--node", "a@b"], &["--dump", "f"]] {
+            let mut args = vec!["--limit", "0"];
+            args.extend_from_slice(source);
+            let err = parse(&args).expect_err("limit 0 rejected before any source runs");
+            assert!(err.to_string().contains("at least 1"), "{err}");
+        }
+        assert_eq!(parse(&["--limit", "1"]).unwrap().limit, 1);
+        assert!(parse(&["--limit", "-3"]).is_err());
+    }
+
+    #[test]
+    fn top_reply_fields_are_required_and_typed_not_defaulted() {
+        let ok = map(top_reply(vec![map(process_row())]));
+        let report = decode_top_term("local", &ok).expect("complete reply decodes");
+        assert_eq!(report.processes[0].pid, "<0.42.0>");
+        assert_eq!(report.processes[0].status, "waiting");
+        assert_eq!(report.memory.origin_alloc_stripes[0].bytes, 9);
+        assert!(
+            report.grains.is_none(),
+            "an absent grains section stays absent"
+        );
+
+        // A row without its pid is an error, not an `<unknown>` row.
+        let mut row = process_row();
+        row.retain(|(k, _)| *k != "pid_str");
+        let err = decode_top_term("local", &map(top_reply(vec![map(row)]))).unwrap_err();
+        assert!(err.contains("processes[0].pid_str is missing"), "{err}");
+
+        // A metric of the wrong kind is an error, not zero.
+        let mut row = process_row();
+        row[3] = ("executing_us", atom("lots"));
+        let err = decode_top_term("n@h", &map(top_reply(vec![map(row)]))).unwrap_err();
+        assert!(
+            err.contains("processes[0].executing_us must be a non-negative integer"),
+            "{err}"
+        );
+
+        // A malformed memory field fails the whole report.
+        let mut reply = top_reply(vec![]);
+        reply[1] = (
+            "memory",
+            map(vec![
+                ("processes_bytes", int(1)),
+                ("origin_alloc_stripes", Term::Nil),
+            ]),
+        );
+        let err = decode_top_term("local", &map(reply)).unwrap_err();
+        assert!(err.contains("memory.native_rust_bytes is missing"), "{err}");
+
+        // Present-but-invalid grains differ from an omitted section.
+        let mut reply = top_reply(vec![]);
+        reply.push(("grains", Term::Nil));
+        let err = decode_top_term("local", &map(reply)).unwrap_err();
+        assert!(err.contains("grains must be a map"), "{err}");
+    }
+
+    #[test]
+    fn local_vm_load_failures_name_what_could_not_load() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start local VM");
+        let err = load_beam(vm.node(), "the built-in test module", b"not a beam").unwrap_err();
+        assert_eq!(err.0, EXIT_EXCEPTION);
+        assert!(
+            err.1.contains("cannot load the built-in test module"),
+            "{}",
+            err.1
+        );
+        load_beam(
+            vm.node(),
+            "the built-in dreamvm module",
+            dreamvm_host_runtime::DREAMVM_MODULE_BEAM,
+        )
+        .expect("the monitor module loads");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let err = preload_dir_beams(vm.node(), &tmp.path().join("missing")).unwrap_err();
+        assert_eq!(err.0, EXIT_USAGE);
+        assert!(err.1.contains("cannot read --pa path"), "{}", err.1);
+        let note = tmp.path().join("notes.txt");
+        std::fs::write(&note, b"x").unwrap();
+        assert!(
+            preload_dir_beams(vm.node(), &note)
+                .unwrap_err()
+                .1
+                .contains("neither a directory")
+        );
+        std::fs::write(tmp.path().join("bad.beam"), b"junk").unwrap();
+        let err = preload_dir_beams(vm.node(), tmp.path()).unwrap_err();
+        assert!(err.1.contains("bad.beam"), "{}", err.1);
+    }
+
+    #[test]
+    fn offline_native_totals_come_from_the_native_section() {
+        use dreamvm_host_runtime::logging::crashdump::{
+            CrashDump, NativeActorEntry, ProcessInfo, write_crashdump,
+        };
+        let mut dump = CrashDump::new("top", "2026-12-07T00:00:00Z", "DREAM test");
+        dump.processes = vec![
+            ProcessInfo {
+                pid: "<0.1.0>".into(),
+                registered_name: None,
+                state: "waiting".into(),
+                spawned_as: None,
+                current_function: None,
+                reductions: None,
+                stack_heap_words: Some(10),
+                message_queue_len: None,
+            },
+            ProcessInfo {
+                pid: "<0.2.0>".into(),
+                registered_name: None,
+                state: "waiting".into(),
+                spawned_as: None,
+                current_function: None,
+                reductions: None,
+                stack_heap_words: Some(1),
+                message_queue_len: None,
+            },
+        ];
+        let native = |pid: &str, vm: u64, rust: u64| NativeActorEntry {
+            pid: pid.into(),
+            type_name: "svc".into(),
+            home: "async".into(),
+            vm_heap_bytes: vm,
+            rust_heap_bytes: rust,
+            suspend_point: "none".into(),
+            held_resources: Vec::new(),
+            inspected_state: None,
+            panic_backtrace: None,
+        };
+        // `<0.2.0>` joins its process row; `<0.9.0>` has none.
+        dump.native_actors = vec![native("<0.2.0>", 100, 7), native("<0.9.0>", 1000, 30)];
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("top.dump");
+        let mut bytes = Vec::new();
+        write_crashdump(&dump, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        let args = parse(&["--dump", path.to_str().unwrap()]).unwrap();
+        let report = report_from_dump(&path, &args).unwrap();
+        assert_eq!(report.native_processes, 2);
+        assert_eq!(report.memory.native_rust_bytes, 37);
+        // `<0.1.0>` heap words, plus both native records' VM heaps, once each.
+        assert_eq!(report.memory.processes_bytes, 80 + 100 + 1000);
+        assert_eq!(report.native_without_process_row, Some(1));
+        assert_eq!(report.processes.len(), 2);
+        assert!(render_human_table(&report).contains("1 native record(s) have no process row"));
     }
 }
