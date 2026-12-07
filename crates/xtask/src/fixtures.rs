@@ -22,8 +22,8 @@
 //!
 //! ## Idempotency
 //!
-//! Provenance is rewritten (and `.erl` sources recompiled) only when a source
-//! SHA-256 (`.erl` or `.S`), the pinned OTP version, or the compile-pipeline
+//! Provenance is rewritten (and `.erl` and `.ex` sources recompiled) only when a
+//! source SHA-256 (`.erl`, `.ex`, or `.S`), the pinned OTP version, or the compile-pipeline
 //! fingerprint changes. `git_commit` is informational and does not trigger a
 //! rewrite. Running `gen-fixtures` on a clean tree with no source, OTP, or
 //! pipeline changes therefore leaves the worktree unchanged. An OTP pin or
@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use digest::Digest;
 use sha2::Sha256;
 
+use crate::normalize_fixture_paths::cmd_normalize_fixture_paths;
 use crate::oracle::{mise_available, mise_in_workspace, verify_resolved_otp_version};
 use crate::workspace::workspace_root;
 
@@ -174,7 +175,7 @@ fn gen_one_location(
     std::fs::create_dir_all(&loc.fixtures_dir)
         .map_err(|e| format!("creating fixtures dir {}: {e}", loc.fixtures_dir.display()))?;
 
-    // Walk sources/ and classify by extension. `.erl` sources are compiled;
+    // Walk sources/ and classify by extension. `.erl` and `.ex` are compiled;
     // `.S` assembly sources are not compiled here because their `.beam` files
     // are committed separately. They still carry provenance so edits are caught.
     let entries = std::fs::read_dir(&loc.sources_dir)
@@ -249,24 +250,12 @@ fn gen_one_location(
         let sha256_hex = sha256_of_file(source)?;
         source_hashes.push((stem, sha256_hex));
     }
+    let mut ex_stems: Vec<String> = Vec::new();
     for source in &ex_sources {
         let sha256_hex = sha256_of_file(source)?;
-        let candidate_stems = elixir_candidate_stems(source);
-
-        let mut matched = false;
-        for stem in candidate_stems {
-            let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
-            if beam_path.exists() && !source_hashes.iter().any(|(s, _)| s == &stem) {
-                source_hashes.push((stem, sha256_hex.clone()));
-                matched = true;
-            }
-        }
-        if !matched {
-            eprintln!(
-                "gen-fixtures [{label}]: skipping {} provenance (no matching .beam)",
-                source.display(),
-                label = loc.label
-            );
+        for stem in elixir_modules_in_file(source) {
+            source_hashes.push((stem.clone(), sha256_hex.clone()));
+            ex_stems.push(stem);
         }
     }
 
@@ -334,7 +323,9 @@ fn gen_one_location(
             .file_stem()
             .and_then(|s| s.to_str())
             .is_some_and(|stem| !loc.fixtures_dir.join(format!("{stem}.beam")).exists())
-    });
+    }) || ex_stems
+        .iter()
+        .any(|stem| !loc.fixtures_dir.join(format!("{stem}.beam")).exists());
     let need_compile = force || hashes_changed || otp_changed || pipeline_changed || missing_beam;
 
     let mut compiled = 0usize;
@@ -391,6 +382,20 @@ fn gen_one_location(
                 &mut compiled,
                 &mut failed,
             );
+        }
+        for source in &ex_sources {
+            eprintln!(
+                "gen-fixtures [{label}]: compiling {} ...",
+                source.display(),
+                label = loc.label
+            );
+            match compile_ex(source, workspace_root, &loc.fixtures_dir) {
+                Ok(modules) => compiled += modules,
+                Err(e) => {
+                    let name = source.file_name().unwrap_or_default().to_string_lossy();
+                    failed.push((name.into_owned(), e));
+                }
+            }
         }
     } else {
         eprintln!(
@@ -472,7 +477,7 @@ fn gen_one_location(
     } else {
         let details = failed
             .iter()
-            .map(|(stem, e)| format!("  {stem}.erl: {e}"))
+            .map(|(source, e)| format!("  {source}: {e}"))
             .collect::<Vec<_>>()
             .join("\n");
         Err(format!(
@@ -1066,7 +1071,7 @@ fn compile_erl_individually(
                     "gen-fixtures [{label}]: {stem}.erl failed to compile; \
                      its committed .beam is left untouched: {e}"
                 );
-                failed.push((stem.to_string(), e));
+                failed.push((format!("{stem}.erl"), e));
             }
         }
     }
@@ -1127,6 +1132,84 @@ fn compile_erl_batch(
         let tmp_beam = tmp.path().join(format!("{stem}.beam"));
         let dest_beam = out_dir.join(format!("{stem}.beam"));
         atomic_place_beam(&tmp_beam, &dest_beam)?;
+    }
+    Ok(())
+}
+
+/// Compiler settings `elixirc` reads from the environment, on top of the
+/// emulator flags `erlc` shares.
+const ELIXIRC_SCRUBBED_ENV: &[&str] = &["ELIXIR_ERL_OPTIONS", "ERL_COMPILER_OPTIONS"];
+
+/// Compile one `.ex` file with the pinned `elixirc` and place every module it
+/// defines in `out_dir`, returning how many there were.
+///
+/// The committed beams stay untouched until the compiler has succeeded, its
+/// output matches the modules the source declares, and the builder's source
+/// path has been rewritten to the one inside the repository.
+fn compile_ex(source: &Path, workspace_root: &Path, out_dir: &Path) -> Result<usize, String> {
+    let source_rel = source
+        .strip_prefix(workspace_root)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| format!("{} is not inside the workspace", source.display()))?;
+    let tmp = tempfile::tempdir()
+        .map_err(|e| format!("creating tempdir for {}: {e}", source.display()))?;
+
+    let mut cmd = mise_in_workspace(workspace_root);
+    cmd.args(["exec", "--", "elixirc", "-o"])
+        .arg(tmp.path())
+        .arg(source);
+    for var in ERLC_SCRUBBED_ENV.iter().chain(ELIXIRC_SCRUBBED_ENV) {
+        cmd.env_remove(var);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("spawning elixirc for {}: {e}", source.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "elixirc failed for {}:\n{}{}",
+            source.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr).trim_end()
+        ));
+    }
+
+    let modules = elixir_modules_in_file(source);
+    verify_elixir_outputs(&modules, tmp.path())?;
+    let beams: Vec<String> = modules.iter().map(|m| format!("{m}.beam")).collect();
+    for beam in &beams {
+        let path = tmp.path().join(beam).to_string_lossy().into_owned();
+        cmd_normalize_fixture_paths(&[path, source_rel.to_string()])?;
+    }
+    for beam in &beams {
+        atomic_place_beam(&tmp.path().join(beam), &out_dir.join(beam))?;
+    }
+    Ok(beams.len())
+}
+
+/// Require `dir` to hold exactly one beam per module in `declared`.
+fn verify_elixir_outputs(declared: &[String], dir: &Path) -> Result<(), String> {
+    let mut produced = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))? {
+        let path = entry
+            .map_err(|e| format!("reading {}: {e}", dir.display()))?
+            .path();
+        if path.extension().is_some_and(|ext| ext == "beam") {
+            produced.push(
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    produced.sort();
+    let mut declared = declared.to_vec();
+    declared.sort();
+    if declared.is_empty() || produced != declared {
+        return Err(format!(
+            "elixirc produced {produced:?}, but the source's top-level modules are {declared:?}"
+        ));
     }
     Ok(())
 }
@@ -1713,7 +1796,7 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
                 }
             }
             let sha256_hex = sha256_of_file(&path)?;
-            ensure_refresh_does_not_bless_changed_erl(
+            ensure_refresh_does_not_bless_changed_source(
                 loc.label,
                 &stem,
                 ext,
@@ -1726,6 +1809,13 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
             for stem in elixir_candidate_stems(&path) {
                 let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
                 if beam_path.exists() && !source_hashes.iter().any(|(s, _)| s == &stem) {
+                    ensure_refresh_does_not_bless_changed_source(
+                        loc.label,
+                        &stem,
+                        ext,
+                        recorded_hashes.get(&stem).map(String::as_str),
+                        &sha256_hex,
+                    )?;
                     source_hashes.push((stem, sha256_hex.clone()));
                 }
             }
@@ -1792,29 +1882,26 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
     Ok(())
 }
 
-fn ensure_refresh_does_not_bless_changed_erl(
+fn ensure_refresh_does_not_bless_changed_source(
     location: &str,
     stem: &str,
     extension: &str,
     recorded_hash: Option<&str>,
     current_hash: &str,
 ) -> Result<(), String> {
-    if extension == "erl"
+    if matches!(extension, "erl" | "ex")
         && let Some(recorded_hash) = recorded_hash
         && recorded_hash != current_hash
     {
         return Err(format!(
             "refresh-fixture-provenance [{location}]: refusing to update changed source \
-             {stem}.erl without recompiling its .beam; run `cargo xtask gen-fixtures`"
+             {stem}.{extension} without recompiling its .beam; run `cargo xtask gen-fixtures`"
         ));
     }
     Ok(())
 }
 
-/// Extract all module names declared as `defmodule <Mod> do` in an Elixir source file.
-///
-/// Returns each module name formatted with the standard `Elixir.` prefix (e.g.
-/// `"Elixir.DreamVM.LiveView.Adapter"`), matching the stem of its compiled `.beam`.
+/// Every fixture stem an Elixir source file could have produced.
 fn elixir_candidate_stems(path: &Path) -> Vec<String> {
     let mut candidate_stems = elixir_modules_in_file(path);
     if let Some(file_stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -1828,12 +1915,15 @@ fn elixir_candidate_stems(path: &Path) -> Vec<String> {
     candidate_stems
 }
 
+/// The top-level modules an Elixir source file defines, each with the `Elixir.`
+/// prefix its compiled `.beam` is named by (e.g.
+/// `"Elixir.DreamVM.LiveView.Adapter"`). An indented `defmodule` is skipped: in
+/// fixture sources that is an example inside documentation.
 fn elixir_modules_in_file(path: &Path) -> Vec<String> {
     let mut modules = Vec::new();
     if let Ok(content) = std::fs::read_to_string(path) {
         for line in content.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("defmodule") {
+            if let Some(rest) = line.trim_end().strip_prefix("defmodule") {
                 let rest = rest.trim_start();
                 if let Some(mod_name) = rest.split(|c: char| c.is_whitespace() || c == ',').next()
                     && !mod_name.is_empty()
@@ -3133,7 +3223,7 @@ arith     = \"cafebabe\"\n\
     #[test]
     fn hash_only_refresh_accepts_new_and_recipe_generated_fixtures() {
         assert!(
-            ensure_refresh_does_not_bless_changed_erl(
+            ensure_refresh_does_not_bless_changed_source(
                 "test-fixtures",
                 "new_fixture",
                 "erl",
@@ -3143,7 +3233,7 @@ arith     = \"cafebabe\"\n\
             .is_ok()
         );
         assert!(
-            ensure_refresh_does_not_bless_changed_erl(
+            ensure_refresh_does_not_bless_changed_source(
                 "test-fixtures",
                 "assembly_fixture",
                 "S",
@@ -3152,6 +3242,61 @@ arith     = \"cafebabe\"\n\
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn hash_only_refresh_rejects_a_changed_elixir_source() {
+        let error = ensure_refresh_does_not_bless_changed_source(
+            "test-fixtures",
+            "Elixir.Sample",
+            "ex",
+            Some("old-source-hash"),
+            "new-source-hash",
+        )
+        .unwrap_err();
+        assert!(error.contains("Elixir.Sample.ex"), "{error}");
+    }
+
+    #[test]
+    fn elixir_outputs_must_match_the_top_level_modules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("sample.ex");
+        std::fs::write(
+            &source,
+            "defmodule Sample do\n  @moduledoc \"\"\"\n  defmodule Example do\n  end\n  \"\"\"\nend\n\
+             defmodule Sample.Adapter do\nend\n",
+        )
+        .expect("source");
+        let declared = elixir_modules_in_file(&source);
+        assert_eq!(declared, ["Elixir.Sample", "Elixir.Sample.Adapter"]);
+
+        let beam = |module: &str| dir.path().join(format!("{module}.beam"));
+        std::fs::write(beam("Elixir.Sample"), b"").expect("beam");
+        assert!(verify_elixir_outputs(&declared, dir.path()).is_err());
+        std::fs::write(beam("Elixir.Sample.Adapter"), b"").expect("beam");
+        verify_elixir_outputs(&declared, dir.path()).expect("both modules");
+        std::fs::write(beam("Elixir.Sample.Undeclared"), b"").expect("beam");
+        assert!(verify_elixir_outputs(&declared, dir.path()).is_err());
+    }
+
+    /// A source `elixirc` rejects leaves the committed beam as it was.
+    #[test]
+    #[ignore = "needs the mise-pinned Elixir; run with --ignored"]
+    fn compile_ex_replaces_beams_only_on_success() {
+        let root = workspace_root().expect("workspace");
+        // Inside the workspace, so the recorded source path can be relative.
+        let dir = tempfile::tempdir_in(root.join("crates/xtask")).expect("tempdir");
+        let source = dir.path().join("sample.ex");
+        let beam = dir.path().join("Elixir.FixtureSample.beam");
+        std::fs::write(&beam, b"committed").expect("beam");
+
+        std::fs::write(&source, "defmodule FixtureSample do\n").expect("source");
+        assert!(compile_ex(&source, &root, dir.path()).is_err());
+        assert_eq!(std::fs::read(&beam).expect("beam"), b"committed");
+
+        std::fs::write(&source, "defmodule FixtureSample do\nend\n").expect("source");
+        assert_eq!(compile_ex(&source, &root, dir.path()), Ok(1));
+        assert!(std::fs::read(&beam).expect("beam").starts_with(b"FOR1"));
     }
 
     /// Happy path: `atomic_place_beam` lands the source bytes at `dest` when
