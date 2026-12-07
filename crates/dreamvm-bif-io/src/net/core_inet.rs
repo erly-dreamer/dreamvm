@@ -532,7 +532,7 @@ pub enum CoreSocketNotification {
         mon_ref: u64,
         /// Monitored socket `HDR_COLD_HANDLE` identity.
         sock: ColdHandleId,
-        /// Exit/close reason atom name (`"normal"`, `"noproc"`, `"closed"`).
+        /// Close reason atom name (`"normal"`, `"closed"`).
         reason: &'static str,
     },
     /// `{'$socket', add | del, {'$socket', SockHandle}}` sent to registered `socket_registry`.
@@ -577,6 +577,39 @@ fn alloc_local_ref_in_heap(heap: &mut HeapMut<'_>, ref_id: u64) -> RawWord {
     RawWord::overflow_ref(TAG_BOXED, idx)
 }
 
+/// The `{'$socket', SockHandle}` of `sock`.
+fn alloc_socket_term(
+    ctx: &mut BifCtx<'_>,
+    dollar_socket: RawWord,
+    table: &SharedColdResourceTable,
+    sock: ColdHandleId,
+) -> RawWord {
+    let handle_w = match table.custody(sock) {
+        Some(cold) => alloc_cold_handle_in_heap(&mut ctx.heap, &cold),
+        None => alloc_untracked_cold_handle_in_heap(&mut ctx.heap, sock),
+    };
+    alloc_tuple2_raw(ctx, dollar_socket, handle_w)
+}
+
+/// Builds the `{'$socket', SockHandle}` of `sock` on `owner`, as
+/// [`build_socket_notification_on_owner`] does for a message.
+pub fn build_socket_term_on_owner(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    table: &SharedColdResourceTable,
+    sock: ColdHandleId,
+) -> RawWord {
+    let dollar_socket = RawWord::atom(atoms.intern("$socket"));
+    let built = owner.with_bif_ctx(|ctx| alloc_socket_term(ctx, dollar_socket, table, sock));
+    let Some((mut root, ov)) = built else {
+        return RawWord::NIL;
+    };
+    if let Some(ov) = ov.as_ref() {
+        owner.collect_full(core::slice::from_mut(&mut root), Some(ov), false);
+    }
+    root
+}
+
 /// Materializes a [`CoreSocketNotification`] onto `owner` (`SPACE_YOUNG`) with real boxed
 /// `HDR_COLD_HANDLE` and `HDR_LOCAL_REF` words, ready for `DetachedTerm::from_owner` (`ProcessSlab`).
 /// `table` is the socket registry's [`CoreSocketRegistry::cold_table`]: the message keeps a live
@@ -595,11 +628,7 @@ pub fn build_socket_notification_on_owner(
             | CoreSocketNotification::Down { sock, .. }
             | CoreSocketNotification::Registry { sock, .. } => sock,
         };
-        let handle_w = match table.custody(sock_id) {
-            Some(cold) => alloc_cold_handle_in_heap(&mut ctx.heap, &cold),
-            None => alloc_untracked_cold_handle_in_heap(&mut ctx.heap, sock_id),
-        };
-        let sock_tup = alloc_tuple2_raw(ctx, dollar_socket, handle_w);
+        let sock_tup = alloc_socket_term(ctx, dollar_socket, table, sock_id);
         match note {
             CoreSocketNotification::Select { select_ref, .. } => {
                 let ref_w = alloc_local_ref_in_heap(&mut ctx.heap, select_ref);
@@ -2793,31 +2822,20 @@ impl CoreSocketRegistry {
         self.retire_socket_with_reason(id, "closed")
     }
 
-    /// Registers a socket monitor (`erlang:monitor(socket, Sock)`), emitting immediate `'DOWN'`
-    /// with `noproc` outside all locks if `id` is already closed/retired.
+    /// Registers a socket monitor (`erlang:monitor(socket, Sock)`), whose
+    /// `'DOWN'` follows when the socket closes. Returns `false`, and sends
+    /// nothing, if `id` is closed already.
     pub fn monitor_socket(&self, id: ColdHandleId, observer_pid: RawWord, mon_ref: u64) -> bool {
-        if let Some(arc) = self.get_socket(id) {
-            let registered = {
-                let mut ctrl = arc.control();
-                if ctrl.closed {
-                    false
-                } else {
-                    ctrl.monitors.push((observer_pid, mon_ref));
-                    arc.link_pid(observer_pid);
-                    true
-                }
-            };
-            if registered {
-                return true;
-            }
+        let Some(arc) = self.get_socket(id) else {
+            return false;
+        };
+        let mut ctrl = arc.control();
+        if ctrl.closed {
+            return false;
         }
-        self.emit_notifications(&[CoreSocketNotification::Down {
-            target_pid: observer_pid,
-            mon_ref,
-            sock: id,
-            reason: "noproc",
-        }]);
-        false
+        ctrl.monitors.push((observer_pid, mon_ref));
+        arc.link_pid(observer_pid);
+        true
     }
 
     /// Removes a socket monitor registration matching `mon_ref`.

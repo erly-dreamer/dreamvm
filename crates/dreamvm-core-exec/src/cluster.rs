@@ -9,18 +9,19 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use dreamvm_core_actor::io_port_driver::PortCmdResult;
-use dreamvm_core_actor::trace_registry::ShardControl;
+use dreamvm_core_actor::io_port_driver::{PortCmdResult, PortControlStart};
+use dreamvm_core_actor::trace_registry::{PortCallProfileSnapshot, ShardControl};
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, CopyLiteralsPhase, CopyLiteralsReplies,
     CopyLiteralsRequest, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind, FlightRing,
     Hibernation, HomeTag, LocalTimerWheel, MaxHeapSize, MigrationError, MonitorEntry,
-    OriginMonitor, OutboundMsg, PendingSpawn, PidSlotDirectory, ServiceHome, ServiceHomeObj,
-    SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal,
-    TermTooLarge, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool,
-    TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
-    fold_signal_into_actor, gate_bits, read_local_ref_id, send_tagged_reply,
+    OriginMonitor, OutboundMsg, PendingSpawn, PidSlotDirectory, PortControlWait, ServiceHome,
+    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SocketMonitorAttach, SpawnMemOpts,
+    SpawnRefusal, SpawnTarget, SuspendSignal, TermTooLarge, ThreadBridge, ThreadCtx,
+    ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
+    TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id, fold_signal_into_actor,
+    gate_bits, read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -2372,15 +2373,35 @@ pub fn try_eval_kernel_bif<'code>(
                     };
                     match subs.monitor_socket(raw_target, env.self_pid, mon_ref_id, env.heap, atoms)
                     {
-                        Ok((slot_idx, generation)) => {
-                            ensure_cold_state(env.cold_suspended)
-                                .outbound_monitors
-                                .push(OriginMonitor::by_id(
-                                    mon_ref_id,
-                                    pack_socket_mon_sentinel(slot_idx, generation),
-                                ));
+                        Ok(SocketMonitorAttach::Live {
+                            slot_idx,
+                            generation,
+                        }) => {
+                            let tag = tag_word.map(|tag| DetachedTerm::from_owner(env.heap, tag));
+                            let cold = ensure_cold_state(env.cold_suspended);
+                            cold.outbound_monitors.push(OriginMonitor::by_id(
+                                mon_ref_id,
+                                pack_socket_mon_sentinel(slot_idx, generation),
+                            ));
+                            if alias_prio {
+                                cold.prio_monitors.push(mon_ref_id);
+                            }
+                            if let Some(tag) = tag {
+                                cold.monitor_tags.push((mon_ref_id, tag));
+                            }
                             let ref_w = alloc_local_ref_gc(env, mon_ref_id);
                             return Some(Ok(ref_w));
+                        }
+                        Ok(SocketMonitorAttach::AlreadyClosed { socket }) => {
+                            return Some(Ok(enqueue_immediate_down(
+                                env,
+                                mon_ref_id,
+                                tag_word.unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_DOWN)),
+                                atoms.intern("socket"),
+                                socket,
+                                kctx.dir.atom_noproc,
+                                alias_prio,
+                            )));
                         }
                         Err(err_a) => {
                             return Some(Err(raise_beam_error(
@@ -5255,6 +5276,99 @@ fn external_port_names_this_node(
     atoms.resolve(kctx.dir.local_node_atom()).as_deref() == Some(node.as_str())
 }
 
+/// Whether this process is inside a `port_control/3` call that parked.
+pub(crate) fn port_control_parked(env: &InterpTurnEnv<'_, '_>) -> bool {
+    env.cold_suspended
+        .as_ref()
+        .is_some_and(|c| c.port_control_wait.is_some())
+}
+
+/// The parked `port_control/3` call, once its driver has answered.
+fn take_answered_port_control(env: &mut InterpTurnEnv<'_, '_>) -> Option<Box<PortControlWait>> {
+    env.cold_suspended
+        .as_mut()?
+        .port_control_wait
+        .take_if(|wait| wait.outcome.is_some())
+}
+
+/// Parks the process in its `port_control/3` call at `pc`, which runs again
+/// once the driver has answered.
+fn park_on_port_control(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+) -> Result<usize, TurnOutcome> {
+    *env.pc = pc as u32;
+    *env.reductions_left = reds;
+    Err(TurnOutcome {
+        kind: dreamvm_core_actor::TurnKind::Trap,
+        payload: PORT_CONTROL_WAIT_TRAP,
+    })
+}
+
+/// A driver's `port_control/3` reply as a binary or a byte list.
+fn port_control_reply(
+    env: &mut InterpTurnEnv<'_, '_>,
+    reply: &[u8],
+    return_binary: bool,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    if return_binary {
+        return crate::beam_ops::alloc_binary_gc(env, reply).map_err(Err);
+    }
+    let mut list = RawWord::nil();
+    for &b in reply.iter().rev() {
+        list = alloc_cons_gc(env, RawWord::small(i64::from(b)), list);
+    }
+    Ok(list)
+}
+
+fn port_call_profile_snapshot(
+    kctx: &KernelTurnCtx<'_>,
+    port: RawWord,
+) -> Option<PortCallProfileSnapshot> {
+    let registry = kctx.dir.trace_registry.lock();
+    let spec = registry
+        .unwrap_or_else(|e| e.into_inner())
+        .profile
+        .clone()?;
+    Some(PortCallProfileSnapshot { spec, port })
+}
+
+/// [`crate::trace_ops::PortCallProfile::report`] for a call that parked.
+fn report_parked_port_call(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    profile: &PortCallProfileSnapshot,
+    pc: usize,
+) {
+    let Some(atoms) = env.atoms else {
+        return;
+    };
+    let spec = &profile.spec;
+    let mut send = |who: RawWord, active: bool, mfa: Option<(u32, u32, u32)>| {
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: spec.receiver,
+            payload: crate::trace_ops::profile_message(atoms, spec.timestamp, who, active, mfa),
+            has_scheduler_id: None,
+        });
+    };
+    let caller =
+        (spec.runnable_procs && spec.exclusive && env.self_pid != spec.receiver).then(|| {
+            let function = env.module.function_containing_pc(pc as u32);
+            function.map(|f| (env.module.name_atom, f.fun_atom, u32::from(f.arity)))
+        });
+    if let Some(mfa) = caller {
+        send(env.self_pid, false, mfa);
+    }
+    if spec.runnable_ports {
+        send(profile.port, true, None);
+        send(profile.port, false, None);
+    }
+    if let Some(mfa) = caller {
+        send(env.self_pid, true, mfa);
+    }
+}
+
 pub fn try_eval_port_bif<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -5484,6 +5598,27 @@ pub fn try_eval_port_bif<'code>(
             let Some(subs) = kctx.dir.subsystems() else {
                 return Some(port_err(env, ATOM_BADARG));
             };
+            if port_control_parked(env) {
+                let Some(wait) = take_answered_port_control(env) else {
+                    return Some(Err(park_on_port_control(env, pc, reds)));
+                };
+                let reply = wait.outcome.unwrap_or(Err(ATOM_BADARG));
+                if let Ok(reply) = &reply {
+                    subs.port_control_replied(
+                        &wait.ticket,
+                        env.self_pid,
+                        reply,
+                        &mut crate::trace_ops::port_traces(kctx),
+                    );
+                }
+                if let Some(profile) = wait.profile {
+                    report_parked_port_call(env, kctx, &profile, pc);
+                }
+                return Some(match reply {
+                    Ok(reply) => port_control_reply(env, &reply, wait.ticket.return_binary),
+                    Err(err_a) => port_err(env, err_a),
+                });
+            }
             let port_w = match env.regs[0].as_atom() {
                 Some(a) => match kctx.dir.whereis_name(a).filter(|w| w.as_port().is_some()) {
                     Some(p) => p,
@@ -5501,33 +5636,34 @@ pub fn try_eval_port_bif<'code>(
                 return Some(port_err(env, ATOM_BADARG));
             };
             let profile = crate::trace_ops::before_port_signal(env, kctx, port_w);
-            let res = subs.port_control(
+            let res = subs.port_control_start(
                 port_w,
                 env.self_pid,
                 cmd,
                 &bytes,
                 &mut crate::trace_ops::port_traces(kctx),
             );
+            if let Ok(PortControlStart::Parked(ticket)) = res {
+                // The call reports its profile once it has run.
+                let profile = profile.and_then(|_| port_call_profile_snapshot(kctx, port_w));
+                ensure_cold_state(env.cold_suspended).port_control_wait =
+                    Some(Box::new(PortControlWait {
+                        ticket,
+                        profile,
+                        outcome: None,
+                    }));
+                return Some(Err(park_on_port_control(env, pc, reds)));
+            }
             if let Some(profile) = profile {
                 profile.report(env, kctx, Some(pc));
             }
             drain_quiescent_in_turn_messages(env, kctx);
             match res {
-                Ok(out_bytes) if subs.port_control_returns_binary(port_w) => {
-                    match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
-                        Ok(bin) => Some(Ok(bin)),
-                        Err(outcome) => Some(Err(Err(outcome))),
-                    }
-                }
-                Ok(out_bytes) => {
-                    let mut list = RawWord::nil();
-                    for &b in out_bytes.iter().rev() {
-                        env.saved_words.push(list);
-                        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                        list = alloc_cons_gc(env, RawWord::small(i64::from(b)), prev);
-                    }
-                    Some(Ok(list))
-                }
+                Ok(PortControlStart::Ready {
+                    reply,
+                    return_binary,
+                }) => Some(port_control_reply(env, &reply, return_binary)),
+                Ok(PortControlStart::Parked(_)) => Some(port_err(env, ATOM_BADARG)),
                 Err(err_a) => Some(port_err(env, err_a)),
             }
         }
@@ -6905,6 +7041,10 @@ fn eval_process_flag(
 /// Trap payload of a process parked on another process's `process_info` or
 /// `trace_info` reply.
 pub(crate) const PROCESS_INFO_WAIT_TRAP: u64 = u64::from_be_bytes(*b"PINFWAIT");
+
+/// Trap payload of a process parked in a `port_control/3` call that its driver
+/// finishes off the scheduler ([`PortControlWait`]).
+const PORT_CONTROL_WAIT_TRAP: u64 = u64::from_be_bytes(*b"PCTLWAIT");
 
 /// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for
 /// `trace_info(Pid, Item)` rather than `process_info/1,2`.
@@ -11524,15 +11664,21 @@ impl SchedulerShard {
                     if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
                         self.sync_pid_slot_telemetry(actor, slot_idx);
                     }
-                } else if outcome.payload == PROCESS_INFO_WAIT_TRAP {
+                } else if matches!(
+                    outcome.payload,
+                    PROCESS_INFO_WAIT_TRAP | PORT_CONTROL_WAIT_TRAP
+                ) {
                     // The reply's fold makes the process runnable again; a reply
                     // folded already leaves it runnable now.
                     if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                        let answered = actor
-                            .exec
-                            .cold_suspended
-                            .as_ref()
-                            .is_some_and(|c| c.process_info_reply.is_some());
+                        let answered = actor.exec.cold_suspended.as_ref().is_some_and(|c| match &c
+                            .port_control_wait
+                        {
+                            Some(wait) if outcome.payload == PORT_CONTROL_WAIT_TRAP => {
+                                wait.outcome.is_some()
+                            }
+                            _ => c.process_info_reply.is_some(),
+                        });
                         if answered {
                             if let Some(c) = actor.exec.cold_suspended.as_mut() {
                                 c.parked_on_internal_wait = false;

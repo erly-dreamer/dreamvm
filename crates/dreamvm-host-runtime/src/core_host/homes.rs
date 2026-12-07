@@ -8080,6 +8080,66 @@ fn dispatch_tty_select(ready: dreamvm_bif_stdlib::prim_tty_nif::TtySelect) {
     );
 }
 
+/// The socket an `erlang:monitor(socket, Target)` names, as `{'$socket',
+/// Handle}` or the bare handle, and the former as a term on `heap`.
+#[cfg(feature = "net")]
+fn parse_socket_monitor_target(
+    target: RawWord,
+    heap: &mut RegionOwner,
+    atoms: &AtomTable,
+) -> Option<(dreamvm_core_heap::cold_resources::ColdHandleId, RawWord)> {
+    let dollar_socket = atoms.intern("$socket");
+    let id = heap.with_turn_read(target, |read, _| {
+        let handle = if target.tag() == TAG_TUPLE {
+            let words = read.space_slice(target.0).get(target.ptr_index()..)?;
+            let [header, tag, handle, ..] = words else {
+                return None;
+            };
+            let arity = dreamvm_core_word::HeaderWord(header.0).payload();
+            if arity != 2 || tag.as_atom() != Some(dollar_socket) {
+                return None;
+            }
+            *handle
+        } else {
+            target
+        };
+        dreamvm_core_heap::cold_resources::read_cold_handle(read, read.brand(handle))
+    })??;
+    if target.tag() == TAG_TUPLE {
+        return Some((id, target));
+    }
+    heap.reserve_young(3);
+    let idx = heap.young_top;
+    heap.young[idx] = RawWord::tuple_header(2);
+    heap.young[idx + 1] = RawWord::atom(dollar_socket);
+    heap.young[idx + 2] = target;
+    heap.young_top = idx + 3;
+    Some((id, RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)))
+}
+
+/// `erlang:monitor(socket, Target)` in a VM with `registry`.
+#[cfg(feature = "net")]
+pub(crate) fn attach_socket_monitor(
+    registry: &dreamvm_bif_io::core_inet::CoreSocketRegistry,
+    target: RawWord,
+    watcher_pid: RawWord,
+    mon_ref_id: u64,
+    heap: &mut RegionOwner,
+    atoms: &AtomTable,
+) -> Result<dreamvm_core_actor::SocketMonitorAttach, u32> {
+    use dreamvm_core_actor::SocketMonitorAttach;
+    let (id, socket) =
+        parse_socket_monitor_target(target, heap, atoms).ok_or(dreamvm_core_word::ATOM_BADARG)?;
+    if registry.monitor_socket(id, watcher_pid, mon_ref_id) {
+        Ok(SocketMonitorAttach::Live {
+            slot_idx: id.slot_idx,
+            generation: id.generation,
+        })
+    } else {
+        Ok(SocketMonitorAttach::AlreadyClosed { socket })
+    }
+}
+
 /// Registers a VM in the process-wide `prim_tty` read-readiness dispatcher so
 /// `{select, Tty, Ref, ready_input}` is routed to the VM whose
 /// `SharedColdResourceTable` owns `Tty`, without clobbering sibling VMs.
@@ -8218,6 +8278,9 @@ impl HostBeamSubsystems {
         }
         #[cfg(feature = "net")]
         let _ = self.socket_registry.cold_table().drain_finalizers();
+        // Last: a port holds its host, so only this ends the inet threads.
+        #[cfg(feature = "ports")]
+        self.port_host.stop();
     }
 
     #[cfg(feature = "ports")]
@@ -8437,22 +8500,29 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
     }
 
     #[cfg(feature = "ports")]
-    fn port_control(
+    fn port_control_start(
         &self,
         port: RawWord,
         caller_pid: RawWord,
         cmd: u32,
         data: &[u8],
         traces: &mut dyn PortTraceSink,
-    ) -> Result<Vec<u8>, u32> {
+    ) -> Result<dreamvm_core_actor::io_port_driver::PortControlStart, u32> {
         self.port_host
-            .port_control(port, caller_pid, cmd, data, traces)
+            .port_control_start(port, caller_pid, cmd, data, traces)
             .map_err(|e| self.map_port_err(e))
     }
 
     #[cfg(feature = "ports")]
-    fn port_control_returns_binary(&self, port: RawWord) -> bool {
-        self.port_host.port_control_returns_binary(port)
+    fn port_control_replied(
+        &self,
+        ticket: &dreamvm_core_actor::PortControlTicket,
+        caller_pid: RawWord,
+        reply: &[u8],
+        traces: &mut dyn PortTraceSink,
+    ) {
+        self.port_host
+            .port_control_replied(ticket, caller_pid, reply, traces);
     }
 
     #[cfg(feature = "ports")]
@@ -8554,7 +8624,14 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
                     Ok(tup2(heap, "os_pid", v))
                 }
                 "memory" => Ok(tup2(heap, "memory", RawWord::small(64))),
-                "monitors" => Ok(tup2(heap, "monitors", RawWord::nil())),
+                "monitors" => {
+                    let mut list = RawWord::nil();
+                    for &pid in info.monitors.iter().rev() {
+                        let monitor = tup2(heap, "process", pid);
+                        list = alloc_cons_on(heap, monitor, list);
+                    }
+                    Ok(tup2(heap, "monitors", list))
+                }
                 "monitored_by" => {
                     let v = build_pid_list(heap, &info.monitored_by);
                     Ok(tup2(heap, "monitored_by", v))
@@ -8703,29 +8780,15 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         mon_ref_id: u64,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
-    ) -> Result<(u32, u32), u32> {
-        let dollar_socket = atoms.intern("$socket");
-        let id = heap
-            .with_turn_read(sock_word, |read, _| {
-                let handle_w = if sock_word.tag() == TAG_TUPLE {
-                    let s = read.space_slice(sock_word.0);
-                    let idx = sock_word.ptr_index();
-                    let hdr = dreamvm_core_word::HeaderWord(s.get(idx)?.0);
-                    if hdr.payload() != 2 || s.get(idx + 1)?.as_atom() != Some(dollar_socket) {
-                        return None;
-                    }
-                    *s.get(idx + 2)?
-                } else {
-                    sock_word
-                };
-                dreamvm_core_heap::cold_resources::read_cold_handle(read, read.brand(handle_w))
-            })
-            .flatten()
-            .ok_or(dreamvm_core_word::ATOM_BADARG)?;
-        let _ = self
-            .socket_registry
-            .monitor_socket(id, watcher_pid, mon_ref_id);
-        Ok((id.slot_idx, id.generation))
+    ) -> Result<dreamvm_core_actor::SocketMonitorAttach, u32> {
+        attach_socket_monitor(
+            &self.socket_registry,
+            sock_word,
+            watcher_pid,
+            mon_ref_id,
+            heap,
+            atoms,
+        )
     }
 
     #[cfg(feature = "net")]
@@ -9113,14 +9176,24 @@ impl CoreVm {
                 file_registry
             };
 
+            // The descriptors that sockets and inet ports select.
+            #[cfg(any(feature = "net", feature = "ports"))]
+            let fd_custody = Arc::<dreamvm_bif_io::net::FdCustodyTable>::default();
+
             // Socket notification sink.
             #[cfg(feature = "net")]
             let socket_registry = {
-                let socket_registry =
-                    Arc::new(dreamvm_bif_io::core_inet::CoreSocketRegistry::new());
-                let dir_live = Arc::clone(&dir);
-                socket_registry
-                    .set_process_liveness(Some(Arc::new(move |pid| dir_live.is_alive(pid))));
+                let socket_registry = Arc::new(
+                    dreamvm_bif_io::core_inet::CoreSocketRegistry::with_fd_custody(Arc::clone(
+                        &fd_custody,
+                    )),
+                );
+                crate::core_vm::install_socket_notification_sink(
+                    &socket_registry,
+                    &dir,
+                    &atoms,
+                    &shared_lits,
+                );
                 #[cfg(feature = "fs")]
                 {
                     let files = Arc::clone(&file_registry);
@@ -9128,53 +9201,6 @@ impl CoreVm {
                         files.duplicate_sendfile_source(file)
                     })));
                 }
-                let dir_sink = Arc::clone(&dir);
-                let atoms_sink = Arc::clone(&atoms);
-                let lits_sink = shared_lits.clone();
-                let socket_table = socket_registry.cold_table().clone();
-                socket_registry.set_notification_sink(Some(Arc::new(move |note| {
-                    let (target_pid, from_pid) = match note {
-                        dreamvm_bif_io::core_inet::CoreSocketNotification::Select {
-                            target_pid,
-                            ..
-                        }
-                        | dreamvm_bif_io::core_inet::CoreSocketNotification::Abort {
-                            target_pid,
-                            ..
-                        }
-                        | dreamvm_bif_io::core_inet::CoreSocketNotification::Down {
-                            target_pid,
-                            ..
-                        } => (target_pid, RawWord::nil()),
-                        dreamvm_bif_io::core_inet::CoreSocketNotification::Registry {
-                            from_pid,
-                            ..
-                        } => {
-                            let reg_atom = atoms_sink.intern("socket_registry");
-                            let Some(reg_pid) = dir_sink.whereis_name(reg_atom) else {
-                                return;
-                            };
-                            (reg_pid, from_pid)
-                        }
-                    };
-                    let mut owner = RegionOwner::with_literals(128, 32, lits_sink.clone());
-                    let msg_w = dreamvm_bif_io::core_inet::build_socket_notification_on_owner(
-                        &mut owner,
-                        &atoms_sink,
-                        &socket_table,
-                        note,
-                    );
-                    if msg_w != RawWord::NIL {
-                        let payload = DetachedTerm::from_owner(&mut owner, msg_w);
-                        let _ = dir_sink.send_signal(
-                            target_pid,
-                            dreamvm_core_actor::SignalEnvelope::Message {
-                                from: from_pid,
-                                payload,
-                            },
-                        );
-                    }
-                })));
                 socket_registry
             };
 
@@ -9185,12 +9211,13 @@ impl CoreVm {
                 let max_ports = config
                     .port_limit
                     .unwrap_or_else(dreamvm_core_exec::beam_ops::default_port_limit);
-                let host = dreamvm_bif_io::core_port_host::CorePortHost::new(
+                let host = dreamvm_bif_io::core_port_host::CorePortHost::with_fd_custody(
                     Arc::clone(&dir),
                     &atoms,
                     Arc::new(move || port_code.current()),
                     max_ports,
                     64 * 1024 * 1024,
+                    fd_custody,
                 )
                 .with_environment(Arc::clone(&env_store));
                 #[cfg(feature = "fs")]

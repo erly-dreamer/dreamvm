@@ -1675,8 +1675,9 @@ pub enum SocketMonitorAttach {
     Live { slot_idx: u32, generation: u32 },
     /// The socket is closed: nothing monitors it, and no signal follows.
     AlreadyClosed {
-        /// The `{'$socket', Handle}` the `'DOWN'` message names.
-        socket: DetachedTerm,
+        /// The `{'$socket', Handle}` the `'DOWN'` message names, on the heap
+        /// the hook was given.
+        socket: RawWord,
     },
 }
 

@@ -7832,7 +7832,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         )
         .map(Some);
     }
-    if records_calls(env) {
+    // A parked `port_control/3` runs again for its reply, when the call is
+    // recorded and traced already.
+    if records_calls(env) && !crate::cluster::port_control_parked(env) {
         // Every call through an export is recorded, except `apply/2,3`, which the
         // loader turns into `apply` instructions that record only their target.
         let is_apply = (arity == 2 || arity == 3)
@@ -7855,6 +7857,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     // A traced BIF reports its call at its export entry, before its body runs, as
     // OTP's export breakpoint does. Its `return_from` fires in `finish_bif_call_return`.
     if crate::trace_ops::breakpoints_armed(env, kctx.as_deref())
+        && !crate::cluster::port_control_parked(env)
         && is_native_bif_mfa_with_cs(env.atoms, env.code_server, mod_atom, fun_atom, arity)
     {
         let depth = env.call_frames.len() as u32 + 1;
