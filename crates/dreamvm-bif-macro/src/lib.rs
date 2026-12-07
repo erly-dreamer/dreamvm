@@ -712,6 +712,7 @@ fn expand_bif(
                 is_public: #is_public_lit,
                 wants_process: #wants_process_lit,
                 func: #shim_name,
+                reentrant: ::core::option::Option::None,
                 native_impl: ::core::env!("CARGO_PKG_NAME"),
                 origin: ::core::module_path!(),
             }

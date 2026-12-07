@@ -286,6 +286,7 @@ dyn_added() -> 10.
         is_public: true,
         wants_process: false,
         func: dyn_added_env,
+        reentrant: None,
         native_impl: "neg_ic_crate",
         origin: "code_info_and_dev_reload",
     };
@@ -373,6 +374,7 @@ dangling() ->
         is_public: true,
         wants_process: false,
         func: native_gone,
+        reentrant: None,
         native_impl: "retire_crate",
         origin: "code_info_and_dev_reload",
     };
@@ -434,6 +436,7 @@ fn a_dev_bif_a_loaded_module_was_patched_with_is_kept_rather_than_retired() {
         is_public: true,
         wants_process: false,
         func: native_gone,
+        reentrant: None,
         native_impl: "retire_loaded_crate",
         origin: "code_info_and_dev_reload",
     };

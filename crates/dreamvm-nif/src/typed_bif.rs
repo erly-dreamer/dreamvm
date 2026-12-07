@@ -127,8 +127,14 @@ impl<R> TypedBifOut<R> {
         Self(Cell::new(Some(val)))
     }
 
+    /// Takes the wrapped return value out of this single-use slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called more than once on the same `TypedBifOut`.
+    #[doc(hidden)]
     #[inline(always)]
-    fn take(&self) -> R {
+    pub fn take(&self) -> R {
         self.0
             .take()
             .expect("TypedBifOut::lower_typed_bif_ret called once")
@@ -1468,6 +1474,7 @@ pub fn run_dirty_job<'ctx, 'call, 'vm, T: Send + 'static>(
         func: dirty_typed_park_await_slot,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
+        reentrant: None,
     }
 }
 

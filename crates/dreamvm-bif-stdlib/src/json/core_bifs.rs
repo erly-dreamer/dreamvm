@@ -1107,6 +1107,7 @@ macro_rules! submit_jiffy {
                 is_public: true,
                 wants_process: false,
                 func: $func,
+                reentrant: None,
                 native_impl: env!("CARGO_PKG_NAME"),
                 origin: concat!(module_path!(), "::", stringify!($func)),
             }

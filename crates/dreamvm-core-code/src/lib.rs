@@ -4019,6 +4019,21 @@ enum CodePathOrigin {
     Runtime,
 }
 
+const REENTRANT_FLAG_ALLOW: u8 = 1;
+const REENTRANT_FLAG_ALLOW_THREAD: u8 = 2;
+
+#[inline]
+const fn pack_reentrant_flags(policy: &dreamvm_core_bif::SandboxPolicy) -> u8 {
+    let mut flags = 0u8;
+    if policy.allow_reentrant_bifs {
+        flags |= REENTRANT_FLAG_ALLOW;
+    }
+    if policy.allow_reentrant_thread_bifs {
+        flags |= REENTRANT_FLAG_ALLOW_THREAD;
+    }
+    flags
+}
+
 /// Shared VM-wide tables and atomic module-generation epochs retained across copy-on-write
 /// [`CodeServer`] snapshots (`+S 1..32` zero-lock hot turns).
 pub struct CodeServerShared {
@@ -4147,6 +4162,7 @@ pub struct CodeServerShared {
     default_off_heap_message_queue: core::sync::atomic::AtomicBool,
     sandbox_is_trusted: core::sync::atomic::AtomicBool,
     sandbox_surface: core::sync::atomic::AtomicU8,
+    reentrant_flags: core::sync::atomic::AtomicU8,
     bif_visibility: [AtomicU64; 16],
     has_allowed_modules: core::sync::atomic::AtomicBool,
     sandbox_policy: std::sync::RwLock<dreamvm_core_bif::SandboxPolicy>,
@@ -4416,6 +4432,9 @@ impl CodeServer {
                 sandbox_surface: core::sync::atomic::AtomicU8::new(
                     dreamvm_core_bif::SandboxSurface::TrustedNode as u8,
                 ),
+                reentrant_flags: core::sync::atomic::AtomicU8::new(pack_reentrant_flags(
+                    &dreamvm_core_bif::SandboxPolicy::trusted_node(),
+                )),
                 bif_visibility: [const { AtomicU64::new(u64::MAX) }; 16],
                 has_allowed_modules: core::sync::atomic::AtomicBool::new(false),
                 sandbox_policy: std::sync::RwLock::new(
@@ -4872,6 +4891,9 @@ impl CodeServer {
                 sandbox_surface: core::sync::atomic::AtomicU8::new(
                     dreamvm_core_bif::SandboxSurface::TrustedNode as u8,
                 ),
+                reentrant_flags: core::sync::atomic::AtomicU8::new(pack_reentrant_flags(
+                    &dreamvm_core_bif::SandboxPolicy::trusted_node(),
+                )),
                 bif_visibility: [const { AtomicU64::new(u64::MAX) }; 16],
                 has_allowed_modules: core::sync::atomic::AtomicBool::new(false),
                 sandbox_policy: std::sync::RwLock::new(
@@ -5329,6 +5351,7 @@ impl CodeServer {
     /// Call between turns with native publication quiesced.
     pub fn set_sandbox_policy(&self, policy: dreamvm_core_bif::SandboxPolicy) {
         let trusted = policy.is_unrestricted_trusted();
+        let reentrant_flags = pack_reentrant_flags(&policy);
         let has_allowed = !matches!(
             policy.allowed_modules,
             dreamvm_core_bif::AllowedModules::All
@@ -5345,13 +5368,16 @@ impl CodeServer {
             .sandbox_surface
             .store(policy.surface as u8, Ordering::Release);
         self.shared
+            .reentrant_flags
+            .store(reentrant_flags, Ordering::Release);
+        self.shared
             .has_allowed_modules
             .store(has_allowed, Ordering::Release);
         *self
             .shared
             .sandbox_policy
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = policy;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
         self.shared
             .sandbox_is_trusted
             .store(trusted, Ordering::Release);
@@ -5431,6 +5457,34 @@ impl CodeServer {
     #[must_use]
     pub fn is_sandbox_trusted(&self) -> bool {
         self.shared.sandbox_is_trusted.load(Ordering::Acquire)
+    }
+
+    /// Fast `O(1)` check returning `true` when same-pid reentrant `#[bif(typed)]` calls
+    /// (`Async` / `Fiber`) and reentrant native callables are permitted by the active
+    /// [`dreamvm_core_bif::SandboxPolicy`].
+    #[inline]
+    #[must_use]
+    pub fn allows_reentrant_bifs(&self) -> bool {
+        (self.shared.reentrant_flags.load(Ordering::Acquire) & REENTRANT_FLAG_ALLOW) != 0
+    }
+
+    /// Fast `O(1)` check returning `true` when `schedule` is permitted by the active
+    /// [`dreamvm_core_bif::SandboxPolicy`].
+    #[inline]
+    #[must_use]
+    pub fn allows_reentrant_schedule(
+        &self,
+        schedule: dreamvm_core_bif::ReentrantBifSchedule,
+    ) -> bool {
+        let flags = self.shared.reentrant_flags.load(Ordering::Acquire);
+        match schedule {
+            dreamvm_core_bif::ReentrantBifSchedule::Async
+            | dreamvm_core_bif::ReentrantBifSchedule::Fiber => (flags & REENTRANT_FLAG_ALLOW) != 0,
+            dreamvm_core_bif::ReentrantBifSchedule::Thread => {
+                (flags & (REENTRANT_FLAG_ALLOW | REENTRANT_FLAG_ALLOW_THREAD))
+                    == (REENTRANT_FLAG_ALLOW | REENTRANT_FLAG_ALLOW_THREAD)
+            }
+        }
     }
 
     /// Loads a copy of the active `128 B` [`dreamvm_core_bif::BifVisibilityMask`].

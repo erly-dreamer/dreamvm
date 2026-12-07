@@ -700,6 +700,7 @@ inventory::submit! {
         is_public: true,
         wants_process: true,
         func: cbif_start_native_child_6,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_start_native_child_6"),
     }
@@ -747,6 +748,7 @@ inventory::submit! {
         is_public: true,
         wants_process: true,
         func: cbif_halt_vm_1,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_halt_vm_1"),
     }

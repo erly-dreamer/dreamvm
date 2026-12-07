@@ -143,6 +143,7 @@ macro_rules! submit_core_pt {
                 func: $fn_ident,
                 native_impl: env!("CARGO_PKG_NAME"),
                 origin: concat!(module_path!(), "::", stringify!($fn_ident)),
+                reentrant: None,
             }
         }
     };

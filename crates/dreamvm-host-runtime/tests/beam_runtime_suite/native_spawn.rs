@@ -401,6 +401,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: probe_dreamvm_bif,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::probe_dreamvm_bif"),
     }

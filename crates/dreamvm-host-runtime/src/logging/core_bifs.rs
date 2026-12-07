@@ -56,6 +56,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_warning_map,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_warning_map"),
     }

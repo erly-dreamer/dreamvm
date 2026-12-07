@@ -427,6 +427,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_lists_keymember,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_lists_keymember"),
     }
@@ -442,6 +443,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_lists_keysearch,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_lists_keysearch"),
     }
@@ -457,6 +459,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_lists_subtract,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_lists_subtract"),
     }
@@ -472,6 +475,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_lists_reverse_1,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_lists_reverse_1"),
     }
@@ -487,6 +491,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_lists_seq_2,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_lists_seq_2"),
     }
@@ -502,6 +507,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_lists_seq_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_lists_seq_3"),
     }

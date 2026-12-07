@@ -2165,6 +2165,7 @@ fn dev_bif_overlay_is_isolated_from_non_dev_vm_and_script_sandbox() {
         is_public: true,
         wants_process: false,
         func: dev_only_secret,
+        reentrant: None,
         native_impl: "dev_isolation_probe",
         origin: "dream_dev_cmd_test",
     };

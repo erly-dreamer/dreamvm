@@ -81,6 +81,7 @@ fn register_probe_bif(function: &'static str, arity: u32, dylib_gen: u32) -> usi
         is_public: true,
         wants_process: false,
         func: cbif_cpu_burn_2,
+        reentrant: None,
         native_impl: "dreamvm-core-exec::adaptive_test",
         origin: "test",
     };

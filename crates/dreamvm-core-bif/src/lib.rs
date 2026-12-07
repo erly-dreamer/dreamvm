@@ -14,6 +14,7 @@ use core::marker::PhantomData;
 
 pub mod canonical_bifs;
 pub mod declaration;
+pub mod dev_abi;
 pub mod dist_entries;
 pub mod match_spec;
 pub mod persistent_term_bifs;
@@ -27,9 +28,11 @@ pub mod yielding;
 pub use declaration::BifDeclaration;
 pub use registry::{
     AdaptiveBifStats, CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifParksCaller,
-    CoreBifRegistration, CoreBifRegistry, CoreBifTableContribution, CoreYieldingHooks,
-    FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED,
-    WARMUP_STAGE_WARMED, register_core_yielding_hooks,
+    CoreBifRegistration, CoreBifRegistry, CoreBifRowSnapshot, CoreBifTableContribution,
+    CoreYieldingHooks, FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, PreparedReentrantBox,
+    ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr, ReentrantStartFn,
+    SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED, WARMUP_STAGE_WARMED,
+    register_core_yielding_hooks,
 };
 pub use sandbox::{
     AllowedModules, BIF_VISIBILITY_DYNAMIC_BIT, BIF_VISIBILITY_MAX_STATIC_SLOTS, BifVisibilityMask,

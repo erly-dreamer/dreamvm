@@ -906,6 +906,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_liveview_template,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
     }
@@ -921,6 +922,7 @@ inventory::submit! {
         is_public: true,
         wants_process: true,
         func: cbif_liveview_mount,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
     }
@@ -936,6 +938,7 @@ inventory::submit! {
         is_public: true,
         wants_process: true,
         func: cbif_liveview_handle_event,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
     }
@@ -951,6 +954,7 @@ inventory::submit! {
         is_public: true,
         wants_process: true,
         func: cbif_liveview_handle_info,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
     }
@@ -966,6 +970,7 @@ inventory::submit! {
         is_public: true,
         wants_process: true,
         func: cbif_liveview_handle_params,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
     }
@@ -981,6 +986,7 @@ inventory::submit! {
         is_public: true,
         wants_process: true,
         func: cbif_liveview_resume_host,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
     }
@@ -996,6 +1002,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_liveview_render_dynamics,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
     }

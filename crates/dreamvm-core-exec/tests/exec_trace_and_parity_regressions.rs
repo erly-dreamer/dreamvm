@@ -394,6 +394,7 @@ fn tracer_module_deliver_uses_staged_scheduler_id_when_flag_toggles_before_deliv
             is_public: false,
             wants_process: false,
             func,
+            reentrant: None,
             native_impl: "dreamvm-core-exec::sched_flag_tracer_test",
             origin: "test",
         };

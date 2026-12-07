@@ -66,6 +66,7 @@ fn register_nif(
         is_public: false,
         wants_process: false,
         func,
+        reentrant: None,
         native_impl: "dreamvm-core-exec::tracer_module_remove_test",
         origin: "test",
     };

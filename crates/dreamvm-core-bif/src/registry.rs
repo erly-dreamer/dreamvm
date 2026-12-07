@@ -147,6 +147,70 @@ pub struct CoreBifEntry {
     pub func: CoreBifFn,
 }
 
+/// Execution model for a same-pid BEAM-reentrant `#[bif(typed)]` registration.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum ReentrantBifSchedule {
+    /// Polled as a `Future` on the caller's scheduler shard (`&mut BifAsyncCtx<'_>`).
+    Async = 0,
+    /// Synchronous OS-thread-pinned coroutine on the caller's shard (`&mut BifFiberCtx<'_>`).
+    Fiber = 1,
+    /// Dedicated OS worker thread guarded by the thread-tier pool (`&mut BifThreadCtx<'_>`).
+    Thread = 2,
+}
+
+impl ReentrantBifSchedule {
+    /// Decodes a `u8` discriminant into [`ReentrantBifSchedule`].
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Async),
+            1 => Some(Self::Fiber),
+            2 => Some(Self::Thread),
+            _ => None,
+        }
+    }
+}
+
+/// Type-erased, decoded reentrant invocation ready to be committed into a `ReadyHome`.
+pub type PreparedReentrantBox = Box<dyn core::any::Any + Send>;
+
+/// Error returned by a one-shot [`ReentrantStartFn`] argument decode.
+#[derive(Debug)]
+pub enum ReentrantStartErr {
+    /// Fast BIF error sentinel (`badarg`, `system_limit`, etc.).
+    Fast(BifErr),
+    /// Caught Rust panic during argument decode (`{rust_panic, MsgBin}` formatted by caller).
+    Panicked(String),
+}
+
+/// One-shot argument decoder and task builder invoked strictly after admission checks pass
+/// and never replayed under provisional-quota GC retry.
+///
+/// Arguments: `(env, args, caller_pid, dylib_gen, dev_entry_id)`.
+pub type ReentrantStartFn =
+    for<'ctx, 'call, 'vm> fn(
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        args: &[BifVal<'call>],
+        caller_pid: RawWord,
+        dylib_gen: u32,
+        dev_entry_id: u64,
+    ) -> Result<PreparedReentrantBox, ReentrantStartErr>;
+
+/// Metadata for a same-pid BEAM-reentrant `#[bif(typed)]` function.
+#[derive(Clone, Copy)]
+pub struct ReentrantBifEntry {
+    /// Execution model (`Async`, `Fiber`, or `Thread`).
+    pub schedule: ReentrantBifSchedule,
+    /// One-shot argument decoder and task builder.
+    pub start: ReentrantStartFn,
+    /// Optional `error_info` companion module name (`None` by default).
+    pub error_info_module: Option<&'static str>,
+    /// Opaque host token (`0` for static registrations; monotonic id for `dreamvm dev` entries).
+    pub dev_entry_id: u64,
+}
+
 /// Link-time `inventory` descriptor for direct v2 and compat-v1 `#[bif]` functions
 /// returning single-register `BifRet<'call>` (`8 B` in `%rax`).
 #[derive(Clone, Copy)]
@@ -174,6 +238,8 @@ pub struct CoreBifRegistration {
     pub native_impl: &'static str,
     /// Declaring Rust module path.
     pub origin: &'static str,
+    /// Same-pid BEAM-reentrant execution metadata (`None` for lexical and dirty BIFs).
+    pub reentrant: Option<ReentrantBifEntry>,
 }
 
 inventory::collect!(CoreBifRegistration);
@@ -213,11 +279,21 @@ static PARKING_SLOTS_READY: AtomicBool = AtomicBool::new(false);
 static PARKING_SLOTS_BITS: [AtomicU64; PARKING_BITSET_WORDS] =
     [const { AtomicU64::new(0) }; PARKING_BITSET_WORDS];
 
-/// Per static slot: whether a [`CoreBifParksCaller`] names it.
+/// Per static slot: whether a [`CoreBifParksCaller`] names it or it is registered as reentrant.
 static PARKING_SLOTS: LazyLock<Box<[bool]>> = LazyLock::new(|| {
     let mut parks = vec![false; CoreBifRegistry::static_slot_count()].into_boxed_slice();
     for mark in inventory::iter::<CoreBifParksCaller> {
         for slot in CoreBifRegistry::matching_static_slots(mark.module, mark.function, mark.arity) {
+            parks[slot] = true;
+            if slot < PARKING_BITSET_SLOTS {
+                PARKING_SLOTS_BITS[slot >> 6].fetch_or(1u64 << (slot & 63), Ordering::Relaxed);
+            }
+        }
+    }
+    let inv_base = CORE_BIF_TABLE.len() + CONTRIB_CORE_BIFS.len();
+    for (pos, inv) in INVENTORY_CORE_BIFS.iter().enumerate() {
+        if inv.reentrant.is_some() {
+            let slot = inv_base + pos;
             parks[slot] = true;
             if slot < PARKING_BITSET_SLOTS {
                 PARKING_SLOTS_BITS[slot >> 6].fetch_or(1u64 << (slot & 63), Ordering::Relaxed);
@@ -231,6 +307,9 @@ static PARKING_SLOTS: LazyLock<Box<[bool]>> = LazyLock::new(|| {
 #[cold]
 #[inline(never)]
 fn parks_caller_slow(slot: usize) -> bool {
+    if slot >= DEV_DYNAMIC_BIF_BASE {
+        return true;
+    }
     PARKING_SLOTS.get(slot).copied().unwrap_or(false)
 }
 
@@ -554,7 +633,9 @@ struct DevBifEntry {
     function: &'static str,
     arity: u8,
     is_public: bool,
+    base_cost: u16,
     func: CoreBifFn,
+    reentrant: Option<ReentrantBifEntry>,
     crate_name: &'static str,
     dylib_gen: u32,
     /// A later generation of `crate_name` no longer registers this row: it
@@ -564,6 +645,24 @@ struct DevBifEntry {
     /// A loaded module's function entry calls this row in place of its
     /// Erlang definition, so the row cannot be retired.
     replaces_loaded_code: bool,
+}
+
+/// Generation-consistent snapshot of a single resolved [`CoreBifRegistry`] slot.
+///
+/// Static slots require zero locks (`adaptive: None`, `dylib_gen: 0`).
+/// Dynamic `dreamvm dev` slots are read once under `DEV_BIF_TABLE.read()` so
+/// `is_public`, `dylib_gen`, `func`, `reentrant`, and `adaptive` come from one generation.
+#[derive(Clone)]
+pub struct CoreBifRowSnapshot {
+    pub module: &'static str,
+    pub function: &'static str,
+    pub arity: u8,
+    pub is_public: bool,
+    pub base_cost: u16,
+    pub dylib_gen: u32,
+    pub func: CoreBifFn,
+    pub reentrant: Option<ReentrantBifEntry>,
+    pub adaptive: Option<Arc<AdaptiveBifSlot>>,
 }
 
 #[derive(Default)]
@@ -746,9 +845,11 @@ impl AdaptiveBifSlot {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn maybe_latch_warning(
         &self,
         slot: usize,
+        mfa_override: Option<(&'static str, &'static str, u8)>,
         stage: u8,
         overruns: u32,
         ewma_ns: u64,
@@ -791,7 +892,9 @@ impl AdaptiveBifSlot {
             }
         }
         self.fairness_warnings.fetch_add(1, Ordering::Relaxed);
-        let mfa = CoreBifRegistry::slot_mfa(slot).unwrap_or(("<unknown>", "<unknown>", 0));
+        let mfa = mfa_override
+            .or_else(|| CoreBifRegistry::slot_mfa(slot))
+            .unwrap_or(("<unknown>", "<unknown>", 0));
         let max_cpu_us = (max_ns / 1_000).min(u64::from(u32::MAX)) as u32;
         Some(FairnessWarningNotice {
             slot,
@@ -850,7 +953,7 @@ impl AdaptiveBifSlot {
         w_bytes: u64,
         elapsed_ns: u64,
     ) -> (u16, u16, bool, Option<FairnessWarningNotice>) {
-        self.record_sample_with_metered(slot, w_bytes, elapsed_ns, 0)
+        self.record_sample_with_metered(slot, None, w_bytes, elapsed_ns, 0)
     }
 
     #[cold]
@@ -858,6 +961,7 @@ impl AdaptiveBifSlot {
     fn record_sample_with_metered(
         &self,
         slot: usize,
+        mfa_override: Option<(&'static str, &'static str, u8)>,
         w_bytes: u64,
         elapsed_ns: u64,
         metered_reds: u32,
@@ -975,6 +1079,7 @@ impl AdaptiveBifSlot {
         };
         let warn = self.maybe_latch_warning(
             slot,
+            mfa_override,
             next_stage,
             overruns,
             new_ewma,
@@ -1111,38 +1216,53 @@ impl CoreBifRegistry {
         dylib_gen: u32,
     ) -> Option<usize> {
         let arity = u8::try_from(reg.arity).ok()?;
+        let is_user_native = !crate_name.starts_with("dreamvm-");
+        let is_rustler = !reg.is_public && reg.wants_process && is_user_native;
+        let init_base = reg.base_cost.clamp(1, MAX_ADAPTIVE_BIF_REDS) as u16;
         let entry = DevBifEntry {
             module: reg.module,
             function: reg.function,
             arity,
             is_public: reg.is_public,
+            base_cost: init_base,
             func: reg.func,
+            reentrant: reg.reentrant,
             crate_name,
             dylib_gen,
             retired: false,
             replaces_loaded_code: false,
         };
-        let is_user_native = !crate_name.starts_with("dreamvm-");
-        let is_rustler = !reg.is_public && reg.wants_process && is_user_native;
-        let init_base = reg.base_cost.clamp(1, MAX_ADAPTIVE_BIF_REDS) as u16;
         if ALL_CORE_BIF_INDEX.contains_key(&(reg.module, reg.function, arity)) {
             return None;
         }
-        let mut table = DEV_BIF_TABLE.write().unwrap_or_else(|e| e.into_inner());
+        let mut table = DEV_BIF_TABLE
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         table.crate_generations.insert(crate_name, dylib_gen);
         let slot =
             if let Some(&existing_slot) = table.all_index.get(&(reg.module, reg.function, arity)) {
                 let dyn_idx = existing_slot - DEV_DYNAMIC_BIF_BASE;
+                let mut effective_public = reg.is_public;
                 if let Some(dst) = table.dynamic_entries.get_mut(dyn_idx) {
+                    if dst.replaces_loaded_code {
+                        effective_public = true;
+                    }
                     *dst = DevBifEntry {
+                        is_public: effective_public,
                         replaces_loaded_code: dst.replaces_loaded_code,
                         ..entry
                     };
                 }
-                if let Some(adaptive) = table.dynamic_adaptive.get(dyn_idx) {
-                    adaptive.reset_for_reload(init_base, is_rustler, is_user_native, dylib_gen);
+                if let Some(adaptive_slot) = table.dynamic_adaptive.get_mut(dyn_idx) {
+                    let eff_rustler = !effective_public && reg.wants_process && is_user_native;
+                    *adaptive_slot = Arc::new(AdaptiveBifSlot::new(
+                        init_base,
+                        eff_rustler,
+                        is_user_native,
+                        dylib_gen,
+                    ));
                 }
-                if reg.is_public {
+                if effective_public {
                     table
                         .public_index
                         .insert((reg.module, reg.function, arity), existing_slot);
@@ -1208,9 +1328,11 @@ impl CoreBifRegistry {
         let slot = Self::resolve_atoms_checked(atoms, mod_atom, fun_atom, arity, include_dev)?;
         if include_dev && slot >= DEV_DYNAMIC_BIF_BASE {
             let mut table = DEV_BIF_TABLE.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = table.dynamic_entries.get_mut(slot - DEV_DYNAMIC_BIF_BASE) {
-                entry.replaces_loaded_code = true;
+            let entry = table.dynamic_entries.get_mut(slot - DEV_DYNAMIC_BIF_BASE)?;
+            if entry.retired || !entry.is_public {
+                return None;
             }
+            entry.replaces_loaded_code = true;
         }
         Some(slot)
     }
@@ -1504,8 +1626,16 @@ impl CoreBifRegistry {
         out
     }
 
+    /// Returns `true` when `slot` lies in the dynamic `dreamvm dev` slot range.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_dynamic_dev_slot(slot: usize) -> bool {
+        slot >= DEV_DYNAMIC_BIF_BASE
+    }
+
     /// Whether `slot`'s function can start a job off the scheduler and park
-    /// its caller ([`CoreBifParksCaller`]), so it must not be probed.
+    /// its caller ([`CoreBifParksCaller`]), is registered as reentrant, or is a
+    /// dynamic `dreamvm dev` slot, so it must not be speculatively probed.
     #[inline]
     #[must_use]
     pub fn parks_caller(slot: usize) -> bool {
@@ -1514,6 +1644,111 @@ impl CoreBifRegistry {
                 != 0;
         }
         parks_caller_slow(slot)
+    }
+
+    /// Returns `true` when `slot` currently resolves to a same-pid reentrant `#[bif(typed)]`.
+    ///
+    /// Non-parking static slots return `false` via the `O(1)` atomic bitset without
+    /// inspecting `INVENTORY_CORE_BIFS` or acquiring `DEV_BIF_TABLE`.
+    #[inline]
+    #[must_use]
+    pub fn is_reentrant_slot(slot: usize, include_dev: bool) -> bool {
+        if !Self::parks_caller(slot) {
+            return false;
+        }
+        if slot >= DEV_DYNAMIC_BIF_BASE {
+            if !include_dev || !HAS_DEV_BIF_OVERRIDES.load(Ordering::Acquire) {
+                return false;
+            }
+            let table = DEV_BIF_TABLE
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return table
+                .dynamic_entries
+                .get(slot - DEV_DYNAMIC_BIF_BASE)
+                .is_some_and(|entry| !entry.retired && entry.reentrant.is_some());
+        }
+        let inv_base = CORE_BIF_TABLE.len() + CONTRIB_CORE_BIFS.len();
+        slot.checked_sub(inv_base)
+            .and_then(|inv_idx| INVENTORY_CORE_BIFS.get(inv_idx))
+            .is_some_and(|inv| inv.reentrant.is_some())
+    }
+
+    /// Captures a generation-consistent [`CoreBifRowSnapshot`] for `slot`.
+    ///
+    /// Static slots require zero locks (`adaptive: None`, `dylib_gen: 0`).
+    /// Dynamic `dreamvm dev` slots return `None` when `!include_dev`, out of range, or
+    /// retired, and otherwise capture the entry and its `Arc<AdaptiveBifSlot>` in one
+    /// `DEV_BIF_TABLE` read lock.
+    #[inline]
+    #[must_use]
+    pub fn snapshot_slot(slot: usize, include_dev: bool) -> Option<CoreBifRowSnapshot> {
+        if slot >= DEV_DYNAMIC_BIF_BASE {
+            if !include_dev || !HAS_DEV_BIF_OVERRIDES.load(Ordering::Acquire) {
+                return None;
+            }
+            let table = DEV_BIF_TABLE
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let dyn_idx = slot - DEV_DYNAMIC_BIF_BASE;
+            let entry = table.dynamic_entries.get(dyn_idx)?;
+            if entry.retired {
+                return None;
+            }
+            let adaptive = table.dynamic_adaptive.get(dyn_idx).cloned();
+            return Some(CoreBifRowSnapshot {
+                module: entry.module,
+                function: entry.function,
+                arity: entry.arity,
+                is_public: entry.is_public,
+                base_cost: entry.base_cost,
+                dylib_gen: entry.dylib_gen,
+                func: entry.func,
+                reentrant: entry.reentrant,
+                adaptive,
+            });
+        }
+        if let Some(e) = CORE_BIF_TABLE.get(slot) {
+            return Some(CoreBifRowSnapshot {
+                module: e.module,
+                function: e.name,
+                arity: e.arity,
+                is_public: true,
+                base_cost: 1,
+                dylib_gen: 0,
+                func: e.func,
+                reentrant: None,
+                adaptive: None,
+            });
+        }
+        let contrib_idx = slot - CORE_BIF_TABLE.len();
+        if let Some(e) = CONTRIB_CORE_BIFS.get(contrib_idx) {
+            return Some(CoreBifRowSnapshot {
+                module: e.module,
+                function: e.name,
+                arity: e.arity,
+                is_public: true,
+                base_cost: 1,
+                dylib_gen: 0,
+                func: e.func,
+                reentrant: None,
+                adaptive: None,
+            });
+        }
+        let inv_idx = contrib_idx - CONTRIB_CORE_BIFS.len();
+        let inv = INVENTORY_CORE_BIFS.get(inv_idx)?;
+        let arity = u8::try_from(inv.arity).ok()?;
+        Some(CoreBifRowSnapshot {
+            module: inv.module,
+            function: inv.function,
+            arity,
+            is_public: inv.is_public,
+            base_cost: inv.base_cost.clamp(1, MAX_ADAPTIVE_BIF_REDS) as u16,
+            dylib_gen: 0,
+            func: inv.func,
+            reentrant: inv.reentrant,
+            adaptive: None,
+        })
     }
 
     /// Resolves `(module, function, arity)` metadata for `slot`.
@@ -1646,7 +1881,7 @@ impl CoreBifRegistry {
             };
             let stage = s.warmup_stage.load(Ordering::Relaxed);
             let costs = AdaptiveBifSlot::unpack_cost(s.packed_cost.load(Ordering::Relaxed));
-            let warn = s.maybe_latch_warning(slot, stage, overruns, ewma_ns, max_ns, costs);
+            let warn = s.maybe_latch_warning(slot, None, stage, overruns, ewma_ns, max_ns, costs);
             if reset_warmup {
                 s.warmup_stage.store(0, Ordering::Relaxed);
             }
@@ -1673,58 +1908,74 @@ impl CoreBifRegistry {
         };
 
         if let Some(adaptive) = STATIC_ADAPTIVE_SLOTS.get(slot) {
-            let stage = adaptive.warmup_stage.load(Ordering::Relaxed);
-            let should_sample = if stage >= WARMUP_STAGE_WARMED {
-                (tick & 4095) == 0
-            } else {
-                (tick & WARMUP_MASKS[stage as usize]) == 0
-            };
-            if !should_sample {
-                let packed = adaptive.packed_cost.load(Ordering::Relaxed);
-                let (base_cost, per_kb_cost) = AdaptiveBifSlot::unpack_cost(packed);
-                let shallow_w = if per_kb_cost == 0 {
-                    0
-                } else {
-                    shallow_args_byte_weight(&env.ctx.heap, args)
-                };
-                let ret = Self::call(slot, env, args);
-                let adaptive_reds = if per_kb_cost == 0 {
-                    u32::from(base_cost)
-                } else {
-                    compute_adaptive_reds(
-                        base_cost,
-                        per_kb_cost,
-                        shallow_w.max(env.ctx.input_bytes_hint),
-                    )
-                };
-                return (
-                    ret,
-                    adaptive_reds.saturating_add(env.ctx.extra_reds),
-                    false,
-                    None,
-                );
-            }
-            let w_bytes = shallow_args_byte_weight(&env.ctx.heap, args);
-            let t0 = clock_fn();
-            let ret = Self::call(slot, env, args);
-            let elapsed_ns = clock_fn().saturating_sub(t0);
-            let eff_w_bytes = w_bytes.max(env.ctx.input_bytes_hint);
-            let (new_base, new_kb, counted_overrun, warn) = adaptive.record_sample_with_metered(
+            return call_with_adaptive_slot(
                 slot,
-                eff_w_bytes,
-                elapsed_ns,
-                env.ctx.extra_reds,
-            );
-            let adaptive_reds = compute_adaptive_reds(new_base, new_kb, eff_w_bytes);
-            return (
-                ret,
-                adaptive_reds.saturating_add(env.ctx.extra_reds),
-                counted_overrun,
-                warn,
+                None,
+                adaptive,
+                env,
+                args,
+                tick,
+                clock_fn,
+                |env| Self::call(slot, env, args),
             );
         }
 
         Self::call_adaptive_dynamic_slow(slot, env, args, tick, clock_fn)
+    }
+
+    #[inline(always)]
+    fn invoke_snapshot<'ctx, 'call, 'vm>(
+        slot: usize,
+        snap: &CoreBifRowSnapshot,
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        args: &[BifVal<'call>],
+    ) -> BifRet<'call> {
+        clear_bif_call_meta();
+        let builtin_count = CORE_BIF_TABLE.len() + CONTRIB_CORE_BIFS.len();
+        if slot < builtin_count {
+            (snap.func)(env, args)
+        } else {
+            call_isolated(env, |env| (snap.func)(env, args))
+        }
+    }
+
+    /// Calls a previously captured [`CoreBifRowSnapshot`] with two-tier adaptive reduction
+    /// accounting without re-reading `DEV_BIF_TABLE` for dynamic slots.
+    ///
+    /// Matches [`Self::call_adaptive`]'s `(ret, total_reds, counted_overrun, warn_opt)` contract.
+    #[inline]
+    pub fn call_snapshot<'ctx, 'call, 'vm>(
+        slot: usize,
+        snap: &CoreBifRowSnapshot,
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        args: &[BifVal<'call>],
+        real_sample: Option<(u32, fn() -> u64)>,
+    ) -> (BifRet<'call>, u32, bool, Option<FairnessWarningNotice>) {
+        env.ctx.extra_reds = 0;
+        env.ctx.input_bytes_hint = 0;
+        let Some((tick, clock_fn)) = real_sample else {
+            let ret = Self::invoke_snapshot(slot, snap, env, args);
+            return (ret, 1u32.saturating_add(env.ctx.extra_reds), false, None);
+        };
+        let adaptive_ref = snap
+            .adaptive
+            .as_deref()
+            .or_else(|| STATIC_ADAPTIVE_SLOTS.get(slot));
+        if let Some(adaptive) = adaptive_ref {
+            call_with_adaptive_slot(
+                slot,
+                Some((snap.module, snap.function, snap.arity)),
+                adaptive,
+                env,
+                args,
+                tick,
+                clock_fn,
+                |env| Self::invoke_snapshot(slot, snap, env, args),
+            )
+        } else {
+            let ret = Self::invoke_snapshot(slot, snap, env, args);
+            (ret, 1u32.saturating_add(env.ctx.extra_reds), false, None)
+        }
     }
 
     #[cold]
@@ -1736,54 +1987,41 @@ impl CoreBifRegistry {
         tick: u32,
         clock_fn: fn() -> u64,
     ) -> (BifRet<'call>, u32, bool, Option<FairnessWarningNotice>) {
-        let w_bytes = shallow_args_byte_weight(&env.ctx.heap, args);
-        let should_sample = Self::with_adaptive_slot(slot, |adaptive| {
-            let stage = adaptive.warmup_stage.load(Ordering::Relaxed);
-            if stage >= WARMUP_STAGE_WARMED {
-                (tick & 4095) == 0
-            } else {
-                (tick & WARMUP_MASKS[stage as usize]) == 0
-            }
-        })
-        .unwrap_or(false);
-
-        if !should_sample {
-            let ret = Self::call(slot, env, args);
-            let eff_w_bytes = w_bytes.max(env.ctx.input_bytes_hint);
-            let adaptive_reds = Self::with_adaptive_slot(slot, |adaptive| {
-                let (base_cost, per_kb_cost) =
-                    AdaptiveBifSlot::unpack_cost(adaptive.packed_cost.load(Ordering::Relaxed));
-                compute_adaptive_reds(base_cost, per_kb_cost, eff_w_bytes)
-            })
-            .unwrap_or(1);
-            return (
-                ret,
-                adaptive_reds.saturating_add(env.ctx.extra_reds),
-                false,
-                None,
-            );
+        if slot < DEV_DYNAMIC_BIF_BASE || !HAS_DEV_BIF_OVERRIDES.load(Ordering::Acquire) {
+            clear_bif_call_meta();
+            return (BifRet::err(BifErr::BadArg), 1, false, None);
         }
-
-        let t0 = clock_fn();
-        let ret = Self::call(slot, env, args);
-        let elapsed_ns = clock_fn().saturating_sub(t0);
-        let eff_w_bytes = w_bytes.max(env.ctx.input_bytes_hint);
-        let extra_reds = env.ctx.extra_reds;
-        let (adaptive_reds, counted_overrun, warn) = Self::with_adaptive_slot(slot, |adaptive| {
-            let (new_base, new_kb, counted, w) =
-                adaptive.record_sample_with_metered(slot, eff_w_bytes, elapsed_ns, extra_reds);
-            (
-                compute_adaptive_reds(new_base, new_kb, eff_w_bytes),
-                counted,
-                w,
-            )
-        })
-        .unwrap_or((1, false, None));
-        (
-            ret,
-            adaptive_reds.saturating_add(env.ctx.extra_reds),
-            counted_overrun,
-            warn,
+        let fetched = {
+            let table = DEV_BIF_TABLE
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let dyn_idx = slot - DEV_DYNAMIC_BIF_BASE;
+            table
+                .dynamic_entries
+                .get(dyn_idx)
+                .copied()
+                .zip(table.dynamic_adaptive.get(dyn_idx).cloned())
+        };
+        let Some((dev_entry, adaptive)) = fetched else {
+            clear_bif_call_meta();
+            return (BifRet::err(BifErr::BadArg), 1, false, None);
+        };
+        if dev_entry.retired {
+            clear_bif_call_meta();
+            return (crate::yielding::decline_call(), 1, false, None);
+        }
+        call_with_adaptive_slot(
+            slot,
+            Some((dev_entry.module, dev_entry.function, dev_entry.arity)),
+            &adaptive,
+            env,
+            args,
+            tick,
+            clock_fn,
+            |env| {
+                clear_bif_call_meta();
+                call_isolated(env, |env| (dev_entry.func)(env, args))
+            },
         )
     }
 
@@ -1830,6 +2068,70 @@ impl CoreBifRegistry {
         };
         call_isolated(env, |env| (inv_entry.func)(env, args))
     }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn call_with_adaptive_slot<'ctx, 'call, 'vm>(
+    slot: usize,
+    mfa_override: Option<(&'static str, &'static str, u8)>,
+    adaptive: &AdaptiveBifSlot,
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    tick: u32,
+    clock_fn: fn() -> u64,
+    invoke: impl FnOnce(&mut CoreBifEnv<'ctx, 'call, 'vm>) -> BifRet<'call>,
+) -> (BifRet<'call>, u32, bool, Option<FairnessWarningNotice>) {
+    let stage = adaptive.warmup_stage.load(Ordering::Relaxed);
+    let should_sample = if stage >= WARMUP_STAGE_WARMED {
+        (tick & 4095) == 0
+    } else {
+        (tick & WARMUP_MASKS[stage as usize]) == 0
+    };
+    if !should_sample {
+        let packed = adaptive.packed_cost.load(Ordering::Relaxed);
+        let (base_cost, per_kb_cost) = AdaptiveBifSlot::unpack_cost(packed);
+        let shallow_w = if per_kb_cost == 0 {
+            0
+        } else {
+            shallow_args_byte_weight(&env.ctx.heap, args)
+        };
+        let ret = invoke(&mut *env);
+        let adaptive_reds = if per_kb_cost == 0 {
+            u32::from(base_cost)
+        } else {
+            compute_adaptive_reds(
+                base_cost,
+                per_kb_cost,
+                shallow_w.max(env.ctx.input_bytes_hint),
+            )
+        };
+        return (
+            ret,
+            adaptive_reds.saturating_add(env.ctx.extra_reds),
+            false,
+            None,
+        );
+    }
+    let w_bytes = shallow_args_byte_weight(&env.ctx.heap, args);
+    let t0 = clock_fn();
+    let ret = invoke(&mut *env);
+    let elapsed_ns = clock_fn().saturating_sub(t0);
+    let eff_w_bytes = w_bytes.max(env.ctx.input_bytes_hint);
+    let (new_base, new_kb, counted_overrun, warn) = adaptive.record_sample_with_metered(
+        slot,
+        mfa_override,
+        eff_w_bytes,
+        elapsed_ns,
+        env.ctx.extra_reds,
+    );
+    let adaptive_reds = compute_adaptive_reds(new_base, new_kb, eff_w_bytes);
+    (
+        ret,
+        adaptive_reds.saturating_add(env.ctx.extra_reds),
+        counted_overrun,
+        warn,
+    )
 }
 
 thread_local! {
@@ -3383,6 +3685,7 @@ mod adaptive_cost_tests {
             func: cbif_test_extra_reds,
             native_impl: "dreamvm-core-bif::test",
             origin: "unit",
+            reentrant: None,
         };
         let slot = CoreBifRegistry::upsert_dev_bif(&reg, "dreamvm_adaptive_unit", 1)
             .expect("register test dev bif");
@@ -3617,6 +3920,7 @@ mod adaptive_cost_tests {
             func: cbif_test_extra_reds,
             native_impl: "dreamvm-core-bif::test",
             origin: "unit",
+            reentrant: None,
         }
     }
 
@@ -3632,6 +3936,7 @@ mod adaptive_cost_tests {
             func: cbif_test_extra_reds,
             native_impl: "dreamvm-core-bif::test",
             origin: "unit",
+            reentrant: None,
         }
     }
 
@@ -3756,6 +4061,7 @@ mod adaptive_cost_tests {
             func: cbif_test_extra_reds,
             native_impl: "leaf-crate",
             origin: "unit",
+            reentrant: None,
         };
 
         assert_eq!(
@@ -3807,6 +4113,7 @@ mod adaptive_cost_tests {
             func: cbif_test_extra_reds,
             native_impl: "leaf-crate",
             origin: "unit",
+            reentrant: None,
         };
         let crate_name = "retire_test";
         CoreBifRegistry::upsert_dev_bif(&row("kept", true), crate_name, 1).unwrap();
@@ -3860,6 +4167,181 @@ mod adaptive_cost_tests {
         assert_eq!(
             CoreBifRegistry::resolve_by_names_checked(m, "dropped", 1, false),
             None
+        );
+    }
+
+    fn dummy_reentrant_start<'ctx, 'call, 'vm>(
+        _env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        _args: &[BifVal<'call>],
+        _caller_pid: RawWord,
+        _dylib_gen: u32,
+        _dev_entry_id: u64,
+    ) -> Result<PreparedReentrantBox, ReentrantStartErr> {
+        Err(ReentrantStartErr::Fast(BifErr::BadArg))
+    }
+
+    fn cbif_ret_gen1<'call>(
+        _env: &mut CoreBifEnv<'_, 'call, '_>,
+        _args: &[BifVal<'call>],
+    ) -> BifRet<'call> {
+        BifRet::ok(BifVal::small(101))
+    }
+
+    fn cbif_ret_gen2<'call>(
+        _env: &mut CoreBifEnv<'_, 'call, '_>,
+        _args: &[BifVal<'call>],
+    ) -> BifRet<'call> {
+        BifRet::ok(BifVal::small(202))
+    }
+
+    inventory::submit! {
+        CoreBifRegistration {
+            module: "test_reentrant_static",
+            function: "async_probe",
+            arity: 0,
+            base_cost: 3,
+            capability: None,
+            is_public: true,
+            wants_process: true,
+            func: cbif_ret_gen1,
+            native_impl: "dreamvm-core-bif::test",
+            origin: "unit",
+            reentrant: Some(ReentrantBifEntry {
+                schedule: ReentrantBifSchedule::Async,
+                start: dummy_reentrant_start,
+                error_info_module: Some("test_err_info"),
+                dev_entry_id: 0,
+            }),
+        }
+    }
+
+    #[test]
+    fn snapshot_slot_reentrant_flags_and_patched_visibility_contract() {
+        assert_eq!(
+            ReentrantBifSchedule::from_u8(0),
+            Some(ReentrantBifSchedule::Async)
+        );
+        assert_eq!(
+            ReentrantBifSchedule::from_u8(1),
+            Some(ReentrantBifSchedule::Fiber)
+        );
+        assert_eq!(
+            ReentrantBifSchedule::from_u8(2),
+            Some(ReentrantBifSchedule::Thread)
+        );
+        assert_eq!(ReentrantBifSchedule::from_u8(3), None);
+
+        // Static non-reentrant built-in slot.
+        let hd_slot = CoreBifRegistry::resolve_by_names("erlang", "hd", 1).expect("hd/1");
+        assert!(!CoreBifRegistry::is_dynamic_dev_slot(hd_slot));
+        assert!(!CoreBifRegistry::is_reentrant_slot(hd_slot, false));
+        let hd_snap = CoreBifRegistry::snapshot_slot(hd_slot, false).expect("hd snap");
+        assert_eq!(
+            (hd_snap.module, hd_snap.function, hd_snap.arity),
+            ("erlang", "hd", 1)
+        );
+        assert!(hd_snap.is_public);
+        assert_eq!(hd_snap.dylib_gen, 0);
+        assert!(hd_snap.reentrant.is_none());
+        assert!(hd_snap.adaptive.is_none());
+
+        // Static inventory reentrant slot marks PARKING_SLOTS and reports is_reentrant_slot.
+        let static_r = CoreBifRegistry::resolve_by_names("test_reentrant_static", "async_probe", 0)
+            .expect("static reentrant");
+        assert!(CoreBifRegistry::parks_caller(static_r));
+        assert!(CoreBifRegistry::is_reentrant_slot(static_r, false));
+        let static_snap = CoreBifRegistry::snapshot_slot(static_r, false).expect("static snap");
+        assert_eq!(static_snap.base_cost, 3);
+        let meta = static_snap.reentrant.expect("reentrant meta");
+        assert_eq!(meta.schedule, ReentrantBifSchedule::Async);
+        assert_eq!(meta.error_info_module, Some("test_err_info"));
+
+        // Dynamic dev slot is always conservatively marked parking, snapshots atomically,
+        // and `call_snapshot` runs the captured generation even after reload.
+        let m = "test_dev_snapshot_contract";
+        let gen1_reg = CoreBifRegistration {
+            module: m,
+            function: "swap_fn",
+            arity: 0,
+            base_cost: 5,
+            capability: None,
+            is_public: true,
+            wants_process: false,
+            func: cbif_ret_gen1,
+            native_impl: "leaf-crate",
+            origin: "unit",
+            reentrant: None,
+        };
+        let slot = CoreBifRegistry::upsert_dev_bif(&gen1_reg, "snap_crate", 1).expect("gen1");
+        assert!(CoreBifRegistry::is_dynamic_dev_slot(slot));
+        assert!(CoreBifRegistry::parks_caller(slot));
+        assert!(!CoreBifRegistry::is_reentrant_slot(slot, true));
+        assert!(CoreBifRegistry::snapshot_slot(slot, false).is_none());
+        let snap1 = CoreBifRegistry::snapshot_slot(slot, true).expect("snap1");
+        assert_eq!((snap1.dylib_gen, snap1.base_cost), (1, 5));
+        assert!(snap1.adaptive.is_some());
+
+        // Reload gen2 as reentrant and verify `snap1` still dispatches gen1's func.
+        let gen2_reg = CoreBifRegistration {
+            func: cbif_ret_gen2,
+            reentrant: Some(ReentrantBifEntry {
+                schedule: ReentrantBifSchedule::Thread,
+                start: dummy_reentrant_start,
+                error_info_module: None,
+                dev_entry_id: 42,
+            }),
+            ..gen1_reg
+        };
+        assert_eq!(
+            CoreBifRegistry::upsert_dev_bif(&gen2_reg, "snap_crate", 2),
+            Some(slot)
+        );
+        assert!(!CoreBifRegistry::is_reentrant_slot(slot, false));
+        assert!(CoreBifRegistry::is_reentrant_slot(slot, true));
+        let snap2 = CoreBifRegistry::snapshot_slot(slot, true).expect("snap2");
+        assert_eq!(snap2.dylib_gen, 2);
+        assert_eq!(snap2.reentrant.map(|r| r.dev_entry_id), Some(42));
+
+        let mut owner = RegionOwner::with_capacity(256, 0);
+        let atoms = AtomTable::new();
+        let ets = EtsRegistry::new();
+        let _ = owner.with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            let (ret, reds, _, _) =
+                CoreBifRegistry::call_snapshot(slot, &snap1, &mut env, &[], None);
+            assert_eq!(ret, BifRet::ok(BifVal::small(101)));
+            assert_eq!(reds, 1);
+        });
+
+        // Entry-patched dynamic row stays public if reloaded with `is_public = false`.
+        let mod_a = atoms.intern(m);
+        let fun_a = atoms.intern("patched_fn");
+        let patched_pub = CoreBifRegistration {
+            function: "patched_fn",
+            is_public: true,
+            ..gen1_reg
+        };
+        let pslot = CoreBifRegistry::upsert_dev_bif(&patched_pub, "snap_crate", 2).expect("patch");
+        assert_eq!(
+            CoreBifRegistry::resolve_atoms_for_entry_patch_checked(&atoms, mod_a, fun_a, 0, true),
+            Some(pslot)
+        );
+        let patched_priv = CoreBifRegistration {
+            is_public: false,
+            ..patched_pub
+        };
+        assert_eq!(
+            CoreBifRegistry::upsert_dev_bif(&patched_priv, "snap_crate", 3),
+            Some(pslot)
+        );
+        assert_eq!(
+            CoreBifRegistry::resolve_by_names_checked(m, "patched_fn", 0, true),
+            Some(pslot)
+        );
+        assert!(
+            CoreBifRegistry::snapshot_slot(pslot, true)
+                .expect("patched snap")
+                .is_public
         );
     }
 }

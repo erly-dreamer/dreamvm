@@ -9458,6 +9458,7 @@ macro_rules! declare_core_inet_bifs {
                     is_public: $pub,
                     wants_process: true,
                     func: $func,
+                    reentrant: None,
                     native_impl: env!("CARGO_PKG_NAME"),
                     origin: module_path!(),
                 }

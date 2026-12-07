@@ -678,6 +678,7 @@ fn lower_core_nif_call(
                 is_public: false,
                 wants_process: true,
                 func: #name,
+                reentrant: ::core::option::Option::None,
                 native_impl: env!("CARGO_PKG_NAME"),
                 origin: ::core::module_path!(),
             }

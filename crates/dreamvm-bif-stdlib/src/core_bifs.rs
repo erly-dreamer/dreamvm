@@ -4554,6 +4554,7 @@ macro_rules! register_erl_cbif {
                 is_public: $is_pub,
                 wants_process: false,
                 func: $fn_ident,
+                reentrant: None,
                 native_impl: env!("CARGO_PKG_NAME"),
                 origin: concat!(module_path!(), "::", stringify!($fn_ident)),
             }
@@ -4583,6 +4584,7 @@ macro_rules! register_erl_process_cbif {
                 is_public: $is_pub,
                 wants_process: true,
                 func: $fn_ident,
+                reentrant: None,
                 native_impl: env!("CARGO_PKG_NAME"),
                 origin: concat!(module_path!(), "::", stringify!($fn_ident)),
             }
@@ -4984,6 +4986,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_md5_1,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_md5_1"),
     }
@@ -5170,6 +5173,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_atomics_new_2,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_atomics_new_2"),
     }
@@ -5184,6 +5188,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_atomics_get_2,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_atomics_get_2"),
     }
@@ -5198,6 +5203,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_atomics_put_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_atomics_put_3"),
     }
@@ -5212,6 +5218,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_atomics_add_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_atomics_add_3"),
     }
@@ -5226,6 +5233,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_atomics_add_get_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_atomics_add_get_3"),
     }
@@ -5240,6 +5248,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_atomics_exchange_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_atomics_exchange_3"),
     }
@@ -5254,6 +5263,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_atomics_cmpxchg_4,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_atomics_cmpxchg_4"),
     }
@@ -5268,6 +5278,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_atomics_info_1,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_atomics_info_1"),
     }
@@ -5283,6 +5294,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_erts_internal_counters_new_1,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_erts_internal_counters_new_1"),
     }
@@ -5297,6 +5309,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_erts_internal_counters_get_2,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_erts_internal_counters_get_2"),
     }
@@ -5311,6 +5324,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_erts_internal_counters_add_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_erts_internal_counters_add_3"),
     }
@@ -5325,6 +5339,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_erts_internal_counters_put_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_erts_internal_counters_put_3"),
     }
@@ -5339,6 +5354,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_erts_internal_counters_info_1,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_erts_internal_counters_info_1"),
     }
@@ -5353,6 +5369,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_counters_add_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_counters_add_3"),
     }
@@ -5367,6 +5384,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_counters_sub_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_counters_sub_3"),
     }
@@ -5381,6 +5399,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_counters_get_2,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_counters_get_2"),
     }
@@ -5395,6 +5414,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_counters_put_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_counters_put_3"),
     }
@@ -5690,6 +5710,7 @@ inventory::submit! {
         is_public: false,
         wants_process: false,
         func: impl_zlib_set_stash_nif_2,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::impl_zlib_set_stash_nif_2"),
     }
@@ -5948,6 +5969,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: impl_erlang_bitstring_to_list_1,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::impl_erlang_bitstring_to_list_1"),
     }
@@ -5963,6 +5985,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: impl_erlang_list_to_bitstring_1,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::impl_erlang_list_to_bitstring_1"),
     }
@@ -5978,6 +6001,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: impl_erlang_decode_packet_3,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::impl_erlang_decode_packet_3"),
     }

@@ -2339,6 +2339,7 @@ macro_rules! register_crypto_bif {
                 is_public: $is_pub,
                 wants_process: false,
                 func: $fn_ident,
+                reentrant: None,
                 native_impl: env!("CARGO_PKG_NAME"),
                 origin: concat!(module_path!(), "::", stringify!($fn_ident)),
             }
@@ -2609,6 +2610,7 @@ inventory::submit! {
         is_public: false,
         wants_process: false,
         func: cbif_ng_crypto_one_time_nif_5,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_ng_crypto_one_time_nif_5"),
     }
@@ -2707,6 +2709,7 @@ inventory::submit! {
         is_public: false,
         wants_process: false,
         func: cbif_aead_cipher_nif_7,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_aead_cipher_nif_7"),
     }
@@ -2788,6 +2791,7 @@ inventory::submit! {
         is_public: false,
         wants_process: false,
         func: cbif_aead_cipher_nif_4,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_aead_cipher_nif_4"),
     }

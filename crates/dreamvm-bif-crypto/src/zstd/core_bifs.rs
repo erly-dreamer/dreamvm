@@ -959,6 +959,7 @@ macro_rules! submit_zstd {
                 is_public: false,
                 wants_process: false,
                 func: $func,
+                reentrant: None,
                 native_impl: env!("CARGO_PKG_NAME"),
                 origin: concat!(module_path!(), "::", stringify!($func)),
             }

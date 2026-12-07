@@ -379,6 +379,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_maps_update,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_maps_update"),
     }
@@ -394,6 +395,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_maps_take,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_maps_take"),
     }
@@ -409,6 +411,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_maps_from_keys,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_maps_from_keys"),
     }

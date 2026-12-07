@@ -238,6 +238,7 @@ fn register_custom_tracer_nifs() {
             is_public: true,
             wants_process: false,
             func: test_tracer_enabled,
+            reentrant: None,
             native_impl: "dreamvm-core-exec::test",
             origin: "test",
         };
@@ -250,6 +251,7 @@ fn register_custom_tracer_nifs() {
             is_public: true,
             wants_process: false,
             func: test_tracer_trace,
+            reentrant: None,
             native_impl: "dreamvm-core-exec::test",
             origin: "test",
         };

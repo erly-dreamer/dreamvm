@@ -467,6 +467,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_decode_ber_tlv,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_decode_ber_tlv"),
     }
@@ -482,6 +483,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_encode_ber_tlv,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_encode_ber_tlv"),
     }
@@ -497,6 +499,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_encode_per_complete,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_encode_per_complete"),
     }

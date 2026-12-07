@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use crate::registry::CoreBifRegistry;
+use crate::registry::{CoreBifRegistry, ReentrantBifSchedule};
 
 /// Bit index (`1023`, `words[15] & (1 << 63)`) in [`BifVisibilityMask`] gating dynamic BIF
 /// slots (`>= 1023`, including the `dreamvm dev` slots).
@@ -360,6 +360,14 @@ pub struct SandboxPolicy {
     pub bif_mask: BifVisibilityMask,
     pub allowed_modules: AllowedModules,
     pub max_fuel: Option<u64>,
+    /// Permits same-pid reentrant `#[bif(typed)]` (`Async` / `Fiber`) and reentrant native
+    /// callables. Defaults to `false` below [`SandboxSurface::TrustedNode`].
+    pub allow_reentrant_bifs: bool,
+    /// Permits `schedule = "thread"` reentrant `#[bif(typed)]` functions (which spawn bounded
+    /// OS worker threads). [`Self::allows_reentrant_schedule`] requires both
+    /// `allow_reentrant_bifs` and `allow_reentrant_thread_bifs` for
+    /// [`ReentrantBifSchedule::Thread`]. Defaults to `false` below [`SandboxSurface::TrustedNode`].
+    pub allow_reentrant_thread_bifs: bool,
 }
 
 impl Default for SandboxPolicy {
@@ -373,11 +381,14 @@ impl SandboxPolicy {
     /// [`AllowedModules::All`].
     #[must_use]
     pub fn for_surface(surface: SandboxSurface) -> Self {
+        let trusted = surface == SandboxSurface::TrustedNode;
         Self {
             surface,
             bif_mask: *BifVisibilityMask::for_surface(surface),
             allowed_modules: AllowedModules::All,
             max_fuel: None,
+            allow_reentrant_bifs: trusted,
+            allow_reentrant_thread_bifs: trusted,
         }
     }
 
@@ -413,6 +424,8 @@ impl SandboxPolicy {
             bif_mask: TRUSTED_BIF_VISIBILITY_MASK,
             allowed_modules: AllowedModules::All,
             max_fuel: None,
+            allow_reentrant_bifs: true,
+            allow_reentrant_thread_bifs: true,
         }
     }
 
@@ -430,6 +443,38 @@ impl SandboxPolicy {
         self
     }
 
+    /// Enables or disables same-pid reentrant `#[bif(typed)]` calls (`Async` / `Fiber`)
+    /// and acts as the master kill-switch for [`ReentrantBifSchedule::Thread`].
+    #[must_use]
+    pub const fn with_allow_reentrant_bifs(mut self, allow: bool) -> Self {
+        self.allow_reentrant_bifs = allow;
+        self
+    }
+
+    /// Enables or disables `schedule = "thread"` reentrant `#[bif(typed)]` calls.
+    ///
+    /// [`Self::allows_reentrant_schedule`] checks
+    /// `self.allow_reentrant_bifs && self.allow_reentrant_thread_bifs` for
+    /// [`ReentrantBifSchedule::Thread`], so disabling `allow_reentrant_bifs` denies all
+    /// reentrant schedules.
+    #[must_use]
+    pub const fn with_allow_reentrant_thread_bifs(mut self, allow: bool) -> Self {
+        self.allow_reentrant_thread_bifs = allow;
+        self
+    }
+
+    /// Returns `true` when `schedule` is permitted under this policy.
+    #[inline]
+    #[must_use]
+    pub const fn allows_reentrant_schedule(&self, schedule: ReentrantBifSchedule) -> bool {
+        match schedule {
+            ReentrantBifSchedule::Async | ReentrantBifSchedule::Fiber => self.allow_reentrant_bifs,
+            ReentrantBifSchedule::Thread => {
+                self.allow_reentrant_bifs && self.allow_reentrant_thread_bifs
+            }
+        }
+    }
+
     /// Applies a BIF mask customization closure.
     #[must_use]
     pub fn with_mask_override(mut self, f: impl FnOnce(&mut BifVisibilityMask)) -> Self {
@@ -444,6 +489,8 @@ impl SandboxPolicy {
         self.surface == SandboxSurface::TrustedNode
             && matches!(self.allowed_modules, AllowedModules::All)
             && self.bif_mask == TRUSTED_BIF_VISIBILITY_MASK
+            && self.allow_reentrant_bifs
+            && self.allow_reentrant_thread_bifs
     }
 
     /// Rejects cooperative (unpreempted) slicing when running with finite fuel below `TrustedNode`.
@@ -935,5 +982,61 @@ mod tests {
                 .validate_preemption(true, true)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn reentrant_bif_policy_defaults_and_schedule_matrix() {
+        for surface in [
+            SandboxSurface::PureScript,
+            SandboxSurface::SupervisedActors,
+            SandboxSurface::StatefulIsolate,
+            SandboxSurface::VirtualNode,
+        ] {
+            let p = SandboxPolicy::for_surface(surface);
+            assert!(!p.allow_reentrant_bifs);
+            assert!(!p.allow_reentrant_thread_bifs);
+            assert!(!p.allows_reentrant_schedule(ReentrantBifSchedule::Async));
+            assert!(!p.allows_reentrant_schedule(ReentrantBifSchedule::Fiber));
+            assert!(!p.allows_reentrant_schedule(ReentrantBifSchedule::Thread));
+        }
+
+        let trusted = SandboxPolicy::trusted_node();
+        assert!(trusted.allow_reentrant_bifs);
+        assert!(trusted.allow_reentrant_thread_bifs);
+        assert!(trusted.is_unrestricted_trusted());
+        assert!(trusted.allows_reentrant_schedule(ReentrantBifSchedule::Async));
+        assert!(trusted.allows_reentrant_schedule(ReentrantBifSchedule::Fiber));
+        assert!(trusted.allows_reentrant_schedule(ReentrantBifSchedule::Thread));
+        assert_eq!(
+            SandboxPolicy::for_surface(SandboxSurface::TrustedNode),
+            trusted
+        );
+
+        assert!(
+            !trusted
+                .clone()
+                .with_allow_reentrant_bifs(false)
+                .is_unrestricted_trusted()
+        );
+        assert!(
+            !trusted
+                .with_allow_reentrant_thread_bifs(false)
+                .is_unrestricted_trusted()
+        );
+
+        let async_fiber_only = SandboxPolicy::pure_script().with_allow_reentrant_bifs(true);
+        assert!(async_fiber_only.allows_reentrant_schedule(ReentrantBifSchedule::Async));
+        assert!(async_fiber_only.allows_reentrant_schedule(ReentrantBifSchedule::Fiber));
+        assert!(!async_fiber_only.allows_reentrant_schedule(ReentrantBifSchedule::Thread));
+
+        // Thread flag alone does not bypass `allow_reentrant_bifs == false`.
+        let thread_without_master =
+            SandboxPolicy::pure_script().with_allow_reentrant_thread_bifs(true);
+        assert!(!thread_without_master.allows_reentrant_schedule(ReentrantBifSchedule::Async));
+        assert!(!thread_without_master.allows_reentrant_schedule(ReentrantBifSchedule::Fiber));
+        assert!(!thread_without_master.allows_reentrant_schedule(ReentrantBifSchedule::Thread));
+
+        let all_enabled = thread_without_master.with_allow_reentrant_bifs(true);
+        assert!(all_enabled.allows_reentrant_schedule(ReentrantBifSchedule::Thread));
     }
 }

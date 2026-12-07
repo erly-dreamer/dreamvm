@@ -123,6 +123,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_os_mon_init_1,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_os_mon_init_1"),
     }
@@ -138,6 +139,7 @@ inventory::submit! {
         is_public: true,
         wants_process: false,
         func: cbif_os_mon_stop_1,
+        reentrant: None,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: concat!(module_path!(), "::cbif_os_mon_stop_1"),
     }

@@ -356,12 +356,16 @@ impl ScriptSandboxBuilder {
         self
     }
 
-    /// Sets the active [`SandboxSurface`] and resets the [`BifVisibilityMask`] to that surface's default
-    /// while preserving any configured [`AllowedModules`] filter.
+    /// Sets the active [`SandboxSurface`] and resets the [`BifVisibilityMask`] and
+    /// reentrant-BIF defaults to that surface's canonical settings while preserving
+    /// any configured [`AllowedModules`] filter.
     #[must_use]
     pub fn with_surface(mut self, surface: SandboxSurface) -> Self {
+        let trusted = surface == SandboxSurface::TrustedNode;
         self.policy.surface = surface;
         self.policy.bif_mask = *BifVisibilityMask::for_surface(surface);
+        self.policy.allow_reentrant_bifs = trusted;
+        self.policy.allow_reentrant_thread_bifs = trusted;
         self
     }
 

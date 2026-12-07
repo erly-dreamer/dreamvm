@@ -22,6 +22,7 @@ macro_rules! stateless_bif {
                 is_public: true,
                 wants_process: false,
                 func: $entry,
+                reentrant: None,
                 native_impl: env!("CARGO_PKG_NAME"),
                 origin: concat!(module_path!(), "::", stringify!($entry)),
             }

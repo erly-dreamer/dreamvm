@@ -929,6 +929,73 @@ impl IsolateQuotaAccount {
         true
     }
 
+    /// Atomically charges `bytes` directly against `cat` and `total_live` when
+    /// `total_live + reserved_total + bytes <= max_total_bytes`, without touching
+    /// thread-local `THREAD_PENDING_RES` pending credit.
+    ///
+    /// Serializes against concurrent [`Self::reserve_total_atomic`] callers by
+    /// claiming `bytes` in `reserved_total` first, transferring to `total_live`
+    /// before releasing `reserved_total` (`AcqRel`/`Acquire` release-acquire edge).
+    /// If the soft-watermark audit hook unwinds, the charge is refunded automatically.
+    ///
+    /// Unlike [`Self::try_reserve_total_bytes`], this charge persists across TLS quota
+    /// scope exits until explicitly refunded via [`Self::release_persistent_bytes`].
+    /// Intended for long-lived non-`OriginAlloc` backing such as fiber stacks.
+    pub fn try_charge_persistent_bytes(&self, cat: QuotaCategory, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let max = self.quota.max_total_bytes;
+        if let Err(observed) = self.reserve_total_atomic(bytes) {
+            self.note_hard_refusal(IsolateQuotaKind::TotalBytes, bytes, observed, max);
+            return false;
+        }
+        let prev_live = self.total_live.fetch_add(bytes, Ordering::AcqRel);
+        self.cats[cat as usize].add(bytes);
+        Self::release_reserved_counter(&self.reserved_total, bytes);
+
+        struct RefundGuard<'a> {
+            acct: &'a IsolateQuotaAccount,
+            cat: QuotaCategory,
+            bytes: usize,
+            armed: bool,
+        }
+        impl Drop for RefundGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.acct.release_persistent_bytes(self.cat, self.bytes);
+                }
+            }
+        }
+        let mut guard = RefundGuard {
+            acct: self,
+            cat,
+            bytes,
+            armed: true,
+        };
+        let new_total = prev_live.saturating_add(bytes);
+        if let Some(used_bytes) = self.crossed_soft_watermark(new_total) {
+            self.emit_soft_watermark(used_bytes);
+        }
+        guard.armed = false;
+        true
+    }
+
+    /// Refunds `bytes` previously charged via [`Self::try_charge_persistent_bytes`],
+    /// subtracting from `cat` and `total_live` saturating at `0`.
+    #[inline]
+    pub fn release_persistent_bytes(&self, cat: QuotaCategory, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.cats[cat as usize].sub_saturating(bytes);
+        let _ = self
+            .total_live
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
+    }
+
     /// Atomically charges `extra_bytes` of `SplitAtomTable` delta memory against `max_total_bytes`
     /// using lock-free `try_update` admission.
     pub fn try_charge_atom_bytes(&self, extra_bytes: usize) -> bool {
@@ -1453,5 +1520,60 @@ mod tests {
         assert!(res_acct.check_total_bytes(cap));
         assert!(res_acct.enforce_binary_bytes(cap));
         assert!(res_acct.enforce_ets_bytes(cap));
+    }
+
+    #[test]
+    fn persistent_byte_charge_survives_tls_quota_scope_exit_and_releases_cleanly() {
+        let account = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 1024,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        account.set_audit_hook(Some(Arc::new(move |event| {
+            sink.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+        })));
+
+        with_isolate_quota(Some(&account), || {
+            assert!(account.try_charge_persistent_bytes(QuotaCategory::Processes, 960));
+            assert_eq!(account.total_live_bytes(), 960);
+            assert_eq!(account.snapshot().processes_bytes, 960);
+            assert!(!account.try_charge_persistent_bytes(QuotaCategory::Processes, 128));
+            flush_thread_pending_reservations();
+            assert_eq!(account.total_live_bytes(), 960);
+        });
+
+        // Exiting the TLS quota scope must NOT clear the persistent charge.
+        assert_eq!(account.total_live_bytes(), 960);
+        assert_eq!(account.snapshot().processes_bytes, 960);
+        assert_eq!(account.remaining_total_bytes(), 64);
+
+        let events = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            events.contains(&IsolateQuotaAuditEvent::MemorySoftWatermark {
+                used_bytes: 960,
+                max_total_bytes: 1024,
+            })
+        );
+        assert!(events.contains(&IsolateQuotaAuditEvent::MemoryHardRefusal {
+            kind: IsolateQuotaKind::TotalBytes,
+            requested: 128,
+            current: 960,
+            limit: 1024,
+        }));
+
+        // Explicit release restores live bytes to 0 and saturates on over-release.
+        account.release_persistent_bytes(QuotaCategory::Processes, 960);
+        assert_eq!(account.total_live_bytes(), 0);
+        assert_eq!(account.snapshot().processes_bytes, 0);
+        assert_eq!(account.snapshot().processes_peak_bytes, 960);
+        account.release_persistent_bytes(QuotaCategory::Processes, 64);
+        assert_eq!(account.total_live_bytes(), 0);
     }
 }
