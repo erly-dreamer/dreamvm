@@ -430,6 +430,15 @@ impl NativeShardState {
 
     /// Sends the signal for a Rust home's link, monitor, or exit `effect`.
     fn signal_process_effect(&self, actor_pid: RawWord, effect: ProcessEffect) {
+        // A remote monitor is recorded under `nil` and its transport already
+        // went out through distribution, so there is no local signal to send
+        // (nor a local `noproc` DOWN to fabricate for it).
+        if let ProcessEffect::Monitor { target, .. } | ProcessEffect::Demonitor { target, .. } =
+            effect
+            && target == RawWord::NIL
+        {
+            return;
+        }
         let noproc = || DetachedTerm::immediate(RawWord::atom(self.dir.atom_noproc));
         match effect {
             ProcessEffect::Link { target } => {
@@ -2144,6 +2153,7 @@ mod signal_settlement_tests {
     use dreamvm_resources::core_resource::CoreResourceOwnerRegistry;
 
     use super::NativeShardState;
+    use dreamvm_core_actor::ProcessEffect;
 
     struct IdleBody;
     impl AsyncActorBody for IdleBody {
@@ -2261,5 +2271,42 @@ mod signal_settlement_tests {
             )),
             "queued ProcessInfoRequest must receive undefined, got: {info_sigs:?}"
         );
+    }
+
+    /// A remote monitor is recorded under `nil` after distribution carried the
+    /// monitor itself, so the native scheduler sends no local signal for it:
+    /// the observer must not see a `DOWN(noproc)` for the bookkeeping target.
+    #[test]
+    fn record_only_remote_monitor_sends_no_local_down() {
+        let atoms = Arc::new(AtomTable::new());
+        let atom_kill = atoms.intern("kill");
+        let atom_killed = atoms.intern("killed");
+        let atom_noproc = atoms.intern("noproc");
+        let dir = PidSlotDirectory::new(1, atom_kill, atom_killed, atom_noproc);
+        let owners = Arc::new(CoreResourceOwnerRegistry::new());
+        let results = Arc::new(Mutex::new(HashMap::new()));
+        let shard = NativeShardState::new(0, Arc::clone(&dir), Arc::clone(&atoms), owners, results);
+        let (_shard, observer, observer_slot) =
+            dir.try_reserve_pid_round_robin().expect("observer");
+
+        shard.signal_process_effect(
+            observer,
+            ProcessEffect::Monitor {
+                target: RawWord::NIL,
+                monitor_ref: 7,
+            },
+        );
+        shard.signal_process_effect(
+            observer,
+            ProcessEffect::Demonitor {
+                target: RawWord::NIL,
+                monitor_ref: 7,
+            },
+        );
+
+        let ps = dir.shards[0].slot_arc(observer_slot).expect("slot");
+        let mut out: Vec<SignalEnvelope, OriginAlloc<Processes>> = Vec::new_in(OriginAlloc::new());
+        ps.drain_into(&mut out);
+        assert!(out.is_empty(), "no local signal expected, got: {out:?}");
     }
 }

@@ -18,7 +18,7 @@ use crate::logging::crashdump::EtsTableInfo;
 #[cfg(feature = "logging")]
 use crate::logging::crashdump::{
     CrashDump, IsolateForensicsSection, IsolateProcessForensics, MemoryStats, ModuleInfo,
-    ProcessInfo, SchedulerInfo,
+    POOLED_PROCESS_LISTING_UNAVAILABLE, ProcessInfo, SchedulerInfo, TruncationMarker,
 };
 #[cfg(feature = "fs")]
 pub use dreamvm_bif_io::core_file::BoundedMemFs;
@@ -1670,6 +1670,79 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_bridge_refuses_sends_but_keeps_earlier_messages() {
+        let (a, b) = IsolateBridge::pair(IsolateId(1), IsolateId(2), 1024, None);
+        a.send(&EtfTerm::SmallInteger(1)).unwrap();
+        b.close();
+        assert_eq!(
+            a.send(&EtfTerm::SmallInteger(2)),
+            Err(IsolateBridgeError::Closed)
+        );
+        assert_eq!(
+            b.send(&EtfTerm::SmallInteger(3)),
+            Err(IsolateBridgeError::Closed)
+        );
+        assert_eq!(a.tx.lock().messages.len(), 1, "only the pre-close message");
+    }
+
+    /// Admission and closure share one lock, so once `close` returns the
+    /// queue can no longer grow, however many senders were mid-send.
+    #[test]
+    fn no_message_is_admitted_after_close_returns() {
+        for _ in 0..200 {
+            let (a, b) = IsolateBridge::pair(IsolateId(1), IsolateId(2), 1024, None);
+            let stop = Arc::new(AtomicBool::new(false));
+            let senders: Vec<_> = (0..4)
+                .map(|_| {
+                    let a = a.clone();
+                    let stop = Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            if a.send(&EtfTerm::SmallInteger(7)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            while a.tx.lock().messages.is_empty() {
+                std::thread::yield_now();
+            }
+            b.close();
+            let at_close = a.tx.lock().messages.len();
+            stop.store(true, Ordering::Relaxed);
+            for sender in senders {
+                sender.join().unwrap();
+            }
+            assert_eq!(a.tx.lock().messages.len(), at_close);
+        }
+    }
+
+    /// The pooled backend cannot list its processes, but a dump of it still
+    /// names its schedulers and says how many processes it leaves out.
+    #[cfg(feature = "logging")]
+    #[test]
+    fn a_pooled_vm_crashdump_reports_schedulers_and_process_count() {
+        let vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers: 3,
+            multi_threaded: true,
+            ..VmIsolateConfig::default()
+        });
+        assert!(vm.sim_cluster_ref().is_none(), "the backend is pooled");
+        let dump = vm.capture_crashdump("pooled");
+        let ids: Vec<u32> = dump.schedulers.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(dump.schedulers.iter().all(|s| s.run_queue_len.is_none()));
+        assert_eq!(dump.process_count, Some(vm.dir().process_count() as u64));
+        let marker = dump
+            .truncations
+            .iter()
+            .find(|m| m.reason == POOLED_PROCESS_LISTING_UNAVAILABLE)
+            .expect("an unavailable-listing marker");
+        assert_eq!(marker.omitted_bytes, vm.dir().process_count() as u64);
+    }
+
+    #[test]
     fn the_pool_does_not_count_a_slice_that_ran_nothing() {
         let mut pool = pool_with_pending_call("abs", &[EtfTerm::Integer(-7)], 0);
         assert_eq!(pool.step_round().unwrap(), 0);
@@ -2375,6 +2448,13 @@ impl VmIsolate {
     /// atoms (`FrozenAtomBase` + private `delta_atoms`), modules, and ETS tables, redacting
     /// stack, dictionary, and mailbox dumps to `"<redacted>"` for any process with
     /// `process_flag(sensitive, true)`.
+    ///
+    /// A VM on the pooled multi-scheduler backend lists its schedulers and
+    /// reports `process_count`, but its per-process and run-queue sections stay
+    /// empty: those live on the worker threads. A
+    /// [`POOLED_PROCESS_LISTING_UNAVAILABLE`] truncation marker, whose count is
+    /// the live processes left out, tells a reader the empty listing is
+    /// unavailable rather than a system without processes.
     #[cfg(feature = "logging")]
     #[must_use]
     pub fn capture_crashdump(&self, slogan: &str) -> CrashDump {
@@ -2597,7 +2677,28 @@ impl VmIsolate {
                     }
                 }
             }
+        } else {
+            // The pooled backend's shards live on their worker threads, so
+            // neither run queues nor per-process state can be read from here.
+            // Report the scheduler set and leave the rest unavailable instead
+            // of presenting an empty system; `process_count` below says how
+            // many live processes the empty listing leaves out, and the marker
+            // says the listing is unavailable rather than empty.
+            dump.schedulers = (1..=self.dir().num_schedulers())
+                .map(|id| SchedulerInfo {
+                    id: id as u32,
+                    current_process: None,
+                    run_queue_len: None,
+                    reductions: None,
+                    turns: None,
+                })
+                .collect();
+            dump.truncations.push(TruncationMarker {
+                reason: POOLED_PROCESS_LISTING_UNAVAILABLE.to_owned(),
+                omitted_bytes: self.dir().process_count() as u64,
+            });
         }
+        dump.process_count = Some(self.dir().process_count() as u64);
 
         if let Some(snap) = self.isolate_quota_snapshot() {
             dump.memory = Some(MemoryStats {
@@ -2690,11 +2791,27 @@ pub enum IsolateBridgeError {
     QuotaRejected,
 }
 
+/// One direction of a bridge. Closure lives under the same mutex as the queue
+/// so that admission and closure are totally ordered: a message is either
+/// queued before `close` returns or refused with [`IsolateBridgeError::Closed`].
 struct BridgeQueue {
     max_message_bytes: usize,
-    messages: Mutex<VecDeque<(IsolateId, Vec<u8>)>>,
-    closed: AtomicBool,
+    state: Mutex<BridgeQueueState>,
     audit: Option<Arc<dyn AuditSink>>,
+}
+
+#[derive(Default)]
+struct BridgeQueueState {
+    messages: VecDeque<(IsolateId, Vec<u8>)>,
+    closed: bool,
+}
+
+impl BridgeQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BridgeQueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// One directional/bidirectional endpoint of an explicit [`IsolateBridge`] capability channel.
@@ -2734,14 +2851,12 @@ impl IsolateBridge {
     ) -> (IsolateEndpoint, IsolateEndpoint) {
         let q_a_to_b = Arc::new(BridgeQueue {
             max_message_bytes,
-            messages: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
+            state: Mutex::default(),
             audit: audit.clone(),
         });
         let q_b_to_a = Arc::new(BridgeQueue {
             max_message_bytes,
-            messages: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
+            state: Mutex::default(),
             audit,
         });
         (
@@ -2768,7 +2883,7 @@ impl IsolateEndpoint {
     /// # Errors
     /// Returns [`IsolateBridgeError`] if `closed` or `encoded.len() > max_message_bytes`.
     pub fn send(&self, term: &EtfTerm) -> Result<usize, IsolateBridgeError> {
-        if self.tx.closed.load(Ordering::Acquire) {
+        if self.tx.lock().closed {
             return Err(IsolateBridgeError::Closed);
         }
         let sanitized = sanitize_cross_isolate_etf(term);
@@ -2781,11 +2896,15 @@ impl IsolateEndpoint {
                 max_bytes: self.tx.max_message_bytes,
             });
         }
-        self.tx
-            .messages
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back((self.owner_id, encoded));
+        {
+            // Re-check under the admission lock: `close` may have run while
+            // the term was being encoded.
+            let mut tx = self.tx.lock();
+            if tx.closed {
+                return Err(IsolateBridgeError::Closed);
+            }
+            tx.messages.push_back((self.owner_id, encoded));
+        }
         self.record_audit(self.owner_id, self.peer_id, actual_bytes, true);
         Ok(actual_bytes)
     }
@@ -2802,13 +2921,7 @@ impl IsolateEndpoint {
         dest_vm: &mut VmIsolate,
         registered_target: &str,
     ) -> Result<bool, IsolateBridgeError> {
-        let Some((_sender_iso, bytes)) = self
-            .rx
-            .messages
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front()
-        else {
+        let Some((_sender_iso, bytes)) = self.rx.lock().messages.pop_front() else {
             return Ok(false);
         };
         let decoded =
@@ -2844,10 +2957,12 @@ impl IsolateEndpoint {
         Ok(true)
     }
 
-    /// Closes this bridge channel.
+    /// Closes this bridge channel in both directions. Later sends fail with
+    /// [`IsolateBridgeError::Closed`]; messages queued before the close stay
+    /// receivable.
     pub fn close(&self) {
-        self.tx.closed.store(true, Ordering::Release);
-        self.rx.closed.store(true, Ordering::Release);
+        self.tx.lock().closed = true;
+        self.rx.lock().closed = true;
     }
 
     fn record_audit(&self, from: IsolateId, to: IsolateId, encoded_bytes: usize, accepted: bool) {

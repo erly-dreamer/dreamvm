@@ -1,15 +1,16 @@
 //! EPMD ownership for a distributed DREAM node.
 //!
-//! A runtime can borrow an existing EPMD daemon or host one in its Tokio
-//! runtime. [`EpmdLease`] records which choice was made and keeps an embedded
+//! A runtime can borrow an existing EPMD daemon or host one on a thread of its
+//! own. [`EpmdLease`] records which choice was made and keeps an embedded
 //! daemon alive until the distributed node shuts down. The lease owns no VM,
 //! scheduler, or process-global configuration, so separate local VMs can use
 //! separate private EPMD instances.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use erly_epmd::tokio::EpmdHost;
+use erly_epmd::tokio::{EpmdHost, EpmdHostError};
 use tokio::sync::oneshot;
 
 /// How a runtime obtains the EPMD service used for node registration and
@@ -19,12 +20,12 @@ pub enum EpmdStrategy {
     /// Reuse a reachable daemon, or host one when the address is unused.
     #[default]
     Auto,
-    /// Always host EPMD in the current Tokio runtime, binding every interface
-    /// of the address's family at the address's port, as OTP's epmd does
-    /// without `-address`.
+    /// Always host EPMD in this process, binding every interface of the
+    /// address's family at the address's port, as OTP's epmd does without
+    /// `-address`.
     Embedded,
-    /// Always host EPMD in the current Tokio runtime, listening on exactly the
-    /// configured address and nowhere else. Never probes or borrows a daemon
+    /// Always host EPMD in this process, listening on exactly the configured
+    /// address and nowhere else. Never probes or borrows a daemon
     /// that answers there. `127.0.0.1` with port `0` gives a daemon that only
     /// this host can reach, on a port no other daemon uses; [`EpmdLease::address`]
     /// reports the bound port. OTP's `epmd -address 127.0.0.1 -port P` is the
@@ -37,7 +38,7 @@ pub enum EpmdStrategy {
 /// Who owns the EPMD service behind an [`EpmdLease`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpmdOwnership {
-    /// This lease owns an in-process EPMD task.
+    /// This lease owns an in-process EPMD daemon.
     Embedded,
     /// Another process or runtime owns EPMD.
     External,
@@ -70,16 +71,38 @@ pub enum EpmdStartError {
 /// [`Self::address`] to [`crate::CoreDreamNode::with_epmd`]. An embedded lease must
 /// remain alive for as long as nodes register through it.
 ///
-/// Dropping the lease signals an embedded daemon to stop. Call
-/// [`Self::shutdown`] when shutdown must wait until the listening port is
-/// released.
+/// An embedded daemon runs on a thread of its own with a private Tokio
+/// runtime, so releasing the lease never depends on the caller's runtime.
+/// Dropping the lease stops the daemon and waits, bounded, until its listening
+/// port is released; an immediate rebind of the port succeeds even on a
+/// current-thread runtime. [`Self::shutdown`] does the same wait without
+/// blocking the caller's runtime.
 #[must_use = "keep the EPMD lease alive while distributed nodes use it"]
 pub struct EpmdLease {
     address: SocketAddr,
     ownership: EpmdOwnership,
     shutdown: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    /// Signaled once the daemon thread has dropped its listener and runtime.
+    released: Option<ReleaseGate>,
 }
+
+type ReleaseGate = Arc<(Mutex<bool>, Condvar)>;
+
+struct ReleaseSignal(ReleaseGate);
+
+impl Drop for ReleaseSignal {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        cv.notify_all();
+    }
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<EpmdLease>();
+};
 
 impl std::fmt::Debug for EpmdLease {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -113,8 +136,8 @@ impl EpmdLease {
     ///
     /// # Cancellation
     ///
-    /// Cancelling startup releases a partially bound host. Once this future
-    /// returns, the lease owns the serving task.
+    /// Cancelling startup releases a partially bound host before the future is
+    /// dropped. Once this future returns, the lease owns the serving thread.
     pub async fn start(
         strategy: EpmdStrategy,
         address: SocketAddr,
@@ -154,37 +177,51 @@ impl EpmdLease {
     }
 
     /// Bind an embedded host at `bind_address`, report it at `address`, and
-    /// keep the serving task alive until shutdown. A bind failure is a typed
+    /// keep the serving thread alive until shutdown. A bind failure is a typed
     /// [`EpmdStartError::Bind`] naming `address`.
     async fn hosted(
         bind_address: SocketAddr,
         mut address: SocketAddr,
     ) -> Result<Self, EpmdStartError> {
-        let host = EpmdHost::bind(bind_address)
-            .await
-            .map_err(|source| EpmdStartError::Bind { address, source })?;
-        let bound = host
-            .local_addr()
-            .map_err(|source| EpmdStartError::LocalAddress { source })?;
-        address.set_port(bound.port());
         let (shutdown, stopped) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            tokio::select! {
-                _ = stopped => {}
-                result = host.serve() => {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "embedded EPMD stopped unexpectedly");
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
+        let (bound_tx, bound_rx) = oneshot::channel();
+        let released: ReleaseGate = Arc::new((Mutex::new(false), Condvar::new()));
+        let released_signal = ReleaseSignal(Arc::clone(&released));
+        std::thread::Builder::new()
+            .name("dreamvm-epmd".to_owned())
+            .spawn(move || serve_embedded(bind_address, stopped, bound_tx, released_signal))
+            .map_err(|source| EpmdStartError::Bind {
+                address,
+                source: EpmdHostError::Bind {
+                    addr: bind_address,
+                    source,
+                },
+            })?;
+        // The lease exists before the bind is awaited, so cancelling this
+        // future drops it and releases the daemon synchronously.
+        let mut lease = Self {
             address,
             ownership: EpmdOwnership::Embedded,
             shutdown: Some(shutdown),
-            task: Some(task),
-        })
+            released: Some(released),
+        };
+        let bound = bound_rx.await.unwrap_or_else(|_| {
+            Err(EpmdHostError::Bind {
+                addr: bind_address,
+                source: std::io::Error::other("the embedded EPMD thread ended before binding"),
+            })
+        });
+        match bound {
+            Ok(local) => {
+                address.set_port(local.port());
+                lease.address = address;
+                Ok(lease)
+            }
+            Err(source @ EpmdHostError::LocalAddress { .. }) => {
+                Err(EpmdStartError::LocalAddress { source })
+            }
+            Err(source) => Err(EpmdStartError::Bind { address, source }),
+        }
     }
 
     fn external(address: SocketAddr) -> Self {
@@ -192,7 +229,7 @@ impl EpmdLease {
             address,
             ownership: EpmdOwnership::External,
             shutdown: None,
-            task: None,
+            released: None,
         }
     }
 
@@ -206,18 +243,18 @@ impl EpmdLease {
         self.ownership
     }
 
-    /// Signal an embedded daemon and wait for its task to release the port.
+    /// Signal an embedded daemon and wait for it to release the port.
     /// External leases return immediately.
     ///
     /// # Cancellation
     ///
     /// Once polled, shutdown signals the daemon before waiting for it. If the
-    /// caller is cancelled during that wait, the task still releases the
-    /// listener in the background.
+    /// caller is cancelled during that wait, the daemon still releases the
+    /// listener on its own thread.
     pub async fn shutdown(mut self) {
         self.signal_shutdown();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+        if let Some(released) = self.released.take() {
+            let _ = tokio::task::spawn_blocking(move || await_release(&released)).await;
         }
     }
 
@@ -231,7 +268,85 @@ impl EpmdLease {
 impl Drop for EpmdLease {
     fn drop(&mut self) {
         self.signal_shutdown();
+        if let Some(released) = self.released.take() {
+            await_release(&released);
+        }
     }
+}
+
+/// The longest a lease waits for its daemon thread to release the listener.
+/// Teardown only drops sockets, so this bounds a wedged thread, not normal use.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Blocks until the daemon thread has dropped its listener, or the timeout.
+fn await_release(released: &ReleaseGate) {
+    let deadline = Instant::now() + RELEASE_TIMEOUT;
+    let (lock, cv) = &**released;
+    let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    while !*done {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let (guard, timeout) = cv
+            .wait_timeout(done, remaining)
+            .unwrap_or_else(PoisonError::into_inner);
+        done = guard;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+}
+
+/// The embedded daemon's thread: bind, report the bound address, then serve
+/// until `stopped` fires. The listener and every accepted connection are
+/// dropped with the runtime before `released` signals completion.
+fn serve_embedded(
+    bind_address: SocketAddr,
+    stopped: oneshot::Receiver<()>,
+    bound: oneshot::Sender<Result<SocketAddr, EpmdHostError>>,
+    released: ReleaseSignal,
+) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(source) => {
+            let _ = bound.send(Err(EpmdHostError::Bind {
+                addr: bind_address,
+                source,
+            }));
+            return;
+        }
+    };
+    runtime.block_on(async move {
+        let host = match EpmdHost::bind(bind_address).await {
+            Ok(host) => host,
+            Err(error) => {
+                let _ = bound.send(Err(error));
+                return;
+            }
+        };
+        match host.local_addr() {
+            Ok(local) => {
+                let _ = bound.send(Ok(local));
+            }
+            Err(error) => {
+                let _ = bound.send(Err(error));
+                return;
+            }
+        }
+        tokio::select! {
+            _ = stopped => {}
+            result = host.serve() => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "embedded EPMD stopped unexpectedly");
+                }
+            }
+        }
+    });
+    drop(runtime);
+    drop(released);
 }
 
 /// How long an `Auto` probe waits for a daemon to identify itself.
@@ -276,6 +391,52 @@ mod tests {
         assert_eq!(lease.address().ip(), requested.ip());
         assert_ne!(lease.address().port(), 0);
         lease.shutdown().await;
+    }
+
+    /// A cancelled or dropped start must hand the port back before it returns,
+    /// on a runtime that cannot run a background teardown while the caller
+    /// blocks.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_a_lease_releases_its_port_for_an_immediate_rebind() {
+        let first = EpmdLease::start(
+            EpmdStrategy::Private,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+        .expect("start embedded EPMD");
+        let address = first.address();
+        drop(first);
+
+        let second = EpmdLease::start(EpmdStrategy::Private, address)
+            .await
+            .expect("the port is free as soon as the dropped lease returns");
+        assert_eq!(second.address(), address);
+        second.shutdown().await;
+    }
+
+    /// Cancelling `start` between spawning the daemon and its bind report
+    /// still releases the port before the future is gone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelling_start_releases_the_port_for_an_immediate_retry() {
+        let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve a port");
+        let address = probe.local_addr().expect("probe address");
+        drop(probe);
+
+        let mut start = Box::pin(EpmdLease::start(EpmdStrategy::Private, address));
+        // One poll spawns the daemon thread; the bind report is not awaited.
+        let _ = poll_once(&mut start);
+        drop(start);
+
+        let retry = EpmdLease::start(EpmdStrategy::Private, address)
+            .await
+            .expect("an immediate retry on the same port must not hit AddrInUse");
+        retry.shutdown().await;
+    }
+
+    /// Polls `future` once with a no-op waker.
+    fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::Pin::new(future).poll(&mut context)
     }
 
     #[tokio::test]

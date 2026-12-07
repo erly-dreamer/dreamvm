@@ -25,6 +25,12 @@ use erly_symbols::{Atom, NodeName, Pid, Port};
 use crate::logging::event::LogEvent;
 use crate::logging::level::Level;
 
+/// The [`TruncationMarker`] reason of a dump whose per-process listing cannot
+/// be read, as on the pooled multi-scheduler backend. Its `omitted_bytes` is the
+/// number of live processes the empty listing leaves out, so an empty
+/// `processes` list reads as unavailable, not as an idle system.
+pub const POOLED_PROCESS_LISTING_UNAVAILABLE: &str = "processes_unavailable_pooled_backend";
+
 /// Logging-ring capture extensions on [`CrashDump`].
 pub trait CrashDumpLogExt {
     /// Fill `recent_log` from a VM's backend.
@@ -564,7 +570,11 @@ pub fn query_crashdump_value(
             "preface": dump.preface,
             "counts": {
                 "schedulers": dump.schedulers.len(),
-                "processes": dump.processes.len(),
+                // The live count, which a capture that leaves the listing
+                // empty or bounded still records; `processes_listed` is the
+                // number of entries below.
+                "processes": dump.process_count.unwrap_or(dump.processes.len() as u64),
+                "processes_listed": dump.processes.len(),
                 "native_actors": dump.native_actors.len(),
                 "modules": dump.modules.len(),
                 "ets_tables": dump.ets_tables.len(),
@@ -1019,6 +1029,27 @@ mod tests {
         assert_eq!(decoded.name, "older-native");
         assert_eq!(decoded.source, "1.0.0");
         assert!(!decoded.rustler_shim);
+    }
+
+    /// A pooled backend leaves the per-process listing empty. The summary must
+    /// still report the live count and say the listing is unavailable.
+    #[test]
+    fn summary_of_a_pooled_dump_reports_live_processes_and_the_omitted_listing() {
+        let mut dump = CrashDump::new("pooled", "2026-05-29T12:34:56Z", "DREAM test");
+        dump.process_count = Some(7);
+        dump.truncations.push(TruncationMarker {
+            reason: POOLED_PROCESS_LISTING_UNAVAILABLE.to_owned(),
+            omitted_bytes: 7,
+        });
+
+        let summary = query_crashdump_value(&dump, SnapshotTier::Summary, &[], None);
+        assert_eq!(summary["counts"]["processes"], 7, "{summary}");
+        assert_eq!(summary["counts"]["processes_listed"], 0, "{summary}");
+        assert_eq!(
+            summary["truncations"][0]["reason"], POOLED_PROCESS_LISTING_UNAVAILABLE,
+            "{summary}"
+        );
+        assert_eq!(summary["truncations"][0]["omitted_bytes"], 7, "{summary}");
     }
 
     #[test]

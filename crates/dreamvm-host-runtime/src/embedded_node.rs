@@ -122,6 +122,7 @@ pub struct NamedNodeConfig {
     quic: Option<NodeQuicConfig>,
     topology: TopologyPolicy,
     peer_cookies: Vec<(NodeName, String)>,
+    long_names: Option<bool>,
 }
 
 impl std::fmt::Debug for NamedNodeConfig {
@@ -134,7 +135,8 @@ impl std::fmt::Debug for NamedNodeConfig {
             .field("epmd_addr", &self.epmd_addr)
             .field("listen_addr", &self.listen_addr)
             .field("hidden", &self.hidden)
-            .field("net_ticktime", &self.net_ticktime);
+            .field("net_ticktime", &self.net_ticktime)
+            .field("long_names", &self.long_names);
         #[cfg(feature = "tls")]
         out.field("tls", &self.tls);
         #[cfg(feature = "quic")]
@@ -170,7 +172,21 @@ impl NamedNodeConfig {
             quic: None,
             topology: TopologyPolicy::FullMesh,
             peer_cookies: Vec::new(),
+            long_names: None,
         }
+    }
+
+    /// Selects the name domain, as `erl -name` (`true`) or `erl -sname`
+    /// (`false`) does, instead of inferring it from the host part of the name.
+    ///
+    /// Without this call a host containing `.` or `:` makes a long-name node
+    /// and any other host a short-name one. A short-name node whose host
+    /// contains `.` fails to start with [`DistNodeError::InvalidConfig`], as
+    /// `net_kernel` rejects it.
+    #[must_use]
+    pub const fn long_names(mut self, long: bool) -> Self {
+        self.long_names = Some(long);
+        self
     }
 
     /// Configures the cluster [`TopologyPolicy`] (`full_mesh` default or `hub_tier`).
@@ -241,13 +257,26 @@ impl NamedNodeConfig {
         &self.name
     }
 
-    /// Whether the name is long (`-name`, a dotted host or an address) rather
-    /// than short (`-sname`).
-    fn longnames(&self) -> bool {
-        self.name
+    /// Whether the node reports long names: the explicit choice, else whether
+    /// the host is a dotted name or an address.
+    ///
+    /// # Errors
+    ///
+    /// [`DistNodeError::InvalidConfig`] for short names with a dotted host.
+    fn name_domain_is_long(&self) -> Result<bool, DistNodeError> {
+        let host = self
+            .name
             .as_str()
             .split_once('@')
-            .is_some_and(|(_, host)| host.contains('.') || host.contains(':'))
+            .map_or("", |(_, host)| host);
+        match self.long_names {
+            Some(false) if host.contains('.') => Err(DistNodeError::InvalidConfig(format!(
+                "short node names cannot have a dotted host: {}",
+                self.name
+            ))),
+            Some(long) => Ok(long),
+            None => Ok(host.contains('.') || host.contains(':')),
+        }
     }
 }
 
@@ -481,6 +510,7 @@ async fn attach(
         )
         .into());
     }
+    let longnames = config.name_domain_is_long()?;
     let parts = vm
         .core()
         .distribution_parts()
@@ -532,7 +562,7 @@ async fn attach(
         },
         Some(BootNode::Bound {
             bound: BoundNode::new(Arc::clone(&node), Some(lease), listen_addr, epmd_addr),
-            longnames: config.longnames(),
+            longnames,
         }),
         None,
         Some(parts.tokio.clone()),
@@ -993,5 +1023,54 @@ impl VmCluster {
         }
         self.epmd.shutdown().await;
         outcomes
+    }
+}
+
+#[cfg(test)]
+mod name_domain_tests {
+    use super::*;
+
+    fn config(name: &str) -> NamedNodeConfig {
+        NamedNodeConfig::new(NodeName::parse(name).expect("valid node name"), "cookie")
+    }
+
+    #[test]
+    fn the_host_part_selects_the_domain_unless_the_config_says_otherwise() {
+        for (name, long) in [
+            ("n@host", false),
+            ("n@host.example", true),
+            ("n@127.0.0.1", true),
+            ("n@::1", true),
+        ] {
+            assert_eq!(config(name).name_domain_is_long().unwrap(), long, "{name}");
+        }
+        // `erl -name n@host` is a long-name node although `host` has no dot.
+        assert!(
+            config("n@host")
+                .long_names(true)
+                .name_domain_is_long()
+                .unwrap()
+        );
+        assert!(
+            !config("n@host")
+                .long_names(false)
+                .name_domain_is_long()
+                .unwrap()
+        );
+        assert!(
+            config("n@host.example")
+                .long_names(true)
+                .name_domain_is_long()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn short_names_reject_a_dotted_host() {
+        let error = config("n@host.example")
+            .long_names(false)
+            .name_domain_is_long()
+            .expect_err("`-sname` with a dotted host is refused");
+        assert!(matches!(error, DistNodeError::InvalidConfig(_)), "{error}");
     }
 }

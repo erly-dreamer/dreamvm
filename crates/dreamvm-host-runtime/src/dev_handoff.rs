@@ -15,7 +15,9 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::fd::AsFd;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 /// Environment variable mapping `<addr> -> <raw_fd>` for `dreamvm dev` listener inheritance.
 pub const ENV_LISTEN_MAP: &str = "DREAMVM_DEV_LISTEN_MAP";
@@ -103,32 +105,157 @@ struct HandoffState {
     sock_path: Option<String>,
     stream: Option<std::os::unix::net::UnixStream>,
     listeners: HashMap<String, TcpListener>,
+    /// A thread is receiving from the supervisor with the state lock released.
+    loading: bool,
+    /// `mark_ready` arrived during that receive; the loading thread applies it
+    /// once its own use of the cache is done.
+    ready_pending: bool,
 }
 
 #[cfg(unix)]
 static HANDOFF_STATE: LazyLock<Mutex<HandoffState>> =
     LazyLock::new(|| Mutex::new(HandoffState::default()));
 
+/// Wakes threads waiting for a load to finish.
 #[cfg(unix)]
-fn ensure_handoff_cache_loaded(state: &mut HandoffState, sock_path: &str) {
-    if state.sock_path.as_deref() == Some(sock_path) {
-        return;
-    }
-    state.listeners.clear();
-    state.stream = None;
+static HANDOFF_LOADED: Condvar = Condvar::new();
 
-    let Ok(stream) = std::os::unix::net::UnixStream::connect(sock_path) else {
-        return;
-    };
-    // Cache `sock_path` only after connect succeeds so transient startup races stay retryable.
-    state.sock_path = Some(sock_path.to_owned());
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-    while let Ok((label, listener)) = recv_listener_scm_rights(&stream) {
-        state.listeners.insert(label, listener);
+/// What the previous generation handed over on one connection.
+#[cfg(unix)]
+struct ReceivedHandoff {
+    stream: std::os::unix::net::UnixStream,
+    listeners: HashMap<String, TcpListener>,
+}
+
+/// The one deadline for connecting to the supervisor and receiving everything
+/// it offers, however slowly it sends.
+#[cfg(unix)]
+const HANDOFF_RECEIVE_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Connects to the supervisor and receives the listeners it offers until it
+/// finishes, or until `limit` has passed since the call began.
+///
+/// Callers must not hold [`HANDOFF_STATE`] across this. `None` means the
+/// supervisor was not reachable (a retryable startup race) or the receive could
+/// not be bounded. A supervisor still sending at the deadline leaves the
+/// listeners received so far; a claim for the rest binds fresh.
+#[cfg(unix)]
+fn receive_handoff(sock_path: &str, limit: Duration) -> Option<ReceivedHandoff> {
+    let deadline = Instant::now() + limit;
+    let stream = std::os::unix::net::UnixStream::connect(sock_path).ok()?;
+    stream.set_write_timeout(Some(limit)).ok()?;
+    let mut listeners = HashMap::new();
+    // Each read gets only what is left, so a trickle cannot extend the wait.
+    while let Some(remaining) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+    {
+        // An unbounded read would hang the caller on a stalled supervisor.
+        stream.set_read_timeout(Some(remaining)).ok()?;
+        let Ok((label, listener)) = recv_listener_scm_rights(&stream) else {
+            break;
+        };
+        listeners.insert(label, listener);
     }
-    if !state.listeners.is_empty() {
-        state.stream = Some(stream);
+    Some(ReceivedHandoff { stream, listeners })
+}
+
+#[cfg(unix)]
+impl HandoffState {
+    /// Replaces the cache with `received`. `sock_path` is remembered only for
+    /// a reachable supervisor, so transient startup races stay retryable.
+    fn install(&mut self, sock_path: &str, received: Option<ReceivedHandoff>) {
+        self.listeners.clear();
+        self.stream = None;
+        let Some(received) = received else {
+            return;
+        };
+        self.sock_path = Some(sock_path.to_owned());
+        if !received.listeners.is_empty() {
+            self.listeners = received.listeners;
+            self.stream = Some(received.stream);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock_handoff_state() -> MutexGuard<'static, HandoffState> {
+    HANDOFF_STATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Locks [`HANDOFF_STATE`] with the cache loaded from `handoff_sock`.
+///
+/// One thread at a time receives from the supervisor, with the state lock
+/// released, so one process opens one connection. Another thread that needs the
+/// cache waits for that load, bounded by [`HANDOFF_RECEIVE_DEADLINE`]. With
+/// `defer_ready`, a thread that would wait records the `mark_ready` for the
+/// loading thread to apply and gets `None`.
+#[cfg(unix)]
+fn lock_loaded_handoff_state(
+    handoff_sock: Option<&str>,
+    defer_ready: bool,
+) -> Option<MutexGuard<'static, HandoffState>> {
+    let mut state = lock_handoff_state();
+    let Some(sock_path) = handoff_sock.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(state);
+    };
+    let wait_deadline = Instant::now() + HANDOFF_RECEIVE_DEADLINE;
+    while state.sock_path.as_deref() != Some(sock_path) {
+        if state.loading {
+            if defer_ready {
+                state.ready_pending = true;
+                return None;
+            }
+            let Some(remaining) = wait_deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+            else {
+                break;
+            };
+            let (guard, timeout) = HANDOFF_LOADED
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+            if timeout.timed_out() {
+                break;
+            }
+            continue;
+        }
+        state.loading = true;
+        drop(state);
+        let received = receive_handoff(sock_path, HANDOFF_RECEIVE_DEADLINE);
+        state = lock_handoff_state();
+        state.loading = false;
+        state.install(sock_path, received);
+        HANDOFF_LOADED.notify_all();
+        break;
+    }
+    Some(state)
+}
+
+/// Runs `f` on the cache loaded from `handoff_sock`, then applies a
+/// `mark_ready` that arrived during the load.
+#[cfg(unix)]
+fn with_loaded_handoff_state<R>(
+    handoff_sock: Option<&str>,
+    f: impl FnOnce(&mut HandoffState) -> R,
+) -> R {
+    let Some(mut state) = lock_loaded_handoff_state(handoff_sock, false) else {
+        unreachable!("only mark_ready defers behind a load");
+    };
+    let result = f(&mut state);
+    if state.ready_pending {
+        mark_ready_in_state(&mut state);
+    }
+    result
+}
+
+/// `mark_ready` for the supervisor at `handoff_sock`. It does not wait for a
+/// load another thread is running: that thread applies it after its own claim.
+#[cfg(unix)]
+fn mark_ready_for(handoff_sock: Option<&str>) {
+    if let Some(mut state) = lock_loaded_handoff_state(handoff_sock, true) {
+        mark_ready_in_state(&mut state);
     }
 }
 
@@ -146,10 +273,8 @@ fn acknowledge_claimed_listener(state: &mut HandoffState, label: &str) {
 }
 
 #[cfg(unix)]
-fn mark_ready_in_state(state: &mut HandoffState, handoff_sock: Option<&str>) {
-    if let Some(sock_path) = handoff_sock.map(str::trim).filter(|s| !s.is_empty()) {
-        ensure_handoff_cache_loaded(state, sock_path);
-    }
+fn mark_ready_in_state(state: &mut HandoffState) {
+    state.ready_pending = false;
     state.listeners.clear();
     if let Some(mut stream) = state.stream.take() {
         let _ = stream.write_all(b"READY\n");
@@ -168,21 +293,12 @@ fn mark_ready_in_state(state: &mut HandoffState, handoff_sock: Option<&str>) {
 pub fn mark_ready() {
     #[cfg(unix)]
     {
-        let handoff_sock = std::env::var(ENV_HANDOFF_SOCK).ok();
-        let mut state = HANDOFF_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        mark_ready_in_state(&mut state, handoff_sock.as_deref());
+        mark_ready_for(std::env::var(ENV_HANDOFF_SOCK).ok().as_deref());
     }
 }
 
 #[cfg(unix)]
-fn take_from_handoff_state(
-    state: &mut HandoffState,
-    target: SocketAddr,
-    handoff_sock: Option<&str>,
-) -> Option<TcpListener> {
-    let sock_path = handoff_sock.map(str::trim).filter(|s| !s.is_empty())?;
-    ensure_handoff_cache_loaded(state, sock_path);
-
+fn take_from_handoff_state(state: &mut HandoffState, target: SocketAddr) -> Option<TcpListener> {
     let key = target.to_string();
     if let Some(listener) = state.listeners.remove(&key) {
         acknowledge_claimed_listener(state, &key);
@@ -216,15 +332,17 @@ pub fn take_or_bind_listener<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListene
 
     #[cfg(unix)]
     {
-        let handoff_sock = std::env::var(ENV_HANDOFF_SOCK).ok();
+        if target.port() != 0 {
+            let handoff_sock = std::env::var(ENV_HANDOFF_SOCK).ok();
+            let claimed = with_loaded_handoff_state(handoff_sock.as_deref(), |state| {
+                take_from_handoff_state(state, target)
+            });
+            if let Some(listener) = claimed {
+                return Ok(listener);
+            }
+        }
         let register_sock = std::env::var(ENV_REGISTER_SOCK).ok();
-        let mut state = HANDOFF_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        take_or_bind_listener_unix(
-            &mut state,
-            target,
-            handoff_sock.as_deref(),
-            register_sock.as_deref(),
-        )
+        bind_and_register_listener(target, register_sock.as_deref())
     }
 
     #[cfg(not(unix))]
@@ -233,19 +351,12 @@ pub fn take_or_bind_listener<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListene
     }
 }
 
+/// Binds `target` and, for a fixed port, offers the listener to the supervisor.
 #[cfg(unix)]
-fn take_or_bind_listener_unix(
-    state: &mut HandoffState,
+fn bind_and_register_listener(
     target: SocketAddr,
-    handoff_sock: Option<&str>,
     register_sock: Option<&str>,
 ) -> io::Result<TcpListener> {
-    if target.port() != 0
-        && let Some(listener) = take_from_handoff_state(state, target, handoff_sock)
-    {
-        return Ok(listener);
-    }
-
     let listener = TcpListener::bind(target)?;
 
     if target.port() != 0
@@ -264,7 +375,17 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::net::UnixListener;
-    use std::time::Duration;
+
+    /// Loads `state` from `sock_path` when it is not loaded yet, then claims `target`.
+    fn claim(state: &mut HandoffState, target: SocketAddr, sock_path: &str) -> Option<TcpListener> {
+        if state.sock_path.as_deref() != Some(sock_path) {
+            state.install(
+                sock_path,
+                receive_handoff(sock_path, HANDOFF_RECEIVE_DEADLINE),
+            );
+        }
+        take_from_handoff_state(state, target)
+    }
 
     #[test]
     fn handoff_state_sends_claim_ack_only_when_listeners_are_claimed() {
@@ -306,20 +427,18 @@ mod tests {
 
         // Requesting an unrelated address loads the cache but sends no claim ACK.
         let unrelated: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        assert!(take_from_handoff_state(&mut state, unrelated, Some(sock_str)).is_none());
+        assert!(claim(&mut state, unrelated, sock_str).is_none());
         assert_eq!(state.listeners.len(), 2);
         assert!(state.stream.is_some());
 
         // Claim first listener -> stream stays open for the second listener.
-        let claimed1 =
-            take_from_handoff_state(&mut state, addr1, Some(sock_str)).expect("claim tcp1");
+        let claimed1 = claim(&mut state, addr1, sock_str).expect("claim tcp1");
         assert_eq!(claimed1.local_addr().unwrap(), addr1);
         assert_eq!(state.listeners.len(), 1);
         assert!(state.stream.is_some());
 
         // Claim second listener -> sends second ACK and closes write half.
-        let claimed2 =
-            take_from_handoff_state(&mut state, addr2, Some(sock_str)).expect("claim tcp2");
+        let claimed2 = claim(&mut state, addr2, sock_str).expect("claim tcp2");
         assert_eq!(claimed2.local_addr().unwrap(), addr2);
         assert!(state.listeners.is_empty());
         assert!(state.stream.is_none());
@@ -346,13 +465,11 @@ mod tests {
             .expect("set register nonblocking");
 
         let reg_str = reg_path.to_str().expect("utf8 reg path");
-        let mut state = HandoffState::default();
 
         // Ephemeral `:0` bind succeeds and must NOT send a registration on `register.sock`.
         let ephemeral_target: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let ephemeral =
-            take_or_bind_listener_unix(&mut state, ephemeral_target, None, Some(reg_str))
-                .expect("bind ephemeral listener");
+        let ephemeral = bind_and_register_listener(ephemeral_target, Some(reg_str))
+            .expect("bind ephemeral listener");
         assert_ne!(ephemeral.local_addr().unwrap().port(), 0);
         let err = reg_listener
             .accept()
@@ -367,7 +484,7 @@ mod tests {
                 let probe = TcpListener::bind("127.0.0.1:0").expect("reserve free port");
                 let addr = probe.local_addr().expect("fixed addr");
                 drop(probe);
-                match take_or_bind_listener_unix(&mut state, addr, None, Some(reg_str)) {
+                match bind_and_register_listener(addr, Some(reg_str)) {
                     Ok(listener) => Some((listener, addr)),
                     Err(err) if err.kind() == io::ErrorKind::AddrInUse => None,
                     Err(err) => panic!("bind fixed listener: {err}"),
@@ -421,7 +538,7 @@ mod tests {
         // Requesting 0.0.0.0:<port> must NOT claim or ACK 127.0.0.1:<port>.
         let wildcard_addr = SocketAddr::from(([0, 0, 0, 0], loopback_addr.port()));
         assert!(
-            take_from_handoff_state(&mut state, wildcard_addr, Some(sock_str)).is_none(),
+            claim(&mut state, wildcard_addr, sock_str).is_none(),
             "wildcard 0.0.0.0:<port> must not claim loopback 127.0.0.1:<port>"
         );
         assert_eq!(state.listeners.len(), 1);
@@ -457,7 +574,7 @@ mod tests {
         let mut state = HandoffState::default();
 
         // First attempt before the socket is bound must fail without caching `sock_path`.
-        assert!(take_from_handoff_state(&mut state, addr, Some(sock_str)).is_none());
+        assert!(claim(&mut state, addr, sock_str).is_none());
         assert!(
             state.sock_path.is_none(),
             "failed connect must not permanently cache sock_path"
@@ -476,8 +593,8 @@ mod tests {
             acks
         });
 
-        let claimed = take_from_handoff_state(&mut state, addr, Some(sock_str))
-            .expect("retry after socket bind must succeed");
+        let claimed =
+            claim(&mut state, addr, sock_str).expect("retry after socket bind must succeed");
         assert_eq!(claimed.local_addr().unwrap(), addr);
         assert_eq!(sup.join().expect("join"), format!("ACK {label}\n"));
 
@@ -521,16 +638,140 @@ mod tests {
         let mut state = HandoffState::default();
 
         // Generation N+1 keeps tcp1 and drops tcp2, then calls `mark_ready`.
-        let claimed1 =
-            take_from_handoff_state(&mut state, addr1, Some(sock_str)).expect("claim tcp1");
+        let claimed1 = claim(&mut state, addr1, sock_str).expect("claim tcp1");
         assert_eq!(claimed1.local_addr().unwrap(), addr1);
         assert_eq!(state.listeners.len(), 1);
-        mark_ready_in_state(&mut state, Some(sock_str));
+        mark_ready_in_state(&mut state);
         assert!(state.listeners.is_empty());
         assert!(state.stream.is_none());
 
         let msg = sup.join().expect("join");
         assert_eq!(msg, format!("ACK {label1}\nREADY\n"));
+
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// A supervisor that accepts and then stalls delays the loader, but must
+    /// hold neither the state lock nor up `mark_ready`: the loader applies it
+    /// after its own use of the cache, so the supervisor still hears `READY`.
+    #[test]
+    fn a_stalled_supervisor_blocks_neither_the_state_lock_nor_mark_ready() {
+        let dir = std::env::temp_dir().join(format!(
+            "dreamvm-dev-handoff-stall-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("handoff.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let handoff_listener = UnixListener::bind(&sock_path).expect("bind handoff socket");
+        let offered = TcpListener::bind("127.0.0.1:0").expect("bind offered listener");
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sup = std::thread::spawn(move || {
+            let (mut stream, _) = handoff_listener.accept().expect("accept");
+            accepted_tx.send(()).expect("signal accept");
+            // Offer nothing until released, then offer one listener and end
+            // the offer, and report what the loader sends back.
+            let _ = release_rx.recv();
+            send_listener_scm_rights(&stream, &offered, "stalled-label").expect("offer");
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("shutdown write");
+            let mut msg = String::new();
+            stream.read_to_string(&mut msg).expect("read control msg");
+            msg
+        });
+
+        let sock_str = sock_path.to_str().expect("utf8 sock path").to_owned();
+        let loader_sock = sock_str.clone();
+        let loader = std::thread::spawn(move || {
+            with_loaded_handoff_state(Some(&loader_sock), |state| {
+                (state.sock_path.clone(), state.listeners.len())
+            })
+        });
+        accepted_rx.recv().expect("loader connected");
+        // The loader is now receiving; its lock must be free.
+        drop(
+            HANDOFF_STATE
+                .try_lock()
+                .expect("the state lock is not held across the receive loop"),
+        );
+        // `mark_ready` returns while the transfer is still in flight. A blocked
+        // call would wait out the receive deadline, far longer than this.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let ready_sock = sock_str.clone();
+        let ready = std::thread::spawn(move || {
+            mark_ready_for(Some(&ready_sock));
+            ready_tx.send(()).expect("signal mark_ready returned");
+        });
+        ready_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("mark_ready must not wait for the in-flight transfer");
+        ready.join().expect("join mark_ready");
+
+        release_tx.send(()).expect("release supervisor");
+        let (cached_path, listeners) = loader.join().expect("join loader");
+        assert_eq!(cached_path.as_deref(), sock_path.to_str());
+        assert_eq!(listeners, 1, "the loader's own use still saw the listener");
+        assert_eq!(sup.join().expect("join supervisor"), "READY\n");
+        assert!(
+            lock_handoff_state().listeners.is_empty(),
+            "the deferred mark_ready released what the loader left"
+        );
+
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// One deadline covers the whole receive: a supervisor that keeps offering
+    /// listeners is cut off at it, with what had arrived by then.
+    #[test]
+    fn a_trickling_supervisor_hits_the_overall_receive_deadline() {
+        let dir = std::env::temp_dir().join(format!(
+            "dreamvm-dev-handoff-trickle-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("handoff.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let handoff_listener = UnixListener::bind(&sock_path).expect("bind handoff socket");
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        // Each offer arrives well inside the per-read allowance, 40 of them
+        // over far longer than the deadline.
+        let gap = Duration::from_millis(100);
+        let sup = std::thread::spawn(move || {
+            let (stream, _) = handoff_listener.accept().expect("accept");
+            let mut sent = 0;
+            for n in 0..40 {
+                let offered = TcpListener::bind("127.0.0.1:0").expect("bind offered listener");
+                if send_listener_scm_rights(&stream, &offered, &format!("trickle-{n}")).is_err() {
+                    break;
+                }
+                sent += 1;
+                if stop_rx.recv_timeout(gap).is_ok() {
+                    break;
+                }
+            }
+            sent
+        });
+
+        let sock_str = sock_path.to_str().expect("utf8 sock path");
+        let started = Instant::now();
+        let received = receive_handoff(sock_str, Duration::from_millis(500)).expect("reachable");
+        let elapsed = started.elapsed();
+        stop_tx.send(()).expect("stop supervisor");
+        let sent = sup.join().expect("join supervisor");
+
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "the receive outlived its deadline: {elapsed:?}"
+        );
+        assert!(!received.listeners.is_empty(), "the early offers arrived");
+        assert!(
+            received.listeners.len() < 40 && sent < 40,
+            "the supervisor was still offering when the receive ended"
+        );
 
         let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_dir(&dir);
