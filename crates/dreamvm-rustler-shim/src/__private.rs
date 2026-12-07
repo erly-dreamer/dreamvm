@@ -1010,10 +1010,11 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
             (init_row.native_impl, init_row.load, 0)
         };
 
-        // Rustler's `init!` declares no `upgrade` callback (`erl_nif.c` `erts_load_nif`).
-        // In standard/release mode we preserve exact OTP refusal; in `dreamvm dev` mode
-        // (`ADR 0066`), reloading a NIF wrapper module performs an idempotent generational re-bind.
-        if predecessor_has_nif && !dev_reload {
+        // Rustler's `init!` declares no `upgrade` callback, so OTP refuses the
+        // load (`erl_nif.c` `erts_load_nif`). Interactive reload rebinds instead
+        // (`ADR 0066`).
+        let rebind = (self.state.callbacks.allow_nif_upgrade_bypass)();
+        if predecessor_has_nif && !rebind {
             return Some(Err(build_load_nif_error_tuple(
                 owner,
                 &self.state.domain.atoms,
@@ -1035,7 +1036,7 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
 
         let mut seen_names = HashSet::new();
         let mut loader = CoreModuleNifLoader::new(module_name)
-            .with_dev_reload(dev_reload, dylib_gen)
+            .with_dev_reload(rebind, dylib_gen)
             .with_cdylib_reload(dev.is_some());
         if let Some((_, dev_resources)) = dev {
             for res_decl in dev_resources {
@@ -1181,6 +1182,7 @@ mod tests {
             make_export_stub: Arc::new(|_, _, _| {}),
             local_node: Arc::new(|| "nonode@nohost".to_owned()),
             dev_reload_enabled: Arc::new(|| false),
+            allow_nif_upgrade_bypass: Arc::new(|| false),
         }
     }
 
@@ -1699,6 +1701,7 @@ mod tests {
         let resources = SharedColdResourceTable::new();
         let mut callbacks = test_callbacks(atoms, resources.clone());
         callbacks.dev_reload_enabled = Arc::new(move || dev_reload);
+        callbacks.allow_nif_upgrade_bypass = Arc::new(move || dev_reload);
         attach_core_rustler_vm_impl(resources.table_id(), callbacks)
     }
 

@@ -49,14 +49,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### `VmConfig::enable_dev_reload`
 
 - Enables `CodeServer::is_dev_reload_enabled()` on the booted `Vm` (also
-  enabled when `DREAMVM_DEV=1` is present in the host environment, and by
-  `dreamvm run` and `dreamvm test` when they load the project's Rust crates).
+  enabled when `DREAMVM_DEV=1` is present in the host environment).
 - Lets the VM call `#[bif]` functions and LiveViews from dynamically loaded
   crates. Other VMs in the same process do not see them.
 - Permits idempotent `.beam` reloads of NIF wrapper modules whose native crate
   registered no explicit upgrade callback, rebinding module exports to the
-  latest native generation while preserving `{:error, {:upgrade, ...}}` when
-  dev reload is disabled.
+  latest native generation. Without dev reload, `load_nif/2` returns
+  `{:error, {:upgrade, ...}}` there, as in Erlang/OTP.
+
+`dreamvm run` and `dreamvm test` load the project's Rust crates before the VM
+boots and enable only the lookup of their functions and LiveViews. Reloading a
+NIF wrapper module there still returns `{:error, {:upgrade, ...}}`.
 
 ### `dreamvm::dev::take_or_bind_listener`
 
@@ -124,6 +127,11 @@ changing a macro-generated type that a resource contains, restart
 
 ### Native functions across generations
 
+Crates are told apart by package name, so each Rust crate loaded from one
+project needs its own. A second crate with a name already in use is refused and
+the first keeps serving. After moving a crate to another directory, restart
+`dreamvm dev`.
+
 Each generation replaces the native functions its crate registered. A function
 an earlier generation registered and the new one omits is removed: calls to it,
 including from call sites that already ran it, continue in the module's Erlang
@@ -180,7 +188,7 @@ reload across `dylib_gen` generations under the same development-only rules:
 
 1. **64-byte `.dreamvm_abi_stamp` check before execution:** Every leaf dev
    `cdylib` exports a `64`-byte `AbiStamp` (`magic = "DRMDEV01"`,
-   `format_version = 3` and `vtable_version = 4`, `rustc -vV` BLAKE3 digest, a
+   `format_version = 4` and `vtable_version = 5`, `rustc -vV` BLAKE3 digest, a
    build digest covering the target, profile, `dreamvm` SDK version, and the
    runtime's layout-relevant Cargo features, and a word/ABI layout BLAKE3
    digest covering core word types and the reentrant BIF ABI layout). Any
@@ -201,7 +209,7 @@ reload across `dylib_gen` generations under the same development-only rules:
    `dreamvm dev` removes the copies of processes that have exited when it starts.
 4. **Unified host allocator and vtable:** Leaf dev `cdylib`s route heap
    allocations, deallocations, and generation registration through the host's
-   `DreamDevHostVtable` (version `4`), while reentrant BIF invocations receive
+   `DreamDevHostVtable` (version `5`), while reentrant BIF invocations receive
    a separate call-scoped host callback table across the boundary, preventing
    cross-allocator `free` mismatches when values cross threads or generations.
 

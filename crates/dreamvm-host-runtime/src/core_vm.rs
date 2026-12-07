@@ -1108,6 +1108,7 @@ pub struct VmIsolate {
     #[cfg(feature = "ports")]
     port_host: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
     rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
+    nif_upgrade_bypass: Arc<AtomicBool>,
     subsystems: Arc<CoreVmSubsystems>,
     jit_backend: Option<Box<dyn CoreJitBackend>>,
     config: VmIsolateConfig,
@@ -1468,8 +1469,10 @@ impl VmIsolate {
             };
             Arc::new(host)
         };
+        let nif_upgrade_bypass = Arc::new(AtomicBool::new(false));
         let rustler_lease = attach_rustler_lease_to_core_vm(
             res_key,
+            &nif_upgrade_bypass,
             &shared_cs,
             code_view,
             &dir,
@@ -1572,6 +1575,7 @@ impl VmIsolate {
             #[cfg(feature = "ports")]
             port_host,
             rustler_lease,
+            nif_upgrade_bypass,
             subsystems,
             jit_backend: None,
             config,
@@ -1680,8 +1684,10 @@ impl VmIsolate {
             };
             Arc::new(host)
         };
+        let nif_upgrade_bypass = Arc::new(AtomicBool::new(false));
         let rustler_lease = attach_rustler_lease_to_core_vm(
             res_key,
+            &nif_upgrade_bypass,
             &shared_cs,
             code_view,
             &dir,
@@ -1778,6 +1784,7 @@ impl VmIsolate {
             #[cfg(feature = "ports")]
             port_host,
             rustler_lease,
+            nif_upgrade_bypass,
             subsystems,
             jit_backend: None,
             config,
@@ -1874,6 +1881,14 @@ impl VmIsolate {
         &self,
     ) -> Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>> {
         self.rustler_lease.clone()
+    }
+
+    /// Lets a reloaded NIF module rebind its library instead of failing with
+    /// OTP's `{error, {upgrade, _}}`, for an interactive `dreamvm dev` session.
+    /// `CodeServer::set_dev_reload_enabled` alone does not allow this.
+    #[doc(hidden)]
+    pub fn allow_nif_upgrade_bypass(&self) {
+        self.nif_upgrade_bypass.store(true, Ordering::Release);
     }
 
     /// Returns the latest [`CodeServer`] snapshot.
@@ -4551,8 +4566,10 @@ pub(crate) fn rustler_export_policy(
     (active_export, make_export_stub)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_rustler_lease_to_core_vm(
     res_key: usize,
+    nif_upgrade_bypass: &Arc<AtomicBool>,
     cs: &Arc<CodeServer>,
     code_view: dreamvm_core_exec::CodeServerView,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
@@ -4630,6 +4647,10 @@ fn attach_rustler_lease_to_core_vm(
         dev_reload_enabled: {
             let cs_dev = Arc::clone(cs);
             Arc::new(move || cs_dev.is_dev_reload_enabled())
+        },
+        allow_nif_upgrade_bypass: {
+            let bypass = Arc::clone(nif_upgrade_bypass);
+            Arc::new(move || bypass.load(Ordering::Acquire))
         },
     };
 

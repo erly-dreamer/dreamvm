@@ -649,8 +649,8 @@ fn finish_core_vm_setup(
     vm.set_online_schedulers(online);
     vm.enable_real_time_clock();
     if let Some(hooks) = DEV_MODE_HOOKS.get() {
-        // Preloaded crates need only function lookup. Rebuilding NIFs and
-        // watching files belong to an interactive dev session.
+        // Preloaded crates need only function lookup. Rebuilding or rebinding
+        // NIFs and watching files belong to an interactive dev session.
         if (hooks.has_preloaded_crates)() {
             vm.code_server().set_dev_reload_enabled(true);
         }

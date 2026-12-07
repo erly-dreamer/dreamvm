@@ -4434,8 +4434,11 @@ pub struct CoreVmRustlerCallbacks {
     /// records this node's own name and creation, so a NIF's term codec
     /// encodes and decodes identities, `LOCAL_EXT` included, as those BIFs do.
     pub nodes: Arc<dreamvm_core_word::NodeIdentityTable>,
-    /// Whether this VM explicitly enabled `dreamvm dev` hot-reload (`ADR 0066`).
+    /// Whether this VM calls functions from dynamically loaded crates (`ADR 0066`).
     pub dev_reload_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether reloading a NIF module rebinds its library, which OTP refuses for
+    /// a library without an upgrade callback. Only interactive reload allows it.
+    pub allow_nif_upgrade_bypass: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Active per-VM Rustler host lease returned by [`attach_core_rustler_vm`].

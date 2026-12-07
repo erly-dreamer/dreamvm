@@ -160,6 +160,14 @@ struct CrateHistory {
     retained_generations: u32,
     total_pinned_bytes: u64,
     modules: Vec<String>,
+    /// File name of the built library, which carries a hash of the leaf's
+    /// manifest path and so stays the same across that leaf's rebuilds.
+    #[cfg(all(
+        unix,
+        feature = "dev-reload",
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    library: std::ffi::OsString,
     #[cfg(all(
         unix,
         feature = "dev-reload",
@@ -341,11 +349,13 @@ impl DevReloadRegistry {
     ///
     /// `built_cdylib` must be a wrapper that `build_dev_leaf_cdylib` built
     /// for this host: loading runs its native code, and the stamp check
-    /// guards against a mismatched build, not against other libraries.
+    /// guards against a mismatched build, not against other libraries. Its
+    /// file name identifies the leaf, so every generation must keep it.
     ///
     /// # Errors
     ///
-    /// Returns [`DevReloadError`] if staging fails, `.dreamvm_abi_stamp`
+    /// Returns [`DevReloadError`] if this registry already loaded a different
+    /// crate named `crate_name`, staging fails, `.dreamvm_abi_stamp`
     /// mismatches, or registration fails. On an error the staged file is
     /// removed and the crate's current generation keeps serving; a library
     /// that was already mapped stays mapped.
@@ -376,6 +386,19 @@ impl DevReloadRegistry {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let next_gen = guard.crates.get(crate_name).map_or(0, |h| h.current_gen) + 1;
             let expected_stamp = guard.expected_stamp;
+            let library = built_cdylib.file_name().unwrap_or_default();
+            // Each generation retires what its crate name registered before, so
+            // a namesake would take this crate's functions and views away.
+            if guard
+                .crates
+                .get(crate_name)
+                .is_some_and(|loaded| loaded.library != library)
+            {
+                return Err(DevReloadError::Loader(format!(
+                    "a different crate named `{crate_name}` is already loaded; give each Rust \
+                     crate in the project its own package name"
+                )));
+            }
 
             let disk_bytes = std::fs::read(built_cdylib).map_err(DevReloadError::Io)?;
             expected_stamp
@@ -533,6 +556,7 @@ impl DevReloadRegistry {
 
             let history = guard.crates.entry(crate_name.to_owned()).or_default();
             history.current_gen = next_gen;
+            history.library = library.to_owned();
             history.retained_generations += 1;
             history.total_pinned_bytes = history.total_pinned_bytes.saturating_add(artifact_bytes);
             history.modules = touched_modules;

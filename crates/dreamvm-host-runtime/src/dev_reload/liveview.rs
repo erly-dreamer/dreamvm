@@ -43,8 +43,8 @@ pub(super) struct RegistryOwner(Arc<()>);
 
 /// One loaded generation of one leaf crate's LiveView entry points.
 struct LeafLiveViews {
-    /// Package names repeat across projects, so `crate_name` identifies a leaf
-    /// only within this registry.
+    /// Package names repeat across projects. Within one registry `crate_name`
+    /// identifies a leaf, because the registry refuses a second crate of that name.
     registry: Weak<()>,
     crate_name: Box<str>,
     render_gen: u64,

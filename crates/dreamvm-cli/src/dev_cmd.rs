@@ -570,11 +570,12 @@ fn alloc_load_nif_error_tuple(
     root
 }
 
-/// Attaches `set_dev_reload_enabled(true)` and the zero-config `:erlang.load_nif/2` builder hook
-/// onto `vm`.
+/// Turns on interactive reload for `vm`: dynamically loaded crates, NIF modules that rebind when
+/// reloaded, and the zero-config `:erlang.load_nif/2` builder hook.
 pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
     let cs = vm.code_server();
     cs.set_dev_reload_enabled(true);
+    vm.allow_nif_upgrade_bypass();
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let Ok(session) = ensure_global_dev_session(&cwd, &cwd) else {

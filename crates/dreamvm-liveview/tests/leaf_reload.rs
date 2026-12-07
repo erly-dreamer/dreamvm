@@ -261,6 +261,7 @@ fn leaf_views_reload_independently_and_keep_old_render_closures() {
     assert_eq!(paired(&vm, "alpha_extra", old_extra), ["1"]);
 
     suspended_callback_keeps_its_generation(&vm, &leaves);
+    same_named_crates_in_one_registry_are_refused(&vm, &leaves);
     same_named_crates_in_two_registries_stay_apart(&vm, &leaves, scratch.path());
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
@@ -303,6 +304,16 @@ fn suspended_callback_keeps_its_generation(vm: &Vm, leaves: &leaf::Leaves) {
         assert_eq!(header(vm, "gated", finished).0[0], "<p id=\"count\">");
         assert_eq!(paired(vm, "gated", finished), ["1"]);
     });
+}
+
+/// One project can hold `native/lv_alpha` and `crates/lv_alpha`.
+fn same_named_crates_in_one_registry_are_refused(vm: &Vm, leaves: &leaf::Leaves) {
+    let alpha = generation(vm, "alpha").unwrap();
+    let source = views(&[("delta", "count")]);
+    let namesake = leaves.load_from("crates", "lv_alpha", &[("lib.rs", &source)]);
+    refused(namesake, "a different crate named `lv_alpha`");
+    assert_eq!(generation(vm, "alpha"), Some(alpha), "still the same code");
+    assert_eq!(generation(vm, "delta"), None);
 }
 
 /// Two projects can each have a package called `lv_alpha`.

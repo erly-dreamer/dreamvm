@@ -4,6 +4,8 @@
 //!    preserving 100% stock OTP parity!
 //! 2. In dev mode (`VmConfig::new().enable_dev_reload()`): rebinds idempotently across `.beam`
 //!    reloads so editing Elixir/Erlang wrapper functions or comments hot-reloads cleanly!
+//! 3. With only preloaded crates (`dreamvm run`, `dreamvm test`): keeps OTP's refusal while the
+//!    crates' functions resolve.
 
 #![cfg(feature = "beam-std")]
 #![forbid(unsafe_code)]
@@ -13,6 +15,8 @@ extern crate dreamvm_rustler_shim as rustler;
 use std::process::Command;
 use std::time::Duration;
 
+use dreamvm_core_bif::registry::{CoreBifRegistration, CoreBifRegistry};
+use dreamvm_host_runtime::core_vm::{ExecOutcome, VmIsolate};
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig, atom};
 use dreamvm_nif::Bytes;
 use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
@@ -23,7 +27,66 @@ fn dev_on_load_double(x: i64) -> i64 {
     x * 2
 }
 
+struct Held(i64);
+
+#[rustler::resource_impl]
+impl rustler::Resource for Held {}
+
+#[rustler::nif]
+fn dev_on_load_hold(x: i64) -> rustler::ResourceArc<Held> {
+    rustler::ResourceArc::new(Held(x))
+}
+
+#[rustler::nif]
+fn dev_on_load_held(held: rustler::ResourceArc<Held>) -> i64 {
+    held.0
+}
+
 rustler::init!("dev_rustler_wrapper_mod");
+
+/// The NIF wrapper module, whose `helper_version/0` returns `version`.
+fn wrapper(otp: &OtpInstallation, version: i64) -> Vec<u8> {
+    let source = r#"
+-module(dev_rustler_wrapper_mod).
+-on_load(init/0).
+-export([dev_on_load_double/1, dev_on_load_hold/1, dev_on_load_held/1, helper_version/0]).
+
+init() ->
+    erlang:load_nif("priv/dev_rustler_wrapper_mod", 0).
+
+dev_on_load_double(_X) -> erlang:nif_error(nif_not_loaded).
+dev_on_load_hold(_X) -> erlang:nif_error(nif_not_loaded).
+dev_on_load_held(_R) -> erlang:nif_error(nif_not_loaded).
+
+helper_version() -> VERSION.
+"#;
+    let source = source.replace("VERSION", &version.to_string());
+    compile_erl_bytes(otp, "dev_rustler_wrapper_mod", &source)
+}
+
+/// Registers `module:dev_only_double/1` as a loaded crate would. It answers 42
+/// for any call, so a call that reaches it is visible.
+fn register_dev_row(module: &'static str) {
+    fn dev_answer<'call>(
+        _env: &mut dreamvm_core_bif::CoreBifEnv<'_, 'call, '_>,
+        _args: &[dreamvm_core_bif::BifVal<'call>],
+    ) -> dreamvm_core_bif::BifRet<'call> {
+        dreamvm_core_bif::BifRet::ok(dreamvm_core_bif::BifVal::small(42))
+    }
+    let linked = rustler::core_rustler::runtime::lookup_registered_core_bif(
+        "dev_rustler_wrapper_mod",
+        "dev_on_load_double",
+        1,
+    )
+    .expect("linked NIF registration");
+    let row: &'static CoreBifRegistration = Box::leak(Box::new(CoreBifRegistration {
+        module,
+        function: "dev_only_double",
+        func: dev_answer,
+        ..*linked
+    }));
+    assert!(CoreBifRegistry::upsert_dev_bif(row, "dev_only_crate", 1).is_some());
+}
 
 fn compile_erl_bytes(otp: &OtpInstallation, mod_name: &str, src: &str) -> Vec<u8> {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -52,41 +115,8 @@ fn rustler_wrapper_reload_preserves_otp_upgrade_veto_in_standard_mode_and_lifts_
         Err(e) => panic!("OTP discovery failed: {e}"),
     };
 
-    let wrapper_v1 = compile_erl_bytes(
-        &otp,
-        "dev_rustler_wrapper_mod",
-        r#"
--module(dev_rustler_wrapper_mod).
--on_load(init/0).
--export([dev_on_load_double/1, helper_version/0]).
-
-init() ->
-    erlang:load_nif("priv/dev_rustler_wrapper_mod", 0).
-
-dev_on_load_double(_X) ->
-    erlang:nif_error(nif_not_loaded).
-
-helper_version() -> 10.
-"#,
-    );
-
-    let wrapper_v2 = compile_erl_bytes(
-        &otp,
-        "dev_rustler_wrapper_mod",
-        r#"
--module(dev_rustler_wrapper_mod).
--on_load(init/0).
--export([dev_on_load_double/1, helper_version/0]).
-
-init() ->
-    erlang:load_nif("priv/dev_rustler_wrapper_mod", 0).
-
-dev_on_load_double(_X) ->
-    erlang:nif_error(nif_not_loaded).
-
-helper_version() -> 20.
-"#,
-    );
+    let wrapper_v1 = wrapper(&otp, 10);
+    let wrapper_v2 = wrapper(&otp, 20);
 
     let loader_driver = compile_erl_bytes(
         &otp,
@@ -214,13 +244,99 @@ load_mod(Bin) ->
     assert_eq!(dev_vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+/// `dreamvm run` and `dreamvm test` enable lookup of preloaded functions. Only
+/// `dreamvm dev` also lets a reloaded NIF module rebind its library.
+#[test]
+fn preloaded_crates_resolve_without_lifting_the_nif_upgrade_veto() {
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => {
+            eprintln!("skip: requires mise-pinned OTP ({e})");
+            return;
+        }
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+    register_dev_row("preloaded_mod");
+    let preloaded_mod = compile_erl_bytes(
+        &otp,
+        "preloaded_mod",
+        r#"
+-module(preloaded_mod).
+-nifs([dev_only_double/1]).
+-export([dev_only_double/1]).
+
+dev_only_double(_X) -> erlang:nif_error(nif_not_loaded).
+"#,
+    );
+    let literal = |beam: Vec<u8>| {
+        let bytes: Vec<String> = beam.iter().map(u8::to_string).collect();
+        format!("<<{}>>", bytes.join(","))
+    };
+    let driver = r#"
+-module(preload_driver).
+-export([preloaded/0, interactive/0]).
+-define(WRAPPER, dev_rustler_wrapper_mod).
+
+preloaded() ->
+    42 = preloaded_mod:dev_only_double(1),
+    ok = load(v1()),
+    Held = ?WRAPPER:dev_on_load_hold(7),
+    7 = ?WRAPPER:dev_on_load_held(Held),
+    {error, {upgrade, "Upgrade not supported by this NIF library."}} = load(v2()),
+    10 = ?WRAPPER:helper_version(),
+    %% A purged library can load again, with new resource types.
+    true = erlang:delete_module(?WRAPPER),
+    true = register(erts_code_purger, self()),
+    true = erts_internal:purge_module(?WRAPPER, prepare),
+    true = erts_internal:purge_module(?WRAPPER, complete),
+    ok = load(v2()),
+    20 = ?WRAPPER:helper_version(),
+    {'EXIT', {badarg, _}} = (catch ?WRAPPER:dev_on_load_held(Held)),
+    ok.
+
+interactive() ->
+    42 = preloaded_mod:dev_only_double(1),
+    ok = load(v1()),
+    Held = ?WRAPPER:dev_on_load_hold(7),
+    ok = load(v2()),
+    20 = ?WRAPPER:helper_version(),
+    7 = ?WRAPPER:dev_on_load_held(Held),
+    ok.
+
+load(Beam) ->
+    Prepared = erts_internal:prepare_loading(?WRAPPER, Beam),
+    {on_load, [?WRAPPER]} = erlang:finish_loading([Prepared]),
+    Result = erlang:call_on_load_function(?WRAPPER),
+    erlang:finish_after_on_load(?WRAPPER, Result =:= ok),
+    Result.
+
+v1() -> V1.
+v2() -> V2.
+"#
+    .replace("V1", &literal(wrapper(&otp, 10)))
+    .replace("V2", &literal(wrapper(&otp, 20)));
+    let driver = compile_erl_bytes(&otp, "preload_driver", &driver);
+
+    for (mode, allow_bypass) in [("preloaded", false), ("interactive", true)] {
+        let mut vm = VmIsolate::new();
+        vm.code_server().set_dev_reload_enabled(true);
+        if allow_bypass {
+            vm.allow_nif_upgrade_bypass();
+        }
+        vm.load_bytes(&preloaded_mod, "preloaded_mod").unwrap();
+        vm.load_bytes(&driver, "preload_driver").unwrap();
+        match vm.run_scheduled_etf("preload_driver", mode, &[]) {
+            Ok(ExecOutcome::Value(_)) => {}
+            other => panic!("{mode}: {other:?}"),
+        }
+    }
+}
+
 /// A `dreamvm dev` crate generation registers its NIFs process-wide. A VM
 /// that is not in dev-reload mode must not see them: loading such a module's
 /// library fails as in OTP, and its NIF stubs keep their Erlang bodies.
 #[test]
 fn standard_vm_ignores_nifs_registered_by_a_dev_crate_generation() {
-    use dreamvm_core_bif::registry::{CoreBifRegistration, CoreBifRegistry};
-
     let otp = match OtpInstallation::discover() {
         Ok(otp) => otp,
         Err(e) if e.is_absent() => {
@@ -230,27 +346,8 @@ fn standard_vm_ignores_nifs_registered_by_a_dev_crate_generation() {
         Err(e) => panic!("OTP discovery failed: {e}"),
     };
 
-    // The dev rows answer 42 for any call, so a call that reaches them is visible.
-    fn dev_answer<'call>(
-        _env: &mut dreamvm_core_bif::CoreBifEnv<'_, 'call, '_>,
-        _args: &[dreamvm_core_bif::BifVal<'call>],
-    ) -> dreamvm_core_bif::BifRet<'call> {
-        dreamvm_core_bif::BifRet::ok(dreamvm_core_bif::BifVal::small(42))
-    }
-    let linked = rustler::core_rustler::runtime::lookup_registered_core_bif(
-        "dev_rustler_wrapper_mod",
-        "dev_on_load_double",
-        1,
-    )
-    .expect("linked NIF registration");
     for module in ["dev_only_load_mod", "dev_only_stub_mod"] {
-        let row: &'static CoreBifRegistration = Box::leak(Box::new(CoreBifRegistration {
-            module,
-            function: "dev_only_double",
-            func: dev_answer,
-            ..*linked
-        }));
-        assert!(CoreBifRegistry::upsert_dev_bif(row, "dev_only_crate", 1).is_some());
+        register_dev_row(module);
     }
 
     let load_mod = compile_erl_bytes(

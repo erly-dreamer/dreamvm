@@ -9245,6 +9245,10 @@ impl CoreVm {
                         let cs_dev = Arc::clone(&cs_arc);
                         Arc::new(move || cs_dev.is_dev_reload_enabled())
                     },
+                    allow_nif_upgrade_bypass: {
+                        let cs_dev = Arc::clone(&cs_arc);
+                        Arc::new(move || cs_dev.is_dev_reload_enabled())
+                    },
                 },
             )
             .map(Arc::from);

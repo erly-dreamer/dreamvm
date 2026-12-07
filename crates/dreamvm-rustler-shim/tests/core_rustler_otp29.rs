@@ -796,6 +796,7 @@ fn dual_v1_v2_rustler_macros_register_and_execute_directly_on_core_bif_env() {
             make_export_stub: Arc::new(|_, _, _| {}),
             local_node: Arc::new(|| "nonode@nohost".to_owned()),
             dev_reload_enabled: Arc::new(|| false),
+            allow_nif_upgrade_bypass: Arc::new(|| false),
         },
     )
     .expect("the Rustler runtime adapter is linked");

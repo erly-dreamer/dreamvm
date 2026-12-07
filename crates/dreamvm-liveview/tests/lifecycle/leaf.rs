@@ -35,7 +35,17 @@ impl Leaves {
         name: &str,
         files: &[(&str, &str)],
     ) -> Result<DevCrateReloadReport, DevReloadError> {
-        let dir = self.project.join("native").join(name);
+        self.load_from("native", name, files)
+    }
+
+    /// As [`Self::load`], with the crate under `parent` in the project.
+    pub fn load_from(
+        &self,
+        parent: &str,
+        name: &str,
+        files: &[(&str, &str)],
+    ) -> Result<DevCrateReloadReport, DevReloadError> {
+        let dir = self.project.join(parent).join(name);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let manifest = dir.join("Cargo.toml");
         // The builder adds this host's own runtime features.

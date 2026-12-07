@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use dreamvm::imports::beam_module;
 use dreamvm::messaging::ReplyTo;
 use dreamvm::prelude::*;
+use dreamvm_host_runtime::dev_reload::DevReloadRegistry;
 use serde_json::{Value, json};
 
 use super::host_contract::{boot, dead_render, pubsub_name, send_join};
@@ -68,6 +69,10 @@ async fn join(port: u16, pki: &ClusterPki) -> (WsClient, String, Value) {
 
 #[test]
 fn leaf_callbacks_and_reloads_keep_phoenix_diffs_correct() {
+    if !DevReloadRegistry::is_dlopen_available() {
+        eprintln!("skip: this build cannot load leaf crates");
+        return;
+    }
     let scratch = tempfile::tempdir().unwrap();
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
     let leaves = leaf::Leaves::new(&crates, scratch.path(), "parity");

@@ -568,22 +568,29 @@ pub(crate) fn render_expected_values<'a, E: 'a>(
 ///
 /// Reads `mise.toml` as TOML and takes `[tools].erlang`.
 pub(crate) fn read_pinned_otp_version(workspace_root: &Path) -> Result<String, String> {
+    read_pinned_tool_version(workspace_root, "erlang")
+}
+
+/// The version `mise.toml` pins for `tool`.
+pub(crate) fn read_pinned_tool_version(
+    workspace_root: &Path,
+    tool: &str,
+) -> Result<String, String> {
     let mise_path = workspace_root.join("mise.toml");
     let text = std::fs::read_to_string(&mise_path)
         .map_err(|e| format!("reading {}: {e}", mise_path.display()))?;
 
-    // Parse via toml crate: look for tools.erlang.
     let value: toml::Value =
         toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", mise_path.display()))?;
 
     value
         .get("tools")
-        .and_then(|t| t.get("erlang"))
+        .and_then(|t| t.get(tool))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| {
             format!(
-                "could not find [tools] erlang = \"...\" in {}",
+                "could not find [tools] {tool} = \"...\" in {}",
                 mise_path.display()
             )
         })
