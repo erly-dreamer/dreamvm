@@ -564,9 +564,12 @@ handle_cast(passivate_now, Count) ->
   its unsaved state and a blocking passivation request returns the error.
   A `passivate/1` callback that calls its own grain gets `{error, calling_self}`,
   as a `gen_server` calling itself would deadlock.
-- `drain(TargetNode)`: migrate active local grains smoothly to `TargetNode`
-  without dropping queued calls or casts. It returns `{error, timeout}` after 15
+- `drain(TargetNode)`: migrate active local grains to `TargetNode` with their
+  queued calls and casts. It returns `{error, timeout}` after 15
   seconds. The moves then go on, and no late answer reaches the caller's mailbox.
+  A grain that fails to move ends the drain with `{error, Reason}`; the grains
+  moved before it stay on `TargetNode`, so run the drain again for the rest. A
+  grain that moved but lost queued mail on the way also ends the drain.
 - `rewrite(GrainType)`: compact stored old-schema snapshots and journals to the
   current code schema in bounded batches in the calling process, returning
   `{ok, RewrittenKeys}` once every stored key has been visited. A grain stored
@@ -586,9 +589,12 @@ handle_cast(passivate_now, Count) ->
 
 With `partition => consistency` or `{consistency, TtlMs}`, a `lease_ttl` option
 sets the lease and wins over `TtlMs`. A lease shorter than 30 ms lasts 30 ms.
-A node starts a renewal every third of its shortest lease, at most 500 ms apart,
-and a renewal ends once a majority has answered. A majority that answers
-after the lease it would renew has run out renews nothing.
+A node renews its lease in rounds, one at a time. The next round is due a third
+of the shortest lease after the last one started, or 500 ms if that is sooner,
+but it waits until the running round has a majority or has failed. With slow
+peers, rounds are therefore further apart, and a very short lease can run out
+between two of them. A majority that answers after the lease it would renew has
+run out renews nothing.
 
 **Avoiding lost updates during reentrant BEAM calls:** under
 `reentrancy => none`, only one turn runs at a time, so returning
@@ -723,21 +729,59 @@ async fn wire_cluster_member(
 }
 ```
 
-To move a live resident grain to another node before maintenance without
-dropping concurrent calls or casts, call `grain_ref.migrate_to(&target_node).await?`
+To move a live resident grain to another node before maintenance, along with its
+waiting calls and casts, call `grain_ref.migrate_to(&target_node).await?`
 from Rust or `:dreamvm_grain.drain(target_node)` from BEAM. Recent request
 deduplication history travels with the grain so post-move retries remain
-idempotent. A Rust grain's move completes only after the grain has restored
-its state and finished `on_activate` on the target node, and that wait counts
-toward the five-second limit on the target's confirmation: keep `on_activate`
-short on grains you migrate, or the move fails. A BEAM grain must also pause
-for the move within five seconds; if it does not, the move fails, its
-waiting calls get the error, and the next call reactivates it from storage.
-A BEAM grain with `durability => none` loses its in-memory state when that
-happens, and also when the target node refuses it (for example, because the
-grain type is not registered there). Give a grain durability if it must
-survive a failed move. A BEAM grain whose state cannot be prepared for the
-move keeps running on its node, and the move fails with the reason. See
+idempotent.
+
+The grain runs the mail that reached it on its old node first, in order, and
+then the mail of callers on its new node. If the grain stops on its new node
+before it has all of that mail, its next activation there gets the rest in the
+same order.
+
+While a grain moves, each node has up to two queues for it: the grain's own, and
+one for requests that arrive while the grain is closed to callers. Each holds at
+most `max_queued_requests` requests. A request that finds its queue full fails
+with `GrainError::ActivationQueueFull` (`{error, activation_queue_full}`). Once
+the grain opens, it takes the requests of the second queue even if its own is
+full. Mail from the old node waits up to 30 seconds for room in the grain's
+queue.
+
+A move completes only after the grain has restored its state and started on
+the target node, which for a Rust grain includes `on_activate`. A start that
+takes more than five seconds fails the move, so keep `on_activate` short on
+grains you migrate. What a failed move leaves behind:
+
+- **A grain that fails early in the move** resumes on its old node with its
+  state and its waiting mail, and its stored epoch is unchanged. A BEAM grain
+  does so in a new process, which runs `activate/2` with the state it had.
+- **A durable grain that fails late in the move** has its state stored. It
+  starts again from there, the waiting casts run first, and the calls that were
+  waiting get the error.
+- **A grain that does not pause for the move within five seconds**, because a
+  turn takes longer, fails the move. A Rust grain keeps running. A BEAM grain
+  stops: its pending work gets the error, and it starts again from storage on
+  the next call, so one with `durability => none` loses its state.
+- **If mail is lost after the grain moved**, or the target node does not
+  confirm that it has all of it, the move returns an error that names the node
+  the grain now runs on. Calls that were lost get the error too.
+- **If the target node stops answering** before it says whether it has the
+  grain, the grain may be running there. The old node then neither resumes it
+  nor sends its waiting casts again, so nothing runs twice, but a cast can be
+  lost. The waiting calls get the error.
+- **If the old node goes away** while the grain starts on the target node, the
+  target cancels the start. A durable grain starts again from its stored state
+  on its next call; one without durability loses its state.
+- **If the old node goes away** after the grain started on the target node, the
+  target opens the grain to its callers by itself: a durable grain if no later
+  activation has taken its stored epoch, and one without durability once
+  the old node has left the cluster.
+
+A passivation request that finds the grain moving gets the error of a failed
+move, unless a Rust grain resumes: it then runs the request.
+
+See
 [examples/11-distributed-cluster-and-grains](../../examples/11-distributed-cluster-and-grains/README.md)
 for a runnable 3-node cluster demonstrating quorum leases, live migration, and
 partition-branch reconciliation.

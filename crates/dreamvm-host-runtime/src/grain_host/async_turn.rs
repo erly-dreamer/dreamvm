@@ -93,7 +93,7 @@ impl<S> StateCell<S> {
 /// What every turn of one async activation shares.
 pub(super) struct AsyncActivation<G: GrainSpec + ?Sized> {
     pub(super) host: Arc<GrainHost>,
-    store: Arc<dyn GrainStorageAdapter>,
+    pub(super) store: Arc<dyn GrainStorageAdapter>,
     pub(super) key: GrainKey,
     typed_key: G::Key,
     pub(super) epoch: GrainEpoch,

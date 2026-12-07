@@ -5560,7 +5560,7 @@ async fn handoff_forwarded_calls_surface_destination_wake_error() {
         // frozen on n1 are guaranteed to enter the forwarded handoff prefix (`ordered_envelopes`)
         // and reach n2's destination installer, where `on_activate` fails immediately.
         mem_store.faults().inject(
-            Some(FaultOp::FenceBumpAndLoad),
+            Some(FaultOp::FenceAndSnapshot),
             Some(grain.key().clone()),
             1,
             FaultAction::Delay(Duration::from_millis(300)),

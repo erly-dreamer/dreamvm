@@ -186,14 +186,37 @@ impl GrainCacheHint {
     }
 }
 
+/// Names one live handoff across the cluster: handoffs from two nodes, or from two
+/// incarnations of one node, never share an ID.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HandoffId {
+    /// Node the grain is leaving.
+    pub source: NodeName,
+    /// Incarnation of `source`.
+    pub creation: u32,
+    /// Number of the handoff within that incarnation.
+    pub seq: u64,
+}
+
+impl std::fmt::Display for HandoffId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}/{}", self.source, self.creation, self.seq)
+    }
+}
+
 /// Streaming live-handoff and state-teleportation wire frames; each state chunk carries at
 /// most [`MAX_TELEPORT_CHUNK_BYTES`] of state data.
+///
+/// A source sends `BeginHandoff`, the state chunks and the envelopes that were waiting when
+/// the grain froze, then `HandoffFlushed`, on which the target installs the grain. The
+/// envelopes that reached the source later follow as further `ForwardedEnvelope` frames, the
+/// tail. `TailComplete` ends them and opens the grain to the target's own callers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandoffFrame {
     /// Opens a live handoff stream from `from_epoch` to `new_epoch`.
     BeginHandoff {
-        /// Unique handoff stream identifier.
-        handoff_id: u64,
+        /// Handoff stream identifier.
+        handoff_id: HandoffId,
         /// Migrating grain identity.
         key: GrainKey,
         /// Source incarnation epoch being retired.
@@ -214,31 +237,45 @@ pub enum HandoffFrame {
     /// One slice of serialized grain state, at most [`MAX_TELEPORT_CHUNK_BYTES`] long.
     StateChunk {
         /// Handoff stream identifier.
-        handoff_id: u64,
+        handoff_id: HandoffId,
         /// Zero-based sequential chunk index (`0..total_chunks`).
         chunk_idx: u32,
         /// Chunk payload (`len() <= MAX_TELEPORT_CHUNK_BYTES`).
         data: Vec<u8>,
     },
-    /// One FIFO envelope captured by the source `ForwardingBuffer` prior to `HandoffFlushed`.
+    /// One FIFO envelope the source held for the grain.
     ForwardedEnvelope {
         /// Handoff stream identifier.
-        handoff_id: u64,
-        /// Zero-based FIFO sequence number within the handoff stream.
+        handoff_id: HandoffId,
+        /// Zero-based FIFO sequence number within the handoff stream, counting on through
+        /// the tail.
         seq: u64,
         /// Serialized envelope payload bytes.
         envelope_bytes: Vec<u8>,
     },
-    /// Barrier completion frame opening `HandoffTargetBuffer` on the destination node.
+    /// Installs the grain on the target and delivers the envelopes sent so far.
     HandoffFlushed {
         /// Handoff stream identifier.
-        handoff_id: u64,
+        handoff_id: HandoffId,
         /// Migrated grain identity.
         key: GrainKey,
-        /// Target incarnation epoch now open for direct traffic.
+        /// Target incarnation epoch.
         new_epoch: GrainEpoch,
         /// Total `ForwardedEnvelope` frames sent prior to this barrier.
         forwarded_count: u64,
+    },
+    /// Ends the tail of an installed handoff: the target opens the grain to its own callers.
+    TailComplete {
+        /// Handoff stream identifier.
+        handoff_id: HandoffId,
+        /// Total `ForwardedEnvelope` frames sent, the tail included.
+        forwarded_count: u64,
+    },
+    /// Cancels a handoff the target has not installed. The answer tells the source whether
+    /// the grain is installed, so it also serves as a query after a lost reply.
+    AbortHandoff {
+        /// Handoff stream identifier.
+        handoff_id: HandoffId,
     },
 }
 
@@ -263,7 +300,7 @@ pub enum GrainWireMessage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReassembledTeleportState {
     /// Handoff stream identifier.
-    pub handoff_id: u64,
+    pub handoff_id: HandoffId,
     /// Grain identity.
     pub key: GrainKey,
     /// Retired source epoch.
@@ -283,7 +320,7 @@ pub struct ReassembledTeleportState {
 /// Incremental destination-side reassembler for [`HandoffFrame::StateChunk`] frames.
 #[derive(Debug)]
 pub struct TeleportReassembler {
-    handoff_id: u64,
+    handoff_id: HandoffId,
     key: GrainKey,
     from_epoch: GrainEpoch,
     new_epoch: GrainEpoch,
@@ -333,7 +370,7 @@ impl TeleportReassembler {
             ));
         }
         Ok(Self {
-            handoff_id: *handoff_id,
+            handoff_id: handoff_id.clone(),
             key: key.clone(),
             from_epoch: *from_epoch,
             new_epoch: *new_epoch,
@@ -362,11 +399,11 @@ impl TeleportReassembler {
     /// out of bounds, or total bytes exceed `total_state_bytes`.
     pub fn push_chunk(
         &mut self,
-        handoff_id: u64,
+        handoff_id: &HandoffId,
         chunk_idx: u32,
         data: Vec<u8>,
     ) -> Result<bool, GrainError> {
-        if handoff_id != self.handoff_id {
+        if *handoff_id != self.handoff_id {
             return Err(GrainError::HandoffFailed(format!(
                 "mismatched handoff_id: expected {}, got {handoff_id}",
                 self.handoff_id
@@ -512,6 +549,29 @@ fn decode_stores_term(t: &Term) -> Result<Vec<(Atom, u128)>, GrainError> {
             _ => Err(malformed()),
         })
         .collect()
+}
+
+/// `{SourceNode, Creation, Seq}`.
+fn encode_handoff_id_term(id: &HandoffId) -> Result<Term, GrainError> {
+    Ok(Term::Tuple(vec![
+        encode_node_term(&id.source)?,
+        u64_term(u64::from(id.creation)),
+        u64_term(id.seq),
+    ]))
+}
+
+fn decode_handoff_id_term(t: &Term) -> Result<HandoffId, GrainError> {
+    let Term::Tuple(parts) = t else {
+        return Err(GrainError::HandoffFailed("malformed handoff ID".into()));
+    };
+    let [source, creation, seq] = parts.as_slice() else {
+        return Err(GrainError::HandoffFailed("malformed handoff ID".into()));
+    };
+    Ok(HandoffId {
+        source: decode_node_term(source)?,
+        creation: decode_narrow_term(creation, "handoff creation")?,
+        seq: decode_u64_term(seq)?,
+    })
 }
 
 /// Decode a peer's pid word, refusing one that does not carry the pid tag.
@@ -669,7 +729,7 @@ impl GrainWireMessage {
                 };
                 Term::Tuple(vec![
                     atom_term("grain_begin_handoff")?,
-                    u64_term(handoff_id),
+                    encode_handoff_id_term(&handoff_id)?,
                     encode_key_term(&key),
                     u64_term(from_epoch.as_u64()),
                     u64_term(new_epoch.as_u64()),
@@ -686,7 +746,7 @@ impl GrainWireMessage {
                 data,
             }) => Term::Tuple(vec![
                 atom_term("grain_state_chunk")?,
-                u64_term(handoff_id),
+                encode_handoff_id_term(&handoff_id)?,
                 u64_term(u64::from(chunk_idx)),
                 Term::Binary(data),
             ]),
@@ -696,7 +756,7 @@ impl GrainWireMessage {
                 envelope_bytes,
             }) => Term::Tuple(vec![
                 atom_term("grain_forwarded_env")?,
-                u64_term(handoff_id),
+                encode_handoff_id_term(&handoff_id)?,
                 u64_term(seq),
                 Term::Binary(envelope_bytes),
             ]),
@@ -707,10 +767,22 @@ impl GrainWireMessage {
                 forwarded_count,
             }) => Term::Tuple(vec![
                 atom_term("grain_handoff_flushed")?,
-                u64_term(handoff_id),
+                encode_handoff_id_term(&handoff_id)?,
                 encode_key_term(&key),
                 u64_term(new_epoch.as_u64()),
                 u64_term(forwarded_count),
+            ]),
+            Self::Handoff(HandoffFrame::TailComplete {
+                handoff_id,
+                forwarded_count,
+            }) => Term::Tuple(vec![
+                atom_term("grain_handoff_tail_complete")?,
+                encode_handoff_id_term(&handoff_id)?,
+                u64_term(forwarded_count),
+            ]),
+            Self::Handoff(HandoffFrame::AbortHandoff { handoff_id }) => Term::Tuple(vec![
+                atom_term("grain_handoff_abort")?,
+                encode_handoff_id_term(&handoff_id)?,
             ]),
         };
         Ok(encode_with_prefix(&term))
@@ -835,7 +907,7 @@ impl GrainWireMessage {
                 let schema = decode_narrow_term::<u32>(&elems[5], "schema")?;
                 let new_epoch = GrainEpoch(decode_u64_term(&elems[4])?);
                 let from_epoch = GrainEpoch(decode_u64_term(&elems[3])?);
-                let handoff_id = decode_u64_term(&elems[1])?;
+                let handoff_id = decode_handoff_id_term(&elems[1])?;
                 elems.truncate(3);
                 let key = decode_key_term(pop_elem(&mut elems)?)?;
                 Ok(Self::Handoff(HandoffFrame::BeginHandoff {
@@ -854,7 +926,7 @@ impl GrainWireMessage {
                 let data = into_binary(pop_elem(&mut elems)?)
                     .map_err(|_| GrainError::HandoffFailed("expected binary chunk data".into()))?;
                 let chunk_idx = decode_narrow_term::<u32>(&elems[2], "chunk_idx")?;
-                let handoff_id = decode_u64_term(&elems[1])?;
+                let handoff_id = decode_handoff_id_term(&elems[1])?;
                 Ok(Self::Handoff(HandoffFrame::StateChunk {
                     handoff_id,
                     chunk_idx,
@@ -866,7 +938,7 @@ impl GrainWireMessage {
                     GrainError::HandoffFailed("expected binary forwarded envelope".into())
                 })?;
                 let seq = decode_u64_term(&elems[2])?;
-                let handoff_id = decode_u64_term(&elems[1])?;
+                let handoff_id = decode_handoff_id_term(&elems[1])?;
                 Ok(Self::Handoff(HandoffFrame::ForwardedEnvelope {
                     handoff_id,
                     seq,
@@ -876,7 +948,7 @@ impl GrainWireMessage {
             "grain_handoff_flushed" if elems.len() == 5 => {
                 let forwarded_count = decode_u64_term(&elems[4])?;
                 let new_epoch = GrainEpoch(decode_u64_term(&elems[3])?);
-                let handoff_id = decode_u64_term(&elems[1])?;
+                let handoff_id = decode_handoff_id_term(&elems[1])?;
                 elems.truncate(3);
                 let key = decode_key_term(pop_elem(&mut elems)?)?;
                 Ok(Self::Handoff(HandoffFrame::HandoffFlushed {
@@ -884,6 +956,17 @@ impl GrainWireMessage {
                     key,
                     new_epoch,
                     forwarded_count,
+                }))
+            }
+            "grain_handoff_tail_complete" if elems.len() == 3 => {
+                Ok(Self::Handoff(HandoffFrame::TailComplete {
+                    handoff_id: decode_handoff_id_term(&elems[1])?,
+                    forwarded_count: decode_u64_term(&elems[2])?,
+                }))
+            }
+            "grain_handoff_abort" if elems.len() == 2 => {
+                Ok(Self::Handoff(HandoffFrame::AbortHandoff {
+                    handoff_id: decode_handoff_id_term(&elems[1])?,
                 }))
             }
             other => Err(GrainError::HandoffFailed(format!(
@@ -897,9 +980,17 @@ impl GrainWireMessage {
 mod tests {
     use super::*;
 
+    fn handoff_id() -> HandoffId {
+        HandoffId {
+            source: NodeName::parse("a@host").unwrap(),
+            creation: 1,
+            seq: 1,
+        }
+    }
+
     fn begin(total_state_bytes: u32, total_chunks: u32) -> HandoffFrame {
         HandoffFrame::BeginHandoff {
-            handoff_id: 1,
+            handoff_id: handoff_id(),
             key: GrainKey::from_static("room", "r"),
             from_epoch: GrainEpoch(1),
             new_epoch: GrainEpoch(2),
@@ -915,9 +1006,9 @@ mod tests {
     #[test]
     fn a_refused_chunk_counts_no_bytes() {
         let mut reasm = TeleportReassembler::begin(&begin(10, 2)).unwrap();
-        assert!(reasm.push_chunk(1, 0, vec![0; 11]).is_err());
-        assert_eq!(reasm.push_chunk(1, 0, vec![1; 5]), Ok(false));
-        assert_eq!(reasm.push_chunk(1, 1, vec![2; 5]), Ok(true));
+        assert!(reasm.push_chunk(&handoff_id(), 0, vec![0; 11]).is_err());
+        assert_eq!(reasm.push_chunk(&handoff_id(), 0, vec![1; 5]), Ok(false));
+        assert_eq!(reasm.push_chunk(&handoff_id(), 1, vec![2; 5]), Ok(true));
         assert_eq!(reasm.finish_state().unwrap().state_bytes.len(), 10);
     }
 
@@ -929,7 +1020,7 @@ mod tests {
     fn a_short_stream_is_refused_before_reserving_its_declared_size() {
         const CAPPED: &str = "DREAMVM_CAPPED_RESERVATION_PROBE";
         let mut reasm = TeleportReassembler::begin(&begin(u32::MAX, 1)).unwrap();
-        assert_eq!(reasm.push_chunk(1, 0, vec![7]), Ok(true));
+        assert_eq!(reasm.push_chunk(&handoff_id(), 0, vec![7]), Ok(true));
         assert!(matches!(
             reasm.finish_state(),
             Err(GrainError::CorruptSnapshot(_))
@@ -1000,6 +1091,27 @@ mod tests {
         );
     }
 
+    /// The frames that end a handoff cross the wire unchanged.
+    #[test]
+    fn closing_handoff_frames_round_trip() {
+        for frame in [
+            HandoffFrame::TailComplete {
+                handoff_id: handoff_id(),
+                forwarded_count: 3,
+            },
+            HandoffFrame::AbortHandoff {
+                handoff_id: HandoffId {
+                    seq: u64::MAX,
+                    ..handoff_id()
+                },
+            },
+        ] {
+            let message = GrainWireMessage::Handoff(frame);
+            let wire = message.clone().encode_etf().unwrap();
+            assert_eq!(GrainWireMessage::decode_etf(&wire).unwrap(), message);
+        }
+    }
+
     /// A peer's pid word must carry the pid tag.
     #[test]
     fn a_moved_hint_without_a_pid_is_refused() {
@@ -1026,7 +1138,7 @@ mod tests {
         let frame = |total_state_bytes: u64| {
             encode_with_prefix(&Term::Tuple(vec![
                 atom_term("grain_begin_handoff").unwrap(),
-                u64_term(1),
+                encode_handoff_id_term(&handoff_id()).unwrap(),
                 encode_key_term(&GrainKey::from_static("room", "r")),
                 u64_term(1),
                 u64_term(2),

@@ -2544,10 +2544,7 @@ handle_call(N, _From, S) -> {reply, S + N, S + N}.
         let host2 = vm2.node().grain_host();
         let ring = host1.cluster_coordinator().unwrap().current_ring();
 
-        // The refused Rust grain resumes on n1 with its state; an Erlang one starts again.
-        for (grain_type, after_refusal) in
-            [(VolatileTally::GRAIN_TYPE, 6), ("volatile_beam_tally", 1)]
-        {
+        for grain_type in [VolatileTally::GRAIN_TYPE, "volatile_beam_tally"] {
             let id = (0..600)
                 .map(|i| format!("volatile-{i}"))
                 .find(|id| {
@@ -2584,7 +2581,8 @@ handle_call(N, _From, S) -> {reply, S + N, S + N}.
             assert_eq!(host2.directory().lookup(&key), None);
             assert_eq!(store.current_epoch(&key), fence);
 
-            assert_eq!(add(1).await, Ok(after_refusal), "{grain_type}");
+            // The refused grain resumed on n1 with its state.
+            assert_eq!(add(1).await, Ok(6), "{grain_type}");
 
             // Nor does it start where a later activation is known.
             let later = GrainResidence {
@@ -2608,16 +2606,11 @@ handle_call(N, _From, S) -> {reply, S + N, S + N}.
             assert_eq!(host2.directory().lookup(&key), Some(later));
             host2.directory().invalidate(&key);
 
-            let total = if grain_type == VolatileTally::GRAIN_TYPE {
-                after_refusal + 1
-            } else {
-                1
-            };
-            assert_eq!(add(1).await, Ok(total), "{grain_type}");
+            assert_eq!(add(1).await, Ok(7), "{grain_type}");
             let moved = host1.migrate_grain_to(&key, &n2).await.expect("move");
             assert_eq!(moved.node, n2);
             assert_eq!(store.current_epoch(&key), moved.epoch.as_u64());
-            assert_eq!(add(1).await, Ok(total + 1), "{grain_type}");
+            assert_eq!(add(1).await, Ok(8), "{grain_type}");
         }
 
         assert_eq!(vm1.stop().await.unwrap(), ShutdownOutcome::Drained);

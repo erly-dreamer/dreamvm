@@ -58,6 +58,8 @@ use sha2::{Digest as _, Sha256};
 use crate::grain_host::kernel::should_auto_compact_journal;
 #[cfg(feature = "tokio")]
 use crate::grain_host::mailbox::StartingCasts;
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+use crate::grain_host::slot_table::MoveQueue;
 use crate::grain_host::slot_table::{
     CachePadded, ResidentHandle, RewriteSlotGuard, SLOT_SHARDS, SlotActivationClaim, SlotProbe,
     SlotWaiter,
@@ -662,6 +664,8 @@ struct BeamActorCell {
     /// Forced passivation requests that found a turn running. They are answered once a
     /// passivation finishes or the activation stops.
     pending_force_passivate: Vec<ReplyResponder>,
+    /// How much admitted mail waits with a live handoff. It still counts as queued here.
+    handoff_mail: usize,
     /// Where a live handoff of this activation's grain stands.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     handoff: HandoffStage,
@@ -723,23 +727,40 @@ pub(crate) struct BeamGrainActor {
     turns_completed: AtomicU64,
     last_active_mono_ms: AtomicU64,
     /// [`BeamGrainType::runs_as`] of the type this activation started from.
-    runs_as: u64,
+    pub(crate) runs_as: u64,
     /// Set while a passivation request of the idle sweep waits for this activation.
     sweeping: AtomicBool,
     /// Counts this wake until the activation is ready or stops.
     boot_permit: Mutex<Option<OwnedActivationPermit>>,
+    /// Tells the handoff that moved this grain here whether it started.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    booted: Mutex<Option<BootSignal>>,
 }
+
+/// Reports whether a grain that moved here got ready to take mail.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+type BootSignal = tokio::sync::oneshot::Sender<Result<(), GrainError>>;
 
 impl BeamGrainActor {
     /// Whether `cell` holds as many queued requests as this grain may have.
     fn is_full(&self, cell: &BeamActorCell) -> bool {
-        cell.envelopes.len() + cell.forwarding.buffered_len()
+        cell.envelopes.len() + cell.forwarding.buffered_len() + cell.handoff_mail
             >= self.options.max_queued_requests.max(1)
     }
 
-    fn release_boot_permit(&self) {
+    /// Release what this activation holds while it starts, now that it is ready or stopped.
+    fn end_boot(&self, outcome: &Result<(), GrainError>) {
         let permit = lock(&self.boot_permit).take();
         drop(permit);
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        {
+            let booted = lock(&self.booted).take();
+            if let Some(booted) = booted {
+                let _ = booted.send(outcome.clone());
+            }
+        }
+        #[cfg(not(all(feature = "cluster", feature = "tokio")))]
+        let _ = outcome;
     }
 
     /// Whether this activation still owns its grain, rather than having stopped or passed
@@ -751,6 +772,12 @@ impl BeamGrainActor {
         }
         let cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.stopped_with.is_none() && cell.forwarding.stub_reply().is_none()
+    }
+
+    /// Whether a handoff has asked the activation to freeze.
+    #[cfg(all(test, feature = "cluster", feature = "tokio"))]
+    pub(crate) fn is_freezing(&self) -> bool {
+        lock(&self.cell).handoff == HandoffStage::InFlight
     }
 
     /// Whether a live handoff of this activation's grain is in flight: the activation keeps
@@ -767,17 +794,6 @@ impl BeamGrainActor {
         {
             false
         }
-    }
-
-    /// Whether this activation runs turns itself right now: it owns its grain and is not
-    /// frozen for a passivation that may hand its mail on.
-    #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn runs_turns_now(&self) -> bool {
-        if self.zombie_killed.load(Ordering::Acquire) {
-            return false;
-        }
-        let cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        cell.stopped_with.is_none() && cell.forwarding.is_active()
     }
 }
 
@@ -816,6 +832,8 @@ struct BeamBoot {
     /// The branch to run on in a minority partition.
     branch: Option<BranchId>,
     permit: Option<OwnedActivationPermit>,
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    booted: Option<BootSignal>,
 }
 
 impl BeamBoot {
@@ -826,6 +844,8 @@ impl BeamBoot {
             merging: Vec::new(),
             branch: None,
             permit: None,
+            #[cfg(all(feature = "cluster", feature = "tokio"))]
+            booted: None,
         }
     }
 }
@@ -1188,7 +1208,7 @@ impl BeamGrainState {
     }
 
     fn unregister_actor(&self, host: &GrainHost, actor: &BeamGrainActor) {
-        actor.release_boot_permit();
+        actor.end_boot(&Err(GrainError::GrainNotFound));
         let _ = self.remove_actor_pid(actor.pid);
         self.actors_by_token
             .lock()
@@ -2087,6 +2107,8 @@ fn prepare_beam_actor<'a>(
         merging,
         branch,
         permit,
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        booted,
     } = boot;
     let Some((_, actor_pid, _)) = pid.reserved else {
         return Err(GrainError::GrainNotFound);
@@ -2144,6 +2166,7 @@ fn prepare_beam_actor<'a>(
             handoff: HandoffStage::None,
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             handoff_tokens: HashMap::new(),
+            handoff_mail: 0,
         }),
         cursor: Arc::new(Mutex::new(cursor)),
         dedup_ring: Mutex::new(dedup_ring),
@@ -2158,6 +2181,8 @@ fn prepare_beam_actor<'a>(
         runs_as: beam_type.runs_as,
         sweeping: AtomicBool::new(false),
         boot_permit: Mutex::new(permit),
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        booted: Mutex::new(booted),
     });
 
     let _ = ensure_grain_host_loaded_for_atoms(atoms);
@@ -2173,11 +2198,6 @@ fn prepare_beam_actor<'a>(
 }
 
 impl PendingBeamActor<'_> {
-    #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn actor(&self) -> &Arc<BeamGrainActor> {
-        &self.actor
-    }
-
     /// Start the activation's process.
     fn start(mut self, atoms: &AtomTable) -> Arc<BeamGrainActor> {
         let actor = Arc::clone(&self.actor);
@@ -2523,11 +2543,11 @@ impl GrainHost {
             beam_type,
             pid,
             BeamBoot {
-                epoch,
                 loaded,
                 merging,
                 branch,
                 permit: Some(permit),
+                ..BeamBoot::at(epoch)
             },
         )?;
         let (node_slot, creation) = self.local_slot_and_creation();
@@ -2566,7 +2586,7 @@ impl GrainHost {
     /// Give `mail`, left by an activation of `key` that stopped, to its `successor` ahead of
     /// any other mail. Without one, it goes to whichever activation runs next. When that
     /// fails to start, the mail gets its error.
-    fn hand_on_beam(
+    pub(crate) fn hand_on_beam(
         self: &Arc<Self>,
         key: &GrainKey,
         successor: Option<SlotActivationClaim>,
@@ -2949,13 +2969,17 @@ impl GrainHost {
                 request_id,
                 payload,
                 reply,
-            } => BeamInboundKind::Call {
-                chain_id,
-                request_id,
-                from_pid: None,
-                payload_etf: payload,
-                caller: Some(PendingCaller::Host(reply)),
-            },
+            } => {
+                #[cfg(feature = "tokio")]
+                reply.note_ran_in(None, || self.beam_main_copy(actor));
+                BeamInboundKind::Call {
+                    chain_id,
+                    request_id,
+                    from_pid: None,
+                    payload_etf: payload,
+                    caller: Some(PendingCaller::Host(reply)),
+                }
+            }
             GrainEnvelope::Cast { chain_id, payload } => BeamInboundKind::Cast {
                 chain_id: chain_id.unwrap_or_else(|| {
                     ChainId(mint_128_token(
@@ -3040,16 +3064,23 @@ impl GrainHost {
         }
     }
 
-    /// Detach `actor` at the end of a live handoff and return the mail held during the
-    /// handoff in arrival order. When `enter_migrating_out` is `true`, the slot transitions
-    /// atomically to `MigratingOut` so late arrivals buffer strictly behind the drained tail.
+    /// End the live handoff of `actor`'s grain: the activation stops. Returns the mail that
+    /// reached it during the handoff, in arrival order, and who waits for it to passivate.
+    /// After a move, the slot holds later mail in `moved`, behind the returned mail;
+    /// otherwise it is freed, unless a successor has claimed it.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn finish_beam_handoff_and_drain_held(
+    pub(crate) fn finish_beam_handoff(
         &self,
         actor: &BeamGrainActor,
-        enter_migrating_out: bool,
-    ) -> Vec<GrainEnvelope> {
-        let (held, waiting_passivations) = {
+        moved: Option<MoveQueue>,
+    ) -> (Vec<GrainEnvelope>, Vec<ReplyResponder>) {
+        // First, so that no caller finds the slot free once the activation refuses mail.
+        let replaced = moved.and_then(|queue| {
+            self.slots.start_moving_out(&actor.key, queue, |resident| {
+                matches!(resident, ResidentHandle::Beam(cur) if cur.init_token == actor.init_token)
+            })
+        });
+        let ended = {
             let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
             cell.handoff = HandoffStage::Ended;
             cell.stopped_with.get_or_insert(GrainError::GrainNotFound);
@@ -3058,151 +3089,93 @@ impl GrainHost {
                 cell.take_all_passivation_waiters(),
             )
         };
-        if enter_migrating_out {
-            let _ = self.beam.remove_actor_pid(actor.pid);
-            self.beam
-                .actors_by_token
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&actor.init_token);
-            let _ = self.slots.enter_migrating_out(&actor.key);
-        } else {
-            self.beam.unregister_actor(self, actor);
-        }
-        // The grain no longer runs here.
-        resolve_all(waiting_passivations, &Ok(()));
-        held
+        self.beam.unregister_actor(self, actor);
+        drop(replaced);
+        ended
     }
 
-    /// End the live handoff of `actor`'s grain after a failed move: the activation stops
-    /// and leaves the resident map, and the mail that reached it during the handoff is
-    /// dispatched again, in arrival order, to a new activation here.
+    /// [`Self::finish_beam_handoff`] of a grain that did not move: the mail that reached the
+    /// activation goes, in arrival order, to a new one.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     pub(crate) fn end_beam_handoff(self: &Arc<Self>, actor: &BeamGrainActor) {
-        let held = self.finish_beam_handoff_and_drain_held(actor, false);
-        self.dispatch_beam_mail_again(&actor.key, held);
+        let (held, passivations) = self.finish_beam_handoff(actor, None);
+        let moving = GrainError::HandoffFailed("the grain was moving".into());
+        resolve_all(passivations, &Err(moving));
+        self.dispatch_mail_again(&actor.key, held);
     }
 
-    /// Dispatch `mail`, which reached an activation of `key` that no longer serves it, as
-    /// new calls, casts, merges, and reminder deliveries of `key`. One task dispatches it in order,
-    /// each call or cast answered before the next envelope goes.
+    /// Whether `actor` may queue another request.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    fn dispatch_beam_mail_again(self: &Arc<Self>, key: &GrainKey, mail: Vec<GrainEnvelope>) {
-        if mail.is_empty() {
-            return;
-        }
-        let Some(rt) = self.tokio_handle_opt() else {
-            for env in mail {
-                abort_envelope(env, &GrainError::GrainNotFound);
-            }
-            return;
+    pub(crate) fn beam_actor_has_room(actor: &BeamGrainActor) -> bool {
+        !actor.is_full(&lock(&actor.cell))
+    }
+
+    /// Queue `env` on `actor`, whose grain has accepted it before. Never waits, and hands
+    /// `env` back if the activation stopped or its process exited.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn admit_to_beam_actor(
+        &self,
+        actor: &BeamGrainActor,
+        env: GrainEnvelope,
+    ) -> Result<(), GrainEnvelope> {
+        let Some((atoms, dir, _, _)) = self.beam.vm_handles() else {
+            return Err(env);
         };
-        let host = Arc::clone(self);
-        let key = key.clone();
-        rt.spawn(async move {
-            for env in mail {
-                match env {
-                    GrainEnvelope::Call {
-                        chain_id,
-                        request_id,
-                        payload,
-                        reply,
-                    } => reply.resolve(
-                        host.dispatch_polyglot_async_call(
-                            &key,
-                            Some(chain_id),
-                            request_id,
-                            payload,
-                        )
-                        .await,
-                    ),
-                    GrainEnvelope::Cast { chain_id, payload } => {
-                        // Await remote or local cast delivery so subsequent calls stay in FIFO order.
-                        let _ = host
-                            .dispatch_polyglot_cast_await(&key, chain_id, payload)
-                            .await;
-                    }
-                    // The next envelope waits for the merge, as for a call.
-                    GrainEnvelope::MergeBranches { done, activate, .. } => {
-                        done.resolve(host.route_merge_again(&key, activate).await);
-                    }
-                    other => abort_envelope(other, &GrainError::GrainNotFound),
-                }
-            }
-        });
+        let mut cell = lock(&actor.cell);
+        if cell.stopped_with.is_some() || cell.forwarding.stub_reply().is_some() {
+            return Err(env);
+        }
+        let Err(admitted) = cell.forwarding.route_incoming(env) else {
+            return Ok(());
+        };
+        let (chain_id, env_id) = self.insert_beam_envelope(actor, &mut cell, admitted);
+        if !cell.ready {
+            cell.pre_ready_env_ids.push((chain_id, env_id));
+            return Ok(());
+        }
+        signal_admitted(&atoms, &dir, actor.pid, &cell, chain_id, env_id);
+        if dir.is_alive(actor.pid) {
+            return Ok(());
+        }
+        let withdrawn = cell.envelopes.remove(&env_id);
+        drop(cell);
+        withdrawn.map_or(Ok(()), |inbound| {
+            Err(convert_beam_env_to_grain_env(self, inbound))
+        })
     }
 
-    /// Prepare the BEAM actor for a grain teleported here. The caller queues the transferred
-    /// envelopes on it, then starts it with [`Self::publish_teleported_beam_grain`].
+    /// Start a grain that moved here at `epoch` from `loaded`, as `beam_type`. Its slot does
+    /// not name it yet; `booted` gets the outcome of the start.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_teleported_beam_grain(
+    pub(crate) fn start_moved_beam_grain(
         self: &Arc<Self>,
         key: GrainKey,
-        new_epoch: GrainEpoch,
-        schema: u32,
-        payload_kind: SnapshotPayloadKind,
-        state_bytes: Vec<u8>,
-        dedup_entries: Vec<DedupEntry>,
-        last_turn_seq: u64,
-    ) -> Result<PendingBeamActor<'_>, GrainError> {
-        let beam_type = self
-            .beam
-            .get_type(&key.grain_type)
-            .ok_or(GrainError::GrainNotFound)?;
+        beam_type: &BeamGrainType,
+        epoch: GrainEpoch,
+        loaded: LoadedGrainRecord,
+        booted: BootSignal,
+    ) -> Result<Arc<BeamGrainActor>, GrainError> {
         let (atoms, dir, _, _) = self
             .beam
             .vm_handles()
             .ok_or_else(|| GrainError::HandoffFailed("BEAM VM handles unavailable".into()))?;
-        let snap = SnapshotRecord {
-            epoch: new_epoch.as_u64(),
-            last_turn_seq,
-            schema,
-            payload_kind,
-            bytes: state_bytes,
-            dedup_entries,
-        };
-        let loaded = LoadedGrainRecord {
-            epoch: new_epoch.as_u64(),
-            snapshot: Some(snap),
-            journal: Vec::new(),
-            reminders: Vec::new(),
-        };
-        prepare_beam_actor(
+        let reminders = loaded.reminders.clone();
+        let pending = prepare_beam_actor(
             self,
             &atoms,
-            key,
-            &beam_type,
+            key.clone(),
+            beam_type,
             ReservedPid::new(&dir)?,
             BeamBoot {
                 loaded: Some(loaded),
-                ..BeamBoot::at(new_epoch)
+                booted: Some(booted),
+                ..BeamBoot::at(epoch)
             },
-        )
-    }
-
-    /// Publish the teleported grain `pending` at `residence` and start its process. Refused,
-    /// it never starts, and the calls queued on it get [`GrainError::GrainNotFound`].
-    #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn publish_teleported_beam_grain(
-        &self,
-        pending: PendingBeamActor<'_>,
-        residence: GrainResidence,
-    ) -> Result<(), GrainError> {
-        let (atoms, ..) = self
-            .beam
-            .vm_handles()
-            .ok_or_else(|| GrainError::HandoffFailed("BEAM VM handles unavailable".into()))?;
-        let actor = &pending.actor;
-        self.publish_moved_in(
-            &self.beam.types,
-            |current| current.runs_as == actor.runs_as,
-            &actor.key,
-            residence,
-            ResidentHandle::Beam(Arc::clone(actor)),
         )?;
-        pending.start(&atoms);
-        Ok(())
+        for reminder in reminders {
+            self.schedule_reminder_local(key.clone(), epoch, reminder);
+        }
+        Ok(pending.start(&atoms))
     }
 }
 
@@ -3239,6 +3212,7 @@ fn settle_stopped_beam_actor(
     turn_err: &GrainError,
     queued_err: &GrainError,
 ) {
+    actor.end_boot(&Err(queued_err.clone()));
     host.beam.unregister_actor(host, actor);
 
     let (drained_frames, drained_envs, drained_forwarding, live_merge, passivations) = {
@@ -7785,7 +7759,7 @@ fn impl_actor_mark_ready<'call>(
     }
     cell.ready = true;
     drop(cell);
-    actor.release_boot_permit();
+    actor.end_boot(&Ok(()));
     env.ret_atom_str("ok")
 }
 
@@ -9719,7 +9693,7 @@ fn finish_beam_passivation_io(
         return "keep_running";
     }
 
-    let (pre_envs, resident_only, expires_at_ms, done) = {
+    let (mut pre_envs, resident_only, expires_at_ms, done) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         let mut pre: Vec<GrainEnvelope> = take_admitted_mail(&mut cell.envelopes, drained_ids)
             .map(|k| convert_beam_env_to_grain_env(host, k))
@@ -9756,10 +9730,11 @@ fn finish_beam_passivation_io(
     let successor = if pre_envs.is_empty() {
         None
     } else {
-        host.slots.succeed_resident(&actor.key, |_, h| match h {
-            ResidentHandle::Beam(cur) => cur.init_token == actor.init_token,
-            _ => false,
-        })
+        host.slots
+            .succeed_or_return(&actor.key, actor.epoch, &mut pre_envs, |h| match h {
+                ResidentHandle::Beam(cur) => cur.init_token == actor.init_token,
+                _ => false,
+            })
     };
     host.beam.unregister_actor(host, actor);
 
@@ -9923,6 +9898,7 @@ fn take_handoff_mail(
         .map(|k| convert_beam_env_to_grain_env(host, k))
         .collect();
     mail.extend(cell.forwarding.drain_stub_queue());
+    cell.handoff_mail = mail.len();
     mail
 }
 
@@ -10079,7 +10055,7 @@ mod retirement_tests {
     const PROBE: &str = r#"
 -module(retirement_probe).
 -export([activate/2, handle_call/3, run/0, passivate_mid_turn/2, register_again/0,
-         kill_worker/0, wide_pool/0, total/0, handle_cast/2]).
+         kill_worker/0, wide_pool/0, total/0, handle_cast/2, telemetry/0]).
 
 activate(_Id, fresh) -> {ok, 0};
 activate(_Id, {snapshot, S}) -> {ok, S}.
@@ -10100,6 +10076,11 @@ run() ->
     register(retirement_probe, #{durability => snapshot, max_queued_requests => 1}),
     {_, 0} = add(retirement_probe, 0),
     ok.
+
+telemetry() ->
+    #{hot_grains := [#{reductions := Reductions, execution_us := Us}]} = dreamvm_grain:info(),
+    true = is_integer(Us),
+    Reductions.
 
 passivate_mid_turn(Token, Done) ->
     Driver = self(),
@@ -10225,6 +10206,14 @@ kill_worker() ->
                 "answered once, after the activation stopped"
             );
         }
+    }
+
+    /// `info/0` says that reductions are not measured instead of making up a count.
+    #[test]
+    fn unmeasured_reductions_are_undefined() {
+        let mut vm = super::test_vm::boot_probe("retirement_probe", PROBE);
+        let reductions = eval(&mut vm, "telemetry", &[]);
+        assert!(matches!(&reductions, Term::Atom(a) if a.as_str() == "undefined"));
     }
 
     /// Casts sent at once to a grain with room for one leave one in its queue, and every

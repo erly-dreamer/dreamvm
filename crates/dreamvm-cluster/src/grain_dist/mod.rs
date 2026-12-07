@@ -21,7 +21,7 @@ pub use cluster_arbiter::{
 };
 pub use protocol::{
     ClusterGrainResidence, GrainCacheHint, GrainProbeReq, GrainProbeResp, GrainWireMessage,
-    HandoffFrame, LeaseHeartbeatAck, LeaseHeartbeatReq, MAX_TELEPORT_CHUNK_BYTES,
+    HandoffFrame, HandoffId, LeaseHeartbeatAck, LeaseHeartbeatReq, MAX_TELEPORT_CHUNK_BYTES,
     ReassembledTeleportState, TeleportReassembler,
 };
 pub use ring::{

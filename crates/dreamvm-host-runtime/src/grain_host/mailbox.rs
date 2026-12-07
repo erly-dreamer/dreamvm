@@ -155,6 +155,12 @@ impl GrainMailbox {
         self.send(env).map(drop)
     }
 
+    /// Whether the activation may hold another request.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn has_room(&self) -> bool {
+        self.queued.load(Ordering::Acquire) < self.capacity
+    }
+
     /// Send mail an earlier activation of this grain accepted, even past the limit.
     pub(crate) fn send_accepted(&self, env: GrainEnvelope) -> Result<(), GrainEnvelope> {
         let slot = env.is_request().then(|| {

@@ -254,19 +254,33 @@ per-message replies.
   that runtime uses `call`)
 - `cast(&self, msg: G::Cast) -> Result<(), GrainError>`
 - `migrate_to(&self, target_node: &NodeName) -> Result<ClusterGrainResidence, GrainError>` (`async`, `feature = "cluster"`, and blocking sibling `migrate_to_blocking(&self, target_node: &NodeName, timeout: Duration)`):
-  preflights the target node before freezing the source or bumping the storage
-  epoch (so a rejected move leaves the durable source running and unfenced),
-  transfers state, `RequestDedupRing` entries, and active reminders to
-  `target_node` at a higher epoch in chunks carrying at most
-  `MAX_TELEPORT_CHUNK_BYTES` (64 KiB) of state data each (using compact
-  fast-lane binary snapshots for eligible pure-data BEAM heaps and portable ETF
-  otherwise), cancels source reminder timers, forwards concurrent arrivals in
-  strict FIFO order behind `HandoffFlushed`, and installs a `GrainMoved`
-  redirect hint on the source node.
+  preflights the target node before freezing the source (so a target that
+  refuses the grain leaves it running), then transfers state,
+  `RequestDedupRing` entries, and active reminders to `target_node` at a higher
+  epoch in chunks carrying at most `MAX_TELEPORT_CHUNK_BYTES` (64 KiB) of state
+  data each (using compact fast-lane binary snapshots for eligible pure-data
+  BEAM heaps and portable ETF otherwise). A durable grain's storage epoch moves
+  only once the target has the whole state. After the target confirms that the
+  grain started, the source cancels its reminder timers, forwards the mail that
+  arrived meanwhile, in order, and keeps a `GrainMoved` redirect hint. The target
+  holds its own callers' mail until the source's has arrived.
   Until the target installs the grain or the handoff fails, the source keeps
   ownership of the key: no second activation starts there, and calls and casts
   that reach it wait and then go, in arrival order, to wherever the grain runs.
-  The move runs to its outcome even if the returned future is dropped.
+  While a grain moves, each node has up to two queues for it, the grain's own and
+  one for requests that arrive while the grain is closed to callers. Each holds
+  at most `max_queued_requests` requests and refuses more with
+  `ActivationQueueFull`.
+  The target refuses a durable grain with `StoreMismatch` if its type there uses
+  another store. A grain that does not pause within five seconds fails the move.
+  If mail is lost after the grain started on the target, or the target does not
+  confirm that it has all of it, `migrate_to` returns `HandoffFailed` although
+  the grain now runs there.
+  The move runs to its outcome even if the returned future is dropped. If the
+  target stops answering before it says whether it has the grain, the source
+  does not resume it: waiting calls get the error, and waiting casts are not
+  sent again. The [durable grains guide](../../guides/durable-grains.md#multi-node-clusters-and-live-migration)
+  describes what other failed moves leave behind.
 
 ## Synchronous SDK (`SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`)
 
@@ -593,12 +607,12 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `MissingJournalUpcast { from_schema, target_schema }` | `upcast_entry` did not handle step `from_schema -> from_schema + 1` while migrating trailing journal records |
 | `MissingMergeHandler` | `PartitionPolicy::Availability` was registered without providing `MERGE` (`merge/3`) |
 | `CorruptSnapshot(String)` | Malformed ETF bytes, `CRC32C` mismatch, or invalid fast-lane snapshot bounds |
-| `ActivationQueueFull` | Too many grains of the type, or on the node, were waking at once, or the grain already held `max_queued_requests` requests; retry after a short delay. An Erlang or Elixir caller sees `{error, activation_queue_full}` |
+| `ActivationQueueFull` | Too many grains of the type, or on the node, were waking at once, or the grain already held `max_queued_requests` requests, also while it moves between nodes; retry after a short delay. An Erlang or Elixir caller sees `{error, activation_queue_full}` |
 | `GrainNotFound` | Grain type is unregistered or target resident exited before accepting the envelope |
 | `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
 | `HandoffFailed(String)` | The VM's process limit left no PID for a starting grain (`process limit reached`), a type registered again while one of its grains started, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, a BEAM grain activation or `merge/3` that failed for a reason with no variant of its own (the message includes the reason), or a BEAM grain process that exited, for example killed by another process, while running the call (the call is not retried; calls it had not started get `GrainNotFound`, and sending one again activates the grain anew), or a `GrainSpec` grain whose process was killed while running the call (`the grain's process exited`; calls it had not started run on its next activation) |
 | `NestedInEffect` | `persist`, `schedule_reminder`, or `cancel_reminder` was called inside an effect of a `DurabilityMode::Journal` grain; call it from the handler instead. An Erlang or Elixir grain sees `{error, nested_in_effect}` |
-| `CallTimedOut` | A call's own timeout passed before its reply arrived; an Erlang or Elixir caller sees `{error, timeout}` |
+| `CallTimedOut` | A call's own timeout passed before its reply arrived, or a call that moved to another node with its grain got no reply within 30 seconds; an Erlang or Elixir caller sees `{error, timeout}` |
 | `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-character atom limit, a registration named a grain type already registered as another kind (synchronous Rust, async Rust, or Erlang/Elixir), or `GrainId::decode_grain_id` rejected malformed key bytes |
 | `ReconcileRefused(ReconcileRefusal)` | A reconciliation ran inside a turn of the same grain (`OwnTurn`), or `reconcile_sync_branches` ran on a host with cluster routing where the main copy is not running (`MainCopyNotLocal`) |
 | `StoreMismatch { grain_type, node }` | Cluster node `node` hosts the durable grain type `grain_type` with a different store than this node, so activating one of its grains here could read state older than that node wrote; register the type with one store shared by every node that hosts it |

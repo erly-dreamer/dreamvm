@@ -12,14 +12,18 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+use dreamvm_core_actor::grain::GrainError;
 use dreamvm_core_actor::grain::{BranchId, BranchMeta, BranchRecord, GrainEpoch, GrainKey};
 use erly_symbols::Atom;
 
 #[cfg(feature = "tokio")]
 use super::AsyncGrainHandle;
-#[cfg(all(feature = "cluster", feature = "tokio"))]
+#[cfg(any(feature = "beam-core", feature = "tokio"))]
 use super::GrainEnvelope;
 use super::SyncInstanceDriver;
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+use super::abort_envelope;
 
 /// Number of cache-line-padded shards in [`GrainSlotTable`].
 pub(crate) const SLOT_SHARDS: usize = 64;
@@ -106,11 +110,7 @@ pub(crate) struct ReplacedSlot(GrainSlotState);
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 impl Drop for ReplacedSlot {
     fn drop(&mut self) {
-        if let GrainSlotState::Activating { waiters, .. }
-        | GrainSlotState::Purging { waiters, .. } = &mut self.0
-        {
-            drop(SlotWaiters(core::mem::take(waiters)));
-        }
+        drop(SlotWaiters(self.0.take_waiters()));
     }
 }
 
@@ -135,11 +135,51 @@ pub(crate) struct SlotBranchState {
     pub(crate) writes: Arc<Mutex<()>>,
 }
 
+/// Mail that reached a node a grain is moving from or to, in arrival order.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+pub(crate) struct MoveQueue {
+    held: VecDeque<GrainEnvelope>,
+    /// What the grain that moved here left when it stopped: older than `held`.
+    returned: Vec<GrainEnvelope>,
+    /// Most requests it holds, as a running grain's mailbox would.
+    capacity: usize,
+}
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+impl MoveQueue {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            held: VecDeque::new(),
+            returned: Vec::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn into_mail(mut self) -> Vec<GrainEnvelope> {
+        self.returned.extend(self.held);
+        self.returned
+    }
+}
+
+/// What [`MoveInClaim::publish_or_take`] did.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+pub(crate) enum MoveIn {
+    /// The grain is the slot's resident.
+    Opened(SlotWaiters),
+    /// Mail held here, taken for the grain. More may arrive.
+    Held(Vec<GrainEnvelope>),
+    /// The grain stopped, or the slot was taken away. Mail held here stays.
+    Stopped,
+}
+
 /// Explicit per-key slot lifecycle state machine.
 pub(crate) enum GrainSlotState {
     Cold,
     Activating {
         claim_id: u64,
+        /// The grain stays on this node, whatever the ring says: its callers wait here.
+        #[cfg_attr(not(all(feature = "cluster", feature = "tokio")), allow(dead_code))]
+        stays: bool,
         waiters: Vec<SlotWaiter>,
     },
     Resident {
@@ -152,8 +192,16 @@ pub(crate) enum GrainSlotState {
         expires_at_ms: u64,
     },
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    MigratingOut {
-        forward_buf: VecDeque<GrainEnvelope>,
+    MigratingOut(MoveQueue),
+    /// A grain is moving here. It takes the mail its old node forwards, and opens to the
+    /// mail held here once that node says there is no more.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    MigratingIn {
+        claim_id: u64,
+        /// The lowest epoch the grain runs at here.
+        epoch: GrainEpoch,
+        waiters: Vec<SlotWaiter>,
+        queue: MoveQueue,
     },
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     Moved,
@@ -161,6 +209,24 @@ pub(crate) enum GrainSlotState {
         holders: usize,
         waiters: Vec<SlotWaiter>,
     },
+}
+
+impl GrainSlotState {
+    fn take_waiters(&mut self) -> Vec<SlotWaiter> {
+        match self {
+            Self::Activating { waiters, .. } | Self::Purging { waiters, .. } => {
+                core::mem::take(waiters)
+            }
+            #[cfg(all(feature = "cluster", feature = "tokio"))]
+            Self::MigratingIn { waiters, .. } => core::mem::take(waiters),
+            _ => Vec::new(),
+        }
+    }
+
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    const fn is_move_in(&self, claim: u64) -> bool {
+        matches!(self, Self::MigratingIn { claim_id, .. } if *claim_id == claim)
+    }
 }
 
 struct GrainSlotEntry {
@@ -217,6 +283,24 @@ pub(crate) struct SlotActivationClaim {
 }
 
 impl SlotActivationClaim {
+    /// Have this node's callers wait for the activation, which takes older mail first, rather
+    /// than look for the grain elsewhere.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn keep_callers(&self) {
+        let mut shard = self
+            .table
+            .shard_for(&self.key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(GrainSlotState::Activating {
+            claim_id, stays, ..
+        }) = shard.entries.get_mut(&self.key).map(|e| &mut e.state)
+            && *claim_id == self.claim_id
+        {
+            *stays = true;
+        }
+    }
+
     /// Publish `handle` at `epoch` as the slot's `Resident` and return the waiters to wake
     /// once the caller holds no lock. A stopped `handle`, or a claim a moved-in grain or the
     /// host's shutdown replaced, publishes nothing and returns `false`.
@@ -237,6 +321,135 @@ impl Drop for SlotActivationClaim {
             let _ = self
                 .table
                 .finish_activation_claim(&self.key, self.claim_id, None);
+        }
+    }
+}
+
+/// Claim on a slot a grain is moving into. [`Self::publish_or_take`] opens it; dropped
+/// before that, it frees the slot and refuses the mail held there.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+pub(crate) struct MoveInClaim {
+    table: Arc<GrainSlotTable>,
+    key: GrainKey,
+    claim_id: u64,
+}
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+impl MoveInClaim {
+    /// Make `handle` the resident once no mail is held here: until then, queue the mail
+    /// returned on the grain and call this again. A handle that `stopped` is not published.
+    pub(crate) fn publish_or_take(
+        &self,
+        epoch: GrainEpoch,
+        handle: &ResidentHandle,
+        stopped: bool,
+    ) -> MoveIn {
+        loop {
+            if stopped || !handle.is_live() || !self.is_held() {
+                return MoveIn::Stopped;
+            }
+            let held = self.table.take_held_mail(&self.key);
+            if !held.is_empty() {
+                return MoveIn::Held(held);
+            }
+            let resident = GrainSlotState::Resident {
+                epoch,
+                handle: handle.clone(),
+                _active: self.table.count_active(&self.key.grain_type),
+            };
+            if let Some(mut replaced) = self.replace(resident, true) {
+                return MoveIn::Opened(SlotWaiters(replaced.take_waiters()));
+            }
+        }
+    }
+
+    /// Free the slot, and return the mail held there and whoever waits for it.
+    pub(crate) fn abandon(&self) -> (Vec<GrainEnvelope>, SlotWaiters) {
+        match self.replace(GrainSlotState::Cold, false) {
+            Some(GrainSlotState::MigratingIn { waiters, queue, .. }) => {
+                (queue.into_mail(), SlotWaiters(waiters))
+            }
+            _ => (Vec::new(), SlotWaiters(Vec::new())),
+        }
+    }
+
+    /// Claim the slot for the successor of a moved grain that stopped. Also returns the mail
+    /// the grain left and, behind it, the mail held here.
+    pub(crate) fn succeed(
+        &self,
+    ) -> Option<(SlotActivationClaim, Vec<GrainEnvelope>, Vec<GrainEnvelope>)> {
+        let mut shard = self
+            .table
+            .shard_for(&self.key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let state = &mut shard.entries.get_mut(&self.key)?.state;
+        if !state.is_move_in(self.claim_id) {
+            return None;
+        }
+        let activating = GrainSlotState::Activating {
+            claim_id: self.claim_id,
+            stays: true,
+            waiters: state.take_waiters(),
+        };
+        let GrainSlotState::MigratingIn { queue, .. } = core::mem::replace(state, activating)
+        else {
+            unreachable!("the state was MigratingIn");
+        };
+        drop(shard);
+        let claim = SlotActivationClaim {
+            table: Arc::clone(&self.table),
+            key: self.key.clone(),
+            claim_id: self.claim_id,
+            published: false,
+        };
+        Some((claim, queue.returned, queue.held.into()))
+    }
+
+    fn is_held(&self) -> bool {
+        self.table
+            .shard_for(&self.key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .get(&self.key)
+            .is_some_and(|entry| entry.state.is_move_in(self.claim_id))
+    }
+
+    /// Put `next` in the slot if this claim still holds it and, with `if_empty`, no mail is
+    /// held there.
+    fn replace(&self, next: GrainSlotState, if_empty: bool) -> Option<GrainSlotState> {
+        let mut shard = self
+            .table
+            .shard_for(&self.key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let held = shard.entries.get_mut(&self.key).filter(|entry| {
+            matches!(
+                &entry.state,
+                GrainSlotState::MigratingIn { claim_id, queue, .. }
+                    if *claim_id == self.claim_id
+                        && !(if_empty && !(queue.held.is_empty() && queue.returned.is_empty()))
+            )
+        });
+        let Some(entry) = held else {
+            // Unlocked before `next` drops: its handle may own callbacks.
+            drop(shard);
+            return None;
+        };
+        let replaced = core::mem::replace(&mut entry.state, next);
+        if entry.is_empty() {
+            shard.entries.remove(&self.key);
+        }
+        Some(replaced)
+    }
+}
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+impl Drop for MoveInClaim {
+    fn drop(&mut self) {
+        if let Some(abandoned) = self.replace(GrainSlotState::Cold, false) {
+            drop(ReplacedSlot(abandoned));
         }
     }
 }
@@ -364,7 +577,12 @@ impl GrainSlotTable {
                 return (SlotProbe::Waiting, None);
             }
             #[cfg(all(feature = "cluster", feature = "tokio"))]
-            GrainSlotState::MigratingOut { .. } => {
+            GrainSlotState::MigratingIn { waiters, .. } => {
+                waiters.push(make_waiter());
+                return (SlotProbe::Waiting, None);
+            }
+            #[cfg(all(feature = "cluster", feature = "tokio"))]
+            GrainSlotState::MigratingOut(_) => {
                 return (SlotProbe::MigratingOut, None);
             }
             GrainSlotState::Cold => {}
@@ -377,6 +595,7 @@ impl GrainSlotTable {
         let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
         entry.state = GrainSlotState::Activating {
             claim_id,
+            stays: false,
             waiters: Vec::new(),
         };
         (
@@ -404,6 +623,7 @@ impl GrainSlotTable {
         let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
         let activating = GrainSlotState::Activating {
             claim_id,
+            stays: false,
             waiters: Vec::new(),
         };
         // Dropped after the shard unlocks: a stopped activation's handle may own callbacks.
@@ -505,6 +725,7 @@ impl GrainSlotTable {
         }
         let activating = GrainSlotState::Activating {
             claim_id,
+            stays: false,
             waiters: Vec::new(),
         };
         let stopped = core::mem::replace(&mut entry.state, activating);
@@ -517,6 +738,43 @@ impl GrainSlotTable {
             claim_id,
             published: false,
         })
+    }
+
+    /// [`Self::succeed_resident`] for an activation at `epoch` that stopped and left `mail`.
+    /// While a move of `key` here holds the slot, `mail` goes there instead: ahead of the
+    /// mail held there if the stopped activation is the one that moved.
+    #[cfg(any(feature = "beam-core", feature = "tokio"))]
+    pub(crate) fn succeed_or_return(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        epoch: GrainEpoch,
+        mail: &mut Vec<GrainEnvelope>,
+        predicate: impl Fn(&ResidentHandle) -> bool,
+    ) -> Option<SlotActivationClaim> {
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        {
+            let mut shard = self
+                .shard_for(key)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(GrainSlotState::MigratingIn {
+                epoch: moved,
+                queue,
+                ..
+            }) = shard.entries.get_mut(key).map(|entry| &mut entry.state)
+            {
+                if epoch >= *moved {
+                    queue.returned.append(mail);
+                } else {
+                    queue.held.extend(mail.drain(..));
+                }
+                return None;
+            }
+        }
+        #[cfg(not(all(feature = "cluster", feature = "tokio")))]
+        let _ = (epoch, mail);
+        // A grain that moved here stopped as its slot opened, if it is the resident now.
+        self.succeed_resident(key, |_, handle| predicate(handle))
     }
 
     /// Look up the current resident handle for `key` without claiming or waiting.
@@ -585,6 +843,11 @@ impl GrainSlotTable {
                 waiters.push(make_waiter());
                 PurgeProbe::Waiting
             }
+            #[cfg(all(feature = "cluster", feature = "tokio"))]
+            GrainSlotState::MigratingIn { waiters, .. } => {
+                waiters.push(make_waiter());
+                PurgeProbe::Waiting
+            }
             GrainSlotState::Purging { holders, .. } => {
                 *holders += 1;
                 PurgeProbe::Acquired(None)
@@ -597,6 +860,8 @@ impl GrainSlotTable {
                         waiters: Vec::new(),
                     },
                 );
+                // Unlocked before `prev` drops: mail held for a move may own callbacks.
+                drop(shard);
                 let removed = match prev {
                     GrainSlotState::Resident { epoch, handle, .. } => Some((epoch, handle)),
                     _ => None,
@@ -641,8 +906,8 @@ impl GrainSlotTable {
         }
     }
 
-    /// Make `handle` the resident of `key` whatever its slot holds, as for a grain that moved
-    /// here.
+    /// Make `handle` the resident of `key` whatever its slot holds, as for a grain that
+    /// resumes after a failed move.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     pub(crate) fn install_resident(
         &self,
@@ -736,40 +1001,39 @@ impl GrainSlotTable {
             let mut count = 0usize;
             for stripe in &self.shards {
                 let mut shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
-                #[cfg(feature = "beam-core")]
-                let mut expired = Vec::new();
-                for (_k, entry) in &mut shard.entries {
+                shard.entries.retain(|_, entry| {
                     match &entry.state {
                         #[cfg(feature = "beam-core")]
                         GrainSlotState::Passivating { expires_at_ms } => {
-                            if *expires_at_ms > now_epoch_ms {
-                                count += 1;
-                            } else {
+                            if *expires_at_ms <= now_epoch_ms {
                                 entry.state = GrainSlotState::Cold;
-                                if entry.is_empty() {
-                                    expired.push(_k.clone());
-                                }
+                                return !entry.is_empty();
                             }
-                        }
-                        #[cfg(all(feature = "cluster", feature = "tokio"))]
-                        GrainSlotState::MigratingOut { .. } => {
                             count += 1;
                         }
+                        #[cfg(all(feature = "cluster", feature = "tokio"))]
+                        GrainSlotState::MigratingOut(_) => count += 1,
                         _ => {}
                     }
-                }
-                #[cfg(feature = "beam-core")]
-                for k in expired {
-                    shard.entries.remove(&k);
-                }
+                    true
+                });
             }
             count
         }
     }
 
-    /// Enter `MigratingOut` for `key` while late arrivals are buffered and drained in FIFO order.
+    /// Hold the slot of `key` for a grain moving here to run at `epoch` or above, replacing
+    /// an older resident or a starting activation, whose waiters wait for the moved grain
+    /// instead. Returns `None` if a newer activation runs here, the key is being purged, or
+    /// another move of it is in progress. Drop the replaced slot with no lock held.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn enter_migrating_out(&self, key: &GrainKey) -> Option<ResidentHandle> {
+    pub(crate) fn claim_for_move_in(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        epoch: GrainEpoch,
+        queue: MoveQueue,
+    ) -> Option<(MoveInClaim, ReplacedSlot)> {
+        let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
         let mut shard = self
             .shard_for(key)
             .lock()
@@ -781,51 +1045,122 @@ impl GrainSlotTable {
                 state: GrainSlotState::Cold,
                 branch: None,
             });
-        let prev = core::mem::replace(
+        match &entry.state {
+            GrainSlotState::Resident {
+                epoch: running,
+                handle,
+                ..
+            } if *running >= epoch && handle.is_live() => return None,
+            GrainSlotState::Purging { .. }
+            | GrainSlotState::MigratingOut(_)
+            | GrainSlotState::MigratingIn { .. } => return None,
+            _ => {}
+        }
+        let waiters = entry.state.take_waiters();
+        let replaced = core::mem::replace(
             &mut entry.state,
-            GrainSlotState::MigratingOut {
-                forward_buf: VecDeque::new(),
+            GrainSlotState::MigratingIn {
+                claim_id,
+                epoch,
+                waiters,
+                queue,
             },
         );
-        match prev {
-            GrainSlotState::Resident { handle, .. } => Some(handle),
-            _ => None,
-        }
+        drop(shard);
+        let claim = MoveInClaim {
+            table: Arc::clone(self),
+            key: key.clone(),
+            claim_id,
+        };
+        Some((claim, ReplacedSlot(replaced)))
     }
 
-    /// Buffer an envelope while `key` is in `MigratingOut`; returns `Err(env)` if not migrating.
+    /// Hold the mail that reaches `key` from now on in `queue`, for its grain's new node,
+    /// unless its resident is no longer the `moving` one. Drop the replaced slot with no
+    /// lock held.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn buffer_if_migrating_out(
+    pub(crate) fn start_moving_out(
+        &self,
+        key: &GrainKey,
+        queue: MoveQueue,
+        moving: impl FnOnce(&ResidentHandle) -> bool,
+    ) -> Option<ReplacedSlot> {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = shard.entries.get_mut(key)?;
+        match &entry.state {
+            GrainSlotState::Resident { handle, .. } if moving(handle) => {}
+            _ => return None,
+        }
+        Some(ReplacedSlot(core::mem::replace(
+            &mut entry.state,
+            GrainSlotState::MigratingOut(queue),
+        )))
+    }
+
+    /// Hold `env` behind a move of `key` in progress here. A queue that is full answers `env` with [`GrainError::ActivationQueueFull`] and
+    /// returns it; without a move, `env` comes back.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn queue_behind_move(
         &self,
         key: &GrainKey,
         env: GrainEnvelope,
-    ) -> Result<(), GrainEnvelope> {
+    ) -> Result<Result<(), GrainError>, GrainEnvelope> {
         let mut shard = self
             .shard_for(key)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = shard.entries.get_mut(key)
-            && let GrainSlotState::MigratingOut { forward_buf } = &mut entry.state
-        {
-            forward_buf.push_back(env);
-            return Ok(());
+        let queue = match shard.entries.get_mut(key).map(|entry| &mut entry.state) {
+            Some(
+                GrainSlotState::MigratingOut(queue) | GrainSlotState::MigratingIn { queue, .. },
+            ) => queue,
+            _ => return Err(env),
+        };
+        if env.is_request() && queue.held.len() >= queue.capacity {
+            drop(shard);
+            let full = GrainError::ActivationQueueFull;
+            abort_envelope(env, &full);
+            return Ok(Err(full));
         }
-        Err(env)
+        queue.held.push_back(env);
+        Ok(Ok(()))
     }
 
-    /// Pop the next buffered envelope from `MigratingOut` without leaving `MigratingOut`.
+    /// Take the mail held behind a move of `key`. More may arrive.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn pop_migrating_out_envelope(&self, key: &GrainKey) -> Option<GrainEnvelope> {
+    pub(crate) fn take_held_mail(&self, key: &GrainKey) -> Vec<GrainEnvelope> {
         let mut shard = self
             .shard_for(key)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = shard.entries.get_mut(key)
-            && let GrainSlotState::MigratingOut { forward_buf } = &mut entry.state
-        {
-            return forward_buf.pop_front();
+        match shard.entries.get_mut(key).map(|entry| &mut entry.state) {
+            Some(
+                GrainSlotState::MigratingOut(queue) | GrainSlotState::MigratingIn { queue, .. },
+            ) => queue.held.drain(..).collect(),
+            _ => Vec::new(),
         }
-        None
+    }
+
+    /// End the move of `key` to another node and return the last mail held for it: later
+    /// mail goes there directly.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn finish_moving_out(&self, key: &GrainKey) -> Vec<GrainEnvelope> {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = shard.entries.get_mut(key) else {
+            return Vec::new();
+        };
+        if !matches!(entry.state, GrainSlotState::MigratingOut(_)) {
+            return Vec::new();
+        }
+        match core::mem::replace(&mut entry.state, GrainSlotState::Moved) {
+            GrainSlotState::MigratingOut(queue) => queue.into_mail(),
+            _ => Vec::new(),
+        }
     }
 
     /// Returns `true` when `key` is currently `MigratingOut` or `Moved` to another cluster node.
@@ -837,29 +1172,68 @@ impl GrainSlotTable {
             .unwrap_or_else(PoisonError::into_inner);
         matches!(
             shard.entries.get(key).map(|e| &e.state),
-            Some(GrainSlotState::MigratingOut { .. } | GrainSlotState::Moved)
+            Some(GrainSlotState::MigratingOut(_) | GrainSlotState::Moved)
         )
     }
 
-    /// Transition `MigratingOut` to `Moved` ONLY if `forward_buf` is empty; returns `true`
-    /// when transitioned, or `false` if more envelopes arrived and must be drained first.
+    /// Whether a move of `key` from or to this node holds its mail.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn try_finish_migrating_out_to_moved(&self, key: &GrainKey) -> bool {
-        let mut shard = self
+    pub(crate) fn holds_mail(&self, key: &GrainKey) -> bool {
+        let shard = self
             .shard_for(key)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = shard.entries.get_mut(key) else {
-            return true;
-        };
-        match &entry.state {
-            GrainSlotState::MigratingOut { forward_buf } if !forward_buf.is_empty() => false,
-            GrainSlotState::MigratingOut { .. } => {
-                entry.state = GrainSlotState::Moved;
-                true
-            }
-            _ => true,
+        matches!(
+            shard.entries.get(key).map(|e| &e.state),
+            Some(GrainSlotState::MigratingOut(_) | GrainSlotState::MigratingIn { .. })
+        )
+    }
+
+    /// Whether the main copy of `key` runs here at `epoch`, or a move of `key` here is still
+    /// in progress.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn runs_at(&self, key: &GrainKey, epoch: GrainEpoch) -> bool {
+        let shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match shard.entries.get(key).map(|entry| &entry.state) {
+            Some(GrainSlotState::Resident {
+                epoch: running,
+                handle,
+                ..
+            }) => *running == epoch && handle.branch().is_none() && handle.is_live(),
+            #[cfg(feature = "cluster")]
+            Some(GrainSlotState::MigratingIn { .. }) => true,
+            _ => false,
         }
+    }
+
+    /// Whether the next activation of `key` is starting here to take over its mail, as
+    /// [`SlotActivationClaim::keep_callers`] says.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn keeps_callers(&self, key: &GrainKey) -> bool {
+        let shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        matches!(
+            shard.entries.get(key).map(|e| &e.state),
+            Some(GrainSlotState::Activating { stays: true, .. })
+        )
+    }
+
+    /// Returns `true` while a grain is moving here.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn is_moving_in(&self, key: &GrainKey) -> bool {
+        let shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        matches!(
+            shard.entries.get(key).map(|e| &e.state),
+            Some(GrainSlotState::MigratingIn { .. })
+        )
     }
 
     // ========================================================================
@@ -1050,12 +1424,8 @@ impl GrainSlotTable {
                     .unwrap_or_else(PoisonError::into_inner)
                     .entries,
             );
-            for (_, entry) in cleared {
-                if let GrainSlotState::Activating { waiters, .. }
-                | GrainSlotState::Purging { waiters, .. } = entry.state
-                {
-                    drop(SlotWaiters(waiters));
-                }
+            for (_, mut entry) in cleared {
+                drop(SlotWaiters(entry.state.take_waiters()));
             }
         }
     }
@@ -1101,6 +1471,7 @@ mod tests {
         let (mail, mut queue, _evictions) = crate::grain_host::mailbox::grain_mailbox(1);
         queue.close();
         let handle = AsyncGrainHandle {
+            pid: None,
             epoch: GrainEpoch(1),
             branch: None,
             activation: 1,

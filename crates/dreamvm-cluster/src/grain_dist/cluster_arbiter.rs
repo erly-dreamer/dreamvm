@@ -19,7 +19,7 @@ use dreamvm_core_word::RawWord;
 use erly_symbols::{Atom, NodeName};
 
 use super::protocol::{
-    ClusterGrainResidence, GrainCacheHint, GrainProbeReq, GrainProbeResp, HandoffFrame,
+    ClusterGrainResidence, GrainCacheHint, GrainProbeReq, GrainProbeResp, HandoffFrame, HandoffId,
     LeaseHeartbeatAck, LeaseHeartbeatReq, ReassembledTeleportState, TeleportReassembler,
 };
 use super::ring::{ConsistentHashRing, RingMember};
@@ -53,7 +53,7 @@ pub struct TargetHandoffSession {
     reassembler: Option<TeleportReassembler>,
     completed_state: Option<ReassembledTeleportState>,
     barrier: HandoffTargetBuffer<Vec<u8>>,
-    expected_handoff_id: u64,
+    expected_handoff_id: HandoffId,
     streamed_count: u64,
 }
 
@@ -76,33 +76,34 @@ impl TargetHandoffSession {
                 "expected BeginHandoff frame".into(),
             ));
         };
-        if *total_chunks == 0 {
-            let done = reassembler.finish_state()?;
-            Ok(Self {
-                reassembler: None,
-                completed_state: Some(done),
-                barrier: HandoffTargetBuffer::new(),
-                expected_handoff_id: *handoff_id,
-                streamed_count: 0,
-            })
+        let (reassembler, completed_state) = if *total_chunks == 0 {
+            (None, Some(reassembler.finish_state()?))
         } else {
-            Ok(Self {
-                reassembler: Some(reassembler),
-                completed_state: None,
-                barrier: HandoffTargetBuffer::new(),
-                expected_handoff_id: *handoff_id,
-                streamed_count: 0,
-            })
-        }
+            (Some(reassembler), None)
+        };
+        Ok(Self {
+            reassembler,
+            completed_state,
+            barrier: HandoffTargetBuffer::new(),
+            expected_handoff_id: handoff_id.clone(),
+            streamed_count: 0,
+        })
     }
 
-    /// Apply the next [`HandoffFrame`]. When [`HandoffFrame::HandoffFlushed`] completes,
+    /// Number of [`HandoffFrame::ForwardedEnvelope`] frames received so far.
+    #[must_use]
+    pub const fn streamed_count(&self) -> u64 {
+        self.streamed_count
+    }
+
+    /// Apply the next [`HandoffFrame`], up to [`HandoffFrame::HandoffFlushed`]. That one
     /// returns `Some((reassembled_state, ordered_envelopes))` in strict causal FIFO order.
     ///
     /// # Errors
     ///
     /// Returns [`GrainError`] on mismatched `handoff_id`, out-of-bounds chunks, out-of-order
-    /// `ForwardedEnvelope` sequence numbers, or premature `HandoffFlushed`. An error ends
+    /// `ForwardedEnvelope` sequence numbers, premature `HandoffFlushed`, or a frame that
+    /// belongs after it. An error ends
     /// the transfer: discard the session rather than feeding it further frames.
     pub fn accept_frame(
         &mut self,
@@ -122,7 +123,7 @@ impl TargetHandoffSession {
                         "unexpected StateChunk after state reassembly completed".into(),
                     )
                 })?;
-                if reasm.push_chunk(handoff_id, chunk_idx, data)? {
+                if reasm.push_chunk(&handoff_id, chunk_idx, data)? {
                     let finished = reasm.finish_state()?;
                     self.completed_state = Some(finished);
                 } else {
@@ -176,6 +177,9 @@ impl TargetHandoffSession {
                 let ordered = self.barrier.mark_handoff_flushed();
                 Ok(Some((state, ordered)))
             }
+            HandoffFrame::TailComplete { .. } | HandoffFrame::AbortHandoff { .. } => Err(
+                GrainError::HandoffFailed("handoff ended before HandoffFlushed".into()),
+            ),
         }
     }
 }

@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use dreamvm_cluster::grain_dist::{
     ClusterGrainCoordinator, ConsistentHashRing, FailoverResolveOutcome, GrainCacheHint,
-    GrainWireMessage, HandoffFrame, MAX_TELEPORT_CHUNK_BYTES, RingMember, TargetHandoffSession,
-    TurnExecutionMode, VNODES_PER_MEMBER, deterministic_view_epoch,
+    GrainWireMessage, HandoffFrame, HandoffId, MAX_TELEPORT_CHUNK_BYTES, RingMember,
+    TargetHandoffSession, TurnExecutionMode, VNODES_PER_MEMBER, deterministic_view_epoch,
 };
 use dreamvm_core_actor::grain::{
     BranchMeta, BranchRecord, DurabilityMode, ForwardingBuffer, GrainEpoch, GrainError, GrainKey,
@@ -480,10 +480,14 @@ fn handoff_frames(
     code_blake3_hash: Option<[u8; 32]>,
     forwarded: &[Vec<u8>],
 ) -> Vec<HandoffFrame> {
-    let handoff_id = 77;
+    let handoff_id = || HandoffId {
+        source: NodeName::parse("n1@127.0.0.1").unwrap(),
+        creation: 1,
+        seq: 77,
+    };
     let chunks: Vec<&[u8]> = state.chunks(MAX_TELEPORT_CHUNK_BYTES).collect();
     let mut frames = vec![HandoffFrame::BeginHandoff {
-        handoff_id,
+        handoff_id: handoff_id(),
         key: key.clone(),
         from_epoch: GrainEpoch(4),
         new_epoch: GrainEpoch(5),
@@ -495,20 +499,20 @@ fn handoff_frames(
     }];
     for (idx, data) in chunks.into_iter().enumerate() {
         frames.push(HandoffFrame::StateChunk {
-            handoff_id,
+            handoff_id: handoff_id(),
             chunk_idx: idx as u32,
             data: data.to_vec(),
         });
     }
     for (seq, envelope_bytes) in forwarded.iter().enumerate() {
         frames.push(HandoffFrame::ForwardedEnvelope {
-            handoff_id,
+            handoff_id: handoff_id(),
             seq: seq as u64,
             envelope_bytes: envelope_bytes.clone(),
         });
     }
     frames.push(HandoffFrame::HandoffFlushed {
-        handoff_id,
+        handoff_id: handoff_id(),
         key: key.clone(),
         new_epoch: GrainEpoch(5),
         forwarded_count: forwarded.len() as u64,
