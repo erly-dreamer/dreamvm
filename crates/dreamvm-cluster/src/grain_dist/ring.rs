@@ -132,6 +132,12 @@ pub struct ConsistentHashRing {
     ring_view_epoch: u32,
 }
 
+impl Default for ConsistentHashRing {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl ConsistentHashRing {
     /// Build an empty ring at view epoch `0`.
     #[must_use]
@@ -275,12 +281,14 @@ impl ConsistentHashRing {
             .is_some_and(|idx| self.members[idx].creation == creation)
     }
 
-    /// Returns `true` if `(node_slot, creation)` belongs to a live member in this ring view.
+    /// The live member a directory entry at `(node_slot, creation)` names.
+    /// [`ClusterGrainCoordinator`](super::ClusterGrainCoordinator) gives every node name a
+    /// slot of its own, so at most one member matches.
     #[must_use]
-    pub fn contains_slot_incarnation(&self, node_slot: u32, creation: u32) -> bool {
+    pub fn member_at(&self, node_slot: u32, creation: u32) -> Option<&RingMember> {
         self.members
             .iter()
-            .any(|m| m.node_slot == node_slot && m.creation == creation)
+            .find(|m| m.node_slot == node_slot && m.creation == creation)
     }
 
     /// Resolve the authoritative **Arbiter** member for `key`.

@@ -5316,7 +5316,10 @@ fn beam_turns_stay_on_their_side_of_a_split() {
         "a branch turn scheduled a main reminder"
     );
 
-    host.quorum().set_voters(3, 2);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock");
+    host.quorum().renew(2, now.as_millis() as u64);
     let splitter = {
         let host = Arc::clone(&host);
         std::thread::spawn(move || {

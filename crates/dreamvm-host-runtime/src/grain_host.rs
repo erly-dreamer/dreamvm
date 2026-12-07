@@ -46,6 +46,8 @@ use dreamvm_cluster::grain_dist::{
     TargetHandoffSession, TurnExecutionMode,
 };
 use dreamvm_core_actor::grain::EffectStep;
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+use dreamvm_core_actor::grain::MIN_LEASE_TTL;
 #[cfg(feature = "tokio")]
 use dreamvm_core_actor::grain::RehydratedGrain;
 pub use dreamvm_core_actor::grain::{
@@ -63,7 +65,7 @@ pub use dreamvm_core_actor::grain::{
     SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StorageError, StoreId, build_snapshot_record,
     checked_effect_ordinal, filter_should_journal, reminder_occurrence_id, wake_with_schema_upcast,
 };
-use dreamvm_core_actor::grain::{OwnedActivationPermit, StatelessWorkerPool};
+use dreamvm_core_actor::grain::{OwnedActivationPermit, PublishedClusterView, StatelessWorkerPool};
 use dreamvm_core_actor::instant_after;
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_nif::Bytes;
@@ -6078,6 +6080,8 @@ struct ClusterHostState {
     incoming_handoffs: Mutex<HashMap<u64, IncomingHandoff>>,
     handoff_hints: Mutex<HashMap<GrainKey, GrainCacheHint>>,
     lease_ticker_started: AtomicBool,
+    /// Held for one lease round: a round only counts acknowledgements of its own heartbeat.
+    lease_rounds: tokio::sync::Mutex<()>,
     /// Keys whose branches this node wrote, to merge into their running main copies once
     /// the node is back in the majority.
     heal_merges: Mutex<HealMerges>,
@@ -6265,6 +6269,12 @@ fn wait_sync_slot_until(pair: &Arc<(Mutex<bool>, Condvar)>, deadline: Instant) -
 /// Locks that order each grain's reminder writes; see [`GrainHost::reminder_io_stripe`].
 const REMINDER_IO_STRIPES: usize = 64;
 
+/// The ring in a host's membership view.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+type HostRing = dreamvm_cluster::grain_dist::ConsistentHashRing;
+#[cfg(not(all(feature = "cluster", feature = "tokio")))]
+type HostRing = ();
+
 /// Per-VM Virtual Actor runtime coordinator shared across all [`crate::Node`] handles and
 /// standalone [`crate::VmIsolate`] instances.
 pub struct GrainHost {
@@ -6280,7 +6290,8 @@ pub struct GrainHost {
     directory: Arc<GrainDirectory>,
     quorum: Arc<QuorumLease>,
     semaphore: Arc<ActivationSemaphore>,
-    arbiter: ArbiterShard,
+    /// Reads the membership view that cluster routing publishes.
+    arbiter: ArbiterShard<HostRing>,
     pub(crate) reminders: Mutex<ReminderScheduler>,
     reminder_io_stripes: Box<[CachePadded<Mutex<()>>]>,
     /// Unified 64-shard slot table owning resident handles, activation/purge reservations,
@@ -6331,8 +6342,9 @@ impl GrainHost {
         let directory = Arc::new(GrainDirectory::new());
         let quorum = Arc::new(QuorumLease::single_node(now_ms));
         let semaphore = Arc::new(ActivationSemaphore::new(DEFAULT_MAX_CONCURRENT_ACTIVATIONS));
-        let arbiter = ArbiterShard::new(
-            1,
+        let view = PublishedClusterView::new(Arc::<HostRing>::default(), 1);
+        let arbiter = ArbiterShard::with_cluster_view(
+            Arc::new(RwLock::new(Arc::new(view))),
             Arc::clone(&directory),
             Arc::clone(&quorum),
             Arc::clone(&semaphore),
@@ -10671,12 +10683,12 @@ impl GrainHost {
             local_member,
             configured_voters,
             current_epoch_ms(),
+            self.arbiter.shared_cluster_view().clone(),
             Arc::clone(&self.directory),
             Arc::clone(&self.quorum),
             Arc::clone(&self.semaphore),
         ));
         coord.set_lease_ttl(self.min_registered_lease_ttl());
-        self.arbiter.set_ring_view_epoch(coord.ring_view_epoch());
         let cs = Arc::new(ClusterHostState {
             sdk_node: sdk_node.clone(),
             core_node,
@@ -10686,6 +10698,7 @@ impl GrainHost {
             incoming_handoffs: Mutex::new(HashMap::new()),
             handoff_hints: Mutex::new(HashMap::new()),
             lease_ticker_started: AtomicBool::new(false),
+            lease_rounds: tokio::sync::Mutex::new(()),
             heal_merges: Mutex::new(HealMerges::default()),
             store_conflicts: Mutex::new(HashMap::new()),
         });
@@ -10720,7 +10733,7 @@ impl GrainHost {
         cs.coord
             .lease_ttl()
             .min(self.min_registered_lease_ttl())
-            .max(Duration::from_millis(30))
+            .max(MIN_LEASE_TTL)
     }
 
     #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -10750,49 +10763,62 @@ impl GrainHost {
         if let Some(b_ttl) = self.beam.min_lease_ttl() {
             min_ttl = min_ttl.min(b_ttl);
         }
-        min_ttl.max(Duration::from_millis(30))
+        min_ttl.max(MIN_LEASE_TTL)
     }
 
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     fn spawn_cluster_lease_ticker(host: &Arc<Self>, cs: &Arc<ClusterHostState>) {
-        if cs.lease_ticker_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        // Without a runtime yet, a later call starts the ticker.
         let Some(th) = host.tokio_handle_opt() else {
             return;
         };
+        if cs.lease_ticker_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let weak = Arc::downgrade(host);
         let cs_weak = Arc::downgrade(cs);
         th.spawn(async move {
+            let mut round_start = tokio::time::Instant::now();
             loop {
-                let sleep_dur =
-                    if let (Some(strong), Some(cs_strong)) = (weak.upgrade(), cs_weak.upgrade()) {
+                let interval = match (weak.upgrade(), cs_weak.upgrade()) {
+                    (Some(strong), Some(cs_strong)) => {
                         (strong.effective_cluster_lease_ttl(&cs_strong) / 3)
                             .min(Duration::from_millis(500))
-                            .max(Duration::from_millis(15))
-                    } else {
-                        break;
-                    };
-                tokio::time::sleep(sleep_dur).await;
+                    }
+                    _ => break,
+                };
+                // From the last round's start, as its lease runs, not from its end.
+                tokio::time::sleep_until(round_start + interval).await;
                 let (Some(strong), Some(cs_strong)) = (weak.upgrade(), cs_weak.upgrade()) else {
                     break;
                 };
                 if strong.is_core_stopped() {
                     break;
                 }
-                strong.renew_cluster_lease_once(&cs_strong).await;
+                round_start = tokio::time::Instant::now();
+                strong
+                    .renew_cluster_lease_once(&cs_strong)
+                    .await
+                    .detach_all();
             }
         });
     }
 
+    /// Ask the connected ring members to renew this node's lease, until a majority has. The
+    /// heartbeats still unanswered then are returned: they only note their peers' stores.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    async fn renew_cluster_lease_once(self: &Arc<Self>, cs: &Arc<ClusterHostState>) {
-        let now_ms = current_epoch_ms();
+    async fn renew_cluster_lease_once(
+        self: &Arc<Self>,
+        cs: &Arc<ClusterHostState>,
+    ) -> tokio::task::JoinSet<Option<LeaseHeartbeatAck>> {
+        let _round = cs.lease_rounds.lock().await;
+        let mut heartbeats = tokio::task::JoinSet::new();
         let hb_req = cs
             .coord
-            .build_lease_heartbeat(now_ms, self.durable_store_ids());
+            .build_lease_heartbeat(current_epoch_ms(), self.durable_store_ids());
+        let sent_at_ms = hb_req.sent_at_ms;
         let Ok(wire_bytes) = GrainWireMessage::LeaseReq(hb_req).encode_etf() else {
-            return;
+            return heartbeats;
         };
         let connected: HashSet<NodeName> = cs.core_node.cluster_members().into_iter().collect();
         let ring = cs.coord.current_ring();
@@ -10800,44 +10826,39 @@ impl GrainHost {
             .min(Duration::from_millis(400))
             .max(Duration::from_millis(20));
 
-        let mut futs = FuturesUnordered::new();
         for member in ring.members() {
-            if member.node == cs.coord.local_member().node {
+            if member.node == cs.coord.local_member().node || !connected.contains(&member.node) {
                 continue;
             }
-            if !connected.contains(&member.node) {
-                continue;
-            }
-            let peer_node = member.node.clone();
-            let req_wire = wire_bytes.clone();
-            futs.push(async move {
-                self.send_cluster_rpc(
-                    cs,
-                    &peer_node,
-                    &ClusterGrainRpcReq::Wire(Bytes::from(req_wire)),
-                    rpc_timeout,
-                )
-                .await
+            let host = Arc::clone(self);
+            let cs = Arc::clone(cs);
+            let peer = member.node.clone();
+            let req = ClusterGrainRpcReq::Wire(Bytes::from(wire_bytes.clone()));
+            heartbeats.spawn(async move {
+                let resp = host.send_cluster_rpc(&cs, &peer, &req, rpc_timeout).await;
+                let Ok(ClusterGrainRpcResp::Wire(Some(ack))) = resp else {
+                    return None;
+                };
+                match GrainWireMessage::decode_etf(ack.as_slice()) {
+                    Ok(GrainWireMessage::LeaseAck(ack)) if ack.echoed_sent_at_ms == sent_at_ms => {
+                        host.note_peer_stores(&cs, &ack.voter_node, &ack.durable_stores);
+                        Some(ack)
+                    }
+                    _ => None,
+                }
             });
         }
 
-        let mut acks: Vec<LeaseHeartbeatAck> = Vec::new();
-        let mut renewed_early = false;
-        while let Some(res) = futs.next().await {
-            if let Ok(ClusterGrainRpcResp::Wire(Some(resp_bytes))) = res
-                && let Ok(GrainWireMessage::LeaseAck(ack)) =
-                    GrainWireMessage::decode_etf(resp_bytes.as_slice())
-                && ack.echoed_sent_at_ms == now_ms
-            {
-                self.note_peer_stores(cs, &ack.voter_node, &ack.durable_stores);
-                acks.push(ack);
-                if !renewed_early && cs.coord.record_lease_acks(&acks, current_epoch_ms()) {
-                    renewed_early = true;
-                }
-            }
+        // This node alone may be the majority.
+        let mut acks = Vec::new();
+        while !cs.coord.record_lease_acks(&acks, current_epoch_ms()) {
+            let Some(answer) = heartbeats.join_next().await else {
+                break;
+            };
+            acks.extend(answer.ok().flatten());
         }
-        let _ = cs.coord.record_lease_acks(&acks, current_epoch_ms());
         self.start_heal_merges(cs);
+        heartbeats
     }
 
     /// Back in the majority, merge the branches this node wrote into their running main
@@ -11054,6 +11075,9 @@ impl GrainHost {
             return self.arbiter.ring_view_epoch();
         };
 
+        // Numbered before the peers are read, so a refresh that finishes late cannot bring
+        // back an older membership.
+        let refresh = cs.coord.begin_membership_refresh();
         let peers = cs.core_node.cluster_members();
         // Probe every peer concurrently: one slow peer must not stretch the
         // whole discovery round by its timeout.
@@ -11081,9 +11105,9 @@ impl GrainHost {
                 live_members.push(RingMember::new(peer, creation, slot));
             }
         }
-        let view = cs.coord.update_membership(live_members, current_epoch_ms());
-        self.arbiter.set_ring_view_epoch(view);
-        self.renew_cluster_lease_once(&cs).await;
+        let view = cs.coord.apply_membership(refresh, live_members);
+        // Every peer's stores are known once this returns.
+        let _ = self.renew_cluster_lease_once(&cs).await.join_all().await;
         self.reconcile_clustered_reminders();
         view
     }

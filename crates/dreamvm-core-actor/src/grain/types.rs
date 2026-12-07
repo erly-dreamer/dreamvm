@@ -11,6 +11,9 @@ pub const DEFAULT_MAX_CONCURRENT_ACTIVATIONS: u32 = 256;
 /// Default quorum lease TTL for `PartitionPolicy::Consistency`.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(5);
 
+/// Shortest lease a node can keep renewed. A shorter `lease_ttl` counts as this one.
+pub const MIN_LEASE_TTL: Duration = Duration::from_millis(30);
+
 /// Default drain window for post-passivation forwarding stubs.
 pub const DEFAULT_DRAIN_WINDOW: Duration = Duration::from_secs(2);
 
@@ -293,6 +296,7 @@ pub enum PartitionPolicy {
     /// Majority quorum required for activation/reads, bounded by `lease_ttl`.
     Consistency {
         /// Maximum lease window without majority contact before halting local grains.
+        /// A window shorter than [`MIN_LEASE_TTL`] counts as that one.
         lease_ttl: Duration,
     },
     /// Minority partitions activate under isolated branch records and reconcile via `merge`.

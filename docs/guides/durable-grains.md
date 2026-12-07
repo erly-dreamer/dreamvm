@@ -585,7 +585,10 @@ handle_cast(passivate_now, Count) ->
   grain.
 
 With `partition => consistency` or `{consistency, TtlMs}`, a `lease_ttl` option
-sets the lease and wins over `TtlMs`.
+sets the lease and wins over `TtlMs`. A lease shorter than 30 ms lasts 30 ms.
+A node starts a renewal every third of its shortest lease, at most 500 ms apart,
+and a renewal ends once a majority has answered. A majority that answers
+after the lease it would renew has run out renews nothing.
 
 **Avoiding lost updates during reentrant BEAM calls:** under
 `reentrancy => none`, only one turn runs at a time, so returning

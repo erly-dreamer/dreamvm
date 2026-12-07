@@ -1726,7 +1726,7 @@ async fn async_resumed_turn_of_a_fenced_activation_does_not_commit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_branch_starts_from_a_fence_read_in_its_own_partition() {
     use dreamvm_cluster::epmd::{EpmdLease, EpmdStrategy};
-    use dreamvm_cluster::grain_dist::RingMember;
+    use dreamvm_cluster::grain_dist::{ClusterGrainCoordinator, RingMember};
     use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
     use dreamvm_host_runtime::sdk::VmConfig;
     use erly_symbols::NodeName;
@@ -1773,8 +1773,14 @@ async fn a_branch_starts_from_a_fence_read_in_its_own_partition() {
                 .expect("clock")
                 .as_millis() as u64;
             let before = coord.partition_generation();
-            coord.update_membership([RingMember::new(peer.clone(), 1, 2)], now);
-            coord.update_membership([], now);
+            coord.update_membership([RingMember::new(peer.clone(), 1, 2)]);
+            let beat = coord.build_lease_heartbeat(now, Vec::new());
+            let voter = ClusterGrainCoordinator::new(RingMember::new(peer.clone(), 1, 2), [], now);
+            let ack = voter
+                .handle_lease_heartbeat(&beat, Vec::new())
+                .expect("ack");
+            assert!(coord.record_lease_acks(&[ack], now));
+            coord.update_membership([]);
             assert_eq!(coord.partition_generation(), before + 1);
         }
         1 => {

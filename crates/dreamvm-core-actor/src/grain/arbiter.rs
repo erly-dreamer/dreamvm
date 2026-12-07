@@ -12,7 +12,7 @@ use super::directory::{GrainDirectory, GrainResidence};
 use super::storage::{GrainStorageAdapter, LoadedGrainRecord};
 use super::types::{
     ActivationMode, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DurabilityMode, GrainEpoch, GrainError,
-    GrainKey, GrainOptions, PartitionPolicy, StorageError,
+    GrainKey, GrainOptions, MIN_LEASE_TTL, PartitionPolicy, StorageError,
 };
 
 /// In-flight wakes, counted together so one admission checks both limits at once.
@@ -142,7 +142,8 @@ fn epoch_exhausted() -> GrainError {
 struct LeaseState {
     configured_voters: u32,
     live_voters: u32,
-    last_renewed_ms: u64,
+    /// `None` once the majority was lost, until the next renewal.
+    last_renewed_ms: Option<u64>,
 }
 
 impl LeaseState {
@@ -165,7 +166,7 @@ impl QuorumLease {
             state: Mutex::new(LeaseState {
                 configured_voters: configured_voters.max(1),
                 live_voters,
-                last_renewed_ms: now_ms,
+                last_renewed_ms: Some(now_ms),
             }),
         }
     }
@@ -176,18 +177,22 @@ impl QuorumLease {
         Self::new(1, 1, now_ms)
     }
 
-    /// Publish the voter counts together, retaining the last renewal timestamp.
+    /// Publish the voter counts together. The lease keeps its last renewal, but losing the
+    /// majority ends it: voters coming back do not restore it without a renewal.
     pub fn set_voters(&self, configured_voters: u32, live_voters: u32) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.configured_voters = configured_voters.max(1);
         state.live_voters = live_voters;
+        if !state.has_quorum() {
+            state.last_renewed_ms = None;
+        }
     }
 
     /// Publish live voters and the renewal timestamp after confirmed majority contact.
     pub fn renew(&self, live_voters: u32, now_ms: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.live_voters = live_voters;
-        state.last_renewed_ms = now_ms;
+        state.last_renewed_ms = Some(now_ms);
     }
 
     /// Whether the lease's current voter counts have a majority.
@@ -218,8 +223,10 @@ impl QuorumLease {
         if !state.has_quorum() {
             return Err(GrainError::MinorityPartition);
         }
-        let elapsed = now_ms.checked_sub(state.last_renewed_ms);
-        if elapsed.is_none_or(|ms| u128::from(ms) > lease_ttl.as_millis()) {
+        let elapsed = state
+            .last_renewed_ms
+            .and_then(|renewed| now_ms.checked_sub(renewed));
+        if elapsed.is_none_or(|ms| u128::from(ms) > lease_ttl.max(MIN_LEASE_TTL).as_millis()) {
             return Err(GrainError::LeaseExpired);
         }
         Ok(())
@@ -372,7 +379,7 @@ pub struct ArbiterActivationResult {
 
 /// One published membership view. Its fields belong together: a reader holding the view
 /// never pairs one view's ring with another's epoch.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PublishedClusterView<R = ()> {
     /// Placement ring of this view; `()` for a host without a cluster.
     pub ring: Arc<R>,
@@ -663,14 +670,24 @@ mod tests {
         );
     }
 
+    /// A lease shorter than the renewal period would lapse between two renewals.
+    #[test]
+    fn a_lease_lasts_at_least_the_minimum() {
+        let quorum = QuorumLease::new(3, 2, 1_000);
+        let ttl = Duration::from_millis(1);
+        let least = u64::try_from(MIN_LEASE_TTL.as_millis()).expect("short");
+        assert!(quorum.is_lease_valid(ttl, 1_000 + least));
+        assert!(!quorum.is_lease_valid(ttl, 1_001 + least));
+    }
+
     #[test]
     fn lease_can_renew_after_a_backwards_clock_step() {
         let quorum = QuorumLease::new(3, 3, 100);
-        let ttl = Duration::from_millis(10);
+        let ttl = Duration::from_millis(100);
         assert!(!quorum.is_lease_valid(ttl, 99));
         quorum.renew(2, 99);
         assert!(quorum.is_lease_valid(ttl, 99));
-        assert!(quorum.is_lease_valid(ttl, 109));
-        assert!(!quorum.is_lease_valid(ttl, 110));
+        assert!(quorum.is_lease_valid(ttl, 199));
+        assert!(!quorum.is_lease_valid(ttl, 200));
     }
 }

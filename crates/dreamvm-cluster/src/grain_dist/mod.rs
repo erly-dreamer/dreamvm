@@ -16,8 +16,8 @@ pub mod protocol;
 pub mod ring;
 
 pub use cluster_arbiter::{
-    ClusterGrainCoordinator, CompletedHandoffOutput, FailoverResolveOutcome, TargetHandoffSession,
-    TurnExecutionMode,
+    ClusterGrainCoordinator, CompletedHandoffOutput, FailoverResolveOutcome, MembershipRefresh,
+    TargetHandoffSession, TurnExecutionMode,
 };
 pub use protocol::{
     ClusterGrainResidence, GrainCacheHint, GrainProbeReq, GrainProbeResp, GrainWireMessage,

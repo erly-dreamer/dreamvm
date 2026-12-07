@@ -33,6 +33,15 @@ fn member(name: &str, creation: u32, slot: u32) -> RingMember {
     )
 }
 
+/// Run one heartbeat round from `coord`, started at `now_ms` and answered by `voter`.
+fn renew_lease(coord: &ClusterGrainCoordinator, voter: &RingMember, now_ms: u64) -> bool {
+    let beat = coord.build_lease_heartbeat(now_ms, Vec::new());
+    let ack = ClusterGrainCoordinator::new(voter.clone(), [], now_ms)
+        .handle_lease_heartbeat(&beat, Vec::new())
+        .expect("voter ack");
+    coord.record_lease_acks(&[ack], now_ms)
+}
+
 #[test]
 fn ring_refreshes_slots_without_changing_incarnation_epoch() {
     let initial = member("n1@127.0.0.1", 1, 1);
@@ -55,7 +64,7 @@ fn heartbeat_quorum_uses_only_acks_from_the_initiating_round_and_view() {
     let voters = [first.node.clone(), second.node.clone(), third.node.clone()];
     let coordinator = ClusterGrainCoordinator::new(first.clone(), voters.clone(), 1);
     let peer = ClusterGrainCoordinator::new(second.clone(), voters, 1);
-    coordinator.update_membership([first.clone(), second.clone()], 1);
+    coordinator.update_membership([first.clone(), second.clone()]);
     let older = coordinator.build_lease_heartbeat(2, Vec::new());
     let old_ack = peer.handle_lease_heartbeat(&older, Vec::new()).unwrap();
     let current = coordinator.build_lease_heartbeat(3, Vec::new());
@@ -67,7 +76,7 @@ fn heartbeat_quorum_uses_only_acks_from_the_initiating_round_and_view() {
     let late_ack = peer
         .handle_lease_heartbeat(&outstanding, Vec::new())
         .unwrap();
-    coordinator.update_membership([first, second, third], 6);
+    coordinator.update_membership([first, second, third]);
     assert!(!coordinator.record_lease_acks(&[late_ack], 7));
 }
 
@@ -107,7 +116,7 @@ fn ring_128_vnodes_and_same_name_restart_advances_epoch_and_invalidates_stale_cr
         [n1.node.clone(), n2_v1.node.clone(), n3.node.clone()],
         1_000,
     );
-    let epoch_v1 = coord.update_membership([n1.clone(), n2_v1.clone(), n3.clone()], 1_000);
+    let epoch_v1 = coord.update_membership([n1.clone(), n2_v1.clone(), n3.clone()]);
 
     let key_on_n1 = GrainKey::from_static("acct", "stay-on-n1");
     let key_on_n2 = GrainKey::from_static("acct", "hosted-on-n2");
@@ -135,7 +144,7 @@ fn ring_128_vnodes_and_same_name_restart_advances_epoch_and_invalidates_stale_cr
     // Now n2 crashes and immediately restarts under the SAME NodeName ("n2@127.0.0.1")
     // with creation = 2!
     let n2_v2 = member("n2@127.0.0.1", 2, 2);
-    let epoch_v2 = coord.update_membership([n1.clone(), n2_v2.clone(), n3.clone()], 1_050);
+    let epoch_v2 = coord.update_membership([n1.clone(), n2_v2.clone(), n3.clone()]);
 
     assert!(
         epoch_v2 > epoch_v1,
@@ -168,8 +177,8 @@ fn arbiter_failover_1rtt_probe_adopts_live_residence_or_activates_fenced() {
         [n1.node.clone(), n2.node.clone(), n3.node.clone()],
         1_000,
     );
-    c1.update_membership([n1.clone(), n2.clone(), n3.clone()], 1_000);
-    c3.update_membership([n1.clone(), n2.clone(), n3.clone()], 1_000);
+    c1.update_membership([n1.clone(), n2.clone(), n3.clone()]);
+    c3.update_membership([n1.clone(), n2.clone(), n3.clone()]);
 
     // Suppose `live_key` was arbitrated by n2, but is actively resident on surviving n3 at epoch 9!
     let live_key = GrainKey::from_static("session", "live-on-n3");
@@ -183,8 +192,9 @@ fn arbiter_failover_1rtt_probe_adopts_live_residence_or_activates_fenced() {
     c3.directory().insert_or_adopt(live_key.clone(), n3_res);
 
     // n2 dies; n1 and n3 form the surviving 2-of-3 majority view.
-    c1.update_membership([n1.clone(), n3.clone()], 2_000);
-    c3.update_membership([n1.clone(), n3.clone()], 2_000);
+    c1.update_membership([n1.clone(), n3.clone()]);
+    c3.update_membership([n1.clone(), n3.clone()]);
+    assert!(renew_lease(&c1, &n3, 2_000));
 
     // 1-RTT probe over ETF wire frames between new arbiter n1 and surviving peer n3:
     let probe_req = c1.build_residence_probe(live_key.clone());
@@ -300,7 +310,8 @@ fn consistency_minority_lease_ttl_fences_both_volatile_reads_and_writes() {
         [n1.node.clone(), n2.node.clone(), n3.node.clone()],
         10_000,
     );
-    c1.update_membership([n1.clone(), n2.clone(), n3.clone()], 10_000);
+    c1.update_membership([n1.clone(), n2.clone(), n3.clone()]);
+    assert!(renew_lease(&c1, &n2, 10_000));
 
     let lease_ttl = Duration::from_millis(5_000);
     let policy = PartitionPolicy::Consistency { lease_ttl };
@@ -351,7 +362,7 @@ fn consistency_minority_lease_ttl_fences_both_volatile_reads_and_writes() {
         [n1.node.clone(), n2.node.clone(), n3.node.clone()],
         16_000,
     );
-    c2.update_membership([n1.clone(), n2.clone()], 16_000);
+    c2.update_membership([n1.clone(), n2.clone()]);
     let ack = c2
         .handle_lease_heartbeat(&hb, Vec::new())
         .expect("voter ack");
@@ -362,7 +373,7 @@ fn consistency_minority_lease_ttl_fences_both_volatile_reads_and_writes() {
     );
 
     // Explicit `nodedown` leaving n1 isolated (`1 of 3` voters): immediately fails with `MinorityPartition`!
-    c1.update_membership([n1.clone()], 18_500);
+    c1.update_membership([n1.clone()]);
     assert_eq!(
         c1.check_turn_admission(&key, policy, 18_500),
         Err(GrainError::MinorityPartition)
@@ -383,7 +394,7 @@ fn availability_minority_branch_writes_leave_the_majority_snapshot_alone() {
         [n1.node.clone(), n2.node.clone(), n3.node.clone()],
         1_000,
     );
-    c1.update_membership([n1.clone(), n2.clone()], 1_000);
+    c1.update_membership([n1.clone(), n2.clone()]);
 
     let loaded_maj = store.fence_bump_and_load(&key, 1).unwrap();
     let maj_snap = SnapshotRecord {
@@ -405,7 +416,7 @@ fn availability_minority_branch_writes_leave_the_majority_snapshot_alone() {
         [n1.node.clone(), n2.node.clone(), n3.node.clone()],
         1_100,
     );
-    c3.update_membership([n3.clone()], 1_100);
+    c3.update_membership([n3.clone()]);
 
     assert_eq!(
         c3.check_turn_admission(&key, PartitionPolicy::Availability, 1_200),
@@ -643,7 +654,8 @@ fn availability_respects_configured_lease_ttl_on_silent_partition() {
         [n1.node.clone(), n2.node.clone(), n3.node.clone()],
         1_000,
     );
-    c1.update_membership([n1.clone(), n2.clone(), n3.clone()], 1_000);
+    c1.update_membership([n1.clone(), n2.clone(), n3.clone()]);
+    assert!(renew_lease(&c1, &n2, 1_000));
     c1.set_lease_ttl(Duration::from_millis(100));
     assert_eq!(c1.lease_ttl(), Duration::from_millis(100));
 
@@ -674,7 +686,7 @@ fn availability_respects_configured_lease_ttl_on_silent_partition() {
         [n1.node.clone(), n2.node.clone(), n3.node.clone()],
         1_200,
     );
-    c2.update_membership([n1.clone(), n2.clone()], 1_200);
+    c2.update_membership([n1.clone(), n2.clone()]);
     let ack = c2
         .handle_lease_heartbeat(&hb, Vec::new())
         .expect("voter ack");
@@ -718,4 +730,106 @@ fn equal_epoch_move_hint_for_another_node_is_rejected() {
         cache.apply_cache_hint(&moved_to(3, "c@127.0.0.1")),
         "the same residence"
     );
+}
+
+/// A lease round renews from when it started, however late its answers are counted, and
+/// finding the voters again after losing them restores nothing without one.
+#[test]
+fn the_lease_runs_from_the_round_and_not_from_discovery() {
+    let n1 = member("n1@127.0.0.1", 1, 1);
+    let n2 = member("n2@127.0.0.1", 1, 2);
+    let ttl = Duration::from_millis(100);
+    let c1 = ClusterGrainCoordinator::new(n1.clone(), [n1.node.clone(), n2.node.clone()], 1_000);
+    c1.update_membership([n2.clone()]);
+    assert!(!c1.quorum().is_lease_valid(ttl, 1_000));
+
+    let beat = c1.build_lease_heartbeat(1_000, Vec::new());
+    let ack = ClusterGrainCoordinator::new(n2.clone(), [], 0)
+        .handle_lease_heartbeat(&beat, Vec::new())
+        .unwrap();
+    assert!(c1.record_lease_acks(&[ack], 1_090));
+    assert!(c1.quorum().is_lease_valid(ttl, 1_100));
+    assert!(!c1.quorum().is_lease_valid(ttl, 1_101));
+
+    assert!(renew_lease(&c1, &n2, 1_200));
+    c1.update_membership([]);
+    c1.update_membership([n2.clone()]);
+    assert!(!c1.quorum().is_lease_valid(ttl, 1_200));
+    let voter = ClusterGrainCoordinator::new(n2.clone(), [], 0);
+    let answer_round = || {
+        let beat = c1.build_lease_heartbeat(1_200, Vec::new());
+        voter.handle_lease_heartbeat(&beat, Vec::new()).unwrap()
+    };
+    let late = answer_round();
+    let ack = answer_round();
+    assert!(
+        !c1.record_lease_acks(&[late], 1_200),
+        "an answer to an earlier round of the same millisecond"
+    );
+    assert!(c1.record_lease_acks(&[ack], 1_200));
+}
+
+/// A majority that answers after its round's lease has run out renews nothing, and does not
+/// end the node's partition.
+#[test]
+fn a_majority_later_than_its_lease_renews_nothing() {
+    let n1 = member("n1@127.0.0.1", 1, 1);
+    let n2 = member("n2@127.0.0.1", 1, 2);
+    let c1 = ClusterGrainCoordinator::new(n1.clone(), [n1.node.clone(), n2.node.clone()], 1_000);
+    c1.update_membership([n2.clone()]);
+    c1.set_lease_ttl(Duration::from_millis(30));
+    let generation = c1.partition_generation();
+    let beat = c1.build_lease_heartbeat(1_000, Vec::new());
+    let ack = ClusterGrainCoordinator::new(n2, [], 0)
+        .handle_lease_heartbeat(&beat, Vec::new())
+        .unwrap();
+    assert!(!c1.record_lease_acks(std::slice::from_ref(&ack), 1_031));
+    assert!(!c1.quorum().is_lease_valid(c1.lease_ttl(), 1_031));
+    assert_eq!(c1.partition_generation(), generation);
+    assert!(c1.record_lease_acks(&[ack], 1_030), "its last millisecond");
+    assert_eq!(c1.partition_generation(), generation + 1);
+}
+
+/// A refresh that started first and finishes last found an older membership, and neither
+/// its ring nor its voter count replaces the newer one.
+#[test]
+fn a_refresh_that_finishes_out_of_order_is_discarded() {
+    let n1 = member("n1@127.0.0.1", 1, 1);
+    let n2 = member("n2@127.0.0.1", 1, 2);
+    let c1 = ClusterGrainCoordinator::new(n1.clone(), [n1.node.clone(), n2.node.clone()], 0);
+    let older = c1.begin_membership_refresh();
+    let newer = c1.begin_membership_refresh();
+    let view = c1.apply_membership(newer, [n2.clone()]);
+    assert!(renew_lease(&c1, &n2, 5));
+    assert_eq!(c1.apply_membership(older, []), view);
+    assert_eq!(c1.current_ring().members(), &[n1, n2]);
+    assert!(c1.quorum().has_quorum());
+}
+
+/// Two nodes whose names hash to the same slot, in incarnations with the same number, keep
+/// directory entries of their own.
+#[test]
+fn nodes_reporting_the_same_slot_are_told_apart() {
+    let local = member("a@127.0.0.1", 1, 7);
+    let coord = ClusterGrainCoordinator::new(local.clone(), [local.node.clone()], 0);
+    let same_slot = ["b@127.0.0.1", "c@127.0.0.1"].map(|name| member(name, 1, 7));
+    coord.update_membership(same_slot.clone());
+    let ring = coord.current_ring();
+    for peer in &same_slot {
+        let key = GrainKey::from_static("room", peer.node.as_str());
+        assert!(coord.apply_cache_hint(&GrainCacheHint::GrainMoved {
+            key: key.clone(),
+            new_node: peer.node.clone(),
+            new_node_slot: peer.node_slot,
+            new_creation: peer.creation,
+            new_pid: RawWord::pid(9, 0),
+            new_epoch: GrainEpoch(2),
+            schema: 1,
+        }));
+        let cached = coord.directory().lookup(&key).unwrap();
+        let routed = ring.member_at(cached.node_slot, cached.creation).unwrap();
+        assert_eq!(routed.node, peer.node);
+        let probe = coord.build_residence_probe(key);
+        assert_eq!(coord.handle_residence_probe(&probe).residence, None);
+    }
 }

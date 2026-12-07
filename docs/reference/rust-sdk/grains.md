@@ -100,7 +100,8 @@ implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
 - `.partition(PartitionPolicy::{Consistency { lease_ttl }, Availability})`:
   `Consistency` is the default and the recommended policy. `Availability` is
   experimental; see
-  [known limitations](../known-limitations.md#durable-grains).
+  [known limitations](../known-limitations.md#durable-grains). A `lease_ttl`
+  below 30 ms lasts 30 ms.
 - `.reentrancy(ReentrancyPolicy::{None, CallChain, Interleave})`
 - `.idle_timeout(Option<Duration>)`
 - `.drain_window(Duration)`
@@ -585,7 +586,7 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `StaleEpoch(StaleEpoch { attempted_epoch, current_epoch })` | Another incarnation bumped the storage fence past `attempted_epoch`, or a zombie activation aborted queued waiters |
 | `Storage(StorageError)` | Underlying storage failure (`NonMonotonicJournal`, `CorruptData`, `Io`, `NotFound`, `InjectedFault`, or `RecordTooLarge` for a write over the store's record limit, including a call whose reply is too large to journal, which fails instead of committing), a branch rewritten while it was merging (`BranchChanged`, after reconciliation retried), or a branch turn that committed after its branch was merged (`BranchSealed`) |
 | `MinorityPartition` | `PartitionPolicy::Consistency` activation or turn rejected because `live_voters * 2 <= configured_voters` |
-| `LeaseExpired` | Host node failed to renew its majority-quorum lease within `lease_ttl` under `PartitionPolicy::Consistency` |
+| `LeaseExpired` | Host node failed to renew its majority-quorum lease within `lease_ttl` under `PartitionPolicy::Consistency`, or lost the majority and has not renewed the lease since regaining it |
 | `ReentrantStateConflict { start_rev, current_rev }` | A reentrant turn mutated state while an outer BEAM turn was suspended and the outer turn returned a stale derived state without reloading `state/0` |
 | `NewerSchema { stored, code }` | Stored snapshot or journal schema `stored` exceeds the running binary's `code` schema (during a rolling downgrade or partial deploy) |
 | `MissingUpcast { from_schema, target_schema }` | `upcast` did not handle step `from_schema -> from_schema + 1` while migrating toward `target_schema` |
