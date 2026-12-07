@@ -1992,6 +1992,25 @@ pub const JIT_STATE_COMPILING: u8 = 9;
 pub const JIT_STATE_READY: u8 = 10;
 pub const JIT_STATE_REFUSED: u8 = 0xFF;
 
+/// Whole-module compilation claim of a [`CodeModule`]: no one is compiling it.
+pub const WHOLE_MODULE_IDLE: u8 = 0;
+/// A [`JitClaimToken`] holder is compiling the module.
+pub const WHOLE_MODULE_COMPILING: u8 = 1;
+/// A compiled module is being published.
+pub const WHOLE_MODULE_PUBLISHING: u8 = 2;
+/// The module's native entries are published.
+pub const WHOLE_MODULE_READY: u8 = 3;
+/// The module stays interpreted: it cannot be compiled, or its published entries
+/// were retired.
+pub const WHOLE_MODULE_REFUSED: u8 = 4;
+
+/// Source of [`CodeModule::instance_id`].
+static NEXT_CODE_MODULE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_code_module_instance_id() -> u64 {
+    NEXT_CODE_MODULE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Whole-module Cranelift lowering threshold: modules up to this instruction count lower as
 /// one multi-entry Cranelift unit so intra-module mutual recursion keeps zero-overhead direct
 /// SSA jumps. Larger modules compile per BEAM function on demand with no upper module size cap.
@@ -2012,6 +2031,100 @@ pub const JIT_FUNC_WARMUP_HOTNESS: u32 = 256;
 pub enum JitTierClaim {
     WholeModule,
     Function(usize),
+}
+
+/// The one claim on compiling a unit of a module, from [`CodeModule::try_claim_tierup`].
+///
+/// [`Self::finish`] settles it. A token dropped before that, by a cancelled job or an
+/// unwinding worker, releases the unit to be claimed again.
+#[must_use = "dropping the token releases the claim"]
+pub struct JitClaimToken {
+    module: Arc<CodeModule>,
+    claim: JitTierClaim,
+    /// [`CodeModule::jit_claim_epoch`] when claimed.
+    epoch: u32,
+}
+
+impl JitClaimToken {
+    #[must_use]
+    pub fn module(&self) -> &Arc<CodeModule> {
+        &self.module
+    }
+
+    #[must_use]
+    pub fn claim(&self) -> JitTierClaim {
+        self.claim
+    }
+
+    /// Whether the compiled unit may still be published: no one else published it, and
+    /// [`CodeModule::clear_jit_entries_and_ics`] has not invalidated the claim.
+    #[must_use]
+    pub fn begin_publish(&self) -> bool {
+        self.is_current()
+            && match self.claim {
+                JitTierClaim::WholeModule => self
+                    .module
+                    .whole_module_claim
+                    .compare_exchange(
+                        WHOLE_MODULE_COMPILING,
+                        WHOLE_MODULE_PUBLISHING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok(),
+                JitTierClaim::Function(idx) => self
+                    .module
+                    .func_jit_slots
+                    .get(idx)
+                    .is_some_and(|s| s.state.load(Ordering::Acquire) == JIT_STATE_COMPILING),
+            }
+    }
+
+    /// Ends the claim for good: the unit keeps the native code it or another compiler
+    /// published, and one left without any is never claimed again.
+    pub fn finish(self) {
+        self.settle(WHOLE_MODULE_REFUSED, JIT_STATE_REFUSED);
+        // `Drop` finds the claim settled and leaves it.
+    }
+
+    fn is_current(&self) -> bool {
+        self.module.jit_claim_epoch.load(Ordering::Acquire) == self.epoch
+    }
+
+    /// Moves a claim that is still in flight to its given state.
+    fn settle(&self, whole_module: u8, function: u8) {
+        if !self.is_current() {
+            return;
+        }
+        match self.claim {
+            JitTierClaim::WholeModule => {
+                for in_flight in [WHOLE_MODULE_COMPILING, WHOLE_MODULE_PUBLISHING] {
+                    let _ = self.module.whole_module_claim.compare_exchange(
+                        in_flight,
+                        whole_module,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
+            JitTierClaim::Function(idx) => {
+                if let Some(slot) = self.module.func_jit_slots.get(idx) {
+                    let _ = slot.state.compare_exchange(
+                        JIT_STATE_COMPILING,
+                        function,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for JitClaimToken {
+    fn drop(&mut self) {
+        self.settle(WHOLE_MODULE_IDLE, JIT_WARMUP_THRESHOLD);
+    }
 }
 
 /// Lock-free per-function JIT warmup and tier-up slot: one slot per function of
@@ -2563,6 +2676,8 @@ pub type CodeBytes = Box<[u8], OriginAlloc<Code>>;
 /// Immutable compiled bytecode module with `OriginAlloc<Code>`-accounted instruction stream
 /// and side-tables + shared `SPACE_LITERAL` pool.
 pub struct CodeModule {
+    /// See [`Self::instance_id`].
+    instance_id: u64,
     pub name_atom: u32,
     pub flags: AtomicU8,
     pub on_load_entry_pc: Option<u32>,
@@ -2651,6 +2766,12 @@ pub struct CodeModule {
     pub pending_func_tierup: AtomicU32,
     module_rx_entry_ptr: AtomicU64,
     jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
+    /// Who may compile the module as one unit (`WHOLE_MODULE_*`). `func_jit_slots`
+    /// only records when the module is warm enough to claim.
+    whole_module_claim: AtomicU8,
+    /// Counts the times [`Self::clear_jit_entries_and_ics`] invalidated the claims in
+    /// flight.
+    jit_claim_epoch: AtomicU32,
     pub ic_count: usize,
     /// Upper bound on the X registers this module's code reads or writes, including the
     /// registers implied by function and call arities. A process entering the module keeps
@@ -2677,6 +2798,22 @@ pub struct NifStubEntry {
 }
 
 impl CodeModule {
+    /// Identifies this module instance in the process: every constructed or cloned
+    /// module gets its own. A `mod_id` does not, since copies of a [`CodeServer`] can
+    /// hold different instances under one id.
+    #[inline]
+    #[must_use]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// The whole-module compilation claim (`WHOLE_MODULE_*`).
+    #[inline]
+    #[must_use]
+    pub fn whole_module_claim(&self, order: Ordering) -> u8 {
+        self.whole_module_claim.load(order)
+    }
+
     /// The identity a static AOT object compiled from this module carries:
     /// [`Self::raw_sha256`], folded with the pcs of its [`NifStubEntry`]
     /// rewrites when it has any.
@@ -2757,6 +2894,7 @@ impl CodeModule {
             Vec::with_capacity_in(jump_tables_in.len(), OriginAlloc::new());
         jt.extend(jump_tables_in);
         Self {
+            instance_id: next_code_module_instance_id(),
             name_atom,
             flags: AtomicU8::new(0),
             on_load_entry_pc: None,
@@ -2815,6 +2953,8 @@ impl CodeModule {
             pending_func_tierup: AtomicU32::new(u32::MAX),
             module_rx_entry_ptr: AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
+            whole_module_claim: AtomicU8::new(WHOLE_MODULE_IDLE),
+            jit_claim_epoch: AtomicU32::new(0),
             ic_count,
             x_regs_needed: SYNTHETIC_X_REGS,
         }
@@ -2897,10 +3037,23 @@ impl CodeModule {
         if !strip_jit && let Some(ka) = self.jit_keepalive.get() {
             let _ = jit_keepalive.set(Arc::clone(ka));
         }
+        // A claim in flight belongs to this instance; the clone starts its own. One that
+        // inherits the owner cell without its entries has nothing left to publish into.
+        let whole_module_claim = if mrx != 0 {
+            WHOLE_MODULE_READY
+        } else if jit_keepalive.get().is_some()
+            || (!strip_jit
+                && self.whole_module_claim.load(Ordering::Acquire) == WHOLE_MODULE_REFUSED)
+        {
+            WHOLE_MODULE_REFUSED
+        } else {
+            WHOLE_MODULE_IDLE
+        };
         let line_files = alloc_code_vec_with(self.line_files.len(), |i| {
             alloc_code_slice(&self.line_files[i])
         });
         Self {
+            instance_id: next_code_module_instance_id(),
             name_atom: self.name_atom,
             flags: AtomicU8::new(self.flags.load(Ordering::Acquire)),
             on_load_entry_pc: self.on_load_entry_pc,
@@ -2963,6 +3116,8 @@ impl CodeModule {
             pending_func_tierup: AtomicU32::new(u32::MAX),
             module_rx_entry_ptr: AtomicU64::new(mrx),
             jit_keepalive,
+            whole_module_claim: AtomicU8::new(whole_module_claim),
+            jit_claim_epoch: AtomicU32::new(0),
             ic_count: self.ic_count,
             x_regs_needed: self.x_regs_needed,
         }
@@ -2971,15 +3126,26 @@ impl CodeModule {
     /// Clears export and BIF caches and retires the published native entries.
     /// Retired mappings stay alive for existing users. Their occupied slots stay
     /// interpreted in this instance. Cloning without JIT artifacts frees the new
-    /// instance to compile its own entries.
+    /// instance to compile its own entries. A unit being compiled is not published;
+    /// it can be claimed again.
     /// Call between turns with native publication quiesced.
     pub fn clear_jit_entries_and_ics(&self) {
         self.module_rx_entry_ptr.store(0, Ordering::Release);
+        self.jit_claim_epoch.fetch_add(1, Ordering::AcqRel);
         let whole_module = self.jit_keepalive.get().is_some();
+        if whole_module {
+            self.whole_module_claim
+                .store(WHOLE_MODULE_REFUSED, Ordering::Release);
+        } else if self.whole_module_claim.load(Ordering::Acquire) != WHOLE_MODULE_REFUSED {
+            self.whole_module_claim
+                .store(WHOLE_MODULE_IDLE, Ordering::Release);
+        }
         for (slot, owner) in self.func_jit_slots.iter().zip(&self.func_jit_keepalives) {
             slot.rx_entry_ptr.store(0, Ordering::Release);
             if whole_module || owner.get().is_some() {
                 slot.state.store(JIT_STATE_REFUSED, Ordering::Release);
+            } else if slot.state.load(Ordering::Acquire) == JIT_STATE_COMPILING {
+                slot.state.store(JIT_WARMUP_THRESHOLD, Ordering::Release);
             }
         }
         self.pending_func_tierup.store(u32::MAX, Ordering::Release);
@@ -3317,37 +3483,33 @@ impl CodeModule {
         }
     }
 
-    /// Atomically claims compilation (`CAS(8 -> 9)`) for any function slot at `JIT_WARMUP_THRESHOLD`.
+    /// Atomically claims whole-module compilation once any function slot reached
+    /// `JIT_WARMUP_THRESHOLD`.
     #[inline]
-    pub fn try_claim_warmup_compile(&self) -> bool {
+    fn try_claim_warmup_compile(&self) -> bool {
         // Line-breakpoint sites run only in the interpreter, which makes the
         // breakpoint call; an instrumented module stays interpreted.
-        if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0
-            || !self.debug_line_sites.is_empty()
-        {
-            return false;
-        }
-        for slot in &*self.func_jit_slots {
-            if slot.state.load(Ordering::Acquire) == JIT_WARMUP_THRESHOLD
-                && slot
-                    .state
-                    .compare_exchange(
-                        JIT_WARMUP_THRESHOLD,
-                        JIT_STATE_COMPILING,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-            {
-                return true;
-            }
-        }
-        false
+        self.whole_module_claim.load(Ordering::Acquire) == WHOLE_MODULE_IDLE
+            && self.module_rx_entry_ptr.load(Ordering::Acquire) == 0
+            && self.debug_line_sites.is_empty()
+            && self
+                .func_jit_slots
+                .iter()
+                .any(|slot| slot.state.load(Ordering::Acquire) == JIT_WARMUP_THRESHOLD)
+            && self
+                .whole_module_claim
+                .compare_exchange(
+                    WHOLE_MODULE_IDLE,
+                    WHOLE_MODULE_COMPILING,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
     }
 
     /// Atomically claims a single function slot `func_idx` (`CAS(8 -> 9)`) for per-function JIT.
     #[inline]
-    pub fn try_claim_func_compile(&self, func_idx: usize) -> bool {
+    fn try_claim_func_compile(&self, func_idx: usize) -> bool {
         if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0
             || !self.debug_line_sites.is_empty()
         {
@@ -3384,35 +3546,43 @@ impl CodeModule {
     ///   A newly warmed function can overwrite the hint. Later calls to a warm function
     ///   can offer it again.
     #[inline]
-    pub fn try_claim_tierup(&self, pc: u32) -> Option<JitTierClaim> {
+    pub fn try_claim_tierup(self: &Arc<Self>, pc: u32) -> Option<JitClaimToken> {
         if self.insns.is_empty()
             || !self.debug_line_sites.is_empty()
             || self.module_rx_entry_ptr.load(Ordering::Acquire) != 0
         {
             return None;
         }
-        if self.uses_whole_module_jit() {
-            return self
-                .try_claim_warmup_compile()
-                .then_some(JitTierClaim::WholeModule);
-        }
+        // Read first, so an invalidation during the claim voids the token.
+        let epoch = self.jit_claim_epoch.load(Ordering::Acquire);
+        let claim = if self.uses_whole_module_jit() {
+            self.try_claim_warmup_compile()
+                .then_some(JitTierClaim::WholeModule)
+        } else {
+            self.try_claim_warm_function(pc).map(JitTierClaim::Function)
+        }?;
+        Some(JitClaimToken {
+            module: Arc::clone(self),
+            claim,
+            epoch,
+        })
+    }
+
+    #[inline]
+    fn try_claim_warm_function(&self, pc: u32) -> Option<usize> {
         if let Some(idx) = self.func_slot_index_containing_pc(pc)
             && self.try_claim_func_compile(idx)
         {
-            return Some(JitTierClaim::Function(idx));
+            return Some(idx);
         }
         let hinted = self.pending_func_tierup.swap(u32::MAX, Ordering::AcqRel);
-        if hinted != u32::MAX {
-            let idx = hinted as usize;
-            if self.try_claim_func_compile(idx) {
-                return Some(JitTierClaim::Function(idx));
-            }
-        }
-        None
+        (hinted != u32::MAX && self.try_claim_func_compile(hinted as usize))
+            .then_some(hinted as usize)
     }
 
     /// Publishes the whole-module dispatcher and its per-function fast entries.
-    /// The first publication claims the owner cell. Later publications are ignored.
+    /// The first publication claims the owner cell and returns `true`. Later
+    /// publications are ignored and return `false`.
     /// The module retains that owner for at least as long as the module lives.
     ///
     /// # Safety
@@ -3426,17 +3596,19 @@ impl CodeModule {
         u64,
         &[u64],
         Arc<dyn core::any::Any + Send + Sync>,
-    ) = Self::publish_jit_rx_with_fast;
+    ) -> bool = Self::publish_jit_rx_with_fast;
 
     fn publish_jit_rx_with_fast(
         &self,
         rx_ptr: u64,
         fast_ptrs: &[u64],
         keepalive: Arc<dyn core::any::Any + Send + Sync>,
-    ) {
+    ) -> bool {
         if self.jit_keepalive.set(keepalive).is_err() {
-            return;
+            return false;
         }
+        self.whole_module_claim
+            .store(WHOLE_MODULE_PUBLISHING, Ordering::Release);
         for (i, slot) in self.func_fast_rx_ptrs.iter().enumerate() {
             let fptr = fast_ptrs.get(i).copied().unwrap_or(0);
             slot.store(fptr, Ordering::Release);
@@ -3446,9 +3618,13 @@ impl CodeModule {
             slot.rx_entry_ptr.store(rx_ptr, Ordering::Release);
             slot.state.store(JIT_STATE_READY, Ordering::Release);
         }
+        self.whole_module_claim
+            .store(WHOLE_MODULE_READY, Ordering::Release);
+        true
     }
 
-    /// Publishes a function dispatcher and its optional fast entry.
+    /// Publishes a function dispatcher and its optional fast entry, and returns
+    /// whether it did.
     /// An out-of-range index, an occupied function owner cell, or an existing
     /// whole-module owner causes the publication to be ignored.
     /// An installed owner is retained for at least as long as the module lives.
@@ -3463,7 +3639,7 @@ impl CodeModule {
         u64,
         u64,
         Arc<dyn core::any::Any + Send + Sync>,
-    ) = Self::publish_func_jit_rx_with_fast;
+    ) -> bool = Self::publish_func_jit_rx_with_fast;
 
     fn publish_func_jit_rx_with_fast(
         &self,
@@ -3471,15 +3647,15 @@ impl CodeModule {
         rx_ptr: u64,
         fast_rx_ptr: u64,
         keepalive: Arc<dyn core::any::Any + Send + Sync>,
-    ) {
+    ) -> bool {
         if self.jit_keepalive.get().is_some() {
-            return;
+            return false;
         }
         let Some(ka) = self.func_jit_keepalives.get(func_idx) else {
-            return;
+            return false;
         };
         if ka.set(keepalive).is_err() {
-            return;
+            return false;
         }
         if let Some(fslot) = self.func_fast_rx_ptrs.get(func_idx) {
             fslot.store(fast_rx_ptr, Ordering::Release);
@@ -3488,11 +3664,15 @@ impl CodeModule {
             slot.rx_entry_ptr.store(rx_ptr, Ordering::Release);
             slot.state.store(JIT_STATE_READY, Ordering::Release);
         }
+        true
     }
 
-    /// Marks `func_idx` as refused so it is never re-queued.
+    /// Marks `func_idx` as refused so it is never re-queued. A published function
+    /// keeps its entry.
     pub fn mark_func_jit_refused(&self, func_idx: usize) {
-        if let Some(slot) = self.func_jit_slots.get(func_idx) {
+        if let Some(slot) = self.func_jit_slots.get(func_idx)
+            && slot.state.load(Ordering::Acquire) != JIT_STATE_READY
+        {
             slot.state.store(JIT_STATE_REFUSED, Ordering::Release);
         }
     }
@@ -3720,6 +3900,7 @@ impl CodeModule {
         let func_jit_keepalives = alloc_code_vec_with(slot_len, |_| std::sync::OnceLock::new());
 
         Arc::new(Self {
+            instance_id: next_code_module_instance_id(),
             name_atom: self.name_atom,
             flags: AtomicU8::new(self.flags.load(Ordering::Relaxed)),
             on_load_entry_pc: self.on_load_entry_pc,
@@ -3782,6 +3963,8 @@ impl CodeModule {
             pending_func_tierup: AtomicU32::new(u32::MAX),
             module_rx_entry_ptr: AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
+            whole_module_claim: AtomicU8::new(WHOLE_MODULE_REFUSED),
+            jit_claim_epoch: AtomicU32::new(0),
             ic_count: self.ic_count,
             x_regs_needed: self.x_regs_needed,
         })

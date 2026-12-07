@@ -337,6 +337,8 @@ impl CompiledModule {
 /// Binds a pre-linked Tier-1 `.text` AOT [`StaticNativeArtifact`] to `module` after verifying
 /// `module.aot_key() == expected_aot_key`, publishing its entry and fast pointers so native
 /// execution enters `.text` immediately with `0` runtime compilation and `0` `mmap` syscalls.
+///
+/// A module that already runs native code keeps it, and that code is returned.
 pub fn bind_static_aot_module(
     module: &CodeModule,
     expected_aot_key: [u8; 32],
@@ -357,8 +359,20 @@ pub fn bind_static_aot_module(
         });
     }
     let compiled = Arc::new(CompiledModule::from_static_aot(artifact));
-    compiled.publish_module(module)?;
+    if !compiled.publish_module(module)?
+        && let Some(published) = published_module(module)
+    {
+        return Ok(published);
+    }
     Ok(compiled)
+}
+
+/// The whole-module native code `module` runs.
+pub(crate) fn published_module(module: &CodeModule) -> Option<Arc<CompiledModule>> {
+    if module.module_rx_entry(core::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    Arc::clone(module.jit_keepalive_ref()?).downcast().ok()
 }
 
 /// Execution telemetry recorded by `JitEngine` and [`AotRuntimeEngine`].
@@ -374,7 +388,8 @@ pub struct TieredExecStats {
 /// Cranelift-free, `memmap2`-free native `.text` AOT + interpreter execution engine
 /// for `aot-runtime` targets (`aarch64-apple-ios`, `musl-pid1`, W^X-locked sandboxes).
 pub struct AotRuntimeEngine {
-    bound_by_id: HashMap<u32, Arc<CompiledModule>>,
+    /// Keyed by [`CodeModule::instance_id`] and the surface the code was compiled for.
+    bound_by_id: HashMap<(u64, dreamvm_core_code::SandboxSurface), Arc<CompiledModule>>,
     preemption_enabled: bool,
 }
 
@@ -422,7 +437,10 @@ impl AotRuntimeEngine {
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
         let compiled = bind_static_aot_module(module, expected_aot_key, artifact)?;
-        self.bound_by_id.insert(mod_id, Arc::clone(&compiled));
+        self.bound_by_id.insert(
+            (module.instance_id(), compiled.sandbox_surface),
+            Arc::clone(&compiled),
+        );
         Ok(compiled)
     }
 

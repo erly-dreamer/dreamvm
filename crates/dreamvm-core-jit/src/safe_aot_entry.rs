@@ -99,12 +99,13 @@ impl StaticNativeArtifact {
 }
 
 impl CompiledModule {
-    /// Publishes a host artifact compiled for this module's generation.
+    /// Publishes a host artifact compiled for this module's generation. Returns
+    /// `false` when the module already had an owner, whose entries stay.
     #[allow(unsafe_code)]
     pub(crate) fn publish_module(
         self: &Arc<Self>,
         module: &CodeModule,
-    ) -> Result<(), JitCompileError> {
+    ) -> Result<bool, JitCompileError> {
         let rx = self
             .artifact
             .entry_rx_addr(0)
@@ -112,18 +113,20 @@ impl CompiledModule {
         let fast = self.fast_rx_addrs()?;
         // SAFETY: The host compiler or linked binder supplies the matching module.
         // Both kinds of entry and all their backing storage belong to this owner.
-        unsafe { (CodeModule::PUBLISH_JIT_RX_WITH_FAST)(module, rx, &fast, self.clone()) };
-        Ok(())
+        let won =
+            unsafe { (CodeModule::PUBLISH_JIT_RX_WITH_FAST)(module, rx, &fast, self.clone()) };
+        Ok(won)
     }
 
-    /// Publishes a host artifact compiled for this function of the module.
+    /// Publishes a host artifact compiled for this function of the module. Returns
+    /// `false` when the function already had an owner, whose entries stay.
     #[cfg(feature = "jit")]
     #[allow(unsafe_code)]
     pub(crate) fn publish_function(
         self: &Arc<Self>,
         module: &CodeModule,
         func_idx: usize,
-    ) -> Result<(), JitCompileError> {
+    ) -> Result<bool, JitCompileError> {
         let rx = self
             .artifact
             .entry_rx_addr(0)
@@ -131,9 +134,9 @@ impl CompiledModule {
         let fast = self.fast_func_rx_addr(func_idx)?.unwrap_or(0);
         // SAFETY: The host compiler supplies the matching generation and function.
         // Both entries are derived from the owner pinned by publication.
-        unsafe {
+        let won = unsafe {
             (CodeModule::PUBLISH_FUNC_JIT_RX_WITH_FAST)(module, func_idx, rx, fast, self.clone())
         };
-        Ok(())
+        Ok(won)
     }
 }

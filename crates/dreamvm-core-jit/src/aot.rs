@@ -97,10 +97,11 @@ pub struct AotCompiledObject {
 fn ensure_supported_aot_arch(arch: target_lexicon::Architecture) -> Result<(), JitCompileError> {
     if !matches!(
         arch,
-        target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::Aarch64(_)
+        target_lexicon::Architecture::X86_64
+            | target_lexicon::Architecture::Aarch64(target_lexicon::Aarch64Architecture::Aarch64)
     ) {
         return Err(JitCompileError::CodegenError(format!(
-            "unsupported AOT target architecture `{arch}`: only x86_64 and aarch64 are supported"
+            "unsupported AOT target architecture `{arch}`: only x86_64 and little-endian aarch64 are supported"
         )));
     }
     Ok(())
