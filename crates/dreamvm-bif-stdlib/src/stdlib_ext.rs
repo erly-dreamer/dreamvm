@@ -745,9 +745,17 @@ mod dc_radix {
     }
 }
 
-/// The digits of a bignum in `base` (`2..=36`, upper-case letters), with a leading `-` when
-/// `is_neg`, as `integer_to_list/2` and the ERTS term printer write it.
-pub fn format_bigint_bytes(is_neg: bool, raw_limbs: &[RawWord], base: u32) -> Vec<u8> {
+/// The digits of a bignum in `base` (upper-case letters), with a leading `-` when `is_neg`,
+/// as `integer_to_list/2` and the ERTS term printer write it; `None` when `base` is not in
+/// `2..=36`.
+pub fn format_bigint_bytes(is_neg: bool, raw_limbs: &[RawWord], base: u32) -> Option<Vec<u8>> {
+    (2..=36)
+        .contains(&base)
+        .then(|| format_bigint_digits(is_neg, raw_limbs, base))
+}
+
+/// [`format_bigint_bytes`] for a `base` in `2..=36`.
+fn format_bigint_digits(is_neg: bool, raw_limbs: &[RawWord], base: u32) -> Vec<u8> {
     let mut work: Vec<u64> = raw_limbs.iter().map(|w| w.0).collect();
     while work.last() == Some(&0) {
         work.pop();
@@ -840,7 +848,9 @@ fn format_bigint_to_binary_slow<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let limb_count = limbs.len();
-    let bytes = format_bigint_bytes(is_neg, limbs, base);
+    let Some(bytes) = format_bigint_bytes(is_neg, limbs, base) else {
+        return BifRet::err(BifErr::BadArg);
+    };
     ctx.charge_items(limb_count);
     ctx.charge_bytes(bytes.len());
     BifRet::ok(ctx.binary(&bytes))
@@ -858,7 +868,9 @@ fn format_bigint_to_list_slow<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let limb_count = limbs.len();
-    let bytes = format_bigint_bytes(is_neg, limbs, base);
+    let Some(bytes) = format_bigint_bytes(is_neg, limbs, base) else {
+        return BifRet::err(BifErr::BadArg);
+    };
     ctx.charge_items(limb_count.saturating_add(bytes.len()));
     BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_raw(
         &mut ctx.heap,
@@ -2919,6 +2931,26 @@ mod unit_tests {
     }
 
     #[test]
+    fn bigint_formatter_refuses_a_radix_outside_2_to_36() {
+        let limbs = [RawWord(255), RawWord(1)];
+        for base in [0, 1, 37, 100, u32::MAX] {
+            assert_eq!(
+                format_bigint_bytes(false, &limbs, base),
+                None,
+                "base {base}"
+            );
+        }
+        assert_eq!(
+            format_bigint_bytes(true, &limbs, 16).as_deref(),
+            Some(&b"-100000000000000FF"[..])
+        );
+        assert_eq!(
+            format_bigint_bytes(false, &limbs, 36).map(|digits| digits.len()),
+            Some(13)
+        );
+    }
+
+    #[test]
     fn bigint_400k_bits_roundtrips_subquadratically_and_rejects_above_big_arity_max() {
         // Construct `1 bsl 400_000` (6,251 64-bit limbs, well above old 4,096-limb cap).
         let bit_pos = 400_000usize;
@@ -2928,7 +2960,7 @@ mod unit_tests {
         raw_limbs[limb_idx] = RawWord(1u64 << bit_off);
 
         for base in [2u32, 10, 16, 36] {
-            let formatted = format_bigint_bytes(false, &raw_limbs, base);
+            let formatted = format_bigint_bytes(false, &raw_limbs, base).expect("a valid radix");
             assert!(!formatted.is_empty());
             assert!(
                 formatted.iter().all(|b| !b.is_ascii_lowercase()),
