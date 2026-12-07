@@ -8,7 +8,9 @@
          port_command_force_live_pid/0, exits/0,
          context_round_trip/0, arm_context_options/0, incident_lookup/0,
          system_logger_fallback/0, receive_trace_budget/0,
-         shared_tracer_budget/0, retire_system_logger/0, system_logger_retired/0]).
+         shared_tracer_budget/0, retire_system_logger/0, system_logger_retired/0,
+         self_alias_reply/0, alias_reply_demonitors/0, start_timer/0,
+         command_port/1]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -221,3 +223,52 @@ retire_system_logger() ->
 system_logger_retired() ->
     Logger = erlang:system_info(system_logger),
     is_pid(Logger) andalso not is_process_alive(Logger).
+
+%% A reply a process sends through its own alias is traced like any message,
+%% and ends the alias's monitor: the target's later exit sends no `DOWN`.
+self_alias_reply() ->
+    Tracer = spawn(fun() -> trace_sink([]) end),
+    Target = spawn(fun() -> receive stop -> ok end end),
+    Ref = monitor(process, Target, [{alias, reply_demonitor}]),
+    1 = erlang:trace(self(), true, ['receive', {tracer, Tracer}]),
+    Ref ! {Ref, reply},
+    receive {Ref, reply} -> ok end,
+    1 = erlang:trace(self(), false, ['receive']),
+    Delivered = erlang:trace_delivered(self()),
+    receive {trace_delivered, _, Delivered} -> ok end,
+    Tracer ! {events, self()},
+    [{trace, Self, 'receive', {Ref, reply}}] = receive {events, Events} -> Events end,
+    Self = self(),
+    no_down_after_exit(Target, Ref).
+
+trace_sink(Events) ->
+    receive
+        {events, To} -> To ! {events, lists:reverse(Events)};
+        Event -> trace_sink([Event | Events])
+    end.
+
+%% A server's reply through the caller's alias ends the caller's monitor
+%% before any signal the caller sends the server next.
+alias_reply_demonitors() ->
+    Server = spawn(fun Loop() ->
+                       receive {call, From} -> From ! {From, reply}, Loop() end
+                   end),
+    Ref = monitor(process, Server, [{alias, reply_demonitor}]),
+    Server ! {call, Ref},
+    receive {Ref, reply} -> ok end,
+    {monitored_by, []} = process_info(Server, monitored_by),
+    {monitors, []} = process_info(self(), monitors),
+    no_down_after_exit(Server, Ref).
+
+no_down_after_exit(Pid, Ref) ->
+    Exit = monitor(process, Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Exit, process, Pid, killed} -> ok end,
+    receive {'DOWN', Ref, _, _, _} -> false after 0 -> true end.
+
+start_timer() ->
+    Ref = erlang:start_timer(50, self(), fired),
+    receive {timeout, Ref, fired} -> true end.
+
+command_port(Port) ->
+    port_command(Port, <<"x">>).

@@ -41,7 +41,7 @@ use crate::io_port_driver::{PortCmdResult, PortControlStart, PortNotice};
 use crate::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use crate::{
     Actor, ActorSeqToken, ActorStatus, AsyncActorBody, DetachedSeqTraceToken, LocalTimerWheel,
-    MonitorEntry, ThreadStartGate, apply_trace_flags, gate_bits,
+    MonitorEntry, OriginMonitor, ThreadStartGate, apply_trace_flags, gate_bits,
 };
 
 /// High-bit marker distinguishing process-alias `HDR_LOCAL_REF` IDs from ordinary `make_ref/0`
@@ -111,7 +111,7 @@ pub const fn unpack_alias_ref_gen(ref_id: u64) -> Option<u8> {
 }
 
 /// Returns whether `alias_ref` matches a live slot's `generation`.
-/// Unstamped aliases (`tag == 0`, created by legacy 3-argument [`pack_alias_ref_id`])
+/// Unstamped aliases (`tag == 0`, built without a generation)
 /// still validate by full 64-bit `u64` equality against the target actor's active alias table.
 #[inline]
 #[must_use]
@@ -135,7 +135,7 @@ pub const fn alias_matches_pid(ref_id: u64, pid: RawWord) -> bool {
     a_sched == p_sched && a_slot == p_slot && alias_matches_generation(ref_id, p_gen)
 }
 
-#[inline]
+#[cfg(test)]
 pub fn pack_alias_ref_id(sched_id: u16, slot_idx: u32, reply_only: bool) -> u64 {
     pack_alias_ref_id_ext(sched_id, 0, slot_idx, reply_only, false)
 }
@@ -1537,6 +1537,15 @@ pub enum SignalEnvelope {
         socket: DetachedTerm,
         reason: DetachedTerm,
     },
+    /// The [`Self::Down`] of a process on another node.
+    RemoteDown {
+        monitor_ref: u64,
+        /// The external pid or `{Name, Node}` the message names.
+        object: DetachedTerm,
+        reason: DetachedTerm,
+        /// The `{tag, Tag}` of the monitor, if it has one.
+        tag: Option<DetachedTerm>,
+    },
     Exit {
         from: RawWord,
         reason: DetachedTerm,
@@ -2061,6 +2070,14 @@ struct SlotBifTimers {
     paused: Option<Vec<(u64, DetachedTerm)>>,
 }
 
+/// The monitors a process held and was held by when its scheduler last
+/// published them, for `process_info/2` from another process.
+struct MonitorSnapshot {
+    pid: RawWord,
+    held: Vec<OriginMonitor>,
+    observers: Vec<RawWord>,
+}
+
 pub struct PidSlot {
     state: AtomicU32,
     has_signals: AtomicBool,
@@ -2123,6 +2140,10 @@ pub struct PidSlot {
     /// Monotonic minter of this slot's local reply-alias sequences, so a mint
     /// never repeats an id a still-unfolded stale reply could name.
     alias_seq: AtomicU64,
+    /// Whether `monitor_snapshot` holds one, so a process without monitors
+    /// publishes nothing under the lock.
+    has_monitor_snapshot: AtomicBool,
+    monitor_snapshot: Mutex<Option<Box<MonitorSnapshot>>>,
 }
 
 /// Computes the 2-bit 64-bit bloom mask for `mod_id` published in [`PidSlot::frame_mod_bloom`].
@@ -2184,7 +2205,97 @@ impl PidSlot {
             receive_wait_ns: AtomicU64::new(0),
             trap_offload_wait_ns: AtomicU64::new(0),
             alias_seq: AtomicU64::new(0),
+            has_monitor_snapshot: AtomicBool::new(false),
+            monitor_snapshot: Mutex::new(None),
         }
+    }
+
+    /// Publishes the monitors `pid`, the live process of this slot, holds and
+    /// the processes monitoring it. Only the process's scheduler calls this.
+    pub fn publish_monitors(
+        &self,
+        pid: RawWord,
+        held: impl Iterator<Item = OriginMonitor>,
+        observers: impl Iterator<Item = RawWord>,
+    ) {
+        let mut held = held.peekable();
+        let mut observers = observers.peekable();
+        if held.peek().is_none() && observers.peek().is_none() {
+            if self.has_monitor_snapshot.load(Ordering::Relaxed) {
+                self.clear_monitors(pid);
+            }
+            return;
+        }
+        let mut stored = self
+            .monitor_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.matches_live_pid(pid) {
+            return;
+        }
+        let snapshot = stored.get_or_insert_with(|| {
+            Box::new(MonitorSnapshot {
+                pid,
+                held: Vec::new(),
+                observers: Vec::new(),
+            })
+        });
+        snapshot.pid = pid;
+        snapshot.held.clear();
+        snapshot.held.extend(held);
+        snapshot.observers.clear();
+        snapshot.observers.extend(observers);
+        self.has_monitor_snapshot.store(true, Ordering::Relaxed);
+    }
+
+    /// Drops the monitors published for `pid`, unless they are a later process's.
+    pub fn clear_monitors(&self, pid: RawWord) {
+        let mut stored = self
+            .monitor_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if stored.as_ref().is_some_and(|snapshot| snapshot.pid == pid) {
+            let dropped = stored.take();
+            self.has_monitor_snapshot.store(false, Ordering::Relaxed);
+            drop(stored);
+            drop(dropped);
+        }
+    }
+
+    fn published_monitors<T>(
+        &self,
+        pid: RawWord,
+        project: impl FnOnce(&MonitorSnapshot) -> Vec<T>,
+    ) -> Vec<T> {
+        let stored = self
+            .monitor_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match stored.as_deref() {
+            Some(snapshot) if snapshot.pid == pid && self.matches_live_pid(pid) => {
+                project(snapshot)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The monitors the live process `pid` last published as its own.
+    #[must_use]
+    pub fn held_monitors(&self, pid: RawWord) -> Vec<OriginMonitor> {
+        self.published_monitors(pid, |snapshot| snapshot.held.clone())
+    }
+
+    /// The processes the live process `pid` last published as monitoring it.
+    #[must_use]
+    pub fn monitor_observers(&self, pid: RawWord) -> Vec<RawWord> {
+        self.published_monitors(pid, |snapshot| snapshot.observers.clone())
+    }
+
+    /// Whether this slot's live process is `pid`, for a `pid` naming this slot.
+    #[must_use]
+    pub fn matches_live_pid(&self, pid: RawWord) -> bool {
+        pid.as_pid()
+            .is_some_and(|(_, generation, _)| self.matches_live(generation))
     }
 
     /// Binds a `dreamvm_alloc::NativeAccount` `u16` slot to this process for
@@ -2790,6 +2901,17 @@ pub struct SchedulerShardDir {
     /// Processes `process_flag(scheduler, N)` moves here. Posting one raises
     /// `has_spawns`, as control work does.
     immigrants: Mutex<Vec<crate::Actor>>,
+    /// Counts this scheduler's admissions and completed work, summed by
+    /// [`PidSlotDirectory::idle_epoch`]. Per scheduler, so spawns do not contend.
+    idle_epoch: AtomicU64,
+    /// Control items posted and not yet handled.
+    in_flight_control: AtomicUsize,
+    /// Processes posted to this scheduler and not yet resident on it.
+    in_flight_immigrants: AtomicUsize,
+    /// Processes exiting here whose exit hooks have not finished.
+    exit_in_flight: AtomicUsize,
+    /// Whether this scheduler is handling what it took off its queues.
+    shard_draining: AtomicBool,
     next_timer_wheel_deadline_ms: AtomicU64,
     /// Number of local actors currently parked on `AwaitDirty` (`DIRTY_NIF_WAIT_TRAP`)
     /// on this scheduler shard, so only shards with a parked dirty waiter spin before
@@ -3157,6 +3279,11 @@ impl SchedulerShardDir {
             code_events: Mutex::new(Vec::new()),
             control: Mutex::new(Vec::new()),
             immigrants: Mutex::new(Vec::new()),
+            idle_epoch: AtomicU64::new(0),
+            in_flight_control: AtomicUsize::new(0),
+            in_flight_immigrants: AtomicUsize::new(0),
+            exit_in_flight: AtomicUsize::new(0),
+            shard_draining: AtomicBool::new(false),
             next_timer_wheel_deadline_ms: AtomicU64::new(u64::MAX),
             dirty_waiters: AtomicU32::new(0),
             worker_started: AtomicBool::new(false),
@@ -3269,6 +3396,31 @@ impl SchedulerShardDir {
         let mut guard = self.dirty_slots.lock().unwrap();
         self.has_dirty_signals.store(false, Ordering::Release);
         core::mem::swap(&mut *guard, out);
+    }
+
+    fn note_idle_change(&self) {
+        self.idle_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Marks a process on this scheduler as exiting until [`Self::note_exit_finished`].
+    pub fn note_exit_started(&self) {
+        self.exit_in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Ends an exit whose hooks ran and whose waiters can see its record.
+    pub fn note_exit_finished(&self) {
+        self.note_idle_change();
+        self.exit_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Whether this scheduler has no queued or half-handled spawns, control work,
+    /// migrations or exits.
+    fn is_settled(&self) -> bool {
+        !self.has_pending_spawns()
+            && !self.shard_draining.load(Ordering::Acquire)
+            && self.in_flight_control.load(Ordering::Acquire) == 0
+            && self.in_flight_immigrants.load(Ordering::Acquire) == 0
+            && self.exit_in_flight.load(Ordering::Acquire) == 0
     }
 
     /// An estimate of this shard's process-table entries in bytes, as
@@ -3418,6 +3570,7 @@ impl SchedulerShardDir {
             .unwrap_or_else(PoisonError::into_inner);
         guard.push(req);
         committed();
+        self.note_idle_change();
         self.has_spawns.store(true, Ordering::Release);
     }
 
@@ -3428,6 +3581,8 @@ impl SchedulerShardDir {
 
     /// Queues control work for this scheduler's next drain and wakes it.
     pub fn post_control(&self, item: crate::trace_registry::ShardControl) {
+        self.in_flight_control.fetch_add(1, Ordering::AcqRel);
+        self.note_idle_change();
         self.control
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3446,6 +3601,8 @@ impl SchedulerShardDir {
     /// Hands `immigrant`, a runnable process `process_flag(scheduler, N)` moves
     /// here between its turns, to this scheduler and wakes it.
     pub fn post_immigrant(&self, immigrant: crate::Actor) {
+        self.in_flight_immigrants.fetch_add(1, Ordering::AcqRel);
+        self.note_idle_change();
         self.immigrants
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3460,13 +3617,33 @@ impl SchedulerShardDir {
         core::mem::take(&mut *self.immigrants.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// Records that one item from [`Self::take_control`] was handled.
+    pub fn control_handled(&self) {
+        self.in_flight_control.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Records that one process from [`Self::take_immigrants`] is resident here.
+    pub fn immigrant_settled(&self) {
+        self.in_flight_immigrants.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Ends the drain [`Self::drain_spawns`] began, once the owning worker has
+    /// handled everything it took.
+    pub fn finish_drain(&self) {
+        self.note_idle_change();
+        self.shard_draining.store(false, Ordering::Release);
+    }
+
     /// The owning worker supplies an empty reusable buffer. The wake flag also
-    /// covers control work and immigrants, so drain those lanes after this call.
+    /// covers control work and immigrants, so drain those lanes after this call,
+    /// then call [`Self::finish_drain`].
     pub fn drain_spawns(&self, out: &mut Vec<PendingSpawn, OriginAlloc<Processes>>) {
         debug_assert!(out.is_empty());
         if !self.has_spawns.load(Ordering::Acquire) {
             return;
         }
+        // Raised before the wake flag drops, so an idle check sees one or the other.
+        self.shard_draining.store(true, Ordering::Release);
         let mut guard = self
             .spawn_inbox
             .lock()
@@ -5642,6 +5819,31 @@ impl PidSlotDirectory {
         self.reserve_admitted_pid_on(sched_id, None)
     }
 
+    /// Advances with every pid reservation, queued spawn, control item or
+    /// migration, finished drain and finished exit. Each scheduler's part only
+    /// grows, so two equal sums mean none of them moved in between.
+    #[must_use]
+    pub fn idle_epoch(&self) -> u64 {
+        self.shards.iter().fold(0, |sum, shard| {
+            sum.wrapping_add(shard.idle_epoch.load(Ordering::Acquire))
+        })
+    }
+
+    /// Whether at one moment no process was live or exiting, nothing was queued
+    /// for or half-handled by a scheduler, and `also_idle` held.
+    ///
+    /// An exit hook may start processes after `live_actors` was read as zero;
+    /// the epoch they advance makes the check fail.
+    #[must_use]
+    pub fn is_idle(&self, also_idle: impl Fn() -> bool) -> bool {
+        let epoch = self.idle_epoch();
+        let settled = || {
+            self.live_actors.load(Ordering::Acquire) == 0
+                && self.shards.iter().all(SchedulerShardDir::is_settled)
+        };
+        settled() && also_idle() && settled() && self.idle_epoch() == epoch
+    }
+
     #[inline]
     fn next_round_robin_scheduler(&self) -> u16 {
         let online = self.online_schedulers();
@@ -5654,6 +5856,7 @@ impl PidSlotDirectory {
         quota: Option<&Arc<IsolateQuotaAccount>>,
     ) -> (u16, RawWord, u32) {
         let shard = &self.shards[(sched_id as usize) % self.shards.len()];
+        shard.note_idle_change();
         let (pid, slot_idx, _) = shard.reserve_slot(quota);
         (shard.sched_id, pid, slot_idx)
     }
@@ -5879,6 +6082,7 @@ impl PidSlotDirectory {
                 | SignalEnvelope::Demonitor { .. }
                 | SignalEnvelope::Down { .. }
                 | SignalEnvelope::SocketDown { .. }
+                | SignalEnvelope::RemoteDown { .. }
                 | SignalEnvelope::Exit { .. }
                 | SignalEnvelope::RemoteExit { .. }
                 | SignalEnvelope::RemoteLinked { .. }
@@ -7153,6 +7357,42 @@ enum DownTarget {
     Local { id: RawWord, name: u32 },
     /// A socket, as its `{'$socket', Handle}` term.
     Socket(DetachedTerm),
+    /// A process on another node, as its external pid or `{Name, Node}`, with
+    /// the monitor's `{tag, Tag}`.
+    Remote {
+        object: DetachedTerm,
+        tag: Option<DetachedTerm>,
+    },
+}
+
+/// Forgets which fiber activation made monitor `monitor_ref`, returning it.
+fn take_fiber_monitor_owner(actor: &mut Actor, monitor_ref: u64) -> Option<u64> {
+    let owners = &mut actor.exec.cold_suspended.as_mut()?.fiber_monitor_owners;
+    let pos = owners.iter().position(|&(id, _)| id == monitor_ref)?;
+    Some(owners.swap_remove(pos).1)
+}
+
+/// Tells fiber activation `activation_id`, running or parked under a nested
+/// call, that the process accepted the `DOWN` of its monitor `monitor_ref`.
+fn note_accepted_fiber_down(actor: &mut Actor, activation_id: u64, monitor_ref: u64) {
+    let parked = actor
+        .exec
+        .cold_suspended
+        .iter_mut()
+        .flat_map(|cold| cold.caller_frames.iter_mut())
+        .filter_map(|frame| match frame {
+            crate::ParkedActivation::Native(native) => Some(&mut native.native),
+            #[cfg(feature = "beam")]
+            crate::ParkedActivation::Beam(_) => None,
+        });
+    for home in core::iter::once(&mut actor.exec.home).chain(parked) {
+        if let crate::ExecutionHome::RustFiber(fiber) = home
+            && fiber.activation_id == activation_id
+        {
+            fiber.accepted_down_refs.push(monitor_ref);
+            return;
+        }
+    }
 }
 
 /// Turns a fired monitor into its `{'DOWN', Ref, Kind, Object, Reason}`
@@ -7167,6 +7407,12 @@ fn fold_down(
 ) -> SignalFoldResult {
     actor.deactivate_alias(monitor_ref);
     let owned = actor.remove_outbound_monitor(monitor_ref).is_some();
+    let fibers_record_monitors = actor
+        .exec
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|cold| !cold.fiber_monitor_owners.is_empty());
+    let fiber_owner = take_fiber_monitor_owner(actor, monitor_ref);
     if actor.take_flushed_monitor(monitor_ref) {
         return SignalFoldResult::KeepRunning { woke: false };
     }
@@ -7175,13 +7421,22 @@ fn fold_down(
     // (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c). BEAM and ThreadHome
     // processes register every outbound monitor in `outbound_monitors`, so checking
     // ownership here drops late/duplicate DOWNs even if `flushed_monitors` evicted
-    // older keys.
-    if matches!(
-        actor.hot.home_tag,
-        crate::HomeTag::Beam | crate::HomeTag::RustThread
-    ) && !owned
-    {
+    // older keys. A fiber process joins them once its monitors go through
+    // `FiberCtx::record_monitor`; until every host fiber uses it, one that has
+    // recorded none still accepts an unowned DOWN. Every home registers a monitor
+    // whose ref is an alias.
+    let checks_ownership = match actor.hot.home_tag {
+        crate::HomeTag::Beam => true,
+        // A thread's remote monitor can fail before its scheduler registers it.
+        crate::HomeTag::RustThread => !matches!(target, DownTarget::Remote { .. }),
+        crate::HomeTag::RustFiber => fibers_record_monitors,
+        _ => false,
+    };
+    if !owned && (checks_ownership || (monitor_ref & ALIAS_REF_FLAG) != 0) {
         return SignalFoldResult::KeepRunning { woke: false };
+    }
+    if let Some(activation_id) = fiber_owner {
+        note_accepted_fiber_down(actor, activation_id, monitor_ref);
     }
     let heap = &mut actor.exec.heap;
     let reason_word = reason.materialize_into(heap);
@@ -7190,6 +7445,13 @@ fn fold_down(
             dir.atom_socket.load(Ordering::Acquire),
             socket.materialize_into(heap),
         ),
+        DownTarget::Remote { object, tag } => {
+            let object = object.materialize_into(heap);
+            if let Some(tag) = tag {
+                actor.cold_mut().monitor_tags.push((monitor_ref, tag));
+            }
+            (ATOM_PROCESS, object)
+        }
         DownTarget::Local { id, name } => {
             // A port's DOWN carries `port` (`erts_proc_sig_send_monitor_down`).
             let kind = if id.as_port().is_some() {
@@ -7709,6 +7971,15 @@ pub fn fold_signal_into_actor(
             reason,
         } => {
             let target = DownTarget::Socket(socket);
+            fold_down(actor, monitor_ref, target, reason, dir, wheel)
+        }
+        SignalEnvelope::RemoteDown {
+            monitor_ref,
+            object,
+            reason,
+            tag,
+        } => {
+            let target = DownTarget::Remote { object, tag };
             fold_down(actor, monitor_ref, target, reason, dir, wheel)
         }
         SignalEnvelope::Exit {
@@ -8348,6 +8619,174 @@ mod kernel_tests {
         assert_eq!(index, reused);
         assert_eq!(dir.running_scheduler(next), Some(1));
         assert_eq!(slot.route(), (1, index));
+    }
+
+    #[test]
+    fn published_monitors_belong_to_one_live_process() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let other_vm = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let (_, same_pid, _) = other_vm.reserve_pid_on(0);
+        assert_eq!(pid, same_pid);
+        let slot = dir.slot_for_pid(pid).unwrap();
+        let target = RawWord::local_pid(0, 1, 9);
+        slot.publish_monitors(
+            pid,
+            [OriginMonitor::by_id(5, target)].into_iter(),
+            [target].into_iter(),
+        );
+        assert_eq!(slot.held_monitors(pid).len(), 1);
+        assert_eq!(slot.monitor_observers(pid), [target]);
+        let other_slot = other_vm.slot_for_pid(same_pid).unwrap();
+        assert!(other_slot.monitor_observers(same_pid).is_empty());
+
+        // The slot's next process starts with none, and the old one shows none.
+        dir.release_pid(pid);
+        assert!(slot.monitor_observers(pid).is_empty());
+        let (_, next, _) = dir.reserve_pid_on(0);
+        assert!(slot.matches_live_pid(next));
+        assert!(slot.held_monitors(next).is_empty());
+        slot.publish_monitors(
+            pid,
+            core::iter::empty(),
+            [RawWord::local_pid(0, 1, 8)].into_iter(),
+        );
+        assert!(slot.monitor_observers(next).is_empty());
+        slot.publish_monitors(next, core::iter::empty(), [target].into_iter());
+        slot.clear_monitors(pid);
+        assert_eq!(slot.monitor_observers(next), [target]);
+    }
+
+    #[test]
+    fn idle_needs_every_exit_drain_and_admission_to_finish() {
+        let dir = PidSlotDirectory::new(2, 1, 2, 3);
+        assert!(dir.is_idle(|| true));
+        assert!(!dir.is_idle(|| false));
+
+        dir.shards[1].note_exit_started();
+        assert!(!dir.is_idle(|| true));
+        dir.shards[1].note_exit_finished();
+        assert!(dir.is_idle(|| true));
+
+        dir.shards[0].post_control(crate::trace_registry::ShardControl::Profile(None));
+        let mut spawns = Vec::new_in(OriginAlloc::new());
+        dir.shards[0].drain_spawns(&mut spawns);
+        assert_eq!(dir.shards[0].take_control().len(), 1);
+        dir.shards[0].control_handled();
+        assert!(!dir.is_idle(|| true), "the drain has not finished");
+        dir.shards[0].finish_drain();
+        assert!(dir.is_idle(|| true));
+
+        // A process that came and went while the check ran.
+        assert!(!dir.is_idle(|| {
+            let (_, pid, _) = dir.reserve_pid_on(0);
+            dir.release_pid(pid);
+            true
+        }));
+    }
+
+    struct IdleFiber;
+
+    impl crate::homes::FiberCoroutine for IdleFiber {
+        fn resume(&mut self, _ctx: &mut crate::homes::FiberCtx<'_>) -> crate::homes::FiberStep {
+            unreachable!("the test never resumes it")
+        }
+    }
+
+    fn fiber_home(activation_id: u64) -> crate::ExecutionHome {
+        crate::ExecutionHome::RustFiber(Box::new(crate::homes::FiberHome::new_with_id(
+            activation_id,
+            Box::new(IdleFiber),
+            None,
+        )))
+    }
+
+    fn down(monitor_ref: u64, dead_pid: RawWord) -> SignalEnvelope {
+        SignalEnvelope::Down {
+            monitor_ref,
+            dead_pid,
+            named_target_atom: 0,
+            reason: DetachedTerm::immediate(RawWord::atom(3)),
+        }
+    }
+
+    #[test]
+    fn an_accepted_down_reaches_the_fiber_that_made_the_monitor() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let (_, dead, _) = dir.reserve_pid_on(0);
+        let mut actor = Actor::new_with_home(pid, crate::HomeTag::RustFiber, fiber_home(7), 64, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+        let cold = actor.cold_mut();
+        cold.caller_frames.push(crate::ParkedActivation::Native(
+            crate::homes::ParkedNativeActivation {
+                activation_id: 6,
+                home_tag: crate::HomeTag::RustFiber,
+                native: fiber_home(6),
+                mfa: (0, 0, 0),
+                boundary_kind: crate::BoundaryKind::Bif,
+                suppress_in_beam_trace: false,
+                wake_pending: false,
+                catch_beam_exceptions: false,
+                pending_resume: None,
+            },
+        ));
+        cold.fiber_monitor_owners
+            .extend([(70, 7), (60, 6), (71, 7), (72, 7)]);
+        for monitor_ref in [70, 60, 71] {
+            actor.register_outbound_monitor(monitor_ref, dead);
+        }
+        crate::flush_monitors(&mut actor.exec.cold_suspended, [71]);
+        // 71 was flushed and 72 is no longer held.
+        for monitor_ref in [70, 60, 71, 72] {
+            fold_signal_into_actor(&mut actor, down(monitor_ref, dead), &dir, &mut wheel);
+        }
+
+        let accepted = |home: &crate::ExecutionHome| match home {
+            crate::ExecutionHome::RustFiber(fiber) => fiber.accepted_down_refs.clone(),
+            _ => panic!("a fiber home"),
+        };
+        assert_eq!(accepted(&actor.exec.home), [70]);
+        let cold = actor.exec.cold_suspended.as_ref().unwrap();
+        assert!(cold.fiber_monitor_owners.is_empty());
+        let crate::ParkedActivation::Native(parked) = &cold.caller_frames[0] else {
+            panic!("the parked fiber");
+        };
+        assert_eq!(accepted(&parked.native), [60]);
+        assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 2);
+    }
+
+    #[test]
+    fn a_remote_down_needs_its_monitor_and_carries_its_tag() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let mut actor = Actor::new_with_home(pid, crate::HomeTag::RustFiber, fiber_home(1), 64, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+        let alias = pack_alias_ref_id_for_pid(pid, true, false);
+        let remote_down = || SignalEnvelope::RemoteDown {
+            monitor_ref: alias,
+            object: DetachedTerm::immediate(RawWord::small(8)),
+            reason: DetachedTerm::immediate(RawWord::atom(3)),
+            tag: Some(DetachedTerm::immediate(RawWord::small(9))),
+        };
+        // The reply that consumed an alias also ended its monitor.
+        fold_signal_into_actor(&mut actor, remote_down(), &dir, &mut wheel);
+        assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 0);
+
+        actor.register_outbound_monitor(alias, RawWord::NIL);
+        fold_signal_into_actor(&mut actor, remote_down(), &dir, &mut wheel);
+        let message = actor.exec.mailbox.entries[actor.hot.msg_head as usize];
+        let heap = &actor.exec.heap;
+        heap.with_turn_read(message, |read, word| {
+            let element = |at| read.tuple_element_1based(word, at).unwrap().raw();
+            assert_eq!(element(1), RawWord::small(9));
+            assert_eq!(element(3), RawWord::atom(ATOM_PROCESS));
+            assert_eq!(element(4), RawWord::small(8));
+            assert_eq!(element(5), RawWord::atom(3));
+        })
+        .expect("the DOWN tuple");
+        let cold = actor.exec.cold_suspended.as_ref().unwrap();
+        assert!(cold.outbound_monitors.is_empty() && cold.monitor_tags.is_empty());
     }
 
     #[test]

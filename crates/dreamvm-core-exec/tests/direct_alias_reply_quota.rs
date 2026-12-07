@@ -7,7 +7,7 @@
 
 use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_actor::kernel::alloc_local_ref_on_owner;
-use dreamvm_core_actor::kernel::pack_alias_ref_id;
+use dreamvm_core_actor::kernel::pack_alias_ref_id_for_pid;
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_heap::RegionOwner;
@@ -94,8 +94,7 @@ fn a_direct_alias_reply_refuses_under_the_mailbox_quota_like_the_queued_fold() {
     );
     let receiver = spawn_waiting_body(sim);
     sim.run_until_quiescent(32, 2_000);
-    let (sched, _, slot_idx) = receiver.as_pid().expect("receiver pid");
-    let alias_ref = pack_alias_ref_id(sched, slot_idx, true);
+    let alias_ref = pack_alias_ref_id_for_pid(receiver, true, false);
     register_alias(sim, receiver, alias_ref);
 
     spawn_sender_body(sim, alias_ref, tagged_reply(alias_ref));
@@ -129,8 +128,7 @@ fn an_alias_reply_without_a_quota_reaches_the_body() {
     );
     let receiver = spawn_waiting_body(sim);
     sim.run_until_quiescent(32, 2_000);
-    let (sched, _, slot_idx) = receiver.as_pid().expect("receiver pid");
-    let alias_ref = pack_alias_ref_id(sched, slot_idx, true);
+    let alias_ref = pack_alias_ref_id_for_pid(receiver, true, false);
     register_alias(sim, receiver, alias_ref);
 
     spawn_sender_body(sim, alias_ref, tagged_reply(alias_ref));
@@ -162,8 +160,7 @@ fn direct_alias_reply_enforces_nonzero_mailbox_depth_limit() {
         RawWord::atom(11)
     });
     sim.run_until_quiescent(32, 2_000);
-    let (sched, _, slot_idx) = receiver.as_pid().expect("receiver pid");
-    let alias_ref = pack_alias_ref_id(sched, slot_idx, false);
+    let alias_ref = pack_alias_ref_id_for_pid(receiver, false, false);
     register_alias(sim, receiver, alias_ref);
 
     let reply1 = tagged_reply(alias_ref);

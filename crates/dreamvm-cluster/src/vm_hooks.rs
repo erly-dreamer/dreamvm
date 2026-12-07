@@ -73,9 +73,9 @@ use dreamvm_core_actor::{
 use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, VmIdentity};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_DOWN, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_PROCESS, ATOM_TRUE, AtomTable,
-    HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, NodeSlot, RawWord,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, HDR_EXTERNAL_ID,
+    HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, NodeSlot, RawWord, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_MASK,
 };
 use erly_symbols::NodeName;
 
@@ -1918,46 +1918,35 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 .flatten()
             };
 
-        // `{Tag, Ref, process, Target, Reason}` straight back to the caller.
         let target_det = DetachedTerm::from_owner(heap, target_word);
         let down_bytes = estimate_detached_term_bytes(&target_det)
             .saturating_add(tag.as_ref().map_or(0, estimate_detached_term_bytes));
         let dir = Arc::clone(&self.dir);
-        let send_down = move |reason: u32, from: RawWord| {
-            let payload = build_detached_tuple_on_fresh_owner(|owner| {
-                let tag_w = tag
-                    .as_ref()
-                    .map_or(RawWord::atom(ATOM_DOWN), |t| t.materialize_into(owner));
-                let obj_w = target_det.materialize_into(owner);
-                let ref_w = alloc_local_ref_on_owner(owner, mon_ref_id);
-                alloc_tuple_on_owner(
-                    owner,
-                    &[
-                        tag_w,
-                        ref_w,
-                        RawWord::atom(ATOM_PROCESS),
-                        obj_w,
-                        RawWord::atom(reason),
-                    ],
-                )
-            });
-            let _ = dir.send_signal(caller_pid, SignalEnvelope::Message { from, payload });
+        let send_down = move |reason: u32| {
+            let _ = dir.send_signal(
+                caller_pid,
+                SignalEnvelope::RemoteDown {
+                    monitor_ref: mon_ref_id,
+                    object: target_det,
+                    reason: DetachedTerm::immediate(RawWord::atom(reason)),
+                    tag,
+                },
+            );
         };
         let noconnection = atoms.intern("noconnection");
 
         let Some((peer, mon_target)) = parsed else {
-            send_down(noconnection, RawWord::nil());
+            send_down(noconnection);
             return Ok(());
         };
         // A pid of this node's earlier incarnation names no live process: OTP
         // answers `noproc` without touching distribution.
         if peer == node.local_name() {
-            send_down(atoms.intern("noproc"), RawWord::nil());
+            send_down(atoms.intern("noproc"));
             return Ok(());
         }
 
         let monitors = Arc::clone(&self.dist.remote_monitors);
-        let peer_atom = RawWord::atom(atoms.intern(peer.as_str()));
         let to = peer.clone();
         let watch_tag = tag_for_wire;
         let bytes =
@@ -1980,7 +1969,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 tag: watch_tag,
             };
             if arm_remote_monitor(&monitors, node, setup) == Arming::Failed {
-                send_down(noconnection, peer_atom);
+                send_down(noconnection);
             }
         });
         Ok(())

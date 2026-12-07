@@ -19,9 +19,9 @@ use dreamvm_core_heap::etf_wire::{
 };
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_DOWN, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_PROCESS, ATOM_TRUE, AtomTable,
-    HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HeaderWord, NodeSlot, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_MASK, TAG_TUPLE,
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, HDR_EXTERNAL_ID,
+    HDR_SUBTAG_MASK, HeaderWord, NodeSlot, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    TAG_TUPLE,
 };
 use erly_crashdump::sim_reproducer::{
     SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact, SimFaultEntry,
@@ -356,7 +356,13 @@ impl FabricState {
         let mut remaining_mons = Vec::with_capacity(self.proc_monitors.len());
         for mon in self.proc_monitors.drain(..) {
             if mon.watcher_node == observer_idx && mon.target_node == peer_idx {
-                deliver_remote_down(&obs_atoms, &obs_cs, &obs_dir, &mon, RawWord::atom(noconn_a));
+                deliver_remote_down(
+                    &obs_atoms,
+                    &obs_cs,
+                    &obs_dir,
+                    &mon,
+                    DetachedTerm::immediate(RawWord::atom(noconn_a)),
+                );
             } else {
                 remaining_mons.push(mon);
             }
@@ -1293,7 +1299,7 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 &obs.code_view.current(),
                 &obs.dir,
                 &dummy,
-                RawWord::atom(noconn_a),
+                DetachedTerm::immediate(RawWord::atom(noconn_a)),
             );
             return Ok(());
         };
@@ -1314,7 +1320,7 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 &obs.code_view.current(),
                 &obs.dir,
                 &dummy,
-                RawWord::atom(noconn_a),
+                DetachedTerm::immediate(RawWord::atom(noconn_a)),
             );
             return Ok(());
         };
@@ -1335,7 +1341,7 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 &obs.code_view.current(),
                 &obs.dir,
                 &dummy,
-                RawWord::atom(noconn_a),
+                DetachedTerm::immediate(RawWord::atom(noconn_a)),
             );
             return Ok(());
         }
@@ -1375,7 +1381,7 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 &obs.code_view.current(),
                 &obs.dir,
                 &mon,
-                RawWord::atom(noproc_a),
+                DetachedTerm::immediate(RawWord::atom(noproc_a)),
             );
             return Ok(());
         }
@@ -2680,34 +2686,20 @@ impl MultiNodeSimCluster {
                 )
             });
             let obs_sim = &self.nodes[mon.watcher_node];
-            let reason_w = exit_reason_etf
+            let reason = exit_reason_etf
                 .and_then(|bytes| {
                     decode_etf_on_endpoint(&obs_sim.atoms, &obs_sim.code_server, &bytes)
                 })
-                .map(|det| {
-                    let mut tmp = RegionOwner::with_capacity(16, 2);
-                    let w = det.materialize_into(&mut tmp);
-                    (tmp, w)
+                .unwrap_or_else(|| {
+                    DetachedTerm::immediate(RawWord::atom(obs_sim.atoms.intern("noproc")))
                 });
-            if let Some((mut tmp, rw)) = reason_w {
-                deliver_remote_down_with_owner(
-                    &mut tmp,
-                    &obs_sim.atoms,
-                    &obs_sim.code_server,
-                    &obs_sim.dir,
-                    &mon,
-                    rw,
-                );
-            } else {
-                let noproc_a = obs_sim.atoms.intern("noproc");
-                deliver_remote_down(
-                    &obs_sim.atoms,
-                    &obs_sim.code_server,
-                    &obs_sim.dir,
-                    &mon,
-                    RawWord::atom(noproc_a),
-                );
-            }
+            deliver_remote_down(
+                &obs_sim.atoms,
+                &obs_sim.code_server,
+                &obs_sim.dir,
+                &mon,
+                reason,
+            );
         }
         for (dead_node, dead_pid, dead_pid_etf, surv_node, surv_pid) in dead_links {
             let Some((num, ser)) = dead_pid.local_pid_numbers() else {
@@ -3509,47 +3501,21 @@ fn deliver_remote_down(
     cs: &CodeServer,
     dir: &dreamvm_core_actor::PidSlotDirectory,
     mon: &RemoteProcMonitor,
-    reason_word: RawWord,
+    reason: DetachedTerm,
 ) {
-    let mut owner = RegionOwner::with_capacity(32, 4);
-    deliver_remote_down_with_owner(&mut owner, atoms, cs, dir, mon, reason_word);
-}
-
-fn deliver_remote_down_with_owner(
-    owner: &mut RegionOwner,
-    atoms: &AtomTable,
-    cs: &CodeServer,
-    dir: &dreamvm_core_actor::PidSlotDirectory,
-    mon: &RemoteProcMonitor,
-    reason_word: RawWord,
-) {
-    let tag_w = mon
+    let tag = mon
         .tag_etf
         .as_deref()
-        .and_then(|b| decode_etf_on_endpoint(atoms, cs, b))
-        .map_or(RawWord::atom(ATOM_DOWN), |d| d.materialize_into(owner));
-    let obj_w = decode_etf_on_endpoint(atoms, cs, &mon.target_etf)
-        .map_or(RawWord::nil(), |d| d.materialize_into(owner));
-    owner.reserve_young(2 + 6);
-    let ref_idx = owner.young_top;
-    owner.young[ref_idx] = RawWord::local_ref_header();
-    owner.young[ref_idx + 1] = RawWord(mon.mon_ref_id);
-    let ref_w = RawWord::direct(TAG_BOXED, SPACE_YOUNG, ref_idx);
-    let tup_idx = ref_idx + 2;
-    owner.young[tup_idx] = RawWord::tuple_header(5);
-    owner.young[tup_idx + 1] = tag_w;
-    owner.young[tup_idx + 2] = ref_w;
-    owner.young[tup_idx + 3] = RawWord::atom(ATOM_PROCESS);
-    owner.young[tup_idx + 4] = obj_w;
-    owner.young[tup_idx + 5] = reason_word;
-    owner.young_top = tup_idx + 6;
-    let tup_w = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, tup_idx);
-    let payload = DetachedTerm::from_owner(owner, tup_w);
+        .and_then(|bytes| decode_etf_on_endpoint(atoms, cs, bytes));
+    let object = decode_etf_on_endpoint(atoms, cs, &mon.target_etf)
+        .unwrap_or_else(|| DetachedTerm::immediate(RawWord::nil()));
     let _ = dir.send_signal(
         mon.watcher_pid,
-        SignalEnvelope::Message {
-            from: RawWord::nil(),
-            payload,
+        SignalEnvelope::RemoteDown {
+            monitor_ref: mon.mon_ref_id,
+            object,
+            reason,
+            tag,
         },
     );
 }

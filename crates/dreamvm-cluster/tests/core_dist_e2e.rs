@@ -9,7 +9,7 @@ use dreamvm_cluster::core_dist::{
     RemoteWireRef, core_dist_ctrl_opcode_probe,
 };
 use dreamvm_core_actor::kernel::{
-    PidSlotDirectory, SignalFoldResult, fold_signal_into_actor, pack_alias_ref_id,
+    PidSlotDirectory, SignalFoldResult, fold_signal_into_actor, pack_alias_ref_id_for_pid,
 };
 use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
 use dreamvm_core_heap::etf_wire::{
@@ -450,7 +450,7 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
         &nodes_b,
     );
 
-    let (_, pid_a, slot_a) = dir_a.reserve_pid_on(0);
+    let (_, pid_a, _) = dir_a.reserve_pid_on(0);
     let (_, pid_b, _) = dir_b.reserve_pid_on(0);
     let mut actor_a = make_actor(pid_a);
     let mut actor_b = make_actor(pid_b);
@@ -621,7 +621,7 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
     ));
 
     // 4. `DOP_ALIAS_SEND (33)` delivering `AliasReply` directly to `actor_a`!
-    let alias_id = pack_alias_ref_id(0, slot_a, false);
+    let alias_id = pack_alias_ref_id_for_pid(pid_a, false, false);
     actor_a.register_alias(alias_id);
     // The reference numbers peer A's encoder gives its alias on the wire.
     let alias_remote_ref = RemoteWireRef::new3(
@@ -1859,7 +1859,7 @@ fn an_exit_through_a_remote_alias_reaches_its_owner_from_the_sender() {
         &atoms_b,
         &nodes_b,
     );
-    let (_, pid_a, slot_a) = dir_a.reserve_pid_on(0);
+    let (_, pid_a, _) = dir_a.reserve_pid_on(0);
     let (_, pid_b, _) = dir_b.reserve_pid_on(0);
     let mut actor_a = make_actor(pid_a);
     actor_a.hot.trap_exit = true;
@@ -1867,7 +1867,7 @@ fn an_exit_through_a_remote_alias_reaches_its_owner_from_the_sender() {
     let empty = DetachedEtfSlab::new();
     let reason = RawWord::atom(atoms_b.intern("custom_alias_reason"));
 
-    let alias_id = pack_alias_ref_id(0, slot_a, false);
+    let alias_id = pack_alias_ref_id_for_pid(pid_a, false, false);
     actor_a.register_alias(alias_id);
     let alias = RemoteWireRef::new3(
         peer_b.peer_slot,
@@ -1921,7 +1921,7 @@ fn an_exit_through_a_remote_alias_reaches_its_owner_from_the_sender() {
     // An alias its owner does not hold is dropped, and the connection stays up.
     let inactive = RemoteWireRef::new3(
         peer_b.peer_slot,
-        dreamvm_core_word::local_ref_numbers(0, pack_alias_ref_id(0, slot_a, true)),
+        dreamvm_core_word::local_ref_numbers(0, pack_alias_ref_id_for_pid(pid_a, true, false)),
     );
     peer_b
         .send_dop_altact_alias_exit(

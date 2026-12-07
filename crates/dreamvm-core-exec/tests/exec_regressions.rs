@@ -239,6 +239,83 @@ fn fun_and_system_task_results_match_otp() {
 }
 
 #[test]
+fn alias_replies_end_their_monitor_like_otp() {
+    let mut sim = sim();
+    for function in ["self_alias_reply", "alias_reply_demonitors"] {
+        let pid = sim.spawn_beam_mfa(MODULE, function, &[]);
+        sim.run_until_quiescent(1_000, 200);
+        assert_true(&sim, pid);
+    }
+    let result = otp(
+        &scratch(),
+        "true = exec_regression_probe:self_alias_reply(),
+         true = exec_regression_probe:alias_reply_demonitors(),
+         halt().",
+    );
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn single_steps_run_on_the_virtual_clock_and_fire_bif_timers() {
+    let mut sim = sim();
+    let timer = sim.spawn_beam_mfa(MODULE, "start_timer", &[]);
+    let clock = sim.spawn_async_future(|_| async {
+        RawWord::atom(if dreamvm_core_heap::clock::is_virtual_clock_active() {
+            ATOM_TRUE
+        } else {
+            dreamvm_core_word::ATOM_FALSE
+        })
+    });
+    for _ in 0..100 {
+        if !sim.step_one_cluster_turn(1_000) {
+            break;
+        }
+    }
+    assert_true(&sim, clock);
+    assert_true(&sim, timer);
+}
+
+#[test]
+fn check_process_code_interns_no_module_name() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "wait", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    let name = "check_process_code_names_no_atom";
+    assert!(!sim.check_process_code(pid, name, dreamvm_core_code::CodeGen::Old));
+    assert_eq!(sim.atoms.lookup(name), None);
+}
+
+#[test]
+fn a_busy_port_wait_is_not_a_receive_wait() {
+    struct BusyPort;
+
+    impl dreamvm_core_actor::CoreSubsystemHooks for BusyPort {
+        fn port_command(
+            &self,
+            _port: RawWord,
+            _caller: RawWord,
+            _data: Option<&[u8]>,
+            _flags: u32,
+            _traces: &mut dyn dreamvm_core_actor::port_trace::PortTraceSink,
+        ) -> Result<dreamvm_core_actor::io_port_driver::PortCmdResult, u32> {
+            Ok(dreamvm_core_actor::io_port_driver::PortCmdResult::BusySuspend)
+        }
+    }
+
+    let mut sim = sim();
+    sim.dir.set_subsystems(Some(Arc::new(BusyPort)));
+    let port =
+        DetachedTerm::immediate(dreamvm_core_word::erly_bridge::local_port_to_raw_word(1, 1));
+    let pid = sim.spawn_beam_mfa(MODULE, "command_port", &[port]);
+    sim.run_until_quiescent(1_000, 100);
+    let slot = sim.dir.slot_for_pid(pid).expect("the process waits");
+    let waits = slot.wait_profile_snapshot(u64::MAX);
+    assert!(waits.trap_offload_wait_ns > 0, "{waits:?}");
+    assert_eq!(waits.receive_wait_ns, 0);
+    sim.dir.set_subsystems(None);
+}
+
+#[test]
 fn headless_io_startup_and_requests() {
     let dir = scratch();
     compile(

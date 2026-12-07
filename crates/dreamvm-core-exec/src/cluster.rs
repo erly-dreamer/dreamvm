@@ -1196,7 +1196,9 @@ pub fn flush_self_turn_signals(
                         msg_fp32,
                     });
                 }
-                fold_self_alias_signal(env, &mut kept, alias_ref, payload, priority, None, None);
+                fold_self_alias_signal(
+                    env, kctx, &mut kept, alias_ref, payload, priority, None, None,
+                );
             }
             KernelTurnEvent::TracedAliasSend {
                 alias_ref,
@@ -1213,6 +1215,7 @@ pub fn flush_self_turn_signals(
                 }
                 fold_self_alias_signal(
                     env,
+                    kctx,
                     &mut kept,
                     alias_ref,
                     payload,
@@ -1237,6 +1240,7 @@ pub fn flush_self_turn_signals(
                 }
                 fold_self_alias_signal(
                     env,
+                    kctx,
                     &mut kept,
                     alias_ref,
                     payload,
@@ -1854,8 +1858,25 @@ fn admit_self_mailbox_enqueue(env: &InterpTurnEnv<'_, '_>) -> bool {
     .unwrap_or(true)
 }
 
+/// Publishes whether the running process still takes priority messages, after
+/// it dropped a priority alias, link or monitor mid-turn.
+fn publish_priority_messages(env: &InterpTurnEnv<'_, '_>, dir: &PidSlotDirectory) {
+    let enabled = env
+        .cold_suspended
+        .as_deref()
+        .is_some_and(dreamvm_core_actor::ColdSuspendedState::priority_messages);
+    if !enabled && let Some(slot) = dir.slot_for_pid(env.self_pid) {
+        slot.proc_flags_bits.fetch_and(
+            !dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES,
+            Ordering::Release,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fold_self_alias_signal(
     env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
     kept: &mut Vec<KernelTurnEvent>,
     alias_ref: u64,
     payload: DetachedTerm,
@@ -1888,10 +1909,14 @@ fn fold_self_alias_signal(
                     .retain(|m| m.monitor_ref != alias_ref);
                 cold.prio_monitors.retain(|&r| r != alias_ref);
                 cold.monitor_tags.retain(|(r, _)| *r != alias_ref);
+                cold.flushed_monitors.insert(alias_ref);
                 kept.push(KernelTurnEvent::Demonitor {
                     target: target_pid,
                     monitor_ref: alias_ref,
                 });
+            }
+            if (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
+                publish_priority_messages(env, kctx.dir);
             }
         }
         true
@@ -1902,6 +1927,7 @@ fn fold_self_alias_signal(
         return;
     }
     let msg_w = env.materialize_message(payload);
+    trace_self_receive(env, kctx, kept, msg_w);
     if priority && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
         env.mailbox.push_priority_with_seq_and_causal(
             *env.msg_head,
@@ -8166,19 +8192,13 @@ fn eval_one_process_info_item(
             "priority" => RawWord::atom(atoms.intern("normal")),
             "error_handler" => RawWord::atom(atoms.intern("error_handler")),
             "monitors" => {
-                let (held, _) = lookup_foreign_monitor_snapshot(kctx.dir, target);
+                let held = slot.held_monitors(target);
                 format_monitors_list(env, kctx, &held)
             }
-            "monitored_by" => {
-                let (_, observers) = lookup_foreign_monitor_snapshot(kctx.dir, target);
-                let mut list = RawWord::nil();
-                for obs in observers {
-                    if obs.as_pid().is_some() || obs.as_port().is_some() {
-                        list = alloc_cons_gc(env, obs, list);
-                    }
-                }
-                list
-            }
+            "monitored_by" => slot
+                .monitor_observers(target)
+                .into_iter()
+                .fold(RawWord::nil(), |list, obs| alloc_cons_gc(env, obs, list)),
             "links" | "messages" | "binary" | "suspending" => RawWord::nil(),
             "backtrace" => crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil()),
             "dictionary" => RawWord::nil(),
@@ -8294,114 +8314,29 @@ fn enqueue_immediate_down(
     ref_w
 }
 
-type ForeignMonitorMap =
-    std::collections::HashMap<(usize, RawWord), (Vec<OriginMonitor>, Vec<RawWord>)>;
-
-static ACTIVE_FOREIGN_MONITOR_ENTRIES: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-static FOREIGN_MONITOR_SNAPSHOTS: std::sync::OnceLock<std::sync::Mutex<ForeignMonitorMap>> =
-    std::sync::OnceLock::new();
-
-fn foreign_monitor_table() -> &'static std::sync::Mutex<ForeignMonitorMap> {
-    FOREIGN_MONITOR_SNAPSHOTS
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+/// Whether `process_info(_, monitors)` lists `monitor`: socket monitors are not.
+fn is_listed_monitor(monitor: &OriginMonitor) -> bool {
+    monitor.target.as_pid().is_some()
+        || monitor.target.as_port().is_some()
+        || monitor.target == RawWord::NIL
 }
 
-fn sync_foreign_monitor_snapshot(dir: &PidSlotDirectory, actor: &Actor) {
-    let out_empty = actor
+/// Publishes `actor`'s monitors in its slot for `process_info/2` from others.
+fn publish_monitors(slot: &dreamvm_core_actor::kernel::PidSlot, actor: &Actor) {
+    let held = actor
         .exec
         .cold_suspended
-        .as_ref()
-        .is_none_or(|c| c.outbound_monitors.is_empty());
-    let in_empty = actor.exec.monitors.is_empty();
-    if out_empty && in_empty && ACTIVE_FOREIGN_MONITOR_ENTRIES.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let key = (core::ptr::from_ref(dir) as usize, actor.hot.pid);
-    let mut guard = foreign_monitor_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if out_empty && in_empty {
-        if guard.remove(&key).is_some() {
-            ACTIVE_FOREIGN_MONITOR_ENTRIES.fetch_sub(1, Ordering::Relaxed);
-        }
-        return;
-    }
-    let held: Vec<OriginMonitor> = actor
-        .exec
-        .cold_suspended
-        .as_ref()
-        .map(|c| {
-            c.outbound_monitors
-                .iter()
-                .filter(|m| {
-                    m.target.as_pid().is_some()
-                        || m.target.as_port().is_some()
-                        || m.target == RawWord::NIL
-                })
-                .copied()
-                .collect()
-        })
-        .unwrap_or_default();
-    let observers: Vec<RawWord> = actor
+        .iter()
+        .flat_map(|cold| cold.outbound_monitors.iter())
+        .filter(|monitor| is_listed_monitor(monitor))
+        .copied();
+    let observers = actor
         .exec
         .monitors
         .iter()
-        .map(|m| m.observer_pid)
-        .filter(|w| w.as_pid().is_some() || w.as_port().is_some())
-        .collect();
-    if held.is_empty() && observers.is_empty() {
-        if guard.remove(&key).is_some() {
-            ACTIVE_FOREIGN_MONITOR_ENTRIES.fetch_sub(1, Ordering::Relaxed);
-        }
-    } else if guard.insert(key, (held, observers)).is_none() {
-        ACTIVE_FOREIGN_MONITOR_ENTRIES.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-fn remove_foreign_monitor_snapshot(dir: &PidSlotDirectory, pid: RawWord) {
-    if ACTIVE_FOREIGN_MONITOR_ENTRIES.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let key = (core::ptr::from_ref(dir) as usize, pid);
-    let mut guard = foreign_monitor_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if guard.remove(&key).is_some() {
-        ACTIVE_FOREIGN_MONITOR_ENTRIES.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-fn clear_foreign_monitor_snapshots_for_dir(dir: &PidSlotDirectory) {
-    if ACTIVE_FOREIGN_MONITOR_ENTRIES.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let dir_addr = core::ptr::from_ref(dir) as usize;
-    let mut guard = foreign_monitor_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let before = guard.len();
-    guard.retain(|&(d, _), _| d != dir_addr);
-    let removed = before.saturating_sub(guard.len());
-    if removed > 0 {
-        ACTIVE_FOREIGN_MONITOR_ENTRIES.fetch_sub(removed, Ordering::Relaxed);
-    }
-}
-
-fn lookup_foreign_monitor_snapshot(
-    dir: &PidSlotDirectory,
-    pid: RawWord,
-) -> (Vec<OriginMonitor>, Vec<RawWord>) {
-    if ACTIVE_FOREIGN_MONITOR_ENTRIES.load(Ordering::Relaxed) == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    let key = (core::ptr::from_ref(dir) as usize, pid);
-    foreign_monitor_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
-        .unwrap_or_default()
+        .map(|monitor| monitor.observer_pid)
+        .filter(|observer| observer.as_pid().is_some() || observer.as_port().is_some());
+    slot.publish_monitors(actor.hot.pid, held, observers);
 }
 
 /// `process_info(_, monitors)`: `{process | port, Id}` for each monitor this process
@@ -8415,11 +8350,7 @@ fn process_info_monitors(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'
         .map(|c| {
             c.outbound_monitors
                 .iter()
-                .filter(|m| {
-                    m.target.as_pid().is_some()
-                        || m.target.as_port().is_some()
-                        || m.target == RawWord::NIL
-                })
+                .filter(|m| is_listed_monitor(m))
                 .copied()
                 .collect()
         })
@@ -8820,6 +8751,32 @@ fn flush_down_in_turn_env(env: &mut InterpTurnEnv<'_, '_>, mon_ref: RawWord) -> 
         }
     }
     false
+}
+
+/// The fun of a `spawn(Fun)`, copied onto the heap its child will run on.
+struct SpawnedFun {
+    heap: RegionOwner,
+    word: RawWord,
+    closure: Option<SpawnedClosure>,
+}
+
+/// A closure's header flags, its packed identity word and its captured terms.
+struct SpawnedClosure {
+    flags: u8,
+    packed: u64,
+    env: Vec<RawWord>,
+}
+
+impl SpawnedFun {
+    /// The `(module, function, arity)` of an external fun.
+    fn external(&self) -> Option<(u32, u32, i64)> {
+        let closure = self.closure.as_ref()?;
+        if (closure.flags & CLOSURE_FLAG_EXT_FUN) == 0 {
+            return None;
+        }
+        let arity = closure.env.first()?.as_small()?;
+        Some(((closure.packed >> 32) as u32, closure.packed as u32, arity))
+    }
 }
 
 // ============================================================================
@@ -9485,11 +9442,14 @@ impl SchedulerShard {
                 }
                 ShardControl::Profile(spec) => self.profile = spec,
             }
+            shard_dir.control_handled();
         }
         for actor in shard_dir.take_immigrants() {
             self.adopt_immigrant(actor);
+            self.dir.shards[self.sched_id as usize].immigrant_settled();
         }
         if self.drain_spawns.is_empty() {
+            self.dir.shards[self.sched_id as usize].finish_drain();
             return;
         }
         let mut batch = core::mem::replace(&mut self.drain_spawns, Vec::new_in(OriginAlloc::new()));
@@ -9500,6 +9460,7 @@ impl SchedulerShard {
         if self.drain_spawns.capacity() < batch.capacity() {
             self.drain_spawns = batch;
         }
+        self.dir.shards[self.sched_id as usize].finish_drain();
     }
 
     /// A BEAM child entering `module` at `entry_pc` with the elements of the
@@ -9541,44 +9502,36 @@ impl SchedulerShard {
         fun_atom: u32,
         args: &DetachedTerm,
     ) -> Actor {
-        self.apply_actor(
-            req.pid,
+        let mut heap = RegionOwner::with_literals(
             req.young_cap,
             req.old_cap,
-            mod_atom,
-            fun_atom,
-            args,
-        )
+            self.code_server.global_literals(),
+        );
+        let args = args.materialize_into(&mut heap);
+        self.apply_actor(req.pid, heap, mod_atom, fun_atom, args)
     }
 
-    /// A BEAM child that runs `erlang:apply(M, F, Args)` with `args` copied onto
-    /// its heap.
+    /// A BEAM child that runs `erlang:apply(M, F, Args)`, with `args` on `heap`.
     fn apply_actor(
         &self,
         pid: RawWord,
-        young_cap: usize,
-        old_cap: usize,
+        heap: RegionOwner,
         mod_atom: u32,
         fun_atom: u32,
-        args: &DetachedTerm,
+        args: RawWord,
     ) -> Actor {
         let apply = Arc::new(CodeModule::new_ext_call_trampoline(
             dreamvm_core_word::ATOM_ERLANG,
             self.atoms.intern("apply"),
             3,
         ));
-        let mut actor = Actor::new_beam(pid, apply, young_cap, old_cap);
-        actor.exec.heap.lit = self.code_server.global_literals();
+        let mut actor = Actor::new_beam_with_heap(pid, apply, heap);
         if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
             beam.active_mod_id = u32::MAX;
         }
-        actor.hot.pc = 0;
-        let list = args.materialize_into(&mut actor.exec.heap);
         actor.set_reg(0, RawWord::atom(mod_atom));
         actor.set_reg(1, RawWord::atom(fun_atom));
-        actor.set_reg(2, list);
-        actor.hot.young_top = actor.exec.heap.young_used() as u32;
-        actor.hot.young_limit = actor.exec.heap.young_alloc_limit() as u32;
+        actor.set_reg(2, args);
         actor
     }
 
@@ -9599,31 +9552,19 @@ impl SchedulerShard {
             self.deferred_spawns.push((m, req));
             return;
         }
-        if let SpawnTarget::BeamClosure { fun, .. } = &req.target {
-            let mut probe = RegionOwner::with_literals(32, 8, self.code_server.global_literals());
-            let fw = fun.materialize_into(&mut probe);
-            let ext_mod = probe
-                .with_turn_read(fw, |read, _| {
-                    let s = read.space_slice(fw.0);
-                    let idx = fw.ptr_index();
-                    let hdr = s.get(idx)?.0;
-                    if (hdr & HDR_SUBTAG_MASK) != HDR_CLOSURE {
-                        return None;
-                    }
-                    let flags = ((hdr >> 7) & 0xFF) as u8;
-                    let w1 = s.get(idx + 1)?.0;
-                    ((flags & CLOSURE_FLAG_EXT_FUN) != 0 && s.get(idx + 2)?.as_small() == Some(0))
-                        .then_some((w1 >> 32) as u32)
-                })
-                .flatten();
-            if let Some(m) = ext_mod
-                && (self.code_server.has_autoload_candidate(m)
-                    || (self.code_server.get_active(m).is_none()
-                        && self.code_server.has_pending_on_load(m)))
-            {
-                self.deferred_spawns.push((m, req));
-                return;
+        let mut spawned_fun = match &req.target {
+            SpawnTarget::BeamClosure { fun } => {
+                Some(self.copy_spawned_fun(fun, req.young_cap, req.old_cap))
             }
+            _ => None,
+        };
+        if let Some((module, _, 0)) = spawned_fun.as_ref().and_then(SpawnedFun::external)
+            && (self.code_server.has_autoload_candidate(module)
+                || (self.code_server.get_active(module).is_none()
+                    && self.code_server.has_pending_on_load(module)))
+        {
+            self.deferred_spawns.push((module, req));
+            return;
         }
         let slot_idx = req.slot_idx;
         self.ensure_slot_len(slot_idx);
@@ -9673,21 +9614,10 @@ impl SchedulerShard {
                     Ok(self.new_spawned_apply_actor(&req, mod_atom, fun_atom, args))
                 }
             }
-            SpawnTarget::BeamClosure { ref fun } => {
-                if let Some(apply_args) = self.closure_badarity_apply(fun, req.young_cap) {
-                    // OTP's child runs `erlang:apply(Fun, Args)`; a fun of another arity
-                    // ends it with `{badarity, {Fun, Args}}` from that call.
-                    let apply = self.atoms.intern("apply");
-                    Ok(self.new_spawned_apply_actor(
-                        &req,
-                        dreamvm_core_word::ATOM_ERLANG,
-                        apply,
-                        &apply_args,
-                    ))
-                } else {
-                    self.build_closure_actor(req.pid, fun, req.young_cap, req.old_cap)
-                }
-            }
+            SpawnTarget::BeamClosure { .. } => match spawned_fun.take() {
+                Some(fun) => self.build_closure_actor(req.pid, fun, req.young_cap, req.old_cap),
+                None => unreachable!("a closure spawn copied its fun above"),
+            },
             SpawnTarget::BeamOnLoad {
                 mod_atom,
                 mod_id,
@@ -9913,7 +9843,20 @@ impl SchedulerShard {
             }
             Err(undef_reason) => {
                 self.terminated_count = self.terminated_count.wrapping_add(1);
+                self.dir.shards[self.sched_id as usize].note_exit_started();
+                // The pid could be registered and own ports and tables from its
+                // reservation on, so the exit releases them as any other does.
+                self.dir.unregister_pid(req.pid);
+                let subs = self.dir.subsystems();
+                let port_notices = subs
+                    .as_ref()
+                    .map(|subs| subs.on_exit_close_ports(req.pid, &undef_reason))
+                    .unwrap_or_default();
                 let queued = self.dir.begin_exit(req.pid);
+                if let Some(subs) = &subs {
+                    subs.on_exit_release_tables(req.pid);
+                    subs.on_exit_owner_resources(req.pid, &undef_reason);
+                }
                 if let Some(lp) = req.initial_link {
                     self.route_signal(
                         lp,
@@ -9940,61 +9883,69 @@ impl SchedulerShard {
                 if let Some(queued) = queued {
                     self.dir.answer_signals_after_exit(req.pid, queued);
                 }
-                self.dir.release_pid(req.pid);
-                if self.publish_completed_record(
-                    req.pid,
-                    None,
-                    Some((ATOM_ERROR, undef_reason.clone())),
-                    undef_reason,
-                    0,
-                    true,
-                ) {
-                    self.notify_done_waiters();
+                if !port_notices.is_empty()
+                    && let Some(subs) = &subs
+                {
+                    subs.deliver_port_notices(port_notices);
                 }
+                let record = CompletedActorRecord {
+                    normal_return: None,
+                    uncaught_exception: Some((ATOM_ERROR, undef_reason.clone())),
+                    exit_reason: undef_reason,
+                    total_reds: 0,
+                };
+                self.finalize_exit(slot_idx, req.pid, record, None);
             }
         }
     }
 
-    /// Returns `[Fun, []]` for a local or native fun that takes arguments, so
-    /// the child's `erlang:apply/2` raises `badarity`.
-    fn closure_badarity_apply(
-        &self,
-        fun_det: &DetachedTerm,
-        young_cap: usize,
-    ) -> Option<DetachedTerm> {
-        let mut heap = RegionOwner::with_literals(young_cap, 0, self.code_server.global_literals());
-        let fun_w = fun_det.materialize_into(&mut heap);
-        let (flags, packed) = heap
-            .with_turn_read(fun_w, |read, _| {
-                let s = read.space_slice(fun_w.0);
-                let hdr = s.get(fun_w.ptr_index())?.0;
-                ((hdr & HDR_SUBTAG_MASK) == HDR_CLOSURE)
-                    .then(|| Some((((hdr >> 7) & 0xFF) as u8, s.get(fun_w.ptr_index() + 1)?.0)))?
+    /// Copies the fun of a `spawn(Fun)` onto its child's heap.
+    fn copy_spawned_fun(&self, fun: &DetachedTerm, young_cap: usize, old_cap: usize) -> SpawnedFun {
+        let mut heap =
+            RegionOwner::with_literals(young_cap, old_cap, self.code_server.global_literals());
+        let word = fun.materialize_into(&mut heap);
+        let closure = heap
+            .with_turn_read(word, |read, _| {
+                let s = read.space_slice(word.0);
+                let idx = word.ptr_index();
+                let hdr = s.get(idx)?.0;
+                if (hdr & HDR_SUBTAG_MASK) != HDR_CLOSURE {
+                    return None;
+                }
+                let payload = RawWord::header_payload(hdr);
+                Some(SpawnedClosure {
+                    flags: ((hdr >> 7) & 0xFF) as u8,
+                    packed: s.get(idx + 1)?.0,
+                    env: s.get(idx + 2..idx + 2 + payload)?.to_vec(),
+                })
             })
-            .flatten()?;
+            .flatten();
+        SpawnedFun {
+            heap,
+            word,
+            closure,
+        }
+    }
+
+    /// Whether a local or native fun takes arguments, so `spawn(Fun)`'s call with
+    /// none fails with `badarity`.
+    fn closure_takes_arguments(&self, closure: &SpawnedClosure) -> bool {
+        let SpawnedClosure { flags, packed, .. } = *closure;
         if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
-            return None;
+            return false;
         }
         if (flags & dreamvm_core_word::CLOSURE_FLAG_NATIVE_FUN) != 0 {
-            let arity = (packed & 0xFF) as u8;
-            if arity == 0 {
-                return None;
-            }
-            let list = alloc_list(&mut heap, &[fun_w, RawWord::nil()]);
-            return Some(DetachedTerm::from_owner(&mut heap, list));
+            return (packed & 0xFF) != 0;
         }
         let mod_id = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            packed as u32
+            Some(packed as u32)
         } else {
-            self.code_server.active_id_of(packed as u32)?
+            self.code_server.active_id_of(packed as u32)
         };
-        let code = self.code_server.fun_code(mod_id)?;
-        let lam = *code.lambdas().get((packed >> 32) as usize)?;
-        if lam.arity == 0 {
-            return None;
-        }
-        let list = alloc_list(&mut heap, &[fun_w, RawWord::nil()]);
-        Some(DetachedTerm::from_owner(&mut heap, list))
+        mod_id
+            .and_then(|mod_id| self.code_server.fun_code(mod_id))
+            .and_then(|code| Some(code.lambdas().get((packed >> 32) as usize)?.arity != 0))
+            .unwrap_or(false)
     }
 
     /// Whether a child spawned on `M:F/A` starts in a one-call trampoline into the native
@@ -10044,39 +9995,40 @@ impl SchedulerShard {
     fn build_closure_actor(
         &self,
         pid: RawWord,
-        fun_det: &DetachedTerm,
+        fun: SpawnedFun,
         young_cap: usize,
         old_cap: usize,
     ) -> Result<Actor, DetachedTerm> {
-        let mut temp_heap =
-            RegionOwner::with_literals(young_cap, old_cap, self.code_server.global_literals());
-        let fun_w = fun_det.materialize_into(&mut temp_heap);
-        let _ = alloc_list(&mut temp_heap, &[fun_w]);
-        let decoded = temp_heap
-            .with_turn_read(fun_w, |read, _| {
-                let s = read.space_slice(fun_w.0);
-                let idx = fun_w.ptr_index();
-                let hdr = s.get(idx)?.0;
-                if (hdr & HDR_SUBTAG_MASK) != HDR_CLOSURE {
-                    return None;
-                }
-                let flags = ((hdr >> 7) & 0xFF) as u8;
-                let payload = RawWord::header_payload(hdr);
-                let packed = s.get(idx + 1)?.0;
-                let env_words = s.get(idx + 2..idx + 2 + payload)?.to_vec();
-                Some((flags, packed, env_words))
-            })
-            .flatten();
-
-        let Some((flags, packed, env_words)) = decoded else {
+        let external = fun.external();
+        let SpawnedFun {
+            heap: mut temp_heap,
+            word: fun_w,
+            closure,
+        } = fun;
+        let Some(closure) = closure else {
             return Err(DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)));
         };
+        if self.closure_takes_arguments(&closure) {
+            // OTP's child runs `erlang:apply(Fun, Args)`; a fun of another arity
+            // ends it with `{badarity, {Fun, Args}}` from that call.
+            let args = alloc_list(&mut temp_heap, &[fun_w, RawWord::nil()]);
+            let apply = self.atoms.intern("apply");
+            return Ok(self.apply_actor(
+                pid,
+                temp_heap,
+                dreamvm_core_word::ATOM_ERLANG,
+                apply,
+                args,
+            ));
+        }
+        let _ = alloc_list(&mut temp_heap, &[fun_w]);
+        let SpawnedClosure {
+            flags,
+            packed,
+            env: env_words,
+        } = closure;
 
-        if (flags & CLOSURE_FLAG_EXT_FUN) != 0
-            && env_words.first().and_then(|w| w.as_small()) == Some(0)
-        {
-            let mod_atom = (packed >> 32) as u32;
-            let fun_atom = packed as u32;
+        if let Some((mod_atom, fun_atom, 0)) = external {
             let arity = 0;
             if self.spawns_native_bif(mod_atom, fun_atom, arity) {
                 let tramp = Arc::new(CodeModule::new_ext_call_trampoline(
@@ -10098,8 +10050,12 @@ impl SchedulerShard {
                     Some((mod_id, entry_pc, self.code_server.get_arc_by_id(mod_id)?))
                 });
             let Some((mod_id, entry_pc, mod_arc)) = resolved else {
-                let no_args = DetachedTerm::immediate(RawWord::nil());
-                return Ok(self.apply_actor(pid, young_cap, old_cap, mod_atom, fun_atom, &no_args));
+                let heap = RegionOwner::with_literals(
+                    young_cap,
+                    old_cap,
+                    self.code_server.global_literals(),
+                );
+                return Ok(self.apply_actor(pid, heap, mod_atom, fun_atom, RawWord::nil()));
             };
             let mut actor = Actor::new_beam_with_heap(pid, Arc::clone(mod_arc), temp_heap);
             if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
@@ -10340,7 +10296,7 @@ impl SchedulerShard {
         if ps.is_off_heap_message_queue() != off_heap {
             ps.set_off_heap_message_queue(off_heap);
         }
-        sync_foreign_monitor_snapshot(&self.dir, actor);
+        publish_monitors(ps, actor);
     }
 
     /// Sends `{profile, Pid, active | inactive, Where, Ts}` for a runnable-state edge
@@ -10583,7 +10539,6 @@ impl SchedulerShard {
                     {
                         self.dir.shards[self.sched_id as usize].dec_dirty_waiters();
                     }
-                    sync_foreign_monitor_snapshot(&self.dir, actor);
                     if changes_tracing {
                         // Messages queued behind a trace change in the same batch see it.
                         receive_traced = (actor.hot.gates & gate_bits::TRACE_SEND_RECV) != 0;
@@ -10673,16 +10628,7 @@ impl SchedulerShard {
                 self.sync_pid_slot_telemetry(actor, slot_idx);
             }
             if any_woke {
-                let wake_ns = self.sample_now_ns();
-                self.transition_slot_wait(
-                    slot_idx,
-                    dreamvm_core_actor::WaitBucket::RunQueueWait,
-                    wake_ns,
-                );
-                self.run_queue.push_back(slot_idx);
-                if self.profile.is_some() {
-                    self.emit_profile_proc(slot_idx, true);
-                }
+                self.finish_wake_slot(slot_idx, 0, None);
             }
         }
     }
@@ -12007,7 +11953,9 @@ impl SchedulerShard {
                             dreamvm_core_actor::DescheduleReason::Yield,
                             dreamvm_core_actor::WaitBucket::RunQueueWait,
                         )
-                    } else if turn_home_out == dreamvm_core_actor::HomeTag::RustThread as u8 {
+                    } else if turn_home_out == dreamvm_core_actor::HomeTag::RustThread as u8
+                        || self.is_parked_on_busy_port(slot_idx)
+                    {
                         (
                             dreamvm_core_actor::DescheduleReason::TrapOffload,
                             dreamvm_core_actor::WaitBucket::TrapOffloadWait,
@@ -12040,6 +11988,15 @@ impl SchedulerShard {
         shard_dir.stats.finish_turn_dispatch(self.run_queue.len());
         self.sweep_idle_literal_snapshots();
         true
+    }
+
+    /// Whether the process at `slot_idx` waits for a busy port, not for a message.
+    fn is_parked_on_busy_port(&self, slot_idx: u32) -> bool {
+        self.slots
+            .get(slot_idx as usize)
+            .and_then(Option::as_ref)
+            .and_then(|actor| actor.exec.cold_suspended.as_ref())
+            .is_some_and(|cold| cold.parked_on_busy_port)
     }
 
     fn dispatch_turn_event(&mut self, sender_slot: u32, from_pid: RawWord, ev: KernelTurnEvent) {
@@ -12664,28 +12621,15 @@ impl SchedulerShard {
         }
         match folded {
             SignalFoldResult::KeepRunning { woke } => {
-                sync_foreign_monitor_snapshot(&self.dir, actor);
+                let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
                 if let Some(Some(ps)) = self.slot_arcs.get(idx) {
-                    let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
-                    if ps.msg_queue_len.load(Ordering::Relaxed) != qlen {
+                    publish_monitors(ps, actor);
+                    if !woke && ps.msg_queue_len.load(Ordering::Relaxed) != qlen {
                         ps.msg_queue_len.store(qlen, Ordering::Release);
-                    }
-                    if woke {
-                        ps.proc_flags_bits
-                            .fetch_and(!dreamvm_core_actor::PROC_FLAG_WAITING, Ordering::Release);
                     }
                 }
                 if woke {
-                    let wake_ns = self.sample_now_ns();
-                    self.transition_slot_wait(
-                        slot_idx,
-                        dreamvm_core_actor::WaitBucket::RunQueueWait,
-                        wake_ns,
-                    );
-                    self.run_queue.push_back(slot_idx);
-                    if self.profile.is_some() {
-                        self.emit_profile_proc(slot_idx, true);
-                    }
+                    self.finish_wake_slot(slot_idx, 0, Some(qlen));
                 }
             }
             SignalFoldResult::Terminate { reason } => {
@@ -12695,10 +12639,10 @@ impl SchedulerShard {
         None
     }
 
-    /// Direct same-scheduler `AliasReply` fold + synchronous `MonitorEntry` removal on
-    /// local `auto_demon_target` actors (`0` `Demonitor` signal enqueueing so the server's
-    /// `has_pending_signals()` stays `false`, `0` `FlushedMonitorSet` growth, and `bool`
-    /// single-register return with `0` `sret` spills!).
+    /// Delivers an alias reply straight into an idle same-scheduler receiver. The
+    /// monitor the alias carried ends with a `Demonitor` signal, so it keeps its
+    /// place behind the target's queued signals. Returns whether the reply was
+    /// handled.
     fn try_direct_local_alias_reply(
         &mut self,
         slot_idx: u32,
@@ -12746,7 +12690,7 @@ impl SchedulerShard {
             {
                 return false;
             }
-            let (accepted, auto_demon_target) = actor.consume_or_check_alias_defer_flush(alias_ref);
+            let (accepted, auto_demon_target) = actor.consume_or_check_alias(alias_ref);
             if !accepted {
                 *payload_opt = None;
                 return true;
@@ -12772,8 +12716,10 @@ impl SchedulerShard {
             let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
             let clear_prio_flag =
                 (alias_ref & ALIAS_PRIORITY_FLAG) != 0 && !actor.priority_messages();
-            if auto_demon_target.is_some() {
-                sync_foreign_monitor_snapshot(&self.dir, actor);
+            if auto_demon_target.is_some()
+                && let Some(Some(ps)) = self.slot_arcs.get(idx)
+            {
+                publish_monitors(ps, actor);
             }
             (
                 actor.hot.pid,
@@ -12784,80 +12730,75 @@ impl SchedulerShard {
             )
         };
 
-        if let Some(Some(ps)) = self.slot_arcs.get(idx) {
+        let clear_bits =
+            u32::from(clear_prio_flag) * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES;
+        if woke {
+            self.finish_wake_slot(slot_idx, clear_bits, Some(qlen));
+        } else if let Some(Some(ps)) = self.slot_arcs.get(idx) {
             if ps.msg_queue_len.load(Ordering::Relaxed) != qlen {
                 ps.msg_queue_len.store(qlen, Ordering::Release);
             }
-            let clear_mask = (u32::from(woke) * dreamvm_core_actor::PROC_FLAG_WAITING)
-                | (u32::from(clear_prio_flag) * dreamvm_core_actor::PROC_FLAG_PRIORITY_MESSAGES);
-            if clear_mask != 0 {
-                ps.proc_flags_bits.fetch_and(!clear_mask, Ordering::Release);
-            }
-        }
-        if woke {
-            self.run_queue.push_back(slot_idx);
-            if self.profile.is_some() {
-                self.emit_profile_proc(slot_idx, true);
+            if clear_bits != 0 {
+                ps.proc_flags_bits.fetch_and(!clear_bits, Ordering::Release);
             }
         }
 
-        // Handle auto-demonitor of `target`: if `target` is live on this same scheduler shard
-        // and already holds `(alias_ref, client_pid)` in `exec.monitors`, remove it in place
-        // (`0` Demonitor signal, `0` FlushedMonitorSet insertion!).
         match auto_demon_target {
             None => {}
             Some(RawWord::NIL) => {
-                if let Some(Some(actor)) = self.slots.get_mut(idx) {
-                    actor.mark_monitor_flushed(alias_ref);
-                }
                 if let Some(subs) = self.dir.subsystems() {
                     subs.dist_demonitor_remote(client_pid, alias_ref);
                 }
             }
             Some(target_pid) => {
-                let mut removed_locally = false;
-                if let Some((t_sched, _, t_slot)) = target_pid.as_pid()
-                    && t_sched == self.sched_id
-                    && t_slot != slot_idx
-                {
-                    let t_idx = t_slot as usize;
-                    let target_live = self
-                        .slot_arcs
-                        .get(t_idx)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|ps| {
-                            !ps.is_killed()
-                                && ps.live_generation().is_some()
-                                && ps.route() == (self.sched_id, t_slot)
-                        });
-                    if target_live
-                        && let Some(Some(t_actor)) = self.slots.get_mut(t_idx)
-                        && t_actor.hot.pid == target_pid
-                        && let Some(mpos) = t_actor.exec.monitors.iter().position(|m| {
-                            m.monitor_ref == alias_ref && m.observer_pid == client_pid
-                        })
-                    {
-                        t_actor.exec.monitors.swap_remove(mpos);
-                        sync_foreign_monitor_snapshot(&self.dir, t_actor);
-                        removed_locally = true;
-                    }
-                }
-                if !removed_locally {
-                    if let Some(Some(actor)) = self.slots.get_mut(idx) {
-                        actor.mark_monitor_flushed(alias_ref);
-                    }
-                    let _ = self.route_signal(
-                        target_pid,
-                        SignalEnvelope::Demonitor {
-                            observer: client_pid,
-                            monitor_ref: alias_ref,
-                        },
-                    );
-                }
+                self.route_signal(
+                    target_pid,
+                    SignalEnvelope::Demonitor {
+                        observer: client_pid,
+                        monitor_ref: alias_ref,
+                    },
+                );
             }
         }
 
         true
+    }
+
+    /// Queues a process that just became runnable, publishing that it stopped
+    /// waiting. `extra_clear_bits` are further `PROC_FLAG_*` bits to clear, and
+    /// `qlen` the new message queue length when it changed.
+    ///
+    /// The caller has just moved the process into `Runnable`, and its slot is not
+    /// in the run queue: one wake edge queues it exactly once.
+    fn finish_wake_slot(&mut self, slot_idx: u32, extra_clear_bits: u32, qlen: Option<u32>) {
+        debug_assert!(
+            self.slots
+                .get(slot_idx as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|actor| actor.hot.status == ActorStatus::Runnable),
+            "woke a process that is not runnable"
+        );
+        if let Some(Some(ps)) = self.slot_arcs.get(slot_idx as usize) {
+            if let Some(qlen) = qlen
+                && ps.msg_queue_len.load(Ordering::Relaxed) != qlen
+            {
+                ps.msg_queue_len.store(qlen, Ordering::Release);
+            }
+            ps.proc_flags_bits.fetch_and(
+                !(dreamvm_core_actor::PROC_FLAG_WAITING | extra_clear_bits),
+                Ordering::Release,
+            );
+        }
+        let wake_ns = self.sample_now_ns();
+        self.transition_slot_wait(
+            slot_idx,
+            dreamvm_core_actor::WaitBucket::RunQueueWait,
+            wake_ns,
+        );
+        self.run_queue.push_back(slot_idx);
+        if self.profile.is_some() {
+            self.emit_profile_proc(slot_idx, true);
+        }
     }
 
     fn route_signal(&mut self, target_pid: RawWord, sig: SignalEnvelope) -> bool {
@@ -12905,7 +12846,7 @@ impl SchedulerShard {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
                     && actor.wake_from_park()
                 {
-                    self.run_queue.push_back(slot_idx);
+                    self.finish_wake_slot(slot_idx, 0, None);
                 }
             } else {
                 idx += 1;
@@ -12935,7 +12876,7 @@ impl SchedulerShard {
                 } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
                     && actor.wake_from_park()
                 {
-                    self.run_queue.push_back(slot_idx);
+                    self.finish_wake_slot(slot_idx, 0, None);
                 }
             } else {
                 idx += 1;
@@ -12953,7 +12894,7 @@ impl SchedulerShard {
                 } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
                     && actor.wake_from_park()
                 {
-                    self.run_queue.push_back(slot_idx);
+                    self.finish_wake_slot(slot_idx, 0, None);
                 }
             } else {
                 idx += 1;
@@ -13195,6 +13136,7 @@ impl SchedulerShard {
         }
         flush_receive_traces(&mut actor, &self.dir, &self.code_server, &self.atoms);
         self.terminated_count = self.terminated_count.wrapping_add(1);
+        self.dir.shards[self.sched_id as usize].note_exit_started();
         self.unregister_active_slot(slot_idx);
         self.dir.release_multi_scheduling_blocks(actor.hot.pid);
         self.dir.release_scheduler_wall_time(actor.hot.pid);
@@ -13518,7 +13460,6 @@ impl SchedulerShard {
             }
         }
         let pid = actor.hot.pid;
-        remove_foreign_monitor_snapshot(&self.dir, pid);
         // Retire the controller's marker while the exiting process still owns the name.
         if self
             .dir
@@ -13702,38 +13643,52 @@ impl SchedulerShard {
                 Some(has_sched),
             );
         }
+        let record = CompletedActorRecord {
+            normal_return,
+            uncaught_exception,
+            exit_reason: reason,
+            total_reds,
+        };
+        self.finalize_exit(slot_idx, pid, record, seq_token.as_ref());
+    }
+
+    /// Ends an exit whose links, monitors and ports have been notified: frees the
+    /// pid, stores the watched record, runs the exit hooks, and only then lets
+    /// host waiters and [`PidSlotDirectory::is_idle`] see the process gone.
+    fn finalize_exit(
+        &mut self,
+        slot_idx: u32,
+        pid: RawWord,
+        record: CompletedActorRecord,
+        seq_token: Option<&dreamvm_core_actor::DetachedSeqTraceToken>,
+    ) {
+        if let Some(slot) = self.dir.slot_for_pid(pid) {
+            slot.clear_monitors(pid);
+        }
         self.dir.release_pid(pid);
         if let Some(generation) = self.guests.remove(&slot_idx) {
             self.dir.shards[self.sched_id as usize].release_guest_slot(slot_idx, generation);
         }
-        // Store the watched exit record after ports, directory liveness, ETS tables,
-        // owner resources, and pid slot teardown have finished so `on_actor_exit` hooks
-        // observe `has_completed_record(pid) == true`, while keeping external waiters
-        // blocked until `on_actor_exit` completes.
-        let recorded = self.publish_completed_record(
-            pid,
-            normal_return,
-            uncaught_exception,
-            reason.clone(),
-            total_reds,
-            self.done_pair.is_none(),
-        );
+        let reason = record.exit_reason.clone();
+        // The hooks may read the record; host waiters wait for the hooks.
+        let recorded = self.publish_completed_record(pid, record, self.done_pair.is_none());
         if let Some(subs) = self.dir.subsystems() {
             let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);
-            subs.on_actor_exit(pid, reason_atom, &reason, seq_token.as_ref());
+            subs.on_actor_exit(pid, reason_atom, &reason, seq_token);
         }
         if recorded && self.done_pair.is_some() {
             self.mark_completed_waiter_ready(pid);
         }
+        self.dir.shards[self.sched_id as usize].note_exit_finished();
+        if recorded || self.dir.live_actors.load(Ordering::Acquire) == 0 {
+            self.notify_done_waiters();
+        }
     }
 
     fn publish_completed_record(
-        &mut self,
+        &self,
         pid: RawWord,
-        normal_return: Option<DetachedTerm>,
-        uncaught_exception: Option<(u32, DetachedTerm)>,
-        exit_reason: DetachedTerm,
-        total_reds: u64,
+        record: CompletedActorRecord,
         waiter_ready: bool,
     ) -> bool {
         let Some(results) = &self.results else {
@@ -13741,21 +13696,13 @@ impl SchedulerShard {
         };
         let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
         if results.is_watched(pid) {
-            let rejected = results.record(
-                pid,
-                CompletedActorRecord {
-                    normal_return,
-                    uncaught_exception,
-                    exit_reason,
-                    total_reds,
-                },
-                waiter_ready,
-            );
+            let rejected = results.record(pid, record, waiter_ready);
             drop(results);
             drop(rejected);
             true
         } else {
             drop(results);
+            drop(record);
             false
         }
     }
@@ -13765,7 +13712,6 @@ impl SchedulerShard {
             let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
             let _ = results.mark_waiter_ready(pid);
         }
-        self.notify_done_waiters();
     }
 
     fn notify_done_waiters(&self) {
@@ -13808,7 +13754,6 @@ impl SchedulerShard {
             let Some(slot_idx) = self.local_index(pid) else {
                 continue;
             };
-            let mut timer_woke_slot: Option<u32> = None;
             match ev.kind {
                 dreamvm_core_actor::TIMER_KIND_NATIVE_SLEEP => {
                     if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
@@ -13870,8 +13815,7 @@ impl SchedulerShard {
                         if let Some(act_id) = matched_act_id
                             && actor.wake_activation(act_id, &mut self.timer_wheel)
                         {
-                            self.run_queue.push_back(slot_idx);
-                            timer_woke_slot = Some(slot_idx);
+                            self.finish_wake_slot(slot_idx, 0, None);
                         }
                     }
                 }
@@ -13888,14 +13832,14 @@ impl SchedulerShard {
                             &mut self.timer_wheel,
                         )
                     {
-                        self.run_queue.push_back(slot_idx);
-                        timer_woke_slot = Some(slot_idx);
+                        self.finish_wake_slot(slot_idx, 0, None);
                     }
                 }
                 _ => {
                     if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
                         && actor.hot.pid == pid
                         && actor.hot.status == ActorStatus::WaitingTimer
+                        && actor.hot.active_timer == ev.token
                     {
                         actor.hot.active_timer = TimerToken::NONE;
                         actor.invalidate_reply_alias();
@@ -13917,18 +13861,10 @@ impl SchedulerShard {
                             actor.exec.mailbox.push_back(RawWord::atom(ATOM_TIMEOUT));
                         }
                         actor.hot.status = ActorStatus::Runnable;
-                        self.run_queue.push_back(slot_idx);
-                        timer_woke_slot = Some(slot_idx);
+                        let qlen = actor.exec.mailbox.unread_len(actor.hot.msg_head) as u32;
+                        self.finish_wake_slot(slot_idx, 0, Some(qlen));
                     }
                 }
-            }
-            if let Some(slot_idx) = timer_woke_slot {
-                let wake_ns = self.sample_now_ns();
-                self.transition_slot_wait(
-                    slot_idx,
-                    dreamvm_core_actor::WaitBucket::RunQueueWait,
-                    wake_ns,
-                );
             }
         }
         let mut reuse_timers = expired_batch;
@@ -14447,17 +14383,7 @@ impl SimCluster {
             }
 
             if ready_scheds.is_empty() {
-                let shard_min = self
-                    .shards
-                    .iter()
-                    .filter_map(|s| s.timer_wheel.earliest_active_deadline())
-                    .min();
-                let earliest = match (shard_min, self.dir.earliest_bif_timer_deadline()) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
+                let earliest = self.earliest_deadline_ms();
                 if self.dir.is_real_time_clock() {
                     let waiting_target = self
                         .target_actor
@@ -15538,6 +15464,25 @@ impl SimCluster {
         progressed
     }
 
+    /// Makes this thread read the simulated clock while turns run on it, unless
+    /// the cluster runs in real time.
+    fn enter_sim_clock(&self) -> Option<dreamvm_core_heap::clock::VirtualClockGuard> {
+        (!self.dir.is_real_time_clock()).then(|| {
+            dreamvm_core_heap::clock::enter_virtual_clock_ns(
+                self.virtual_ms.saturating_mul(1_000_000),
+            )
+        })
+    }
+
+    /// The next deadline of a shard's wheel or a directory BIF timer.
+    fn earliest_deadline_ms(&self) -> Option<u64> {
+        self.shards
+            .iter()
+            .filter_map(|shard| shard.timer_wheel.earliest_active_deadline())
+            .chain(self.dir.earliest_bif_timer_deadline())
+            .min()
+    }
+
     /// Runs the simulated multi-scheduler cluster until quiescence (or `max_turns`).
     pub fn run_until_quiescent(&mut self, reduction_budget: u32, max_turns: usize) -> usize {
         self.run_until_quiescent_with(reduction_budget, max_turns, None)
@@ -15552,11 +15497,7 @@ impl SimCluster {
         let mut turns = 0;
         let mut timer_advances = 0usize;
         let mut ready_scheds: Vec<usize> = Vec::with_capacity(self.shards.len());
-        let _sim_clock_guard = (!self.dir.is_real_time_clock()).then(|| {
-            dreamvm_core_heap::clock::enter_virtual_clock_ns(
-                self.virtual_ms.saturating_mul(1_000_000),
-            )
-        });
+        let _sim_clock_guard = self.enter_sim_clock();
 
         while turns < max_turns {
             if self.dir.is_real_time_clock() {
@@ -15603,17 +15544,7 @@ impl SimCluster {
             }
 
             if ready_scheds.is_empty() {
-                let shard_min = self
-                    .shards
-                    .iter()
-                    .filter_map(|s| s.timer_wheel.earliest_active_deadline())
-                    .min();
-                let earliest = match (shard_min, self.dir.earliest_bif_timer_deadline()) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
+                let earliest = self.earliest_deadline_ms();
                 if self.dir.is_real_time_clock() {
                     let waiting_target = self
                         .target_actor
@@ -15759,17 +15690,7 @@ impl SimCluster {
                 }
                 continue;
             }
-            let shard_min = self
-                .shards
-                .iter()
-                .filter_map(|s| s.timer_wheel.earliest_active_deadline())
-                .min();
-            let earliest = match (shard_min, self.dir.earliest_bif_timer_deadline()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+            let earliest = self.earliest_deadline_ms();
             let now_ms = self.dir.current_clock_ms();
             if let Some(d) = earliest
                 && d <= now_ms
@@ -15796,6 +15717,7 @@ impl SimCluster {
     /// `true` iff a turn executed or timers advanced. Stepping from inside a running turn
     /// on the same thread is unsupported: the nested turn panics on `TurnScope::open`.
     pub fn step_one_cluster_turn(&mut self, reduction_budget: u32) -> bool {
+        let _sim_clock_guard = self.enter_sim_clock();
         loop {
             for shard in &mut self.shards {
                 shard.drain_spawns_and_signals();
@@ -15815,17 +15737,16 @@ impl SimCluster {
             }
         }
         if ready_scheds.is_empty() {
-            let earliest = self
-                .shards
-                .iter()
-                .filter_map(|s| s.timer_wheel.earliest_active_deadline())
-                .min();
-            let Some(next_ms) = earliest else {
+            let Some(next_ms) = self.earliest_deadline_ms() else {
                 return false;
             };
             let target_ms = next_ms.max(self.virtual_ms);
             self.virtual_ms = target_ms;
             self.wake_epochs_ms.push(target_ms);
+            if !self.dir.is_real_time_clock() {
+                dreamvm_core_heap::clock::set_virtual_clock_ns(target_ms.saturating_mul(1_000_000));
+            }
+            let _ = self.dir.advance_bif_timers_to(target_ms);
             for shard in &mut self.shards {
                 shard.advance_timers_to(target_ms);
             }
@@ -16088,7 +16009,6 @@ impl SimCluster {
         for shard in &mut self.shards {
             shard.drain_spawns_and_signals();
         }
-        let mod_atom = self.atoms.intern(mod_name);
         let Some((sched_id, slot_idx)) = self.dir.slot_for_pid(pid).map(|slot| slot.route()) else {
             return false;
         };
@@ -16103,6 +16023,10 @@ impl SimCluster {
         if actor.hot.pid != pid {
             return false;
         }
+        // A name no atom has names no loaded module.
+        let Some(mod_atom) = self.atoms.lookup(mod_name) else {
+            return false;
+        };
         actor_holds_code_gen(&self.code_server, actor, mod_atom, code_gen)
     }
 
@@ -17304,20 +17228,34 @@ impl MultiSchedulerPool {
         drop(removed);
     }
 
-    /// Waits until `live_actors == 0` and all scheduler `spawn_inbox` queues have drained.
+    /// Waits until no process is live or still running its exit hooks, no `on_load`
+    /// function is pending, and no scheduler has queued spawns, control work or
+    /// migrations. Returns whether that happened within `timeout`.
     pub fn wait_until_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now().checked_add(timeout);
-        loop {
-            let live = self.dir.live_actors.load(Ordering::Acquire);
-            let any_spawns = self.dir.shards.iter().any(|s| s.has_pending_spawns());
-            if live == 0 && !any_spawns {
-                return true;
+        let no_on_loads = || {
+            !self
+                .worker_spawner
+                .has_active_on_loads
+                .load(Ordering::Acquire)
+        };
+        let mut guard = self.done_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.dir.is_idle(no_on_loads) {
+            let mut wait = Duration::from_millis(1);
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                wait = wait.min(left);
             }
-            if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                return false;
-            }
-            thread::sleep(Duration::from_micros(250));
+            (guard, _) = self
+                .done_pair
+                .1
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(|e| e.into_inner());
         }
+        true
     }
 
     pub fn shutdown_and_join(&mut self) {
@@ -18814,14 +18752,6 @@ fn display_backtrace_of(actor: &Actor, code_server: &CodeServer, atoms: &AtomTab
     eprint!("{dump}");
 }
 
-impl Drop for SchedulerShard {
-    fn drop(&mut self) {
-        if self.sched_id == 0 {
-            clear_foreign_monitor_snapshots_for_dir(&self.dir);
-        }
-    }
-}
-
 #[cfg(test)]
 mod spawn_thread_refusal_tests {
     use super::*;
@@ -18921,7 +18851,7 @@ mod core_vm_hardening_tests {
     };
     use dreamvm_core_code::{CallFrame, CodeModule, NUM_F_REGS};
     use dreamvm_core_heap::RegionOwner;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     struct WaitMsgBody {
         ret: i64,
@@ -19169,6 +19099,121 @@ mod core_vm_hardening_tests {
             "on_actor_exit must still observe has_completed_record(pid) == true"
         );
         pool.dir.set_subsystems(None);
+    }
+
+    /// `wait_until_idle` waits for the exit hooks, for the host-visible record,
+    /// and for a process an exit hook starts, after a normal exit and after a
+    /// spawn that could not start its process.
+    #[test]
+    fn wait_until_idle_covers_exit_hooks_and_what_they_spawn() {
+        struct SpawningExitHook {
+            pool: std::sync::OnceLock<std::sync::Weak<MultiSchedulerPool>>,
+            successor: Mutex<Option<RawWord>>,
+            exits: AtomicUsize,
+        }
+
+        impl CoreSubsystemHooks for SpawningExitHook {
+            fn on_actor_exit(
+                &self,
+                _dead_pid: RawWord,
+                _reason_atom: u32,
+                _reason: &DetachedTerm,
+                _seq_token: Option<&dreamvm_core_actor::DetachedSeqTraceToken>,
+            ) {
+                std::thread::sleep(Duration::from_millis(30));
+                let pool = self.pool.get().and_then(std::sync::Weak::upgrade);
+                if self.exits.fetch_add(1, Ordering::AcqRel).is_multiple_of(2)
+                    && let Some(pool) = pool
+                {
+                    let successor = pool.spawn_rust_async(Box::new(ReadyBody { ret: 5 }));
+                    *self.successor.lock().unwrap() = Some(successor);
+                }
+            }
+        }
+
+        let pool = Arc::new(MultiSchedulerPool::new(
+            2,
+            Arc::new(CodeServer::new()),
+            Arc::new(AtomTable::with_bootstrap()),
+            4000,
+        ));
+        let hooks = Arc::new(SpawningExitHook {
+            pool: std::sync::OnceLock::new(),
+            successor: Mutex::new(None),
+            exits: AtomicUsize::new(0),
+        });
+        let _ = hooks.pool.set(Arc::downgrade(&pool));
+        pool.dir
+            .set_subsystems(Some(Arc::clone(&hooks) as Arc<dyn CoreSubsystemHooks>));
+
+        // `spawn/1` of a term that is no fun cannot start its process.
+        let spawn_no_fun = || {
+            let (sched_id, pid, slot_idx) = pool.dir.reserve_pid_on(0);
+            pool.results.lock().unwrap().watch(pid);
+            pool.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+                pid,
+                slot_idx,
+                target: SpawnTarget::BeamClosure {
+                    fun: DetachedTerm::immediate(RawWord::small(1)),
+                },
+                initial_link: None,
+                initial_remote_link: None,
+                initial_monitor: None,
+                young_cap: 64,
+                old_cap: 0,
+                mem_opts: SpawnMemOpts::default(),
+                group_leader: None,
+                dictionary: Vec::new(),
+                trace: Vec::new(),
+                seq_token: None,
+                spawn_reply: None,
+            });
+            pid
+        };
+        let starts: [&dyn Fn() -> RawWord; 2] = [
+            &|| pool.spawn_rust_async(Box::new(ReadyBody { ret: 1 })),
+            &spawn_no_fun,
+        ];
+        for (round, start) in starts.into_iter().enumerate() {
+            let first = start();
+            assert!(pool.wait_until_idle(Duration::from_secs(5)));
+            assert_eq!(hooks.exits.load(Ordering::Acquire), 2 * (round + 1));
+            let successor = hooks.successor.lock().unwrap().take().unwrap();
+            for pid in [first, successor] {
+                assert!(
+                    pool.results.lock().unwrap().is_waiter_ready(pid),
+                    "round {round}: idle before the record was published"
+                );
+            }
+        }
+        pool.dir.set_subsystems(None);
+    }
+
+    /// Only the timer a process waits on ends its wait.
+    #[test]
+    fn a_stale_timer_leaves_a_waiting_process_parked() {
+        let mut sim = SimCluster::new(1, 0);
+        let pid = sim.spawn_async_future(|handle| async move {
+            handle.recv().await;
+            RawWord::atom(ATOM_OK)
+        });
+        sim.run_until_quiescent(64, 100);
+        let (_, _, slot) = pid.as_pid().unwrap();
+        let shard = &mut sim.shards[0];
+        let awaited = shard.timer_wheel.schedule(100, pid.0);
+        let actor = shard.slots[slot as usize].as_mut().unwrap();
+        actor.hot.status = ActorStatus::WaitingTimer;
+        actor.hot.active_timer = awaited;
+        shard.timer_wheel.schedule(5, pid.0);
+
+        shard.advance_timers_to(10);
+        let status =
+            |shard: &SchedulerShard| shard.slots[slot as usize].as_ref().unwrap().hot.status;
+        assert_eq!(status(shard), ActorStatus::WaitingTimer);
+        assert!(shard.run_queue.is_empty());
+        shard.advance_timers_to(100);
+        assert_eq!(status(shard), ActorStatus::Runnable);
+        assert_eq!(shard.run_queue.len(), 1);
     }
 
     /// `SimCluster::restore_snapshot_actors` rejects out-of-range `sched_id`,

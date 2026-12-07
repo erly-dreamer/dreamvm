@@ -331,11 +331,11 @@ pub use kernel::{
     cancel_call_waits_for_activation_in_turn, enqueue_down_object_tuple,
     enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
     enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor, mod_id_bloom_mask, monitor_node_when_not_alive, pack_alias_ref_id,
-    pack_alias_ref_id_ext, pack_alias_ref_id_for_pid, pack_proc_flags,
-    prepare_call_wait_submission, read_local_ref_id, read_local_ref_parts, release_suspend_on_exit,
-    retire_call_wait_timeout, retire_cancelled_call_wait_in_turn, send_tagged_reply,
-    unpack_alias_ref_gen, unpack_alias_ref_id,
+    fold_signal_into_actor, mod_id_bloom_mask, monitor_node_when_not_alive, pack_alias_ref_id_ext,
+    pack_alias_ref_id_for_pid, pack_proc_flags, prepare_call_wait_submission, read_local_ref_id,
+    read_local_ref_parts, release_suspend_on_exit, retire_call_wait_timeout,
+    retire_cancelled_call_wait_in_turn, send_tagged_reply, unpack_alias_ref_gen,
+    unpack_alias_ref_id,
 };
 #[cfg(feature = "beam")]
 pub use kernel::{ReentrantBifReserveErr, ReentrantReservationGuard};
@@ -3097,6 +3097,19 @@ impl ColdSuspendedState {
         )
     }
 
+    /// `process_info(Pid, priority_messages)`: whether any priority alias, link or monitor
+    /// is live (`FS_PRIO_MQ`, `erts_proc_sig_prio_item_added`).
+    #[must_use]
+    pub fn priority_messages(&self) -> bool {
+        !self.prio_links.is_empty()
+            || !self.prio_remote_links.is_empty()
+            || !self.prio_monitors.is_empty()
+            || self
+                .active_aliases
+                .iter()
+                .any(|&alias| alias & ALIAS_PRIORITY_FLAG != 0)
+    }
+
     /// Projects [`observability::BoundaryMarker`] frames in oldest-to-newest order from `caller_frames`.
     #[must_use]
     pub fn project_boundary_markers(&self) -> Vec<observability::BoundaryMarker> {
@@ -4771,15 +4784,11 @@ impl Actor {
         true
     }
 
-    /// Consumes a one-shot reply alias (or checks an `explicit_unalias` alias) and
-    /// removes its associated `monitor_reply_demonitor` / `outbound_monitors` /
-    /// `prio_monitors` / `monitor_tags` entries WITHOUT inserting into `flushed_monitors`
-    /// yet (so same-scheduler callers that synchronously remove `MonitorEntry` from the
-    /// live target actor avoid growing `FlushedMonitorSet`).
-    pub fn consume_or_check_alias_defer_flush(
-        &mut self,
-        alias_ref: u64,
-    ) -> (bool, Option<RawWord>) {
+    /// Accepts a reply through `alias_ref` if it is active. A one-shot alias is
+    /// consumed, and with it the monitor made by `monitor/3`, whose target is
+    /// returned for the caller to demonitor. A `DOWN` already in flight is dropped
+    /// when it folds, as the process no longer holds the monitor.
+    pub fn consume_or_check_alias(&mut self, alias_ref: u64) -> (bool, Option<RawWord>) {
         if let Some((_, live_gen, _)) = self.hot.pid.as_pid()
             && !alias_matches_generation(alias_ref, live_gen)
         {
@@ -4819,27 +4828,13 @@ impl Actor {
         (true, auto_demon_target)
     }
 
-    pub fn consume_or_check_alias(&mut self, alias_ref: u64) -> (bool, Option<RawWord>) {
-        let (accepted, auto_demon_target) = self.consume_or_check_alias_defer_flush(alias_ref);
-        if auto_demon_target.is_some()
-            && let Some(cold) = self.exec.cold_suspended.as_mut()
-        {
-            cold.flushed_monitors.insert(alias_ref);
-        }
-        (accepted, auto_demon_target)
-    }
-
-    /// `process_info(Pid, priority_messages)`: whether any priority alias, link or monitor
-    /// is live (`FS_PRIO_MQ`, `erts_proc_sig_prio_item_added`).
+    /// Whether the process takes priority messages
+    /// ([`ColdSuspendedState::priority_messages`]).
     pub fn priority_messages(&self) -> bool {
-        self.exec.cold_suspended.as_ref().is_some_and(|c| {
-            !c.prio_links.is_empty()
-                || !c.prio_remote_links.is_empty()
-                || !c.prio_monitors.is_empty()
-                || c.active_aliases
-                    .iter()
-                    .any(|&r| r & ALIAS_PRIORITY_FLAG != 0)
-        })
+        self.exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|cold| cold.priority_messages())
     }
 
     /// Drops the priority mark of a monitor that fired or was removed; reports whether it
@@ -6155,7 +6150,7 @@ mod tests {
             ..IsolateMemoryQuota::default()
         });
         for causal in [false, true] {
-            let alias_ref = pack_alias_ref_id(0, idx, true);
+            let alias_ref = crate::kernel::pack_alias_ref_id(0, idx, true);
             actor.register_alias(alias_ref);
             actor
                 .exec

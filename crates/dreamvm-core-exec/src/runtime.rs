@@ -273,7 +273,7 @@ pub struct WorkerScratch {
     pub xregs: XRegFile,
     pub fregs: [f64; NUM_F_REGS],
     pub outbox: Vec<OutboundMsg>,
-    pub expired_pids: Vec<RawWord>,
+    pub expired_timers: Vec<dreamvm_core_actor::ExpiredTimer>,
     /// Scheduler-local non-atomic BIF sampling tick (`tick = tick.wrapping_sub(1)`, `1-in-4096`).
     pub bif_sample_tick: u32,
 }
@@ -284,7 +284,7 @@ impl Default for WorkerScratch {
             xregs: XRegFile::new(),
             fregs: [0.0; NUM_F_REGS],
             outbox: Vec::new(),
-            expired_pids: Vec::new(),
+            expired_timers: Vec::new(),
             bif_sample_tick: 0,
         }
     }
@@ -644,13 +644,17 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
     }
 
     fn settle_timers(&mut self, target_ms: u64) {
-        self.scratch.expired_pids.clear();
+        self.scratch.expired_timers.clear();
         self.timer_wheel
-            .advance_to(target_ms, &mut self.scratch.expired_pids);
-        for i in 0..self.scratch.expired_pids.len() {
-            let pid = self.scratch.expired_pids[i];
+            .advance_tagged_to(target_ms, &mut self.scratch.expired_timers);
+        for i in 0..self.scratch.expired_timers.len() {
+            let expired = self.scratch.expired_timers[i];
+            let pid = expired.pid;
+            // Another timer of the process may still be armed; only the one it
+            // waits on ends its wait.
             if let Some(actor) = self.actors.get_mut(pid)
                 && actor.hot.status == ActorStatus::WaitingTimer
+                && actor.hot.active_timer == expired.token
             {
                 actor.hot.active_timer = TimerToken::NONE;
                 actor.invalidate_reply_alias();
@@ -697,6 +701,22 @@ mod tests {
         runtime.advance_time(15);
         assert_eq!(runtime.timer_wheel.current_ms, 20);
         assert_eq!(runtime.driver.now_ms(), 20);
+    }
+
+    #[test]
+    fn only_the_awaited_timer_ends_a_cooperative_wait() {
+        let mut runtime = SchedulerRuntime::new(SimDriver::new(0, false));
+        let pid = runtime.spawn_rust_async(Box::new(Return(AsyncPoll::WaitTimerMs(100))), 16, 16);
+        runtime.run_until_quiescent(100, 1);
+        let status = |runtime: &SchedulerRuntime<SimDriver>| {
+            runtime.actors.get(pid).expect("waiting actor").hot.status
+        };
+        assert_eq!(status(&runtime), ActorStatus::WaitingTimer);
+        runtime.timer_wheel.schedule(5, pid.0);
+        runtime.advance_time(10);
+        assert_eq!(status(&runtime), ActorStatus::WaitingTimer);
+        runtime.advance_time(100);
+        assert_eq!(status(&runtime), ActorStatus::Runnable);
     }
 
     #[test]
