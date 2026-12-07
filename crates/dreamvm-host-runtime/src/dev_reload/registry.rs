@@ -215,6 +215,13 @@ struct RegistryInner {
 /// a process that has exited can be removed.
 pub struct DevReloadRegistry {
     inner: Mutex<RegistryInner>,
+    #[cfg(all(
+        unix,
+        feature = "dev-reload",
+        feature = "beam-core",
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    liveview_owner: crate::dev_reload::liveview::RegistryOwner,
 }
 
 impl DevReloadRegistry {
@@ -250,6 +257,13 @@ impl DevReloadRegistry {
                 rustler_alloc_erased_fn: 0,
                 crates: HashMap::new(),
             }),
+            #[cfg(all(
+                unix,
+                feature = "dev-reload",
+                feature = "beam-core",
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            liveview_owner: crate::dev_reload::liveview::RegistryOwner::default(),
         }
     }
 
@@ -433,6 +447,7 @@ impl DevReloadRegistry {
             let mut touched_modules = Vec::new();
             #[cfg(feature = "beam-core")]
             match crate::dev_reload::liveview::publish(
+                &self.liveview_owner,
                 crate_name,
                 next_gen,
                 &staged.liveviews,

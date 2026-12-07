@@ -229,7 +229,7 @@ zip = { workspace = true }
 # audited submodules in non-release dev-reload builds: `src/dev_reload/dlopen_ffi.rs`
 # (`< 150` LOC) for `RTLD_NODELETE` `dlopen`/`dlsym`, layout-verified `Any` reborrows,
 # and C-ABI allocator forwarding, and `src/dev_reload/reentrant_ffi.rs` (`< 200` LOC)
-# for the `dev_reload` v4 3-op C-ABI reentrant BIF boundary. All other modules carry
+# for the `dev_reload` 3-op C-ABI reentrant BIF boundary. All other modules carry
 # `#![forbid(unsafe_code)]`.
 [lints.rust]
 unsafe_code = "deny"

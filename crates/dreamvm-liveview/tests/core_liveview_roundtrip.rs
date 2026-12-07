@@ -5,7 +5,7 @@
 //! - `> 32`-key `HDR_HAMT_NODE` fallback for both atom-keyed assigns and binary-keyed client payloads,
 //! - Full signed `i64` range (`i64::MIN..=i64::MAX`) asserting both the decoded value and its
 //!   `TAG_SMALL` or boxed `HDR_BIG_INT` representation,
-//! - The `:ready` 5-tuple (including reply, push and navigation shapes),
+//! - The `:ready` 6-tuple (including reply, push and navigation shapes),
 //!   `EventOutcome::NoReply` (`nil`), and `EventOutcome::Reply` pairs,
 //! - HTML-escaped `render_dynamics` with `__changed__` map tracking and `[]` rejection
 //!   (the tracked `nil`-atom input is covered separately by `scalar_roundtrip.rs`),
@@ -479,7 +479,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
             .0;
 
         let ready_tup = read_tuple_elems(&turn, mounted_action);
-        assert_eq!(ready_tup.len(), 5);
+        assert_eq!(ready_tup.len(), 6);
         assert_eq!(ready_tup[0], RawWord::atom(atoms.intern("ready")));
         assert_eq!(ready_tup[1], RawWord::atom(atoms.intern("nil")));
         let assigns_map = ready_tup[2];
@@ -503,6 +503,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
             ("connected".to_owned(), RawWord::atom(ATOM_TRUE))
         );
         assert_eq!(ready_tup[4], RawWord::atom(atoms.intern("nil")));
+        assert_eq!(ready_tup[5], RawWord::small(0), "linked into the host");
 
         // Atom keys sit in atom-index order, as in OTP; compare them as a set.
         let kv = read_flatmap_atom_keys_and_vals(&turn, &atoms, assigns_map);
@@ -603,7 +604,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         .expect("bif ctx")
         .0;
     let bump_tup = read_tuple_elems(&owner, bump_out);
-    assert_eq!(bump_tup.len(), 5);
+    assert_eq!(bump_tup.len(), 6);
     assert_eq!(bump_tup[0], RawWord::atom(atoms.intern("ready")));
     assert_eq!(bump_tup[1], RawWord::atom(atoms.intern("nil")));
     let fields_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, bump_tup[2]);
@@ -655,7 +656,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         "next & title"
     );
 
-    // `handle_info`: known `toggle_flag` mutates `flag`; unknown atom returns `{:ready, nil, %{}, [], nil}`!
+    // `handle_info`: known `toggle_flag` mutates `flag`; unknown atom returns `{:ready, nil, %{}, [], nil, nil}`!
     let info_known = owner
         .with_bif_ctx(|ctx| {
             let key_w = alloc_binary_raw(&mut ctx.heap, b"core_dashboard_v2");
@@ -715,12 +716,13 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         .expect("bif ctx")
         .0;
     let info_unk_tup = read_tuple_elems(&owner, info_unknown);
-    assert_eq!(info_unk_tup.len(), 5);
+    assert_eq!(info_unk_tup.len(), 6);
     assert_eq!(info_unk_tup[0], RawWord::atom(atoms.intern("ready")));
     assert_eq!(info_unk_tup[1], RawWord::atom(atoms.intern("nil")));
     assert!(read_flatmap_atom_keys_and_vals(&owner, &atoms, info_unk_tup[2]).is_empty());
     assert!(info_unk_tup[3].is_nil());
     assert_eq!(info_unk_tup[4], RawWord::atom(atoms.intern("nil")));
+    assert_eq!(info_unk_tup[5], RawWord::atom(atoms.intern("nil")));
 }
 
 #[test]
@@ -880,7 +882,7 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
         .expect("bif ctx")
         .0;
     let hamt_tup = read_tuple_elems(&owner, hamt_event_res);
-    assert_eq!(hamt_tup.len(), 5);
+    assert_eq!(hamt_tup.len(), 6);
     assert_eq!(hamt_tup[0], RawWord::atom(atoms.intern("ready")));
     assert_eq!(hamt_tup[1], RawWord::atom(atoms.intern("nil")));
     let hamt_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, hamt_tup[2]);

@@ -34,7 +34,7 @@ use dreamvm_core_word::RawWord;
 use crate::registry::{
     CoreBifEnv, CoreBifFn, PreparedReentrantBox, ReentrantBifSchedule, ReentrantStartErr,
 };
-use crate::{BifErr, BifRet, BifVal};
+use crate::{BifErr, BifVal};
 
 /// Wire schema version for [`DevHostOps`] and the reentrant `dreamvm dev` C-ABI.
 pub const DEV_ABI_SCHEMA_VERSION: u32 = 2;
@@ -726,24 +726,17 @@ pub struct DevLiveViewSpec {
 
 inventory::collect!(DevLiveViewSpec);
 
-/// Encodes a view's `{Statics, Fingerprint, Root, RenderGen}` template header.
-pub type DevTemplateForRenderFn = for<'ctx, 'call, 'vm> fn(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-    render_gen: u64,
-) -> BifRet<'call>;
-
 /// Entry points of the `dreamvm-liveview` copy linked into one leaf crate.
 /// They serve every view that crate registers.
 #[derive(Clone, Copy)]
 pub struct DevLiveViewProvider {
     /// `template/1`.
     pub template: CoreBifFn,
-    /// `template_for_render/1`, given the generation the host selected.
-    pub template_for_render: DevTemplateForRenderFn,
     /// `render_dynamics/3`.
     pub render_dynamics: CoreBifFn,
-    /// Suspendable callbacks in [`DevLiveViewCallback::ALL`] order.
+    /// Suspendable callbacks in [`DevLiveViewCallback::ALL`] order. Each takes
+    /// one argument past its BEAM arity: the render generation the host
+    /// selected, which it returns with its result.
     pub lifecycle: [DevReentrantBifRegistration; 4],
 }
 
@@ -758,10 +751,12 @@ inventory::collect!(DevLiveViewProviderFactory);
 
 /// Host entry points serving views that loaded leaf crates registered.
 pub struct LiveViewRouter {
+    /// Whether the calling VM has dev reload enabled.
+    pub enabled: fn(env: &CoreBifEnv<'_, '_, '_>) -> bool,
     /// `template/1`.
     pub template: CoreBifFn,
-    /// `template_for_render/1`.
-    pub template_for_render: CoreBifFn,
+    /// `template_paired/2`.
+    pub template_paired: CoreBifFn,
     /// `render_dynamics/3`.
     pub render_dynamics: CoreBifFn,
     /// `render_dynamics_paired/4`.
@@ -777,11 +772,15 @@ pub struct LiveViewRouter {
 
 static LIVEVIEW_ROUTER: OnceLock<&'static LiveViewRouter> = OnceLock::new();
 
-/// Returns the router once a leaf crate has registered a view. A host that
-/// links `dreamvm-liveview` itself asks it for names it does not know.
+/// Returns the router once a leaf crate has registered a view, if the calling
+/// VM has dev reload enabled. A host that links `dreamvm-liveview` itself asks
+/// it for names it does not know.
 #[must_use]
-pub fn liveview_router() -> Option<&'static LiveViewRouter> {
-    LIVEVIEW_ROUTER.get().copied()
+pub fn liveview_router(env: &CoreBifEnv<'_, '_, '_>) -> Option<&'static LiveViewRouter> {
+    LIVEVIEW_ROUTER
+        .get()
+        .copied()
+        .filter(|router| (router.enabled)(env))
 }
 
 /// Installs the process's router. Later calls have no effect.

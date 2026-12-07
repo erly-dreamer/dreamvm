@@ -11,19 +11,23 @@
 
 #[path = "lifecycle/leaf.rs"]
 mod leaf;
+#[path = "lifecycle/unaligned.rs"]
+mod unaligned;
 
 use std::collections::HashMap;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm::imports::beam_module;
+use dreamvm::messaging::ReplyTo;
 use dreamvm::prelude::*;
 use dreamvm_host_runtime::dev_reload::{DevCrateReloadReport, DevReloadError};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `{statics, fingerprint, root, render_gen}`, as the adapter's `render/1`
-/// captures it in Phoenix's render closure.
-type Header = (Vec<String>, i64, bool, u64);
+type Header = (Vec<String>, i64, bool);
+/// `{ready, Reply, Assigns, Pushes, Navigation, RenderGen}`.
+type Ready = (Atom, Atom, HashMap<Atom, i64>, Vec<u64>, Atom, u64);
 
 #[derive(Encode, Clone, Copy)]
 struct Counts {
@@ -40,9 +44,16 @@ mod view {
         session: HashMap<String, String>,
         connect: HashMap<String, String>,
         connected: bool,
-    ) -> OwnedTerm;
+    ) -> Ready;
     #[import]
-    pub(super) fn template_for_render(key: String) -> Header;
+    pub(super) fn handle_event(
+        key: String,
+        name: String,
+        payload: HashMap<String, String>,
+        assigns: HashMap<Atom, i64>,
+    ) -> Ready;
+    #[import]
+    pub(super) fn template_paired(key: String, render_gen: u64) -> Header;
     #[import]
     pub(super) fn render_dynamics(key: String, assigns: Counts, track: bool) -> Vec<String>;
     #[import]
@@ -86,11 +97,69 @@ register_live_view!(View{index});
     source
 }
 
-fn header(vm: &Vm, name: &str) -> Option<Header> {
-    view::template_for_render_blocking(vm.node(), name.into(), TIMEOUT).ok()
+/// A view whose only assign is `field`. Its `add` event asks the `gate` service
+/// how much to add, and stays suspended until that answers.
+fn gated_view(field: &str) -> String {
+    format!(
+        r#"use dreamvm::prelude::*;
+use dreamvm_liveview::prelude::*;
+#[derive(Encode, Decode, Request)]
+#[reply(i64)]
+pub enum Gate {{ Amount }}
+#[derive(Assigns)]
+pub struct Page {{ pub {field}: i64 }}
+#[derive(LiveEvent)]
+pub enum Event {{ Add }}
+pub struct Gated;
+impl LiveView for Gated {{
+    const NAME: &'static str = "gated";
+    type Assigns = Page;
+    type Event = Event;
+    type Info = NoInfo;
+    fn template() -> &'static Template<Page> {{
+        heex!(Page, "<p id=\"{field}\">{{@{field}}}</p>")
+    }}
+    fn mount(_: Payload<'_>, _: Payload<'_>, _: Payload<'_>, ctx: &MountCtx<'_>)
+        -> Result<ViewStep<Page>, ViewError> {{
+        Ok(ctx.ready(Page {{ {field}: 1 }}))
+    }}
+    async fn handle_event(event: Event, mut page: Page, ctx: &mut ViewCtx<'_>)
+        -> Result<ViewReady<Page>, LiveViewError> {{
+        let Event::Add = event;
+        page.{field} += ctx
+            .call(atom("gate"), Gate::Amount, std::time::Duration::from_secs(120))
+            .await?;
+        Ok(ViewReady::new(page))
+    }}
+}}
+register_live_view!(Gated);
+"#
+    )
 }
 
-fn mounts(vm: &Vm, name: &str) -> bool {
+#[derive(Encode, Decode, Request)]
+#[reply(i64)]
+enum Gate {
+    Amount,
+}
+
+/// Hands each caller's reply handle to the test.
+struct GateService(mpsc::Sender<ReplyTo>);
+
+impl TypedGenServer for GateService {
+    type Calls = Gate;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<Gate> for GateService {
+    fn handle_call(&mut self, _: Gate, ctx: &mut ServiceContext<'_>) -> TypedCallReply<i64, Self> {
+        self.0.send(ctx.take_reply_to().unwrap()).unwrap();
+        TypedCallReply::NoReply
+    }
+}
+
+fn mount(vm: &Vm, name: &str) -> Option<Ready> {
     let empty = HashMap::new;
     view::mount_blocking(
         vm.node(),
@@ -101,14 +170,30 @@ fn mounts(vm: &Vm, name: &str) -> bool {
         true,
         TIMEOUT,
     )
-    .is_ok()
+    .ok()
 }
 
-/// What Phoenix's closure over `header` renders now.
-fn paired(vm: &Vm, name: &str, header: &Header) -> Vec<String> {
+/// The `RenderGen` a socket mounted now carries, if the view is served.
+fn generation(vm: &Vm, name: &str) -> Option<u64> {
+    mount(vm, name).map(|ready| ready.5)
+}
+
+fn header(vm: &Vm, name: &str, render_gen: u64) -> Header {
+    view::template_paired_blocking(vm.node(), name.into(), render_gen, TIMEOUT).unwrap()
+}
+
+/// What a socket carrying `render_gen` renders now.
+fn paired(vm: &Vm, name: &str, render_gen: u64) -> Vec<String> {
     let assigns = Counts { count: 1, total: 2 };
-    view::render_dynamics_paired_blocking(vm.node(), name.into(), assigns, false, header.3, TIMEOUT)
-        .unwrap()
+    view::render_dynamics_paired_blocking(
+        vm.node(),
+        name.into(),
+        assigns,
+        false,
+        render_gen,
+        TIMEOUT,
+    )
+    .unwrap()
 }
 
 fn current(vm: &Vm, name: &str) -> Vec<String> {
@@ -127,7 +212,7 @@ fn refused(result: Result<DevCrateReloadReport, DevReloadError>, why: &str) {
 #[test]
 fn leaf_views_reload_independently_and_keep_old_render_closures() {
     let scratch = tempfile::tempdir().unwrap();
-    let leaves = leaf::Leaves::new(scratch.path());
+    let leaves = leaf::Leaves::new("..".as_ref(), scratch.path(), "reload");
     let vm = Vm::start_blocking(VmConfig::new().enable_dev_reload()).unwrap();
 
     // Loading other crates leaves each crate's views in service.
@@ -138,10 +223,11 @@ fn leaf_views_reload_independently_and_keep_old_render_closures() {
     let source = views(&[("beta", "total")]);
     leaves.load("lv_beta", &[("lib.rs", &source)]).unwrap();
     for name in ["alpha", "alpha_extra", "beta"] {
-        assert!(mounts(&vm, name), "{name}");
+        assert!(generation(&vm, name).is_some(), "{name}");
     }
     assert_eq!(current(&vm, "alpha"), ["1"]);
     assert_eq!(current(&vm, "beta"), ["2"]);
+    assert_eq!(unaligned::statics(&vm, "alpha"), ["<p>", "</p>"]);
 
     // A refused generation changes nothing, including its valid views.
     let taken = views(&[("beta", "count"), ("alpha", "count")]);
@@ -150,30 +236,100 @@ fn leaf_views_reload_independently_and_keep_old_render_closures() {
     refused(leaves.load("lv_beta", &[("lib.rs", &twice)]), "twice");
     assert_eq!(current(&vm, "beta"), ["2"]);
 
-    // `{@count}` and `{@total}` share a fingerprint. A closure made before the
-    // reload must keep rendering the field its assigns were built for.
-    let old = header(&vm, "alpha").unwrap();
-    let old_extra = header(&vm, "alpha_extra").unwrap();
+    // `{@count}` and `{@total}` share a fingerprint. A socket mounted before
+    // the reload must keep rendering the field its assigns were built for.
+    let old = generation(&vm, "alpha").unwrap();
+    let old_extra = generation(&vm, "alpha_extra").unwrap();
     let source = views(&[("alpha", "total")]);
     leaves.load("lv_alpha", &[("lib.rs", &source)]).unwrap();
-    let new = header(&vm, "alpha").unwrap();
-    assert_eq!((&old.0, old.1, old.2), (&new.0, new.1, new.2));
-    assert_ne!(old.3, new.3);
-    assert_eq!(paired(&vm, "alpha", &old), ["1"]);
-    assert_eq!(paired(&vm, "alpha", &new), ["2"]);
+    let new = generation(&vm, "alpha").unwrap();
+    assert_ne!(old, new);
+    assert_eq!(header(&vm, "alpha", old), header(&vm, "alpha", new));
+    assert_eq!(paired(&vm, "alpha", old), ["1"]);
+    assert_eq!(paired(&vm, "alpha", new), ["2"]);
     assert_eq!(current(&vm, "alpha"), ["2"]);
 
-    // The omitted view stops serving, but its old closure still renders.
-    assert!(!mounts(&vm, "alpha_extra"));
-    assert_eq!(header(&vm, "alpha_extra"), None);
-    assert_eq!(paired(&vm, "alpha_extra", &old_extra), ["1"]);
+    // The omitted view stops serving, but its old sockets still render.
+    assert_eq!(generation(&vm, "alpha_extra"), None);
+    assert_eq!(paired(&vm, "alpha_extra", old_extra), ["1"]);
 
     // Its name is free for another crate, under a new pairing number.
     let source = views(&[("beta", "total"), ("alpha_extra", "total")]);
     leaves.load("lv_beta", &[("lib.rs", &source)]).unwrap();
-    let moved = header(&vm, "alpha_extra").unwrap();
-    assert_eq!(paired(&vm, "alpha_extra", &moved), ["2"]);
-    assert_eq!(paired(&vm, "alpha_extra", &old_extra), ["1"]);
+    let moved = generation(&vm, "alpha_extra").unwrap();
+    assert_eq!(paired(&vm, "alpha_extra", moved), ["2"]);
+    assert_eq!(paired(&vm, "alpha_extra", old_extra), ["1"]);
 
+    suspended_callback_keeps_its_generation(&vm, &leaves);
+    same_named_crates_in_two_registries_stay_apart(&vm, &leaves, scratch.path());
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// A reload renames the view's only assign while a callback of the old code
+/// waits. Its result has the old field, which only the old code can render.
+fn suspended_callback_keeps_its_generation(vm: &Vm, leaves: &leaf::Leaves) {
+    let (callers, waiting) = mpsc::channel();
+    vm.node()
+        .spawn_named_service_once_blocking(atom("gate"), GateService(callers))
+        .unwrap();
+    let load = |field| {
+        let source = gated_view(field);
+        leaves.load("lv_gated", &[("lib.rs", &source)]).unwrap();
+    };
+    load("count");
+    let (.., old) = mount(vm, "gated").unwrap();
+    std::thread::scope(|scope| {
+        let callback = scope.spawn(|| {
+            view::handle_event_blocking(
+                vm.node(),
+                "gated".into(),
+                "add".into(),
+                HashMap::new(),
+                HashMap::from([(atom("count"), 1)]),
+                Duration::from_secs(120),
+            )
+        });
+        let reply_to = waiting.recv_timeout(TIMEOUT).unwrap();
+        load("total");
+        let (_, _, assigns, _, _, new) = mount(vm, "gated").unwrap();
+        assert_eq!(assigns, HashMap::from([(atom("total"), 1)]));
+        assert_ne!(old, new);
+        assert_eq!(header(vm, "gated", new).0[0], "<p id=\"total\">");
+
+        vm.node().reply(reply_to, 6_i64).unwrap();
+        let (_, _, assigns, _, _, finished) = callback.join().unwrap().unwrap();
+        assert_eq!(assigns, HashMap::from([(atom("count"), 7)]));
+        assert_eq!(finished, old);
+        assert_eq!(header(vm, "gated", finished).0[0], "<p id=\"count\">");
+        assert_eq!(paired(vm, "gated", finished), ["1"]);
+    });
+}
+
+/// Two projects can each have a package called `lv_alpha`.
+fn same_named_crates_in_two_registries_stay_apart(
+    vm: &Vm,
+    leaves: &leaf::Leaves,
+    scratch: &std::path::Path,
+) {
+    let other = leaf::Leaves::new("..".as_ref(), scratch, "other");
+    let source = views(&[("alpha", "count")]);
+    let taken = other.load("lv_alpha", &[("lib.rs", &source)]);
+    refused(taken, "a different crate named `lv_alpha`");
+    let source = views(&[("gamma", "count")]);
+    other.load("lv_alpha", &[("lib.rs", &source)]).unwrap();
+    assert_eq!(current(vm, "alpha"), ["2"], "not retired by its namesake");
+    let gamma = generation(vm, "gamma").unwrap();
+
+    let source = views(&[("alpha", "count")]);
+    leaves.load("lv_alpha", &[("lib.rs", &source)]).unwrap();
+    assert_eq!(current(vm, "alpha"), ["1"]);
+    assert_eq!(generation(vm, "gamma"), Some(gamma), "still the same code");
+
+    // A registry's names are free once it is gone. Its code stays mapped.
+    let source = views(&[("alpha", "count"), ("gamma", "total")]);
+    refused(leaves.load("lv_alpha", &[("lib.rs", &source)]), "gamma");
+    drop(other);
+    leaves.load("lv_alpha", &[("lib.rs", &source)]).unwrap();
+    assert_eq!(current(vm, "gamma"), ["2"]);
+    assert_eq!(paired(vm, "gamma", gamma), ["1"]);
 }

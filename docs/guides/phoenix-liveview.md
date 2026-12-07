@@ -267,9 +267,12 @@ process, just as an Elixir callback would:
   result instead, as `handle_event` does above, to keep the page open.
 - **A timeout does not undo work.** The service may still finish the request.
   Its late reply is dropped and never reaches `handle_info`.
-- **Closing the page cancels the callback.** If the LiveView process exits
-  during a call, Rust drops the callback's future, runs its destructors, and
-  publishes nothing. Work a service already accepted continues.
+- **Process exit cancels the callback.** If the LiveView process exits during a
+  call, Rust drops the callback's future, runs its destructors, and publishes
+  nothing. Work a service already accepted continues. A browser that
+  disconnects does not stop the process by itself: Phoenix learns of it from a
+  `:DOWN` message, which waits in the mailbox until the callback returns. Give
+  each call a timeout so a closed page does not linger.
 
 ## Compose typed HTML and SVG components
 

@@ -12,6 +12,7 @@ use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 use serde_json::{Value, json};
 
 mod host_contract;
+mod leaf_contract;
 mod server_harness;
 
 use server_harness::{Server, ebins};

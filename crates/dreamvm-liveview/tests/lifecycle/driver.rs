@@ -16,7 +16,15 @@ use dreamvm_liveview::prelude::*;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const VIEW: &str = "lifecycle";
 
-type Ready = (Atom, Option<Vec<(String, String)>>, Page, Vec<u64>, Atom);
+/// The last element is the `RenderGen` the adapter renders these assigns with.
+type Ready = (
+    Atom,
+    Option<Vec<(String, String)>>,
+    Page,
+    Vec<u64>,
+    Atom,
+    u64,
+);
 
 #[derive(Encode)]
 struct Wrapped {
@@ -45,8 +53,8 @@ mod view {
     pub(super) fn handle_info(key: String, message: Wrapped, assigns: Page) -> Ready;
 }
 
-/// Update map of an ignored message: no assign changes.
-type Ignored = (Atom, Atom, HashMap<String, String>, Vec<u64>, Atom);
+/// An ignored message changes no assign and keeps the socket's `RenderGen`.
+type Ignored = (Atom, Atom, HashMap<String, String>, Vec<u64>, Atom, Atom);
 
 #[beam_module("dreamvm_liveview")]
 mod undeclared {
@@ -90,7 +98,7 @@ impl HandleCall<Ask> for Service {
         };
         if matches!(ask, Ask::Hold) {
             let reply_to = ctx.take_reply_to().expect("a call has a reply handle");
-            assert_eq!(reply_to.client_pid, caller);
+            assert_eq!(reply_to.client_pid(), Some(&caller));
             self.held = Some((reply_to, answer));
             self.holding.send(caller).ok();
             return TypedCallReply::NoReply;
@@ -149,7 +157,7 @@ fn info(vm: &Vm, message: &'static str, page: &Page) -> Result<Ready, ImportErro
 
 #[track_caller]
 fn acknowledged(result: Result<Ready, ImportError>) -> Page {
-    let (tag, reply, page, pushes, navigation) = result.expect("callback finishes");
+    let (tag, reply, page, pushes, navigation, _) = result.expect("callback finishes");
     assert_eq!(tag, atom("ready"));
     assert_eq!(reply, Some(vec![("status".into(), "handled".into())]));
     assert!(pushes.is_empty());
@@ -169,8 +177,9 @@ fn raised(result: Result<Ready, ImportError>, class: ExceptionClass, reason: &'s
 }
 
 /// Runs the whole contract against `vm`, which must already serve the view.
-/// `app` distinguishes services when several VMs run at once.
-pub fn assert_lifecycle(vm: &Vm, app: &'static str, scratch: &Path) {
+/// `app` distinguishes services when several VMs run at once. Returns the
+/// `RenderGen` the view mounted with: 0 when it is linked into the host.
+pub fn assert_lifecycle(vm: &Vm, app: &'static str, scratch: &Path) -> u64 {
     let (holding, held) = mpsc::channel();
     let service = vm
         .node()
@@ -186,13 +195,14 @@ pub fn assert_lifecycle(vm: &Vm, app: &'static str, scratch: &Path) {
         .unwrap();
 
     // Mount defers to an async step on the same process, for both renders.
-    for connected in [false, true] {
-        let (tag, reply, mounted, _, _) = mount(vm, &[], connected).unwrap();
+    let [_, render_gen] = [false, true].map(|connected| {
+        let (tag, reply, mounted, _, _, render_gen) = mount(vm, &[], connected).unwrap();
         assert_eq!(tag, atom("ready"));
         assert_eq!(reply, None);
         let status = format!("same=true connected={connected}");
         assert_eq!(mounted, page(app, 0, &status));
-    }
+        render_gen
+    });
     let start = page(app, 0, "mounted");
 
     // Only a client event may be acknowledged.
@@ -200,15 +210,16 @@ pub fn assert_lifecycle(vm: &Vm, app: &'static str, scratch: &Path) {
     raised(refused, ExceptionClass::Error, "badarg");
     let refused = info(vm, "reply_from_info", &start);
     raised(refused, ExceptionClass::Error, "badarg");
-    let (_, reply, refreshed, _, _) = info(vm, "refresh", &start).unwrap();
+    let (_, reply, refreshed, _, _, _) = info(vm, "refresh", &start).unwrap();
     assert_eq!((reply, refreshed), (None, page(app, 0, "Read")));
     let message = Wrapped {
         value: atom("undeclared"),
     };
-    let (_, _, updates, _, _) =
+    let (_, _, updates, _, _, unchanged) =
         undeclared::handle_info_blocking(vm.node(), VIEW.into(), message, start.clone(), TIMEOUT)
             .unwrap();
     assert!(updates.is_empty());
+    assert_eq!(unchanged, atom("nil"));
 
     let identity = acknowledged(event(vm, "identity", &[], &start));
     assert_eq!(
@@ -275,4 +286,5 @@ pub fn assert_lifecycle(vm: &Vm, app: &'static str, scratch: &Path) {
     let after = acknowledged(event(vm, "caught_raise", &[], &start));
     assert_eq!(after.accepted, 4);
     assert_eq!(std::fs::read(&guard).unwrap(), b"x", "dropped exactly once");
+    render_gen
 }

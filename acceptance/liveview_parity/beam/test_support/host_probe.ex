@@ -1,6 +1,9 @@
 defmodule Tokenboard.HostProbe do
   @moduledoc false
-  @compile {:no_warn_undefined, [:dreamvm_liveview]}
+  @compile {:no_warn_undefined, [:dreamvm_liveview, :leaf_contract_native]}
+
+  # Keeps a BEAM frame between a suspended callback and the BIF it re-enters.
+  def reenter(value), do: {:ok, :leaf_contract_native.twice(value)}
 
   def prepare(assigns) do
     # This is the production companion, not a descriptor-shaped stand-in.
@@ -80,7 +83,8 @@ defmodule Tokenboard.HostProbe do
       {header_us, dynamic_us, output} =
         case mode do
           :native ->
-            {_, _, _, render_gen} = :dreamvm_liveview.template_for_render(key)
+            render_gen = Map.fetch!(assigns, :__dreamvm_render_gen__)
+            {_, _, _} = :dreamvm_liveview.template_paired(key, render_gen)
             header_done = System.monotonic_time(:microsecond)
             dynamics = :dreamvm_liveview.render_dynamics_paired(key, assigns, false, render_gen)
             done = System.monotonic_time(:microsecond)
@@ -127,7 +131,8 @@ defmodule Tokenboard.HostProbe do
 
   def equivalent(assigns) do
     key = Map.fetch!(assigns, :__dreamvm_view__)
-    {statics, fingerprint, root, render_gen} = :dreamvm_liveview.template_for_render(key)
+    render_gen = Map.fetch!(assigns, :__dreamvm_render_gen__)
+    {statics, fingerprint, root} = :dreamvm_liveview.template_paired(key, render_gen)
     {^statics, ^fingerprint, ^root} = :dreamvm_liveview.template(key)
     actual_raw = :dreamvm_liveview.render_dynamics_paired(key, assigns, false, render_gen)
     rendered = DreamVM.LiveView.Adapter.render(assigns)

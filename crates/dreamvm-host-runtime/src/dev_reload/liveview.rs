@@ -8,11 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock, Weak};
 
 use dreamvm_core_bif::dev_abi::{
-    DevLiveViewCallback, DevLiveViewProvider, DevStartMode, DevTemplateForRenderFn,
-    HostStaticLiveViewName, LiveViewRouter, install_liveview_router,
+    DevLiveViewCallback, DevLiveViewProvider, DevStartMode, HostStaticLiveViewName, LiveViewRouter,
+    install_liveview_router,
 };
 use dreamvm_core_bif::registry::CoreBifRegistry;
 use dreamvm_core_bif::{
@@ -20,13 +20,12 @@ use dreamvm_core_bif::{
     ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
 };
 use dreamvm_core_heap::binary::binary_byte_size_raw;
-use dreamvm_core_heap::bs_match::extract_aligned_bytes_in_heap;
-
 use dreamvm_core_word::RawWord;
 
 use crate::dev_reload::reentrant_bridge::{
     DevGenerationRecord, host_dev_reentrant_start, register_dev_reentrant_gen,
 };
+use crate::native_children::NativeChildHost;
 use crate::reentrant_bif::unreachable_reentrant_bif_stub;
 
 /// BEAM module the router serves.
@@ -37,15 +36,29 @@ const ROUTER_PACKAGE: &str = "dreamvm-liveview";
 /// Longest view name read off the caller's heap.
 const MAX_VIEW_NAME_BYTES: i64 = 65_536;
 
+/// Identity of one `DevReloadRegistry`, held by that registry. A view name
+/// stays claimed while the registry that loaded it is alive.
+#[derive(Default)]
+pub(super) struct RegistryOwner(Arc<()>);
+
 /// One loaded generation of one leaf crate's LiveView entry points.
 struct LeafLiveViews {
+    /// Package names repeat across projects, so `crate_name` identifies a leaf
+    /// only within this registry.
+    registry: Weak<()>,
     crate_name: Box<str>,
     render_gen: u64,
     template: CoreBifFn,
-    template_for_render: DevTemplateForRenderFn,
     render_dynamics: CoreBifFn,
     /// `dev_entry_id`s in [`DevLiveViewCallback::ALL`] order.
     lifecycle: [u64; 4],
+}
+
+impl LeafLiveViews {
+    fn is_from(&self, owner: &RegistryOwner, crate_name: &str) -> bool {
+        *self.crate_name == *crate_name
+            && core::ptr::eq(self.registry.as_ptr(), Arc::as_ptr(&owner.0))
+    }
 }
 
 type LiveViewSlot = Arc<LeafLiveViews>;
@@ -68,16 +81,26 @@ static DEV_LIVEVIEW_TABLE: LazyLock<RwLock<DevLiveViewTable>> = LazyLock::new(Rw
 static NEXT_RENDER_GEN: AtomicU64 = AtomicU64::new(1);
 
 static ROUTER: LiveViewRouter = LiveViewRouter {
+    enabled,
     template,
-    template_for_render,
+    template_paired,
     render_dynamics,
     render_dynamics_paired,
     start,
 };
 
-/// Makes `views` the complete set `crate_name` serves, or changes nothing
-/// and returns why. On success returns the BIF rows this process routes.
+/// The calling VM's own opt-in. The table is process-wide, so a host that links
+/// `dreamvm-liveview` would otherwise serve leaf views on every VM it runs.
+fn enabled(env: &CoreBifEnv<'_, '_, '_>) -> bool {
+    NativeChildHost::for_vm(env.atoms)
+        .and_then(|host| host.node.core().current_code_server())
+        .is_some_and(|code| code.is_dev_reload_enabled())
+}
+
+/// Makes `views` the complete set that `owner`'s `crate_name` serves, or changes
+/// nothing and returns why. On success returns the BIF rows this process routes.
 pub(super) fn publish(
+    owner: &RegistryOwner,
     crate_name: &str,
     dylib_gen: u32,
     views: &[(&'static str, u64)],
@@ -106,23 +129,29 @@ pub(super) fn publish(
             ));
         }
         if let Some(slot) = table.current.get(name)
-            && *slot.crate_name != *crate_name
+            && !slot.is_from(owner, crate_name)
+            && slot.registry.strong_count() > 0
         {
+            let whose = if *slot.crate_name == *crate_name {
+                "a different crate named "
+            } else {
+                ""
+            };
             return Err(format!(
-                "view `{name}` is already registered by `{}`; rename it, or remove it there \
-                 and reload that crate first",
+                "view `{name}` is already registered by {whose}`{}`; rename it, or remove it \
+                 there and reload that crate first",
                 slot.crate_name
             ));
         }
     }
 
     let slot = provider
-        .map(|provider| leaf_live_views(crate_name, dylib_gen, provider))
+        .map(|provider| leaf_live_views(owner, crate_name, dylib_gen, provider))
         .transpose()?;
     let retired = table.current.len();
     table
         .current
-        .retain(|name, slot| *slot.crate_name != *crate_name || names.contains(name));
+        .retain(|name, slot| !slot.is_from(owner, crate_name) || names.contains(name));
     let retired = retired != table.current.len();
     if let Some(slot) = slot {
         for &name in &names {
@@ -145,6 +174,7 @@ pub(super) fn publish(
 }
 
 fn leaf_live_views(
+    owner: &RegistryOwner,
     crate_name: &str,
     dylib_gen: u32,
     provider: &DevLiveViewProvider,
@@ -169,10 +199,10 @@ fn leaf_live_views(
         });
     }
     Ok(Arc::new(LeafLiveViews {
+        registry: Arc::downgrade(&owner.0),
         crate_name: crate_name.into(),
         render_gen: NEXT_RENDER_GEN.fetch_add(1, Ordering::Relaxed),
         template: provider.template,
-        template_for_render: provider.template_for_render,
         render_dynamics: provider.render_dynamics,
         lifecycle,
     }))
@@ -203,7 +233,7 @@ fn router_rows() -> [CoreBifRegistration; 8] {
     };
     [
         row("template", 1, template, None),
-        row("template_for_render", 1, template_for_render, None),
+        row("template_paired", 2, template_paired, None),
         row("render_dynamics", 3, render_dynamics, None),
         row("render_dynamics_paired", 4, render_dynamics_paired, None),
         callback(DevLiveViewCallback::Mount, start_row::<0>),
@@ -215,12 +245,12 @@ fn router_rows() -> [CoreBifRegistration; 8] {
 
 fn view_name(env: &CoreBifEnv<'_, '_, '_>, args: &[BifVal<'_>]) -> Result<String, BifErr> {
     let raw = args.first().ok_or(BifErr::BadArity)?.raw();
-    let heap = &env.ctx.heap;
-    let size = binary_byte_size_raw(heap, raw).map_err(|_| BifErr::BadArg)?;
+    let size = binary_byte_size_raw(&env.ctx.heap, raw).map_err(|_| BifErr::BadArg)?;
     if size.as_small().is_none_or(|n| n > MAX_VIEW_NAME_BYTES) {
         return Err(BifErr::SystemLimit);
     }
-    extract_aligned_bytes_in_heap(heap, raw)
+    // Accepts a whole-byte binary that starts at any bit offset.
+    env.copy_aligned_bitstring_bytes(raw)
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .ok_or(BifErr::BadArg)
 }
@@ -236,6 +266,27 @@ fn current(env: &CoreBifEnv<'_, '_, '_>, args: &[BifVal<'_>]) -> Result<LiveView
         .ok_or(BifErr::BadArg)
 }
 
+/// The generation that served view `args[0]` under the `RenderGen` word.
+fn paired(
+    env: &CoreBifEnv<'_, '_, '_>,
+    args: &[BifVal<'_>],
+    render_gen: BifVal<'_>,
+) -> Result<LiveViewSlot, BifErr> {
+    let name = view_name(env, args)?;
+    let render_gen = render_gen
+        .raw()
+        .as_small()
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or(BifErr::BadArg)?;
+    DEV_LIVEVIEW_TABLE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .paired
+        .get(&(name.as_str(), render_gen))
+        .cloned()
+        .ok_or(BifErr::BadArg)
+}
+
 fn template<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -246,12 +297,15 @@ fn template<'ctx, 'call, 'vm>(
     }
 }
 
-fn template_for_render<'ctx, 'call, 'vm>(
+fn template_paired<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    match current(env, args) {
-        Ok(slot) => (slot.template_for_render)(env, args, slot.render_gen),
+    let [template_args @ .., render_gen] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    match paired(env, template_args, *render_gen) {
+        Ok(slot) => (slot.template)(env, template_args),
         Err(err) => BifRet::err(err),
     }
 }
@@ -273,19 +327,7 @@ fn render_dynamics_paired<'ctx, 'call, 'vm>(
     let [dynamics_args @ .., render_gen] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let slot = view_name(env, args).and_then(|name| {
-        let render_gen = render_gen
-            .raw()
-            .as_small()
-            .and_then(|n| u64::try_from(n).ok());
-        let table = DEV_LIVEVIEW_TABLE
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        render_gen
-            .and_then(|render_gen| table.paired.get(&(name.as_str(), render_gen)).cloned())
-            .ok_or(BifErr::BadArg)
-    });
-    match slot {
+    match paired(env, dynamics_args, *render_gen) {
         Ok(slot) => (slot.render_dynamics)(env, dynamics_args),
         Err(err) => BifRet::err(err),
     }
@@ -298,8 +340,11 @@ fn start<'ctx, 'call, 'vm>(
     caller_pid: RawWord,
 ) -> Result<PreparedReentrantBox, ReentrantStartErr> {
     let slot = current(env, args).map_err(ReentrantStartErr::Fast)?;
+    let render_gen = RawWord::small(slot.render_gen as i64);
+    let mut leaf_args = args.to_vec();
+    leaf_args.push(env.ctx.brand_raw(render_gen));
     let entry_id = slot.lifecycle[callback as usize];
-    host_dev_reentrant_start(env, args, caller_pid, 0, entry_id)
+    host_dev_reentrant_start(env, &leaf_args, caller_pid, 0, entry_id)
 }
 
 /// `ReentrantStartFn` for `DevLiveViewCallback::ALL[CALLBACK]`.

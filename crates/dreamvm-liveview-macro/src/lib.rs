@@ -857,9 +857,8 @@ fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     })
 }
 
-/// Derive the bounded `Field` codec for server `Info` messages, `HostProtocol`
-/// requests/replies/continuations, or nested records without implementing
-/// browser `LiveEvent` dispatch.
+/// Derive the bounded `Field` codec for server `Info` messages or nested
+/// records without implementing browser `LiveEvent` dispatch.
 ///
 /// Supports named-field structs (encoded as atom-keyed maps) and enums with
 /// unit or named-field variants (encoded as snake-case atoms or

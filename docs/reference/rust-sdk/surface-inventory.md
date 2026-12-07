@@ -144,7 +144,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_liveview:render_dynamics/3` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:render_dynamics_paired/4` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
-| `dreamvm_liveview:template_for_render/1` | `internal` | `dreamvm-liveview` |
+| `dreamvm_liveview:template_paired/2` | `internal` | `dreamvm-liveview` |
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:info/0` | `experimental` | `dreamvm-host-runtime` |

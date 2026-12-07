@@ -8,15 +8,24 @@ use dreamvm_host_runtime::dev_reload::{
 };
 
 pub struct Leaves {
-    root: PathBuf,
+    /// The workspace's `crates` directory.
+    crates: PathBuf,
+    /// Cargo artifacts, shared by every instance.
+    target: PathBuf,
+    project: PathBuf,
     registry: DevReloadRegistry,
 }
 
 impl Leaves {
-    pub fn new(scratch: &Path) -> Self {
+    /// The leaf crates of one project, loaded by a registry of their own.
+    /// `crates` is the workspace directory holding the SDK crates.
+    pub fn new(crates: &Path, scratch: &Path, project: &str) -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("liveview-leaves");
         Self {
-            root: Path::new(env!("CARGO_TARGET_TMPDIR")).join("liveview-leaves"),
-            registry: DevReloadRegistry::new(scratch.join("generations")),
+            crates: crates.canonicalize().unwrap(),
+            target: root.join("target"),
+            project: root.join(project),
+            registry: DevReloadRegistry::new(scratch.join(project)),
         }
     }
 
@@ -26,8 +35,7 @@ impl Leaves {
         name: &str,
         files: &[(&str, &str)],
     ) -> Result<DevCrateReloadReport, DevReloadError> {
-        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let dir = self.root.join("native").join(name);
+        let dir = self.project.join("native").join(name);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let manifest = dir.join("Cargo.toml");
         // The builder adds this host's own runtime features.
@@ -35,8 +43,8 @@ impl Leaves {
             "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
              [dependencies]\ndreamvm = {{ path = {:?}, default-features = false }}\n\
              dreamvm-liveview = {{ path = {:?} }}\n",
-            crates.join("dreamvm"),
-            crates.join("dreamvm-liveview"),
+            self.crates.join("dreamvm"),
+            self.crates.join("dreamvm-liveview"),
         );
         std::fs::write(&manifest, text).unwrap();
         for (file, source) in files {
@@ -45,9 +53,9 @@ impl Leaves {
         let leaf = parse_leaf_manifest(&manifest).unwrap().unwrap();
         let cdylib = build_dev_leaf_cdylib(
             &leaf,
-            crates,
-            &self.root.join("work"),
-            &self.root.join("target"),
+            &self.crates,
+            &self.project.join("work"),
+            &self.target,
         )
         .unwrap();
         self.registry.load_crate_generation(name, &cdylib)

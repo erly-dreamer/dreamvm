@@ -29,6 +29,10 @@ defmodule Tokenboard.Router do
         live("/host-second", DreamVM.LiveView.Adapter, :index, as: :host_second)
       end
 
+      live_session :leaf, session: %{"dreamvm_view" => "leaf_contract"} do
+        live("/leaf", DreamVM.LiveView.Adapter, :index, as: :leaf)
+      end
+
       live("/stock", Tokenboard.StockCounterLive, :index)
       live("/stock-structure", Tokenboard.StockStructuralLive, :index)
       live("/stock-structure-next", Tokenboard.StockStructuralLive, :next)

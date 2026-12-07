@@ -84,7 +84,7 @@ mod registry {
     #[import]
     pub(super) fn lookup(registry: Atom, key: String) -> Vec<(Pid, OwnedTerm)>;
 }
-fn pubsub_name() -> Atom {
+pub(super) fn pubsub_name() -> Atom {
     atom("Elixir.Tokenboard.PubSub")
 }
 
@@ -387,6 +387,78 @@ mod erlang {
     pub(super) fn is_process_alive(pid: Pid) -> bool;
 }
 
+/// Starts the Phoenix application on one scheduler and returns its HTTPS port.
+pub(super) fn boot(configure: impl FnOnce(VmConfig) -> VmConfig) -> (Vm, u16, ClusterPki) {
+    let root = PathBuf::from(
+        std::env::var_os("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT").expect(
+            "prepare locked MIX_ENV=test parity fixture and set DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT",
+        ),
+    );
+    let otp = OtpInstallation::discover().unwrap();
+    let elixir = ElixirInstallation::discover().unwrap();
+    let pki = ClusterPki::generate("host-contract", 0);
+    let environment = BeamEnvironment::from_pairs([
+        ("TOKENBOARD_PORT", "0".into()),
+        (
+            "TOKENBOARD_CERT",
+            pki.https.cert_pem.to_string_lossy().into_owned(),
+        ),
+        (
+            "TOKENBOARD_KEY",
+            pki.https.key_pem.to_string_lossy().into_owned(),
+        ),
+    ])
+    .unwrap();
+    let config = VmConfig::new()
+        .scheduler_topology(SchedulerTopology::single())
+        .library_dir(otp.root().join("lib"))
+        .library_dir(elixir.root().join("lib"))
+        .library_dir(root.join("lib"))
+        .beam_environment(environment)
+        .start_application("tokenboard");
+    let vm = Vm::start_blocking(configure(config)).unwrap();
+    let (tag, (_, port)) = endpoint::server_info_blocking(vm.node(), atom("https"), CALL).unwrap();
+    assert_eq!(tag, atom("ok"));
+    (vm, port.try_into().unwrap(), pki)
+}
+
+/// The page Phoenix serves before the socket connects.
+pub(super) async fn dead_render(port: u16, pki: &ClusterPki, path: &str) -> String {
+    let response = tls_client::https_get(
+        port,
+        path,
+        &pki.ca_pem,
+        &pki.https.cert_pem,
+        &pki.https.key_pem,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status, 200);
+    response.body_string()
+}
+
+/// Connects the page in `html` and sends its join, without awaiting the reply.
+pub(super) async fn send_join(
+    port: u16,
+    pki: &ClusterPki,
+    path: &str,
+    html: &str,
+) -> (WsClient, String) {
+    let topic = format!("lv:{}", attribute(html, "id"));
+    let mut ws = tls_client::ws_connect(
+        port,
+        "/live/websocket",
+        "vsn=2.0.0",
+        &pki.ca_pem,
+        &pki.https.cert_pem,
+        &pki.https.key_pem,
+    )
+    .await
+    .unwrap();
+    ws.send_text(&serde_json::json!(["1","1",topic,"phx_join",{"url":format!("https://localhost:{port}{path}"),"params":{"_csrf_token":"","_mounts":0},"session":attribute(html,"data-phx-session"),"static":attribute(html,"data-phx-static")}]).to_string()).await.unwrap();
+    (ws, topic)
+}
+
 struct Fixture {
     vm: Option<Vm>,
     facts: [Arc<Mutex<Facts>>; 2],
@@ -396,35 +468,7 @@ struct Fixture {
 }
 impl Fixture {
     fn start() -> Self {
-        let root = PathBuf::from(
-            std::env::var_os("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT")
-                .expect("prepare locked MIX_ENV=test parity fixture and set DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT"),
-        );
-        let otp = OtpInstallation::discover().unwrap();
-        let elixir = ElixirInstallation::discover().unwrap();
-        let pki = ClusterPki::generate("host-contract", 0);
-        let environment = BeamEnvironment::from_pairs([
-            ("TOKENBOARD_PORT", "0".into()),
-            (
-                "TOKENBOARD_CERT",
-                pki.https.cert_pem.to_string_lossy().into_owned(),
-            ),
-            (
-                "TOKENBOARD_KEY",
-                pki.https.key_pem.to_string_lossy().into_owned(),
-            ),
-        ])
-        .unwrap();
-        let vm = Vm::start_blocking(
-            VmConfig::new()
-                .scheduler_topology(SchedulerTopology::single())
-                .library_dir(otp.root().join("lib"))
-                .library_dir(elixir.root().join("lib"))
-                .library_dir(root.join("lib"))
-                .beam_environment(environment)
-                .start_application("tokenboard"),
-        )
-        .unwrap();
+        let (vm, port, pki) = boot(|config| config);
         let facts = [
             Arc::new(Mutex::new(Facts::default())),
             Arc::new(Mutex::new(Facts::default())),
@@ -442,14 +486,11 @@ impl Fixture {
                 )
                 .unwrap();
         }
-        let (tag, (_, port)) =
-            endpoint::server_info_blocking(vm.node(), atom("https"), CALL).unwrap();
-        assert_eq!(tag, atom("ok"));
         Self {
             vm: Some(vm),
             facts,
             observed,
-            port: port.try_into().unwrap(),
+            port,
             pki,
         }
     }
@@ -509,37 +550,14 @@ async fn begin_join(fixture: &Fixture, app: usize) -> (WsClient, String) {
     } else {
         "/host-second"
     };
-    let pki = &fixture.pki;
     let before = fixture.facts[app].lock().unwrap().subscriptions.len();
-    let response = tls_client::https_get(
-        fixture.port,
-        path,
-        &pki.ca_pem,
-        &pki.https.cert_pem,
-        &pki.https.key_pem,
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.status, 200);
+    let html = dead_render(fixture.port, &fixture.pki, path).await;
     assert_eq!(
         fixture.facts[app].lock().unwrap().subscriptions.len(),
         before,
         "dead render cannot subscribe"
     );
-    let html = response.body_string();
-    let topic = format!("lv:{}", attribute(&html, "id"));
-    let mut ws = tls_client::ws_connect(
-        fixture.port,
-        "/live/websocket",
-        "vsn=2.0.0",
-        &pki.ca_pem,
-        &pki.https.cert_pem,
-        &pki.https.key_pem,
-    )
-    .await
-    .unwrap();
-    ws.send_text(&serde_json::json!(["1","1",topic,"phx_join",{"url":format!("https://localhost:{}{path}", fixture.port),"params":{"_csrf_token":"","_mounts":0},"session":attribute(&html,"data-phx-session"),"static":attribute(&html,"data-phx-static")}]).to_string()).await.unwrap();
-    (ws, topic)
+    send_join(fixture.port, &fixture.pki, path, &html).await
 }
 
 async fn join(fixture: &Fixture, app: usize, deadline: Instant) -> (WsClient, String, Pid) {
@@ -912,6 +930,9 @@ struct Page {
 struct PageInput {
     #[term(rename = "__dreamvm_view__")]
     key: String,
+    /// Zero: the view is linked into this binary.
+    #[term(rename = "__dreamvm_render_gen__")]
+    render_gen: u64,
     marker: String,
     detail: Option<Component<InputRow>>,
     rows: KeyedRows<InputRow>,
@@ -1000,6 +1021,7 @@ fn wide_page() -> PageInput {
     };
     PageInput {
         key: FairView::NAME.into(),
+        render_gen: 0,
         marker: "root".into(),
         detail: Some(Component::new(row(0))),
         rows: KeyedRows::new((0..1024).map(|n| (RowKey::from(n), row(n))).collect()).unwrap(),

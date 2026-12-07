@@ -11,9 +11,9 @@ use crate::{
     Assigns, Dynamic, EventOutcome, InternalRoute, LiveEvent, LiveView, LiveViewError, MountCtx,
     Payload, ProjectionBudget, RowKey, Value, ViewCtx, ViewError, ViewReady, ViewStep,
 };
-use dreamvm::__private::core_bif::dev_abi::{DevLiveViewCallback, liveview_router};
+use dreamvm::__private::core_bif::dev_abi::{DevLiveViewCallback, LiveViewRouter, liveview_router};
 use dreamvm::__private::core_bif::{
-    BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration, PreparedReentrantBox,
+    BifErr, BifRet, BifVal, CoreBifEnv, CoreBifFn, CoreBifRegistration, PreparedReentrantBox,
     ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
 };
 use dreamvm::__private::core_heap::region::OffHeapBinTable;
@@ -70,12 +70,17 @@ type Fields = Vec<(&'static str, Value)>;
 type Pushes = Vec<(String, Vec<(String, Value)>)>;
 type Reply = Option<Vec<(String, Value)>>;
 
-/// Completed callback, encoded as `{ready, Reply, Assigns, Pushes, Navigation}`.
+/// Completed callback, encoded as
+/// `{ready, Reply, Assigns, Pushes, Navigation, RenderGen}`.
+#[derive(Default)]
 struct Action {
     reply: Reply,
     fields: Fields,
     pushes: Pushes,
     navigation: Option<Navigation>,
+    /// Generation of the code that produced `fields`, which alone knows how to
+    /// render them. `None` (`nil`) when the callback left the assigns alone.
+    render_gen: Option<u64>,
 }
 
 impl Encode for Action {
@@ -88,23 +93,32 @@ impl Encode for Action {
 /// no heap borrow is live while it runs.
 struct Started {
     connected: bool,
+    render_gen: u64,
     step: StartedStep,
 }
 
 enum StartedStep {
+    /// The view declares no such message.
+    Ignored,
     Ready(Action),
     Async(StepFn<Action>),
 }
 
 impl Started {
     async fn finish(self, bif: BifAsyncCtx<'_>) -> Result<Action, BifCallError> {
-        let result = match self.step {
-            StartedStep::Ready(action) => return Ok(action),
-            StartedStep::Async(step) => step(&mut ViewCtx::new(bif, self.connected)).await,
+        let action = match self.step {
+            StartedStep::Ignored => return Ok(Action::default()),
+            StartedStep::Ready(action) => action,
+            StartedStep::Async(step) => step(&mut ViewCtx::new(bif, self.connected))
+                .await
+                .map_err(|err| match err {
+                    LiveViewError::View(err) => BifCallError::Bif(view_err_to_bif_err(err)),
+                    LiveViewError::Beam(err) => err,
+                })?,
         };
-        result.map_err(|err| match err {
-            LiveViewError::View(err) => BifCallError::Bif(view_err_to_bif_err(err)),
-            LiveViewError::Beam(err) => err,
+        Ok(Action {
+            render_gen: Some(self.render_gen),
+            ..action
         })
     }
 }
@@ -250,14 +264,7 @@ impl Registration {
                 let message = turn.payload(1, ctx.budget)?;
                 let info = match message.assign::<V::Info>("__dreamvm_value__") {
                     Ok(info) => info,
-                    Err(ViewError::UnknownEvent) => {
-                        return Ok(StartedStep::Ready(Action {
-                            reply: None,
-                            fields: Vec::new(),
-                            pushes: Vec::new(),
-                            navigation: None,
-                        }));
-                    }
+                    Err(ViewError::UnknownEvent) => return Ok(StartedStep::Ignored),
                     Err(e) => return Err(e),
                 };
                 let assigns = V::Assigns::decode(turn.payload(2, ctx.budget)?, ctx.budget)?;
@@ -340,6 +347,7 @@ fn ready<A: Assigns>(result: ViewReady<A>, event: bool) -> Result<Action, ViewEr
         fields,
         pushes: result.effects.pushes,
         navigation: result.effects.navigation,
+        render_gen: None,
     })
 }
 
@@ -430,6 +438,7 @@ fn find(turn: &TurnArgs<'_>, b: &ProjectionBudget) -> Result<&'static Registrati
 /// Projects `callback`'s arguments under one input budget.
 fn start_view(
     callback: DevLiveViewCallback,
+    render_gen: u64,
     view: &Registration,
     turn: TurnArgs<'_>,
     pid: &Pid,
@@ -448,6 +457,7 @@ fn start_view(
     };
     Ok(Started {
         connected,
+        render_gen,
         step: run(turn, &ctx)?,
     })
 }
@@ -592,7 +602,11 @@ fn encode_action<S: TermSink>(sink: &mut S, action: &Action) -> Result<RawWord, 
             sink.write_tuple(&[kind, to, replace])?
         }
     };
-    sink.write_tuple(&[tag, reply, fields, pushes, navigation])
+    let render_gen = match action.render_gen {
+        Some(render_gen) => sink.write_u64(render_gen)?,
+        None => sink.intern_cached_atom(&ATOM_NIL)?,
+    };
+    sink.write_tuple(&[tag, reply, fields, pushes, navigation, render_gen])
 }
 
 fn encode_statics<S: TermSink>(sink: &mut S, segments: &[&str]) -> Result<RawWord, EncodeError> {
@@ -693,11 +707,17 @@ const fn view_err_to_bif_err(err: ViewError) -> BifErr {
 // `dreamvm_liveview` BIFs called by the shipped Phoenix adapter
 // ============================================================================
 
+/// `RenderGen` of a view compiled into this executable.
+const LINKED_RENDER_GEN: u64 = 0;
+
+fn is_linked_gen(render_gen: RawWord) -> bool {
+    render_gen == RawWord::small(LINKED_RENDER_GEN as i64)
+}
+
 fn template_header<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     view: &Registration,
     budget: &ProjectionBudget,
-    render_gen: Option<u64>,
 ) -> BifRet<'call> {
     let (segments, fingerprint, root, context) = (view.template)();
     if context != ContentContext::Html {
@@ -711,13 +731,7 @@ fn template_header<'ctx, 'call, 'vm>(
         let segments = encode_statics(&mut sink, segments)?;
         let fingerprint = sink.write_i64(fingerprint as i64)?;
         let root = RawWord::atom(if root { ATOM_TRUE } else { ATOM_FALSE });
-        match render_gen {
-            None => sink.write_tuple(&[segments, fingerprint, root]),
-            Some(render_gen) => {
-                let render_gen = sink.write_u64(render_gen)?;
-                sink.write_tuple(&[segments, fingerprint, root, render_gen])
-            }
-        }
+        sink.write_tuple(&[segments, fingerprint, root])
     })();
     match built {
         Ok(raw) => BifRet::ok(BifVal::from_raw_unchecked_call(raw)),
@@ -725,7 +739,8 @@ fn template_header<'ctx, 'call, 'vm>(
     }
 }
 
-/// `dreamvm_liveview:template/1` returns `{Statics, Fingerprint, Root}`.
+/// `dreamvm_liveview:template/1` returns the newest code's
+/// `{Statics, Fingerprint, Root}`.
 ///
 /// stability: internal
 fn cbif_liveview_template<'ctx, 'call, 'vm>(
@@ -737,38 +752,46 @@ fn cbif_liveview_template<'ctx, 'call, 'vm>(
         Err(err) => return BifRet::err(err),
     };
     let budget = ProjectionBudget::default();
-    let found = find(&TurnArgs::from_env(env, &raw), &budget);
-    match (found, liveview_router()) {
-        (Ok(view), _) => template_header(env, view, &budget, None),
-        (Err(ViewError::UnknownView), Some(router)) => (router.template)(env, args),
-        (Err(err), _) => BifRet::err(view_err_to_bif_err(err)),
+    match find(&TurnArgs::from_env(env, &raw), &budget) {
+        Ok(view) => template_header(env, view, &budget),
+        Err(ViewError::UnknownView) => leaf_bif(env, args, |router| router.template),
+        Err(err) => BifRet::err(view_err_to_bif_err(err)),
     }
 }
 
-/// `dreamvm_liveview:template_for_render/1` returns
-/// `{Statics, Fingerprint, Root, RenderGen}`. Passing `RenderGen` back to
-/// `render_dynamics_paired/4` renders with the code these statics came from.
+/// `dreamvm_liveview:template_paired/2` returns the `{Statics, Fingerprint,
+/// Root}` of the code whose callback returned `RenderGen`.
 ///
 /// stability: internal
-fn cbif_liveview_template_for_render<'ctx, 'call, 'vm>(
+fn cbif_liveview_template_paired<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let raw = match raw_args::<1>(args) {
+    let raw = match raw_args::<2>(args) {
         Ok(raw) => raw,
         Err(err) => return BifRet::err(err),
     };
+    if !is_linked_gen(raw[1]) {
+        return leaf_bif(env, args, |router| router.template_paired);
+    }
     let budget = ProjectionBudget::default();
-    let found = find(&TurnArgs::from_env(env, &raw), &budget);
-    match (found, liveview_router()) {
-        (Ok(view), _) => template_header(env, view, &budget, Some(LINKED_RENDER_GEN)),
-        (Err(ViewError::UnknownView), Some(router)) => (router.template_for_render)(env, args),
-        (Err(err), _) => BifRet::err(view_err_to_bif_err(err)),
+    match find(&TurnArgs::from_env(env, &raw), &budget) {
+        Ok(view) => template_header(env, view, &budget),
+        Err(err) => BifRet::err(view_err_to_bif_err(err)),
     }
 }
 
-/// `RenderGen` of a view compiled into this executable.
-const LINKED_RENDER_GEN: u64 = 0;
+/// Calls the host router for a view this executable does not link.
+fn leaf_bif<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    bif: impl FnOnce(&LiveViewRouter) -> CoreBifFn,
+) -> BifRet<'call> {
+    match liveview_router(env) {
+        Some(router) => bif(router)(env, args),
+        None => BifRet::err(view_err_to_bif_err(ViewError::UnknownView)),
+    }
+}
 
 fn render_view<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -804,16 +827,15 @@ fn cbif_liveview_render_dynamics<'ctx, 'call, 'vm>(
         Err(err) => return BifRet::err(err),
     };
     let budget = ProjectionBudget::default();
-    let found = find(&TurnArgs::from_env(env, &raw), &budget);
-    match (found, liveview_router()) {
-        (Ok(view), _) => render_view(env, view, &raw, &budget),
-        (Err(ViewError::UnknownView), Some(router)) => (router.render_dynamics)(env, args),
-        (Err(err), _) => BifRet::err(view_err_to_bif_err(err)),
+    match find(&TurnArgs::from_env(env, &raw), &budget) {
+        Ok(view) => render_view(env, view, &raw, &budget),
+        Err(ViewError::UnknownView) => leaf_bif(env, args, |router| router.render_dynamics),
+        Err(err) => BifRet::err(view_err_to_bif_err(err)),
     }
 }
 
-/// `dreamvm_liveview:render_dynamics_paired/4` renders with the code that
-/// `template_for_render/1` described.
+/// `dreamvm_liveview:render_dynamics_paired/4` renders with the code whose
+/// callback returned `RenderGen`.
 ///
 /// stability: internal
 fn cbif_liveview_render_dynamics_paired<'ctx, 'call, 'vm>(
@@ -824,10 +846,8 @@ fn cbif_liveview_render_dynamics_paired<'ctx, 'call, 'vm>(
         Ok(raw) => raw,
         Err(err) => return BifRet::err(err),
     };
-    if raw[3] != RawWord::small(LINKED_RENDER_GEN as i64) {
-        return liveview_router().map_or(BifRet::err(BifErr::BadArg), |router| {
-            (router.render_dynamics_paired)(env, args)
-        });
+    if !is_linked_gen(raw[3]) {
+        return leaf_bif(env, args, |router| router.render_dynamics_paired);
     }
     let budget = ProjectionBudget::default();
     match find(&TurnArgs::from_env(env, &raw), &budget) {
@@ -858,16 +878,23 @@ fn start_linked<'ctx, 'call, 'vm, const CALLBACK: usize>(
     let found = {
         let turn = TurnArgs::from_env(env, &raw[..args.len()]);
         match find(&turn, &budget) {
-            Ok(view) => Some(start_view(callback, view, turn, &caller_pid(env), &budget)),
+            Ok(view) => Some(start_view(
+                callback,
+                LINKED_RENDER_GEN,
+                view,
+                turn,
+                &caller_pid(env),
+                &budget,
+            )),
             Err(ViewError::UnknownView) => None,
             Err(err) => Some(Err(err)),
         }
     };
-    let started = match (found, liveview_router()) {
-        (Some(started), _) => started.map_err(start_err)?,
-        (None, Some(router)) => return (router.start)(callback, env, args, caller),
-        (None, None) => return Err(start_err(ViewError::UnknownView)),
+    let Some(started) = found else {
+        let router = liveview_router(env).ok_or(start_err(ViewError::UnknownView))?;
+        return (router.start)(callback, env, args, caller);
     };
+    let started = started.map_err(start_err)?;
     Ok(box_async_task(move |start: AsyncBifStartArgs| {
         Box::pin(async move {
             let (atoms, resources) = (start.atoms(), start.resources());
@@ -936,10 +963,10 @@ register_bif!(
 );
 register_bif!(
     direct,
-    cbif_liveview_template_for_render,
+    cbif_liveview_template_paired,
     "dreamvm_liveview",
-    "template_for_render",
-    1
+    "template_paired",
+    2
 );
 register_bif!(
     direct,
@@ -1004,24 +1031,32 @@ mod leaf {
         struct ScopedCallback<const CALLBACK: usize>;
 
         impl<const CALLBACK: usize> DevScopedAsyncEntry for ScopedCallback<CALLBACK> {
-            const ARITY: usize = DevLiveViewCallback::ALL[CALLBACK].name_arity().1 as usize;
+            /// The host appends the `RenderGen` it selected.
+            const ARITY: usize = DevLiveViewCallback::ALL[CALLBACK].name_arity().1 as usize + 1;
 
             fn start(
                 dec: &DevScopedArgDecoder<'_>,
             ) -> Result<DevLeafAsyncFactory, ReentrantStartErr> {
                 let started = dec
                     .with_turn_args(|lent| {
+                        let (args, render_gen) = lent
+                            .args
+                            .split_last()
+                            .and_then(|(last, args)| {
+                                Some((args, u64::try_from(last.as_small()?).ok()?))
+                            })
+                            .ok_or(ViewError::ProjectionRefused)?;
                         let turn = TurnArgs {
                             spaces: lent.spaces,
                             overflow: lent.overflow,
                             bins: lent.bins,
                             atoms: lent.atoms,
-                            args: lent.args,
+                            args,
                         };
                         let budget = ProjectionBudget::default();
                         let view = find(&turn, &budget)?;
                         let callback = DevLiveViewCallback::ALL[CALLBACK];
-                        start_view(callback, view, turn, dec.caller_pid(), &budget)
+                        start_view(callback, render_gen, view, turn, dec.caller_pid(), &budget)
                     })
                     .map_err(start_err)?;
                 Ok(box_dev_leaf_async(move |start: DevLeafAsyncStartArgs| {
@@ -1038,22 +1073,6 @@ mod leaf {
                         })
                     })
                 }))
-            }
-        }
-
-        fn template_for_render<'ctx, 'call, 'vm>(
-            env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-            args: &[BifVal<'call>],
-            render_gen: u64,
-        ) -> BifRet<'call> {
-            let raw = match raw_args::<1>(args) {
-                Ok(raw) => raw,
-                Err(err) => return BifRet::err(err),
-            };
-            let budget = ProjectionBudget::default();
-            match find(&TurnArgs::from_env(env, &raw), &budget) {
-                Ok(view) => template_header(env, view, &budget, Some(render_gen)),
-                Err(err) => BifRet::err(view_err_to_bif_err(err)),
             }
         }
 
@@ -1077,7 +1096,6 @@ mod leaf {
                     let [mount, event, info, params] = DevLiveViewCallback::ALL.map(meta);
                     DevLiveViewProvider {
                         template: cbif_liveview_template,
-                        template_for_render,
                         render_dynamics: cbif_liveview_render_dynamics,
                         lifecycle: [
                             make_scoped_async_reg::<ScopedCallback<0>>(mount),

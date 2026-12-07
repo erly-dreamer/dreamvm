@@ -75,29 +75,31 @@ defmodule DreamVM.LiveView.Adapter do
   def __mount__(key, params, session, socket) do
     connected = Phoenix.LiveView.connected?(socket)
     connect_params = Phoenix.LiveView.get_connect_params(socket) || %{}
-    {:ready, nil, updates, pushes, navigation} =
-      :dreamvm_liveview.mount(key, params, session, connect_params, connected)
-    socket = update_socket(socket, updates, pushes, navigation)
+    ready = :dreamvm_liveview.mount(key, params, session, connect_params, connected)
+    {nil, socket} = finish(socket, ready)
     {:ok, Phoenix.Component.assign(socket, %{__dreamvm_view__: key, __dreamvm_connected__: connected})}
   end
 
   def render(assigns) do
     key = Map.fetch!(assigns, :__dreamvm_view__)
-    # Phoenix may call the closure after a code reload. `render_gen` keeps it on
-    # the native code these statics came from.
-    {statics, fingerprint, root, render_gen} = :dreamvm_liveview.template_for_render(key)
+    # A code reload can land between a callback and its render. `render_gen`
+    # selects the native code that produced these assigns.
+    render_gen = Map.fetch!(assigns, :__dreamvm_render_gen__)
+    {statics, fingerprint, root} = :dreamvm_liveview.template_paired(key, render_gen)
+    # `{@count}` and `{@total}` in the same markup share a fingerprint, so the
+    # first render after a reload sends every value again.
+    reloaded = is_map_key(assigns[:__changed__] || %{}, :__dreamvm_render_gen__)
     rendered(statics, fingerprint, root, fn track ->
       # One native preparation owns every selected nested subtree and row.
-      :dreamvm_liveview.render_dynamics_paired(key, assigns, track, render_gen)
-      |> Enum.map(&prepare_dynamic/1)
+      :dreamvm_liveview.render_dynamics_paired(key, assigns, track and not reloaded, render_gen)
+      |> Enum.map(&prepare_dynamic(&1, reloaded))
     end)
   end
 
   def handle_event(event, payload, socket) do
     key = Map.fetch!(socket.assigns, :__dreamvm_view__)
-    {:ready, reply, updates, pushes, navigation} =
-      :dreamvm_liveview.handle_event(key, event, payload, socket.assigns)
-    socket = update_socket(socket, updates, pushes, navigation)
+    ready = :dreamvm_liveview.handle_event(key, event, payload, socket.assigns)
+    {reply, socket} = finish(socket, ready)
     case reply do
       nil -> {:noreply, socket}
       pairs when is_list(pairs) -> {:reply, Map.new(pairs), socket}
@@ -106,9 +108,9 @@ defmodule DreamVM.LiveView.Adapter do
 
   def handle_info(message, socket) do
     key = Map.fetch!(socket.assigns, :__dreamvm_view__)
-    {:ready, nil, updates, pushes, navigation} =
-      :dreamvm_liveview.handle_info(key, %{__dreamvm_value__: message}, socket.assigns)
-    {:noreply, update_socket(socket, updates, pushes, navigation)}
+    ready = :dreamvm_liveview.handle_info(key, %{__dreamvm_value__: message}, socket.assigns)
+    {nil, socket} = finish(socket, ready)
+    {:noreply, socket}
   end
 
   def handle_params(params, uri, socket) do
@@ -118,22 +120,29 @@ defmodule DreamVM.LiveView.Adapter do
     route = (parsed.path || "/") <>
       if(parsed.query, do: "?" <> parsed.query, else: "") <>
       if(parsed.fragment, do: "#" <> parsed.fragment, else: "")
-    {:ready, nil, updates, pushes, navigation} =
-      :dreamvm_liveview.handle_params(key, params, route, socket.assigns, connected)
-    {:noreply, update_socket(socket, updates, pushes, navigation)}
+    ready = :dreamvm_liveview.handle_params(key, params, route, socket.assigns, connected)
+    {nil, socket} = finish(socket, ready)
+    {:noreply, socket}
   end
 
-  defp update_socket(socket, updates, pushes, navigation) when is_map(updates) and is_list(pushes) do
-    updates = Map.drop(updates, [:__dreamvm_view__, :__dreamvm_connected__])
+  defp finish(socket, {:ready, reply, updates, pushes, navigation, render_gen})
+       when is_map(updates) and is_list(pushes) do
+    updates = Map.drop(updates, [:__dreamvm_view__, :__dreamvm_connected__, :__dreamvm_render_gen__])
     socket = Phoenix.Component.assign(socket, updates)
+    # An ignored message returns `nil` and leaves the old assigns in place.
+    socket =
+      if render_gen,
+        do: Phoenix.Component.assign(socket, :__dreamvm_render_gen__, render_gen),
+        else: socket
     socket = Enum.reduce(pushes, socket, fn {event, payload}, socket ->
       Phoenix.LiveView.push_event(socket, event, Map.new(payload))
     end)
-    case navigation do
+    socket = case navigation do
       nil -> socket
       {:patch, to, replace} -> Phoenix.LiveView.push_patch(socket, to: to, replace: replace)
       {:navigate, to, replace} -> Phoenix.LiveView.push_navigate(socket, to: to, replace: replace)
     end
+    {reply, socket}
   end
 
   defp rendered(statics, fingerprint, root, dynamic) do
@@ -141,29 +150,29 @@ defmodule DreamVM.LiveView.Adapter do
       root: root, dynamic: dynamic, caller: :not_available}
   end
 
-  defp prepare_dynamic({:rendered, statics, fingerprint, root, dynamics}) do
-    prepared = Enum.map(dynamics, &prepare_dynamic/1)
+  defp prepare_dynamic({:rendered, statics, fingerprint, root, dynamics}, reloaded) do
+    prepared = Enum.map(dynamics, &prepare_dynamic(&1, reloaded))
     rendered(statics, fingerprint, root, fn _track -> prepared end)
   end
-  defp prepare_dynamic({:rows, statics, fingerprint, entries}) do
+  defp prepare_dynamic({:rows, statics, fingerprint, entries}, reloaded) do
     entries = Enum.map(entries, fn {key, snapshot, dynamics} ->
-      prepared = Enum.map(dynamics, &prepare_dynamic/1)
+      prepared = Enum.map(dynamics, &prepare_dynamic(&1, reloaded))
       unchanged = List.duplicate(nil, length(prepared))
       render = fn vars_changed, track ->
-        if !track || Map.has_key?(vars_changed, :row), do: prepared, else: unchanged
+        if reloaded || !track || Map.has_key?(vars_changed, :row), do: prepared, else: unchanged
       end
       {key, %{row: snapshot}, render}
     end)
     %{__struct__: Phoenix.LiveView.Comprehension, static: statics, fingerprint: fingerprint,
       has_key?: true, entries: entries, stream: nil}
   end
-  defp prepare_dynamic({:static_rows, statics, fingerprint, rows}) do
+  defp prepare_dynamic({:static_rows, statics, fingerprint, rows}, reloaded) do
     entries = Enum.map(rows, fn dynamics ->
-      prepared = Enum.map(dynamics, &prepare_dynamic/1)
+      prepared = Enum.map(dynamics, &prepare_dynamic(&1, reloaded))
       {nil, %{}, fn _vars_changed, _track -> prepared end}
     end)
     %{__struct__: Phoenix.LiveView.Comprehension, static: statics, fingerprint: fingerprint,
       has_key?: false, entries: entries, stream: nil}
   end
-  defp prepare_dynamic(value) when is_binary(value) or is_nil(value), do: value
+  defp prepare_dynamic(value, _reloaded) when is_binary(value) or is_nil(value), do: value
 end

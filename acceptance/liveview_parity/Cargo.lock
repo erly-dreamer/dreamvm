@@ -1150,9 +1150,11 @@ version = "0.0.0"
 dependencies = [
  "dreamvm",
  "dreamvm-acceptance",
+ "dreamvm-host-runtime",
  "dreamvm-liveview",
  "dreamvm-test",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

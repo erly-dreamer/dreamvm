@@ -239,10 +239,12 @@ any other shape reports a generic `WrongType`.
   callback's future is dropped once and publishes nothing. Requests a service
   already accepted are not cancelled, and late replies are discarded.
 - **Hot reload:** under `dreamvm dev`, a suspended callback finishes in the
-  code it started in, and a page keeps rendering with the code that produced
-  its template. Each view name belongs to one crate. Loading a crate that
-  reuses another crate's view name, or registers a name twice, fails and
-  leaves the running views unchanged.
+  code it started in, and Phoenix renders its result with that same code, even
+  if the reload renamed an assign. The first render by new code sends every
+  value again. Each view name belongs to one crate. Loading a crate that reuses
+  another crate's view name, or registers a name twice, fails and leaves the
+  running views unchanged. Only VMs with dev reload enabled serve views from
+  hot-reloaded crates.
 - **Single navigation action per `ViewEffects`:** `ViewEffects` carries ordered
   `push_event` calls and at most one navigation (`push_patch` or
   `push_navigate` to an `InternalRoute` with `replace: bool`). Attempting to

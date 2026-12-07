@@ -18,6 +18,9 @@ long-poll, and headless Chromium (Playwright) transports.
   Phoenix channel: PubSub identity, timeouts, caught and uncaught exceptions,
   cancellation, reconnect, and single-scheduler fairness (linked into
   `liveview_wire`).
+- `tests/leaf_contract/`: a hot-reloaded leaf view behind the same Phoenix
+  channel: PubSub, a nested re-entrant BIF, a panic, and the diffs Phoenix sends
+  across reloads (linked into `liveview_wire`). `view.rs` is the leaf's source.
 - `tests/liveview_browser.rs` and `tests/structural_browser.cjs`: real
   LiveSocket browser qualification across WebSocket and long-poll transports via
   Playwright and Chromium.

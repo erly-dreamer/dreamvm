@@ -176,6 +176,26 @@ slow-timeout = { period = "60s", terminate-after = 12 }
 filter = 'test(live_leaf_cdylib_reloads_across_three_generations_with_safe_allocator_and_layout_gating)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# These three also build real leaf cdylibs with an unbounded cargo child, and
+# each has to finish a cold runtime rebuild inside its cap. The re-entrant BIF
+# test builds two generations like the test above builds three. leaf_reload
+# builds a dozen small generations after its cold one (15s warm, 30s more when
+# cold on an idle host).
+[[profile.default.overrides]]
+filter = 'test(live_reentrant_bifs_hot_reload_across_async_fiber_thread_inflight_retire_and_select)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# leaf_reload and leaf_lifecycle share one Cargo target, so the runtime is
+# rebuilt once rather than twice. One runs at a time: waiting on the other's
+# build lock would count against the waiting test's cap.
+[test-groups.liveview-leaf-builds]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'test(leaf_views_reload_independently_and_keep_old_render_closures) | test(leaf_callbacks_await_on_the_phoenix_process)'
+test-group = 'liveview-leaf-builds'
+slow-timeout = { period = "60s", terminate-after = 6 }
+
 # heart_watchdog_matches_otp drives six shutdown shapes on the pinned OTP `erl`
 # and on DREAM's, and two of them can only resolve after heart's own 11-second
 # beat timeout and its kill retries. ~150s in isolation; 60s x 4 leaves room for
