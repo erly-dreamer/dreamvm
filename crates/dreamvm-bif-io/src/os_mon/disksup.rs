@@ -70,8 +70,10 @@ fn is_skipped_fstype(fstype: &str) -> bool {
     )
 }
 
-/// Whether a mount's device names a remote filesystem, as gnulib's
-/// `ME_REMOTE` (which `df -l` uses) decides: an NFS-style `host:path`.
+/// Whether a mount's device names a remote filesystem, as gnulib's `ME_REMOTE`
+/// (which `df -l` uses) decides: a device containing `:`, as in NFS `host:path`.
+/// This is a deliberate match of GNU `df`, so a device whose name merely holds a
+/// colon is also treated as remote and skipped.
 ///
 /// Remote FUSE filesystems such as `rclone` or `gcsfuse` have no distinctive
 /// type, but their device is `remote:path`. A `//host/share` device counts only
@@ -312,8 +314,6 @@ fn enumerate_mounts_with(
     contents: &[u8],
     mut stat: impl FnMut(&Path) -> io::Result<(u64, DiskUsage)>,
 ) -> Vec<DiskUsage> {
-    use std::os::unix::ffi::OsStrExt;
-
     struct Entry {
         mount: Mount,
         dev: u64,
@@ -325,8 +325,7 @@ fn enumerate_mounts_with(
         if cancel.is_cancelled() {
             break;
         }
-        let Ok((dev, usage)) = stat(Path::new(std::ffi::OsStr::from_bytes(&mount.mount_point)))
-        else {
+        let Ok((dev, usage)) = stat(&mount_path(&mount.mount_point)) else {
             continue;
         };
         // A later mount on the same directory hides the earlier one.
@@ -360,6 +359,20 @@ fn enumerate_mounts_with(
         .collect()
 }
 
+/// A mount point's path from the bytes the kernel wrote. Only Unix paths hold
+/// arbitrary bytes.
+fn mount_path(bytes: &[u8]) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
 /// GNU `df`'s choice between two mounts of one device: a real device name
 /// (contains `/`) beats a pseudo name such as `tmpfs`, then the mount nearer
 /// the root (shorter path) wins, and the earlier mount wins a tie.
@@ -375,6 +388,18 @@ fn prefers_new_mount(old: &Mount, new: &Mount) -> bool {
 mod tests {
     use super::*;
     use dreamvm_resources::cancel::CancelOnDrop;
+
+    /// `df -l` (gnulib `ME_REMOTE`) drops every device whose name contains a colon, not
+    /// only `host:path` with a bare host: GNU `df -l` omits a tmpfs mounted from
+    /// `/dev/x:1` as well as one from `host:path`, and a `//host/share` name is
+    /// remote only for the SMB filesystem types.
+    #[test]
+    fn a_device_name_with_a_colon_is_remote_as_df_decides() {
+        assert!(is_remote_device("host:path"));
+        assert!(is_remote_device("/dev/x:1"));
+        assert!(!is_remote_device("/dev/sda1"));
+        assert!(!is_remote_device("//host/share"));
+    }
 
     const MOUNTS_SNAPSHOT: &str = "\
 proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
@@ -538,6 +563,7 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
         assert_eq!(disks.len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_non_utf8_mount_path_reaches_stat_as_its_native_bytes() {
         use std::os::unix::ffi::OsStrExt;

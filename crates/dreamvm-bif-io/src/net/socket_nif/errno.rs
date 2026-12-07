@@ -54,39 +54,133 @@ pub(crate) fn io_reason(e: &io::Error) -> &'static str {
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Defines `$name` as the host's `libc::$flag` where `$hosts` define it and as `0`
+/// everywhere else, as `prim_socket_nif.c`'s `esock_msg_flags` does with `#ifdef`.
+macro_rules! host_msg_flag {
+    ($name:ident, $flag:ident, $hosts:meta) => {
+        #[cfg($hosts)]
+        const $name: i32 = libc::$flag;
+        #[cfg(not($hosts))]
+        const $name: i32 = 0;
+    };
+}
+
+/// Every Unix target `libc` defines the portable `MSG_*` flags for.
+macro_rules! posix_msg_flag {
+    ($name:ident, $flag:ident) => {
+        host_msg_flag!(
+            $name,
+            $flag,
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "illumos",
+                target_os = "solaris"
+            )
+        );
+    };
+}
+
+host_msg_flag!(
+    CMSG_CLOEXEC,
+    MSG_CMSG_CLOEXEC,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos"
+    )
+);
+host_msg_flag!(
+    CONFIRM,
+    MSG_CONFIRM,
+    any(target_os = "linux", target_os = "android")
+);
+posix_msg_flag!(CTRUNC, MSG_CTRUNC);
+posix_msg_flag!(DONTROUTE, MSG_DONTROUTE);
+posix_msg_flag!(EOR, MSG_EOR);
+host_msg_flag!(
+    ERRQUEUE,
+    MSG_ERRQUEUE,
+    any(target_os = "linux", target_os = "android")
+);
+host_msg_flag!(
+    MORE,
+    MSG_MORE,
+    any(target_os = "linux", target_os = "android")
+);
+posix_msg_flag!(NOSIGNAL, MSG_NOSIGNAL);
+posix_msg_flag!(OOB, MSG_OOB);
+posix_msg_flag!(PEEK, MSG_PEEK);
+posix_msg_flag!(TRUNC, MSG_TRUNC);
+
+/// The `send`/`recv` flag names and the host's values for them. A flag the host
+/// does not define is `0`, which is never set in a received mask.
+///
+/// `notification` is `0` everywhere: the flag exists only through the optional
+/// SCTP headers, which DREAM does not link against; it opens SCTP descriptors
+/// through plain `socket(2)` and never asks for association notifications. OTP's
+/// encoder likewise recognizes the name with value zero when its build lacks that
+/// feature.
 pub(crate) const MSG_FLAG_TABLE: &[(&str, i32)] = &[
-    ("cmsg_cloexec", libc::MSG_CMSG_CLOEXEC),
-    ("confirm", libc::MSG_CONFIRM),
-    ("ctrunc", libc::MSG_CTRUNC),
-    ("dontroute", libc::MSG_DONTROUTE),
-    ("eor", libc::MSG_EOR),
-    ("errqueue", libc::MSG_ERRQUEUE),
-    ("more", libc::MSG_MORE),
-    ("nosignal", libc::MSG_NOSIGNAL),
-    ("oob", libc::MSG_OOB),
-    ("peek", libc::MSG_PEEK),
-    ("trunc", libc::MSG_TRUNC),
-    // Linux exposes MSG_NOTIFICATION only through the optional SCTP headers,
-    // which DREAM does not link against; it opens SCTP descriptors through
-    // plain `socket(2)` and never asks for association notifications. OTP's
-    // encoder likewise recognizes the name with value zero when its build
-    // lacks that feature.
+    ("cmsg_cloexec", CMSG_CLOEXEC),
+    ("confirm", CONFIRM),
+    ("ctrunc", CTRUNC),
+    ("dontroute", DONTROUTE),
+    ("eor", EOR),
+    ("errqueue", ERRQUEUE),
+    ("more", MORE),
+    ("nosignal", NOSIGNAL),
+    ("oob", OOB),
+    ("peek", PEEK),
+    ("trunc", TRUNC),
     ("notification", 0),
 ];
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) const MSG_FLAG_TABLE: &[(&str, i32)] = &[
-    ("cmsg_cloexec", 0),
-    ("confirm", 0),
-    ("ctrunc", 0),
-    ("dontroute", 0),
-    ("eor", 0),
-    ("errqueue", 0),
-    ("more", 0),
-    ("nosignal", 0),
-    ("oob", 0),
-    ("peek", 0),
-    ("trunc", 0),
-    ("notification", 0),
-];
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flag(name: &str) -> i32 {
+        MSG_FLAG_TABLE
+            .iter()
+            .find_map(|&(n, v)| (n == name).then_some(v))
+            .unwrap_or_else(|| panic!("{name} is in the table"))
+    }
+
+    /// Every Unix host the table is built for defines these, so none may be `0`: a
+    /// zero would make `peek` and friends silently do nothing.
+    #[cfg(unix)]
+    #[test]
+    fn portable_flags_carry_the_host_values() {
+        assert_eq!(flag("peek"), libc::MSG_PEEK);
+        assert_eq!(flag("oob"), libc::MSG_OOB);
+        assert_eq!(flag("trunc"), libc::MSG_TRUNC);
+        assert_eq!(flag("ctrunc"), libc::MSG_CTRUNC);
+        assert_eq!(flag("dontroute"), libc::MSG_DONTROUTE);
+        assert_eq!(flag("eor"), libc::MSG_EOR);
+        for name in ["peek", "oob", "trunc", "ctrunc", "dontroute", "eor"] {
+            assert_ne!(flag(name), 0, "{name}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn linux_flags_carry_the_host_values() {
+        assert_eq!(flag("cmsg_cloexec"), libc::MSG_CMSG_CLOEXEC);
+        assert_eq!(flag("confirm"), libc::MSG_CONFIRM);
+        assert_eq!(flag("errqueue"), libc::MSG_ERRQUEUE);
+        assert_eq!(flag("more"), libc::MSG_MORE);
+        assert_eq!(flag("nosignal"), libc::MSG_NOSIGNAL);
+        assert_eq!(flag("notification"), 0);
+    }
+}

@@ -643,8 +643,8 @@ mod shapers {
         list_of(s.bytes().map(EtfTerm::SmallInteger).collect())
     }
 
-    fn kb_to_bytes(kb: u64) -> i64 {
-        (kb as i128 * 1024).min(i64::MAX as i128) as i64
+    fn kb_to_bytes(kb: u64) -> u128 {
+        u128::from(kb) * 1024
     }
 
     fn mem_pair(key: &'static str, kb: u128) -> EtfTerm {
@@ -861,14 +861,14 @@ mod shapers {
     /// The `{Total, Allocated}` byte pair from `/proc/meminfo`, matching
     /// `memsup`'s `get_basic_mem`. `None` when memory cannot be read.
     #[must_use]
-    pub fn memory_total_alloc_bytes() -> Option<(i64, i64)> {
+    pub fn memory_total_alloc_bytes() -> Option<(u128, u128)> {
         basic_memory_bytes(&read_meminfo_opt()?)
     }
 
     /// `get_basic_mem` on Linux reads the physical and available page counts
     /// from `sysconf`, which report `MemTotal` and `MemFree`, so allocated
     /// memory includes the page cache. `None` when either field is missing.
-    fn basic_memory_bytes(mi: &proc::MemInfo) -> Option<(i64, i64)> {
+    fn basic_memory_bytes(mi: &proc::MemInfo) -> Option<(u128, u128)> {
         let total_kb = mi.total?;
         let used_kb = total_kb.saturating_sub(mi.free?);
         Some((kb_to_bytes(total_kb), kb_to_bytes(used_kb)))
@@ -887,7 +887,7 @@ mod shapers {
     }
 
     fn memory_data_tuple(
-        sample: Option<(i64, i64)>,
+        sample: Option<(u128, u128)>,
         worst: Option<EtfTerm>,
         worker: EtfTerm,
     ) -> EtfTerm {
@@ -897,7 +897,11 @@ mod shapers {
             (None, Some(_)) => (0, 0, EtfTerm::Tuple(vec![worker, integer_term(0)])),
             (None, None) => (0, 0, atom("undefined")),
         };
-        EtfTerm::Tuple(vec![integer_term(total), integer_term(alloc), worst])
+        EtfTerm::Tuple(vec![
+            u128_integer_term(total),
+            u128_integer_term(alloc),
+            worst,
+        ])
     }
 
     fn read_meminfo_opt() -> Option<proc::MemInfo> {
@@ -1082,6 +1086,23 @@ mod shapers {
             assert_eq!(
                 basic_memory_bytes(&mi),
                 Some((16_384_000 * 1024, (16_384_000 - 2_048_000) * 1024))
+            );
+        }
+
+        /// Basic and extended memory views shape the same observed kilobytes the same
+        /// way: a total past `i64::MAX` bytes is exact in both, not clamped in one.
+        #[test]
+        fn basic_memory_is_exact_past_the_signed_byte_range() {
+            let mi = proc::parse_meminfo(&format!("MemTotal: {} kB\nMemFree: 0 kB\n", u64::MAX));
+            let bytes = u128::from(u64::MAX) * 1024;
+            assert_eq!(basic_memory_bytes(&mi), Some((bytes, bytes)));
+            assert_eq!(
+                memory_data_tuple(basic_memory_bytes(&mi), None, atom("worker")),
+                EtfTerm::Tuple(vec![
+                    u128_integer_term(bytes),
+                    u128_integer_term(bytes),
+                    atom("undefined"),
+                ])
             );
         }
 

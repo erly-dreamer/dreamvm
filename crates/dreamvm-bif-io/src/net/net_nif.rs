@@ -485,6 +485,8 @@ pub(crate) struct SelectedIfaddrEntry {
 
 pub(crate) enum SelectedIfaddr {
     Inet(SockAddrOwned),
+    // Only Linux reports `AF_PACKET` link-layer records.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Packet {
         protocol: u16,
         ifindex: i32,
@@ -531,9 +533,14 @@ unsafe fn selected_copy_if_sockaddr(
             SockAddrOwned::Other => Ok(None),
             address => Ok(Some(SelectedIfaddr::Inet(address))),
         },
+        #[cfg(target_os = "linux")]
         libc::AF_PACKET => {
             // SAFETY: the family tag identifies this live sockaddr_ll node.
             let packet = unsafe { &*(sa as *const libc::sockaddr_ll) };
+            // `libc::sockaddr_ll` exposes `sll_addr` as 8 bytes. glibc's `getifaddrs`
+            // allocates more (24) for longer link-layer addresses such as InfiniBand's,
+            // but reading them takes pointer arithmetic past the struct, so a longer
+            // `sll_halen` is clamped to the 8 bytes the type holds.
             let length = (packet.sll_halen as usize).min(packet.sll_addr.len());
             let addr = selected_copy_ifaddr_bytes(&packet.sll_addr[..length])?;
             Ok(Some(SelectedIfaddr::Packet {
@@ -546,6 +553,18 @@ unsafe fn selected_copy_if_sockaddr(
         }
         _ => Ok(None),
     }
+}
+
+/// The destination or broadcast address of `node`: Linux and Android name the union
+/// `ifa_ifu`, the BSDs `ifa_dstaddr`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn selected_ifaddr_peer(node: &libc::ifaddrs) -> *mut libc::sockaddr {
+    node.ifa_ifu
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn selected_ifaddr_peer(node: &libc::ifaddrs) -> *mut libc::sockaddr {
+    node.ifa_dstaddr
 }
 
 pub(crate) fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
@@ -578,16 +597,15 @@ pub(crate) fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
             Ok(mask) => mask,
             Err(()) => return SelectedIfaddrsHost::SystemLimit,
         };
-        let peer = if !node.ifa_ifu.is_null()
-            && (node.ifa_flags as i32 & libc::IFF_POINTOPOINT) != 0
-        {
-            match unsafe { selected_copy_if_sockaddr(node.ifa_ifu) } {
+        let peer_sa = selected_ifaddr_peer(node);
+        let peer = if !peer_sa.is_null() && (node.ifa_flags as i32 & libc::IFF_POINTOPOINT) != 0 {
+            match unsafe { selected_copy_if_sockaddr(peer_sa) } {
                 Ok(Some(addr)) => Some(("dstaddr", addr)),
                 Ok(None) => None,
                 Err(()) => return SelectedIfaddrsHost::SystemLimit,
             }
-        } else if !node.ifa_ifu.is_null() && (node.ifa_flags as i32 & libc::IFF_BROADCAST) != 0 {
-            match unsafe { selected_copy_if_sockaddr(node.ifa_ifu) } {
+        } else if !peer_sa.is_null() && (node.ifa_flags as i32 & libc::IFF_BROADCAST) != 0 {
+            match unsafe { selected_copy_if_sockaddr(peer_sa) } {
                 Ok(Some(addr)) => Some(("broadaddr", addr)),
                 Ok(None) => None,
                 Err(()) => return SelectedIfaddrsHost::SystemLimit,

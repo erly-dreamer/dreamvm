@@ -73,6 +73,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Bytes of `buf` written to `client` before the socket would block, or `None` on error.
+fn write_until_blocked(client: &mut impl Write, buf: &[u8]) -> Option<usize> {
+    let mut sent = 0;
+    while sent < buf.len() {
+        match client.write(&buf[sent..]) {
+            Ok(0) => return None,
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(sent)
+}
+
 /// One queued frame: the five header bytes then the term, and how much has been sent.
 struct Message {
     bin: Vec<u8>,
@@ -98,6 +113,10 @@ struct Inner {
     queue: Vec<Option<Message>>,
     start: usize,
     stop: usize,
+    /// A frame whose first bytes went straight to the client before the socket
+    /// would block. Its suffix is sent before any queued frame, and no ring
+    /// overflow can replace it: a frame the client has begun to receive is fixed.
+    in_progress: Option<Message>,
     listener: Option<TcpListener>,
     client: Option<TcpStream>,
     closed: bool,
@@ -108,10 +127,15 @@ impl Inner {
         if index == self.capacity { 0 } else { index }
     }
 
+    /// Whether a frame, partly sent or queued, waits for the client.
+    fn has_backlog(&self) -> bool {
+        self.in_progress.is_some() || self.queue[self.start].is_some()
+    }
+
     /// `enque_message` in `trace_ip_drv.c`.
     /// Returns `false` if `data` exceeds the 32-bit frame length limit or
     /// frame buffer allocation fails.
-    fn enqueue(&mut self, data: &[u8], already_written: usize) -> bool {
+    fn enqueue(&mut self, data: &[u8]) -> bool {
         let Some((wire_len, _)) = checked_frame_len(data.len()) else {
             return false;
         };
@@ -119,8 +143,15 @@ impl Inner {
         let cap = self.capacity as isize;
         if diff == -1 || diff == cap - 1 {
             // The count is the frame's 32-bit field; `put_be32(get_be(..) + 1, ..)` in
-            // the C driver wraps it at `2^32` drops, and so does this.
-            if let Some(top) = self.queue[self.stop].as_mut() {
+            // the C driver wraps it at `2^32` drops, and so does this. Only a drop frame
+            // no byte of which has been sent can count: a frame the client has begun to
+            // receive is fixed, so with a one-slot ring, where the newest slot is also
+            // the one being sent, the message is dropped uncounted instead. A frame
+            // begun by a direct write is held apart in `in_progress`, outside the ring.
+            if let Some(top) = self.queue[self.stop].as_mut()
+                && top.bin[0] == OP_DROP
+                && top.written == 0
+            {
                 let count = u32::from_be_bytes([top.bin[1], top.bin[2], top.bin[3], top.bin[4]]);
                 top.bin[1..5].copy_from_slice(&count.wrapping_add(1).to_be_bytes());
             }
@@ -135,12 +166,28 @@ impl Inner {
                 return false;
             };
             message.bin[FRAME_HEADER_LEN..].copy_from_slice(data);
-            message.written = already_written;
             if self.queue[self.stop].is_some() {
                 self.stop = self.wrap(self.stop + 1);
             }
             self.queue[self.stop] = Some(message);
         }
+        true
+    }
+
+    /// Keeps the unsent suffix of a frame `written` bytes of which the client has
+    /// already received. Only the client's own end can end such a frame, so a suffix
+    /// that cannot be kept closes the client rather than leave a torn frame on the
+    /// wire. Returns `false` if the suffix could not be kept.
+    fn keep_suffix(&mut self, data: &[u8], written: usize) -> bool {
+        let frame = checked_frame_len(data.len())
+            .and_then(|(wire_len, _)| Message::try_new(data.len(), OP_BINARY, wire_len));
+        let Some(mut frame) = frame else {
+            self.close_client();
+            return false;
+        };
+        frame.bin[FRAME_HEADER_LEN..].copy_from_slice(data);
+        frame.written = written;
+        self.in_progress = Some(frame);
         true
     }
 
@@ -156,43 +203,57 @@ impl Inner {
             let _ = client.shutdown(Shutdown::Both);
         }
         self.flags |= FLAG_LISTEN_PORT;
+        // The next client starts at a frame boundary.
+        self.in_progress = None;
         if self.flags & FLAG_FILL_ALWAYS == 0 {
             self.clean_queue();
+        } else if let Some(head) = self.queue[self.start].as_mut() {
+            head.written = 0;
         }
     }
 
     /// `write_until_done`: bytes sent before the socket would block, or `None` on error.
     fn write_until_done(&mut self, buf: &[u8]) -> Option<usize> {
-        let client = self.client.as_mut()?;
-        let mut sent = 0;
-        while sent < buf.len() {
-            match client.write(&buf[sent..]) {
-                Ok(0) => return None,
-                Ok(n) => sent += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            }
-        }
-        Some(sent)
+        write_until_blocked(self.client.as_mut()?, buf)
     }
 
     /// `trace_ip_ready_output`: send queued frames until the socket would block.
     fn flush(&mut self) {
-        loop {
-            let Some(message) = self.queue[self.start].as_ref() else {
-                return;
+        if let Some(mut frame) = self.in_progress.take() {
+            let sent = match self.client.as_mut() {
+                Some(client) => write_until_blocked(client, &frame.bin[frame.written..]),
+                None => None,
             };
-            let pending = message.bin[message.written..].to_vec();
-            let Some(sent) = self.write_until_done(&pending) else {
+            let Some(sent) = sent else {
                 self.close_client();
                 return;
             };
-            if sent < pending.len() {
-                if let Some(message) = self.queue[self.start].as_mut() {
-                    message.written += sent;
-                }
+            frame.written += sent;
+            if frame.written < frame.bin.len() {
+                self.in_progress = Some(frame);
                 return;
+            }
+        }
+        loop {
+            // The suffix is written straight from the queued frame, whose cursor
+            // moves by what the socket took.
+            let sent = match (self.queue[self.start].as_mut(), self.client.as_mut()) {
+                (None, _) => return,
+                (Some(message), Some(client)) => {
+                    write_until_blocked(client, &message.bin[message.written..]).map(|sent| {
+                        message.written += sent;
+                        message.written == message.bin.len()
+                    })
+                }
+                (Some(_), None) => None,
+            };
+            match sent {
+                None => {
+                    self.close_client();
+                    return;
+                }
+                Some(false) => return,
+                Some(true) => {}
             }
             self.queue[self.start] = None;
             if self.start == self.stop {
@@ -231,22 +292,22 @@ impl Inner {
         };
         if self.flags & FLAG_LISTEN_PORT != 0 {
             if self.flags & FLAG_FILL_ALWAYS != 0 {
-                return self.enqueue(data, 0);
+                return self.enqueue(data);
             }
             return true;
         }
-        if self.queue[self.start].is_some() {
+        if self.has_backlog() {
             self.flush();
         }
-        if self.queue[self.start].is_none() {
+        if !self.has_backlog() {
             if let Some(written) = self.try_write(data)
                 && written < total_len
             {
-                return self.enqueue(data, written);
+                return self.keep_suffix(data, written);
             }
             return true;
         }
-        self.enqueue(data, 0)
+        self.enqueue(data)
     }
 }
 
@@ -332,6 +393,7 @@ impl TraceIpDriver {
                 queue,
                 start: 0,
                 stop: 0,
+                in_progress: None,
                 listener: Some(listener),
                 client: None,
                 closed: false,
@@ -371,6 +433,7 @@ impl TraceIpDriver {
                 let _ = client.shutdown(Shutdown::Both);
             }
             inner.clean_queue();
+            inner.in_progress = None;
         }
         self.shared.stopped.store(true, Ordering::Release);
         self.shared.stop_cv.notify_all();
@@ -412,13 +475,13 @@ fn serve(shared: &Shared) {
             } else if stream.set_nonblocking(true).is_ok() {
                 inner.client = Some(stream);
                 inner.flags &= !FLAG_LISTEN_PORT;
-                if inner.queue[inner.start].is_some() {
+                if inner.has_backlog() {
                     inner.flush();
                 }
             }
         }
         if inner.client.is_some() {
-            if inner.queue[inner.start].is_some() {
+            if inner.has_backlog() {
                 inner.flush();
             }
             let closed = match inner.client.as_mut().map(|c| c.read(&mut scratch)) {
@@ -582,6 +645,7 @@ mod tests {
             queue: (0..4).map(|_| None).collect(),
             start: 0,
             stop: 0,
+            in_progress: None,
             listener: None,
             client: None,
             closed: false,
@@ -643,5 +707,178 @@ mod tests {
         assert_eq!(second.listen_port(), port);
         second.close();
         drop(first);
+    }
+
+    fn ring(capacity: usize) -> Inner {
+        Inner {
+            flags: 0,
+            capacity,
+            queue: (0..capacity).map(|_| None).collect(),
+            start: 0,
+            stop: 0,
+            in_progress: None,
+            listener: None,
+            client: None,
+            closed: false,
+        }
+    }
+
+    /// With a one-slot ring the newest slot is also the one being sent: a frame the
+    /// client has begun to receive keeps its bytes, and the new message is dropped.
+    #[test]
+    fn a_started_frame_is_not_rewritten_by_a_later_drop() {
+        let mut inner = ring(1);
+        let frame = vec![OP_BINARY, 0, 0, 0, 3, 1, 2, 3];
+        inner.queue[0] = Some(Message {
+            bin: frame.clone(),
+            written: 2,
+        });
+        assert!(inner.enqueue(&[9]));
+        let kept = inner.queue[0].as_ref().expect("frame stays queued");
+        assert_eq!((kept.bin.clone(), kept.written), (frame, 2));
+    }
+
+    /// Splits a trace stream into `(op, number)` frames, or `None` if it is torn.
+    fn parse_frames(mut bytes: &[u8]) -> Option<Vec<(u8, u32, Vec<u8>)>> {
+        let mut frames = Vec::new();
+        while !bytes.is_empty() {
+            let header = bytes.get(..FRAME_HEADER_LEN)?;
+            let number = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+            bytes = &bytes[FRAME_HEADER_LEN..];
+            match header[0] {
+                OP_BINARY => {
+                    let body = bytes.get(..number as usize)?;
+                    frames.push((OP_BINARY, number, body.to_vec()));
+                    bytes = &bytes[number as usize..];
+                }
+                OP_DROP => frames.push((OP_DROP, number, Vec::new())),
+                _ => return None,
+            }
+        }
+        Some(frames)
+    }
+
+    /// A direct write the socket takes only in part leaves its suffix to send, whatever
+    /// the ring size: it is never replaced by a drop frame or discarded, so the client
+    /// receives the whole first frame and a well-formed stream after it.
+    #[test]
+    fn a_partial_direct_write_keeps_its_suffix_in_small_rings() {
+        for capacity in [2, 3] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (client, _) = listener.accept().unwrap();
+            client.set_nonblocking(true).unwrap();
+            peer.set_nonblocking(true).unwrap();
+
+            let body: Vec<u8> = (0..16 * 1024 * 1024)
+                .map(|n: usize| (n % 251) as u8)
+                .collect();
+            let mut inner = ring(capacity);
+            inner.client = Some(client);
+            assert!(inner.output(&body));
+            let frame = inner.in_progress.as_ref().expect("a started frame is kept");
+            assert!(frame.written > 0 && frame.written < frame.bin.len());
+            assert!(inner.queue[inner.start].is_none(), "capacity {capacity}");
+            // Later messages queue, or collapse into a drop frame, behind it.
+            for n in 0..4u8 {
+                assert!(inner.output(&[n]));
+            }
+            assert!(inner.in_progress.is_some());
+
+            let mut received = Vec::new();
+            let mut chunk = vec![0u8; 1 << 16];
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while inner.has_backlog() {
+                assert!(std::time::Instant::now() < deadline, "backlog never sent");
+                inner.flush();
+                loop {
+                    match peer.read(&mut chunk) {
+                        Ok(0) => panic!("peer closed early"),
+                        Ok(n) => received.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+            // Close the sender, then read the peer to EOF so no byte still in flight is missed.
+            inner.client = None;
+            loop {
+                assert!(std::time::Instant::now() < deadline, "peer never saw EOF");
+                match peer.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            let frames = parse_frames(&received).expect("no torn frame on the wire");
+            assert_eq!(frames[0].0, OP_BINARY, "capacity {capacity}");
+            assert!(
+                frames[0].2 == body,
+                "capacity {capacity}: first frame whole"
+            );
+            if capacity == 3 {
+                // In a one-slot ring a message queues behind an empty head and is never sent, as
+                // in `trace_ip_drv`.
+                assert!(frames.len() > 1, "later messages follow the first frame");
+            }
+        }
+    }
+
+    /// An unstarted drop frame still counts further drops in place.
+    #[test]
+    fn an_unstarted_drop_frame_keeps_counting() {
+        let mut inner = ring(3);
+        inner.flags = FLAG_FILL_ALWAYS | FLAG_LISTEN_PORT;
+        for n in 0..6u8 {
+            inner.output(&[n]);
+        }
+        let marker = inner.queue[inner.stop].as_ref().expect("marker");
+        assert_eq!(marker.bin, vec![OP_DROP, 0, 0, 0, 4]);
+    }
+
+    /// A frame the socket takes in several turns arrives whole and in order: each
+    /// flush continues from the cursor the previous one left.
+    #[test]
+    fn flush_resumes_a_partial_frame_from_its_cursor() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (client, _) = listener.accept().unwrap();
+        client.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+
+        let body: Vec<u8> = (0..16 * 1024 * 1024)
+            .map(|n: usize| (n % 251) as u8)
+            .collect();
+        let mut inner = ring(4);
+        inner.client = Some(client);
+        assert!(inner.enqueue(&body));
+        let mut expected = vec![OP_BINARY];
+        expected.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&body);
+
+        let mut received = Vec::new();
+        let mut chunk = vec![0u8; 1 << 16];
+        let mut partial_seen = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while received.len() < expected.len() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "frame never completed"
+            );
+            inner.flush();
+            partial_seen |= inner.queue[0].as_ref().is_some_and(|m| m.written > 0);
+            match peer.read(&mut chunk) {
+                Ok(0) => panic!("peer closed early"),
+                Ok(n) => received.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(partial_seen, "the socket buffer forced a partial write");
+        assert!(received == expected, "bytes differ");
+        assert!(inner.queue[0].is_none());
     }
 }

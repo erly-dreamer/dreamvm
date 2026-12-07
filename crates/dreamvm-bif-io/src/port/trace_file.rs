@@ -105,8 +105,9 @@ struct Wrap {
     /// Moves left before old files are deleted.
     cnt: u32,
     time: u32,
-    /// Bytes written to the current file.
-    len: u32,
+    /// Bytes written to the current file. Wider than the frame header's 32 bits so a
+    /// long run of frames cannot wrap it back under `size`.
+    len: u64,
 }
 
 struct Inner {
@@ -156,13 +157,18 @@ impl Inner {
     /// `trace_file_output`: one frame, then a move to the next file once a
     /// size-limited log reaches its size.
     fn output(&mut self, term: &[u8]) -> io::Result<()> {
+        // The frame's size field is 32 bits: a longer term is refused, not truncated.
+        let size =
+            u32::try_from(term.len()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
         let mut header = [0u8; 5];
-        header[1..].copy_from_slice(&(term.len() as u32).to_be_bytes());
+        header[1..].copy_from_slice(&size.to_be_bytes());
         self.write(&header)?;
         self.write(term)?;
         if let Some(wrap) = self.wrap.as_mut() {
-            wrap.len = wrap.len.wrapping_add((header.len() + term.len()) as u32);
-            if wrap.time == 0 && wrap.len >= wrap.size {
+            wrap.len = wrap
+                .len
+                .saturating_add(header.len() as u64 + term.len() as u64);
+            if wrap.time == 0 && wrap.len >= u64::from(wrap.size) {
                 self.next_file()?;
             }
         }
@@ -282,11 +288,37 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// `trace_file_stop`: writes out the buffer, closes the file and wakes the timer.
+    fn shut_down(&self) {
+        let mut inner = lock(&self.inner);
+        if !inner.closed {
+            let _ = inner.write_out();
+        }
+        inner.closed = true;
+        inner.file = None;
+        self.stop.notify_all();
+    }
+}
+
+/// Shuts the port's state down when the last clone of its driver goes away, so a
+/// driver dropped without a `close` (a port the table refused to open) does not
+/// leave its timer thread and file behind.
+struct CloseOnLastDrop(Arc<Shared>);
+
+impl Drop for CloseOnLastDrop {
+    fn drop(&mut self) {
+        self.0.shut_down();
+    }
+}
+
 /// The `trace_file_drv` port driver. A clone shares the port's state, so the
 /// host can [`attach`](Self::attach) the port after boxing the driver.
 #[derive(Clone)]
 pub struct TraceFileDriver {
     shared: Arc<Shared>,
+    /// Shared by every clone; its drop is the last clone's drop.
+    _owner: Arc<CloseOnLastDrop>,
 }
 
 /// Scans `"trace_file_drv %n w %u %u %u %u %n"` as `sscanf` does, returning
@@ -408,14 +440,18 @@ impl TraceFileDriver {
             atoms,
             failer: OnceLock::new(),
         });
+        let owner = Arc::new(CloseOnLastDrop(Arc::clone(&shared)));
         if time > 0 {
-            let timer = Arc::downgrade(&shared);
+            let timer = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("dream-trace-file".to_owned())
                 .spawn(move || run_timer(&timer, Duration::from_millis(u64::from(time))))
                 .map_err(TraceFileStartError::Io)?;
         }
-        Ok(Self { shared })
+        Ok(Self {
+            shared,
+            _owner: owner,
+        })
     }
 
     /// Lets the driver end `port` itself when a timed move to the next file
@@ -431,12 +467,9 @@ impl TraceFileDriver {
 }
 
 /// `driver_set_timer` and `trace_file_timeout`: moves to the next file every
-/// `period` until the port closes.
-fn run_timer(shared: &Weak<Shared>, period: Duration) {
+/// `period` until the port closes, which the driver's last owner also does.
+fn run_timer(shared: &Arc<Shared>, period: Duration) {
     loop {
-        let Some(shared) = shared.upgrade() else {
-            return;
-        };
         let inner = lock(&shared.inner);
         let (mut inner, _) = shared
             .stop
@@ -500,13 +533,7 @@ impl PortDriver for TraceFileDriver {
 
     /// `trace_file_stop`: writes out the buffer and closes the file.
     fn close(&self) {
-        let mut inner = lock(&self.shared.inner);
-        if !inner.closed {
-            let _ = inner.write_out();
-        }
-        inner.closed = true;
-        inner.file = None;
-        self.shared.stop.notify_all();
+        self.shared.shut_down();
     }
 }
 
@@ -652,5 +679,61 @@ mod tests {
             SyncWriteOutcome::Closed(r) if r == expected_reason
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The size of the current file counts past 32 bits instead of wrapping back under
+    /// the log's size, so a log whose size is near the 32-bit limit still rotates.
+    #[test]
+    fn wrap_length_does_not_wrap_back_under_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = format!("{}/t.log", dir.path().display());
+        let tail = base.len() - ".log".len();
+        let command = format!("trace_file_drv w {} 2 0 {tail} n {base}", u32::MAX);
+        let driver =
+            TraceFileDriver::start(command.as_bytes(), Arc::new(AtomTable::with_bootstrap()))
+                .unwrap();
+        lock(&driver.shared.inner).wrap.as_mut().unwrap().len = u64::from(u32::MAX) - 3;
+
+        // A 20-byte frame crosses 2^32; a wrapped count would be 17, short of the size.
+        assert!(matches!(
+            driver.try_write_now(&[7; 15]),
+            SyncWriteOutcome::Completed
+        ));
+        assert!(
+            dir.path().join("t1.log").exists(),
+            "the log moved to its next file"
+        );
+        driver.close();
+    }
+
+    /// A log whose last driver clone is dropped without a `close` (a port the table
+    /// refused) shuts itself down, so its timer thread ends and its state is freed.
+    #[test]
+    fn dropping_the_last_clone_stops_the_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = format!("{}/t.log", dir.path().display());
+        let tail = base.len() - ".log".len();
+        let command = format!("trace_file_drv w 1000000 2 20 {tail} n {base}");
+        let driver =
+            TraceFileDriver::start(command.as_bytes(), Arc::new(AtomTable::with_bootstrap()))
+                .unwrap();
+        let state = Arc::downgrade(&driver.shared);
+        let clone = driver.clone();
+        drop(driver);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !lock(&clone.shared.inner).closed,
+            "a clone keeps the log open"
+        );
+
+        drop(clone);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while state.upgrade().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the timer still holds the log"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

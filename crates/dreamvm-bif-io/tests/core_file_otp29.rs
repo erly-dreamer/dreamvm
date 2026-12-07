@@ -1262,6 +1262,63 @@ fn cached_regular_file_open_read_file_and_close_run_inline_with_zero_dirty_threa
     });
 }
 
+/// A framed read whose header declares a payload past the 256 MiB read extent answers
+/// `{error, enomem}` through the registered BIF, before any payload buffer is sized.
+#[test]
+fn ipread_s32bu_p32bu_nif_refuses_an_oversized_declared_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge_header.bin");
+    let declared = (256u32 * 1024 * 1024) + 1;
+    let mut header = declared.to_be_bytes().to_vec();
+    header.extend_from_slice(&8u32.to_be_bytes());
+    std::fs::write(&path, header).unwrap();
+
+    let reg = Arc::new(CoreFileRegistry::new());
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(8192, 512);
+    let pid_owner = RawWord::local_pid(0, 1, 7);
+    let mut native_path = path.as_os_str().as_bytes().to_vec();
+    native_path.push(0);
+
+    with_core_file_registry(Arc::clone(&reg), || {
+        let open_res = call_file_ret(
+            &mut owner,
+            &atoms,
+            &ets,
+            pid_owner,
+            ("prim_file", "open_nif", 2),
+            |ctx| {
+                let name = alloc_binary_raw(&mut ctx.heap, &native_path);
+                let modes = alloc_atom_list(ctx, &atoms, &["read", "binary"]);
+                vec![name, modes]
+            },
+        )
+        .into_result()
+        .unwrap()
+        .raw();
+        let fd = owner.young[open_res.ptr_index() + 2];
+
+        let res = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "ipread_s32bu_p32bu_nif",
+            3,
+            |_| vec![fd, RawWord::small(0), RawWord::small(i64::from(i32::MAX))],
+        );
+        assert_eq!(
+            owner.young[res.ptr_index() + 1],
+            RawWord::atom(atoms.intern("error"))
+        );
+        assert_eq!(
+            owner.young[res.ptr_index() + 2],
+            RawWord::atom(atoms.intern("enomem"))
+        );
+    });
+}
+
 #[test]
 fn fast_probe_can_park_false_without_dirty_waker_declines_cleanly_instead_of_panicking() {
     use dreamvm_core_heap::cold_resources::SharedColdResourceTable;

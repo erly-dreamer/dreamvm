@@ -519,12 +519,19 @@ pub fn read_link(path: &Path) -> Result<Vec<u8>, PosixError> {
 /// `NULL` from `readdir` as the end of the directory and answers the names
 /// collected so far as a success, whether that `NULL` is the end or an error;
 /// DREAM reports the error instead of a silently truncated listing.
-pub fn list_dir(path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
+///
+/// Reading stops once `max_entries + 1` names are collected, which is enough for the
+/// caller to see the listing exceeds its limit without the host directory being
+/// read to its end.
+pub fn list_dir(path: &Path, max_entries: usize) -> Result<Vec<Vec<u8>>, PosixError> {
     let rd = std::fs::read_dir(path).map_err(|e| io_error_to_posix(&e))?;
     let mut names = Vec::new();
     for entry in rd {
         let entry = entry.map_err(|e| io_error_to_posix(&e))?;
         names.push(os_str_to_bytes(&entry.file_name()));
+        if names.len() > max_entries {
+            break;
+        }
     }
     Ok(names)
 }
@@ -1224,6 +1231,19 @@ mod tests {
     /// layer's job, not this function's. This pins that contract -- the
     /// per-request `+fnu` behaviour is end-to-end-tested in
     /// `tests/host_tests.rs`.
+    /// A listing stops one name past its limit instead of reading the directory to the
+    /// end; the caller refuses a result longer than the limit it asked for.
+    #[test]
+    fn list_dir_stops_one_entry_past_its_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for n in 0..5 {
+            std::fs::write(dir.path().join(format!("f{n}")), b"x").expect("write");
+        }
+        assert_eq!(list_dir(dir.path(), 5).expect("at the limit").len(), 5);
+        assert_eq!(list_dir(dir.path(), 2).expect("past the limit").len(), 3);
+        assert_eq!(list_dir(dir.path(), 0).expect("empty limit").len(), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn list_dir_returns_raw_bytes_for_decodable_and_undecodable_names() {
@@ -1236,7 +1256,7 @@ mod tests {
         let bad = OsStr::from_bytes(&[0xFF, 0xFE]);
         std::fs::File::create(dir.path().join(bad)).expect("create undecodable");
 
-        let mut names = list_dir(dir.path()).expect("list_dir");
+        let mut names = list_dir(dir.path(), usize::MAX).expect("list_dir");
         names.sort();
 
         // Both entries are present and carried as their exact raw bytes -- no

@@ -614,6 +614,15 @@ impl CorePortFramer {
         Ok(())
     }
 
+    /// End of input: an incomplete `{packet, N}` frame is never delivered, so its
+    /// storage is released now, before the reader waits for the child's exit.
+    /// A partial line stays for [`Self::flush_eof`], which delivers it.
+    fn drop_incomplete_packet(&mut self) {
+        if matches!(self.mode, CorePortFraming::Packet(_)) {
+            self.pending = Vec::new();
+        }
+    }
+
     fn flush_eof(&mut self) -> Vec<FramedInboundItem> {
         let mut out = Vec::new();
         if let CorePortFraming::Line(max_len) = self.mode {
@@ -953,8 +962,8 @@ fn run_async_fd_writer(
                                 (drain.table.upgrade(), drain.host.upgrade())
                         {
                             table.finish_close(drain.port, host.as_ref());
-                            if let Some(metas) = drain.metas.upgrade() {
-                                retire_meta_in(&table, &metas, drain.port);
+                            if let Some(stores) = drain.stores.upgrade() {
+                                stores.retire(&table, drain.port);
                             }
                         }
                         return;
@@ -981,8 +990,8 @@ fn run_async_fd_writer(
                         let reason = DetachedTerm::immediate(RawWord::atom(reason_atom));
                         let _ = table.close_port_now(drain.port, &reason, host.as_ref());
                     }
-                    if let Some(metas) = drain.metas.upgrade() {
-                        retire_meta_in(&table, &metas, drain.port);
+                    if let Some(stores) = drain.stores.upgrade() {
+                        stores.retire(&table, drain.port);
                     }
                 }
                 return;
@@ -1030,7 +1039,7 @@ struct WriteDrain {
     port: RawWord,
     table: Weak<PortTable>,
     host: Weak<DirectoryIoTrapHost>,
-    metas: Weak<Mutex<HashMap<u64, PortRuntimeMeta>>>,
+    stores: Weak<PortStores>,
     atom_table: Arc<AtomTable>,
     closed_atom: u32,
 }
@@ -1226,9 +1235,9 @@ impl PortDriver for OsSpawnPortDriver {
         self.signal_reader_cancel();
         if first_close
             && let Some(drain) = self.drain.get()
-            && let (Some(table), Some(metas)) = (drain.table.upgrade(), drain.metas.upgrade())
+            && let (Some(table), Some(stores)) = (drain.table.upgrade(), drain.stores.upgrade())
         {
-            retire_meta_in(&table, &metas, drain.port);
+            stores.retire(&table, drain.port);
         }
     }
 }
@@ -1324,17 +1333,10 @@ pub struct CorePortHost {
     pub atoms: CorePortAtoms,
     /// Configured inbound/outbound buffer cap (`max_buffer_bytes`).
     max_buffer_bytes: usize,
-    /// Per-live-port framing & delivery metadata keyed by `port_word.0`.
-    metas: Arc<Mutex<HashMap<u64, PortRuntimeMeta>>>,
+    /// Per-port metadata, data cells and RAM-file index, retired together.
+    stores: Arc<PortStores>,
     /// Lock-free per-slot `{packet, N}` width mirrored from `metas` for `port_command`.
     slot_packets: SlotPacketTable,
-    /// The term each live port holds for `erlang:port_set_data/2`, keyed by
-    /// `port_word.0`. A closed port's entry is unreachable (its generation is
-    /// retired) and is dropped by the next `set_port_data`.
-    data: Mutex<HashMap<u64, DetachedTerm>>,
-    /// Live `ram_file_drv` ports keyed by `port_word.0`. The driver owns the state; a dead
-    /// port's weak entry is pruned on the next lookup.
-    ram_files: Mutex<HashMap<u64, Weak<Mutex<RamFilePort>>>>,
     /// Count of live `ram_file_drv` drivers; skips `ram_files` lock in `port_command` when `0`.
     ram_file_count: Arc<AtomicUsize>,
     /// The VM's environment table, which every spawned child starts from.
@@ -1403,11 +1405,11 @@ impl CorePortHost {
             code,
             custody,
         ));
-        let metas: Arc<Mutex<HashMap<u64, PortRuntimeMeta>>> = Arc::new(Mutex::new(HashMap::new()));
-        let metas_on_close = Arc::downgrade(&metas);
+        let stores = Arc::new(PortStores::default());
+        let stores_on_close = Arc::downgrade(&stores);
         inet.set_on_close(move |port| {
-            if let Some(metas) = metas_on_close.upgrade() {
-                lock_poisoned(&metas).remove(&port.0);
+            if let Some(stores) = stores_on_close.upgrade() {
+                stores.forget(port);
             }
         });
         Self {
@@ -1415,10 +1417,8 @@ impl CorePortHost {
             trap_host,
             atoms: port_atoms,
             max_buffer_bytes: max_buffer_bytes.max(1),
-            metas,
+            stores,
             slot_packets: SlotPacketTable::new(),
-            data: Mutex::new(HashMap::new()),
-            ram_files: Mutex::new(HashMap::new()),
             ram_file_count: Arc::new(AtomicUsize::new(0)),
             environment: Arc::new(EnvStore::from_host()),
             inet,
@@ -1464,12 +1464,18 @@ impl CorePortHost {
         self.table.max_ports()
     }
 
-    /// Number of currently open ports tracked in `metas` (used by `SNAP-1` pre-I/O readiness check).
+    /// Number of ports that can still hold external I/O (used by `SNAP-1` pre-I/O
+    /// readiness check).
+    ///
+    /// Counts the port table's live and flushing ports rather than the host's
+    /// metadata, which a port opened without it (an `accept`ed `tcp_inet`
+    /// connection) never has. A flushing port's driver is still draining output.
     #[must_use]
     pub fn active_external_port_count(&self) -> usize {
-        lock_poisoned(&self.metas)
-            .keys()
-            .filter(|&&raw_port| self.table.lookup_probe(RawWord(raw_port)).is_alive())
+        self.table
+            .live_ports()
+            .into_iter()
+            .filter(|&port| self.table.port_info(port).is_some())
             .count()
     }
 
@@ -1712,7 +1718,10 @@ impl CorePortHost {
                     self.trap_host.as_ref(),
                 )?;
                 self.record_meta(port, command, None, &opts);
-                lock_poisoned(&self.ram_files).insert(port.0, Arc::downgrade(&state));
+                lock_poisoned(&self.stores.ram_files).insert(port.0, Arc::downgrade(&state));
+                // A port that closed before the entry existed retired nothing: look
+                // again with the entry in place.
+                self.stores.retire(&self.table, port);
                 Ok(port)
             }
             CorePortOpenName::Inet(proto, command) => {
@@ -1830,7 +1839,7 @@ impl CorePortHost {
             _ => 0,
         };
         self.slot_packets.set(port, packet_width);
-        let mut g = lock_poisoned(&self.metas);
+        let mut g = lock_poisoned(&self.stores.metas);
         g.insert(
             port.0,
             PortRuntimeMeta {
@@ -1847,7 +1856,7 @@ impl CorePortHost {
     }
 
     fn mark_meta_published(&self, port: RawWord) {
-        let mut g = lock_poisoned(&self.metas);
+        let mut g = lock_poisoned(&self.stores.metas);
         if self.table.port_info(port).is_some() {
             if let Some(meta) = g.get_mut(&port.0) {
                 meta.published = true;
@@ -1858,13 +1867,16 @@ impl CorePortHost {
     }
 
     fn retire_meta(&self, port: RawWord) {
-        retire_meta_in(&self.table, &self.metas, port);
+        self.stores.retire(&self.table, port);
     }
 
-    /// Drops the published metadata of every port that is no longer live.
+    /// Drops the published metadata, data cell and RAM-file index entry of every port that
+    /// is no longer live.
     fn prune_closed_metas(&self) {
-        lock_poisoned(&self.metas)
-            .retain(|&raw, meta| !meta.published || self.table.port_info(RawWord(raw)).is_some());
+        let live = |raw: &u64| self.table.port_info(RawWord(*raw)).is_some();
+        lock_poisoned(&self.stores.metas).retain(|raw, meta| !meta.published || live(raw));
+        lock_poisoned(&self.stores.data).retain(|raw, _| live(raw));
+        lock_poisoned(&self.stores.ram_files).retain(|raw, _| live(raw));
     }
 
     /// `open_port({fd, In, Out}, Opts)`: a port over the VM's own descriptors, as
@@ -1971,7 +1983,7 @@ impl CorePortHost {
             port,
             table: Arc::downgrade(&self.table),
             host: Arc::downgrade(&self.trap_host),
-            metas: Arc::downgrade(&self.metas),
+            stores: Arc::downgrade(&self.stores),
             atom_table: Arc::clone(&self.atom_table),
             closed_atom: self.atoms.closed,
         });
@@ -2005,7 +2017,7 @@ impl CorePortHost {
         let start_tx = if let Some(reader) = reader {
             let table = Arc::clone(&self.table);
             let trap_host = Arc::clone(&self.trap_host);
-            let metas = Arc::clone(&self.metas);
+            let stores = Arc::clone(&self.stores);
             let atoms = self.atoms;
             let max_pkt_bytes = self.max_buffer_bytes;
             let meta = PortRuntimeMeta {
@@ -2037,7 +2049,7 @@ impl CorePortHost {
                         drv_for_reader,
                         table,
                         trap_host,
-                        metas,
+                        stores,
                         atoms,
                         meta,
                         max_pkt_bytes,
@@ -2067,7 +2079,7 @@ impl CorePortHost {
                 Ok(port)
             }
             Err(err) => {
-                lock_poisoned(&self.metas).remove(&port.0);
+                lock_poisoned(&self.stores.metas).remove(&port.0);
                 drv_handle.close();
                 drop(start_tx);
                 Err(err.into())
@@ -2270,14 +2282,14 @@ impl CorePortHost {
             port,
             table: Arc::downgrade(&self.table),
             host: Arc::downgrade(&self.trap_host),
-            metas: Arc::downgrade(&self.metas),
+            stores: Arc::downgrade(&self.stores),
             atom_table: Arc::clone(&self.atom_table),
             closed_atom: self.atoms.closed,
         });
 
         let table = Arc::clone(&self.table);
         let trap_host = Arc::clone(&self.trap_host);
-        let metas = Arc::clone(&self.metas);
+        let stores = Arc::clone(&self.stores);
         let atoms = self.atoms;
         let max_pkt_bytes = self.max_buffer_bytes;
         let meta = PortRuntimeMeta {
@@ -2312,7 +2324,7 @@ impl CorePortHost {
                     drv_for_reader,
                     table,
                     trap_host,
-                    metas,
+                    stores,
                     atoms,
                     meta,
                     max_pkt_bytes,
@@ -2338,7 +2350,7 @@ impl CorePortHost {
                 Ok(port)
             }
             Err(err) => {
-                lock_poisoned(&self.metas).remove(&port.0);
+                lock_poisoned(&self.stores.metas).remove(&port.0);
                 let _ = child.kill();
                 let _ = child.wait();
                 drv_handle.close();
@@ -2363,7 +2375,10 @@ impl CorePortHost {
         traces: &mut dyn PortTraceSink,
     ) -> Result<PortCmdResult, CorePortErr> {
         let packet = self.slot_packets.get_in_slab(port).unwrap_or_else(|| {
-            match lock_poisoned(&self.metas).get(&port.0).map(|m| m.framing) {
+            match lock_poisoned(&self.stores.metas)
+                .get(&port.0)
+                .map(|m| m.framing)
+            {
                 Some(CorePortFraming::Packet(width)) => width,
                 _ => 0,
             }
@@ -2384,7 +2399,7 @@ impl CorePortHost {
             return;
         }
         let state = {
-            let mut files = lock_poisoned(&self.ram_files);
+            let mut files = lock_poisoned(&self.stores.ram_files);
             match files.get(&port.0).map(Weak::upgrade) {
                 Some(Some(state)) => state,
                 Some(None) => {
@@ -2569,7 +2584,8 @@ impl CorePortHost {
     /// The `{parallelism, Bool}` the port was opened with.
     #[must_use]
     pub fn port_parallelism(&self, port: RawWord) -> bool {
-        self.metas
+        self.stores
+            .metas
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&port.0)
@@ -2581,7 +2597,7 @@ impl CorePortHost {
     pub fn port_name_and_os_pid(&self, port: RawWord) -> Option<(Vec<u8>, Option<u32>)> {
         // A closing port still answers `port_info` while it flushes.
         self.table.port_info(port)?;
-        if let Some(m) = lock_poisoned(&self.metas).get(&port.0) {
+        if let Some(m) = lock_poisoned(&self.stores.metas).get(&port.0) {
             return Some((m.name_label.clone(), m.os_pid));
         }
         let drv_name = self.table.port_driver_name(port).unwrap_or("port");
@@ -2595,32 +2611,47 @@ impl CorePortHost {
 
     /// Stores `data` as `port`'s data cell (`erlang:port_set_data/2`).
     ///
-    /// Returns `false`, leaving the cell alone, when `port` is not a live port.
+    /// Returns `false`, leaving the cell alone, when `port` is not a live port. A
+    /// port that is flushing its close is not live, as in OTP (`ERTS_PORT_SFLGS_INVALID_LOOKUP`).
     pub fn set_port_data(&self, port: RawWord, data: DetachedTerm) -> bool {
-        if self.table.port_info(port).is_none() {
+        let mut cells = self.stores.data.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.table.lookup_probe(port).is_alive() {
             return false;
         }
-        let mut cells = self.data.lock().unwrap_or_else(|e| e.into_inner());
         // Keep the table from outliving its ports: drop the cells of closed ports
         // once the table is larger than the set of live ports could explain.
         if cells.len() >= 64 && cells.len() >= 2 * self.table.live_port_count().max(1) {
             cells.retain(|&word, _| self.table.port_info(RawWord(word)).is_some());
         }
-        cells.insert(port.0, data);
+        cells.insert(port.0, Arc::new(data));
+        // A port that closed after the check above retired its cell before this one
+        // existed, so nothing else would remove it: look again with the cell in place.
+        if !self.table.lookup_probe(port).is_alive() {
+            cells.remove(&port.0);
+            return false;
+        }
         true
     }
 
     /// Runs `read` on `port`'s data cell (`erlang:port_get_data/1`): `Some` with
     /// the stored term, or `None` when none was stored. Returns `None` without
-    /// calling `read` when `port` is not a live port.
+    /// calling `read` when `port` is not a live port (a flushing port is not live).
+    /// `read` runs without the cell table's lock, so it may use the host.
     pub fn with_port_data<R>(
         &self,
         port: RawWord,
         read: impl FnOnce(Option<&DetachedTerm>) -> R,
     ) -> Option<R> {
-        self.table.port_info(port)?;
-        let cells = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        Some(read(cells.get(&port.0)))
+        if !self.table.lookup_probe(port).is_alive() {
+            return None;
+        }
+        let cell = lock_poisoned(&self.stores.data).get(&port.0).cloned();
+        // A missing cell may be one the port's retirement just removed: a port that
+        // closed first has no data to read, as in OTP, rather than `undefined`.
+        if cell.is_none() && !self.table.lookup_probe(port).is_alive() {
+            return None;
+        }
+        Some(read(cell.as_deref()))
     }
 
     /// Transfers port ownership (`erlang:port_connect/2`).
@@ -2796,15 +2827,41 @@ fn set_nonblocking_fd(_file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Retires `port`'s runtime metadata only once `port`'s `(local_id, generation)`
-/// is no longer live or flushing in `PortTable` and was published.
-fn retire_meta_in(table: &PortTable, metas: &Mutex<HashMap<u64, PortRuntimeMeta>>, port: RawWord) {
-    if table.port_info(port).is_some() {
-        return;
+/// What the host keeps per port, all keyed by `port_word.0`. A port's entries
+/// leave together, once the port is no longer live or flushing in `PortTable`.
+#[derive(Default)]
+struct PortStores {
+    /// Framing and delivery metadata of the port.
+    metas: Mutex<HashMap<u64, PortRuntimeMeta>>,
+    /// The term each live port holds for `erlang:port_set_data/2`. A reader clones
+    /// the `Arc` and releases the lock before it touches the term. A closed port's
+    /// entry is unreachable (its generation is retired).
+    data: Mutex<HashMap<u64, Arc<DetachedTerm>>>,
+    /// Live `ram_file_drv` ports. The driver owns the state; the entry is weak.
+    ram_files: Mutex<HashMap<u64, Weak<Mutex<RamFilePort>>>>,
+}
+
+impl PortStores {
+    /// Retires `port`'s entries once `port`'s `(local_id, generation)` is no
+    /// longer live or flushing in `PortTable`. Metadata leaves only if published.
+    fn retire(&self, table: &PortTable, port: RawWord) {
+        if table.port_info(port).is_some() {
+            return;
+        }
+        let mut metas = lock_poisoned(&self.metas);
+        if metas.get(&port.0).is_some_and(|m| m.published) {
+            metas.remove(&port.0);
+        }
+        drop(metas);
+        lock_poisoned(&self.data).remove(&port.0);
+        lock_poisoned(&self.ram_files).remove(&port.0);
     }
-    let mut g = lock_poisoned(metas);
-    if g.get(&port.0).is_some_and(|m| m.published) {
-        g.remove(&port.0);
+
+    /// Drops every entry of a port the caller knows is gone.
+    fn forget(&self, port: RawWord) {
+        lock_poisoned(&self.metas).remove(&port.0);
+        lock_poisoned(&self.data).remove(&port.0);
+        lock_poisoned(&self.ram_files).remove(&port.0);
     }
 }
 
@@ -3350,7 +3407,7 @@ fn run_os_port_reader_loop(
     driver: Arc<OsSpawnPortDriver>,
     table: Arc<PortTable>,
     trap_host: Arc<DirectoryIoTrapHost>,
-    metas: Arc<Mutex<HashMap<u64, PortRuntimeMeta>>>,
+    stores: Arc<PortStores>,
     atoms: CorePortAtoms,
     meta: PortRuntimeMeta,
     max_packet_bytes: usize,
@@ -3423,10 +3480,11 @@ fn run_os_port_reader_loop(
         // Close our read end of stdout before closing the port or reaping an
         // outliving child so the child never stalls writing into an unread pipe.
         drop(stdout);
+        framer.drop_incomplete_packet();
 
         if let Some(reason) = framing_failure {
             let _ = table.close_port(port, reason, trap_host.as_ref());
-            retire_meta_in(&table, &metas, port);
+            stores.retire(&table, port);
         } else if input_failed {
             // `port_inp_failure` deselects a descriptor whose read failed and
             // reports through `erl_drv_init_ack`, which does nothing for a port
@@ -3439,12 +3497,12 @@ fn run_os_port_reader_loop(
                 #[cfg(unix)]
                 cancel_rx.as_ref(),
             );
-            retire_meta_in(&table, &metas, port);
+            stores.retire(&table, port);
         } else if driver.reader_cancelled.load(Ordering::Acquire)
             || driver.closed.load(Ordering::Acquire)
             || !table.lookup_probe(port).is_alive()
         {
-            retire_meta_in(&table, &metas, port);
+            stores.retire(&table, port);
         } else {
             // `driver_report_exit` precedes `driver_failure_eof`, which flushes
             // the partial line buffer before `eof` or the port's normal exit
@@ -3484,7 +3542,7 @@ fn run_os_port_reader_loop(
                             msg.deliver_last(words);
                         }
                     });
-                    retire_meta_in(&table, &metas, port);
+                    stores.retire(&table, port);
                 }
             }
         }
@@ -3497,7 +3555,7 @@ fn run_os_port_reader_loop(
             cancel_rx.as_ref(),
         );
         if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
-            retire_meta_in(&table, &metas, port);
+            stores.retire(&table, port);
         } else {
             let status = meta.exit_status.then(|| {
                 exit_status_message(
@@ -3517,7 +3575,7 @@ fn run_os_port_reader_loop(
                         msg.deliver_last(words);
                     }
                 });
-                retire_meta_in(&table, &metas, port);
+                stores.retire(&table, port);
             }
         }
     }
@@ -3528,7 +3586,7 @@ fn run_os_port_reader_loop(
     drop(driver);
     drop(table);
     drop(trap_host);
-    drop(metas);
+    drop(stores);
     if let Some(child) = child {
         reap_child_in_background(child);
     }
@@ -4368,7 +4426,7 @@ mod tests {
             "reserved port slot must be released on spawn failure"
         );
         assert!(
-            lock_poisoned(&host.metas).is_empty(),
+            lock_poisoned(&host.stores.metas).is_empty(),
             "metadata must not leak on spawn failure"
         );
         // The freed slot must be reusable immediately.
@@ -4492,28 +4550,29 @@ mod tests {
         assert!(lock_poisoned(&writer.state).want_wake);
     }
 
+    /// A driver whose close always flushes, leaving its port closing.
+    struct FlushingStubDriver;
+    impl PortDriver for FlushingStubDriver {
+        fn driver_name(&self) -> &'static str {
+            "flushing_stub"
+        }
+        fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
+            SyncWriteOutcome::Completed
+        }
+        fn flush(&self) -> bool {
+            true
+        }
+        fn control(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+            Err(dreamvm_core_word::ATOM_BADARG)
+        }
+        fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+            Err(dreamvm_core_word::ATOM_BADARG)
+        }
+        fn close(&self) {}
+    }
+
     #[test]
     fn flushing_port_retains_metadata_until_finish_close() {
-        struct FlushingStubDriver;
-        impl PortDriver for FlushingStubDriver {
-            fn driver_name(&self) -> &'static str {
-                "flushing_stub"
-            }
-            fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
-                SyncWriteOutcome::Completed
-            }
-            fn flush(&self) -> bool {
-                true
-            }
-            fn control(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
-                Err(dreamvm_core_word::ATOM_BADARG)
-            }
-            fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
-                Err(dreamvm_core_word::ATOM_BADARG)
-            }
-            fn close(&self) {}
-        }
-
         let (host, owner_pid, _dir) = test_host(8);
         let opts = CorePortOpenOpts {
             parallelism: true,
@@ -4545,7 +4604,7 @@ mod tests {
         host.table.finish_close(port, host.trap_host.as_ref());
         assert!(host.table.port_info(port).is_none());
         host.retire_meta(port);
-        assert!(!lock_poisoned(&host.metas).contains_key(&port.0));
+        assert!(!lock_poisoned(&host.stores.metas).contains_key(&port.0));
     }
 
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
@@ -4832,7 +4891,7 @@ mod tests {
             port,
             table: Arc::downgrade(&host.table),
             host: Arc::downgrade(&host.trap_host),
-            metas: Arc::downgrade(&host.metas),
+            stores: Arc::downgrade(&host.stores),
             atom_table: Arc::clone(&host.atom_table),
             closed_atom: host.atoms.closed,
         });
@@ -5571,7 +5630,7 @@ mod tests {
         assert_eq!(host.on_linked_process_exit(other_pid, &normal), 1);
         assert!(host.table.port_info(other_port).is_none());
         assert!(
-            lock_poisoned(&host.metas).contains_key(&reserved_port.0),
+            lock_poisoned(&host.stores.metas).contains_key(&reserved_port.0),
             "unpublished reservation metadata must not be evicted by unrelated process exit"
         );
         let published_port = reservation
@@ -5591,7 +5650,7 @@ mod tests {
         );
         host.port_close(published_port, owner_pid, &mut Vec::new())
             .expect("close published port");
-        assert!(!lock_poisoned(&host.metas).contains_key(&published_port.0));
+        assert!(!lock_poisoned(&host.stores.metas).contains_key(&published_port.0));
 
         // 2. Duplex `{fd, 0, 1}` port with `eof: false`: closing input while
         //    output is blocked/flushing transitions the port to `closing`, and
@@ -5622,6 +5681,7 @@ mod tests {
                 &opts,
             )
             .expect("open duplex fd port");
+        assert!(host.set_port_data(port, DetachedTerm::immediate(RawWord::small(7))));
 
         let chunk1 = vec![b'E'; 256 * 1024];
         let chunk2 = b"EOF-FLUSH-TAIL".to_vec();
@@ -5676,13 +5736,14 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         while (host.table.port_info(port).is_some()
-            || lock_poisoned(&host.metas).contains_key(&port.0))
+            || lock_poisoned(&host.stores.metas).contains_key(&port.0))
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(host.table.port_info(port).is_none());
-        assert!(!lock_poisoned(&host.metas).contains_key(&port.0));
+        assert!(!lock_poisoned(&host.stores.metas).contains_key(&port.0));
+        assert!(!lock_poisoned(&host.stores.data).contains_key(&port.0));
     }
 
     #[cfg(unix)]
@@ -5728,6 +5789,7 @@ mod tests {
                 &opts,
             )
             .expect("open duplex fd port");
+        assert!(host.set_port_data(port, DetachedTerm::immediate(RawWord::small(7))));
 
         let chunk1 = vec![b'D'; 256 * 1024];
         let chunk2 = b"DUPLEX-TAIL".to_vec();
@@ -5800,13 +5862,14 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         while (host.table.port_info(port).is_some()
-            || lock_poisoned(&host.metas).contains_key(&port.0))
+            || lock_poisoned(&host.stores.metas).contains_key(&port.0))
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(host.table.port_info(port).is_none());
-        assert!(!lock_poisoned(&host.metas).contains_key(&port.0));
+        assert!(!lock_poisoned(&host.stores.metas).contains_key(&port.0));
+        assert!(!lock_poisoned(&host.stores.data).contains_key(&port.0));
 
         await_port_closed_msg(&owner_slot, port, host.atoms.closed);
     }
@@ -6226,15 +6289,15 @@ mod tests {
                 CorePortOpenOpts::default(),
             )
             .expect("open ram_file port");
-        let metas = Arc::clone(&host.metas);
+        let stores = Arc::clone(&host.stores);
         let poisoner = std::thread::spawn(move || {
-            let _guard = metas.lock().expect("lock before the panic");
+            let _guard = stores.metas.lock().expect("lock before the panic");
             panic!("poison the port metadata lock");
         });
         assert!(poisoner.join().is_err());
-        assert!(host.metas.is_poisoned());
+        assert!(host.stores.metas.is_poisoned());
 
-        let label = lock_poisoned(&host.metas)
+        let label = lock_poisoned(&host.stores.metas)
             .get(&port.0)
             .map(|meta| meta.name_label.clone())
             .expect("metadata of the open port");
@@ -6243,7 +6306,7 @@ mod tests {
         let normal = DetachedTerm::immediate(RawWord::atom(host.atoms.normal));
         assert_eq!(host.on_linked_process_exit(owner_pid, &normal), 1);
         assert!(
-            !lock_poisoned(&host.metas).contains_key(&port.0),
+            !lock_poisoned(&host.stores.metas).contains_key(&port.0),
             "the closed port's metadata is pruned despite the poison"
         );
     }
@@ -6267,19 +6330,217 @@ mod tests {
         for &port in &ports {
             assert!(host.set_port_data(port, data()));
         }
-        assert_eq!(lock_poisoned(&host.data).len(), 66);
+        assert_eq!(lock_poisoned(&host.stores.data).len(), 66);
 
         let (survivor, closed) = ports.split_last().expect("ports");
+        // Closed in the table alone, as a driver's own exit does, so only the sweep can
+        // drop their cells.
         for &port in closed {
-            host.close_port(port, host.atoms.normal).expect("close");
+            let _ = host
+                .table
+                .close_port(port, host.atoms.normal, host.trap_host.as_ref());
         }
         assert!(host.set_port_data(*survivor, data()));
         assert_eq!(
-            lock_poisoned(&host.data)
+            lock_poisoned(&host.stores.data)
                 .keys()
                 .copied()
                 .collect::<Vec<_>>(),
             vec![survivor.0]
+        );
+    }
+
+    /// A driver that does nothing: a port the host opened no metadata for.
+    struct NullDriver;
+    impl PortDriver for NullDriver {
+        fn driver_name(&self) -> &'static str {
+            "null_stub"
+        }
+        fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
+            SyncWriteOutcome::Completed
+        }
+        fn control(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+            Err(dreamvm_core_word::ATOM_BADARG)
+        }
+        fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+            Err(dreamvm_core_word::ATOM_BADARG)
+        }
+        fn close(&self) {}
+    }
+
+    fn open_ram_file(host: &CorePortHost, owner_pid: RawWord) -> RawWord {
+        host.open_port(
+            0,
+            owner_pid,
+            CorePortOpenName::RamFile(b"ram_file_drv".to_vec()),
+            CorePortOpenOpts::default(),
+        )
+        .expect("open ram_file port")
+    }
+
+    #[test]
+    fn closing_a_port_retires_its_data_cell_and_ram_file_index_entry() {
+        let (host, owner_pid, _dir) = test_host(8);
+        let port = open_ram_file(&host, owner_pid);
+        let other = open_ram_file(&host, owner_pid);
+        for p in [port, other] {
+            assert!(host.set_port_data(p, DetachedTerm::immediate(RawWord::small(7))));
+        }
+        assert!(lock_poisoned(&host.stores.ram_files).contains_key(&port.0));
+
+        host.close_port(port, host.atoms.normal).expect("close");
+
+        assert!(!lock_poisoned(&host.stores.data).contains_key(&port.0));
+        assert!(!lock_poisoned(&host.stores.ram_files).contains_key(&port.0));
+        // The other port's cell and index entry stay.
+        assert!(lock_poisoned(&host.stores.data).contains_key(&other.0));
+        assert!(lock_poisoned(&host.stores.ram_files).contains_key(&other.0));
+    }
+
+    #[test]
+    fn port_data_is_not_stored_for_a_closed_port() {
+        let (host, owner_pid, _dir) = test_host(8);
+        let port = open_ram_file(&host, owner_pid);
+        host.close_port(port, host.atoms.normal).expect("close");
+
+        assert!(!host.set_port_data(port, DetachedTerm::immediate(RawWord::small(7))));
+        assert!(lock_poisoned(&host.stores.data).is_empty());
+        assert!(
+            host.with_port_data(port, |_| ()).is_none(),
+            "a closed port reads nothing"
+        );
+    }
+
+    /// A port flushing its close is no longer a valid lookup for its data cell, yet
+    /// its driver can still hold external I/O, so readiness still counts it.
+    #[test]
+    fn a_flushing_port_has_no_data_but_still_counts_as_external() {
+        let (host, owner_pid, _dir) = test_host(8);
+        let port = host
+            .table
+            .open_port(
+                0,
+                owner_pid,
+                PortDriverKind::Custom(Box::new(FlushingStubDriver)),
+                CoreActorPortConfig::default(),
+                host.trap_host.as_ref(),
+            )
+            .expect("open stub");
+        assert!(host.set_port_data(port, DetachedTerm::immediate(RawWord::small(7))));
+        assert_eq!(host.active_external_port_count(), 1);
+
+        host.port_close(port, owner_pid, &mut Vec::new())
+            .expect("initiate flushing close");
+        assert!(host.table.port_info(port).is_some());
+        assert!(!host.table.lookup_probe(port).is_alive());
+
+        assert!(!host.set_port_data(port, DetachedTerm::immediate(RawWord::small(8))));
+        assert!(host.with_port_data(port, |_| ()).is_none());
+        assert_eq!(host.active_external_port_count(), 1);
+
+        host.table.finish_close(port, host.trap_host.as_ref());
+        host.retire_meta(port);
+        assert_eq!(host.active_external_port_count(), 0);
+        assert!(!lock_poisoned(&host.stores.data).contains_key(&port.0));
+    }
+
+    /// A reader racing the close sees the stored term or no live port, never the
+    /// `undefined` of a cell the retirement just removed.
+    #[test]
+    fn a_data_reader_racing_the_close_never_sees_an_empty_cell() {
+        let (host, owner_pid, _dir) = test_host(8);
+        let host = Arc::new(host);
+        for _ in 0..200 {
+            let port = open_ram_file(&host, owner_pid);
+            assert!(host.set_port_data(port, DetachedTerm::immediate(RawWord::small(7))));
+            let closer = {
+                let host = Arc::clone(&host);
+                std::thread::spawn(move || {
+                    host.close_port(port, host.atoms.normal).expect("close");
+                })
+            };
+            while let Some(cell_present) = host.with_port_data(port, |cell| cell.is_some()) {
+                assert!(cell_present, "a set cell reads back until the port is gone");
+            }
+            closer.join().expect("closer");
+        }
+    }
+
+    /// Retiring a port also drops a RAM-file index entry inserted after it closed.
+    #[test]
+    fn retiring_a_closed_port_drops_a_late_ram_file_entry() {
+        let (host, owner_pid, _dir) = test_host(8);
+        let port = open_ram_file(&host, owner_pid);
+        host.close_port(port, host.atoms.normal).expect("close");
+        let state = Arc::new(Mutex::new(RamFilePort::new(false)));
+        lock_poisoned(&host.stores.ram_files).insert(port.0, Arc::downgrade(&state));
+
+        host.stores.retire(&host.table, port);
+
+        assert!(!lock_poisoned(&host.stores.ram_files).contains_key(&port.0));
+    }
+
+    #[test]
+    fn port_data_reader_runs_without_the_cell_lock() {
+        let (host, owner_pid, _dir) = test_host(8);
+        let port = open_ram_file(&host, owner_pid);
+        let other = open_ram_file(&host, owner_pid);
+        assert!(host.set_port_data(port, DetachedTerm::immediate(RawWord::small(7))));
+
+        let seen = host.with_port_data(port, |cell| {
+            // Checked first: a regression that holds the lock would hang the setter.
+            assert!(host.stores.data.try_lock().is_ok(), "the cell lock is free");
+            // The reader may use the host, which takes the same lock.
+            assert!(host.set_port_data(other, DetachedTerm::immediate(RawWord::small(8))));
+            cell.map(|term| matches!(term, DetachedTerm::Immediate(w) if *w == RawWord::small(7)))
+        });
+        assert_eq!(seen, Some(Some(true)));
+    }
+
+    #[test]
+    fn external_port_count_includes_ports_the_host_holds_no_metadata_for() {
+        let (host, owner_pid, _dir) = test_host(8);
+        assert_eq!(host.active_external_port_count(), 0);
+        // Opened through the table alone, as an accepted inet connection is.
+        let port = host
+            .table
+            .open_port(
+                0,
+                owner_pid,
+                PortDriverKind::Custom(Box::new(NullDriver)),
+                CoreActorPortConfig::default(),
+                host.trap_host.as_ref(),
+            )
+            .expect("open stub");
+        assert!(!lock_poisoned(&host.stores.metas).contains_key(&port.0));
+        assert_eq!(host.active_external_port_count(), 1);
+
+        let metered = open_ram_file(&host, owner_pid);
+        assert_eq!(host.active_external_port_count(), 2);
+        host.close_port(metered, host.atoms.normal).expect("close");
+        assert_eq!(host.active_external_port_count(), 1);
+    }
+
+    #[test]
+    fn an_incomplete_packet_is_released_at_end_of_input_and_a_partial_line_is_kept() {
+        let mut packets = CorePortFramer::with_max_packet_bytes(CorePortFraming::Packet(4), 4096);
+        let (items, status) = packets.push_bytes(&[0, 0, 0, 10, b'a', b'b']);
+        assert!(items.is_empty() && status.is_ok());
+        assert_eq!(packets.pending.len(), 6);
+        packets.drop_incomplete_packet();
+        assert_eq!(packets.pending.capacity(), 0);
+        assert!(packets.flush_eof().is_empty());
+
+        let mut lines = CorePortFramer::with_max_packet_bytes(CorePortFraming::Line(64), 4096);
+        let (items, status) = lines.push_bytes(b"tail");
+        assert!(items.is_empty() && status.is_ok());
+        lines.drop_incomplete_packet();
+        assert_eq!(
+            lines.flush_eof(),
+            vec![FramedInboundItem::Line {
+                eol: false,
+                bytes: b"tail".to_vec()
+            }]
         );
     }
 }

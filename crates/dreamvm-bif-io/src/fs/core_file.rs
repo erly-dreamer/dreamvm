@@ -662,8 +662,12 @@ impl BoundedMemFs {
         if !guard.dirs.contains(&p) {
             return Err(PosixError::Enoent);
         }
+        // One entry past the reply limit tells the caller the listing is too long.
         let mut names = Vec::new();
         for k in guard.files.keys().chain(guard.dirs.iter()) {
+            if names.len() > MAX_FILE_LIST_ELEMS {
+                break;
+            }
             if k != &p
                 && k.parent() == Some(p.as_path())
                 && let Some(name) = k.file_name()
@@ -1474,8 +1478,18 @@ fn alloc_charlist(ctx: &mut BifCtx<'_>, bytes: &[u8]) -> Result<RawWord, BifErr>
 }
 
 fn alloc_utf8_charlist(ctx: &mut BifCtx<'_>, s: &str) -> Result<RawWord, BifErr> {
-    let chars: Vec<u32> = s.chars().map(u32::from).collect();
-    alloc_codepoint_list(ctx, &chars)
+    // Count at most one past the limit, so an oversized name is refused before any
+    // of it is staged or consed.
+    if s.chars().take(MAX_FILE_LIST_ELEMS + 1).count() > MAX_FILE_LIST_ELEMS {
+        return Err(BifErr::SystemLimit);
+    }
+    let mut list = RawWord::NIL;
+    for ch in s.chars().rev() {
+        let cw = ctx.brand_raw(RawWord::small(i64::from(u32::from(ch))));
+        let tail = ctx.brand_raw(list);
+        list = ctx.cons(cw, tail).raw();
+    }
+    Ok(list)
 }
 
 fn alloc_codepoint_list(ctx: &mut BifCtx<'_>, chars: &[u32]) -> Result<RawWord, BifErr> {
@@ -1600,6 +1614,21 @@ impl HeapAsTurnRead for HeapMut<'_> {
 
 /// Decodes iodata (`binary | iolist`) up to `max_bytes` into a flat `Vec<u8>`.
 fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<u8>, BifErr> {
+    read_iodata_limited(ctx, root, max_bytes, MAX_FILE_LIST_ELEMS)
+}
+
+/// [`read_iodata`] with an explicit list-cell budget.
+///
+/// `max_elems` bounds the list cells visited, wherever they sit, and
+/// [`MAX_FILE_TERM_DEPTH`] bounds how deeply an element nests inside another
+/// list. A list's own continuation is not nesting: only descending into an
+/// element is, so a flat iolist of any length within `max_elems` is accepted.
+fn read_iodata_limited(
+    ctx: &BifCtx<'_>,
+    root: RawWord,
+    max_bytes: usize,
+    max_elems: usize,
+) -> Result<Vec<u8>, BifErr> {
     let read = ctx.heap.as_turn_read();
     if root.0 == NIL_RAW {
         return Ok(Vec::new());
@@ -1614,17 +1643,12 @@ fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<
     }
 
     let mut out = Vec::new();
-    // `(word, depth, is_tail)`: improper list tails may be `[]`, cons, or binary, NEVER an integer!
+    // `(word, nesting, is_tail)`: improper list tails may be `[]`, cons, or binary, NEVER an integer!
     let mut stack: Vec<(RawWord, usize, bool)> = Vec::with_capacity(16);
     stack.push((root, 0, true));
-    let mut visited_elems = 0usize;
+    let mut visited_cells = 0usize;
 
-    while let Some((w, depth, is_tail)) = stack.pop() {
-        if depth > MAX_FILE_TERM_DEPTH || visited_elems > MAX_FILE_LIST_ELEMS {
-            return Err(BifErr::SystemLimit);
-        }
-        visited_elems += 1;
-
+    while let Some((w, nesting, is_tail)) = stack.pop() {
         if w.0 == NIL_RAW {
             continue;
         }
@@ -1642,8 +1666,12 @@ fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<
             return Err(BifErr::BadArg);
         }
         if let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(w)) {
-            stack.push((tl.raw(), depth + 1, true));
-            stack.push((hd.raw(), depth + 1, false));
+            if nesting > MAX_FILE_TERM_DEPTH || visited_cells >= max_elems {
+                return Err(BifErr::SystemLimit);
+            }
+            visited_cells += 1;
+            stack.push((tl.raw(), nesting, true));
+            stack.push((hd.raw(), nesting + 1, false));
             continue;
         }
         let room = max_bytes.saturating_sub(out.len());
@@ -1689,16 +1717,15 @@ fn decode_codepoint_list(
         return Err(BifErr::BadArg);
     }
     let mut cps = Vec::new();
+    // `(word, nesting, is_tail)`: a list's own continuation is not nesting, only
+    // descending into an element is.
     let mut stack = Vec::with_capacity(16);
     stack.push((root, 0usize, true));
-    while let Some((w, depth, is_tail)) = stack.pop() {
-        if depth > MAX_FILE_TERM_DEPTH || cps.len() >= MAX_FILE_PATH_BYTES {
-            return Err(if depth > MAX_FILE_TERM_DEPTH {
-                BifErr::BadArg
-            } else {
-                BifErr::SystemLimit
-            });
-        }
+    // Every cons cell visited, counting the empty and shared sublists a name's
+    // characters do not: a small term that shares sublists can otherwise take
+    // exponentially many visits.
+    let mut visited_cells = 0usize;
+    while let Some((w, nesting, is_tail)) = stack.pop() {
         if w.0 == NIL_RAW {
             continue;
         }
@@ -1708,14 +1735,24 @@ fn decode_codepoint_list(
                 && (0..=0x10_FFFF).contains(&n)
                 && !(0xD800..=0xDFFF).contains(&n)
             {
+                if cps.len() >= MAX_FILE_PATH_BYTES {
+                    return Err(BifErr::SystemLimit);
+                }
                 cps.push(n as u32);
                 continue;
             }
             return Err(BifErr::BadArg);
         }
         if let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(w)) {
-            stack.push((tl.raw(), depth + 1, true));
-            stack.push((hd.raw(), depth + 1, false));
+            if nesting > MAX_FILE_TERM_DEPTH {
+                return Err(BifErr::BadArg);
+            }
+            if visited_cells >= MAX_FILE_LIST_ELEMS {
+                return Err(BifErr::SystemLimit);
+            }
+            visited_cells += 1;
+            stack.push((tl.raw(), nesting, true));
+            stack.push((hd.raw(), nesting + 1, false));
             continue;
         }
         // `erts_native_filename_need`: a name list holds only characters and sublists.
@@ -1724,13 +1761,19 @@ fn decode_codepoint_list(
     Ok((cps, None))
 }
 
-fn codepoints_to_native_bytes(cps: &[u32], enc: crate::fs::NativeNameEncoding) -> Option<Vec<u8>> {
+/// Encodes a name's codepoints as native name bytes: `BadArg` for a NUL or a codepoint
+/// the encoding cannot hold, `SystemLimit` past [`MAX_FILE_PATH_BYTES`] encoded bytes
+/// (UTF-8 makes up to four times the character count).
+fn codepoints_to_native_bytes(
+    cps: &[u32],
+    enc: crate::fs::NativeNameEncoding,
+) -> Result<Vec<u8>, BifErr> {
     let mut out = Vec::with_capacity(cps.len());
     for &cp in cps {
         if cp == 0 {
-            return None;
+            return Err(BifErr::BadArg);
         }
-        let ch = char::from_u32(cp)?;
+        let ch = char::from_u32(cp).ok_or(BifErr::BadArg)?;
         match enc {
             crate::fs::NativeNameEncoding::Utf8 => {
                 let mut buf = [0u8; 4];
@@ -1739,13 +1782,16 @@ fn codepoints_to_native_bytes(cps: &[u32], enc: crate::fs::NativeNameEncoding) -
             }
             crate::fs::NativeNameEncoding::Latin1 => {
                 if cp > 0xFF {
-                    return None;
+                    return Err(BifErr::BadArg);
                 }
                 out.push(cp as u8);
             }
         }
+        if out.len() > MAX_FILE_PATH_BYTES {
+            return Err(BifErr::SystemLimit);
+        }
     }
-    Some(out)
+    Ok(out)
 }
 
 fn bytes_to_pathbuf(bytes: Vec<u8>) -> Option<PathBuf> {
@@ -1785,8 +1831,10 @@ fn decode_path_arg(
         };
     }
     let enc = crate::fs::encoding::resolve_native_name_encoding();
-    let Some(bytes) = codepoints_to_native_bytes(&cps, enc) else {
-        return Ok(DecodedPath::BadPath);
+    let bytes = match codepoints_to_native_bytes(&cps, enc) {
+        Ok(bytes) => bytes,
+        Err(BifErr::BadArg) => return Ok(DecodedPath::BadPath),
+        Err(e) => return Err(e),
     };
     match bytes_to_pathbuf(bytes) {
         Some(p) => Ok(DecodedPath::Path(p)),
@@ -2265,6 +2313,10 @@ impl PreopenRoot<'_> {
                 let bytes = entry.file_name().to_bytes();
                 if bytes != b"." && bytes != b".." {
                     names.push(bytes.to_vec());
+                    // One past the limit is enough for the caller to refuse the listing.
+                    if names.len() > MAX_FILE_LIST_ELEMS {
+                        break;
+                    }
                 }
             }
             Ok(names)
@@ -2272,7 +2324,7 @@ impl PreopenRoot<'_> {
         #[cfg(not(unix))]
         {
             let resolved = resolve_preopen_path(self.canonical_root, path, true)?;
-            fs_ops::list_dir(&resolved)
+            fs_ops::list_dir(&resolved, MAX_FILE_LIST_ELEMS)
         }
     }
 
@@ -3642,13 +3694,36 @@ fn reply_open<'call>(
     }
 }
 
-/// `ok`, the reply of a dirty job that only waits on the host.
-fn reply_ok<'call>(
+/// Closes a host file as `efile_close` does: one `close(2)`, never retried on
+/// `EINTR` (the descriptor is gone either way), answering the errno it sets.
+fn close_host(file: File) -> Result<(), PosixError> {
+    #[cfg(test)]
+    if let Some(errno) = tests::INJECTED_CLOSE_ERROR.with(std::cell::Cell::take) {
+        // The file still closes through its owner; only the reported result differs.
+        drop(file);
+        return Err(errno);
+    }
+    #[cfg(unix)]
+    {
+        nix::unistd::close(file).map_err(|errno| crate::fs::posix::raw_errno_to_posix(errno as i32))
+    }
+    #[cfg(not(unix))]
+    {
+        drop(file);
+        Ok(())
+    }
+}
+
+/// `ok` or `{error, Posix}`, the reply of a host `close_nif`.
+fn reply_close<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
-    (): (),
+    closed: Result<(), PosixError>,
 ) -> BifRet<'call> {
-    BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+    match closed {
+        Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
+        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+    }
 }
 
 /// `prim_file:close_nif/1`
@@ -3679,18 +3754,15 @@ pub fn cbif_prim_file_close_1<'ctx, 'call, 'vm>(
     drop(res);
     reg.retire_file(id);
     match backing {
-        CoreFileBacking::Host(file) if inline_close => {
-            drop(file);
-            BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
-        }
+        CoreFileBacking::Host(file) if inline_close => reply_close(env, args, close_host(file)),
         // Closing a writable handle, FIFO, device, or unknown descriptor can
         // wait on the filesystem (a flush to a network filesystem, say).
         CoreFileBacking::Host(file) => run_dirty_job(
             env,
             args,
             TypedDirtySchedule::Io,
-            move || drop(file),
-            reply_ok,
+            move || close_host(file),
+            reply_close,
         ),
         CoreFileBacking::MemFs { .. } | CoreFileBacking::Immutable(_) => {
             BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
@@ -4431,6 +4503,11 @@ fn ipread(
     if i64::from(size) > max_sz {
         return Ok(None);
     }
+    // `max_sz` admits up to 2 GiB; a read answers `enomem` past the same extent a
+    // plain `pread` does, before the payload buffer is sized from the file's header.
+    if size as usize > MAX_FILE_IO_BYTES {
+        return Err(PosixError::Enomem);
+    }
     let payload = pread(u64::from(ptr), size as usize)?;
     Ok(Some((size, ptr, payload)))
 }
@@ -4877,7 +4954,7 @@ pub fn cbif_prim_file_list_dir_nif_1<'ctx, 'call, 'vm>(
             env,
             args,
             TypedDirtySchedule::Io,
-            move || fs_ops::list_dir(&path),
+            move || fs_ops::list_dir(&path, MAX_FILE_LIST_ELEMS),
             reply_list_dir_nif,
         ),
     }
@@ -4925,7 +5002,7 @@ fn cbif_list_dir_common<'ctx, 'call, 'vm>(
             env,
             args,
             TypedDirtySchedule::Io,
-            move || (skip_invalid, fs_ops::list_dir(&path)),
+            move || (skip_invalid, fs_ops::list_dir(&path, MAX_FILE_LIST_ELEMS)),
             reply_list_dir,
         ),
     }
@@ -5776,8 +5853,9 @@ pub fn cbif_prim_file_internal_name2native_1<'ctx, 'call, 'vm>(
         bin.push(0);
         return alloc_binary_term(env.ctx, &bin);
     }
-    let Some(mut bytes) = codepoints_to_native_bytes(&cps, enc) else {
-        return BifRet::err(BifErr::BadArg);
+    let mut bytes = match codepoints_to_native_bytes(&cps, enc) {
+        Ok(bytes) => bytes,
+        Err(e) => return BifRet::err(e),
     };
     bytes.push(0);
     alloc_binary_term(env.ctx, &bytes)
@@ -6397,6 +6475,13 @@ mod tests {
     use dreamvm_core_heap::ets::EtsRegistry;
     use dreamvm_core_heap::region::RegionOwner;
     use dreamvm_core_word::HDR_REFC_BIN;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Makes the next `close_host` on this thread report this error.
+        pub(super) static INJECTED_CLOSE_ERROR: Cell<Option<PosixError>> =
+            const { Cell::new(None) };
+    }
 
     /// `close_nif` closes through one transition: a close that finds the handle
     /// still registered but its backing already taken by a racing close has
@@ -7420,5 +7505,270 @@ mod tests {
                 panic!("unexpected error reading /proc/self/stat: {e:?}");
             }
         }
+    }
+
+    fn small_list(ctx: &mut BifCtx<'_>, items: &[i64]) -> RawWord {
+        let words: Vec<RawWord> = items.iter().map(|&n| RawWord::small(n)).collect();
+        alloc_list_words(ctx, &words)
+    }
+
+    /// `[[[...[65]...]]]`, `levels` lists deep.
+    fn nested_list(ctx: &mut BifCtx<'_>, levels: usize) -> RawWord {
+        let mut w = small_list(ctx, &[65]);
+        for _ in 1..levels {
+            w = alloc_list_words(ctx, &[w]);
+        }
+        w
+    }
+
+    fn small_ints(ctx: &BifCtx<'_>, mut w: RawWord) -> Vec<i64> {
+        let mut out = Vec::new();
+        while let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(w)) {
+            out.push(hd.raw().as_small().expect("small element"));
+            w = tl.raw();
+        }
+        out
+    }
+
+    /// Only descending into an element nests; a list's own continuation does not, so
+    /// a flat iolist longer than the nesting limit is read whole.
+    #[test]
+    fn a_flat_iolist_longer_than_the_nesting_limit_is_read_whole() {
+        let mut owner = RegionOwner::with_capacity(1 << 16, 128);
+        owner
+            .with_bif_ctx(|ctx| {
+                let bytes: Vec<i64> = (0..(MAX_FILE_TERM_DEPTH as i64 * 3))
+                    .map(|n| n % 256)
+                    .collect();
+                let list = small_list(ctx, &bytes);
+                let out = read_iodata(ctx, list, MAX_FILE_IO_BYTES).expect("flat iolist");
+                assert_eq!(out.len(), bytes.len());
+                assert!(out.iter().zip(&bytes).all(|(&b, &n)| i64::from(b) == n));
+
+                let nested = nested_list(ctx, 100);
+                assert_eq!(read_iodata(ctx, nested, 16), Ok(vec![65]));
+                let too_deep = nested_list(ctx, MAX_FILE_TERM_DEPTH + 10);
+                assert_eq!(read_iodata(ctx, too_deep, 16), Err(BifErr::SystemLimit));
+            })
+            .unwrap();
+    }
+
+    /// The list-cell budget admits exactly its bound and refuses the cell after it.
+    #[test]
+    fn iodata_visits_exactly_its_list_cell_budget() {
+        let mut owner = RegionOwner::with_capacity(1 << 12, 128);
+        owner
+            .with_bif_ctx(|ctx| {
+                let three = small_list(ctx, &[1, 2, 3]);
+                assert_eq!(read_iodata_limited(ctx, three, 16, 3), Ok(vec![1, 2, 3]));
+                let four = small_list(ctx, &[1, 2, 3, 4]);
+                assert_eq!(
+                    read_iodata_limited(ctx, four, 16, 3),
+                    Err(BifErr::SystemLimit)
+                );
+            })
+            .unwrap();
+    }
+
+    /// A name list counts characters, not list continuations: a long flat name decodes,
+    /// exactly the byte limit's worth is admitted, and one more is a system limit.
+    #[test]
+    fn a_flat_filename_list_is_bounded_by_characters_not_nesting() {
+        let atoms = AtomTable::with_bootstrap();
+        let mut owner = RegionOwner::with_capacity(1 << 20, 128);
+        let _vm = dreamvm_resources::vm_settings::enter(
+            dreamvm_resources::vm_settings::VmContext::new(Arc::new(
+                dreamvm_resources::env_store::EnvStore::from_pairs::<_, &str, &str>([]),
+            )),
+        );
+        crate::fs::encoding::set_native_name_encoding(Some(crate::fs::NativeNameEncoding::Utf8));
+        owner
+            .with_bif_ctx(|ctx| {
+                let long = small_list(ctx, &vec![i64::from(b'a'); MAX_FILE_TERM_DEPTH * 2]);
+                let Ok(DecodedPath::Path(path)) = decode_path_arg(ctx, &atoms, long) else {
+                    panic!(
+                        "a flat name of {} characters decodes",
+                        MAX_FILE_TERM_DEPTH * 2
+                    );
+                };
+                assert_eq!(path.as_os_str().len(), MAX_FILE_TERM_DEPTH * 2);
+
+                let nested = nested_list(ctx, MAX_FILE_TERM_DEPTH + 10);
+                assert!(matches!(
+                    decode_path_arg(ctx, &atoms, nested),
+                    Ok(DecodedPath::BadPath)
+                ));
+
+                let at_limit = small_list(ctx, &vec![i64::from(b'a'); MAX_FILE_PATH_BYTES]);
+                assert!(matches!(
+                    decode_path_arg(ctx, &atoms, at_limit),
+                    Ok(DecodedPath::Path(_))
+                ));
+                let past_limit = small_list(ctx, &vec![i64::from(b'a'); MAX_FILE_PATH_BYTES + 1]);
+                assert!(matches!(
+                    decode_path_arg(ctx, &atoms, past_limit),
+                    Err(BifErr::SystemLimit)
+                ));
+            })
+            .unwrap();
+    }
+
+    /// The name byte limit is on the encoded name: characters UTF-8 widens to two bytes
+    /// can pass the character count and still exceed it.
+    #[test]
+    fn a_filename_list_is_bounded_by_its_encoded_bytes() {
+        let atoms = AtomTable::with_bootstrap();
+        let mut owner = RegionOwner::with_capacity(1 << 20, 128);
+        let _vm = dreamvm_resources::vm_settings::enter(
+            dreamvm_resources::vm_settings::VmContext::new(Arc::new(
+                dreamvm_resources::env_store::EnvStore::from_pairs::<_, &str, &str>([]),
+            )),
+        );
+        owner
+            .with_bif_ctx(|ctx| {
+                let e_acute = small_list(ctx, &vec![0xE9; MAX_FILE_PATH_BYTES / 2 + 1]);
+                crate::fs::encoding::set_native_name_encoding(Some(
+                    crate::fs::NativeNameEncoding::Utf8,
+                ));
+                assert!(matches!(
+                    decode_path_arg(ctx, &atoms, e_acute),
+                    Err(BifErr::SystemLimit)
+                ));
+                // Latin-1 bytes are a path only where paths hold arbitrary bytes.
+                #[cfg(unix)]
+                {
+                    crate::fs::encoding::set_native_name_encoding(Some(
+                        crate::fs::NativeNameEncoding::Latin1,
+                    ));
+                    assert!(matches!(
+                        decode_path_arg(ctx, &atoms, e_acute),
+                        Ok(DecodedPath::Path(_))
+                    ));
+                }
+
+                // The conversion BIF shares the bound.
+                crate::fs::encoding::set_native_name_encoding(Some(
+                    crate::fs::NativeNameEncoding::Utf8,
+                ));
+                let ets = EtsRegistry::new();
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
+                let args = [env.ctx.brand_raw(e_acute)];
+                let reply = cbif_prim_file_internal_name2native_1(&mut env, &args);
+                assert_eq!(reply.into_result().unwrap_err(), BifErr::SystemLimit);
+            })
+            .unwrap();
+    }
+
+    /// Shared sublists make a small term cost exponentially many visits; empty ones add
+    /// no characters, so only the cons-cell count bounds the walk.
+    #[test]
+    fn a_filename_of_shared_empty_sublists_is_bounded_by_its_cons_visits() {
+        let atoms = AtomTable::with_bootstrap();
+        let mut owner = RegionOwner::with_capacity(1 << 12, 128);
+        let _vm = dreamvm_resources::vm_settings::enter(
+            dreamvm_resources::vm_settings::VmContext::new(Arc::new(
+                dreamvm_resources::env_store::EnvStore::from_pairs::<_, &str, &str>([]),
+            )),
+        );
+        owner
+            .with_bif_ctx(|ctx| {
+                // `L(n) = [L(n-1), L(n-1)]` over `[]` holds 2^n - 1 shared-cell visits in
+                // a heap of `n` two-element lists.
+                let mut shared = alloc_list_words(ctx, &[RawWord::NIL]);
+                for _ in 0..40 {
+                    shared = alloc_list_words(ctx, &[shared, shared]);
+                }
+                assert!(matches!(
+                    decode_path_arg(ctx, &atoms, shared),
+                    Err(BifErr::SystemLimit)
+                ));
+                let ets = EtsRegistry::new();
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
+                let args = [env.ctx.brand_raw(shared)];
+                let reply = cbif_prim_file_internal_name2native_1(&mut env, &args);
+                assert_eq!(reply.into_result().unwrap_err(), BifErr::SystemLimit);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn utf8_charlists_keep_their_scalars_in_order() {
+        let mut owner = RegionOwner::with_capacity(1 << 10, 128);
+        owner
+            .with_bif_ctx(|ctx| {
+                let list = alloc_utf8_charlist(ctx, "h\u{e9}\u{3bb}\u{1f600}").unwrap();
+                assert_eq!(small_ints(ctx, list), [104, 0xE9, 0x3BB, 0x1F600]);
+                assert_eq!(alloc_utf8_charlist(ctx, "").unwrap(), RawWord::NIL);
+                let huge = "a".repeat(MAX_FILE_LIST_ELEMS + 1);
+                assert_eq!(alloc_utf8_charlist(ctx, &huge), Err(BifErr::SystemLimit));
+            })
+            .unwrap();
+    }
+
+    /// A header may claim a payload up to the framed read's own maximum (just under
+    /// 2 GiB); past the extent a plain read allows it is `enomem`, with no payload
+    /// buffer sized from the claim.
+    #[test]
+    fn a_framed_read_refuses_a_payload_past_the_read_extent() {
+        let header = |size: u32| {
+            let mut h = size.to_be_bytes().to_vec();
+            h.extend_from_slice(&8u32.to_be_bytes());
+            h
+        };
+        let mut payload_reads = 0;
+        let past = ipread(0, i64::from(i32::MAX), |_, size| {
+            if size == 8 {
+                Ok(Some(header(MAX_FILE_IO_BYTES as u32 + 1)))
+            } else {
+                payload_reads += 1;
+                Ok(None)
+            }
+        });
+        assert_eq!(past, Err(PosixError::Enomem));
+        assert_eq!(payload_reads, 0);
+
+        let at = ipread(0, i64::from(i32::MAX), |_, size| {
+            Ok((size == 8).then(|| header(MAX_FILE_IO_BYTES as u32)))
+        });
+        assert_eq!(at, Ok(Some((MAX_FILE_IO_BYTES as u32, 8, None))));
+    }
+
+    /// `close_nif` answers the errno `close(2)` sets rather than `ok`.
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_host_file_reports_the_close_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("closed.bin");
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(close_host(File::open(&path).unwrap()), Ok(()));
+
+        let reg = Arc::new(CoreFileRegistry::new());
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(1024, 128);
+        with_core_file_registry(Arc::clone(&reg), || {
+            owner
+                .with_bif_ctx(|ctx| {
+                    let native = [path.as_os_str().as_bytes(), &[0]].concat();
+                    let name = alloc_binary_raw(&mut ctx.heap, &native);
+                    let read = RawWord::atom(atoms.intern("read"));
+                    let modes = alloc_list_words(ctx, &[read]);
+                    let args = [ctx.brand_raw(name), ctx.brand_raw(modes)];
+                    let mut env = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
+                    let opened = cbif_prim_file_open_nif_2(&mut env, &args);
+                    let opened = opened.into_result().unwrap().raw();
+                    let handle = read_tuple(&env.ctx.heap, opened).unwrap()[1];
+
+                    // The file stays owned and closes once; only the result is injected.
+                    INJECTED_CLOSE_ERROR.with(|cell| cell.set(Some(PosixError::Ebadf)));
+                    let args = [env.ctx.brand_raw(handle)];
+                    let reply = cbif_prim_file_close_1(&mut env, &args);
+                    let reply = reply.into_result().unwrap().raw();
+                    let reply = read_tuple(&env.ctx.heap, reply).unwrap();
+                    assert_eq!(reply[0], RawWord::atom(atoms.intern("error")));
+                    assert_eq!(reply[1], RawWord::atom(atoms.intern("ebadf")));
+                })
+                .unwrap();
+        });
     }
 }
