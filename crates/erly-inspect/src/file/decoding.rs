@@ -552,7 +552,8 @@ fn decode_access(t: &Term, call: &'static str) -> Result<Access, FileError> {
 ///
 /// OTP's `read_file_info/1` (one-argument form) uses the `local` time option
 /// by default and returns time as calendar `datetime()` tuples. The two-
-/// argument form with `{time, posix}` returns a non-negative integer.
+/// argument form with `{time, posix}` returns signed epoch seconds
+/// (negative before 1970-01-01).
 ///
 /// Calendar fields must lie in the `calendar:datetime()` domains (month
 /// 1-12, day 1-31, hour 0-23, minute 0-59, second 0-59 per

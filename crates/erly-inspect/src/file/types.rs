@@ -53,8 +53,8 @@ pub enum FileTimeFormat {
     Local,
     /// `{time, universal}` -- calendar tuple `{{Y,M,D},{H,Mi,S}}` in UTC.
     Universal,
-    /// `{time, posix}` -- non-negative integer (POSIX epoch seconds).
-    /// Useful for cross-machine / cross-timezone comparisons.
+    /// `{time, posix}` -- signed integer (POSIX epoch seconds; pre-epoch
+    /// timestamps are negative). Useful for cross-machine / cross-timezone comparisons.
     Posix,
 }
 
@@ -187,8 +187,8 @@ pub enum FileTime {
     },
     /// POSIX epoch seconds produced by `{time, posix}`.
     ///
-    /// Negative values are theoretically possible (pre-epoch timestamps on
-    /// some platforms) but not expected for typical filesystem metadata.
+    /// Signed: OTP emits file times as `int64` seconds clamped to
+    /// [-2145916800, 253402300799], so pre-epoch timestamps are negative.
     Posix {
         /// Seconds since the POSIX epoch (1970-01-01T00:00:00Z).
         seconds: i64,

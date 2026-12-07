@@ -203,6 +203,10 @@ pub enum EtsWriteConcurrency {
     True,
     /// Write concurrency adaptive.
     Auto,
+    /// Debug-only explicit lock granularity, reported by OTP as
+    /// `{debug_hash_fixed_number_of_locks, N}` for hash tables created with
+    /// that `write_concurrency` option.
+    DebugFixedLocks(u64),
 }
 
 /// Typed output of `ets:info/1` filtered to the requested keys.
@@ -463,6 +467,16 @@ fn apply_ets_info_key(
                 Term::Atom(a) if a.as_str() == "false" => EtsWriteConcurrency::False,
                 Term::Atom(a) if a.as_str() == "true" => EtsWriteConcurrency::True,
                 Term::Atom(a) if a.as_str() == "auto" => EtsWriteConcurrency::Auto,
+                Term::Tuple(elems)
+                    if elems.len() == 2
+                        && matches!(&elems[0], Term::Atom(a)
+                            if a.as_str() == "debug_hash_fixed_number_of_locks") =>
+                {
+                    EtsWriteConcurrency::DebugFixedLocks(expect_nonneg_integer(
+                        &elems[1],
+                        "ets:info write_concurrency lock count",
+                    )?)
+                }
                 other => {
                     return Err(ReplyParseError::UnexpectedShape {
                         context: "ets:info write_concurrency",

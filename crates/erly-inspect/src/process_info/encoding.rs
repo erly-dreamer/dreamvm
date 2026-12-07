@@ -3,7 +3,7 @@
 //!
 //! Four entry points:
 //! - [`encode_process_info_call`]: `erlang:process_info(Pid)`, no item list
-//!   (returns the BIF's default 17-item proplist).
+//!   (returns the proplist for the BIF's default item selectors).
 //! - [`encode_process_info_items_call`]: `erlang:process_info(Pid, [Items])`,
 //!   explicit item list.
 //! - [`encode_processes_call`]: `erlang:processes()`, enumerate all pids.

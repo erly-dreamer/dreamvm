@@ -200,8 +200,10 @@ pub fn encode_start_child_call_typed(
 /// Encode a `supervisor:restart_child(SupRef, Id)` envelope.
 ///
 /// **Destructive.** Restarts a previously-stopped (or permanent-failed)
-/// child by id. Returns `{ok, Pid} | {ok, Pid, Info} | {error,
-/// running | restarting | not_found | simple_one_for_one | term()}`.
+/// child by id. Returns `{ok, Pid} | {ok, Pid, Info} | {ok, undefined} |
+/// {error, running | restarting | not_found | simple_one_for_one | term()}`.
+/// `{ok, undefined}` is the success form when the child's start function
+/// returns `ignore`.
 /// `simple_one_for_one` fires for any `restart_child` call against a
 /// `simple_one_for_one` supervisor (`supervisor.erl:1113-1114`). The
 /// `term()` arm carries an arbitrary start-link failure.

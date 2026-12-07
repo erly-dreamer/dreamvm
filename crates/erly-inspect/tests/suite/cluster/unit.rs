@@ -1312,6 +1312,28 @@ fn ets_info_parses_full_proplist() {
 }
 
 #[test]
+fn ets_info_decodes_debug_fixed_lock_write_concurrency() {
+    use erly_inspect::cluster::ets::EtsWriteConcurrency;
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(Atom::known("ac_tab"));
+    let keys = EtsInfoKeys::all();
+    let (_, _, parser) = erly_inspect::cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    // OTP 29.1.2 erl_db.c reports `{debug_hash_fixed_number_of_locks, N}`.
+    let reply = make_list(vec![tuple2(
+        Term::Atom(Atom::known("write_concurrency")),
+        tuple2(
+            Term::Atom(Atom::known("debug_hash_fixed_number_of_locks")),
+            int(64),
+        ),
+    )]);
+    let result = parser.parse(reply).expect("parse").expect("table exists");
+    assert_eq!(
+        result.write_concurrency,
+        Some(EtsWriteConcurrency::DebugFixedLocks(64))
+    );
+}
+
+#[test]
 fn ets_info_undefined_returns_none() {
     let mut rpc = test_rpc();
     let table = EtsTableId::Name(Atom::known("no_such_table"));

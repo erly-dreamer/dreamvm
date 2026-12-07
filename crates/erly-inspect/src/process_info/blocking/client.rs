@@ -90,12 +90,13 @@ impl<A: Adapter> ProcessInfoClient<A> {
         self.0.close();
     }
 
-    /// Query `erlang:process_info(Pid)`, the default 17-item set.
+    /// Query `erlang:process_info(Pid)` with the BIF's default item selectors.
     ///
     /// Returns `Ok(None)` if the process has exited (BIF returns `undefined`).
     /// The reply proplist is decoded by reading atom keys from each entry;
-    /// the 17 default items are whatever the BIF chooses, not a client-side
-    /// constant.
+    /// the selectors are whatever the BIF chooses, not a client-side
+    /// constant, and the reply can hold fewer entries than selectors (for
+    /// example no `registered_name` entry for an unregistered process).
     ///
     /// Takes ownership of `pid` so values returned by [`list_processes`] can
     /// move directly into a process sweep. Clone the pid explicitly when it

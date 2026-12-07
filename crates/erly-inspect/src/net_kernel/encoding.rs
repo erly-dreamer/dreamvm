@@ -141,9 +141,10 @@ pub fn encode_allowed_call() -> RpcEnvelope {
 /// `pid` is the typed `Pid` (from `erly-symbols`) the BIF inspects.
 /// When the call is RPC'd to a peer, the peer executes the BIF against
 /// its own connection state: a pid local to the peer returns `true`;
-/// a pid on a node the peer has a dist channel to returns whether that
-/// channel negotiated `DFLAG_UNICODE_IO`; a pid whose origin the peer
-/// has no entry for surfaces as `false` from the C BIF.
+/// a pid whose origin node has a distribution entry on the peer returns
+/// whether that entry's flags include `DFLAG_UNICODE_IO` (`dist.c`
+/// `net_kernel_dflag_unicode_io_1` reads the pid's dist entry flags; it
+/// defines no separate missing-entry branch).
 ///
 /// Returns the bare atom `true` or the bare atom `false`.
 ///

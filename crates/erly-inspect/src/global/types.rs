@@ -42,8 +42,10 @@ use erly_etf::Term;
 pub struct LockId {
     /// The resource being locked.
     pub resource_id: Term,
-    /// Identifies the lock holder (commonly a pid, but any term is legal
-    /// per the OTP type).
+    /// The requester term that, together with `resource_id`, identifies the
+    /// lock when matching (any term is legal per the OTP type). It is not
+    /// the owning process: OTP's `global` records and monitors the calling
+    /// pid of `set_lock` separately from this term.
     pub requester_id: Term,
 }
 

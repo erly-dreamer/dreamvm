@@ -3,7 +3,7 @@
 //!
 //! Three public entry points:
 //! - [`parse_process_info_reply`]: decodes the `process_info` proplist into
-//!   a `ProcessInfo`. Uses atom-name dispatch for both the default-17-item
+//!   a `ProcessInfo`. Uses atom-name dispatch for both the default-selector
 //!   and explicit-items reply shapes.
 //! - [`parse_processes_reply`]: decodes the `processes/0` pid list.
 //! - [`parse_process_flag_save_calls_reply`]: decodes the previous
