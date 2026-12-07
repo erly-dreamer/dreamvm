@@ -31,6 +31,7 @@ use erly_crashdump::sim_reproducer::{SimFaultEntry, read_sim_reproducer, write_s
 
 const SIM_CLUSTER_ERL: &str = r#"-module(sim_cluster_probe).
 -export([
+    spawn_replies/1,
     responder_loop/0,
     orchestrate_3node/0,
     fifo_receiver/2,
@@ -177,6 +178,29 @@ spawn_link_remote_crash_trapped(PeerNode) ->
         missing_remote_exit_signal
     end.
 
+%% `reply` picks the outcomes that are reported, and `reply_tag` their first element.
+spawn_replies(PeerNode) ->
+    Request = fun(Node, Options) ->
+        Ref = erts_internal:dist_spawn_request(
+            Node, {erlang, self, []}, Options, spawn_request),
+        receive
+            {Tag, Ref, ok, Pid} when is_pid(Pid) -> {Tag, ok};
+            {Tag, Ref, error, Reason} -> {Tag, Reason}
+        after 1000 -> silent
+        end
+    end,
+    [{spawn_reply, ok}, {{my, tag}, ok}, silent, silent, {spawn_reply, ok}] =
+        [Request(PeerNode, O)
+         || O <- [[], [{reply_tag, {my, tag}}], [{reply, no}], [{reply, error_only}],
+                  [{reply, success_only}]]],
+    [{mine, noconnection}, silent, silent, {spawn_reply, badopt}] =
+        [Request(nobody@sim, O)
+         || O <- [[{reply, error_only}, {reply_tag, mine}], [{reply, success_only}],
+                  [{reply, no}], [{reply, bogus}]]],
+    badarg = erts_internal:dist_spawn_request(
+        PeerNode, {erlang, self, []}, [{reply, no}], spawn_opt),
+    ok.
+
 chaos_target() ->
     %% Fails ONLY when BOTH `/sim/wal` has `enospc` on node_a@sim AND node_a -> node_b is partitioned!
     case dreamvm_sim:check_fs_fault(<<"/sim/wal/0001.log">>) of
@@ -200,22 +224,43 @@ check_outside_sim() ->
 
 fn compile_probe_beam() -> Vec<u8> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
-    let tmp = std::env::temp_dir().join(format!("dreamvm-sim1-probe-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let tmp = dir.path();
     let erl_path = tmp.join("sim_cluster_probe.erl");
     std::fs::write(&erl_path, SIM_CLUSTER_ERL).expect("write erl");
     let st = Command::new(otp.executable("erlc").expect("erlc"))
         .arg("-o")
-        .arg(&tmp)
+        .arg(tmp)
         .arg(&erl_path)
         .stdin(Stdio::null())
         .status()
         .expect("erlc");
     assert!(st.success(), "erlc failed");
-    let bytes = std::fs::read(tmp.join("sim_cluster_probe.beam")).expect("read beam");
-    let _ = std::fs::remove_dir_all(&tmp);
-    bytes
+    std::fs::read(tmp.join("sim_cluster_probe.beam")).expect("read beam")
+}
+
+#[test]
+fn a_remote_spawn_request_honours_its_reply_options() {
+    let mut cluster = MultiNodeSimCluster::new(&["node_a@sim", "node_b@sim"], 1, 7);
+    cluster
+        .load_beam_on_all_nodes(&compile_probe_beam())
+        .expect("load beam");
+    let peer = cluster.nodes[0].atoms.intern("node_b@sim");
+    let pid = cluster.nodes[0].spawn_beam_mfa(
+        "sim_cluster_probe",
+        "spawn_replies",
+        &[DetachedTerm::immediate(RawWord::atom(peer))],
+    );
+    cluster.run_until_quiescent(1_000, 10_000);
+    let record = cluster.nodes[0].completed_record(pid).expect("completed");
+    assert!(
+        matches!(record.normal_return, Some(DetachedTerm::Immediate(w)) if w == RawWord::atom(ATOM_OK)),
+        "{}",
+        dreamvm_core_exec::sim_cluster_multi::erlang_text(
+            &record.exit_reason,
+            &cluster.nodes[0].atoms
+        )
+    );
 }
 
 #[test]

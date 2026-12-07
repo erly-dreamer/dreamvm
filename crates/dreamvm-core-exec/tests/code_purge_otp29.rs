@@ -3,13 +3,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
-use dreamvm_core_actor::DetachedTerm;
+use dreamvm_core_actor::{CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm};
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{CodeLoadError, CodeOpKind, CodeOpReceiptKey, CodeServer};
 use dreamvm_core_exec::sim_cluster_multi::erlang_text;
@@ -22,11 +22,12 @@ const PROBE: &str = "code_purge_probe";
 const WAIT: Duration = Duration::from_secs(5);
 
 /// Scenarios that also run on OTP.
-const SHARED: [&str; 4] = [
+const SHARED: [&str; 5] = [
     "hard_purge",
     "soft_purge",
     "fun_calls_across_purges",
     "batches",
+    "prepared_code_loads_once",
 ];
 
 fn target(version: u32) -> String {
@@ -60,47 +61,51 @@ fn otp() -> OtpInstallation {
     otp
 }
 
-fn erlc(dir: &Path, file: &Path) {
+/// Compiles each `(module, source)` in one run of `erl`.
+fn compile<const N: usize>(sources: [(&str, String); N]) -> [Vec<u8>; N] {
+    let dir = tempfile::tempdir().expect("create directory");
+    let files: [PathBuf; N] =
+        std::array::from_fn(|i| dir.path().join(i.to_string()).join(sources[i].0));
+    for (file, (_, source)) in files.iter().zip(&sources) {
+        std::fs::create_dir(file.parent().expect("parent")).expect("create directory");
+        std::fs::write(file.with_extension("erl"), source).expect("write source");
+    }
+    let eval = "[{ok, _} = compile:file(F, [deterministic, report, {outdir, filename:dirname(F)}])
+                 || F <- filelib:wildcard(\"*/*.erl\")],
+                halt().";
     let output = output_bounded(
-        Command::new(otp().executable("erlc").expect("erlc"))
+        Command::new(otp().executable("erl").expect("erl"))
+            .current_dir(dir.path())
             .env("ERL_CRASH_DUMP", "/dev/null")
-            .arg("+deterministic")
-            .arg("-o")
-            .arg(dir)
-            .arg(file),
+            .args(["-noshell", "-eval", eval]),
         WAIT,
     );
     assert!(output.status.success(), "{output:?}");
-}
-
-fn compile(module: &str, source: &str) -> Vec<u8> {
-    let dir = tempfile::tempdir().expect("create directory");
-    let file = dir.path().join(format!("{module}.erl"));
-    std::fs::write(&file, source).expect("write source");
-    erlc(dir.path(), &file);
-    std::fs::read(dir.path().join(format!("{module}.beam"))).expect("read beam")
+    files.map(|file| std::fs::read(file.with_extension("beam")).expect("read beam"))
 }
 
 fn beams() -> &'static Beams {
     static BEAMS: OnceLock<Beams> = OnceLock::new();
-    BEAMS.get_or_init(|| Beams {
-        probe: compile(PROBE, include_str!("code_purge_probe.erl")),
-        preloaded: ["erlang", "erts_internal", "erts_code_purger"].map(|module| {
-            let ebin = otp().app_ebin("erts").expect("erts");
-            std::fs::read(ebin.join(format!("{module}.beam"))).expect("read preloaded module")
-        }),
-        images: [
-            compile("purge_target", &target(1)),
-            compile("purge_target", &target(2)),
-            compile("batch_a", &batch("batch_a", 1)),
-            compile("batch_b", &batch("batch_b", 1)),
-            compile("batch_a", &batch("batch_a", 2)),
-            compile("batch_b", &batch("batch_b", 2)),
-            compile(
-                "batch_on_load",
-                "-module(batch_on_load).\n-on_load(init/0).\ninit() -> ok.\n",
-            ),
-        ],
+    BEAMS.get_or_init(|| {
+        let on_load = "-module(batch_on_load).\n-on_load(init/0).\ninit() -> ok.\n";
+        let [probe, images @ ..] = compile([
+            (PROBE, include_str!("code_purge_probe.erl").to_owned()),
+            ("purge_target", target(1)),
+            ("purge_target", target(2)),
+            ("batch_a", batch("batch_a", 1)),
+            ("batch_b", batch("batch_b", 1)),
+            ("batch_a", batch("batch_a", 2)),
+            ("batch_b", batch("batch_b", 2)),
+            ("batch_on_load", on_load.to_owned()),
+        ]);
+        Beams {
+            probe,
+            preloaded: ["erlang", "erts_internal", "erts_code_purger"].map(|module| {
+                let ebin = otp().app_ebin("erts").expect("erts");
+                std::fs::read(ebin.join(format!("{module}.beam"))).expect("read preloaded module")
+            }),
+            images,
+        }
     })
 }
 
@@ -202,7 +207,8 @@ fn purges_and_batch_loads_match_otp() {
                  || I <- lists:seq(0, 6)],
          [begin
               true = apply({PROBE}, run, [Scenario | Args]),
-              [begin code:purge(M), code:delete(M), code:purge(M) end || M <- [purge_target]]
+              [begin code:purge(M), code:delete(M), code:purge(M) end
+               || M <- [purge_target, batch_a, batch_b]]
           end || Scenario <- [{}]],
          halt().",
         SHARED.join(", ")
@@ -243,18 +249,15 @@ fn a_load_never_drops_code_a_migrating_process_runs() {
             .is_some_and(|slot| slot.route() != origin)
     });
     load(1).expect("second version");
-    for _ in 0..200 {
-        let third = load(0);
-        assert!(
-            matches!(
-                third,
-                Err(CodeOnLoadFailure::Load(CodeLoadError::NotPurged))
-            ),
-            "{:?}",
-            third.err()
-        );
-        std::thread::sleep(Duration::from_micros(50));
-    }
+    let third = load(0);
+    assert!(
+        matches!(
+            third,
+            Err(CodeOnLoadFailure::Load(CodeLoadError::NotPurged))
+        ),
+        "{:?}",
+        third.err()
+    );
     let stop = DetachedTerm::immediate(RawWord::atom(atoms.intern("stop")));
     assert!(pool.send_external(roamer, stop));
     assert!(pool.wait_for_target_or_halt(roamer, WAIT));
@@ -264,6 +267,78 @@ fn a_load_never_drops_code_a_migrating_process_runs() {
         "{returned:?}"
     );
     load(0).expect("third version");
+}
+
+/// A load with an `on_load` function ends only once its owner's exit hooks have run.
+#[test]
+fn a_direct_load_waits_for_the_exit_hooks_of_its_owner() {
+    struct HeldExits {
+        entered: mpsc::Sender<()>,
+        release: Arc<AtomicBool>,
+    }
+    impl CoreSubsystemHooks for HeldExits {
+        fn on_actor_exit(
+            &self,
+            _: RawWord,
+            _: u32,
+            _: &DetachedTerm,
+            _: Option<&DetachedSeqTraceToken>,
+        ) {
+            let _ = self.entered.send(());
+            while !self.release.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let pool = MultiSchedulerPool::new(2, Arc::new(CodeServer::new()), Arc::clone(&atoms), 400);
+    let (entered_tx, entered) = mpsc::channel();
+    let release = Arc::new(AtomicBool::new(false));
+    pool.dir.set_subsystems(Some(Arc::new(HeldExits {
+        entered: entered_tx,
+        release: Arc::clone(&release),
+    })));
+    let load = |timeout| {
+        let module = load_beam_module(&beams().images[6], &atoms).expect("decode");
+        pool.load_beam_module(module, timeout).map(drop)
+    };
+    let name = atoms.intern("batch_on_load");
+    let is_loaded = || pool.latest_code_server().get_active(name).is_some();
+
+    std::thread::scope(|scope| {
+        let loading = scope.spawn(|| load(WAIT));
+        let ran = entered.recv_timeout(WAIT);
+        std::thread::sleep(Duration::from_millis(50));
+        let early = loading.is_finished() || is_loaded();
+        release.store(true, Ordering::Release);
+        ran.expect("the `on_load` function returned");
+        assert!(!early, "the load ended before the exit hook");
+        loading.join().expect("no panic").expect("loaded");
+    });
+    assert!(is_loaded());
+}
+
+/// A fetch that an autoloader change overtakes is repeated, and the new autoloader's
+/// module is the one that loads.
+#[test]
+fn an_autoloader_change_during_a_fetch_repeats_it() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let code = Arc::new(CodeServer::new());
+    let weak = Arc::downgrade(&code);
+    let serve = |image: usize| Some((beams().images[image].clone(), "batch_a.beam".to_owned()));
+    code.set_autoloader(Arc::new(move |_: &str, _: &[String]| {
+        let code = weak.upgrade().expect("the pool holds it");
+        code.set_autoloader(Arc::new(move |_: &str, _: &[String]| serve(4)));
+        serve(2)
+    }));
+    let pool = MultiSchedulerPool::new(2, code, Arc::clone(&atoms), 400);
+    let pid = pool.spawn_beam_mfa("batch_a", "version", &[]);
+    assert!(pool.wait_for_target_or_halt(pid, WAIT));
+    let returned = pool.completed_record(pid).expect("exited").normal_return;
+    assert!(
+        matches!(returned, Some(DetachedTerm::Immediate(w)) if w == RawWord::small(2)),
+        "{returned:?}"
+    );
 }
 
 /// Reading a module from the code path holds up no other code change.

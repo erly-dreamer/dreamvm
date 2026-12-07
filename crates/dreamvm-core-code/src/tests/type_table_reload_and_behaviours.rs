@@ -612,6 +612,17 @@ compute(N) -> N * 3 + 1.
     assert_eq!(server.module_epoch_of(callee_atom), epoch_before);
     assert!(server.line_breakpoint_armed(callee_atom, 4));
     assert!(server.on_load_failed(callee_atom));
+    // One refused module leaves the whole batch as it was.
+    server.set_line_breakpoint(caller_atom, 4, true);
+    let batch = [&caller_v1, &callee_bad_v2].map(|bytes| load_beam_module(bytes, &atoms).unwrap());
+    assert!(matches!(
+        server.load_together(batch.into()),
+        Err(CodeLoadError::IncompatibleSignature(_))
+    ));
+    assert!(server.line_breakpoint_armed(caller_atom, 4));
+    assert!(server.line_breakpoint_armed(callee_atom, 4));
+    assert_eq!(server.old_id_of(caller_atom), None);
+    assert_eq!(server.module_epoch_of(callee_atom), epoch_before);
     assert!(!server.export_entry_active(callee_atom, compute_atom, 2));
     assert!(server.reload_signature_warnings().is_empty());
 

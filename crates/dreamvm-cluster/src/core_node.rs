@@ -7494,10 +7494,14 @@ fn handle_inbound_beam_spawn_request(
     let scheduler_out_of_range = opts
         .scheduler
         .is_some_and(|n| n < 0 || n > shared.dir.num_schedulers() as i64);
-    if opts.badopt || scheduler_out_of_range {
+    let heap = shared
+        .dir
+        .resolve_spawn_heap(opts.heap)
+        .filter(|_| !opts.badopt && !scheduler_out_of_range);
+    let Some(heap) = heap else {
         refuse(core_peer, shared.atoms.intern("badopt"));
         return;
-    }
+    };
     let mut owner = shared.scratch_owner(256, 64);
     let list_w = arg_list.materialize_into(&mut owner);
     let raw_elems: Option<Vec<RawWord>> = owner
@@ -7531,6 +7535,7 @@ fn handle_inbound_beam_spawn_request(
         initial_call: u8::try_from(arity)
             .ok()
             .map(|arity| (module_atom, function_atom, arity)),
+        max_heap: heap.max_heap,
         off_heap_message_queue: opts.off_heap_message_queue,
         ..NewProcess::default()
     };
@@ -7581,12 +7586,12 @@ fn handle_inbound_beam_spawn_request(
             id_serial: from_id_serial,
         }),
         initial_monitor,
-        young_cap: 233,
+        young_cap: heap.young_cap,
         old_cap: 0,
-        // `max_heap_size` and `min_heap_size` are validated by the options parser
-        // but not applied: both resolve against system settings that only the
-        // runtime's code server holds, so the child takes the system defaults.
         mem_opts: SpawnMemOpts {
+            max_heap: Some(heap.max_heap),
+            min_heap_size: heap.min_heap_size,
+            async_dist: opts.async_dist,
             bound_scheduler,
             priority: opts.priority,
             off_heap_message_queue: opts.off_heap_message_queue,
@@ -10545,6 +10550,74 @@ mod tests {
             node.monitor_p(&peer, watcher, target, 33, None),
             Err(DistNodeError::NotConnected { .. })
         ));
+    }
+
+    /// A spawn another node requested starts with the heap and `async_dist` options it
+    /// asked for, unless this node's settings refuse them.
+    #[test]
+    fn an_inbound_spawn_applies_its_process_options() {
+        use dreamvm_core_actor::{MaxHeapSize, SpawnHeap, SpawnHeapRequest};
+
+        let node = test_node("local@127.0.0.1");
+        let shared = &node.shared;
+        let heap = SpawnHeap {
+            young_cap: 1_598,
+            min_heap_size: 1_598,
+            max_heap: MaxHeapSize {
+                size: 5_000,
+                ..MaxHeapSize::DEFAULT
+            },
+        };
+        shared.dir.set_spawn_heap_resolver(Box::new(move |request| {
+            (request.min_heap_size == Some(1_000)).then_some(heap)
+        }));
+        let mut core_peer = CoreDistPeer::new(
+            shared.vm_identity(),
+            "peer@127.0.0.1",
+            1,
+            core_default_dflags(true),
+            &shared.atoms,
+            &shared.nodes,
+        );
+        let peer_slot = core_peer.peer_slot;
+        let mut request = |min_heap_size| {
+            let opts = crate::core_dist::CoreSpawnOpts {
+                async_dist: true,
+                heap: SpawnHeapRequest {
+                    min_heap_size: Some(min_heap_size),
+                    max_heap: None,
+                },
+                ..Default::default()
+            };
+            handle_inbound_beam_spawn_request(
+                shared,
+                &mut core_peer,
+                RemoteWireRef::new3(peer_slot, [1, 2, 3]),
+                peer_slot,
+                3,
+                shared.atoms.intern("erlang"),
+                shared.atoms.intern("self"),
+                0,
+                opts,
+                &DetachedTerm::immediate(RawWord::NIL),
+                DetachedTerm::immediate(RawWord::NIL),
+                None,
+            );
+            let mut spawns = Vec::new_in(OriginAlloc::new());
+            for shard in &shared.dir.shards {
+                shard.drain_spawns(&mut spawns);
+            }
+            spawns
+        };
+        assert!(request(9_999).is_empty(), "answered `badopt`");
+        let spawns = request(1_000);
+        let [spawn] = spawns.as_slice() else {
+            panic!("one child");
+        };
+        assert_eq!(spawn.young_cap, 1_598);
+        assert_eq!(spawn.mem_opts.min_heap_size, 1_598);
+        assert_eq!(spawn.mem_opts.max_heap, Some(heap.max_heap));
+        assert!(spawn.mem_opts.async_dist);
     }
 
     #[tokio::test]

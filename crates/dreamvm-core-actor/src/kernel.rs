@@ -1770,6 +1770,48 @@ pub struct SpawnMemOpts {
     pub async_dist: bool,
 }
 
+/// A `max_heap_size` option as written. A flag it leaves out takes the system's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaxHeapRequest {
+    pub size: u64,
+    pub kill: Option<bool>,
+    pub error_logger: Option<bool>,
+    pub include_shared_binaries: Option<bool>,
+}
+
+impl MaxHeapRequest {
+    #[must_use]
+    pub fn resolve(self, system: MaxHeapSize) -> MaxHeapSize {
+        MaxHeapSize {
+            size: self.size,
+            kill: self.kill.unwrap_or(system.kill),
+            error_logger: self.error_logger.unwrap_or(system.error_logger),
+            include_shared_binaries: self
+                .include_shared_binaries
+                .unwrap_or(system.include_shared_binaries),
+        }
+    }
+}
+
+/// The heap options of a spawn another node requested.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpawnHeapRequest {
+    pub min_heap_size: Option<u64>,
+    pub max_heap: Option<MaxHeapRequest>,
+}
+
+/// A [`SpawnHeapRequest`] under this node's system settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnHeap {
+    pub young_cap: usize,
+    /// As [`SpawnMemOpts::min_heap_size`].
+    pub min_heap_size: u64,
+    pub max_heap: MaxHeapSize,
+}
+
+/// Resolves a [`SpawnHeapRequest`], or returns `None` for a bad option.
+pub type SpawnHeapResolver = Box<dyn Fn(SpawnHeapRequest) -> Option<SpawnHeap> + Send + Sync>;
+
 /// What a process's slot says about it from the moment the process is visible.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NewProcess {
@@ -2477,9 +2519,7 @@ impl PidSlot {
         let mut held = held.peekable();
         let mut observers = observers.peekable();
         if held.peek().is_none() && observers.peek().is_none() {
-            if self.has_monitor_snapshot.load(Ordering::Relaxed) {
-                self.clear_monitors(pid);
-            }
+            self.clear_monitors(pid);
             return;
         }
         let mut stored = self
@@ -2505,7 +2545,10 @@ impl PidSlot {
     }
 
     /// Drops the monitors published for `pid`, unless they are a later process's.
-    pub fn clear_monitors(&self, pid: RawWord) {
+    fn clear_monitors(&self, pid: RawWord) {
+        if !self.has_monitor_snapshot.load(Ordering::Relaxed) {
+            return;
+        }
         let mut stored = self
             .monitor_snapshot
             .lock()
@@ -5082,9 +5125,30 @@ pub struct PidSlotDirectory {
     /// Undelivered `copy_literals` collector notifications retained when signal routing
     /// refused delivery (for example, under a full collector mailbox).
     pending_literal_collector_notices: AtomicUsize,
+    /// Reads the system heap settings, which the code server holds.
+    spawn_heap_resolver: OnceLock<SpawnHeapResolver>,
 }
 
 impl PidSlotDirectory {
+    /// Installs the VM's heap settings for [`Self::resolve_spawn_heap`].
+    pub fn set_spawn_heap_resolver(&self, resolver: SpawnHeapResolver) {
+        let _ = self.spawn_heap_resolver.set(resolver);
+    }
+
+    /// The heap of a process another node asked for, or `None` when its options are
+    /// bad. A directory without a BEAM runtime has only the built-in defaults.
+    #[must_use]
+    pub fn resolve_spawn_heap(&self, request: SpawnHeapRequest) -> Option<SpawnHeap> {
+        match self.spawn_heap_resolver.get() {
+            Some(resolve) => resolve(request),
+            None => Some(SpawnHeap {
+                young_cap: 233,
+                min_heap_size: 0,
+                max_heap: MaxHeapSize::DEFAULT,
+            }),
+        }
+    }
+
     pub fn new(
         num_schedulers: usize,
         atom_kill: u32,
@@ -5151,6 +5215,7 @@ impl PidSlotDirectory {
             debug_freezes: crate::DebugFreezeTable::new(),
             causal_contexts: crate::CausalContextRegistry::new(),
             pending_literal_collector_notices: AtomicUsize::new(0),
+            spawn_heap_resolver: OnceLock::new(),
         })
     }
 
@@ -6204,6 +6269,10 @@ impl PidSlotDirectory {
             .map(|slot| self.cancel_bif_timers_of(slot, generation));
         let residual = shard.release_slot(pid);
         drop(timers);
+        // Nothing more is published for a pid whose liveness has ended.
+        if let Some(slot) = &slot {
+            slot.clear_monitors(pid);
+        }
         self.release_scheduler_wall_time(pid);
         if let Some(residual) = residual {
             self.unregister_pid(pid);
@@ -6872,6 +6941,26 @@ impl PidSlotDirectory {
         let (sched, generation, slot_idx) = pid.as_pid()?;
         let slot = self.shards.get(sched as usize)?.slot_arc(slot_idx)?;
         slot.matches_live(generation).then_some(slot)
+    }
+
+    /// Tells the target of a monitor that `observer` has dropped it: a local process or
+    /// port, or a process on another node for `NIL`.
+    pub fn demonitor(&self, observer: RawWord, target: RawWord, monitor_ref: u64) {
+        if target.as_pid().is_some() {
+            let _ = self.send_signal(
+                target,
+                SignalEnvelope::Demonitor {
+                    observer,
+                    monitor_ref,
+                },
+            );
+        } else if let Some(subs) = self.subsystems() {
+            if target.as_port().is_some() {
+                let _ = subs.demonitor_port(target, observer, monitor_ref);
+            } else if target == RawWord::NIL {
+                subs.dist_demonitor_remote(observer, monitor_ref);
+            }
+        }
     }
 
     /// Packs a local reply-alias id for `pid`, drawing its sequence from the
@@ -7700,29 +7789,20 @@ fn fold_down(
 ) -> SignalFoldResult {
     actor.deactivate_alias(monitor_ref);
     let owned = actor.remove_outbound_monitor(monitor_ref).is_some();
-    let fibers_record_monitors = actor
-        .exec
-        .cold_suspended
-        .as_ref()
-        .is_some_and(|cold| !cold.fiber_monitor_owners.is_empty());
     let fiber_owner = take_fiber_monitor_owner(actor, monitor_ref);
     if actor.take_flushed_monitor(monitor_ref) {
         return SignalFoldResult::KeepRunning { woke: false };
     }
     // OTP converts an incoming `MONITOR_DOWN` signal into a mailbox message only
     // while its origin monitor is still registered on the observer
-    // (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c). BEAM and ThreadHome
-    // processes register every outbound monitor in `outbound_monitors`, so checking
-    // ownership here drops late/duplicate DOWNs even if `flushed_monitors` evicted
-    // older keys. A fiber process joins them once its monitors go through
-    // `FiberCtx::record_monitor`; until every host fiber uses it, one that has
-    // recorded none still accepts an unowned DOWN. Every home registers a monitor
-    // whose ref is an alias.
+    // (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c). BEAM, fiber and
+    // ThreadHome processes register every outbound monitor in `outbound_monitors`, so
+    // checking ownership here drops late/duplicate DOWNs even if `flushed_monitors`
+    // evicted older keys. Every home registers a monitor whose ref is an alias.
     let checks_ownership = match actor.hot.home_tag {
-        crate::HomeTag::Beam => true,
+        crate::HomeTag::Beam | crate::HomeTag::RustFiber => true,
         // A thread's remote monitor can fail before its scheduler registers it.
         crate::HomeTag::RustThread => !matches!(target, DownTarget::Remote { .. }),
-        crate::HomeTag::RustFiber => fibers_record_monitors,
         _ => false,
     };
     if !owned && (checks_ownership || (monitor_ref & ALIAS_REF_FLAG) != 0) {
@@ -7789,13 +7869,17 @@ fn try_intercept_call_wait_signal(
 ) -> Option<SignalFoldResult> {
     let sig = sig_slot.as_ref()?;
     match sig {
-        SignalEnvelope::Down { monitor_ref, .. } => {
+        SignalEnvelope::Down { monitor_ref, .. }
+        | SignalEnvelope::RemoteDown { monitor_ref, .. } => {
             let pos = actor
                 .exec
                 .cold_suspended
                 .as_ref()
                 .and_then(|c| c.call_waits.iter().position(|e| e.mon_ref == *monitor_ref))?;
-            let Some(SignalEnvelope::Down { reason, .. }) = sig_slot.take() else {
+            let Some(
+                SignalEnvelope::Down { reason, .. } | SignalEnvelope::RemoteDown { reason, .. },
+            ) = sig_slot.take()
+            else {
                 unreachable!();
             };
             let entry = actor.cold_mut().call_waits.remove(pos);
@@ -8037,23 +8121,8 @@ pub fn fold_signal_into_actor(
             if !accepted {
                 return SignalFoldResult::KeepRunning { woke: false };
             }
-            match auto_demon_target {
-                // A monitor of a process on another node.
-                Some(RawWord::NIL) => {
-                    if let Some(subs) = dir.subsystems() {
-                        subs.dist_demonitor_remote(actor.hot.pid, alias_ref);
-                    }
-                }
-                Some(target_pid) => {
-                    let _ = dir.send_signal(
-                        target_pid,
-                        SignalEnvelope::Demonitor {
-                            observer: actor.hot.pid,
-                            monitor_ref: alias_ref,
-                        },
-                    );
-                }
-                None => {}
+            if let Some(target) = auto_demon_target {
+                dir.demonitor(actor.hot.pid, target, alias_ref);
             }
             let msg_word = actor.materialize_message(payload);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
@@ -8088,22 +8157,8 @@ pub fn fold_signal_into_actor(
             if !accepted {
                 return SignalFoldResult::KeepRunning { woke: false };
             }
-            match auto_demon_target {
-                Some(RawWord::NIL) => {
-                    if let Some(subs) = dir.subsystems() {
-                        subs.dist_demonitor_remote(actor.hot.pid, alias_ref);
-                    }
-                }
-                Some(target_pid) => {
-                    let _ = dir.send_signal(
-                        target_pid,
-                        SignalEnvelope::Demonitor {
-                            observer: actor.hot.pid,
-                            monitor_ref: alias_ref,
-                        },
-                    );
-                }
-                None => {}
+            if let Some(target) = auto_demon_target {
+                dir.demonitor(actor.hot.pid, target, alias_ref);
             }
             let msg_word = actor.materialize_message(payload);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
@@ -9056,18 +9111,20 @@ mod kernel_tests {
         let mut actor = Actor::new_with_home(pid, crate::HomeTag::RustFiber, fiber_home(1), 64, 0);
         let mut wheel = LocalTimerWheel::new(0);
         let alias = pack_alias_ref_id_for_pid(pid, true, false);
-        let remote_down = || SignalEnvelope::RemoteDown {
-            monitor_ref: alias,
+        let remote_down = |monitor_ref| SignalEnvelope::RemoteDown {
+            monitor_ref,
             object: DetachedTerm::immediate(RawWord::small(8)),
             reason: DetachedTerm::immediate(RawWord::atom(3)),
             tag: Some(DetachedTerm::immediate(RawWord::small(9))),
         };
-        // The reply that consumed an alias also ended its monitor.
-        fold_signal_into_actor(&mut actor, remote_down(), &dir, &mut wheel);
+        // The reply that consumed an alias also ended its monitor, and 75 was removed.
+        for monitor_ref in [alias, 75] {
+            fold_signal_into_actor(&mut actor, remote_down(monitor_ref), &dir, &mut wheel);
+        }
         assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 0);
 
         actor.register_outbound_monitor(alias, RawWord::NIL);
-        fold_signal_into_actor(&mut actor, remote_down(), &dir, &mut wheel);
+        fold_signal_into_actor(&mut actor, remote_down(alias), &dir, &mut wheel);
         let message = actor.exec.mailbox.entries[actor.hot.msg_head as usize];
         let heap = &actor.exec.heap;
         heap.with_turn_read(message, |read, word| {
@@ -9080,6 +9137,93 @@ mod kernel_tests {
         .expect("the DOWN tuple");
         let cold = actor.exec.cold_suspended.as_ref().unwrap();
         assert!(cold.outbound_monitors.is_empty() && cold.monitor_tags.is_empty());
+    }
+
+    /// A message shaped like a `'DOWN'` neither ends the fiber's monitor nor counts as its
+    /// notice.
+    #[test]
+    fn a_forged_down_message_leaves_the_fiber_monitor_in_place() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let (_, dead, _) = dir.reserve_pid_on(0);
+        let mut actor = Actor::new_with_home(pid, crate::HomeTag::RustFiber, fiber_home(7), 64, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+        actor.cold_mut().fiber_monitor_owners.push((70, 7));
+        actor.register_outbound_monitor(70, dead);
+        let accepted = |actor: &Actor| match &actor.exec.home {
+            crate::ExecutionHome::RustFiber(fiber) => fiber.accepted_down_refs.clone(),
+            _ => panic!("a fiber home"),
+        };
+
+        let mut heap = RegionOwner::with_capacity(32, 0);
+        let monitor_ref = alloc_local_ref_on_owner(&mut heap, 70);
+        let down = heap
+            .try_alloc_tuple(&[
+                RawWord::atom(dreamvm_core_word::ATOM_DOWN),
+                monitor_ref,
+                RawWord::atom(ATOM_PROCESS),
+                dead,
+                RawWord::atom(3),
+            ])
+            .expect("room");
+        let forged = SignalEnvelope::Message {
+            from: dead,
+            payload: DetachedTerm::from_owner(&mut heap, down),
+        };
+        fold_signal_into_actor(&mut actor, forged, &dir, &mut wheel);
+        assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 1);
+        assert!(accepted(&actor).is_empty());
+
+        fold_signal_into_actor(&mut actor, self::down(70, dead), &dir, &mut wheel);
+        assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 2);
+        assert_eq!(accepted(&actor), [70]);
+    }
+
+    #[test]
+    fn a_remote_down_ends_the_call_waiting_on_its_monitor() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let mut actor = Actor::new_with_home(pid, crate::HomeTag::RustFiber, fiber_home(7), 64, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+        actor.register_outbound_monitor(70, RawWord::NIL);
+        actor
+            .cold_mut()
+            .call_waits
+            .push(crate::homes::CallWaitEntry {
+                seq: 0,
+                atom_alias: 0,
+                alias_ref: 69,
+                mon_ref: 70,
+                target_pid: RawWord::NIL,
+                activation_id: 7,
+                timer_token: crate::TimerToken::NONE,
+                sink: crate::homes::CallWaitSink::Fiber { activation_id: 7 },
+            });
+        let down = SignalEnvelope::RemoteDown {
+            monitor_ref: 70,
+            object: DetachedTerm::immediate(RawWord::small(8)),
+            reason: DetachedTerm::immediate(RawWord::atom(3)),
+            tag: None,
+        };
+        fold_signal_into_actor(&mut actor, down, &dir, &mut wheel);
+        assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 0);
+        let cold = actor.exec.cold_suspended.as_ref().unwrap();
+        assert!(cold.call_waits.is_empty() && cold.outbound_monitors.is_empty());
+    }
+
+    #[test]
+    fn an_exited_process_leaves_no_monitor_snapshot_in_its_slot() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let slot = dir.slot_for_pid(pid).unwrap();
+        let held = [crate::OriginMonitor::by_id(70, RawWord::NIL)];
+        slot.publish_monitors(pid, held.into_iter(), [pid].into_iter());
+        assert!(slot.monitor_snapshot.lock().unwrap().is_some());
+        dir.release_pid(pid);
+        assert!(slot.monitor_snapshot.lock().unwrap().is_none());
+        // A publication that comes after the exit stores nothing either.
+        slot.publish_monitors(pid, held.into_iter(), [pid].into_iter());
+        assert!(slot.monitor_snapshot.lock().unwrap().is_none());
     }
 
     #[test]

@@ -2441,6 +2441,8 @@ pub enum CodeLoadError {
     OnLoadAlreadyPending,
     /// No `pending` `on_load` module was staged for `commit_on_load`.
     NoPendingOnLoad,
+    /// [`PreparedCode`] that an earlier `erlang:finish_loading/1` installed.
+    AlreadyLoaded,
     /// Strict hot-reload signature check rejected an export signature incompatible with a live caller.
     IncompatibleSignature(type_table::IncompatibleSignatureError),
 }
@@ -2486,40 +2488,83 @@ pub enum PurgeStep {
     Soft,
 }
 
-/// Module images queued for the code coordinator, which installs all of them in one code
-/// view or none.
-pub struct StagedBinaryLoad {
-    /// Each module's name and image. Only `erlang:finish_loading/1` queues several.
-    pub images: Vec<(u32, StagedImage)>,
-    /// The receipt the caller waits for, when one does.
-    pub receipt: Option<CodeOpReceiptKey>,
-    /// `erlang:finish_loading/1`: old code in the way is the caller's to purge, and an
-    /// `on_load` image stays pending for the caller to run its `on_load` function. For any
-    /// other load the coordinator does both.
-    pub finish_loading: bool,
+/// A load queued for the code coordinator.
+pub enum StagedBinaryLoad {
+    /// `code:load_binary/3`, `erlang:load_module/2`, or a load from Rust. The coordinator
+    /// purges old code in the way and runs the image's `on_load` function.
+    Image {
+        module: u32,
+        image: StagedImage,
+        /// The receipt the caller waits for, when one does.
+        receipt: Option<CodeOpReceiptKey>,
+    },
+    /// `erlang:finish_loading/1`, which [`CodeServer::finish_loading`] performs.
+    Prepared {
+        code: Vec<Arc<PreparedCode>>,
+        receipt: CodeOpReceiptKey,
+    },
 }
 
-/// The image of a [`StagedBinaryLoad`]: the `.beam` bytes, or the module
-/// `erlang:prepare_loading/2` already decoded, which the coordinator installs without
-/// decoding it again (OTP's prepared code, `beam_load.c`).
+/// The image of a [`StagedBinaryLoad::Image`].
 pub enum StagedImage {
     Bytes(Vec<u8>),
+    /// A module its caller already decoded, which keeps the options it was decoded with.
     Decoded(Box<CodeModule>),
+    /// A module its caller already decoded. The coordinator decodes it again if the VM's
+    /// [`CodeServer::load_options`] change before it is installed.
+    #[cfg(feature = "loader")]
+    DecodedFrom(Box<CodeModule>, ImageSource),
 }
 
-impl StagedImage {
-    /// Decodes a byte image with the options supplied at consumption.
-    /// A prepared module keeps the instrumentation options sampled during preparation.
-    #[cfg(feature = "loader")]
-    pub fn into_module(
-        self,
-        atoms: &dreamvm_core_word::AtomTable,
-        options: beam_loader::LoadOptions,
-    ) -> Result<CodeModule, beam_loader::BeamLoadError> {
-        match self {
-            Self::Bytes(bytes) => beam_loader::load_beam_module_with(&bytes, atoms, options),
-            Self::Decoded(module) => Ok(*module),
+/// What a module was decoded from.
+#[cfg(feature = "loader")]
+pub struct ImageSource {
+    pub bytes: Vec<u8>,
+    pub options: beam_loader::LoadOptions,
+}
+
+/// `erlang:prepare_loading/2`'s prepared code (OTP's magic binary, `beam_load.c`): a module
+/// decoded once, which every copy of its handle shares and which loads once.
+pub struct PreparedCode {
+    name_atom: u32,
+    has_on_load: bool,
+    /// Taken only by [`CodeServer::finish_loading`], which puts it back if it refuses the
+    /// batch. An empty slot therefore does not mean that the code is loaded.
+    module: std::sync::Mutex<Option<Box<CodeModule>>>,
+    /// Set once a batch with this code is accepted, and never cleared.
+    loaded: core::sync::atomic::AtomicBool,
+}
+
+impl PreparedCode {
+    #[must_use]
+    pub fn new(module: CodeModule) -> Self {
+        Self {
+            name_atom: module.name_atom,
+            has_on_load: module.on_load_entry_pc.is_some(),
+            module: std::sync::Mutex::new(Some(Box::new(module))),
+            loaded: core::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[must_use]
+    pub const fn name_atom(&self) -> u32 {
+        self.name_atom
+    }
+
+    #[must_use]
+    pub const fn has_on_load(&self) -> bool {
+        self.has_on_load
+    }
+
+    fn module(&self) -> std::sync::MutexGuard<'_, Option<Box<CodeModule>>> {
+        self.module.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a `finish_loading/1` accepted this code. The view that holds the module may
+    /// not be published yet.
+    #[must_use]
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::Acquire)
     }
 }
 
@@ -2654,6 +2699,8 @@ pub enum CodeOpOutcome {
     /// checking found an incompatible export, or `finish_after_on_load/2` named an image
     /// that is no longer pending (`badarg`).
     Refused,
+    /// `finish_loading/1` got prepared code that was already loaded (`badarg`).
+    AlreadyLoaded,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4500,6 +4547,11 @@ pub struct CodeServerShared {
     /// and every later load of the same code's funs, name (see `CodeModule::fun_entry_id`).
     fun_entries: std::sync::RwLock<HashMap<(u32, [u8; 16]), u32>>,
     failed_autoloads: std::sync::RwLock<std::collections::HashSet<u32>>,
+    /// Changes under the `autoload_source_lock` and `failed_autoloads` locks.
+    autoload_source_version: AtomicU64,
+    /// See [`CodeServer::autoload_source_lock`]. Taken before the locks of the autoloader,
+    /// the extra code path and the failed autoloads.
+    autoload_source_lock: Arc<std::sync::Mutex<()>>,
     /// Modules whose autoloaded image's `on_load` did not return `ok`.
     failed_on_loads: std::sync::RwLock<std::collections::HashSet<u32>>,
     /// Export stubs created by `make_fun/3`, distribution, or trusted `binary_to_term`
@@ -4811,6 +4863,8 @@ impl CodeServer {
                 retired_lambdas: std::sync::RwLock::new(HashMap::new()),
                 fun_entries: std::sync::RwLock::new(HashMap::new()),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
+                autoload_source_version: AtomicU64::new(0),
+                autoload_source_lock: Arc::default(),
                 failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 staged_export_stubs: std::sync::Mutex::new(std::collections::HashSet::new()),
                 dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
@@ -5278,6 +5332,8 @@ impl CodeServer {
                 retired_lambdas: std::sync::RwLock::new(retired_lambdas),
                 fun_entries: std::sync::RwLock::new(fun_entries),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
+                autoload_source_version: AtomicU64::new(0),
+                autoload_source_lock: Arc::default(),
                 failed_on_loads: std::sync::RwLock::new(std::collections::HashSet::new()),
                 staged_export_stubs: std::sync::Mutex::new(std::collections::HashSet::new()),
                 dynamic_code_paths: std::sync::RwLock::new(Vec::new()),
@@ -5343,18 +5399,52 @@ impl CodeServer {
     }
 
     /// Replaces the autoload source and retries prior misses against the new source.
+    ///
+    /// A module read from the previous source either is current (or has started its
+    /// `on_load` function) when this returns, or is read again from the new one.
     pub fn set_autoloader(&self, loader: BeamAutoloadFn) {
+        let changing = self.lock_autoload_source();
         let previous = self
             .shared
             .autoloader
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .replace(loader);
-        self.failed_autoloads
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.autoload_source_changed();
+        drop(changing);
         drop(previous);
+    }
+
+    /// Held while the autoloader or the extra code path changes. A code coordinator holds it
+    /// from its check of [`Self::autoload_source_version`] until it has published the
+    /// module, so the source cannot change in between.
+    #[must_use]
+    pub fn autoload_source_lock(&self) -> Arc<std::sync::Mutex<()>> {
+        Arc::clone(&self.shared.autoload_source_lock)
+    }
+
+    fn lock_autoload_source(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.shared
+            .autoload_source_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Retries prior misses against the source just stored, and makes fetches from the one
+    /// before it out of date. The caller holds [`Self::autoload_source_lock`].
+    fn autoload_source_changed(&self) {
+        let mut failed = self
+            .failed_autoloads
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        self.autoload_source_version.fetch_add(1, Ordering::AcqRel);
+        failed.clear();
+    }
+
+    /// Changes whenever the autoloader or the extra code path does.
+    #[must_use]
+    pub fn autoload_source_version(&self) -> u64 {
+        self.autoload_source_version.load(Ordering::Acquire)
     }
 
     /// Whether this VM loads `mod_atom` itself on a call: before OTP's `code_server` takes
@@ -5386,23 +5476,34 @@ impl CodeServer {
                 .contains(&mod_atom)
     }
 
-    pub fn fetch_autoload_bytes(&self, mod_atom: u32, mod_name: &str) -> Option<Vec<u8>> {
+    /// Reads `mod_name`'s image and its path from the autoload source.
+    pub fn read_autoload(&self, mod_name: &str) -> Option<(Vec<u8>, String)> {
         let loader = self
             .autoloader
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
-        let dyn_paths = self.dynamic_code_paths();
-        let Some((bytes, path)) = loader(mod_name, &dyn_paths) else {
-            self.mark_autoload_failed(mod_atom);
+        loader(mod_name, &self.dynamic_code_paths())
+    }
+
+    /// Reads a module's image from the autoload source, and records its path or the miss.
+    pub fn fetch_autoload_bytes(&self, mod_atom: u32, mod_name: &str) -> Option<Vec<u8>> {
+        let source = self.autoload_source_version();
+        let Some((bytes, path)) = self.read_autoload(mod_name) else {
+            self.mark_autoload_failed_from(mod_atom, source);
             return None;
         };
+        self.set_autoload_path(mod_atom, path);
+        Some(bytes)
+    }
+
+    /// Records where the autoload source found this module.
+    pub fn set_autoload_path(&self, mod_atom: u32, path: String) {
         self.shared
             .autoload_paths
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(mod_atom, path);
-        Some(bytes)
     }
 
     /// The last successful byte lookup path for this module.
@@ -5482,10 +5583,23 @@ impl CodeServer {
             .insert(mod_atom);
     }
 
+    /// Marks an autoload failed unless its source has changed since `source`, the
+    /// [`Self::autoload_source_version`] before the attempt.
+    pub fn mark_autoload_failed_from(&self, mod_atom: u32, source: u64) {
+        let mut failed = self
+            .failed_autoloads
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.autoload_source_version() == source {
+            failed.insert(mod_atom);
+        }
+    }
+
     /// Replaces the host-configured directories with `new` in one step. Directories
     /// guest code added keep their place, even one equal to a host directory; the
     /// new host directories follow them.
     pub fn replace_host_code_paths(&self, new: Vec<String>) {
+        let _changing = self.lock_autoload_source();
         let mut guard = self
             .dynamic_code_paths
             .write()
@@ -5493,16 +5607,13 @@ impl CodeServer {
         guard.retain(|(_, origin)| *origin == CodePathOrigin::Runtime);
         guard.extend(new.into_iter().map(|dir| (dir, CodePathOrigin::Host)));
         drop(guard);
-        // Different directories may now resolve previously missing modules.
-        self.failed_autoloads
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.autoload_source_changed();
     }
 
     /// Adds a directory on behalf of running code, moving an earlier runtime
     /// addition of the same directory.
     pub fn add_dynamic_code_path(&self, dir: String, prepend: bool) {
+        let _changing = self.lock_autoload_source();
         let mut guard = self
             .dynamic_code_paths
             .write()
@@ -5514,11 +5625,8 @@ impl CodeServer {
         } else {
             guard.push(entry);
         }
-        // Adding a code path allows previously missing modules to resolve on subsequent attempts.
-        self.failed_autoloads
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        drop(guard);
+        self.autoload_source_changed();
     }
 
     /// The extra code path directories in lookup order, each listed once.
@@ -5548,26 +5656,16 @@ impl CodeServer {
         image: StagedImage,
         receipt: Option<CodeOpReceiptKey>,
     ) {
-        self.enqueue_staged_load(StagedBinaryLoad {
-            images: vec![(mod_atom, image)],
+        self.enqueue_staged_load(StagedBinaryLoad::Image {
+            module: mod_atom,
+            image,
             receipt,
-            finish_loading: false,
         });
     }
 
-    /// `erlang:finish_loading/1`: installs `images` together. An `on_load` image stays
-    /// pending for the caller to run its `on_load` function
-    /// (`erlang:call_on_load_function/1`).
-    pub fn enqueue_finish_loading(
-        &self,
-        images: Vec<(u32, StagedImage)>,
-        receipt: CodeOpReceiptKey,
-    ) {
-        self.enqueue_staged_load(StagedBinaryLoad {
-            images,
-            receipt: Some(receipt),
-            finish_loading: true,
-        });
+    /// Queues `erlang:finish_loading/1` of `code` (see [`Self::finish_loading`]).
+    pub fn enqueue_finish_loading(&self, code: Vec<Arc<PreparedCode>>, receipt: CodeOpReceiptKey) {
+        self.enqueue_staged_load(StagedBinaryLoad::Prepared { code, receipt });
     }
 
     fn enqueue_staged_load(&self, load: StagedBinaryLoad) {
@@ -5575,17 +5673,37 @@ impl CodeServer {
             .failed_autoloads
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        for (mod_atom, _) in &load.images {
-            failed.remove(mod_atom);
-        }
+        let receipt = match &load {
+            StagedBinaryLoad::Image {
+                module, receipt, ..
+            } => {
+                failed.remove(module);
+                *receipt
+            }
+            StagedBinaryLoad::Prepared { code, receipt } => {
+                for prepared in code {
+                    failed.remove(&prepared.name_atom);
+                }
+                Some(*receipt)
+            }
+        };
         drop(failed);
-        if let Some(receipt) = load.receipt {
+        if let Some(receipt) = receipt {
             self.expect_code_op_outcome(receipt);
         }
         self.staged_binary_loads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(load);
+        self.has_staged_loads.store(true, Ordering::Release);
+    }
+
+    /// Puts back a load [`Self::pop_staged_binary_load`] took, ahead of the others.
+    pub fn restage_binary_load(&self, load: StagedBinaryLoad) {
+        self.staged_binary_loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_front(load);
         self.has_staged_loads.store(true, Ordering::Release);
     }
 
@@ -7326,64 +7444,72 @@ impl CodeServer {
         module: CodeModule,
         owner_pid: RawWord,
     ) -> Result<(u32, Arc<CodeModule>), CodeLoadError> {
-        self.stage_module(module, owner_pid, false)
+        let mismatches = self.admit(&module, false)?;
+        Ok(self.stage_admitted(module, owner_pid, mismatches))
     }
 
-    fn stage_module(
-        &mut self,
-        mut module: CodeModule,
-        owner_pid: RawWord,
+    /// Whether `module` can be staged now, before anything changes for it. Returns the
+    /// signature conflicts that staging it reports.
+    ///
+    /// Ordinary first loads without explicit contracts skip lazy type distillation.
+    fn admit(
+        &self,
+        module: &CodeModule,
         allow_purge: bool,
-    ) -> Result<(u32, Arc<CodeModule>), CodeLoadError> {
+    ) -> Result<Vec<type_table::IncompatibleSignatureError>, CodeLoadError> {
         let name_atom = module.name_atom;
-        let replace_old = if let Some(existing) = self.slots.get(&name_atom) {
-            if existing.pending.is_some() {
-                return Err(CodeLoadError::OnLoadAlreadyPending);
-            }
-            let full = existing.curr.is_some() && existing.old.is_some();
-            if full && !allow_purge {
-                return Err(CodeLoadError::NotPurged);
-            }
-            full
-        } else {
-            false
-        };
-
-        // Check type contracts before publishing diagnostics or retiring any generation.
-        // Ordinary first loads without explicit contracts skip lazy type distillation.
+        if self.has_pending_on_load(name_atom) {
+            return Err(CodeLoadError::OnLoadAlreadyPending);
+        }
+        if !allow_purge && self.needs_purge(name_atom) {
+            return Err(CodeLoadError::NotPurged);
+        }
         let prev_curr = self.get_active(name_atom);
-        let is_reload = prev_curr.is_some();
         let strict = self.strict_reload_types();
         if let Some(prev_curr) = prev_curr {
             self.ensure_reverse_imports_bound_for_target(name_atom, prev_curr);
         }
-        if is_reload || strict || module.type_table.has_explicit_import_specs_fast() {
-            let sig_mismatches = self.collect_reload_signature_mismatches(&module);
-            if !sig_mismatches.is_empty() {
-                if strict {
-                    return Err(CodeLoadError::IncompatibleSignature(
-                        sig_mismatches.into_iter().next().unwrap(),
-                    ));
-                }
-                for mismatch in &sig_mismatches {
-                    tracing::warn!(
-                        target: "dreamvm::reload",
-                        caller_mfa = %mismatch.caller_mfa,
-                        callee_mfa = %mismatch.callee_mfa,
-                        expected = %mismatch.expected,
-                        actual = %mismatch.actual,
-                        "hot-reload export signature conflicts with active caller import contract; invalidating ExportIC targets"
-                    );
-                }
-                self.invalidate_caller_export_ics_for_target(name_atom);
-                self.shared
-                    .reload_signature_warnings
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend(sig_mismatches);
-            }
+        if prev_curr.is_none() && !strict && !module.type_table.has_explicit_import_specs_fast() {
+            return Ok(Vec::new());
         }
-        if replace_old {
+        let mut mismatches = self.collect_reload_signature_mismatches(module);
+        if strict && !mismatches.is_empty() {
+            return Err(CodeLoadError::IncompatibleSignature(
+                mismatches.swap_remove(0),
+            ));
+        }
+        Ok(mismatches)
+    }
+
+    /// Stages a module that [`Self::admit`] accepted, with the conflicts it returned.
+    /// Retires the old generation if it is in the way.
+    fn stage_admitted(
+        &mut self,
+        mut module: CodeModule,
+        owner_pid: RawWord,
+        mismatches: Vec<type_table::IncompatibleSignatureError>,
+    ) -> (u32, Arc<CodeModule>) {
+        let name_atom = module.name_atom;
+        let is_reload = self.get_active(name_atom).is_some();
+        if !mismatches.is_empty() {
+            for mismatch in &mismatches {
+                tracing::warn!(
+                    target: "dreamvm::reload",
+                    caller_mfa = %mismatch.caller_mfa,
+                    callee_mfa = %mismatch.callee_mfa,
+                    expected = %mismatch.expected,
+                    actual = %mismatch.actual,
+                    "hot-reload export signature conflicts with active caller import contract; invalidating ExportIC targets"
+                );
+            }
+            self.invalidate_caller_export_ics_for_target(name_atom);
+            self.shared
+                .reload_signature_warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(mismatches);
+        }
+        if self.needs_purge(name_atom) {
             self.purge(name_atom, |_| 0);
         }
 
@@ -7524,7 +7650,7 @@ impl CodeServer {
         slot.on_load_owner_pid = Some(owner_pid);
         self.pending_on_load_count += 1;
         Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
-        Ok((mod_id, arc_mod))
+        (mod_id, arc_mod)
     }
 
     /// Commits a staged `pending` module (`curr -> old`, `pending -> curr`), clearing
@@ -7657,43 +7783,105 @@ impl CodeServer {
         (has_old || self.needs_purge(name_atom)) && self.purge_prepared() != Some(name_atom)
     }
 
-    /// Makes every module of `modules` current, or none of them: `erlang:finish_loading/1`
-    /// for modules without an `on_load` function. Returns each module's name and new
-    /// generation.
+    /// Makes every module of `modules` current, or none of them. Returns each module's name
+    /// and new generation.
     ///
     /// # Errors
     ///
-    /// The first module's refusal, with the code of all of them unchanged.
+    /// The first module's refusal, with the code and breakpoints of all of them unchanged.
     pub fn load_together(
         &mut self,
         modules: Vec<CodeModule>,
     ) -> Result<Vec<(u32, u32)>, CodeLoadError> {
-        for module in &modules {
-            let name = module.name_atom;
-            if self.has_pending_on_load(name) {
-                return Err(CodeLoadError::OnLoadAlreadyPending);
-            }
-            if self.needs_purge(name) {
-                return Err(CodeLoadError::NotPurged);
-            }
-        }
-        let mut staged = Vec::with_capacity(modules.len());
-        for module in modules {
-            let name = module.name_atom;
-            match self.stage_on_load(module, RawWord::nil()) {
-                Ok((mod_id, _)) => staged.push((name, mod_id)),
-                Err(error) => {
-                    for (name, _) in staged {
-                        self.abort_on_load(name);
-                    }
-                    return Err(error);
+        let admitted = self.admit_together(&modules)?;
+        self.load_admitted(modules, admitted)
+    }
+
+    fn admit_together(
+        &self,
+        modules: &[CodeModule],
+    ) -> Result<Vec<Vec<type_table::IncompatibleSignatureError>>, CodeLoadError> {
+        let mut names = std::collections::HashSet::new();
+        modules
+            .iter()
+            .map(|module| {
+                if !names.insert(module.name_atom) {
+                    return Err(CodeLoadError::OnLoadAlreadyPending);
                 }
-            }
+                self.admit(module, false)
+            })
+            .collect()
+    }
+
+    fn load_admitted(
+        &mut self,
+        modules: Vec<CodeModule>,
+        admitted: Vec<Vec<type_table::IncompatibleSignatureError>>,
+    ) -> Result<Vec<(u32, u32)>, CodeLoadError> {
+        let mut staged = Vec::with_capacity(modules.len());
+        for (module, mismatches) in modules.into_iter().zip(admitted) {
+            let name = module.name_atom;
+            let (mod_id, _) = self.stage_admitted(module, RawWord::nil(), mismatches);
+            staged.push((name, mod_id));
         }
         for &(name, _) in &staged {
             self.commit_on_load(name)?;
         }
         Ok(staged)
+    }
+
+    /// `erlang:finish_loading/1`: makes every module of `prepared` current, or none of them.
+    /// Old code in the way is the caller's to purge, and a lone `on_load` module stays
+    /// pending for the caller to run its `on_load` function
+    /// (`erlang:call_on_load_function/1`). Returns each module's name and new generation.
+    ///
+    /// The code is used up here, with the load, as ERTS does while it holds its code-load
+    /// permission (`finish_loading_1`, beam_bif_load.c), so no other caller can load it again.
+    ///
+    /// # Errors
+    ///
+    /// [`CodeLoadError::AlreadyLoaded`] for code a caller used before, or the first module's
+    /// refusal. All of the code can still be loaded then.
+    pub fn finish_loading(
+        &mut self,
+        prepared: &[Arc<PreparedCode>],
+    ) -> Result<Vec<(u32, u32)>, CodeLoadError> {
+        let modules: Vec<CodeModule> = prepared
+            .iter()
+            .map_while(|code| code.module().take())
+            .map(|module| *module)
+            .collect();
+        let admitted = if modules.len() == prepared.len() {
+            self.admit_together(&modules)
+        } else {
+            Err(CodeLoadError::AlreadyLoaded)
+        };
+        let admitted = match admitted {
+            Ok(admitted) => admitted,
+            Err(refused) => {
+                for (code, module) in prepared.iter().zip(modules) {
+                    *code.module() = Some(Box::new(module));
+                }
+                return Err(refused);
+            }
+        };
+        for code in prepared {
+            code.loaded.store(true, Ordering::Release);
+        }
+        if prepared.iter().any(|code| code.has_on_load) {
+            return Ok(modules
+                .into_iter()
+                .zip(admitted)
+                .map(|(module, mismatches)| {
+                    let name = module.name_atom;
+                    (
+                        name,
+                        self.stage_admitted(module, RawWord::nil(), mismatches).0,
+                    )
+                })
+                .collect());
+        }
+        self.load_admitted(modules, admitted)
     }
 
     /// `erlang:finish_after_on_load/2`: makes pending generation `expected_gen` current
@@ -7736,7 +7924,8 @@ impl CodeServer {
         module: CodeModule,
     ) -> Result<Arc<CodeModule>, CodeLoadError> {
         let name_atom = module.name_atom;
-        self.stage_module(module, RawWord::nil(), true)?;
+        let mismatches = self.admit(&module, true)?;
+        self.stage_admitted(module, RawWord::nil(), mismatches);
         self.commit_on_load(name_atom)
     }
 
@@ -8222,9 +8411,10 @@ impl CodeServer {
         on_load_hook: impl FnOnce(&CodeModule) -> Result<(), E>,
     ) -> Result<Arc<CodeModule>, E> {
         let name_atom = module.name_atom;
-        let (_, arc_mod) = self
-            .stage_module(module, RawWord::nil(), true)
+        let mismatches = self
+            .admit(&module, true)
             .expect("load_with_on_load rejected by CodeLoadError");
+        let (_, arc_mod) = self.stage_admitted(module, RawWord::nil(), mismatches);
 
         let guard = DropGuard::new(self, move |srv| {
             let _ = srv.abort_on_load(name_atom);
@@ -8356,6 +8546,18 @@ impl CodeServer {
     pub fn abort_purge(&mut self, old_id: u32) {
         self.purging.retain(|&id| id != old_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Aborts the purge a `purge_module(_, prepare)` left waiting for its next step, when the
+    /// VM stops. Returns its module and the generation that takes calls again, if any.
+    pub fn abort_prepared_purge(&mut self) -> Option<(u32, Option<u32>)> {
+        let module = self.purge_prepared()?;
+        self.set_purge_prepared(None);
+        let old_id = self.old_id_of(module);
+        if let Some(old_id) = old_id {
+            self.abort_purge(old_id);
+        }
+        Some((module, old_id))
     }
 
     /// Whether a purge is checking a generation ([`Self::begin_purge`]).
@@ -8690,6 +8892,38 @@ mod hook_replacement_locks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_batch_never_reports_its_code_as_loaded() {
+        let prepared = || {
+            let module = CodeModule::new(7, &[Insn::ret(0)], Arc::from([]), &[], 0);
+            Arc::new(PreparedCode::new(module))
+        };
+        // Two images of one module cannot load together.
+        let batch = [prepared(), prepared()];
+        let mut server = CodeServer::new();
+        std::thread::scope(|scope| {
+            // Stops the load after it has taken the first image.
+            let second = batch[1].module();
+            let load = scope.spawn(|| server.finish_loading(&batch));
+            while batch[0].module().is_some() {
+                std::thread::yield_now();
+            }
+            let was_loaded = batch[0].is_loaded();
+            drop(second);
+            assert!(!was_loaded);
+            let refused = load.join().expect("load returns");
+            assert_eq!(refused, Err(CodeLoadError::OnLoadAlreadyPending));
+        });
+        assert!(batch.iter().all(|code| !code.is_loaded()));
+
+        server.finish_loading(&batch[..1]).expect("still loadable");
+        assert!(batch[0].is_loaded() && !batch[1].is_loaded());
+        assert_eq!(
+            server.finish_loading(&batch[..1]),
+            Err(CodeLoadError::AlreadyLoaded)
+        );
+    }
 
     #[test]
     fn synthetic_operands_preserve_full_register_indices() {

@@ -7,12 +7,14 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use dreamvm_core_actor::{
-    CoreSubsystemHooks, DetachedTerm, MonitorEntry, NewProcess, PendingSpawn, PendingSpawnReply,
-    PidSlotDirectory, SignalEnvelope, SpawnMemOpts, SpawnReplyMode, SpawnTarget,
+    CoreSubsystemHooks, DetachedTerm, MaxHeapRequest, MaxHeapSize, MonitorEntry, NewProcess,
+    PendingSpawn, PendingSpawnReply, PidSlotDirectory, SignalEnvelope, SpawnHeapRequest,
+    SpawnMemOpts, SpawnReplyMode, SpawnTarget,
 };
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
@@ -25,16 +27,18 @@ use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 const PROBE: &str = "spawn_options_probe";
 const WAIT: Duration = Duration::from_secs(20);
 
-const SCENARIOS: [&str; 10] = [
+const SCENARIOS: [&str; 12] = [
     "replies",
     "seq_spawns",
     "seq_requests",
     "seq_order",
+    "seq_child_order",
     "seq_refusal",
     "bad_options",
     "spawn_monitors",
     "named_port_monitors",
     "process_settings",
+    "system_max_heap",
     "node_monitors",
 ];
 
@@ -173,6 +177,83 @@ fn a_live_port_monitor_keeps_its_tag_and_priority() {
     assert_eq!(
         returned(sim.completed_record(pid), &atoms),
         "[{{my,tag},normal},waiting]"
+    );
+}
+
+/// Ports that stay open.
+struct OpenPorts;
+
+impl CoreSubsystemHooks for OpenPorts {
+    fn monitor_port(&self, _: RawWord, _: RawWord, _: u64, _: u32) -> bool {
+        true
+    }
+}
+
+/// OTP gives the same answers for a port it opened itself.
+#[test]
+fn a_live_port_monitor_can_be_an_alias() {
+    let dir = tempfile::tempdir().expect("create directory");
+    compile_probe(dir.path());
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let code = probe_code(dir.path(), &atoms);
+    let mut sim = SimCluster::with_code_and_atoms(1, 7, code, Arc::clone(&atoms));
+    sim.dir.set_subsystems(Some(Arc::new(OpenPorts)));
+    for (alias, expected) in [
+        ("explicit_unalias", "{[true,true],true,true,true}"),
+        ("demonitor", "{[true,true],true,false,false}"),
+        ("reply_demonitor", "{[true,false],false,false,false}"),
+    ] {
+        let port = DetachedTerm::immediate(RawWord::port(5, 0));
+        let alias_atom = DetachedTerm::immediate(RawWord::atom(atoms.intern(alias)));
+        let pid = sim.spawn_beam_mfa(PROBE, "live_port_alias", &[port, alias_atom]);
+        sim.run_until_quiescent(2_000, 1_000);
+        assert_eq!(
+            returned(sim.completed_record(pid), &atoms),
+            expected,
+            "{alias}"
+        );
+    }
+}
+
+/// The heap options of a spawn another node requested follow this node's settings.
+#[test]
+fn a_remote_spawn_takes_this_nodes_heap_settings() {
+    let pool = MultiSchedulerPool::new(
+        1,
+        Arc::new(CodeServer::new()),
+        Arc::new(AtomTable::with_bootstrap()),
+        400,
+    );
+    let system = MaxHeapSize {
+        size: 5_000,
+        kill: false,
+        ..MaxHeapSize::DEFAULT
+    };
+    let code = pool.latest_code_server();
+    code.max_heap_size.store(system.pack(), Ordering::Release);
+    let resolve = |min_heap_size, max_heap: Option<MaxHeapRequest>| {
+        pool.dir.resolve_spawn_heap(SpawnHeapRequest {
+            min_heap_size,
+            max_heap,
+        })
+    };
+    let heap = resolve(Some(1_000), None).expect("fits");
+    assert_eq!((heap.young_cap, heap.min_heap_size), (1_598, 1_598));
+    assert_eq!(heap.max_heap, system);
+    assert_eq!(resolve(Some(10_000), None), None);
+    let own = MaxHeapRequest {
+        size: 20_000,
+        error_logger: Some(false),
+        ..MaxHeapRequest::default()
+    };
+    let heap = resolve(Some(10_000), Some(own)).expect("fits its own limit");
+    assert_eq!(
+        heap.max_heap,
+        MaxHeapSize {
+            size: 20_000,
+            error_logger: false,
+            ..system
+        }
     );
 }
 

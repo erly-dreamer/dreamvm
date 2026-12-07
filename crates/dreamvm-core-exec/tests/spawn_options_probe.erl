@@ -3,8 +3,9 @@
 %% compares the terms they return, in which pids and references have names.
 -module(spawn_options_probe).
 -export([run/1, replies/0, seq_spawns/0, seq_requests/0, seq_order/0, seq_refusal/0,
-         bad_options/0, spawn_monitors/0, named_port_monitors/0, process_settings/0,
-         node_monitors/0, live_port_monitor/1, child/1, idle/0, report/1]).
+         seq_child_order/0, bad_options/0, spawn_monitors/0, named_port_monitors/0,
+         process_settings/0, system_max_heap/0, node_monitors/0, live_port_monitor/1,
+         live_port_alias/2, child/1, idle/0, report/1]).
 
 %% Each scenario has a process and a group leader of its own.
 run(Scenario) ->
@@ -90,6 +91,21 @@ seq_order() ->
                           end]]
     end).
 
+%% The trace of a spawn comes before everything its child does on another scheduler.
+seq_child_order() ->
+    with_tracer(fun(Tracer) ->
+        [begin
+             start_token(),
+             _ = spawn_opt(?MODULE, child, [self()], [{scheduler, N rem 2 + 1}]),
+             stop_token(),
+             receive {child, _, _} -> ok end,
+             case events(Tracer, 0) of
+                 [{send, _, _, _, Msg} | _] -> element(1, Msg);
+                 Events -> Events
+             end
+         end || N <- count(100)]
+    end).
+
 %% A refused request neither advances the token nor clears it.
 seq_refusal() ->
     start_token(),
@@ -153,8 +169,10 @@ tracer(Events) ->
         _ -> tracer(Events)
     end.
 
-events(Tracer) ->
-    receive after 20 -> ok end,
+events(Tracer) -> events(Tracer, 20).
+
+events(Tracer, Ms) ->
+    receive after Ms -> ok end,
     Tracer ! {events, self()},
     receive {events, Events} -> Events end.
 
@@ -256,7 +274,23 @@ named_port_monitors() ->
          receive {Tag, Ref, port, Object, Reason} -> {Tag, Object =:= {no_such_port, node()}, Reason}
          after 1000 -> none end
      end || Target <- [no_such_port, {no_such_port, node()}],
-            Options <- [[], [{tag, {my, tag}}], [priority, {tag, other}]]].
+            Options <- [[], [{tag, {my, tag}}], [priority, {tag, other}]]]
+        ++ [begin
+                Ref = monitor(port, no_such_port, [{alias, Alias}]),
+                receive {'DOWN', Ref, port, _, noproc} -> ok end,
+                {Alias, alias_works(Ref), erlang:unalias(Ref)}
+            end || Alias <- [explicit_unalias, demonitor, reply_demonitor]].
+
+alias_works(Ref) ->
+    Ref ! {alias, Ref},
+    receive {alias, Ref} -> true after 20 -> false end.
+
+%% DREAM only: whether the alias of a live port's monitor works, first while the port is
+%% open and then again, and whether demonitor(Ref, [info]) and unalias(Ref) found it.
+live_port_alias(Port, Alias) ->
+    Ref = monitor(port, Port, [{alias, Alias}]),
+    Works = [alias_works(Ref), alias_works(Ref)],
+    {Works, demonitor(Ref, [info]), alias_works(Ref), erlang:unalias(Ref)}.
 
 %% DREAM only: the messages of a process that monitors a live port which then closes.
 live_port_monitor(Port) ->
@@ -284,6 +318,17 @@ process_settings() ->
     Flags = [process_flag(async_dist, V) || V <- [true, true, false, false]],
     {Read(Opt), Read(Requested), Flags, process_info(self(), async_dist)}.
 
+%% A spawn without a max_heap_size of its own is held to the system's.
+system_max_heap() ->
+    Old = erlang:system_flag(max_heap_size, 5000),
+    Result = [{attempt(fun() -> spawn_opt(?MODULE, idle, [], O) end),
+               attempt(fun() -> request(O) end)}
+              || O <- [[], [{min_heap_size, 10000}], [{min_heap_size, 1000}],
+                       [{min_heap_size, 10000}, {max_heap_size, 0}],
+                       [{max_heap_size, 20000}, {min_heap_size, 10000}]]],
+    _ = erlang:system_flag(max_heap_size, Old),
+    Result.
+
 node_monitors() ->
     Good = [[], [nodedown_reason, connection_id, {node_type, all}],
             [{node_type, visible}, {node_type, visible}],
@@ -295,9 +340,15 @@ node_monitors() ->
            #{bogus => 1, node_type => all}, #{list => true}, #{node_type => 1, bogus => 2},
            #{connection_id => 1, nodedown_reason => 2}, #{nodedown_reason => maybe_so},
            #{1 => 2, {a} => [b], connection_id => false}],
-    Improper = net_kernel:monitor_nodes(true, [bogus | tail]),
-    {error, {internal_error, {'EXIT', {function_clause, _}}}} = Improper,
-    {[net_kernel:monitor_nodes(Flag, O) || O <- Good, Flag <- [true, false]],
+    %% Only the frames of net_kernel's own option check; its callers are not DREAM's.
+    Improper = [begin
+                    {error, {internal_error, {'EXIT', {function_clause, Stack}}}} =
+                        net_kernel:monitor_nodes(true, O),
+                    [{net_kernel, check_opt, [_, _, _, _], _} = Check | _] = Stack,
+                    Check
+                end || O <- [[bogus | tail], [{node_type, all}, bogus | tail]]],
+    {Improper,
+     [net_kernel:monitor_nodes(Flag, O) || O <- Good, Flag <- [true, false]],
      [net_kernel:monitor_nodes(true, O) || O <- Bad],
      [net_kernel:monitor_nodes(bogus, O) || O <- [[], [bogus], #{}, bogus]],
      [net_kernel:monitor_nodes(Flag) || Flag <- [true, false, bogus]]}.

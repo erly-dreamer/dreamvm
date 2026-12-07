@@ -2806,8 +2806,8 @@ mod tests {
         )
     }
 
-    /// The reasons of the `{'DOWN', Ref, process, Object, Reason}` messages queued
-    /// for the process in `slot_idx` of scheduler `sched`.
+    /// The reasons of the remote monitors reported down to the process in
+    /// `slot_idx` of scheduler `sched`.
     fn down_reasons(hooks: &NodeVmHooks, (sched, slot_idx): (u16, u32)) -> Vec<String> {
         let mut signals = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
         hooks.dir.shards[usize::from(sched)]
@@ -2817,13 +2817,9 @@ mod tests {
         signals
             .iter()
             .filter_map(|signal| match signal {
-                SignalEnvelope::Message { payload, .. } => payload.with_read(|read, root| {
-                    let head = read.tuple_element_1based(root, 1)?.raw().as_atom()?;
-                    let reason = read.tuple_element_1based(root, 5)?.raw().as_atom()?;
-                    (hooks.dist.atoms.resolve(head).as_deref() == Some("DOWN"))
-                        .then(|| hooks.dist.atoms.resolve(reason))
-                        .flatten()
-                }),
+                SignalEnvelope::RemoteDown { reason, .. } => {
+                    reason.with_read(|_, root| hooks.dist.atoms.resolve(root.raw().as_atom()?))
+                }
                 _ => None,
             })
             .collect()

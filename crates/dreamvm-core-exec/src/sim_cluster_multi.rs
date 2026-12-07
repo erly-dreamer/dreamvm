@@ -10,7 +10,7 @@ use dreamvm_core_actor::kernel::SpawnSeqTrace;
 use dreamvm_core_actor::{
     CoreMonitorNodesOpts, CoreNodeTypeOpt, CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm,
     MonitorOptAtoms, NewProcess, PendingSpawn, RemoteLink, SignalEnvelope, SpawnMemOpts,
-    SpawnTarget, TurnOutcome, parse_monitor_opts,
+    SpawnReplyMode, SpawnTarget, TurnOutcome, parse_monitor_opts,
 };
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_heap::binary::read_binary;
@@ -1684,6 +1684,8 @@ impl CoreSubsystemHooks for SimNodeHooks {
         let mut want_link = false;
         let mut want_monitor = false;
         let mut monitor_tag = None;
+        let mut reply_mode = SpawnReplyMode::Yes;
+        let mut reply_tag = RawWord::atom(atoms.intern("spawn_reply"));
         let mut is_bad_opt = false;
         for opt in raw_opts {
             if let Some(a) = opt.as_atom() {
@@ -1706,6 +1708,18 @@ impl CoreSubsystemHooks for SimNodeHooks {
             {
                 match atoms.resolve(name).as_deref() {
                     Some("link") => want_link = true,
+                    Some("reply" | "reply_tag") if is_spawn_opt => return Err(ATOM_BADARG),
+                    Some("reply_tag") => reply_tag = value,
+                    Some("reply") => {
+                        match value
+                            .as_atom()
+                            .and_then(|mode| atoms.resolve(mode))
+                            .and_then(|mode| SpawnReplyMode::from_name(&mode))
+                        {
+                            Some(mode) => reply_mode = mode,
+                            None => is_bad_opt = true,
+                        }
+                    }
                     Some("monitor") => {
                         let names = MonitorOptAtoms::intern(atoms);
                         match parse_monitor_opts(heap, &names, value) {
@@ -1749,22 +1763,18 @@ impl CoreSubsystemHooks for SimNodeHooks {
         st.next_seq += 1;
         let req_ref_id = 0x51A0_0000_0000_u64.wrapping_add(st.next_seq);
         let noconn_a = atoms.intern("noconnection");
-        let spawn_reply_a = atoms.intern("spawn_reply");
+        let reply_tag = DetachedTerm::from_owner(heap, reply_tag);
         let caller_dir = Arc::clone(&st.endpoints[self.node_idx].dir);
 
-        let send_err_reply = |err_a: u32| {
-            let mut tmp = RegionOwner::with_capacity(16, 2);
-            let ref_w = alloc_local_ref_on_owner(&mut tmp, req_ref_id);
-            let tup_w = alloc_tuple_on_owner(
-                &mut tmp,
-                &[
-                    RawWord::atom(spawn_reply_a),
-                    ref_w,
-                    RawWord::atom(ATOM_ERROR),
-                    RawWord::atom(err_a),
-                ],
-            );
-            let payload = DetachedTerm::from_owner(&mut tmp, tup_w);
+        // `{ReplyTag, Ref, Status, Result}`.
+        let send_reply = |status: u32, result: &DetachedTerm| {
+            let mut owner = RegionOwner::with_capacity(32, 4);
+            let tag_w = reply_tag.materialize_into(&mut owner);
+            let ref_w = alloc_local_ref_on_owner(&mut owner, req_ref_id);
+            let result_w = result.materialize_into(&mut owner);
+            let tup_w =
+                alloc_tuple_on_owner(&mut owner, &[tag_w, ref_w, RawWord::atom(status), result_w]);
+            let payload = DetachedTerm::from_owner(&mut owner, tup_w);
             let _ = caller_dir.send_signal(
                 caller_pid,
                 SignalEnvelope::Message {
@@ -1772,6 +1782,11 @@ impl CoreSubsystemHooks for SimNodeHooks {
                     payload,
                 },
             );
+        };
+        let send_err_reply = |reason: u32| {
+            if reply_mode.reports_error() {
+                send_reply(ATOM_ERROR, &DetachedTerm::immediate(RawWord::atom(reason)));
+            }
         };
 
         if is_bad_opt {
@@ -1902,32 +1917,11 @@ impl CoreSubsystemHooks for SimNodeHooks {
             });
         }
 
-        let flags: i64 = i64::from(want_link) | (i64::from(want_monitor) << 1);
-        let Some(ext_child_det) = decode_etf_on_endpoint(atoms, &cs, &pid_b_etf) else {
-            let _ = is_spawn_opt;
-            send_err_reply(noconn_a);
-            return Ok((req_ref_id, want_monitor));
-        };
-        let mut reply_owner = RegionOwner::with_capacity(32, 4);
-        let ref_w = alloc_local_ref_on_owner(&mut reply_owner, req_ref_id);
-        let pid_w = ext_child_det.materialize_into(&mut reply_owner);
-        let tup_w = alloc_tuple_on_owner(
-            &mut reply_owner,
-            &[
-                RawWord::atom(spawn_reply_a),
-                ref_w,
-                RawWord::small(flags),
-                pid_w,
-            ],
-        );
-        let payload = DetachedTerm::from_owner(&mut reply_owner, tup_w);
-        let _ = caller_dir.send_signal(
-            caller_pid,
-            SignalEnvelope::Message {
-                from: RawWord::nil(),
-                payload,
-            },
-        );
+        if reply_mode.reports_success()
+            && let Some(child) = decode_etf_on_endpoint(atoms, &cs, &pid_b_etf)
+        {
+            send_reply(ATOM_OK, &child);
+        }
         Ok((req_ref_id, want_monitor))
     }
 }

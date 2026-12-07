@@ -334,6 +334,26 @@ the supervisor gave up. `SupervisorHandle::is_alive` turns `false` as soon as
 operations start failing with `SupervisorStopped`. Keep BEAM `{M, F, A}`
 children under OTP supervisors so OTP owns their `start_link` handshake.
 
+## Replacing BEAM code under running processes
+
+Loading a new version of an Erlang or Elixir module does not restart the
+processes that use it. DREAM, like OTP, keeps up to two versions of a module:
+*current* and *old*. A process keeps running the old version until it makes a
+module-qualified call, such as `my_module:loop(State)`, which enters the current
+one.
+
+*Purging* removes the old version, and can end processes:
+
+| Call | If a process still uses the old version |
+| --- | --- |
+| `code:soft_purge(Module)` | Returns `false`; the process and the old version stay |
+| `code:purge(Module)` | Kills the process and returns `true` |
+
+A process killed by a purge exits with reason `killed`. Its links, monitors, and
+supervisor see an ordinary abnormal exit, so handle it as you would any other
+crash. A process that calls a fun from the old version during a purge waits for
+the purge to finish. If the old version stays, the call goes ahead.
+
 ## Panic containment
 
 DREAM catches unwinding Rust panics at native boundaries:

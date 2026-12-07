@@ -156,11 +156,30 @@ Every known live deviation follows, grouped by classification.
   `code:load_binary/3` loads the bytes that are already current, and those
   bytes have an `on_load` function, it answers `{module, Mod}` but does not run
   `on_load` again. OTP installs a new instance and runs `on_load` on every load.
-  `erlang:finish_loading/1` treats an `on_load` image whose bytes match the
-  current generation as a re-run of its own call and does not install it.
   Closing the gap means identifying a re-run by its pending answer rather than
   by the image's content. `dream_code_load_caller_mail_diff` loads distinct
   outcomes and leaves out this reload.
+
+- **`erlang:load_module/2` does more than OTP's.** When the module already has
+  old code that no process uses, DREAM purges it and loads the new code; OTP
+  answers `{error, not_purged}` until the caller purges. When the module has an
+  `on_load` function, DREAM runs it before it answers; OTP answers
+  `{error, on_load}` and leaves the module pending. Closing the gap means
+  running OTP's own `load_module/2` over `prepare_loading/2` and
+  `finish_loading/1`, and giving DREAM's callers that rely on the extra steps a
+  function of their own.
+
+- **`code:load_binary/3` before `code_server` runs.** Without OTP's
+  `code_server`, as in an embedded VM that does not boot `kernel`, DREAM loads
+  the module itself and answers `{error, not_purged}` when a process still uses
+  its old code. OTP's `code_server` kills such a process and loads the module.
+
+- **Alias and priority options of a remote `spawn_request/5` monitor.** DREAM
+  accepts `{monitor, [{alias, Mode}]}` and `{monitor, [priority]}` for a spawn on
+  another node, but the request reference is not an alias and the `'DOWN'`
+  message takes its ordinary place in the queue. Local spawns honour both.
+  Closing the gap means allocating an alias reference for the request and
+  registering the options with the caller's monitor.
 
 - **Break menu `(i)nfo` sections.** `break.c::info` prints `erts_memory`,
   then hash- and index-table statistics for the atom, module and export
@@ -578,6 +597,16 @@ result OTP actually returns.
   enables count toward the limit, including while distribution is stopped.
   OTP 29.1.2 tracks enable counts per process and option set without this
   VM-wide ceiling (`erts/emulator/beam/dist.c`).
+
+- A process with `async_dist` enabled suspends when the command queue of the
+  distribution connection is full. As on OTP it does not suspend at the busy
+  limit (`+zdbbl`), but OTP queues its signals without any bound.
+
+- `erts_internal:purge_module(Module, complete)` answers `false` and keeps the
+  old code when a process still uses it. OTP removes the code without looking,
+  because `erts_code_purger`, the only process allowed to call it, has checked
+  every process by then. `code:purge/1` and `code:soft_purge/1` behave the same
+  on both.
 
 - Pending distribution auto-connect operations share a budget of 4,096
   operations and 256 MiB of estimated retained data across peers that are still

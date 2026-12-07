@@ -12,10 +12,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use dreamvm_core_actor::DetachedSeqTraceToken;
 use dreamvm_core_actor::kernel::{
     DetachedTerm, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope, alloc_kernel_ref_id,
 };
+use dreamvm_core_actor::{DetachedSeqTraceToken, MaxHeapRequest, SpawnHeapRequest};
 use dreamvm_core_heap::etf_wire::{
     CompletedDistFrame, DIST_FRAG_CONT_TAG, DIST_FRAG_HEADER_TAG, DIST_FRAGMENT_SIZE,
     DIST_HEADER_TAG, DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EtfContext, EtfDecodeErr,
@@ -133,10 +133,6 @@ pub const DEFAULT_MAX_PEER_FRAG_BYTES: usize = MAX_ETF_BYTES;
 pub struct CoreDistAtoms {
     /// `""` (`am_Empty` unused cookie atom in `DOP_SEND` / `DOP_REG_SEND`)
     pub empty: u32,
-    /// `"DOWN"`
-    pub down: u32,
-    /// `"process"`
-    pub process: u32,
     /// `"ok"`
     pub ok: u32,
     /// `"error"`
@@ -176,8 +172,6 @@ impl CoreDistAtoms {
     pub fn new(atoms: &AtomTable) -> Self {
         Self {
             empty: atoms.intern(""),
-            down: atoms.intern("DOWN"),
-            process: atoms.intern("process"),
             ok: atoms.intern("ok"),
             error: atoms.intern("error"),
             badopt: atoms.intern("badopt"),
@@ -347,6 +341,11 @@ pub struct CoreSpawnOpts {
     pub min_bin_vheap_size: u64,
     /// `{fullsweep_after, N}`, saturating at the setting's limit.
     pub fullsweep_after: Option<u32>,
+    /// `{min_heap_size, _}` and `{max_heap_size, _}`, checked against this node's
+    /// settings when the process is created.
+    pub heap: SpawnHeapRequest,
+    /// `{async_dist, _}` for the child.
+    pub async_dist: bool,
     /// Improper list tail or an option outside OTP's accepted set -> answer `badopt`
     /// (`erts_parse_spawn_opts`).
     pub badopt: bool,
@@ -814,7 +813,6 @@ impl FairPeerTxQueue {
 #[derive(Clone, Debug)]
 struct LocalRemoteMonitor {
     watcher_pid: RawWord,
-    mon_ref_id2: u32,
     target: CoreMonitorTarget,
     custom_tag: Option<DetachedTerm>,
 }
@@ -1626,7 +1624,6 @@ impl CoreDistPeer {
             mon_ref_id,
             LocalRemoteMonitor {
                 watcher_pid: watcher_local_pid,
-                mon_ref_id2: 0,
                 target,
                 custom_tag,
             },
@@ -3742,7 +3739,7 @@ impl CoreDistPeer {
                             ));
                         }
                     };
-                let (mon_ref_id, mon_ref_id2) = read_slab_local_ref_parts(&slab, ref_w)
+                let (mon_ref_id, _) = read_slab_local_ref_parts(&slab, ref_w)
                     .ok_or(CoreDistErr::InvalidControlTuple("local monitor ref"))?;
                 let Some(entry) = self.local_monitors.remove(&mon_ref_id) else {
                     // Already demonitored locally before the remote exit arrived on the wire.
@@ -3753,49 +3750,28 @@ impl CoreDistPeer {
                     return Err(CoreDistErr::NonLocalTarget);
                 }
                 let peer_atom = self.peer_link_word(atoms);
-                let mut down_slab = slab;
-                let obj_w = if from_proc.as_atom().is_some() {
-                    // The pinned OTP: monitoring `{RegName, PeerNode}` delivers `{RegName, PeerNode}` in `'DOWN'`.
-                    alloc_slab_tuple(&mut down_slab, &[from_proc, peer_atom])
-                } else if read_external_pid_parts(&down_slab.as_turn_read(), from_proc).is_ok() {
-                    from_proc
+                // A monitor by name reports `{RegName, PeerNode}`.
+                let target = if let Some(name_atom) = from_proc.as_atom() {
+                    CoreMonitorTarget::RegisteredName { name_atom }
+                } else if let Ok((node_slot, packed_id_serial)) =
+                    read_external_pid_parts(&slab.as_turn_read(), from_proc)
+                {
+                    CoreMonitorTarget::Pid {
+                        node_slot,
+                        packed_id_serial,
+                    }
                 } else {
                     return Err(CoreDistErr::InvalidControlTuple(
                         "DOP_MONITOR_P_EXIT source object",
                     ));
                 };
-                let local_ref_w =
-                    alloc_local_ref_parts_into_slab(&mut down_slab, mon_ref_id, mon_ref_id2);
-                let tag_w = match entry.custom_tag {
-                    Some(ref det_tag) => {
-                        let mut owner =
-                            dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
-                        let tw = det_tag.materialize_into(&mut owner);
-                        owner
-                            .with_turn_read(tw, |read, bw| {
-                                copy_word_into_slab(read, bw.raw(), &mut down_slab).ok()
-                            })
-                            .flatten()
-                            .unwrap_or_else(|| RawWord::atom(self.atoms_id.down))
-                    }
-                    None => RawWord::atom(self.atoms_id.down),
-                };
-                let down_tup = alloc_slab_tuple(
-                    &mut down_slab,
-                    &[
-                        tag_w,
-                        local_ref_w,
-                        RawWord::atom(self.atoms_id.process),
-                        obj_w,
-                        reason_w,
-                    ],
-                );
-                let payload = detached_slab_to_term(down_slab, down_tup);
                 if dir.send_signal(
                     to_pid,
-                    SignalEnvelope::Message {
-                        from: peer_atom,
-                        payload,
+                    SignalEnvelope::RemoteDown {
+                        monitor_ref: mon_ref_id,
+                        object: monitor_object(target, peer_atom),
+                        reason: detached_slab_to_term(slab, reason_w),
+                        tag: entry.custom_tag,
                     },
                 ) {
                     Ok(Some(CoreDistEvent::Delivered {
@@ -3920,7 +3896,6 @@ impl CoreDistPeer {
                             req_ref_id,
                             LocalRemoteMonitor {
                                 watcher_pid: to_pid,
-                                mon_ref_id2: req_ref_id2,
                                 target: CoreMonitorTarget::Pid {
                                     node_slot: spawn_slot,
                                     packed_id_serial: spawn_id_serial,
@@ -4473,9 +4448,23 @@ impl CoreDistPeer {
     }
 }
 
-/// Sends `{Tag, Ref, process, Object, noconnection}` for `entry`'s monitor to its
-/// watcher, as the peer it watched is unreachable. Returns whether the watcher is
-/// alive to take it.
+/// What a `'DOWN'` message names for `target` on the node `peer_atom`.
+fn monitor_object(target: CoreMonitorTarget, peer_atom: RawWord) -> DetachedTerm {
+    let mut slab = DetachedEtfSlab::new();
+    let object = match target {
+        CoreMonitorTarget::Pid {
+            node_slot,
+            packed_id_serial,
+        } => alloc_external_pid_into_slab(&mut slab, node_slot, packed_id_serial),
+        CoreMonitorTarget::RegisteredName { name_atom } => {
+            alloc_slab_tuple(&mut slab, &[RawWord::atom(name_atom), peer_atom])
+        }
+    };
+    detached_slab_to_term(slab, object)
+}
+
+/// Ends `entry`'s monitor at its watcher with reason `noconnection`, as the peer it
+/// watched is unreachable. Returns whether the watcher is alive to take it.
 fn deliver_noconnection_down(
     dir: &PidSlotDirectory,
     ids: &CoreDistAtoms,
@@ -4483,46 +4472,13 @@ fn deliver_noconnection_down(
     mon_ref_id: u64,
     entry: LocalRemoteMonitor,
 ) -> bool {
-    let mut down_slab = DetachedEtfSlab::new();
-    let ref_w = alloc_local_ref_parts_into_slab(&mut down_slab, mon_ref_id, entry.mon_ref_id2);
-    let obj_w = match entry.target {
-        CoreMonitorTarget::Pid {
-            node_slot,
-            packed_id_serial,
-        } => alloc_external_pid_into_slab(&mut down_slab, node_slot, packed_id_serial),
-        CoreMonitorTarget::RegisteredName { name_atom } => {
-            alloc_slab_tuple(&mut down_slab, &[RawWord::atom(name_atom), peer_atom])
-        }
-    };
-    let tag_w = match entry.custom_tag {
-        Some(ref det_tag) => {
-            let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
-            let tw = det_tag.materialize_into(&mut owner);
-            owner
-                .with_turn_read(tw, |read, bw| {
-                    copy_word_into_slab(read, bw.raw(), &mut down_slab).ok()
-                })
-                .flatten()
-                .unwrap_or_else(|| RawWord::atom(ids.down))
-        }
-        None => RawWord::atom(ids.down),
-    };
-    let down_tup = alloc_slab_tuple(
-        &mut down_slab,
-        &[
-            tag_w,
-            ref_w,
-            RawWord::atom(ids.process),
-            obj_w,
-            RawWord::atom(ids.noconnection),
-        ],
-    );
-    let payload = detached_slab_to_term(down_slab, down_tup);
     dir.send_signal(
         entry.watcher_pid,
-        SignalEnvelope::Message {
-            from: peer_atom,
-            payload,
+        SignalEnvelope::RemoteDown {
+            monitor_ref: mon_ref_id,
+            object: monitor_object(entry.target, peer_atom),
+            reason: DetachedTerm::immediate(RawWord::atom(ids.noconnection)),
+            tag: entry.custom_tag,
         },
     )
 }
@@ -4613,7 +4569,6 @@ pub(crate) fn send_noconnection_down(
 ) {
     let entry = LocalRemoteMonitor {
         watcher_pid: watcher,
-        mon_ref_id2: 0,
         target,
         custom_tag,
     };
@@ -4992,8 +4947,6 @@ fn parse_spawn_opts_iter(
     let mut opts = CoreSpawnOpts::default();
     let name = |w: RawWord| w.as_atom().and_then(|a| atoms.resolve(a));
     let non_negative_small = |w: RawWord| w.as_small().filter(|&n| n >= 0);
-    let mut min_heap_size = 0u64;
-    let mut max_heap_size = 0u64;
     while cur.tag() == TAG_CONS {
         let idx = cur.ptr_index();
         let (Some(head), Some(tail)) = (
@@ -5023,7 +4976,10 @@ fn parse_spawn_opts_iter(
                     opts.priority = level;
                     true
                 }),
-            Some("async_dist") => matches!(name(val).as_deref(), Some("true" | "false")),
+            Some("async_dist") => read_bool(val, &name).is_some_and(|on| {
+                opts.async_dist = on;
+                true
+            }),
             Some("message_queue_data") => match name(val).as_deref() {
                 Some(kind @ ("on_heap" | "off_heap")) => {
                     opts.off_heap_message_queue = kind == "off_heap";
@@ -5033,11 +4989,11 @@ fn parse_spawn_opts_iter(
             },
             Some("min_heap_size") if val.as_small().is_some() => non_negative_small(val)
                 .is_some_and(|n| {
-                    min_heap_size = n as u64;
+                    opts.heap.min_heap_size = Some(n as u64);
                     true
                 }),
-            Some("max_heap_size") => read_max_heap_size(slab, val, &name).is_some_and(|n| {
-                max_heap_size = n;
+            Some("max_heap_size") => read_max_heap_size(slab, val, &name).is_some_and(|max| {
+                opts.heap.max_heap = Some(max);
                 true
             }),
             Some("min_bin_vheap_size") if val.as_small().is_some() => non_negative_small(val)
@@ -5075,7 +5031,7 @@ fn parse_spawn_opts_iter(
             opts.link = true;
         }
     }
-    if cur != RawWord::NIL || (max_heap_size != 0 && max_heap_size < min_heap_size) {
+    if cur != RawWord::NIL {
         opts.badopt = true;
     }
     opts
@@ -5087,9 +5043,12 @@ fn read_max_heap_size(
     slab: &DetachedEtfSlab,
     val: RawWord,
     name: &impl Fn(RawWord) -> Option<String>,
-) -> Option<u64> {
+) -> Option<MaxHeapRequest> {
     if let Some(n) = val.as_small() {
-        return u64::try_from(n).ok();
+        return Some(MaxHeapRequest {
+            size: u64::try_from(n).ok()?,
+            ..MaxHeapRequest::default()
+        });
     }
     let is_map = val.tag() == TAG_BOXED
         && slab.words.get(val.ptr_index()).is_some_and(|h| {
@@ -5101,18 +5060,29 @@ fn read_max_heap_size(
     }
     let read = slab.as_turn_read();
     let mut size = None;
+    let mut max = MaxHeapRequest::default();
     for (k, v) in dreamvm_core_heap::term_cmp::collect_map_pairs(&read, val) {
-        match name(k).as_deref() {
-            Some("size") => size = Some(u64::try_from(v.as_small()?).ok()?),
-            Some("kill" | "error_logger" | "include_shared_binaries")
-                if !matches!(name(v).as_deref(), Some("true" | "false")) =>
-            {
-                return None;
+        let flag = match name(k).as_deref() {
+            Some("size") => {
+                size = Some(u64::try_from(v.as_small()?).ok()?);
+                continue;
             }
-            _ => {}
-        }
+            Some("kill") => &mut max.kill,
+            Some("error_logger") => &mut max.error_logger,
+            Some("include_shared_binaries") => &mut max.include_shared_binaries,
+            _ => continue,
+        };
+        *flag = Some(read_bool(v, name)?);
     }
-    size
+    Some(MaxHeapRequest { size: size?, ..max })
+}
+
+fn read_bool(val: RawWord, name: &impl Fn(RawWord) -> Option<String>) -> Option<bool> {
+    match name(val)?.as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 /// One element of `erts_monitor_opts/2` (`bif.c:697`).
@@ -5476,6 +5446,8 @@ mod dop_validation_tests {
             ("min_bin_vheap_size", RawWord::small(99)),
             ("fullsweep_after", RawWord::small(5)),
             ("async_dist", atom("true")),
+            ("min_heap_size", RawWord::small(500)),
+            ("max_heap_size", RawWord::small(9_000)),
         ] {
             options.push(alloc_slab_tuple(&mut slab, &[atom(key), value]));
         }
@@ -5493,6 +5465,14 @@ mod dop_validation_tests {
                 off_heap_message_queue: true,
                 min_bin_vheap_size: 99,
                 fullsweep_after: Some(5),
+                async_dist: true,
+                heap: SpawnHeapRequest {
+                    min_heap_size: Some(500),
+                    max_heap: Some(MaxHeapRequest {
+                        size: 9_000,
+                        ..MaxHeapRequest::default()
+                    }),
+                },
                 ..CoreSpawnOpts::default()
             }
         );

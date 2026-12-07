@@ -4,7 +4,7 @@
 %% two versions each of `batch_a` and `batch_b`, and `batch_on_load`.
 -module(code_purge_probe).
 -export([run/8, hard_purge/1, soft_purge/1, fun_calls_across_purges/1, batches/1,
-         fun_calls_wait_for_the_purge/1]).
+         prepared_code_loads_once/1, fun_calls_wait_for_the_purge/1]).
 
 run(Scenario, V1, V2, A1, B1, A2, B2, OnLoad) ->
     ?MODULE:Scenario({V1, V2, {A1, B1}, {A2, B2}, OnLoad}).
@@ -75,6 +75,28 @@ batches({_, _, {A1, B1}, {A2, B2}, OnLoad}) ->
     ok = erlang:finish_loading([PA3, PB3]),
     {1, 1} = {batch_a:version(), batch_b:version()},
     {on_load, [batch_on_load]} = erlang:finish_loading([POnLoad]),
+    true.
+
+%% Of the processes that finish loading the same prepared code, one loads it, and code
+%% whose loader was killed is either loaded or still there to load.
+prepared_code_loads_once({_, _, {A1, B1}, _, _}) ->
+    Self = self(),
+    A = erts_internal:prepare_loading(batch_a, A1),
+    Loaders = [spawn(fun() -> Self ! {self(), catch erlang:finish_loading([A])} end)
+               || _ <- lists_seq(8)],
+    [ok] = [ok || Pid <- Loaders,
+                  ok <- [receive
+                             {Pid, {'EXIT', {badarg, _}}} -> refused;
+                             {Pid, Result} -> Result
+                         end]],
+    1 = batch_a:version(),
+    B = erts_internal:prepare_loading(batch_b, B1),
+    {Pid, Ref} = spawn_monitor(fun() -> erlang:finish_loading([B]) end),
+    exit(Pid, kill),
+    receive {'DOWN', Ref, process, Pid, _} -> ok end,
+    _ = (catch erlang:finish_loading([B])),
+    1 = batch_b:version(),
+    {'EXIT', {badarg, _}} = (catch erlang:finish_loading([B])),
     true.
 
 %% DREAM only: drives the steps as `erts_code_purger`, which no other process can

@@ -9,7 +9,8 @@ use dreamvm_cluster::core_dist::{
     RemoteWireRef, core_dist_ctrl_opcode_probe,
 };
 use dreamvm_core_actor::kernel::{
-    PidSlotDirectory, SignalFoldResult, fold_signal_into_actor, pack_alias_ref_id_for_pid,
+    DetachedTerm, PidSlotDirectory, SignalEnvelope, SignalFoldResult, fold_signal_into_actor,
+    pack_alias_ref_id_for_pid,
 };
 use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
 use dreamvm_core_heap::etf_wire::{
@@ -1301,10 +1302,45 @@ fn a_peer_reports_the_outbound_monitors_it_ends_by_down_or_nodedown() {
     let target = CoreMonitorTarget::RegisteredName {
         name_atom: atoms_a.intern("nobody_home"),
     };
+    let tag = DetachedTerm::immediate(RawWord::small(9));
     let monitor = |peer_a: &mut CoreDistPeer, mon_ref_id| {
+        let tag = Some(tag.clone());
         peer_a
-            .send_dop_monitor_p(watcher, target, mon_ref_id, None, &atoms_a, &nodes_a)
+            .send_dop_monitor_p(watcher, target, mon_ref_id, tag, &atoms_a, &nodes_a)
             .unwrap();
+    };
+    // Every monitor that ends reaches its watcher as a signal of its own kind, which the
+    // watcher accepts only while it holds the monitor.
+    let downs = || {
+        let mut signals = Vec::new_in(OriginAlloc::new());
+        dir_a
+            .slot_for_pid(watcher)
+            .unwrap()
+            .drain_into(&mut signals);
+        signals
+            .iter()
+            .map(|signal| match signal {
+                SignalEnvelope::RemoteDown {
+                    monitor_ref,
+                    object,
+                    reason: DetachedTerm::Immediate(reason),
+                    tag: Some(DetachedTerm::Immediate(tag)),
+                } => {
+                    assert_eq!(*tag, RawWord::small(9));
+                    let named = object.with_read(|read, root| {
+                        let at = |i| read.tuple_element_1based(root, i)?.raw().as_atom();
+                        Some([at(1)?, at(2)?])
+                    });
+                    let expected = ["nobody_home", "ret_b@localhost"].map(|a| atoms_a.intern(a));
+                    assert_eq!(named, Some(expected));
+                    (
+                        *monitor_ref,
+                        atoms_a.resolve(reason.as_atom().unwrap()).unwrap(),
+                    )
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
     };
 
     // A target that is not there answers `noproc`: the monitor ends on the
@@ -1318,6 +1354,7 @@ fn a_peer_reports_the_outbound_monitors_it_ends_by_down_or_nodedown() {
         .unwrap();
     assert_eq!(peer_a.take_retired_monitors(), [501]);
     assert!(peer_a.take_retired_monitors().is_empty());
+    assert_eq!(downs(), [(501, "noproc".to_owned())]);
 
     // A monitor the watcher drops itself is not the peer's to report.
     monitor(&mut peer_a, 502);
@@ -1330,6 +1367,7 @@ fn a_peer_reports_the_outbound_monitors_it_ends_by_down_or_nodedown() {
     monitor(&mut peer_a, 503);
     let _ = peer_a.on_nodedown(&dir_a, &atoms_a, None);
     assert_eq!(peer_a.take_retired_monitors(), [503]);
+    assert_eq!(downs(), [(503, "noconnection".to_owned())]);
 }
 
 #[test]

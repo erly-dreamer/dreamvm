@@ -458,10 +458,10 @@ fn refused_loading_batch_preserves_the_prepared_image() {
             sim.completed_record(pid)
         )
     });
-    assert!(matches!(
-        load.images.as_slice(),
-        [(_, dreamvm_core_code::StagedImage::Decoded(_))]
-    ));
+    let dreamvm_core_code::StagedBinaryLoad::Prepared { code, .. } = load else {
+        panic!("`finish_loading/1` queues its prepared code");
+    };
+    assert!(code.len() == 1 && !code[0].is_loaded());
 }
 
 /// An incident freezes an abnormal exit. `normal`, `shutdown`, and
