@@ -113,7 +113,9 @@ pub(super) fn emit_boot_snapshot_module(
     )
     .map_err(|e| e.to_string())?;
     let frozen_atoms = image.frozen_atom_base().map_err(|e| e.to_string())?;
-    let rust_source = image.emit_rust_rodata_module("dreamvm_runner::__snapshot_rt");
+    let rust_source = image
+        .try_emit_rust_rodata_module("dreamvm_runner::__snapshot_rt")
+        .map_err(|e| format!("cannot embed the boot snapshot for --snapshot: {e}"))?;
 
     let out_path = crate_dir.join("src/boot_snapshot.rs");
     generation

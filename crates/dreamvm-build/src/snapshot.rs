@@ -17,6 +17,9 @@ pub enum SnapshotBuildError {
     /// Pre-listen snapshot capture failed closed.
     #[error("snapshot capture refused at before_listen barrier: {0}")]
     Capture(#[from] SnapshotCaptureError),
+    /// The captured image is too large for the snapshot format's length prefixes.
+    #[error("cannot encode the boot snapshot: {0}")]
+    Encode(#[from] dreamvm_host_runtime::snapshot::SnapshotEncodeError),
     /// Spawning the bounded build-time VM thread failed.
     #[error("failed to spawn build-time snapshot worker thread: {0}")]
     ThreadSpawn(std::io::Error),
@@ -255,14 +258,15 @@ fn validate_crate_prefix(crate_prefix: &str) -> Result<(), SnapshotBuildError> {
 /// # Errors
 ///
 /// Returns [`SnapshotBuildError`] if `crate_prefix` is not a valid Rust module
-/// path, or if warmup or snapshot capture fails.
+/// path, if warmup or snapshot capture fails, or if the image is too large to
+/// encode.
 pub fn capture_bundle_snapshot_rodata(
     bundle: &RuntimeBundle,
     crate_prefix: &str,
 ) -> Result<String, SnapshotBuildError> {
     validate_crate_prefix(crate_prefix)?;
     let image = capture_bundle_snapshot(bundle)?;
-    Ok(image.emit_rust_rodata_module(crate_prefix))
+    Ok(image.try_emit_rust_rodata_module(crate_prefix)?)
 }
 
 /// Captures `bundle` with `extra_support_modules` and formats the `.rodata` Rust module source.
@@ -278,7 +282,8 @@ pub fn capture_bundle_snapshot_rodata(
 /// # Errors
 ///
 /// Returns [`SnapshotBuildError`] if `crate_prefix` is not a valid Rust module
-/// path, or if warmup or snapshot capture fails.
+/// path, if warmup or snapshot capture fails, or if the image is too large to
+/// encode.
 pub fn capture_bundle_snapshot_rodata_with_support(
     bundle: &RuntimeBundle,
     extra_support_modules: &[(&str, &[u8])],
@@ -286,7 +291,7 @@ pub fn capture_bundle_snapshot_rodata_with_support(
 ) -> Result<String, SnapshotBuildError> {
     validate_crate_prefix(crate_prefix)?;
     let image = capture_bundle_snapshot_with_support(bundle, extra_support_modules)?;
-    Ok(image.emit_rust_rodata_module(crate_prefix))
+    Ok(image.try_emit_rust_rodata_module(crate_prefix)?)
 }
 
 fn capture_inner(
