@@ -1434,6 +1434,8 @@ impl CoreSocketResource {
                 ),
                 Err(ref e) if e.raw_os_error() == Some(libc::ENOTSOCK)
             );
+        const MAX_BORROWED_PROBE_RETRIES: usize = 8;
+        let mut attempts = 0usize;
         let (identity, mut registry) = loop {
             let seen = armed.lock().lifetime_generation(raw_fd);
             #[cfg(test)]
@@ -1451,8 +1453,17 @@ impl CoreSocketResource {
             #[cfg(test)]
             armed.pause_open(OPEN_AFTER_PROBE);
             let registry = armed.lock();
+            attempts += 1;
             if fresh || registry.lifetime_generation(raw_fd) == seen {
                 break (identity, registry);
+            }
+            if attempts >= MAX_BORROWED_PROBE_RETRIES {
+                // Bound retries under continuous concurrent close/reopen churn;
+                // refuse the open rather than publishing an unselectable socket.
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "borrowed descriptor changed repeatedly during open",
+                ));
             }
         };
         #[cfg(unix)]

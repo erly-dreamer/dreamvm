@@ -1366,6 +1366,7 @@ struct CoreSharedState {
     cookies: RwLock<CoreCookieTable>,
     peers: Mutex<BTreeMap<NodeName, PeerPoolEntry>>,
     pending_outbound_dials: Mutex<BTreeMap<NodeName, u64>>,
+    active_inbound_handshakes: Mutex<BTreeMap<NodeName, usize>>,
     /// One connection attempt per peer at a time: a caller that finds one in
     /// flight waits for it, as OTP callers wait on a pending dist entry.
     connect_attempts: Mutex<BTreeMap<NodeName, Arc<tokio::sync::Mutex<()>>>>,
@@ -1647,21 +1648,60 @@ impl CoreSharedState {
         }
     }
 
-    fn take_pending_peer(
+    fn has_active_inbound(&self, peer: &NodeName) -> bool {
+        self.active_inbound_handshakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(peer)
+    }
+
+    fn should_accept_alive(&self, peer: &NodeName, dial_token: u64) -> bool {
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = self
+            .pending_outbound_dials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let inbound = self
+            .active_inbound_handshakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let already_connected = peers.get(peer).is_some_and(|e| !e.handle.is_closed());
+        let dial_still_pending = pending.get(peer) == Some(&dial_token);
+        dial_still_pending && !already_connected && !inbound.contains_key(peer)
+    }
+
+    fn resolve_pending_peer(
         &self,
         peer: &NodeName,
         observed_connection_id: Option<u64>,
-    ) -> Result<Option<PeerPoolEntry>, DistNodeError> {
+        observed_shutdown: Option<&PeerShutdownSignal>,
+        incoming_creation: Option<u32>,
+    ) -> Result<PendingPeerResolution, DistNodeError> {
         let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        if peers
-            .get(peer)
-            .is_some_and(|entry| Some(entry.handle.connection_id) != observed_connection_id)
-        {
+        if observed_shutdown.is_some_and(|signal| {
+            signal.requested_cause() == Some(Some(CoreNodeDownCause::Disconnect))
+        }) {
+            return Err(DistNodeError::HandshakeFailed(format!(
+                "connection to '{peer}' was explicitly disconnected during pending handshake"
+            )));
+        }
+        let Some(entry) = peers.get(peer) else {
+            return Ok(PendingPeerResolution::None);
+        };
+        if Some(entry.handle.connection_id) != observed_connection_id {
             return Err(DistNodeError::HandshakeFailed(format!(
                 "connection to '{peer}' changed during pending handshake"
             )));
         }
-        Ok(peers.remove(peer))
+        let same_creation = incoming_creation == Some(entry.handle.peer_creation);
+        if !entry.handle.is_closed() && same_creation {
+            return Ok(PendingPeerResolution::LiveSameCreation(
+                entry.shutdown.clone(),
+            ));
+        }
+        Ok(peers
+            .remove(peer)
+            .map_or(PendingPeerResolution::None, PendingPeerResolution::Replace))
     }
 
     fn topology(&self) -> TopologyPolicy {
@@ -2382,6 +2422,7 @@ impl CoreDreamNode {
             cookies: RwLock::new(CoreCookieTable::new(cookie)),
             peers: Mutex::new(BTreeMap::new()),
             pending_outbound_dials: Mutex::new(BTreeMap::new()),
+            active_inbound_handshakes: Mutex::new(BTreeMap::new()),
             connect_attempts: Mutex::new(BTreeMap::new()),
             next_dial_id: AtomicU64::new(1),
             peer_admitted_notify: Notify::new(),
@@ -3430,17 +3471,60 @@ impl CoreDreamNode {
             known.insert(peer.clone());
         }
 
-        let peer_addr = self.peer_address(peer).await?;
+        // Wait for any in-flight inbound handshake from `peer`, then register
+        // `PendingDial` BEFORE `peer_address().await?` so an inbound accept
+        // cannot slip past simultaneous-connect arbitration during EPMD/DNS lookup.
+        let deadline = tokio::time::Instant::now().checked_add(self.handshake_timeout);
+        let dial = loop {
+            let notified = self.shared.peer_admitted_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match PendingDial::try_register(&self.shared, peer) {
+                DialRegistration::AlreadyConnected => return Ok(true),
+                DialRegistration::Registered(dial) => break dial,
+                DialRegistration::InboundActive => {
+                    if until_deadline(deadline, notified).await.is_err() {
+                        return if self.is_connected(peer) {
+                            Ok(true)
+                        } else {
+                            Err(DistNodeError::HandshakeFailed(
+                                "simultaneous inbound connection did not complete before timeout"
+                                    .to_owned(),
+                            ))
+                        };
+                    }
+                }
+            }
+        };
 
-        let dial = PendingDial::register(&self.shared, peer);
+        let peer_addr = match self.peer_address(peer).await {
+            Ok(addr) => addr,
+            Err(err) => {
+                let yielded_to_inbound = !dial.is_still_pending();
+                drop(dial);
+                return self.resolve_dial_err(peer, yielded_to_inbound, err).await;
+            }
+        };
+        if self.is_connected(peer) {
+            return Ok(true);
+        }
+        if !dial.is_still_pending() {
+            drop(dial);
+            return self.await_simultaneous_inbound(peer).await;
+        }
 
         #[cfg(feature = "quic")]
         if let Some(ref quic_cfg) = self.quic {
             let quic_res = self
                 .dial_quic_and_handshake(peer, peer_addr, dial.token, quic_cfg)
                 .await;
+            let yielded_to_inbound = !dial.is_still_pending();
             drop(dial);
-            return match quic_res? {
+            let outcome = match quic_res {
+                Ok(outcome) => outcome,
+                Err(err) => return self.resolve_dial_err(peer, yielded_to_inbound, err).await,
+            };
+            return match outcome {
                 QuicDialOutcome::Connected(conn) => {
                     let admitted =
                         admit_quic_peer(&self.shared, *conn, CorePeerDirection::Outbound);
@@ -3453,9 +3537,15 @@ impl CoreDreamNode {
         }
 
         let dial_res = self.dial_and_handshake(peer, peer_addr, dial.token).await;
+        let yielded_to_inbound = !dial.is_still_pending();
         drop(dial);
 
-        match dial_res? {
+        let outcome = match dial_res {
+            Ok(outcome) => outcome,
+            Err(err) => return self.resolve_dial_err(peer, yielded_to_inbound, err).await,
+        };
+
+        match outcome {
             InitiatorDialOutcome::Connected {
                 stream,
                 peer_info,
@@ -3476,6 +3566,24 @@ impl CoreDreamNode {
                 self.await_simultaneous_inbound(peer).await
             }
         }
+    }
+
+    async fn resolve_dial_err(
+        &self,
+        peer: &NodeName,
+        yielded_to_inbound: bool,
+        err: DistNodeError,
+    ) -> Result<bool, DistNodeError> {
+        if !self.shared.shutting_down.load(Ordering::Acquire) && !self.shared.is_peer_blocked(peer)
+        {
+            if yielded_to_inbound && self.shared.has_active_inbound(peer) {
+                return self.await_simultaneous_inbound(peer).await;
+            }
+            if self.is_connected(peer) {
+                return Ok(true);
+            }
+        }
+        Err(err)
     }
 
     async fn await_simultaneous_inbound(&self, peer: &NodeName) -> Result<bool, DistNodeError> {
@@ -3544,14 +3652,7 @@ impl CoreDreamNode {
         connect_opts.net_ticktime = tick.net_ticktime;
         connect_opts.tick_intensity = tick.quic_tick_intensity();
         connect_opts.max_pending_writes_bytes = usize::MAX / 2;
-        let dial_still_pending = self
-            .shared
-            .pending_outbound_dials
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(peer)
-            == Some(&dial_token);
-        connect_opts.alive_resolution = if dial_still_pending {
+        connect_opts.alive_resolution = if self.shared.should_accept_alive(peer, dial_token) {
             erly_dist::tokio::quic::AliveResolution::Replace
         } else {
             erly_dist::tokio::quic::AliveResolution::Decline
@@ -3699,6 +3800,18 @@ impl CoreDreamNode {
     }
 }
 
+enum PendingPeerResolution {
+    None,
+    Replace(PeerPoolEntry),
+    LiveSameCreation(Option<Arc<PeerShutdownSignal>>),
+}
+
+enum DialRegistration<'a> {
+    AlreadyConnected,
+    InboundActive,
+    Registered(PendingDial<'a>),
+}
+
 /// An outbound dial in progress, as the acceptor's simultaneous-connect
 /// arbitration sees it. Dropping it retires the entry unless an inbound
 /// arbitration already took it, including when the dialing future is cancelled.
@@ -3709,18 +3822,38 @@ struct PendingDial<'a> {
 }
 
 impl<'a> PendingDial<'a> {
-    fn register(shared: &'a CoreSharedState, peer: &'a NodeName) -> Self {
-        let token = shared.next_dial_id.fetch_add(1, Ordering::Relaxed);
-        shared
+    fn try_register(shared: &'a CoreSharedState, peer: &'a NodeName) -> DialRegistration<'a> {
+        let peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if peers.get(peer).is_some_and(|e| !e.handle.is_closed()) {
+            return DialRegistration::AlreadyConnected;
+        }
+        let mut pending = shared
             .pending_outbound_dials
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(peer.clone(), token);
-        Self {
+            .unwrap_or_else(|e| e.into_inner());
+        let inbound = shared
+            .active_inbound_handshakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if inbound.contains_key(peer) {
+            return DialRegistration::InboundActive;
+        }
+        let token = shared.next_dial_id.fetch_add(1, Ordering::Relaxed);
+        pending.insert(peer.clone(), token);
+        DialRegistration::Registered(Self {
             shared,
             peer,
             token,
-        }
+        })
+    }
+
+    fn is_still_pending(&self) -> bool {
+        self.shared
+            .pending_outbound_dials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(self.peer)
+            == Some(&self.token)
     }
 }
 
@@ -3734,6 +3867,34 @@ impl Drop for PendingDial<'_> {
         if pending.get(self.peer) == Some(&self.token) {
             pending.remove(self.peer);
         }
+    }
+}
+
+/// Tracks an in-flight inbound handshake across authentication and admission so
+/// concurrent outbound dials wait for it instead of racing it. Dropping on any
+/// return, cancellation, or unwind path decrements the count and wakes waiters.
+struct InboundHandshakeGuard<'a> {
+    shared: &'a CoreSharedState,
+    peer: NodeName,
+}
+
+impl Drop for InboundHandshakeGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut active = self
+                .shared
+                .active_inbound_handshakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = active.get_mut(&self.peer) {
+                if *count <= 1 {
+                    active.remove(&self.peer);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        self.shared.peer_admitted_notify.notify_waiters();
     }
 }
 
@@ -5078,7 +5239,13 @@ async fn accept_socket_and_admit(
     let (stream, framing) = (CoreStream::Plain(tcp), Framing::Packet2);
 
     let local_id = shared.handshake_identity(HandshakeRole::Acceptor);
-    let (stream, peer_info, negotiated_dflags, remainder) = run_acceptor_handshake(
+    let AcceptedHandshake {
+        stream,
+        peer_info,
+        negotiated_dflags,
+        remainder,
+        _inbound_guard,
+    } = run_acceptor_handshake(
         stream,
         local_id,
         &shared,
@@ -5161,24 +5328,7 @@ async fn run_initiator_handshake(
                     });
                 }
                 HandshakeEvent::StatusAlive { ref peer } => {
-                    let dial_still_pending = shared
-                        .pending_outbound_dials
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(peer)
-                        == Some(&dial_token);
-                    let inbound_already_won = shared
-                        .peers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(peer)
-                        .is_some_and(|e| {
-                            !e.handle.is_closed()
-                                && e.handle.direction == CorePeerDirection::Inbound
-                                && shared
-                                    .incoming_wins_simultaneous(peer, CorePeerDirection::Inbound)
-                        });
-                    let accept = dial_still_pending && !inbound_already_won;
+                    let accept = shared.should_accept_alive(peer, dial_token);
                     for rev in handshake.resolve_alive(accept) {
                         match rev {
                             HandshakeEvent::WriteBytes(bytes) => {
@@ -5302,14 +5452,27 @@ async fn read_exact_stream(
     Ok(())
 }
 
-async fn run_acceptor_handshake(
+fn send_name_creation(body: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = body.get(9..13)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+struct AcceptedHandshake<'a> {
+    stream: CoreStream,
+    peer_info: PeerInfo,
+    negotiated_dflags: DFlags,
+    remainder: Vec<u8>,
+    _inbound_guard: Option<InboundHandshakeGuard<'a>>,
+}
+
+async fn run_acceptor_handshake<'a>(
     mut stream: CoreStream,
     local: HandshakeIdentity,
-    shared: &CoreSharedState,
+    shared: &'a CoreSharedState,
     framing: Framing,
     hs_timeout: Duration,
     #[cfg(feature = "tls")] pin_peer_name: bool,
-) -> Result<(CoreStream, PeerInfo, DFlags, Vec<u8>), DistNodeError> {
+) -> Result<AcceptedHandshake<'a>, DistNodeError> {
     let prefix_len = framing.prefix_len();
     let mut prefix_buf = [0u8; 4];
     let prefix_slice = prefix_buf.get_mut(..prefix_len).unwrap_or(&mut []);
@@ -5332,49 +5495,64 @@ async fn run_acceptor_handshake(
     let parsed_static_peer = initial_frame
         .get(prefix_len..)
         .and_then(erly_dist::send_name_peer);
+    let incoming_creation = parsed_static_peer
+        .as_ref()
+        .and_then(|_| initial_frame.get(prefix_len..).and_then(send_name_creation));
 
     let mut handshake = Handshake::accept(local, "", framing).with_deferred_accept_cookie();
     let mut observed_connection_id = None;
+    let mut observed_shutdown = None;
+    let mut inbound_guard = None;
     if let Some(ref peer) = parsed_static_peer {
         if shared.is_peer_blocked(peer) {
             return Err(DistNodeError::HandshakeFailed(format!(
                 "inbound peer '{peer}' is blocked by network partition"
             )));
         }
-        observed_connection_id = shared
-            .peers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(peer)
-            .filter(|entry| !entry.handle.is_closed())
-            .map(|entry| entry.handle.connection_id);
-        if observed_connection_id.is_some() {
-            handshake.mark_up_pending();
-        } else {
-            let reject_nok = {
-                let mut pending_dials = shared
-                    .pending_outbound_dials
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if pending_dials.contains_key(peer) {
-                    if shared.local_name() > *peer {
-                        true
-                    } else {
-                        pending_dials.remove(peer);
-                        handshake.mark_allow_simultaneous();
-                        false
-                    }
+        let local_name = shared.local_name();
+        let reject_nok = {
+            let peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending_dials = shared
+                .pending_outbound_dials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut active_inbound = shared
+                .active_inbound_handshakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = peers.get(peer).filter(|entry| !entry.handle.is_closed()) {
+                observed_connection_id = Some(entry.handle.connection_id);
+                observed_shutdown = entry.shutdown.clone();
+                handshake.mark_up_pending();
+                false
+            } else if pending_dials.contains_key(peer) {
+                if local_name > *peer {
+                    true
                 } else {
+                    pending_dials.remove(peer);
+                    handshake.mark_allow_simultaneous();
+                    *active_inbound.entry(peer.clone()).or_insert(0) += 1;
+                    inbound_guard = Some(InboundHandshakeGuard {
+                        shared,
+                        peer: peer.clone(),
+                    });
                     false
                 }
-            };
-            if reject_nok {
-                let nok_frame = framing.frame(b"snok");
-                let _ = write_all_stream(&mut stream, &nok_frame, stage.deadline).await;
-                return Err(DistNodeError::HandshakeFailed(format!(
-                    "simultaneous connect from '{peer}' rejected (nok_pending)"
-                )));
+            } else {
+                *active_inbound.entry(peer.clone()).or_insert(0) += 1;
+                inbound_guard = Some(InboundHandshakeGuard {
+                    shared,
+                    peer: peer.clone(),
+                });
+                false
             }
+        };
+        if reject_nok {
+            let nok_frame = framing.frame(b"snok");
+            let _ = write_all_stream(&mut stream, &nok_frame, stage.deadline).await;
+            return Err(DistNodeError::HandshakeFailed(format!(
+                "simultaneous connect from '{peer}' rejected (nok_pending)"
+            )));
         }
     }
 
@@ -5418,7 +5596,35 @@ async fn run_acceptor_handshake(
                     events.extend(handshake.resolve_accept_cookie(cookie.map(Some)));
                 }
                 HandshakeEvent::WaitPending { peer_name } => {
-                    let old_entry = shared.take_pending_peer(&peer_name, observed_connection_id)?;
+                    let old_entry = match shared.resolve_pending_peer(
+                        &peer_name,
+                        observed_connection_id,
+                        observed_shutdown.as_deref(),
+                        incoming_creation,
+                    )? {
+                        PendingPeerResolution::None => None,
+                        PendingPeerResolution::Replace(old) => Some(old),
+                        PendingPeerResolution::LiveSameCreation(shutdown) => {
+                            if let Some(signal) = shutdown {
+                                let wait_budget = hs_timeout.min(Duration::from_millis(200));
+                                let _ = time::timeout(wait_budget, signal.wait_finished()).await;
+                            }
+                            match shared.resolve_pending_peer(
+                                &peer_name,
+                                observed_connection_id,
+                                observed_shutdown.as_deref(),
+                                incoming_creation,
+                            )? {
+                                PendingPeerResolution::None => None,
+                                PendingPeerResolution::Replace(old) => Some(old),
+                                PendingPeerResolution::LiveSameCreation(_) => {
+                                    return Err(DistNodeError::HandshakeFailed(format!(
+                                        "healthy same-creation connection to '{peer_name}' is still active"
+                                    )));
+                                }
+                            }
+                        }
+                    };
                     if let Some(old) = old_entry {
                         let old_vis = old.handle.visible;
                         let old_cid = old.handle.connection_id;
@@ -5476,7 +5682,13 @@ async fn run_acceptor_handshake(
     let (_, remainder) = handshake
         .into_connection_with_remainder()
         .map_err(|_| DistNodeError::HandshakeFailed("incomplete handshake".to_owned()))?;
-    Ok((stream, peer_info, negotiated_flags, remainder))
+    Ok(AcceptedHandshake {
+        stream,
+        peer_info,
+        negotiated_dflags: negotiated_flags,
+        remainder,
+        _inbound_guard: inbound_guard,
+    })
 }
 
 async fn read_stream(
@@ -8307,22 +8519,32 @@ mod tests {
 
         assert!(
             node.shared
-                .take_pending_peer(&peer, Some(current - 1))
+                .resolve_pending_peer(&peer, Some(current - 1), None, Some(5))
                 .is_err()
         );
         assert_eq!(node.peer_connection_id(&peer), Some(current));
-        let retired = node
-            .shared
-            .take_pending_peer(&peer, Some(current))
-            .unwrap()
-            .unwrap();
-        assert_eq!(retired.handle.connection_id, current);
-        assert!(
+        assert!(matches!(
             node.shared
-                .take_pending_peer(&peer, Some(current))
-                .unwrap()
-                .is_none()
-        );
+                .resolve_pending_peer(&peer, Some(current), None, Some(4))
+                .unwrap(),
+            PendingPeerResolution::LiveSameCreation(_)
+        ));
+        assert_eq!(node.peer_connection_id(&peer), Some(current));
+        let retired = match node
+            .shared
+            .resolve_pending_peer(&peer, Some(current), None, Some(5))
+            .unwrap()
+        {
+            PendingPeerResolution::Replace(old) => old,
+            _ => panic!("expected replacement for newer peer creation"),
+        };
+        assert_eq!(retired.handle.connection_id, current);
+        assert!(matches!(
+            node.shared
+                .resolve_pending_peer(&peer, Some(current), None, Some(5))
+                .unwrap(),
+            PendingPeerResolution::None
+        ));
     }
 
     #[cfg(feature = "tls")]
@@ -10147,5 +10369,447 @@ mod tests {
         );
         attacker.close().await.unwrap();
         server.shutdown().await;
+    }
+
+    /// Drives a raw initiator `Handshake` to completion (replying `true` to
+    /// `StatusAlive`), returning whether the server sent `challenge_ack`.
+    async fn drive_raw_initiator_replace(
+        addr: SocketAddr,
+        local_name: NodeName,
+        creation: u32,
+        peer_name: NodeName,
+        cookie: &str,
+        pause_before_reply: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    ) -> Result<TcpStream, String> {
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        let local = HandshakeIdentity::new(
+            local_name,
+            creation,
+            HandshakeRole::Initiator,
+            core_default_dflags(true),
+        );
+        let (mut hs, init) = Handshake::initiate(local, peer_name, cookie, 0, Framing::Packet2);
+        stream
+            .write_all(&init)
+            .await
+            .map_err(|e| format!("write send_name: {e}"))?;
+        let mut buf = [0u8; 4096];
+        let mut pause = pause_before_reply;
+        let mut saw_alive_write = false;
+        loop {
+            let n = stream
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("read: {e}"))?;
+            if n == 0 {
+                return Err("EOF".to_owned());
+            }
+            let mut events: VecDeque<HandshakeEvent> = hs.feed_bytes(&buf[..n]).into();
+            while let Some(ev) = events.pop_front() {
+                match ev {
+                    HandshakeEvent::StatusAlive { .. } => {
+                        events.extend(hs.resolve_alive(true));
+                    }
+                    HandshakeEvent::WriteBytes(bytes) => {
+                        if saw_alive_write && let Some((ready_tx, go_rx)) = pause.take() {
+                            let _ = ready_tx.send(());
+                            let _ = go_rx.await;
+                        }
+                        saw_alive_write = true;
+                        stream
+                            .write_all(&bytes)
+                            .await
+                            .map_err(|e| format!("write: {e}"))?;
+                    }
+                    HandshakeEvent::HandshakeComplete { .. } => return Ok(stream),
+                    HandshakeEvent::Closed { reason } => return Err(format!("closed: {reason:?}")),
+                    HandshakeEvent::AuthFailed { stage } => {
+                        return Err(format!("auth failed: {stage:?}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn status_alive_declines_when_greater_node_already_has_live_inbound_peer() {
+        let alpha = test_node("aa_alive@127.0.0.1").with_erl_dist_port(0);
+        let beta = test_node("zz_alive@127.0.0.1").with_erl_dist_port(0);
+        let alpha_addr = alpha.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        let beta_addr = beta.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        let alpha_name = alpha.shared.local_name();
+        let beta_name = beta.shared.local_name();
+
+        // Establish alpha -> beta so beta (greater name!) holds a live Inbound peer.
+        let alpha_with_port = alpha.with_erl_dist_port(beta_addr.port());
+        connect_pair(&beta, &alpha_with_port).await;
+        assert_eq!(
+            beta.peer_handle(&alpha_name).unwrap().direction(),
+            CorePeerDirection::Inbound
+        );
+        let alpha_cid = alpha_with_port.peer_connection_id(&beta_name).unwrap();
+        let beta_cid = beta.peer_connection_id(&alpha_name).unwrap();
+        let _ = alpha_with_port.drain_events();
+        let _ = beta.drain_events();
+
+        // Now run a duplicate outbound handshake from beta -> alpha while beta's
+        // live Inbound connection is healthy. Beta must decline StatusAlive.
+        let dial_token = 777;
+        beta.shared
+            .pending_outbound_dials
+            .lock()
+            .unwrap()
+            .insert(alpha_name.clone(), dial_token);
+        let tcp = TcpStream::connect(alpha_addr).await.unwrap();
+        let local_id = beta.shared.handshake_identity(HandshakeRole::Initiator);
+        let (init_res, acc_res) = tokio::join!(
+            run_initiator_handshake(
+                CoreStream::Plain(tcp),
+                local_id,
+                alpha_name.clone(),
+                "test_cookie",
+                Framing::Packet2,
+                Duration::from_secs(2),
+                &beta.shared,
+                dial_token,
+            ),
+            alpha_with_port.accept_one(),
+        );
+        beta.shared
+            .pending_outbound_dials
+            .lock()
+            .unwrap()
+            .remove(&alpha_name);
+
+        assert!(
+            matches!(init_res, Ok(InitiatorDialOutcome::SimultaneousHandover)),
+            "greater node with live inbound must decline StatusAlive"
+        );
+        assert!(acc_res.is_err(), "acceptor must abort declined alive");
+        assert_eq!(
+            alpha_with_port.peer_connection_id(&beta_name),
+            Some(alpha_cid)
+        );
+        assert_eq!(beta.peer_connection_id(&alpha_name), Some(beta_cid));
+        assert!(
+            !alpha_with_port
+                .drain_events()
+                .iter()
+                .any(|e| matches!(e, CoreNodeEvent::NodeDown { .. })),
+            "incumbent must not emit nodedown on declined StatusAlive"
+        );
+        assert!(
+            !beta
+                .drain_events()
+                .iter()
+                .any(|e| matches!(e, CoreNodeEvent::NodeDown { .. })),
+            "greater node must not emit nodedown on declined StatusAlive"
+        );
+        alpha_with_port.shutdown().await;
+        beta.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wait_pending_preserves_healthy_same_creation_incumbent_and_replaces_new_creation() {
+        let acceptor = test_node("aa_wp@127.0.0.1").with_erl_dist_port(0);
+        let addr = acceptor
+            .listen((Ipv4Addr::LOCALHOST, 0).into())
+            .await
+            .unwrap();
+        let initiator = test_node("zz_wp@127.0.0.1").with_erl_dist_port(addr.port());
+        let acc_name = acceptor.shared.local_name();
+        let init_name = initiator.shared.local_name();
+        let orig_creation = initiator.creation();
+
+        connect_pair(&acceptor, &initiator).await;
+        let cid1 = acceptor.peer_connection_id(&init_name).unwrap();
+        let _ = acceptor.drain_events();
+
+        // Part A: authenticated reconnect with the SAME creation while the incumbent
+        // is still healthy must NOT tear down the incumbent or emit nodedown.
+        let (acc_same, raw_same) = tokio::join!(
+            acceptor.accept_one(),
+            drive_raw_initiator_replace(
+                addr,
+                init_name.clone(),
+                orig_creation,
+                acc_name.clone(),
+                "test_cookie",
+                None,
+            ),
+        );
+        assert!(
+            acc_same.is_err(),
+            "healthy same-creation incumbent must not be torn down: {acc_same:?}"
+        );
+        assert!(raw_same.is_err());
+        assert_eq!(acceptor.peer_connection_id(&init_name), Some(cid1));
+        assert!(
+            !acceptor
+                .drain_events()
+                .iter()
+                .any(|e| matches!(e, CoreNodeEvent::NodeDown { .. })),
+            "healthy same-creation incumbent must not emit spurious nodedown"
+        );
+
+        // Part B: authenticated reconnect with a NEW creation (real peer restart)
+        // must cleanly replace the incumbent with exactly one NodeDown + one NodeUp.
+        let (acc_new, raw_new) = tokio::join!(
+            acceptor.accept_one(),
+            drive_raw_initiator_replace(
+                addr,
+                init_name.clone(),
+                orig_creation + 1,
+                acc_name.clone(),
+                "test_cookie",
+                None,
+            ),
+        );
+        assert_eq!(acc_new.unwrap(), init_name);
+        let _raw_stream = raw_new.unwrap();
+        let cid2 = acceptor.peer_connection_id(&init_name).unwrap();
+        assert_ne!(cid1, cid2);
+
+        let events = acceptor.drain_events();
+        let downs = events
+            .iter()
+            .filter(|e| matches!(e, CoreNodeEvent::NodeDown { peer, .. } if *peer == init_name))
+            .count();
+        let ups = events
+            .iter()
+            .filter(|e| matches!(e, CoreNodeEvent::NodeUp { peer, .. } if *peer == init_name))
+            .count();
+        assert_eq!(downs, 1, "expected exactly one NodeDown, got {events:?}");
+        assert_eq!(ups, 1, "expected exactly one NodeUp, got {events:?}");
+
+        initiator.shutdown().await;
+        acceptor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn explicit_disconnect_rejects_stale_up_pending_and_allows_fresh_same_creation_reconnect()
+    {
+        let acceptor = test_node("aa_disc@127.0.0.1").with_erl_dist_port(0);
+        let addr = acceptor
+            .listen((Ipv4Addr::LOCALHOST, 0).into())
+            .await
+            .unwrap();
+        let initiator = test_node("zz_disc@127.0.0.1").with_erl_dist_port(addr.port());
+        let acc_name = acceptor.shared.local_name();
+        let init_name = initiator.shared.local_name();
+
+        connect_pair(&acceptor, &initiator).await;
+        let cid1 = acceptor.peer_connection_id(&init_name).unwrap();
+        let _ = acceptor.drain_events();
+        let _ = initiator.drain_events();
+
+        // Part A: peer calls non-blocking `begin_disconnect` (erlang:disconnect_node/1)
+        // and IMMEDIATELY reconnects with the SAME creation. Must succeed cleanly!
+        let disc_task = initiator
+            .begin_disconnect(&acc_name, &tokio::runtime::Handle::current())
+            .expect("connected");
+        let (acc_reconn, init_reconn) =
+            tokio::join!(acceptor.accept_one(), initiator.connect_node(&acc_name));
+        let _ = disc_task.await;
+        assert_eq!(acc_reconn.unwrap(), init_name);
+        assert!(init_reconn.unwrap());
+        let cid2 = acceptor.peer_connection_id(&init_name).unwrap();
+        assert_ne!(cid1, cid2);
+        let acc_events = acceptor.drain_events();
+        let acc_downs = acc_events
+            .iter()
+            .filter(|e| matches!(e, CoreNodeEvent::NodeDown { peer, .. } if *peer == init_name))
+            .count();
+        assert_eq!(
+            acc_downs, 1,
+            "disconnect+reconnect must emit exactly one NodeDown, got {acc_events:?}"
+        );
+
+        // Part B: local node explicitly calls `disconnect_node` while an `up_pending`
+        // handshake is paused before challenge_reply. The stale `up_pending` must NOT
+        // resurrect the disconnected peer or double-fire NodeDown.
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+        let raw_task = tokio::spawn(drive_raw_initiator_replace(
+            addr,
+            init_name.clone(),
+            initiator.creation() + 1,
+            acc_name.clone(),
+            "test_cookie",
+            Some((ready_tx, go_rx)),
+        ));
+        let acc_task = tokio::spawn({
+            let shared = Arc::clone(&acceptor.shared);
+            let listener = acceptor.listener.read().unwrap().clone().unwrap();
+            async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                accept_socket_and_admit(
+                    shared,
+                    tcp,
+                    #[cfg(feature = "tls")]
+                    None,
+                    Duration::from_secs(2),
+                )
+                .await
+            }
+        });
+
+        // Wait until the stale up_pending handshake has answered `salive` -> `strue`
+        // and received the challenge, then explicitly disconnect on the acceptor.
+        ready_rx.await.unwrap();
+        assert!(acceptor.disconnect_node(&init_name).await.unwrap());
+        let _ = go_tx.send(());
+
+        let acc_res = acc_task.await.unwrap();
+        let raw_res = raw_task.await.unwrap();
+        assert!(
+            acc_res.is_err(),
+            "stale up_pending after explicit disconnect_node must fail: {acc_res:?}"
+        );
+        assert!(raw_res.is_err());
+        assert!(
+            !acceptor.is_connected(&init_name),
+            "stale up_pending must not resurrect an explicitly disconnected peer"
+        );
+        let post_events = acceptor.drain_events();
+        let post_downs = post_events
+            .iter()
+            .filter(|e| matches!(e, CoreNodeEvent::NodeDown { peer, .. } if *peer == init_name))
+            .count();
+        assert_eq!(
+            post_downs, 1,
+            "explicit disconnect_node must emit exactly one NodeDown, got {post_events:?}"
+        );
+
+        initiator.shutdown().await;
+        acceptor.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn simultaneous_connect_race_with_slow_peer_resolver_never_drops_live_connection() {
+        struct DelayedResolver {
+            target: SocketAddr,
+            delay: Duration,
+        }
+        impl CorePeerResolver for DelayedResolver {
+            fn address_of(
+                &self,
+                _peer: &NodeName,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<SocketAddr>> + Send>>
+            {
+                let target = self.target;
+                let delay = self.delay;
+                Box::pin(async move {
+                    if !delay.is_zero() {
+                        time::sleep(delay).await;
+                    }
+                    Some(target)
+                })
+            }
+        }
+
+        for round in 0..25u64 {
+            let alpha = test_node("aa_race@127.0.0.1").with_erl_dist_port(0);
+            let beta = test_node("zz_race@127.0.0.1").with_erl_dist_port(0);
+            let alpha_addr = alpha.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+            let beta_addr = beta.listen((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+            let alpha_name = alpha.shared.local_name();
+            let beta_name = beta.shared.local_name();
+
+            // Alternate which side has the slow `peer_address()` lookup to exercise
+            // both simultaneous-dial orders across the EPMD/DNS window.
+            let (delay_a, delay_b) = match round % 3 {
+                0 => (Duration::ZERO, Duration::from_millis(4)),
+                1 => (Duration::from_millis(4), Duration::ZERO),
+                _ => (Duration::ZERO, Duration::ZERO),
+            };
+            alpha.set_peer_resolver(Arc::new(DelayedResolver {
+                target: beta_addr,
+                delay: delay_a,
+            }));
+            beta.set_peer_resolver(Arc::new(DelayedResolver {
+                target: alpha_addr,
+                delay: delay_b,
+            }));
+
+            let alpha = Arc::new(alpha);
+            let beta = Arc::new(beta);
+            let rt_a = CoreDistributionRuntime::start_arc(Arc::clone(&alpha), None).unwrap();
+            let rt_b = CoreDistributionRuntime::start_arc(Arc::clone(&beta), None).unwrap();
+
+            let (res_a, res_b) = tokio::join!(
+                alpha.connect_node(&beta_name),
+                beta.connect_node(&alpha_name),
+            );
+            assert!(
+                res_a.expect("alpha connect_node"),
+                "round {round}: alpha connect_node must return true"
+            );
+            assert!(
+                res_b.expect("beta connect_node"),
+                "round {round}: beta connect_node must return true"
+            );
+            assert!(alpha.is_connected(&beta_name));
+            assert!(beta.is_connected(&alpha_name));
+
+            // Allow any losing socket to finish closing and verify neither node
+            // emitted a spurious NodeDown or leaked handshake tracking state.
+            time::sleep(Duration::from_millis(10)).await;
+            assert!(alpha.is_connected(&beta_name));
+            assert!(beta.is_connected(&alpha_name));
+            assert!(
+                !alpha
+                    .drain_events()
+                    .iter()
+                    .any(|e| matches!(e, CoreNodeEvent::NodeDown { .. })),
+                "round {round}: alpha emitted spurious NodeDown"
+            );
+            assert!(
+                !beta
+                    .drain_events()
+                    .iter()
+                    .any(|e| matches!(e, CoreNodeEvent::NodeDown { .. })),
+                "round {round}: beta emitted spurious NodeDown"
+            );
+            assert!(
+                alpha
+                    .shared
+                    .pending_outbound_dials
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                beta.shared
+                    .pending_outbound_dials
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                alpha
+                    .shared
+                    .active_inbound_handshakes
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                beta.shared
+                    .active_inbound_handshakes
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            rt_a.finish_shutdown().await;
+            rt_b.finish_shutdown().await;
+        }
     }
 }

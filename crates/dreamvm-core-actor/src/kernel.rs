@@ -2291,7 +2291,9 @@ impl PidSlot {
     /// none now.
     #[inline(always)]
     pub fn clear_dirty_queued(&self) {
-        self.dirty_queued.store(0, Ordering::Release);
+        // SeqCst RMW orders clearing `dirty_queued` before the scheduler's
+        // subsequent Acquire checks of `has_pending_signals()` / `is_killed()`.
+        let _ = self.dirty_queued.swap(0, Ordering::SeqCst);
     }
 
     /// The scheduler the process runs on and its slot index there.
