@@ -7321,6 +7321,24 @@ impl GrainHost {
         lock(&self.reminder_io_stripes[key.shard_index(REMINDER_IO_STRIPES)].0)
     }
 
+    /// The epoch under which an activation at `epoch` may write `key`'s reminders. A grain
+    /// without durability activates without a storage fence, so it takes one per write.
+    fn reminder_epoch(
+        &self,
+        store: &dyn GrainStorageAdapter,
+        key: &GrainKey,
+        epoch: GrainEpoch,
+    ) -> Result<GrainEpoch, StorageError> {
+        let volatile = self
+            .lookup_type_options(&key.grain_type)
+            .is_some_and(|options| options.durability == DurabilityMode::None);
+        if volatile {
+            let fenced = store.fence_bump_and_load(key, epoch.as_u64())?;
+            return Ok(GrainEpoch(fenced.epoch));
+        }
+        Ok(epoch)
+    }
+
     fn register_reminder(
         &self,
         store: &dyn GrainStorageAdapter,
@@ -7329,6 +7347,7 @@ impl GrainHost {
         reminder: ReminderRecord,
     ) -> Result<(), GrainError> {
         let _ordered = self.reminder_io_stripe(&key);
+        let epoch = self.reminder_epoch(store, &key, epoch)?;
         store.put_reminder(&key, epoch.as_u64(), &reminder)?;
         self.schedule_reminder_local(key, epoch, reminder);
         Ok(())
@@ -7370,10 +7389,15 @@ impl GrainHost {
         (id, lease): ReminderDispatch,
     ) -> Result<(), GrainError> {
         let _ordered = self.reminder_io_stripe(key);
-        // The claim checks the whole lease before anything is written, and the scheduler is
-        // unlocked during the write.
+        // A failed fence settles the claim like a failed write, so it is retried.
+        let (epoch, fenced) = match self.reminder_epoch(store, key, epoch) {
+            Ok(epoch) => (epoch, Ok(())),
+            Err(err) => (epoch, Err(err)),
+        };
+        // The claim checks the whole lease before the reminder is written, and the scheduler
+        // is unlocked during the write.
         let prepared = lock(&self.reminders).prepare_ack(key, epoch, id, lease)?;
-        let written = prepared.write(store);
+        let written = fenced.and_then(|()| prepared.write(store));
         lock(&self.reminders).commit_ack(prepared, written)
     }
 
@@ -7396,6 +7420,7 @@ impl GrainHost {
         id: ReminderId,
     ) -> Result<bool, GrainError> {
         let _ordered = self.reminder_io_stripe(key);
+        let epoch = self.reminder_epoch(store, key, epoch)?;
         let stored = store.cancel_reminder(key, epoch.as_u64(), id)?;
         Ok(lock(&self.reminders).commit_cancel(key, epoch, id) || stored)
     }
@@ -8173,7 +8198,6 @@ impl GrainHost {
             .or_else(|| tokio::runtime::Handle::try_current().ok())
     }
 
-    #[cfg(any(feature = "beam-core", all(feature = "cluster", feature = "tokio")))]
     pub(crate) fn lookup_type_options(&self, grain_type: &Atom) -> Option<GrainOptions> {
         #[cfg(feature = "tokio")]
         if let Some(f) = self
@@ -8203,11 +8227,14 @@ impl GrainHost {
     /// registered Rust grain type (`GrainSpec` or `SyncGrainSpec`) to its current schema version.
     ///
     /// The rewrite runs on the calling thread and returns the number of keys it rewrote once
-    /// every stored key has been visited; run it on a blocking thread from async code.
+    /// every stored key has been visited; run it on a blocking thread from async code. A grain
+    /// being rewritten starts only once its rewrite is done, so an upcast must not call grains
+    /// of `grain_type`.
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] if `grain_type` is invalid, unregistered, or an upcast callback fails.
+    /// Returns [`GrainError`] if `grain_type` is invalid or unregistered, an upcast callback or
+    /// a storage write fails, or a stored schema is newer than the registered one.
     /// Keys rewritten before the error stay rewritten and a rerun skips them, so retry once the
     /// cause is fixed.
     pub fn rewrite_grain_type(&self, grain_type: &str) -> Result<usize, GrainError> {
@@ -14879,5 +14906,80 @@ mod type_kind_tests {
         assert!(host.registering.try_lock().is_err(), "a second claim waits");
         drop(claim);
         assert!(host.registering.try_lock().is_ok());
+    }
+}
+
+#[cfg(all(test, feature = "beam-core"))]
+mod wide_token_tests {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use erly_etf::Term;
+
+    use super::slot_table::ResidentHandle;
+    use super::{GrainHost, GrainKey};
+    use crate::core_vm::{ExecOutcome, VmIsolate};
+
+    const PROBE: &str = r#"
+-module(wide_token_probe).
+-export([activate/2, handle_call/3, run/0, turns/0, claim/1]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
+%% Waits for another grain, and for the storage write of an effect.
+handle_call(relay, _From, S) ->
+    3 = dreamvm_grain:call({wide_token_probe, <<"b">>}, {add, 3}),
+    7 = dreamvm_grain:effect(seven, fun() -> 7 end),
+    ok = dreamvm_grain:persist(S + 7),
+    {reply, dreamvm_grain:state()}.
+
+run() ->
+    dreamvm_grain:register_type(wide_token_probe, #{
+        durability => journal, partition => {consistency, 9000}, lease_ttl => 1234
+    }).
+
+turns() ->
+    7 = dreamvm_grain:call({wide_token_probe, <<"a">>}, relay),
+    %% Gives up at once, which cancels the call by its token.
+    _ = dreamvm_grain:call({wide_token_probe, <<"b">>}, {add, 0}, 0),
+    ok.
+
+claim(<<Token:64>>) ->
+    {error, not_owner} = '__dreamvm_host':'__actor_claim_boot__'(Token),
+    ok.
+"#;
+
+    fn run_ok(vm: &mut VmIsolate, function: &str, args: &[Term]) {
+        match vm.run_scheduled_etf("wide_token_probe", function, args) {
+            Ok(ExecOutcome::Value(Term::Atom(ref a))) if a.as_str() == "ok" => {}
+            other => panic!("{function} returned {other:?}"),
+        }
+    }
+
+    /// Activation, turn and I/O tokens use all 64 bits, and only a grain's own process can
+    /// claim its boot.
+    #[test]
+    fn tokens_above_59_bits_reach_their_grain() {
+        let mut vm = crate::grain_beam::test_vm::boot_probe("wide_token_probe", PROBE);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        host.seq_counter.store(u64::MAX - 1_000, Ordering::Relaxed);
+        run_ok(&mut vm, "turns", &[]);
+
+        let key = GrainKey::from_static("wide_token_probe", "a");
+        let Some((_, ResidentHandle::Beam(actor))) = host.slots.lookup_resident(&key) else {
+            panic!("the grain is resident");
+        };
+        assert!(actor.init_token > u64::MAX - 1_001);
+        let token = Term::Binary(actor.init_token.to_be_bytes().to_vec());
+        run_ok(&mut vm, "claim", &[token]);
+    }
+
+    /// `lease_ttl` sets the lease whichever of the two options comes first in the map.
+    #[test]
+    fn lease_ttl_overrides_the_partition_option() {
+        let vm = crate::grain_beam::test_vm::boot_probe("wide_token_probe", PROBE);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        assert_eq!(host.beam.min_lease_ttl(), Some(Duration::from_millis(1234)));
     }
 }

@@ -19,6 +19,8 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
+mod grain_support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6409,4 +6411,392 @@ run() ->
     let _host = GrainHost::get_or_init_for_atoms(vm.atoms());
 
     assert_eval_ok(&mut vm, "concurrent_host_load_grain", "run");
+}
+
+// ============================================================================
+// Turn commits when storage fails, is fenced or crashes
+// ============================================================================
+
+/// A counter that adds 100 for a reminder. Each test registers it with its own options.
+const COMMIT_PROBE_ERL: &str = r#"
+-module(commit_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_reminder/2, merge/3, upcast/2, upcast_entry/2]).
+-export([compacting/0, journal/0, call_chain/0, snapshot/0, none/0, available/0, cents/0]).
+-export([add/0, get/0, persist/0, noreply/0, unencodable/0, bad_options/0, rewrite/0]).
+-export([total/1]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
+handle_call(get, _From, S) -> {reply, S};
+handle_call({persist, New}, _From, _S) ->
+    Result = dreamvm_grain:persist(New),
+    {reply, {Result, dreamvm_grain:state()}};
+handle_call(noreply, _From, _S) -> noreply;
+handle_call({noreply, N}, _From, S) -> {noreply, S + N};
+%% The nested turn changes the state this one was given.
+handle_call(noreply_conflict, _From, S) ->
+    _ = dreamvm_grain:call({commit_probe, <<"k">>}, {add, 1}),
+    {noreply, S + 1000};
+handle_call(unencodable, _From, S) -> {reply, fun() -> S end, S + 1000}.
+
+handle_reminder(_Reminder, S) -> {ok, S + 100}.
+merge(Main, Branch, _Meta) -> {ok, Main + Branch}.
+
+upcast(1, bad) -> {error, bad_state};
+upcast(1, S) -> {ok, S * 100}.
+upcast_entry(1, {add, N}) -> {ok, {add, N * 100}}.
+
+register(Options) -> dreamvm_grain:register_type(commit_probe, Options).
+compacting() -> register(#{durability => journal, max_journal_entries_before_snapshot => 1}).
+journal() -> register(#{durability => journal}).
+call_chain() -> register(#{durability => journal, reentrancy => call_chain}).
+snapshot() -> register(#{durability => snapshot}).
+none() -> register(#{durability => none}).
+available() -> register(#{durability => journal, partition => availability}).
+cents() -> register(#{durability => journal, schema => 2}).
+
+ask(Request) -> dreamvm_grain:call({commit_probe, <<"k">>}, Request, 10000).
+once(Request) ->
+    dreamvm_grain:call({commit_probe, <<"k">>}, Request, #{request_id => 7, timeout => 10000}).
+
+add() -> once({add, 5}).
+get() -> ask(get).
+persist() -> ask({persist, 50}).
+unencodable() -> ask(unencodable).
+rewrite() -> dreamvm_grain:rewrite(commit_probe).
+total(Id) -> dreamvm_grain:call({commit_probe, Id}, get, 10000).
+
+noreply() ->
+    ok = ask(noreply),
+    ok = once({noreply, 5}),
+    ok = once({noreply, 5}),
+    5 = ask(get),
+    {error, {reentrant_state_conflict, _, _}} = ask(noreply_conflict),
+    6 = ask(get),
+    ok.
+
+bad_options() ->
+    lists:foreach(
+        fun(Bad) ->
+            badarg = try register(maps:merge(#{durability => none}, Bad)) catch error:E -> E end
+        end,
+        [
+            #{Key => Value}
+         || Key <- [max_concurrent_activations, schema, dedup_capacity],
+            Value <- [0, -1, 1 bsl 32, (1 bsl 64) + 1, one]
+        ] ++ [#{max_journal_entries_before_snapshot => 1 bsl 32}]
+    ),
+    ok.
+"#;
+
+type MemStore = grain_support::HookedStore<InMemoryGrainStore>;
+
+/// The [`COMMIT_PROBE_ERL`] grains of one test, whose VM can be started again on its store.
+struct CommitProbe {
+    _tmp: tempfile::TempDir,
+    ebin: PathBuf,
+    store: Arc<MemStore>,
+    options: &'static str,
+}
+
+impl CommitProbe {
+    fn compile(options: &'static str) -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ebin = compile_erl_batch(tmp.path(), &[("commit_probe", COMMIT_PROBE_ERL)]);
+        Self {
+            _tmp: tmp,
+            ebin,
+            store: grain_support::HookedStore::new(InMemoryGrainStore::new()),
+            options,
+        }
+    }
+
+    fn key() -> GrainKey {
+        GrainKey::from_static("commit_probe", "k")
+    }
+
+    fn start(&self) -> (VmIsolate, Arc<GrainHost>) {
+        self.store.unhook();
+        let mut vm = new_core_vm_with_ebin(&self.ebin, None);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        host.set_default_store(self.store.clone());
+        assert_eval_ok(&mut vm, "commit_probe", self.options);
+        (vm, host)
+    }
+
+    /// Store a reminder due at 10, as an earlier activation would have.
+    fn seed_reminder(&self) {
+        let mut reminder = grain_support::one_shot(1, 10);
+        reminder.payload = etf(&Atom::known("tick"));
+        grain_support::seed_reminder(self.store.as_ref(), &Self::key(), &reminder);
+    }
+
+    /// Reports each acknowledgement `at` the given point, failing it when `fails`.
+    fn watch_acks(&self, at: grain_support::At, fails: bool) -> std::sync::mpsc::Receiver<()> {
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        self.store.hook(move |call| {
+            if call.is(at, dreamvm_core_actor::grain::FaultOp::AckReminder) {
+                let _ = seen_tx.send(());
+                if fails {
+                    return Err(grain_support::crashed());
+                }
+            }
+            Ok(())
+        });
+        seen
+    }
+
+    fn reminders(&self) -> usize {
+        grain_support::stored_reminders(self.store.as_ref()).len()
+    }
+}
+
+const HANG: Duration = Duration::from_secs(10);
+
+fn probe(vm: &mut VmIsolate, func: &str) -> ExecOutcome {
+    vm.run_scheduled_etf("commit_probe", func, &[])
+        .unwrap_or_else(|e| panic!("commit_probe:{func}/0 VM error: {e}"))
+}
+
+/// A snapshot that prunes a turn's journal records carries the turn's receipt, so a crash
+/// right after it neither loses the reply nor repeats the turn.
+#[test]
+fn beam_receipts_survive_a_crash_after_the_compaction_snapshot() {
+    use dreamvm_core_actor::grain::GrainStorageAdapter;
+    use grain_support::At;
+
+    let probe_grain = CommitProbe::compile("compacting");
+    probe_grain.seed_reminder();
+    {
+        let (mut vm, _host) = probe_grain.start();
+        grain_support::crash_after_snapshot(&probe_grain.store);
+        assert_eq!(eval_int(&mut vm, "commit_probe", "add"), 5);
+    }
+    {
+        let (mut vm, host) = probe_grain.start();
+        assert_eq!(eval_int(&mut vm, "commit_probe", "add"), 5, "cached reply");
+        let acking = probe_grain.watch_acks(At::Before, true);
+        assert_eq!(host.tick_due_reminders(10), 1);
+        acking.recv_timeout(HANG).expect("the turn committed");
+        let loaded = probe_grain
+            .store
+            .inner
+            .fence_bump_and_load(&CommitProbe::key(), 1)
+            .expect("load");
+        assert!(loaded.journal.is_empty(), "the snapshot pruned the journal");
+    }
+    let (mut vm, host) = probe_grain.start();
+    let acked = probe_grain.watch_acks(At::After, false);
+    assert_eq!(host.tick_due_reminders(10), 1, "delivered again");
+    acked.recv_timeout(HANG).expect("acknowledged");
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 105, "ran once");
+    assert_eq!(probe_grain.reminders(), 0);
+}
+
+/// An activation fenced while it compacts stops; its committed turn is replayed from the
+/// journal, and a retry of the call gets the journaled reply.
+#[test]
+fn beam_fenced_compaction_stops_the_activation_and_keeps_the_turn() {
+    let probe_grain = CommitProbe::compile("compacting");
+    let (mut vm, host) = probe_grain.start();
+    grain_support::fence_next_snapshot(&probe_grain.store);
+    assert_error(probe(&mut vm, "add"));
+    assert_eq!(host.info().stale_epoch_kills, 1);
+    assert_eq!(eval_int(&mut vm, "commit_probe", "add"), 5);
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 5);
+}
+
+/// When neither the reply nor the record replacing it can be written, the activation stops
+/// without caching either, and the next one resumes the turn.
+#[test]
+fn beam_failed_oversized_fallback_stops_the_activation() {
+    let probe_grain = CommitProbe::compile("journal");
+    let (mut vm, _host) = probe_grain.start();
+    grain_support::fail_oversized_fallback(&probe_grain.store);
+    assert_error(probe(&mut vm, "add"));
+    probe_grain.store.unhook();
+    assert_eq!(eval_int(&mut vm, "commit_probe", "add"), 5);
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 5);
+}
+
+/// A call whose callback gives no reply answers `ok`, with the same state checks as a reply.
+#[test]
+fn beam_noreply_call_answers_ok() {
+    let (mut vm, _host) = CommitProbe::compile("call_chain").start();
+    assert_eval_ok(&mut vm, "commit_probe", "noreply");
+}
+
+/// A reply that cannot be encoded fails its call and drops the turn's state.
+#[test]
+fn beam_unencodable_reply_fails_its_call() {
+    let (mut vm, _host) = CommitProbe::compile("journal").start();
+    assert_eq!(eval_int(&mut vm, "commit_probe", "add"), 5);
+    assert_error(probe(&mut vm, "unencodable"));
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 5);
+}
+
+/// `persist/1` changes the state only once it is stored.
+#[test]
+fn beam_failed_persist_leaves_the_state_alone() {
+    use dreamvm_core_actor::grain::{FaultOp, StorageError};
+
+    let probe_grain = CommitProbe::compile("snapshot");
+    let (mut vm, _host) = probe_grain.start();
+    assert_eq!(eval_int(&mut vm, "commit_probe", "add"), 5);
+    probe_grain.store.hook(|call| match call.op {
+        FaultOp::PutSnapshot => Err(StorageError::Io("disk full".into())),
+        _ => Ok(()),
+    });
+    let persisted = |outcome| match outcome {
+        ExecOutcome::Value(Term::Tuple(ref items)) if items.len() == 2 => {
+            let ok = matches!(&items[0], Term::Atom(a) if a.as_str() == "ok");
+            (ok, term_int(&items[1]))
+        }
+        other => panic!("expected {{Result, State}}, got {other:?}"),
+    };
+    assert_eq!(persisted(probe(&mut vm, "persist")), (false, Some(5)));
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 5);
+    probe_grain.store.unhook();
+    assert_eq!(persisted(probe(&mut vm, "persist")), (true, Some(50)));
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 50);
+}
+
+/// Replaying a turn that persisted a state restores that state.
+#[test]
+fn beam_replayed_persist_restores_its_state() {
+    use dreamvm_core_actor::grain::{FaultOp, StorageError};
+
+    let probe_grain = CommitProbe::compile("journal");
+    {
+        let (mut vm, _host) = probe_grain.start();
+        // Without its snapshot, the turn is left to replay.
+        probe_grain.store.hook(|call| match call.op {
+            FaultOp::PutSnapshot => Err(StorageError::Io("disk full".into())),
+            _ => Ok(()),
+        });
+        probe(&mut vm, "persist");
+        assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 50);
+    }
+    let (mut vm, _host) = probe_grain.start();
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 50);
+}
+
+/// Counts that do not fit are refused instead of being truncated.
+#[test]
+fn beam_register_type_rejects_counts_out_of_range() {
+    let (mut vm, _host) = CommitProbe::compile("none").start();
+    assert_eval_ok(&mut vm, "commit_probe", "bad_options");
+}
+
+/// A reminder due while the node is in the minority changes no branch, and runs on the main
+/// copy once the node is back in the majority.
+#[test]
+fn beam_minority_reminder_waits_for_the_majority() {
+    let probe_grain = CommitProbe::compile("available");
+    probe_grain.seed_reminder();
+    let (mut vm, host) = probe_grain.start();
+    host.quorum().set_voters(3, 2);
+    assert_eq!(eval_int(&mut vm, "commit_probe", "add"), 5);
+    host.quorum().set_voters(3, 1);
+    // The grain is running, so each call queues behind the reminder sent before it.
+    host.tick_due_reminders(10);
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 0, "empty branch");
+    assert_eq!(probe_grain.reminders(), 1);
+    host.quorum().set_voters(3, 2);
+    let acked = probe_grain.watch_acks(grain_support::At::After, false);
+    assert_eq!(host.tick_due_reminders(11), 1, "armed again");
+    acked.recv_timeout(HANG).expect("acknowledged");
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 105);
+    assert_eq!(probe_grain.reminders(), 0);
+}
+
+/// A reminder is acknowledged once its turn finishes, whatever the grain stores.
+#[test]
+fn beam_reminders_of_grains_without_a_journal_are_acknowledged() {
+    for options in ["snapshot", "none"] {
+        let probe_grain = CommitProbe::compile(options);
+        probe_grain.seed_reminder();
+        let (mut vm, host) = probe_grain.start();
+        let acked = probe_grain.watch_acks(grain_support::At::After, false);
+        assert_eq!(host.tick_due_reminders(10), 1, "{options}");
+        acked.recv_timeout(HANG).expect("acknowledged");
+        assert_eq!(probe_grain.reminders(), 0, "{options}");
+        assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 100, "{options}");
+    }
+}
+
+/// `rewrite/1` converts stored grains of an older schema, journal-only ones included, does
+/// not fence a grain that needs no conversion, and reports one it cannot convert. The grains
+/// of a failed batch stay usable.
+#[test]
+fn beam_rewrite_fences_only_the_grains_it_converts() {
+    use dreamvm_core_actor::grain::{GrainStorageAdapter, JournalRecord, JournalTurnKind};
+
+    let probe_grain = CommitProbe::compile("cents");
+    let store = &probe_grain.store.inner;
+    let put = |id: &'static str, schema, bytes| {
+        let key = GrainKey::from_static("commit_probe", id);
+        let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+        let snapshot = SnapshotRecord {
+            epoch,
+            last_turn_seq: 1,
+            schema,
+            payload_kind: SnapshotPayloadKind::PortableEtf,
+            bytes,
+            dedup_entries: Vec::new(),
+        };
+        store
+            .put_snapshot(&key, epoch, &snapshot, 1)
+            .expect("snapshot");
+    };
+    let epoch = |id| store.current_epoch(&GrainKey::from_static("commit_probe", id));
+    let total = |vm: &mut VmIsolate, id: &str| {
+        let id = Term::Binary(id.as_bytes().to_vec());
+        match vm.run_scheduled_etf("commit_probe", "total", &[id]) {
+            Ok(ExecOutcome::Value(ref term)) => term_int(term),
+            other => panic!("total/1 returned {other:?}"),
+        }
+    };
+    put("current", 2, etf(&700_i64));
+    let key = GrainKey::from_static("commit_probe", "journal");
+    let fenced = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+    let turn = [
+        JournalRecord::TurnStart {
+            turn_seq: 1,
+            schema: 1,
+            request_id: None,
+            kind: JournalTurnKind::Call,
+            payload: etf(&(Atom::known("add"), 3_i64)),
+        },
+        JournalRecord::TurnCommit {
+            turn_seq: 1,
+            reply_bytes: etf(&3_i64),
+        },
+    ];
+    store.append_journal(&key, fenced, &turn).expect("journal");
+
+    let (mut vm, _host) = probe_grain.start();
+    let before = (epoch("current"), epoch("journal"));
+    assert_tuple(
+        probe(&mut vm, "rewrite"),
+        &[Term::Atom(Atom::known("ok")), Term::SmallInteger(1)],
+    );
+    assert_eq!(epoch("current"), before.0);
+    assert!(epoch("journal") > before.1);
+    assert_eq!(total(&mut vm, "current"), Some(700));
+    assert_eq!(total(&mut vm, "journal"), Some(300));
+
+    put("bad", 1, etf(&Atom::known("bad")));
+    put("good", 1, etf(&2_i64));
+    assert_error(probe(&mut vm, "rewrite"));
+    assert_eq!(total(&mut vm, "good"), Some(200));
+
+    put("newer", 3, etf(&1_i64));
+    put("bad", 2, etf(&1_i64));
+    let newer = epoch("newer");
+    assert_error(probe(&mut vm, "rewrite"));
+    assert_eq!(epoch("newer"), newer);
 }

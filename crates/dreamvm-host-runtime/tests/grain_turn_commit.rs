@@ -1,0 +1,1072 @@
+//! How a Rust grain turn commits when its storage fails, is fenced or is slow.
+//!
+//! Faults and interleavings are placed with [`HookedStore`] hooks and channels. A
+//! `recv_timeout` only bounds a hang; no outcome depends on it.
+
+#![cfg(all(feature = "grains", feature = "tokio"))]
+
+mod grain_support;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use dreamvm_core_actor::grain::{
+    DurabilityMode, FaultOp, FsWalGrainStore, GrainError, GrainKey, GrainOptions,
+    GrainStorageAdapter, InMemoryGrainStore, JournalFilter, JournalRecord, JournalTurnKind,
+    PartitionPolicy, ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, RequestId,
+    SnapshotPayloadKind, SnapshotRecord, StorageError,
+};
+use dreamvm_core_word::AtomTable;
+use dreamvm_host_runtime::grain_host::{
+    GrainCtx, GrainHost, GrainSpec, MergeFn, ReminderDelivery, SyncGrainCtx, SyncGrainSpec,
+    decode_grain_bytes, encode_grain_bytes,
+};
+
+use grain_support::{
+    At, HookedStore, crash_after_snapshot, crashed, fail_oversized_fallback, fence_next_snapshot,
+    one_shot, seed_reminder, stored_reminders,
+};
+
+const HANG: Duration = Duration::from_secs(10);
+
+/// A reminder time only a test's own tick reaches: a host on a Tokio runtime also ticks by
+/// the real clock.
+const FAR_OFF: u64 = 1 << 60;
+
+/// A standalone host, which runs while its atom table is alive.
+fn standalone_host() -> (Arc<AtomTable>, Arc<GrainHost>) {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    (atoms, host)
+}
+
+fn count_records(
+    store: &dyn GrainStorageAdapter,
+    key: &GrainKey,
+    wanted: fn(&JournalRecord) -> bool,
+) -> usize {
+    let journal = store.fence_bump_and_load(key, 1).expect("load").journal;
+    journal.iter().filter(|record| wanted(record)).count()
+}
+
+/// Adds each call and cast to its total, and 100 for a reminder. `VARIANT` separates the
+/// grain types of tests that need different options.
+struct Tally<const VARIANT: u8>;
+
+/// A cast that makes a sync [`Tally`] schedule a reminder due at 20 instead of adding.
+const SCHEDULE: i64 = -1;
+
+/// Writes a snapshot after every journaled turn.
+const COMPACTING: u8 = 0;
+/// As [`COMPACTING`], without journaling casts.
+const UNJOURNALED_CASTS: u8 = 1;
+const PLAIN_JOURNAL: u8 = 2;
+const SNAPSHOT: u8 = 3;
+const VOLATILE: u8 = 4;
+/// A journaled grain that runs on a branch in the minority.
+const AVAILABLE: u8 = 5;
+
+const fn tally_type(variant: u8) -> &'static str {
+    match variant {
+        COMPACTING => "tally_compacting",
+        UNJOURNALED_CASTS => "tally_unjournaled_casts",
+        PLAIN_JOURNAL => "tally_journal",
+        SNAPSHOT => "tally_snapshot",
+        VOLATILE => "tally_volatile",
+        _ => "tally_available",
+    }
+}
+
+const fn tally_options(variant: u8) -> GrainOptions {
+    let journal = GrainOptions::single()
+        .durability(DurabilityMode::Journal)
+        .idle_timeout(None);
+    match variant {
+        COMPACTING => journal.max_journal_entries_before_snapshot(1),
+        UNJOURNALED_CASTS => journal
+            .max_journal_entries_before_snapshot(1)
+            .journal_filter(JournalFilter::CallsAndRemindersOnly),
+        PLAIN_JOURNAL => journal,
+        SNAPSHOT => journal.durability(DurabilityMode::Snapshot),
+        VOLATILE => journal.durability(DurabilityMode::None),
+        _ => journal.partition(PartitionPolicy::Availability),
+    }
+}
+
+const fn tally_merge(variant: u8) -> Option<MergeFn<i64>> {
+    match variant {
+        AVAILABLE => Some(|main, branch, _meta| {
+            *main += branch;
+            Ok(())
+        }),
+        _ => None,
+    }
+}
+
+impl<const VARIANT: u8> SyncGrainSpec for Tally<VARIANT> {
+    const GRAIN_TYPE: &'static str = tally_type(VARIANT);
+    const OPTIONS: GrainOptions = tally_options(VARIANT);
+    const MERGE: Option<MergeFn<i64>> = tally_merge(VARIANT);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = i64;
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+
+    fn handle_cast(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        if delta == SCHEDULE {
+            let schedule = ReminderSchedule::OneShot { due_epoch_ms: 20 };
+            ctx.schedule_reminder("tick", schedule, Vec::new())?;
+            return Ok(());
+        }
+        ctx.update(|n| *n += delta);
+        Ok(())
+    }
+
+    fn on_reminder(_due: ReminderDelivery, ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        ctx.update(|n| *n += 100);
+        Ok(())
+    }
+}
+
+/// [`Tally`] as an async grain.
+struct AsyncTally<const VARIANT: u8>;
+
+impl<const VARIANT: u8> GrainSpec for AsyncTally<VARIANT> {
+    const GRAIN_TYPE: &'static str = tally_type(VARIANT);
+    const OPTIONS: GrainOptions = tally_options(VARIANT);
+    const MERGE: Option<MergeFn<i64>> = tally_merge(VARIANT);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = i64;
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+
+    async fn handle_cast(delta: i64, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+        ctx.update(|n| *n += delta);
+        Ok(())
+    }
+
+    async fn on_reminder(_due: ReminderDelivery, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+        ctx.update(|n| *n += 100);
+        Ok(())
+    }
+}
+
+/// A snapshot that prunes a turn's journal records carries the turn's receipt, so a crash
+/// right after it neither loses the reply nor repeats the turn.
+#[cfg(feature = "beam-core")]
+#[test]
+fn sync_receipts_survive_a_crash_after_the_compaction_snapshot() {
+    use dreamvm_host_runtime::core_vm::VmIsolate;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let open = || FsWalGrainStore::open(dir.path()).expect("open store");
+    let key = GrainKey::from_static(tally_type(COMPACTING), "k");
+    seed_reminder(&open(), &key, &one_shot(1, 10));
+
+    {
+        let vm = VmIsolate::new();
+        let host = vm.grain_host();
+        let store = HookedStore::new(open());
+        host.register_sync_grain::<Tally<COMPACTING>>(store.clone())
+            .expect("register");
+        let grain = host.sync_grain::<Tally<COMPACTING>>("k").expect("ref");
+        crash_after_snapshot(&store);
+        assert_eq!(grain.call_blocking_with_id(RequestId(7), 5, HANG), Ok(5));
+    }
+    {
+        let vm = VmIsolate::new();
+        let host = vm.grain_host();
+        let store = HookedStore::new(open());
+        host.register_sync_grain::<Tally<COMPACTING>>(store.clone())
+            .expect("register");
+        let grain = host.sync_grain::<Tally<COMPACTING>>("k").expect("ref");
+        assert_eq!(grain.call_blocking_with_id(RequestId(7), 5, HANG), Ok(5));
+        // The reminder's turn commits, and the node crashes before acknowledging it.
+        crash_after_snapshot(&store);
+        assert_eq!(host.tick_due_reminders(10), 1);
+        assert_eq!(stored_reminders(store.as_ref()).len(), 1);
+    }
+    let vm = VmIsolate::new();
+    let host = vm.grain_host();
+    let store = Arc::new(open());
+    host.register_sync_grain::<Tally<COMPACTING>>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<Tally<COMPACTING>>("k").expect("ref");
+    assert_eq!(host.tick_due_reminders(10), 1, "delivered again");
+    assert_eq!(grain.call_blocking(0, HANG), Ok(105), "each turn ran once");
+    assert!(stored_reminders(store.as_ref()).is_empty());
+}
+
+/// As [`sync_receipts_survive_a_crash_after_the_compaction_snapshot`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_receipts_survive_a_crash_after_the_compaction_snapshot() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let key = GrainKey::from_static(tally_type(COMPACTING), "k");
+    seed_reminder(store.as_ref(), &key, &one_shot(1, FAR_OFF));
+    let start = || {
+        let (atoms, host) = standalone_host();
+        store.unhook();
+        host.register_grain::<AsyncTally<COMPACTING>>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncTally<COMPACTING>>("k").expect("ref");
+        (atoms, host, grain)
+    };
+
+    let first = start();
+    crash_after_snapshot(&store);
+    assert_eq!(first.2.call_with_id(RequestId(7), 5).await, Ok(5));
+
+    let second = start();
+    assert_eq!(second.2.call_with_id(RequestId(7), 5).await, Ok(5));
+    let (acking_tx, mut acking) = tokio::sync::mpsc::unbounded_channel();
+    store.hook(move |call| {
+        if call.is(At::Before, FaultOp::AckReminder) {
+            let _ = acking_tx.send(());
+            return Err(crashed());
+        }
+        Ok(())
+    });
+    assert_eq!(second.1.tick_due_reminders(FAR_OFF), 1);
+    acking.recv().await.expect("the reminder turn committed");
+
+    let third = start();
+    let loaded = store.inner.fence_bump_and_load(&key, 1).expect("load");
+    assert!(loaded.journal.is_empty(), "the snapshot pruned the journal");
+    let (acked_tx, mut acked) = tokio::sync::mpsc::unbounded_channel();
+    store.hook(move |call| {
+        if call.is(At::After, FaultOp::AckReminder) {
+            let _ = acked_tx.send(());
+        }
+        Ok(())
+    });
+    assert_eq!(third.1.tick_due_reminders(FAR_OFF), 1, "delivered again");
+    acked.recv().await.expect("acknowledged");
+    assert_eq!(third.2.call(0).await, Ok(105), "each turn ran once");
+    assert!(stored_reminders(store.as_ref()).is_empty());
+}
+
+/// An activation fenced while it compacts stops; its committed turn is replayed from the
+/// journal, and a retry of the call gets the journaled reply.
+#[test]
+fn sync_fenced_compaction_stops_the_activation_and_keeps_the_turn() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<Tally<COMPACTING>>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<Tally<COMPACTING>>("k").expect("ref");
+    fence_next_snapshot(&store);
+    let fenced = grain.call_blocking_with_id(RequestId(7), 5, HANG);
+    assert!(
+        matches!(fenced, Err(GrainError::StaleEpoch(_))),
+        "{fenced:?}"
+    );
+    assert_eq!(host.info().stale_epoch_kills, 1);
+    assert_eq!(grain.call_blocking_with_id(RequestId(7), 5, HANG), Ok(5));
+    assert_eq!(grain.call_blocking(0, HANG), Ok(5));
+}
+
+/// As [`sync_fenced_compaction_stops_the_activation_and_keeps_the_turn`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_fenced_compaction_stops_the_activation_and_keeps_the_turn() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<AsyncTally<COMPACTING>>(store.clone())
+        .expect("register");
+    let grain = host.grain::<AsyncTally<COMPACTING>>("k").expect("ref");
+    fence_next_snapshot(&store);
+    let fenced = grain.call_with_id(RequestId(7), 5).await;
+    assert!(
+        matches!(fenced, Err(GrainError::StaleEpoch(_))),
+        "{fenced:?}"
+    );
+    assert_eq!(host.info().stale_epoch_kills, 1);
+    assert_eq!(grain.call_with_id(RequestId(7), 5).await, Ok(5));
+    assert_eq!(grain.call(0).await, Ok(5));
+}
+
+/// When neither the reply nor the record replacing it can be written, the activation stops
+/// without caching either, and the next one resumes the turn.
+#[test]
+fn sync_failed_oversized_fallback_stops_the_activation() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<Tally<PLAIN_JOURNAL>>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<Tally<PLAIN_JOURNAL>>("k").expect("ref");
+    fail_oversized_fallback(&store);
+    let failed = grain.call_blocking_with_id(RequestId(7), 5, HANG);
+    assert!(failed.is_err(), "{failed:?}");
+    store.unhook();
+    assert_eq!(grain.call_blocking_with_id(RequestId(7), 5, HANG), Ok(5));
+    assert_eq!(grain.call_blocking(0, HANG), Ok(5));
+}
+
+/// As [`sync_failed_oversized_fallback_stops_the_activation`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_failed_oversized_fallback_stops_the_activation() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<AsyncTally<PLAIN_JOURNAL>>(store.clone())
+        .expect("register");
+    let grain = host.grain::<AsyncTally<PLAIN_JOURNAL>>("k").expect("ref");
+    fail_oversized_fallback(&store);
+    let failed = grain.call_with_id(RequestId(7), 5).await;
+    assert!(failed.is_err(), "{failed:?}");
+    store.unhook();
+    assert_eq!(grain.call_with_id(RequestId(7), 5).await, Ok(5));
+    assert_eq!(grain.call(0).await, Ok(5));
+}
+
+/// Fail the first snapshot write, and report each one that succeeds.
+fn fail_first_snapshot<S: GrainStorageAdapter>(
+    store: &HookedStore<S>,
+) -> tokio::sync::mpsc::UnboundedReceiver<()> {
+    let (written_tx, written) = tokio::sync::mpsc::unbounded_channel();
+    let failed = AtomicBool::new(false);
+    store.hook(move |call| {
+        if call.is(At::Before, FaultOp::PutSnapshot) && !failed.swap(true, Ordering::SeqCst) {
+            return Err(StorageError::Io("disk full".into()));
+        }
+        if call.is(At::After, FaultOp::PutSnapshot) {
+            let _ = written_tx.send(());
+        }
+        Ok(())
+    });
+    written
+}
+
+fn stored_snapshot(store: &dyn GrainStorageAdapter, key: &GrainKey) -> Option<(u64, i64)> {
+    let snapshot = store.fence_bump_and_load(key, 1).expect("load").snapshot?;
+    let state = decode_grain_bytes(&snapshot.bytes).expect("snapshot state");
+    Some((snapshot.last_turn_seq, state))
+}
+
+/// A failed compaction is retried by the next turn to finish, journaled or not.
+#[test]
+fn sync_unjournaled_cast_retries_a_failed_compaction() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<Tally<UNJOURNALED_CASTS>>(store.clone())
+        .expect("register");
+    let grain = host
+        .sync_grain::<Tally<UNJOURNALED_CASTS>>("k")
+        .expect("ref");
+    let mut written = fail_first_snapshot(&store);
+    assert_eq!(grain.call_blocking(5, HANG), Ok(5));
+    assert!(written.try_recv().is_err(), "the first snapshot failed");
+    grain.cast(2).expect("cast");
+    written.blocking_recv().expect("the cast wrote a snapshot");
+    assert_eq!(stored_snapshot(store.as_ref(), grain.key()), Some((2, 7)));
+}
+
+/// As [`sync_unjournaled_cast_retries_a_failed_compaction`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_unjournaled_cast_retries_a_failed_compaction() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<AsyncTally<UNJOURNALED_CASTS>>(store.clone())
+        .expect("register");
+    let grain = host
+        .grain::<AsyncTally<UNJOURNALED_CASTS>>("k")
+        .expect("ref");
+    let mut written = fail_first_snapshot(&store);
+    assert_eq!(grain.call(5).await, Ok(5));
+    assert!(written.try_recv().is_err(), "the first snapshot failed");
+    grain.cast(2).expect("cast");
+    written.recv().await.expect("the cast wrote a snapshot");
+    assert_eq!(stored_snapshot(store.as_ref(), grain.key()), Some((2, 7)));
+}
+
+static GATE_ENTERED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+static GATE_OPEN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+/// Holds each caller until the test opens it.
+struct Gate;
+
+impl GrainSpec for Gate {
+    const GRAIN_TYPE: &'static str = "undo_gate";
+    const OPTIONS: GrainOptions = GrainOptions::single();
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    async fn handle_call((): (), _ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+        GATE_ENTERED.add_permits(1);
+        GATE_OPEN.acquire().await.expect("gate").forget();
+        Ok(())
+    }
+}
+
+/// Adds its argument. A call with `true` then waits at the [`Gate`] and fails.
+struct Interleaved;
+
+impl GrainSpec for Interleaved {
+    const GRAIN_TYPE: &'static str = "undo_interleaved";
+    const OPTIONS: GrainOptions = GrainOptions::single().reentrancy(ReentrancyPolicy::Interleave);
+
+    type Key = String;
+    type State = i64;
+    type Call = (i64, bool);
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    async fn handle_call(
+        (delta, fails): (i64, bool),
+        ctx: &GrainCtx<Self>,
+    ) -> Result<i64, GrainError> {
+        let total = ctx.update(|n| {
+            *n += delta;
+            *n
+        });
+        if fails {
+            ctx.call_grain::<Gate, _>("g", ()).await?;
+            return Err(GrainError::HandoffFailed("refused".into()));
+        }
+        Ok(total)
+    }
+}
+
+/// A failed turn restores the state it started from, unless another turn changed the state
+/// meanwhile: that turn has already seen and built on the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_turn_keeps_state_an_interleaved_turn_built_on() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<Gate>(store.clone())
+        .expect("register gate");
+    host.register_grain::<Interleaved>(store).expect("register");
+    for (key, interleaved, left) in [("alone", false, 0), ("overlapped", true, 15)] {
+        let grain = host.grain::<Interleaved>(key).expect("ref");
+        let failing = tokio::spawn({
+            let grain = grain.clone();
+            async move { grain.call((10, true)).await }
+        });
+        GATE_ENTERED.acquire().await.expect("entered").forget();
+        if interleaved {
+            assert_eq!(grain.call((5, false)).await, Ok(15));
+        }
+        GATE_OPEN.add_permits(1);
+        assert!(failing.await.expect("join").is_err());
+        assert_eq!(grain.call((0, false)).await, Ok(left), "{key}");
+    }
+}
+
+fn is_sync<T: Sync>(_: &T) {}
+
+static EFFECT_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Exercises what a handler can do with its context.
+struct CtxProbe;
+
+const NESTED_STATE: u8 = 0;
+const NESTED_EFFECT: u8 = 1;
+const DROPPED_EFFECT: u8 = 2;
+
+impl GrainSpec for CtxProbe {
+    const GRAIN_TYPE: &'static str = "turn_ctx_probe";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+    type Key = String;
+    type State = u64;
+    type Call = u8;
+    type Reply = u64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> u64 {
+        0
+    }
+
+    async fn handle_call(probe: u8, ctx: &GrainCtx<Self>) -> Result<u64, GrainError> {
+        is_sync(ctx);
+        let run = || {
+            EFFECT_RUNS.fetch_add(1, Ordering::SeqCst);
+            Ok(1_u64)
+        };
+        match probe {
+            NESTED_STATE => {
+                let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ctx.state(|_| ctx.update(|n| *n += 1));
+                }));
+                let text = nested.expect_err("a nested borrow panics");
+                let text = text
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or(text.downcast_ref::<&str>().copied());
+                assert!(
+                    text.is_some_and(|text| text.contains("reentrancy")),
+                    "{text:?}"
+                );
+                // The outer borrow was released.
+                Ok(ctx.update(|n| {
+                    *n += 1;
+                    *n
+                }))
+            }
+            NESTED_EFFECT => {
+                let outer: u64 = ctx
+                    .effect_async(|| async {
+                        ctx.now_ms().await?;
+                        ctx.effect(run).await
+                    })
+                    .await?;
+                let after: u64 = ctx.effect(run).await?;
+                Ok(ctx.update(|n| {
+                    *n += outer + after;
+                    *n
+                }))
+            }
+            DROPPED_EFFECT => {
+                let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+                tokio::select! {
+                    never = ctx.effect_async(|| async move {
+                        let _ = started_tx.send(());
+                        std::future::pending::<Result<u64, GrainError>>().await
+                    }) => return never,
+                    _ = started => {}
+                }
+                ctx.effect(run).await
+            }
+            _ => Ok(ctx.state(|n| *n)),
+        }
+    }
+}
+
+const fn is_effect(record: &JournalRecord) -> bool {
+    matches!(record, JournalRecord::EffectCompletion { .. })
+}
+
+/// Using the state inside a state closure fails at once instead of waiting on itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_state_borrow_panics() {
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<CtxProbe>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host.grain::<CtxProbe>("nested_state").expect("ref");
+    assert_eq!(grain.call(NESTED_STATE).await, Ok(1));
+}
+
+/// Effects inside an effect's operation are part of it: one record, which replay returns
+/// without running anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_effect_is_part_of_the_outer_one() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<CtxProbe>(store.clone())
+        .expect("register");
+    let grain = host.grain::<CtxProbe>("nested_effect").expect("ref");
+    let before = EFFECT_RUNS.load(Ordering::SeqCst);
+    assert_eq!(grain.call(NESTED_EFFECT).await, Ok(2));
+    assert_eq!(count_records(store.as_ref(), grain.key(), is_effect), 2);
+    let (_atoms, next) = standalone_host();
+    next.register_grain::<CtxProbe>(store).expect("register");
+    let grain = next.grain::<CtxProbe>("nested_effect").expect("ref");
+    assert_eq!(grain.call(u8::MAX).await, Ok(2), "replayed");
+    assert_eq!(EFFECT_RUNS.load(Ordering::SeqCst), before + 2);
+}
+
+/// An effect dropped while its operation runs leaves nothing behind: the next one takes its
+/// place in the journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_effect_frees_its_place() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<CtxProbe>(store.clone())
+        .expect("register");
+    let grain = host.grain::<CtxProbe>("dropped_effect").expect("ref");
+    assert_eq!(grain.call(DROPPED_EFFECT).await, Ok(1));
+    assert_eq!(count_records(store.as_ref(), grain.key(), is_effect), 1);
+}
+
+/// Uses every storage operation of a context in one turn.
+struct DiskUser;
+
+impl GrainSpec for DiskUser {
+    const GRAIN_TYPE: &'static str = "turn_disk_user";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = bool;
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<bool, GrainError> {
+        ctx.now_ms().await?;
+        ctx.effect(|| Ok(1_u64)).await?;
+        ctx.persist().await?;
+        let schedule = ReminderSchedule::OneShot {
+            due_epoch_ms: u64::MAX,
+        };
+        let id = ctx.schedule_reminder("later", schedule, Vec::new()).await?;
+        ctx.cancel_reminder(id).await
+    }
+}
+
+/// Every storage write waits for another task of the same single-threaded runtime, so each
+/// one must run off the runtime's thread.
+#[tokio::test(flavor = "current_thread")]
+async fn storage_writes_leave_a_single_threaded_runtime_running() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = HookedStore::new(FsWalGrainStore::open(dir.path()).expect("open store"));
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<DiskUser>(store.clone())
+        .expect("register");
+    let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<mpsc::Sender<()>>();
+    let other = tokio::spawn(async move {
+        let mut writes = 0;
+        while let Some(resume) = asked.recv().await {
+            writes += 1;
+            let _ = resume.send(());
+        }
+        writes
+    });
+    store.hook(move |call| {
+        if call.at == At::Before {
+            let (resume, resumed) = mpsc::channel();
+            let _ = ask.send(resume);
+            resumed
+                .recv_timeout(HANG)
+                .map_err(|_| StorageError::Io("the runtime's thread is blocked".into()))?;
+        }
+        Ok(())
+    });
+    let grain = host.grain::<DiskUser>("d").expect("ref");
+    assert_eq!(grain.call(()).await, Ok(true));
+    store.unhook();
+    assert!(other.await.expect("join") >= 5);
+}
+
+/// A [`Tally`] with a reminder whose turn committed and whose acknowledgement failed, so the
+/// next tick only acknowledges it.
+fn unacknowledged_reminder(
+    schedule: ReminderSchedule,
+) -> (
+    Arc<AtomTable>,
+    Arc<GrainHost>,
+    Arc<HookedStore<InMemoryGrainStore>>,
+    GrainKey,
+) {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let key = GrainKey::from_static(tally_type(PLAIN_JOURNAL), "k");
+    let reminder = ReminderRecord {
+        schedule,
+        ..one_shot(1, 0)
+    };
+    seed_reminder(store.as_ref(), &key, &reminder);
+    let (atoms, host) = standalone_host();
+    host.register_sync_grain::<Tally<PLAIN_JOURNAL>>(store.clone())
+        .expect("register");
+    store.hook(|call| {
+        if call.is(At::Before, FaultOp::AckReminder) {
+            return Err(StorageError::Io("acknowledgement failed".into()));
+        }
+        Ok(())
+    });
+    assert_eq!(host.tick_due_reminders(10), 1);
+    store.unhook();
+    (atoms, host, store, key)
+}
+
+const EVERY_10: ReminderSchedule = ReminderSchedule::Repeating {
+    next_due_epoch_ms: 10,
+    interval_ms: 10,
+};
+
+/// A late acknowledgement of one occurrence neither consumes nor moves the reminder once a
+/// later occurrence is stored, and does not bring back a cancelled one.
+#[test]
+fn a_late_acknowledgement_leaves_later_reminder_changes_alone() {
+    let rescheduled = ReminderRecord {
+        schedule: ReminderSchedule::Repeating {
+            next_due_epoch_ms: 50,
+            interval_ms: 10,
+        },
+        ..one_shot(1, 0)
+    };
+    for change in [Some(rescheduled), None] {
+        let (_atoms, host, store, key) = unacknowledged_reminder(EVERY_10);
+        let epoch = store.current_epoch(&key).expect("epoch");
+        // Change the stored reminder after the acknowledgement was claimed and before it is
+        // written.
+        let raced = Arc::new(AtomicBool::new(false));
+        store.hook({
+            let (raced, change, key) = (Arc::clone(&raced), change.clone(), key.clone());
+            let store = Arc::downgrade(&store);
+            move |call| {
+                if call.is(At::Before, FaultOp::AckReminder) && !raced.swap(true, Ordering::SeqCst)
+                {
+                    let store = store.upgrade().expect("store");
+                    match &change {
+                        Some(reminder) => store.inner.put_reminder(&key, epoch, reminder)?,
+                        None => {
+                            store.inner.cancel_reminder(&key, epoch, ReminderId(1))?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        });
+        assert_eq!(host.tick_due_reminders(11), 0, "only acknowledges");
+        assert!(raced.load(Ordering::SeqCst));
+        assert_eq!(
+            stored_reminders(store.as_ref()),
+            Vec::from_iter(change.clone())
+        );
+    }
+}
+
+/// Cancels its reminder when called.
+struct Canceller;
+
+impl SyncGrainSpec for Canceller {
+    const GRAIN_TYPE: &'static str = "reminder_canceller";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+    type Key = String;
+    type State = u64;
+    type Call = bool;
+    type Reply = u64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> u64 {
+        0
+    }
+
+    fn handle_call(cancel: bool, ctx: &SyncGrainCtx<Self>) -> Result<u64, GrainError> {
+        if cancel {
+            ctx.cancel_reminder(ReminderId(1))?;
+        }
+        Ok(ctx.state(|runs| *runs))
+    }
+
+    fn on_reminder(_due: ReminderDelivery, ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        ctx.update(|runs| *runs += 1);
+        Ok(())
+    }
+}
+
+/// A grain cancels its repeating reminder while a tick is acknowledging an occurrence of
+/// it: the reminder stays cancelled.
+#[test]
+fn a_reminder_cancelled_during_an_acknowledgement_stays_cancelled() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let key = GrainKey::from_static(Canceller::GRAIN_TYPE, "k");
+    let reminder = ReminderRecord {
+        schedule: EVERY_10,
+        ..one_shot(1, 0)
+    };
+    seed_reminder(store.as_ref(), &key, &reminder);
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<Canceller>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<Canceller>("k").expect("ref");
+    store.hook(|call| {
+        if call.is(At::Before, FaultOp::AckReminder) {
+            return Err(StorageError::Io("acknowledgement failed".into()));
+        }
+        Ok(())
+    });
+    assert_eq!(host.tick_due_reminders(10), 1);
+
+    let (entered_tx, entered) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let resumed = Mutex::new(Some(resumed));
+    store.hook(move |call| {
+        if call.is(At::Before, FaultOp::AckReminder)
+            && let Some(resumed) = resumed.lock().unwrap().take()
+        {
+            let _ = entered_tx.send(());
+            let _ = resumed.recv_timeout(HANG);
+        }
+        Ok(())
+    });
+    let acknowledging = std::thread::spawn({
+        let host = Arc::clone(&host);
+        move || host.tick_due_reminders(11)
+    });
+    entered
+        .recv_timeout(HANG)
+        .expect("the tick is acknowledging");
+    let (calling_tx, calling) = mpsc::channel();
+    let cancelling = std::thread::spawn({
+        let grain = grain.clone();
+        move || {
+            let _ = calling_tx.send(());
+            grain.call_blocking(true, HANG)
+        }
+    });
+    calling.recv_timeout(HANG).expect("the cancel is under way");
+    resume.send(()).expect("resume");
+    acknowledging.join().expect("tick");
+    assert_eq!(cancelling.join().expect("cancel"), Ok(1));
+    assert!(stored_reminders(store.as_ref()).is_empty());
+    assert_eq!(host.tick_due_reminders(1_000), 0);
+    assert_eq!(grain.call_blocking(false, HANG), Ok(1));
+}
+
+/// A reminder due while the node is in the minority changes no branch, and runs on the main
+/// copy once the node is back in the majority.
+#[test]
+fn sync_minority_reminder_waits_for_the_majority() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let key = GrainKey::from_static(tally_type(AVAILABLE), "k");
+    let reminder = one_shot(1, 10);
+    seed_reminder(store.as_ref(), &key, &reminder);
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<Tally<AVAILABLE>>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<Tally<AVAILABLE>>("k").expect("ref");
+    host.quorum().set_voters(3, 2);
+    assert_eq!(grain.call_blocking(1, HANG), Ok(1));
+    host.quorum().set_voters(3, 1);
+    host.tick_due_reminders(10);
+    assert_eq!(grain.call_blocking(0, HANG), Ok(0), "the branch is empty");
+    assert_eq!(stored_reminders(store.as_ref()), [reminder]);
+    host.quorum().set_voters(3, 2);
+    assert_eq!(host.tick_due_reminders(11), 1, "armed again");
+    assert_eq!(grain.call_blocking(0, HANG), Ok(101));
+    assert!(stored_reminders(store.as_ref()).is_empty());
+}
+
+/// As [`sync_minority_reminder_waits_for_the_majority`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_minority_reminder_waits_for_the_majority() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let key = GrainKey::from_static(tally_type(AVAILABLE), "k");
+    let reminder = one_shot(1, FAR_OFF);
+    seed_reminder(store.as_ref(), &key, &reminder);
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<AsyncTally<AVAILABLE>>(store.clone())
+        .expect("register");
+    let grain = host.grain::<AsyncTally<AVAILABLE>>("k").expect("ref");
+    host.quorum().set_voters(3, 2);
+    assert_eq!(grain.call(1).await, Ok(1));
+    host.quorum().set_voters(3, 1);
+    // The grain is running, so each call queues behind the reminder sent before it.
+    host.tick_due_reminders(FAR_OFF);
+    assert_eq!(grain.call(0).await, Ok(0), "the branch is empty");
+    assert_eq!(stored_reminders(store.as_ref()), [reminder]);
+    host.quorum().set_voters(3, 2);
+    assert_eq!(host.tick_due_reminders(FAR_OFF + 1), 1, "armed again");
+    assert_eq!(grain.call(0).await, Ok(101));
+    assert!(stored_reminders(store.as_ref()).is_empty());
+}
+
+/// A reminder is acknowledged once its turn finishes, whatever the grain stores.
+fn unjournaled_reminder_is_acknowledged<const VARIANT: u8>() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let key = GrainKey::from_static(tally_type(VARIANT), "k");
+    seed_reminder(store.as_ref(), &key, &one_shot(1, 10));
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<Tally<VARIANT>>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<Tally<VARIANT>>("k").expect("ref");
+    assert_eq!(host.tick_due_reminders(10), 1);
+    assert!(stored_reminders(store.as_ref()).is_empty());
+    assert_eq!(host.tick_due_reminders(11), 0);
+    grain.cast(SCHEDULE).expect("schedule");
+    assert_eq!(stored_reminders(store.as_ref()).len(), 1);
+    assert_eq!(host.tick_due_reminders(20), 1);
+    assert!(stored_reminders(store.as_ref()).is_empty());
+    assert_eq!(grain.call_blocking(0, HANG), Ok(200));
+}
+
+#[test]
+fn reminders_of_grains_without_a_journal_are_acknowledged() {
+    unjournaled_reminder_is_acknowledged::<SNAPSHOT>();
+    unjournaled_reminder_is_acknowledged::<VOLATILE>();
+}
+
+/// Schema 1 counted whole units; schema 2 counts hundredths.
+struct Cents;
+
+impl SyncGrainSpec for Cents {
+    const GRAIN_TYPE: &'static str = "cold_rewrite_cents";
+    const OPTIONS: GrainOptions = GrainOptions::single()
+        .durability(DurabilityMode::Journal)
+        .schema(2);
+
+    type Key = String;
+    type State = u64;
+    type Call = u64;
+    type Reply = u64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> u64 {
+        0
+    }
+
+    fn handle_call(add: u64, ctx: &SyncGrainCtx<Self>) -> Result<u64, GrainError> {
+        Ok(ctx.update(|total| {
+            *total += add;
+            *total
+        }))
+    }
+
+    fn upcast(_from_schema: u32, raw: &[u8]) -> Result<Vec<u8>, GrainError> {
+        encode_grain_bytes(&(decode_grain_bytes::<u64>(raw)? * 100))
+    }
+
+    fn upcast_entry(from_schema: u32, raw: &[u8]) -> Result<Vec<u8>, GrainError> {
+        Self::upcast(from_schema, raw)
+    }
+}
+
+/// A grain of `schema` holding `total` in its snapshot, or in one journaled call.
+fn seed_cents(store: &InMemoryGrainStore, id: &str, schema: u32, total: u64, journal_only: bool) {
+    let key = cents_key(id);
+    let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+    let bytes = encode_grain_bytes(&total).expect("encode");
+    if journal_only {
+        let turn = [
+            JournalRecord::TurnStart {
+                turn_seq: 1,
+                schema,
+                request_id: None,
+                kind: JournalTurnKind::Call,
+                payload: bytes.clone(),
+            },
+            JournalRecord::TurnCommit {
+                turn_seq: 1,
+                reply_bytes: bytes,
+            },
+        ];
+        store.append_journal(&key, epoch, &turn).expect("journal");
+    } else {
+        let snapshot = SnapshotRecord {
+            epoch,
+            last_turn_seq: 1,
+            schema,
+            payload_kind: SnapshotPayloadKind::PortableEtf,
+            bytes,
+            dedup_entries: Vec::new(),
+        };
+        store
+            .put_snapshot(&key, epoch, &snapshot, 1)
+            .expect("snapshot");
+    }
+}
+
+fn cents_key(id: &str) -> GrainKey {
+    GrainKey::from_type_str(Cents::GRAIN_TYPE, id.as_bytes()).expect("key")
+}
+
+/// A rewrite converts stored grains of an older schema, journal-only ones included, and
+/// does not fence a grain that needs no conversion.
+#[test]
+fn rewrite_fences_only_the_grains_it_converts() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    seed_cents(&store, "current", 2, 700, false);
+    seed_cents(&store, "journal", 1, 3, true);
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<Cents>(store.clone())
+        .expect("register");
+    let epoch = |id| store.current_epoch(&cents_key(id));
+    let (current, journal) = (epoch("current"), epoch("journal"));
+    assert_eq!(host.rewrite_grain_type(Cents::GRAIN_TYPE), Ok(1));
+    assert_eq!(epoch("current"), current);
+    assert!(epoch("journal") > journal);
+    assert_eq!(host.rewrite_grain_type(Cents::GRAIN_TYPE), Ok(0));
+    for (id, total) in [("current", 700), ("journal", 300)] {
+        let grain = host.sync_grain::<Cents>(id).expect("ref");
+        assert_eq!(grain.call_blocking(0, HANG), Ok(total), "{id}");
+    }
+}
+
+/// A rewrite reports a grain it cannot convert, leaving that grain as it was.
+#[test]
+fn rewrite_reports_a_grain_of_a_newer_schema() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    seed_cents(&store, "newer", 3, 1, false);
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<Cents>(store.clone())
+        .expect("register");
+    let epoch = store.current_epoch(&cents_key("newer"));
+    let refused = host.rewrite_grain_type(Cents::GRAIN_TYPE);
+    assert!(
+        matches!(refused, Err(GrainError::NewerSchema { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(store.current_epoch(&cents_key("newer")), epoch);
+}
+
+/// A grain called while it is being rewritten wakes after the rewrite, from what it wrote.
+#[test]
+fn a_wake_waits_for_the_rewrite_of_its_grain() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    seed_cents(&store.inner, "busy", 1, 3, false);
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<Cents>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<Cents>("busy").expect("ref");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let call = Arc::new(Mutex::new(None));
+    store.hook({
+        let (events, call) = (Arc::clone(&events), Arc::clone(&call));
+        move |op| {
+            if op.is(At::Before, FaultOp::ReplaceSnapshotAndJournal) {
+                // Call the grain while its rewrite is between loading and writing.
+                let (calling_tx, calling) = mpsc::channel();
+                let grain = grain.clone();
+                *call.lock().unwrap() = Some(std::thread::spawn(move || {
+                    let _ = calling_tx.send(());
+                    grain.call_blocking(1, HANG)
+                }));
+                let _ = calling.recv_timeout(HANG);
+            }
+            if op.at == At::After {
+                events.lock().unwrap().push(op.op);
+            }
+            Ok(())
+        }
+    });
+    assert_eq!(host.rewrite_grain_type(Cents::GRAIN_TYPE), Ok(1));
+    let call = call.lock().unwrap().take().expect("called");
+    assert_eq!(call.join().expect("join"), Ok(301));
+    assert_eq!(
+        events.lock().unwrap()[..2],
+        [
+            FaultOp::ReplaceSnapshotAndJournal,
+            FaultOp::FenceBumpAndLoad
+        ]
+    );
+    store.unhook();
+}

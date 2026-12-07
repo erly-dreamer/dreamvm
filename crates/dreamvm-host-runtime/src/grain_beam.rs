@@ -10018,3 +10018,46 @@ run() ->
         );
     }
 }
+
+#[cfg(test)]
+mod awaited_call_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use dreamvm_core_actor::grain::GrainError;
+    use dreamvm_core_word::AtomTable;
+
+    use super::PendingCallCancel;
+    use crate::grain_host::{GrainHost, ReplyResponder, wait_sync_reply_for};
+
+    /// A worker thread waiting without a deadline for a synchronous grain's reply is released
+    /// when the caller gives up, and when the host shuts down.
+    #[test]
+    fn an_endless_wait_ends_with_its_caller_or_the_host() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        for shutdown in [false, true] {
+            let (reply, slot) = ReplyResponder::new_sync();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            host.beam.register_cancel_token(
+                9,
+                PendingCallCancel {
+                    cancelled: Arc::clone(&cancelled),
+                    awaited: Some(reply),
+                    #[cfg(feature = "tokio")]
+                    abort_handle: None,
+                },
+            );
+            let waiting = std::thread::spawn(move || wait_sync_reply_for(&slot, None));
+            let released = if shutdown {
+                host.beam.release_awaited_calls();
+                GrainError::GrainNotFound
+            } else {
+                host.beam.cancel_call_token(9);
+                GrainError::CallTimedOut
+            };
+            assert_eq!(waiting.join().expect("join"), Err(released));
+            assert_eq!(cancelled.load(Ordering::Acquire), !shutdown);
+        }
+    }
+}
