@@ -15,8 +15,8 @@ use dreamvm_build::aot::{
 use dreamvm_core_word::FrozenAtomBase;
 use dreamvm_host_runtime::config::unified::BuildCodegen;
 
-use super::BuildManifest;
 use super::snapshot::load_materialized_runtime_bundle;
+use super::{BuildManifest, GenerationBackup};
 
 /// Returns `true` when `manifest` and `rust_target` emit `src/aot_modules.rs` and `.dreamvm/aot/*.o`.
 pub(super) fn manifest_emits_aot_module(
@@ -51,16 +51,16 @@ pub(super) struct AotEmitInputs<'a> {
 
 /// The result of one AOT generation: the `build.rs` source that links the new
 /// objects (`None` when AOT codegen is inactive) and the previous generation's
-/// leftovers, which are retired only once that `build.rs` has been written.
+/// leftovers, which are retired only once the generation has committed.
 #[derive(Debug)]
-#[must_use = "stale AOT outputs are retired by `StaleAotArtifacts::remove` after `build.rs` is written"]
+#[must_use = "stale AOT outputs are retired by `StaleAotArtifacts::remove` after the generation commits"]
 pub(super) struct AotArtifacts {
     pub build_rs: Option<String>,
     pub stale: StaleAotArtifacts,
 }
 
 /// Generated AOT files the new generation no longer names. The previous
-/// `build.rs` still links them, so they stay until its replacement is written.
+/// `build.rs` still links them, so they stay until the new generation commits.
 #[derive(Debug)]
 #[must_use = "stale AOT outputs are only removed by `remove`"]
 pub(super) struct StaleAotArtifacts {
@@ -81,8 +81,8 @@ impl StaleAotArtifacts {
         }
     }
 
-    /// Removes the retired objects (and module). Call only after the `build.rs`
-    /// of the same generation is in place.
+    /// Removes the retired objects (and module). Call only after the generation
+    /// that wrote the new `build.rs` has committed.
     pub(super) fn remove(self) -> Result<(), String> {
         if self.keep.is_empty() {
             super::remove_generated_directory(&self.aot_dir).map_err(|e| e.to_string())?;
@@ -100,9 +100,13 @@ impl StaleAotArtifacts {
 /// Compiles eligible `.beam` modules into `<crate_dir>/.dreamvm/aot/<stem>.o`, writes
 /// `<crate_dir>/src/aot_modules.rs`, and returns the `build.rs` source when AOT codegen is active.
 ///
-/// Nothing the previous generation's `build.rs` links is removed here: the caller writes
-/// the new `build.rs`, then calls [`StaleAotArtifacts::remove`].
-pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<AotArtifacts, String> {
+/// Every file written goes through `generation`, and nothing the previous generation's
+/// `build.rs` links is removed here: the caller writes the new `build.rs`, commits, then calls
+/// [`StaleAotArtifacts::remove`].
+pub(super) fn emit_aot_artifacts(
+    inputs: AotEmitInputs<'_>,
+    generation: &mut GenerationBackup,
+) -> Result<AotArtifacts, String> {
     let AotEmitInputs {
         manifest,
         crate_dir,
@@ -194,7 +198,7 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<AotArtifac
     let aot_mod_path = crate_dir.join("src/aot_modules.rs");
     let mut keep = BTreeSet::new();
     if report.objects.is_empty() {
-        write_aot_module(&aot_mod_path, &aot_mod_src)?;
+        write_aot_module(generation, &aot_mod_path, &aot_mod_src)?;
     } else {
         super::ensure_generated_subdirectory(crate_dir, &[".dreamvm", "aot"]).map_err(|e| {
             format!(
@@ -216,13 +220,14 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<AotArtifac
             files.push((aot_dir.join("frozen_atoms.bin"), frozen_atoms.as_bytes()));
         }
         // Objects first, then the module that consumes them. The previous
-        // generation's objects stay until the caller has replaced `build.rs`.
+        // generation's objects stay until the new generation has committed.
         for (path, bytes) in &files {
-            super::write_bytes_if_changed(path, bytes)
+            generation
+                .replace(path, bytes)
                 .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             keep.insert(path.clone());
         }
-        write_aot_module(&aot_mod_path, &aot_mod_src)?;
+        write_aot_module(generation, &aot_mod_path, &aot_mod_src)?;
     }
 
     Ok(AotArtifacts {
@@ -247,9 +252,13 @@ fn no_aot_artifacts(crate_dir: &Path) -> AotArtifacts {
     }
 }
 
-fn write_aot_module(path: &Path, source: &str) -> Result<(), String> {
-    super::write_bytes_if_changed(path, source.as_bytes())
-        .map(|_| ())
+fn write_aot_module(
+    generation: &mut GenerationBackup,
+    path: &Path,
+    source: &str,
+) -> Result<(), String> {
+    generation
+        .replace(path, source.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 

@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use dreamvm_host_runtime::config::unified::{
     BeamProjectKind, MixBuild, SubcommandKind, discover_project_root,
@@ -326,8 +326,15 @@ fn run_gleam(
     };
     let mut gleam_args = vec!["run"];
     gleam_args.extend(app_args.iter().map(String::as_str));
-    crate::project::run_with_beam_shims(&program, &gleam_args, &project.dir, envs, "`gleam run`")
-        .map(exit_code)
+    crate::project::run_with_beam_shims(
+        &program,
+        &gleam_args,
+        &project.dir,
+        envs,
+        Stdio::inherit(),
+        "`gleam run`",
+    )
+    .map(exit_code)
 }
 
 /// `phx.server` for Phoenix, `run --no-halt` for an application with a

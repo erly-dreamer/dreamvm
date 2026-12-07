@@ -10,7 +10,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use clap::Args;
 use dreamvm_host_runtime::config::unified::{
@@ -400,7 +400,14 @@ fn run_tool(
         })?,
     };
     let label = format!("`{tool} {}`", args.join(" "));
-    crate::project::run_with_beam_shims(&program, args, &project.dir, envs, &label)
+    crate::project::run_with_beam_shims(
+        &program,
+        args,
+        &project.dir,
+        envs,
+        Stdio::inherit(),
+        &label,
+    )
 }
 
 /// `cargo test` takes one positional filter; more filters go after `--`.

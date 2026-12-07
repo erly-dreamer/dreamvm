@@ -12,7 +12,7 @@ use dreamvm_core_code::{
 };
 use dreamvm_core_word::FrozenAtomBase;
 
-use super::{BuildManifest, ManifestRuntimeProfile};
+use super::{BuildManifest, GenerationBackup, ManifestRuntimeProfile};
 
 /// Assembles a [`RuntimeBundle`] from the materialized archives in `crate_dir` and the active
 /// OTP/Elixir runtime archive bytes.
@@ -94,6 +94,7 @@ pub(super) fn emit_boot_snapshot_module(
     crate_dir: &Path,
     otp_archive_bytes: Option<&[u8]>,
     elixir_archive_bytes: Option<&[u8]>,
+    generation: &mut GenerationBackup,
 ) -> Result<Option<Arc<FrozenAtomBase>>, String> {
     let Some(runtime_bundle) = load_materialized_runtime_bundle(
         manifest,
@@ -115,12 +116,14 @@ pub(super) fn emit_boot_snapshot_module(
     let rust_source = image.emit_rust_rodata_module("dreamvm_runner::__snapshot_rt");
 
     let out_path = crate_dir.join("src/boot_snapshot.rs");
-    super::write_bytes_if_changed(&out_path, rust_source.as_bytes())
+    generation
+        .replace(&out_path, rust_source.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
     Ok(Some(frozen_atoms))
 }
 
-/// Removes a stale `src/boot_snapshot.rs` when rebuilding an `--eject` directory without `--snapshot`.
+/// Removes a stale `src/boot_snapshot.rs` when rebuilding an `--eject` directory without
+/// `--snapshot`, once the generation that no longer uses it has committed.
 pub(super) fn remove_stale_boot_snapshot_module(crate_dir: &Path) -> Result<(), String> {
     super::remove_generated_file(&crate_dir.join("src/boot_snapshot.rs"))
 }

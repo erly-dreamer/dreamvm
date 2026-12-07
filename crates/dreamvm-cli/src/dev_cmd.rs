@@ -738,22 +738,25 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                             predecessor_has_nif,
                         )
                     });
-                    // Without a Rustler load result, the generation must itself
-                    // register entries for the module; otherwise the module would
-                    // be marked NIF-loaded with nothing behind it.
-                    let outcome = match handled {
-                        Some(result) => Some(result),
-                        None if report_supplies_module(&report, mod_name) => Some(Ok(())),
-                        None => Some(Err(alloc_load_nif_error_tuple(
-                            heap,
-                            &atoms_arc,
-                            "load_failed",
-                            &format!(
-                                "native crate `{}` supplies no NIF module `{mod_name}`",
-                                leaf.package_name
-                            ),
-                        ))),
-                    };
+                    // The generation must itself leave live entries for the module,
+                    // whatever a Rustler load callback said: the shim keeps callbacks
+                    // of earlier generations, so one could approve a module whose last
+                    // native entry has since been retired.
+                    let outcome = Some(approve_native_load(
+                        report_supplies_module(&report, mod_name),
+                        handled,
+                        || {
+                            alloc_load_nif_error_tuple(
+                                heap,
+                                &atoms_arc,
+                                "load_failed",
+                                &format!(
+                                    "native crate `{}` supplies no NIF module `{mod_name}`",
+                                    leaf.package_name
+                                ),
+                            )
+                        },
+                    ));
                     // The verdict reports a load that succeeded, so it is
                     // published only once a Rustler callback has not vetoed it.
                     if matches!(outcome, Some(Ok(()))) {
@@ -775,6 +778,21 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
             }
         },
     )));
+}
+
+/// The verdict on a native module load: a Rustler load callback's own refusal stands, and
+/// otherwise the generation must supply live entries for the module, or the module would be
+/// marked NIF-loaded with nothing behind it.
+fn approve_native_load<E>(
+    supplies_module: bool,
+    callback: Option<Result<(), E>>,
+    no_entries: impl FnOnce() -> E,
+) -> Result<(), E> {
+    match callback {
+        Some(Err(refusal)) => Err(refusal),
+        _ if !supplies_module => Err(no_entries()),
+        _ => Ok(()),
+    }
 }
 
 /// Whether `report` leaves native entries of BEAM module `module` live: newly
@@ -1903,6 +1921,11 @@ fn apply_three_rung_config_plan_on_node_with_status(
     }
 }
 
+/// Whether a `code:add_pathz/1` reply is `true`; `{error, bad_directory}` is a reply too.
+fn code_path_added(reply: &OwnedTerm) -> bool {
+    reply.decode::<bool>().unwrap_or(false)
+}
+
 /// Mounts a newly compiled dependency `ebin` directory onto a running VM (`CodePath`,
 /// `CodeServer`, OTP `code:add_pathz/1`, and `application:ensure_all_started/1`).
 ///
@@ -1939,7 +1962,7 @@ pub fn hot_mount_dep_ebin_on_node(
             &[path_term],
             Duration::from_secs(3),
         )
-        .is_ok()
+        .is_ok_and(|reply| code_path_added(&reply))
     });
     let Ok(entries) = std::fs::read_dir(ebin) else {
         return false;
@@ -2020,12 +2043,15 @@ fn live_local_pid(
 /// Which build of a dependency's `ebin` was mounted: the directory itself and the `.beam` files
 /// in it. A producer that deletes and recreates the directory changes the identity, and one
 /// that rewrites it in place changes the files, so a rebuilt generation at the same path is
-/// told apart from the one already mounted.
+/// told apart from the one already mounted. Each file carries a hash of its bytes, because a
+/// same-size rewrite can keep its modification time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct EbinStamp {
     dir: DirIdentity,
-    beams: Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>,
+    beams: Vec<BeamStamp>,
 }
+
+type BeamStamp = (std::ffi::OsString, u64, Option<std::time::SystemTime>, u64);
 
 #[cfg(unix)]
 type DirIdentity = (u64, u64);
@@ -2049,12 +2075,25 @@ impl EbinStamp {
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "beam"))
             .filter_map(|entry| {
                 let meta = entry.metadata().ok()?;
-                Some((entry.file_name(), meta.len(), meta.modified().ok()))
+                let bytes = std::fs::read(entry.path()).unwrap_or_default();
+                Some((
+                    entry.file_name(),
+                    meta.len(),
+                    meta.modified().ok(),
+                    hash_bytes(&bytes),
+                ))
             })
             .collect();
         beams.sort();
         Self { dir, beams }
     }
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// A dependency `ebin` that has to be mounted, with the stamp to record once it is.
@@ -2779,11 +2818,22 @@ impl Drop for ShortcutReader {
     }
 }
 
+/// A pipe whose ends close on `exec`. `pipe_with(CLOEXEC)` is unavailable on Apple targets,
+/// so the flag is set after creation; the pipe is private to this process until a thread
+/// starts, and the children `dev` spawns are started later.
+#[cfg(unix)]
+fn wake_pipe() -> rustix::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    let (rx, tx) = rustix::pipe::pipe()?;
+    rustix::io::fcntl_setfd(&rx, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::fcntl_setfd(&tx, rustix::io::FdFlags::CLOEXEC)?;
+    Ok((rx, tx))
+}
+
 fn spawn_nonblocking_shortcut_reader() -> ShortcutReader {
     let stop = Arc::new(AtomicBool::new(false));
     let reader_stop = Arc::clone(&stop);
     #[cfg(unix)]
-    let (wake_rx, wake_tx) = match rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) {
+    let (wake_rx, wake_tx) = match wake_pipe() {
         Ok(pipe) => pipe,
         Err(err) => {
             eprintln!(
@@ -4429,6 +4479,7 @@ fn run_rust_outer(
         let mut cmd = Command::new(&bin_path);
         cmd.args(&args.runner_args)
             .current_dir(root)
+            .stdin(Stdio::null())
             .env("DREAMVM_DEV", "1");
         crate::project::apply_child_env(&mut cmd, &args.project_env);
         let status = cmd.status();
@@ -5752,6 +5803,7 @@ fn run_dream_mix_subcommand(root: &Path, mix_args: &[&str]) -> bool {
         .args(mix_args)
         .current_dir(root)
         .env("DREAMVM_DEV", "1")
+        .stdin(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
 }
@@ -5772,6 +5824,7 @@ fn run_external_producer_tool(
         &args,
         root,
         &envs,
+        Stdio::null(),
         &format!("`{tool_name} {subcmd}`"),
     )
     .map(|code| code == 0)
@@ -7053,6 +7106,48 @@ mod watcher_and_project_tests {
     }
 
     #[test]
+    fn a_same_size_beam_rewrite_with_the_same_mtime_mounts_again() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ebin = root.path().join("_build/default/lib/jason/ebin");
+        std::fs::create_dir_all(&ebin).unwrap();
+        let beam = ebin.join("jason.beam");
+        std::fs::write(&beam, b"build one").unwrap();
+        let modified = std::fs::metadata(&beam).unwrap().modified().unwrap();
+        let mut mounted = BTreeMap::new();
+        for dep in refresh_dep_ebins(root.path(), &mut mounted) {
+            mounted.insert(dep.ebin, dep.stamp);
+        }
+        assert!(refresh_dep_ebins(root.path(), &mut mounted).is_empty());
+
+        std::fs::write(&beam, b"build two").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&beam)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let meta = std::fs::metadata(&beam).unwrap();
+        assert_eq!((meta.len(), meta.modified().unwrap()), (9, modified));
+        assert_eq!(
+            refresh_dep_ebins(root.path(), &mut mounted).len(),
+            1,
+            "different bytes at the same size and mtime are a new build"
+        );
+    }
+
+    #[test]
+    fn only_a_true_reply_adds_a_code_path() {
+        let reply = |term: &dyn Fn() -> OwnedTerm| code_path_added(&term());
+        assert!(reply(&|| OwnedTerm::encode(&true).unwrap()));
+        assert!(!reply(&|| OwnedTerm::encode(&false).unwrap()));
+        let bad_directory = (
+            Atom::known("error"),
+            Atom::from_utf8(b"bad_directory").unwrap(),
+        );
+        assert!(!reply(&|| OwnedTerm::encode(&bad_directory).unwrap()));
+    }
+
+    #[test]
     fn an_ebin_that_was_not_mounted_is_offered_again() {
         let root = tempfile::tempdir().expect("tempdir");
         let ebin = root.path().join("_build/default/lib/jason/ebin");
@@ -7118,6 +7213,63 @@ mod watcher_and_project_tests {
         // nothing for the VM to mark as NIF-loaded.
         assert!(!report_supplies_module(&report, "Elixir.Old"));
         assert!(!report_supplies_module(&report, "Elixir.Unrelated"));
+    }
+
+    #[test]
+    fn a_load_callback_cannot_approve_a_module_without_live_native_entries() {
+        // A stale callback from an earlier generation returns `Ok`, but this generation
+        // retired the module's last entry.
+        assert_eq!(
+            approve_native_load(false, Some(Ok(())), || "no entries"),
+            Err("no entries")
+        );
+        assert_eq!(
+            approve_native_load(false, None, || "no entries"),
+            Err("no entries")
+        );
+        assert_eq!(
+            approve_native_load(true, Some(Ok(())), || "no entries"),
+            Ok(())
+        );
+        assert_eq!(approve_native_load(true, None, || "no entries"), Ok(()));
+        // A callback's refusal wins over the missing-entries message.
+        assert_eq!(
+            approve_native_load(false, Some(Err("vetoed")), || "no entries"),
+            Err("vetoed")
+        );
+        assert_eq!(
+            approve_native_load(true, Some(Err("vetoed")), || "no entries"),
+            Err("vetoed")
+        );
+    }
+
+    /// Both wake-pipe ends close on `exec`, so no child `dev` starts holds the pipe open.
+    #[cfg(unix)]
+    #[test]
+    fn the_shortcut_wake_pipe_closes_on_exec() {
+        let (rx, tx) = wake_pipe().expect("wake pipe");
+        for end in [&rx, &tx] {
+            let flags = rustix::io::fcntl_getfd(end).expect("fd flags");
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+        }
+    }
+
+    /// A dependency producer started by `dev` reads end of input, never the terminal the
+    /// shortcut reader owns, so it cannot compete with that reader for keys.
+    #[cfg(unix)]
+    #[test]
+    fn a_producer_tool_reads_end_of_input_on_stdin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let code = crate::project::run_with_beam_shims(
+            Path::new("sh"),
+            &["-c", "if read line; then exit 3; else exit 0; fi"],
+            dir.path(),
+            &[],
+            Stdio::null(),
+            "`sh`",
+        )
+        .expect("runs");
+        assert_eq!(code, 0);
     }
 
     /// A reader parked in a blocking `read` on an open pipe must leave when its owner wakes it,

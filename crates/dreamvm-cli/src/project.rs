@@ -11,7 +11,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_host_runtime::config::unified::{
@@ -642,12 +642,13 @@ pub(crate) fn compile_beam_projects(
                 if !project.dir.join("deps").is_dir() && project.dir.join("mix.lock").is_file() {
                     let mut deps_cmd =
                         mix_command(&project.dir, project.tool.as_deref(), &build, &all_envs)?;
-                    deps_cmd.arg("deps.get");
+                    deps_cmd.arg("deps.get").stdin(Stdio::null());
                     toolchain::run_mix_task(deps_cmd, "deps.get", &project.dir, MixOutput::Inherit)
                         .map_err(|error| error.to_string())?;
                 }
-                let command =
+                let mut command =
                     mix_command(&project.dir, project.tool.as_deref(), &build, &all_envs)?;
+                command.stdin(Stdio::null());
                 toolchain::compile_with_command(command, &project.dir, MixOutput::Inherit)
                     .map_err(|error| error.to_string())?;
             }
@@ -749,7 +750,7 @@ fn run_beam_tool(
         })?,
     };
     let label = format!("`{tool} {}` in {}", args.join(" "), project.dir.display());
-    let code = run_with_beam_shims(&program, args, &project.dir, envs, &label)?;
+    let code = run_with_beam_shims(&program, args, &project.dir, envs, Stdio::null(), &label)?;
     if code == 0 {
         Ok(())
     } else {
@@ -758,7 +759,8 @@ fn run_beam_tool(
 }
 
 /// Run an external BEAM build tool with this executable's `erl`, `erlc`, and
-/// related commands first on `PATH`.
+/// related commands first on `PATH`. `stdin` is the tool's standard input: build tools get
+/// [`Stdio::null`], and a tool that runs the user's program passes [`Stdio::inherit`].
 ///
 /// # Errors
 ///
@@ -768,6 +770,7 @@ pub(crate) fn run_with_beam_shims(
     args: &[&str],
     dir: &Path,
     envs: &[(String, OsString)],
+    stdin: Stdio,
     label: &str,
 ) -> Result<i32, String> {
     let env_store = dreamvm_resources::env_store::EnvStore::from_host();
@@ -778,7 +781,7 @@ pub(crate) fn run_with_beam_shims(
     )
     .map_err(|error| format!("cannot install BEAM command shims: {error}"))?;
     let mut command = Command::new(program);
-    command.args(args).current_dir(dir);
+    command.args(args).current_dir(dir).stdin(stdin);
     apply_child_env(&mut command, envs);
     if let Some(path) = env_store.get("PATH") {
         command.env("PATH", path);

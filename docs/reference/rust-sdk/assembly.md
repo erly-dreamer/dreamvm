@@ -67,8 +67,10 @@ dreamvm build
   locked BEAM manifests such as `mix.lock` or `manifest.toml`). The build exits
   with status `5` if resolution would add or change an external package: every
   external package must be one that `Cargo.lock` (or the SDK's own lock) pins,
-  with the pinned version, source and checksum, and a path package must keep its
-  locked version and dependencies. DREAM does not compare the dependency edges between pinned
+  and a pinned checksum must carry through unchanged. Each path package that
+  `Cargo.lock` records (other than the SDK's own crates) must keep its locked
+  version and may not gain a dependency the lock does not record; dropping one
+  is not an error. DREAM does not compare the dependency edges between pinned
   external packages, because Cargo unifies features across the assembled
   graph and may add edges among packages the lock already pins:
 
