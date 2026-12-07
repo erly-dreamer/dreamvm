@@ -5,7 +5,8 @@
 //! report their real public BIF MFA.
 
 use dreamvm_core_heap::binary::{
-    BinView, extract_otp_bitstring_raw, read_binary_any_offset_in_heap,
+    BinView, KeptBytes, extract_otp_bitstring_raw, read_binary_any_offset_in_heap,
+    realign_shifted_in_heap,
 };
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec, Processes};
@@ -48,6 +49,8 @@ type MatchChunk = Vec<(usize, usize), OriginAlloc<Processes>>;
 /// The `(start, length)` of each match found so far, in subject order, in the process's own
 /// storage. The table is a list of fixed-size chunks: growing it never relocates what it
 /// holds, and the build, which consumes matches from the last, frees each chunk as it empties.
+/// Only the directory of chunks grows by relocation: 24 bytes per 4096 matches, under 0.6% of
+/// the table, and every growth is fallible.
 struct Matches {
     chunks: Vec<MatchChunk, OriginAlloc<Processes>>,
     len: usize,
@@ -115,7 +118,7 @@ impl Matches {
 }
 
 /// A subject copied out of its parent, which a long search keeps across slices.
-type SubjectCopy = Vec<u8, OriginAlloc<Processes>>;
+type SubjectCopy = KeptBytes;
 
 /// The subject a slice searches: borrowed from the heap, or the copy the search keeps.
 enum Subject<'a> {
@@ -145,15 +148,6 @@ pub struct BinarySearch {
 
 const SUBJECT: usize = 0;
 const ACC: usize = 1;
-
-/// `bytes` copied into storage the process owns, or `system_limit` when it has no room.
-fn subject_copy(bytes: &[u8]) -> Result<SubjectCopy, BifErr> {
-    let mut copy = Vec::new_in(OriginAlloc::new());
-    copy.try_reserve_exact(bytes.len())
-        .map_err(|_| BifErr::SystemLimit)?;
-    copy.extend_from_slice(bytes);
-    Ok(copy)
-}
 
 /// The earliest match starting in `subj[from..start_limit]`, longest first
 /// at one position, of a pattern ending by `end`.
@@ -356,16 +350,16 @@ impl BinarySearch {
             };
             let subject_view = match self.subject_bytes.take() {
                 Some(copy) => Subject::Copy(copy),
-                // A whole-byte window shifted inside its parent (a binary
-                // extracted after a non-byte-aligned prefix) is a valid subject.
-                None => match read_binary_any_offset_in_heap(&ctx.heap, subject) {
-                    None => return fail(BifErr::BadArg),
-                    // The copy a long search keeps belongs to the process, which is charged for it.
-                    Some(BinView::Owned(bytes)) => match subject_copy(&bytes) {
-                        Ok(copy) => Subject::Copy(copy),
-                        Err(err) => return fail(err),
+                // A whole-byte window shifted inside its parent (a binary extracted after a
+                // non-byte-aligned prefix) is a valid subject. A long one is realigned once
+                // into storage the process owns, which the search keeps across slices.
+                None => match realign_shifted_in_heap(&ctx.heap, subject) {
+                    Err(err) => return fail(BifErr::from_heap_err(err)),
+                    Ok(Some(copy)) => Subject::Copy(copy),
+                    Ok(None) => match read_binary_any_offset_in_heap(&ctx.heap, subject) {
+                        None => return fail(BifErr::BadArg),
+                        Some(view) => Subject::Heap(view),
                     },
-                    Some(view) => Subject::Heap(view),
                 },
             };
             let subj = match &subject_view {

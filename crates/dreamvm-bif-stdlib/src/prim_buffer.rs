@@ -83,30 +83,38 @@ impl Queue {
         }
     }
 
-    fn dequeue(&mut self, mut count: usize) {
-        self.queued -= count;
+    /// Drops the first `count` bytes, which the caller has checked exist: queued segments
+    /// first, then the accumulator that holds the newest bytes.
+    fn dequeue(&mut self, count: usize) {
+        let from_segments = count.min(self.queued);
+        self.queued -= from_segments;
+        let mut left = from_segments;
         while let Some(front) = self.segments.front_mut() {
             let len = front.window.len();
-            if count < len {
-                front.window.start += count;
-                return;
+            if left < len {
+                front.window.start += left;
+                break;
             }
-            count -= len;
+            left -= len;
             self.segments.pop_front();
         }
+        self.accumulator.drain(..count - from_segments);
     }
 
-    /// Copies the first `dst.len()` queued bytes into `dst`; the caller has checked they exist.
+    /// Copies the first `dst.len()` bytes into `dst`; the caller has checked they exist.
+    /// Reads the segments, then the accumulator, without allocating or flushing either.
     fn copy_front_into(&self, dst: &mut [u8]) {
         let mut copied = 0;
         for segment in &self.segments {
+            if copied == dst.len() {
+                return;
+            }
             let take = (dst.len() - copied).min(segment.window.len());
             dst[copied..copied + take].copy_from_slice(&segment.bytes()[..take]);
             copied += take;
-            if copied == dst.len() {
-                break;
-            }
         }
+        let rest = &mut dst[copied..];
+        rest.copy_from_slice(&self.accumulator[..rest.len()]);
     }
 
     fn find(&self, needle: u8) -> Option<usize> {
@@ -117,7 +125,7 @@ impl Queue {
             }
             offset += segment.window.len();
         }
-        None
+        memchr::memchr(needle, &self.accumulator).map(|index| offset + index)
     }
 }
 
@@ -139,9 +147,8 @@ pub(crate) fn try_capture_prim_buffer(
 ) -> Option<(Vec<u8>, bool)> {
     let pb = any.downcast_ref::<PrimBuffer>()?;
     let q = pb.queue();
-    let mut bytes = vec![0; q.queued];
+    let mut bytes = vec![0; q.size()];
     q.copy_front_into(&mut bytes);
-    bytes.extend_from_slice(&q.accumulator);
     Some((bytes, pb.external_lock.load(Ordering::Acquire)))
 }
 
@@ -288,8 +295,7 @@ pub(crate) fn impl_prim_buffer_copying_read_2<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let mut queue = buffer.queue();
-    queue.flush_accumulator();
-    if count > queue.queued {
+    if count > queue.size() {
         return BifRet::err(BifErr::BadArg);
     }
     // As in OTP, the result's storage is admitted before the queue is touched and the bytes
@@ -333,8 +339,7 @@ pub(crate) fn impl_prim_buffer_skip_2<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let skipped = with_queue(env, args.first().map(|v| v.raw()), |queue| {
-        queue.flush_accumulator();
-        let fits = count <= queue.queued;
+        let fits = count <= queue.size();
         if fits {
             queue.dequeue(count);
         }
@@ -359,7 +364,6 @@ pub(crate) fn impl_prim_buffer_find_byte_index_2<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let found = with_queue(env, args.first().map(|v| v.raw()), |queue| {
-        queue.flush_accumulator();
         u8::try_from(needle).ok().map(|needle| queue.find(needle))
     });
     match found {
@@ -557,6 +561,28 @@ mod tests {
         queue.dequeue(1800);
         assert_eq!(queue.size(), 900);
         assert_eq!(front(&queue, 3), [3, 3, 3]);
+    }
+
+    /// Bytes still in the coalescing accumulator are read, dropped and found where they are,
+    /// after the segments and without flushing into a quota-charged backing.
+    #[test]
+    fn accumulator_bytes_are_read_dequeued_and_found_in_place() {
+        let mut queue = Queue::default();
+        queue.write(iovec(&[&[1; 3000]]));
+        queue.write(iovec(&[&[2; 2000]])); // too big to coalesce: queued as a segment
+        queue.write(iovec(&[b"xyz"]));
+        assert_eq!((queue.queued, queue.accumulator.len()), (5000, 3));
+        assert_eq!(&front(&queue, 5003)[4998..], [2, 2, b'x', b'y', b'z']);
+        assert_eq!(queue.find(b'z'), Some(5002));
+        assert_eq!(queue.find(2), Some(3000));
+        assert_eq!(queue.find(9), None);
+
+        queue.dequeue(5001);
+        assert_eq!((queue.queued, queue.accumulator.len()), (0, 2));
+        assert!(queue.segments.is_empty());
+        assert_eq!(front(&queue, 2), b"yz");
+        queue.dequeue(1);
+        assert_eq!(queue.size(), 1);
     }
 
     #[test]

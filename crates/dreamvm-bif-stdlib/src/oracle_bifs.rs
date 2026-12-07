@@ -19,7 +19,6 @@ use dreamvm_core_heap::cold_resources::{
 };
 use dreamvm_core_heap::region::{HeapMut, TrackedBinBox, TrackedBinVec, TurnRead};
 use dreamvm_core_heap::term_size::{TermWords, dream_term_words};
-use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLOAT, HDR_SUBTAG_MASK,
     HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
@@ -1582,48 +1581,111 @@ fn cbif_string_list_to_integer_1<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
-/// The float token `string:list_to_float/1` reads from a list of characters, collected as it
-/// is scanned in storage the process owns, so a token the process has no room for is
-/// `system_limit` rather than an abort. `rest` is the list after the last character taken.
+/// Significant digits `string:list_to_float/1` keeps of a token. The midpoint between two
+/// neighbouring doubles has at most 767 significant decimal digits, so 800 settle every
+/// rounding; digits past them only say whether the value lies above the kept ones.
+const FLOAT_TOKEN_DIGITS: usize = 800;
+
+/// The float token `string:list_to_float/1` reads from a list of characters, reduced as it is
+/// scanned to what decides its value: a sign, at most [`FLOAT_TOKEN_DIGITS`] significant digits,
+/// the power of ten they are scaled by, and whether a nonzero digit was dropped. A token of any
+/// length therefore costs a fixed amount of scratch (OTP's grows with the token), and the
+/// float is the one `strtod` reads from the whole text. `rest` is the list after the last
+/// character taken.
 struct FloatScan<'h, 'a> {
     heap: &'h HeapMut<'a>,
     rest: RawWord,
-    token: Vec<u8, OriginAlloc<Processes>>,
+    /// Characters taken, which the BIF bills.
+    taken: usize,
+    negative: bool,
+    digits: [u8; FLOAT_TOKEN_DIGITS],
+    kept: usize,
+    /// The digits read as an integer are multiplied by `10^exponent`.
+    exponent: i64,
+    /// A nonzero digit past the kept ones was dropped.
+    inexact: bool,
 }
 
 impl FloatScan<'_, '_> {
-    /// Takes the next character into the token when it is one `accept` admits.
-    fn take(&mut self, accept: impl Fn(u8) -> bool) -> Result<bool, BifErr> {
+    /// Takes the next character when it is one `accept` admits.
+    fn take(&mut self, accept: impl Fn(u8) -> bool) -> Option<u8> {
         if (self.rest.0 & TAG_MASK) != TAG_CONS {
-            return Ok(false);
+            return None;
         }
-        let Some(&[head, tail]) = self
+        let &[head, tail] = self
             .heap
             .object_tail(self.rest, TAG_CONS)
-            .and_then(|cell| cell.get(..2))
+            .and_then(|cell| cell.get(..2))?
         else {
-            return Ok(false);
+            return None;
         };
-        let Some(ch) = head
+        let ch = head
             .as_small()
             .and_then(|v| u8::try_from(v).ok())
-            .filter(|&ch| accept(ch))
-        else {
-            return Ok(false);
-        };
-        self.token.try_reserve(1).map_err(|_| BifErr::SystemLimit)?;
-        self.token.push(ch);
+            .filter(|&ch| accept(ch))?;
         self.rest = tail;
-        Ok(true)
+        self.taken += 1;
+        Some(ch)
     }
 
-    /// Takes a run of decimal digits, returning how many.
-    fn digits(&mut self) -> Result<usize, BifErr> {
+    /// Takes a run of decimal digits into the mantissa, returning how many.
+    fn digits(&mut self, fraction: bool) -> usize {
         let mut count = 0;
-        while self.take(|c| c.is_ascii_digit())? {
+        while let Some(digit) = self.take(|c| c.is_ascii_digit()) {
+            self.keep(digit, fraction);
             count += 1;
         }
-        Ok(count)
+        count
+    }
+
+    fn keep(&mut self, digit: u8, fraction: bool) {
+        if self.kept == FLOAT_TOKEN_DIGITS {
+            self.exponent += i64::from(!fraction);
+            self.inexact |= digit != b'0';
+            return;
+        }
+        if self.kept == 0 && digit == b'0' {
+            // A leading zero is no digit; one after the radix moves the point.
+            self.exponent -= i64::from(fraction);
+            return;
+        }
+        self.digits[self.kept] = digit;
+        self.kept += 1;
+        self.exponent -= i64::from(fraction);
+    }
+
+    /// Takes the digits of an exponent, saturating: one past `i64` is beyond any double.
+    fn exponent_digits(&mut self) -> Option<i64> {
+        let mut value = 0i64;
+        let mut count = 0;
+        while let Some(digit) = self.take(|c| c.is_ascii_digit()) {
+            value = value
+                .saturating_mul(10)
+                .saturating_add(i64::from(digit - b'0'));
+            count += 1;
+        }
+        (count > 0).then_some(value)
+    }
+
+    /// The finite double of the token with `exponent_part` as its written exponent.
+    fn value(&self, exponent_part: i64) -> Option<f64> {
+        let mut exponent = self.exponent.saturating_add(exponent_part);
+        let mut text = String::with_capacity(FLOAT_TOKEN_DIGITS + 32);
+        if self.negative {
+            text.push('-');
+        }
+        if self.kept == 0 {
+            text.push('0');
+        } else {
+            text.push_str(core::str::from_utf8(&self.digits[..self.kept]).ok()?);
+            if self.inexact {
+                // Strictly above the kept digits and below the next in their last place.
+                text.push('1');
+                exponent = exponent.saturating_sub(1);
+            }
+        }
+        text.push_str(&format!("e{exponent}"));
+        text.parse::<f64>().ok().filter(|f| f.is_finite())
     }
 }
 
@@ -1650,47 +1712,43 @@ fn cbif_string_list_to_float_1<'call>(
     let mut scan = FloatScan {
         heap: &env.ctx.heap,
         rest: start,
-        token: Vec::new_in(OriginAlloc::new()),
+        taken: 0,
+        negative: false,
+        digits: [0; FLOAT_TOKEN_DIGITS],
+        kept: 0,
+        exponent: 0,
+        inexact: false,
     };
-    let scanned = (|| -> Result<Option<()>, BifErr> {
-        scan.take(|c| matches!(c, b'+' | b'-'))?;
-        if scan.digits()? == 0 || !scan.take(|c| matches!(c, b'.' | b','))? {
-            return Ok(None);
+    let token = (|| {
+        scan.negative = scan.take(|c| matches!(c, b'+' | b'-')) == Some(b'-');
+        if scan.digits(false) == 0 || scan.take(|c| matches!(c, b'.' | b',')).is_none() {
+            return None;
         }
-        let radix = scan.token.len() - 1;
-        scan.token[radix] = b'.';
-        if scan.digits()? == 0 {
-            return Ok(None);
+        if scan.digits(true) == 0 {
+            return None;
         }
-        let (before_exponent, token_len) = (scan.rest, scan.token.len());
-        if scan.take(|c| matches!(c, b'e' | b'E'))? {
-            scan.take(|c| matches!(c, b'+' | b'-'))?;
-            if scan.digits()? == 0 {
-                scan.rest = before_exponent;
-                scan.token.truncate(token_len);
+        let before_exponent = scan.rest;
+        let mut written = 0;
+        if scan.take(|c| matches!(c, b'e' | b'E')).is_some() {
+            let negative = scan.take(|c| matches!(c, b'+' | b'-')) == Some(b'-');
+            match scan.exponent_digits() {
+                Some(digits) => written = if negative { -digits } else { digits },
+                None => scan.rest = before_exponent,
             }
         }
-        Ok(Some(()))
+        Some(written)
     })();
-    let FloatScan { rest, token, .. } = scan;
-    env.ctx.charge_items(token.len());
-    match scanned {
-        Err(err) => return BifRet::err(err),
-        Ok(None) => return err_tup(env, "no_float"),
-        Ok(Some(())) => {}
-    }
-    let rest_word = rest;
-    let Ok(s) = core::str::from_utf8(&token) else {
+    let (rest, taken) = (scan.rest, scan.taken);
+    let value = token.map(|written| scan.value(written));
+    env.ctx.charge_items(taken);
+    let Some(value) = value else {
         return err_tup(env, "no_float");
     };
-    let Ok(f) = s.parse::<f64>() else {
+    let Some(f) = value else {
         return err_tup(env, "no_float");
     };
-    if !f.is_finite() {
-        return err_tup(env, "no_float");
-    }
     let fw = alloc_float_in_heap(&mut env.ctx.heap, f);
-    let tup = env.ctx.heap.alloc_tuple2(fw, rest_word);
+    let tup = env.ctx.heap.alloc_tuple2(fw, rest);
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
@@ -4703,6 +4761,71 @@ mod otp_argument_order_tests {
             let parts = env.tuple_elements(result).unwrap().to_vec();
             assert_eq!(read_exact_f64_in_heap(&env.ctx.heap, parts[0]), Some(200.0));
             assert_eq!(parts[1], tail);
+        });
+    }
+
+    /// A token of any length reads as the float `strtod` makes of its whole text, with the
+    /// scratch held to a fixed size: long runs of leading, interior and trailing zeros, digits
+    /// past the precision a double can use (down to a tie that one far digit breaks), and
+    /// long exponents, which saturate to infinity (`no_float`) or zero as `strtod` does.
+    #[test]
+    fn list_to_float_reduces_long_digit_runs_without_changing_the_value() {
+        let repeat = |digit: u8, n: usize| std::iter::repeat_n(digit, n).collect::<Vec<u8>>();
+        let cat = |parts: &[&[u8]]| parts.concat();
+        // 1 + 2^-53, the exact midpoint between 1.0 and the next double.
+        let midpoint = b"1.00000000000000011102230246251565404236316680908203125";
+        let cases: Vec<Vec<u8>> = vec![
+            cat(&[&repeat(b'0', 10_000), b"1.5"]),
+            cat(&[b"0.", &repeat(b'0', 10_000), b"1"]),
+            cat(&[b"0.", &repeat(b'0', 10_000), b"1e10005"]),
+            cat(&[b"-", &repeat(b'0', 10_000), b".", &repeat(b'0', 10_000)]),
+            cat(&[b"1", &repeat(b'0', 10_000), b".0"]),
+            cat(&[b"12345.", &repeat(b'7', 10_000)]),
+            cat(&[b"3.", &repeat(b'9', 10_000), b"e-1"]),
+            cat(&[midpoint, &repeat(b'0', 900)]),
+            cat(&[midpoint, &repeat(b'0', 900), b"1"]),
+            cat(&[midpoint, &repeat(b'0', 900), b"1e-3"]),
+            cat(&[b"1.0e", &repeat(b'0', 10_000), b"5"]),
+            cat(&[b"1.0e", &repeat(b'9', 10_000)]),
+            cat(&[b"1.0e-", &repeat(b'9', 10_000)]),
+            cat(&[b"1.5e+", &repeat(b'0', 10_000)]),
+            b"4.9e-324".to_vec(),
+            b"2.4703282292062327e-324".to_vec(),
+            b"1.7976931348623157e308".to_vec(),
+            b"1.7976931348623159e308".to_vec(),
+        ];
+        with_env_of(1 << 20, |env| {
+            for token in cases {
+                let tail = env
+                    .ctx
+                    .heap
+                    .alloc_cons(RawWord::small(b'x' as i64), RawWord::nil());
+                let list = token.iter().rev().fold(tail, |acc, &c| {
+                    env.ctx.heap.alloc_cons(RawWord::small(i64::from(c)), acc)
+                });
+                let result =
+                    cbif_string_list_to_float_1(env, &[BifVal::from_raw_unchecked_call(list)])
+                        .into_result()
+                        .unwrap()
+                        .raw();
+                let parts = env.tuple_elements(result).unwrap().to_vec();
+                let expected = std::str::from_utf8(&token)
+                    .unwrap()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite());
+                let head = &token[..token.len().min(24)];
+                match expected {
+                    Some(f) => {
+                        assert_eq!(parts[1], tail, "{head:?}");
+                        let got = read_exact_f64_in_heap(&env.ctx.heap, parts[0]).unwrap();
+                        assert_eq!(got.to_bits(), f.to_bits(), "{head:?}");
+                    }
+                    None => {
+                        assert_eq!(parts[0], RawWord::atom(ATOM_ERROR), "{head:?}");
+                    }
+                }
+            }
         });
     }
 

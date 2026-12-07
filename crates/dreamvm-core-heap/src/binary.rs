@@ -15,7 +15,7 @@ use dreamvm_core_word::{
 };
 
 use crate::cold_resources::ColdHandleId;
-use crate::origin_alloc::OriginAlloc;
+use crate::origin_alloc::{OriginAlloc, Processes};
 use crate::region::{
     BinBacking, HeapErr, HeapMut, OffHeapBinTable, TrackedBinBox, TrackedBinVec, TurnRead,
     alloc_tracked_bin_box, pack_bytes_le_into_slice,
@@ -106,40 +106,48 @@ pub fn try_alloc_binary_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> Result<RawW
     Ok(alloc_binary_raw(heap, bytes))
 }
 
+/// Words of the largest inline result, a 64-byte heap binary: its header and eight data words.
+const INLINE_BIN_WORDS: usize = 1 + ON_HEAP_BIN_LIMIT / 8;
+
 /// Allocates a binary of at most `capacity` bytes whose contents `fill` writes in place, and
 /// returns it holding the `fill`-reported prefix.
 ///
-/// The storage is taken, and the isolate binary quota enforced for `capacity`, *before* `fill`
-/// runs. A caller that consumes input to produce the bytes (a `read` from a descriptor, a drain
-/// of a queue) therefore never loses it to a refusal: on `Err` `fill` has not been called.
-/// `fill` receives `capacity` zeroed bytes and returns how many it wrote; the result is never
-/// longer than `capacity`.
+/// Every allocation that can fail happens *before* `fill` runs: the isolate binary quota for
+/// `capacity`, the buffer, an off-heap table slot and the heap words of the result. A caller
+/// that consumes input to produce the bytes (a `read` from a descriptor, a drain of a queue)
+/// therefore never loses it to a refusal: on `Err` `fill` has not been called, and after it
+/// nothing can fail. `fill` receives `capacity` zeroed bytes and returns how many it wrote;
+/// the result is never longer than `capacity`. A buffer written only in part stays whole
+/// behind a sub-binary of the written prefix, as in the pinned OTP, rather than being
+/// reallocated to a smaller size.
 pub fn try_alloc_binary_filled(
     heap: &mut HeapMut<'_>,
     capacity: usize,
     fill: impl FnOnce(&mut [u8]) -> usize,
 ) -> Result<RawWord, HeapErr> {
     if capacity <= ON_HEAP_BIN_LIMIT {
+        if !heap.try_reserve_words(INLINE_BIN_WORDS) {
+            return Err(HeapErr::SystemLimit);
+        }
         let mut inline = [0u8; ON_HEAP_BIN_LIMIT];
         let written = fill(&mut inline[..capacity]).min(capacity);
         return Ok(alloc_binary_raw(heap, &inline[..written]));
     }
     check_offheap_binary_quota(capacity)?;
-    let mut storage: TrackedBinVec = Vec::new_in(OriginAlloc::new());
-    storage
-        .try_reserve_exact(capacity)
-        .map_err(|_| HeapErr::SystemLimit)?;
-    storage.resize(capacity, 0);
-    let written = fill(&mut storage).min(capacity);
-    storage.truncate(written);
-    if written <= ON_HEAP_BIN_LIMIT {
-        return Ok(alloc_binary_raw(heap, &storage));
+    if !heap.bins.try_reserve_slot() || !heap.try_reserve_words(INLINE_BIN_WORDS) {
+        return Err(HeapErr::SystemLimit);
     }
-    // `into` releases the unused tail of the capacity.
-    Ok(alloc_shared_refc_bin_raw(
-        heap,
-        Arc::new(TrackedBinBox::from(storage)),
-    ))
+    let mut shared = Arc::new(TrackedBinBox::try_zeroed(capacity).ok_or(HeapErr::SystemLimit)?);
+    let buffer = Arc::get_mut(&mut shared).and_then(TrackedBinBox::owned_bytes_mut);
+    let written = fill(buffer.expect("a fresh owned buffer")).min(capacity);
+    if written <= ON_HEAP_BIN_LIMIT {
+        return Ok(alloc_binary_raw(heap, &shared[..written]));
+    }
+    let whole = alloc_shared_refc_bin_raw(heap, shared);
+    if written == capacity {
+        return Ok(whole);
+    }
+    alloc_sub_bin_raw(heap, 0, 0, whole, 0, written)
 }
 
 /// Allocates a binary from `bytes`: inline `HeapBin` when `<= 64B`, or shared `RefcBin`
@@ -1048,6 +1056,51 @@ pub fn read_binary_any_offset_in_heap<'a>(
     WholeByteWindow::in_heap(heap, raw)?.read(heap.bins)
 }
 
+/// Bytes a caller keeps across turns, in storage the process owns.
+pub type KeptBytes = Vec<u8, OriginAlloc<Processes>>;
+
+/// Realigns a bit-shifted whole-byte binary of more than 64 bytes once, straight from its
+/// backing into process-owned storage, for a caller that keeps the bytes across turns.
+///
+/// The storage is admitted first, against the isolate quota and the allocator, so a refusal is
+/// `Err(HeapErr::SystemLimit)` before any byte moves and no copy of the subject exists
+/// outside accounted storage. `Ok(None)` means there is nothing to keep: the binary is not a
+/// whole-byte binary, or it is byte-aligned or short enough that
+/// [`read_binary_any_offset_in_heap`] borrows or inlines it.
+pub fn realign_shifted_in_heap(
+    heap: &HeapMut<'_>,
+    raw: RawWord,
+) -> Result<Option<KeptBytes>, HeapErr> {
+    let Some(window) = WholeByteWindow::in_heap(heap, raw) else {
+        return Ok(None);
+    };
+    if window.bit_off_rem == 0 || window.byte_len <= ON_HEAP_BIN_LIMIT {
+        return Ok(None);
+    }
+    let Some(span) = window.byte_len.checked_add(1) else {
+        return Ok(None);
+    };
+    let Some(BinView::Borrowed(source)) =
+        extract_bytes_from_root_tail(window.root_tail, heap.bins, window.byte_off, span)
+    else {
+        return Ok(None);
+    };
+    if let Some(false) =
+        crate::quota::with_current_isolate_quota(|quota| quota.check_total_bytes(window.byte_len))
+    {
+        return Err(HeapErr::SystemLimit);
+    }
+    let mut kept: KeptBytes = Vec::new_in(OriginAlloc::new());
+    kept.try_reserve_exact(window.byte_len)
+        .map_err(|_| HeapErr::SystemLimit)?;
+    kept.extend(
+        source
+            .array_windows::<2>()
+            .map(|&[hi, lo]| join_shifted(hi, lo, window.bit_off_rem)),
+    );
+    Ok(Some(kept))
+}
+
 /// [`read_binary_any_offset`] for a binary of at most `max_bytes` bytes. A longer binary is
 /// `Err(HeapErr::SystemLimit)`, refused before any of its bytes are realigned; `Ok(None)` is a
 /// term that is not a whole-byte binary.
@@ -1300,6 +1353,91 @@ mod tests {
     use super::*;
     use crate::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
     use crate::region::RegionOwner;
+
+    fn bytes_of(heap: &HeapMut<'_>, bin: RawWord) -> Vec<u8> {
+        read_byte_aligned_in_heap(heap, bin).unwrap().into_vec()
+    }
+
+    /// A filled binary holds exactly what `fill` reported, whichever shape it takes, and a
+    /// buffer written in part is a sub-binary of the whole rather than a reallocation.
+    #[test]
+    fn filled_binaries_hold_the_reported_prefix() {
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        owner
+            .with_heap_mut(|heap| {
+                for (capacity, written) in [
+                    (10, 10),
+                    (10, 4),
+                    (200, 200),
+                    (200, 100),
+                    (200, 30),
+                    (200, 0),
+                ] {
+                    let bin = try_alloc_binary_filled(heap, capacity, |buf| {
+                        assert_eq!(buf, vec![0; capacity]);
+                        buf[..written].fill(9);
+                        written
+                    })
+                    .unwrap();
+                    assert_eq!(bytes_of(heap, bin), vec![9; written]);
+                }
+                let partial = try_alloc_binary_filled(heap, 200, |_| 100).unwrap();
+                assert_eq!(bitstring_referenced_byte_size_raw(heap, partial), Ok(200));
+            })
+            .unwrap();
+    }
+
+    /// A result that does not fit the young heap is reserved room before `fill` runs, so
+    /// publishing it afterwards allocates nothing that can fail.
+    #[test]
+    fn filled_binary_in_a_full_young_heap_spills_to_reserved_overflow() {
+        let mut owner = RegionOwner::with_capacity(4, 0);
+        owner
+            .with_heap_mut(|heap| {
+                assert!(heap.young.len() - heap.young_top < INLINE_BIN_WORDS);
+                let bin = try_alloc_binary_filled(heap, 200, |buf| {
+                    buf[..100].fill(5);
+                    100
+                })
+                .unwrap();
+                assert!(heap.has_overflow());
+                assert_eq!(bytes_of(heap, bin), vec![5; 100]);
+            })
+            .unwrap();
+    }
+
+    /// A long bit-shifted binary is realigned once into process-owned storage that is
+    /// admitted before any byte moves; a short, aligned or non-binary term has nothing to keep.
+    #[test]
+    fn a_long_shifted_binary_is_realigned_once_into_admitted_storage() {
+        let text: Vec<u8> = (0..200u32).map(|i| (i * 7 + 1) as u8).collect();
+        // The same bytes `text` holds, three bits into a parent binary.
+        let mut parent = vec![text[0] >> 3];
+        parent.extend(text.windows(2).map(|w| (w[0] << 5) | (w[1] >> 3)));
+        parent.push(text[text.len() - 1] << 5);
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        owner
+            .with_heap_mut(|heap| {
+                let bin = alloc_binary_raw(heap, &parent);
+                let shifted = extract_otp_bitstring_raw(heap, bin, 3, text.len() * 8).unwrap();
+                let kept = realign_shifted_in_heap(heap, shifted).unwrap().unwrap();
+                assert_eq!(kept.as_slice(), text);
+
+                let short = extract_otp_bitstring_raw(heap, bin, 3, 40 * 8).unwrap();
+                for none in [bin, short, RawWord::small(1)] {
+                    assert_eq!(realign_shifted_in_heap(heap, none), Ok(None));
+                }
+
+                let tight = IsolateQuotaAccount::new(IsolateMemoryQuota {
+                    max_total_bytes: 100,
+                    ..IsolateMemoryQuota::default()
+                });
+                let refused =
+                    with_isolate_quota(Some(&tight), || realign_shifted_in_heap(heap, shifted));
+                assert_eq!(refused, Err(HeapErr::SystemLimit));
+            })
+            .unwrap();
+    }
 
     #[test]
     fn extract_bitstring_copies_small_slices_independently_with_exact_payload() {

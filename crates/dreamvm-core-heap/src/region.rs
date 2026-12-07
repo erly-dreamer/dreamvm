@@ -218,6 +218,24 @@ impl TrackedBinBox {
             });
     }
 
+    /// A zero-filled owned buffer of `len` bytes, or `None` when the allocation fails.
+    #[must_use]
+    pub fn try_zeroed(len: usize) -> Option<Self> {
+        let mut vec: TrackedBinVec = Vec::new_in(OriginAlloc::new());
+        vec.try_reserve_exact(len).ok()?;
+        vec.resize(len, 0);
+        Some(vec.into())
+    }
+
+    /// The bytes of an owned buffer for writing, or `None` for a borrowed snapshot slice.
+    #[must_use]
+    pub fn owned_bytes_mut(&mut self) -> Option<&mut [u8]> {
+        match &mut self.bytes {
+            TrackedBinStorage::Owned(bytes) => Some(bytes),
+            TrackedBinStorage::Static(_) | TrackedBinStorage::SharedSlice(_) => None,
+        }
+    }
+
     /// A copy of the first `len` bytes, belonging to the same resource.
     #[must_use]
     pub fn prefix(&self, len: usize) -> Option<Self> {
@@ -376,6 +394,13 @@ impl OffHeapBinTable {
             slots: Vec::new_in(OriginAlloc::new()),
             free_head: NO_FREE_BIN,
         }
+    }
+
+    /// Makes the next allocated slot infallible: a free slot exists, or the table has room to
+    /// push one. Returns `false` when the table cannot grow.
+    #[must_use]
+    pub fn try_reserve_slot(&mut self) -> bool {
+        (self.free_head as usize) < self.slots.len() || self.slots.try_reserve(1).is_ok()
     }
 
     fn insert_backing(&mut self, backing: BinBacking) -> u32 {
@@ -1533,6 +1558,14 @@ impl<'a> HeapMut<'a> {
         cold_path();
         self.overflow
             .get_or_insert_with(|| OverflowScratch::with_capacity(64))
+    }
+
+    /// Makes the next `words` words of allocation infallible: `Young` has them free, or the
+    /// overflow scratch has reserved room. Returns `false` when neither can be had.
+    #[must_use]
+    pub fn try_reserve_words(&mut self, words: usize) -> bool {
+        self.young.len().saturating_sub(self.young_top) >= words
+            || self.overflow_mut().words.try_reserve(words).is_ok()
     }
 
     #[inline(always)]

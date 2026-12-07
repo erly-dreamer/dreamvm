@@ -37,13 +37,14 @@ struct TerminalKey {
     ino: u64,
 }
 
-// `st_dev` and `st_ino` are not `u64` on every Unix target.
-#[allow(clippy::useless_conversion)]
+// `st_dev` and `st_ino` are not `u64` on every Unix target (`dev_t` is `i32` on macOS); the
+// key only has to tell terminals apart, so a widening cast is enough.
+#[allow(clippy::unnecessary_cast)]
 fn terminal_key(fd: BorrowedFd<'_>) -> Option<TerminalKey> {
     let stat = rustix::fs::fstat(fd).ok()?;
     Some(TerminalKey {
-        dev: u64::from(stat.st_dev),
-        ino: u64::from(stat.st_ino),
+        dev: stat.st_dev as u64,
+        ino: stat.st_ino as u64,
     })
 }
 
@@ -77,23 +78,37 @@ impl RawTerminals {
     /// mode is the terminal's own, read the first time the terminal is changed and kept, so a
     /// descriptor reaching an already-raw terminal (`stderr` after `stdout`) never mistakes
     /// its raw mode for the original.
+    ///
+    /// The descriptor that restores the terminal is acquired before its mode changes, so a
+    /// failure to get one (`EMFILE`) leaves the terminal as it was rather than raw with no
+    /// way back.
     fn enter(
         &mut self,
         fd: BorrowedFd<'_>,
         raw_of: impl FnOnce(&Termios) -> Termios,
     ) -> Result<(), TtyModeError> {
+        self.enter_with(fd, raw_of, |fd| rustix::io::fcntl_dupfd_cloexec(fd, 0))
+    }
+
+    fn enter_with(
+        &mut self,
+        fd: BorrowedFd<'_>,
+        raw_of: impl FnOnce(&Termios) -> Termios,
+        restore_fd: impl FnOnce(BorrowedFd<'_>) -> rustix::io::Result<OwnedFd>,
+    ) -> Result<(), TtyModeError> {
         let key = terminal_key(fd);
         let known = key.and_then(|key| self.cooked(key)).cloned();
-        let cooked = match known {
-            Some(cooked) => cooked,
-            None => termios::tcgetattr(fd).map_err(|errno| ("tcgetattr", errno))?,
+        let (cooked, restore) = match known {
+            Some(cooked) => (cooked, None),
+            None => {
+                let restore = restore_fd(fd).map_err(|errno| ("dup", errno))?;
+                let cooked = termios::tcgetattr(fd).map_err(|errno| ("tcgetattr", errno))?;
+                (cooked, Some(restore))
+            }
         };
         termios::tcsetattr(fd, OptionalActions::Now, &raw_of(&cooked))
             .map_err(|errno| ("tcsetattr", errno))?;
-        if let Some(key) = key
-            && self.cooked(key).is_none()
-            && let Ok(fd) = rustix::io::dup(fd)
-        {
+        if let (Some(key), Some(fd)) = (key, restore) {
             self.0.push(RawTerminal { key, fd, cooked });
         }
         Ok(())
@@ -143,8 +158,12 @@ pub(crate) fn enter_raw_mode(
 /// Puts the terminal behind `stream` back into its pre-raw mode, as [`RawTerminals::leave`]
 /// describes.
 pub(crate) fn leave_raw_mode(stream: StdStream) -> Result<(), TtyModeError> {
-    raw_terminals().leave(stream.borrowed())?;
+    // The output flag clears under the lock that restored the mode, so an aliased stream
+    // cannot re-enter raw mode between the two.
+    let terminals = raw_terminals();
+    terminals.leave(stream.borrowed())?;
     note_raw_output(stream, false);
+    drop(terminals);
     Ok(())
 }
 
@@ -341,5 +360,22 @@ mod tests {
         assert!(!cooked(&second));
         terminals.restore_all();
         assert!(cooked(&first) && cooked(&second));
+    }
+
+    /// A restore descriptor that cannot be had (`EMFILE`) stops raw mode before it starts: the
+    /// terminal stays cooked and nothing is recorded. The descriptors it does keep do not leak
+    /// into child processes.
+    #[test]
+    fn raw_mode_needs_its_restore_descriptor_first() {
+        let (_master, tty) = open_pty();
+        let mut terminals = RawTerminals::default();
+        let refused = terminals.enter_with(tty.as_fd(), raw_of, |_| Err(rustix::io::Errno::MFILE));
+        assert_eq!(refused, Err(("dup", rustix::io::Errno::MFILE)));
+        assert!(cooked(&tty), "the mode did not change");
+        assert!(terminals.0.is_empty());
+
+        terminals.enter(tty.as_fd(), raw_of).expect("raw");
+        let flags = rustix::io::fcntl_getfd(&terminals.0[0].fd).expect("fd flags");
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
     }
 }
