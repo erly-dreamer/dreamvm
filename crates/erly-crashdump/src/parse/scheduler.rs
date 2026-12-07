@@ -56,12 +56,28 @@ fn parse_scheduler_section(
     let mut current_process: Option<erly_symbols::Pid> = None;
     let mut current_process_state: Option<String> = None;
     let mut current_process_program_counter: Option<String> = None;
+    let mut current_process_internal_state: Option<String> = None;
+    let mut current_process_stack_trace: Vec<String> = Vec::new();
+    let mut in_stack_trace = false;
 
     for (line_idx, line) in body.lines().enumerate() {
         let line_idx = line_idx as u32;
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') {
             break;
+        }
+        // OTP prints the current-process block last in the section
+        // (`erl_process.c` `print_current_process_info`), so every
+        // non-empty line after the trace header is a trace line.
+        if in_stack_trace {
+            if !line.trim().is_empty() {
+                current_process_stack_trace.push(line.trim_end().to_string());
+            }
+            continue;
+        }
+        if line == "Current Process Limited Stack Trace:" {
+            in_stack_trace = true;
+            continue;
         }
         let Some(colon_pos) = line.find(": ") else {
             continue;
@@ -102,6 +118,9 @@ fn parse_scheduler_section(
                 };
             }
             "Current Process State" => current_process_state = nonempty_owned(val),
+            "Current Process Internal State" => {
+                current_process_internal_state = nonempty_owned(val);
+            }
             "Current Process Program counter" => {
                 current_process_program_counter = nonempty_owned(val);
             }
@@ -123,6 +142,8 @@ fn parse_scheduler_section(
         current_process,
         current_process_state,
         current_process_program_counter,
+        current_process_internal_state,
+        current_process_stack_trace,
     })
 }
 

@@ -632,8 +632,17 @@ fn encode_schedulers(out: &mut String, dump: &CrashDump<'_>) {
         if let Some(state) = &sched.current_process_state {
             let _ = writeln!(out, "Current Process State: {state}");
         }
+        if let Some(state) = &sched.current_process_internal_state {
+            let _ = writeln!(out, "Current Process Internal State: {state}");
+        }
         if let Some(pc) = &sched.current_process_program_counter {
             let _ = writeln!(out, "Current Process Program counter: {pc}");
+        }
+        if !sched.current_process_stack_trace.is_empty() {
+            out.push_str("Current Process Limited Stack Trace:\n");
+            for frame in &sched.current_process_stack_trace {
+                let _ = writeln!(out, "{frame}");
+            }
         }
     }
 }

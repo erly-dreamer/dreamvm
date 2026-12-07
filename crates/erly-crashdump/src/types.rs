@@ -1266,6 +1266,16 @@ pub struct SchedulerInfo {
     pub current_process_state: Option<String>,
     /// Program counter of the current process, verbatim.
     pub current_process_program_counter: Option<String>,
+    /// Internal process state flags of the current process, verbatim
+    /// (the `Current Process Internal State:` line, e.g.
+    /// `"ACTIVE | RUNNING | ..."`). `None` when the line is absent.
+    pub current_process_internal_state: Option<String>,
+    /// Limited stack trace of the current process: each line after
+    /// `Current Process Limited Stack Trace:`, verbatim and in dump order
+    /// (return-address frames, and the `skipping N frames` marker OTP
+    /// prints for deep stacks). Empty when the scheduler was idle or the
+    /// trace is absent.
+    pub current_process_stack_trace: Vec<String>,
 }
 
 /// State of one dirty scheduler (CPU or IO) from a

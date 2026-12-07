@@ -229,3 +229,50 @@ fn export_preserves_otp_record_shapes() {
             .contains("{to,{'a, svc','nonode@nohost'},#Ref<0.0.0.0>}")
     );
 }
+
+#[test]
+fn scheduler_retains_internal_state_and_limited_stack_trace() {
+    let input = dump(
+        "0.5",
+        "=scheduler:1\nScheduler Sleep Info Flags: \nScheduler Sleep Info Aux Work: \n\
+         Current Port: \nRun Queue Flags: EXEC\nCurrent Process: <0.10.0>\n\
+         Current Process State: Running\n\
+         Current Process Internal State: ACTIVE | RUNNING\n\
+         Current Process Program counter: 0x1 (m:f/1 + 4)\n\
+         Current Process Limited Stack Trace:\n\
+         0x2:SReturn addr 0x3 (m:f/1 + 4)\n\
+         0x4: skipping 7 frames\n\
+         =scheduler:2\nCurrent Process: \n",
+    );
+    let parsed = from_bytes(input.as_bytes()).unwrap();
+    let busy = &parsed.schedulers[0];
+    assert_eq!(
+        busy.current_process_internal_state.as_deref(),
+        Some("ACTIVE | RUNNING")
+    );
+    assert_eq!(
+        busy.current_process_stack_trace,
+        ["0x2:SReturn addr 0x3 (m:f/1 + 4)", "0x4: skipping 7 frames"]
+    );
+    // The trace does not leak into the next scheduler.
+    let idle = &parsed.schedulers[1];
+    assert_eq!(idle.current_process_internal_state, None);
+    assert!(idle.current_process_stack_trace.is_empty());
+}
+
+#[test]
+fn missing_proc_and_port_ids_warn() {
+    let input = dump(
+        "0.5",
+        "=proc\nState: Running\n=proc:\nState: Running\n=port\nState: Running\n",
+    );
+    let parsed = from_bytes(input.as_bytes()).unwrap();
+    let tags: Vec<_> = parsed.parse_warnings().iter().map(|w| w.tag).collect();
+    assert_eq!(
+        tags,
+        [WarningTag::Process, WarningTag::Process, WarningTag::Port],
+        "{:?}",
+        parsed.parse_warnings()
+    );
+    assert!(parsed.processes.processes.is_empty());
+}

@@ -11,8 +11,8 @@ use crate::types::{ParseWarning, PortEntry, PortFlag, PortState, PortSummary, Wa
 
 /// Build a `PortSummary` from the section list.
 ///
-/// A `=port:Id` section whose id is not a valid port is skipped (and
-/// recorded as a [`ParseWarning`]). Per-field malformed values inside
+/// A `=port:Id` section whose id is missing or not a valid port is skipped
+/// (and recorded as a [`ParseWarning`]). Per-field malformed values inside
 /// the body fall back to defaults.
 pub fn parse_ports<'a>(
     sections: &[crate::index::SectionRef],
@@ -26,6 +26,11 @@ pub fn parse_ports<'a>(
     for section in sections {
         debug_assert_eq!(section.tag, "port");
         let Some(port_str) = section.id else {
+            warnings.push(ParseWarning {
+                tag: WarningTag::Port,
+                line: 0,
+                detail: "=port section has no port id".to_owned(),
+            });
             continue;
         };
 

@@ -272,6 +272,8 @@ fn scheduler_absent_queue_lines_are_omitted() {
         current_process: None,
         current_process_state: None,
         current_process_program_counter: None,
+        current_process_internal_state: None,
+        current_process_stack_trace: Vec::new(),
     };
     let built: CrashDump<'_> = CrashDump::builder(header()).schedulers(vec![sched]).build();
     let text = encode(&built);
@@ -290,4 +292,44 @@ fn scheduler_absent_queue_lines_are_omitted() {
     assert_eq!(back.run_queue_high_length, None);
     assert_eq!(back.run_queue_low_length, None);
     assert_eq!(back.run_queue_port_length, None);
+}
+
+/// The current process's internal state and limited stack trace are
+/// retained by the typed summary and survive an encode/parse round trip.
+#[test]
+fn scheduler_internal_state_and_stack_trace_round_trip() {
+    let sched = SchedulerInfo {
+        scheduler_id: 1,
+        sleep_info_flags: String::new(),
+        sleep_info_aux_work: String::new(),
+        current_port: None,
+        run_queue_max_length: None,
+        run_queue_high_length: None,
+        run_queue_normal_length: None,
+        run_queue_low_length: None,
+        run_queue_port_length: None,
+        run_queue_flags: String::new(),
+        current_process: Some(pid(10, 0)),
+        current_process_state: Some("Running".to_string()),
+        current_process_program_counter: Some("0x1 (m:f/1 + 4)".to_string()),
+        current_process_internal_state: Some("ACTIVE | RUNNING".to_string()),
+        current_process_stack_trace: vec![
+            "0x1:SReturn addr 0x2 (m:f/1 + 4)".to_string(),
+            "0x3: skipping 12 frames".to_string(),
+        ],
+    };
+    let built: CrashDump<'_> = CrashDump::builder(header())
+        .schedulers(vec![sched.clone()])
+        .build();
+    let text = encode(&built);
+    let reparsed = from_bytes(text.as_bytes()).expect("encoded dump must parse back");
+    let back = &reparsed.schedulers[0];
+    assert_eq!(
+        back.current_process_internal_state.as_deref(),
+        Some("ACTIVE | RUNNING")
+    );
+    assert_eq!(
+        back.current_process_stack_trace,
+        sched.current_process_stack_trace
+    );
 }

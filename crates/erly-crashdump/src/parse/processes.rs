@@ -13,8 +13,8 @@ use crate::types::{
 
 /// Build a `ProcessSummary` from the section list.
 ///
-/// A `=proc:Pid` section whose id is not a valid pid is skipped (and
-/// recorded as a [`ParseWarning`]). Per-field malformed values inside
+/// A `=proc:Pid` section whose id is missing or not a valid pid is skipped
+/// (and recorded as a [`ParseWarning`]). Per-field malformed values inside
 /// the body leave optional counters absent, or fall back to the field's
 /// documented default, rather than rejecting the section.
 pub fn parse_processes<'a>(
@@ -29,6 +29,11 @@ pub fn parse_processes<'a>(
     for section in sections {
         debug_assert_eq!(section.tag, "proc");
         let Some(pid_str) = section.id else {
+            warnings.push(ParseWarning {
+                tag: WarningTag::Process,
+                line: 0,
+                detail: "=proc section has no pid id".to_owned(),
+            });
             continue;
         };
 
