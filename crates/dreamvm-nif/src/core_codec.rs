@@ -6157,10 +6157,17 @@ pub fn encode_cohort_to_bif_ctx<'call, C: BeamCohortEncode>(
 /// - atoms and node names stay interned;
 /// - a resource published into `resources` keeps its slot there while a Rust
 ///   handle to the resource lives;
-/// - an encoder's own side effects, such as messages it sent, stay done.
+/// - an encoder's own side effects, such as messages it sent, stay done;
+/// - running out of memory in the global allocator aborts the OS process, so
+///   there is nothing left to roll back. An isolate quota refusal is an
+///   ordinary error and does roll back.
 ///
-/// Encoding inside a native call ([`encode_cohort_to_bif_ctx`], [`BifCtxSink`],
-/// or a Rustler `Env`) has no rollback of its own.
+/// Encoding inside a native call has no rollback of its own. That covers
+/// [`encode_cohort_to_bif_ctx`], [`BifCtxSink`], and the `Env` that
+/// [`with_nif_env`](dreamvm_core_bif::nif_rustler_bridge::with_nif_env) opens
+/// for a Rustler NIF: its drop guard keeps the advanced heap cursors on return
+/// and on unwind alike, and messages the call sent or a trap it handed over
+/// stay committed.
 ///
 /// # Errors
 ///

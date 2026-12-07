@@ -8,12 +8,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::{SharedColdResourceTable, alloc_cold_handle_in_heap};
+use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_nif::core_codec::{BeamCohortEncode, MAX_BEAM_COHORT_ARITY};
 use dreamvm_nif::imports::ImportArgBuilder;
 use dreamvm_nif::{
-    BeamEncode, Bytes, CoreEncodeError, Resource, TermSink, encode_cohort_onto_owner,
+    BeamDecode, BeamEncode, Bytes, CoreEncodeError, Resource, TermSink, TurnByteScratch,
+    TurnDecoder, encode_cohort_onto_owner,
 };
 
 const UNTOUCHED: [RawWord; MAX_BEAM_COHORT_ARITY] = [RawWord::small(77); MAX_BEAM_COHORT_ARITY];
@@ -60,6 +62,7 @@ struct Fixture {
 struct Snapshot {
     young: Vec<RawWord>,
     young_len: usize,
+    young_capacity: usize,
     binaries: usize,
     binary_bytes: usize,
     custody: usize,
@@ -92,6 +95,7 @@ impl Fixture {
         Snapshot {
             young: self.owner.young[..self.owner.young_top].to_vec(),
             young_len: self.owner.young.len(),
+            young_capacity: self.owner.young.capacity(),
             binaries: self.owner.offheap_bin_count(),
             binary_bytes: self.owner.bin_vheap_young,
             custody: self.owner.cold.len(),
@@ -177,7 +181,27 @@ fn a_root_count_other_than_the_declared_arity_is_refused() {
 }
 
 #[test]
+fn a_quota_refusal_rolls_back_what_the_quota_admitted() {
+    for young in [256, 8] {
+        let mut fixture = Fixture::new(young);
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_binary_bytes: 1024,
+            ..IsolateMemoryQuota::default()
+        });
+        let (bytes, resource) = parts();
+        let cohort = (bytes, resource, vec![1_i64; 32], Bytes::from(vec![6; 2048]));
+        with_isolate_quota(Some(&quota), || {
+            fixture.assert_rolls_back(&cohort, Some(CoreEncodeError::SystemLimit));
+        });
+        // The same cohort encodes without the quota.
+        assert_eq!(fixture.encode(&cohort, &mut { UNTOUCHED }), Ok(4));
+    }
+}
+
+#[test]
 fn a_cohort_encodes_after_a_rollback_and_publishes_absorbed_roots() {
+    // The fixture's terms, the binary, and the resource fill the young heap, so
+    // the list spills.
     let mut fixture = Fixture::new(8);
     let (bytes, resource) = parts();
     fixture.assert_rolls_back(
@@ -186,20 +210,34 @@ fn a_cohort_encodes_after_a_rollback_and_publishes_absorbed_roots() {
     );
     let before = fixture.snapshot();
     let mut out = UNTOUCHED;
-    assert_eq!(fixture.encode(&(bytes, resource, 3_i64), &mut out), Ok(3));
-    assert_eq!(out[3..], UNTOUCHED[3..]);
-    assert_eq!(out[2].as_small(), Some(3));
+    let list = vec![bytes.clone(), Bytes::from(vec![4; 10])];
+    let cohort = (bytes, resource, list.clone(), 3_i64);
+    assert_eq!(fixture.encode(&cohort, &mut out), Ok(4));
+    assert_eq!(out[4..], UNTOUCHED[4..]);
+    assert_eq!(out[3].as_small(), Some(3));
     let after = fixture.snapshot();
-    assert_eq!(after.binaries, before.binaries + 1);
+    assert!(
+        after.young_len > before.young_len,
+        "only absorbing a spill grows the young heap"
+    );
+    assert!(out[..4].iter().all(|root| root.as_overflow_ref().is_none()));
+    assert_eq!(after.binaries, before.binaries + 2);
     assert_eq!(after.custody, before.custody + 1);
     assert!(
         after.needs_gc,
-        "the new binary crossed the collection limit"
+        "the new binaries crossed the collection limit"
     );
-    fixture
-        .owner
+    let Fixture { atoms, owner, .. } = &fixture;
+    owner
         .with_turn_read(out[0], |read, binary| {
             assert_eq!(read_binary(read, binary).unwrap().as_slice(), [5; 200]);
+        })
+        .unwrap();
+    owner
+        .with_turn_read(out[2], |read, root| {
+            let scratch = TurnByteScratch::new();
+            let decoder = TurnDecoder::new(read, atoms, &scratch);
+            assert_eq!(Vec::<Bytes>::decode_beam(&decoder, root), Ok(list));
         })
         .unwrap();
 }

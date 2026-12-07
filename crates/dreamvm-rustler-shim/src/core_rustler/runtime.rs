@@ -877,7 +877,7 @@ impl CoreResourceDomain {
     }
 
     /// Notify this domain that `pid_raw` has exited, queueing `Resource::down` callbacks
-    /// for all still-live resources monitoring `pid_raw`.
+    /// for all still-live resources monitoring `pid_raw`. A closed domain queues none.
     pub fn notify_process_exit(&self, pid_raw: RawWord) {
         self.live_pids
             .write()
@@ -901,11 +901,7 @@ impl CoreResourceDomain {
             raw: pid_raw,
             domain_id: self.domain_id,
         };
-        let mut queue = self
-            .pending_callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut pushed = 0usize;
+        let mut downs = Vec::new();
         for entry in fired {
             let _ = self.table.remove_monitor(
                 entry.monitor.handle.slot_idx,
@@ -919,7 +915,7 @@ impl CoreResourceDomain {
                 continue;
             }
             if let Some(holder) = entry.weak_holder.upgrade() {
-                queue.push_back(PendingCoreResourceCallback::Down {
+                downs.push(PendingCoreResourceCallback::Down {
                     holder,
                     weak_payload: entry.weak_payload,
                     stored_layout: entry.stored_layout,
@@ -927,13 +923,32 @@ impl CoreResourceDomain {
                     pid: dead_pid.clone(),
                     monitor: entry.monitor,
                 });
-                pushed += 1;
             }
         }
-        if pushed > 0 {
-            self.pending_callback_count
-                .fetch_add(pushed, AtomicOrd::Release);
+        #[cfg(test)]
+        runtime_hook_tests::run_before_down_admission();
+        self.enqueue_downs(downs);
+    }
+
+    /// Queue `downs`, or drop them once the domain closed.
+    fn enqueue_downs(&self, downs: Vec<PendingCoreResourceCallback>) {
+        if downs.is_empty() {
+            return;
         }
+        let mut queue = self
+            .pending_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(AtomicOrd::Acquire) {
+            // A rejected callback may hold the last reference to its resource,
+            // whose destructor takes this lock again.
+            drop(queue);
+            drop(downs);
+            return;
+        }
+        self.pending_callback_count
+            .fetch_add(downs.len(), AtomicOrd::Release);
+        queue.extend(downs);
     }
 
     pub(crate) fn alloc_resource_arc<T: Resource>(self: &Arc<Self>, data: T) -> ResourceArc<T> {
@@ -1182,7 +1197,8 @@ impl CoreResourceDomain {
 
     /// Mark this domain closed and drain all pending cold-table finalizers and queued
     /// callbacks. Any resource whose final drop happens afterwards runs its destructor
-    /// synchronously on a standalone detached `Env`.
+    /// synchronously on a standalone detached `Env`, and a process exit reported
+    /// afterwards runs no `Resource::down`.
     ///
     /// Messages still in the default outbox are discarded, and later sends to it fail,
     /// including those from queued callbacks this drain runs.
@@ -2533,15 +2549,29 @@ pub fn core_rustler_add_i64_probe<'call>(
 
 #[cfg(test)]
 mod runtime_hook_tests {
-    use super::{CoreResourceDomain, Env, LocalPid, Resource, ResourceArc};
+    use super::{CoreResourceDomain, Env, LocalPid, Monitor, Resource, ResourceArc};
     use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
     use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
     use dreamvm_core_heap::region::RegionOwner;
     use dreamvm_core_word::{AtomTable, RawWord};
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex, Weak};
 
     const TARGET: RawWord = RawWord::pid(10, 1);
+
+    thread_local! {
+        static BEFORE_DOWN_ADMISSION: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// `notify_process_exit` calls this after it detached the monitors and
+    /// before it queues their callbacks.
+    pub(super) fn run_before_down_admission() {
+        if let Some(step) = BEFORE_DOWN_ADMISSION.take() {
+            step();
+        }
+    }
 
     fn slab() -> DetachedTermSlab {
         RegionOwner::with_capacity(8, 8)
@@ -2759,5 +2789,63 @@ mod runtime_hook_tests {
             domain.drain_callbacks_up_to(1);
         });
         assert_eq!(log, [Some(false), None]);
+    }
+
+    /// Logs each callback it gets.
+    struct Monitoring(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Resource for Monitoring {
+        const IMPLEMENTS_DESTRUCTOR: bool = true;
+        const IMPLEMENTS_DOWN: bool = true;
+
+        fn destructor(self, _env: Env<'_>) {
+            self.0.lock().unwrap().push("destructor");
+        }
+
+        fn down<'a>(&'a self, _env: Env<'a>, _pid: LocalPid, _monitor: Monitor) {
+            self.0.lock().unwrap().push("down");
+        }
+    }
+
+    /// Reports the exit of a monitored process and, after the domain detached
+    /// the monitor, drops the last handle and runs `step`. Returns the log.
+    fn exit_with(step: fn(&CoreResourceDomain)) -> Vec<&'static str> {
+        bounded(move || {
+            let domain = CoreResourceDomain::with_bootstrap_atoms();
+            domain.register_resource_type::<Monitoring>();
+            let target = domain.register_live_pid(TARGET);
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let resource = domain.alloc_resource_arc(Monitoring(Arc::clone(&log)));
+            domain
+                .monitor_process::<Monitoring>(&resource.cold, &target)
+                .expect("the target is alive");
+            BEFORE_DOWN_ADMISSION.set(Some(Box::new({
+                let domain = Arc::clone(&domain);
+                move || {
+                    drop(resource);
+                    step(&domain);
+                }
+            })));
+            domain.notify_process_exit(TARGET);
+            // Nothing is left for a drain after the close.
+            if domain.closed.load(Ordering::SeqCst) {
+                assert!(!domain.has_pending_callbacks());
+            }
+            domain.drain_callbacks();
+            log.lock().unwrap().clone()
+        })
+    }
+
+    #[test]
+    fn an_exit_reported_before_close_runs_down_then_the_destructor() {
+        assert_eq!(exit_with(|_| ()), ["down", "destructor"]);
+    }
+
+    #[test]
+    fn a_close_during_an_exit_report_drops_the_down_and_its_holder() {
+        assert_eq!(
+            exit_with(CoreResourceDomain::close_and_drain),
+            ["destructor"]
+        );
     }
 }

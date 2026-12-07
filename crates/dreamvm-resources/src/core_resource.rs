@@ -445,53 +445,115 @@ trait ErasedCoreOwnerDownHook: Send + Sync {
     fn fire_owner_down(&self, owner: ErlyPid, reason: Option<&str>);
 }
 
+/// The registered hooks of each process that has any.
 #[derive(Default)]
-struct OwnerProcessBucket {
+struct OwnerBuckets {
+    /// Hook ids are unique across the registry. A resource can outlive its
+    /// owner and still hold that registration when the pid is reused, and its
+    /// id then names no hook of the new process.
     next_hook_id: u64,
-    hooks: HashMap<u64, Arc<dyn ErasedCoreOwnerDownHook>>,
+    by_owner: HashMap<RawWord, HashMap<u64, Arc<dyn ErasedCoreOwnerDownHook>>>,
 }
 
 struct CoreOwnerLease {
     alive: AtomicBool,
 }
 
-/// Distinct generations a process-table slot hands out (`1..=16383`) before it
-/// starts over.
-const PID_GENERATIONS: u16 = 0x3FFF;
+impl CoreOwnerLease {
+    fn new(alive: bool) -> Arc<Self> {
+        Arc::new(Self {
+            alive: AtomicBool::new(alive),
+        })
+    }
+
+    fn revoke(&self) {
+        self.alive.store(false, Ordering::Release);
+    }
+}
+
+/// The last few generations swept from one process-table slot, newest first.
+///
+/// Only an exact match counts as exited. Generations wrap, and a slot can pass
+/// through many of them without a sweep, so their order says nothing about
+/// which came first. Keeping more than one lets a repeated sweep of an earlier
+/// process arrive late without displacing the record of a newer one.
+#[derive(Default)]
+struct SweptGenerations([Option<u16>; 4]);
+
+impl SweptGenerations {
+    fn contains(&self, generation: u16) -> bool {
+        self.0.contains(&Some(generation))
+    }
+
+    fn record(&mut self, generation: u16) {
+        if !self.contains(generation) {
+            self.0.rotate_right(1);
+            self.0[0] = Some(generation);
+        }
+    }
+
+    fn forget(&mut self, generation: u16) {
+        for slot in &mut self.0 {
+            if *slot == Some(generation) {
+                *slot = None;
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct OwnerLeases {
     live: HashMap<RawWord, Arc<CoreOwnerLease>>,
-    /// The newest swept generation of each process-table slot, keyed by
-    /// scheduler home and slot. Slots are reused, so this is bounded by the
-    /// VM's peak process count, not by how many processes have exited.
-    exited: HashMap<(u16, u32), u16>,
+    /// Recent exits of each process-table slot, keyed by scheduler home and
+    /// slot. Slots are reused, so this is bounded by the VM's peak process
+    /// count, not by how many processes have exited.
+    exited: HashMap<(u16, u32), SweptGenerations>,
 }
 
 impl OwnerLeases {
-    /// Whether `pid` was swept: its slot's newest swept generation is `pid`'s
-    /// own or a later one. Generations wrap, so the nearer half of the cycle
-    /// behind the newest one counts as earlier.
     fn has_exited(&self, pid: CorePid) -> bool {
         let parts = pid.parts();
         self.exited
             .get(&(parts.sched_home(), parts.local_id()))
-            .is_some_and(|newest| {
-                let behind = (newest + PID_GENERATIONS - parts.generation()) % PID_GENERATIONS;
-                behind < PID_GENERATIONS / 2
-            })
+            .is_some_and(|swept| swept.contains(parts.generation()))
     }
 
-    fn sweep(&mut self, pid: CorePid) -> Option<Arc<CoreOwnerLease>> {
-        // A late sweep of an earlier process must not forget a newer one.
-        if !self.has_exited(pid) {
-            let parts = pid.parts();
-            self.exited
-                .insert((parts.sched_home(), parts.local_id()), parts.generation());
+    /// Records the exit of `pid` and revokes its lease. Revoking before the
+    /// caller releases the lock means a sweep that finds no lease can rely on
+    /// the old capabilities being dead.
+    fn sweep(&mut self, pid: CorePid) {
+        let parts = pid.parts();
+        self.exited
+            .entry((parts.sched_home(), parts.local_id()))
+            .or_default()
+            .record(parts.generation());
+        if let Some(lease) = self.live.remove(&pid.raw()) {
+            lease.revoke();
         }
-        self.live.remove(&pid.raw())
+    }
+
+    fn mark_born(&mut self, pid: CorePid) {
+        let parts = pid.parts();
+        if let Some(swept) = self.exited.get_mut(&(parts.sched_home(), parts.local_id())) {
+            swept.forget(parts.generation());
+        }
+    }
+
+    /// Revokes `lease` and stops tracking it, unless `pid` has another lease by now.
+    fn discard(&mut self, pid: CorePid, lease: &Arc<CoreOwnerLease>) {
+        lease.revoke();
+        if self
+            .live
+            .get(&pid.raw())
+            .is_some_and(|current| Arc::ptr_eq(current, lease))
+        {
+            self.live.remove(&pid.raw());
+        }
     }
 }
+
+/// Reports whether a local pid names a process that is alive right now.
+pub type PidLivenessHook = Arc<dyn Fn(RawWord) -> bool + Send + Sync>;
 
 /// Per-VM registry of process-owned resources for deterministic exit-sweep cleanup.
 ///
@@ -503,8 +565,9 @@ pub struct CoreResourceOwnerRegistry {
     stopped: AtomicBool,
     has_custom_node: AtomicBool,
     node_identity: RwLock<(erly_symbols::Atom, u32)>,
-    buckets: Mutex<HashMap<RawWord, OwnerProcessBucket>>,
+    buckets: Mutex<OwnerBuckets>,
     leases: Mutex<OwnerLeases>,
+    pid_liveness: RwLock<Option<PidLivenessHook>>,
 }
 
 impl Default for CoreResourceOwnerRegistry {
@@ -522,8 +585,9 @@ impl CoreResourceOwnerRegistry {
             stopped: AtomicBool::new(false),
             has_custom_node: AtomicBool::new(false),
             node_identity: RwLock::new((erly_symbols::Atom::from_static("nonode@nohost"), 0)),
-            buckets: Mutex::new(HashMap::new()),
+            buckets: Mutex::new(OwnerBuckets::default()),
             leases: Mutex::new(OwnerLeases::default()),
+            pid_liveness: RwLock::new(None),
         }
     }
 
@@ -575,12 +639,45 @@ impl CoreResourceOwnerRegistry {
         self.domain
     }
 
+    /// Install the VM's authoritative process-liveness check for
+    /// [`Self::owner_for`], or remove it with `None`.
+    ///
+    /// The hook must report a process alive from before its first
+    /// [`Self::owner_for`] call until it exits. It runs with no registry lock
+    /// held, may be called from several threads at once, and must not panic.
+    pub fn set_pid_liveness_hook(&self, hook: Option<PidLivenessHook>) {
+        let previous = {
+            let mut slot = self
+                .pid_liveness
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *slot, hook)
+        };
+        drop(previous);
+    }
+
+    /// Declare that a new process starts under `pid`, forgetting an earlier
+    /// exit of the same pid.
+    ///
+    /// Pids repeat once a process-table slot has used all its generations. The
+    /// registry notices that by itself as long as several other processes of
+    /// the slot were swept in between; a VM that can release slots without a
+    /// sweep calls this when it reserves the pid, before [`Self::owner_for`].
+    pub fn mark_owner_born(&self, pid: CorePid) {
+        lock_unpoisoned(&self.leases).mark_born(pid);
+    }
+
     /// Mint an owner capability for `pid` bound to `self`.
     ///
-    /// Once the VM has stopped, or after [`Self::fire_owner_down`] swept `pid`,
-    /// the capability is already revoked: registering a resource with it
-    /// returns [`ResourceOwnerError::VmStopped`] or
+    /// The capability is already revoked once the VM has stopped, after
+    /// [`Self::fire_owner_down`] swept `pid`, or when the hook from
+    /// [`Self::set_pid_liveness_hook`] reports `pid` dead: registering a
+    /// resource with it returns [`ResourceOwnerError::VmStopped`] or
     /// [`ResourceOwnerError::OwnerExited`].
+    ///
+    /// Without a liveness hook the registry remembers only the last few exits
+    /// of each process-table slot, so the pid of a process that exited longer
+    /// ago counts as live.
     #[must_use]
     pub fn owner_for(self: &Arc<Self>, pid: CorePid) -> CoreResourceOwner {
         let lease = {
@@ -588,17 +685,21 @@ impl CoreResourceOwnerRegistry {
             // `stop_vm` sets `stopped` before it revokes the leases under this
             // lock, so a live lease minted here is always revoked by it.
             if self.stopped.load(Ordering::Acquire) || leases.has_exited(pid) {
-                Arc::new(CoreOwnerLease {
-                    alive: AtomicBool::new(false),
-                })
+                CoreOwnerLease::new(false)
             } else {
-                Arc::clone(leases.live.entry(pid.raw()).or_insert_with(|| {
-                    Arc::new(CoreOwnerLease {
-                        alive: AtomicBool::new(true),
-                    })
-                }))
+                Arc::clone(
+                    leases
+                        .live
+                        .entry(pid.raw())
+                        .or_insert_with(|| CoreOwnerLease::new(true)),
+                )
             }
         };
+        // Probing after the lease is tracked leaves no gap: a process that is
+        // still alive now will find the lease when its exit is swept.
+        if lease.alive.load(Ordering::Acquire) && !self.pid_is_alive(pid) {
+            lock_unpoisoned(&self.leases).discard(pid, &lease);
+        }
         CoreResourceOwner {
             pid,
             domain: self.domain,
@@ -607,25 +708,27 @@ impl CoreResourceOwnerRegistry {
         }
     }
 
+    /// The liveness hook's answer for `pid`; `true` without a hook.
+    fn pid_is_alive(&self, pid: CorePid) -> bool {
+        let hook = self
+            .pid_liveness
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        hook.is_none_or(|is_alive| is_alive(pid.raw()))
+    }
+
     /// Mark the VM stopped so subsequent owner registrations return
     /// [`ResourceOwnerError::VmStopped`].
     pub fn stop_vm(&self) {
         self.stopped.store(true, Ordering::Release);
-        let _drained_buckets = std::mem::take(
-            &mut *self
-                .buckets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let leases = std::mem::take(
-            &mut *self
-                .leases
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let drained_buckets = std::mem::take(&mut lock_unpoisoned(&self.buckets).by_owner);
+        drop(drained_buckets);
+        let mut leases = lock_unpoisoned(&self.leases);
         for lease in leases.live.values() {
-            lease.alive.store(false, Ordering::Release);
+            lease.revoke();
         }
+        *leases = OwnerLeases::default();
     }
 
     /// Fire all live [`CoreOnOwnerDown`] hooks registered under `owner` and
@@ -646,25 +749,13 @@ impl CoreResourceOwnerRegistry {
     /// into [`OwnerDownCtx`], and revoke `owner`. Returns the number of live
     /// hook dispatches attempted, as [`Self::fire_owner_down`] documents.
     pub fn fire_owner_down_with_reason(&self, owner: CorePid, reason: Option<&str>) -> usize {
-        let lease = lock_unpoisoned(&self.leases).sweep(owner);
-        if let Some(lease) = lease {
-            lease.alive.store(false, Ordering::Release);
-        }
-        let bucket = {
-            let mut buckets = self
-                .buckets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buckets.remove(&owner.raw())
-        };
+        lock_unpoisoned(&self.leases).sweep(owner);
+        let bucket = lock_unpoisoned(&self.buckets).by_owner.remove(&owner.raw());
         let Some(bucket) = bucket else {
             return 0;
         };
-        let hooks: Vec<Arc<dyn ErasedCoreOwnerDownHook>> = bucket
-            .hooks
-            .into_values()
-            .filter(|h| h.is_live_open())
-            .collect();
+        let hooks: Vec<Arc<dyn ErasedCoreOwnerDownHook>> =
+            bucket.into_values().filter(|h| h.is_live_open()).collect();
         if hooks.is_empty() {
             return 0;
         }
@@ -686,14 +777,11 @@ impl CoreResourceOwnerRegistry {
     #[must_use]
     pub fn held_resources_for(&self, owner: CorePid) -> Vec<(&'static str, usize)> {
         let hooks: Vec<Arc<dyn ErasedCoreOwnerDownHook>> = {
-            let buckets = self
-                .buckets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(bucket) = buckets.get(&owner.raw()) else {
+            let buckets = lock_unpoisoned(&self.buckets);
+            let Some(bucket) = buckets.by_owner.get(&owner.raw()) else {
                 return Vec::new();
             };
-            bucket.hooks.values().cloned().collect()
+            bucket.values().cloned().collect()
         };
         let mut counts: std::collections::BTreeMap<&'static str, usize> =
             std::collections::BTreeMap::new();
@@ -719,10 +807,7 @@ impl CoreResourceOwnerRegistry {
         if !owner.lease.alive.load(Ordering::Acquire) {
             return Err(ResourceOwnerError::OwnerExited);
         }
-        let mut buckets = self
-            .buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut buckets = lock_unpoisoned(&self.buckets);
         if self.stopped.load(Ordering::Acquire) {
             return Err(ResourceOwnerError::VmStopped);
         }
@@ -733,10 +818,13 @@ impl CoreResourceOwnerRegistry {
         if !owner.lease.alive.load(Ordering::Acquire) {
             return Err(ResourceOwnerError::OwnerExited);
         }
-        let bucket = buckets.entry(owner.pid.raw()).or_default();
-        bucket.next_hook_id += 1;
-        let hook_id = bucket.next_hook_id;
-        bucket.hooks.insert(hook_id, hook);
+        buckets.next_hook_id += 1;
+        let hook_id = buckets.next_hook_id;
+        buckets
+            .by_owner
+            .entry(owner.pid.raw())
+            .or_default()
+            .insert(hook_id, hook);
         Ok(CoreOwnerRegistration {
             registry: Arc::downgrade(self),
             owner_raw: owner.pid.raw(),
@@ -745,15 +833,11 @@ impl CoreResourceOwnerRegistry {
     }
 
     fn unregister_hook(&self, owner_raw: RawWord, hook_id: u64) {
-        let _removed = {
-            let mut buckets = self
-                .buckets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buckets
-                .get_mut(&owner_raw)
-                .and_then(|bucket| bucket.hooks.remove(&hook_id))
-        };
+        let removed = lock_unpoisoned(&self.buckets)
+            .by_owner
+            .get_mut(&owner_raw)
+            .and_then(|bucket| bucket.remove(&hook_id));
+        drop(removed);
     }
 }
 
@@ -1098,6 +1182,8 @@ impl<T: ResourceState> CoreResourceInner<T> {
                     return Err(error);
                 }
             };
+            #[cfg(test)]
+            tests::run_before_commit();
             if lock_unpoisoned(&self.claim_gate).commit_rebind(seq) {
                 (None, registration.replace(next))
             } else {
@@ -1209,7 +1295,8 @@ impl<T: ResourceState> Drop for CoreResourceInner<T> {
     }
 }
 
-/// Hook of an ambient registration; runs `#[resource(on_owner_down = ...)]`.
+/// Hook of an ambient registration; runs `#[resource(on_owner_down = ...)]` if
+/// the type has one.
 struct AutoNifOwnerHook<T: NifResource> {
     target: WeakCoreResourceBacking<T>,
     seq: u64,
@@ -1225,15 +1312,17 @@ impl<T: NifResource> ErasedCoreOwnerDownHook for AutoNifOwnerHook<T> {
     }
 
     fn fire_owner_down(&self, owner: ErlyPid, reason: Option<&str>) {
-        if !T::HAS_OWNER_DOWN {
-            return;
-        }
         // The strong backing outlives the hook call, so a last-handle drop on
         // another thread cannot free `T` under it.
-        if let Some(pinned) = self.target.upgrade() {
-            pinned
-                .inner_ref()
-                .run_owner_down(self.seq, owner, reason, T::invoke_auto_owner_down);
+        let Some(pinned) = self.target.upgrade() else {
+            return;
+        };
+        let inner = pinned.inner_ref();
+        if T::HAS_OWNER_DOWN {
+            inner.run_owner_down(self.seq, owner, reason, T::invoke_auto_owner_down);
+        } else {
+            // No callback to run, but the exit still ends a pending rebind.
+            inner.try_claim_owner_down(self.seq);
         }
     }
 }
@@ -1813,7 +1902,9 @@ impl<T: CoreOnOwnerDown> CoreResource<T> {
     /// Tracking an already-closed resource is a no-op. On an error the previous
     /// owner stays bound. If the previous or the new owner exits while the
     /// re-bind is in progress, the hook runs once for that exit and the
-    /// resource ends up with no owner.
+    /// resource ends up with no owner. A previous owner that [`Self::new`]
+    /// bound for a type without `#[resource(on_owner_down = ...)]` has no hook
+    /// to run, but its exit ends the re-bind all the same.
     ///
     /// # Errors
     ///
@@ -2266,6 +2357,18 @@ pub fn core_resource_lookup_probe(
 mod tests {
     use super::*;
 
+    thread_local! {
+        static BEFORE_COMMIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// `bind_owner` calls this once the registry can see the new hook and
+    /// before the rebind commits.
+    pub(super) fn run_before_commit() {
+        if let Some(step) = BEFORE_COMMIT.take() {
+            step();
+        }
+    }
+
     struct Probe;
 
     static PROBE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -2284,7 +2387,7 @@ mod tests {
 
     fn tracked(registry: &CoreResourceOwnerRegistry) -> (usize, usize) {
         let leases = registry.leases.lock().unwrap().live.len();
-        let buckets = registry.buckets.lock().unwrap().len();
+        let buckets = registry.buckets.lock().unwrap().by_owner.len();
         (leases, buckets)
     }
 
@@ -2573,42 +2676,54 @@ mod tests {
             })
         }
 
-        /// Runs the steps of `bind_owner` by hand, calling `between` after the
-        /// registry can see the new hook and before the rebind commits.
-        fn rebind_with(
+        /// Binds `resource` to `owner` and sweeps `exiting`, each on its own
+        /// thread, after the registry sees the new hook and before the rebind
+        /// commits. The rebind must lose to them.
+        ///
+        /// The sweeps finish while `bind_owner` holds `owner_registration`, so
+        /// this also shows that they do not need that lock.
+        fn rebind_losing_to_exits<const N: usize>(
             resource: &CoreResource<Tracked>,
             registry: &Arc<CoreResourceOwnerRegistry>,
             owner: CorePid,
-            between: impl FnOnce(),
-        ) -> bool {
+            exiting: [CorePid; N],
+        ) {
+            let ran = Arc::new(AtomicBool::new(false));
+            BEFORE_COMMIT.set(Some(Box::new({
+                let (registry, ran) = (Arc::clone(registry), Arc::clone(&ran));
+                move || {
+                    let (done, finished) = std::sync::mpsc::channel();
+                    let start = Arc::new(Barrier::new(N));
+                    for pid in exiting {
+                        let (registry, start) = (Arc::clone(&registry), Arc::clone(&start));
+                        let done = done.clone();
+                        std::thread::spawn(move || {
+                            start.wait();
+                            registry.fire_owner_down(pid);
+                            let _ = done.send(());
+                        });
+                    }
+                    for _ in exiting {
+                        finished
+                            .recv_timeout(std::time::Duration::from_secs(10))
+                            .expect("a sweep does not wait for the rebind");
+                    }
+                    ran.store(true, Ordering::SeqCst);
+                }
+            })));
+            resource.track_owner(&registry.owner_for(owner)).unwrap();
+            assert!(ran.load(Ordering::SeqCst));
             let inner = resource.inner.inner_ref();
-            let _registration = lock_unpoisoned(&inner.owner_registration);
-            let seq = lock_unpoisoned(&inner.claim_gate)
-                .begin_rebind()
-                .expect("open resource");
-            let hook = Arc::new(ExplicitOwnerHook {
-                target: resource.inner.downgrade(),
-                seq,
-            });
-            registry
-                .register_hook(&registry.owner_for(owner), hook)
-                .expect("live owner");
-            between();
-            lock_unpoisoned(&inner.claim_gate).commit_rebind(seq)
+            assert!(lock_unpoisoned(&inner.owner_registration).is_none());
+            assert_eq!(registry.fire_owner_down(owner), 0);
         }
 
         #[test]
         fn a_sweep_between_insert_and_commit_fires_the_new_hook_once() {
             let (registry, counts) = (registry(), Counts::default());
             let resource = CoreResource::new(Tracked::new(&counts));
-            // The sweep runs while `owner_registration` is held, so this also
-            // shows that it does not need that lock.
-            let committed = rebind_with(&resource, &registry, pid(1), || {
-                assert_eq!(registry.fire_owner_down(pid(1)), 1);
-            });
-            assert!(!committed, "the sweep already claimed the registration");
-            assert_eq!(counts.get(), (1, 0));
-            assert_eq!(registry.fire_owner_down(pid(1)), 0);
+            rebind_losing_to_exits(&resource, &registry, pid(1), [pid(1)]);
+            assert_eq!(*counts.downs.lock().unwrap(), [1]);
         }
 
         #[test]
@@ -2617,12 +2732,34 @@ mod tests {
             let resource =
                 CoreResource::new_owned(Tracked::new(&counts), &registry.owner_for(pid(1)))
                     .unwrap();
-            let committed = rebind_with(&resource, &registry, pid(2), || {
-                assert_eq!(registry.fire_owner_down(pid(1)), 1);
+            rebind_losing_to_exits(&resource, &registry, pid(2), [pid(1)]);
+            assert_eq!(*counts.downs.lock().unwrap(), [1]);
+        }
+
+        #[test]
+        fn both_owners_exiting_during_a_rebind_have_one_winner() {
+            for _ in 0..50 {
+                let (registry, counts) = (registry(), Counts::default());
+                let resource =
+                    CoreResource::new_owned(Tracked::new(&counts), &registry.owner_for(pid(1)))
+                        .unwrap();
+                rebind_losing_to_exits(&resource, &registry, pid(2), [pid(1), pid(2)]);
+                assert_eq!(counts.get(), (1, 0));
+            }
+        }
+
+        /// `Tracked` has no `#[resource(on_owner_down = ...)]`, so its ambient
+        /// registration only tracks the owner.
+        #[test]
+        fn a_tracking_only_owners_exit_during_a_rebind_ends_it_without_a_callback() {
+            const { assert!(!Tracked::HAS_OWNER_DOWN) };
+            let (registry, counts) = (registry(), Counts::default());
+            let resource = with_core_resource_owner(registry.owner_for(pid(1)), || {
+                CoreResource::new(Tracked::new(&counts))
             });
-            assert!(!committed);
-            assert_eq!(registry.fire_owner_down(pid(2)), 0);
-            assert_eq!(counts.get(), (1, 0));
+            assert_eq!(registry.held_resources_for(pid(1)).len(), 1);
+            rebind_losing_to_exits(&resource, &registry, pid(2), [pid(1)]);
+            assert_eq!(counts.get(), (0, 0));
         }
 
         #[test]
@@ -2768,28 +2905,158 @@ mod tests {
             assert_eq!(tracked(&registry), (0, 0));
         }
 
+        /// Generations run `1..=16383`, then start over at 1.
+        const PID_GENERATIONS: u16 = 0x3FFF;
+
+        fn slot(generation: u16) -> CorePid {
+            CorePid::new(7, generation)
+        }
+
+        fn mints_live(registry: &Arc<CoreResourceOwnerRegistry>, pid: CorePid) -> bool {
+            registry.owner_for(pid).lease.alive.load(Ordering::Acquire)
+        }
+
+        /// A registry whose liveness hook reports only the returned pid alive,
+        /// as a process table does for one slot.
+        fn registry_with_hook() -> (Arc<CoreResourceOwnerRegistry>, Arc<AtomicU64>) {
+            let (registry, current) = (registry(), Arc::new(AtomicU64::new(0)));
+            registry.set_pid_liveness_hook(Some(Arc::new({
+                let current = Arc::clone(&current);
+                move |pid| current.load(Ordering::SeqCst) == pid.0
+            })));
+            (registry, current)
+        }
+
         #[test]
         fn a_reused_process_slot_is_live_again_and_keeps_one_exit_record() {
-            let registry = registry();
-            let alive = |generation| {
-                let owner = registry.owner_for(CorePid::new(7, generation));
-                owner.lease.alive.load(Ordering::Acquire)
-            };
-            // Generations run `1..=16383`, then start over at 1.
-            for generation in (1..=PID_GENERATIONS).chain(1..=3) {
-                assert!(alive(generation), "generation {generation} is new");
-                registry.fire_owner_down(CorePid::new(7, generation));
-                assert!(!alive(generation), "generation {generation} exited");
+            let (hooked, current) = registry_with_hook();
+            for registry in [registry(), hooked] {
+                for generation in (1..=PID_GENERATIONS).chain(1..=3) {
+                    current.store(slot(generation).raw().0, Ordering::SeqCst);
+                    assert!(mints_live(&registry, slot(generation)), "{generation}");
+                    // The sweep runs before the process table frees the slot.
+                    registry.fire_owner_down(slot(generation));
+                    assert!(!mints_live(&registry, slot(generation)), "{generation}");
+                }
+                // A late second sweep of earlier processes revives no later one.
+                registry.fire_owner_down(slot(PID_GENERATIONS));
+                registry.fire_owner_down(slot(1));
+                assert!(!mints_live(&registry, slot(PID_GENERATIONS)));
+                assert!(!mints_live(&registry, slot(3)));
+                current.store(slot(4).raw().0, Ordering::SeqCst);
+                assert!(mints_live(&registry, slot(4)));
+                // Another scheduler's slot with the same index is unrelated.
+                let elsewhere = CorePid::with_sched_home(1, 7, 3);
+                current.store(elsewhere.raw().0, Ordering::SeqCst);
+                assert!(mints_live(&registry, elsewhere));
+                assert_eq!(lock_unpoisoned(&registry.leases).exited.len(), 1);
             }
-            // A late sweep of an earlier process does not revive a later one.
-            registry.fire_owner_down(CorePid::new(7, PID_GENERATIONS));
-            assert!(!alive(PID_GENERATIONS));
-            assert!(!alive(3));
-            assert!(alive(4));
-            // Another scheduler's slot with the same index is unrelated.
-            let elsewhere = registry.owner_for(CorePid::with_sched_home(1, 7, 3));
-            assert!(elsewhere.lease.alive.load(Ordering::Acquire));
-            assert_eq!(lock_unpoisoned(&registry.leases).exited.len(), 1);
+        }
+
+        #[test]
+        fn generations_released_without_a_sweep_do_not_look_exited() {
+            let (hooked, current) = registry_with_hook();
+            for registry in [registry(), hooked] {
+                for (swept, live) in [
+                    (1, 8_194),
+                    (8_194, PID_GENERATIONS),
+                    (PID_GENERATIONS, 8_191),
+                    (8_191, 2),
+                ] {
+                    registry.fire_owner_down(slot(swept));
+                    current.store(slot(live).raw().0, Ordering::SeqCst);
+                    assert!(mints_live(&registry, slot(live)), "{swept} then {live}");
+                    assert!(!mints_live(&registry, slot(swept)));
+                }
+            }
+        }
+
+        #[test]
+        fn the_liveness_hook_refuses_a_pid_whose_exit_is_no_longer_recorded() {
+            let (registry, current) = registry_with_hook();
+            for generation in 1..=8_192 {
+                registry.fire_owner_down(slot(generation));
+            }
+            current.store(slot(8_193).raw().0, Ordering::SeqCst);
+            let stale = registry.owner_for(slot(1));
+            let counts = Counts::default();
+            assert_eq!(
+                CoreResource::new_owned(Tracked::new(&counts), &stale).unwrap_err(),
+                ResourceOwnerError::OwnerExited
+            );
+            assert_eq!(tracked(&registry), (0, 0));
+            assert!(mints_live(&registry, slot(8_193)));
+        }
+
+        #[test]
+        fn the_liveness_hook_may_call_back_into_the_registry() {
+            let registry = registry();
+            let reentrant = Arc::downgrade(&registry);
+            registry.set_pid_liveness_hook(Some(Arc::new(move |pid| {
+                let registry = reentrant.upgrade().expect("the test holds the registry");
+                registry.set_pid_liveness_hook(None);
+                registry.fire_owner_down(CorePid::from_raw(pid).expect("a pid"));
+                true
+            })));
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(mints_live(&registry, pid(1)));
+            });
+            let live = finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the hook runs with no registry lock held");
+            assert!(!live, "the exit during the probe revoked the lease");
+        }
+
+        #[test]
+        fn a_declared_birth_revives_a_pid_that_wrapped_without_other_sweeps() {
+            let (hooked, current) = registry_with_hook();
+            current.store(slot(1).raw().0, Ordering::SeqCst);
+            for registry in [registry(), hooked] {
+                registry.fire_owner_down(slot(1));
+                assert!(!mints_live(&registry, slot(1)));
+                registry.mark_owner_born(slot(1));
+                assert!(mints_live(&registry, slot(1)));
+                registry.fire_owner_down(slot(1));
+                assert!(!mints_live(&registry, slot(1)));
+            }
+        }
+
+        #[test]
+        fn a_sweep_revokes_the_lease_before_it_releases_the_lease_lock() {
+            let registry = registry();
+            let owner = registry.owner_for(pid(1));
+            let mut leases = lock_unpoisoned(&registry.leases);
+            leases.sweep(pid(1));
+            assert!(leases.live.is_empty());
+            assert!(!owner.lease.alive.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn a_resource_outliving_its_owner_leaves_the_reused_pids_hook_alone() {
+            let closes: [fn(CoreResource<Tracked>); 3] = [
+                |old| old.close(),
+                drop,
+                |old| {
+                    let elsewhere = registry();
+                    old.track_owner(&elsewhere.owner_for(pid(9))).unwrap();
+                },
+            ];
+            for close in closes {
+                let (registry, old, new) = (registry(), Counts::default(), Counts::default());
+                let own = |counts: &Counts| {
+                    CoreResource::new_owned(Tracked::new(counts), &registry.owner_for(slot(1)))
+                        .unwrap()
+                };
+                let old_resource = own(&old);
+                for generation in 1..=PID_GENERATIONS {
+                    registry.fire_owner_down(slot(generation));
+                }
+                let _new_resource = own(&new);
+                close(old_resource);
+                assert_eq!(registry.fire_owner_down(slot(1)), 1);
+                assert_eq!((old.get().0, new.get().0), (1, 1));
+            }
         }
 
         #[test]
