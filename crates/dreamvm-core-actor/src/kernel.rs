@@ -6806,6 +6806,12 @@ fn admit_queued_alias_reply(actor: &Actor, alias_ref: u64) -> bool {
 /// timer) on `actor` and returns the detached `{'$gen_call', {Pid, [alias | Ref]}, Req}` envelope
 /// so the caller's turn loop can emit ordered `Monitor` + `Send` turn events (`trace_home_sends`,
 /// `SEQ_CAUSAL`, and distributed routing).
+///
+/// # Errors
+///
+/// [`CallWaitErr::Timeout`](crate::homes::CallWaitErr::Timeout) when `deadline` has passed.
+/// Nothing is registered, the caller must emit no events, and `sink` has received the
+/// timeout, which wakes the activation running this turn.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_call_wait_submission(
     actor: &mut Actor,
@@ -6817,9 +6823,14 @@ pub fn prepare_call_wait_submission(
     mon_ref: u64,
     target_pid: RawWord,
     req_payload: DetachedTerm,
-    timeout_ms: Option<u64>,
+    deadline: crate::homes::CallDeadline,
     sink: crate::homes::CallWaitSink,
-) -> DetachedTerm {
+) -> Result<DetachedTerm, crate::homes::CallWaitErr> {
+    let Some(remaining) = deadline.remaining_or_expired() else {
+        sink.deliver(crate::homes::CallWaitOutcome::Timeout, actor);
+        actor.cold_mut().active_wake_pending = true;
+        return Err(crate::homes::CallWaitErr::Timeout);
+    };
     actor.register_alias(alias_ref);
     actor.register_outbound_monitor(mon_ref, target_pid);
     let call_det = {
@@ -6855,7 +6866,8 @@ pub fn prepare_call_wait_submission(
     let cold = actor.cold_mut();
     let seq = cold.next_call_wait_seq;
     cold.next_call_wait_seq = cold.next_call_wait_seq.wrapping_add(1);
-    let timer_token = timeout_ms.map_or(crate::TimerToken::NONE, |ms| {
+    let timer_token = remaining.map_or(crate::TimerToken::NONE, |remaining| {
+        let ms = crate::duration_to_ms_ceil(remaining).max(1);
         wheel.schedule_tagged(ms, actor.hot.pid.0, crate::TIMER_KIND_CALL_DEADLINE, seq)
     });
     actor
@@ -6871,7 +6883,7 @@ pub fn prepare_call_wait_submission(
             timer_token,
             sink,
         });
-    call_det
+    Ok(call_det)
 }
 
 /// Retires all `CallWaitEntry`s belonging to `activation_id` (used when a native activation

@@ -21,8 +21,8 @@ use std::task::Wake;
 use std::time::Duration;
 
 use dreamvm_core_actor::{
-    AsyncFunOutcome, AsyncHandle, CallWaitErr, CallWaitOutcome, DetachedTerm, ProcessSlab,
-    SlabCustody, ThreadCtx,
+    AsyncFunOutcome, AsyncHandle, CallDeadline, CallWaitErr, CallWaitOutcome, DetachedTerm,
+    ProcessSlab, SlabCustody, ThreadCtx,
 };
 #[cfg(feature = "fiber")]
 use dreamvm_core_actor::{BoundaryOutcome, FiberCoroutine, FiberCtx, FiberStep, SentTo};
@@ -2208,7 +2208,7 @@ extern "C" fn host_thread_call_gen_cb(
                 match raw_ctx.call_gen_server(
                     target_raw,
                     req_det,
-                    has_timeout.then_some(timeout_ms),
+                    leaf_call_deadline(has_timeout.then_some(timeout_ms)),
                 ) {
                     None => thread_err_step(DevStatus::Cancelled),
                     Some(CallWaitOutcome::Reply(reply)) => match host_export_slab(reply, vm_id) {
@@ -2630,6 +2630,11 @@ pub(crate) fn host_dev_reentrant_start<'ctx, 'call, 'vm>(
     }
 }
 
+/// The deadline of a leaf's call, whose ABI carries a timeout in milliseconds.
+fn leaf_call_deadline(timeout_ms: Option<u64>) -> CallDeadline {
+    CallDeadline::from_timeout(timeout_ms.map_or(Duration::MAX, Duration::from_millis))
+}
+
 enum DecodedAsyncStep {
     ApplyBeam {
         mod_name: String,
@@ -2640,7 +2645,7 @@ enum DecodedAsyncStep {
     CallGen {
         dest: DetachedTerm,
         req: DetachedTerm,
-        timeout_ms: Option<u64>,
+        deadline: CallDeadline,
     },
     Sleep {
         delay_ms: u64,
@@ -2700,7 +2705,7 @@ fn decode_async_step(
             DecodedAsyncStep::CallGen {
                 dest,
                 req,
-                timeout_ms,
+                deadline: leaf_call_deadline(timeout_ms),
             }
         }
         Some(DevStepKind::Sleep) => DecodedAsyncStep::Sleep {
@@ -2817,7 +2822,7 @@ fn start_async_host_op(
         DecodedAsyncStep::CallGen {
             dest,
             req,
-            timeout_ms,
+            deadline,
         } => {
             if host.check_send_surface().is_err() {
                 return Err(ActiveOpDone::Resume(HostResumeInput::CallDown {
@@ -2853,7 +2858,7 @@ fn start_async_host_op(
                     )),
                 }));
             }
-            let pending = handle.call_gen_server_timeout(target_raw, req, timeout_ms);
+            let pending = handle.call_gen_server_timeout(target_raw, req, deadline);
             Ok(Box::pin(async move {
                 match pending.await {
                     Ok(reply) => ActiveOpDone::Resume(HostResumeInput::CallReplied(reply)),
@@ -3157,7 +3162,7 @@ impl FiberCoroutine for DevFiberCoro {
                     DecodedAsyncStep::CallGen {
                         dest,
                         req,
-                        timeout_ms,
+                        deadline,
                     } => {
                         if self.host.check_send_surface().is_err() {
                             next_input = HostResumeInput::CallDown {
@@ -3203,7 +3208,7 @@ impl FiberCoroutine for DevFiberCoro {
                         return FiberStep::StartCall {
                             target: target_raw,
                             req_payload: req,
-                            timeout_ms,
+                            deadline,
                         };
                     }
                     DecodedAsyncStep::Sleep { delay_ms } => {

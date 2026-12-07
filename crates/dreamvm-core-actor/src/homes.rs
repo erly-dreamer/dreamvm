@@ -618,6 +618,57 @@ pub struct RetiredRequest {
     pub target_pid: RawWord,
 }
 
+/// The time left until `deadline`, zero once it has passed.
+fn time_until(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+/// When a `$gen_call` stops waiting for its reply.
+///
+/// The deadline is fixed when the call starts, so encoding the request and waiting for
+/// the scheduler to send it count against the caller's timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallDeadline {
+    /// Wait until the server replies or exits.
+    Infinite,
+    At(Instant),
+}
+
+impl CallDeadline {
+    /// The deadline `timeout` from now. [`Duration::MAX`] means no deadline.
+    #[must_use]
+    pub fn from_timeout(timeout: Duration) -> Self {
+        if timeout == Duration::MAX {
+            Self::Infinite
+        } else {
+            Self::At(crate::instant_after(timeout))
+        }
+    }
+
+    /// Whether the deadline has passed at `now`.
+    #[must_use]
+    pub fn is_expired(self, now: Instant) -> bool {
+        match self {
+            Self::Infinite => false,
+            Self::At(deadline) => now >= deadline,
+        }
+    }
+
+    /// The time left now: `None` once the deadline has passed, `Some(None)` when there is
+    /// no deadline.
+    #[must_use]
+    #[allow(clippy::option_option)]
+    pub fn remaining_or_expired(self) -> Option<Option<Duration>> {
+        match self {
+            Self::Infinite => Some(None),
+            Self::At(deadline) => {
+                let remaining = time_until(deadline);
+                (!remaining.is_zero()).then_some(Some(remaining))
+            }
+        }
+    }
+}
+
 /// Error outcome of a shard-managed `$gen_call` (`CallWaitEntry`).
 #[derive(Clone, Debug)]
 pub enum CallWaitErr {
@@ -654,7 +705,14 @@ pub struct CallWaitEntry {
 
 impl CallWaitEntry {
     pub fn deliver(self, outcome: CallWaitOutcome, actor: &mut crate::Actor) {
-        match self.sink {
+        self.sink.deliver(outcome, actor);
+    }
+}
+
+impl CallWaitSink {
+    /// Hands `outcome` to the activation of `actor` that waits for it.
+    pub fn deliver(self, outcome: CallWaitOutcome, actor: &mut crate::Actor) {
+        match self {
             CallWaitSink::Async(cell) => match outcome {
                 CallWaitOutcome::Reply(val) => {
                     let _ = cell.complete_ok(val);
@@ -990,7 +1048,7 @@ pub enum AsyncDriverCommand {
     StartCall {
         target: RawWord,
         req_payload: DetachedTerm,
-        timeout_ms: Option<u64>,
+        deadline: CallDeadline,
         cell: Arc<RequestCancelCell>,
     },
     ApplyBeam {
@@ -1295,15 +1353,16 @@ impl AsyncHandle {
     /// Starts an OTP `$gen_call` (`{'$gen_call', {self(), [alias | AliasRef]}, req}`)
     /// backed by a shard-owned `CallWaitEntry` (`monitor` + one-shot `alias`).
     pub fn call_gen_server(&self, target: RawWord, req_payload: DetachedTerm) -> PendingRequest {
-        self.call_gen_server_timeout(target, req_payload, None)
+        self.call_gen_server_timeout(target, req_payload, CallDeadline::Infinite)
     }
 
-    /// [`Self::call_gen_server`] with an optional shard-managed `LocalTimerWheel` deadline.
+    /// [`Self::call_gen_server`] with a deadline on the shard's `LocalTimerWheel`. A call
+    /// whose deadline passes before the scheduler starts it times out without being sent.
     pub fn call_gen_server_timeout(
         &self,
         target: RawWord,
         req_payload: DetachedTerm,
-        timeout_ms: Option<u64>,
+        deadline: CallDeadline,
     ) -> PendingRequest {
         let (self_pid, external_poke) = {
             let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1332,7 +1391,7 @@ impl AsyncHandle {
             g.commands.push_back(AsyncDriverCommand::StartCall {
                 target,
                 req_payload,
-                timeout_ms,
+                deadline,
                 cell: Arc::clone(&cell),
             });
         });
@@ -2829,7 +2888,7 @@ pub enum FiberStep {
     StartCall {
         target: RawWord,
         req_payload: DetachedTerm,
-        timeout_ms: Option<u64>,
+        deadline: CallDeadline,
     },
     ApplyBeam {
         mod_name: String,
@@ -2850,6 +2909,8 @@ pub struct FiberCtx<'a> {
     pub popped_traces: &'a mut Vec<(RawWord, crate::MessageCausalToken)>,
     pub apply_outcome: Option<BoundaryOutcome>,
     pub call_outcome: Option<CallWaitOutcome>,
+    /// The fiber's monitors whose `DOWN` the process accepted since the last resume.
+    pub accepted_down_refs: Vec<u64>,
     pub outbound: &'a mut Vec<(RawWord, DetachedTerm)>,
     /// Present while the process is traced with `send`: a fiber that delivers
     /// a message itself, rather than through `outbound`, records a copy here.
@@ -2931,6 +2992,9 @@ pub struct FiberHome {
     pub coro: Box<dyn FiberCoroutine>,
     pub pending_resume: Option<BoundaryOutcome>,
     pub call_outcome: Option<CallWaitOutcome>,
+    /// This fiber's monitors whose `DOWN` the process accepted, which the next resume
+    /// takes as [`FiberCtx::accepted_down_refs`].
+    pub accepted_down_refs: Vec<u64>,
     pub outcome_slot: Option<Arc<Mutex<Option<AsyncFunOutcome>>>>,
     /// Dedicated wheel timer token for `FiberStep::WaitSleep`.
     pub sleep_timer: crate::TimerToken,
@@ -2949,6 +3013,7 @@ impl FiberHome {
             coro,
             pending_resume: None,
             call_outcome: None,
+            accepted_down_refs: Vec::new(),
             outcome_slot: None,
             sleep_timer: crate::TimerToken::NONE,
             sleep_seq: 0,
@@ -2967,6 +3032,7 @@ impl FiberHome {
             coro,
             pending_resume: None,
             call_outcome: None,
+            accepted_down_refs: Vec::new(),
             outcome_slot,
             sleep_timer: crate::TimerToken::NONE,
             sleep_seq: 0,
@@ -3040,7 +3106,7 @@ impl ThreadTierPool {
         while *g >= self.max_threads {
             g = match deadline {
                 Some(deadline) => {
-                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let rem = time_until(deadline);
                     if rem.is_zero() {
                         return None;
                     }
@@ -3106,7 +3172,7 @@ pub enum ThreadOutboundEffect {
     StartCall {
         target: RawWord,
         req_payload: DetachedTerm,
-        timeout_ms: Option<u64>,
+        deadline: CallDeadline,
     },
     /// Reads, or with `value` replaces, `key` in the actor's process dictionary without `apply`.
     Pdict {
@@ -3723,7 +3789,7 @@ impl ThreadCtx {
             }
             match deadline {
                 Some(dl) => {
-                    let rem = dl.saturating_duration_since(Instant::now());
+                    let rem = time_until(dl);
                     if rem.is_zero() {
                         return true;
                     }
@@ -3746,12 +3812,13 @@ impl ThreadCtx {
     }
 
     /// Performs a shard-managed OTP `$gen_call` (`CallWaitEntry`) without popping
-    /// unrelated mailbox messages.
+    /// unrelated mailbox messages. A call whose deadline passes before the scheduler
+    /// starts it times out without being sent.
     pub fn call_gen_server(
         &self,
         target: RawWord,
         req_payload: DetachedTerm,
-        timeout_ms: Option<u64>,
+        deadline: CallDeadline,
     ) -> Option<CallWaitOutcome> {
         {
             let mut g = self
@@ -3769,7 +3836,7 @@ impl ThreadCtx {
             .try_push_from_thread(ThreadOutboundEffect::StartCall {
                 target,
                 req_payload,
-                timeout_ms,
+                deadline,
             })
         {
             return None;
@@ -3886,7 +3953,7 @@ impl ThreadCtx {
             }
             g = match deadline {
                 Some(deadline) => {
-                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let rem = time_until(deadline);
                     if rem.is_zero() {
                         g.recv_demand = false;
                         return None;
@@ -4506,5 +4573,80 @@ mod gen_call_from_tests {
         assert_eq!(drained.len(), 1);
         drop(req2);
         assert_eq!(home.retired_sink.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn call_deadlines_are_infinite_pending_or_expired() {
+        let infinite = CallDeadline::from_timeout(Duration::MAX);
+        assert_eq!(infinite, CallDeadline::Infinite);
+        assert_eq!(infinite.remaining_or_expired(), Some(None));
+
+        let CallDeadline::At(at) = CallDeadline::from_timeout(Duration::from_secs(60)) else {
+            panic!("a finite timeout has a deadline");
+        };
+        let pending = CallDeadline::At(at);
+        let remaining = pending.remaining_or_expired().flatten().unwrap();
+        assert!(!remaining.is_zero() && remaining <= Duration::from_secs(60));
+        assert!(!pending.is_expired(at.checked_sub(Duration::from_nanos(1)).unwrap()));
+        assert!(pending.is_expired(at));
+        assert!(!infinite.is_expired(at));
+
+        let expired = CallDeadline::from_timeout(Duration::ZERO);
+        assert_eq!(expired.remaining_or_expired(), None);
+    }
+
+    #[test]
+    fn an_expired_call_times_out_without_registering_or_sending() {
+        let dir = crate::kernel::PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let (_, target, _) = dir.reserve_pid_on(0);
+        let (mut home, handle) = AsyncFutureHome::external(pid, dir);
+        let mut pending = handle.call_gen_server_timeout(
+            target,
+            DetachedTerm::immediate(RawWord::small(1)),
+            CallDeadline::from_timeout(Duration::ZERO),
+        );
+        let Some(AsyncDriverCommand::StartCall {
+            target,
+            req_payload,
+            deadline,
+            cell,
+        }) = home.drain_commands().pop()
+        else {
+            panic!("the call is queued");
+        };
+        let mut actor = crate::Actor::new_with_home(
+            pid,
+            crate::HomeTag::RustAsync,
+            ExecutionHome::RustFuture(Box::new(home)),
+            64,
+            0,
+        );
+        let mut wheel = crate::LocalTimerWheel::new(0);
+        let submitted = crate::prepare_call_wait_submission(
+            &mut actor,
+            &mut wheel,
+            1,
+            2,
+            7,
+            cell.alias_ref,
+            cell.mon_ref,
+            target,
+            req_payload,
+            deadline,
+            CallWaitSink::Async(cell),
+        );
+        assert!(matches!(submitted, Err(CallWaitErr::Timeout)));
+
+        let cold = actor.cold_mut();
+        assert!(cold.active_wake_pending, "the caller runs again");
+        assert!(cold.call_waits.is_empty());
+        assert!(cold.active_aliases.is_empty());
+        assert!(cold.outbound_monitors.is_empty());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut pending).poll(&mut cx),
+            Poll::Ready(Err(CallWaitErr::Timeout))
+        ));
     }
 }

@@ -416,7 +416,8 @@ with `'static`, and they share the same capability surface (`pid()`,
   timeout)` uses an alias-tagged `$gen_call` (`[alias | Ref]` and `{Ref,
   Reply}`) with post-timeout drain, leaving unrelated mailbox messages intact.
   `Duration::MAX` waits without a timer; finite durations round up to
-  milliseconds. Timeouts surface as `CallError::Timeout` (`exit:timeout`),
+  milliseconds. The timeout starts when `call` starts, and a call that expires
+  before the scheduler sends it is never sent. Timeouts surface as `CallError::Timeout` (`exit:timeout`),
   self-calls as `CallError::CallingSelf` (`exit:calling_self`), and target
   exits as `CallError::ServerDown(reason)` (`exit:Reason`).
 - **`resource_owner()` `Pid`-exit lifetime:** `cx.resource_owner()` borrows the

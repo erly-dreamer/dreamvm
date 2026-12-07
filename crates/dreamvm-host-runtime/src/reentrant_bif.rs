@@ -25,11 +25,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use dreamvm_core_actor::{
-    AsyncFunOutcome, AsyncFutureHome, AsyncHandle, CallWaitErr, CallWaitOutcome,
+    AsyncFunOutcome, AsyncFutureHome, AsyncHandle, CallDeadline, CallWaitErr, CallWaitOutcome,
     CaughtBeamException, DetachedTerm, ExecutionHome, HomeTag, NativeEntryPayload, PendingRequest,
     PidSlotDirectory, ReentrantBifReserveErr, ReentrantReservationGuard, SentTo, SignalEnvelope,
     ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadStartGate,
-    ThreadTierPool,
+    ThreadTierPool, duration_to_ms_ceil,
 };
 #[cfg(feature = "fiber")]
 use dreamvm_core_actor::{BoundaryOutcome, FiberCoroutine, FiberCtx, FiberHome, FiberStep};
@@ -78,8 +78,7 @@ use erly_symbols::{Atom, Mfa, Pid};
 use crate::core_host::gen_server::{LocalNode, decode_nif_on_owner_with_arcs, encode_nif_on_owner};
 use crate::core_host::homes::{
     ActiveThreadHomeGuard, ProcessDest, ProcessDestRepr, RemoteDest, SendRoute, ThreadJoinEntry,
-    ThreadJoinKind, detached_term_to_slab, duration_to_ms_ceil, import_pack_to_detached_terms,
-    lookup_atom_existing,
+    ThreadJoinKind, detached_term_to_slab, import_pack_to_detached_terms, lookup_atom_existing,
 };
 #[cfg(feature = "fiber")]
 use crate::core_host::homes::{
@@ -1426,10 +1425,10 @@ impl FiberCoroutine for ReentrantFiberCoro {
                         };
                         next_resume = FiberResume::SendResult(res);
                     }
-                    FiberDesire::CallRelative {
+                    FiberDesire::Call {
                         dest,
                         req,
-                        timeout_ms,
+                        deadline,
                     } => {
                         let pd = ProcessDest::from(dest);
                         if let Err(NodeDestError::ForeignProcessHandle { pid }) =
@@ -1463,7 +1462,7 @@ impl FiberCoroutine for ReentrantFiberCoro {
                         return FiberStep::StartCall {
                             target: target_raw,
                             req_payload,
-                            timeout_ms,
+                            deadline,
                         };
                     }
                     FiberDesire::ApplyBeam {
@@ -3224,14 +3223,11 @@ impl<'inv> BifAsyncCtx<'inv> {
                     if target_raw == handle.self_pid() {
                         Err(BifCallError::from(CallError::CallingSelf))
                     } else {
+                        let deadline = CallDeadline::from_timeout(timeout);
                         match host.encode_detached(&req) {
-                            Ok(payload) => {
-                                let timeout_ms = (timeout != Duration::MAX)
-                                    .then(|| duration_to_ms_ceil(timeout));
-                                Ok(AsyncCallPrep::Host(
-                                    handle.call_gen_server_timeout(target_raw, payload, timeout_ms),
-                                ))
-                            }
+                            Ok(payload) => Ok(AsyncCallPrep::Host(
+                                handle.call_gen_server_timeout(target_raw, payload, deadline),
+                            )),
                             Err(err) => Err(BifCallError::from(CallError::Encode(err))),
                         }
                     }
@@ -4277,7 +4273,6 @@ impl<'inv> BifFiberCtx<'inv> {
             return Err(BifCallError::Cancelled);
         }
         let dst = dest.into();
-        let timeout_ms = (timeout != Duration::MAX).then(|| duration_to_ms_ceil(timeout));
         #[cfg(all(
             unix,
             any(feature = "dev-reload", feature = "dev-reload-leaf"),
@@ -4292,10 +4287,11 @@ impl<'inv> BifFiberCtx<'inv> {
             let res = bridge.park_step(PendingLeafStep::CallGen {
                 dest: dest_det,
                 req: req_det,
-                timeout_ms,
+                timeout_ms: (timeout != Duration::MAX).then(|| duration_to_ms_ceil(timeout)),
             });
             return map_call_resume::<Req::Reply>(res, &bridge.meta, foreign_pid);
         }
+        let deadline = CallDeadline::from_timeout(timeout);
         let (fiber_dest, req_slab) = match &self.backend {
             BifFiberBackend::Host { fiber, host } => {
                 host.check_send_surface()?;
@@ -4319,10 +4315,10 @@ impl<'inv> BifFiberCtx<'inv> {
         };
         match &mut self.backend {
             BifFiberBackend::Host { fiber, host } => {
-                match fiber.park_reentrant(FiberDesire::CallRelative {
+                match fiber.park_reentrant(FiberDesire::Call {
                     dest: fiber_dest,
                     req: Box::new(req_slab),
-                    timeout_ms,
+                    deadline,
                 }) {
                     Some(FiberResume::CallResult(Ok(reply_slab))) => {
                         match host.decode_slab::<Req::Reply>(&reply_slab) {
@@ -5111,7 +5107,6 @@ impl<'inv> BifThreadCtx<'inv> {
             return Err(BifCallError::Cancelled);
         }
         let dst = dest.into();
-        let timeout_ms = (timeout != Duration::MAX).then(|| duration_to_ms_ceil(timeout));
         match &self.backend {
             BifThreadBackend::Host { raw_ctx, host } => {
                 host.check_send_surface()?;
@@ -5123,10 +5118,11 @@ impl<'inv> BifThreadCtx<'inv> {
                 if target_raw == raw_ctx.self_pid() {
                     return Err(BifCallError::from(CallError::CallingSelf));
                 }
+                let deadline = CallDeadline::from_timeout(timeout);
                 let req_det = host
                     .encode_detached(&req)
                     .map_err(|err| BifCallError::from(CallError::Encode(err)))?;
-                match raw_ctx.call_gen_server(target_raw, req_det, timeout_ms) {
+                match raw_ctx.call_gen_server(target_raw, req_det, deadline) {
                     Some(CallWaitOutcome::Reply(reply)) => {
                         host.decode_detached::<Req::Reply>(&reply).map_err(|err| {
                             BifCallError::from(CallError::decode(host.owned_term(&reply), err))
@@ -5147,6 +5143,7 @@ impl<'inv> BifThreadCtx<'inv> {
             BifThreadBackend::DevLeaf(bridge) => {
                 let req_det = dev_leaf_encode_value(&req, &bridge.meta)
                     .map_err(|err| BifCallError::from(CallError::Encode(err)))?;
+                let timeout_ms = (timeout != Duration::MAX).then(|| duration_to_ms_ceil(timeout));
                 bridge.call_raw(&dst, req_det, timeout_ms)
             }
         }

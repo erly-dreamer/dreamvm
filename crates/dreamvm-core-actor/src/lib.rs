@@ -305,16 +305,16 @@ pub use homes::ParkedBeamActivation;
 pub use homes::{
     ApplyBeam, ApplyOutcome, AsyncDriverCommand, AsyncFunOutcome, AsyncFutureHome, AsyncHandle,
     AsyncRecv, BeamApplyRequest, BeamDecode, BeamEncode, BoundaryOutcome, BoxedAsyncFunFactory,
-    CallAction, CallSiteCompletion, CallWaitEntry, CallWaitErr, CallWaitOutcome, CallWaitSink,
-    CastAction, CaughtBeamException, CommittedCallSite, FiberCoroutine, FiberCtx, FiberHome,
-    FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute, MAX_ACTIVATION_DEPTH, MigrationError,
-    NativeCallSiteKind, NativeEntryPayload, ParkedActivation, ParkedNativeActivation,
-    PendingRequest, ProcessEffect, RecvFilter, RequestCancelCell, RetiredRequest,
-    SavedProfileCurrent, SentTo, ServiceCtx, ServiceHome, ServiceHomeObj, ServiceTurnStep, Sleep,
-    SpawnRefusal, StagedNativeEntry, TerminateReport, ThreadBridge, ThreadCtx, ThreadHomeHandle,
-    ThreadOutboundEffect, ThreadPermit, ThreadStartGate, ThreadTierPool, TypedGenServer,
-    alloc_activation_id, alloc_native_sleep_seq, decode_from_owner, is_sys_or_parent_exit_word,
-    rust_panic_exit_reason,
+    CallAction, CallDeadline, CallSiteCompletion, CallWaitEntry, CallWaitErr, CallWaitOutcome,
+    CallWaitSink, CastAction, CaughtBeamException, CommittedCallSite, FiberCoroutine, FiberCtx,
+    FiberHome, FiberStep, FlatMapFieldCache, GenCallFrom, GenReplyRoute, MAX_ACTIVATION_DEPTH,
+    MigrationError, NativeCallSiteKind, NativeEntryPayload, ParkedActivation,
+    ParkedNativeActivation, PendingRequest, ProcessEffect, RecvFilter, RequestCancelCell,
+    RetiredRequest, SavedProfileCurrent, SentTo, ServiceCtx, ServiceHome, ServiceHomeObj,
+    ServiceTurnStep, Sleep, SpawnRefusal, StagedNativeEntry, TerminateReport, ThreadBridge,
+    ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadStartGate,
+    ThreadTierPool, TypedGenServer, alloc_activation_id, alloc_native_sleep_seq, decode_from_owner,
+    is_sys_or_parent_exit_word, rust_panic_exit_reason,
 };
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, BirthWatcher, CopyLiteralsPhase,
@@ -3683,6 +3683,13 @@ pub fn instant_after(timeout: std::time::Duration) -> std::time::Instant {
     now.checked_add(timeout)
         .or_else(|| now.checked_add(FOREVER))
         .expect("the clock represents a century ahead")
+}
+
+/// `duration` in whole milliseconds, rounded up.
+#[inline]
+#[must_use]
+pub fn duration_to_ms_ceil(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
 }
 
 /// Marks each of `monitors` flushed on the process whose cold state is `cold`:

@@ -19,11 +19,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, Actor, ActorStatus, AsyncDriverCommand, BoundaryOutcome, CallWaitSink,
-    CaughtBeamException, ColdSuspendedState, DetachedTerm, ExecutionHome, ExpiredTimer, FiberCtx,
-    FiberHome, FiberStep, HomeTag, LocalTimerWheel, OriginMonitor, PROC_FLAG_TRAP_EXIT,
-    PendingSpawn, PidSlotDirectory, ProcessEffect, ServiceTurnStep, SignalEnvelope,
-    SignalFoldResult, SpawnTarget, TIMER_KIND_ACTOR_RECV, TIMER_KIND_CALL_DEADLINE,
+    ALIAS_REF_FLAG, Actor, ActorStatus, AsyncDriverCommand, BoundaryOutcome, CallDeadline,
+    CallWaitSink, CaughtBeamException, ColdSuspendedState, DetachedTerm, ExecutionHome,
+    ExpiredTimer, FiberCtx, FiberHome, FiberStep, HomeTag, LocalTimerWheel, OriginMonitor,
+    PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory, ProcessEffect, ServiceTurnStep,
+    SignalEnvelope, SignalFoldResult, SpawnTarget, TIMER_KIND_ACTOR_RECV, TIMER_KIND_CALL_DEADLINE,
     TIMER_KIND_NATIVE_SLEEP, ThreadOutboundEffect, TimerToken, TurnKind, TurnOutcome,
     alloc_kernel_ref_id, cancel_all_call_waits, fold_signal_into_actor,
     prepare_call_wait_submission, retire_call_wait_timeout, retire_cancelled_call_wait_in_turn,
@@ -946,7 +946,7 @@ fn drive_home_turn(
         mon_ref: u64,
         target: RawWord,
         req_payload: DetachedTerm,
-        timeout_ms: Option<u64>,
+        deadline: CallDeadline,
         sink: CallWaitSink,
     }
 
@@ -995,7 +995,7 @@ fn drive_home_turn(
                     AsyncDriverCommand::StartCall {
                         target,
                         req_payload,
-                        timeout_ms,
+                        deadline,
                         cell,
                     } => {
                         let alias_ref = cell.alias_ref;
@@ -1006,7 +1006,7 @@ fn drive_home_turn(
                             mon_ref,
                             target,
                             req_payload,
-                            timeout_ms,
+                            deadline,
                             sink: CallWaitSink::Async(cell),
                         });
                     }
@@ -1236,6 +1236,7 @@ fn drive_home_turn(
                 let act_id = fib.activation_id;
                 let apply_outcome = fib.pending_resume.take();
                 let call_outcome = fib.call_outcome.take();
+                let accepted_down_refs = core::mem::take(&mut fib.accepted_down_refs);
                 let mut outbound = Vec::new();
                 let mut popped_traces = Vec::new();
                 let step = {
@@ -1250,6 +1251,7 @@ fn drive_home_turn(
                         popped_traces: &mut popped_traces,
                         apply_outcome,
                         call_outcome,
+                        accepted_down_refs,
                         outbound: &mut outbound,
                         traced_sends: None,
                     };
@@ -1296,7 +1298,7 @@ fn drive_home_turn(
                     FiberStep::StartCall {
                         target,
                         req_payload,
-                        timeout_ms,
+                        deadline,
                     } => {
                         let alias_ref = dir.pack_local_alias_ref(pid, true, false);
                         let mon_ref = alloc_kernel_ref_id();
@@ -1306,7 +1308,7 @@ fn drive_home_turn(
                             mon_ref,
                             target,
                             req_payload,
-                            timeout_ms,
+                            deadline,
                             sink: CallWaitSink::Fiber {
                                 activation_id: act_id,
                             },
@@ -1416,7 +1418,7 @@ fn drive_home_turn(
                     ThreadOutboundEffect::StartCall {
                         target,
                         req_payload,
-                        timeout_ms,
+                        deadline,
                     } => {
                         let alias_ref = dir.pack_local_alias_ref(pid, true, false);
                         let mon_ref = alloc_kernel_ref_id();
@@ -1426,7 +1428,7 @@ fn drive_home_turn(
                             mon_ref,
                             target,
                             req_payload,
-                            timeout_ms,
+                            deadline,
                             sink: CallWaitSink::Thread(Arc::clone(&th.bridge)),
                         });
                     }
@@ -1507,10 +1509,10 @@ fn drive_home_turn(
             mon_ref,
             target,
             req_payload,
-            timeout_ms,
+            deadline,
             sink,
         } = call;
-        let env_det = prepare_call_wait_submission(
+        let Ok(env_det) = prepare_call_wait_submission(
             actor,
             timer_wheel,
             atom_gen_call,
@@ -1520,9 +1522,11 @@ fn drive_home_turn(
             mon_ref,
             target,
             req_payload,
-            timeout_ms,
+            deadline,
             sink,
-        );
+        ) else {
+            continue;
+        };
         events.push(LocalTurnEvent::Effect(ProcessEffect::Monitor {
             target,
             monitor_ref: mon_ref,

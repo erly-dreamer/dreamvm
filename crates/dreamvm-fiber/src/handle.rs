@@ -2,9 +2,10 @@
 //! and typed `#[beam_module]` import host implementations.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use corosensei::Yielder;
+use dreamvm_core_actor::CallDeadline;
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::region::RegionOwner;
@@ -1465,7 +1466,7 @@ impl<'y> Fiber<'y> {
         Resp: for<'a> BeamDecode<'a>,
     {
         self.check_live()?;
-        let deadline = Instant::now().checked_add(timeout);
+        let deadline = CallDeadline::from_timeout(timeout);
         let req_slab = self.encode_slab(&req).map_err(FiberCallError::Encode)?;
         match self.park(FiberDesire::Call {
             dest: dest.into(),

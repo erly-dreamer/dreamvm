@@ -32,11 +32,11 @@ use dreamvm_bif_stdlib::prim_tty_nif::{TtySelect, TtySelectDelivery};
 #[cfg(all(feature = "beam-core", feature = "ports"))]
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx,
-    FiberStep, GenReplyRoute, PendingRequest, PendingSpawn, PidSlotDirectory, ProcessEffect,
-    SentTo, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
+    ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, CallDeadline, DetachedTerm, FiberCoroutine,
+    FiberCtx, FiberStep, GenReplyRoute, PendingRequest, PendingSpawn, PidSlotDirectory,
+    ProcessEffect, SentTo, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
     ThreadOutboundEffect, ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    rust_panic_exit_reason,
+    duration_to_ms_ceil, rust_panic_exit_reason,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam-core")]
@@ -148,14 +148,6 @@ pub(crate) fn local_erl_ref_id(reference: &ErlRef) -> Option<u64> {
 
 pub(crate) fn lookup_atom_existing(atoms: &AtomTable, name: &str) -> Option<u32> {
     atoms.lookup(name)
-}
-
-#[inline]
-pub(crate) fn duration_to_ms_ceil(dur: Duration) -> u64 {
-    let ms = dur.as_millis();
-    let rem_nanos = dur.subsec_nanos() % 1_000_000;
-    let rounded = if rem_nanos > 0 { ms + 1 } else { ms };
-    u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
 /// Origin of a worker thread tracked in `thread_joins`.
@@ -3029,12 +3021,17 @@ impl CoreAsyncCtx {
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         if timeout == Duration::MAX {
-            self.start_call(target.into(), req, None, CallTimeout::Infinite)
+            self.start_call(
+                target.into(),
+                req,
+                CallDeadline::Infinite,
+                CallTimeout::Infinite,
+            )
         } else {
             self.start_call(
                 target.into(),
                 req,
-                Some(duration_to_ms_ceil(timeout)),
+                CallDeadline::from_timeout(timeout),
                 CallTimeout::WheelManaged,
             )
         }
@@ -3052,14 +3049,19 @@ impl CoreAsyncCtx {
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        self.start_call(target, req, None, CallTimeout::Deadline(deadline))
+        self.start_call(
+            target,
+            req,
+            CallDeadline::Infinite,
+            CallTimeout::Deadline(deadline),
+        )
     }
 
     fn start_call<'a, Req, Resp>(
         &'a self,
         dst: ProcessDest,
         req: &Req,
-        wheel_timeout_ms: Option<u64>,
+        wheel_deadline: CallDeadline,
         timeout: CallTimeout,
     ) -> CoreCallFuture<'a, Resp>
     where
@@ -3104,9 +3106,9 @@ impl CoreAsyncCtx {
                 };
             }
         };
-        let pending =
-            self.handle
-                .call_gen_server_timeout(target_raw, req_payload, wheel_timeout_ms);
+        let pending = self
+            .handle
+            .call_gen_server_timeout(target_raw, req_payload, wheel_deadline);
         CoreCallFuture {
             ctx: self,
             state: CallFutureState::InFlight { pending, timeout },
@@ -3484,12 +3486,9 @@ impl CoreThreadCtx<'_> {
         if target_raw == self.raw_ctx.self_pid() {
             return Err(CallError::CallingSelf);
         }
+        let deadline = CallDeadline::from_timeout(timeout);
         let req_det = self.inner.encode_detached(req).map_err(CallError::Encode)?;
-        let timeout_ms = (timeout != Duration::MAX).then(|| duration_to_ms_ceil(timeout));
-        match self
-            .raw_ctx
-            .call_gen_server(target_raw, req_det, timeout_ms)
-        {
+        match self.raw_ctx.call_gen_server(target_raw, req_det, deadline) {
             Some(dreamvm_core_actor::CallWaitOutcome::Reply(reply_det)) => self
                 .inner
                 .decode_detached(&reply_det)
@@ -4892,7 +4891,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         deadline,
                     } => {
                         self.notify_init_ready();
-                        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        if deadline.is_expired(Instant::now()) {
                             next_resume = FiberResume::CallResult(Err(FiberCallError::Timeout));
                             continue;
                         }
@@ -4925,56 +4924,11 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 continue;
                             }
                         };
-                        let timeout_ms = deadline.map(|dl| {
-                            duration_to_ms_ceil(dl.saturating_duration_since(Instant::now()))
-                        });
                         self.wait_state = StackfulWaitState::WaitingCallOutcome;
                         return FiberStep::StartCall {
                             target: target_raw,
                             req_payload,
-                            timeout_ms,
-                        };
-                    }
-                    FiberDesire::CallRelative {
-                        dest,
-                        req,
-                        timeout_ms,
-                    } => {
-                        self.notify_init_ready();
-                        let target_raw = match self.resolve_fiber_dest(&dest) {
-                            Ok(Some(raw)) => raw,
-                            Ok(None) => {
-                                next_resume =
-                                    FiberResume::CallResult(Err(FiberCallError::ServerDown(
-                                        OwnedTerm::from_atom(Atom::known("noproc")),
-                                    )));
-                                continue;
-                            }
-                            Err(pid) => {
-                                next_resume = FiberResume::CallResult(Err(
-                                    FiberCallError::ForeignProcessHandle { pid },
-                                ));
-                                continue;
-                            }
-                        };
-                        if target_raw == raw_ctx.self_pid {
-                            next_resume = FiberResume::CallResult(Err(FiberCallError::CallingSelf));
-                            continue;
-                        }
-                        let req_payload = match slab_to_detached_term(&req) {
-                            Ok(payload) => payload,
-                            Err(err) => {
-                                next_resume = FiberResume::CallResult(Err(FiberCallError::Encode(
-                                    err.into(),
-                                )));
-                                continue;
-                            }
-                        };
-                        self.wait_state = StackfulWaitState::WaitingCallOutcome;
-                        return FiberStep::StartCall {
-                            target: target_raw,
-                            req_payload,
-                            timeout_ms,
+                            deadline,
                         };
                     }
                     FiberDesire::PdictExact { key, value } => {
@@ -10955,6 +10909,7 @@ mod custody_unit_tests {
             popped_traces: &mut popped_traces,
             apply_outcome: None,
             call_outcome: None,
+            accepted_down_refs: Vec::new(),
             outbound: &mut outbound,
             traced_sends: None,
         };

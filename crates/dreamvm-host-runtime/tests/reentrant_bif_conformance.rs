@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_core_actor::{
-    ActorColdExec, ActorHot, AsyncFunOutcome, DetachedTerm, MAX_ACTIVATION_DEPTH, SignalEnvelope,
-    TIMER_KIND_CALL_DEADLINE, TurnOutcome, gate_bits,
+    ActorColdExec, ActorHot, AsyncFunOutcome, CallDeadline, DetachedTerm, MAX_ACTIVATION_DEPTH,
+    SignalEnvelope, TIMER_KIND_CALL_DEADLINE, TurnOutcome, gate_bits,
 };
 use dreamvm_core_bif::{
     BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration, CoreBifRegistry, PreparedReentrantBox,
@@ -3882,7 +3882,7 @@ async fn test_08_gen_call_parity_deadline_ties_and_spurious_wakes() {
             let mut req = Box::pin(handle.call_gen_server_timeout(
                 silent_srv,
                 DetachedTerm::immediate(RawWord::small(1)),
-                Some(40),
+                CallDeadline::from_timeout(Duration::from_millis(40)),
             ));
             // Poll once to arm the `CallWait` + `TIMER_KIND_CALL_DEADLINE` at t=40ms.
             core::future::poll_fn(|cx| {
@@ -3966,7 +3966,7 @@ async fn test_08_gen_call_parity_deadline_ties_and_spurious_wakes() {
                 .call_gen_server_timeout(
                     silent_srv,
                     DetachedTerm::immediate(RawWord::small(2)),
-                    Some(20),
+                    CallDeadline::from_timeout(Duration::from_millis(20)),
                 )
                 .await
             {

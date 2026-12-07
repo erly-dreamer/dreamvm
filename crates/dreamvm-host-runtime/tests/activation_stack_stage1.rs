@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
-    AsyncFunOutcome, AsyncFutureHome, DetachedTerm, SignalEnvelope, TIMER_KIND_CALL_DEADLINE,
+    AsyncFunOutcome, AsyncFutureHome, CallDeadline, DetachedTerm, SignalEnvelope,
+    TIMER_KIND_CALL_DEADLINE,
 };
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
@@ -1517,7 +1518,7 @@ run_fun_then_wait(F) ->
             .call_gen_server_timeout(
                 dummy_srv,
                 DetachedTerm::immediate(RawWord::small(1)),
-                Some(20),
+                CallDeadline::from_timeout(Duration::from_millis(20)),
             )
             .await;
         match res {

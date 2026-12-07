@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
+use dreamvm_core_actor::CallDeadline;
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_nif::imports::ImportArgPack;
 
@@ -57,18 +58,8 @@ pub enum FiberDesire {
         dest: FiberDest,
         /// Detached encoded request payload.
         req: Box<DetachedTermSlab>,
-        /// Monotonic deadline covering encoding, resolution, send, and reply wait (`None` = infinity).
-        deadline: Option<Instant>,
-    },
-    /// Synchronous-style cooperative OTP `$gen_call` request with a relative timer-wheel timeout
-    /// (`None` = infinity), compatible with virtual-clock sandboxes.
-    CallRelative {
-        /// Target server process or local registered name.
-        dest: FiberDest,
-        /// Detached encoded request payload.
-        req: Box<DetachedTermSlab>,
-        /// Relative timeout in milliseconds on the shard's timer wheel (`None` = infinity).
-        timeout_ms: Option<u64>,
+        /// Deadline covering encoding, resolution, send, and reply wait.
+        deadline: CallDeadline,
     },
     /// Reads, or with `value` replaces, any compound key in this fiber's process dictionary
     /// using BEAM exact equality (`=:=`).
@@ -159,13 +150,6 @@ impl std::fmt::Debug for FiberDesire {
                 .debug_struct("Call")
                 .field("dest", dest)
                 .field("deadline", deadline)
-                .finish(),
-            Self::CallRelative {
-                dest, timeout_ms, ..
-            } => f
-                .debug_struct("CallRelative")
-                .field("dest", dest)
-                .field("timeout_ms", timeout_ms)
                 .finish(),
             Self::PdictExact { value, .. } => f
                 .debug_struct("PdictExact")

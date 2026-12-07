@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use dreamvm_core_actor::{
     Actor, AsyncDriverCommand, AsyncFunOutcome, BeamHome, BoundaryKind, BoundaryOutcome,
-    CallWaitSink, CaughtBeamException, ColdSuspendedState, DescheduleReason, DetachedTerm,
-    ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag, LocalTimerWheel,
-    OutboundMsg, ParkedActivation, ParkedNativeActivation, PidSlotDirectory, ProcessEffect, SentTo,
-    ServiceTurnStep, TerminateReport, ThreadOutboundEffect, TurnOutcome, XRegFile,
-    alloc_activation_id, alloc_local_ref_on_owner, cancel_call_waits_for_activation_in_turn,
-    gate_bits, prepare_call_wait_submission, retire_cancelled_call_wait_in_turn,
-    rust_panic_exit_reason,
+    CallDeadline, CallWaitSink, CaughtBeamException, ColdSuspendedState, DescheduleReason,
+    DetachedTerm, ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag,
+    LocalTimerWheel, OutboundMsg, ParkedActivation, ParkedNativeActivation, PidSlotDirectory,
+    ProcessEffect, SentTo, ServiceTurnStep, TerminateReport, ThreadOutboundEffect, TurnOutcome,
+    XRegFile, alloc_activation_id, alloc_local_ref_on_owner,
+    cancel_call_waits_for_activation_in_turn, gate_bits, prepare_call_wait_submission,
+    retire_cancelled_call_wait_in_turn, rust_panic_exit_reason,
 };
 use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION, NUM_F_REGS};
 use dreamvm_core_heap::RegionOwner;
@@ -413,10 +413,10 @@ fn emit_call_wait_events(
     mon_ref: u64,
     target: RawWord,
     req_payload: DetachedTerm,
-    timeout_ms: Option<u64>,
+    deadline: CallDeadline,
     sink: CallWaitSink,
 ) {
-    let call_det = prepare_call_wait_submission(
+    let Ok(call_det) = prepare_call_wait_submission(
         actor,
         timer_wheel,
         atom_gen_call,
@@ -426,9 +426,11 @@ fn emit_call_wait_events(
         mon_ref,
         target,
         req_payload,
-        timeout_ms,
+        deadline,
         sink,
-    );
+    ) else {
+        return;
+    };
     events.push(KernelTurnEvent::Monitor {
         target,
         monitor_ref: mon_ref,
@@ -477,7 +479,7 @@ fn drive_home_turn(
         mon_ref: u64,
         target: RawWord,
         req_payload: DetachedTerm,
-        timeout_ms: Option<u64>,
+        deadline: CallDeadline,
         sink: CallWaitSink,
     }
 
@@ -550,7 +552,7 @@ fn drive_home_turn(
                     AsyncDriverCommand::StartCall {
                         target,
                         req_payload,
-                        timeout_ms,
+                        deadline,
                         cell,
                     } => {
                         let alias_ref = cell.alias_ref;
@@ -561,7 +563,7 @@ fn drive_home_turn(
                             mon_ref,
                             target,
                             req_payload,
-                            timeout_ms,
+                            deadline,
                             sink: CallWaitSink::Async(cell),
                         });
                     }
@@ -823,6 +825,7 @@ fn drive_home_turn(
                 let act_id = fib.activation_id;
                 let apply_outcome = fib.pending_resume.take();
                 let call_outcome = fib.call_outcome.take();
+                let accepted_down_refs = core::mem::take(&mut fib.accepted_down_refs);
                 let mut outbound = Vec::new();
                 let mut popped_traces = Vec::new();
                 let step = {
@@ -837,6 +840,7 @@ fn drive_home_turn(
                         popped_traces: &mut popped_traces,
                         apply_outcome,
                         call_outcome,
+                        accepted_down_refs,
                         outbound: &mut outbound,
                         traced_sends,
                     };
@@ -898,7 +902,7 @@ fn drive_home_turn(
                     FiberStep::StartCall {
                         target,
                         req_payload,
-                        timeout_ms,
+                        deadline,
                     } => {
                         let alias_ref = dir.pack_local_alias_ref(pid, true, false);
                         let mon_ref = dreamvm_core_actor::alloc_kernel_ref_id();
@@ -908,7 +912,7 @@ fn drive_home_turn(
                             mon_ref,
                             target,
                             req_payload,
-                            timeout_ms,
+                            deadline,
                             sink: CallWaitSink::Fiber {
                                 activation_id: act_id,
                             },
@@ -1027,7 +1031,7 @@ fn drive_home_turn(
                     ThreadOutboundEffect::StartCall {
                         target,
                         req_payload,
-                        timeout_ms,
+                        deadline,
                     } => {
                         let alias_ref = dir.pack_local_alias_ref(pid, true, false);
                         let mon_ref = dreamvm_core_actor::alloc_kernel_ref_id();
@@ -1037,7 +1041,7 @@ fn drive_home_turn(
                             mon_ref,
                             target,
                             req_payload,
-                            timeout_ms,
+                            deadline,
                             sink: CallWaitSink::Thread(Arc::clone(&th.bridge)),
                         });
                     }
@@ -1130,7 +1134,7 @@ fn drive_home_turn(
             call.mon_ref,
             call.target,
             call.req_payload,
-            call.timeout_ms,
+            call.deadline,
             call.sink,
         );
     }
