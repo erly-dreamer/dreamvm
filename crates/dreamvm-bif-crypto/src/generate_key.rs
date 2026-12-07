@@ -10,6 +10,9 @@ pub(crate) enum KeyFailure {
     Badarg,
     Notsup,
     Error,
+    /// A supplied private key that the provider refuses to import
+    /// (`evp.c`'s `EVP_PKEY_new_raw_private_key` failure).
+    ImportPrivateKey,
     UnknownKeyType,
     GenerateCurveDefinition,
     ComputeCurveDefinition,
@@ -272,48 +275,33 @@ fn generate_evp_key_with_rng(
             Ok((pair.public_key().as_ref().to_vec(), seed))
         }
         "mlkem512" | "mlkem768" | "mlkem1024" => {
-            #[expect(
-                deprecated,
-                reason = "OTP crypto:generate_key returns FIPS 203 expanded private keys; ml-kem 0.3 has no non-deprecated expanded-key encoder"
-            )]
-            use ml_kem::ExpandedKeyEncoding;
-            use ml_kem::kem::{Kem, KeyExport};
-            macro_rules! generate {
-                ($kem:ty) => {{
-                    let (private, public) = <$kem>::generate_keypair();
-                    #[expect(
-                        deprecated,
-                        reason = "OTP crypto:generate_key returns FIPS 203 expanded private keys"
-                    )]
-                    let private = private.to_expanded_bytes().to_vec();
-                    Ok((public.to_bytes().to_vec(), private))
-                }};
-            }
-            match curve {
-                "mlkem512" => generate!(ml_kem::MlKem512),
-                "mlkem768" => generate!(ml_kem::MlKem768),
-                _ => generate!(ml_kem::MlKem1024),
+            use crate::mlkem::{Variant, key_pair_from_expanded, key_pair_from_seed};
+            let variant = Variant::from_atom(curve).ok_or(KeyFailure::Badarg)?;
+            // OpenSSL imports a supplied private key and derives its public
+            // key; a key that does not decode is refused, never replaced.
+            match private {
+                Some(expanded) => key_pair_from_expanded(variant, expanded)
+                    .map_err(|_| KeyFailure::ImportPrivateKey),
+                None => {
+                    let mut seed = [0_u8; crate::mlkem::SEED_LEN];
+                    rng.try_fill_bytes(&mut seed)
+                        .map_err(|_| KeyFailure::Error)?;
+                    Ok(key_pair_from_seed(variant, &seed))
+                }
             }
         }
         "mldsa44" | "mldsa65" | "mldsa87" => {
-            use ml_dsa::signature::Keypair;
-            use ml_dsa::{Generate, SigningKey};
-            macro_rules! generate {
-                ($params:ty) => {{
-                    let private = SigningKey::<$params>::generate();
-                    let public = private.verifying_key().encode().to_vec();
-                    #[expect(
-                        deprecated,
-                        reason = "OTP crypto:generate_key returns FIPS 204 expanded ML-DSA private keys; ml-dsa 0.1 has no non-deprecated expanded encoder"
-                    )]
-                    let private = private.expanded_key().to_expanded().to_vec();
-                    Ok((public, private))
-                }};
-            }
-            match curve {
-                "mldsa44" => generate!(ml_dsa::MlDsa44),
-                "mldsa65" => generate!(ml_dsa::MlDsa65),
-                _ => generate!(ml_dsa::MlDsa87),
+            use crate::mldsa::{Variant, key_pair_from_expanded, key_pair_from_seed};
+            let variant = Variant::from_atom(curve).ok_or(KeyFailure::Badarg)?;
+            match private {
+                Some(expanded) => key_pair_from_expanded(variant, expanded)
+                    .map_err(|_| KeyFailure::ImportPrivateKey),
+                None => {
+                    let mut seed = [0_u8; crate::mldsa::SEED_LEN];
+                    rng.try_fill_bytes(&mut seed)
+                        .map_err(|_| KeyFailure::Error)?;
+                    Ok(key_pair_from_seed(variant, &seed))
+                }
             }
         }
         "ed448" => Err(KeyFailure::Notsup),
@@ -519,6 +507,67 @@ mod tests {
                 generate_ec_named_with_rng(curve, None, &mut rng),
                 Err(KeyFailure::Error)
             ));
+        }
+        for curve in PQ_CURVES.map(|(curve, ..)| curve) {
+            assert!(matches!(
+                generate_evp_key_with_rng(curve, None, &mut rng),
+                Err(KeyFailure::Error)
+            ));
+        }
+    }
+
+    /// `(curve, public bytes, expanded private bytes)` as the pinned OTP's
+    /// `crypto:generate_key(Curve, [])` sizes them.
+    const PQ_CURVES: [(&str, usize, usize); 6] = [
+        ("mlkem512", 800, 1632),
+        ("mlkem768", 1184, 2400),
+        ("mlkem1024", 1568, 3168),
+        ("mldsa44", 1312, 2560),
+        ("mldsa65", 1952, 4032),
+        ("mldsa87", 2592, 4896),
+    ];
+
+    /// The pinned OTP's `crypto:generate_key(Curve, [], Priv)` imports the
+    /// supplied expanded private key and returns it with its public key.
+    #[test]
+    fn pq_generation_imports_a_supplied_private_key() {
+        for (curve, public_len, private_len) in PQ_CURVES {
+            let (public, private) = generate_evp_key(curve, None).unwrap();
+            assert_eq!((public.len(), private.len()), (public_len, private_len));
+            let (again, kept) = generate_evp_key(curve, Some(&private)).unwrap();
+            assert_eq!((again, kept), (public, private), "{curve}");
+        }
+    }
+
+    /// The pinned OTP refuses an expanded private key that is the wrong size
+    /// or not self-consistent (`Can't EVP_PKEY_new_raw_private_key`) instead
+    /// of generating a different key.
+    #[test]
+    fn pq_generation_refuses_an_invalid_supplied_private_key() {
+        for (curve, _, private_len) in PQ_CURVES {
+            let (_, mut private) = generate_evp_key(curve, None).unwrap();
+            assert!(matches!(
+                generate_evp_key(curve, Some(&private[..private_len - 1])),
+                Err(KeyFailure::ImportPrivateKey)
+            ));
+            assert!(matches!(
+                generate_evp_key(curve, Some(&[1, 2, 3])),
+                Err(KeyFailure::ImportPrivateKey)
+            ));
+            // Break the embedded public-key hash (ML-KEM) or `tr` (ML-DSA).
+            let hash_or_tr = if curve.starts_with("mlkem") {
+                private_len - 33
+            } else {
+                64
+            };
+            private[hash_or_tr] ^= 0x80;
+            assert!(
+                matches!(
+                    generate_evp_key(curve, Some(&private)),
+                    Err(KeyFailure::ImportPrivateKey)
+                ),
+                "{curve}"
+            );
         }
     }
 }

@@ -1710,12 +1710,13 @@ impl StreamState {
     }
 
     pub(crate) fn finalize(&mut self) -> Result<Vec<u8>, CipherFailure> {
-        let Some(block_size) = self.inner.residual_block_size() else {
-            self.padded_size = 0;
-            return Ok(Vec::new());
-        };
-        let is_encrypt = self.options.direction.is_encrypt();
-        if is_encrypt {
+        // OTP records `padded_size` on the context before the provider call
+        // (api_ng.c `get_final_args`), so a failed finalization still leaves
+        // it behind; decryption never touches it. A stream cipher has block
+        // size 1, which is why PKCS padding reports 1 for it.
+        let residual_block = self.inner.residual_block_size();
+        let block_size = residual_block.unwrap_or(1);
+        if self.options.direction.metadata_encrypt() {
             let remainder = self.size as usize % block_size;
             let padding_size = if remainder == 0 {
                 0
@@ -1727,6 +1728,10 @@ impl StreamState {
                 _ => padding_size as i64,
             };
         }
+        if residual_block.is_none() {
+            return Ok(Vec::new());
+        }
+        let is_encrypt = self.options.direction.is_encrypt();
         if self.otp_padding_applied {
             return Err(crypto_api_error("error", 612, "Padding failed"));
         }
@@ -1801,6 +1806,12 @@ impl StreamState {
             padding: self.options.padding,
             encrypt: self.options.direction.metadata_encrypt(),
         }
+    }
+
+    /// Adopts the metadata a failed operation left on `failed`, a working copy
+    /// of this state whose other changes are discarded.
+    pub(crate) fn keep_failure_metadata(&mut self, failed: &Self) {
+        self.padded_size = failed.padded_size;
     }
 
     pub(crate) fn reset_direction(&mut self, encrypt: bool) {

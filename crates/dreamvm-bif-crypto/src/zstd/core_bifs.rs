@@ -1028,6 +1028,7 @@ mod tests {
     use std::sync::Arc;
 
     use dreamvm_core_bif::RegionOwnerBifExt as _;
+    use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
     use dreamvm_core_heap::binary::{read_binary, sub_bitstring_slice_raw};
     use dreamvm_core_heap::ets::EtsRegistry;
     use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
@@ -1035,6 +1036,8 @@ mod tests {
     use dreamvm_core_word::AtomTable;
 
     use super::*;
+
+    type CbifFn = for<'call> fn(&mut CoreBifEnv<'_, 'call, '_>, &[BifVal<'call>]) -> BifRet<'call>;
 
     fn call<'call>(
         env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -1157,6 +1160,86 @@ mod tests {
             regs.iter().all(|r| !r.is_public),
             "internal zstd:*_nif functions must not be publicly exported"
         );
+    }
+
+    /// The pinned OTP resolves the context before it looks at the data, so a
+    /// caller that is not the controlling process gets
+    /// `not_on_controlling_process` even with a non-binary input, while the
+    /// controlling process gets a plain `badarg` for it.
+    #[test]
+    fn stream_resolves_the_context_owner_before_the_input() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(8192, 256);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let not_binary = RawWord::atom(ATOM_OK);
+                let (cont, end) = (RawWord::small(0), RawWord::small(2));
+                for (init, stream) in [
+                    (cbif_init_compress as CbifFn, cbif_compress_stream as CbifFn),
+                    (
+                        cbif_init_decompress as CbifFn,
+                        cbif_decompress_stream as CbifFn,
+                    ),
+                ] {
+                    let zctx = call(&mut env, init, &[]).unwrap();
+                    assert_eq!(
+                        call(&mut env, stream, &[zctx, not_binary, cont]),
+                        Err(BifErr::BadArg)
+                    );
+                    env.self_pid = RawWord::local_pid(0, 0, 2);
+                    let foreign = call(&mut env, stream, &[zctx, not_binary, end]);
+                    assert!(foreign.is_err());
+                    let Some(pending) = take_pending_cold_outcome() else {
+                        panic!("a foreign caller must raise, not return badarg");
+                    };
+                    let BifColdOutcome::Exception { reason_raw, .. } = *pending else {
+                        panic!("expected an exception");
+                    };
+                    assert_eq!(
+                        reason_raw,
+                        RawWord::atom(atoms.intern("not_on_controlling_process"))
+                    );
+                    env.self_pid = RawWord::local_pid(0, 0, 1);
+                }
+            })
+            .unwrap();
+    }
+
+    /// `set_decompress_parameter_nif` reads its value as a C `int` before it
+    /// looks at the key: a value that is not one is a bare `badarg`, not the
+    /// structured `{badarg, {invalid_value, V}}`.
+    #[test]
+    fn decompress_setter_rejects_a_non_int_value_with_bare_badarg() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(8192, 256);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let dctx = call(&mut env, cbif_init_decompress, &[]).unwrap();
+                let key = RawWord::atom(atoms.intern("windowLogMax"));
+                let bad_key = RawWord::atom(atoms.intern("no_such_key"));
+                let not_int = RawWord::atom(ATOM_OK);
+                for key in [key, bad_key] {
+                    assert_eq!(
+                        call(&mut env, cbif_set_dparam, &[dctx, key, not_int]),
+                        Err(BifErr::BadArg)
+                    );
+                }
+                // A real int reaches the key check, which is the structured error.
+                let rejected = call(
+                    &mut env,
+                    cbif_set_dparam,
+                    &[dctx, bad_key, RawWord::small(1)],
+                );
+                assert!(rejected.is_err());
+                assert!(take_pending_cold_outcome().is_some());
+            })
+            .unwrap();
     }
 
     #[test]

@@ -325,11 +325,51 @@ pub(crate) enum RsaPadding {
         mgf1_digest: Option<String>,
     },
     X931,
+    /// `rsa_no_padding`: the raw RSA operation over a modulus-sized message.
+    None,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct RsaOptions {
     pub(crate) padding: RsaPadding,
+}
+
+/// `rsa_no_padding` signing. OpenSSL accepts it only without a signature
+/// digest and for a message exactly the modulus size, below the modulus.
+pub(crate) fn rsa_sign_unpadded(
+    digest: &str,
+    message: &[u8],
+    key: &rsa::RsaPrivateKey,
+) -> Result<Vec<u8>, PkeyFailure> {
+    use rsa::traits::PublicKeyParts;
+    let value = rsa::BigUint::from_bytes_be(message);
+    if digest != "none" || message.len() != key.size() || &value >= key.n() {
+        return Err(PkeyFailure::Provider);
+    }
+    let signature = rsa::hazmat::rsa_decrypt(Option::<&mut rand::rngs::OsRng>::None, key, &value)
+        .map_err(|_| PkeyFailure::Provider)?;
+    pad_scalar(&signature.to_bytes_be(), key.size())
+}
+
+/// `rsa_no_padding` verification: the signature's public-key image must equal
+/// the message. A digest is refused as for signing; any size or range
+/// mismatch is a failed verification rather than an error.
+pub(crate) fn rsa_verify_unpadded(
+    digest: &str,
+    message: &[u8],
+    signature: &[u8],
+    key: &rsa::RsaPublicKey,
+) -> Result<bool, PkeyFailure> {
+    use rsa::traits::PublicKeyParts;
+    if digest != "none" {
+        return Err(PkeyFailure::Provider);
+    }
+    let value = rsa::BigUint::from_bytes_be(signature);
+    if signature.len() != key.size() || message.len() != key.size() || &value >= key.n() {
+        return Ok(false);
+    }
+    let image = pad_scalar(&value.modpow(key.e(), key.n()).to_bytes_be(), key.size())?;
+    Ok(image == message)
 }
 
 pub(crate) fn rsa_sign_pss(
@@ -398,17 +438,19 @@ fn hash_digest(name: &str, bytes: &[u8]) -> Result<Vec<u8>, PkeyFailure> {
 fn mgf1(name: &str, seed: &[u8], wanted: usize) -> Result<Vec<u8>, PkeyFailure> {
     let mut output = Vec::new();
     output
-        .try_reserve(wanted)
+        .try_reserve_exact(wanted)
         .map_err(|_| PkeyFailure::Allocation)?;
     let mut counter = 0_u32;
     while output.len() < wanted {
         let mut block = Vec::with_capacity(seed.len() + 4);
         block.extend_from_slice(seed);
         block.extend_from_slice(&counter.to_be_bytes());
-        output.extend_from_slice(&hash_digest(name, &block)?);
+        let digest = hash_digest(name, &block)?;
+        // Take only what is still wanted so the reservation covers every append.
+        let take = digest.len().min(wanted - output.len());
+        output.extend_from_slice(&digest[..take]);
         counter = counter.checked_add(1).ok_or(PkeyFailure::Badarg)?;
     }
-    output.truncate(wanted);
     Ok(output)
 }
 
@@ -583,6 +625,19 @@ mod rsa_private_key_tests {
             rsa_private_from_parts(&key),
             Err(PkeyFailure::Badarg)
         ));
+    }
+
+    /// The one fallible reservation covers every append: only the wanted
+    /// bytes of the last digest are taken, so the buffer never regrows.
+    #[test]
+    fn mgf1_appends_only_within_its_reservation() {
+        assert_eq!(mgf1("sha", b"foo", 3).unwrap(), [0x1a, 0xc9, 0x07]);
+        let long = mgf1("sha256", b"seed", 70).unwrap();
+        for wanted in [0, 1, 31, 32, 33, 50, 64, 70] {
+            let mask = mgf1("sha256", b"seed", wanted).unwrap();
+            assert_eq!(mask, long[..wanted]);
+            assert_eq!(mask.capacity(), wanted, "{wanted}");
+        }
     }
 
     #[test]
