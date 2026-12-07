@@ -49,6 +49,7 @@ use std::path::Path;
 
 use md5::{Digest as _, Md5};
 
+use crate::disk_log::error::DiskLogError;
 use crate::disk_log::segment::{BIGMAGIC, CLOSED, LOGMAGIC};
 
 /// The MD5 threshold in the writer's length domain. The on-disk
@@ -62,9 +63,10 @@ const ITEM_FRAME_HEADER_LEN: usize = size_of::<u32>() + BIGMAGIC.len();
 /// Append one item frame for `payload` to `out`, mirroring OTP's `logl/3`.
 ///
 /// `payload` is the already-encoded item binary (e.g. `term_to_binary(T)`).
-/// The caller owns the encoding; this function owns only the framing.
-fn append_item_frame(out: &mut Vec<u8>, payload: &[u8]) {
-    let size = payload.len() as u32;
+/// The caller owns the encoding; this function owns only the framing. Nothing
+/// is appended when the payload is too long for the frame's 32-bit size word.
+fn append_item_frame(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), DiskLogError> {
+    let size = frame_size(payload.len())?;
     out.extend_from_slice(&size.to_be_bytes());
     out.extend_from_slice(&BIGMAGIC);
     if payload.len() >= MIN_MD5_TERM {
@@ -75,6 +77,12 @@ fn append_item_frame(out: &mut Vec<u8>, payload: &[u8]) {
         out.extend_from_slice(&md5);
     }
     out.extend_from_slice(payload);
+    Ok(())
+}
+
+/// The frame size word for a payload of `len` bytes.
+fn frame_size(len: usize) -> Result<u32, DiskLogError> {
+    u32::try_from(len).map_err(|_| DiskLogError::ItemTooLarge { len })
 }
 
 /// Incremental encoder for a cleanly closed internal-format halt log.
@@ -96,8 +104,13 @@ impl HaltLogEncoder {
     }
 
     /// Append one already-encoded item payload.
-    pub fn append_item(&mut self, payload: &[u8]) {
-        append_item_frame(&mut self.out, payload);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiskLogError::ItemTooLarge`] when the payload is longer than
+    /// `u32::MAX` bytes; the log is left unchanged.
+    pub fn append_item(&mut self, payload: &[u8]) -> Result<(), DiskLogError> {
+        append_item_frame(&mut self.out, payload)
     }
 
     /// Finish the log and return its encoded bytes.
@@ -122,7 +135,12 @@ impl Default for HaltLogEncoder {
 ///
 /// The result begins with the 8-byte `[?LOGMAGIC][?CLOSED]` file header and
 /// round-trips through [`crate::disk_log::parse_segment`].
-pub fn encode_halt_log<I, B>(items: I) -> Vec<u8>
+///
+/// # Errors
+///
+/// Returns [`DiskLogError::ItemTooLarge`] when an item is longer than
+/// `u32::MAX` bytes.
+pub fn encode_halt_log<I, B>(items: I) -> Result<Vec<u8>, DiskLogError>
 where
     I: IntoIterator<Item = B>,
     B: AsRef<[u8]>,
@@ -134,9 +152,9 @@ where
     // Reserve the guaranteed frame bytes and let payload appends grow as needed.
     let _ = encoder.out.try_reserve(frame_headers);
     for item in items {
-        encoder.append_item(item.as_ref());
+        encoder.append_item(item.as_ref())?;
     }
-    encoder.finish()
+    Ok(encoder.finish())
 }
 
 /// Encode a halt-log and write it to `path` as a single whole-file
@@ -154,12 +172,46 @@ where
 /// whose 8-byte header already carries the terminal `?CLOSED` status.
 /// Readers recover per OTP's opened/truncated-file semantics; callers
 /// that need all-or-nothing publication stage the bytes themselves.
+///
+/// # Errors
+///
+/// An item too long to frame fails with [`io::ErrorKind::InvalidInput`] before
+/// `path` is touched; filesystem failures are returned as they occur.
 pub fn write_halt_log<P, I, B>(path: P, items: I) -> io::Result<()>
 where
     P: AsRef<Path>,
     I: IntoIterator<Item = B>,
     B: AsRef<[u8]>,
 {
-    let bytes = encode_halt_log(items);
+    let bytes = encode_halt_log(items)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     std::fs::write(path, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_size_rejects_lengths_the_size_word_cannot_hold() {
+        assert_eq!(frame_size(0), Ok(0));
+        assert_eq!(frame_size(u32::MAX as usize), Ok(u32::MAX));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            frame_size(u32::MAX as usize + 1),
+            Err(DiskLogError::ItemTooLarge {
+                len: u32::MAX as usize + 1
+            })
+        );
+    }
+
+    #[test]
+    fn a_framed_item_is_all_or_nothing() {
+        let mut encoder = HaltLogEncoder::new();
+        encoder.append_item(b"abc").expect("small item frames");
+        assert_eq!(
+            encoder.finish().len(),
+            FILE_HEADER_LEN + ITEM_FRAME_HEADER_LEN + 3
+        );
+    }
 }

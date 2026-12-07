@@ -849,3 +849,94 @@ fn legacy_magic_entry_parses_with_no_md5_regardless_of_size() {
     );
     assert_eq!(entry_b.payload_size, large_size);
 }
+
+// ---------------------------------------------------------------------------
+// Frame extents at the end of a segment
+// ---------------------------------------------------------------------------
+
+const BIGMAGIC_WORD: u32 = 1_649_888_321;
+
+fn closed_segment_with_nil_frame() -> Vec<u8> {
+    let mut bytes = segment_header([99, 88, 77, 11]);
+    let nil_etf: &[u8] = &[131, 106];
+    bytes.extend_from_slice(&(nil_etf.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&BIGMAGIC_WORD.to_be_bytes());
+    bytes.extend_from_slice(nil_etf);
+    bytes
+}
+
+/// A clean end has nothing after the last frame; one to seven stray bytes are
+/// an unfinished frame header, which OTP's read-only scan counts as bad.
+#[test]
+fn partial_frame_header_at_the_end_is_not_a_clean_end() {
+    let clean = closed_segment_with_nil_frame();
+    let parsed = parse_segment(&clean).expect("parses");
+    assert!(parsed.entries().all(|item| item.is_ok()), "premise");
+
+    for stray in 1..8usize {
+        let mut bytes = clean.clone();
+        let offset = bytes.len() as u64;
+        bytes.extend(std::iter::repeat_n(0u8, stray));
+        let seg = parse_segment(&bytes).expect("parses");
+        let items: Vec<_> = seg.entries().collect();
+        assert_eq!(items.len(), 2, "{stray} stray byte(s): {items:?}");
+        assert!(items[0].is_ok());
+        assert!(
+            matches!(
+                &items[1],
+                Err(DiskLogError::EntryHeaderTruncated { offset: o, remaining })
+                    if *o == offset && *remaining == stray as u64
+            ),
+            "{stray} stray byte(s) must surface as an unfinished header: {:?}",
+            items[1]
+        );
+    }
+}
+
+/// The tail of a bad-magic walk was already reported; it is not reported again.
+#[test]
+fn bad_magic_walk_does_not_double_report_the_short_tail() {
+    let mut bytes = segment_header([99, 88, 77, 11]);
+    bytes.extend_from_slice(&[0xee; 9]);
+    let seg = parse_segment(&bytes).expect("parses");
+    let items: Vec<_> = seg.entries().collect();
+    assert_eq!(
+        items.len(),
+        2,
+        "two 8-byte windows fit in 9 bytes: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .all(|item| matches!(item, Err(DiskLogError::EntryBadMagic { .. }))),
+        "{items:?}"
+    );
+}
+
+/// A large frame whose size word is MD5-verified but whose payload is cut
+/// short is a truncated final entry. Its partial payload holds no frames to
+/// resynchronize on, even when it contains bytes that look like one.
+#[test]
+fn incomplete_verified_large_payload_ends_the_scan() {
+    let size = MIN_MD5_TERM_U32;
+    let mut file: Vec<u8> = segment_header([6, 7, 8, 9]);
+    let entry_offset = file.len() as u64;
+    file.extend_from_slice(&size.to_be_bytes());
+    file.extend_from_slice(&BIGMAGIC_WORD.to_be_bytes());
+    file.extend_from_slice(&correct_md5_for_size(size));
+    // A complete small frame inside the unfinished payload.
+    let nil_etf: &[u8] = &[131, 106];
+    file.extend_from_slice(&(nil_etf.len() as u32).to_be_bytes());
+    file.extend_from_slice(&BIGMAGIC_WORD.to_be_bytes());
+    file.extend_from_slice(nil_etf);
+
+    let seg = parse_segment(&file).expect("parses");
+    let items: Vec<_> = seg.entries().collect();
+
+    assert_eq!(items.len(), 1, "scan must end at the overflow: {items:?}");
+    assert!(matches!(
+        &items[0],
+        Err(DiskLogError::EntrySizeOverflow { offset, declared, .. })
+            if *offset == entry_offset && *declared == size
+    ));
+}

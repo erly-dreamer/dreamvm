@@ -834,3 +834,33 @@ fn non_not_found_io_errors_are_not_classified_as_missing_files() {
         "current_state must surface dcl_recovery error instead of returning incomplete snapshot"
     );
 }
+
+#[test]
+fn schema_parse_requires_a_set_keyed_on_element_two() {
+    let dets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dets");
+
+    // A bag keyed on the first element is not how Mnesia opens its schema.
+    let bag = std::fs::read(dets.join("bag-typical.dets")).expect("read bag fixture");
+    assert!(matches!(
+        parse_schema(&bag),
+        Err(MnesiaError::SchemaTableShape {
+            table_type: erly_storage::dets::TableType::Bag,
+            ..
+        })
+    ));
+
+    // A set with the wrong key position is refused before any row is read.
+    let set = std::fs::read(dets.join("set-typical.dets")).expect("read set fixture");
+    let keypos = erly_storage::dets::parse(&set)
+        .expect("dets")
+        .header()
+        .keypos;
+    assert_ne!(keypos, 2, "premise: fixture is keyed elsewhere");
+    assert!(matches!(
+        parse_schema(&set),
+        Err(MnesiaError::SchemaTableShape {
+            table_type: erly_storage::dets::TableType::Set,
+            keypos: found,
+        }) if found == keypos
+    ));
+}

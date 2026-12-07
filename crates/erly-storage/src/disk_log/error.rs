@@ -64,6 +64,22 @@ pub enum DiskLogError {
         /// position instead. Diagnostic context, not a layout offset.
         remaining: u64,
     },
+    /// Fewer than eight bytes follow a complete frame: an unfinished frame
+    /// header, not a clean end. OTP's read-only scan counts these bytes as
+    /// bad. Iteration ends after this item.
+    #[error("disk_log has {remaining} byte(s) of an unfinished frame header at 0x{offset:08x}")]
+    EntryHeaderTruncated {
+        /// On-disk byte offset where the unfinished header starts.
+        offset: u64,
+        /// Bytes present from `offset` to the end of the segment.
+        remaining: u64,
+    },
+    /// An item payload is longer than the 32-bit frame size word can state.
+    #[error("disk_log item of {len} bytes exceeds the 32-bit frame size limit")]
+    ItemTooLarge {
+        /// Payload length that could not be framed.
+        len: usize,
+    },
     /// ETF decode of an entry payload failed.
     #[error("ETF decode at 0x{offset:08x}: {source}")]
     Etf {

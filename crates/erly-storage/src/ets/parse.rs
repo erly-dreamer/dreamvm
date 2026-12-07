@@ -99,6 +99,8 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
                             detail: "unexpected entry after '$end_of_table' trailer".to_string(),
                         });
                     }
+                    // A short unframed tail is reported below as trailing bytes.
+                    Err(crate::disk_log::DiskLogError::EntryHeaderTruncated { .. }) => {}
                     Err(e) => return Err(map_entry_error(e, next_idx)),
                 }
             }

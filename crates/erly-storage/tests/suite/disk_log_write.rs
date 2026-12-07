@@ -43,7 +43,7 @@ fn item_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
 
 #[test]
 fn empty_log_is_header_only() {
-    let bytes = encode_halt_log(Vec::<Vec<u8>>::new());
+    let bytes = encode_halt_log(Vec::<Vec<u8>>::new()).expect("items frame");
     // 8-byte file header, no item frames.
     assert_eq!(bytes.len(), 8);
     let seg = parse_segment(&bytes).expect("empty log parses");
@@ -57,11 +57,11 @@ fn incremental_encoder_matches_batch_encoder() {
         erly_etf::encode_with_prefix(&erly_etf::Term::SmallInteger(42)),
         etf_binary_payload(65_528),
     ];
-    let expected = encode_halt_log(&payloads);
+    let expected = encode_halt_log(&payloads).expect("items frame");
 
     let mut encoder = HaltLogEncoder::new();
     for payload in &payloads {
-        encoder.append_item(payload);
+        encoder.append_item(payload).expect("item frames");
     }
 
     assert_eq!(encoder.finish(), expected);
@@ -79,7 +79,7 @@ fn small_items_round_trip() {
         ])),
     ];
 
-    let bytes = encode_halt_log(&payloads);
+    let bytes = encode_halt_log(&payloads).expect("items frame");
     let seg = parse_segment(&bytes).expect("parses");
     assert_eq!(seg.header().status, SegmentStatus::Closed);
 
@@ -99,7 +99,7 @@ fn large_item_carries_md5_and_round_trips() {
     let big = etf_binary_payload(65_528);
     assert_eq!(big.len(), 65_528);
 
-    let bytes = encode_halt_log(vec![big.clone()]);
+    let bytes = encode_halt_log(vec![big.clone()]).expect("items frame");
 
     // Frame: 8-byte header + 4 size + 4 magic + 16 md5 + payload.
     assert_eq!(bytes.len(), 8 + 4 + 4 + 16 + big.len());
@@ -133,7 +133,7 @@ fn large_item_carries_md5_and_round_trips() {
 fn just_below_md5_threshold_has_no_md5() {
     // One byte under the threshold: small frame, no MD5.
     let payload = etf_binary_payload(65_527);
-    let bytes = encode_halt_log(vec![payload.clone()]);
+    let bytes = encode_halt_log(vec![payload.clone()]).expect("items frame");
     assert_eq!(bytes.len(), 8 + 4 + 4 + payload.len());
     let seg = parse_segment(&bytes).unwrap();
     let entry = seg.entries().next().unwrap().unwrap();
@@ -159,7 +159,7 @@ fn reencodes_cbeam_halt_log_byte_for_byte() {
     assert_eq!(seg.header().status, SegmentStatus::Closed);
 
     let payloads = item_payloads(&original);
-    let reencoded = encode_halt_log(&payloads);
+    let reencoded = encode_halt_log(&payloads).expect("items frame");
 
     assert_eq!(
         reencoded, original,

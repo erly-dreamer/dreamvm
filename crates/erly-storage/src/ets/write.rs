@@ -200,8 +200,9 @@ fn trailer_term(header: &EtsHeader, object_count: u64, md5: Option<[u8; 16]>) ->
 ///
 /// Returns [`EtsSnapshotError::UnsupportedVersion`] if `header.major_version > 1`,
 /// [`EtsSnapshotError::InvalidHeader`] if `header.keypos == 0` or `header.extras`
-/// contains a canonical header key, and [`EtsSnapshotError::InvalidObject`] if
-/// any item in `objects` is not a tuple of arity at least `header.keypos`.
+/// contains a canonical header key, [`EtsSnapshotError::InvalidObject`] if
+/// any item in `objects` is not a tuple of arity at least `header.keypos`, and
+/// [`EtsSnapshotError::DiskLog`] when an encoded item is too long to frame.
 pub fn encode_snapshot<I>(header: &EtsHeader, objects: I) -> Result<Vec<u8>, EtsSnapshotError>
 where
     I: IntoIterator<Item = Term>,
@@ -219,7 +220,7 @@ where
     if let Some(hasher) = hasher.as_mut() {
         hasher.update(&payload);
     }
-    log.append_item(&payload);
+    log.append_item(&payload)?;
 
     let min_arity = header.keypos as usize;
     let mut object_count: u64 = 0;
@@ -247,7 +248,7 @@ where
         if let Some(hasher) = hasher.as_mut() {
             hasher.update(&payload);
         }
-        log.append_item(&payload);
+        log.append_item(&payload)?;
         object_count += 1;
     }
 
@@ -257,7 +258,7 @@ where
         let digest = hasher.map(|hasher| hasher.finalize().into());
         let trailer = trailer_term(header, object_count, digest);
         encode_payload(&trailer, &mut payload);
-        log.append_item(&payload);
+        log.append_item(&payload)?;
     }
 
     Ok(log.finish())

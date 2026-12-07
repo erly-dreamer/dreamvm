@@ -86,6 +86,7 @@ impl<'a> DiskLogSegment<'a> {
         EntryIter {
             bytes: self.bytes,
             cursor: HEADER_LEN as u64,
+            resyncing: false,
         }
     }
 }
@@ -125,17 +126,45 @@ pub fn parse_segment(bytes: &[u8]) -> Result<DiskLogSegment<'_>, DiskLogError> {
 struct EntryIter<'a> {
     bytes: &'a [u8],
     cursor: u64,
+    /// Whether the cursor sits inside bytes an earlier error already
+    /// reported, rather than at a frame boundary.
+    resyncing: bool,
 }
 
 impl Iterator for EntryIter<'_> {
     type Item = Result<DiskLogEntry, DiskLogError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let item = self.next_frame()?;
+        self.resyncing = matches!(
+            item,
+            Err(DiskLogError::EntryBadMagic { .. }
+                | DiskLogError::EntryBadMd5 { .. }
+                | DiskLogError::EntrySizeOverflow { .. })
+        );
+        Some(item)
+    }
+}
+
+impl EntryIter<'_> {
+    fn next_frame(&mut self) -> Option<Result<DiskLogEntry, DiskLogError>> {
         let total = self.bytes.len() as u64;
-        // Need at least one full frame header to attempt a
-        // decode; anything shorter is end-of-stream.
-        if self.cursor + FRAME_HEADER_LEN as u64 > total {
+        if self.cursor >= total {
             return None;
+        }
+        // Fewer bytes than a frame header: a clean end only when nothing
+        // remains. A tail an earlier error is still walking was reported
+        // there; a tail after a complete frame is an unfinished header.
+        if self.cursor + FRAME_HEADER_LEN as u64 > total {
+            if self.resyncing {
+                return None;
+            }
+            let unfinished = DiskLogError::EntryHeaderTruncated {
+                offset: self.cursor,
+                remaining: total - self.cursor,
+            };
+            self.cursor = total;
+            return Some(Err(unfinished));
         }
         let pos = self.cursor as usize;
         let size = read_u32(self.bytes, pos);
@@ -163,9 +192,7 @@ impl Iterator for EntryIter<'_> {
             Some(Err(bad))
         }
     }
-}
 
-impl EntryIter<'_> {
     /// Consume an entry whose frame is `[size:32, magic:32, payload]`
     /// (no MD5).
     fn consume_small(&mut self, size: u32) -> Result<DiskLogEntry, DiskLogError> {
@@ -215,8 +242,9 @@ impl EntryIter<'_> {
     ///
     /// - MD5 matches and the full payload is present -> consume it.
     /// - MD5 matches but the payload is incomplete -> `EntrySizeOverflow`
-    ///   (OTP re-reads more bytes; for a complete in-memory scan this is
-    ///   a truncated final entry).
+    ///   and the scan ends. The verified size word makes this a truncated
+    ///   final entry (OTP keeps it as a continuation and re-reads more
+    ///   bytes), so its partial payload is not searched for frames.
     /// - MD5 does NOT match -> the size word is untrustworthy, so we do
     ///   NOT consume `size` bytes. Per OTP's
     ///   `<<_BadMD5:16/binary, _:1/unit:8, Tail2/binary>>` clause, count
@@ -268,7 +296,7 @@ impl EntryIter<'_> {
             Some(v) if v <= total => v,
             _ => {
                 let remaining = total.saturating_sub(payload_start);
-                self.cursor = entry_offset + 1;
+                self.cursor = total;
                 return Err(DiskLogError::EntrySizeOverflow {
                     offset: entry_offset,
                     declared: size,

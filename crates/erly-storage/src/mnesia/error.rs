@@ -25,6 +25,16 @@ pub enum MnesiaError {
         source: crate::dets::DetsError,
     },
 
+    /// `schema.DAT` is not a `set` table keyed on element 2, the layout
+    /// Mnesia opens its schema with.
+    #[error(
+        "schema.DAT is a {table_type:?} table with keypos {keypos}; expected set with keypos 2"
+    )]
+    SchemaTableShape {
+        table_type: crate::dets::TableType,
+        keypos: u32,
+    },
+
     /// A schema row was not of shape `{schema, Atom, [{Key, Val}]}`.
     #[error("schema row is malformed: {detail}")]
     SchemaRowShape { detail: String },

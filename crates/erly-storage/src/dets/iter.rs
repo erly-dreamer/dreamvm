@@ -14,6 +14,9 @@ use std::collections::VecDeque;
 /// `?ACTIVE = 0x12345678` from `dets.hrl:36`.
 const ACTIVE: u32 = 0x1234_5678;
 
+/// `?FREE = 16#3abcdef` from `dets.hrl:35`.
+const FREE: u32 = 0x03ab_cdef;
+
 /// Slots per segment (`?SEGSZP`).
 const SLOTS_PER_SEGMENT: u32 = 256;
 /// Pointers per segment-array part (`?SEGPARTSZ`).
@@ -127,23 +130,36 @@ impl<'a> ObjectIter<'a> {
     }
 
     /// Decode the collection at `ptr`, populating `pending` with
-    /// the resulting objects (or error markers). Returns `Ok(())`
+    /// the resulting objects (or error markers). `slot_size` is the size the
+    /// owning slot records for the collection. Returns `Ok(())`
     /// even on object-level errors; decode failures surface as
     /// `Err` items in `pending`.
-    fn decode_collection(&mut self, ptr: u32) -> Result<(), DetsError> {
+    fn decode_collection(&mut self, slot_size: u32, ptr: u32) -> Result<(), DetsError> {
         let total_size = read_u32_at(self.bytes, ptr)?;
         let status_off = ptr.checked_add(4).ok_or(DetsError::PointerOutOfRange {
             offset: ptr,
             len: self.bytes.len(),
         })?;
         let status = read_u32_at(self.bytes, status_off)?;
-        if status != ACTIVE {
-            // FREE collections (and anything-else status values) are
-            // skipped without validating their declared size: the
-            // buddy allocator may legitimately mark a deallocated
-            // region with a stale size, and traversal does not
-            // depend on those bytes being well-formed.
+        if status == FREE {
+            // A FREE collection is skipped without validating its declared
+            // size: the buddy allocator may legitimately mark a deallocated
+            // region with a stale size, and traversal does not depend on
+            // those bytes being well-formed.
             return Ok(());
+        }
+        if status != ACTIVE {
+            return Err(DetsError::CollectionStatus {
+                status,
+                offset: ptr,
+            });
+        }
+        if total_size != slot_size {
+            return Err(DetsError::CollectionSizeMismatch {
+                slot_size,
+                declared: total_size,
+                offset: ptr,
+            });
         }
         if total_size < 8 {
             return Err(DetsError::CollectionOverflow {
@@ -201,10 +217,10 @@ impl<'a> Iterator for ObjectIter<'a> {
                 Ok(o) => o,
                 Err(e) => return Some(Err(e)),
             };
-            // Slot bytes are `[BSize:32, Pointer:32]`. BSize is the
-            // buddy-system allocation size; traversal only needs
-            // the pointer. checked_add guards against u32 overflow
-            // when the segment table itself points near u32::MAX.
+            // Slot bytes are `[BSize:32, Pointer:32]`. OTP's `slot_objects`
+            // requires BSize to equal the size word of the collection at
+            // Pointer. checked_add guards against u32 overflow when the
+            // segment table itself points near u32::MAX.
             let ptr_off = match slot_off.checked_add(4) {
                 Some(v) => v,
                 None => {
@@ -214,14 +230,16 @@ impl<'a> Iterator for ObjectIter<'a> {
                     }));
                 }
             };
-            let ptr = match read_u32_at(self.bytes, ptr_off) {
+            let (slot_size, ptr) = match read_u32_at(self.bytes, slot_off)
+                .and_then(|size| read_u32_at(self.bytes, ptr_off).map(|ptr| (size, ptr)))
+            {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             if ptr == 0 {
                 continue;
             }
-            if let Err(e) = self.decode_collection(ptr) {
+            if let Err(e) = self.decode_collection(slot_size, ptr) {
                 return Some(Err(e));
             }
         }

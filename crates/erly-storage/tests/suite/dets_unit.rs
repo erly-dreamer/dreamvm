@@ -331,3 +331,80 @@ fn permissive_parse_accepts_md5_mismatch() {
         "verify_header_md5 must report mismatch after permissive parse"
     );
 }
+
+// --- slot-owned collection validation ---------------------------------------
+
+const ACTIVE_STATUS: u32 = 0x1234_5678;
+const FREE_STATUS: u32 = 0x03ab_cdef;
+
+fn be_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+}
+
+/// Locate the first slot of `set-typical.dets` that points at an active
+/// collection: returns `(slot_size_offset, collection_offset)`. A slot is
+/// `[BSize:32, Pointer:32]`, and `BSize` equals the collection's size word.
+fn first_active_slot(bytes: &[u8]) -> (usize, usize) {
+    for collection in 312..bytes.len().saturating_sub(8) {
+        if be_u32(bytes, collection + 4) != ACTIVE_STATUS {
+            continue;
+        }
+        let size = be_u32(bytes, collection);
+        let pointer = u32::try_from(collection).expect("fixture offset fits u32");
+        for slot in 4..collection {
+            if be_u32(bytes, slot) == pointer && be_u32(bytes, slot - 4) == size {
+                return (slot - 4, collection);
+            }
+        }
+    }
+    panic!("fixture has no slot pointing at an active collection");
+}
+
+fn objects_of(bytes: &[u8]) -> Vec<Result<erly_storage::dets::DetsObject, DetsError>> {
+    parse(bytes).expect("parse").objects().collect()
+}
+
+#[test]
+fn slot_size_must_match_the_collection_header() {
+    let mut bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
+    assert!(objects_of(&bytes).iter().all(Result::is_ok), "premise");
+    let (slot, collection) = first_active_slot(&bytes);
+    let declared = be_u32(&bytes, collection);
+
+    bytes[slot..slot + 4].copy_from_slice(&(declared + 8).to_be_bytes());
+
+    let results = objects_of(&bytes);
+    assert!(
+        results.iter().any(|r| matches!(
+            r,
+            Err(DetsError::CollectionSizeMismatch { slot_size, declared: d, offset })
+                if *slot_size == declared + 8
+                    && *d == declared
+                    && *offset as usize == collection
+        )),
+        "a slot whose size disagrees with its collection must be refused: {results:?}"
+    );
+}
+
+#[test]
+fn unrecognized_collection_status_is_corruption_but_free_is_skipped() {
+    let mut bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
+    let all = objects_of(&bytes).len();
+    let (_, collection) = first_active_slot(&bytes);
+
+    bytes[collection + 4..collection + 8].copy_from_slice(&FREE_STATUS.to_be_bytes());
+    let freed = objects_of(&bytes);
+    assert!(freed.iter().all(Result::is_ok), "FREE is skipped silently");
+    assert!(freed.len() < all, "the freed collection yields no objects");
+
+    bytes[collection + 4..collection + 8].copy_from_slice(&0xdead_beef_u32.to_be_bytes());
+    let results = objects_of(&bytes);
+    assert!(
+        results.iter().any(|r| matches!(
+            r,
+            Err(DetsError::CollectionStatus { status: 0xdead_beef, offset })
+                if *offset as usize == collection
+        )),
+        "an unrecognized status must not read as a free collection: {results:?}"
+    );
+}

@@ -13,12 +13,20 @@ use crate::mnesia::error::MnesiaError;
 /// # Errors
 ///
 /// Returns [`MnesiaError::Schema`] when the bytes are not a valid
-/// DETS v9 file, [`MnesiaError::SchemaRowShape`] when a row is not a
+/// DETS v9 file, [`MnesiaError::SchemaTableShape`] when the file is not a
+/// `set` keyed on element 2, [`MnesiaError::SchemaRowShape`] when a row is not a
 /// `{schema, Name, CreateList}` tuple, and
 /// [`MnesiaError::CstructFieldShape`] / [`MnesiaError::CstructNoStorage`]
 /// when a create-list field or storage declaration is malformed.
 pub fn parse_schema(bytes: &[u8]) -> Result<Schema, MnesiaError> {
     let dets = crate::dets::parse(bytes).map_err(|source| MnesiaError::Schema { source })?;
+    let header = dets.header();
+    if header.table_type != crate::dets::TableType::Set || header.keypos != 2 {
+        return Err(MnesiaError::SchemaTableShape {
+            table_type: header.table_type,
+            keypos: header.keypos,
+        });
+    }
     let capacity = (dets.header().no_objects as usize).min(bytes.len());
     let mut raw_rows: Vec<(Atom, Vec<(Atom, Term)>)> = Vec::with_capacity(capacity);
     for obj in dets.objects() {

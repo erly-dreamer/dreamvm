@@ -98,6 +98,30 @@ pub enum DetsError {
         /// The collection's offset.
         offset: u32,
     },
+    /// A collection's status word is neither active nor free. Free
+    /// collections are skipped by traversal; any other value means the slot
+    /// does not point at a collection.
+    #[error("DETS collection at 0x{offset:08x} has unrecognized status 0x{status:08x}")]
+    CollectionStatus {
+        /// The observed status word.
+        status: u32,
+        /// The collection's offset.
+        offset: u32,
+    },
+    /// The slot's recorded collection size disagrees with the size word in
+    /// the collection's own header.
+    #[error(
+        "DETS slot records collection size {slot_size} but the header at \
+         0x{offset:08x} declares {declared}"
+    )]
+    CollectionSizeMismatch {
+        /// Size recorded in the slot.
+        slot_size: u32,
+        /// Size declared by the collection header.
+        declared: u32,
+        /// The collection's offset.
+        offset: u32,
+    },
     /// An object's declared size (or a per-key group's declared
     /// size in bag / duplicate_bag) exceeded its collection.
     #[error("DETS object size {declared} at 0x{offset:08x} exceeds collection")]
