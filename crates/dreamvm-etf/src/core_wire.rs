@@ -11,7 +11,6 @@
 use std::borrow::Cow;
 use std::io::Read;
 
-use dreamvm_core_heap::ProcWordVec;
 use dreamvm_core_heap::compare::{BeamCmpCursor, MapPairsCursor, beam_cmp_in_source};
 use dreamvm_core_heap::etf_wire::{
     DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
@@ -334,10 +333,10 @@ pub enum CoreEncodeStep {
 /// Explicit GC-safe workstack encoder for `term_to_binary/1,2` and
 /// `term_to_iovec/1,2`.
 ///
-/// Between [`Self::step_chunk`] calls the process heap may be collected: carry the
-/// encoder's heap words across with [`Self::sync_roots_to`] and
-/// [`Self::sync_roots_from`]. An error is final. It drops everything the encoder
-/// holds, and every later call returns it again.
+/// The encoder keeps its heap words itself. A collection between two
+/// [`Self::step_chunk`] calls relocates them through [`Self::visit_roots`]. An error
+/// is final. It drops everything the encoder holds, and every later call returns it
+/// again.
 pub struct CoreTermEncoder {
     opts: CoreTermToBinaryOpts,
     iovec: bool,
@@ -377,8 +376,10 @@ enum EncoderState {
 /// A compressed frame being written.
 struct Deflate {
     compressor: Compress,
-    /// The `131, 80, Size` header, then room for the largest stream worth keeping.
+    /// The `131, 80, Size` header and the stream so far.
     frame: Vec<u8>,
+    /// Length of the longest stream worth keeping.
+    max_stream: usize,
     /// The last of the input is in: zlib takes nothing but `Finish` from here on.
     finishing: bool,
 }
@@ -450,9 +451,6 @@ const LIST_CELLS_PER_NODE: usize = 8;
 /// Pairs of a map sorted in one step when no key needs following. A flatmap's most.
 const DIRECT_SORT_PAIRS: usize = 32;
 
-/// Comparison fuel a sort spends between two looks at the byte budget.
-const SORT_FUEL_PER_STEP: usize = 64;
-
 /// Input and output of one zlib call. Fixed, so that how the work was sliced
 /// never shows in the compressed bytes.
 const DEFLATE_CHUNK_BYTES: usize = 4096;
@@ -498,52 +496,22 @@ impl CoreTermEncoder {
         })
     }
 
-    /// Copies every heap [`RawWord`] owned by this encoder into `roots` so GC
-    /// traces and relocates them across suspended turns.
-    pub fn sync_roots_to(&self, roots: &mut ProcWordVec) {
-        roots.clear();
-        let marks = match &self.state {
-            EncoderState::Completed(encoding) => &encoding.referenced,
-            _ => &self.referenced,
-        };
-        roots.extend(marks.iter().map(|mark| mark.source));
-        roots.extend_from_slice(&self.work.words);
-        for pairs in &self.work.open_maps {
-            roots.extend_from_slice(pairs);
-        }
-        if let Some(map) = &self.work.collecting {
-            map.sync_roots_to(roots);
-        }
-        self.work.sorter.sync_roots_to(roots);
-    }
-
-    /// Restores potentially GC-relocated [`RawWord`]s from `roots` before
-    /// resuming [`Self::step_chunk`]. Roots other than those
-    /// [`Self::sync_roots_to`] wrote fail the encoding.
-    pub fn sync_roots_from(&mut self, roots: &[RawWord]) {
-        if self.restore_roots(roots).is_none() {
-            self.fail(CoreEtfErr::BadArg);
-        }
-    }
-
-    fn restore_roots(&mut self, mut roots: &[RawWord]) -> Option<()> {
+    /// Visits every heap [`RawWord`] the encoder holds, for a collection to relocate.
+    pub fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
         let marks = match &mut self.state {
-            EncoderState::Failed(_) | EncoderState::Consumed => return Some(()),
             EncoderState::Completed(encoding) => &mut encoding.referenced,
             _ => &mut self.referenced,
         };
         for mark in marks {
-            mark.source = *roots.split_off_first()?;
+            visit(&mut mark.source);
         }
         for words in core::iter::once(&mut self.work.words).chain(&mut self.work.open_maps) {
-            let len = words.len();
-            words.copy_from_slice(roots.split_off(..len)?);
+            words.iter_mut().for_each(&mut *visit);
         }
         if let Some(map) = &mut self.work.collecting {
-            map.sync_roots_from(&mut roots)?;
+            map.visit_roots(visit);
         }
-        self.work.sorter.sync_roots_from(&mut roots)?;
-        roots.is_empty().then_some(())
+        self.work.sorter.visit_roots(visit);
     }
 
     /// Drops all work and makes `err` the answer to every later call.
@@ -561,8 +529,8 @@ impl CoreTermEncoder {
     /// by zlib. Nodes are terms encoded, map nodes collected, map sort steps and
     /// groups of scanned list cells. The budget is checked between steps. The steps
     /// that can pass it are one small term (a number, atom, identity, binary of up to
-    /// 64 bytes, or the head of a fun or record), one list scan, 64 sort steps and
-    /// one 4 KiB zlib call.
+    /// 64 bytes, or the head of a fun or record), one list scan and one 4 KiB zlib
+    /// call.
     ///
     /// # Errors
     /// Returns [`CoreEtfErr`] on invalid terms, unknown atoms/nodes, or limits, and
@@ -675,14 +643,13 @@ impl CoreTermEncoder {
             return Ok(());
         }
         let declared_len = u32::try_from(body_len).map_err(|_| CoreEtfErr::SystemLimit)?;
-        // The frame must not outgrow the plain encoding.
-        let mut frame = vec![0u8; COMPRESSED_HEADER_BYTES + body_len - 5];
-        frame[0] = ETF_VERSION_MAGIC;
-        frame[1] = TAG_COMPRESSED;
-        frame[2..COMPRESSED_HEADER_BYTES].copy_from_slice(&declared_len.to_be_bytes());
+        let mut frame = vec![ETF_VERSION_MAGIC, TAG_COMPRESSED];
+        frame.extend_from_slice(&declared_len.to_be_bytes());
         self.state = EncoderState::Compressing(Deflate {
             compressor: Compress::new(Compression::new(u32::from(level)), true),
             frame,
+            // The frame must not outgrow the plain encoding.
+            max_stream: body_len - 5,
             finishing: false,
         });
         Ok(())
@@ -698,15 +665,14 @@ impl CoreTermEncoder {
             .ok()
             .and_then(|pos| self.out.get(1 + pos..))
             .ok_or(CoreEtfErr::BadArg)?;
-        let room = usize::try_from(out_before)
-            .ok()
-            .and_then(|pos| deflate.frame.get_mut(COMPRESSED_HEADER_BYTES + pos..))
+        let room = (COMPRESSED_HEADER_BYTES + deflate.max_stream)
+            .checked_sub(deflate.frame.len())
             .ok_or(CoreEtfErr::BadArg)?;
-        let room_len = room.len();
+        let mut chunk = [0u8; DEFLATE_CHUNK_BYTES];
         deflate.finishing |= input.len() <= DEFLATE_CHUNK_BYTES;
         let status = compressor.compress(
             &input[..input.len().min(DEFLATE_CHUNK_BYTES)],
-            &mut room[..room_len.min(DEFLATE_CHUNK_BYTES)],
+            &mut chunk[..room.min(DEFLATE_CHUNK_BYTES)],
             if deflate.finishing {
                 FlushCompress::Finish
             } else {
@@ -715,11 +681,10 @@ impl CoreTermEncoder {
         );
         let consumed = (compressor.total_in() - in_before) as usize;
         let produced = (compressor.total_out() - out_before) as usize;
+        deflate.frame.extend_from_slice(&chunk[..produced]);
         budget.bytes += consumed.max(produced).max(1);
         match status {
             Ok(Status::StreamEnd) => {
-                let frame_len = deflate.frame.len() - (room_len - produced);
-                deflate.frame.truncate(frame_len);
                 let bytes = core::mem::take(&mut deflate.frame);
                 self.complete(CoreIovecEncoding {
                     bytes,
@@ -727,7 +692,7 @@ impl CoreTermEncoder {
                     prefix_len: 0,
                 });
             }
-            Ok(_) if produced < room_len && consumed + produced > 0 => {}
+            Ok(_) if produced < room && consumed + produced > 0 => {}
             // Compression does not pay (or failed): keep the plain encoding.
             _ => self.complete_plain(),
         }
@@ -869,11 +834,14 @@ impl CoreTermEncoder {
                 work.collect_or_open(src, map, sort_atoms);
             }
             EncodeFrame::SortMap => {
-                let granted = budget.nodes_left().min(SORT_FUEL_PER_STEP);
-                let mut fuel = granted;
-                let sorted = work.sorter.step(src, Some(ctx.atoms), &mut fuel).is_some();
-                budget.nodes += granted - fuel;
-                budget.bytes += work.sorter.take_compared_bytes();
+                let (nodes, bytes) = (budget.nodes_left(), budget.bytes_left());
+                let (mut fuel, mut byte_fuel) = (nodes, bytes);
+                let sorted = work
+                    .sorter
+                    .step(src, Some(ctx.atoms), &mut fuel, &mut byte_fuel)
+                    .is_some();
+                budget.nodes += nodes - fuel;
+                budget.bytes += bytes - byte_fuel;
                 if sorted {
                     let pairs = work.sorter.take_sorted();
                     work.open_map(pairs);
@@ -1686,6 +1654,7 @@ pub fn prepare_binary_to_term<'a>(
     };
 
     let body = v131.get(1..).ok_or(CoreEtfErr::BadArg)?;
+    let &first_tag = body.first().ok_or(CoreEtfErr::BadArg)?;
     // The byte cap is on the term, not on the `LOCAL_EXT` wrappers in front of it.
     let max_bytes = opts.max_decompressed_bytes.min(MAX_ETF_BYTES) + local_ext_prefix_len(body);
 
@@ -1697,9 +1666,11 @@ pub fn prepare_binary_to_term<'a>(
     //
     // The term decodes from the front of the input. It is walked first when `safe` asks
     // for that, when it may hold a `LOCAL_EXT` wrapper, or when the input is longer than
-    // the decoder accepts.
+    // the decoder accepts. Without a seed the walk refuses a wrapper; one further in is
+    // left for the decoder to refuse.
     let walked = if opts.safe
         || body.len() > max_bytes
+        || first_tag == TAG_LOCAL_EXT
         || (opts.local_hash_seed.is_some() && body.contains(&TAG_LOCAL_EXT))
     {
         Some(scan_term(

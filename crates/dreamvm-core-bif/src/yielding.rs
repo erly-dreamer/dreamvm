@@ -84,9 +84,10 @@ pub enum CoreYieldStep {
 /// A BIF's work split into bounded slices, like OTP's `BIF_TRAP` continuation.
 ///
 /// The runtime parks it on the calling process between slices and resumes it
-/// on the process's next turn, so other processes run in between. It keeps no
-/// heap words itself: every word it needs across slices lives in `roots`, which
-/// the runtime traces and updates when the process's heap is collected.
+/// on the process's next turn, so other processes run in between. Every heap
+/// word it needs across slices lives in `roots`, or in itself where
+/// [`Self::visit_roots`] shows it: the runtime traces and updates both when the
+/// process's heap is collected.
 pub trait CoreYieldingBif: Send + 'static {
     /// Runs one slice of at most about `reductions_budget` reductions.
     fn step(
@@ -112,6 +113,14 @@ pub trait CoreYieldingBif: Send + 'static {
     ) -> CoreYieldStep {
         let _ = exports;
         self.step(ctx, atoms, resources, roots, reductions_budget)
+    }
+
+    /// Visits every heap word the work holds itself, outside `roots`.
+    ///
+    /// Work over many words keeps them here: a collection updates them in
+    /// place, and a slice between collections copies none.
+    fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
+        let _ = visit;
     }
 
     /// The export OTP's BIF traps to when it is not the BIF's own

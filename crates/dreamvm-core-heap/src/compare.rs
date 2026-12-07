@@ -27,7 +27,7 @@ use dreamvm_core_word::{
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
 use crate::etf_wire::RawWordSource;
-use crate::region::{HeapMut, ProcWordVec, TurnRead};
+use crate::region::{HeapMut, TurnRead};
 
 // ============================================================================
 // Shared Crate-Internal Read-Source Trait (`TurnRead`, `HeapMut`, `DetachedRow`, `EvalSource`)
@@ -2086,21 +2086,18 @@ pub(crate) fn collect_map_pairs<'a, S: CompareSource<'a>>(
 /// Bits of two binaries compared per unit of [`BeamCmpCursor`] fuel (`4 KiB`).
 const CMP_SLICE_BITS: usize = 4096 * 8;
 
+/// The most bits of two binaries to compare in one step with `byte_fuel` left.
+fn cmp_slice_bits(byte_fuel: usize) -> usize {
+    byte_fuel.saturating_mul(8).min(CMP_SLICE_BITS)
+}
+
 /// Pairs moved per unit of fuel once one side of a merge has run out.
 const MERGE_COPY_PAIRS: usize = 64;
 
-/// Moves the next `dst.len()` words of `roots` into `dst`.
-fn take_roots(dst: &mut [RawWord], roots: &mut &[RawWord]) -> Option<()> {
-    let (words, rest) = roots.split_at_checked(dst.len())?;
-    dst.copy_from_slice(words);
-    *roots = rest;
-    Some(())
-}
-
 /// Collects a map's pairs one trie node at a time, in iteration order.
 ///
-/// Holds raw words of the source heap. A caller that lets that heap collect between
-/// steps carries them through [`Self::sync_roots_to`] and [`Self::sync_roots_from`].
+/// Holds raw words of the source heap, which a collection between steps relocates
+/// through [`Self::visit_roots`].
 #[derive(Default)]
 pub struct MapPairsCursor {
     nodes: Vec<RawWord>,
@@ -2181,17 +2178,10 @@ impl MapPairsCursor {
         self.pairs
     }
 
-    /// Appends every heap word held here to `roots`.
-    pub fn sync_roots_to(&self, roots: &mut ProcWordVec) {
-        roots.extend_from_slice(&self.nodes);
-        roots.extend_from_slice(&self.pairs);
-    }
-
-    /// Takes back, from the front of `roots`, the words [`Self::sync_roots_to`] appended.
-    /// `None` when `roots` is too short.
-    pub fn sync_roots_from(&mut self, roots: &mut &[RawWord]) -> Option<()> {
-        take_roots(&mut self.nodes, roots)?;
-        take_roots(&mut self.pairs, roots)
+    /// Visits every heap word held here.
+    pub fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
+        self.nodes.iter_mut().for_each(&mut *visit);
+        self.pairs.iter_mut().for_each(visit);
     }
 }
 
@@ -2327,17 +2317,16 @@ struct CmpFrame {
 /// [`beam_cmp_in_source`] in slices, for terms too large to compare in one turn.
 ///
 /// A unit of fuel pays for one list cell, tuple element, record field or map step, or
-/// for 4 KiB of two binaries. Comparing two numbers, atoms, identities, fun heads or
-/// record heads is one step whatever their size.
+/// for up to 4 KiB of two binaries, whose bytes are paid for as well. Comparing two
+/// numbers, atoms, identities, fun heads or record heads is one step whatever their
+/// size.
 ///
-/// The cursor owns raw words of the source heap. A caller that lets that heap collect
-/// between steps carries them through [`Self::sync_roots_to`] and
-/// [`Self::sync_roots_from`].
+/// The cursor holds raw words of the source heap, which a collection between steps
+/// relocates through [`Self::visit_roots`].
 #[derive(Default)]
 pub struct BeamCmpCursor {
     frames: Vec<CmpFrame>,
     maps: Vec<MapSort>,
-    compared_bytes: usize,
 }
 
 impl BeamCmpCursor {
@@ -2365,22 +2354,22 @@ impl BeamCmpCursor {
             .map_or_else(Vec::new, |sort| sort.source.pairs)
     }
 
-    /// Binary payload bytes compared since the last call.
-    #[must_use]
-    pub fn take_compared_bytes(&mut self) -> usize {
-        core::mem::take(&mut self.compared_bytes)
-    }
-
-    /// Runs until the order is known or `fuel` runs out (`None`).
+    /// Runs until the order is known, or until `fuel` or `byte_fuel` runs out (`None`).
+    /// Binary payload takes a byte of `byte_fuel` for each byte compared, never more
+    /// than is left.
     pub fn step<S: RawWordSource + ?Sized>(
         &mut self,
         src: &S,
         atoms: Option<&AtomTable>,
         fuel: &mut usize,
+        byte_fuel: &mut usize,
     ) -> Option<Ordering> {
         while !self.frames.is_empty() {
+            if *byte_fuel == 0 {
+                return None;
+            }
             *fuel = fuel.checked_sub(1)?;
-            let ord = self.advance(src, atoms, fuel);
+            let ord = self.advance(src, atoms, fuel, byte_fuel);
             if ord != Ordering::Equal && !self.settle_keys(ord) {
                 return Some(ord);
             }
@@ -2388,30 +2377,16 @@ impl BeamCmpCursor {
         Some(Ordering::Equal)
     }
 
-    /// Appends every heap word held here to `roots`.
-    pub fn sync_roots_to(&self, roots: &mut ProcWordVec) {
-        for frame in &self.frames {
-            roots.extend_from_slice(&[frame.a, frame.b]);
-        }
-        for sort in &self.maps {
-            sort.source.sync_roots_to(roots);
-            roots.extend_from_slice(&sort.merged);
-        }
-    }
-
-    /// Takes back, from the front of `roots`, the words [`Self::sync_roots_to`] appended.
-    /// `None` when `roots` is too short.
-    pub fn sync_roots_from(&mut self, roots: &mut &[RawWord]) -> Option<()> {
+    /// Visits every heap word held here.
+    pub fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
         for frame in &mut self.frames {
-            let mut words = [frame.a, frame.b];
-            take_roots(&mut words, roots)?;
-            [frame.a, frame.b] = words;
+            visit(&mut frame.a);
+            visit(&mut frame.b);
         }
         for sort in &mut self.maps {
-            sort.source.sync_roots_from(roots)?;
-            take_roots(&mut sort.merged, roots)?;
+            sort.source.visit_roots(visit);
+            sort.merged.iter_mut().for_each(&mut *visit);
         }
-        Some(())
     }
 
     fn push(&mut self, a: RawWord, b: RawWord, kind: CmpKind) {
@@ -2449,6 +2424,7 @@ impl BeamCmpCursor {
         src: &S,
         atoms: Option<&AtomTable>,
         fuel: &mut usize,
+        byte_fuel: &mut usize,
     ) -> Ordering {
         let Some(frame) = self.frames.last_mut() else {
             return Ordering::Equal;
@@ -2509,9 +2485,9 @@ impl BeamCmpCursor {
                     self.frames.pop();
                     return bits_a.bit_len.cmp(&bits_b.bit_len);
                 }
-                let bit_len = (common - at).min(CMP_SLICE_BITS);
+                let bit_len = (common - at).min(cmp_slice_bits(*byte_fuel));
                 *next += bit_len;
-                self.compared_bytes += bit_len.div_ceil(8);
+                *byte_fuel -= bit_len.div_ceil(8);
                 return bits_a.slice(at, bit_len).cmp(&bits_b.slice(at, bit_len));
             }
             CmpKind::Map { next, exact } => {
@@ -2550,7 +2526,7 @@ impl BeamCmpCursor {
                 }
             }
         };
-        self.compare_heads(src, atoms, x, y, exact)
+        self.compare_heads(src, atoms, (x, y, exact), byte_fuel)
     }
 
     /// The order of `a` and `b` as far as their heads tell it. What is left to compare
@@ -2559,9 +2535,8 @@ impl BeamCmpCursor {
         &mut self,
         src: &S,
         atoms: Option<&AtomTable>,
-        a: RawWord,
-        b: RawWord,
-        exact: bool,
+        (a, b, exact): (RawWord, RawWord, bool),
+        byte_fuel: &mut usize,
     ) -> Ordering {
         if a == b {
             return Ordering::Equal;
@@ -2680,11 +2655,15 @@ impl BeamCmpCursor {
             }
             9 => Ordering::Equal,
             10 => {
-                if read_cons(words, a).is_none() || read_cons(words, b).is_none() {
-                    return raw_order;
+                match (read_cons(words, a).is_some(), read_cons(words, b).is_some()) {
+                    (true, true) => {
+                        self.push(a, b, CmpKind::List { exact });
+                        Ordering::Equal
+                    }
+                    (false, false) => raw_order,
+                    // An unreadable cell orders below a readable one.
+                    (readable_a, readable_b) => readable_a.cmp(&readable_b),
                 }
-                self.push(a, b, CmpKind::List { exact });
-                Ordering::Equal
             }
             11 => {
                 let (Some(bits_a), Some(bits_b)) =
@@ -2693,11 +2672,11 @@ impl BeamCmpCursor {
                     return raw_order;
                 };
                 let common = bits_a.bit_len.min(bits_b.bit_len);
-                if common > CMP_SLICE_BITS {
+                if common > cmp_slice_bits(*byte_fuel) {
                     self.push(a, b, CmpKind::Bits { next: 0 });
                     return Ordering::Equal;
                 }
-                self.compared_bytes += common.div_ceil(8);
+                *byte_fuel -= common.div_ceil(8);
                 bits_a.cmp(&bits_b)
             }
             _ => {
@@ -2899,6 +2878,41 @@ mod tests {
             ),
             Ordering::Equal
         );
+    }
+
+    #[test]
+    fn the_cooperative_order_puts_unreadable_cons_cells_first() {
+        use dreamvm_core_word::{SPACE_YOUNG, TAG_CONS};
+
+        use crate::region::RegionOwner;
+
+        let mut owner = RegionOwner::with_capacity(16, 0);
+        owner
+            .with_heap_mut(|heap| {
+                let cell = heap.alloc_cons(RawWord::small(2), RawWord::nil());
+                // Past the initialized words, so its raw word is above `cell`.
+                let dangling = RawWord::direct(TAG_CONS, SPACE_YOUNG, 14);
+                let dangling_next = RawWord::direct(TAG_CONS, SPACE_YOUNG, 15);
+                assert!(dangling.0 > cell.0);
+                let [readable, unreadable, unreadable_next] = [cell, dangling, dangling_next]
+                    .map(|tail| heap.alloc_cons(RawWord::small(1), tail));
+                for (a, b, want) in [
+                    (dangling, cell, Ordering::Less),
+                    (cell, dangling, Ordering::Greater),
+                    (dangling, dangling_next, Ordering::Less),
+                    // After an equal first element.
+                    (unreadable, readable, Ordering::Less),
+                    (readable, unreadable, Ordering::Greater),
+                    (unreadable_next, unreadable, Ordering::Greater),
+                ] {
+                    assert_eq!(beam_cmp_in_source(&*heap, None, a, b, true), want);
+                    let mut cursor = BeamCmpCursor::default();
+                    cursor.start_cmp(a, b, true);
+                    let got = cursor.step(&*heap, None, &mut 10, &mut 10);
+                    assert_eq!(got, Some(want), "{a:?} {b:?}");
+                }
+            })
+            .unwrap();
     }
 
     #[test]
@@ -3107,7 +3121,6 @@ mod tests {
             .collect();
         let read = slab.as_turn_read();
         let mut cursor = BeamCmpCursor::default();
-        let mut roots: ProcWordVec = Vec::new_in(OriginAlloc::new());
         let mut pauses = 0usize;
         for &a in &terms {
             for &b in &terms {
@@ -3115,17 +3128,13 @@ mod tests {
                     let want = beam_cmp_in_source(&read, Some(&atoms), a, b, exact);
                     cursor.start_cmp(a, b, exact);
                     let got = loop {
-                        let mut fuel = 3;
-                        if let Some(ord) = cursor.step(&read, Some(&atoms), &mut fuel) {
+                        let (mut fuel, mut byte_fuel) = (3, 2_500);
+                        let ord = cursor.step(&read, Some(&atoms), &mut fuel, &mut byte_fuel);
+                        if let Some(ord) = ord {
                             break ord;
                         }
-                        assert_eq!(fuel, 0);
+                        assert!(fuel == 0 || byte_fuel == 0);
                         pauses += 1;
-                        roots.clear();
-                        cursor.sync_roots_to(&mut roots);
-                        let mut back = roots.as_slice();
-                        cursor.sync_roots_from(&mut back).expect("own roots");
-                        assert!(back.is_empty());
                     };
                     assert_eq!(got, want, "{a:?} {b:?} exact={exact}");
                 }

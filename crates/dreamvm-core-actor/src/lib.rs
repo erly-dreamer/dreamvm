@@ -2625,14 +2625,23 @@ impl FlushedMonitorSet {
     }
 }
 
+/// The continuation of a [`ParkedBif`].
+pub trait ParkedWork: core::any::Any + Send {
+    /// Visits every heap word the continuation holds itself, for a collection to
+    /// relocate.
+    fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
+        let _ = visit;
+    }
+}
+
 /// A BIF parked across turns, like OTP's `BIF_TRAP` continuation.
 ///
-/// The continuation keeps no heap words itself: every word it needs between
-/// slices is in `roots`, which collections trace and update, and the call's
-/// arguments stay rooted for its exception's error info.
+/// Collections trace and update the words the continuation needs between slices,
+/// in `roots` and in `work` itself. The call's arguments stay rooted for its
+/// exception's error info.
 pub struct ParkedBif {
     /// The continuation; its type belongs to the runtime that parked it.
-    pub work: Box<dyn core::any::Any + Send>,
+    pub work: Box<dyn ParkedWork>,
     /// The call's arguments.
     pub args: Vec<RawWord, OriginAlloc<Processes>>,
     /// The words the continuation keeps between slices.
@@ -2657,26 +2666,30 @@ pub struct ParkedBif {
 }
 
 impl ParkedBif {
-    /// The words a collection traces: the arguments, then the roots.
-    pub fn gc_roots(&self) -> impl Iterator<Item = RawWord> + '_ {
-        self.args.iter().chain(self.roots.iter()).copied()
+    /// Visits every word a collection traces: the arguments, the roots, then the
+    /// continuation's own.
+    pub fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
+        self.args.iter_mut().for_each(&mut *visit);
+        self.roots.iter_mut().for_each(&mut *visit);
+        self.work.visit_roots(visit);
     }
 
-    /// Stores collected words back in [`Self::gc_roots`] order.
+    /// Stores collected words back in [`Self::visit_roots`] order.
     ///
-    /// Panics without modifying `self.args` or `self.roots` if `words` is
-    /// shorter than `self.args.len() + self.roots.len()`.
+    /// Panics without storing any if `words` is shorter than that.
     pub fn write_back_roots(&mut self, words: &[RawWord]) {
-        let expected = self.args.len() + self.roots.len();
+        let mut expected = 0usize;
+        self.visit_roots(&mut |_| expected += 1);
         assert!(
             words.len() >= expected,
             "ParkedBif::write_back_roots expected at least {expected} words, got {}",
             words.len()
         );
-        let (args, rest) = words.split_at(self.args.len());
-        let roots = self.roots.len();
-        self.args.copy_from_slice(args);
-        self.roots.copy_from_slice(&rest[..roots]);
+        let mut at = 0;
+        self.visit_roots(&mut |word| {
+            *word = words[at];
+            at += 1;
+        });
     }
 }
 
@@ -4535,7 +4548,7 @@ impl Actor {
         let mut seq_label_slot: Option<usize> = None;
         let mut parked_slot: Option<usize> = None;
         let mut step_slot: Option<(usize, usize)> = None;
-        if let Some(cold) = self.exec.cold_suspended.as_ref() {
+        if let Some(cold) = self.exec.cold_suspended.as_mut() {
             if let Some(tok) = cold.seq_token.as_ref() {
                 seq_label_slot = Some(roots.len());
                 roots.push(tok.label);
@@ -4543,9 +4556,9 @@ impl Actor {
                 // boxed external pid on this heap.
                 roots.push(tok.sender);
             }
-            if let Some(parked) = cold.parked_bif.as_ref() {
+            if let Some(parked) = cold.parked_bif.as_mut() {
                 parked_slot = Some(roots.len());
-                roots.extend(parked.gc_roots());
+                parked.visit_roots(&mut |word| roots.push(*word));
             }
             // A deferred service apply's arguments are actor-heap words the next
             // service turn runs the apply with.
@@ -5793,6 +5806,20 @@ mod tests {
         assert!(set.take(FLUSHED_SMALL_CAP as u64 + 4));
     }
 
+    /// A parked continuation that holds one heap word.
+    struct HoldsWord(RawWord);
+
+    impl ParkedWork for HoldsWord {
+        fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
+            visit(&mut self.0);
+        }
+    }
+
+    fn held_word(parked: &ParkedBif) -> RawWord {
+        let work: &dyn core::any::Any = &*parked.work;
+        work.downcast_ref::<HoldsWord>().expect("HoldsWord").0
+    }
+
     #[test]
     fn parked_bif_write_back_roots_rejects_short_slice_without_mutating_args() {
         let mut args = Vec::new_in(OriginAlloc::new());
@@ -5802,7 +5829,7 @@ mod tests {
         roots.push(RawWord::small(30));
         roots.push(RawWord::small(40));
         let mut parked = ParkedBif {
-            work: Box::new(()),
+            work: Box::new(HoldsWord(RawWord::small(50))),
             args,
             roots,
             mfa: (1, 2, 2),
@@ -5812,7 +5839,7 @@ mod tests {
             charges_return: false,
             collect_first: false,
         };
-        let short = [RawWord::small(99), RawWord::small(98), RawWord::small(97)];
+        let short = [99, 98, 97, 96].map(RawWord::small);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             parked.write_back_roots(&short);
         }));
@@ -5825,6 +5852,7 @@ mod tests {
             parked.roots.as_slice(),
             &[RawWord::small(30), RawWord::small(40)]
         );
+        assert_eq!(held_word(&parked), RawWord::small(50));
     }
 
     #[test]
@@ -6210,7 +6238,7 @@ mod tests {
             v
         };
         actor.cold_mut().parked_bif = Some(ParkedBif {
-            work: Box::new(()),
+            work: Box::new(HoldsWord(root)),
             args: words(arg),
             roots: words(root),
             mfa: (0, 0, 1),
@@ -6239,6 +6267,7 @@ mod tests {
             ],
             &heap.bins,
         );
+        assert_eq!(held_word(parked), parked.roots[0]);
         let (head, tail) = read.as_cons(read.brand(parked.roots[0])).unwrap();
         assert_eq!(
             head.raw(),

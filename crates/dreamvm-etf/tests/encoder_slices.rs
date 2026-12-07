@@ -4,7 +4,6 @@ use dreamvm_core_heap::binary::{alloc_binary_raw, alloc_sub_bin_raw};
 use dreamvm_core_heap::etf_wire::{EtfContext, VmIdentity};
 use dreamvm_core_heap::hamt::alloc_hamt_from_pairs;
 use dreamvm_core_heap::region::{HeapMut, RegionOwner};
-use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_etf::core_wire::{
     CoreBinaryToTermOpts, CoreEncodeStep, CoreEtfErr, CoreIovecEncoding, CoreTermEncoder,
@@ -70,10 +69,33 @@ struct Sliced {
     max_bytes_spent: usize,
     max_nodes_spent: usize,
     bytes_spent: usize,
+    /// Collections that moved a word the encoder holds.
+    moving_gcs: usize,
+}
+
+/// Collects the heap with nothing but the encoder's words alive. Returns how many of them
+/// moved.
+fn collect(owner: &mut RegionOwner, enc: &mut CoreTermEncoder, full: bool) -> usize {
+    let mut moved = 0;
+    let visit = |relocate: &mut dyn FnMut(&mut RawWord)| {
+        enc.visit_roots(&mut |word| {
+            let before = *word;
+            relocate(word);
+            moved += usize::from(*word != before);
+        });
+    };
+    // No room beyond what survives.
+    if full {
+        owner.collect_full_visit(None, 0, false, visit);
+    } else {
+        owner.collect_minor_visit(None, 0, visit);
+    }
+    moved
 }
 
 /// Encodes in slices of `max_bytes` and `max_nodes`. The first `gcs` pauses each collect
-/// the heap with nothing but the encoder's roots alive.
+/// the heap: two minor collections move everything, into the old space in the end, and
+/// full ones from then on move whatever comes after words that died or were reordered.
 fn sliced(
     vm: &Vm,
     owner: &mut RegionOwner,
@@ -83,7 +105,6 @@ fn sliced(
     (max_bytes, max_nodes, gcs): (usize, usize, usize),
 ) -> Sliced {
     let mut enc = CoreTermEncoder::new(root, opts, iovec).expect("options");
-    let mut roots: ProcWordVec = Vec::new_in(OriginAlloc::new());
     let mut out = Sliced {
         encoding: CoreIovecEncoding {
             bytes: Vec::new(),
@@ -94,6 +115,7 @@ fn sliced(
         max_bytes_spent: 0,
         max_nodes_spent: 0,
         bytes_spent: 0,
+        moving_gcs: 0,
     };
     loop {
         let (step, bytes, nodes) = owner
@@ -113,9 +135,8 @@ fn sliced(
         assert!(bytes + nodes > 0, "a slice must make progress");
         assert_eq!(enc.finish().err(), Some(CoreEtfErr::BadArg), "not done yet");
         if out.slices <= gcs {
-            enc.sync_roots_to(&mut roots);
-            owner.collect_minor(&mut roots, None);
-            enc.sync_roots_from(&roots);
+            let moved = collect(owner, &mut enc, out.slices > 2);
+            out.moving_gcs += usize::from(moved > 0);
         }
     }
 }
@@ -320,7 +341,41 @@ fn a_sort_survives_a_collection_at_every_pause() {
     let want = whole(&vm, &owner, root, opts, false).bytes;
     let got = sliced(&vm, &mut owner, root, opts, false, (4096, 97, usize::MAX));
     assert!(got.slices > 100, "{}", got.slices);
+    assert!(got.moving_gcs > 100, "{}", got.moving_gcs);
     assert!(got.encoding.bytes == want);
+}
+
+#[test]
+fn long_binary_keys_compare_within_the_byte_budget() {
+    let vm = Vm::new();
+    let opts = CoreTermToBinaryOpts {
+        deterministic: true,
+        ..Default::default()
+    };
+    // One byte, and one bit, past a shared 100,000-byte prefix.
+    for shift in [0, 3] {
+        let (mut owner, root) = heap_with(|heap| {
+            let pairs: Vec<_> = (0..4u8)
+                .map(|i| {
+                    let mut key = vec![7; 100_000];
+                    key.extend([3 - i, 0]);
+                    let bin = alloc_binary_raw(heap, &key);
+                    let key = alloc_sub_bin_raw(heap, 0, shift, bin, 0, 100_001).expect("sub");
+                    (key, RawWord::small(i64::from(i)))
+                })
+                .collect();
+            alloc_hamt_from_pairs(heap, Some(&vm.atoms), &pairs)
+        });
+        let want = whole(&vm, &owner, root, opts, false).bytes;
+        assert_eq!(want[want.len() - 2..], [97, 0], "the greatest key is last");
+        // What one reduction buys.
+        let got = sliced(&vm, &mut owner, root, opts, false, (256, 64, 48));
+        assert!(got.encoding.bytes == want);
+        assert!(got.max_bytes_spent <= 256 + 64, "{}", got.max_bytes_spent);
+        // Sorting four keys takes at least four comparisons; then the keys are written.
+        assert!(got.bytes_spent >= 8 * 100_000, "{}", got.bytes_spent);
+        assert!(got.slices >= 8 * 100_000 / 256, "{}", got.slices);
+    }
 }
 
 /// Bytes zlib cannot shrink.
@@ -423,12 +478,7 @@ fn an_error_is_final_and_releases_every_root() {
     assert!(matches!(err, CoreEtfErr::UnknownAtom(_)), "{err:?}");
     assert_eq!(step(usize::MAX), Err(err));
     assert_eq!(enc.finish().err(), Some(err));
-    let mut roots: ProcWordVec = Vec::new_in(OriginAlloc::new());
-    roots.push(root);
-    enc.sync_roots_to(&mut roots);
-    assert!(roots.is_empty());
-    enc.sync_roots_from(&roots);
-    assert_eq!(enc.finish().err(), Some(err));
+    enc.visit_roots(&mut |word| panic!("a failed encoder holds {word:?}"));
 }
 
 #[test]
@@ -448,10 +498,5 @@ fn finish_hands_out_one_encoding() {
     assert_eq!(step(&mut enc), Ok((CoreEncodeStep::Done, 0, 0)));
     assert!(enc.finish().is_ok());
     assert_eq!(enc.finish().err(), Some(CoreEtfErr::BadArg));
-    assert_eq!(step(&mut enc), Err(CoreEtfErr::BadArg));
-
-    // Roots from somewhere else end the encoding rather than encode stale words.
-    let mut enc = CoreTermEncoder::new(root, CoreTermToBinaryOpts::default(), false).expect("opts");
-    enc.sync_roots_from(&[root, root]);
     assert_eq!(step(&mut enc), Err(CoreEtfErr::BadArg));
 }

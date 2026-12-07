@@ -104,11 +104,11 @@ fn decode_every_way(vm: &Vm, body: &[u8]) -> Option<Vec<u8>> {
     let encode = |slab: &DetachedEtfSlab| {
         term_to_binary(&slab.as_turn_read(), slab.root, vm.ctx()).expect("encode")
     };
-    let (detached, used) =
-        decode_prepared_to_detached(&prepared, vm.ctx(), Some(vm.seed), false, None)
-            .expect("a prepared term decodes");
-    assert_eq!(used, bytes.len());
-    let detached = encode(&detached);
+    let detached = decode_prepared_to_detached(&prepared, vm.ctx(), Some(vm.seed), false, None)
+        .map(|(slab, used)| {
+            assert_eq!(used, bytes.len());
+            encode(&slab)
+        });
 
     let mut owner = RegionOwner::with_capacity(4096, 64);
     let (on_heap, _) = owner
@@ -121,10 +121,9 @@ fn decode_every_way(vm: &Vm, body: &[u8]) -> Option<Vec<u8>> {
                 false,
                 None,
                 None,
-            )
-            .expect("a prepared term decodes");
+            )?;
             assert_eq!(decoded.bytes_consumed, bytes.len());
-            term_to_binary(&*heap, decoded.root, vm.ctx()).expect("encode")
+            Ok(term_to_binary(&*heap, decoded.root, vm.ctx()).expect("encode"))
         })
         .expect("heap");
     assert_eq!(on_heap, detached);
@@ -132,9 +131,13 @@ fn decode_every_way(vm: &Vm, body: &[u8]) -> Option<Vec<u8>> {
     let body = prepared
         .validated_body_for_decode(&vm.atoms, Some(vm.seed), false)
         .expect("same node");
-    let sliced = decode_sliced(vm, body, prepared.opts()).expect("sliced");
-    assert_eq!(encode(&sliced), detached);
-    Some(detached)
+    let sliced = decode_sliced(vm, body, prepared.opts())
+        .map(|slab| encode(&slab))
+        .map_err(CoreEtfErr::from);
+    assert_eq!(sliced, detached);
+    // The walk checks hashes and nodes; the decode, what else an identity holds.
+    assert!(matches!(detached, Ok(_) | Err(CoreEtfErr::BadArg)));
+    detached.ok()
 }
 
 /// Every case as an Erlang expression over `L` (a wrapped pid), `P` (that pid, its node
@@ -186,6 +189,50 @@ const OTP_CASES: &[(&str, &str)] = &[
         "NIL node in REFERENCE_EXT",
         "<<B/binary,104,2,101,106,5:32,0,I/binary>>",
     ),
+    (
+        "PID_EXT with creation 3",
+        "<<B/binary,104,2,103,106,5:32,0:32,3,I/binary>>",
+    ),
+    (
+        "PID_EXT with creation 4",
+        "<<B/binary,104,2,103,106,5:32,0:32,4,I/binary>>",
+    ),
+    (
+        "PORT_EXT with creation 3",
+        "<<B/binary,104,2,102,106,5:32,3,I/binary>>",
+    ),
+    (
+        "PORT_EXT with creation 4",
+        "<<B/binary,104,2,102,106,5:32,4,I/binary>>",
+    ),
+    (
+        "REFERENCE_EXT with creation 4",
+        "<<B/binary,104,2,101,106,5:32,4,I/binary>>",
+    ),
+    (
+        "NEW_REFERENCE_EXT with creation 3",
+        "<<B/binary,104,2,114,1:16,106,3,5:32,I/binary>>",
+    ),
+    (
+        "NEW_REFERENCE_EXT with creation 4",
+        "<<B/binary,104,2,114,1:16,106,4,5:32,I/binary>>",
+    ),
+    (
+        "NEW_PORT_EXT with creation 4",
+        "<<B/binary,104,2,89,106,5:32,4:32,I/binary>>",
+    ),
+    (
+        "V4_PORT_EXT with creation 4",
+        "<<B/binary,104,2,120,106,5:64,4:32,I/binary>>",
+    ),
+    (
+        "NEWER_REFERENCE_EXT with creation 4",
+        "<<B/binary,104,2,90,1:16,106,4:32,5:32,I/binary>>",
+    ),
+    (
+        "PID_EXT of a named node with creation 4",
+        "<<104,2,103,119,3,\"a@b\",5:32,0:32,4,I/binary>>",
+    ),
 ];
 
 fn dream_cases(vm: &Vm) -> Vec<Vec<u8>> {
@@ -211,13 +258,33 @@ fn dream_cases(vm: &Vm) -> Vec<Vec<u8>> {
         cat(&[&[104, 1], &b]),
         cat(&[&b, &[104, 2], &p[..p.len() - 4], &[0, 0, 0, 7], &i]),
         cat(&[&b, &[104, 2, 101, 106, 0, 0, 0, 5, 0], &i]),
+        cat(&[&b, &[104, 2, 103, 106, 0, 0, 0, 5, 0, 0, 0, 0, 3], &i]),
+        cat(&[&b, &[104, 2, 103, 106, 0, 0, 0, 5, 0, 0, 0, 0, 4], &i]),
+        cat(&[&b, &[104, 2, 102, 106, 0, 0, 0, 5, 3], &i]),
+        cat(&[&b, &[104, 2, 102, 106, 0, 0, 0, 5, 4], &i]),
+        cat(&[&b, &[104, 2, 101, 106, 0, 0, 0, 5, 4], &i]),
+        cat(&[&b, &[104, 2, 114, 0, 1, 106, 3, 0, 0, 0, 5], &i]),
+        cat(&[&b, &[104, 2, 114, 0, 1, 106, 4, 0, 0, 0, 5], &i]),
+        cat(&[&b, &[104, 2, 89, 106, 0, 0, 0, 5, 0, 0, 0, 4], &i]),
+        cat(&[
+            &b,
+            &[104, 2, 120, 106, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 4],
+            &i,
+        ]),
+        cat(&[&b, &[104, 2, 90, 0, 1, 106, 0, 0, 0, 4, 0, 0, 0, 5], &i]),
+        cat(&[
+            &[104, 2, 103, 119, 3],
+            b"a@b",
+            &[0, 0, 0, 5, 0, 0, 0, 0, 4],
+            &i,
+        ]),
     ]
 }
 
 /// Whether each case decodes, recorded from OTP 29.1.2 and checked against it below.
 const DECODES: &[bool] = &[
     true, false, false, false, false, true, true, false, true, false, true, true, true, false,
-    true, true,
+    true, true, true, false, true, false, false, true, false, true, true, true, false,
 ];
 
 #[test]
@@ -364,6 +431,21 @@ fn a_prepared_term_decodes_only_where_its_checks_hold() {
     assert!(!refused(&prepared, &vm, Some(vm.seed)));
     assert!(refused(&prepared, &vm, Some(other.seed)));
     assert!(refused(&prepared, &vm, None));
+}
+
+#[test]
+fn preparing_refuses_an_empty_body_and_a_wrapper_without_a_seed() {
+    let vm = Vm::new(3);
+    let wrapped = [&[131], &vm.local_ext(RawWord::small(42))[..]].concat();
+    let refused = |bytes: &[u8], opts| prepare_binary_to_term(bytes, &vm.atoms, opts).err();
+    for opts in [CoreBinaryToTermOpts::default(), vm.opts()] {
+        assert_eq!(refused(&[131], opts), Some(CoreEtfErr::BadArg));
+    }
+    assert_eq!(
+        refused(&wrapped, CoreBinaryToTermOpts::default()),
+        Some(CoreEtfErr::BadArg)
+    );
+    assert_eq!(refused(&wrapped, vm.opts()), None);
 }
 
 #[test]

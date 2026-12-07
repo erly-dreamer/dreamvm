@@ -248,6 +248,9 @@ mod tests {
 
     const CREATION: u32 = 3;
 
+    /// The pid [`wrapped_pid`] wraps.
+    const PID: RawWord = RawWord::local_pid(0, 1, 5);
+
     /// A list of `len` elements `[wrapper..., 1, 1, ...]`, ended by `tail`.
     fn list_v131(wrapper: &[u8], len: u32, tail: u8) -> Vec<u8> {
         let mut bytes = vec![131, 108];
@@ -272,7 +275,7 @@ mod tests {
             local_hash_seed: local_hash_seed(CREATION),
             ..Default::default()
         };
-        term_to_binary_with_opts(&slab.as_turn_read(), RawWord::local_pid(0, 1, 5), ctx, opts)
+        term_to_binary_with_opts(&slab.as_turn_read(), PID, ctx, opts)
             .expect("encode")
             .split_off(1)
     }
@@ -291,7 +294,19 @@ mod tests {
     }
 
     fn step(work: &mut BinaryToTerm, atoms: &AtomTable, budget: u32) -> CoreYieldStep {
-        let mut owner = RegionOwner::with_capacity(1 << 20, 64);
+        step_on(&mut heap(), work, atoms, budget)
+    }
+
+    fn heap() -> RegionOwner {
+        RegionOwner::with_capacity(1 << 20, 64)
+    }
+
+    fn step_on(
+        owner: &mut RegionOwner,
+        work: &mut BinaryToTerm,
+        atoms: &AtomTable,
+        budget: u32,
+    ) -> CoreYieldStep {
         let (step, overflow) = owner
             .with_bif_ctx(|ctx| {
                 let top = ctx.heap.young_top;
@@ -323,17 +338,48 @@ mod tests {
     #[test]
     fn a_wrapped_pid_decodes_across_slices() {
         let atoms = AtomTable::with_bootstrap();
-        let bytes = list_v131(&wrapped_pid(&atoms), 100_000, 106);
-        let mut work = decode(&bytes, &atoms, CREATION, false);
-        let mut pauses = 0;
-        while let CoreYieldStep::BudgetExhausted { .. } = step(&mut work, &atoms, 500) {
-            assert!(work.decode_state.is_some());
-            pauses += 1;
+        let wrapper = wrapped_pid(&atoms);
+        let first = list_v131(&wrapper, 100_000, 106);
+        // The wrapper ends the list, many slices in: `[1, 1, ..., Pid]`.
+        let mut last = list_v131(&[], 100_000, 106);
+        last[2..6].copy_from_slice(&100_001u32.to_be_bytes());
+        last.splice(last.len() - 1..last.len() - 1, wrapper);
+        for (bytes, pid_at) in [(first, 0), (last, 100_000)] {
+            let mut work = decode(&bytes, &atoms, CREATION, false);
+            let mut owner = heap();
+            let mut pauses = 0;
+            let list = loop {
+                match step_on(&mut owner, &mut work, &atoms, 500) {
+                    CoreYieldStep::BudgetExhausted { .. } => {
+                        assert!(work.decode_state.is_some());
+                        pauses += 1;
+                    }
+                    CoreYieldStep::Complete { result, .. } => break result,
+                    _ => panic!("the decode must complete, after {pauses} pauses"),
+                }
+            };
+            assert!(pauses > 2);
+            assert!(work.decode_state.is_none());
+            let elems = owner
+                .with_turn_read(list, |read, _| {
+                    let mut elems = Vec::new();
+                    let mut cell = list;
+                    while let Some((head, tail)) = read.as_cons(read.brand(cell)) {
+                        elems.push(head.raw());
+                        cell = tail.raw();
+                    }
+                    assert!(cell.is_nil());
+                    elems
+                })
+                .expect("turn read");
+            assert_eq!(elems.len(), 100_001);
+            for (at, elem) in elems.into_iter().enumerate() {
+                let want = if at == pid_at { PID } else { RawWord::small(1) };
+                assert_eq!(elem, want, "element {at}");
+            }
+            // The finished decode cannot run again.
+            assert_failed_for_good(&mut work, &atoms, 500);
         }
-        assert!(pauses > 2);
-        assert!(work.decode_state.is_none());
-        // The finished decode cannot run again.
-        assert_failed_for_good(&mut work, &atoms, 500);
     }
 
     #[test]

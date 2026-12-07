@@ -1158,6 +1158,17 @@ pub struct BifTrap {
 /// trap waits for its target module to autoload or finish `on_load`.
 struct ParkedExportTrap;
 
+impl dreamvm_core_actor::ParkedWork for ParkedExportTrap {}
+
+/// A yielding BIF's work, as [`dreamvm_core_actor::ParkedBif::work`] stores it.
+struct ParkedSlices(Box<dyn dreamvm_core_bif::yielding::CoreYieldingBif>);
+
+impl dreamvm_core_actor::ParkedWork for ParkedSlices {
+    fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
+        self.0.visit_roots(visit);
+    }
+}
+
 /// Continues a BIF call at `pc` as its trap: a call through the export, so
 /// call trace and `save_calls` see it, that returns to the BIF's caller.
 fn trap_to_export(
@@ -1221,16 +1232,22 @@ impl core::fmt::Debug for CoreBifFailure {
 /// A BIF call whose work continues in bounded slices.
 ///
 /// Its words stay valid across collections: every collection that runs while
-/// the call is in flight roots `args` and `roots` and writes them back.
+/// the call is in flight updates `args`, `roots` and the words `work` holds.
 pub struct YieldingBif {
     work: Box<dyn dreamvm_core_bif::yielding::CoreYieldingBif>,
     /// The call's arguments, for its exception's error info.
     args: dreamvm_core_heap::ProcWordVec,
-    /// The words `work` keeps between slices.
+    /// The words `work` keeps between slices outside itself.
     roots: dreamvm_core_heap::ProcWordVec,
 }
 
 impl YieldingBif {
+    fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
+        self.args.iter_mut().for_each(&mut *visit);
+        self.roots.iter_mut().for_each(&mut *visit);
+        self.work.visit_roots(visit);
+    }
+
     /// Collects `ov` into the heap with this call's words and `extra` rooted.
     fn collect_overflow(
         &mut self,
@@ -1239,18 +1256,19 @@ impl YieldingBif {
         extra: Option<&mut RawWord>,
     ) {
         let base = env.saved_words.len();
-        env.saved_words.extend_from_slice(&self.args);
-        env.saved_words.extend_from_slice(&self.roots);
+        self.visit_roots(&mut |word| env.saved_words.push(*word));
         if let Some(w) = extra.as_deref() {
             env.saved_words.push(*w);
         }
         gc_turn_roots(env, Some(ov), 0);
-        let (args, rest) = env.saved_words[base..].split_at(self.args.len());
-        let (roots, rest) = rest.split_at(self.roots.len());
-        self.args.copy_from_slice(args);
-        self.roots.copy_from_slice(roots);
+        let mut at = base;
+        let mut restore = |word: &mut RawWord| {
+            *word = env.saved_words[at];
+            at += 1;
+        };
+        self.visit_roots(&mut restore);
         if let Some(w) = extra {
-            *w = rest[0];
+            restore(w);
         }
         env.saved_words.truncate(base);
     }
@@ -5939,7 +5957,7 @@ fn park_or_finish_yielding_bif(
             };
             ensure_cold_state(env.cold_suspended).parked_bif =
                 Some(dreamvm_core_actor::ParkedBif {
-                    work: Box::new(work),
+                    work: Box::new(ParkedSlices(work)),
                     args,
                     roots,
                     mfa,
@@ -6219,6 +6237,7 @@ pub(crate) fn resume_parked_bif(
         charges_return: _,
         collect_first: _,
     } = env.cold_suspended.as_mut()?.parked_bif.take()?;
+    let work: Box<dyn core::any::Any> = work;
     if work.is::<ParkedExportTrap>() {
         return Some(trap_to_export(
             env,
@@ -6232,8 +6251,8 @@ pub(crate) fn resume_parked_bif(
             kctx,
         ));
     }
-    let work = *work
-        .downcast::<Box<dyn dreamvm_core_bif::yielding::CoreYieldingBif>>()
+    let ParkedSlices(work) = *work
+        .downcast::<ParkedSlices>()
         .expect("only core-exec parks a BIF call");
     let bif = Box::new(YieldingBif { work, args, roots });
     Some(park_or_finish_yielding_bif(
@@ -11900,7 +11919,7 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for YieldingTermToBinary {
         ctx: &mut dreamvm_core_bif::BifCtx<'_>,
         atoms: &AtomTable,
         _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
-        roots: &mut dreamvm_core_heap::ProcWordVec,
+        _roots: &mut dreamvm_core_heap::ProcWordVec,
         reductions_budget: u32,
         exports: dreamvm_core_bif::yielding::LiveExports<'_>,
     ) -> dreamvm_core_bif::yielding::CoreYieldStep {
@@ -11908,7 +11927,6 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for YieldingTermToBinary {
         use dreamvm_etf::core_wire::{CoreEncodeStep, CoreEtfErr};
 
         let enc = &mut self.encoder;
-        enc.sync_roots_from(roots);
         let max_bytes = (reductions_budget.max(1) as usize).saturating_mul(256);
         let max_nodes = (reductions_budget.max(1) as usize).saturating_mul(64);
         let step_res = {
@@ -11935,8 +11953,6 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for YieldingTermToBinary {
                 max_nodes,
             )
         };
-        // After an error the encoder holds no roots.
-        enc.sync_roots_to(roots);
         let (reds, encoding) = match step_res {
             Ok((CoreEncodeStep::Paused, _, _)) => {
                 return CoreYieldStep::BudgetExhausted {
@@ -11970,6 +11986,10 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for YieldingTermToBinary {
                 reductions: reds.max(1),
             },
         }
+    }
+
+    fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
+        self.encoder.visit_roots(visit);
     }
 }
 
@@ -12161,9 +12181,6 @@ fn eval_term_to_binary_or_iovec(
                 dreamvm_core_heap::OriginAlloc::new(),
             );
             args.extend_from_slice(args_raw);
-            let mut roots =
-                dreamvm_core_heap::ProcWordVec::new_in(dreamvm_core_heap::OriginAlloc::new());
-            encoder.sync_roots_to(&mut roots);
             Err(CoreBifFailure::Yield(Box::new(YieldingBif {
                 work: Box::new(YieldingTermToBinary {
                     encoder,
@@ -12172,7 +12189,7 @@ fn eval_term_to_binary_or_iovec(
                     local_id: local_vm_id,
                 }),
                 args,
-                roots,
+                roots: dreamvm_core_heap::ProcWordVec::new_in(dreamvm_core_heap::OriginAlloc::new()),
             })))
         }
     }
@@ -17013,6 +17030,116 @@ mod tests {
     use dreamvm_core_heap::bs_match::bs_start_match_raw;
     use dreamvm_core_heap::{Code, OriginAlloc, RegionOwner};
     use dreamvm_core_word::AtomTable;
+
+    #[test]
+    fn a_parked_map_sort_keeps_its_words_where_a_collection_finds_them() {
+        use dreamvm_core_actor::ParkedBif;
+        use dreamvm_core_bif::yielding::{CoreYieldStep, CoreYieldingBif, LiveExports};
+        use dreamvm_core_heap::ProcWordVec;
+        use dreamvm_etf::core_wire::{CoreTermEncoder, CoreTermToBinaryOpts};
+
+        const KEYS: i64 = 5_000;
+        let atoms = AtomTable::with_bootstrap();
+        let mut owner = RegionOwner::with_capacity(1 << 18, 64);
+        let (map, overflow) = owner
+            .with_heap_mut(|heap| {
+                // Dead, so the first collection moves everything after it.
+                let _ = heap.alloc_tuple2(RawWord::small(1), RawWord::small(2));
+                let pairs: Vec<_> = (0..KEYS)
+                    .map(|i| {
+                        let i = (i * 7_919) % KEYS;
+                        let key = heap.alloc_tuple2(RawWord::small(0), RawWord::small(i));
+                        (key, RawWord::small(i))
+                    })
+                    .collect();
+                dreamvm_core_heap::hamt::alloc_hamt_from_pairs(heap, Some(&atoms), &pairs)
+            })
+            .expect("heap");
+        assert!(overflow.is_none());
+
+        let opts = CoreTermToBinaryOpts {
+            deterministic: true,
+            ..Default::default()
+        };
+        let work: Box<dyn CoreYieldingBif> = Box::new(YieldingTermToBinary {
+            encoder: CoreTermEncoder::new(map, opts, false).expect("options"),
+            iovec: false,
+            nodes: std::sync::Arc::default(),
+            local_id: dreamvm_core_heap::etf_wire::VmIdentity::new(&atoms, "t2b@localhost", 1),
+        });
+        let mut parked = ParkedBif {
+            work: Box::new(ParkedSlices(work)),
+            args: ProcWordVec::new_in(OriginAlloc::new()),
+            roots: ProcWordVec::new_in(OriginAlloc::new()),
+            mfa: (0, 0, 2),
+            trap_mfa: (0, 0, 2),
+            call_pc: 0,
+            is_tail: false,
+            charges_return: false,
+            collect_first: false,
+        };
+        let live = LiveExports {
+            active: &|_, _, _| false,
+            make_stub: &|_, _, _| {},
+            local_funs: None,
+            local_fun_encoder: None,
+        };
+        let (mut pauses, mut most_held) = (0, 0);
+        let binary = loop {
+            let ParkedBif { work, roots, .. } = &mut parked;
+            let work: &mut dyn core::any::Any = &mut **work;
+            let ParkedSlices(work) = work.downcast_mut().expect("ParkedSlices");
+            let (step, _) = owner
+                .with_bif_ctx(|ctx| {
+                    let mut resources = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
+                    work.step_with_exports(ctx, &atoms, &mut resources, roots, 20, live)
+                })
+                .expect("ctx");
+            assert!(roots.is_empty(), "a slice copies no words out");
+            match step {
+                CoreYieldStep::BudgetExhausted { .. } => pauses += 1,
+                CoreYieldStep::Complete { result, .. } => break result,
+                _ => panic!("the encoding must complete, after {pauses} pauses"),
+            }
+            let mut held = 0usize;
+            let visit = |relocate: &mut dyn FnMut(&mut RawWord)| {
+                parked.visit_roots(&mut |word| {
+                    held += 1;
+                    relocate(word);
+                });
+            };
+            if pauses % 2 == 1 {
+                owner.collect_minor_visit(None, 1 << 10, visit);
+            } else {
+                owner.collect_full_visit(None, 1 << 10, false, visit);
+            }
+            most_held = most_held.max(held);
+        };
+        assert!(pauses > 20, "{pauses}");
+        assert!(
+            most_held >= 2 * KEYS as usize,
+            "the sort itself must have been collected: {most_held}"
+        );
+
+        let mut want = vec![131, 116];
+        want.extend((KEYS as u32).to_be_bytes());
+        for i in 0..KEYS as u32 {
+            let int = match u8::try_from(i) {
+                Ok(byte) => vec![97, byte],
+                Err(_) => [&[98], &i.to_be_bytes()[..]].concat(),
+            };
+            want.extend([104, 2, 97, 0]);
+            want.extend([&int[..], &int].concat());
+        }
+        let got = owner
+            .with_turn_read(binary, |read, _| {
+                dreamvm_core_heap::etf_wire::read_bitstring(read, binary)
+                    .map(|(bytes, _)| bytes.into_owned())
+            })
+            .flatten()
+            .expect("a binary");
+        assert!(got[..] == want[..]);
+    }
 
     fn make_env_and_run_bs_int(
         bytes: &[u8],

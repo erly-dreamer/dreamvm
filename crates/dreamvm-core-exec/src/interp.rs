@@ -3019,13 +3019,8 @@ fn gc_turn_roots_impl(
     }
 
     // Zero-allocation in-place root scanning (`0` `Global` `Vec<RawWord>` allocations on the
-    // common path!). Only if a rare parked BIF or cross-language activation stack is active do we
-    // pull its root list.
-    let mut parked_roots: Vec<RawWord> = env
-        .cold_suspended
-        .as_ref()
-        .and_then(|c| c.parked_bif.as_ref())
-        .map_or_else(Vec::new, |p| p.gc_roots().collect());
+    // common path!). Only if a rare cross-language activation stack is active do we pull its root
+    // list.
     let mut caller_frame_roots: Vec<RawWord> = Vec::new();
     if let Some(cold) = env.cold_suspended.as_deref_mut() {
         for frame in &mut cold.caller_frames {
@@ -3040,7 +3035,6 @@ fn gc_turn_roots_impl(
         let outbox = &mut *env.outbox;
         let msg_head = *env.msg_head;
         let cold_suspended = &mut *env.cold_suspended;
-        let parked_slice = &mut parked_roots[..];
         let caller_frame_slice = &mut caller_frame_roots[..];
 
         let visit = |relocate: &mut dyn FnMut(&mut RawWord)| {
@@ -3056,14 +3050,14 @@ fn gc_turn_roots_impl(
             for msg in outbox.iter_mut() {
                 relocate(&mut msg.payload);
             }
-            if let Some(cold) = cold_suspended.as_deref_mut()
-                && let Some(tok) = cold.seq_token.as_mut()
-            {
-                relocate(&mut tok.label);
-                relocate(&mut tok.sender);
-            }
-            for r in parked_slice.iter_mut() {
-                relocate(r);
+            if let Some(cold) = cold_suspended.as_deref_mut() {
+                if let Some(tok) = cold.seq_token.as_mut() {
+                    relocate(&mut tok.label);
+                    relocate(&mut tok.sender);
+                }
+                if let Some(parked) = cold.parked_bif.as_mut() {
+                    parked.visit_roots(relocate);
+                }
             }
             for r in caller_frame_slice.iter_mut() {
                 relocate(r);
@@ -3090,12 +3084,6 @@ fn gc_turn_roots_impl(
         }
     }
 
-    if !parked_roots.is_empty()
-        && let Some(cold) = env.cold_suspended.as_deref_mut()
-        && let Some(parked) = cold.parked_bif.as_mut()
-    {
-        parked.write_back_roots(&parked_roots);
-    }
     if !caller_frame_roots.is_empty()
         && let Some(cold) = env.cold_suspended.as_deref_mut()
     {
@@ -3372,9 +3360,9 @@ impl GcRoots {
                 words.push(tok.label);
                 words.push(tok.sender);
             }
-            if let Some(parked) = cold.parked_bif.as_ref() {
+            if let Some(parked) = cold.parked_bif.as_mut() {
                 parked_slot = Some(words.len());
-                words.extend(parked.gc_roots());
+                parked.visit_roots(&mut |word| words.push(*word));
             }
         }
         Self {

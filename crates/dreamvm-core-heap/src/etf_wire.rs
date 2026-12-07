@@ -2831,6 +2831,15 @@ fn resolve_wire_node(
     Ok((atom_id, name, false))
 }
 
+/// The creation byte of `PID_EXT`, `PORT_EXT`, `REFERENCE_EXT` and `NEW_REFERENCE_EXT`,
+/// at most 3 whichever node it goes with (`is_tiny_creation`, external.c).
+fn read_tiny_creation(r: &mut WireReader<'_>) -> Result<u32, EtfDecodeErr> {
+    match r.read_u8()? {
+        creation @ 0..=3 => Ok(u32::from(creation)),
+        _ => Err(EtfDecodeErr::BadArg),
+    }
+}
+
 /// The creation of a node read by [`resolve_wire_node`]. This VM's own comes with a
 /// `NIL` node, whatever number follows it (`dec_is_this_node`).
 fn wire_creation(read: u32, nil_node: bool, local_id: &VmIdentity) -> u32 {
@@ -3307,7 +3316,7 @@ fn decode_body_slice(
                 let creation = if tag == TAG_NEW_PID_EXT {
                     r.read_u32_be()?
                 } else {
-                    u32::from(r.read_u8()?)
+                    read_tiny_creation(&mut r)?
                 };
                 let creation = wire_creation(creation, nil_node, local_id);
                 if let Some(slot) = intern_or_lookup_node(
@@ -3351,7 +3360,7 @@ fn decode_body_slice(
                     u64::from(r.read_u32_be()?)
                 };
                 let creation = if tag == TAG_PORT_EXT {
-                    u32::from(r.read_u8()?)
+                    read_tiny_creation(&mut r)?
                 } else {
                     r.read_u32_be()?
                 };
@@ -3396,7 +3405,7 @@ fn decode_body_slice(
                 let creation = if tag == TAG_NEWER_REFERENCE_EXT {
                     r.read_u32_be()?
                 } else {
-                    u32::from(r.read_u8()?)
+                    read_tiny_creation(&mut r)?
                 };
                 let creation = wire_creation(creation, nil_node, local_id);
                 if id_count.saturating_mul(4) > r.remaining() {
@@ -3445,10 +3454,7 @@ fn decode_body_slice(
                 if id0 >= MAX_REFERENCE {
                     return Err(EtfDecodeErr::BadArg);
                 }
-                let creation = u32::from(r.read_u8()?);
-                if creation > 3 {
-                    return Err(EtfDecodeErr::BadArg);
-                }
+                let creation = read_tiny_creation(&mut r)?;
                 let creation = wire_creation(creation, nil_node, local_id);
                 if let Some(slot) = intern_or_lookup_node(
                     node_atom_id,
