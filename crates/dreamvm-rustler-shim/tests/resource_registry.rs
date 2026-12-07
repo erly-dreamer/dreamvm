@@ -268,8 +268,9 @@ impl Resource for Watching {
     const IMPLEMENTS_DOWN: bool = true;
 }
 
-#[test]
-fn monitoring_a_resource_without_down_returns_before_the_context_check() {
+/// Run `body` as one NIF call with a live `target` pid to monitor, and return whether
+/// the call succeeded.
+fn in_nif(body: impl for<'a> FnOnce(Env<'a>, &LocalPid)) {
     let domain = CoreResourceDomain::with_bootstrap_atoms();
     domain.register_resource_type::<Plain>();
     domain.register_resource_type::<Watching>();
@@ -277,19 +278,10 @@ fn monitoring_a_resource_without_down_returns_before_the_context_check() {
     let target = domain.register_live_pid(target_raw);
     let mut host = new_host(&domain);
     let mut owner = RegionOwner::with_capacity(512, 64);
-
     owner
         .with_bif_ctx(|ctx| {
             let ret = run_core_nif(ctx, &domain, Some(&mut host), &[], |env, _| {
-                let plain = ResourceArc::new(Plain);
-                let watching = ResourceArc::new(Watching);
-                let monitor = env.monitor(&watching, &target).expect("monitor");
-
-                // On a scheduler thread outside a resource callback, `None` is a
-                // context error for a `down` resource, but a plain one has no
-                // callback to guard.
-                assert!(plain.monitor(None, &target).is_none());
-                assert!(!plain.demonitor(None, &monitor));
+                body(env, &target);
                 Ok(0_i64.encode(env))
             });
             assert!(
@@ -298,4 +290,261 @@ fn monitoring_a_resource_without_down_returns_before_the_context_check() {
             );
         })
         .expect("with_bif_ctx");
+}
+
+#[test]
+fn monitoring_a_resource_without_down_returns_before_the_context_check() {
+    in_nif(|_, target| {
+        let plain = ResourceArc::new(Plain);
+        // On a scheduler thread outside a resource callback, `None` is a context
+        // error for a `down` resource, but a plain one has no callback to guard.
+        assert!(plain.monitor(None, target).is_none());
+    });
+}
+
+#[test]
+fn demonitoring_through_a_resource_without_down_returns_before_the_context_check() {
+    in_nif(|env, target| {
+        // A monitor minted by a resource that has a `down` callback.
+        let watching = ResourceArc::new(Watching);
+        let monitor = env.monitor(&watching, target).expect("monitor");
+
+        let plain = ResourceArc::new(Plain);
+        assert!(!plain.demonitor(None, &monitor));
+    });
+}
+
+// ----------------------------------------------------------------------------
+// Resource types are named within their module
+// ----------------------------------------------------------------------------
+
+/// Load `module` at reload generation `gen` with the types `stage` opens.
+fn load(
+    domain: &Arc<CoreResourceDomain>,
+    host: &mut SimpleCoreProcessHost,
+    module: &str,
+    dylib_gen: u32,
+    stage: impl FnOnce(CoreModuleNifLoader) -> CoreModuleNifLoader,
+) {
+    stage(CoreModuleNifLoader::new(module).with_dev_reload(true, dylib_gen))
+        .run_on_load(domain, host, |env| 0_i64.encode(env), |_, _| true)
+        .expect("the load commits");
+}
+
+/// Whether `resource` still decodes as a `T` handle.
+fn handle_is_live<T: Resource>(
+    domain: &Arc<CoreResourceDomain>,
+    host: &mut SimpleCoreProcessHost,
+    owner: &mut RegionOwner,
+    resource: RawWord,
+) -> bool {
+    owner
+        .with_bif_ctx(|ctx| {
+            let arg = BifVal::from_raw_unchecked_call(resource);
+            let mut live = false;
+            let ret = run_core_nif(ctx, domain, Some(host), &[arg], |env, args| {
+                live = args[0].decode::<ResourceArc<T>>().is_ok();
+                Ok(0_i64.encode(env))
+            });
+            assert!(!ret.is_err());
+            live
+        })
+        .expect("with_bif_ctx")
+        .0
+}
+
+fn make_probe_twin(
+    domain: &Arc<CoreResourceDomain>,
+    host: &mut SimpleCoreProcessHost,
+    owner: &mut RegionOwner,
+) -> RawWord {
+    owner
+        .with_bif_ctx(|ctx| {
+            run_core_nif(ctx, domain, Some(host), &[], |env, _| {
+                Ok(ResourceArc::new(ProbeTwin {}).encode(env))
+            })
+            .into_result()
+            .expect("resource made")
+            .raw()
+        })
+        .expect("with_bif_ctx")
+        .0
+}
+
+#[test]
+fn a_reload_retires_only_its_own_modules_resource_types() {
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    let mut host = new_host(&domain);
+    let mut owner = RegionOwner::with_capacity(512, 64);
+    // Two modules open resource types of one logical name.
+    load(&domain, &mut host, "Elixir.OwnerA", 1, |l| {
+        l.with_resource_type::<ProbeA>()
+    });
+    load(&domain, &mut host, "Elixir.OwnerB", 1, |l| {
+        l.with_resource_type::<ProbeTwin>()
+    });
+    let from_a = make_probe_a(&domain, &mut host, &mut owner);
+    let from_b = make_probe_twin(&domain, &mut host, &mut owner);
+
+    // Module B reloads. Module A's handle stays live, and A still makes new ones.
+    load(&domain, &mut host, "Elixir.OwnerB", 2, |l| {
+        l.with_resource_type::<ProbeTwin>()
+    });
+    assert!(handle_is_live::<ProbeA>(
+        &domain, &mut host, &mut owner, from_a
+    ));
+    assert!(domain.is_resource_type_registered::<ProbeA>());
+    let _ = make_probe_a(&domain, &mut host, &mut owner);
+
+    // Module A reloads with a changed layout: its own old handle is retired, and
+    // module B's is not.
+    load(&domain, &mut host, "Elixir.OwnerA", 2, |l| {
+        l.with_resource_type::<ProbeB>()
+    });
+    assert!(!handle_is_live::<ProbeA>(
+        &domain, &mut host, &mut owner, from_a
+    ));
+    assert!(handle_is_live::<ProbeTwin>(
+        &domain, &mut host, &mut owner, from_b
+    ));
+}
+
+#[test]
+fn of_two_types_one_load_opens_under_a_name_the_later_opening_is_committed() {
+    for (first, second) in [("ProbeA", "ProbeB"), ("ProbeB", "ProbeA")] {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        let mut host = new_host(&domain);
+        load(
+            &domain,
+            &mut host,
+            "Elixir.OpensTwice",
+            1,
+            |l| match first {
+                "ProbeA" => l
+                    .with_resource_type::<ProbeA>()
+                    .with_resource_type::<ProbeB>(),
+                _ => l
+                    .with_resource_type::<ProbeB>()
+                    .with_resource_type::<ProbeA>(),
+            },
+        );
+        let (later, earlier) = match second {
+            "ProbeB" => (
+                domain.is_resource_type_registered::<ProbeB>(),
+                domain.is_resource_type_registered::<ProbeA>(),
+            ),
+            _ => (
+                domain.is_resource_type_registered::<ProbeA>(),
+                domain.is_resource_type_registered::<ProbeB>(),
+            ),
+        };
+        assert!(later, "{second}, opened last, is the committed type");
+        assert!(!earlier, "{first} was superseded within the load");
+    }
+}
+
+// ----------------------------------------------------------------------------
+// One selected registration serves an allocation
+// ----------------------------------------------------------------------------
+
+/// Two types of one name and hash with the same size and different alignment.
+struct Packed {
+    _bytes: [u8; 16],
+}
+#[repr(align(16))]
+struct Aligned {
+    _bytes: [u8; 16],
+}
+
+impl Resource for Packed {
+    const TYPE_NAME: &'static str = "registry.shape";
+    const LAYOUT_HASH: u64 = 7;
+}
+impl Resource for Aligned {
+    const TYPE_NAME: &'static str = "registry.shape";
+    const LAYOUT_HASH: u64 = 7;
+}
+
+#[test]
+fn a_symbolic_type_lookup_needs_the_registered_alignment_not_only_the_size() {
+    assert_eq!(size_of::<Packed>(), size_of::<Aligned>());
+    assert_ne!(align_of::<Packed>(), align_of::<Aligned>());
+
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    domain.reload_dev_resource_type::<Packed>(1);
+    assert!(!domain.is_resource_type_registered::<Aligned>());
+
+    let mut host = new_host(&domain);
+    let mut owner = RegionOwner::with_capacity(512, 64);
+    let mut raised = None;
+    owner
+        .with_bif_ctx(|ctx| {
+            let aligned = run_core_nif_with_exception(
+                ctx,
+                &domain,
+                Some(&mut host),
+                &[],
+                &mut raised,
+                |env, _| Ok(ResourceArc::new(Aligned { _bytes: [0; 16] }).encode(env)),
+            );
+            assert!(
+                aligned.is_err(),
+                "a type of another alignment is not the registered one"
+            );
+        })
+        .expect("with_bif_ctx");
+}
+
+/// Two types of one name, with no layout hash.
+struct ZeroHashA;
+struct ZeroHashB;
+impl Resource for ZeroHashA {
+    const TYPE_NAME: &'static str = "registry.zero";
+}
+impl Resource for ZeroHashB {
+    const TYPE_NAME: &'static str = "registry.zero";
+}
+
+#[test]
+fn a_resource_records_the_generation_of_the_row_it_was_allocated_under_whatever_its_hash() {
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    domain.reload_dev_resource_type::<ZeroHashA>(2);
+    let mut host = new_host(&domain);
+    let mut owner = RegionOwner::with_capacity(512, 64);
+    let resource = owner
+        .with_bif_ctx(|ctx| {
+            run_core_nif(ctx, &domain, Some(&mut host), &[], |env, _| {
+                Ok(ResourceArc::new(ZeroHashA).encode(env))
+            })
+            .into_result()
+            .expect("resource made")
+            .raw()
+        })
+        .expect("with_bif_ctx")
+        .0;
+
+    // Read as the other type of its name, the handle reports the generation it was
+    // stamped with: the committed one, not zero for lack of a layout hash.
+    let (stored, _) =
+        owner
+            .with_bif_ctx(|ctx| {
+                let arg = BifVal::from_raw_unchecked_call(resource);
+                let mut stored = u32::MAX;
+                let ret =
+                    run_core_nif(ctx, &domain, Some(&mut host), &[arg], |env, args| {
+                        match args[0].decode::<ResourceArc<ZeroHashB>>() {
+                            Err(Error::RaiseTerm(error)) => {
+                                let (_, _, old, _): (Atom, Atom, u32, u32) =
+                                    error.encode(env).decode()?;
+                                stored = old;
+                                Ok(0_i64.encode(env))
+                            }
+                            _ => panic!("a handle of another generation's type must be stale"),
+                        }
+                    });
+                assert!(!ret.is_err());
+                stored
+            })
+            .expect("with_bif_ctx");
+    assert_eq!(stored, 2);
 }

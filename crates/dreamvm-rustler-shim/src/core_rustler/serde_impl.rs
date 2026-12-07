@@ -130,6 +130,9 @@ pub enum CoreSerdeError {
     InvalidStructKey,
 
     NonFiniteFloat,
+    /// The VM refused to admit a string or byte string, which is over its
+    /// binary ceiling; the call fails as `system_limit`.
+    BinaryRefused,
 }
 pub use self::CoreSerdeError as Error;
 
@@ -190,7 +193,10 @@ impl<'a, T: Deserialize<'a> + 'a> Decoder<'a> for SerdeTerm<T> {
 
 #[inline]
 fn str_to_term_or_bin<'a>(env: &Env<'a>, string: &str) -> Result<Term<'a>, Error> {
-    atoms::str_to_term(env, string).or_else(|_| Ok(string.encode(*env)))
+    atoms::str_to_term(env, string).or_else(|_| {
+        env.try_bytes_term(string.as_bytes())
+            .map_err(|_| Error::BinaryRefused)
+    })
 }
 
 #[inline]
@@ -473,12 +479,13 @@ impl<'a> ser::Serializer for Serializer<'a> {
 
     #[inline]
     fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
-        Ok(v.encode(self.env))
+        self.serialize_bytes(v.as_bytes())
     }
 
     #[inline]
     fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
-        Ok(self.env.make_bytes_term(v))
+        // A binary the VM refuses to admit is an error, not a placeholder term.
+        self.env.try_bytes_term(v).map_err(|_| Error::BinaryRefused)
     }
 
     #[inline]
@@ -2335,10 +2342,49 @@ mod tests {
         with_serde_env(|env| {
             // Rustler writes such a name as a binary but cannot compare against it.
             let term = to_term(env, LongNamed).expect("the long name is written as a binary");
+            let marker = crate::Atom::from_str(env, "__struct__")
+                .expect("the marker atom")
+                .encode(env);
+            let name = term.map_get(marker).expect("the struct marker is a key");
+            assert!(name.is_binary(), "the name is a binary, not an atom");
+            assert_eq!(name.decode::<String>().ok().as_deref(), Some(long_name()));
             assert!(matches!(
                 from_term::<LongNamed>(term),
                 Err(Error::InvalidStructName)
             ));
         });
+    }
+    /// Serializes through `serialize_bytes`.
+    struct RawBytes(Vec<u8>);
+
+    impl Serialize for RawBytes {
+        fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(&self.0)
+        }
+    }
+
+    #[test]
+    fn a_string_or_byte_string_over_the_binary_ceiling_is_an_error_not_a_placeholder() {
+        use dreamvm_core_bif::BifErr;
+        use dreamvm_core_bif::nif_rustler_bridge::MAX_NIF_BINARY_BYTES;
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        let mut owner = RegionOwner::with_capacity(4096, 128);
+        let (outcome, _) = owner
+            .with_bif_ctx(|ctx| {
+                run_core_nif(ctx, &domain, None, &[], |env, _| {
+                    let too_big = "a".repeat(MAX_NIF_BINARY_BYTES + 1);
+                    assert!(matches!(to_term(env, &too_big), Err(Error::BinaryRefused)));
+                    assert!(matches!(
+                        to_term(env, RawBytes(vec![0; MAX_NIF_BINARY_BYTES + 1])),
+                        Err(Error::BinaryRefused)
+                    ));
+                    Ok(0_i64.encode(env))
+                })
+                .into_result()
+                .map(|_| ())
+            })
+            .expect("bif context");
+        // The refusal is recorded against the call, whatever the NIF returns.
+        assert_eq!(outcome, Err(BifErr::SystemLimit));
     }
 }

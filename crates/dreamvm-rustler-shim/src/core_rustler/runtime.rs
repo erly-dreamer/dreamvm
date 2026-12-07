@@ -3,7 +3,7 @@
 
 use core::any::{Any, TypeId};
 use core::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrd};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, Weak};
@@ -38,6 +38,10 @@ struct TypeInstanceCacheEntry {
     type_epoch: u64,
     type_id: Option<TypeId>,
     type_instance: u64,
+    /// The reload generation of the registration an allocation lookup selected,
+    /// cached with its instance; `None` for an entry only the current-instance
+    /// check wrote.
+    allocation_gen: Option<u32>,
 }
 
 impl TypeInstanceCacheEntry {
@@ -46,6 +50,7 @@ impl TypeInstanceCacheEntry {
         type_epoch: 0,
         type_id: None,
         type_instance: 0,
+        allocation_gen: None,
     };
 }
 
@@ -311,6 +316,10 @@ static NEXT_TYPE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 struct RegisteredTypeMeta {
     type_id: TypeId,
     instance: u64,
+    /// The BEAM module whose load registered the type. OTP keys a resource type by
+    /// `(module, name)`, so a reload retires only its own module's rows. A type
+    /// registered outside a module load belongs to the unnamed module `""`.
+    module: &'static str,
     type_name: &'static str,
     layout_hash: u64,
     size: usize,
@@ -333,6 +342,11 @@ impl RegisteredTypeMeta {
         Self::of_with_gen::<T>(0)
     }
 
+    /// Whether this row is `module`'s type named `type_name`.
+    fn is_named(&self, module: &str, type_name: &str) -> bool {
+        self.module == module && self.type_name == type_name
+    }
+
     fn of_with_gen<T: Resource>(dylib_gen: u32) -> Self {
         let type_name = if T::TYPE_NAME.is_empty() {
             core::any::type_name::<T>()
@@ -342,6 +356,7 @@ impl RegisteredTypeMeta {
         Self {
             type_id: TypeId::of::<T>(),
             instance: NEXT_TYPE_INSTANCE.fetch_add(1, AtomicOrd::Relaxed),
+            module: "",
             type_name,
             layout_hash: T::LAYOUT_HASH,
             size: core::mem::size_of::<T>(),
@@ -404,6 +419,9 @@ pub struct CoreResourceDomain {
     closed: core::sync::atomic::AtomicBool,
     pending_callback_count: AtomicUsize,
     registered_types: RwLock<HashMap<TypeId, RegisteredTypeMeta>>,
+    /// The module each committed type belongs to. A row a reload retires leaves its
+    /// owner here, so the type's own handles still resolve their module's rows.
+    type_owners: RwLock<HashMap<TypeId, &'static str>>,
     activated_modules: RwLock<HashMap<String, u64>>,
     live_pids: RwLock<HashSet<RawWord>>,
     registered_names: RwLock<HashMap<String, RawWord>>,
@@ -427,6 +445,7 @@ impl CoreResourceDomain {
             closed: core::sync::atomic::AtomicBool::new(false),
             pending_callback_count: AtomicUsize::new(0),
             registered_types: RwLock::new(HashMap::new()),
+            type_owners: RwLock::new(HashMap::new()),
             activated_modules: RwLock::new(HashMap::new()),
             live_pids: RwLock::new(HashSet::new()),
             registered_names: RwLock::new(HashMap::new()),
@@ -480,6 +499,7 @@ impl CoreResourceDomain {
     /// prior registration (`ADR 0066`).
     pub fn reload_dev_resource_type<T: Resource>(&self, dylib_gen: u32) {
         let mut meta = RegisteredTypeMeta::of_with_gen::<T>(dylib_gen);
+        meta.module = self.type_owner(meta.type_id);
         let mut reg = self
             .registered_types
             .write()
@@ -489,7 +509,7 @@ impl CoreResourceDomain {
                 return None;
             }
             reg.values()
-                .filter(|m| m.type_name == meta.type_name)
+                .filter(|m| m.is_named(meta.module, meta.type_name))
                 .max_by_key(|m| m.dylib_gen)
                 .copied()
         });
@@ -500,10 +520,20 @@ impl CoreResourceDomain {
             meta.instance = prev.instance;
         }
         if dylib_gen > 0 && !meta.type_name.is_empty() {
-            reg.retain(|_, m| !(m.type_name == meta.type_name && m.dylib_gen > 0));
+            reg.retain(|_, m| !(m.is_named(meta.module, meta.type_name) && m.dylib_gen > 0));
         }
         reg.insert(meta.type_id, meta);
         self.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
+    }
+
+    /// The module `tid` was committed under, or the unnamed module `""`.
+    fn type_owner(&self, tid: TypeId) -> &'static str {
+        self.type_owners
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tid)
+            .copied()
+            .unwrap_or("")
     }
 
     /// Checks whether `resource` is a stale handle from an earlier `dreamvm dev` `dylib_gen`
@@ -519,9 +549,13 @@ impl CoreResourceDomain {
         } else {
             T::TYPE_NAME
         };
+        // A resource type is named within its module: another module's type of
+        // the same name is a different type.
+        let module = self.type_owner(resource.type_id);
         let same_logical_type = resource.type_id == TypeId::of::<T>()
             || (!resource.layout.type_name.is_empty()
-                && resource.layout.type_name == expected_name);
+                && resource.layout.type_name == expected_name
+                && module == self.type_owner(TypeId::of::<T>()));
         if !same_logical_type {
             return None;
         }
@@ -535,7 +569,7 @@ impl CoreResourceDomain {
                     return None;
                 }
                 reg.values()
-                    .filter(|m| m.type_name == expected_name && m.dylib_gen > 0)
+                    .filter(|m| m.is_named(module, expected_name) && m.dylib_gen > 0)
                     .max_by_key(|m| m.dylib_gen)
                     .copied()
             })
@@ -598,6 +632,7 @@ impl CoreResourceDomain {
         epoch_before: u64,
         slot_idx: usize,
     ) -> bool {
+        let module = self.type_owner(resource.type_id);
         let reg = self
             .registered_types
             .read()
@@ -609,7 +644,7 @@ impl CoreResourceDomain {
                     return None;
                 }
                 reg.values()
-                    .filter(|m| m.type_name == resource.layout.type_name)
+                    .filter(|m| m.is_named(module, resource.layout.type_name))
                     .max_by_key(|m| m.dylib_gen)
             })
             .is_some_and(|meta| meta.instance == resource.type_instance);
@@ -621,14 +656,19 @@ impl CoreResourceDomain {
                     type_epoch: epoch_before,
                     type_id: Some(resource.type_id),
                     type_instance: resource.type_instance,
+                    allocation_gen: None,
                 });
             });
         }
         current
     }
 
+    /// The registration `T` allocates under: the type instance a new resource
+    /// records and the reload generation of the same registered row, selected
+    /// together so a reload between two reads cannot pair one row's instance
+    /// with another's generation.
     #[inline]
-    fn lookup_type_instance<T: Resource>(&self) -> Option<u64> {
+    fn lookup_registration<T: Resource>(&self) -> Option<(u64, u32)> {
         let epoch = self.type_epoch();
         let tid = TypeId::of::<T>();
         let cached = TYPE_INSTANCE_CACHE.with(|slots| {
@@ -637,8 +677,9 @@ impl CoreResourceDomain {
                 if entry.domain_id == self.domain_id
                     && entry.type_epoch == epoch
                     && entry.type_id == Some(tid)
+                    && let Some(dylib_gen) = entry.allocation_gen
                 {
-                    return Some(entry.type_instance);
+                    return Some((entry.type_instance, dylib_gen));
                 }
             }
             None
@@ -651,7 +692,7 @@ impl CoreResourceDomain {
         } else {
             T::TYPE_NAME
         };
-        self.lookup_type_instance_slow(
+        self.lookup_registration_slow(
             tid,
             type_name,
             T::LAYOUT_HASH,
@@ -663,7 +704,7 @@ impl CoreResourceDomain {
 
     #[cold]
     #[inline(never)]
-    fn lookup_type_instance_slow(
+    fn lookup_registration_slow(
         &self,
         tid: TypeId,
         type_name: &'static str,
@@ -671,12 +712,13 @@ impl CoreResourceDomain {
         size: usize,
         align: usize,
         epoch_before: u64,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u32)> {
+        let module = self.type_owner(tid);
         let reg = self
             .registered_types
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let instance = reg
+        let (instance, dylib_gen) = reg
             .get(&tid)
             .or_else(|| {
                 if layout_hash == 0 || type_name.is_empty() {
@@ -685,12 +727,12 @@ impl CoreResourceDomain {
                 reg.values()
                     .filter(|m| {
                         m.dylib_gen > 0
-                            && m.type_name == type_name
+                            && m.is_named(module, type_name)
                             && m.layout_matches(layout_hash, size, align)
                     })
                     .max_by_key(|m| m.dylib_gen)
             })
-            .map(|meta| meta.instance)?;
+            .map(|meta| (meta.instance, meta.dylib_gen))?;
         drop(reg);
         let slot_idx = (instance as usize) & (TYPE_CACHE_SLOTS - 1);
         TYPE_INSTANCE_CACHE.with(|slots| {
@@ -699,13 +741,15 @@ impl CoreResourceDomain {
                 type_epoch: epoch_before,
                 type_id: Some(tid),
                 type_instance: instance,
+                allocation_gen: Some(dylib_gen),
             });
         });
-        Some(instance)
+        Some((instance, dylib_gen))
     }
 
     /// Return `true` when resource type `T` has been committed in this domain.
     pub fn is_resource_type_registered<T: Resource>(&self) -> bool {
+        let module = self.type_owner(TypeId::of::<T>());
         let reg = self
             .registered_types
             .read()
@@ -721,7 +765,7 @@ impl CoreResourceDomain {
         !type_name.is_empty()
             && reg.values().any(|m| {
                 m.dylib_gen > 0
-                    && m.type_name == type_name
+                    && m.is_named(module, type_name)
                     && m.layout_matches(
                         T::LAYOUT_HASH,
                         core::mem::size_of::<T>(),
@@ -981,7 +1025,7 @@ impl CoreResourceDomain {
     }
 
     pub(crate) fn alloc_resource_arc<T: Resource>(self: &Arc<Self>, data: T) -> ResourceArc<T> {
-        let type_instance = self.lookup_type_instance::<T>().unwrap_or_else(|| {
+        let (type_instance, dylib_gen) = self.lookup_registration::<T>().unwrap_or_else(|| {
             panic!(
                 "ResourceArc::new requires `{}` to be registered in CoreResourceDomain",
                 core::any::type_name::<T>()
@@ -991,28 +1035,6 @@ impl CoreResourceDomain {
             core::any::type_name::<T>()
         } else {
             T::TYPE_NAME
-        };
-        let dylib_gen = if T::LAYOUT_HASH != 0 {
-            let reg = self
-                .registered_types
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            reg.get(&TypeId::of::<T>())
-                .or_else(|| {
-                    if type_name.is_empty() {
-                        return None;
-                    }
-                    reg.values()
-                        .filter(|m| {
-                            m.dylib_gen > 0
-                                && m.type_name == type_name
-                                && m.layout_hash == T::LAYOUT_HASH
-                        })
-                        .max_by_key(|m| m.dylib_gen)
-                })
-                .map_or(0, |m| m.dylib_gen)
-        } else {
-            0
         };
         let layout_hash = T::LAYOUT_HASH;
         let layout = ResourceLayoutMeta::with_shape(
@@ -1071,11 +1093,12 @@ impl CoreResourceDomain {
         new_layout_hash: u64,
         new_dylib_gen: u32,
     ) {
+        let tid = TypeId::of::<T>();
+        let module = self.type_owner(tid);
         let mut reg = self
             .registered_types
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let tid = TypeId::of::<T>();
         let type_name = if T::TYPE_NAME.is_empty() {
             core::any::type_name::<T>()
         } else {
@@ -1088,7 +1111,7 @@ impl CoreResourceDomain {
                 return None;
             }
             reg.values()
-                .filter(|m| m.type_name == type_name)
+                .filter(|m| m.is_named(module, type_name))
                 .max_by_key(|m| m.dylib_gen)
                 .copied()
         });
@@ -1103,13 +1126,14 @@ impl CoreResourceDomain {
             _ => NEXT_TYPE_INSTANCE.fetch_add(1, AtomicOrd::Relaxed),
         };
         if new_dylib_gen > 0 && !type_name.is_empty() {
-            reg.retain(|_, m| !(m.type_name == type_name && m.dylib_gen > 0));
+            reg.retain(|_, m| !(m.is_named(module, type_name) && m.dylib_gen > 0));
         }
         reg.insert(
             tid,
             RegisteredTypeMeta {
                 type_id: tid,
                 instance: next_instance,
+                module,
                 type_name,
                 layout_hash: new_layout_hash,
                 size,
@@ -1544,27 +1568,46 @@ impl CoreProcessHost for SimpleCoreProcessHost {
     }
 }
 
+/// The types one load opened, in opening order.
 #[derive(Default)]
 pub(crate) struct CoreResourceStagingTx {
-    staged: HashMap<TypeId, RegisteredTypeMeta>,
+    staged: Vec<RegisteredTypeMeta>,
 }
 
 impl CoreResourceStagingTx {
     fn new() -> Self {
-        Self {
-            staged: HashMap::new(),
-        }
+        Self::default()
     }
 
-    /// Opens `T` for the loading library. OTP's `enif_open_resource_type` with
+    /// Opens a type for the loading library. OTP's `enif_open_resource_type` with
     /// `ERL_NIF_RT_CREATE` looks only among committed types, so opening the same
     /// name again during one load succeeds and the later opening is the type the
-    /// load commits.
+    /// load commits: it replaces the earlier opening of that name, whatever type
+    /// that was.
+    fn stage(&mut self, meta: RegisteredTypeMeta) {
+        self.staged.retain(|m| m.type_name != meta.type_name);
+        self.staged.push(meta);
+    }
+
+    /// Opens `T` for the loading library.
     pub(crate) fn register_type<T: Resource>(&mut self) -> Result<(), ResourceInitError> {
-        let meta = RegisteredTypeMeta::of::<T>();
-        self.staged.insert(meta.type_id, meta);
+        self.stage(RegisteredTypeMeta::of::<T>());
         Ok(())
     }
+}
+
+/// The module name a load stamps on the types it commits. A module name outlives
+/// every row that carries it, and the set of module names is as small as the set
+/// of loadable modules.
+fn module_owner(module: &str) -> &'static str {
+    static MODULES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut modules = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&owner) = modules.get(module) {
+        return owner;
+    }
+    let owner: &'static str = Box::leak(module.to_owned().into_boxed_str());
+    modules.insert(owner);
+    owner
 }
 
 pub(crate) struct CoreCallContext<'a> {
@@ -1591,6 +1634,9 @@ pub enum CoreOnLoadRejection {
     ResourceAllocationVetoed,
     /// Duplicate pre-staged resource type registration failed.
     DuplicateResourceRegistration,
+    /// The `load` callback used a value the VM refused to admit (a full atom table,
+    /// the binary ceiling), even if it then returned `true`.
+    AdmissionRefused,
 }
 
 /// Transactional `init!` `on_load` runner staging resource registrations and rolling
@@ -1660,9 +1706,10 @@ impl CoreModuleNifLoader {
     ) -> Result<u64, CoreOnLoadRejection> {
         let mut tx = CoreResourceStagingTx::new();
         for meta in self.prestaged {
-            if tx.staged.insert(meta.type_id, meta).is_some() {
+            if tx.staged.iter().any(|m| m.type_id == meta.type_id) {
                 return Err(CoreOnLoadRejection::DuplicateResourceRegistration);
             }
+            tx.stage(meta);
         }
 
         let caller_pid = host.self_pid();
@@ -1674,6 +1721,7 @@ impl CoreModuleNifLoader {
         );
 
         let mut committed_tx: Option<CoreResourceStagingTx> = None;
+        let mut admission_refused = false;
         // A panicking load callback is contained, so the daemon must not treat it as a crash.
         let _caught = CaughtDispatch::new();
         let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -1699,6 +1747,7 @@ impl CoreModuleNifLoader {
                         let env = Env(&frame);
                         let info = load_info_builder(env);
                         let accepted = load(env, info);
+                        admission_refused = frame.system_limit_refused.get();
                         committed_tx = frame
                             .ctx
                             .staging
@@ -1719,7 +1768,13 @@ impl CoreModuleNifLoader {
         if !accepted {
             return Err(CoreOnLoadRejection::ReturnedFalse);
         }
+        // The callback consumed a value the VM refused: the library is not loaded
+        // whatever the callback went on to return.
+        if admission_refused {
+            return Err(CoreOnLoadRejection::AdmissionRefused);
+        }
 
+        let owner = module_owner(&self.module);
         if let Some(final_tx) = committed_tx
             && !final_tx.staged.is_empty()
         {
@@ -1727,18 +1782,26 @@ impl CoreModuleNifLoader {
                 .registered_types
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            for (tid, mut meta) in final_tx.staged {
+            let mut owners = domain
+                .type_owners
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for mut meta in final_tx.staged {
+                let tid = meta.type_id;
                 // The transaction's final configuration owns the generation, so the
                 // order of `with_dev_reload` and the staging calls is immaterial.
                 meta.dylib_gen = self.dylib_gen;
+                meta.module = owner;
                 if self.dev_reload {
                     meta.from_cdylib = self.from_cdylib;
+                    // A module's reload carries over and retires only that module's
+                    // rows: another module may use the same logical name.
                     let prior = reg.get(&tid).copied().or_else(|| {
                         if meta.type_name.is_empty() {
                             return None;
                         }
                         reg.values()
-                            .filter(|m| m.type_name == meta.type_name)
+                            .filter(|m| m.is_named(owner, meta.type_name))
                             .max_by_key(|m| m.dylib_gen)
                             .copied()
                     });
@@ -1755,10 +1818,11 @@ impl CoreModuleNifLoader {
                         meta.instance = prev.instance;
                     }
                     if meta.dylib_gen > 0 && !meta.type_name.is_empty() {
-                        reg.retain(|_, m| !(m.type_name == meta.type_name && m.dylib_gen > 0));
+                        reg.retain(|_, m| !(m.is_named(owner, meta.type_name) && m.dylib_gen > 0));
                     }
                 }
                 reg.insert(tid, meta);
+                owners.insert(tid, owner);
             }
             domain.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
         }
@@ -1997,7 +2061,7 @@ pub(crate) fn run_core_nif_on_ctx_with_host_ops<'ctx, 'call, 'vm>(
             match res {
                 Ok(Ok(term)) => {
                     if direct.is_badarg_marked() {
-                        lower_marked_refusal(env, &domain.atoms, raised_out)
+                        lower_marked_refusal(env)
                     } else {
                         BifRet::ok(BifVal::from_raw_unchecked_call(term.raw))
                     }
@@ -2051,18 +2115,18 @@ fn lower_core_nif_err<'call>(
         Error::BadArg => BifRet::err(BifErr::BadArg),
         Error::Atom(name) => {
             if bridge.is_badarg_marked() {
-                lower_marked_refusal(env, atoms, raised_out)
+                lower_marked_refusal(env)
             } else {
                 match bridge.intern_atom(name) {
                     Ok(id) => BifRet::ok(BifVal::atom(id)),
-                    Err(refusal) => lower_atom_refusal(atoms, refusal, raised_out),
+                    Err(refusal) => lower_atom_refusal(&refusal),
                 }
             }
         }
         Error::Term(enc) => match encode_error_term_contained(env, enc) {
             Ok(payload_raw) => {
                 if bridge.is_badarg_marked() {
-                    lower_marked_refusal(env, atoms, raised_out)
+                    lower_marked_refusal(env)
                 } else {
                     let tup = bridge.tuple2_raw(RawWord::atom(ATOM_ERROR), payload_raw);
                     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
@@ -2075,14 +2139,12 @@ fn lower_core_nif_err<'call>(
                 *raised_out = Some(RawWord::atom(id));
                 BifRet::err(map_raise_atom_to_bif_err(name))
             }
-            Err(refusal) => lower_atom_refusal(atoms, refusal, raised_out),
+            Err(refusal) => lower_atom_refusal(&refusal),
         },
         Error::RaiseTerm(enc) => match encode_error_term_contained(env, enc) {
             Ok(payload_raw) => {
                 if bridge.is_badarg_marked() {
-                    let refused = lower_marked_refusal(env, atoms, raised_out);
-                    raised_out.get_or_insert(RawWord::atom(ATOM_BADARG));
-                    refused
+                    lower_marked_refusal(env)
                 } else {
                     *raised_out = Some(payload_raw);
                     BifRet::err(BifErr::BadArg)
@@ -2096,34 +2158,22 @@ fn lower_core_nif_err<'call>(
 /// Lower a call whose infallible encoder was refused: `system_limit` when an
 /// admission limit refused it, `badarg` otherwise.
 #[cold]
-fn lower_marked_refusal<'call>(
-    env: Env<'_>,
-    atoms: &AtomTable,
-    raised_out: &mut Option<RawWord>,
-) -> BifRet<'call> {
+fn lower_marked_refusal<'call>(env: Env<'_>) -> BifRet<'call> {
     if env.0.system_limit_refused.get() {
-        lower_atom_refusal(atoms, Error::RaiseAtom("system_limit"), raised_out)
+        BifRet::err(BifErr::SystemLimit)
     } else {
         BifRet::err(BifErr::BadArg)
     }
 }
 
 /// Lower a refused atom intern: a full atom table raises `system_limit`, any other
-/// refusal is `badarg`.
+/// refusal is `badarg`. The typed error carries the reason, so it does not depend
+/// on `system_limit` being interned in the table that just refused an atom; the
+/// VM's error path names it.
 #[cold]
-fn lower_atom_refusal<'call>(
-    atoms: &AtomTable,
-    refusal: Error,
-    raised_out: &mut Option<RawWord>,
-) -> BifRet<'call> {
+fn lower_atom_refusal<'call>(refusal: &Error) -> BifRet<'call> {
     match refusal {
-        Error::RaiseAtom(name) => {
-            // The error class carries the reason even when its atom cannot be interned.
-            if let Ok(id) = atoms.try_intern(name) {
-                *raised_out = Some(RawWord::atom(id));
-            }
-            BifRet::err(map_raise_atom_to_bif_err(name))
-        }
+        Error::RaiseAtom(name) => BifRet::err(map_raise_atom_to_bif_err(name)),
         _ => BifRet::err(BifErr::BadArg),
     }
 }
@@ -2156,6 +2206,10 @@ pub enum DirtyCoreNifOutcome {
         /// Mapped fast `BifErr` code.
         err: BifErr,
     },
+    /// A value the VM refused to admit (a full atom table, the binary ceiling):
+    /// resumed as `BifErr::SystemLimit`, which the VM's error path names without
+    /// needing `system_limit` interned in the table that refused.
+    SystemLimit,
     /// Explicit `Error::RaiseTerm` frozen into a `SPACE_DETACHED` slab.
     RaiseTerm(DetachedTermSlab),
     /// Caught Rust panic (`error:nif_panicked`).
@@ -2220,13 +2274,12 @@ struct DirtyWorkerPool {
 }
 
 impl DirtyWorkerPool {
-    fn new(name_prefix: &'static str, workers: usize) -> Self {
+    fn new(name_prefix: &'static str, workers: usize) -> std::io::Result<Self> {
         Self::start(workers, |idx, body| {
             std::thread::Builder::new()
                 .name(format!("{name_prefix}-{idx}"))
                 .spawn(body)
         })
-        .expect("spawning persistent dirty NIF worker thread succeeded")
     }
 
     /// Start `workers` threads through `spawn`. When one fails to start, the workers
@@ -2282,27 +2335,61 @@ impl DirtyWorkerPool {
 
 static DIRTY_CPU_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
 static DIRTY_IO_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
+/// Serializes pool startup, so one racing first call starts the workers and the
+/// others find them.
+static DIRTY_POOL_START: Mutex<()> = Mutex::new(());
 
-fn dirty_worker_pool(flags: SchedulerFlags) -> &'static DirtyWorkerPool {
-    match flags {
-        SchedulerFlags::DirtyCpu => DIRTY_CPU_POOL.get_or_init(|| {
-            let workers = std::thread::available_parallelism()
+/// Makes the next [`dirty_worker_pool`] call fail as a thread that cannot start does.
+#[cfg(test)]
+pub(crate) static FAIL_NEXT_DIRTY_POOL_START: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// The pool for `flags`, started on first use.
+///
+/// # Errors
+///
+/// Returns the spawn error when a worker thread cannot start. Nothing is
+/// published then, and the next call tries again.
+fn dirty_worker_pool(flags: SchedulerFlags) -> std::io::Result<&'static DirtyWorkerPool> {
+    #[cfg(test)]
+    if FAIL_NEXT_DIRTY_POOL_START.swap(false, AtomicOrd::SeqCst) {
+        return Err(std::io::Error::other("injected dirty pool start failure"));
+    }
+    let (cell, prefix, workers) = match flags {
+        SchedulerFlags::DirtyCpu => (
+            &DIRTY_CPU_POOL,
+            "dream-dirty-cpu",
+            std::thread::available_parallelism()
                 .map(core::num::NonZeroUsize::get)
                 .unwrap_or(4)
-                .clamp(1, 64);
-            DirtyWorkerPool::new("dream-dirty-cpu", workers)
-        }),
-        SchedulerFlags::DirtyIo => {
-            DIRTY_IO_POOL.get_or_init(|| DirtyWorkerPool::new("dream-dirty-io", 16))
-        }
+                .clamp(1, 64),
+        ),
+        SchedulerFlags::DirtyIo => (&DIRTY_IO_POOL, "dream-dirty-io", 16),
         SchedulerFlags::Normal => panic!("spawn_dirty_core_nif requires DirtyCpu or DirtyIo"),
+    };
+    if let Some(pool) = cell.get() {
+        return Ok(pool);
     }
+    let _starting = DIRTY_POOL_START
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pool) = cell.get() {
+        return Ok(pool);
+    }
+    let pool = DirtyWorkerPool::new(prefix, workers)?;
+    Ok(cell.get_or_init(|| pool))
 }
 
 /// Detach `args` from `ctx` on the scheduler thread and submit `nif_fn` to the
 /// persistent bounded `DirtyCpu` or `DirtyIo` worker pool over a worker-local
 /// `DetachedArena`. The worker hands its outcome to `complete`; the scheduler
 /// thread does not wait for it.
+///
+/// # Errors
+///
+/// Returns the spawn error when the pool's first call cannot start its worker
+/// threads. Nothing was submitted and `complete` never runs, so the caller must
+/// unwind whatever it recorded for the job; the next call starts the pool again.
 ///
 /// # Panics
 ///
@@ -2315,11 +2402,12 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
     args: &[BifVal<'call>],
     nif_fn: F,
     complete: C,
-) where
+) -> std::io::Result<()>
+where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
     C: FnOnce(DirtyCoreNifOutcome) + Send + 'static,
 {
-    let pool = dirty_worker_pool(flags);
+    let pool = dirty_worker_pool(flags)?;
 
     let detached_args: Result<Vec<DetachedTermSlab>, ()> = with_nif_env(
         ctx,
@@ -2376,6 +2464,7 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
                     Return(dreamvm_core_bif::nif_rustler_bridge::SavedTerm),
                     BadArg,
                     RaiseAtom(u32, BifErr),
+                    SystemLimit,
                     RaiseTerm(dreamvm_core_bif::nif_rustler_bridge::SavedTerm),
                     Panicked,
                 }
@@ -2410,10 +2499,7 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
                     let res = catch_unwind(AssertUnwindSafe(|| nif_fn(env, &terms)));
                     // An admission refusal (a full atom table, the binary ceiling)
                     // raises `system_limit`; any other refusal is `badarg`.
-                    let system_limit = || match bridge_env.intern_atom("system_limit") {
-                        Ok(a) => StagedDirtyResult::RaiseAtom(a.as_u32(), BifErr::SystemLimit),
-                        Err(_) => StagedDirtyResult::BadArg,
-                    };
+                    let system_limit = || StagedDirtyResult::SystemLimit;
                     let marked = || {
                         if env.0.system_limit_refused.get() {
                             system_limit()
@@ -2501,6 +2587,7 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
                     StagedDirtyResult::RaiseAtom(atom_id, err) => {
                         DirtyCoreNifOutcome::RaiseAtom { atom_id, err }
                     }
+                    StagedDirtyResult::SystemLimit => DirtyCoreNifOutcome::SystemLimit,
                     StagedDirtyResult::RaiseTerm(s) => match worker_arena.extract_detached(&s) {
                         Ok(slab) => DirtyCoreNifOutcome::RaiseTerm(slab),
                         Err(_) => DirtyCoreNifOutcome::BadArg,
@@ -2513,6 +2600,7 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
         });
         complete_guard.finish(outcome);
     }));
+    Ok(())
 }
 
 /// Resume a completed [`DirtyCoreNifOutcome`] onto `ctx` if `caller_alive` is `true`,
@@ -2550,6 +2638,7 @@ pub fn resume_dirty_core_nif_on_caller<'call>(
             *raised_out = Some(RawWord::atom(atom_id));
             BifRet::err(err)
         }
+        DirtyCoreNifOutcome::SystemLimit => BifRet::err(BifErr::SystemLimit),
         DirtyCoreNifOutcome::RaiseTerm(slab) => with_nif_env(
             ctx,
             &domain.atoms,
@@ -2599,7 +2688,7 @@ where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
 {
     let (sender, receiver) = std::sync::mpsc::channel();
-    spawn_dirty_core_nif(
+    let spawned = spawn_dirty_core_nif(
         opts.flags,
         ctx,
         domain,
@@ -2610,7 +2699,11 @@ where
             let _ = sender.send(outcome);
         },
     );
-    let outcome = receiver.recv().unwrap_or(DirtyCoreNifOutcome::Panicked);
+    // A pool that cannot start its workers refuses the call as a system limit.
+    let outcome = match spawned {
+        Ok(()) => receiver.recv().unwrap_or(DirtyCoreNifOutcome::Panicked),
+        Err(_) => DirtyCoreNifOutcome::SystemLimit,
+    };
     resume_dirty_core_nif_on_caller(
         ctx,
         domain,
@@ -2974,33 +3067,108 @@ mod runtime_hook_tests {
             ["destructor"]
         );
     }
+
+    #[test]
+    fn a_queued_down_whose_payload_is_gone_before_dispatch_is_skipped_not_run() {
+        use super::{PendingCoreResourceCallback, run_typed_down};
+        use dreamvm_core_heap::cold_resources::{ColdHandleId, ColdKind, ResourceLayoutMeta};
+        use std::any::Any;
+
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        // The payload's last strong reference is already gone: only its `Weak` is queued.
+        let weak_payload: Weak<dyn Any + Send + Sync> = {
+            let payload: Arc<dyn Any + Send + Sync> = Arc::new(Monitoring(Arc::clone(&log)));
+            Arc::downgrade(&payload)
+        };
+        domain.enqueue_downs(vec![PendingCoreResourceCallback::Down {
+            holder: Arc::new(()),
+            weak_payload,
+            stored_layout: ResourceLayoutMeta::with_shape("monitoring", 0, 0, 0, 1),
+            down_runner: run_typed_down::<Monitoring>,
+            pid: domain.register_live_pid(TARGET),
+            monitor: Monitor {
+                id: 1,
+                handle: ColdHandleId {
+                    slot_idx: 0,
+                    generation: 1,
+                    kind: ColdKind::Resource,
+                },
+            },
+        }]);
+
+        let report = domain.drain_callbacks();
+        assert_eq!(report.down_callbacks_ran, 0);
+        assert_eq!(report.down_callbacks_skipped, 1);
+        assert_eq!(report.panicked_callbacks, 0);
+        assert!(log.lock().unwrap().is_empty(), "no `down` ran");
+    }
 }
 
 #[cfg(test)]
 mod dirty_pool_start_tests {
     use super::DirtyWorkerPool;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     #[test]
-    fn a_failed_worker_start_stops_and_joins_the_workers_already_running() {
+    fn a_failed_worker_start_waits_for_the_workers_already_running_to_exit() {
         let exited = Arc::new(AtomicUsize::new(0));
-        let exited_c = Arc::clone(&exited);
+        let left_body = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        // Each started worker finishes its body, then holds its exit at the gate. The
+        // gate opens only after both have reached it and a pause: a constructor that
+        // returned without joining would return before it opens.
+        let releaser = {
+            let (left_body, released, gate) = (
+                Arc::clone(&left_body),
+                Arc::clone(&released),
+                Arc::clone(&gate),
+            );
+            std::thread::spawn(move || {
+                while left_body.load(Ordering::SeqCst) < 2 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                released.store(true, Ordering::SeqCst);
+                *gate.0.lock().unwrap() = true;
+                gate.1.notify_all();
+            })
+        };
+
         let started = DirtyWorkerPool::start(4, |idx, body| {
             if idx == 2 {
                 return Err(std::io::Error::other("no more threads"));
             }
-            let exited = Arc::clone(&exited_c);
+            let (exited, left_body, gate) = (
+                Arc::clone(&exited),
+                Arc::clone(&left_body),
+                Arc::clone(&gate),
+            );
             Ok(std::thread::spawn(move || {
                 body();
+                left_body.fetch_add(1, Ordering::SeqCst);
+                let mut open = gate.0.lock().unwrap();
+                while !*open {
+                    open = gate.1.wait(open).unwrap();
+                }
                 exited.fetch_add(1, Ordering::SeqCst);
             }))
         });
+
         assert!(started.is_err(), "the third worker failed to start");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "start returned before the started workers were released to exit"
+        );
         assert_eq!(
             exited.load(Ordering::SeqCst),
             2,
-            "both workers started before the failure have stopped by the time start returns"
+            "both workers started before the failure have exited when start returns"
         );
+        releaser.join().unwrap();
     }
 }

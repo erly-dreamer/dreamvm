@@ -16,10 +16,10 @@ use std::panic::RefUnwindSafe;
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_core_bif::nif_rustler_bridge::{
-    DetachedArena, DetachedTermSlab, Env as BridgeEnv, MapIterator as BridgeMapIterator,
-    NewBinary as BridgeNewBinary, NifAtom, NifBinary, NifBitstring, NifError as BridgeError,
-    NifTerm, OwnedNifBinary, ResourceTableRef, TermType as BridgeTermType, is_immediate_word,
-    with_nif_env,
+    DetachedArena, DetachedTermSlab, Env as BridgeEnv, MAX_NIF_BINARY_BYTES,
+    MapIterator as BridgeMapIterator, NewBinary as BridgeNewBinary, NifAtom, NifBinary,
+    NifBitstring, NifError as BridgeError, NifTerm, OwnedNifBinary, ResourceTableRef,
+    TermType as BridgeTermType, is_immediate_word, with_nif_env,
 };
 use dreamvm_core_heap::TrackedBinBox;
 #[cfg(feature = "big_integer")]
@@ -29,7 +29,7 @@ use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, ResourceArc as ColdResourceArc,
 };
 use dreamvm_core_heap::etf_wire::{
-    EtfContext, EtfEncodeOpts, ExportEntries, VmIdentity, encode_etf_v131,
+    EtfContext, EtfEncodeErr, EtfEncodeOpts, ExportEntries, VmIdentity, encode_etf_v131_bounded,
 };
 use dreamvm_core_heap::origin_alloc::{Binary as BinaryOrigin, OriginAlloc};
 use dreamvm_core_heap::region::{BinBacking, OffHeapBinTable, TurnRead};
@@ -101,6 +101,15 @@ fn map_bridge_err(err: BridgeError) -> Error {
         BridgeError::Atom(s) => Error::Atom(s),
         BridgeError::RaiseAtom(s) => Error::RaiseAtom(s),
         BridgeError::RaiseTerm(_) | BridgeError::Term(_) => Error::BadArg,
+    }
+}
+
+/// An ETF encode refused for size is `system_limit`, as an admission refusal is;
+/// any other failure is a bad term.
+fn map_etf_encode_err(err: EtfEncodeErr) -> Error {
+    match err {
+        EtfEncodeErr::SystemLimit => Error::RaiseAtom("system_limit"),
+        _ => Error::BadArg,
     }
 }
 
@@ -220,6 +229,7 @@ pub(crate) trait ErasedBridge {
         raw: RawWord,
         nodes: &NodeIdentityTable,
         vm_id: &VmIdentity,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, Error>;
     #[cfg(feature = "big_integer")]
     fn decode_bigint_le(&self, raw: RawWord) -> Result<(bool, Vec<u8>), Error>;
@@ -635,32 +645,30 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
         raw: RawWord,
         nodes: &NodeIdentityTable,
         vm_id: &VmIdentity,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
-        let mut arena = DetachedArena::new();
+        // The detached copy renumbers the term's atoms into its own table, so the
+        // encoder reads that table, and the node name is interned there as well.
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut arena = DetachedArena::with_atoms(Arc::clone(&atoms));
         let saved = arena
             .save(self.bridge.brand_raw(raw))
             .map_err(map_bridge_err)?;
         let slab = arena.extract_detached(&saved).map_err(map_bridge_err)?;
-        // Resolve atoms via the caller's BridgeEnv when encoding from an OwnedEnv.
-        let atoms_snap = AtomTable::with_bootstrap();
-        // Copy any non-bootstrap atoms referenced by the term isn't needed when we read via
-        // the active domain's atom table if available; fall back to `current_core_resource_domain`.
-        let domain_atoms = runtime::current_core_resource_domain().map(|d| Arc::clone(&d.atoms));
-        let atoms_ref: &AtomTable = match &domain_atoms {
-            Some(a) => a.as_ref(),
-            None => &atoms_snap,
-        };
+        let local_id = VmIdentity::new(&atoms, &vm_id.node_name, vm_id.creation);
         slab.with_turn_read(&[], |read, root| {
-            encode_etf_v131(
+            encode_etf_v131_bounded(
                 read,
                 root.raw(),
-                atoms_ref,
+                &atoms,
                 nodes,
-                vm_id,
+                &local_id,
                 EtfEncodeOpts::default(),
+                None,
+                max_bytes,
             )
         })
-        .map_err(|_| Error::BadArg)
+        .map_err(map_etf_encode_err)
     }
 
     #[cfg(feature = "big_integer")]
@@ -1332,34 +1340,39 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
         raw: RawWord,
         nodes: &NodeIdentityTable,
         vm_id: &VmIdentity,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
         let st = self.state.borrow();
         let heap = &st.call_ctx.ctx.heap;
         if heap.overflow.is_none() {
             let spaces = [&heap.young[..heap.young_top], heap.old, heap.lit, &[]];
             let read = TurnRead::new(spaces, heap.bins);
-            return encode_etf_v131(
+            return encode_etf_v131_bounded(
                 &read,
                 raw,
                 st.call_ctx.atoms,
                 nodes,
                 vm_id,
                 EtfEncodeOpts::default(),
+                None,
+                max_bytes,
             )
-            .map_err(|_| Error::BadArg);
+            .map_err(map_etf_encode_err);
         }
         let slab = DetachedTermSlab::from_heap(heap, raw).map_err(|_| Error::BadArg)?;
         slab.with_turn_read(&[], |read, root| {
-            encode_etf_v131(
+            encode_etf_v131_bounded(
                 read,
                 root.raw(),
                 st.call_ctx.atoms,
                 nodes,
                 vm_id,
                 EtfEncodeOpts::default(),
+                None,
+                max_bytes,
             )
         })
-        .map_err(|_| Error::BadArg)
+        .map_err(map_etf_encode_err)
     }
 
     #[cfg(feature = "big_integer")]
@@ -1566,6 +1579,11 @@ impl<'a> Env<'a> {
             return Err(SendError);
         }
         let term = message.encode(self);
+        // A message the encoder refused is not a value: the call fails as it
+        // records, and nothing is sent.
+        if term.raw == RawWord::NON_VALUE {
+            return Err(SendError);
+        }
         let slab = self
             .0
             .bridge
@@ -1727,30 +1745,52 @@ impl<'a> Env<'a> {
         }
     }
 
+    #[cfg(feature = "big_integer")]
     #[inline]
     pub(crate) fn make_badarg_term(self) -> Term<'a> {
         let raw = self.0.bridge.make_badarg_raw();
         Term { env: self, raw }
     }
 
-    /// The term an infallible encoder returns when the bridge refused it with `err`.
-    ///
-    /// The call fails as `system_limit` for an admission refusal and as `badarg`
-    /// otherwise.
+    /// Fails the call for a refusal of `err`: as `system_limit` for an admission
+    /// refusal and as `badarg` otherwise.
     #[cold]
-    pub(crate) fn make_refused_term(self, err: &Error) -> Term<'a> {
+    pub(crate) fn note_refusal(self, err: &Error) {
         if matches!(err, Error::RaiseAtom("system_limit")) {
             self.0.system_limit_refused.set(true);
         }
-        self.make_badarg_term()
+        self.0.bridge.make_badarg_raw();
+    }
+
+    /// The term an infallible encoder returns when the bridge refused it with `err`.
+    /// It is not a value: the call fails, and the term must not be used or sent.
+    #[cold]
+    pub(crate) fn make_refused_term(self, err: &Error) -> Term<'a> {
+        self.note_refusal(err);
+        Term {
+            env: self,
+            raw: RawWord::NON_VALUE,
+        }
     }
 
     /// Copy `bytes` into a new binary, or refuse the call as `system_limit` when the
     /// binary ceiling rejects it.
     pub(crate) fn make_bytes_term(self, bytes: &[u8]) -> Term<'a> {
-        match self.0.bridge.alloc_bytes_raw(bytes) {
-            Ok(raw) => Term { env: self, raw },
+        match self.try_bytes_term(bytes) {
+            Ok(term) => term,
             Err(err) => self.make_refused_term(&err),
+        }
+    }
+
+    /// [`Self::make_bytes_term`] for a caller with an error channel: the refusal is
+    /// still recorded against the call, and returned instead of a placeholder term.
+    pub(crate) fn try_bytes_term(self, bytes: &[u8]) -> Result<Term<'a>, Error> {
+        match self.0.bridge.alloc_bytes_raw(bytes) {
+            Ok(raw) => Ok(Term { env: self, raw }),
+            Err(err) => {
+                self.note_refusal(&err);
+                Err(err)
+            }
         }
     }
 }
@@ -2004,14 +2044,17 @@ impl<'a> Term<'a> {
     ///
     /// # Panics
     ///
-    /// Panics if ETF serialization or buffer allocation fails.
+    /// Panics, as Rustler does, if ETF serialization or buffer allocation fails:
+    /// when the encoding would exceed the NIF binary ceiling (refused before it
+    /// is built), or when the term holds a local fun, which this runtime does
+    /// not yet resolve to its module's metadata.
     pub fn to_binary(self) -> OwnedBinary {
         let (nodes, vm_id) = self.env.etf_identity();
         let bytes = self
             .env
             .0
             .bridge
-            .to_etf_bytes(self.raw, &nodes, &vm_id)
+            .to_etf_bytes(self.raw, &nodes, &vm_id, MAX_NIF_BINARY_BYTES)
             .expect("Term::to_binary ETF v131 encode succeeded");
         OwnedBinary::from_slice(&bytes).expect("OwnedBinary within MAX_NIF_BINARY_BYTES")
     }
@@ -2666,6 +2709,12 @@ impl<'a> Binary<'a> {
     /// Returns [`Error::BadArg`] when `offset + length` exceeds `self.len()`.
     #[inline]
     pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Self> {
+        // Check the range against the bytes this binary already holds, before either
+        // bridge pins a parent view, so a refused range retains nothing.
+        let end = offset.checked_add(length).ok_or(Error::BadArg)?;
+        if end > self.bytes.len() {
+            return Err(Error::BadArg);
+        }
         let (bytes, raw) = self
             .term
             .env
@@ -3472,8 +3521,11 @@ impl<T: Resource> ResourceArc<T> {
     ///
     /// # Panics
     ///
-    /// Panics if `env` belongs to another VM domain, or if the resource is not yet
-    /// in the VM's table and the selected bytes exceed the NIF binary ceiling.
+    /// Panics if `env` belongs to another VM domain.
+    ///
+    /// When the resource is not yet in the VM's table and the selected bytes
+    /// exceed the NIF binary ceiling, the call fails as `system_limit` and the
+    /// returned binary is empty.
     pub fn make_binary<'env, F>(&self, env: Env<'env>, selector: F) -> Binary<'env>
     where
         F: for<'a> FnOnce(&'a T) -> &'a [u8],
@@ -3489,12 +3541,19 @@ impl<T: Resource> ResourceArc<T> {
                 .0
                 .bridge
                 .alloc_resource_bytes_raw(slice, resource.clone()),
-            // A resource not yet in the VM's table has no custody to share.
-            None => env
-                .0
-                .bridge
-                .alloc_bytes_raw(slice)
-                .expect("ResourceArc::make_binary slice within the NIF binary ceiling"),
+            // A resource not yet in the VM's table has no custody to share. A copy the
+            // binary ceiling refuses fails the call as `system_limit`, whatever the NIF
+            // returns, and the empty binary stands in for the one it could not make.
+            None => match env.0.bridge.alloc_bytes_raw(slice) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    env.note_refusal(&err);
+                    env.0
+                        .bridge
+                        .alloc_bytes_raw(&[])
+                        .expect("an empty binary is within every ceiling")
+                }
+            },
         };
         Binary::from_term(Term { env, raw })
             .expect("ResourceArc::make_binary allocated valid binary")
@@ -4208,11 +4267,18 @@ where
     V: Encoder,
     S: core::hash::BuildHasher,
 {
-    /// Two Rust keys that encode to one term are a duplicate key, which fails the
-    /// call as `badarg` rather than letting the later entry overwrite the earlier.
+    /// Two Rust keys that encode to one term are a duplicate key. As in Rustler,
+    /// which unwraps the exact map constructor's error, that panics, so the call
+    /// raises `error:nif_panicked` rather than letting the later entry overwrite
+    /// the earlier. A map the VM refuses to admit (over its container limit) fails
+    /// the call as `system_limit` instead.
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         let (keys, values): (Vec<_>, Vec<_>) = self.iter().unzip();
-        Term::map_from_arrays(env, &keys, &values).unwrap_or_else(|_| env.make_badarg_term())
+        match Term::map_from_arrays(env, &keys, &values) {
+            Ok(term) => term,
+            Err(err @ Error::RaiseAtom("system_limit")) => env.make_refused_term(&err),
+            Err(err) => panic!("called `Result::unwrap()` on an `Err` value: {err:?}"),
+        }
     }
 }
 
@@ -4818,5 +4884,72 @@ mod direct_subbinary_tests {
                 assert_eq!(pinned(), 1, "an accepted range pins its parent once");
             })
             .expect("with_bif_ctx");
+    }
+}
+
+#[cfg(test)]
+mod resource_binary_tests {
+    use super::*;
+    use crate::core_rustler::runtime::CoreResourceDomain;
+    use dreamvm_core_bif::{BifErr, RegionOwnerBifExt as _};
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_heap::cold_resources::ResourceLayoutMeta;
+
+    struct Bytes(Vec<u8>);
+    impl Resource for Bytes {}
+
+    /// A resource handle with no custody in the VM's table, as one made outside it.
+    fn unshared_handle(domain: &Arc<CoreResourceDomain>, bytes: Vec<u8>) -> ResourceArc<Bytes> {
+        let erased = Arc::new(runtime::CoreErasedResource {
+            domain_id: domain.domain_id(),
+            domain: Arc::downgrade(domain),
+            type_id: core::any::TypeId::of::<Bytes>(),
+            type_instance: 0,
+            layout: ResourceLayoutMeta::with_shape(
+                "Bytes",
+                0,
+                0,
+                core::mem::size_of::<Bytes>(),
+                core::mem::align_of::<Bytes>(),
+            ),
+            payload: Arc::new(Bytes(bytes)),
+            holder: Arc::new(()),
+        });
+        ResourceArc {
+            cold: ColdResourceArc::from_arc(erased, None),
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    fn make_binary_call(bytes: Vec<u8>) -> (Result<(), BifErr>, usize) {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        let handle = unshared_handle(&domain, bytes);
+        let mut owner = RegionOwner::with_capacity(4096, 64);
+        let mut len = 0;
+        let (outcome, _) = owner
+            .with_bif_ctx(|ctx| {
+                runtime::run_core_nif(ctx, &domain, None, &[], |env, _| {
+                    let binary = handle.make_binary(env, |value| value.0.as_slice());
+                    len = binary.len();
+                    Ok(binary.to_term(env))
+                })
+                .into_result()
+                .map(|_| ())
+            })
+            .expect("with_bif_ctx");
+        (outcome, len)
+    }
+
+    #[test]
+    fn a_copied_resource_binary_holds_the_selected_bytes() {
+        assert_eq!(make_binary_call(vec![9; 40]), (Ok(()), 40));
+    }
+
+    #[test]
+    fn a_copy_the_binary_ceiling_refuses_fails_the_call_as_system_limit() {
+        // The handle's bytes are copied, and the copy is refused rather than panicking.
+        let (outcome, len) = make_binary_call(vec![0; MAX_NIF_BINARY_BYTES + 1]);
+        assert_eq!(outcome, Err(BifErr::SystemLimit));
+        assert_eq!(len, 0, "an empty binary stands in for the refused copy");
     }
 }

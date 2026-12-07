@@ -1018,7 +1018,8 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
                 move |outcome| {
                     let _ = tx1.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
                 },
-            );
+            )
+            .expect("dirty pool started");
             assert_eq!(
                 rx1.recv_timeout(Duration::from_secs(5)),
                 Ok(true),
@@ -1036,7 +1037,8 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
                 move |outcome| {
                     let _ = tx2.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
                 },
-            );
+            )
+            .expect("dirty pool started");
             assert_eq!(
                 rx2.recv_timeout(Duration::from_secs(5)),
                 Ok(true),
@@ -1054,7 +1056,8 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
                 move |outcome| {
                     let _ = tx3.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
                 },
-            );
+            )
+            .expect("dirty pool started");
             assert_eq!(
                 rx3.recv_timeout(Duration::from_secs(5)),
                 Ok(true),
@@ -1076,7 +1079,8 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
                 move |outcome| {
                     let _ = tx4.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
                 },
-            );
+            )
+            .expect("dirty pool started");
             assert_eq!(
                 rx4.recv_timeout(Duration::from_secs(5)),
                 Ok(true),

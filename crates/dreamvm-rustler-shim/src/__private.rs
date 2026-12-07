@@ -850,7 +850,7 @@ where
                 };
                 let Some(outcome) = finished else {
                     let state = Arc::clone(vm_state);
-                    spawn_dirty_core_nif(
+                    let spawned = spawn_dirty_core_nif(
                         schedule,
                         env.ctx,
                         domain,
@@ -859,6 +859,16 @@ where
                         nif_fn,
                         move |outcome| state.finish_dirty_call(caller, outcome),
                     );
+                    if spawned.is_err() {
+                        // No job was submitted, so none will complete this entry; clear
+                        // it, or the live caller's next dirty call would wait on it.
+                        vm_state
+                            .dirty_calls
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&caller);
+                        return BifRet::err(BifErr::SystemLimit);
+                    }
                     return await_dirty_bif_ret();
                 };
                 match resume_dirty_core_nif_on_caller(
@@ -1194,6 +1204,26 @@ mod tests {
         args: &[RawWord],
         body: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
     ) -> Result<RawWord, BifErr> {
+        run_nif_scheduled(
+            owner,
+            atoms,
+            resources,
+            module,
+            args,
+            SchedulerFlags::Normal,
+            body,
+        )
+    }
+
+    fn run_nif_scheduled(
+        owner: &mut RegionOwner,
+        atoms: &AtomTable,
+        resources: &SharedColdResourceTable,
+        module: &'static str,
+        args: &[RawWord],
+        schedule: SchedulerFlags,
+        body: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
+    ) -> Result<RawWord, BifErr> {
         let ets = EtsRegistry::new();
         let mut out = Err(BifErr::BadArg);
         let _ = owner.with_bif_ctx(|ctx| {
@@ -1217,7 +1247,7 @@ mod tests {
             let ret = invoke_core_nif_on_env(
                 &mut core_env,
                 &bif_args,
-                SchedulerFlags::Normal,
+                schedule,
                 module,
                 "test_native_impl",
                 body,
@@ -1875,5 +1905,68 @@ mod tests {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.debug_tuple("NestedRes").field(&self.0).finish()
         }
+    }
+    #[test]
+    fn a_dirty_pool_that_cannot_start_refuses_the_call_and_the_same_pid_retries() {
+        static TEST_MOD: &str = "Elixir.DirtyPoolStartTestMod";
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let resources = SharedColdResourceTable::new();
+        let res_key = resources.table_id();
+        let (woken, wakeups) = std::sync::mpsc::channel();
+        let mut callbacks = test_callbacks(Arc::clone(&atoms), resources.clone());
+        callbacks.dirty_done = Arc::new(move |pid| woken.send(pid).is_ok());
+        let _lease = attach_core_rustler_vm_impl(res_key, callbacks);
+        let vm_state = lookup_attached_vm_state(res_key).expect("attached vm registered");
+
+        let mut host = SimpleCoreProcessHost::new(Arc::clone(&vm_state.domain), None, 4_000);
+        CoreModuleNifLoader::new(TEST_MOD)
+            .run_on_load(
+                &vm_state.domain,
+                &mut host,
+                #[allow(clippy::redundant_closure)]
+                |env| Term::list_new_empty(env),
+                |_, _| true,
+            )
+            .expect("on_load commits");
+        drop(host);
+
+        let mut owner = RegionOwner::with_capacity(2048, 64);
+        let dirty = |owner: &mut RegionOwner| {
+            run_nif_scheduled(
+                owner,
+                &atoms,
+                &resources,
+                TEST_MOD,
+                &[],
+                SchedulerFlags::DirtyCpu,
+                |env, _| Ok(42_i64.encode(env)),
+            )
+        };
+
+        // The pool cannot start its workers: the call fails as a system limit and
+        // leaves no job recorded for the live caller.
+        crate::core_rustler::runtime::FAIL_NEXT_DIRTY_POOL_START.store(true, Ordering::SeqCst);
+        assert_eq!(dirty(&mut owner), Err(BifErr::SystemLimit));
+        assert!(
+            vm_state
+                .dirty_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "the refused call left a `Running` job behind"
+        );
+
+        // The same pid calls again: the job is submitted, not mistaken for the one
+        // that never was, and its completion wakes the caller.
+        assert!(dirty(&mut owner).is_err(), "the caller parks on its job");
+        let _ = take_pending_cold_outcome();
+        assert_eq!(
+            wakeups
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the job completes and wakes its caller"),
+            RawWord::pid(1, 0)
+        );
+        let resumed = dirty(&mut owner).expect("the re-run takes the finished job");
+        assert_eq!(resumed.as_small(), Some(42));
     }
 }

@@ -833,6 +833,36 @@ pub fn encode_etf_v131_with_funs(
     opts: EtfEncodeOpts,
     resolve_fun: Option<ResolveLocalFunFn<'_>>,
 ) -> Result<Vec<u8>, EtfEncodeErr> {
+    encode_etf_v131_bounded(
+        src,
+        root,
+        atoms,
+        nodes,
+        local_id,
+        opts,
+        resolve_fun,
+        usize::MAX,
+    )
+}
+
+/// [`encode_etf_v131_with_funs`] with a ceiling on the encoded length.
+///
+/// The encoder refuses with [`EtfEncodeErr::SystemLimit`] before it appends
+/// the payload that would take the output past `max_bytes`, so an oversized
+/// term never materializes its whole encoding first. Fixed-size framing may
+/// overshoot by a few bytes before the next check, and the final length is
+/// checked against `max_bytes` too, so a returned buffer never exceeds it.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_etf_v131_bounded(
+    src: &impl RawWordSource,
+    root: RawWord,
+    atoms: &AtomTable,
+    nodes: &NodeIdentityTable,
+    local_id: &VmIdentity,
+    opts: EtfEncodeOpts,
+    resolve_fun: Option<ResolveLocalFunFn<'_>>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, EtfEncodeErr> {
     let mut out = Vec::with_capacity(64);
     out.push(ETF_VERSION_MAGIC);
     let ctx = EtfContext {
@@ -841,7 +871,11 @@ pub fn encode_etf_v131_with_funs(
         local_id,
         cold_table: None,
     };
-    encode_term_body_with_cache(src, root, ctx, opts, None, resolve_fun, &mut out)?;
+    let bounds = EncodeBounds {
+        resolve_fun,
+        max_bytes,
+    };
+    encode_term_body_with_cache(src, root, ctx, opts, None, bounds, &mut out)?;
     Ok(out)
 }
 
@@ -863,11 +897,26 @@ pub fn encode_etf_v131_into(
         local_id,
         cold_table: None,
     };
-    let result = encode_term_body_with_cache(src, root, ctx, opts, None, None, out);
+    let result =
+        encode_term_body_with_cache(src, root, ctx, opts, None, EncodeBounds::UNBOUNDED, out);
     if result.is_err() {
         out.truncate(original_len);
     }
     result
+}
+
+/// How far an encode may go: the fun metadata it can resolve and the length it may reach.
+#[derive(Clone, Copy)]
+struct EncodeBounds<'a> {
+    resolve_fun: Option<ResolveLocalFunFn<'a>>,
+    max_bytes: usize,
+}
+
+impl EncodeBounds<'_> {
+    const UNBOUNDED: Self = Self {
+        resolve_fun: None,
+        max_bytes: usize::MAX,
+    };
 }
 
 enum EncodeWork {
@@ -899,9 +948,13 @@ fn encode_term_body_with_cache(
     ctx: EtfContext<'_>,
     opts: EtfEncodeOpts,
     mut dist_cache: Option<DistCacheEncoder<'_>>,
-    resolve_fun: Option<ResolveLocalFunFn<'_>>,
+    bounds: EncodeBounds<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), EtfEncodeErr> {
+    let EncodeBounds {
+        resolve_fun,
+        max_bytes,
+    } = bounds;
     let EtfContext {
         atoms,
         nodes,
@@ -911,6 +964,9 @@ fn encode_term_body_with_cache(
     let mut stack = vec![EncodeWork::Term(root)];
 
     while let Some(work) = stack.pop() {
+        if out.len() > max_bytes {
+            return Err(EtfEncodeErr::SystemLimit);
+        }
         match work {
             EncodeWork::ListSpine(cur) => {
                 if is_cons_like(cur) {
@@ -1073,6 +1129,8 @@ fn encode_term_body_with_cache(
                             let limb_count = RawWord::header_payload(hdr);
                             let is_neg = ((hdr >> 7) & 1) != 0;
                             let limbs = tail.get(1..1 + limb_count).ok_or(EtfEncodeErr::BadTerm)?;
+                            // Tag, length field, sign, and the magnitude's bytes.
+                            reserve_payload(out, limb_count.saturating_mul(8) + 6, max_bytes)?;
                             encode_bigint_limbs(is_neg, limbs, out)?;
                         }
                         HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
@@ -1082,6 +1140,7 @@ fn encode_term_body_with_cache(
                                 let byte_len = bin.bit_len / 8;
                                 let len32 = u32::try_from(byte_len)
                                     .map_err(|_| EtfEncodeErr::SystemLimit)?;
+                                reserve_payload(out, byte_len.saturating_add(5), max_bytes)?;
                                 out.push(TAG_BINARY_EXT);
                                 out.extend_from_slice(&len32.to_be_bytes());
                                 if let Some(exact) = slice.get(..byte_len) {
@@ -1092,6 +1151,7 @@ fn encode_term_body_with_cache(
                                 let tail_bits = (bin.bit_len % 8) as u8;
                                 let len32 = u32::try_from(byte_len)
                                     .map_err(|_| EtfEncodeErr::SystemLimit)?;
+                                reserve_payload(out, byte_len.saturating_add(6), max_bytes)?;
                                 out.push(TAG_BIT_BINARY_EXT);
                                 out.extend_from_slice(&len32.to_be_bytes());
                                 out.push(tail_bits);
@@ -1355,7 +1415,22 @@ fn encode_term_body_with_cache(
             }
         }
     }
+    if out.len() > max_bytes {
+        return Err(EtfEncodeErr::SystemLimit);
+    }
     Ok(())
+}
+
+/// Refuses an append of `extra` bytes that would take `out` past `max_bytes`,
+/// and reserves it fallibly so the buffer grows once, by what the payload needs.
+#[inline]
+fn reserve_payload(out: &mut Vec<u8>, extra: usize, max_bytes: usize) -> Result<(), EtfEncodeErr> {
+    match out.len().checked_add(extra) {
+        Some(total) if total <= max_bytes => out
+            .try_reserve(extra)
+            .map_err(|_| EtfEncodeErr::SystemLimit),
+        _ => Err(EtfEncodeErr::SystemLimit),
+    }
 }
 
 impl<'a> DistCacheEncoder<'a> {
@@ -4422,7 +4497,11 @@ impl FragmentFramer {
         };
         let local_funs = self.local_funs.clone();
         let resolve_fun = local_funs.as_deref().map(|f| f as &dyn LocalFunEncoder);
-        encode_term_body_with_cache(src, ctrl, ctx, opts, Some(dc), resolve_fun, &mut body)?;
+        let unbounded = EncodeBounds {
+            resolve_fun,
+            ..EncodeBounds::UNBOUNDED
+        };
+        encode_term_body_with_cache(src, ctrl, ctx, opts, Some(dc), unbounded, &mut body)?;
         let ctrl_len = body.len();
         if let Some(pay) = payload {
             let dc2 = DistCacheEncoder {
@@ -4430,7 +4509,7 @@ impl FragmentFramer {
                 scratch: &mut self.scratch,
                 cache_hdr_target,
             };
-            encode_term_body_with_cache(src, pay, ctx, opts, Some(dc2), resolve_fun, &mut body)?;
+            encode_term_body_with_cache(src, pay, ctx, opts, Some(dc2), unbounded, &mut body)?;
         }
 
         let mut cache_hdr = Vec::with_capacity(self.scratch.staged_cache_hdr_bytes());
@@ -5163,6 +5242,58 @@ mod wire_decode_tests {
             Err(EtfEncodeErr::UnknownAtom(u32::MAX))
         );
         assert_eq!(out, [ETF_VERSION_MAGIC, TAG_NIL_EXT]);
+    }
+
+    #[test]
+    fn bounded_etf_encode_refuses_at_the_ceiling_not_after_it() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+        let mut slab = DetachedEtfSlab::new();
+        let (bin, list) = {
+            let mut arena = DetachedSlabArena {
+                slab: &mut slab,
+                pending_bins: None,
+                local_funs: None,
+                cold_table: None,
+                exports: None,
+            };
+            let bin = arena.alloc_heap_bin(&[7u8; 1000]);
+            let mut list = RawWord::nil();
+            for n in 0..10_000 {
+                list = arena.alloc_cons(RawWord::small(1_000 + n), list);
+            }
+            (bin, list)
+        };
+        let encode = |root, max| {
+            encode_etf_v131_bounded(
+                &slab.as_turn_read(),
+                root,
+                &atoms,
+                &nodes,
+                &local_id,
+                EtfEncodeOpts::default(),
+                None,
+                max,
+            )
+        };
+
+        // Version byte, `BINARY_EXT` tag and length field, then the payload.
+        let whole = encode(bin, usize::MAX).expect("unbounded encode");
+        assert_eq!(whole.len(), 1 + 5 + 1000);
+        assert_eq!(encode(bin, whole.len()).as_deref(), Ok(whole.as_slice()));
+        assert_eq!(encode(bin, whole.len() - 1), Err(EtfEncodeErr::SystemLimit));
+        assert_eq!(encode(bin, 6), Err(EtfEncodeErr::SystemLimit));
+
+        // A term made of many small parts stops growing at the ceiling too.
+        let spine = encode(list, usize::MAX).expect("unbounded list encode");
+        assert!(spine.len() > 40_000);
+        assert_eq!(encode(list, spine.len()).as_deref(), Ok(spine.as_slice()));
+        assert_eq!(encode(list, 4_096), Err(EtfEncodeErr::SystemLimit));
+        assert_eq!(
+            encode(list, spine.len() - 1),
+            Err(EtfEncodeErr::SystemLimit)
+        );
     }
 
     #[test]
