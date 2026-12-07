@@ -203,6 +203,7 @@ pub mod __private {
             BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration, PreparedReentrantBox,
             ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr, ReentrantStartFn,
         };
+        pub use dreamvm_host_runtime::reentrant_bif::dev_leaf;
         pub use dreamvm_host_runtime::reentrant_bif::{
             AsyncBifStartArgs, BeamRaised, BifAsyncCtx, BifCallError, BifThreadCtx,
             PreparedReentrantTask, ReentrantLowerCallError, ReentrantLowerEncode,

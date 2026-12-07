@@ -31,6 +31,13 @@ use dreamvm_core_bif::CoreBifRegistration;
 #[cfg(all(
     unix,
     feature = "dev-reload",
+    not(feature = "beam-core"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+use dreamvm_core_bif::dev_abi::DevReentrantBifRegistration;
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
     any(debug_assertions, feature = "force-dev-reload")
 ))]
 use dreamvm_core_bif::registry::CoreBifRegistry;
@@ -117,6 +124,9 @@ impl std::error::Error for DevReloadError {}
 #[derive(Default)]
 struct StagedCollector {
     bifs: Vec<(&'static str, &'static CoreBifRegistration)>,
+    #[cfg(feature = "beam-core")]
+    reentrant_bifs: Vec<crate::dev_reload::reentrant_bridge::StagedDevReentrantBif>,
+    failures: Vec<String>,
     resources: Vec<(&'static str, &'static str, u64, usize, usize)>,
     services: Vec<(&'static str, &'static str, u64, bool)>,
     imports: Vec<(&'static str, &'static str, u32)>,
@@ -351,6 +361,10 @@ impl DevReloadRegistry {
                 host_alloc_zeroed: crate::dev_reload::dlopen_ffi::host_alloc_zeroed_cb,
                 host_realloc: crate::dev_reload::dlopen_ffi::host_realloc_cb,
                 submit_bif: submit_bif_cb,
+                #[cfg(feature = "beam-core")]
+                submit_reentrant_bif: crate::dev_reload::reentrant_ffi::submit_bif,
+                #[cfg(not(feature = "beam-core"))]
+                submit_reentrant_bif: submit_reentrant_bif_noop_cb,
                 submit_resource_layout: submit_resource_layout_cb,
                 submit_service_layout: submit_service_layout_cb,
                 submit_beam_import: submit_beam_import_cb,
@@ -378,6 +392,13 @@ impl DevReloadRegistry {
                 let _ = std::fs::remove_file(&pinned_path);
                 return Err(DevReloadError::Loader(e.to_string()));
             }
+            if !staged.failures.is_empty() {
+                let _ = std::fs::remove_file(&pinned_path);
+                return Err(DevReloadError::Loader(format!(
+                    "reentrant BIF registration failed for `{crate_name}`: {}",
+                    staged.failures.join("; ")
+                )));
+            }
 
             let mut updated_bifs = Vec::with_capacity(staged.bifs.len());
             let mut touched_modules = Vec::new();
@@ -390,6 +411,45 @@ impl DevReloadRegistry {
                 updated_bifs.push((reg.module.to_owned(), reg.function.to_owned(), reg.arity));
                 if !touched_modules.iter().any(|m| m == reg.module) {
                     touched_modules.push(reg.module.to_owned());
+                }
+            }
+            #[cfg(feature = "beam-core")]
+            for r in staged.reentrant_bifs {
+                let dev_entry_id = crate::dev_reload::reentrant_bridge::register_dev_reentrant_gen(
+                    crate::dev_reload::reentrant_bridge::DevGenerationRecord {
+                        crate_name: r.pkg,
+                        dylib_gen: next_gen,
+                        schedule: r.schedule,
+                        error_info_module: r.error_info_module,
+                        start_fn: r.start_fn,
+                        resume_fn: r.resume_fn,
+                        drop_fn: r.drop_fn,
+                    },
+                );
+                let core_reg = CoreBifRegistration {
+                    module: r.module,
+                    function: r.function,
+                    arity: r.arity,
+                    base_cost: r.base_cost,
+                    capability: None,
+                    is_public: r.is_public,
+                    wants_process: true,
+                    func: crate::reentrant_bif::unreachable_reentrant_bif_stub,
+                    native_impl: r.native_impl,
+                    origin: r.origin,
+                    reentrant: Some(dreamvm_core_bif::ReentrantBifEntry {
+                        schedule: r.schedule,
+                        start: crate::dev_reload::reentrant_bridge::host_dev_reentrant_start,
+                        error_info_module: r.error_info_module,
+                        dev_entry_id,
+                    }),
+                };
+                if CoreBifRegistry::upsert_dev_bif(&core_reg, r.pkg, next_gen).is_none() {
+                    continue;
+                }
+                updated_bifs.push((r.module.to_owned(), r.function.to_owned(), r.arity));
+                if !touched_modules.iter().any(|m| m == r.module) {
+                    touched_modules.push(r.module.to_owned());
                 }
             }
 
@@ -682,6 +742,55 @@ extern "C" fn submit_bif_cb(
         return;
     };
     with_collector(ctx, |c| c.bifs.push((pkg, reg_ref)));
+}
+
+#[cfg(all(
+    unix,
+    feature = "beam-core",
+    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+pub(super) fn record_staged_reentrant_bif(
+    ctx: *mut c_void,
+    res: Result<crate::dev_reload::reentrant_bridge::StagedDevReentrantBif, String>,
+) {
+    ACTIVE_COLLECTOR.with(|cell| {
+        let Some(expected) = cell.get() else {
+            return;
+        };
+        COLLECTOR_STAGE.with(|stage| {
+            let mut collector = stage.borrow_mut();
+            if expected != ctx.addr() {
+                collector
+                    .failures
+                    .push("mismatched collector context in submit_reentrant_bif".to_owned());
+                return;
+            }
+            match res {
+                Ok(staged) => collector.reentrant_bifs.push(staged),
+                Err(msg) => collector.failures.push(msg),
+            }
+        });
+    });
+}
+
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    not(feature = "beam-core"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+extern "C" fn submit_reentrant_bif_noop_cb(
+    ctx: *mut c_void,
+    _crate_name: DevStaticStr,
+    _reg: *const DevReentrantBifRegistration,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_collector(ctx, |c| {
+            c.failures
+                .push("reentrant BIF registration requires host `beam-core` feature".to_owned());
+        });
+    }));
 }
 
 #[cfg(all(

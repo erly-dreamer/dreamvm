@@ -821,18 +821,20 @@ fn expand_bif(
     // unit tests call it directly; the shim beside it adapts BEAM calls.
     let orig_name = &user_fn.sig.ident;
     let shim_name = format_ident!("{}_shim", orig_name);
-    let (shim_fn, func_expr, reentrant_expr, wants_process_lit) = match shape {
+    let (shim_fn, func_expr, reentrant_expr, wants_process_lit, reentrant_schedule) = match shape {
         CallbackShape::V2Stateless => (
             build_v2_stateless_shim_fn(&shim_name, orig_name, arity, paths),
             quote!(#shim_name),
             quote!(::core::option::Option::None),
             args.wants_process.unwrap_or(false),
+            None,
         ),
         CallbackShape::V2Env => (
             build_v2_env_shim_fn(&shim_name, orig_name, arity, paths),
             quote!(#shim_name),
             quote!(::core::option::Option::None),
             args.wants_process.unwrap_or(false),
+            None,
         ),
         CallbackShape::Typed {
             leading_ctx,
@@ -851,6 +853,7 @@ fn expand_bif(
             quote!(#shim_name),
             quote!(::core::option::Option::None),
             args.wants_process.unwrap_or(false) || schedule != TypedSchedule::Normal,
+            None,
         ),
         CallbackShape::Reentrant { schedule, .. } => {
             let start_name = format_ident!("__dreamvm_reentrant_start_{}", orig_name);
@@ -889,6 +892,7 @@ fn expand_bif(
                     })
                 },
                 true,
+                Some(schedule),
             )
         }
     };
@@ -958,14 +962,27 @@ fn expand_bif(
         }
     };
 
-    // Reentrant `#[cfg(dreamvm_dev_reload)]` `DevReentrantBifFactory` submission
-    // will attach here alongside `dev_leaf_*` FFI helpers in `dreamvm::__private::reentrant`.
     let dev_reload_marker = quote! {
         #[allow(unexpected_cfgs)]
         const _: () = {
             #[cfg(dreamvm_dev_reload)]
             const _DREAMVM_DEV_BIF_STAMP: (&str, &str, u32) = (#module_str, #bif_name_str, #arity_val);
         };
+    };
+
+    let dev_reentrant_submit = match reentrant_schedule {
+        Some(schedule) => build_dev_reentrant_submit(
+            &user_fn,
+            orig_name,
+            &module_str,
+            bif_name_str,
+            arity_val,
+            is_public_lit,
+            schedule,
+            args.error_info.as_ref().map(|(_, s)| s.as_str()),
+            paths,
+        ),
+        None => TokenStream2::new(),
     };
 
     Ok(quote! {
@@ -975,6 +992,7 @@ fn expand_bif(
         #declaration_submit
         #inventory_submit
         #dev_reload_marker
+        #dev_reentrant_submit
     })
 }
 
@@ -1683,6 +1701,248 @@ fn build_reentrant_start_fn(
             #decode_section
             ::core::result::Result::Ok(#prepared_expr)
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dev_reentrant_submit(
+    user_fn: &ItemFn,
+    user_fn_name: &Ident,
+    module_str: &TokenStream2,
+    bif_name_str: &str,
+    arity: u32,
+    is_public_lit: bool,
+    schedule: ReentrantSchedule,
+    error_info: Option<&str>,
+    paths: &RuntimePaths,
+) -> TokenStream2 {
+    let bif = &paths.bif;
+    let nif = &paths.nif;
+    let inventory = &paths.inventory;
+    let reentrant = &paths.reentrant;
+    let arity_usize = arity as usize;
+
+    let value_params: Vec<&syn::PatType> = user_fn
+        .sig
+        .inputs
+        .iter()
+        .filter_map(|arg| match arg {
+            FnArg::Typed(pt) => Some(pt),
+            FnArg::Receiver(_) => None,
+        })
+        .skip(1)
+        .collect();
+
+    let error_info_expr = match error_info {
+        Some(mod_name) => quote!(::core::option::Option::Some(#mod_name)),
+        None => quote!(::core::option::Option::None),
+    };
+
+    let (entry_trait, entry_out_ty, make_reg_fn) = match schedule {
+        ReentrantSchedule::Async => (
+            quote!(#reentrant :: dev_leaf::DevLeafAsyncEntry),
+            quote!(#reentrant :: dev_leaf::DevLeafAsyncFactory),
+            quote!(#reentrant :: dev_leaf::make_async_reg),
+        ),
+        ReentrantSchedule::Fiber => (
+            quote!(#reentrant :: dev_leaf::DevLeafFiberEntry),
+            quote!(#reentrant :: dev_leaf::DevLeafFiberFn),
+            quote!(#reentrant :: dev_leaf::make_fiber_reg),
+        ),
+        ReentrantSchedule::Thread => (
+            quote!(#reentrant :: dev_leaf::DevLeafThreadEntry),
+            quote!(#reentrant :: dev_leaf::DevLeafThreadFn),
+            quote!(#reentrant :: dev_leaf::make_thread_reg),
+        ),
+    };
+
+    let mut call_args = Vec::with_capacity(value_params.len());
+    let decode_section = if value_params.is_empty() {
+        quote!(let _ = __dec;)
+    } else {
+        let mut slot_decls = Vec::with_capacity(value_params.len());
+        let mut arg_asserts = Vec::with_capacity(value_params.len());
+        let mut decode_steps = Vec::with_capacity(value_params.len());
+        let mut unwraps = Vec::with_capacity(value_params.len());
+        for (idx, param) in value_params.iter().enumerate() {
+            let ident = format_ident!("__arg_{idx}", span = Span::mixed_site());
+            let ty = &param.ty;
+            slot_decls.push(quote! {
+                let mut #ident: ::core::option::Option<#ty> = ::core::option::Option::None;
+            });
+            arg_asserts.push(quote! {
+                __dreamvm_assert_reentrant_arg(&#ident);
+            });
+            decode_steps.push(quote! {
+                match __dec.decode_arg(#idx) {
+                    ::core::result::Result::Ok(__val) => {
+                        #ident = ::core::option::Option::Some(__val);
+                    }
+                    ::core::result::Result::Err(__err) => {
+                        break '__dreamvm_decode ::core::result::Result::Err(__err);
+                    }
+                }
+            });
+            unwraps.push(quote! {
+                let ::core::option::Option::Some(#ident) = #ident else {
+                    return ::core::result::Result::Err(
+                        #bif :: ReentrantStartErr::Fast(#bif :: BifErr::BadArg),
+                    );
+                };
+            });
+            call_args.push(ident);
+        }
+        let reverse_drops: Vec<TokenStream2> = call_args[..call_args.len() - 1]
+            .iter()
+            .rev()
+            .map(|ident| {
+                quote! {
+                    #reentrant :: drop_reentrant_arg_caught(&mut #ident);
+                }
+            })
+            .collect();
+        quote! {
+            #[inline(always)]
+            fn __dreamvm_assert_reentrant_arg<__T>(_: &::core::option::Option<__T>)
+            where
+                __T: for<'__dreamvm_de> #nif :: core_codec::BeamDecode<'__dreamvm_de>
+                    + ::core::marker::Send
+                    + 'static,
+            {
+            }
+            #(#slot_decls)*
+            #(#arg_asserts)*
+            let __decode_res: ::core::result::Result<(), #bif :: ReentrantStartErr> =
+                '__dreamvm_decode: {
+                    #(#decode_steps)*
+                    ::core::result::Result::Ok(())
+                };
+            if let ::core::result::Result::Err(__err) = __decode_res {
+                #(#reverse_drops)*
+                return ::core::result::Result::Err(__err);
+            }
+            #(#unwraps)*
+        }
+    };
+
+    let lower_ret = quote! {
+        #reentrant :: dev_leaf::dev_leaf_lower_outcome(move |__atoms, __resources| {
+            #[allow(unused_imports)]
+            use #reentrant :: {
+                ReentrantLowerCallError as _, ReentrantLowerEncode as _,
+                ReentrantLowerRaiseError as _,
+            };
+            let __wrap = #nif :: typed_bif::TypedBifOut::new(__ret);
+            #[allow(clippy::needless_borrow)]
+            (&&__wrap).lower_reentrant_bif_ret(
+                __atoms,
+                __resources,
+                #error_info_expr,
+            )
+        })
+    };
+
+    let start_ident = Ident::new("__start", Span::mixed_site());
+    let brand_ident = Ident::new("__brand", Span::mixed_site());
+    let cx_ident = Ident::new("__cx", Span::mixed_site());
+    let prepared_expr = match schedule {
+        ReentrantSchedule::Async => quote! {
+            #reentrant :: dev_leaf::box_dev_leaf_async(move |#start_ident: #reentrant :: dev_leaf::DevLeafAsyncStartArgs| {
+                ::std::boxed::Box::pin(async move {
+                    let __ret = {
+                        let mut #brand_ident = ();
+                        let mut #cx_ident = #reentrant :: BifAsyncCtx::new_dev_leaf_branded(
+                            #start_ident,
+                            &mut #brand_ident,
+                        );
+                        #user_fn_name(&mut #cx_ident #(, #call_args)*).await
+                    };
+                    #lower_ret
+                })
+            })
+        },
+        ReentrantSchedule::Fiber => quote! {
+            #reentrant :: dev_leaf::box_dev_leaf_fiber(move |#start_ident: #reentrant :: dev_leaf::DevLeafFiberStartArgs<'_>| {
+                let __ret = {
+                    let mut #brand_ident = ();
+                    let mut #cx_ident = #reentrant :: BifFiberCtx::new_dev_leaf_branded(
+                        #start_ident,
+                        &mut #brand_ident,
+                    );
+                    #user_fn_name(&mut #cx_ident #(, #call_args)*)
+                };
+                #lower_ret
+            })
+        },
+        ReentrantSchedule::Thread => quote! {
+            #reentrant :: dev_leaf::box_dev_leaf_thread(move |#start_ident: #reentrant :: dev_leaf::DevLeafThreadStartArgs| {
+                let __ret = {
+                    let mut #brand_ident = ();
+                    let mut #cx_ident = #reentrant :: BifThreadCtx::new_dev_leaf_branded(
+                        #start_ident,
+                        &mut #brand_ident,
+                    );
+                    #user_fn_name(&mut #cx_ident #(, #call_args)*)
+                };
+                #lower_ret
+            })
+        },
+    };
+
+    quote! {
+        #[allow(unexpected_cfgs)]
+        const _: () = {
+            #[cfg(all(
+                unix,
+                dreamvm_dev_reload,
+                any(debug_assertions, dreamvm_force_dev_reload)
+            ))]
+            const _: () = {
+                struct __DreamvmDevEntry;
+
+                #[allow(
+                    clippy::items_after_statements,
+                    clippy::let_unit_value,
+                    clippy::needless_borrow,
+                    clippy::needless_lifetimes,
+                    clippy::used_underscore_binding,
+                    elided_lifetimes_in_paths,
+                    non_snake_case,
+                    unused_imports,
+                    unused_mut,
+                    unused_variables
+                )]
+                impl #entry_trait for __DreamvmDevEntry {
+                    const ARITY: usize = #arity_usize;
+
+                    fn start(
+                        __dec: &#reentrant :: dev_leaf::DevLeafArgDecoder<'_>,
+                    ) -> ::core::result::Result<#entry_out_ty, #bif :: ReentrantStartErr> {
+                        #decode_section
+                        ::core::result::Result::Ok(#prepared_expr)
+                    }
+                }
+
+                fn __dreamvm_dev_build() -> #bif :: dev_abi::DevReentrantBifRegistration {
+                    #make_reg_fn::<__DreamvmDevEntry>(#reentrant :: dev_leaf::DevLeafBifMeta {
+                        module: #module_str,
+                        function: #bif_name_str,
+                        arity: #arity,
+                        base_cost: 1u32,
+                        is_public: #is_public_lit,
+                        error_info_module: #error_info_expr,
+                        native_impl: ::core::env!("CARGO_PKG_NAME"),
+                        origin: ::core::module_path!(),
+                    })
+                }
+
+                #inventory :: submit! {
+                    #bif :: dev_abi::DevReentrantBifFactory {
+                        build: __dreamvm_dev_build,
+                    }
+                }
+            };
+        };
     }
 }
 

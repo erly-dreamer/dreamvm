@@ -48,6 +48,14 @@ fn dlopen_module_stays_under_150_lines_and_forbids_dlclose() {
         "dlopen_ffi.rs must pin loaded generations with RTLD_NODELETE"
     );
 
+    let reentrant_ffi_src = std::fs::read_to_string(src_dir.join("reentrant_ffi.rs"))
+        .expect("read crates/dreamvm-host-runtime/src/dev_reload/reentrant_ffi.rs");
+    let reentrant_lines = reentrant_ffi_src.lines().count();
+    assert!(
+        reentrant_lines < 200,
+        "ADR 0066 bounds reentrant_ffi.rs to < 200 lines, found {reentrant_lines}"
+    );
+
     for entry in std::fs::read_dir(&src_dir).expect("read src dir") {
         let path = entry.expect("dir entry").path();
         if path.extension().is_some_and(|e| e == "rs") {

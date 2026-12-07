@@ -639,49 +639,79 @@ pub extern "C" fn __dreamvm_dev_register(
         return -1;
     }};
     __DREAMVM_DEV_ALLOC.bind_host(vtable);
-    let crate_str = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static({pkg_lit:?});
-    for reg in ::dreamvm_resources::inventory::iter::<dreamvm_core_bif::CoreBifRegistration> {{
-        (vtable.submit_bif)(vtable.collector_ctx, crate_str, core::ptr::from_ref(reg));
+    if !__DREAMVM_DEV_ALLOC.is_bound_to_host() {{
+        return -2;
     }}
-    for rlayout in ::dreamvm_resources::inventory::iter::<dreamvm_resources::DevResourceLayoutInfo> {{
-        if let Some(install) = rlayout.install_reborrower {{
-            install();
+    let reg_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
+        let crate_str = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static({pkg_lit:?});
+        for reg in ::dreamvm_resources::inventory::iter::<dreamvm_core_bif::CoreBifRegistration> {{
+            if reg.reentrant.is_some() {{
+                continue;
+            }}
+            (vtable.submit_bif)(vtable.collector_ctx, crate_str, core::ptr::from_ref(reg));
         }}
-        dreamvm_resources::register_dev_resource_layout_shaped(
-            (rlayout.rust_type)(),
-            rlayout.label,
-            rlayout.layout_hash,
-            vtable.dylib_gen,
-            rlayout.size,
-            rlayout.align,
-            Some(rlayout.live),
-        );
-        let rty = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static((rlayout.rust_type)());
-        let lbl = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static(rlayout.label);
-        (vtable.submit_resource_layout)(
-            vtable.collector_ctx,
-            rty,
-            lbl,
-            rlayout.layout_hash,
-            rlayout.size,
-            rlayout.align,
-            None,
-        );
+        for factory in ::dreamvm_resources::inventory::iter::<dreamvm_core_bif::dev_abi::DevReentrantBifFactory> {{
+            let rreg = (factory.build)();
+            unsafe {{
+                (vtable.submit_reentrant_bif)(vtable.collector_ctx, crate_str, core::ptr::from_ref(&rreg));
+            }}
+        }}
+        for rlayout in ::dreamvm_resources::inventory::iter::<dreamvm_resources::DevResourceLayoutInfo> {{
+            if let Some(install) = rlayout.install_reborrower {{
+                install();
+            }}
+            dreamvm_resources::register_dev_resource_layout_shaped(
+                (rlayout.rust_type)(),
+                rlayout.label,
+                rlayout.layout_hash,
+                vtable.dylib_gen,
+                rlayout.size,
+                rlayout.align,
+                Some(rlayout.live),
+            );
+            let rty = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static((rlayout.rust_type)());
+            let lbl = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static(rlayout.label);
+            (vtable.submit_resource_layout)(
+                vtable.collector_ctx,
+                rty,
+                lbl,
+                rlayout.layout_hash,
+                rlayout.size,
+                rlayout.align,
+                None,
+            );
+        }}
+        for slayout in ::dreamvm_resources::inventory::iter::<dreamvm_resources::DevServiceLayoutInfo> {{
+            let svc = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static(slayout.service_name);
+            let rty = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static((slayout.rust_type)());
+            (vtable.submit_service_layout)(
+                vtable.collector_ctx,
+                svc,
+                rty,
+                slayout.layout_hash,
+                slayout.supports_state_migration,
+            );
+        }}
+        dreamvm_host_runtime::dev_reload::submit_native_children(vtable);
+        {rustler_glue}
+    }}));
+    match reg_res {{
+        Ok(()) => 0,
+        Err(payload) => {{
+            let mut cur = Some(payload);
+            for _ in 0..4 {{
+                let Some(p) = cur.take() else {{ break; }};
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(p))) {{
+                    Ok(()) => break,
+                    Err(next) => cur = Some(next),
+                }}
+            }}
+            if let Some(p) = cur {{
+                core::mem::forget(p);
+            }}
+            -3
+        }}
     }}
-    for slayout in ::dreamvm_resources::inventory::iter::<dreamvm_resources::DevServiceLayoutInfo> {{
-        let svc = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static(slayout.service_name);
-        let rty = dreamvm_host_runtime::dev_reload::DevStaticStr::from_static((slayout.rust_type)());
-        (vtable.submit_service_layout)(
-            vtable.collector_ctx,
-            svc,
-            rty,
-            slayout.layout_hash,
-            slayout.supports_state_migration,
-        );
-    }}
-    dreamvm_host_runtime::dev_reload::submit_native_children(vtable);
-    {rustler_glue}
-    0
 }}
 "#
     );
@@ -724,6 +754,7 @@ pub extern "C" fn __dreamvm_dev_register(
         &mut cmd,
         std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
         std::env::var("RUSTFLAGS").ok().as_deref(),
+        profile_spec.force_dev_reload,
     );
 
     let output = cmd.output().map_err(|e| {
@@ -860,6 +891,7 @@ fn configure_dev_reload_rustflags(
     cmd: &mut Command,
     encoded_env: Option<&str>,
     plain_env: Option<&str>,
+    force_dev_reload: bool,
 ) {
     let mut flags: Vec<&str> = match encoded_env {
         Some(enc) => enc.split('\x1f').filter(|s| !s.is_empty()).collect(),
@@ -874,6 +906,30 @@ fn configure_dev_reload_rustflags(
     if !already_set {
         flags.push("--cfg");
         flags.push("dreamvm_dev_reload");
+    }
+    let check_cfg_set = flags.contains(&"--check-cfg=cfg(dreamvm_dev_reload)")
+        || flags
+            .windows(2)
+            .any(|w| w == ["--check-cfg", "cfg(dreamvm_dev_reload)"]);
+    if !check_cfg_set {
+        flags.push("--check-cfg=cfg(dreamvm_dev_reload)");
+    }
+    let force_check_cfg_set = flags.contains(&"--check-cfg=cfg(dreamvm_force_dev_reload)")
+        || flags
+            .windows(2)
+            .any(|w| w == ["--check-cfg", "cfg(dreamvm_force_dev_reload)"]);
+    if !force_check_cfg_set {
+        flags.push("--check-cfg=cfg(dreamvm_force_dev_reload)");
+    }
+    if force_dev_reload {
+        let force_set = flags.contains(&"--cfg=dreamvm_force_dev_reload")
+            || flags
+                .windows(2)
+                .any(|w| w == ["--cfg", "dreamvm_force_dev_reload"]);
+        if !force_set {
+            flags.push("--cfg");
+            flags.push("dreamvm_force_dev_reload");
+        }
     }
     cmd.env_remove("RUSTFLAGS")
         .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
@@ -1109,34 +1165,43 @@ mod tests {
             &mut cmd,
             Some("-D\x1fwarnings\x1f-C\x1ftarget-cpu=generic"),
             Some("--ignored-plain-flag"),
+            false,
         );
         let (plain, encoded) = collect_flag_envs(&cmd);
         assert_eq!(plain, Some(None), "RUSTFLAGS must be explicitly removed");
         assert_eq!(
             encoded,
             Some(Some(
-                "-D\x1fwarnings\x1f-C\x1ftarget-cpu=generic\x1f--cfg\x1fdreamvm_dev_reload"
+                "-D\x1fwarnings\x1f-C\x1ftarget-cpu=generic\x1f--cfg\x1fdreamvm_dev_reload\x1f--check-cfg=cfg(dreamvm_dev_reload)\x1f--check-cfg=cfg(dreamvm_force_dev_reload)"
                     .to_owned()
             ))
         );
 
         let mut cmd_plain = Command::new("cargo");
-        configure_dev_reload_rustflags(&mut cmd_plain, None, Some("-C debuginfo=1 -D warnings"));
+        configure_dev_reload_rustflags(
+            &mut cmd_plain,
+            None,
+            Some("-C debuginfo=1 -D warnings"),
+            true,
+        );
         let (plain2, encoded2) = collect_flag_envs(&cmd_plain);
         assert_eq!(plain2, Some(None));
         assert_eq!(
             encoded2,
             Some(Some(
-                "-C\x1fdebuginfo=1\x1f-D\x1fwarnings\x1f--cfg\x1fdreamvm_dev_reload".to_owned()
+                "-C\x1fdebuginfo=1\x1f-D\x1fwarnings\x1f--cfg\x1fdreamvm_dev_reload\x1f--check-cfg=cfg(dreamvm_dev_reload)\x1f--check-cfg=cfg(dreamvm_force_dev_reload)\x1f--cfg\x1fdreamvm_force_dev_reload"
+                    .to_owned()
             ))
         );
 
         let mut cmd_empty_enc = Command::new("cargo");
-        configure_dev_reload_rustflags(&mut cmd_empty_enc, Some(""), Some("-D warnings"));
+        configure_dev_reload_rustflags(&mut cmd_empty_enc, Some(""), Some("-D warnings"), false);
         let (_, encoded3) = collect_flag_envs(&cmd_empty_enc);
         assert_eq!(
             encoded3,
-            Some(Some("--cfg\x1fdreamvm_dev_reload".to_owned())),
+            Some(Some(
+                "--cfg\x1fdreamvm_dev_reload\x1f--check-cfg=cfg(dreamvm_dev_reload)\x1f--check-cfg=cfg(dreamvm_force_dev_reload)".to_owned()
+            )),
             "explicit empty CARGO_ENCODED_RUSTFLAGS must take precedence over RUSTFLAGS"
         );
     }

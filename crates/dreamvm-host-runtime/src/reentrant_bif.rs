@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use dreamvm_core_actor::{
     AsyncFunOutcome, AsyncFutureHome, AsyncHandle, CallWaitErr, CallWaitOutcome,
-    CaughtBeamException, DetachedTerm, ExecutionHome, HomeTag, NativeEntryPayload,
+    CaughtBeamException, DetachedTerm, ExecutionHome, HomeTag, NativeEntryPayload, PendingRequest,
     PidSlotDirectory, ReentrantBifReserveErr, ReentrantReservationGuard, SentTo, SignalEnvelope,
     ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadStartGate,
     ThreadTierPool,
@@ -83,12 +83,61 @@ use crate::core_host::homes::{
 };
 #[cfg(feature = "fiber")]
 use crate::core_host::homes::{local_pid, raw_word_to_slab_on_owner, slab_to_detached_term};
+#[cfg(all(
+    unix,
+    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+use crate::dev_reload::reentrant_bridge::{
+    DevLeafAsyncBridge, DevLeafAsyncStartArgs, DevLeafResumeVal, DevLeafThreadBridge,
+    DevLeafThreadStartArgs, PendingLeafStep, dev_leaf_decode_detached, dev_leaf_decode_reply,
+    dev_leaf_decode_reply_detailed, dev_leaf_dest_foreign_pid, dev_leaf_encode_call_fun_list,
+    dev_leaf_encode_cohort_list, dev_leaf_encode_dest, dev_leaf_encode_import_pack_list,
+    dev_leaf_encode_slice_list, dev_leaf_encode_value, dev_leaf_intern_mfa, dev_leaf_raised,
+    dev_leaf_send_sync, dev_leaf_wrap_import_reply, map_call_resume,
+};
+#[cfg(all(
+    unix,
+    feature = "fiber",
+    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+use crate::dev_reload::reentrant_bridge::{DevLeafFiberBridge, DevLeafFiberStartArgs};
 use crate::errors::{CallError, NodeDestError, SendError};
 use crate::sdk::EvalError;
 
+/// Safe macro-support helpers for same-pid reentrant `#[bif(typed)]` inside `dreamvm dev` leaves.
+///
+/// Populated only on Unix when `dev-reload` / `dev-reload-leaf` is enabled in debug or
+/// `force-dev-reload` builds; zero raw-pointer entrypoints are exposed here.
+#[doc(hidden)]
+pub mod dev_leaf {
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    pub use crate::dev_reload::reentrant_bridge::{
+        DevLeafArgDecoder, DevLeafAsyncEntry, DevLeafAsyncFactory, DevLeafAsyncStartArgs,
+        DevLeafBifMeta, DevLeafThreadEntry, DevLeafThreadFn, DevLeafThreadStartArgs,
+        box_dev_leaf_async, box_dev_leaf_thread, dev_leaf_lower_outcome, make_async_reg,
+        make_thread_reg,
+    };
+    #[cfg(all(
+        unix,
+        feature = "fiber",
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    pub use crate::dev_reload::reentrant_bridge::{
+        DevLeafFiberEntry, DevLeafFiberFn, DevLeafFiberStartArgs, box_dev_leaf_fiber,
+        make_fiber_reg,
+    };
+}
+
 /// Maximum UTF-8 byte length kept in `{rust_panic, MsgBin}` emitted by a
 /// reentrant `#[bif(typed)]` decode, poll, coroutine, or worker panic.
-const MAX_REENTRANT_PANIC_MSG_BYTES: usize = 4096;
+pub(crate) const MAX_REENTRANT_PANIC_MSG_BYTES: usize = 4096;
 
 /// Default bounded OS-thread worker pool ceiling installed on [`crate::core_vm::VmIsolate`].
 pub(crate) const DEFAULT_ISOLATE_MAX_REENTRANT_THREADS: usize = 8;
@@ -280,7 +329,7 @@ impl From<ImportError> for BifCallError {
 }
 
 #[inline]
-fn bif_err_reason_detached(atoms: &AtomTable, err: BifErr) -> DetachedTerm {
+pub(crate) fn bif_err_reason_detached(atoms: &AtomTable, err: BifErr) -> DetachedTerm {
     match err {
         BifErr::BadMap | BifErr::BadKey => {
             let tag = if matches!(err, BifErr::BadMap) {
@@ -304,7 +353,7 @@ fn bif_err_reason_detached(atoms: &AtomTable, err: BifErr) -> DetachedTerm {
 }
 
 #[inline]
-fn try_reserve_encode_bytes(
+pub(crate) fn try_reserve_encode_bytes(
     extra_bytes: usize,
 ) -> Result<Option<dreamvm_core_heap::quota::OwnedQuotaReservation>, CoreEncodeError> {
     if !dreamvm_core_heap::quota::has_active_isolate_quota() {
@@ -326,7 +375,32 @@ fn try_reserve_encode_bytes(
 }
 
 #[inline]
-fn with_host_quota<R>(quota: Option<&Arc<IsolateQuotaAccount>>, f: impl FnOnce() -> R) -> R {
+pub(crate) fn try_reserve_binary_bytes(
+    extra_bytes: usize,
+) -> Result<Option<dreamvm_core_heap::quota::OwnedQuotaReservation>, CoreEncodeError> {
+    if !dreamvm_core_heap::quota::has_active_isolate_quota() {
+        return Ok(None);
+    }
+    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+        return Err(CoreEncodeError::SystemLimit);
+    }
+    if extra_bytes == 0 {
+        return Ok(None);
+    }
+    match dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+        acct.try_reserve_binary_bytes(extra_bytes)
+    }) {
+        Some(Some(res)) => Ok(Some(res)),
+        Some(None) => Err(CoreEncodeError::SystemLimit),
+        None => Ok(None),
+    }
+}
+
+#[inline]
+pub(crate) fn with_host_quota<R>(
+    quota: Option<&Arc<IsolateQuotaAccount>>,
+    f: impl FnOnce() -> R,
+) -> R {
     if quota.is_some() && !dreamvm_core_heap::quota::has_active_isolate_quota() {
         dreamvm_core_heap::quota::with_isolate_quota(quota, f)
     } else {
@@ -335,7 +409,7 @@ fn with_host_quota<R>(quota: Option<&Arc<IsolateQuotaAccount>>, f: impl FnOnce()
 }
 
 #[inline]
-fn exception_class_from_atom(atom_id: Option<u32>) -> ExceptionClass {
+pub(crate) fn exception_class_from_atom(atom_id: Option<u32>) -> ExceptionClass {
     match atom_id {
         Some(ATOM_EXIT) => ExceptionClass::Exit,
         Some(ATOM_THROW) => ExceptionClass::Throw,
@@ -656,7 +730,7 @@ impl<R: BeamEncode> ReentrantLowerEncode for TypedBifOut<R> {
 // Panic Containment & Staged-Decode Helpers for `dreamvm-bif-macro`
 // ============================================================================
 
-fn truncate_utf8_bytes(msg: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8_bytes(msg: &str, max_bytes: usize) -> &str {
     if msg.len() <= max_bytes {
         return msg;
     }
@@ -667,7 +741,7 @@ fn truncate_utf8_bytes(msg: &str, max_bytes: usize) -> &str {
     &msg[..end]
 }
 
-fn dispose_panic_payload(payload: Box<dyn core::any::Any + Send>) {
+pub(crate) fn dispose_panic_payload(payload: Box<dyn core::any::Any + Send>) {
     let _caught = CaughtDispatch::new();
     let mut current = payload;
     for _ in 0..2 {
@@ -679,7 +753,7 @@ fn dispose_panic_payload(payload: Box<dyn core::any::Any + Send>) {
     core::mem::forget(current);
 }
 
-fn extract_and_dispose_panic(payload: Box<dyn core::any::Any + Send>) -> String {
+pub(crate) fn extract_and_dispose_panic(payload: Box<dyn core::any::Any + Send>) -> String {
     let msg = {
         let raw = payload
             .downcast_ref::<&str>()
@@ -692,7 +766,7 @@ fn extract_and_dispose_panic(payload: Box<dyn core::any::Any + Send>) -> String 
     msg
 }
 
-fn panic_message_to_outcome(msg: &str, atoms: &AtomTable) -> AsyncFunOutcome {
+pub(crate) fn panic_message_to_outcome(msg: &str, atoms: &AtomTable) -> AsyncFunOutcome {
     let truncated = truncate_utf8_bytes(msg, MAX_REENTRANT_PANIC_MSG_BYTES);
     let bytes = truncated.as_bytes();
     let bin_words = 2 + bytes.len().div_ceil(8);
@@ -809,6 +883,15 @@ impl AsyncBifStartArgs {
     pub fn resources(&self) -> SharedColdResourceTable {
         (*self.host.resources).clone()
     }
+
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    pub(crate) fn into_parts(self) -> (AsyncHandle, Arc<ReentrantBifHost>, CoreResourceOwner) {
+        (self.handle, self.host, self.owner)
+    }
 }
 
 /// Start arguments passed into a macro-generated fiber reentrant BIF coroutine body.
@@ -857,6 +940,15 @@ impl ThreadBifStartArgs {
     pub fn resources(&self) -> SharedColdResourceTable {
         (*self.host.resources).clone()
     }
+
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    pub(crate) fn into_parts(self) -> (ThreadCtx, Arc<ReentrantBifHost>, CoreResourceOwner) {
+        (self.raw_ctx, self.host, self.owner)
+    }
 }
 
 type AsyncTaskFactory = Box<
@@ -864,6 +956,21 @@ type AsyncTaskFactory = Box<
 >;
 #[cfg(feature = "fiber")]
 type FiberTaskFn = Box<dyn for<'y> FnOnce(FiberBifStartArgs<'y>) -> AsyncFunOutcome + Send>;
+#[cfg(all(
+    unix,
+    feature = "fiber",
+    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+type FiberCoroFactory = Box<
+    dyn FnOnce(
+            Arc<ReentrantBifHost>,
+            CoreResourceOwner,
+            Arc<Mutex<Option<AsyncFunOutcome>>>,
+            Option<FiberStackQuotaGuard>,
+        ) -> Box<dyn FiberCoroutine>
+        + Send,
+>;
 type ThreadTaskFn = Box<dyn FnOnce(ThreadBifStartArgs) -> AsyncFunOutcome + Send>;
 
 /// Concrete type carried inside [`PreparedReentrantBox`] between one-shot argument
@@ -875,6 +982,15 @@ pub enum PreparedReentrantTask {
     /// Stackful coroutine body executed on `FiberHome`.
     #[cfg(feature = "fiber")]
     Fiber(FiberTaskFn),
+    /// Pre-built `FiberCoroutine` driver (used by `dev_reload` leaf fibers to avoid double stacks).
+    #[cfg(all(
+        unix,
+        feature = "fiber",
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    #[allow(private_interfaces)]
+    FiberCoro(FiberCoroFactory),
     /// Blocking OS-thread worker body executed on `ThreadHomeHandle`.
     Thread(ThreadTaskFn),
 }
@@ -902,6 +1018,26 @@ where
     Box::new(PreparedReentrantTask::Fiber(Box::new(body)))
 }
 
+#[cfg(all(
+    unix,
+    feature = "fiber",
+    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+pub(crate) fn box_fiber_coro_task<F>(factory: F) -> PreparedReentrantBox
+where
+    F: FnOnce(
+            Arc<ReentrantBifHost>,
+            CoreResourceOwner,
+            Arc<Mutex<Option<AsyncFunOutcome>>>,
+            Option<FiberStackQuotaGuard>,
+        ) -> Box<dyn FiberCoroutine>
+        + Send
+        + 'static,
+{
+    Box::new(PreparedReentrantTask::FiberCoro(Box::new(factory)))
+}
+
 /// Boxes a decoded OS-thread reentrant BIF closure into [`PreparedReentrantBox`].
 #[doc(hidden)]
 #[must_use]
@@ -919,16 +1055,16 @@ where
 /// Shared reentrant-BIF admission and commit host embedded in both
 /// `HostBeamSubsystems` (`CoreVm`) and `CoreVmSubsystems` (`VmIsolate`).
 pub(crate) struct ReentrantBifHost {
-    dir: Arc<PidSlotDirectory>,
-    atoms: Arc<AtomTable>,
-    resources: Arc<SharedColdResourceTable>,
-    nodes: Arc<NodeIdentityTable>,
+    pub(crate) dir: Arc<PidSlotDirectory>,
+    pub(crate) atoms: Arc<AtomTable>,
+    pub(crate) resources: Arc<SharedColdResourceTable>,
+    pub(crate) nodes: Arc<NodeIdentityTable>,
     code_server: CodeServerView,
     owners: Arc<CoreResourceOwnerRegistry>,
     thread_pool: Arc<ThreadTierPool>,
     thread_joins: Arc<Mutex<Vec<ThreadJoinEntry>>>,
-    stopped: Arc<AtomicBool>,
-    quota: Option<Arc<IsolateQuotaAccount>>,
+    pub(crate) stopped: Arc<AtomicBool>,
+    pub(crate) quota: Option<Arc<IsolateQuotaAccount>>,
     allow_thread_workers: AtomicBool,
     pinned_identity: Option<(Atom, Arc<AtomicU32>)>,
     vm_id: Option<u64>,
@@ -937,7 +1073,7 @@ pub(crate) struct ReentrantBifHost {
 }
 
 #[cfg(feature = "fiber")]
-struct FiberStackQuotaGuard {
+pub(crate) struct FiberStackQuotaGuard {
     quota: Arc<IsolateQuotaAccount>,
     bytes: usize,
 }
@@ -1584,6 +1720,31 @@ impl ReentrantBifHost {
                     outcome_slot: Some(outcome_slot),
                 })
             }
+            #[cfg(all(
+                unix,
+                feature = "fiber",
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            (
+                ReentrantBifSchedule::Fiber,
+                ReentrantReservation::Fiber(quota_guard),
+                PreparedReentrantTask::FiberCoro(make_coro),
+            ) => {
+                let driver = make_coro(
+                    Arc::clone(self),
+                    owner,
+                    Arc::clone(&outcome_slot),
+                    quota_guard,
+                );
+                let home =
+                    FiberHome::new_with_id(activation_id, driver, Some(Arc::clone(&outcome_slot)));
+                Ok(NativeEntryPayload::ReadyHome {
+                    home_tag: HomeTag::RustFiber,
+                    home: ExecutionHome::RustFiber(Box::new(home)),
+                    outcome_slot: Some(outcome_slot),
+                })
+            }
             #[cfg(not(feature = "fiber"))]
             (ReentrantBifSchedule::Fiber, _, task) => {
                 let mut task_opt = Some(task);
@@ -1740,7 +1901,7 @@ impl ReentrantBifHost {
         }
     }
 
-    fn local_identity(&self) -> (Atom, u32) {
+    pub(crate) fn local_identity(&self) -> (Atom, u32) {
         if let Some((ref atom, ref cell)) = self.pinned_identity {
             let cs_id = self.code_server.current().local_vm_identity();
             if cs_id.node_name != "nonode@nohost"
@@ -2096,7 +2257,7 @@ impl ReentrantBifHost {
         }
     }
 
-    fn check_send_surface(&self) -> Result<(), BifCallError> {
+    pub(crate) fn check_send_surface(&self) -> Result<(), BifCallError> {
         if self.code_server.current().sandbox_surface().allows_send() {
             Ok(())
         } else {
@@ -2108,7 +2269,11 @@ impl ReentrantBifHost {
         }
     }
 
-    fn check_pdict_surface(&self, function: &'static str, arity: u32) -> Result<(), BifCallError> {
+    pub(crate) fn check_pdict_surface(
+        &self,
+        function: &'static str,
+        arity: u32,
+    ) -> Result<(), BifCallError> {
         if self.code_server.current().sandbox_surface() >= SandboxSurface::SupervisedActors {
             Ok(())
         } else {
@@ -2120,7 +2285,7 @@ impl ReentrantBifHost {
         }
     }
 
-    fn check_dest_owner(&self, dst: &ProcessDest) -> Result<(), NodeDestError> {
+    pub(crate) fn check_dest_owner(&self, dst: &ProcessDest) -> Result<(), NodeDestError> {
         match &dst.0 {
             ProcessDestRepr::Handle(handle) if !Arc::ptr_eq(&self.dir, &handle.node.inner.dir) => {
                 Err(NodeDestError::ForeignProcessHandle { pid: handle.pid() })
@@ -2132,7 +2297,7 @@ impl ReentrantBifHost {
         }
     }
 
-    fn resolve_dest(&self, dst: &ProcessDest) -> Option<RawWord> {
+    pub(crate) fn resolve_dest(&self, dst: &ProcessDest) -> Option<RawWord> {
         let (local_node, creation) = self.local_identity();
         match &dst.0 {
             ProcessDestRepr::RawPid(raw) => self.dir.is_alive(*raw).then_some(*raw),
@@ -2159,7 +2324,7 @@ impl ReentrantBifHost {
         }
     }
 
-    fn send_route(&self, dst: &ProcessDest) -> Result<SendRoute, SendError> {
+    pub(crate) fn send_route(&self, dst: &ProcessDest) -> Result<SendRoute, SendError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(SendError::VmStopped);
         }
@@ -2192,7 +2357,7 @@ impl ReentrantBifHost {
         }
     }
 
-    fn send_remote(&self, from: RawWord, to: &RemoteDest, payload: &DetachedTerm) {
+    pub(crate) fn send_remote(&self, from: RawWord, to: &RemoteDest, payload: &DetachedTerm) {
         let Some(hooks) = self.dir.subsystems() else {
             return;
         };
@@ -2268,7 +2433,7 @@ impl ReentrantBifHost {
     }
 }
 
-fn validate_mfa_names(module: &str, function: &str) -> Result<(), BifCallError> {
+pub(crate) fn validate_mfa_names(module: &str, function: &str) -> Result<(), BifCallError> {
     Atom::from_utf8(module.as_bytes()).map_err(|source| {
         BifCallError::Eval(EvalError::InvalidModuleName {
             name: module.to_owned(),
@@ -2322,6 +2487,47 @@ enum BifAsyncBackend {
         handle: AsyncHandle,
         host: Arc<ReentrantBifHost>,
     },
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    DevLeaf(DevLeafAsyncBridge),
+}
+
+enum AsyncApplyPrep {
+    Host(String, String, Vec<DetachedTerm>),
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    DevLeaf(u32, u32, DetachedTerm),
+}
+
+enum AsyncCohortPrep {
+    Host(Vec<DetachedTerm>),
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    DevLeaf(u32, u32, DetachedTerm),
+}
+
+enum AsyncCallPrep {
+    Host(PendingRequest),
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    DevLeaf {
+        dest: DetachedTerm,
+        req: DetachedTerm,
+        timeout_ms: Option<u64>,
+        foreign_pid: Option<Pid>,
+    },
 }
 
 /// Branded, non-cloneable context passed to `#[bif(typed)] async fn` functions.
@@ -2355,11 +2561,36 @@ impl<'inv> BifAsyncCtx<'inv> {
         }
     }
 
+    /// Constructs a lifetime-branded [`BifAsyncCtx`] backed by the `dev_reload` leaf bridge.
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_dev_leaf_branded(args: DevLeafAsyncStartArgs, _brand: &'inv mut ()) -> Self {
+        let local_node = args.bridge.meta.local_node.clone();
+        Self {
+            owner: args.owner,
+            local_node,
+            backend: BifAsyncBackend::DevLeaf(args.bridge),
+            _brand: PhantomData,
+            _not_sync: PhantomData,
+        }
+    }
+
     /// Returns the calling BEAM process's canonical [`Pid`].
     #[must_use]
     pub fn pid(&self) -> Pid {
         match &self.backend {
             BifAsyncBackend::Host { handle, host } => host.raw_to_erly_pid(handle.self_pid()),
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => bridge.meta.pid(),
         }
     }
 
@@ -2379,6 +2610,12 @@ impl<'inv> BifAsyncCtx<'inv> {
             BifAsyncBackend::Host { handle, host } => {
                 host.stopped.load(Ordering::Acquire) || !host.dir.is_alive(handle.self_pid())
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => bridge.is_cancelled(),
         }
     }
 
@@ -2409,18 +2646,73 @@ impl<'inv> BifAsyncCtx<'inv> {
                     Err(BifCallError::Cancelled)
                 } else {
                     host.encode_slice_detached(module, function, args)
+                        .map(|(m, f, a)| AsyncApplyPrep::Host(m, f, a))
+                }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                if bridge.is_cancelled() {
+                    Err(BifCallError::Cancelled)
+                } else {
+                    dev_leaf_intern_mfa(module, function).and_then(|(m, f)| {
+                        dev_leaf_encode_slice_list(args, &bridge.meta)
+                            .map(|a| AsyncApplyPrep::DevLeaf(m, f, a))
+                            .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))
+                    })
                 }
             }
         };
         async move {
-            let (module, function, det_args) = prep?;
-            match &self.backend {
-                BifAsyncBackend::Host { handle, host } => {
-                    match handle.apply_beam_caught(&module, &function, det_args).await {
-                        Ok(det) => host.decode_reply(&det),
-                        Err(caught) => Err(BifCallError::Raised(host.raised_from_caught(&caught))),
+            match (prep?, &self.backend) {
+                (
+                    AsyncApplyPrep::Host(module, function, det_args),
+                    BifAsyncBackend::Host { handle, host },
+                ) => match handle.apply_beam_caught(&module, &function, det_args).await {
+                    Ok(det) => host.decode_reply(&det),
+                    Err(caught) => Err(BifCallError::Raised(host.raised_from_caught(&caught))),
+                },
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                (
+                    AsyncApplyPrep::DevLeaf(mod_atom, fun_atom, args_list),
+                    BifAsyncBackend::DevLeaf(bridge),
+                ) => match bridge
+                    .await_step(PendingLeafStep::ApplyBeam {
+                        mod_atom,
+                        fun_atom,
+                        args_list,
+                        catch_exceptions: true,
+                    })
+                    .await
+                {
+                    DevLeafResumeVal::ApplyReturned(det) => {
+                        dev_leaf_decode_reply(&det, &bridge.meta)
                     }
-                }
+                    DevLeafResumeVal::ApplyRaised {
+                        class_atom,
+                        reason,
+                        stacktrace,
+                    } => Err(BifCallError::Raised(dev_leaf_raised(
+                        class_atom,
+                        &reason,
+                        &stacktrace,
+                        &bridge.meta,
+                    ))),
+                    _ => Err(BifCallError::Cancelled),
+                },
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                _ => Err(BifCallError::Cancelled),
             }
         }
     }
@@ -2447,18 +2739,73 @@ impl<'inv> BifAsyncCtx<'inv> {
                     Err(BifCallError::Cancelled)
                 } else {
                     host.encode_slice_detached(module, function, args)
+                        .map(|(m, f, a)| AsyncApplyPrep::Host(m, f, a))
+                }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                if bridge.is_cancelled() {
+                    Err(BifCallError::Cancelled)
+                } else {
+                    dev_leaf_intern_mfa(module, function).and_then(|(m, f)| {
+                        dev_leaf_encode_slice_list(args, &bridge.meta)
+                            .map(|a| AsyncApplyPrep::DevLeaf(m, f, a))
+                            .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))
+                    })
                 }
             }
         };
         async move {
-            let (module, function, det_args) = prep?;
-            match &self.backend {
-                BifAsyncBackend::Host { handle, host } => {
-                    match handle.apply_beam_caught(&module, &function, det_args).await {
-                        Ok(det) => host.decode_reply(&det).map(Ok),
-                        Err(caught) => Ok(Err(host.raised_from_caught(&caught))),
+            match (prep?, &self.backend) {
+                (
+                    AsyncApplyPrep::Host(module, function, det_args),
+                    BifAsyncBackend::Host { handle, host },
+                ) => match handle.apply_beam_caught(&module, &function, det_args).await {
+                    Ok(det) => host.decode_reply(&det).map(Ok),
+                    Err(caught) => Ok(Err(host.raised_from_caught(&caught))),
+                },
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                (
+                    AsyncApplyPrep::DevLeaf(mod_atom, fun_atom, args_list),
+                    BifAsyncBackend::DevLeaf(bridge),
+                ) => match bridge
+                    .await_step(PendingLeafStep::ApplyBeam {
+                        mod_atom,
+                        fun_atom,
+                        args_list,
+                        catch_exceptions: true,
+                    })
+                    .await
+                {
+                    DevLeafResumeVal::ApplyReturned(det) => {
+                        dev_leaf_decode_reply(&det, &bridge.meta).map(Ok)
                     }
-                }
+                    DevLeafResumeVal::ApplyRaised {
+                        class_atom,
+                        reason,
+                        stacktrace,
+                    } => Ok(Err(dev_leaf_raised(
+                        class_atom,
+                        &reason,
+                        &stacktrace,
+                        &bridge.meta,
+                    ))),
+                    _ => Err(BifCallError::Cancelled),
+                },
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                _ => Err(BifCallError::Cancelled),
             }
         }
     }
@@ -2497,20 +2844,81 @@ impl<'inv> BifAsyncCtx<'inv> {
                     }))
                 } else {
                     host.encode_cohort_detached(&args)
+                        .map(AsyncCohortPrep::Host)
                         .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))
+                }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                if bridge.is_cancelled() {
+                    Err(BifCallError::Cancelled)
+                } else if Args::ARITY != expected as usize {
+                    Err(BifCallError::Eval(EvalError::ArityMismatch {
+                        module: module.clone(),
+                        function: function.clone(),
+                        expected,
+                        got: Args::ARITY as u32,
+                    }))
+                } else {
+                    dev_leaf_intern_mfa(&module, &function).and_then(|(m, f)| {
+                        dev_leaf_encode_cohort_list(&args, &bridge.meta)
+                            .map(|a| AsyncCohortPrep::DevLeaf(m, f, a))
+                            .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))
+                    })
                 }
             }
         };
         drop(args);
         async move {
-            let det_args = prep?;
-            match &self.backend {
-                BifAsyncBackend::Host { handle, host } => {
+            match (prep?, &self.backend) {
+                (AsyncCohortPrep::Host(det_args), BifAsyncBackend::Host { handle, host }) => {
                     match handle.apply_beam_caught(&module, &function, det_args).await {
                         Ok(det) => host.decode_reply_detailed(&det).map(Ok),
                         Err(caught) => Ok(Err(host.raised_from_caught(&caught))),
                     }
                 }
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                (
+                    AsyncCohortPrep::DevLeaf(mod_atom, fun_atom, args_list),
+                    BifAsyncBackend::DevLeaf(bridge),
+                ) => match bridge
+                    .await_step(PendingLeafStep::ApplyBeam {
+                        mod_atom,
+                        fun_atom,
+                        args_list,
+                        catch_exceptions: true,
+                    })
+                    .await
+                {
+                    DevLeafResumeVal::ApplyReturned(det) => {
+                        dev_leaf_decode_reply_detailed(&det, &bridge.meta).map(Ok)
+                    }
+                    DevLeafResumeVal::ApplyRaised {
+                        class_atom,
+                        reason,
+                        stacktrace,
+                    } => Ok(Err(dev_leaf_raised(
+                        class_atom,
+                        &reason,
+                        &stacktrace,
+                        &bridge.meta,
+                    ))),
+                    _ => Err(BifCallError::Cancelled),
+                },
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                _ => Err(BifCallError::Cancelled),
             }
         }
     }
@@ -2538,19 +2946,70 @@ impl<'inv> BifAsyncCtx<'inv> {
                     Err(BifCallError::Cancelled)
                 } else {
                     host.encode_call_fun_args(fun, &args)
+                        .map(AsyncCohortPrep::Host)
+                }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                if bridge.is_cancelled() {
+                    Err(BifCallError::Cancelled)
+                } else {
+                    dev_leaf_encode_call_fun_list(fun, &args, &bridge.meta)
+                        .map(|(m, f, a)| AsyncCohortPrep::DevLeaf(m, f, a))
                 }
             }
         };
         drop(args);
         async move {
-            let det_args = prep?;
-            match &self.backend {
-                BifAsyncBackend::Host { handle, host } => {
+            match (prep?, &self.backend) {
+                (AsyncCohortPrep::Host(det_args), BifAsyncBackend::Host { handle, host }) => {
                     match handle.apply_beam_caught("erlang", "apply", det_args).await {
                         Ok(det) => host.decode_reply_detailed(&det),
                         Err(caught) => Err(BifCallError::Raised(host.raised_from_caught(&caught))),
                     }
                 }
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                (
+                    AsyncCohortPrep::DevLeaf(mod_atom, fun_atom, args_list),
+                    BifAsyncBackend::DevLeaf(bridge),
+                ) => match bridge
+                    .await_step(PendingLeafStep::ApplyBeam {
+                        mod_atom,
+                        fun_atom,
+                        args_list,
+                        catch_exceptions: true,
+                    })
+                    .await
+                {
+                    DevLeafResumeVal::ApplyReturned(det) => {
+                        dev_leaf_decode_reply_detailed(&det, &bridge.meta)
+                    }
+                    DevLeafResumeVal::ApplyRaised {
+                        class_atom,
+                        reason,
+                        stacktrace,
+                    } => Err(BifCallError::Raised(dev_leaf_raised(
+                        class_atom,
+                        &reason,
+                        &stacktrace,
+                        &bridge.meta,
+                    ))),
+                    _ => Err(BifCallError::Cancelled),
+                },
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                _ => Err(BifCallError::Cancelled),
             }
         }
     }
@@ -2578,19 +3037,70 @@ impl<'inv> BifAsyncCtx<'inv> {
                     Err(BifCallError::Cancelled)
                 } else {
                     host.encode_call_fun_args(fun, &args)
+                        .map(AsyncCohortPrep::Host)
+                }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                if bridge.is_cancelled() {
+                    Err(BifCallError::Cancelled)
+                } else {
+                    dev_leaf_encode_call_fun_list(fun, &args, &bridge.meta)
+                        .map(|(m, f, a)| AsyncCohortPrep::DevLeaf(m, f, a))
                 }
             }
         };
         drop(args);
         async move {
-            let det_args = prep?;
-            match &self.backend {
-                BifAsyncBackend::Host { handle, host } => {
+            match (prep?, &self.backend) {
+                (AsyncCohortPrep::Host(det_args), BifAsyncBackend::Host { handle, host }) => {
                     match handle.apply_beam_caught("erlang", "apply", det_args).await {
                         Ok(det) => host.decode_reply_detailed(&det).map(Ok),
                         Err(caught) => Ok(Err(host.raised_from_caught(&caught))),
                     }
                 }
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                (
+                    AsyncCohortPrep::DevLeaf(mod_atom, fun_atom, args_list),
+                    BifAsyncBackend::DevLeaf(bridge),
+                ) => match bridge
+                    .await_step(PendingLeafStep::ApplyBeam {
+                        mod_atom,
+                        fun_atom,
+                        args_list,
+                        catch_exceptions: true,
+                    })
+                    .await
+                {
+                    DevLeafResumeVal::ApplyReturned(det) => {
+                        dev_leaf_decode_reply_detailed(&det, &bridge.meta).map(Ok)
+                    }
+                    DevLeafResumeVal::ApplyRaised {
+                        class_atom,
+                        reason,
+                        stacktrace,
+                    } => Ok(Err(dev_leaf_raised(
+                        class_atom,
+                        &reason,
+                        &stacktrace,
+                        &bridge.meta,
+                    ))),
+                    _ => Err(BifCallError::Cancelled),
+                },
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                _ => Err(BifCallError::Cancelled),
             }
         }
     }
@@ -2629,7 +3139,9 @@ impl<'inv> BifAsyncCtx<'inv> {
                             Ok(payload) => {
                                 let timeout_ms = (timeout != Duration::MAX)
                                     .then(|| duration_to_ms_ceil(timeout));
-                                Ok(handle.call_gen_server_timeout(target_raw, payload, timeout_ms))
+                                Ok(AsyncCallPrep::Host(
+                                    handle.call_gen_server_timeout(target_raw, payload, timeout_ms),
+                                ))
                             }
                             Err(err) => Err(BifCallError::Call(CallError::Encode(err))),
                         }
@@ -2638,20 +3150,76 @@ impl<'inv> BifAsyncCtx<'inv> {
                     Err(BifCallError::Call(CallError::noproc()))
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                if bridge.is_cancelled() {
+                    Err(BifCallError::Cancelled)
+                } else {
+                    let foreign_pid = dev_leaf_dest_foreign_pid(&dst);
+                    dev_leaf_encode_dest(&dst, &bridge.meta)
+                        .and_then(|d| {
+                            dev_leaf_encode_value(&req, &bridge.meta).map(|r| {
+                                let timeout_ms = (timeout != Duration::MAX)
+                                    .then(|| duration_to_ms_ceil(timeout));
+                                AsyncCallPrep::DevLeaf {
+                                    dest: d,
+                                    req: r,
+                                    timeout_ms,
+                                    foreign_pid,
+                                }
+                            })
+                        })
+                        .map_err(|err| BifCallError::Call(CallError::Encode(err)))
+                }
+            }
         };
         drop(req);
         async move {
-            let pending = prep?;
-            match &self.backend {
-                BifAsyncBackend::Host { host, .. } => match pending.await {
-                    Ok(reply) => host.decode_detached::<Req::Reply>(&reply).map_err(|err| {
-                        BifCallError::Call(CallError::decode(host.owned_term(&reply), err))
-                    }),
-                    Err(CallWaitErr::Down(reason)) => Err(BifCallError::Call(
-                        CallError::ServerDown(host.owned_term(&reason)),
-                    )),
-                    Err(CallWaitErr::Timeout) => Err(BifCallError::Call(CallError::Timeout)),
-                },
+            match (prep?, &self.backend) {
+                (AsyncCallPrep::Host(pending), BifAsyncBackend::Host { host, .. }) => {
+                    match pending.await {
+                        Ok(reply) => host.decode_detached::<Req::Reply>(&reply).map_err(|err| {
+                            BifCallError::Call(CallError::decode(host.owned_term(&reply), err))
+                        }),
+                        Err(CallWaitErr::Down(reason)) => Err(BifCallError::Call(
+                            CallError::ServerDown(host.owned_term(&reason)),
+                        )),
+                        Err(CallWaitErr::Timeout) => Err(BifCallError::Call(CallError::Timeout)),
+                    }
+                }
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                (
+                    AsyncCallPrep::DevLeaf {
+                        dest,
+                        req,
+                        timeout_ms,
+                        foreign_pid,
+                    },
+                    BifAsyncBackend::DevLeaf(bridge),
+                ) => {
+                    let res = bridge
+                        .await_step(PendingLeafStep::CallGen {
+                            dest,
+                            req,
+                            timeout_ms,
+                        })
+                        .await;
+                    map_call_resume::<Req::Reply>(res, &bridge.meta, foreign_pid)
+                }
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                _ => Err(BifCallError::Cancelled),
             }
         }
     }
@@ -2693,6 +3261,17 @@ impl<'inv> BifAsyncCtx<'inv> {
                     }
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                if bridge.is_cancelled() {
+                    return Err(BifCallError::Cancelled);
+                }
+                dev_leaf_send_sync(&dst, &msg, &bridge.meta)
+            }
         }
     }
 
@@ -2717,6 +3296,17 @@ impl<'inv> BifAsyncCtx<'inv> {
                 BifAsyncBackend::Host { handle, .. } => {
                     handle.sleep_ms(delay_ms).await;
                     Ok(())
+                }
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                BifAsyncBackend::DevLeaf(bridge) => {
+                    match bridge.await_step(PendingLeafStep::Sleep { delay_ms }).await {
+                        DevLeafResumeVal::SleepFired => Ok(()),
+                        _ => Err(BifCallError::Cancelled),
+                    }
                 }
             }
         }
@@ -2749,6 +3339,18 @@ impl<'inv> BifAsyncCtx<'inv> {
                         .and_then(|()| host.encode_detached(&key).map_err(BifCallError::from))
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                if bridge.is_cancelled() {
+                    Err(BifCallError::Cancelled)
+                } else {
+                    dev_leaf_encode_value(&key, &bridge.meta).map_err(BifCallError::from)
+                }
+            }
         };
         drop(key);
         async move {
@@ -2761,6 +3363,32 @@ impl<'inv> BifAsyncCtx<'inv> {
                             .map(Some)
                             .map_err(BifCallError::Decode),
                         None => Ok(None),
+                    }
+                }
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                BifAsyncBackend::DevLeaf(bridge) => {
+                    match bridge
+                        .await_step(PendingLeafStep::PdictGet { key: key_det })
+                        .await
+                    {
+                        DevLeafResumeVal::PdictValue(det) => {
+                            dev_leaf_decode_detached::<V>(&det, &bridge.meta)
+                                .map(Some)
+                                .map_err(BifCallError::Decode)
+                        }
+                        DevLeafResumeVal::PdictAbsent => Ok(None),
+                        DevLeafResumeVal::ApplyRaised { .. } => {
+                            Err(BifCallError::Eval(EvalError::Undef {
+                                module: "erlang".to_owned(),
+                                function: "get".to_owned(),
+                                arity: 1,
+                            }))
+                        }
+                        _ => Err(BifCallError::Cancelled),
                     }
                 }
             }
@@ -2797,6 +3425,23 @@ impl<'inv> BifAsyncCtx<'inv> {
                     })
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                if bridge.is_cancelled() {
+                    Err(BifCallError::Cancelled)
+                } else {
+                    let k = dev_leaf_encode_value(&key, &bridge.meta).map_err(BifCallError::from);
+                    k.and_then(|k| {
+                        let v = dev_leaf_encode_value(&val, &bridge.meta)
+                            .map_err(BifCallError::from)?;
+                        Ok((k, v))
+                    })
+                }
+            }
         };
         drop(key);
         drop(val);
@@ -2812,6 +3457,35 @@ impl<'inv> BifAsyncCtx<'inv> {
                         None => Ok(None),
                     }
                 }
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                BifAsyncBackend::DevLeaf(bridge) => {
+                    match bridge
+                        .await_step(PendingLeafStep::PdictPut {
+                            key: key_det,
+                            val: val_det,
+                        })
+                        .await
+                    {
+                        DevLeafResumeVal::PdictValue(prev) => {
+                            dev_leaf_decode_detached::<Prev>(&prev, &bridge.meta)
+                                .map(Some)
+                                .map_err(BifCallError::Decode)
+                        }
+                        DevLeafResumeVal::PdictAbsent => Ok(None),
+                        DevLeafResumeVal::ApplyRaised { .. } => {
+                            Err(BifCallError::Eval(EvalError::Undef {
+                                module: "erlang".to_owned(),
+                                function: "put".to_owned(),
+                                arity: 2,
+                            }))
+                        }
+                        _ => Err(BifCallError::Cancelled),
+                    }
+                }
             }
         }
     }
@@ -2823,12 +3497,28 @@ impl ImportArgumentEncoder for BifAsyncCtx<'_> {
             BifAsyncBackend::Host { host, .. } => {
                 Ok(host.begin_import_args(arity, &self.local_node))
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                Ok(bridge.meta.begin_import_args(arity, &self.local_node))
+            }
         }
     }
 
     fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
         match &self.backend {
             BifAsyncBackend::Host { host, .. } => host.encode_import_arg(value, &self.local_node),
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                bridge.meta.encode_import_arg(value, &self.local_node)
+            }
         }
     }
 }
@@ -2841,15 +3531,37 @@ impl AsyncProcessImportHost for BifAsyncCtx<'_> {
         registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
-        let prep = if self.is_cancelled() {
-            Err(ImportError::VmStopped)
-        } else {
-            import_pack_to_detached_terms(&args).ok_or(ImportError::VmStopped)
+        let prep = match &self.backend {
+            BifAsyncBackend::Host { .. } => {
+                if self.is_cancelled() {
+                    Err(ImportError::VmStopped)
+                } else {
+                    import_pack_to_detached_terms(&args)
+                        .map(AsyncCohortPrep::Host)
+                        .ok_or(ImportError::VmStopped)
+                }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(bridge) => {
+                if bridge.is_cancelled() {
+                    Err(ImportError::VmStopped)
+                } else {
+                    dev_leaf_intern_mfa(registration.module, registration.function)
+                        .map_err(|_| ImportError::VmStopped)
+                        .and_then(|(m, f)| {
+                            dev_leaf_encode_import_pack_list(&args, &bridge.meta)
+                                .map(|a| AsyncCohortPrep::DevLeaf(m, f, a))
+                        })
+                }
+            }
         };
         async move {
-            let det_args = prep?;
-            match &self.backend {
-                BifAsyncBackend::Host { handle, host } => {
+            match (prep?, &self.backend) {
+                (AsyncCohortPrep::Host(det_args), BifAsyncBackend::Host { handle, host }) => {
                     match handle
                         .apply_beam_caught(registration.module, registration.function, det_args)
                         .await
@@ -2860,6 +3572,41 @@ impl AsyncProcessImportHost for BifAsyncCtx<'_> {
                         }
                     }
                 }
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                (
+                    AsyncCohortPrep::DevLeaf(mod_atom, fun_atom, args_list),
+                    BifAsyncBackend::DevLeaf(bridge),
+                ) => match bridge
+                    .await_step(PendingLeafStep::ApplyBeam {
+                        mod_atom,
+                        fun_atom,
+                        args_list,
+                        catch_exceptions: true,
+                    })
+                    .await
+                {
+                    DevLeafResumeVal::ApplyReturned(det) => {
+                        dev_leaf_wrap_import_reply(&det, &bridge.meta)
+                    }
+                    DevLeafResumeVal::ApplyRaised {
+                        class_atom,
+                        reason,
+                        stacktrace,
+                    } => Err(ImportError::Raised(
+                        dev_leaf_raised(class_atom, &reason, &stacktrace, &bridge.meta).into(),
+                    )),
+                    _ => Err(ImportError::VmStopped),
+                },
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                _ => Err(ImportError::VmStopped),
             }
         }
     }
@@ -2875,6 +3622,12 @@ enum BifFiberBackend<'inv> {
         fiber: RawFiber<'inv>,
         host: Arc<ReentrantBifHost>,
     },
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    DevLeaf(DevLeafFiberBridge<'inv>),
 }
 
 /// Branded, non-cloneable, thread-pinned context passed to
@@ -2910,11 +3663,39 @@ impl<'inv> BifFiberCtx<'inv> {
         }
     }
 
+    /// Constructs a lifetime-branded [`BifFiberCtx`] backed by the `dev_reload` leaf bridge.
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_dev_leaf_branded<'y: 'inv>(
+        args: DevLeafFiberStartArgs<'y>,
+        _brand: &'inv mut (),
+    ) -> Self {
+        let local_node = args.bridge.meta.local_node.clone();
+        Self {
+            owner: args.owner,
+            local_node,
+            backend: BifFiberBackend::DevLeaf(args.bridge),
+            _brand: PhantomData,
+            _not_send_sync: PhantomData,
+        }
+    }
+
     /// Returns the calling BEAM process's canonical [`Pid`].
     #[must_use]
     pub fn pid(&self) -> Pid {
         match &self.backend {
             BifFiberBackend::Host { fiber, host } => host.raw_to_erly_pid(fiber.raw_pid()),
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(bridge) => bridge.meta.pid(),
         }
     }
 
@@ -2937,6 +3718,12 @@ impl<'inv> BifFiberCtx<'inv> {
                     || host.stopped.load(Ordering::Acquire)
                     || !host.dir.is_alive(fiber.raw_pid())
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(bridge) => bridge.is_cancelled(),
         }
     }
 
@@ -3021,15 +3808,19 @@ impl<'inv> BifFiberCtx<'inv> {
                     | None => Err(BifCallError::Cancelled),
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
         }
     }
 
     fn pack_slice<A: BeamEncode>(&self, args: &[A]) -> Result<ImportArgPack, BifCallError> {
-        let (local_node, creation) = match &self.backend {
-            BifFiberBackend::Host { host, .. } => host.local_identity(),
-        };
         match &self.backend {
             BifFiberBackend::Host { host, .. } => {
+                let (local_node, creation) = host.local_identity();
                 let mut builder = ImportArgBuilder::new(
                     args.len(),
                     &host.atoms,
@@ -3049,6 +3840,12 @@ impl<'inv> BifFiberCtx<'inv> {
                     other => BifCallError::from(other),
                 })
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
         }
     }
 
@@ -3085,6 +3882,12 @@ impl<'inv> BifFiberCtx<'inv> {
                     other => BifCallError::from(other),
                 })
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
         }
     }
 
@@ -3130,6 +3933,37 @@ impl<'inv> BifFiberCtx<'inv> {
             return Err(BifCallError::Cancelled);
         }
         validate_mfa_names(module, function)?;
+        #[cfg(all(
+            unix,
+            any(feature = "dev-reload", feature = "dev-reload-leaf"),
+            any(debug_assertions, feature = "force-dev-reload")
+        ))]
+        if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
+            let (mod_atom, fun_atom) = dev_leaf_intern_mfa(module, function)?;
+            let args_list = dev_leaf_encode_slice_list(args, &bridge.meta)
+                .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+            return match bridge.park_step(PendingLeafStep::ApplyBeam {
+                mod_atom,
+                fun_atom,
+                args_list,
+                catch_exceptions: true,
+            }) {
+                DevLeafResumeVal::ApplyReturned(det) => {
+                    dev_leaf_decode_reply(&det, &bridge.meta).map(Ok)
+                }
+                DevLeafResumeVal::ApplyRaised {
+                    class_atom,
+                    reason,
+                    stacktrace,
+                } => Ok(Err(dev_leaf_raised(
+                    class_atom,
+                    &reason,
+                    &stacktrace,
+                    &bridge.meta,
+                ))),
+                _ => Err(BifCallError::Cancelled),
+            };
+        }
         let pack = self.pack_slice(args)?;
         match self.apply_pack_caught(module, function, pack)? {
             Ok(slab) => match &self.backend {
@@ -3140,6 +3974,12 @@ impl<'inv> BifFiberCtx<'inv> {
                         error,
                     })),
                 },
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
             },
             Err(raised) => Ok(Err(raised)),
         }
@@ -3174,6 +4014,39 @@ impl<'inv> BifFiberCtx<'inv> {
                 got: Args::ARITY as u32,
             }));
         }
+        #[cfg(all(
+            unix,
+            any(feature = "dev-reload", feature = "dev-reload-leaf"),
+            any(debug_assertions, feature = "force-dev-reload")
+        ))]
+        if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
+            let (mod_atom, fun_atom) =
+                dev_leaf_intern_mfa(mfa.module.as_str(), mfa.function.as_str())?;
+            let args_list = dev_leaf_encode_cohort_list(&args, &bridge.meta)
+                .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+            drop(args);
+            return match bridge.park_step(PendingLeafStep::ApplyBeam {
+                mod_atom,
+                fun_atom,
+                args_list,
+                catch_exceptions: true,
+            }) {
+                DevLeafResumeVal::ApplyReturned(det) => {
+                    dev_leaf_decode_reply_detailed(&det, &bridge.meta).map(Ok)
+                }
+                DevLeafResumeVal::ApplyRaised {
+                    class_atom,
+                    reason,
+                    stacktrace,
+                } => Ok(Err(dev_leaf_raised(
+                    class_atom,
+                    &reason,
+                    &stacktrace,
+                    &bridge.meta,
+                ))),
+                _ => Err(BifCallError::Cancelled),
+            };
+        }
         let pack = match &self.backend {
             BifFiberBackend::Host { host, .. } => {
                 let (local_node, creation) = host.local_identity();
@@ -3187,11 +4060,23 @@ impl<'inv> BifFiberCtx<'inv> {
                 )
                 .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => return Err(BifCallError::Cancelled),
         };
         drop(args);
         match self.apply_pack_caught(mfa.module.as_str(), mfa.function.as_str(), pack)? {
             Ok(slab) => match &self.backend {
                 BifFiberBackend::Host { host, .. } => host.decode_slab_detailed(slab).map(Ok),
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
             },
             Err(raised) => Ok(Err(raised)),
         }
@@ -3235,11 +4120,48 @@ impl<'inv> BifFiberCtx<'inv> {
         if self.is_cancelled() {
             return Err(BifCallError::Cancelled);
         }
+        #[cfg(all(
+            unix,
+            any(feature = "dev-reload", feature = "dev-reload-leaf"),
+            any(debug_assertions, feature = "force-dev-reload")
+        ))]
+        if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
+            let (mod_atom, fun_atom, args_list) =
+                dev_leaf_encode_call_fun_list(fun, &args, &bridge.meta)?;
+            drop(args);
+            return match bridge.park_step(PendingLeafStep::ApplyBeam {
+                mod_atom,
+                fun_atom,
+                args_list,
+                catch_exceptions: true,
+            }) {
+                DevLeafResumeVal::ApplyReturned(det) => {
+                    dev_leaf_decode_reply_detailed(&det, &bridge.meta).map(Ok)
+                }
+                DevLeafResumeVal::ApplyRaised {
+                    class_atom,
+                    reason,
+                    stacktrace,
+                } => Ok(Err(dev_leaf_raised(
+                    class_atom,
+                    &reason,
+                    &stacktrace,
+                    &bridge.meta,
+                ))),
+                _ => Err(BifCallError::Cancelled),
+            };
+        }
         let pack = self.pack_call_fun(fun, &args)?;
         drop(args);
         match self.apply_pack_caught("erlang", "apply", pack)? {
             Ok(slab) => match &self.backend {
                 BifFiberBackend::Host { host, .. } => host.decode_slab_detailed(slab).map(Ok),
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
             },
             Err(raised) => Ok(Err(raised)),
         }
@@ -3266,6 +4188,25 @@ impl<'inv> BifFiberCtx<'inv> {
             return Err(BifCallError::Cancelled);
         }
         let dst = dest.into();
+        let timeout_ms = (timeout != Duration::MAX).then(|| duration_to_ms_ceil(timeout));
+        #[cfg(all(
+            unix,
+            any(feature = "dev-reload", feature = "dev-reload-leaf"),
+            any(debug_assertions, feature = "force-dev-reload")
+        ))]
+        if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
+            let foreign_pid = dev_leaf_dest_foreign_pid(&dst);
+            let dest_det = dev_leaf_encode_dest(&dst, &bridge.meta)
+                .map_err(|err| BifCallError::Call(CallError::Encode(err)))?;
+            let req_det = dev_leaf_encode_value(&req, &bridge.meta)
+                .map_err(|err| BifCallError::Call(CallError::Encode(err)))?;
+            let res = bridge.park_step(PendingLeafStep::CallGen {
+                dest: dest_det,
+                req: req_det,
+                timeout_ms,
+            });
+            return map_call_resume::<Req::Reply>(res, &bridge.meta, foreign_pid);
+        }
         let (fiber_dest, req_slab) = match &self.backend {
             BifFiberBackend::Host { fiber, host } => {
                 host.check_send_surface()?;
@@ -3280,8 +4221,13 @@ impl<'inv> BifFiberCtx<'inv> {
                     .map_err(|err| BifCallError::Call(CallError::Encode(err)))?;
                 (normalized.into_fiber_dest(), slab)
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => return Err(BifCallError::Cancelled),
         };
-        let timeout_ms = (timeout != Duration::MAX).then(|| duration_to_ms_ceil(timeout));
         match &mut self.backend {
             BifFiberBackend::Host { fiber, host } => {
                 match fiber.park_reentrant(FiberDesire::CallRelative {
@@ -3323,6 +4269,12 @@ impl<'inv> BifFiberCtx<'inv> {
                     | None => Err(BifCallError::Cancelled),
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
         }
     }
 
@@ -3342,6 +4294,14 @@ impl<'inv> BifFiberCtx<'inv> {
             return Err(BifCallError::Cancelled);
         }
         let dst = dest.into();
+        #[cfg(all(
+            unix,
+            any(feature = "dev-reload", feature = "dev-reload-leaf"),
+            any(debug_assertions, feature = "force-dev-reload")
+        ))]
+        if let BifFiberBackend::DevLeaf(bridge) = &self.backend {
+            return dev_leaf_send_sync(&dst, &msg, &bridge.meta);
+        }
         let named_for_err = match &dst.0 {
             ProcessDestRepr::Named(name) => Some(name.clone()),
             _ => None,
@@ -3362,6 +4322,12 @@ impl<'inv> BifFiberCtx<'inv> {
                     .map_err(|e| BifCallError::Send(SendError::Encode(e)))?;
                 (normalized.into_fiber_dest(), slab)
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => return Err(BifCallError::Cancelled),
         };
         match &mut self.backend {
             BifFiberBackend::Host { fiber, .. } => match fiber.park_reentrant(FiberDesire::Send {
@@ -3399,6 +4365,12 @@ impl<'inv> BifFiberCtx<'inv> {
                     Err(BifCallError::Cancelled)
                 }
             },
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
         }
     }
 
@@ -3417,6 +4389,17 @@ impl<'inv> BifFiberCtx<'inv> {
             BifFiberBackend::Host { fiber, .. } => {
                 match fiber.park_reentrant(FiberDesire::Sleep { delay_ms }) {
                     Some(FiberResume::Slept) => Ok(()),
+                    _ => Err(BifCallError::Cancelled),
+                }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(bridge) => {
+                match bridge.park_step(PendingLeafStep::Sleep { delay_ms }) {
+                    DevLeafResumeVal::SleepFired => Ok(()),
                     _ => Err(BifCallError::Cancelled),
                 }
             }
@@ -3441,11 +4424,39 @@ impl<'inv> BifFiberCtx<'inv> {
         if self.is_cancelled() {
             return Err(BifCallError::Cancelled);
         }
+        #[cfg(all(
+            unix,
+            any(feature = "dev-reload", feature = "dev-reload-leaf"),
+            any(debug_assertions, feature = "force-dev-reload")
+        ))]
+        if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
+            let key_det = dev_leaf_encode_value(&key, &bridge.meta).map_err(BifCallError::from)?;
+            return match bridge.park_step(PendingLeafStep::PdictGet { key: key_det }) {
+                DevLeafResumeVal::PdictValue(det) => {
+                    dev_leaf_decode_detached::<V>(&det, &bridge.meta)
+                        .map(Some)
+                        .map_err(BifCallError::Decode)
+                }
+                DevLeafResumeVal::PdictAbsent => Ok(None),
+                DevLeafResumeVal::ApplyRaised { .. } => Err(BifCallError::Eval(EvalError::Undef {
+                    module: "erlang".to_owned(),
+                    function: "get".to_owned(),
+                    arity: 1,
+                })),
+                _ => Err(BifCallError::Cancelled),
+            };
+        }
         let key_slab = match &self.backend {
             BifFiberBackend::Host { fiber, host } => {
                 host.check_pdict_surface("get", 1)?;
                 fiber.encode_slab(&key).map_err(BifCallError::from)?
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => return Err(BifCallError::Cancelled),
         };
         match &mut self.backend {
             BifFiberBackend::Host { fiber, host } => {
@@ -3461,6 +4472,12 @@ impl<'inv> BifFiberCtx<'inv> {
                     _ => Err(BifCallError::Cancelled),
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
         }
     }
 
@@ -3481,6 +4498,32 @@ impl<'inv> BifFiberCtx<'inv> {
         if self.is_cancelled() {
             return Err(BifCallError::Cancelled);
         }
+        #[cfg(all(
+            unix,
+            any(feature = "dev-reload", feature = "dev-reload-leaf"),
+            any(debug_assertions, feature = "force-dev-reload")
+        ))]
+        if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
+            let key_det = dev_leaf_encode_value(&key, &bridge.meta).map_err(BifCallError::from)?;
+            let val_det = dev_leaf_encode_value(&val, &bridge.meta).map_err(BifCallError::from)?;
+            return match bridge.park_step(PendingLeafStep::PdictPut {
+                key: key_det,
+                val: val_det,
+            }) {
+                DevLeafResumeVal::PdictValue(prev) => {
+                    dev_leaf_decode_detached::<Prev>(&prev, &bridge.meta)
+                        .map(Some)
+                        .map_err(BifCallError::Decode)
+                }
+                DevLeafResumeVal::PdictAbsent => Ok(None),
+                DevLeafResumeVal::ApplyRaised { .. } => Err(BifCallError::Eval(EvalError::Undef {
+                    module: "erlang".to_owned(),
+                    function: "put".to_owned(),
+                    arity: 2,
+                })),
+                _ => Err(BifCallError::Cancelled),
+            };
+        }
         let (key_slab, val_slab) = match &self.backend {
             BifFiberBackend::Host { fiber, host } => {
                 host.check_pdict_surface("put", 2)?;
@@ -3488,6 +4531,12 @@ impl<'inv> BifFiberCtx<'inv> {
                 let v = fiber.encode_slab(&val).map_err(BifCallError::from)?;
                 (k, v)
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => return Err(BifCallError::Cancelled),
         };
         match &mut self.backend {
             BifFiberBackend::Host { fiber, host } => {
@@ -3503,6 +4552,12 @@ impl<'inv> BifFiberCtx<'inv> {
                     _ => Err(BifCallError::Cancelled),
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
         }
     }
 }
@@ -3514,12 +4569,28 @@ impl ImportArgumentEncoder for BifFiberCtx<'_> {
             BifFiberBackend::Host { host, .. } => {
                 Ok(host.begin_import_args(arity, &self.local_node))
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(bridge) => {
+                Ok(bridge.meta.begin_import_args(arity, &self.local_node))
+            }
         }
     }
 
     fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
         match &self.backend {
             BifFiberBackend::Host { host, .. } => host.encode_import_arg(value, &self.local_node),
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(bridge) => {
+                bridge.meta.encode_import_arg(value, &self.local_node)
+            }
         }
     }
 }
@@ -3534,6 +4605,38 @@ impl FiberProcessImportHost for BifFiberCtx<'_> {
         registration: &'static BeamModuleImportDeclaration,
         args: ImportArgPack,
     ) -> Result<ImportReply, ImportError> {
+        #[cfg(all(
+            unix,
+            any(feature = "dev-reload", feature = "dev-reload-leaf"),
+            any(debug_assertions, feature = "force-dev-reload")
+        ))]
+        if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
+            if bridge.is_cancelled() {
+                return Err(ImportError::VmStopped);
+            }
+            let (mod_atom, fun_atom) =
+                dev_leaf_intern_mfa(registration.module, registration.function)
+                    .map_err(|_| ImportError::VmStopped)?;
+            let args_list = dev_leaf_encode_import_pack_list(&args, &bridge.meta)?;
+            return match bridge.park_step(PendingLeafStep::ApplyBeam {
+                mod_atom,
+                fun_atom,
+                args_list,
+                catch_exceptions: true,
+            }) {
+                DevLeafResumeVal::ApplyReturned(det) => {
+                    dev_leaf_wrap_import_reply(&det, &bridge.meta)
+                }
+                DevLeafResumeVal::ApplyRaised {
+                    class_atom,
+                    reason,
+                    stacktrace,
+                } => Err(ImportError::Raised(
+                    dev_leaf_raised(class_atom, &reason, &stacktrace, &bridge.meta).into(),
+                )),
+                _ => Err(ImportError::VmStopped),
+            };
+        }
         match self.apply_pack_caught(registration.module, registration.function, args) {
             Ok(Ok(slab)) => match &self.backend {
                 BifFiberBackend::Host { host, .. } => {
@@ -3547,6 +4650,12 @@ impl FiberProcessImportHost for BifFiberCtx<'_> {
                         creation,
                     })
                 }
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                BifFiberBackend::DevLeaf(_) => Err(ImportError::VmStopped),
             },
             Ok(Err(raised)) => Err(ImportError::Raised(raised.into())),
             Err(BifCallError::Cancelled) => Err(ImportError::VmStopped),
@@ -3575,11 +4684,18 @@ impl FiberProcessImportHost for BifFiberCtx<'_> {
 // Branded Context 3: `BifThreadCtx<'inv>` (`!Send + !Sync + !Clone + !Copy`)
 // ============================================================================
 
+#[allow(clippy::large_enum_variant)]
 enum BifThreadBackend {
     Host {
         raw_ctx: ThreadCtx,
         host: Arc<ReentrantBifHost>,
     },
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    DevLeaf(DevLeafThreadBridge),
 }
 
 /// Branded, non-cloneable, thread-affine context passed to
@@ -3615,11 +4731,36 @@ impl<'inv> BifThreadCtx<'inv> {
         }
     }
 
+    /// Constructs a lifetime-branded [`BifThreadCtx`] backed by the `dev_reload` leaf bridge.
+    #[cfg(all(
+        unix,
+        any(feature = "dev-reload", feature = "dev-reload-leaf"),
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_dev_leaf_branded(args: DevLeafThreadStartArgs, _brand: &'inv mut ()) -> Self {
+        let local_node = args.bridge.meta.local_node.clone();
+        Self {
+            owner: args.owner,
+            local_node,
+            backend: BifThreadBackend::DevLeaf(args.bridge),
+            _brand: PhantomData,
+            _not_send_sync: PhantomData,
+        }
+    }
+
     /// Returns the calling BEAM process's canonical [`Pid`].
     #[must_use]
     pub fn pid(&self) -> Pid {
         match &self.backend {
             BifThreadBackend::Host { raw_ctx, host } => host.raw_to_erly_pid(raw_ctx.self_pid()),
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => bridge.meta.pid(),
         }
     }
 
@@ -3642,6 +4783,12 @@ impl<'inv> BifThreadCtx<'inv> {
                     || host.stopped.load(Ordering::Acquire)
                     || !host.dir.is_alive(raw_ctx.self_pid())
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => bridge.meta.is_host_cancelled(),
         }
     }
 
@@ -3698,6 +4845,20 @@ impl<'inv> BifThreadCtx<'inv> {
                     Err(caught) => Ok(Err(host.raised_from_caught(&caught))),
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => {
+                let (mod_atom, fun_atom) = dev_leaf_intern_mfa(module, function)?;
+                let args_list = dev_leaf_encode_slice_list(args, &bridge.meta)
+                    .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+                match bridge.apply_raw(mod_atom, fun_atom, args_list)? {
+                    Ok(det) => dev_leaf_decode_reply(&det, &bridge.meta).map(Ok),
+                    Err(raised) => Ok(Err(raised)),
+                }
+            }
         }
     }
 
@@ -3747,6 +4908,22 @@ impl<'inv> BifThreadCtx<'inv> {
                 {
                     Ok(det) => host.decode_reply_detailed(&det).map(Ok),
                     Err(caught) => Ok(Err(host.raised_from_caught(&caught))),
+                }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => {
+                let (mod_atom, fun_atom) =
+                    dev_leaf_intern_mfa(mfa.module.as_str(), mfa.function.as_str())?;
+                let args_list = dev_leaf_encode_cohort_list(&args, &bridge.meta)
+                    .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+                drop(args);
+                match bridge.apply_raw(mod_atom, fun_atom, args_list)? {
+                    Ok(det) => dev_leaf_decode_reply_detailed(&det, &bridge.meta).map(Ok),
+                    Err(raised) => Ok(Err(raised)),
                 }
             }
         }
@@ -3802,6 +4979,20 @@ impl<'inv> BifThreadCtx<'inv> {
                     Err(caught) => Ok(Err(host.raised_from_caught(&caught))),
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => {
+                let (mod_atom, fun_atom, args_list) =
+                    dev_leaf_encode_call_fun_list(fun, &args, &bridge.meta)?;
+                drop(args);
+                match bridge.apply_raw(mod_atom, fun_atom, args_list)? {
+                    Ok(det) => dev_leaf_decode_reply_detailed(&det, &bridge.meta).map(Ok),
+                    Err(raised) => Ok(Err(raised)),
+                }
+            }
         }
     }
 
@@ -3826,6 +5017,7 @@ impl<'inv> BifThreadCtx<'inv> {
             return Err(BifCallError::Cancelled);
         }
         let dst = dest.into();
+        let timeout_ms = (timeout != Duration::MAX).then(|| duration_to_ms_ceil(timeout));
         match &self.backend {
             BifThreadBackend::Host { raw_ctx, host } => {
                 host.check_send_surface()?;
@@ -3840,7 +5032,6 @@ impl<'inv> BifThreadCtx<'inv> {
                 let req_det = host
                     .encode_detached(&req)
                     .map_err(|err| BifCallError::Call(CallError::Encode(err)))?;
-                let timeout_ms = (timeout != Duration::MAX).then(|| duration_to_ms_ceil(timeout));
                 match raw_ctx.call_gen_server(target_raw, req_det, timeout_ms) {
                     Some(CallWaitOutcome::Reply(reply)) => {
                         host.decode_detached::<Req::Reply>(&reply).map_err(|err| {
@@ -3853,6 +5044,16 @@ impl<'inv> BifThreadCtx<'inv> {
                     Some(CallWaitOutcome::Timeout) => Err(BifCallError::Call(CallError::Timeout)),
                     None => Err(BifCallError::Cancelled),
                 }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => {
+                let req_det = dev_leaf_encode_value(&req, &bridge.meta)
+                    .map_err(|err| BifCallError::Call(CallError::Encode(err)))?;
+                bridge.call_raw(&dst, req_det, timeout_ms)
             }
         }
     }
@@ -3900,6 +5101,12 @@ impl<'inv> BifThreadCtx<'inv> {
                     }
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => dev_leaf_send_sync(&dst, &msg, &bridge.meta),
         }
     }
 
@@ -3922,6 +5129,12 @@ impl<'inv> BifThreadCtx<'inv> {
                     Err(BifCallError::Cancelled)
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => bridge.sleep_ms(duration_to_ms_ceil(duration)),
         }
     }
 
@@ -3953,6 +5166,20 @@ impl<'inv> BifThreadCtx<'inv> {
                 match got {
                     Some(det) => host
                         .decode_detached::<V>(&det)
+                        .map(Some)
+                        .map_err(BifCallError::Decode),
+                    None => Ok(None),
+                }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => {
+                let key_det = dev_leaf_encode_value(&key, &bridge.meta)?;
+                match bridge.pdict_get_raw(key_det)? {
+                    Some(det) => dev_leaf_decode_detached::<V>(&det, &bridge.meta)
                         .map(Some)
                         .map_err(BifCallError::Decode),
                     None => Ok(None),
@@ -3994,6 +5221,21 @@ impl<'inv> BifThreadCtx<'inv> {
                     None => Ok(None),
                 }
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => {
+                let key_det = dev_leaf_encode_value(&key, &bridge.meta)?;
+                let val_det = dev_leaf_encode_value(&val, &bridge.meta)?;
+                match bridge.pdict_put_raw(key_det, val_det)? {
+                    Some(det) => dev_leaf_decode_detached::<Prev>(&det, &bridge.meta)
+                        .map(Some)
+                        .map_err(BifCallError::Decode),
+                    None => Ok(None),
+                }
+            }
         }
     }
 }
@@ -4004,12 +5246,28 @@ impl ImportArgumentEncoder for BifThreadCtx<'_> {
             BifThreadBackend::Host { host, .. } => {
                 Ok(host.begin_import_args(arity, &self.local_node))
             }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => {
+                Ok(bridge.meta.begin_import_args(arity, &self.local_node))
+            }
         }
     }
 
     fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
         match &self.backend {
             BifThreadBackend::Host { host, .. } => host.encode_import_arg(value, &self.local_node),
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => {
+                bridge.meta.encode_import_arg(value, &self.local_node)
+            }
         }
     }
 }
@@ -4025,9 +5283,10 @@ impl BlockingProcessImportHost for BifThreadCtx<'_> {
         if self.is_cancelled() {
             return Err(ImportError::VmStopped);
         }
-        let det_args = import_pack_to_detached_terms(&args).ok_or(ImportError::VmStopped)?;
         match &self.backend {
             BifThreadBackend::Host { raw_ctx, host } => {
+                let det_args =
+                    import_pack_to_detached_terms(&args).ok_or(ImportError::VmStopped)?;
                 match raw_ctx
                     .apply_beam(
                         registration.module.to_owned(),
@@ -4041,6 +5300,25 @@ impl BlockingProcessImportHost for BifThreadCtx<'_> {
                     Err(caught) => {
                         Err(ImportError::Raised(host.raised_from_caught(&caught).into()))
                     }
+                }
+            }
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(bridge) => {
+                let (mod_atom, fun_atom) =
+                    dev_leaf_intern_mfa(registration.module, registration.function)
+                        .map_err(|_| ImportError::VmStopped)?;
+                let args_list = dev_leaf_encode_import_pack_list(&args, &bridge.meta)?;
+                match bridge.apply_raw(mod_atom, fun_atom, args_list) {
+                    Ok(Ok(det)) => dev_leaf_wrap_import_reply(&det, &bridge.meta),
+                    Ok(Err(raised)) => Err(ImportError::Raised(raised.into())),
+                    Err(BifCallError::Cancelled) => Err(ImportError::VmStopped),
+                    Err(other) => Err(ImportError::Dispatch {
+                        source: Box::new(other),
+                    }),
                 }
             }
         }

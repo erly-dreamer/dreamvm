@@ -3,7 +3,7 @@
 //! Development-only hot-reload boundary (`ADR 0066`):
 //! - `64 B` `.dreamvm_abi_stamp` ([`AbiStamp`]) verified byte-for-byte before executing leaf code,
 //! - `#[repr(C)]` [`DreamDevHostVtable`] bridging host allocation (`OriginAlloc` / `jemalloc`) and
-//!   generational registration across `RTLD_NODELETE` `cdylib`s (`dlclose` permanently forbidden),
+//!   generational registration across `RTLD_NODELETE` `cdylib`s (unloading dynamic libraries is permanently forbidden),
 //! - `layout_hash: u64` + `dylib_gen: u32` survival vs quarantine/migration decisions,
 //! - `RustlerPrecompiled` binary detection with copy-pasteable `:force_build` remediation, and
 //! - Safe `SCM_RIGHTS` / `LISTEN_FDS` TCP listener handoff across outer host rebuilds.
@@ -22,6 +22,20 @@ pub mod listener_handoff {
     pub use crate::dev_handoff::*;
 }
 pub mod precompiled;
+#[cfg(all(
+    unix,
+    feature = "beam-core",
+    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+pub(crate) mod reentrant_bridge;
+#[cfg(all(
+    unix,
+    feature = "beam-core",
+    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+mod reentrant_ffi;
 pub mod registry;
 
 pub use abi::{

@@ -371,61 +371,67 @@ pub struct DevHostOps {
     /// Frees an owned `CoreResourceOwner` handle returned by `clone_owner`.
     pub drop_owner: extern "C" fn(*mut c_void),
     /// Interns UTF-8 atom bytes in the host `AtomTable`, returning its atom id (`u32::MAX` on error).
-    pub intern_atom: extern "C" fn(*mut c_void, ptr: *const u8, len: usize) -> u32,
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be valid for reads of `len` contiguous bytes for the duration of the call
+    /// (or null when `len == 0`).
+    pub intern_atom: unsafe extern "C" fn(*mut c_void, ptr: *const u8, len: usize) -> u32,
     /// Copies `view` into a host-owned [`DevOwnedSlab`] written to `out_slab`,
     /// retaining cold-resource custody and charging the active isolate quota account.
     ///
     /// Returns a [`DevStatus`] code (`u32`): `Ok` on success, `SystemLimit` / `OutOfMemory`
     /// on quota or allocation failure, `BadArg` / `AbiError` on invalid input, or `Panicked`
     /// if a host panic was caught.
-    pub alloc_slab:
-        extern "C" fn(host_ctx: *mut c_void, view: DevSlabView, out_slab: *mut DevOwnedSlab) -> u32,
+    ///
+    /// # Safety
+    ///
+    /// Every non-empty slice descriptor in `view` must point to live readable memory for the
+    /// duration of the call, and `out_slab` must be writable for [`DevOwnedSlab`] when non-null.
+    pub alloc_slab: unsafe extern "C" fn(
+        host_ctx: *mut c_void,
+        view: DevSlabView,
+        out_slab: *mut DevOwnedSlab,
+    ) -> u32,
     /// Frees a host-owned [`DevOwnedSlab`].
     pub free_slab: extern "C" fn(*mut c_void, slab: DevOwnedSlab),
     /// Returns `true` when the invocation or owning actor has been cancelled.
     pub is_cancelled: extern "C" fn(*mut c_void) -> bool,
-    /// Sends `msg` to `dest` synchronously, returning a [`DevStatus`] code (`u32`),
+    /// Sends host-owned `msg` to host-owned `dest` synchronously (taking ownership of both
+    /// [`DevOwnedSlab`] handles on all paths), returning a [`DevStatus`] code (`u32`),
     /// including [`DevStatus::NotRegistered`] when a named destination is unregistered.
-    pub send_sync: extern "C" fn(*mut c_void, dest: DevSlabView, msg: DevSlabView) -> u32,
-    /// Synchronous blocking BEAM `apply` for `Thread` schedule invocations.
+    pub send_sync: extern "C" fn(*mut c_void, dest: DevOwnedSlab, msg: DevOwnedSlab) -> u32,
+    /// Synchronous blocking BEAM `apply` for `Thread` schedule invocations (takes ownership of
+    /// `args_list`). Returns a [`DevStepOut`] with `mod_atom = DevStatus as u32`,
+    /// `kind = DevResumeKind as u32`, `flags = exc_class_atom`, and host-owned `slab_a`/`slab_b`.
     pub thread_apply: extern "C" fn(
         host_ctx: *mut c_void,
         mod_atom: u32,
         fun_atom: u32,
-        args_list: DevSlabView,
+        args_list: DevOwnedSlab,
         catch_exc: bool,
-        out_kind: *mut u32,
-        out_class_atom: *mut u32,
-        out_a: *mut DevOwnedSlab,
-        out_b: *mut DevOwnedSlab,
-    ) -> u32,
-    /// Synchronous blocking `$gen_call` for `Thread` schedule invocations.
+    ) -> DevStepOut,
+    /// Synchronous blocking `$gen_call` for `Thread` schedule invocations (takes ownership of
+    /// `dest` and `req`). Returns a [`DevStepOut`] with `mod_atom = DevStatus as u32`,
+    /// `kind = DevResumeKind as u32`, and host-owned `slab_a`.
     pub thread_call_gen: extern "C" fn(
         host_ctx: *mut c_void,
-        dest: DevSlabView,
-        req: DevSlabView,
+        dest: DevOwnedSlab,
+        req: DevOwnedSlab,
         has_timeout: bool,
         timeout_ms: u64,
-        out_kind: *mut u32,
-        out_slab: *mut DevOwnedSlab,
-    ) -> u32,
+    ) -> DevStepOut,
     /// Synchronous cancellable sleep for `Thread` schedule invocations.
     pub thread_sleep: extern "C" fn(host_ctx: *mut c_void, delay_ms: u64) -> u32,
-    /// Synchronous process-dictionary lookup for `Thread` schedule invocations.
-    pub thread_pdict_get: extern "C" fn(
-        host_ctx: *mut c_void,
-        key: DevSlabView,
-        out_present: *mut bool,
-        out_val: *mut DevOwnedSlab,
-    ) -> u32,
-    /// Synchronous process-dictionary update for `Thread` schedule invocations.
-    pub thread_pdict_put: extern "C" fn(
-        host_ctx: *mut c_void,
-        key: DevSlabView,
-        val: DevSlabView,
-        out_had_prev: *mut bool,
-        out_prev: *mut DevOwnedSlab,
-    ) -> u32,
+    /// Synchronous process-dictionary lookup for `Thread` schedule invocations (takes ownership
+    /// of `key`). Returns a [`DevStepOut`] with `mod_atom = DevStatus as u32`,
+    /// `kind = PdictValue | PdictAbsent`, and host-owned `slab_a` when present.
+    pub thread_pdict_get: extern "C" fn(host_ctx: *mut c_void, key: DevOwnedSlab) -> DevStepOut,
+    /// Synchronous process-dictionary update for `Thread` schedule invocations (takes ownership
+    /// of `key` and `val`). Returns a [`DevStepOut`] with `mod_atom = DevStatus as u32`,
+    /// `kind = PdictValue | PdictAbsent`, and host-owned `slab_a` when a prior value existed.
+    pub thread_pdict_put:
+        extern "C" fn(host_ctx: *mut c_void, key: DevOwnedSlab, val: DevOwnedSlab) -> DevStepOut,
 }
 
 /// Borrowed input environment passed to [`DevStartFn`].
@@ -500,12 +506,23 @@ pub struct DevStepOut {
 }
 
 /// Leaf entry point decoding call arguments once and constructing opaque invocation state.
-pub type DevStartFn = extern "C" fn(*mut DevStartEnv) -> DevStartOut;
+///
+/// # Safety
+///
+/// When non-null, `env` must point to a valid call-scoped [`DevStartEnv`] whose `args_ptr`
+/// slice descriptors and `host` [`DevHostOps`] table are live and conform to the verified ABI stamp.
+pub type DevStartFn = unsafe extern "C" fn(*mut DevStartEnv) -> DevStartOut;
 
 /// Leaf entry point advancing an active invocation state by one step.
-pub type DevResumeFn = extern "C" fn(*mut c_void, DevResumeIn, *const DevHostOps) -> DevStepOut;
+///
+/// # Safety
+///
+/// When non-null, `ops` must point to a valid call-scoped [`DevHostOps`] matching the verified
+/// ABI stamp, and non-empty [`DevSlabView`] descriptors inside `input` must point to live memory.
+pub type DevResumeFn =
+    unsafe extern "C" fn(*mut c_void, DevResumeIn, *const DevHostOps) -> DevStepOut;
 
-/// Leaf destructor freeing an invocation state pointer and returning a [`DevStatus`] (`u32`).
+/// Leaf destructor freeing an invocation state handle token and returning a [`DevStatus`] (`u32`).
 pub type DevDropFn = extern "C" fn(*mut c_void) -> u32;
 
 /// Pure `#[repr(C)]` registration descriptor submitted for a dev-reloaded reentrant BIF.

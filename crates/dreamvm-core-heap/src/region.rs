@@ -109,6 +109,15 @@ impl TrackedBinBox {
         }
     }
 
+    /// Fallibly allocates bytes that belong to `resource`, returning `None` on OOM.
+    #[must_use]
+    pub fn try_with_resource(bytes: &[u8], resource: ColdRef) -> Option<Self> {
+        Some(Self {
+            resource: Some(resource),
+            ..try_alloc_tracked_bin_box(bytes)?
+        })
+    }
+
     /// The native resource these bytes belong to, if any.
     #[inline]
     #[must_use]
@@ -163,6 +172,15 @@ pub fn alloc_tracked_bin_box(bytes: &[u8]) -> TrackedBinBox {
     let mut vec: TrackedBinVec = Vec::with_capacity_in(bytes.len(), OriginAlloc::new());
     vec.extend_from_slice(bytes);
     vec.into()
+}
+
+/// Fallibly allocates a [`TrackedBinBox`] copy of `bytes`, returning `None` on OOM.
+#[must_use]
+pub fn try_alloc_tracked_bin_box(bytes: &[u8]) -> Option<TrackedBinBox> {
+    let mut vec: TrackedBinVec = Vec::new_in(OriginAlloc::new());
+    vec.try_reserve_exact(bytes.len()).ok()?;
+    vec.extend_from_slice(bytes);
+    Some(vec.into())
 }
 
 /// Allocates a `Vec<u8, OriginAlloc<Binary>>` tracked under the `Binary` category.

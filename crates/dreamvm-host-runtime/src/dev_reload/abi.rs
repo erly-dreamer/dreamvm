@@ -8,6 +8,11 @@ use core::ffi::c_void;
 use core::fmt;
 
 use dreamvm_core_bif::CoreBifRegistration;
+pub use dreamvm_core_bif::dev_abi::DevStaticStr;
+use dreamvm_core_bif::dev_abi::{
+    DEV_ABI_CONSTANTS_WORD_COUNT, DEV_ABI_LAYOUT_WORD_COUNT, DevReentrantBifRegistration,
+    dev_abi_constants_words, dev_abi_layout_words,
+};
 use dreamvm_core_heap::cold_resources::ResourceLayoutMeta;
 use dreamvm_core_word::{HeaderWord, RawWord, TAG_MASK};
 
@@ -15,7 +20,7 @@ use dreamvm_core_word::{HeaderWord, RawWord, TAG_MASK};
 pub const ABI_STAMP_MAGIC: [u8; 8] = *b"DRMDEV01";
 
 /// Current `.dreamvm_abi_stamp` wire revision.
-pub const ABI_STAMP_FORMAT_VERSION: u32 = 2;
+pub const ABI_STAMP_FORMAT_VERSION: u32 = 3;
 
 /// Enabled `dreamvm-host-runtime` features that change type layouts across the
 /// dev-reload boundary (comma-separated, sorted). A leaf `cdylib` must be
@@ -40,7 +45,7 @@ const _: () = assert!(
 );
 
 /// Current `DreamDevHostVtable` wire revision.
-pub const DEV_HOST_VTABLE_VERSION: u32 = 3;
+pub const DEV_HOST_VTABLE_VERSION: u32 = 4;
 
 /// Symbol name exported by every `dreamvm_dev_reload` leaf `cdylib` carrying its `64 B` [`AbiStamp`].
 pub const ABI_STAMP_SYMBOL: &str = "__DREAMVM_ABI_STAMP";
@@ -223,10 +228,86 @@ const fn blake3_16(input: &[u8]) -> [u8; 16] {
     out
 }
 
-/// Computes a `16`-byte BLAKE3 digest of `dreamvm-core-word`'s physical layout constants.
+const DEV_ABI_LAYOUT_BYTES: usize = DEV_ABI_LAYOUT_WORD_COUNT * 8;
+const DEV_ABI_CONSTANTS_BYTES: usize = DEV_ABI_CONSTANTS_WORD_COUNT * 8;
+const REBORROWED_RUST_LAYOUT_WORDS: usize = 12;
+const REBORROWED_RUST_LAYOUT_BYTES: usize = REBORROWED_RUST_LAYOUT_WORDS * 8;
+const CORE_WORD_DIGEST_INPUT_BYTES: usize = 40 + 16 + 16 + REBORROWED_RUST_LAYOUT_BYTES;
+
+const _: () = assert!(
+    DEV_ABI_LAYOUT_BYTES <= 1024,
+    "dev_abi layout words must fit in one 1024-byte BLAKE3 chunk"
+);
+const _: () = assert!(
+    DEV_ABI_CONSTANTS_BYTES <= 1024,
+    "dev_abi constants words must fit in one 1024-byte BLAKE3 chunk"
+);
+const _: () = assert!(
+    CORE_WORD_DIGEST_INPUT_BYTES <= 1024,
+    "core_word_abi_digest input must fit in one 1024-byte BLAKE3 chunk"
+);
+
+#[inline]
+const fn reborrowed_rust_layout_words() -> [u64; REBORROWED_RUST_LAYOUT_WORDS] {
+    #[cfg(feature = "beam-core")]
+    {
+        use core::mem::{align_of, size_of};
+        use std::sync::Arc;
+
+        use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+        use dreamvm_core_heap::region::TrackedBinBox;
+        use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+        use dreamvm_resources::core_resource::CoreResourceOwner;
+
+        [
+            size_of::<AtomTable>() as u64,
+            align_of::<AtomTable>() as u64,
+            size_of::<NodeIdentityTable>() as u64,
+            align_of::<NodeIdentityTable>() as u64,
+            size_of::<SharedColdResourceTable>() as u64,
+            align_of::<SharedColdResourceTable>() as u64,
+            size_of::<CoreResourceOwner>() as u64,
+            align_of::<CoreResourceOwner>() as u64,
+            size_of::<TrackedBinBox>() as u64,
+            align_of::<TrackedBinBox>() as u64,
+            size_of::<Arc<TrackedBinBox>>() as u64,
+            align_of::<Arc<TrackedBinBox>>() as u64,
+        ]
+    }
+    #[cfg(not(feature = "beam-core"))]
+    {
+        [0u64; REBORROWED_RUST_LAYOUT_WORDS]
+    }
+}
+
+#[inline]
+const fn u64_words_to_le_bytes<const N: usize, const B: usize>(words: [u64; N]) -> [u8; B] {
+    assert!(B == N * 8, "byte buffer length must equal N * 8");
+    let mut out = [0u8; B];
+    let mut i = 0;
+    while i < N {
+        let le = words[i].to_le_bytes();
+        let mut j = 0;
+        while j < 8 {
+            out[i * 8 + j] = le[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Computes a `16`-byte BLAKE3 digest of `dreamvm-core-word`'s physical layout constants
+/// and the `dreamvm_core_bif::dev_abi` reentrant C-ABI layout and discriminant snapshots.
 #[must_use]
 pub const fn core_word_abi_digest() -> [u8; 16] {
-    let mut buf = [0u8; 40];
+    let layout_bytes: [u8; DEV_ABI_LAYOUT_BYTES] = u64_words_to_le_bytes(dev_abi_layout_words());
+    let const_bytes: [u8; DEV_ABI_CONSTANTS_BYTES] =
+        u64_words_to_le_bytes(dev_abi_constants_words());
+    let layout_digest = blake3_16(&layout_bytes);
+    let const_digest = blake3_16(&const_bytes);
+
+    let mut buf = [0u8; CORE_WORD_DIGEST_INPUT_BYTES];
     let sz_word = (core::mem::size_of::<RawWord>() as u64).to_le_bytes();
     let al_word = (core::mem::align_of::<RawWord>() as u64).to_le_bytes();
     let sz_hdr = (core::mem::size_of::<HeaderWord>() as u64).to_le_bytes();
@@ -240,6 +321,19 @@ pub const fn core_word_abi_digest() -> [u8; 16] {
         buf[24 + i] = tag_mask[i];
         buf[32 + i] = sz_reg[i];
         i += 1;
+    }
+    let mut k = 0;
+    while k < 16 {
+        buf[40 + k] = layout_digest[k];
+        buf[56 + k] = const_digest[k];
+        k += 1;
+    }
+    let rust_layout_bytes: [u8; REBORROWED_RUST_LAYOUT_BYTES] =
+        u64_words_to_le_bytes(reborrowed_rust_layout_words());
+    let mut r = 0;
+    while r < REBORROWED_RUST_LAYOUT_BYTES {
+        buf[72 + r] = rust_layout_bytes[r];
+        r += 1;
     }
     blake3_16(&buf)
 }
@@ -811,28 +905,6 @@ impl fmt::Debug for AbiStamp {
     }
 }
 
-/// Static UTF-8 slice descriptor passed across `#[repr(C)]` [`DreamDevHostVtable`] callbacks.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct DevStaticStr {
-    /// Pointer to static UTF-8 bytes inside a `RTLD_NODELETE`-pinned `cdylib` or host image.
-    pub ptr: *const u8,
-    /// Byte length of `ptr`.
-    pub len: usize,
-}
-
-impl DevStaticStr {
-    /// Wraps a `'static` string slice.
-    #[inline]
-    #[must_use]
-    pub const fn from_static(s: &'static str) -> Self {
-        Self {
-            ptr: s.as_ptr(),
-            len: s.len(),
-        }
-    }
-}
-
 /// C-ABI host callback table passed to `extern "C" fn __dreamvm_dev_register` (`ADR 0066`).
 #[repr(C)]
 pub struct DreamDevHostVtable {
@@ -858,6 +930,17 @@ pub struct DreamDevHostVtable {
     /// Registers a `CoreBifRegistration` (`#[bif]` or lowered `#[rustler::nif]`) under `crate_name`.
     pub submit_bif:
         extern "C" fn(ctx: *mut c_void, crate_name: DevStaticStr, reg: *const CoreBifRegistration),
+    /// Registers a same-pid BEAM-reentrant `#[bif(typed)]` 3-op C-ABI descriptor under `crate_name`.
+    ///
+    /// # Safety
+    ///
+    /// `crate_name` and `reg` (including static strings inside `reg`) must point to valid
+    /// `RTLD_NODELETE`-pinned memory matching the verified ABI stamp.
+    pub submit_reentrant_bif: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        crate_name: DevStaticStr,
+        reg: *const DevReentrantBifRegistration,
+    ),
     /// Registers a `#[resource]` or `#[derive(Resource)]` compile-time `layout_hash` + shape.
     pub submit_resource_layout: extern "C" fn(
         ctx: *mut c_void,
@@ -1175,6 +1258,20 @@ mod tests {
         synthetic.extend_from_slice(&host.to_bytes());
         host.verify_cdylib_bytes_before_dlopen(&synthetic)
             .expect("fallback scan accepts when a valid 64-byte stamp is present");
+    }
+
+    #[test]
+    fn abi_stamp_v3_and_vtable_v4_fold_dev_abi_subdigests() {
+        assert_eq!(ABI_STAMP_FORMAT_VERSION, 3);
+        assert_eq!(DEV_HOST_VTABLE_VERSION, 4);
+        assert_eq!(AbiStamp::HOST.format_version, 3);
+        assert_eq!(AbiStamp::HOST.vtable_version, 4);
+        assert_eq!(AbiStamp::HOST.core_word_digest, core_word_abi_digest());
+        let rust_layouts = reborrowed_rust_layout_words();
+        #[cfg(feature = "beam-core")]
+        assert!(rust_layouts.iter().all(|&w| w > 0));
+        #[cfg(not(feature = "beam-core"))]
+        assert_eq!(rust_layouts, [0u64; REBORROWED_RUST_LAYOUT_WORDS]);
     }
 
     #[test]

@@ -227,10 +227,12 @@ toml = { workspace = true }
 trybuild = { workspace = true }
 zip = { workspace = true }
 
-# The workspace default is `unsafe_code = "forbid"`. ADR 0066 permits one `< 150`-line
-# audited submodule (`src/dev_reload/dlopen_ffi.rs`) for `RTLD_NODELETE` `dlopen`/`dlsym`,
-# layout-verified `Any` reborrows, and C-ABI allocator forwarding in non-release dev-reload
-# builds. All other modules carry `#![forbid(unsafe_code)]`.
+# The workspace default is `unsafe_code = "forbid"`. ADR 0066 permits two narrow
+# audited submodules in non-release dev-reload builds: `src/dev_reload/dlopen_ffi.rs`
+# (`< 150` LOC) for `RTLD_NODELETE` `dlopen`/`dlsym`, layout-verified `Any` reborrows,
+# and C-ABI allocator forwarding, and `src/dev_reload/reentrant_ffi.rs` (`< 200` LOC)
+# for the `dev_reload` v4 3-op C-ABI reentrant BIF boundary. All other modules carry
+# `#![forbid(unsafe_code)]`.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
