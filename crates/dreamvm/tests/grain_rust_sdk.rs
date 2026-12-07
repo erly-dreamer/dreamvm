@@ -3379,6 +3379,63 @@ mod cluster_sdk_tests {
         }
     }
 
+    /// A grain without durability that moves holds the fence of the target's store, above any
+    /// activation that store has seen, whether or not the nodes share the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_moved_volatile_grain_holds_its_new_stores_fence() {
+        for shared in [true, false] {
+            let a = NodeName::parse("fence_src@127.0.0.1").unwrap();
+            let b = NodeName::parse("fence_dst@127.0.0.1").unwrap();
+            let cluster = VmCluster::start(
+                VmClusterConfig::new("fence-move-cookie")
+                    .node(a.clone(), VmConfig::new())
+                    .node(b.clone(), VmConfig::new()),
+            )
+            .await
+            .expect("start cluster");
+            let target = Arc::new(InMemoryGrainStore::new());
+            for member in cluster.members() {
+                let own = if shared || member.name() == b {
+                    Arc::clone(&target)
+                } else {
+                    Arc::new(InMemoryGrainStore::new())
+                };
+                member
+                    .node()
+                    .register_grain::<Tally<false>>(own)
+                    .expect("register");
+                member
+                    .enable_cluster_grains([a.clone(), b.clone()])
+                    .await
+                    .expect("enable_cluster_grains");
+            }
+            refresh_all(&cluster).await;
+            let on_a = cluster.member(&a).unwrap().node();
+            let ring = on_a
+                .grain_host()
+                .cluster_coordinator()
+                .unwrap()
+                .current_ring();
+            let grain = (0..200)
+                .map(|i| on_a.grain::<Tally<false>>(&format!("k{i}")))
+                .find(|grain| ring.owner_for(grain.key()).unwrap().node == a)
+                .expect("key owned by node A");
+            if !shared {
+                let seen = target.fence_bump_and_load(grain.key(), 1 << 50);
+                assert_eq!(seen.expect("fence").epoch, 1 << 50);
+            }
+            grain.call(1).await.expect("activate on A");
+            let before = target.current_epoch(grain.key());
+
+            let moved = grain.migrate_to(&b).await.expect("move to B");
+            assert_eq!(moved.node, b);
+            assert!(moved.epoch.as_u64() > before, "shared: {shared}");
+            assert_eq!(target.current_epoch(grain.key()), moved.epoch.as_u64());
+            grain.call(1).await.expect("runs on B");
+            stop_all(cluster).await;
+        }
+    }
+
     /// Live handoff preflights the target BEFORE freezing the source or bumping the storage
     /// epoch: when the target does not host the grain type, the move fails cleanly and the
     /// durable source activation stays alive at its original epoch with zero `StaleEpoch` kills.

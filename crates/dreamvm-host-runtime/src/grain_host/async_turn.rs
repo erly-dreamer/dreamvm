@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use dreamvm_core_actor::grain::{EffectStep, LiveEffect};
 
 use super::turn::{
-    EffectScope, OwnedLiveEffectGuard, TurnRecord, append_is_ambiguous, borrow_state, is_too_large,
-    lock, snapshot_with_receipt,
+    EffectScope, OwnedLiveEffectGuard, ReminderIds, TurnRecord, append_is_ambiguous, borrow_state,
+    is_too_large, lock, snapshot_with_receipt,
 };
 use super::{
     AdmittedTurn, BranchId, BranchState, ChainId, DedupKey, DurabilityMode, GrainCall, GrainCodec,
@@ -204,6 +204,7 @@ impl<G: GrainSpec> AsyncActivation<G> {
             cell,
             turn_undo: Arc::default(),
             abandoned_write: Mutex::new(None),
+            reminder_ids: Mutex::default(),
             journal,
             explicit_suspend_depth,
         }
@@ -340,9 +341,11 @@ impl<G: GrainSpec> AsyncActivation<G> {
         handle: impl Future<Output = Result<(R, Vec<u8>), GrainError>> + Send,
     ) -> Result<(R, Vec<u8>), GrainError> {
         let outcome = async {
-            if matches!(ctx.journal, TurnJournalMode::Cursor) {
-                self.start_cursor_turn(turn).await?;
-            }
+            let journaled_seq = match ctx.journal {
+                TurnJournalMode::Cursor => self.start_cursor_turn(turn).await?,
+                _ => None,
+            };
+            *lock(&ctx.reminder_ids) = ReminderIds::for_turn(turn.request_id, journaled_seq);
             let (value, reply_bytes) = match handle.await {
                 Ok(handled) => handled,
                 Err(err) => {
@@ -401,15 +404,19 @@ impl<G: GrainSpec> AsyncActivation<G> {
         }
     }
 
-    /// Start a serial turn, journaling its start. After a write with an unknown outcome the
-    /// activation stops, and the next one resumes the turn if it was stored.
-    async fn start_cursor_turn(self: &Arc<Self>, turn: &TurnRecord) -> Result<(), GrainError> {
+    /// Start a serial turn, journaling its start, and return the sequence it is journaled at.
+    /// After a write with an unknown outcome the activation stops, and the next one resumes
+    /// the turn if it was stored.
+    async fn start_cursor_turn(
+        self: &Arc<Self>,
+        turn: &TurnRecord,
+    ) -> Result<Option<u64>, GrainError> {
         // A journaled turn left open must not be followed by another one.
         let turn_seq = lock(&self.cursor)
             .begin_live_turn(turn.journaled)
             .inspect_err(|err| self.stop.stop(err.clone()))?;
         if !turn.journaled {
-            return Ok(());
+            return Ok(None);
         }
         let start = turn.start(turn_seq, self.options.schema);
         let started = self.storage(move |act| act.append(&[start])).await;
@@ -428,7 +435,7 @@ impl<G: GrainSpec> AsyncActivation<G> {
                 self.note_main_copy_error(err);
             }
         }
-        started
+        started.map(|()| Some(turn_seq))
     }
 
     /// Close a serial turn that failed with `err`, journaling the abort so recovery skips
@@ -827,6 +834,8 @@ impl<G: GrainSpec> AsyncActivation<G> {
                 return Ok(());
             };
             ctx.reset_turn_undo();
+            *lock(&ctx.reminder_ids) =
+                ReminderIds::for_turn(replayed.request_id, Some(replayed.turn_seq));
             let handled = async {
                 match replayed.kind {
                     JournalTurnKind::Call => {
@@ -850,6 +859,13 @@ impl<G: GrainSpec> AsyncActivation<G> {
                 }
             }
             .await;
+            // As for a live turn, whose handler may have ignored the error that stopped the
+            // activation. The turn is left open for the next activation to resume.
+            let _commit = self.commit_serializer.lock().await;
+            if let Some(err) = self.stop.reason() {
+                ctx.undo_failed_turn();
+                return Err(err);
+            }
             let resumed = replayed.committed_reply.is_none();
             // A committed turn writes nothing again; its receipt came with its commit.
             let turn = TurnRecord {
@@ -1166,6 +1182,7 @@ pub struct GrainCtx<G: GrainSpec + ?Sized> {
     turn_undo: Arc<Mutex<TurnUndoState>>,
     /// Set when this turn dropped a storage write that may still happen: it cannot commit.
     abandoned_write: Mutex<Option<GrainError>>,
+    reminder_ids: Mutex<ReminderIds>,
     journal: TurnJournalMode,
     explicit_suspend_depth: Arc<AtomicU64>,
 }
@@ -1337,7 +1354,9 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     /// replay returns its recorded outcome without calling `op_fn`.
     ///
     /// Effects and calls the operation makes on this context are part of it and are not
-    /// recorded separately, so they may run concurrently. Put a timeout inside the operation:
+    /// recorded separately, so they may run concurrently. In [`DurabilityMode::Journal`],
+    /// [`Self::persist`], [`Self::schedule_reminder`] and [`Self::cancel_reminder`] fail there
+    /// with [`GrainError::NestedInEffect`]. Put a timeout inside the operation:
     /// dropping this future while its result is being written leaves the journal in doubt
     /// and stops the activation.
     ///
@@ -1428,7 +1447,7 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         if !live.journaled() {
             // Nothing to record, so effects of this turn may overlap.
             live.finish()?;
-            return Ok(effect_record(op.await));
+            return Ok(effect_record(self.in_effect_scope(op).await));
         }
         act.storage(|act| act.check_fence()).await?;
         let record = effect_record(self.in_effect_scope(op).await);
@@ -1440,16 +1459,15 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         Ok(record)
     }
 
-    /// Run `op`, an effect that is itself one storage write, or replay its result. `op` gets
-    /// the effect's position in the journal, which is the same when a resumed turn runs it
-    /// again.
+    /// Run `op`, an effect that is itself one storage write, or replay its result. In a serial
+    /// turn `op` gets the live effect, and may write its result itself.
     ///
     /// One storage job does the write and journals its result, so a caller dropped in between
     /// cannot separate them. Dropping it ends the turn: see [`Self::storage_write`].
     async fn storage_effect<T, F>(&self, op: F) -> Result<T, GrainError>
     where
         T: GrainCodec + Send + 'static,
-        F: FnOnce(&AsyncActivation<G>, Option<(u64, u32)>) -> Result<T, GrainError>
+        F: FnOnce(&AsyncActivation<G>, Option<&mut OwnedLiveEffectGuard>) -> Result<T, GrainError>
             + Send
             + 'static,
     {
@@ -1457,12 +1475,9 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         if !self.is_replaying() {
             self.ensure_live()?;
         }
-        let op = move |act: &AsyncActivation<G>, position| {
-            op(act, position).inspect_err(|err| act.note_main_copy_error(err))
+        let op = move |act: &AsyncActivation<G>, live: Option<&mut OwnedLiveEffectGuard>| {
+            op(act, live).inspect_err(|err| act.note_main_copy_error(err))
         };
-        if EffectScope::is_running(EffectScope::of(self)) {
-            return self.storage_write(move |act| op(act, None)).await;
-        }
         let record = match &self.journal {
             TurnJournalMode::Cursor => {
                 let step = lock(&act.cursor).begin_effect_step(act.options.durability)?;
@@ -1475,14 +1490,14 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
                     }
                     EffectStep::Live(effect) => act.own_live_effect(effect),
                 };
-                let Some(position) = live.journaled_position() else {
+                if !live.journaled() {
                     live.finish()?;
                     return self.storage_write(move |act| op(act, None)).await;
-                };
+                }
                 let (live, record) = self
                     .storage_write(move |act| {
                         live.begin_storage_operation();
-                        let done = op(act, Some(position)).and_then(|v| encode_grain_bytes(&v));
+                        let done = op(act, Some(&mut live)).and_then(|v| encode_grain_bytes(&v));
                         act.write_effect(live, effect_record(done))
                     })
                     .await?;
@@ -1673,8 +1688,10 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on `StaleEpoch` or storage failure.
+    /// Returns [`GrainError`] on `StaleEpoch` or storage failure, and
+    /// [`GrainError::NestedInEffect`] inside an effect in [`DurabilityMode::Journal`].
     pub async fn persist(&self) -> Result<(), GrainError> {
+        self.refuse_in_effect()?;
         if let TurnJournalMode::MinorityBranch { branch_id, .. } = &self.journal {
             self.write_current_state(Some(*branch_id)).await?;
             // The branch's replay runs this call as an effect.
@@ -1717,29 +1734,27 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     /// timeout. The turn then fails, and a [`DurabilityMode::Journal`] activation stops, so
     /// the next one resumes from the journal.
     ///
+    /// A turn that runs again, resumed after a crash or retried with its [`RequestId`],
+    /// replaces the reminder it scheduled before instead of adding another.
+    ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on `StaleEpoch` or storage failure, and
-    /// [`GrainError::MinorityPartition`] in a branch turn: reminders belong to the main copy.
+    /// Returns [`GrainError`] on `StaleEpoch` or storage failure,
+    /// [`GrainError::MinorityPartition`] in a branch turn, as reminders belong to the main
+    /// copy, and [`GrainError::NestedInEffect`] inside an effect in
+    /// [`DurabilityMode::Journal`].
     pub async fn schedule_reminder(
         &self,
         name: impl Into<String>,
         schedule: ReminderSchedule,
         payload: Vec<u8>,
     ) -> Result<ReminderId, GrainError> {
+        self.refuse_in_effect()?;
         self.refuse_branch_reminder_write()?;
         let name = name.into();
+        let id = lock(&self.reminder_ids).next(&self.act.host, &self.act.key);
         let raw_id = self
-            .storage_effect(move |act, position| {
-                // A resumed turn that schedules the reminder again replaces it.
-                let id = match position {
-                    Some((turn_seq, effect_idx)) => ReminderId(mint_128_token(
-                        act.key.stable_hash(),
-                        turn_seq,
-                        u64::from(effect_idx),
-                    )),
-                    None => act.host.mint_reminder_id(&act.key),
-                };
+            .storage_effect(move |act, _| {
                 act.host.register_reminder(
                     act.store.as_ref(),
                     act.key.clone(),
@@ -1758,28 +1773,41 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         Ok(ReminderId(raw_id))
     }
 
-    /// Cancel an existing durable [`ReminderId`].
+    /// Cancel an existing durable [`ReminderId`]. Returns whether there was one.
     ///
-    /// Await it to the end, as [`Self::schedule_reminder`] describes.
+    /// Await it to the end, as [`Self::schedule_reminder`] describes. A serial journaled turn
+    /// resumed after a crash gets the result its first run got. Any other turn that is
+    /// retried runs from the start, and gets `false` for a reminder its first run cancelled.
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on `StaleEpoch` or storage failure, and
-    /// [`GrainError::MinorityPartition`] in a branch turn: reminders belong to the main copy.
+    /// Fails as [`Self::schedule_reminder`] does.
     pub async fn cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError> {
+        self.refuse_in_effect()?;
         self.refuse_branch_reminder_write()?;
-        self.storage_effect(move |act, _| {
-            let store = act.store.as_ref();
-            act.host
-                .cancel_reminder(store, &act.key, act.options, act.epoch, id)
-        })
-        .await
+        let replayed = self.is_replaying();
+        let cancelled = self
+            .storage_effect(move |act, live| {
+                let store = act.store.as_ref();
+                act.host
+                    .cancel_reminder_effect(store, &act.key, act.options, act.epoch, id, live)
+            })
+            .await;
+        if replayed && cancelled == Ok(true) {
+            let act = &self.act;
+            act.host.forget_cancelled_reminder(&act.key, act.epoch, id);
+        }
+        cancelled
     }
 
     /// Cooperatively passivate this grain once the current turn ends, whether it commits or
     /// fails, and its queue is empty.
     pub fn deactivate_on_idle(&self) {
         self.act.deactivate_requested.store(true, Ordering::Release);
+    }
+
+    fn refuse_in_effect(&self) -> Result<(), GrainError> {
+        EffectScope::refuse_nested(self.act.options, EffectScope::of(self))
     }
 
     const fn refuse_branch_reminder_write(&self) -> Result<(), GrainError> {

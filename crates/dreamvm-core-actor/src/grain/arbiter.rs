@@ -439,11 +439,15 @@ impl<R> ArbiterShard<R> {
             ActivationMode::StatelessWorker { .. } => self.semaphore.try_acquire()?,
         };
         let min_epoch = self.mint_min_epoch()?;
-        let (epoch, loaded) = match options.durability {
-            DurabilityMode::None => (volatile_epoch(store, key, min_epoch), None),
-            DurabilityMode::Snapshot | DurabilityMode::Journal => {
+        // A grain without durability takes the store's next fence too, though it loads
+        // nothing: the activation it replaces may not have written a reminder yet, and must
+        // not once it is replaced. Stateless workers replace nobody.
+        let (epoch, loaded) = match (options.durability, options.activation) {
+            (DurabilityMode::None, ActivationMode::StatelessWorker { .. }) => (min_epoch, None),
+            (durability, _) => {
                 let rec = store.fence_bump_and_load(key, min_epoch.as_u64())?;
-                (GrainEpoch(rec.epoch), Some(rec))
+                let epoch = GrainEpoch(rec.epoch);
+                (epoch, (durability != DurabilityMode::None).then_some(rec))
             }
         };
         let (pid, node_slot, creation) = allocate_pid(epoch);
@@ -464,24 +468,6 @@ impl<R> ArbiterShard<R> {
             loaded,
             was_existing: false,
         })
-    }
-}
-
-/// The epoch of an activation without durability: `min_epoch`, with nothing written, unless
-/// `store` already fenced `key` there or above, as before a restart. The activation then
-/// takes the next fence, so an older activation that wrote there cannot write again. The
-/// grain also starts while its store is down; if it then runs below the fence, its first
-/// reminder write stops it.
-fn volatile_epoch(
-    store: &dyn GrainStorageAdapter,
-    key: &GrainKey,
-    min_epoch: GrainEpoch,
-) -> GrainEpoch {
-    match store.current_epoch(key) {
-        Ok(fence) if fence >= min_epoch.as_u64() => store
-            .fence_bump_and_load(key, min_epoch.as_u64())
-            .map_or(min_epoch, |fenced| GrainEpoch(fenced.epoch)),
-        _ => min_epoch,
     }
 }
 

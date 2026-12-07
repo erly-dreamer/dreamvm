@@ -153,13 +153,6 @@ impl LiveEffect {
         self.journaled
     }
 
-    /// The effect's turn and its ordinal there. A journaled effect that runs again after a
-    /// crash has the same position.
-    #[must_use]
-    pub const fn position(&self) -> (u64, u32) {
-        (self.turn_seq, self.effect_idx)
-    }
-
     /// The record to journal for `result_bytes`, or `None` for an effect not journaled.
     #[must_use]
     pub fn completion(&self, result_bytes: &[u8]) -> Option<JournalRecord> {

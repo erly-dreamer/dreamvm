@@ -7,8 +7,8 @@ use std::time::Duration;
 use erly_symbols::Atom;
 
 use super::storage::{
-    BranchRecord, GrainRecordState, GrainStorageAdapter, JournalRecord, ListKeysPage,
-    LoadedGrainRecord, ReminderRecord, RewriteLoadOutcome, SnapshotRecord, StoreId,
+    BranchRecord, CancelReceipt, GrainRecordState, GrainStorageAdapter, JournalRecord,
+    ListKeysPage, LoadedGrainRecord, ReminderRecord, RewriteLoadOutcome, SnapshotRecord, StoreId,
     list_keys_by_type_kway,
 };
 use super::types::{GrainKey, ReminderId, StorageError};
@@ -409,6 +409,7 @@ impl GrainStorageAdapter for InMemoryGrainStore {
         key: &GrainKey,
         epoch: u64,
         reminder_id: ReminderId,
+        receipt: Option<&CancelReceipt<'_>>,
     ) -> Result<bool, StorageError> {
         let drop_write = self.apply_fault(FaultOp::AckReminder, key)?;
         let idx = key.shard_index(self.shards.len());
@@ -418,8 +419,13 @@ impl GrainStorageAdapter for InMemoryGrainStore {
             .unwrap_or_else(PoisonError::into_inner);
         let rec = GrainRecordState::fenced_record(&mut shard.records, key, epoch)?;
         let exists = rec.reminders.contains_key(&reminder_id);
-        if exists && !drop_write {
-            rec.apply_reminder_ack(reminder_id, None);
+        let receipt = receipt.map(|receipt| receipt(exists));
+        if let Some(receipt) = &receipt {
+            rec.check_journal_append(core::slice::from_ref(receipt))?;
+        }
+        if !drop_write {
+            rec.reminders.remove(&reminder_id);
+            rec.journal.extend(receipt);
         }
         Ok(exists)
     }

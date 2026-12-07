@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_core_actor::grain::{
-    BranchRecord, FaultOp, GrainKey, GrainStorageAdapter, JournalRecord, ListKeysPage,
-    LoadedGrainRecord, ReminderId, ReminderRecord, ReminderSchedule, RewriteLoadOutcome,
-    SnapshotRecord, StaleEpoch, StorageError, StoreId,
+    BranchRecord, CancelReceipt, FaultOp, GrainKey, GrainStorageAdapter, JournalRecord,
+    ListKeysPage, LoadedGrainRecord, ReminderId, ReminderRecord, ReminderSchedule,
+    RewriteLoadOutcome, SnapshotRecord, StaleEpoch, StorageError, StoreId,
 };
 use erly_symbols::Atom;
 
@@ -214,9 +214,10 @@ impl<S: GrainStorageAdapter> GrainStorageAdapter for HookedStore<S> {
         key: &GrainKey,
         epoch: u64,
         reminder_id: ReminderId,
+        receipt: Option<&CancelReceipt<'_>>,
     ) -> Result<bool, StorageError> {
         self.around(FaultOp::AckReminder, &[], |s| {
-            s.cancel_reminder(key, epoch, reminder_id)
+            s.cancel_reminder(key, epoch, reminder_id, receipt)
         })
     }
 
@@ -272,12 +273,17 @@ pub fn crashed() -> StorageError {
 
 /// Make `store` stop working once it has written a snapshot, as a crash there does.
 pub fn crash_after_snapshot<S: GrainStorageAdapter>(store: &HookedStore<S>) {
+    crash_after(store, FaultOp::PutSnapshot);
+}
+
+/// Make `store` stop working once it has done `op`.
+pub fn crash_after<S: GrainStorageAdapter>(store: &HookedStore<S>, op: FaultOp) {
     let down = AtomicBool::new(false);
     store.hook(move |call| {
         if down.load(Ordering::SeqCst) {
             return Err(crashed());
         }
-        if call.is(At::After, FaultOp::PutSnapshot) {
+        if call.is(At::After, op) {
             down.store(true, Ordering::SeqCst);
         }
         Ok(())

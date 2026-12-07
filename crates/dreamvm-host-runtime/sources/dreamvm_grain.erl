@@ -460,7 +460,7 @@ rewrite_loop(GrainType, Cursor, AccCount) ->
             NextAcc = AccCount + AddedRustCount,
             case NextCursor of
                 none -> {ok, NextAcc};
-                Next when is_integer(Next) -> rewrite_loop(GrainType, Next, NextAcc)
+                Next -> rewrite_loop(GrainType, Next, NextAcc)
             end;
         {batch, Module, TargetSchema, Items, NextCursor} ->
             ensure_module_load_attempted(Module),
@@ -468,7 +468,7 @@ rewrite_loop(GrainType, Cursor, AccCount) ->
                 {ok, NextAcc} ->
                     case NextCursor of
                         none -> {ok, NextAcc};
-                        Next when is_integer(Next) -> rewrite_loop(GrainType, Next, NextAcc)
+                        Next -> rewrite_loop(GrainType, Next, NextAcc)
                     end;
                 {error, _} = Err ->
                     Err

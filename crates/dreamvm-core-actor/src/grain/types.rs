@@ -102,10 +102,9 @@ impl GrainKey {
 
 /// Monotonic incarnation epoch fencing a grain activation.
 ///
-/// For volatile (`DurabilityMode::None`) grains, the arbiter increments a
-/// counter seeded by the membership view. The counter may advance beyond
-/// the view that seeded it.
-/// For durable grains, minted atomically by `GrainStorageAdapter::fence_bump_and_load`.
+/// Minted atomically by `GrainStorageAdapter::fence_bump_and_load`, at or above a counter the
+/// arbiter seeds from the membership view. A stateless worker without durability takes the
+/// counter's value itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GrainEpoch(pub u64);
 
@@ -594,6 +593,10 @@ pub enum GrainError {
     ReplayDiverged {
         turn_seq: u64,
     },
+    /// `persist`, `schedule_reminder` or `cancel_reminder` was called inside an effect of a
+    /// [`DurabilityMode::Journal`] grain. Replay returns the effect's result without running
+    /// it, and a retry runs all of it again, so neither could tell what the call had done.
+    NestedInEffect,
     /// Cluster node `node` hosts the durable grain type `grain_type` with a different store
     /// than this node, so an activation here could read state older than that node wrote.
     StoreMismatch {
@@ -647,6 +650,10 @@ impl fmt::Display for GrainError {
             Self::ReplayDiverged { turn_seq } => write!(
                 f,
                 "replayed journal turn {turn_seq} asked for different effects than it recorded"
+            ),
+            Self::NestedInEffect => f.write_str(
+                "persist, schedule_reminder and cancel_reminder cannot run inside an effect of a \
+                 journaled grain; call them before or after it",
             ),
             Self::StoreMismatch { grain_type, node } => write!(
                 f,

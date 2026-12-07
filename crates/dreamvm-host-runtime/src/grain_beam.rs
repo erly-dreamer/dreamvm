@@ -30,7 +30,7 @@ use dreamvm_core_actor::grain::{
     SnapshotRecord, StorageError, build_snapshot_record, checked_effect_ordinal,
     filter_should_journal,
 };
-use dreamvm_core_actor::grain::{DedupEntry, RewriteLoadOutcome};
+use dreamvm_core_actor::grain::{CancelReceipt, DedupEntry, EffectStep, RewriteLoadOutcome};
 use dreamvm_core_actor::{
     DetachedTerm, PendingSpawn, PidSlotDirectory, SignalEnvelope, SpawnMemOpts, SpawnTarget,
 };
@@ -58,7 +58,7 @@ use crate::grain_host::kernel::should_auto_compact_journal;
 use crate::grain_host::slot_table::{
     CachePadded, ResidentHandle, RewriteSlotGuard, SLOT_SHARDS, SlotProbe, SlotWaiter,
 };
-use crate::grain_host::turn::snapshot_with_receipt;
+use crate::grain_host::turn::{OwnedLiveEffectGuard, ReminderIds, snapshot_with_receipt};
 use crate::grain_host::{
     GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, ReminderDelivery,
     ReminderDispatch, ReplyResponder, WorkerPool, activation_turn_mode, current_epoch_ms,
@@ -74,6 +74,10 @@ const DEFAULT_CALL_TIMEOUT_MS: u64 = 5_000;
 /// `ok`: the reply of a call whose handler returned `noreply`, and the recorded result of a
 /// successful `persist`.
 const REPLY_OK_ETF: &[u8] = b"\x83w\x02ok";
+/// `{ok, false}` and `{ok, true}`: the recorded results of cancelling an absent and a stored
+/// reminder.
+const CANCEL_RESULTS_ETF: [&[u8]; 2] =
+    [b"\x83h\x02w\x02okw\x05false", b"\x83h\x02w\x02okw\x04true"];
 /// `{error, reply_too_large}`: the reply of a call whose own reply, or error reply, is too
 /// large to store.
 const REPLY_TOO_LARGE_ETF: &[u8] = b"\x83h\x02w\x05errorw\x0freply_too_large";
@@ -430,6 +434,7 @@ struct BeamTurnFrame {
     kind: JournalTurnKind,
     should_journal: bool,
     journal_req_id: Option<RequestId>,
+    reminder_ids: ReminderIds,
     dedup_key: Option<DedupKey>,
     caller: Option<PendingCaller>,
     reminder_ack: Option<(ReminderDispatch, Option<ReplyResponder>)>,
@@ -651,7 +656,7 @@ pub(crate) struct BeamGrainActor {
     /// The branch this activation started on in a minority partition.
     pub branch: Option<BranchId>,
     cell: Mutex<BeamActorCell>,
-    cursor: Mutex<JournalReplayCursor>,
+    cursor: Arc<Mutex<JournalReplayCursor>>,
     dedup_ring: Mutex<RequestDedupRing>,
     in_flight_dedup: Mutex<InFlightDedup<PendingCaller>>,
     deactivate_requested: AtomicBool,
@@ -1442,6 +1447,7 @@ pub(crate) fn alloc_grain_error_term<'call>(
     let reason = match err {
         GrainError::GrainNotFound => env.intern_atom("grain_not_found")?,
         GrainError::MinorityPartition => env.intern_atom("minority_partition")?,
+        GrainError::NestedInEffect => env.intern_atom("nested_in_effect")?,
         GrainError::LeaseExpired => env.intern_atom("lease_expired")?,
         GrainError::MissingMergeHandler => env.intern_atom("missing_merge_handler")?,
         GrainError::ActivationQueueFull => env.intern_atom("activation_queue_full")?,
@@ -1690,7 +1696,13 @@ fn ret_wait_io<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, op_id: u64) -> BifRet
 }
 
 fn record_live_effect_needs_io(actor: &BeamGrainActor) -> bool {
-    if !actor.store.is_blocking_io() || actor.options.durability != DurabilityMode::Journal {
+    actor.store.is_blocking_io() && journals_effects_now(actor)
+}
+
+/// Whether the running turn writes each effect to the journal as it completes, rather than
+/// with its commit or not at all.
+fn journals_effects_now(actor: &BeamGrainActor) -> bool {
+    if actor.options.durability != DurabilityMode::Journal {
         return false;
     }
     let cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1869,6 +1881,7 @@ fn alloc_error_on_heap_mut(heap: &mut HeapMut<'_>, atoms: &AtomTable, err: &Grai
     let reason = match err {
         GrainError::GrainNotFound => RawWord::atom(atoms.intern("grain_not_found")),
         GrainError::MinorityPartition => RawWord::atom(atoms.intern("minority_partition")),
+        GrainError::NestedInEffect => RawWord::atom(atoms.intern("nested_in_effect")),
         GrainError::LeaseExpired => RawWord::atom(atoms.intern("lease_expired")),
         GrainError::MissingMergeHandler => RawWord::atom(atoms.intern("missing_merge_handler")),
         GrainError::ActivationQueueFull => RawWord::atom(atoms.intern("activation_queue_full")),
@@ -2043,7 +2056,7 @@ fn spawn_beam_grain_actor_process(
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             handoff_tokens: HashMap::new(),
         }),
-        cursor: Mutex::new(cursor),
+        cursor: Arc::new(Mutex::new(cursor)),
         dedup_ring: Mutex::new(dedup_ring),
         in_flight_dedup: Mutex::new(InFlightDedup::new()),
         deactivate_requested: AtomicBool::new(false),
@@ -4405,6 +4418,9 @@ fn impl_bif_persist<'call>(
         return env.ret_atom_str("bad_context");
     };
 
+    if let Some(refused) = refuse_in_effect(env, &actor) {
+        return refused;
+    }
     // A replayed turn takes its recorded result, and the state that went with it.
     let step = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -4951,12 +4967,18 @@ fn impl_bif_schedule_reminder<'call>(
     } else {
         return BifRet::err(BifErr::BadArg);
     };
+    if let Some(refused) = refuse_in_effect(env, &actor) {
+        return refused;
+    }
 
-    let step = actor
-        .cell
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .replay_step();
+    let (rem_id, step) = {
+        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        let rem_id = match cell.turn_stack.last_mut() {
+            Some(top) => top.reminder_ids.next(&host, &actor.key),
+            None => ReminderIds::default().next(&host, &actor.key),
+        };
+        (rem_id, cell.replay_step())
+    };
     if let Some(replayed) = ret_replayed_outcome(env, &host, &nodes, &actor, step) {
         return replayed;
     }
@@ -4979,7 +5001,6 @@ fn impl_bif_schedule_reminder<'call>(
         Err(e) => return BifRet::err(e),
     };
 
-    let rem_id = host.mint_reminder_id_pub(&actor.key);
     let record = ReminderRecord {
         reminder_id: rem_id,
         name: name_str,
@@ -5056,6 +5077,23 @@ fn impl_bif_schedule_reminder<'call>(
     ret_journaled_outcome(env, &host, &atoms, &dir, &nodes, &actor, outcome)
 }
 
+/// Refuse work that an `effect/2` fun of a journaled grain cannot contain, as Rust grains do:
+/// replay skips the fun and would lose it, and a retry of the fun would repeat it.
+fn refuse_in_effect<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    actor: &BeamGrainActor,
+) -> Option<BifRet<'call>> {
+    let in_effect = actor.options.durability == DurabilityMode::Journal
+        && actor
+            .cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .turn_stack
+            .last()
+            .is_some_and(|top| top.effect_depth > 0);
+    in_effect.then(|| ret_grain_error(env, &GrainError::NestedInEffect))
+}
+
 /// Reminders belong to the main copy, so a branch turn cannot schedule or cancel one: it
 /// gets `{error, minority_partition}`, recorded like any other outcome.
 fn refuse_branch_reminder_write<'call>(
@@ -5079,6 +5117,46 @@ fn refuse_branch_reminder_write<'call>(
     })
 }
 
+/// Cancel a reminder for the running turn. The flag says whether the outcome is already
+/// journaled: a turn that journals each effect stores a successful one with the deletion. An
+/// outer error means the activation must stop.
+fn cancel_turn_reminder(
+    host: &GrainHost,
+    actor: &BeamGrainActor,
+    id: ReminderId,
+) -> Result<(Result<bool, GrainError>, bool), GrainError> {
+    let cancel = |receipt: Option<&CancelReceipt<'_>>| {
+        host.cancel_reminder(
+            actor.store.as_ref(),
+            &actor.key,
+            actor.options,
+            actor.epoch,
+            id,
+            receipt,
+        )
+    };
+    if !journals_effects_now(actor) {
+        return Ok((cancel(None), false));
+    }
+    let step = actor
+        .cursor
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .begin_effect_step(actor.options.durability)?;
+    let EffectStep::Live(effect) = step else {
+        return Err(GrainError::CorruptSnapshot(
+            "a reminder was cancelled inside another journaled effect".into(),
+        ));
+    };
+    let mut live = OwnedLiveEffectGuard::new(Arc::clone(&actor.cursor), effect, None);
+    let cancelled = live.cancel_reminder(CANCEL_RESULTS_ETF, cancel);
+    if cancelled.is_ok() {
+        live.finish()?;
+        return Ok((cancelled, true));
+    }
+    Ok((cancelled, false))
+}
+
 /// Cancel a durable `ReminderId` from inside a BEAM grain turn.
 ///
 /// stability: internal
@@ -5099,12 +5177,18 @@ fn impl_bif_cancel_reminder<'call>(
     let Some(id_u128) = parse_u128_from_bif(env, id_raw) else {
         return BifRet::err(BifErr::BadArg);
     };
+    if let Some(refused) = refuse_in_effect(env, &actor) {
+        return refused;
+    }
 
     let step = actor
         .cell
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .replay_step();
+    if matches!(&step, ReplayStep::Recorded(bytes) if bytes == CANCEL_RESULTS_ETF[1]) {
+        host.forget_cancelled_reminder(&actor.key, actor.epoch, ReminderId(id_u128));
+    }
     if let Some(replayed) = ret_replayed_outcome(env, &host, &nodes, &actor, step) {
         return replayed;
     }
@@ -5118,21 +5202,18 @@ fn impl_bif_cancel_reminder<'call>(
         let host_spawn = Arc::clone(&host);
         let actor_spawn = Arc::clone(&actor);
         host.spawn_blocking_io(move || {
-            let cancel_res = host_spawn.cancel_reminder(
-                actor_spawn.store.as_ref(),
-                &actor_spawn.key,
-                actor_spawn.options,
-                actor_spawn.epoch,
-                ReminderId(id_u128),
-            );
+            let cancelled = cancel_turn_reminder(&host_spawn, &actor_spawn, ReminderId(id_u128));
             let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                 return;
             };
-            if let Err(err @ GrainError::StaleEpoch(_)) = cancel_res {
-                abort_beam_actor_as_zombie(&host_spawn, &actor_spawn, &at, &d, &n, &err);
-                io.deliver_zombie_killed(&d, &at, &err);
-                return;
-            }
+            let (cancel_res, journaled) = match cancelled {
+                Err(err) | Ok((Err(err @ GrainError::StaleEpoch(_)), _)) => {
+                    abort_beam_actor_as_zombie(&host_spawn, &actor_spawn, &at, &d, &n, &err);
+                    io.deliver_zombie_killed(&d, &at, &err);
+                    return;
+                }
+                Ok(cancelled) => cancelled,
+            };
             let mut owner = RegionOwner::with_capacity(64, 0);
             let outcome_w = build_on_owner(&mut owner, |heap| match &cancel_res {
                 Ok(removed) => {
@@ -5142,15 +5223,19 @@ fn impl_bif_cancel_reminder<'call>(
                 }
                 Err(err) => alloc_error_on_heap_mut(heap, &at, err),
             });
-            let recorded = encode_owner_word_to_etf(
-                &owner,
-                outcome_w,
-                &at,
-                &n,
-                &host_spawn.node_name_str(),
-                host_spawn.local_creation(),
-            )
-            .and_then(|bytes| record_live_effect_bytes(&actor_spawn, bytes, false));
+            let recorded = if journaled {
+                Ok(())
+            } else {
+                encode_owner_word_to_etf(
+                    &owner,
+                    outcome_w,
+                    &at,
+                    &n,
+                    &host_spawn.node_name_str(),
+                    host_spawn.local_creation(),
+                )
+                .and_then(|bytes| record_live_effect_bytes(&actor_spawn, bytes, false))
+            };
             if let Err(err) = recorded {
                 abort_beam_actor_as_zombie(&host_spawn, &actor_spawn, &at, &d, &n, &err);
                 io.deliver_zombie_killed(&d, &at, &err);
@@ -5160,25 +5245,25 @@ fn impl_bif_cancel_reminder<'call>(
         });
         return ret_wait_io(env, op_id);
     }
-    let outcome = match host.cancel_reminder(
-        actor.store.as_ref(),
-        &actor.key,
-        actor.options,
-        actor.epoch,
-        ReminderId(id_u128),
-    ) {
+    let (cancel_res, journaled) = match cancel_turn_reminder(&host, &actor, ReminderId(id_u128)) {
+        Err(err) | Ok((Err(err @ GrainError::StaleEpoch(_)), _)) => {
+            abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
+            return return_zombie_killed_tuple(env, &err);
+        }
+        Ok(cancelled) => cancelled,
+    };
+    let outcome = match cancel_res {
         Ok(removed) => (|| -> Result<RawWord, BifErr> {
             let ok_a = env.intern_atom("ok")?;
             let rm_a = env.intern_atom(if removed { "true" } else { "false" })?;
             env.alloc_tuple(&[ok_a, rm_a])
         })(),
-        Err(err @ GrainError::StaleEpoch(_)) => {
-            abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
-            return return_zombie_killed_tuple(env, &err);
-        }
         Err(err) => alloc_grain_error_term(env, &err),
     };
-    ret_journaled_outcome(env, &host, &atoms, &dir, &nodes, &actor, outcome)
+    match outcome {
+        Ok(w) if journaled => env.ret_raw(w),
+        outcome => ret_journaled_outcome(env, &host, &atoms, &dir, &nodes, &actor, outcome),
+    }
 }
 
 /// Request cooperative passivation once the active BEAM grain turn completes.
@@ -5290,7 +5375,7 @@ fn impl_bif_drain<'call>(
 /// rewriting process: the item's commit takes them once, and they are freed with the last
 /// term that names them, as when the process exits mid-page. The grain stays cold until
 /// then, so a wake waits for its converted records. The commit writes with the store and
-/// schema of the registration the page was loaded for, and only while it is the current one.
+/// schema of the registration the page was loaded for, and only while that is current.
 struct RewriteCapture {
     key: GrainKey,
     beam_type: BeamGrainType,
@@ -5414,16 +5499,26 @@ fn alloc_rewrite_page(
         let item = heap.alloc_tuple(&[capture, snapshot, journal]);
         list = heap.alloc_cons(item, list);
     }
-    let next = alloc_next_cursor(heap, atoms, next_cursor);
+    let next = alloc_next_cursor(heap, atoms, beam_type.registration, next_cursor);
     let batch = RawWord::atom(atoms.intern("batch"));
     let module = RawWord::atom(atoms.intern(&beam_type.module_name));
     let schema = RawWord::small(i64::from(beam_type.options.schema));
     Ok(heap.alloc_tuple(&[batch, module, schema, list, next]))
 }
 
-fn alloc_next_cursor(heap: &mut HeapMut<'_>, atoms: &AtomTable, next: Option<u64>) -> RawWord {
+/// The cursor of a rewrite's next page, `{Registration, Cursor}`, or `none`.
+fn alloc_next_cursor(
+    heap: &mut HeapMut<'_>,
+    atoms: &AtomTable,
+    registration: u64,
+    next: Option<u64>,
+) -> RawWord {
     match next {
-        Some(cursor) => from_u64(heap, cursor),
+        Some(cursor) => {
+            let registration = from_u64(heap, registration);
+            let cursor = from_u64(heap, cursor);
+            heap.alloc_tuple(&[registration, cursor])
+        }
         None => RawWord::atom(atoms.intern("none")),
     }
 }
@@ -5436,7 +5531,7 @@ fn alloc_rust_rewrite_page(
 ) -> RawWord {
     let tag = RawWord::atom(atoms.intern("rust_page"));
     let count = from_u64(heap, count as u64);
-    let next = alloc_next_cursor(heap, atoms, next_cursor);
+    let next = alloc_next_cursor(heap, atoms, RUST_REGISTRATION, next_cursor);
     heap.alloc_tuple(&[tag, count, next])
 }
 
@@ -5461,7 +5556,37 @@ fn spawn_rewrite_commit(host: &GrainHost, job: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Fetch a paginated batch of passivated grains requiring schema rewrite.
+/// Stands for a Rust grain type in a rewrite's cursor. Its pages are converted and stored in
+/// one step, so each is complete under whichever registration it ran.
+const RUST_REGISTRATION: u64 = 0;
+
+fn registered_again() -> GrainError {
+    GrainError::HandoffFailed(
+        "the grain type was registered again during its rewrite; rewrite it again".into(),
+    )
+}
+
+/// Store one converted grain, unless its type was registered again since its page loaded.
+fn commit_rewrite(
+    host: &GrainHost,
+    beam_type: &BeamGrainType,
+    key: &GrainKey,
+    epoch: u64,
+    snapshot: Option<&SnapshotRecord>,
+    journal: &[JournalRecord],
+) -> Result<(), GrainError> {
+    let current = host.beam.get_type(&key.grain_type);
+    if current.is_none_or(|current| current.registration != beam_type.registration) {
+        return Err(registered_again());
+    }
+    beam_type
+        .store
+        .replace_snapshot_and_journal(key, epoch, snapshot, journal)?;
+    Ok(())
+}
+
+/// Fetch a paginated batch of passivated grains requiring schema rewrite. `Cursor` is 0 for
+/// the first page, and then the one the page before it returned.
 ///
 /// stability: internal
 #[bif(module = "__dreamvm_host", name = "__bif_rewrite_page__", arity = 2)]
@@ -5480,7 +5605,11 @@ fn impl_bif_rewrite_page<'call>(
     let Ok(gt_atom) = Atom::from_utf8(gt_str.as_bytes()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(cursor) = env.as_u64(cursor_raw) else {
+    let (continued, cursor) = match tuple2(env, cursor_raw) {
+        Some([registration, cursor]) => (env.as_u64(registration), env.as_u64(cursor)),
+        None => (None, env.as_u64(cursor_raw)),
+    };
+    let Some(cursor) = cursor else {
         return BifRet::err(BifErr::BadArg);
     };
 
@@ -5488,7 +5617,14 @@ fn impl_bif_rewrite_page<'call>(
         return env.ret_error_atom("notsup");
     };
 
-    let Some(beam_type) = host.beam.get_type(&gt_atom) else {
+    let beam_type = host.beam.get_type(&gt_atom);
+    let registration = beam_type
+        .as_ref()
+        .map_or(RUST_REGISTRATION, |beam_type| beam_type.registration);
+    if continued.is_some_and(|continued| continued != registration) {
+        return ret_grain_error(env, &registered_again());
+    }
+    let Some(beam_type) = beam_type else {
         // Paginated Rust grain schema rewrite (yields between pages, offloads blocking stores).
         let is_blocking = host
             .lookup_type_and_store(&gt_atom)
@@ -5605,13 +5741,6 @@ fn impl_bif_rewrite_commit_item<'call>(
     let Some((host, atoms, _, cs_view, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_error_atom("notsup");
     };
-    let current = host.beam.get_type(&key.grain_type);
-    if current.is_none_or(|current| current.registration != beam_type.registration) {
-        let err = GrainError::HandoffFailed(
-            "the grain type was registered again during its rewrite; rewrite it again".into(),
-        );
-        return ret_grain_error(env, &err);
-    }
     let target_schema = beam_type.options.schema;
 
     let node_name = host.node_name_str();
@@ -5716,11 +5845,15 @@ fn impl_bif_rewrite_commit_item<'call>(
         let io = IoReply::new(&host, env.self_pid);
         let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
-        let store_spawn = Arc::clone(&beam_type.store);
         spawn_rewrite_commit(&host, move || {
-            let res = store_spawn
-                .replace_snapshot_and_journal(&key, epoch, snapshot.as_ref(), &journal)
-                .map_err(GrainError::from);
+            let res = commit_rewrite(
+                &host_spawn,
+                &beam_type,
+                &key,
+                epoch,
+                snapshot.as_ref(),
+                &journal,
+            );
             drop(held);
             let Some((at, d, _, _)) = host_spawn.beam.vm_handles() else {
                 return;
@@ -5729,10 +5862,7 @@ fn impl_bif_rewrite_commit_item<'call>(
         });
         return ret_wait_io(env, op_id);
     }
-    let written = beam_type
-        .store
-        .replace_snapshot_and_journal(&key, epoch, snapshot.as_ref(), &journal)
-        .map_err(GrainError::from);
+    let written = commit_rewrite(&host, &beam_type, &key, epoch, snapshot.as_ref(), &journal);
     drop(held);
     match written {
         Ok(()) => env.ret_atom_str("ok"),
@@ -7047,6 +7177,7 @@ fn impl_actor_begin_replay_turn<'call>(
             // An interrupted turn journals its live effects and its commit.
             should_journal: resumed,
             journal_req_id: turn.request_id,
+            reminder_ids: ReminderIds::for_turn(turn.request_id, Some(turn.turn_seq)),
             // A resumed call or reminder deduplicates like a live one once it commits, so a
             // queued redelivery of the same reminder occurrence is acknowledged, not rerun.
             dedup_key: resumed
@@ -7679,31 +7810,30 @@ fn impl_actor_begin_turn<'call>(
                 .lookup(DedupKey::Reminder(occurrence))
                 .is_some();
             if already_ran {
-                let dispatch = delivery.dispatch();
+                let mut answer = TurnAnswer {
+                    host: Arc::clone(&host),
+                    actor: Arc::clone(&actor),
+                    dedup_key: None,
+                    caller: None,
+                    reminder: Some((delivery.dispatch(), ack)),
+                    settled: false,
+                };
                 if actor.store.is_blocking_io() {
                     let io = IoReply::new(&host, env.self_pid);
                     let op_id = io.op_id;
                     let host_spawn = Arc::clone(&host);
-                    let actor_spawn = Arc::clone(&actor);
                     host.spawn_blocking_io(move || {
                         let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                             return;
                         };
-                        let serving = acknowledge_reminder(
-                            &host_spawn,
-                            &actor_spawn,
-                            &at,
-                            &d,
-                            &n,
-                            dispatch,
-                            ack,
-                        );
+                        let serving = answer.acknowledge_reminder(&at, &d, &n);
+                        answer.resolve(&at, &d, &n, Ok(Vec::new()));
                         io.deliver_atom(&d, &at, if serving { "skip" } else { "stop_zombie" });
                     });
                     return ret_wait_io(env, op_id);
                 }
-                let serving =
-                    acknowledge_reminder(&host, &actor, &atoms, &dir, &nodes, dispatch, ack);
+                let serving = answer.acknowledge_reminder(&atoms, &dir, &nodes);
+                answer.resolve(&atoms, &dir, &nodes, Ok(Vec::new()));
                 return env.ret_atom_str(if serving { "skip" } else { "stop_zombie" });
             }
             let dispatch = delivery.dispatch();
@@ -7833,6 +7963,7 @@ fn impl_actor_begin_turn<'call>(
         }
     };
 
+    let mut journaled_seq = None;
     let journal_mode = match turn_mode {
         LocalTurnMode::MinorityBranch(branch_id) => BeamTurnJournalMode::MinorityBranch {
             branch_id,
@@ -7885,17 +8016,20 @@ fn impl_actor_begin_turn<'call>(
                                     payload: journal_payload,
                                 }],
                             )?;
-                            Ok(())
+                            Ok(turn_seq)
                         });
                         drop(cur);
                         let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                             return;
                         };
-                        if let Err(gerr) = started {
-                            answer.stop(&at, &d, &n, gerr);
-                            io.deliver_atom(&d, &at, "stop_zombie");
-                            return;
-                        }
+                        let turn_seq = match started {
+                            Ok(turn_seq) => turn_seq,
+                            Err(gerr) => {
+                                answer.stop(&at, &d, &n, gerr);
+                                io.deliver_atom(&d, &at, "stop_zombie");
+                                return;
+                            }
+                        };
                         {
                             let mut cell = actor_spawn
                                 .cell
@@ -7918,6 +8052,7 @@ fn impl_actor_begin_turn<'call>(
                                 kind: turn_kind,
                                 should_journal,
                                 journal_req_id,
+                                reminder_ids: ReminderIds::for_turn(journal_req_id, Some(turn_seq)),
                                 dedup_key,
                                 caller: answer.caller.take(),
                                 reminder_ack: answer.reminder.take(),
@@ -7952,15 +8087,18 @@ fn impl_actor_begin_turn<'call>(
                             payload: journal_payload,
                         }],
                     )?;
-                    Ok(())
+                    Ok(turn_seq)
                 });
                 drop(cur);
-                if let Err(gerr) = started {
-                    // Deregister first, so a retry after the caller hears reaches a fresh
-                    // activation rather than failing with this one.
-                    abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &gerr);
-                    fail_unstarted(caller_opt, gerr);
-                    return env.ret_atom_str("stop_zombie");
+                match started {
+                    Ok(turn_seq) => journaled_seq = Some(turn_seq),
+                    Err(gerr) => {
+                        // Deregister first, so a retry after the caller hears reaches a fresh
+                        // activation rather than failing with this one.
+                        abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &gerr);
+                        fail_unstarted(caller_opt, gerr);
+                        return env.ret_atom_str("stop_zombie");
+                    }
                 }
                 BeamTurnJournalMode::Cursor
             } else {
@@ -7995,6 +8133,7 @@ fn impl_actor_begin_turn<'call>(
             kind: turn_kind,
             should_journal,
             journal_req_id,
+            reminder_ids: ReminderIds::for_turn(journal_req_id, journaled_seq),
             dedup_key,
             caller: caller_opt,
             reminder_ack: rem_ack,
@@ -8127,38 +8266,8 @@ fn fail_reminder_ack(
     }
 }
 
-/// Acknowledge a reminder occurrence whose turn committed, and answer `ack`. Returns `false`
-/// when the write found the activation fenced. It is stopped first, so it answers no call
-/// from a state another activation has replaced.
-fn acknowledge_reminder(
-    host: &GrainHost,
-    actor: &BeamGrainActor,
-    atoms: &AtomTable,
-    dir: &PidSlotDirectory,
-    nodes: &NodeIdentityTable,
-    dispatch: ReminderDispatch,
-    ack: Option<ReplyResponder>,
-) -> bool {
-    let acked = host.ack_reminder(
-        actor.store.as_ref(),
-        &actor.key,
-        actor.options,
-        actor.epoch,
-        dispatch,
-    );
-    let fence = acked.as_ref().err().filter(|err| is_fence_error(err));
-    if let Some(err) = fence {
-        abort_beam_actor_as_zombie(host, actor, atoms, dir, nodes, err);
-    }
-    let serving = fence.is_none();
-    if let Some(ack) = ack {
-        ack.resolve(acked.map(|()| Vec::new()));
-    }
-    serving
-}
-
 /// Who waits for a turn that its activation's turn stack does not hold: one a storage worker
-/// is starting or committing.
+/// is starting or committing, or one whose reminder it acknowledges.
 ///
 /// Dropping it unsettled means the worker failed, so the outcome of its write is unknown: the
 /// activation stops, and then everyone gets an error.
@@ -8191,6 +8300,39 @@ impl TurnAnswer {
             self.caller.take(),
             outcome,
         );
+    }
+
+    /// Acknowledge the reminder occurrence whose turn committed, if this turn has one, and
+    /// answer its delivery. Returns `false` when the write found the activation fenced. It is
+    /// stopped first, so it answers no call from a state another activation has replaced.
+    fn acknowledge_reminder(
+        &mut self,
+        atoms: &AtomTable,
+        dir: &PidSlotDirectory,
+        nodes: &NodeIdentityTable,
+    ) -> bool {
+        // The responder stays here during the write: if that panics, dropping this stops the
+        // activation before the delivery hears.
+        let Some((dispatch, _)) = self.reminder else {
+            return true;
+        };
+        let (host, actor) = (&self.host, &self.actor);
+        let acked = host.ack_reminder(
+            actor.store.as_ref(),
+            &actor.key,
+            actor.options,
+            actor.epoch,
+            dispatch,
+        );
+        let fence = acked.as_ref().err().filter(|err| is_fence_error(err));
+        if let Some(err) = fence {
+            abort_beam_actor_as_zombie(host, actor, atoms, dir, nodes, err);
+        }
+        let serving = fence.is_none();
+        if let Some((_, Some(ack))) = self.reminder.take() {
+            ack.resolve(acked.map(|()| Vec::new()));
+        }
+        serving
     }
 
     fn fail(
@@ -8680,9 +8822,7 @@ impl TurnCommit {
             actor
                 .last_active_mono_ms
                 .store(current_monotonic_ms(), Ordering::Release);
-            if let Some((dispatch, ack)) = self.answer.reminder.take() {
-                serving = acknowledge_reminder(host, actor, atoms, dir, nodes, dispatch, ack);
-            }
+            serving = self.answer.acknowledge_reminder(atoms, dir, nodes);
         } else {
             // The occurrence stays unacknowledged, so the reminder delivers it again.
             let err =
@@ -10448,5 +10588,130 @@ mod awaited_call_tests {
             assert_eq!(waiting.join().expect("join"), Err(released));
             assert_eq!(cancelled.load(Ordering::Acquire), !shutdown);
         }
+    }
+}
+
+#[cfg(test)]
+mod rewrite_commit_tests {
+    use dreamvm_core_actor::grain::InMemoryGrainStore;
+
+    use super::*;
+
+    /// A converted grain is stored only while the registration its page was loaded for is
+    /// the current one, which the commit checks as it writes.
+    #[test]
+    fn a_rewrite_commit_checks_the_registration() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let store = Arc::new(InMemoryGrainStore::new());
+        let key = GrainKey::from_static("rewritten", "k");
+        let register = |registration| {
+            let beam_type = BeamGrainType {
+                module_name: "rewritten".into(),
+                options: GrainOptions::single(),
+                store: store.clone(),
+                registration,
+            };
+            let mut types = host.beam.types.lock().expect("types");
+            types.insert(key.grain_type.clone(), beam_type.clone());
+            beam_type
+        };
+        let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+        let snapshot = SnapshotRecord {
+            epoch,
+            last_turn_seq: 0,
+            schema: 1,
+            payload_kind: SnapshotPayloadKind::PortableEtf,
+            bytes: REPLY_OK_ETF.to_vec(),
+            dedup_entries: Vec::new(),
+        };
+        let commit = |beam_type: &BeamGrainType| {
+            commit_rewrite(&host, beam_type, &key, epoch, Some(&snapshot), &[])
+        };
+
+        let loaded_for = register(1);
+        let current = register(2);
+        assert_eq!(commit(&loaded_for), Err(registered_again()));
+        assert_eq!(store.has_state(&key), Ok(false));
+        assert_eq!(commit(&current), Ok(()));
+        assert_eq!(store.has_state(&key), Ok(true));
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/grain_support/mod.rs"]
+mod grain_support;
+
+#[cfg(test)]
+mod reminder_ack_tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use dreamvm_core_actor::grain::{FaultOp, InMemoryGrainStore};
+
+    use super::*;
+
+    const PROBE: &str = r#"
+-module(ack_probe).
+-export([activate/2, handle_call/3, run/0, start/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+handle_call(get, _From, S) -> {reply, S}.
+
+run() -> ok.
+
+start() ->
+    ok = dreamvm_grain:register_type(ack_probe, #{durability => snapshot}),
+    dreamvm_grain:call({ack_probe, <<"k">>}, get).
+"#;
+
+    /// When the store panics during an acknowledgement, the activation stops before the
+    /// reminder's delivery hears, so a retry never reaches the stopping activation.
+    #[test]
+    fn a_panicking_acknowledgement_stops_the_activation_first() {
+        let mut vm = test_vm::boot_probe("ack_probe", PROBE);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        let store = grain_support::HookedStore::new(InMemoryGrainStore::new());
+        host.set_default_store(store.clone());
+        vm.run_scheduled_etf("ack_probe", "start", &[])
+            .expect("start");
+        let key = GrainKey::from_static("ack_probe", "k");
+        let Some((epoch, ResidentHandle::Beam(actor))) = host.slots.lookup_resident(&key) else {
+            panic!("running grain");
+        };
+        host.register_reminder(
+            store.as_ref(),
+            key,
+            actor.options,
+            epoch,
+            grain_support::one_shot(1, 10),
+        )
+        .expect("reminder");
+        let (due, _) = host.reminders.lock().expect("reminders").poll_due(10);
+        store.hook(|call| {
+            assert!(call.op != FaultOp::AckReminder, "the store fails");
+            Ok(())
+        });
+
+        let (heard_tx, heard) = std::sync::mpsc::channel();
+        let owner = Arc::clone(&actor);
+        let delivery = ReplyResponder::from_callback(move |result| {
+            let _ = heard_tx.send((result.is_err(), owner.owns_grain()));
+        });
+        let mut answer = TurnAnswer {
+            host: Arc::clone(&host),
+            actor,
+            dedup_key: None,
+            caller: None,
+            reminder: Some(((ReminderId(1), due[0].lease), Some(delivery))),
+            settled: false,
+        };
+        let (atoms, dir, _, nodes) = host.beam.vm_handles().expect("VM handles");
+        let acked = catch_unwind(AssertUnwindSafe(move || {
+            answer.acknowledge_reminder(&atoms, &dir, &nodes)
+        }));
+        assert!(acked.is_err());
+        let heard = heard.try_recv();
+        assert_eq!(heard, Ok((true, false)), "failed, after it stopped");
     }
 }

@@ -8,10 +8,10 @@ use std::sync::{Arc, Barrier, Mutex, RwLock};
 use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
-    ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord, ChainId, DedupAdmission,
-    DedupKey, DurabilityMode, EffectStep, FS_WAL_SHARDS, FaultAction, FaultOp, ForwarderReply,
-    ForwardingBuffer, FsWalConfig, FsWalGrainStore, GrainDirectory, GrainEpoch, GrainError,
-    GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
+    ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord, CancelReceipt, ChainId,
+    DedupAdmission, DedupKey, DurabilityMode, EffectStep, FS_WAL_SHARDS, FaultAction, FaultOp,
+    ForwarderReply, ForwardingBuffer, FsWalConfig, FsWalGrainStore, GrainDirectory, GrainEpoch,
+    GrainError, GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
     InFlightDedup, InMemoryGrainStore, JournalFilter, JournalRecord, JournalReplayCursor,
     JournalTurnKind, ListKeysPage, LoadedGrainRecord, MAX_COALESCED_WAITERS, PartitionPolicy,
     PassivationOutcome, PublishedClusterView, QuorumLease, ReentrancyGate, ReentrancyPolicy,
@@ -1536,7 +1536,7 @@ fn fs_wal_rejects_another_format_version() {
     let wal = store.wal_path_for_key(&key);
     drop(store);
     let mut bytes = fs::read(&wal).expect("read WAL");
-    assert_eq!(&bytes[..8], b"GWAL\x04\x00\x00\x00");
+    assert_eq!(&bytes[..8], b"GWAL\x05\x00\x00\x00");
     bytes[4] = 2;
     fs::write(&wal, bytes).expect("rewrite WAL");
     let err = FsWalGrainStore::open(&dir.0).expect_err("older format version");
@@ -2909,7 +2909,7 @@ fn fix_wal_crc(bytes: &mut [u8], at: usize) {
 /// Version 4 encodes the records version 3 had the same way, so relabelling their frames
 /// gives the bytes a version 3 store wrote. Such a log recovers, and new frames join it.
 #[test]
-fn fs_wal_recovers_a_version_3_log_and_appends_version_4_frames() {
+fn fs_wal_recovers_a_version_3_log_and_appends_version_5_frames() {
     let dir = TempDirGuard::new("wal_v3");
     let key = GrainKey::from_static("versions", b"v3");
     let repeat = ReminderId(5);
@@ -2976,7 +2976,7 @@ fn fs_wal_recovers_a_version_3_log_and_appends_version_4_frames() {
         .iter()
         .map(|at| bytes[at + 4])
         .collect();
-    assert_eq!(versions, [vec![3; v3_frames.len()], vec![4]].concat());
+    assert_eq!(versions, [vec![3; v3_frames.len()], vec![5]].concat());
 
     let loaded = FsWalGrainStore::open(&dir.0)
         .expect("recover a log of both versions")
@@ -3120,7 +3120,7 @@ fn fs_wal_torn_fence_and_snapshot_recovers_as_all_or_nothing() {
     assert_eq!(
         FsWalGrainStore::open(&dir.0).err(),
         Some(StorageError::CorruptData(
-            "WAL format version 3 has no fence-and-snapshot record".into()
+            "WAL format version 3 has no FenceAndSnapshot record".into()
         ))
     );
 
@@ -3433,11 +3433,11 @@ fn stored_reminder_acks_match_one_occurrence_on_both_stores() {
         assert_eq!(stored[0].1.schedule.next_due_epoch_ms(), 20);
 
         assert!(matches!(
-            store.cancel_reminder(&key, 2, id),
+            store.cancel_reminder(&key, 2, id, None),
             Err(StorageError::StaleEpoch(_))
         ));
-        assert_eq!(store.cancel_reminder(&key, 1, id), Ok(true));
-        assert_eq!(store.cancel_reminder(&key, 1, id), Ok(false));
+        assert_eq!(store.cancel_reminder(&key, 1, id, None), Ok(true));
+        assert_eq!(store.cancel_reminder(&key, 1, id, None), Ok(false));
         assert_eq!(ack(20, None), Ok(false));
     }
     drop(wal);
@@ -3772,7 +3772,13 @@ impl GrainStorageAdapter for LostReplyStore {
     ) -> Result<(), StorageError> {
         unimplemented!()
     }
-    fn cancel_reminder(&self, _: &GrainKey, _: u64, _: ReminderId) -> Result<bool, StorageError> {
+    fn cancel_reminder(
+        &self,
+        _: &GrainKey,
+        _: u64,
+        _: ReminderId,
+        _: Option<&CancelReceipt<'_>>,
+    ) -> Result<bool, StorageError> {
         unimplemented!()
     }
     fn put_branch(&self, _: &GrainKey, _: &BranchRecord) -> Result<(), StorageError> {
@@ -4093,10 +4099,71 @@ fn a_fence_claim_never_passes_a_newer_fence() {
     assert!(reopened.claim_fence(&key, 4).is_err());
 }
 
-/// An activation without durability writes nothing, unless an earlier one left a fence its
-/// own epoch would not pass, as before a restart.
+/// A cancellation and its journal receipt are one write: a refused receipt keeps the
+/// reminder, and both survive a reopen.
 #[test]
-fn a_volatile_activation_passes_the_stored_fence() {
+fn a_cancellation_writes_its_receipt_with_it() {
+    let key = GrainKey::from_static("receipts", b"k");
+    let dir = TempDirGuard::new("cancel_receipt");
+    let receipt = |effect_idx: u32| {
+        move |removed: bool| JournalRecord::EffectCompletion {
+            turn_seq: 1,
+            effect_idx,
+            result_bytes: vec![u8::from(removed)],
+        }
+    };
+    let start = JournalRecord::TurnStart {
+        turn_seq: 1,
+        schema: 1,
+        request_id: None,
+        kind: JournalTurnKind::Call,
+        payload: Vec::new(),
+    };
+    let expected = [start.clone(), receipt(0)(true), receipt(1)(false)];
+    let check = |store: &dyn GrainStorageAdapter| {
+        let epoch = store.fence_bump_and_load(&key, 1).unwrap().epoch;
+        let reminder = ReminderRecord {
+            reminder_id: ReminderId(1),
+            name: "r".into(),
+            schedule: ReminderSchedule::OneShot { due_epoch_ms: 10 },
+            payload: Vec::new(),
+        };
+        store.put_reminder(&key, epoch, &reminder).unwrap();
+        store
+            .append_journal(&key, epoch, core::slice::from_ref(&start))
+            .unwrap();
+        let cancel = |epoch, receipt: &CancelReceipt<'_>| {
+            store.cancel_reminder(&key, epoch, ReminderId(1), Some(receipt))
+        };
+        let fenced = cancel(epoch + 1, &receipt(0));
+        assert!(
+            matches!(fenced, Err(StorageError::StaleEpoch(_))),
+            "{fenced:?}"
+        );
+        let misplaced = cancel(epoch, &|_| start.clone());
+        assert!(
+            matches!(misplaced, Err(StorageError::NonMonotonicJournal { .. })),
+            "{misplaced:?}"
+        );
+        assert_eq!(store.list_shard_reminders(0, 1).unwrap().len(), 1);
+        assert_eq!(cancel(epoch, &receipt(0)), Ok(true));
+        assert_eq!(cancel(epoch, &receipt(1)), Ok(false));
+        let loaded = store.fence_bump_and_load(&key, 1).unwrap();
+        assert_eq!(loaded.journal, expected);
+        assert!(loaded.reminders.is_empty());
+    };
+    check(&InMemoryGrainStore::new());
+    check(&FsWalGrainStore::open(&dir.0).expect("open"));
+    let reopened = FsWalGrainStore::open(&dir.0).expect("reopen");
+    let loaded = reopened.fence_bump_and_load(&key, 1).unwrap();
+    assert_eq!(loaded.journal, expected);
+    assert!(loaded.reminders.is_empty());
+}
+
+/// Every activation without durability takes the store's next fence, so two hosts that share
+/// a store never share an epoch, and the replaced one cannot write even its first reminder.
+#[test]
+fn a_volatile_activation_fences_the_one_it_replaces() {
     let key = GrainKey::from_static("volatile", b"k");
     let store = InMemoryGrainStore::new();
     let activate = || {
@@ -4117,8 +4184,7 @@ fn a_volatile_activation_passes_the_stored_fence() {
             .as_u64()
     };
     let first = activate();
-    assert_eq!(store.current_epoch(&key), 0, "nothing written");
-    store.claim_fence(&key, first).expect("reminder write");
+    assert_eq!(store.current_epoch(&key), first);
     let second = activate();
     assert!(second > first);
     assert!(store.claim_fence(&key, first).is_err(), "superseded");

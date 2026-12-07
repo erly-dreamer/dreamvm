@@ -45,9 +45,9 @@ pub use replay::{
     build_snapshot_record, filter_should_journal, wake_with_schema_upcast,
 };
 pub use storage::{
-    BranchMeta, BranchRecord, GrainStorageAdapter, JournalRecord, JournalTurnKind, ListKeysPage,
-    LoadedGrainRecord, ReminderRecord, ReminderSchedule, RewriteLoadOutcome, SnapshotPayloadKind,
-    SnapshotRecord, StoreId, checked_effect_ordinal,
+    BranchMeta, BranchRecord, CancelReceipt, GrainStorageAdapter, JournalRecord, JournalTurnKind,
+    ListKeysPage, LoadedGrainRecord, ReminderRecord, ReminderSchedule, RewriteLoadOutcome,
+    SnapshotPayloadKind, SnapshotRecord, StoreId, checked_effect_ordinal,
 };
 pub use store_fs_wal::{FS_WAL_SHARDS, FsWalConfig, FsWalGrainStore};
 pub use store_mem::{FaultAction, FaultOp, IN_MEMORY_SHARDS, InMemoryGrainStore, MemFaultInjector};

@@ -43,8 +43,8 @@ use dreamvm_core_actor::grain::EffectStep;
 #[cfg(feature = "tokio")]
 use dreamvm_core_actor::grain::RehydratedGrain;
 pub use dreamvm_core_actor::grain::{
-    ActivationMode, ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord, ChainId,
-    DEFAULT_DEDUP_CAPACITY, DEFAULT_DRAIN_WINDOW, DEFAULT_LEASE_TTL,
+    ActivationMode, ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord,
+    CancelReceipt, ChainId, DEFAULT_DEDUP_CAPACITY, DEFAULT_DRAIN_WINDOW, DEFAULT_LEASE_TTL,
     DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DEFAULT_MAX_JOURNAL_ENTRIES_BEFORE_SNAPSHOT,
     DedupAdmission, DedupEntry, DedupKey, DueReminder, DurabilityMode, FaultAction, FaultOp,
     ForwarderReply, ForwardingBuffer, FsWalConfig, FsWalGrainStore, GrainDirectory, GrainEpoch,
@@ -82,8 +82,8 @@ use self::slot_table::{
 };
 use self::storage_exec::StorageExecutor;
 use self::turn::{
-    EffectScope, OwnedLiveEffectGuard, TurnRecord, append_is_ambiguous, borrow_state, is_too_large,
-    lock, snapshot_with_receipt,
+    EffectScope, OwnedLiveEffectGuard, ReminderIds, TurnRecord, append_is_ambiguous, borrow_state,
+    is_too_large, lock, snapshot_with_receipt,
 };
 use crate::CoreNode;
 use crate::core_host::homes::CoreNodeInner;
@@ -450,6 +450,7 @@ mod effect_error {
                 text(node.as_str(), out);
             }
             GrainError::CallTimedOut => out.push(18),
+            GrainError::NestedInEffect => out.push(19),
         }
     }
 
@@ -549,6 +550,7 @@ mod effect_error {
                 node: NodeName::parse(&r.text()?).ok()?,
             },
             18 => GrainError::CallTimedOut,
+            19 => GrainError::NestedInEffect,
             _ => return None,
         };
         r.0.is_empty().then_some(err)
@@ -1461,6 +1463,7 @@ pub struct SyncGrainCtx<G: SyncGrainSpec + ?Sized> {
     dedup_ring: Arc<Mutex<RequestDedupRing>>,
     turn_mode: Mutex<LocalTurnMode>,
     branch_effects: Mutex<Vec<Vec<u8>>>,
+    reminder_ids: Mutex<ReminderIds>,
     /// Set by `persist` in a journaled turn: the turn's commit writes a snapshot.
     snapshot_on_commit: AtomicBool,
     /// Set when the snapshot a committed turn asked for failed: the next commit writes it.
@@ -1597,7 +1600,9 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
     /// journaled, so its work can happen even when the journal write then fails.
     ///
     /// No lock is held while `op_fn` runs. An effect it starts on this context is part of
-    /// this one and is not recorded separately.
+    /// this one and is not recorded separately. In `DurabilityMode::Journal`,
+    /// [`Self::persist`], [`Self::schedule_reminder`] and [`Self::cancel_reminder`] fail there
+    /// with [`GrainError::NestedInEffect`].
     ///
     /// # Errors
     ///
@@ -1622,21 +1627,22 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
             }
             record
         } else {
-            self.main_copy_effect(run)
+            self.main_copy_effect(|_| run())
                 .inspect_err(|e| self.note_local_error(e))?
         };
         decode_grain_bytes(effect_outcome(&recorded)?)
     }
 
-    /// Run or replay one effect of a main-copy turn and return its record.
+    /// Run or replay one effect of a main-copy turn and return its record. `run` gets the
+    /// live effect, and may write its result itself.
     fn main_copy_effect(
         &self,
-        run: impl FnOnce() -> Result<Vec<u8>, GrainError>,
+        run: impl FnOnce(Option<&mut OwnedLiveEffectGuard>) -> Result<Vec<u8>, GrainError>,
     ) -> Result<Vec<u8>, GrainError> {
         let step = lock(&self.cursor).begin_effect_step(self.options.durability)?;
         let effect = match step {
             EffectStep::Replayed(record) => return Ok(record),
-            EffectStep::Nested => return Ok(effect_record(run())),
+            EffectStep::Nested => return Ok(effect_record(run(None))),
             EffectStep::Live(effect) => effect,
         };
         let mut live = OwnedLiveEffectGuard::new(Arc::clone(&self.cursor), effect, None);
@@ -1645,7 +1651,7 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
             self.store
                 .append_journal(&self.key, self.epoch.as_u64(), &[])?;
         }
-        let record = effect_record(run());
+        let record = effect_record(run(Some(&mut live)));
         live.write(self.store.as_ref(), &self.key, self.epoch, &record)?;
         live.finish()?;
         Ok(record)
@@ -1683,8 +1689,10 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on `StaleEpoch` or storage failure.
+    /// Returns [`GrainError`] on `StaleEpoch` or storage failure, and
+    /// [`GrainError::NestedInEffect`] inside an effect in [`DurabilityMode::Journal`].
     pub fn persist(&self) -> Result<(), GrainError> {
+        self.refuse_in_effect()?;
         let mode = *self
             .turn_mode
             .lock()
@@ -1747,22 +1755,28 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
 
     /// Schedule a durable [`ReminderId`] persisted in fenced storage.
     ///
+    /// A turn that runs again, resumed after a crash or retried with its [`RequestId`],
+    /// replaces the reminder it scheduled before instead of adding another.
+    ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on `StaleEpoch` or storage failure, and
-    /// [`GrainError::MinorityPartition`] in a branch turn: reminders belong to the main copy.
+    /// Returns [`GrainError`] on `StaleEpoch` or storage failure,
+    /// [`GrainError::MinorityPartition`] in a branch turn, as reminders belong to the main
+    /// copy, and [`GrainError::NestedInEffect`] inside an effect in
+    /// [`DurabilityMode::Journal`].
     pub fn schedule_reminder(
         &self,
         name: impl Into<String>,
         schedule: ReminderSchedule,
         payload: Vec<u8>,
     ) -> Result<ReminderId, GrainError> {
+        self.refuse_in_effect()?;
         self.refuse_branch_reminder_write()?;
         let name = name.into();
         let live = !self.is_replaying();
+        let id = lock(&self.reminder_ids).next(&self.host, &self.key);
         let raw_id = self
             .effect(|| {
-                let id = self.host.mint_reminder_id(&self.key);
                 self.host.register_reminder(
                     self.store.as_ref(),
                     self.key.clone(),
@@ -1785,21 +1799,35 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
         Ok(ReminderId(raw_id))
     }
 
-    /// Cancel a scheduled durable [`ReminderId`].
+    /// Cancel a scheduled durable [`ReminderId`]. Returns whether there was one.
+    ///
+    /// A journaled turn resumed after a crash gets the result its first run got. Any other
+    /// turn that is retried runs from the start, and gets `false` for a reminder its first
+    /// run cancelled.
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on `StaleEpoch` or storage failure, and
-    /// [`GrainError::MinorityPartition`] in a branch turn: reminders belong to the main copy.
+    /// Fails as [`Self::schedule_reminder`] does.
     pub fn cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError> {
+        self.refuse_in_effect()?;
         self.refuse_branch_reminder_write()?;
         let live = !self.is_replaying();
-        self.effect(|| {
+        let cancel = |effect: Option<&mut OwnedLiveEffectGuard>| {
             let store = self.store.as_ref();
             self.host
-                .cancel_reminder(store, &self.key, self.options, self.epoch, id)
-        })
-        .inspect_err(|e| {
+                .cancel_reminder_effect(store, &self.key, self.options, self.epoch, id, effect)
+        };
+        let cancelled = if EffectScope::is_running(EffectScope::of(self)) {
+            cancel(None)
+        } else {
+            self.main_copy_effect(|effect| encode_grain_bytes(&cancel(effect)?))
+                .and_then(|record| decode_grain_bytes(effect_outcome(&record)?))
+        };
+        if !live && cancelled == Ok(true) {
+            self.host
+                .forget_cancelled_reminder(&self.key, self.epoch, id);
+        }
+        cancelled.inspect_err(|e| {
             if live {
                 self.note_local_error(e);
             }
@@ -1810,6 +1838,10 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
     /// and no further messages are queued.
     pub fn deactivate_on_idle(&self) {
         self.deactivate_requested.store(true, Ordering::Release);
+    }
+
+    fn refuse_in_effect(&self) -> Result<(), GrainError> {
+        EffectScope::refuse_nested(self.options, EffectScope::of(self))
     }
 
     fn refuse_branch_reminder_write(&self) -> Result<(), GrainError> {
@@ -2905,12 +2937,14 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
         let ctx = &self.ctx;
         let (value, reply_bytes) = match turn_mode {
             LocalTurnMode::MinorityBranch(branch_id) => {
+                *lock(&ctx.reminder_ids) = ReminderIds::default();
                 let (value, reply_bytes) = handle().inspect_err(|_| ctx.undo_failed_turn())?;
                 self.commit_branch_turn(branch_id, turn, &reply_bytes)?;
                 (value, reply_bytes)
             }
             LocalTurnMode::Primary => {
-                self.start_live_turn(turn)?;
+                let journaled_seq = self.start_live_turn(turn)?;
+                *lock(&ctx.reminder_ids) = ReminderIds::for_turn(turn.request_id, journaled_seq);
                 // The handler may have ignored the fence one of its writes hit.
                 let fenced = || lock(&ctx.fenced).clone().map_or(Ok(()), Err);
                 let (value, reply_bytes) = handle()
@@ -2930,13 +2964,14 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
         Ok((value, reply_bytes))
     }
 
-    /// Start `turn` on the main copy, journaling its start. After a write with an unknown
-    /// outcome the activation stops, and the next one resumes the turn if it was stored.
-    fn start_live_turn(&self, turn: &TurnRecord) -> Result<(), GrainError> {
+    /// Start `turn` on the main copy, journaling its start, and return the sequence it is
+    /// journaled at. After a write with an unknown outcome the activation stops, and the next
+    /// one resumes the turn if it was stored.
+    fn start_live_turn(&self, turn: &TurnRecord) -> Result<Option<u64>, GrainError> {
         let ctx = &self.ctx;
         let turn_seq = self.begin_live_turn(turn.journaled)?;
         if !turn.journaled {
-            return Ok(());
+            return Ok(None);
         }
         let started = ctx
             .store
@@ -2960,7 +2995,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 );
             }
         }
-        self.local(started)
+        self.local(started.map(|()| Some(turn_seq)))
     }
 
     fn commit_branch_turn(
@@ -3239,6 +3274,7 @@ fn hydrate_and_replay_isolated_sync<G: SyncGrainSpec>(
         dedup_ring: Arc::new(Mutex::new(rehydrated.dedup_ring)),
         turn_mode: Mutex::new(LocalTurnMode::Primary),
         branch_effects: Mutex::new(Vec::new()),
+        reminder_ids: Mutex::default(),
         snapshot_on_commit: AtomicBool::new(false),
         snapshot_retry: AtomicBool::new(false),
         deactivate_requested: AtomicBool::new(false),
@@ -3507,6 +3543,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
             dedup_ring: Arc::new(Mutex::new(rehydrated.dedup_ring)),
             turn_mode: Mutex::new(LocalTurnMode::Primary),
             branch_effects: Mutex::new(Vec::new()),
+            reminder_ids: Mutex::default(),
             snapshot_on_commit: AtomicBool::new(false),
             snapshot_retry: AtomicBool::new(false),
             deactivate_requested: AtomicBool::new(false),
@@ -3524,6 +3561,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
                 break;
             };
             ctx.reset_turn_undo();
+            *lock(&ctx.reminder_ids) = ReminderIds::for_turn(turn.request_id, Some(turn.turn_seq));
             let handled = (|| match turn.kind {
                 JournalTurnKind::Call => {
                     let req: G::Call = decode_grain_bytes(&turn.payload)?;
@@ -3543,6 +3581,11 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
                     Ok(Vec::new())
                 }
             })();
+            // As for a live turn, whose handler may have ignored the fence. The turn is left
+            // open for the next activation to resume.
+            if let Some(err) = lock(&ctx.fenced).clone() {
+                return Err(err);
+            }
             let was_uncommitted = turn.committed_reply.is_none();
             let reply_bytes = match handled {
                 Ok(bytes) => bytes,
@@ -5709,7 +5752,7 @@ pub struct GrainHost {
     quorum: Arc<QuorumLease>,
     semaphore: Arc<ActivationSemaphore>,
     arbiter: ArbiterShard,
-    reminders: Mutex<ReminderScheduler>,
+    pub(crate) reminders: Mutex<ReminderScheduler>,
     reminder_io_stripes: Box<[CachePadded<Mutex<()>>]>,
     /// Unified 64-shard slot table owning resident handles, activation/purge reservations,
     /// minority branch state, passivation stubs, migration buffers, and O(1) active counts.
@@ -6331,11 +6374,6 @@ impl GrainHost {
         ))
     }
 
-    #[cfg(feature = "beam-core")]
-    pub(crate) fn mint_reminder_id_pub(&self, key: &GrainKey) -> ReminderId {
-        self.mint_reminder_id(key)
-    }
-
     /// Shared local [`GrainDirectory`].
     #[must_use]
     pub fn directory(&self) -> &Arc<GrainDirectory> {
@@ -6906,26 +6944,23 @@ impl GrainHost {
         policy: PartitionPolicy,
         schema: u32,
     ) -> Result<LocalTurnMode, GrainError> {
-        if self
-            .minority_generation(key, policy, current_epoch_ms())?
-            .is_none()
-        {
-            return Ok(LocalTurnMode::Primary);
-        }
-        let key_for_io = key.clone();
-        let fence = self
-            .storage_exec
-            .run_async(store, move |s| Ok(s.current_epoch(&key_for_io)?))
-            .await
-            .unwrap_or(0);
-        // The partition may have healed or split again during the read.
-        let now_ms = current_epoch_ms();
-        Ok(match self.minority_generation(key, policy, now_ms)? {
-            None => LocalTurnMode::Primary,
-            Some(partition_gen) => {
-                self.local_branch_mode(key, partition_gen, fence, schema, now_ms)
+        let mut generation = self.minority_generation(key, policy, current_epoch_ms())?;
+        while let Some(partition_gen) = generation {
+            let key_for_io = key.clone();
+            let fence = self
+                .storage_exec
+                .run_async(store, move |s| Ok(s.current_epoch(&key_for_io)?))
+                .await
+                .unwrap_or(0);
+            // The partition may have healed or split again during the read. A purge between
+            // two partitions moves the fence, so a new partition needs a new read.
+            let now_ms = current_epoch_ms();
+            generation = self.minority_generation(key, policy, now_ms)?;
+            if generation == Some(partition_gen) {
+                return Ok(self.local_branch_mode(key, partition_gen, fence, schema, now_ms));
             }
-        })
+        }
+        Ok(LocalTurnMode::Primary)
     }
 
     /// The generation of the partition that leaves this node in the minority for a turn of
@@ -7383,8 +7418,9 @@ impl GrainHost {
         }
     }
 
-    /// Make sure the store's fence is at `epoch` before a reminder write. Only a grain without
-    /// durability starts without it, and one that was superseded is refused here.
+    /// Make sure the store's fence is at the `epoch` of a grain without durability. Only a
+    /// stateless worker, or a grain that moved here, starts without it. A grain that was
+    /// superseded is refused here.
     fn claim_reminder_fence(
         store: &dyn GrainStorageAdapter,
         key: &GrainKey,
@@ -7448,7 +7484,8 @@ impl GrainHost {
         lock(&self.reminders).commit_ack(prepared, written)
     }
 
-    /// Cancel a reminder for the activation of `key` at `epoch`.
+    /// Cancel a reminder for the activation of `key` at `epoch`, and journal the result with
+    /// the deletion when there is a `receipt` for it.
     pub(crate) fn cancel_reminder(
         &self,
         store: &dyn GrainStorageAdapter,
@@ -7456,12 +7493,93 @@ impl GrainHost {
         options: GrainOptions,
         epoch: GrainEpoch,
         id: ReminderId,
+        receipt: Option<&CancelReceipt<'_>>,
     ) -> Result<bool, GrainError> {
         let _ordered = self.reminder_io_stripe(key);
         let epoch = Self::reminder_epoch(store, key, options, epoch)?;
         Self::claim_reminder_fence(store, key, options, epoch)?;
-        let stored = store.cancel_reminder(key, epoch.as_u64(), id)?;
-        Ok(lock(&self.reminders).commit_cancel(key, epoch, id) || stored)
+        let tracked = lock(&self.reminders).tracks(key, epoch, id);
+        let stored = match receipt {
+            Some(receipt) => {
+                let receipt = |stored| receipt(tracked || stored);
+                store.cancel_reminder(key, epoch.as_u64(), id, Some(&receipt))?
+            }
+            None => store.cancel_reminder(key, epoch.as_u64(), id, None)?,
+        };
+        lock(&self.reminders).commit_cancel(key, epoch, id);
+        Ok(tracked || stored)
+    }
+
+    /// Disarm a reminder whose journaled cancellation a resumed turn replays: the
+    /// activation that stored it may have stopped before it heard.
+    pub(crate) fn forget_cancelled_reminder(
+        &self,
+        key: &GrainKey,
+        epoch: GrainEpoch,
+        id: ReminderId,
+    ) {
+        lock(&self.reminders).forget_cancelled(key, epoch, id);
+    }
+
+    /// [`Self::cancel_reminder`] as the operation of a Rust grain's `live` effect.
+    fn cancel_reminder_effect(
+        &self,
+        store: &dyn GrainStorageAdapter,
+        key: &GrainKey,
+        options: GrainOptions,
+        epoch: GrainEpoch,
+        id: ReminderId,
+        live: Option<&mut OwnedLiveEffectGuard>,
+    ) -> Result<bool, GrainError> {
+        let cancel = |receipt: Option<&CancelReceipt<'_>>| {
+            self.cancel_reminder(store, key, options, epoch, id, receipt)
+        };
+        let Some(live) = live else {
+            return cancel(None);
+        };
+        let [absent, removed] = [encode_grain_bytes(&false)?, encode_grain_bytes(&true)?];
+        live.cancel_reminder([&absent, &removed], cancel)
+    }
+
+    /// The epoch a grain that moves here runs at: the `offered` one, unless it has no
+    /// durability and `store`, which the other node need not share, is already there. The
+    /// grain then takes the next fence. Nothing else is written before the grain runs, so if
+    /// the move fails the other node still holds its own.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn moved_epoch(
+        store: &dyn GrainStorageAdapter,
+        key: &GrainKey,
+        options: GrainOptions,
+        offered: GrainEpoch,
+    ) -> Result<GrainEpoch, GrainError> {
+        if options.durability != DurabilityMode::None
+            || store.current_epoch(key)? < offered.as_u64()
+        {
+            return Ok(offered);
+        }
+        let fenced = store.fence_bump_and_load(key, offered.as_u64())?;
+        Ok(GrainEpoch(fenced.epoch))
+    }
+
+    /// Fence a grain without durability once it runs here, so that the activation replacing
+    /// it gets a higher epoch. After a failure, its first reminder write tries again.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    async fn fence_moved(
+        &self,
+        store: &Arc<dyn GrainStorageAdapter>,
+        key: GrainKey,
+        options: GrainOptions,
+        epoch: GrainEpoch,
+    ) {
+        let claim = move |s: Arc<dyn GrainStorageAdapter>| {
+            Ok(Self::claim_reminder_fence(
+                s.as_ref(),
+                &key,
+                options,
+                epoch,
+            )?)
+        };
+        let _ = self.storage_exec.run_async(store, claim).await;
     }
 
     fn record_passivation(&self, key: &GrainKey, epoch: GrainEpoch) {
@@ -10965,9 +11083,18 @@ impl GrainHost {
             }
         };
 
-        let Some((reassembled, ordered_envelopes)) = completed else {
+        let Some((mut reassembled, ordered_envelopes)) = completed else {
             return Ok(None);
         };
+        let (options, store) = self
+            .lookup_type_and_store(&reassembled.key.grain_type)
+            .ok_or(GrainError::GrainNotFound)?;
+        reassembled.new_epoch = Self::moved_epoch(
+            store.as_ref(),
+            &reassembled.key,
+            options,
+            reassembled.new_epoch,
+        )?;
 
         #[cfg(feature = "beam-core")]
         if self.beam.get_type(&reassembled.key.grain_type).is_some() {
@@ -11090,7 +11217,7 @@ impl GrainHost {
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&reassembled.key);
             let local_res = self.directory.insert_or_adopt(
-                reassembled.key,
+                reassembled.key.clone(),
                 GrainResidence {
                     pid,
                     node_slot: m.node_slot,
@@ -11100,7 +11227,12 @@ impl GrainHost {
                 },
             );
             let res = ClusterGrainResidence::from_local_residence(m.node.clone(), local_res);
-            return Ok(Some(Box::pin(std::future::ready(Ok(res)))));
+            let host = Arc::clone(self);
+            return Ok(Some(Box::pin(async move {
+                host.fence_moved(&store, reassembled.key, options, new_ep)
+                    .await;
+                Ok(res)
+            })));
         }
 
         let factory = self
@@ -11241,10 +11373,13 @@ impl GrainHost {
                     "handoff destination stopped before it activated".into(),
                 ))
             });
-            if outcome.is_err() {
+            if let Err(err) = outcome {
                 host.remove_async_resident(&reassembled.key, new_ep, activation);
+                return Err(err);
             }
-            outcome.map(|()| res)
+            host.fence_moved(&store, reassembled.key, options, new_ep)
+                .await;
+            Ok(res)
         })))
     }
 
@@ -13310,8 +13445,9 @@ mod purge_tests {
             key: &GrainKey,
             epoch: u64,
             reminder_id: ReminderId,
+            receipt: Option<&super::CancelReceipt<'_>>,
         ) -> Result<bool, StorageError> {
-            self.inner.cancel_reminder(key, epoch, reminder_id)
+            self.inner.cancel_reminder(key, epoch, reminder_id, receipt)
         }
 
         fn list_shard_reminders(
@@ -14367,6 +14503,7 @@ mod effect_record_tests {
             GrainError::ReminderNotFound(ReminderId(u128::MAX)),
             GrainError::HandoffFailed("timed out".into()),
             GrainError::CallTimedOut,
+            GrainError::NestedInEffect,
             GrainError::InvalidKey("k".into()),
             GrainError::ReconcileRefused(ReconcileRefusal::OwnTurn),
             GrainError::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal),

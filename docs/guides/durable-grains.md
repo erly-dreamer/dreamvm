@@ -283,6 +283,10 @@ one waits on an outbound call:
   apart. To run work concurrently, do it inside one `effect_async`, whose inner
   effects and calls are part of it. Put a timeout inside the effect as well:
   dropping the effect while its result is being written stops the activation.
+  In `Journal` mode, `ctx.persist`, `ctx.schedule_reminder`, and
+  `ctx.cancel_reminder` fail inside an effect with `GrainError::NestedInEffect`,
+  because replay skips the effect and would lose them. Call them from the
+  handler, before or after the effect.
 - `ctx.persist().await`: writes an immediate fenced snapshot (`DurabilityMode::Snapshot`),
   or compacts the journal into a fresh snapshot when the current turn commits
   (`DurabilityMode::Journal`). The journaled turn is durable once it commits, so
@@ -306,7 +310,12 @@ one waits on an outbound call:
   changes. Await both methods to the end: a write that has started happens even
   if a timeout or `select!` drops it. The turn then fails, and a
   `DurabilityMode::Journal` activation stops so that the next one resumes the
-  turn.
+  turn. A turn that runs again, resumed after a crash or retried with the same
+  `RequestId`, replaces the reminders it scheduled before instead of adding
+  more. A serial journaled turn that resumes gets the result its first
+  `cancel_reminder` got. In the other modes, and with `ReentrancyPolicy::CallChain`
+  or `Full`, a retry runs from the start and gets `false` for a reminder its
+  first run cancelled.
 - `ctx.deactivate_on_idle()`: requests clean passivation once the current turn
   ends, whether it commits or fails, and no further messages are queued.
 - `upcast(from_schema, raw_bytes)` and `upcast_entry(from_schema, entry_bytes)`:
@@ -514,7 +523,9 @@ handle_cast(passivate_now, Count) ->
   idempotency key for external side effects in case a crash occurs before the
   journal commits). Calls, casts, and other effects made inside `Fun` belong to
   that one effect: they are not journaled on their own, and replay skips them
-  with `Fun`. Recovery replays committed turns without running `Fun`,
+  with `Fun`. With `durability => journal`, `persist`, `schedule_reminder/3`, and
+  `cancel_reminder/1` return `{error, nested_in_effect}` inside `Fun`; call them
+  from the callback instead. Recovery replays committed turns without running `Fun`,
   outbound `call/2,3`, `cast/2`, `persist`, or reminder changes again: each
   returns the result the turn recorded, errors included, so a replayed
   `cast/2` or `schedule_reminder/3` returns the outcome it had when it first
@@ -530,7 +541,8 @@ handle_cast(passivate_now, Count) ->
 - `schedule_reminder(Name, Schedule, Payload)` and `cancel_reminder(ReminderId)`:
   manage durable timers from inside a grain turn. A turn running on a branch
   (while its node is cut off) gets `{error, minority_partition}` instead, and a
-  reminder due there waits until the node is back in the majority.
+  reminder due there waits until the node is back in the majority. As in Rust,
+  a turn that runs again replaces the reminders it scheduled before.
 - `passivate()`: request cooperative passivation once the current turn ends,
   whether it commits or fails.
   If the optional `passivate/1` callback returns `{error, Reason}` or raises,
@@ -547,8 +559,8 @@ handle_cast(passivate_now, Count) ->
   no snapshot, so `activate/2` is not called. A grain being rewritten starts
   only once its rewrite is done, so `upcast/2` and `upcast_entry/2` must not call
   grains of the type being rewritten. A stored schema newer than the code fails
-  with `{error, {newer_schema, Stored, Code}}`, and registering the type again
-  during a rewrite fails the rewrite. On `{error, Reason}`, keys
+  with `{error, {newer_schema, Stored, Code}}`. Registering the type again
+  during a rewrite fails the rewrite before it converts another grain. On `{error, Reason}`, keys
   rewritten before the error
   stay rewritten and a rerun skips them, so retry once the cause is fixed.
 - `info()` and `info(GrainType)`: inspect active counts, activation rates,
@@ -645,8 +657,9 @@ async fn call_beam_from_grain<G: GrainSpec>(ctx: &GrainCtx<G>) -> Result<i64, Gr
   rewrite replaces a key's snapshot and its whole retained journal with it, so
   a failure must leave the old records in place.
   `fence_bump_and_load_if_rewrite_needed` must not fence a grain that needs no
-  rewrite, and `ack_or_advance_reminder` must change nothing unless the stored
-  deadline is the one being acknowledged; the
+  rewrite, `ack_or_advance_reminder` must change nothing unless the stored
+  deadline is the one being acknowledged, and `cancel_reminder` must delete the
+  reminder and append the receipt it is given in one transaction; the
   [adapter contract](../reference/rust-sdk/grains.md#storage-adapter-contract-grainstorageadapter)
   gives each method's rules. `store_id` names the stored
   records: create a random 128-bit ID (a UUID, for example) once, when the

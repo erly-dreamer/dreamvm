@@ -5885,8 +5885,9 @@ mod info_reading_store {
             key: &GrainKey,
             epoch: u64,
             reminder_id: ReminderId,
+            receipt: Option<&dreamvm_core_actor::grain::CancelReceipt<'_>>,
         ) -> Result<bool, StorageError> {
-            self.inner.cancel_reminder(key, epoch, reminder_id)
+            self.inner.cancel_reminder(key, epoch, reminder_id, receipt)
         }
         fn list_shard_reminders(
             &self,
@@ -6433,6 +6434,7 @@ const COMMIT_PROBE_ERL: &str = r#"
 -export([compacting/0, journal/0, call_chain/0, snapshot/0, none/0, available/0, cents/0]).
 -export([add/0, get/0, persist/0, noreply/0, unencodable/0, bad_options/0, rewrite/0]).
 -export([total/1, add_forever/0, persist_once/0, draw_inside/0, reregister/0, cents3/0]).
+-export([hold_inside/0, nest/0, cancel_once/0, schedule_once/0, between_pages/0]).
 
 activate(_Id, fresh) -> {ok, 0};
 activate(_Id, {snapshot, S}) -> {ok, S}.
@@ -6446,6 +6448,29 @@ handle_call({persist, New}, _From, _S) ->
 handle_call(draw_inside, _From, _S) ->
     Drawn = dreamvm_grain:effect(ask, fun() -> dreamvm_grain:call({commit_probe, <<"k">>}, draw) end),
     {reply, Drawn};
+%% As draw_inside, but this turn's effect never finishes.
+handle_call(hold_inside, _From, _S) ->
+    dreamvm_grain:effect(hold, fun() ->
+        _ = dreamvm_grain:call({commit_probe, <<"k">>}, draw),
+        receive never -> ok end
+    end);
+handle_call(nest, _From, S) ->
+    Nested = dreamvm_grain:effect(nest, fun() ->
+        [
+            dreamvm_grain:persist(S + 1),
+            dreamvm_grain:schedule_reminder(<<"no">>, {one_shot, 1 bsl 60}, tick),
+            dreamvm_grain:cancel_reminder(1)
+        ]
+    end),
+    {reply, Nested};
+handle_call(cancel, _From, S) ->
+    case dreamvm_grain:cancel_reminder(1) of
+        {ok, true} -> {reply, S + 1, S + 1};
+        {ok, false} -> {reply, S, S}
+    end;
+handle_call(schedule, _From, S) ->
+    {ok, _} = dreamvm_grain:schedule_reminder(<<"later">>, {one_shot, 1 bsl 60}, tick),
+    {reply, S + 1, S + 1};
 handle_call(draw, _From, _S) ->
     Drawn = dreamvm_grain:effect(draw, fun() -> erlang:unique_integer([positive]) + 1000 end),
     {reply, Drawn, Drawn};
@@ -6492,9 +6517,29 @@ add_forever() -> dreamvm_grain:call({commit_probe, <<"k">>}, {add, 5}, infinity)
 persist() -> ask({persist, 50}).
 persist_once() -> {ok, 50} = once({persist, 50}), ok.
 draw_inside() -> ask(draw_inside).
+hold_inside() -> spawn(fun() -> ask(hold_inside) end), ok.
+nest() ->
+    [{error, nested_in_effect}, {error, nested_in_effect}, {error, nested_in_effect}] = ask(nest),
+    ok.
+cancel_once() -> once(cancel).
+schedule_once() -> once(schedule).
 unencodable() -> ask(unencodable).
 rewrite() -> dreamvm_grain:rewrite(commit_probe).
 total(Id) -> dreamvm_grain:call({commit_probe, Id}, get, 10000).
+
+%% Registers the next schema between the first page of a rewrite to schema 2 and its second.
+between_pages() ->
+    Page = fun(Cursor) -> '__dreamvm_host':'__bif_rewrite_page__'(commit_probe, Cursor) end,
+    {batch, commit_probe, 2, Items, Next} = Page(0),
+    64 = length(Items),
+    ok = cents3(),
+    {error, {handoff_failed, <<"the grain type was registered again", _/binary>>}} = Page(Next),
+    [
+        skipped = '__dreamvm_host':'__bif_rewrite_commit_item__'(Held, discard, [])
+     || {Held, _, _} <- Items
+    ],
+    {ok, 65} = rewrite(),
+    ok.
 
 reregister() ->
     {error, _} = rewrite(),
@@ -6896,6 +6941,148 @@ fn beam_rewrite_stops_when_its_type_is_registered_again() {
     assert_eq!(stored.expect("snapshot").schema, 3);
 }
 
+/// A rewrite whose type is registered again between two of its pages stops, and the next
+/// one converts every page.
+#[test]
+fn beam_rewrite_stops_when_its_type_is_registered_again_between_pages() {
+    use dreamvm_core_actor::grain::GrainStorageAdapter;
+
+    let probe_grain = CommitProbe::compile("cents");
+    let (mut vm, host) = probe_grain.start();
+    // Its pages are returned at once, so the probe can fetch them itself.
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.set_default_store(store.clone());
+    for id in 0..65 {
+        let key = GrainKey::from_static("commit_probe", format!("k{id}"));
+        let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+        let snapshot = SnapshotRecord {
+            epoch,
+            last_turn_seq: 1,
+            schema: 1,
+            payload_kind: SnapshotPayloadKind::PortableEtf,
+            bytes: etf(&7_i64),
+            dedup_entries: Vec::new(),
+        };
+        store
+            .put_snapshot(&key, epoch, &snapshot, 1)
+            .expect("snapshot");
+    }
+    assert_eval_ok(&mut vm, "commit_probe", "cents");
+    assert_eval_ok(&mut vm, "commit_probe", "between_pages");
+}
+
+/// `effect/2` of a journaled grain can neither persist nor change reminders, as in Rust.
+#[test]
+fn beam_journaled_effect_refuses_persist_and_reminders() {
+    for options in ["journal", "call_chain"] {
+        let probe_grain = CommitProbe::compile(options);
+        let (mut vm, _host) = probe_grain.start();
+        assert_eval_ok(&mut vm, "commit_probe", "nest");
+        assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 0);
+        assert_eq!(probe_grain.reminders(), 0);
+    }
+}
+
+/// A journaled turn interrupted right after its cancellation was stored resumes with the
+/// result its first run got, or would have got.
+#[test]
+fn beam_journaled_cancel_resumes_with_its_result() {
+    use dreamvm_core_actor::grain::{FaultOp, StorageError};
+
+    for crash in [true, false] {
+        let probe_grain = CommitProbe::compile("journal");
+        probe_grain.seed_reminder();
+        let (mut vm, host) = probe_grain.start();
+        if crash {
+            grain_support::crash_after(&probe_grain.store, FaultOp::AckReminder);
+        } else {
+            probe_grain.store.hook(|call| {
+                match call.is(grain_support::At::After, FaultOp::AckReminder) {
+                    true => Err(StorageError::Io("the answer was lost".into())),
+                    false => Ok(()),
+                }
+            });
+        }
+        assert_error(probe(&mut vm, "cancel_once"));
+        assert_eq!(probe_grain.reminders(), 0);
+        probe_grain.store.unhook();
+        let resumed = eval_int(&mut vm, "commit_probe", "cancel_once");
+        assert_eq!(resumed, 1, "crash: {crash}");
+        assert_eq!(host.tick_due_reminders(10), 0, "its timer is gone");
+    }
+}
+
+/// A turn that failed to commit is retried from the start and replaces its reminder.
+#[test]
+fn beam_retried_turn_schedules_the_same_reminder() {
+    use dreamvm_core_actor::grain::{FaultOp, JournalRecord};
+
+    for options in ["journal", "call_chain"] {
+        let probe_grain = CommitProbe::compile(options);
+        let (mut vm, _host) = probe_grain.start();
+        probe_grain.store.hook(|call| {
+            let commits = matches!(call.records.last(), Some(JournalRecord::TurnCommit { .. }));
+            match call.is(grain_support::At::Before, FaultOp::AppendJournal) && commits {
+                true => Err(grain_support::crashed()),
+                false => Ok(()),
+            }
+        });
+        assert_error(probe(&mut vm, "schedule_once"));
+        let stored = grain_support::stored_reminders(probe_grain.store.as_ref());
+        assert_eq!(stored.len(), 1);
+        probe_grain.store.unhook();
+        assert_eq!(eval_int(&mut vm, "commit_probe", "schedule_once"), 1);
+        let retried = grain_support::stored_reminders(probe_grain.store.as_ref());
+        assert_eq!(retried, stored, "{options}");
+    }
+}
+
+/// A turn nested in another turn's `effect/2` is recovered with its own effect when the node
+/// stops while the outer effect still waits.
+#[test]
+fn beam_turn_nested_in_an_unfinished_effect_is_recovered() {
+    use dreamvm_core_actor::grain::{FaultOp, GrainStorageAdapter, JournalRecord};
+
+    let probe_grain = CommitProbe::compile("call_chain");
+    {
+        let (mut vm, _host) = probe_grain.start();
+        let (committed_tx, committed) = std::sync::mpsc::channel();
+        probe_grain.store.hook(move |call| {
+            if call.is(grain_support::At::After, FaultOp::AppendJournal)
+                && matches!(call.records.last(), Some(JournalRecord::TurnCommit { .. }))
+            {
+                let _ = committed_tx.send(());
+            }
+            Ok(())
+        });
+        assert_eval_ok(&mut vm, "commit_probe", "hold_inside");
+        committed
+            .recv_timeout(HANG)
+            .expect("the inner turn commits");
+        // The node stops here: nothing it does on its way down is stored.
+        probe_grain.store.hook(|_| Err(grain_support::crashed()));
+    }
+    let journal = probe_grain
+        .store
+        .inner
+        .fence_bump_and_load(&CommitProbe::key(), 1)
+        .expect("load")
+        .journal;
+    let [
+        JournalRecord::TurnStart { .. },
+        JournalRecord::EffectCompletion { result_bytes, .. },
+        JournalRecord::TurnCommit { reply_bytes, .. },
+    ] = journal.as_slice()
+    else {
+        panic!("only the inner turn is stored: {journal:?}");
+    };
+    assert_eq!(result_bytes, reply_bytes, "it replied with its effect");
+    let (mut vm, _host) = probe_grain.start();
+    let recovered = eval_int(&mut vm, "commit_probe", "get");
+    assert!(recovered > 1000, "{recovered}");
+    assert_eq!(&etf(&recovered), result_bytes);
+}
+
 /// A turn nested in another turn's `effect/2` journals its own effects, so replay returns
 /// the value it drew instead of drawing again.
 #[test]
@@ -6988,6 +7175,53 @@ fn beam_panicking_store_answers_the_reminder() {
         probe_grain.reminders() == 0
     });
     assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 100, "ran once");
+}
+
+/// A store that panics while it acknowledges a reminder stops the activation, both after the
+/// reminder's turn and when an earlier activation already ran it. The acknowledgement is
+/// written again, and the turn is not.
+#[test]
+fn beam_panicking_acknowledgement_stops_the_activation() {
+    use dreamvm_core_actor::grain::{FaultOp, GrainStorageAdapter};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for already_ran in [false, true] {
+        let probe_grain = CommitProbe::compile("journal");
+        probe_grain.seed_reminder();
+        if already_ran {
+            let (_vm, host) = probe_grain.start();
+            let acking = probe_grain.watch_acks(grain_support::At::Before, true);
+            assert_eq!(host.tick_due_reminders(10), 1);
+            acking.recv_timeout(HANG).expect("the turn committed");
+        }
+        let (mut vm, host) = probe_grain.start();
+        let panicked = Arc::new(AtomicBool::new(false));
+        probe_grain.store.hook({
+            let panicked = Arc::clone(&panicked);
+            move |call| {
+                let acks = call.is(grain_support::At::Before, FaultOp::AckReminder);
+                assert!(
+                    !acks || panicked.swap(true, Ordering::SeqCst),
+                    "the store fails"
+                );
+                Ok(())
+            }
+        });
+        assert_eq!(host.tick_due_reminders(10), 1);
+        wait_until("the acknowledgement fails", || {
+            panicked.load(Ordering::SeqCst)
+        });
+        let mut now = 10;
+        wait_until("the reminder is acknowledged", || {
+            now += 1_000;
+            host.tick_due_reminders(now);
+            probe_grain.reminders() == 0
+        });
+        let fence = || probe_grain.store.current_epoch(&CommitProbe::key());
+        let panicked_at = fence().expect("fence");
+        assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 100, "ran once");
+        assert!(fence().expect("fence") > panicked_at, "a new activation");
+    }
 }
 
 /// Replaying a turn that asked for a snapshot with `persist/1` writes it after the last

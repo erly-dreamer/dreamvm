@@ -15,7 +15,7 @@ use erly_symbols::Atom;
 
 use super::dedup::{DedupEntry, DedupKey};
 use super::storage::{
-    BranchMeta, BranchRecord, GrainRecordState, GrainStorageAdapter, JournalRecord,
+    BranchMeta, BranchRecord, CancelReceipt, GrainRecordState, GrainStorageAdapter, JournalRecord,
     JournalTurnKind, ListKeysPage, LoadedGrainRecord, ReminderRecord, ReminderSchedule,
     RewriteLoadOutcome, SnapshotPayloadKind, SnapshotRecord, StoreId, list_keys_by_type_kway,
 };
@@ -26,10 +26,11 @@ pub const FS_WAL_SHARDS: usize = 64;
 const WAL_MAGIC: [u8; 4] = *b"GWAL";
 /// Layout version of a frame's payload, written after the magic. It changes whenever the
 /// payload encoding does, so a log written in another layout is refused, not misread.
-const WAL_FORMAT_VERSION: u32 = 4;
+const WAL_FORMAT_VERSION: u32 = 5;
 /// Oldest layout recovery reads. Version 4 added [`WalTag::FenceAndSnapshot`] and stopped
-/// snapshots from pruning past their own turn. The encoding is otherwise the same, so a log
-/// may hold frames of both versions until compaction rewrites it.
+/// snapshots from pruning past their own turn. Version 5 added [`WalTag::CancelAndJournal`].
+/// The encoding is otherwise the same, so a log may hold frames of all three versions until
+/// compaction rewrites it.
 const MIN_READ_WAL_FORMAT_VERSION: u32 = 3;
 const WAL_HEADER_LEN: usize = 16; // 4B magic + 4B format version + 4B payload len + 4B crc32
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
@@ -48,6 +49,7 @@ enum WalTag {
     BranchMerge = 10,
     JournalReplace = 11,
     FenceAndSnapshot = 12,
+    CancelAndJournal = 13,
 }
 
 impl WalTag {
@@ -63,6 +65,7 @@ impl WalTag {
             10 => Ok(Self::BranchMerge),
             11 => Ok(Self::JournalReplace),
             12 => Ok(Self::FenceAndSnapshot),
+            13 => Ok(Self::CancelAndJournal),
             other => Err(StorageError::CorruptData(format!(
                 "unknown WAL record tag {other}"
             ))),
@@ -476,6 +479,43 @@ impl FsWalGrainStore {
         Ok((payload_offset, new_len))
     }
 
+    /// Append `records` to the journal of `key` under the `epoch` fence and, in the same
+    /// frame, delete the `cancelled` reminder. Without records nothing is written.
+    fn append_journal_frame(
+        &self,
+        shard: &mut FsShardState,
+        key: &GrainKey,
+        epoch: u64,
+        cancelled: Option<ReminderId>,
+        records: &[JournalRecord],
+    ) -> Result<(), StorageError> {
+        let rec = FsRecordMeta::fenced(&mut shard.records, key, epoch)?;
+        rec.check_journal_append(records)?;
+        let Some(last) = records.last() else {
+            return Ok(());
+        };
+        let had_journal = !rec.journal_frames.is_empty();
+        let (payload, inner_offset, inner_len) =
+            encode_wal_journal_append(key, epoch, cancelled, records);
+        let (frame_payload_offset, _) = self.append_wal_frame(shard, &payload)?;
+        if had_journal {
+            let key_len = key.grain_type.as_str().len() + key.grain_id.len();
+            shard.superseded_bytes += journal_frame_header_len(key_len);
+        }
+        let rec = shard.records.get_mut(key).expect("fenced record");
+        if let Some(reminder_id) = cancelled {
+            rec.reminders.remove(&reminder_id);
+        }
+        rec.journal_frames.push(JournalFrameIndex {
+            payload_offset: frame_payload_offset + inner_offset as u64,
+            payload_len: inner_len as u32,
+            last_seq: last.turn_seq(),
+            approx_record_bytes: records.iter().map(journal_record_len).sum(),
+        });
+        rec.journal_last_pos = Some((last.turn_seq(), last.step_order()));
+        Ok(())
+    }
+
     /// Append a frame holding `snapshot` at `span`, publish it with its journal prune under
     /// the `epoch` fence, and compact the shard when that pays off.
     #[allow(clippy::too_many_arguments)]
@@ -626,7 +666,7 @@ impl FsWalGrainStore {
                     }
                     let (entries, rest) = journal_slice.split_at(count);
                     let (payload, inner_offset, inner_len) =
-                        encode_wal_journal_append(key, meta.max_epoch, entries);
+                        encode_wal_journal_append(key, meta.max_epoch, None, entries);
                     let frame_payload_offset = write_frame(&mut file, &mut write_offset, &payload)?;
                     let last = entries.last().expect("non-empty chunk");
                     new_last_pos = Some((last.turn_seq(), last.step_order()));
@@ -938,28 +978,7 @@ impl GrainStorageAdapter for FsWalGrainStore {
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let rec = FsRecordMeta::fenced(&mut shard.records, key, epoch)?;
-        rec.check_journal_append(records)?;
-        if records.is_empty() {
-            return Ok(());
-        }
-        let had_journal = !rec.journal_frames.is_empty();
-        let (payload, inner_offset, inner_len) = encode_wal_journal_append(key, epoch, records);
-        let (frame_payload_offset, _) = self.append_wal_frame(&mut shard, &payload)?;
-        if had_journal {
-            let key_len = key.grain_type.as_str().len() + key.grain_id.len();
-            shard.superseded_bytes += journal_frame_header_len(key_len);
-        }
-        let last = records.last().expect("non-empty journal append");
-        let rec = shard.records.get_mut(key).expect("fenced record");
-        rec.journal_frames.push(JournalFrameIndex {
-            payload_offset: frame_payload_offset + inner_offset as u64,
-            payload_len: inner_len as u32,
-            last_seq: last.turn_seq(),
-            approx_record_bytes: records.iter().map(journal_record_len).sum(),
-        });
-        rec.journal_last_pos = Some((last.turn_seq(), last.step_order()));
-        Ok(())
+        self.append_journal_frame(&mut shard, key, epoch, None, records)
     }
 
     fn put_reminder(
@@ -1014,6 +1033,7 @@ impl GrainStorageAdapter for FsWalGrainStore {
         key: &GrainKey,
         epoch: u64,
         reminder_id: ReminderId,
+        receipt: Option<&CancelReceipt<'_>>,
     ) -> Result<bool, StorageError> {
         let idx = key.shard_index(self.shards.len());
         let mut shard = self.shards[idx]
@@ -1021,7 +1041,13 @@ impl GrainStorageAdapter for FsWalGrainStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let rec = FsRecordMeta::fenced(&mut shard.records, key, epoch)?;
-        if !rec.reminders.contains_key(&reminder_id) {
+        let exists = rec.reminders.contains_key(&reminder_id);
+        if let Some(receipt) = receipt {
+            let cancelled = exists.then_some(reminder_id);
+            self.append_journal_frame(&mut shard, key, epoch, cancelled, &[receipt(exists)])?;
+            return Ok(exists);
+        }
+        if !exists {
             return Ok(false);
         }
         let payload = encode_wal_reminder_ack(key, epoch, reminder_id, None);
@@ -1374,9 +1400,14 @@ fn apply_wal_payload(
 ) -> Result<u64, StorageError> {
     let mut dec = Decoder::new(payload);
     let tag = WalTag::from_u8(dec.read_u8()?)?;
-    if version < 4 && tag == WalTag::FenceAndSnapshot {
+    let added_in = match tag {
+        WalTag::FenceAndSnapshot => 4,
+        WalTag::CancelAndJournal => 5,
+        _ => MIN_READ_WAL_FORMAT_VERSION,
+    };
+    if version < added_in {
         return Err(StorageError::CorruptData(format!(
-            "WAL format version {version} has no fence-and-snapshot record"
+            "WAL format version {version} has no {tag:?} record"
         )));
     }
     // Version 3 stores accepted a prune past the snapshot's own turn, so their logs may hold
@@ -1406,13 +1437,20 @@ fn apply_wal_payload(
             }
             rec.max_epoch = epoch;
         }
-        WalTag::JournalAppend => {
+        WalTag::JournalAppend | WalTag::CancelAndJournal => {
             let epoch = dec.read_u64()?;
+            let cancelled = match tag {
+                WalTag::CancelAndJournal => Some(ReminderId(dec.read_u128()?)),
+                _ => None,
+            };
             let j_start = dec.pos;
             let entries = dec.read_journal_records()?;
             let j_len = dec.pos - j_start;
             rec.check_epoch(epoch)?;
             rec.check_journal_append(&entries)?;
+            if let Some(reminder_id) = cancelled {
+                rec.reminders.remove(&reminder_id);
+            }
             if !entries.is_empty() {
                 if !rec.journal_frames.is_empty() {
                     superseded_bytes += journal_frame_header_len(key_len);
@@ -1966,12 +2004,19 @@ fn encode_wal_fence_bump(key: &GrainKey, epoch: u64) -> Vec<u8> {
 fn encode_wal_journal_append(
     key: &GrainKey,
     epoch: u64,
+    cancelled: Option<ReminderId>,
     records: &[JournalRecord],
 ) -> (Vec<u8>, usize, usize) {
     let mut enc = Encoder::new();
-    enc.push_u8(WalTag::JournalAppend as u8);
+    enc.push_u8(match cancelled {
+        Some(_) => WalTag::CancelAndJournal,
+        None => WalTag::JournalAppend,
+    } as u8);
     enc.push_key(key);
     enc.push_u64(epoch);
+    if let Some(reminder_id) = cancelled {
+        enc.push_u128(reminder_id.0);
+    }
     let start = enc.0.len();
     enc.push_u32(records.len() as u32);
     for rec in records {

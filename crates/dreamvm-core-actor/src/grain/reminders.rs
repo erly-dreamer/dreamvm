@@ -469,8 +469,16 @@ impl ReminderScheduler {
         epoch: GrainEpoch,
         reminder_id: ReminderId,
     ) -> Result<bool, GrainError> {
-        let existed_in_store = store.cancel_reminder(key, epoch.as_u64(), reminder_id)?;
+        let existed_in_store = store.cancel_reminder(key, epoch.as_u64(), reminder_id, None)?;
         Ok(self.commit_cancel(key, epoch, reminder_id) || existed_in_store)
+    }
+
+    /// Whether [`Self::commit_cancel`] would find the reminder.
+    #[must_use]
+    pub fn tracks(&self, key: &GrainKey, epoch: GrainEpoch, reminder_id: ReminderId) -> bool {
+        self.entries
+            .get(&reminder_id)
+            .is_some_and(|entry| &entry.key == key && entry.epoch <= epoch)
     }
 
     /// Remove the local state of a reminder already cancelled in storage under `epoch`.
@@ -481,16 +489,27 @@ impl ReminderScheduler {
         epoch: GrainEpoch,
         reminder_id: ReminderId,
     ) -> bool {
-        if let Some(entry) = self.entries.get(&reminder_id)
-            && &entry.key == key
-            && entry.epoch <= epoch
-        {
+        if !self.tracks(key, epoch, reminder_id) {
+            return false;
+        }
+        if let Some(entry) = self.entries.remove(&reminder_id) {
             self.deadlines
                 .remove(&(entry.record.schedule.next_due_epoch_ms(), reminder_id));
-            self.entries.remove(&reminder_id);
-            return true;
         }
-        false
+        true
+    }
+
+    /// Remove the local state of a reminder that an earlier activation cancelled in storage
+    /// without hearing that it had. The activation at `epoch` scheduled every stored
+    /// reminder again under its own epoch, so one still below that is not stored.
+    pub fn forget_cancelled(&mut self, key: &GrainKey, epoch: GrainEpoch, id: ReminderId) {
+        if self
+            .entries
+            .get(&id)
+            .is_some_and(|entry| entry.epoch < epoch)
+        {
+            self.commit_cancel(key, epoch, id);
+        }
     }
 
     /// Snapshot all locally tracked reminder records belonging to `key` (for live handoff transfer).

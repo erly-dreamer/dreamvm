@@ -242,6 +242,10 @@ impl StoreId {
     }
 }
 
+/// The journal record [`GrainStorageAdapter::cancel_reminder`] appends, given whether the
+/// reminder was stored.
+pub type CancelReceipt<'a> = dyn Fn(bool) -> JournalRecord + 'a;
+
 /// Epoch-fenced storage contract backing durable grains, reminders, and availability branches.
 pub trait GrainStorageAdapter: Send + Sync + 'static {
     /// The ID of the records this adapter reads and writes. Two adapters return the same ID
@@ -264,12 +268,13 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
 
     /// Inspect the latest persisted `max_epoch` for `key` (`0` if never stored), without
     /// advancing the fence. It seeds [`BranchRecord::origin_epoch`] for purge fencing, and
-    /// tells an activation without durability which epochs earlier ones wrote under.
+    /// tells stateless workers and moved grains which epochs others wrote under.
     fn current_epoch(&self, key: &GrainKey) -> Result<u64, StorageError>;
 
     /// Atomically raise `max_epoch` to `epoch` unless it is there already, creating the
-    /// record if `key` has none. A grain without durability activates without writing a
-    /// fence, so it claims its epoch before it changes a reminder.
+    /// record if `key` has none. Stateless workers, and grains without durability that
+    /// moved here from another node, start without writing a fence, so a grain without
+    /// durability claims its epoch before it changes a reminder.
     ///
     /// # Errors
     ///
@@ -391,11 +396,21 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
 
     /// Delete a reminder under `epoch` fencing, whichever occurrence is stored. Returns
     /// `false` if it is absent.
+    ///
+    /// With a `receipt`, append the journal record it returns for that result, as
+    /// [`Self::append_journal`] would, in the same atomic write. A crash then leaves either
+    /// both or neither, so a resumed turn never finds its own cancellation already done.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StaleEpoch` if `epoch` is fenced, and `NonMonotonicJournal`, writing nothing,
+    /// if the receipt does not follow the retained journal.
     fn cancel_reminder(
         &self,
         key: &GrainKey,
         epoch: u64,
         reminder_id: ReminderId,
+        receipt: Option<&CancelReceipt<'_>>,
     ) -> Result<bool, StorageError>;
 
     /// List all pending reminders mapped to shard `shard_idx` out of `shard_count`.

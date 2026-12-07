@@ -196,7 +196,9 @@ Available when `features = ["grains", "tokio"]` are active.
   operation. Effects and calls the operation makes on the same context are part
   of it: they are not recorded on their own and may run concurrently. Dropping
   the future while the operation runs cancels the effect; dropping it while its
-  result is being written stops the activation.
+  result is being written stops the activation. In `Journal` mode, `persist`,
+  `schedule_reminder`, and `cancel_reminder` return `GrainError::NestedInEffect`
+  inside `effect` and `effect_async`.
 - `now_ms(&self) -> Result<u64, GrainError>` (`async`): reads epoch milliseconds via
   `self.effect(...)` so crash replay observes the original timestamp.
 - `persist(&self) -> Result<(), GrainError>` (`async`): does nothing in
@@ -210,8 +212,11 @@ Available when `features = ["grains", "tokio"]` are active.
 - `cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError>` (`async`): cancels
   a scheduled reminder as one journaled effect. Dropping either future after its
   write has started fails the turn and, in `DurabilityMode::Journal`, stops the
-  activation; a resumed turn schedules the same `ReminderId` again, so it leaves
-  one reminder. Reminders belong to the main
+  activation. A turn that is resumed, or retried with the same `RequestId`,
+  schedules the same `ReminderId`s again, so it leaves one of each. A serial
+  journaled turn that is resumed gets the result its first cancellation got; any
+  other retried turn gets `false` for a reminder its first run cancelled.
+  Reminders belong to the main
   copy, so in a branch turn both return `GrainError::MinorityPartition`, and a
   reminder due on a cut-off node is delivered once it is back in the majority.
   Storage I/O of every method here runs off the Tokio worker that polls the grain
@@ -454,12 +459,13 @@ Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'sta
 - `claim_fence(&self, key: &GrainKey, epoch: u64) -> Result<(), StorageError>`:
   in one atomic step, raises the fence to `epoch`, or changes nothing when it is
   already there. It writes nothing and returns `StaleEpoch` when the fence is
-  higher. A `DurabilityMode::None` grain activates without writing a fence and
-  claims its epoch before it changes a reminder, so a replaced activation
-  cannot change one.
+  higher. A `DurabilityMode::None` grain claims its epoch before it changes a
+  reminder, so a replaced activation cannot change one.
 - `fence_bump_and_load(&self, key: &GrainKey, min_next_epoch: u64) -> Result<LoadedGrainRecord, StorageError>`:
   atomically sets `max_epoch = max(max_epoch + 1, min_next_epoch)` and returns
-  `(epoch, snapshot, journal, reminders)`.
+  `(epoch, snapshot, journal, reminders)`. Every activation calls it, except
+  stateless workers without durability, so a grain without durability also needs
+  its store to be reachable when it activates.
 - `fence_bump_and_load_if_rewrite_needed(&self, key: &GrainKey, target_schema: u32, min_next_epoch: u64) -> Result<RewriteLoadOutcome, StorageError>`:
   in one atomic step, compares the schema of the snapshot and of every retained
   `JournalRecord::TurnStart` with `target_schema`. When one is older and none is
@@ -507,9 +513,12 @@ Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'sta
   deadline, so a late acknowledgement never consumes a later occurrence. An
   acknowledgement from a deadline to itself returns `Ok(true)`: the host uses it
   to confirm an advance whose result was lost.
-- `cancel_reminder(&self, key: &GrainKey, epoch: u64, reminder_id: ReminderId) -> Result<bool, StorageError>`:
+- `cancel_reminder(&self, key: &GrainKey, epoch: u64, reminder_id: ReminderId, receipt: Option<&CancelReceipt<'_>>) -> Result<bool, StorageError>`:
   deletes the reminder under the `epoch` fence, whichever occurrence is stored,
-  and returns `Ok(false)` when it is absent.
+  and returns `Ok(false)` when it is absent. With a `receipt`, append the journal
+  record `receipt(found)` in the same atomic step, under the rules of
+  `append_journal`, even when the reminder is absent. If the record is refused,
+  the reminder stays.
 - `put_branch` and `list_branches`: store and list `BranchRecord` timelines
   for `PartitionPolicy::Availability`. `put_branch` fails with
   `StorageError::BranchSealed` for a branch that was already merged.
@@ -532,10 +541,10 @@ Built-in `#![forbid(unsafe_code)]` implementations:
   enabled by default, torn-tail startup truncation, and single-frame atomic
   snapshot-and-prune commits and journal replacements. After a snapshot
   commits, the shard compacts when superseded data (pruned journal entries and
-  replaced snapshots) exceeds half the shard's log. It writes format version 4
-  and also reads version 3. Opening a store whose frames carry another format
-  version, including a store written before frames carried one, fails with
-  `StorageError::CorruptData`.
+  replaced snapshots) exceeds half the shard's log. It writes format version 5
+  and also reads versions 3 and 4. Opening a store whose frames carry another
+  format version, including a store written before frames carried one, fails
+  with `StorageError::CorruptData`.
 
 ## `GrainError`
 
@@ -555,6 +564,7 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `GrainNotFound` | Grain type is unregistered or target resident exited before accepting the envelope |
 | `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
 | `HandoffFailed(String)` | Unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, a BEAM grain activation or `merge/3` that failed for a reason with no variant of its own (the message includes the reason), or a BEAM grain process that exited, for example killed by another process, while running the call (the call is not retried; calls it had not started get `GrainNotFound`, and sending one again activates the grain anew) |
+| `NestedInEffect` | `persist`, `schedule_reminder`, or `cancel_reminder` was called inside an effect of a `DurabilityMode::Journal` grain; call it from the handler instead. An Erlang or Elixir grain sees `{error, nested_in_effect}` |
 | `CallTimedOut` | A call's own timeout passed before its reply arrived; an Erlang or Elixir caller sees `{error, timeout}` |
 | `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-character atom limit, a registration named a grain type already registered as another kind (synchronous Rust, async Rust, or Erlang/Elixir), or `GrainId::decode_grain_id` rejected malformed key bytes |
 | `ReconcileRefused(ReconcileRefusal)` | A reconciliation ran inside a turn of the same grain (`OwnTurn`), or `reconcile_sync_branches` ran on a host with cluster routing where the main copy is not running (`MainCopyNotLocal`) |

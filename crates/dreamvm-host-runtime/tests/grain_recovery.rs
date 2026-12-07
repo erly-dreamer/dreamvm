@@ -2490,8 +2490,9 @@ mod reconcile_commit {
             key: &GrainKey,
             epoch: u64,
             reminder_id: ReminderId,
+            receipt: Option<&dreamvm_core_actor::grain::CancelReceipt<'_>>,
         ) -> Result<bool, StorageError> {
-            self.inner.cancel_reminder(key, epoch, reminder_id)
+            self.inner.cancel_reminder(key, epoch, reminder_id, receipt)
         }
 
         fn list_shard_reminders(

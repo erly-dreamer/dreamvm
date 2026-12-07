@@ -25,8 +25,8 @@ use dreamvm_host_runtime::grain_host::{
 };
 
 use grain_support::{
-    At, HookedStore, crash_after_snapshot, crashed, fail_oversized_fallback, fence_next_snapshot,
-    one_shot, seed_reminder, stored_reminders,
+    At, HookedStore, crash_after, crash_after_snapshot, crashed, fail_oversized_fallback,
+    fence_next_snapshot, one_shot, seed_reminder, stale_epoch, stored_reminders,
 };
 
 const HANG: Duration = Duration::from_secs(10);
@@ -752,7 +752,9 @@ fn a_late_acknowledgement_leaves_later_reminder_changes_alone() {
                     match &change {
                         Some(reminder) => store.inner.put_reminder(&key, epoch, reminder)?,
                         None => {
-                            store.inner.cancel_reminder(&key, epoch, ReminderId(1))?;
+                            store
+                                .inner
+                                .cancel_reminder(&key, epoch, ReminderId(1), None)?;
                         }
                     }
                 }
@@ -1123,10 +1125,10 @@ async fn async_turn_of_a_fenced_activation_does_not_succeed() {
 }
 
 /// A grain without durability that another node took over neither writes a reminder nor
-/// fences the activation that replaced it.
+/// fences the activation that replaced it, even if it had written none before.
 #[test]
 fn a_superseded_volatile_activation_writes_no_reminder() {
-    for acknowledges in [false, true] {
+    for (scheduled, acknowledges) in [(false, false), (true, false), (true, true)] {
         let store = Arc::new(InMemoryGrainStore::new());
         let start = || {
             let (atoms, host) = standalone_host();
@@ -1137,12 +1139,16 @@ fn a_superseded_volatile_activation_writes_no_reminder() {
             (atoms, host, grain)
         };
         let (_old_atoms, old, old_grain) = start();
-        old_grain.cast(SCHEDULE).expect("schedule");
+        if scheduled {
+            old_grain.cast(SCHEDULE).expect("schedule");
+        }
         let stored = stored_reminders(store.as_ref());
-        assert_eq!(stored.len(), 1);
+        assert_eq!(stored.len(), usize::from(scheduled));
+        let old_fence = store.current_epoch(old_grain.key());
 
         let (_new_atoms, new, new_grain) = start();
         let fence = store.current_epoch(old_grain.key());
+        assert!(fence > old_fence, "{fence} after {old_fence}");
         if acknowledges {
             assert_eq!(old.tick_due_reminders(20), 1);
         } else {
@@ -1403,4 +1409,386 @@ async fn a_dropped_cancel_fails_its_turn() {
     assert!(stored_reminders(store.as_ref()).is_empty());
     assert_eq!(grain.call(u8::MAX).await, Ok(0), "the turn was undone");
     assert_eq!(store.current_epoch(grain.key()), fence, "still running");
+}
+
+/// Each call of a [`Planner`] does one of these.
+const CANCEL_FIRST: u8 = 0;
+const SCHEDULE_TWO: u8 = 1;
+/// Counts the calls its effect refuses.
+const NEST: u8 = 2;
+/// Adds 5 after a `schedule_reminder` whose result it ignores.
+const IGNORED_SCHEDULE: u8 = 3;
+
+const LATER: ReminderSchedule = ReminderSchedule::OneShot {
+    due_epoch_ms: FAR_OFF,
+};
+
+const PLANNER_OPTIONS: GrainOptions = GrainOptions::single()
+    .durability(DurabilityMode::Journal)
+    .idle_timeout(None);
+
+fn refusals(results: [Result<(), GrainError>; 3]) -> i64 {
+    let refused = |result: &&Result<(), GrainError>| **result == Err(GrainError::NestedInEffect);
+    results.iter().filter(refused).count() as i64
+}
+
+/// A journaled grain that changes reminders.
+struct Planner;
+
+impl SyncGrainSpec for Planner {
+    const GRAIN_TYPE: &'static str = "planner_sync";
+    const OPTIONS: GrainOptions = PLANNER_OPTIONS;
+
+    type Key = String;
+    type State = i64;
+    type Call = u8;
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(op: u8, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        let add = match op {
+            CANCEL_FIRST => i64::from(ctx.cancel_reminder(ReminderId(1))?),
+            SCHEDULE_TWO => {
+                ctx.schedule_reminder("one", LATER, Vec::new())?;
+                ctx.schedule_reminder("two", LATER, Vec::new())?;
+                2
+            }
+            NEST => ctx.effect(|| {
+                Ok(refusals([
+                    ctx.persist(),
+                    ctx.schedule_reminder("no", LATER, Vec::new()).map(drop),
+                    ctx.cancel_reminder(ReminderId(1)).map(drop),
+                ]))
+            })?,
+            IGNORED_SCHEDULE => {
+                let _ = ctx.schedule_reminder("one", LATER, Vec::new());
+                5
+            }
+            _ => 0,
+        };
+        Ok(ctx.update(|n| {
+            *n += add;
+            *n
+        }))
+    }
+}
+
+/// [`Planner`] as an async grain.
+struct AsyncPlanner<const REENTRANT: bool>;
+
+impl<const REENTRANT: bool> GrainSpec for AsyncPlanner<REENTRANT> {
+    const GRAIN_TYPE: &'static str = if REENTRANT {
+        "planner_reentrant"
+    } else {
+        "planner_serial"
+    };
+    const OPTIONS: GrainOptions = if REENTRANT {
+        PLANNER_OPTIONS.reentrancy(ReentrancyPolicy::CallChain)
+    } else {
+        PLANNER_OPTIONS
+    };
+
+    type Key = String;
+    type State = i64;
+    type Call = u8;
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    async fn handle_call(op: u8, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+        let add = match op {
+            CANCEL_FIRST => i64::from(ctx.cancel_reminder(ReminderId(1)).await?),
+            SCHEDULE_TWO => {
+                ctx.schedule_reminder("one", LATER, Vec::new()).await?;
+                ctx.schedule_reminder("two", LATER, Vec::new()).await?;
+                2
+            }
+            NEST => {
+                ctx.effect_async(|| async {
+                    let scheduled = ctx.schedule_reminder("no", LATER, Vec::new()).await;
+                    Ok(refusals([
+                        ctx.persist().await,
+                        scheduled.map(drop),
+                        ctx.cancel_reminder(ReminderId(1)).await.map(drop),
+                    ]))
+                })
+                .await?
+            }
+            IGNORED_SCHEDULE => {
+                let _ = ctx.schedule_reminder("one", LATER, Vec::new()).await;
+                5
+            }
+            _ => 0,
+        };
+        Ok(ctx.update(|n| {
+            *n += add;
+            *n
+        }))
+    }
+}
+
+/// Lose what follows the cancellation in the store: in a crash, or only its result.
+fn lose_cancellation(store: &HookedStore<InMemoryGrainStore>, crash: bool) {
+    if crash {
+        crash_after(store, FaultOp::AckReminder);
+        return;
+    }
+    store.hook(|call| match call.is(At::After, FaultOp::AckReminder) {
+        true => Err(StorageError::Io("the answer was lost".into())),
+        false => Ok(()),
+    });
+}
+
+/// A journaled turn interrupted right after its cancellation was stored resumes with the
+/// result its first run got, or would have got.
+#[test]
+fn sync_journaled_cancel_resumes_with_its_result() {
+    for crash in [true, false] {
+        let store = HookedStore::new(InMemoryGrainStore::new());
+        let (_atoms, host) = standalone_host();
+        host.register_sync_grain::<Planner>(store.clone())
+            .expect("register");
+        let grain = host.sync_grain::<Planner>("k").expect("ref");
+        seed_reminder(store.as_ref(), grain.key(), &one_shot(1, FAR_OFF));
+        lose_cancellation(&store, crash);
+        let lost = grain.call_blocking_with_id(RequestId(7), CANCEL_FIRST, HANG);
+        assert!(lost.is_err(), "{lost:?}");
+        assert!(stored_reminders(store.as_ref()).is_empty());
+        store.unhook();
+        let resumed = grain.call_blocking_with_id(RequestId(7), CANCEL_FIRST, HANG);
+        assert_eq!(resumed, Ok(1), "crash: {crash}");
+        assert_eq!(host.tick_due_reminders(FAR_OFF), 0, "its timer is gone");
+        assert_eq!(grain.call_blocking(CANCEL_FIRST, HANG), Ok(1), "none left");
+    }
+}
+
+/// As [`sync_journaled_cancel_resumes_with_its_result`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_journaled_cancel_resumes_with_its_result() {
+    for crash in [true, false] {
+        let store = HookedStore::new(InMemoryGrainStore::new());
+        let (_atoms, host) = standalone_host();
+        host.register_grain::<AsyncPlanner<false>>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncPlanner<false>>("k").expect("ref");
+        seed_reminder(store.as_ref(), grain.key(), &one_shot(1, FAR_OFF));
+        lose_cancellation(&store, crash);
+        let lost = grain.call_with_id(RequestId(7), CANCEL_FIRST).await;
+        assert!(lost.is_err(), "{lost:?}");
+        assert!(stored_reminders(store.as_ref()).is_empty());
+        store.unhook();
+        let resumed = grain.call_with_id(RequestId(7), CANCEL_FIRST).await;
+        assert_eq!(resumed, Ok(1), "crash: {crash}");
+        assert_eq!(host.tick_due_reminders(FAR_OFF), 0, "its timer is gone");
+        assert_eq!(grain.call(CANCEL_FIRST).await, Ok(1), "none left");
+    }
+}
+
+/// A reentrant turn journals nothing until it commits, so a retry runs it from the start. It
+/// replaces the reminders of the run that failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_reentrant_turn_schedules_the_same_reminders() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<AsyncPlanner<true>>(store.clone())
+        .expect("register");
+    let grain = host.grain::<AsyncPlanner<true>>("k").expect("ref");
+    store.hook(|call| {
+        match call.is(At::Before, FaultOp::AppendJournal) && !call.records.is_empty() {
+            true => Err(crashed()),
+            false => Ok(()),
+        }
+    });
+    let failed = grain.call_with_id(RequestId(7), SCHEDULE_TWO).await;
+    assert!(failed.is_err(), "{failed:?}");
+    let stored = stored_reminders(store.as_ref());
+    assert_eq!(stored.len(), 2);
+    store.unhook();
+    assert_eq!(
+        grain.call_with_id(RequestId(7), SCHEDULE_TWO).await,
+        Ok(2),
+        "ran again"
+    );
+    assert_eq!(stored_reminders(store.as_ref()), stored);
+    assert_eq!(grain.call(SCHEDULE_TWO).await, Ok(4));
+    assert_eq!(stored_reminders(store.as_ref()).len(), 4, "another request");
+}
+
+/// An effect of a journaled grain can neither persist nor change reminders, however the
+/// grain runs its turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_journaled_effect_refuses_persist_and_reminders() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<AsyncPlanner<false>>(store.clone())
+        .expect("register");
+    host.register_grain::<AsyncPlanner<true>>(store.clone())
+        .expect("register");
+    host.register_sync_grain::<Planner>(store.clone())
+        .expect("register");
+    let serial = host.grain::<AsyncPlanner<false>>("k").expect("ref");
+    assert_eq!(serial.call(NEST).await, Ok(3));
+    let reentrant = host.grain::<AsyncPlanner<true>>("k").expect("ref");
+    assert_eq!(reentrant.call(NEST).await, Ok(3));
+    let sync = host.sync_grain::<Planner>("k").expect("ref");
+    let nested = tokio::task::spawn_blocking(move || sync.call_blocking(NEST, HANG));
+    assert_eq!(nested.await.expect("join"), Ok(3));
+    assert!(stored_reminders(store.as_ref()).is_empty());
+}
+
+/// Fence only the first reminder write, so that a later commit would be stored, and note each
+/// activation and turn commit.
+fn fence_resumed_turn(store: &HookedStore<InMemoryGrainStore>) -> Arc<Mutex<Vec<&'static str>>> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&events);
+    let fenced = AtomicBool::new(false);
+    store.hook(move |call| {
+        let commits = matches!(call.records.last(), Some(JournalRecord::TurnCommit { .. }));
+        if call.is(At::Before, FaultOp::PutReminder) && !fenced.swap(true, Ordering::SeqCst) {
+            noted.lock().unwrap().push("fenced");
+            return Err(stale_epoch());
+        }
+        if call.is(At::After, FaultOp::FenceBumpAndLoad) {
+            noted.lock().unwrap().push("activated");
+        } else if call.is(At::After, FaultOp::AppendJournal) && commits {
+            noted.lock().unwrap().push("committed");
+        }
+        Ok(())
+    });
+    events
+}
+
+/// A resumed turn that ignores the fence it found does not commit. The next activation
+/// resumes it again.
+#[test]
+fn sync_resumed_turn_of_a_fenced_activation_does_not_commit() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<Planner>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<Planner>("k").expect("ref");
+    crash_after(&store, FaultOp::AppendJournal);
+    let interrupted = grain.call_blocking_with_id(RequestId(7), IGNORED_SCHEDULE, HANG);
+    assert!(interrupted.is_err(), "{interrupted:?}");
+    let events = fence_resumed_turn(&store);
+    let fenced = grain.call_blocking_with_id(RequestId(7), IGNORED_SCHEDULE, HANG);
+    if fenced.is_err() {
+        assert!(
+            matches!(fenced, Err(GrainError::StaleEpoch(_))),
+            "{fenced:?}"
+        );
+        assert_eq!(
+            grain.call_blocking_with_id(RequestId(7), IGNORED_SCHEDULE, HANG),
+            Ok(5)
+        );
+    }
+    let events = events.lock().unwrap().clone();
+    assert_eq!(events, ["activated", "fenced", "activated", "committed"]);
+}
+
+/// As [`sync_resumed_turn_of_a_fenced_activation_does_not_commit`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_resumed_turn_of_a_fenced_activation_does_not_commit() {
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<AsyncPlanner<false>>(store.clone())
+        .expect("register");
+    let grain = host.grain::<AsyncPlanner<false>>("k").expect("ref");
+    crash_after(&store, FaultOp::AppendJournal);
+    let interrupted = grain.call_with_id(RequestId(7), IGNORED_SCHEDULE).await;
+    assert!(interrupted.is_err(), "{interrupted:?}");
+    let events = fence_resumed_turn(&store);
+    let fenced = grain.call_with_id(RequestId(7), IGNORED_SCHEDULE).await;
+    if fenced.is_err() {
+        assert!(
+            matches!(fenced, Err(GrainError::StaleEpoch(_))),
+            "{fenced:?}"
+        );
+        assert_eq!(
+            grain.call_with_id(RequestId(7), IGNORED_SCHEDULE).await,
+            Ok(5)
+        );
+    }
+    let events = events.lock().unwrap().clone();
+    assert_eq!(events, ["activated", "fenced", "activated", "committed"]);
+}
+
+/// A partition that heals and splits again while a turn's admission reads the fence gives
+/// the new partition's branch a fence read during that partition.
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_starts_from_a_fence_read_in_its_own_partition() {
+    use dreamvm_cluster::epmd::{EpmdLease, EpmdStrategy};
+    use dreamvm_cluster::grain_dist::RingMember;
+    use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
+    use dreamvm_host_runtime::sdk::VmConfig;
+    use erly_symbols::NodeName;
+
+    let epmd = EpmdLease::start(
+        EpmdStrategy::Private,
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    )
+    .await
+    .expect("isolated EPMD");
+    let local = NodeName::parse("admission_n1@127.0.0.1").unwrap();
+    let peer = NodeName::parse("admission_n2@127.0.0.1").unwrap();
+    let third = NodeName::parse("admission_n3@127.0.0.1").unwrap();
+    let vm = NamedVm::start(
+        VmConfig::new().native_only(),
+        NamedNodeConfig::new(local.clone(), "admission-cookie")
+            .epmd(EpmdStrategy::External, epmd.address()),
+    )
+    .await
+    .expect("start");
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    vm.node()
+        .register_grain::<AsyncTally<AVAILABLE>>(store.clone())
+        .expect("register");
+    vm.node()
+        .enable_grain_cluster(Arc::clone(vm.core_node()), [local, peer.clone(), third])
+        .await
+        .expect("cluster");
+    let coord = vm
+        .node()
+        .grain_host()
+        .cluster_coordinator()
+        .expect("coordinator");
+    let grain = vm.node().grain::<AsyncTally<AVAILABLE>>("k");
+    let key = grain.key().clone();
+
+    let reads = AtomicUsize::new(0);
+    let weak = Arc::downgrade(&store);
+    let hook_key = key.clone();
+    store.hook_epoch_reads(move || match reads.fetch_add(1, Ordering::SeqCst) {
+        0 => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_millis() as u64;
+            let before = coord.partition_generation();
+            coord.update_membership([RingMember::new(peer.clone(), 1, 2)], now);
+            coord.update_membership([], now);
+            assert_eq!(coord.partition_generation(), before + 1);
+        }
+        1 => {
+            let store = weak.upgrade().expect("store");
+            store
+                .inner
+                .fence_bump_and_load(&hook_key, 9)
+                .expect("fence");
+        }
+        _ => {}
+    });
+    assert_eq!(grain.call(1).await, Ok(1), "the branch");
+    let branches = store.list_branches(&key).expect("branches");
+    let origins: Vec<u64> = branches.iter().map(|branch| branch.origin_epoch).collect();
+    assert_eq!(origins, [9]);
+    vm.stop().await.expect("stop");
 }

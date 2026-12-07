@@ -5,10 +5,13 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use dreamvm_core_actor::grain::{
-    DedupKey, GrainEpoch, GrainError, GrainKey, GrainOptions, GrainStorageAdapter, JournalRecord,
-    JournalReplayCursor, JournalTurnKind, LiveEffect, RequestDedupRing, RequestId,
-    SnapshotPayloadKind, SnapshotRecord, StorageError, filter_should_journal,
+    CancelReceipt, DedupKey, DurabilityMode, GrainEpoch, GrainError, GrainKey, GrainOptions,
+    GrainStorageAdapter, JournalRecord, JournalReplayCursor, JournalTurnKind, LiveEffect,
+    ReminderId, RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord, StorageError,
+    filter_should_journal,
 };
+
+use super::{GrainHost, mint_128_token};
 
 pub(super) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -68,6 +71,15 @@ impl EffectScope {
         RUNNING_EFFECTS.with(|running| running.borrow().contains(&ctx))
     }
 
+    /// Refuse work of `ctx` that a journaled effect cannot contain: replay skips the effect
+    /// and would lose it, and a retry of the effect would repeat it.
+    pub(super) fn refuse_nested(options: GrainOptions, ctx: usize) -> Result<(), GrainError> {
+        if options.durability == DurabilityMode::Journal && Self::is_running(ctx) {
+            return Err(GrainError::NestedInEffect);
+        }
+        Ok(())
+    }
+
     pub(super) fn enter(ctx: usize) -> Self {
         RUNNING_EFFECTS.with(|running| running.borrow_mut().push(ctx));
         Self(())
@@ -108,17 +120,19 @@ pub(super) const fn is_too_large(err: &GrainError) -> bool {
 /// may hold it, so dropping it then poisons the cursor and reports the abandoned write
 /// instead. An async turn gets the guard back from the worker only by waiting for the write,
 /// so a turn dropped mid-write leaves the guard to be dropped with the unread result.
-pub(super) struct OwnedLiveEffectGuard {
+pub(crate) struct OwnedLiveEffectGuard {
     cursor: Arc<Mutex<JournalReplayCursor>>,
     effect: Option<LiveEffect>,
     maybe_stored: bool,
+    /// The effect's operation wrote the result itself.
+    written: bool,
     on_abandoned: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl OwnedLiveEffectGuard {
     /// Take over `effect`, which `cursor` just started. Nesting is tracked by
     /// [`EffectScope`], so an effect started elsewhere while this one runs is refused.
-    pub(super) fn new(
+    pub(crate) fn new(
         cursor: Arc<Mutex<JournalReplayCursor>>,
         effect: LiveEffect,
         on_abandoned: Option<Box<dyn FnOnce() + Send>>,
@@ -128,21 +142,13 @@ impl OwnedLiveEffectGuard {
             cursor,
             effect: Some(effect),
             maybe_stored: false,
+            written: false,
             on_abandoned,
         }
     }
 
     pub(super) fn journaled(&self) -> bool {
         self.effect.as_ref().is_some_and(LiveEffect::journaled)
-    }
-
-    /// The effect's position, when it is journaled.
-    #[cfg(feature = "tokio")]
-    pub(super) fn journaled_position(&self) -> Option<(u64, u32)> {
-        self.effect
-            .as_ref()
-            .filter(|effect| effect.journaled())
-            .map(LiveEffect::position)
     }
 
     /// The effect's operation writes to storage from here on, so dropping the effect before
@@ -152,7 +158,30 @@ impl OwnedLiveEffectGuard {
         self.maybe_stored = true;
     }
 
-    /// Write the effect's result, if its turn is journaled.
+    /// Cancel a reminder as this effect's operation. `results` are the effect's results for
+    /// an absent and a removed reminder. When the effect is journaled, `cancel` stores the
+    /// result with the deletion, so a resumed turn never finds its own cancellation done.
+    ///
+    /// After an error, [`Self::write`] records that error in the same place, which the store
+    /// refuses if the cancellation happened after all.
+    pub(crate) fn cancel_reminder(
+        &mut self,
+        results: [&[u8]; 2],
+        cancel: impl FnOnce(Option<&CancelReceipt<'_>>) -> Result<bool, GrainError>,
+    ) -> Result<bool, GrainError> {
+        let receipts = results.map(|result| self.effect.as_ref()?.completion(result));
+        let [Some(absent), Some(removed)] = receipts else {
+            return cancel(None);
+        };
+        self.maybe_stored = true;
+        let receipt = |found: bool| if found { &removed } else { &absent }.clone();
+        let cancelled = cancel(Some(&receipt));
+        self.written = cancelled.is_ok();
+        self.maybe_stored = self.written;
+        cancelled
+    }
+
+    /// Write the effect's result, if its turn is journaled and the operation has not.
     pub(super) fn write(
         &mut self,
         store: &dyn GrainStorageAdapter,
@@ -160,6 +189,9 @@ impl OwnedLiveEffectGuard {
         epoch: GrainEpoch,
         result_bytes: &[u8],
     ) -> Result<(), GrainError> {
+        if self.written {
+            return Ok(());
+        }
         let Some(record) = self
             .effect
             .as_ref()
@@ -176,7 +208,7 @@ impl OwnedLiveEffectGuard {
     }
 
     /// Commit the effect's ordinal once its result is written.
-    pub(super) fn finish(mut self) -> Result<(), GrainError> {
+    pub(crate) fn finish(mut self) -> Result<(), GrainError> {
         match self.effect.take() {
             Some(effect) => lock(&self.cursor).finish_live_effect(effect),
             None => Ok(()),
@@ -196,6 +228,40 @@ impl Drop for OwnedLiveEffectGuard {
             }
         } else {
             lock(&self.cursor).cancel_live_effect(effect);
+        }
+    }
+}
+
+/// Names the reminders a turn schedules.
+///
+/// A turn that runs again, because a crash interrupted it or its caller or reminder retried
+/// it, schedules them under the same IDs. It then replaces what the first run stored, and
+/// never leaves a second timer.
+#[derive(Default)]
+pub(crate) struct ReminderIds {
+    /// What stays the same when the turn runs again; `None` for a turn that never does.
+    turn: Option<(u64, u64)>,
+    scheduled: u64,
+}
+
+impl ReminderIds {
+    /// The IDs of a turn with `request_id`, or else of the serial turn journaled at
+    /// `journaled_seq`.
+    pub(crate) fn for_turn(request_id: Option<RequestId>, journaled_seq: Option<u64>) -> Self {
+        let turn = match request_id {
+            Some(RequestId(id)) => Some(((id >> 64) as u64, id as u64)),
+            None => journaled_seq.map(|seq| (u64::MAX, seq)),
+        };
+        Self { turn, scheduled: 0 }
+    }
+
+    /// The ID of the next reminder the turn schedules, whether live or replayed.
+    pub(crate) fn next(&mut self, host: &GrainHost, key: &GrainKey) -> ReminderId {
+        let nth = self.scheduled;
+        self.scheduled += 1;
+        match self.turn {
+            Some((high, low)) => ReminderId(mint_128_token(key.stable_hash() ^ high, low, nth)),
+            None => host.mint_reminder_id(key),
         }
     }
 }
