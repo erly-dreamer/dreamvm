@@ -51,8 +51,9 @@ pub struct CheckArgs {
     /// Run only the BEAM cross-module spec and behaviour phase.
     #[arg(long = "specs")]
     pub only_specs: bool,
-    /// Fail on lint findings (exit 1), and when any input was skipped or no Rust file was
-    /// scanned (exit 3), so an unchecked tree is never a clean CI pass.
+    /// Fail on lint findings (exit 1), and when any input was skipped (exit 3), so an
+    /// unchecked tree is never a clean CI pass. Skipped inputs that leave no Rust file
+    /// scanned exit 3 without it; a readable tree with no Rust files is not skipped.
     #[arg(long = "deny-lints")]
     pub deny_lints: bool,
     /// Include allow-by-default advisory lints.
@@ -219,12 +220,7 @@ fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String>
             let libs: Vec<PathBuf> = project
                 .leaf_crates()?
                 .into_iter()
-                .map(|leaf| {
-                    leaf.lib_root
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| leaf.crate_dir.join("src"))
-                })
+                .flat_map(|leaf| lib_scan_inputs(&leaf.lib_root, &leaf.crate_dir))
                 .collect();
             let manifest = project.rust_manifest();
             let dirs = lint_source_roots(libs, manifest.as_deref());
@@ -249,6 +245,21 @@ fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String>
         }
     }
     Ok(status)
+}
+
+/// What a library's lint scan names: the directory holding its declared entry file, plus the
+/// entry file itself when that file is not readable, so a missing `[lib] path` is reported as
+/// skipped even though the directory has other Rust files. A missing directory already says so.
+fn lib_scan_inputs(lib_root: &Path, crate_dir: &Path) -> Vec<PathBuf> {
+    let dir = lib_root
+        .parent()
+        .map_or_else(|| crate_dir.join("src"), Path::to_path_buf);
+    let entry_missing = !lib_root.is_file() && dir.is_dir();
+    let mut inputs = vec![dir];
+    if entry_missing {
+        inputs.push(lib_root.to_path_buf());
+    }
+    inputs
 }
 
 /// The source roots a project lint scans: every declared library root, handed to the scanner
@@ -441,5 +452,30 @@ mod tests {
         let report = crate::lint_cmd::scan_paths(&roots, false);
         assert_eq!(report.skipped.len(), 1);
         assert!(report.skipped[0].reason.starts_with("cannot read"));
+    }
+
+    #[test]
+    fn a_missing_declared_library_entry_is_skipped_even_beside_other_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let crate_dir = tmp.path();
+        let src = crate_dir.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("other.rs"), "fn ok() {}").unwrap();
+        let custom = src.join("custom.rs");
+
+        // `[lib] path = "src/custom.rs"` is absent: the entry is named, so the gap is reported.
+        let inputs = lib_scan_inputs(&custom, crate_dir);
+        assert_eq!(inputs, vec![src.clone(), custom.clone()]);
+        let report = crate::lint_cmd::scan_paths(&inputs, false);
+        assert_eq!(report.scanned_files, 1);
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].path, custom);
+
+        // Once it exists the directory alone covers it, and nothing is scanned twice.
+        std::fs::write(&custom, "fn ok() {}").unwrap();
+        let inputs = lib_scan_inputs(&custom, crate_dir);
+        assert_eq!(inputs, vec![src]);
+        let report = crate::lint_cmd::scan_paths(&inputs, false);
+        assert_eq!((report.scanned_files, report.skipped.len()), (2, 0));
     }
 }

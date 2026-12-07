@@ -219,8 +219,9 @@ fn attr_tokens_contain_ident(attr: &syn::Attribute, want: &str) -> bool {
 enum Binding {
     /// A `mod` or `trait` declared here: the name is a local item, not a library one.
     Item,
-    /// A `use` import, with the path it names as written (without a leading `::`).
-    Use(Vec<String>),
+    /// A `use` import, with the path it names as written. `external` marks a leading `::`,
+    /// which names a crate rather than anything declared in this file.
+    Use { path: Vec<String>, external: bool },
 }
 
 /// The names one module or block declares directly, for resolving the paths used inside it.
@@ -253,44 +254,52 @@ impl Scope {
                 syn::Item::Trait(t) => {
                     scope.names.insert(t.ident.to_string(), Binding::Item);
                 }
-                syn::Item::Use(u) => scope.bind_use(&u.tree, &mut Vec::new()),
+                syn::Item::Use(u) => {
+                    scope.bind_use(&u.tree, &mut Vec::new(), u.leading_colon.is_some())
+                }
                 _ => {}
             }
         }
         scope
     }
 
-    fn bind_use(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>) {
+    fn bind_use(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>, external: bool) {
         match tree {
             syn::UseTree::Path(p) => {
                 prefix.push(p.ident.to_string());
-                self.bind_use(&p.tree, prefix);
+                self.bind_use(&p.tree, prefix, external);
                 prefix.pop();
             }
             syn::UseTree::Name(n) if n.ident == "self" => {
                 if let Some(name) = prefix.last() {
-                    self.names
-                        .insert(name.clone(), Binding::Use(prefix.clone()));
+                    self.names.insert(
+                        name.clone(),
+                        Binding::Use {
+                            path: prefix.clone(),
+                            external,
+                        },
+                    );
                 }
             }
             syn::UseTree::Name(n) => {
-                let mut target = prefix.clone();
-                target.push(n.ident.to_string());
-                self.names.insert(n.ident.to_string(), Binding::Use(target));
+                let mut path = prefix.clone();
+                path.push(n.ident.to_string());
+                self.names
+                    .insert(n.ident.to_string(), Binding::Use { path, external });
             }
             syn::UseTree::Rename(r) if r.rename != "_" => {
-                let mut target = prefix.clone();
+                let mut path = prefix.clone();
                 if r.ident != "self" {
-                    target.push(r.ident.to_string());
+                    path.push(r.ident.to_string());
                 }
                 self.names
-                    .insert(r.rename.to_string(), Binding::Use(target));
+                    .insert(r.rename.to_string(), Binding::Use { path, external });
             }
             syn::UseTree::Rename(_) => {}
             syn::UseTree::Glob(_) => self.glob_super |= prefix.as_slice() == ["super"],
             syn::UseTree::Group(g) => {
                 for item in &g.items {
-                    self.bind_use(item, prefix);
+                    self.bind_use(item, prefix, external);
                 }
             }
         }
@@ -343,11 +352,11 @@ impl Scanner {
             .map_or(self.file_module.as_slice(), |scope| scope.module.as_slice())
     }
 
-    /// The visible declaration of `name`, with the module that declares it.
-    fn binding(&self, name: &str) -> Option<(&Binding, &[String])> {
-        for scope in self.scopes.iter().rev() {
+    /// The visible declaration of `name`, with the index of the scope that declares it.
+    fn binding(&self, name: &str) -> Option<(&Binding, usize)> {
+        for (at, scope) in self.scopes.iter().enumerate().rev() {
             if let Some(binding) = scope.names.get(name) {
-                return Some((binding, &scope.module));
+                return Some((binding, at));
             }
             if scope.is_module && !scope.glob_super {
                 return None;
@@ -356,30 +365,63 @@ impl Scanner {
         None
     }
 
+    /// The library path a `use` declared in scope `at` names, or `None` when it names a local
+    /// item. A leading `::` names a crate; `super::` is followed to the parent module's own
+    /// binding, so `use super::process` under the parent's `use std::process` is `std::process`.
+    fn import_path(&self, at: usize, path: &[String], external: bool) -> Option<Vec<String>> {
+        match path.first().map(String::as_str)? {
+            _ if external => Some(path.to_vec()),
+            "crate" | "self" => None,
+            "super" => self.super_path(at, path),
+            _ => Some(path.to_vec()),
+        }
+    }
+
+    /// The library path of `path` (which starts with `super`), written in scope `at`. The name
+    /// after the `super`s must be one the ancestor module imports; anything else it declares
+    /// (or takes through a glob) is a local item. `None` too above this file's inline modules.
+    fn super_path(&self, at: usize, path: &[String]) -> Option<Vec<String>> {
+        let mut module_scope = (0..=at).rev().find(|&i| self.scopes[i].is_module)?;
+        let supers = path.iter().take_while(|s| *s == "super").count();
+        for _ in 0..supers {
+            module_scope = (0..module_scope)
+                .rev()
+                .find(|&i| self.scopes[i].is_module)?;
+        }
+        let (name, rest) = path[supers..].split_first()?;
+        let Binding::Use {
+            path: imported,
+            external,
+        } = self.scopes[module_scope].names.get(name)?
+        else {
+            return None;
+        };
+        let mut full = self.import_path(module_scope, imported, *external)?;
+        full.extend(rest.iter().cloned());
+        Some(full)
+    }
+
     /// `path` rewritten to the library path it names, or `None` when a visible local item or a
-    /// non-library import owns its first segment (`crate::`, `self::` and `super::` paths are
-    /// local too). A leading `::` names a crate. An unimported `process`, `ops` or `Drop` is
-    /// taken as the standard library's.
+    /// non-library import owns its first segment (`crate::` and `self::` paths are local too,
+    /// and `super::` ones unless the parent module imports the name from a library). A leading
+    /// `::` names a crate. An unimported `process`, `ops` or `Drop` is taken as the standard
+    /// library's.
     fn library_path(&self, path: &syn::Path) -> Option<Vec<String>> {
         let segs = path_segments(path);
         if path.leading_colon.is_some() {
             return Some(segs);
         }
         let first = segs.first()?.as_str();
-        if matches!(first, "crate" | "self" | "super") {
-            return None;
+        match first {
+            "crate" | "self" => return None,
+            "super" => return self.super_path(self.scopes.len().checked_sub(1)?, &segs),
+            _ => {}
         }
         // A `use` import stands for the first segment; otherwise a prefix may precede it.
         let (mut full, skip) = match (self.binding(first), first) {
             (Some((Binding::Item, _)), _) => return None,
-            (Some((Binding::Use(target), _)), _) => {
-                if matches!(
-                    target.first().map(String::as_str),
-                    Some("crate" | "self" | "super")
-                ) {
-                    return None;
-                }
-                (target.clone(), 1)
+            (Some((Binding::Use { path, external }, at)), _) => {
+                (self.import_path(at, path, *external)?, 1)
             }
             (None, "Drop") if segs.len() == 1 => (vec!["std".to_owned(), "ops".to_owned()], 0),
             (None, "process" | "ops") => (vec!["std".to_owned()], 0),
@@ -390,17 +432,21 @@ impl Scanner {
     }
 
     /// The absolute module path and name an item path written here refers to, following a
-    /// visible `use` import of its first segment (`use crate::other as catalog`).
+    /// visible `use` import of its first segment (`use crate::other as catalog`). A crate
+    /// import (`use ::catalog as c`) names no local item.
     fn resolve_item(&self, segs: &[&str]) -> Option<Vec<String>> {
-        if let Some((Binding::Use(target), declared_in)) =
+        if let Some((Binding::Use { path, external }, at)) =
             segs.first().and_then(|s| self.binding(s))
         {
-            let imported: Vec<&str> = target
+            if *external {
+                return None;
+            }
+            let imported: Vec<&str> = path
                 .iter()
                 .map(String::as_str)
                 .chain(segs[1..].iter().copied())
                 .collect();
-            return resolve_item_path(declared_in, &imported);
+            return resolve_item_path(&self.scopes[at].module, &imported);
         }
         resolve_item_path(self.module(), segs)
     }
@@ -711,6 +757,7 @@ impl Scanner {
         // declared import, while `module::apply::f` and `module::fiber::f` run under the
         // caller's pid and resolve to no declaration.
         if self.in_loop > 0
+            && path.leading_colon.is_none()
             && let Some(last) = refs.last()
             && self.names_an_eval_import(&refs)
         {
@@ -1472,6 +1519,89 @@ mod tests {
         };
         assert!(fires(&nested(""), "DVM-L010"));
         assert!(!fires(&nested("use super::*;"), "DVM-L010"));
+    }
+
+    #[test]
+    fn a_child_module_imports_through_its_parents_binding() {
+        let exit = "ProcessSpec::thread(|_| { process::exit(1); });";
+        // `use super::process` is the parent's `use std::process`.
+        assert!(fires(
+            &format!("use std::process; mod inner {{ use super::process; fn f() {{ {exit} }} }}"),
+            "DVM-L011"
+        ));
+        assert!(fires(
+            &format!(
+                "use std::process; mod a {{ mod b {{ use super::super::process; fn f() {{ {exit} }} }} }}"
+            ),
+            "DVM-L011"
+        ));
+        assert!(fires(
+            "use std::process; mod inner { fn f() { ProcessSpec::thread(|_| { super::process::exit(1); }); } }",
+            "DVM-L011"
+        ));
+        // Renamed through the parent, and re-exported through a middle module.
+        assert!(fires(
+            &format!(
+                "use std::process as p; mod inner {{ use super::p as process; fn f() {{ {exit} }} }}"
+            ),
+            "DVM-L011"
+        ));
+        // A parent that declares or imports something else, or nothing, owns the name.
+        assert!(!fires(
+            &format!("mod process {{}} mod inner {{ use super::process; fn f() {{ {exit} }} }}"),
+            "DVM-L011"
+        ));
+        assert!(!fires(
+            &format!(
+                "use crate::other::process; mod inner {{ use super::process; fn f() {{ {exit} }} }}"
+            ),
+            "DVM-L011"
+        ));
+        assert!(!fires(
+            &format!("mod inner {{ use super::process; fn f() {{ {exit} }} }}"),
+            "DVM-L011"
+        ));
+        // `Drop` imported from a parent that took it from std.
+        let drop_impl = |parent: &str| {
+            format!(
+                "{parent} mod inner {{ use super::Drop; struct R; impl Drop for R {{ fn drop(&mut self) {{ panic!(); }} }} }}"
+            )
+        };
+        assert!(fires(&drop_impl("use std::ops::Drop;"), "DVM-L010"));
+        assert!(!fires(&drop_impl("trait Drop {}"), "DVM-L010"));
+    }
+
+    #[test]
+    fn l032_does_not_attribute_a_crate_path_to_a_local_declaration() {
+        let decl = "#[beam_module(\"lists\")]
+             mod catalog { #[import] pub fn lookup(k: u32) -> u32; }";
+        let hot = |body: &str| format!("fn hot() {{ for k in 0..3u32 {{ {body} }} }}");
+        let call = |path: &str| hot(&format!("let _ = {path}(k);"));
+        assert!(fires(
+            &format!(
+                "{decl} use catalog as imported; {}",
+                call("imported::lookup")
+            ),
+            "DVM-L032"
+        ));
+        assert!(!fires(
+            &format!(
+                "{decl} use ::catalog as imported; {}",
+                call("imported::lookup")
+            ),
+            "DVM-L032"
+        ));
+        assert!(!fires(
+            &format!(
+                "{decl} use ::{{catalog as imported}}; {}",
+                call("imported::lookup")
+            ),
+            "DVM-L032"
+        ));
+        assert!(!fires(
+            &format!("{decl} {}", call("::catalog::lookup")),
+            "DVM-L032"
+        ));
     }
 
     #[test]

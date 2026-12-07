@@ -23,7 +23,7 @@ use crate::EXIT_SUCCESS;
 const EXIT_LINT_DENIED: u8 = 1;
 
 /// Exit 3 (the load-error status): the scan did not cover all of its input, so a
-/// clean result cannot be trusted. It is reported when no file at all could be scanned,
+/// clean result cannot be trusted. It is reported when skipped inputs left no file scanned,
 /// and, under `--deny-lints`, when any input was skipped.
 const EXIT_LINT_INCOMPLETE: u8 = crate::EXIT_LOAD_ERROR;
 
@@ -47,8 +47,9 @@ pub(crate) fn lint_paths(paths: &[PathBuf], advisory: bool, deny: bool) -> u8 {
 /// without building the binary:
 ///
 /// * `--deny-lints` with a surviving finding: [`EXIT_LINT_DENIED`];
-/// * no file could be scanned although input was named, or `--deny-lints` with any skipped
-///   input: [`EXIT_LINT_INCOMPLETE`], so an unchecked tree is never a clean pass in CI;
+/// * skipped inputs left no file scanned, or `--deny-lints` with any skipped input:
+///   [`EXIT_LINT_INCOMPLETE`], so an unchecked tree is never a clean pass in CI (a readable
+///   tree with no Rust files skips nothing and succeeds);
 /// * otherwise success. Without `--deny-lints` a partly skipped scan still succeeds; its
 ///   summary says the coverage was incomplete.
 fn exit_code(report: &ScanReport, deny: bool) -> u8 {
@@ -232,7 +233,7 @@ pub(crate) fn build_warn_scan(native_src_dirs: &[(String, PathBuf)]) {
 }
 
 /// Recursively collect `.rs` files under `path` (or `path` itself if it is a
-/// `.rs` file). Skips build output, VCS, and hidden directories. A named input that cannot
+/// `.rs` file). Skips build output and hidden entries (VCS directories, editor locks). A named input that cannot
 /// be read or is not Rust source, and a directory that cannot be listed, goes to
 /// `skipped` instead of silently shrinking the scan.
 fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>, skipped: &mut Vec<SkippedInput>) {
@@ -269,6 +270,11 @@ fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>, skipped: &mut Vec<Skipp
         let p = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        // Hidden entries (`.git`, editor locks such as a dangling `.#foo.rs`) are not source,
+        // so they are passed over before the stat below can fail on them.
+        if name.starts_with('.') {
+            continue;
+        }
         // `metadata` follows symlinks; a child it cannot stat is a skipped input, not a file
         // that happens not to be a directory.
         let meta = match std::fs::metadata(&p) {
@@ -279,7 +285,7 @@ fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>, skipped: &mut Vec<Skipp
             }
         };
         if meta.is_dir() {
-            if name == "target" || name == ".git" || name.starts_with('.') {
+            if name == "target" {
                 continue;
             }
             collect_rs_files(&p, out, skipped);
@@ -406,6 +412,14 @@ mod tests {
         assert_eq!(skipped.len(), 1);
         assert!(skipped[0].path.ends_with("dangling"));
         assert!(skipped[0].reason.starts_with("cannot read"));
+
+        // A hidden entry is passed over before it is statted: a dangling editor lock is no input.
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join(".#edited.rs"))
+            .unwrap();
+        let mut files = Vec::new();
+        let mut skipped = Vec::new();
+        collect_rs_files(dir.path(), &mut files, &mut skipped);
+        assert_eq!(skipped.len(), 1, "only `dangling` is an input");
 
         // A directory that cannot be listed is a skipped input, not an empty tree.
         let locked = dir.path().join("locked");

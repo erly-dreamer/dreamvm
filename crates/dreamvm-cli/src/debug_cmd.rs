@@ -2750,13 +2750,14 @@ enum LineageTarget<'a> {
     Live(&'a str),
 }
 
-/// Explicit pid syntax (`<0.42.0>`) is a live process whatever the filesystem holds. Otherwise an
+/// Explicit pid syntax (`<0.42.0>`, exactly three numbers) is a live process whatever the
+/// filesystem holds; other angle-bracketed targets are classified as paths. Otherwise an
 /// existing file is an artifact. A bare name that is not a file, even one that collides with a
 /// directory, is a registered name; only a target spelled like a path (a separator, `.`, `..`, or
 /// a `.dump` / `.cbor` extension) reports its missing, unreadable or non-file target instead of
 /// being mistaken for a live one.
 fn classify_lineage_target(target: &str) -> Result<LineageTarget<'_>, String> {
-    if target.starts_with('<') && target.ends_with('>') {
+    if is_pid_syntax(target) {
         return Ok(LineageTarget::Live(target));
     }
     let path = Path::new(target);
@@ -2774,6 +2775,20 @@ fn classify_lineage_target(target: &str) -> Result<LineageTarget<'_>, String> {
              registered name"
         )),
     }
+}
+
+/// `<digits.digits.digits>`. Any other angle-bracketed target is a path like any other.
+fn is_pid_syntax(target: &str) -> bool {
+    let Some(inner) = target.strip_prefix('<').and_then(|t| t.strip_suffix('>')) else {
+        return false;
+    };
+    let mut parts = inner.split('.');
+    let numbers = parts
+        .by_ref()
+        .take(3)
+        .filter(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        .count();
+    numbers == 3 && parts.next().is_none()
 }
 
 fn looks_like_path(target: &str) -> bool {
@@ -3584,6 +3599,57 @@ waiter() -> receive stop -> ok end.
             classify_lineage_target("<0.1.0>"),
             Ok(LineageTarget::Live("<0.1.0>"))
         );
+    }
+
+    #[test]
+    fn lineage_angle_brackets_alone_do_not_make_a_pid() {
+        for pid in ["<0.42.0>", "<10.0.123>"] {
+            assert!(is_pid_syntax(pid), "{pid}");
+        }
+        for other in [
+            "<0.42>",
+            "<0.42.0.1>",
+            "<a.b.c>",
+            "<0..0>",
+            "<>",
+            "<captures/session.cbor>",
+            "0.42.0",
+        ] {
+            assert!(!is_pid_syntax(other), "{other}");
+        }
+
+        // Real entries with angle-bracketed names, made relative to the package root where
+        // the tests run. An existing artifact is read, and a path-shaped directory is refused.
+        let file = tempfile::Builder::new()
+            .prefix("<lineage-")
+            .suffix(".cbor>")
+            .tempfile_in(".")
+            .unwrap();
+        let name = file
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            classify_lineage_target(&name),
+            Ok(LineageTarget::Artifact(Path::new(&name)))
+        );
+
+        let dir = tempfile::Builder::new()
+            .prefix("<lineage-")
+            .tempdir_in(".")
+            .unwrap();
+        let dir_name = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+        std::fs::write(dir.path().join("session.cbor>"), b"").unwrap();
+        let session = format!("{dir_name}/session.cbor>");
+        assert!(matches!(
+            classify_lineage_target(&session),
+            Ok(LineageTarget::Artifact(_))
+        ));
+        let err = classify_lineage_target(&format!("{dir_name}/")).unwrap_err();
+        assert!(err.contains("not a file"), "{err}");
     }
 
     #[test]

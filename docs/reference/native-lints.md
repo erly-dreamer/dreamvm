@@ -29,7 +29,7 @@ the summary reports `N scanned, M skipped; coverage is incomplete`.
 | ---- | ------- |
 | `0` | The scan finished. Without `--deny-lints`, findings and skipped inputs do not fail it. |
 | `1` | `--deny-lints` and at least one finding. This takes precedence over `3`. |
-| `3` | The scan did not cover its input: no Rust file could be scanned, or, under `--deny-lints`, any input was skipped. |
+| `3` | The scan did not cover its input: skipped inputs left no Rust file scanned, or, under `--deny-lints`, any input was skipped. |
 
 An empty but readable tree is not an incomplete scan. A named path that does
 not exist, or that is neither a directory nor a file the selected checks read,

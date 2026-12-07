@@ -833,6 +833,11 @@ fn decode_memory(term: &Term) -> Result<TopMemory, String> {
 
 fn decode_process(term: &Term, path: &str) -> Result<TopProcess, String> {
     let m = Fields::new(term, path)?;
+    let is_native = match m.atom("is_native")?.as_str() {
+        "true" => true,
+        "false" => false,
+        _ => return Err(m.wrong("is_native", "true or false")),
+    };
     let current_function = match m.get("current_function")? {
         Term::Tuple(elems) if elems.len() == 3 => {
             let (Some(module), Some(function)) = (as_atom(&elems[0]), as_atom(&elems[1])) else {
@@ -841,8 +846,11 @@ fn decode_process(term: &Term, path: &str) -> Result<TopProcess, String> {
             match (as_u64(&elems[2]), &elems[2]) {
                 (Some(arity), _) => Some(format!("{module}:{function}/{arity}")),
                 // Native processes have no BEAM arity; the VM publishes `-1` and the
-                // function names the process kind, so the label carries no arity.
-                (None, Term::Integer(-1)) => Some(format!("{module}:{function}")),
+                // function names the process kind, so the label carries no arity. An
+                // ordinary BEAM row never has one.
+                (None, Term::Integer(-1)) if is_native && module == "dreamvm_native" => {
+                    Some(format!("{module}:{function}"))
+                }
                 _ => return Err(m.wrong("current_function", "an {Module, Function, Arity} tuple")),
             }
         }
@@ -854,12 +862,6 @@ fn decode_process(term: &Term, path: &str) -> Result<TopProcess, String> {
             ));
         }
     };
-    let is_native = match m.atom("is_native")?.as_str() {
-        "true" => true,
-        "false" => false,
-        _ => return Err(m.wrong("is_native", "true or false")),
-    };
-
     Ok(TopProcess {
         pid: m.string("pid_str")?,
         registered_name: m.opt_atom("registered_name")?,
@@ -1296,15 +1298,17 @@ mod tests {
     }
 
     #[test]
-    fn native_arity_sentinel_decodes_but_other_negatives_do_not() {
-        let mfa = |arity: Term| {
+    fn native_arity_sentinel_decodes_only_on_native_rows() {
+        let row_with = |native: bool, module: &str, arity: Term| {
             let mut row = process_row();
             row[8] = (
                 "current_function",
-                Term::Tuple(vec![atom("dreamvm_native"), atom("worker"), arity]),
+                Term::Tuple(vec![atom(module), atom("worker"), arity]),
             );
+            row[9] = ("is_native", atom(if native { "true" } else { "false" }));
             decode_top_term("local", &map(top_reply(vec![map(row)])))
         };
+        let mfa = |arity: Term| row_with(true, "dreamvm_native", arity);
         assert_eq!(
             mfa(Term::Integer(-1)).unwrap().processes[0]
                 .current_function
@@ -1318,6 +1322,16 @@ mod tests {
             Some("dreamvm_native:worker/2")
         );
         assert!(mfa(Term::Integer(-2)).is_err());
+        // An ordinary BEAM row, or another module, never carries the sentinel.
+        assert!(row_with(false, "dreamvm_native", Term::Integer(-1)).is_err());
+        assert!(row_with(false, "lists", Term::Integer(-1)).is_err());
+        assert!(row_with(true, "lists", Term::Integer(-1)).is_err());
+        assert_eq!(
+            row_with(false, "lists", int(2)).unwrap().processes[0]
+                .current_function
+                .as_deref(),
+            Some("lists:worker/2")
+        );
     }
 
     #[test]
