@@ -985,10 +985,11 @@ fn runtime_code_path(
     bundle: &RuntimeBundle,
 ) -> CodePath {
     let mut path = CodePath::from_sources(sources);
-    let mut libraries = sources.otp_lib_paths.iter();
-    if let Some(erts) = libraries.find(|ebin| is_app_ebin(ebin, "erts")) {
-        path.set_preloaded_dir(erts.clone());
-    }
+    let erts = sources
+        .otp_lib_paths
+        .iter()
+        .find(|ebin| is_app_ebin(ebin, "erts"));
+    path.set_preloaded_dir(erts.cloned());
     if let Some(OtpSource::Embedded(archive)) = otp {
         path.add_embedded_archive(archive);
     }

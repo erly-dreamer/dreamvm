@@ -201,9 +201,12 @@ fn drop_repeated_release_config(args: &mut DaemonArgs) {
     let other = |file: &OsStr| !same_file(&otp_config_path_os(file), release);
     if let Some(launch) = &mut args.launch_flags {
         launch.flags.flags.retain_mut(|flag| {
-            // Without operands, `-config` names the file `.config`.
-            if flag.name != "-config" || flag.args.is_empty() {
+            if flag.name != "-config" {
                 return true;
+            }
+            // Without operands, `-config` names the file `.config`.
+            if flag.args.is_empty() {
+                return other(OsStr::new(""));
             }
             flag.args.retain(|file| other(file));
             !flag.args.is_empty()
@@ -1359,5 +1362,39 @@ mod shim_cache_tests {
             drop(lock);
             assert!(repair.join().expect("join"));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_config_flag_naming_the_release_file_is_not_read_twice() {
+        let flags = |args: &DaemonArgs| {
+            let launch = args.launch_flags().unwrap();
+            launch
+                .flags
+                .flags
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut args = DaemonArgs {
+            erl_flags: ["-config", "-s", "x"].map(OsString::from).into(),
+            ..DaemonArgs::default()
+        };
+        args.launch_flags = Some(args.launch_flags().unwrap().into_owned());
+        args.release_sys_config = Some(PathBuf::from(".config"));
+        assert_eq!(flags(&args), ["-config", "-s"]);
+        drop_repeated_release_config(&mut args);
+        assert_eq!(flags(&args), ["-s"]);
+
+        args.release_sys_config = Some(PathBuf::from("other.config"));
+        args.erl_flags = ["-config"].map(OsString::from).into();
+        args.launch_flags = None;
+        args.launch_flags = Some(args.launch_flags().unwrap().into_owned());
+        drop_repeated_release_config(&mut args);
+        assert_eq!(flags(&args), ["-config"]);
     }
 }

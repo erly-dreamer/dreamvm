@@ -464,8 +464,9 @@ impl fmt::Debug for PrimaryArchive {
 pub struct CodePath {
     /// `ebin` directories in precedence order (front = highest precedence).
     dirs: Vec<PathBuf>,
-    /// Where the modules OTP builds into its emulator come from, ahead of `dirs`.
-    preloaded_dir: Option<PathBuf>,
+    /// `Some` once the modules OTP builds into its emulator are restricted to
+    /// the inner directory (`None`: the runtime has none), ahead of `dirs`.
+    preloaded_dir: Option<Option<PathBuf>>,
     /// The escript primary archive, if one has been registered via
     /// `erl_prim_loader:set_primary_archive/4`.
     primary_archive: Option<PrimaryArchive>,
@@ -624,8 +625,9 @@ impl CodePath {
     /// Read the modules OTP builds into its emulator
     /// ([`OTP_PRELOADED_MODULES`](crate::OTP_PRELOADED_MODULES)) from `dir`,
     /// the runtime's `erts-<vsn>/ebin`, and nowhere else. Nothing on the path
-    /// can then replace one, as in OTP, even one that `dir` lacks.
-    pub fn set_preloaded_dir(&mut self, dir: PathBuf) {
+    /// can then replace one, as in OTP, even one that `dir` lacks, or when
+    /// the runtime has no such directory (`None`).
+    pub fn set_preloaded_dir(&mut self, dir: Option<PathBuf>) {
         self.preloaded_dir = Some(dir);
     }
 
@@ -638,7 +640,7 @@ impl CodePath {
     /// The directories and the primary archive that can supply `module`.
     fn module_sources(&self, module: &str) -> (&[PathBuf], Option<&PrimaryArchive>) {
         match &self.preloaded_dir {
-            Some(dir) if self.is_preloaded(module) => (std::slice::from_ref(dir), None),
+            Some(dir) if self.is_preloaded(module) => (dir.as_slice(), None),
             _ => (&self.dirs, self.primary_archive.as_ref()),
         }
     }
@@ -2075,7 +2077,7 @@ mod tests {
             }
         }
         let mut path = CodePath::from_dirs([user.clone()]);
-        path.set_preloaded_dir(erts.clone());
+        path.set_preloaded_dir(Some(erts.clone()));
         for (module, dir) in [("counters", &erts), ("queue", &user)] {
             let found = path.resolve_module(&atom(module)).expect("readable");
             let found = found.expect("on the path");
@@ -2088,6 +2090,20 @@ mod tests {
         assert!(path.resolve_module(&atom("counters")).unwrap().is_none());
         assert_eq!(path.which(&atom("counters")), None);
         assert!(path.resolve_module(&atom("queue")).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_runtime_without_preloaded_modules_still_keeps_user_directories_out() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user = tmp.path().join("user");
+        fs::create_dir_all(&user).expect("create dir");
+        fs::write(user.join("counters.beam"), b"user").expect("write module");
+        let mut path = CodePath::from_dirs([user]);
+        assert!(path.resolve_module(&atom("counters")).unwrap().is_some());
+        path.set_preloaded_dir(None);
+        assert!(path.is_preloaded("counters"));
+        assert!(path.resolve_module(&atom("counters")).unwrap().is_none());
+        assert_eq!(path.which(&atom("counters")), None);
     }
 
     /// OTP strips a non-existent directory during startup assembly:
