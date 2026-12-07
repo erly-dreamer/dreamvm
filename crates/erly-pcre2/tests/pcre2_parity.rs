@@ -875,18 +875,22 @@ fn raw_non_utf_bytes_and_never_utf() {
         Some(vec![Some((0, 3))])
     );
 
-    // NEVER_UTF rejects both CompileOptions::UTF and (*UTF)/(*UTF8) with PCRE2's
-    // early error 174 at offset 0.
-    for (pattern, options) in [
-        (&br"a"[..], CompileOptions::NEVER_UTF | CompileOptions::UTF),
-        (&br"(*UTF)a"[..], CompileOptions::NEVER_UTF),
-        (&br"(*UTF8)a"[..], CompileOptions::NEVER_UTF),
+    // NEVER_UTF rejects CompileOptions::UTF at offset 0 and (*UTF)/(*UTF8) with
+    // PCRE2's early error 174 at the offset just past the directive.
+    for (pattern, options, offset) in [
+        (
+            &br"a"[..],
+            CompileOptions::NEVER_UTF | CompileOptions::UTF,
+            0,
+        ),
+        (&br"(*UTF)a"[..], CompileOptions::NEVER_UTF, 6),
+        (&br"(*UTF8)a"[..], CompileOptions::NEVER_UTF, 7),
     ] {
         let err = Code::compile(pattern, options, Newline::Lf, Bsr::Unicode)
             .expect_err("NEVER_UTF forbids UTF");
         assert_eq!(
             (err.code, err.offset, err.message.as_str()),
-            (174, 0, "using UTF is disabled by the application")
+            (174, offset, "using UTF is disabled by the application")
         );
     }
 }

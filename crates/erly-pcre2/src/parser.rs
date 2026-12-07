@@ -153,7 +153,13 @@ pub(crate) fn parse_pattern(
         let consumed = match verb_str {
             "UTF" | "UTF8" => {
                 if options.contains(CompileOptions::NEVER_UTF) {
-                    return Err(CompileError::new(ERR_NEVER_UTF, 0, NEVER_UTF_MESSAGE));
+                    // PCRE2 reports this after skipping the directive's closing paren.
+                    let after_directive = pos + 2 + rel_close + 1;
+                    return Err(CompileError::new(
+                        ERR_NEVER_UTF,
+                        after_directive,
+                        NEVER_UTF_MESSAGE,
+                    ));
                 }
                 options.insert(CompileOptions::UTF);
                 true
