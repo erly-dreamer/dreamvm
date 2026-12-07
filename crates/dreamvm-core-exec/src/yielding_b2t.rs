@@ -17,7 +17,7 @@ use dreamvm_core_heap::etf_wire::{
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_etf::core_wire::{
-    CoreEtfErr, PreparedBinaryToTerm, decode_prepared_to_heap, used_word,
+    CoreEtfErr, PreparedBinaryToTerm, decode_prepared_to_heap, local_hash_seed, used_word,
 };
 
 /// Maximum v131 byte length decoded directly onto `heap.young` in Slice 0 (`128 KiB`).
@@ -40,13 +40,20 @@ pub(crate) fn decode_failure(err: &CoreEtfErr) -> BifErr {
     }
 }
 
+/// A partial decode: where it stands, and what it has built.
+#[derive(Default)]
+struct ActiveB2tDecode {
+    cursor: EtfDecodeCursor,
+    slab: DetachedEtfSlab,
+}
+
 /// A `binary_to_term` decode in slices for inputs larger than [`INLINE_DECODE_BYTES`].
 pub(crate) struct BinaryToTerm {
     prepared: PreparedBinaryToTerm<'static>,
     used: bool,
     safe: bool,
-    cursor: EtfDecodeCursor,
-    slab: DetachedEtfSlab,
+    /// Absent while a slice runs, and for good once one failed or finished.
+    decode_state: Option<ActiveB2tDecode>,
     nodes: Arc<NodeIdentityTable>,
     local_id: VmIdentity,
     cold_table: Option<SharedColdResourceTable>,
@@ -66,8 +73,7 @@ impl BinaryToTerm {
             prepared: prepared.into_owned(),
             used,
             safe,
-            cursor: EtfDecodeCursor::default(),
-            slab: DetachedEtfSlab::new(),
+            decode_state: Some(ActiveB2tDecode::default()),
             nodes,
             local_id,
             cold_table,
@@ -75,8 +81,7 @@ impl BinaryToTerm {
         }
     }
 
-    fn bill(&mut self) -> u32 {
-        let total = self.cursor.units();
+    fn bill(&mut self, total: u64) -> u32 {
         let reductions = (total >> DECODE_UNITS_PER_RED_SHIFT)
             - (self.billed_units >> DECODE_UNITS_PER_RED_SHIFT);
         self.billed_units = total;
@@ -99,6 +104,7 @@ impl BinaryToTerm {
             &self.prepared,
             &mut ctx.heap,
             ectx,
+            Some(local_hash_seed(self.local_id.creation)),
             self.used,
             self.entries(exports),
             exports.and_then(|e| e.local_funs),
@@ -168,32 +174,44 @@ impl BinaryToTerm {
         reductions_budget: u32,
         exports: Option<LiveExports<'_>>,
     ) -> CoreYieldStep {
-        if self.billed_units == 0 && self.prepared.v131.len() <= INLINE_DECODE_BYTES {
+        // Only a pause puts the state back, so no failed decode can resume.
+        let Some(mut active) = self.decode_state.take() else {
+            return Self::fail(&CoreEtfErr::BadArg, 1);
+        };
+        if self.billed_units == 0 && self.prepared.v131().len() <= INLINE_DECODE_BYTES {
             return self.decode_to_heap(ctx, atoms, exports);
         }
+        let body = match self.prepared.validated_body_for_decode(
+            atoms,
+            Some(local_hash_seed(self.local_id.creation)),
+            self.used,
+        ) {
+            Ok(body) => body,
+            Err(err) => return Self::fail(&err, 1),
+        };
         let budget = u64::from(reductions_budget.max(1)) << DECODE_UNITS_PER_RED_SHIFT;
-        let limit = self.cursor.units().saturating_add(budget);
+        let limit = active.cursor.units().saturating_add(budget);
         let ectx = EtfContext {
             atoms,
             nodes: &self.nodes,
             local_id: &self.local_id,
             cold_table: self.cold_table.as_ref(),
         };
-        let body = self.prepared.v131.get(1..).unwrap_or_default();
         let entries = self.entries(exports);
         let slice = decode_etf_body_slice_to_detached(
             body,
-            &mut self.cursor,
-            &mut self.slab,
+            &mut active.cursor,
+            &mut active.slab,
             ectx,
-            self.prepared.opts,
+            self.prepared.opts(),
             entries,
             exports.and_then(|e| e.local_funs),
             limit,
         );
-        let reductions = self.bill();
+        let reductions = self.bill(active.cursor.units());
         let (root, used_body) = match slice {
             Ok(DecodeSlice::Paused) => {
+                self.decode_state = Some(active);
                 return CoreYieldStep::BudgetExhausted {
                     reductions: reductions_budget,
                 };
@@ -210,10 +228,147 @@ impl BinaryToTerm {
         } else {
             None
         };
-        let mut result = self.slab.copy_root_to_heap(&mut ctx.heap);
+        let mut result = active.slab.copy_root_to_heap(&mut ctx.heap);
         if let Some(used) = used {
             result = ctx.heap.alloc_tuple2(result, used);
         }
         CoreYieldStep::Complete { result, reductions }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_heap::region::RegionOwner;
+    use dreamvm_etf::core_wire::{
+        CoreBinaryToTermOpts, CoreTermToBinaryOpts, prepare_binary_to_term,
+        term_to_binary_with_opts,
+    };
+
+    const CREATION: u32 = 3;
+
+    /// A list of `len` elements `[wrapper..., 1, 1, ...]`, ended by `tail`.
+    fn list_v131(wrapper: &[u8], len: u32, tail: u8) -> Vec<u8> {
+        let mut bytes = vec![131, 108];
+        bytes.extend((len + u32::from(!wrapper.is_empty())).to_be_bytes());
+        bytes.extend(wrapper);
+        bytes.extend([97, 1].repeat(len as usize));
+        bytes.push(tail);
+        bytes
+    }
+
+    /// `121, Hash, Pid` of this node.
+    fn wrapped_pid(atoms: &AtomTable) -> Vec<u8> {
+        let slab = DetachedEtfSlab::new();
+        let ctx = EtfContext {
+            atoms,
+            nodes: &NodeIdentityTable::new(),
+            local_id: &VmIdentity::new(atoms, "b2t@localhost", CREATION),
+            cold_table: None,
+        };
+        let opts = CoreTermToBinaryOpts {
+            local: true,
+            local_hash_seed: local_hash_seed(CREATION),
+            ..Default::default()
+        };
+        term_to_binary_with_opts(&slab.as_turn_read(), RawWord::local_pid(0, 1, 5), ctx, opts)
+            .expect("encode")
+            .split_off(1)
+    }
+
+    /// A decode of `bytes`, prepared on the node with [`CREATION`], on one with `creation`.
+    fn decode(bytes: &[u8], atoms: &AtomTable, creation: u32, safe: bool) -> BinaryToTerm {
+        let opts = CoreBinaryToTermOpts {
+            safe,
+            local_hash_seed: Some(local_hash_seed(CREATION)),
+            ..Default::default()
+        };
+        let prepared = prepare_binary_to_term(bytes, atoms, opts).expect("prepare");
+        let local_id = VmIdentity::new(atoms, "b2t@localhost", creation);
+        let nodes = Arc::new(NodeIdentityTable::new());
+        BinaryToTerm::new(prepared, false, safe, nodes, local_id, None)
+    }
+
+    fn step(work: &mut BinaryToTerm, atoms: &AtomTable, budget: u32) -> CoreYieldStep {
+        let mut owner = RegionOwner::with_capacity(1 << 20, 64);
+        let (step, overflow) = owner
+            .with_bif_ctx(|ctx| {
+                let top = ctx.heap.young_top;
+                let step = work.slice(ctx, atoms, budget, None);
+                if !matches!(step, CoreYieldStep::Complete { .. }) {
+                    assert_eq!(ctx.heap.young_top, top, "only a finished decode publishes");
+                }
+                step
+            })
+            .expect("ctx");
+        assert!(overflow.is_none());
+        step
+    }
+
+    fn assert_failed_for_good(work: &mut BinaryToTerm, atoms: &AtomTable, budget: u32) {
+        for _ in 0..2 {
+            let step = step(work, atoms, budget);
+            assert!(matches!(
+                step,
+                CoreYieldStep::Failed {
+                    err: BifErr::BadArg,
+                    ..
+                }
+            ));
+            assert!(work.decode_state.is_none());
+        }
+    }
+
+    #[test]
+    fn a_wrapped_pid_decodes_across_slices() {
+        let atoms = AtomTable::with_bootstrap();
+        let bytes = list_v131(&wrapped_pid(&atoms), 100_000, 106);
+        let mut work = decode(&bytes, &atoms, CREATION, false);
+        let mut pauses = 0;
+        while let CoreYieldStep::BudgetExhausted { .. } = step(&mut work, &atoms, 500) {
+            assert!(work.decode_state.is_some());
+            pauses += 1;
+        }
+        assert!(pauses > 2);
+        assert!(work.decode_state.is_none());
+        // The finished decode cannot run again.
+        assert_failed_for_good(&mut work, &atoms, 500);
+    }
+
+    #[test]
+    fn a_failed_slice_drops_the_partial_decode() {
+        let atoms = AtomTable::with_bootstrap();
+        let bytes = list_v131(&[], 100_000, 255);
+        let mut work = decode(&bytes, &atoms, CREATION, false);
+        assert!(matches!(
+            step(&mut work, &atoms, 10),
+            CoreYieldStep::BudgetExhausted { .. }
+        ));
+        assert_failed_for_good(&mut work, &atoms, u32::MAX);
+    }
+
+    #[test]
+    fn another_atom_table_or_incarnation_is_refused() {
+        let atoms = AtomTable::with_bootstrap();
+        let other = AtomTable::with_bootstrap();
+        // Both the decode onto the heap and the one in slices.
+        for len in [10, 100_000] {
+            let mut work = decode(&list_v131(&[], len, 106), &atoms, CREATION, true);
+            assert_failed_for_good(&mut work, &other, 10);
+
+            let wrapped = list_v131(&wrapped_pid(&atoms), len, 106);
+            let mut work = decode(&wrapped, &atoms, CREATION + 1, false);
+            assert_failed_for_good(&mut work, &atoms, 10);
+        }
+
+        // Also between two slices.
+        let mut work = decode(&list_v131(&[], 100_000, 106), &atoms, CREATION, true);
+        assert!(matches!(
+            step(&mut work, &atoms, 10),
+            CoreYieldStep::BudgetExhausted { .. }
+        ));
+        assert_failed_for_good(&mut work, &other, 10);
+        assert_failed_for_good(&mut work, &atoms, 10);
     }
 }

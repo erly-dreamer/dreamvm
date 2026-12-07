@@ -27,7 +27,7 @@ use dreamvm_core_word::{
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
 use crate::etf_wire::RawWordSource;
-use crate::region::{HeapMut, TurnRead};
+use crate::region::{HeapMut, ProcWordVec, TurnRead};
 
 // ============================================================================
 // Shared Crate-Internal Read-Source Trait (`TurnRead`, `HeapMut`, `DetachedRow`, `EvalSource`)
@@ -1840,6 +1840,15 @@ pub(crate) struct BitSlice<'a> {
 }
 
 impl<'a> BitSlice<'a> {
+    /// The `bit_len` bits from `rel_bit` on, which must lie inside this slice.
+    fn slice(&self, rel_bit: usize, bit_len: usize) -> Self {
+        Self {
+            backing: self.backing,
+            bit_offset: self.bit_offset + rel_bit,
+            bit_len,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn byte_at(&self, byte_idx: usize) -> u8 {
         match self.backing {
@@ -2068,6 +2077,641 @@ pub(crate) fn collect_map_pairs<'a, S: CompareSource<'a>>(
         _ => {}
     }
     out
+}
+
+// ============================================================================
+// Cooperative Term Order (`BeamCmpCursor`) for Suspendable Encoders
+// ============================================================================
+
+/// Bits of two binaries compared per unit of [`BeamCmpCursor`] fuel (`4 KiB`).
+const CMP_SLICE_BITS: usize = 4096 * 8;
+
+/// Pairs moved per unit of fuel once one side of a merge has run out.
+const MERGE_COPY_PAIRS: usize = 64;
+
+/// Moves the next `dst.len()` words of `roots` into `dst`.
+fn take_roots(dst: &mut [RawWord], roots: &mut &[RawWord]) -> Option<()> {
+    let (words, rest) = roots.split_at_checked(dst.len())?;
+    dst.copy_from_slice(words);
+    *roots = rest;
+    Some(())
+}
+
+/// Collects a map's pairs one trie node at a time, in iteration order.
+///
+/// Holds raw words of the source heap. A caller that lets that heap collect between
+/// steps carries them through [`Self::sync_roots_to`] and [`Self::sync_roots_from`].
+#[derive(Default)]
+pub struct MapPairsCursor {
+    nodes: Vec<RawWord>,
+    pairs: Vec<RawWord>,
+    len: usize,
+}
+
+impl MapPairsCursor {
+    /// Starts on `map`; `None` when it is not a well-formed map. A flatmap's pairs are
+    /// collected at once, so its cursor starts out done.
+    pub fn new<S: RawWordSource + ?Sized>(src: &S, map: RawWord) -> Option<Self> {
+        if let Some((_, keys, vals)) = flatmap_slices(WordSrc(src), map) {
+            let mut pairs = Vec::with_capacity(2 * keys.len());
+            for (&key, &val) in keys.iter().zip(vals) {
+                pairs.extend([key, val]);
+            }
+            return Some(Self {
+                nodes: Vec::new(),
+                len: keys.len(),
+                pairs,
+            });
+        }
+        let len = crate::hamt::hamt_head_size(src.read_tail(map, TAG_BOXED)?)?;
+        Some(Self {
+            nodes: vec![map],
+            pairs: Vec::with_capacity(len.checked_mul(2)?),
+            len,
+        })
+    }
+
+    /// The map's size.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.len
+    }
+
+    /// The keys collected so far.
+    pub fn keys(&self) -> impl Iterator<Item = RawWord> + '_ {
+        self.pairs.iter().step_by(2).copied()
+    }
+
+    /// Whether every pair is collected.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Reads one trie node. `None` when the trie is malformed or does not hold
+    /// [`Self::size`] pairs.
+    pub fn step<S: RawWordSource + ?Sized>(&mut self, src: &S) -> Option<()> {
+        if let Some(node) = self.nodes.pop() {
+            match crate::hamt::decode_hamt_node(src.read_tail(node, TAG_BOXED)?)? {
+                crate::hamt::HamtNodeView::Champ {
+                    inline_kvs,
+                    subnodes,
+                    ..
+                } => {
+                    self.pairs.extend_from_slice(inline_kvs);
+                    self.nodes.extend(subnodes.iter().rev());
+                }
+                crate::hamt::HamtNodeView::Collision { inline_kvs, .. } => {
+                    self.pairs.extend_from_slice(inline_kvs);
+                }
+            }
+        }
+        let wanted = 2 * self.len;
+        let fits = if self.nodes.is_empty() {
+            self.pairs.len() == wanted
+        } else {
+            self.pairs.len() <= wanted
+        };
+        fits.then_some(())
+    }
+
+    /// The collected pairs: `[K0, V0, K1, V1, ...]`.
+    #[must_use]
+    pub fn into_pairs(self) -> Vec<RawWord> {
+        self.pairs
+    }
+
+    /// Appends every heap word held here to `roots`.
+    pub fn sync_roots_to(&self, roots: &mut ProcWordVec) {
+        roots.extend_from_slice(&self.nodes);
+        roots.extend_from_slice(&self.pairs);
+    }
+
+    /// Takes back, from the front of `roots`, the words [`Self::sync_roots_to`] appended.
+    /// `None` when `roots` is too short.
+    pub fn sync_roots_from(&mut self, roots: &mut &[RawWord]) -> Option<()> {
+        take_roots(&mut self.nodes, roots)?;
+        take_roots(&mut self.pairs, roots)
+    }
+}
+
+/// A bottom-up merge sort of one map's pairs by key, which stops at each key comparison.
+#[derive(Default)]
+struct MapSort {
+    source: MapPairsCursor,
+    /// The merged runs of the current pass.
+    merged: Vec<RawWord>,
+    /// Pairs in each sorted run.
+    width: usize,
+    /// First pair of the two runs being merged.
+    lo: usize,
+    /// Next pair of the left and of the right run.
+    left: usize,
+    right: usize,
+    /// The keys at `left` and `right` are being compared.
+    comparing: bool,
+}
+
+enum SortStep {
+    Working,
+    Compare(RawWord, RawWord),
+    Done,
+}
+
+impl MapSort {
+    fn new(source: MapPairsCursor) -> Self {
+        Self {
+            source,
+            width: 1,
+            right: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Works up to the next two keys to compare. Small integers compare right here, for
+    /// one `fuel` each after the first.
+    fn step<S: RawWordSource + ?Sized>(&mut self, src: &S, fuel: &mut usize) -> SortStep {
+        if !self.source.is_done() {
+            if self.source.step(src).is_none() {
+                // Malformed maps have no order; end the walk.
+                self.source = MapPairsCursor::default();
+            }
+            return SortStep::Working;
+        }
+        let pairs = &self.source.pairs;
+        let len = pairs.len() / 2;
+        if self.width >= len {
+            return SortStep::Done;
+        }
+        if self.merged.is_empty() {
+            self.merged.reserve(pairs.len());
+        }
+        let mid = (self.lo + self.width).min(len);
+        let hi = (mid + self.width).min(len);
+        while self.left < mid && self.right < hi {
+            let pairs = &self.source.pairs;
+            let (a, b) = (pairs[2 * self.left], pairs[2 * self.right]);
+            let (Some(int_a), Some(int_b)) = (a.as_small(), b.as_small()) else {
+                return SortStep::Compare(a, b);
+            };
+            self.settle(int_a.cmp(&int_b));
+            if *fuel == 0 {
+                return SortStep::Working;
+            }
+            *fuel -= 1;
+        }
+        let pairs = &self.source.pairs;
+        let (rest, end) = if self.left < mid {
+            (&mut self.left, mid)
+        } else {
+            (&mut self.right, hi)
+        };
+        let stop = end.min(*rest + MERGE_COPY_PAIRS);
+        self.merged.extend_from_slice(&pairs[2 * *rest..2 * stop]);
+        *rest = stop;
+        if stop == end {
+            self.lo = hi;
+            if hi == len {
+                core::mem::swap(&mut self.source.pairs, &mut self.merged);
+                self.merged.clear();
+                self.width *= 2;
+                self.lo = 0;
+            }
+            self.left = self.lo;
+            self.right = (self.lo + self.width).min(len);
+        }
+        SortStep::Working
+    }
+
+    /// Moves on the smaller of the two compared pairs.
+    fn settle(&mut self, ord: Ordering) {
+        let next = if ord == Ordering::Greater {
+            &mut self.right
+        } else {
+            &mut self.left
+        };
+        self.merged
+            .extend_from_slice(&self.source.pairs[2 * *next..2 * *next + 2]);
+        *next += 1;
+        self.comparing = false;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CmpKind {
+    /// The terms `a` and `b`.
+    Terms { exact: bool },
+    /// The lists from the cells (or tails) `a` and `b` on.
+    List { exact: bool },
+    /// Words `next..end` of the objects `a` and `b`.
+    Fields {
+        tag: u64,
+        next: usize,
+        end: usize,
+        exact: bool,
+    },
+    /// The bitstrings `a` and `b` from bit `next` on.
+    Bits { next: usize },
+    /// The last two of [`BeamCmpCursor::maps`], once sorted: their keys, then their values.
+    Map { next: usize, exact: bool },
+    /// Sorts `maps[map]`. An order found above this frame is the order of two of its keys.
+    Sort { map: usize },
+}
+
+struct CmpFrame {
+    a: RawWord,
+    b: RawWord,
+    kind: CmpKind,
+}
+
+/// [`beam_cmp_in_source`] in slices, for terms too large to compare in one turn.
+///
+/// A unit of fuel pays for one list cell, tuple element, record field or map step, or
+/// for 4 KiB of two binaries. Comparing two numbers, atoms, identities, fun heads or
+/// record heads is one step whatever their size.
+///
+/// The cursor owns raw words of the source heap. A caller that lets that heap collect
+/// between steps carries them through [`Self::sync_roots_to`] and
+/// [`Self::sync_roots_from`].
+#[derive(Default)]
+pub struct BeamCmpCursor {
+    frames: Vec<CmpFrame>,
+    maps: Vec<MapSort>,
+    compared_bytes: usize,
+}
+
+impl BeamCmpCursor {
+    /// Starts comparing `a` with `b`, dropping any unfinished work.
+    pub fn start_cmp(&mut self, a: RawWord, b: RawWord, exact: bool) {
+        self.maps.clear();
+        self.frames.clear();
+        self.push(a, b, CmpKind::Terms { exact });
+    }
+
+    /// Starts sorting the pairs of `map` by key in exact term order, dropping any
+    /// unfinished work. Once [`Self::step`] returns an order, [`Self::take_sorted`]
+    /// has the pairs.
+    pub fn start_sort(&mut self, map: MapPairsCursor) {
+        self.maps.clear();
+        self.frames.clear();
+        self.push_sort(map);
+    }
+
+    /// The pairs [`Self::start_sort`] sorted: `[K0, V0, K1, V1, ...]`.
+    #[must_use]
+    pub fn take_sorted(&mut self) -> Vec<RawWord> {
+        self.maps
+            .pop()
+            .map_or_else(Vec::new, |sort| sort.source.pairs)
+    }
+
+    /// Binary payload bytes compared since the last call.
+    #[must_use]
+    pub fn take_compared_bytes(&mut self) -> usize {
+        core::mem::take(&mut self.compared_bytes)
+    }
+
+    /// Runs until the order is known or `fuel` runs out (`None`).
+    pub fn step<S: RawWordSource + ?Sized>(
+        &mut self,
+        src: &S,
+        atoms: Option<&AtomTable>,
+        fuel: &mut usize,
+    ) -> Option<Ordering> {
+        while !self.frames.is_empty() {
+            *fuel = fuel.checked_sub(1)?;
+            let ord = self.advance(src, atoms, fuel);
+            if ord != Ordering::Equal && !self.settle_keys(ord) {
+                return Some(ord);
+            }
+        }
+        Some(Ordering::Equal)
+    }
+
+    /// Appends every heap word held here to `roots`.
+    pub fn sync_roots_to(&self, roots: &mut ProcWordVec) {
+        for frame in &self.frames {
+            roots.extend_from_slice(&[frame.a, frame.b]);
+        }
+        for sort in &self.maps {
+            sort.source.sync_roots_to(roots);
+            roots.extend_from_slice(&sort.merged);
+        }
+    }
+
+    /// Takes back, from the front of `roots`, the words [`Self::sync_roots_to`] appended.
+    /// `None` when `roots` is too short.
+    pub fn sync_roots_from(&mut self, roots: &mut &[RawWord]) -> Option<()> {
+        for frame in &mut self.frames {
+            let mut words = [frame.a, frame.b];
+            take_roots(&mut words, roots)?;
+            [frame.a, frame.b] = words;
+        }
+        for sort in &mut self.maps {
+            sort.source.sync_roots_from(roots)?;
+            take_roots(&mut sort.merged, roots)?;
+        }
+        Some(())
+    }
+
+    fn push(&mut self, a: RawWord, b: RawWord, kind: CmpKind) {
+        self.frames.push(CmpFrame { a, b, kind });
+    }
+
+    fn push_sort(&mut self, map: MapPairsCursor) {
+        let kind = CmpKind::Sort {
+            map: self.maps.len(),
+        };
+        self.maps.push(MapSort::new(map));
+        self.push(RawWord::nil(), RawWord::nil(), kind);
+    }
+
+    /// Hands an order to the innermost sort, dropping the frames that found it. False
+    /// when no sort is open, so it is the order of the whole comparison.
+    fn settle_keys(&mut self, ord: Ordering) -> bool {
+        while let Some(frame) = self.frames.last() {
+            match frame.kind {
+                CmpKind::Sort { map } => {
+                    self.maps[map].settle(ord);
+                    return true;
+                }
+                CmpKind::Map { .. } => self.maps.truncate(self.maps.len() - 2),
+                _ => {}
+            }
+            self.frames.pop();
+        }
+        false
+    }
+
+    /// Takes one step of the top frame. `Equal` means nothing decided yet.
+    fn advance<S: RawWordSource + ?Sized>(
+        &mut self,
+        src: &S,
+        atoms: Option<&AtomTable>,
+        fuel: &mut usize,
+    ) -> Ordering {
+        let Some(frame) = self.frames.last_mut() else {
+            return Ordering::Equal;
+        };
+        let (a, b) = (frame.a, frame.b);
+        let (x, y, exact) = match &mut frame.kind {
+            CmpKind::Terms { exact } => {
+                let exact = *exact;
+                self.frames.pop();
+                (a, b, exact)
+            }
+            CmpKind::List { exact } => {
+                let exact = *exact;
+                match (read_cons(WordSrc(src), a), read_cons(WordSrc(src), b)) {
+                    (Some((head_a, tail_a)), Some((head_b, tail_b))) if a != b => {
+                        frame.a = tail_a;
+                        frame.b = tail_b;
+                        (head_a, head_b, exact)
+                    }
+                    _ => {
+                        self.frames.pop();
+                        (a, b, exact)
+                    }
+                }
+            }
+            CmpKind::Fields {
+                tag,
+                next,
+                end,
+                exact,
+            } => {
+                let (at, exact) = (*next, *exact);
+                let fields = (at < *end)
+                    .then(|| {
+                        Some((
+                            *src.read_tail(a, *tag)?.get(at)?,
+                            *src.read_tail(b, *tag)?.get(at)?,
+                        ))
+                    })
+                    .flatten();
+                *next += 1;
+                let Some((x, y)) = fields else {
+                    self.frames.pop();
+                    return Ordering::Equal;
+                };
+                (x, y, exact)
+            }
+            CmpKind::Bits { next } => {
+                let (Some(bits_a), Some(bits_b)) = (
+                    extract_bitstring(WordSrc(src), a),
+                    extract_bitstring(WordSrc(src), b),
+                ) else {
+                    return a.0.cmp(&b.0);
+                };
+                let at = *next;
+                let common = bits_a.bit_len.min(bits_b.bit_len);
+                if at >= common {
+                    self.frames.pop();
+                    return bits_a.bit_len.cmp(&bits_b.bit_len);
+                }
+                let bit_len = (common - at).min(CMP_SLICE_BITS);
+                *next += bit_len;
+                self.compared_bytes += bit_len.div_ceil(8);
+                return bits_a.slice(at, bit_len).cmp(&bits_b.slice(at, bit_len));
+            }
+            CmpKind::Map { next, exact } => {
+                let (at, exact) = (*next, *exact);
+                *next += 1;
+                let [.., map_a, map_b] = self.maps.as_slice() else {
+                    return Ordering::Equal;
+                };
+                let (pairs_a, pairs_b) = (&map_a.source.pairs, &map_b.source.pairs);
+                let len = pairs_a.len() / 2;
+                let is_key = at < len;
+                let word = if is_key { 2 * at } else { 2 * (at - len) + 1 };
+                let (Some(&x), Some(&y)) = (pairs_a.get(word), pairs_b.get(word)) else {
+                    self.maps.truncate(self.maps.len() - 2);
+                    self.frames.pop();
+                    return Ordering::Equal;
+                };
+                (x, y, is_key || exact)
+            }
+            CmpKind::Sort { map } => {
+                let sort = &mut self.maps[*map];
+                if sort.comparing {
+                    // The frames above ended without finding a difference.
+                    sort.settle(Ordering::Equal);
+                }
+                match sort.step(src, fuel) {
+                    SortStep::Working => return Ordering::Equal,
+                    SortStep::Done => {
+                        self.frames.pop();
+                        return Ordering::Equal;
+                    }
+                    SortStep::Compare(x, y) => {
+                        sort.comparing = true;
+                        (x, y, true)
+                    }
+                }
+            }
+        };
+        self.compare_heads(src, atoms, x, y, exact)
+    }
+
+    /// The order of `a` and `b` as far as their heads tell it. What is left to compare
+    /// goes on the frame stack.
+    fn compare_heads<S: RawWordSource + ?Sized>(
+        &mut self,
+        src: &S,
+        atoms: Option<&AtomTable>,
+        a: RawWord,
+        b: RawWord,
+        exact: bool,
+    ) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let words = WordSrc(src);
+        let rank = term_order_rank(words, a);
+        let rank_b = term_order_rank(words, b);
+        if rank != rank_b {
+            return rank.cmp(&rank_b);
+        }
+        let atom_order = AtomOrder::from_table(atoms);
+        let nodes = atoms.and_then(AtomTable::node_table);
+        let raw_order = a.0.cmp(&b.0);
+        match rank {
+            0 => cmp_numbers(words, a, words, b, exact),
+            1 => atom_order.cmp(a.as_atom().unwrap_or(0), b.as_atom().unwrap_or(0)),
+            2 => cmp_references(words, a, words, b, nodes),
+            3 => {
+                let funs = atoms.and_then(AtomTable::fun_table);
+                match cmp_closures_head(words, a, words, b, atom_order, funs) {
+                    ClosureCmp::Done(ord) => ord,
+                    ClosureCmp::PushEnv(env_a, env_b) => {
+                        for (&x, &y) in env_a.iter().zip(env_b).rev() {
+                            self.push(x, y, CmpKind::Terms { exact });
+                        }
+                        Ordering::Equal
+                    }
+                }
+            }
+            4 | 5 => cmp_port_or_pid(words, a, words, b, nodes),
+            6 => {
+                let arity = |w: RawWord| {
+                    if w.0 == EMPTY_TUPLE_RAW {
+                        return Some(0);
+                    }
+                    Some(RawWord::header_payload(
+                        src.read_tail(w, TAG_TUPLE)?.first()?.0,
+                    ))
+                };
+                let (Some(len), Some(len_b)) = (arity(a), arity(b)) else {
+                    return raw_order;
+                };
+                if len == len_b {
+                    let kind = CmpKind::Fields {
+                        tag: TAG_TUPLE,
+                        next: 1,
+                        end: 1 + len,
+                        exact,
+                    };
+                    self.push(a, b, kind);
+                }
+                len.cmp(&len_b)
+            }
+            7 => {
+                let (Some(rec_a), Some(rec_b)) =
+                    (src.read_tail(a, TAG_BOXED), src.read_tail(b, TAG_BOXED))
+                else {
+                    return raw_order;
+                };
+                let (Some(&[hdr_a, name_a, keys_a]), Some(&[hdr_b, name_b, keys_b])) =
+                    (rec_a.first_chunk::<3>(), rec_b.first_chunk::<3>())
+                else {
+                    return raw_order;
+                };
+                let len = RawWord::header_payload(hdr_a.0);
+                let keys = |w: RawWord| {
+                    src.read_tail(w, TAG_TUPLE)
+                        .and_then(|t| t.get(1..1 + len))
+                        .unwrap_or_default()
+                };
+                let ord = atom_order
+                    .cmp((name_a.0 >> 32) as u32, (name_b.0 >> 32) as u32)
+                    .then_with(|| atom_order.cmp(name_a.0 as u32, name_b.0 as u32))
+                    .then_with(|| {
+                        RawWord::native_rec_is_exported(hdr_a.0)
+                            .cmp(&RawWord::native_rec_is_exported(hdr_b.0))
+                    })
+                    .then_with(|| len.cmp(&RawWord::header_payload(hdr_b.0)))
+                    .then_with(|| {
+                        if keys_a == keys_b {
+                            return Ordering::Equal;
+                        }
+                        keys(keys_a)
+                            .iter()
+                            .zip(keys(keys_b))
+                            .map(|(x, y)| {
+                                atom_order.cmp(x.as_atom().unwrap_or(0), y.as_atom().unwrap_or(0))
+                            })
+                            .find(|ord| ord.is_ne())
+                            .unwrap_or(Ordering::Equal)
+                    });
+                if ord == Ordering::Equal {
+                    let kind = CmpKind::Fields {
+                        tag: TAG_BOXED,
+                        next: 3,
+                        end: 3 + len,
+                        exact,
+                    };
+                    self.push(a, b, kind);
+                }
+                ord
+            }
+            8 => {
+                let (Some(map_a), Some(map_b)) =
+                    (MapPairsCursor::new(src, a), MapPairsCursor::new(src, b))
+                else {
+                    return raw_order;
+                };
+                let ord = map_a.size().cmp(&map_b.size());
+                if ord == Ordering::Equal && map_a.size() > 0 {
+                    self.push(a, b, CmpKind::Map { next: 0, exact });
+                    self.push_sort(map_a);
+                    self.push_sort(map_b);
+                }
+                ord
+            }
+            9 => Ordering::Equal,
+            10 => {
+                if read_cons(words, a).is_none() || read_cons(words, b).is_none() {
+                    return raw_order;
+                }
+                self.push(a, b, CmpKind::List { exact });
+                Ordering::Equal
+            }
+            11 => {
+                let (Some(bits_a), Some(bits_b)) =
+                    (extract_bitstring(words, a), extract_bitstring(words, b))
+                else {
+                    return raw_order;
+                };
+                let common = bits_a.bit_len.min(bits_b.bit_len);
+                if common > CMP_SLICE_BITS {
+                    self.push(a, b, CmpKind::Bits { next: 0 });
+                    return Ordering::Equal;
+                }
+                self.compared_bytes += common.div_ceil(8);
+                bits_a.cmp(&bits_b)
+            }
+            _ => {
+                let head = |w: RawWord| {
+                    let tail = src.read_tail(w, TAG_BOXED)?;
+                    Some((tail.first()?.0, tail.get(1)?.0))
+                };
+                match (head(a), head(b)) {
+                    (Some(head_a), Some(head_b)) => head_a.cmp(&head_b),
+                    _ => raw_order,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2369,5 +3013,124 @@ mod tests {
             cold,
             RawWord::direct(TAG_BOXED, SPACE_DETACHED, 0),
         )
+    }
+
+    /// Appends a pseudo-random term to `out` as ETF.
+    fn random_term(next: &mut impl FnMut(u32) -> u32, depth: u32, out: &mut Vec<u8>) {
+        match next(if depth == 0 { 7 } else { 14 }) {
+            0 | 1 => out.extend([97, next(4) as u8]),
+            2 => {
+                out.push(70);
+                out.extend(f64::to_be_bytes([0.0, -0.0, 1.0, 2.5][next(4) as usize]));
+            }
+            3 => {
+                out.extend([110, 9, next(2) as u8]);
+                out.extend([next(2) as u8, 0, 0, 0, 0, 0, 0, 0, 1]);
+            }
+            4 => out.extend([119, 1, b'a' + next(4) as u8]),
+            5 => {
+                // Long enough for several slices, differing late or only in length.
+                let len = [0, 3, 9_000, 9_001][next(4) as usize];
+                let mut bytes = vec![7u8; len as usize];
+                if let Some(last) = bytes.last_mut() {
+                    *last = next(2) as u8;
+                }
+                out.push(109);
+                out.extend(u32::to_be_bytes(len));
+                out.extend(bytes);
+            }
+            6 => {
+                out.extend([77, 0, 0, 0, 2, 1 + next(7) as u8]);
+                out.extend([next(2) as u8, 0xFF]);
+            }
+            7 | 8 => {
+                let arity = next(4);
+                out.extend([104, arity as u8]);
+                (0..arity).for_each(|_| random_term(next, depth - 1, out));
+            }
+            9..=11 => {
+                let len = 1 + next(3);
+                out.push(108);
+                out.extend(len.to_be_bytes());
+                (0..len).for_each(|_| random_term(next, depth - 1, out));
+                if next(4) == 0 {
+                    random_term(next, depth - 1, out);
+                } else {
+                    out.push(106);
+                }
+            }
+            _ => {
+                // Small maps, and large ones that differ in one value.
+                let len = [0, 1, 2, 3, 40][next(5) as usize];
+                out.push(116);
+                out.extend(u32::to_be_bytes(len));
+                let odd = next(len.max(1));
+                for i in 0..len {
+                    out.extend([104, 2, 97, i as u8]);
+                    if len == 40 {
+                        out.extend([106, 97, u8::from(i == odd)]);
+                    } else {
+                        random_term(next, depth - 1, out);
+                        random_term(next, depth - 1, out);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cooperative_order_is_the_direct_order_however_it_is_sliced() {
+        use crate::etf_wire::{EtfDecodeOpts, VmIdentity, decode_etf_v131_to_detached_into};
+
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 33) % u64::from(below)) as u32
+        };
+        let mut slab = crate::etf_wire::DetachedEtfSlab::new();
+        let terms: Vec<RawWord> = (0..260)
+            .map(|_| {
+                let mut bytes = vec![131];
+                random_term(&mut next, 3, &mut bytes);
+                let opts = EtfDecodeOpts::default();
+                decode_etf_v131_to_detached_into(
+                    &bytes, &mut slab, &atoms, &nodes, &local_id, None, opts,
+                )
+                .expect("well-formed term")
+                .root
+            })
+            .collect();
+        let read = slab.as_turn_read();
+        let mut cursor = BeamCmpCursor::default();
+        let mut roots: ProcWordVec = Vec::new_in(OriginAlloc::new());
+        let mut pauses = 0usize;
+        for &a in &terms {
+            for &b in &terms {
+                for exact in [false, true] {
+                    let want = beam_cmp_in_source(&read, Some(&atoms), a, b, exact);
+                    cursor.start_cmp(a, b, exact);
+                    let got = loop {
+                        let mut fuel = 3;
+                        if let Some(ord) = cursor.step(&read, Some(&atoms), &mut fuel) {
+                            break ord;
+                        }
+                        assert_eq!(fuel, 0);
+                        pauses += 1;
+                        roots.clear();
+                        cursor.sync_roots_to(&mut roots);
+                        let mut back = roots.as_slice();
+                        cursor.sync_roots_from(&mut back).expect("own roots");
+                        assert!(back.is_empty());
+                    };
+                    assert_eq!(got, want, "{a:?} {b:?} exact={exact}");
+                }
+            }
+        }
+        assert!(pauses > 1_000, "{pauses}");
     }
 }

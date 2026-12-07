@@ -46,6 +46,8 @@ pub const MAX_ETF_CONTAINERS: usize = 16 * 1024 * 1024;
 pub const MAX_BIGINT_BYTES: usize = 32 * 1024;
 pub const MAX_ATOM_CHARACTERS: usize = 255;
 pub const MAX_REF_IDS: usize = 5;
+/// `LOCAL_EXT` wrappers a term may enter before a wrapped term ends.
+pub const MAX_LOCAL_EXT_NESTING: usize = 64;
 pub const EXT_REF_NODE_SLOT_MASK: u64 = (1 << 17) - 1;
 
 pub const ATOM_CACHE_SIZE: usize = 2048;
@@ -96,6 +98,8 @@ pub const TAG_MAP_EXT: u8 = 116;
 pub const TAG_ATOM_UTF8_EXT: u8 = 118;
 pub const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
 pub const TAG_V4_PORT_EXT: u8 = 120;
+/// Node-local wrapper: a 4-byte hash, then the term it covers.
+pub const TAG_LOCAL_EXT: u8 = 121;
 
 // Distribution frame tags
 pub const DIST_HEADER_TAG: u8 = b'D';
@@ -197,13 +201,15 @@ pub struct EtfDecodeOpts {
     /// export.
     pub safe: bool,
     pub used: bool,
-    /// Byte cap on the supplied term body. Individual tags have additional limits.
+    /// Byte cap on the supplied term body, not counting the `LOCAL_EXT` wrappers
+    /// in front of it. Individual tags have additional limits.
     pub max_bytes: usize,
     /// Cap on the outstanding child element positions across open frames
     /// (list tails included) — not on the total number of containers or on
     /// allocated bytes. Empty tuples and maps reserve no positions.
     pub max_containers: usize,
-    /// Inside `LOCAL_EXT`: a `NIL` node names this VM (creation 0).
+    /// Accept `LOCAL_EXT` (`121`) wrappers, whose hashes the caller has already
+    /// verified. From the first wrapper on, a `NIL` node names this VM.
     pub local: bool,
 }
 
@@ -2807,30 +2813,28 @@ fn validate_utf8_atom_str(raw: &[u8]) -> Result<&str, EtfDecodeErr> {
     Ok(s)
 }
 
-/// The node of a pid, port or reference on the wire. Inside `LOCAL_EXT` a `NIL`
-/// node means this VM; the flag says the creation that follows must be 0.
+/// The node of a pid, port or reference on the wire. With `local_active` a `NIL`
+/// node means this VM, which the returned flag reports.
 fn resolve_wire_node(
     r: &mut WireReader<'_>,
     atoms: &AtomTable,
     attab: &[u32],
-    opts: EtfDecodeOpts,
+    safe: bool,
+    local_active: bool,
     local_id: &VmIdentity,
 ) -> Result<(u32, String, bool), EtfDecodeErr> {
-    if opts.local && r.peek_u8()? == TAG_NIL_EXT {
+    if local_active && r.peek_u8()? == TAG_NIL_EXT {
         r.read_u8()?;
         return Ok((local_id.node_atom_id, local_id.node_name.clone(), true));
     }
-    let (atom_id, name) = resolve_wire_atom(r, atoms, attab, opts.safe)?;
+    let (atom_id, name) = resolve_wire_atom(r, atoms, attab, safe)?;
     Ok((atom_id, name, false))
 }
 
-/// The creation after a node written by [`resolve_wire_node`].
-fn wire_creation(read: u32, nil_node: bool, local_id: &VmIdentity) -> Result<u32, EtfDecodeErr> {
-    match (nil_node, read) {
-        (false, creation) => Ok(creation),
-        (true, 0) => Ok(local_id.creation),
-        (true, _) => Err(EtfDecodeErr::BadArg),
-    }
+/// The creation of a node read by [`resolve_wire_node`]. This VM's own comes with a
+/// `NIL` node, whatever number follows it (`dec_is_this_node`).
+fn wire_creation(read: u32, nil_node: bool, local_id: &VmIdentity) -> u32 {
+    if nil_node { local_id.creation } else { read }
 }
 
 fn resolve_wire_atom(
@@ -2942,6 +2946,13 @@ pub struct EtfDecodeCursor {
     frames: Vec<DecodeFrame>,
     pending_containers: usize,
     units: u64,
+    /// A `LOCAL_EXT` wrapper has been entered, so `NIL` nodes name this VM. OTP's
+    /// `dec_term` keeps its flag set for the rest of the term, and so does this.
+    local_active: bool,
+    /// The open frames under the innermost unfinished `LOCAL_EXT` term.
+    pending_local: Option<usize>,
+    /// Wrappers entered since a wrapped term last ended.
+    local_ext_depth: usize,
 }
 
 impl EtfDecodeCursor {
@@ -3069,6 +3080,18 @@ impl<'a> crate::ets_full::TermSource<'a> for &'a DetachedEtfSlab {
     }
 }
 
+/// Length of the `LOCAL_EXT` wrappers (tag and hash) that `body` starts with, up to
+/// [`MAX_LOCAL_EXT_NESTING`] of them.
+#[must_use]
+pub fn local_ext_prefix_len(body: &[u8]) -> usize {
+    let (wrappers, _) = body.as_chunks::<5>();
+    5 * wrappers
+        .iter()
+        .take(MAX_LOCAL_EXT_NESTING)
+        .take_while(|wrapper| wrapper[0] == TAG_LOCAL_EXT)
+        .count()
+}
+
 fn decode_body_slice(
     bytes: &[u8],
     cursor: &mut EtfDecodeCursor,
@@ -3086,7 +3109,12 @@ fn decode_body_slice(
     } = ctx;
     let max_bytes = opts.max_bytes.min(MAX_ETF_BYTES);
     let max_containers = opts.max_containers.min(MAX_ETF_CONTAINERS);
-    if bytes.len() > max_bytes {
+    let wrappers_len = if opts.local {
+        local_ext_prefix_len(bytes)
+    } else {
+        0
+    };
+    if bytes.len() - wrappers_len > max_bytes {
         return Err(EtfDecodeErr::SystemLimit);
     }
     let mut r = WireReader::new(bytes);
@@ -3266,8 +3294,14 @@ fn decode_body_slice(
                 })
             }
             TAG_NEW_PID_EXT | TAG_PID_EXT => {
-                let (node_atom_id, node_name, nil_node) =
-                    resolve_wire_node(&mut r, atoms, attab, opts, local_id)?;
+                let (node_atom_id, node_name, nil_node) = resolve_wire_node(
+                    &mut r,
+                    atoms,
+                    attab,
+                    opts.safe,
+                    cursor.local_active,
+                    local_id,
+                )?;
                 let id = r.read_u32_be()?;
                 let serial = r.read_u32_be()?;
                 let creation = if tag == TAG_NEW_PID_EXT {
@@ -3275,7 +3309,7 @@ fn decode_body_slice(
                 } else {
                     u32::from(r.read_u8()?)
                 };
-                let creation = wire_creation(creation, nil_node, local_id)?;
+                let creation = wire_creation(creation, nil_node, local_id);
                 if let Some(slot) = intern_or_lookup_node(
                     node_atom_id,
                     &node_name,
@@ -3303,8 +3337,14 @@ fn decode_body_slice(
                 }
             }
             TAG_V4_PORT_EXT | TAG_NEW_PORT_EXT | TAG_PORT_EXT => {
-                let (node_atom_id, node_name, nil_node) =
-                    resolve_wire_node(&mut r, atoms, attab, opts, local_id)?;
+                let (node_atom_id, node_name, nil_node) = resolve_wire_node(
+                    &mut r,
+                    atoms,
+                    attab,
+                    opts.safe,
+                    cursor.local_active,
+                    local_id,
+                )?;
                 let port_id: u64 = if tag == TAG_V4_PORT_EXT {
                     r.read_u64_be()?
                 } else {
@@ -3315,7 +3355,7 @@ fn decode_body_slice(
                 } else {
                     r.read_u32_be()?
                 };
-                let creation = wire_creation(creation, nil_node, local_id)?;
+                let creation = wire_creation(creation, nil_node, local_id);
                 if let Some(slot) = intern_or_lookup_node(
                     node_atom_id,
                     &node_name,
@@ -3345,14 +3385,20 @@ fn decode_body_slice(
                 if id_count == 0 || id_count > MAX_REF_IDS {
                     return Err(EtfDecodeErr::BadArg);
                 }
-                let (node_atom_id, node_name, nil_node) =
-                    resolve_wire_node(&mut r, atoms, attab, opts, local_id)?;
+                let (node_atom_id, node_name, nil_node) = resolve_wire_node(
+                    &mut r,
+                    atoms,
+                    attab,
+                    opts.safe,
+                    cursor.local_active,
+                    local_id,
+                )?;
                 let creation = if tag == TAG_NEWER_REFERENCE_EXT {
                     r.read_u32_be()?
                 } else {
                     u32::from(r.read_u8()?)
                 };
-                let creation = wire_creation(creation, nil_node, local_id)?;
+                let creation = wire_creation(creation, nil_node, local_id);
                 if id_count.saturating_mul(4) > r.remaining() {
                     return Err(EtfDecodeErr::Truncated);
                 }
@@ -3387,7 +3433,14 @@ fn decode_body_slice(
                 }
             }
             TAG_REFERENCE_EXT => {
-                let (node_atom_id, node_name) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
+                let (node_atom_id, node_name, nil_node) = resolve_wire_node(
+                    &mut r,
+                    atoms,
+                    attab,
+                    opts.safe,
+                    cursor.local_active,
+                    local_id,
+                )?;
                 let id0 = r.read_u32_be()?;
                 if id0 >= MAX_REFERENCE {
                     return Err(EtfDecodeErr::BadArg);
@@ -3396,6 +3449,7 @@ fn decode_body_slice(
                 if creation > 3 {
                     return Err(EtfDecodeErr::BadArg);
                 }
+                let creation = wire_creation(creation, nil_node, local_id);
                 if let Some(slot) = intern_or_lookup_node(
                     node_atom_id,
                     &node_name,
@@ -3604,11 +3658,16 @@ fn decode_body_slice(
                     None
                 }
             }
-            121 if opts.local => {
-                // `TAG_LOCAL_EXT` (`121`): `prepare_binary_to_term` already verified the
-                // 4-byte block hash and nesting cap; step over the 4-byte hash to decode
-                // the enclosed subterm directly into the current frame.
+            TAG_LOCAL_EXT if opts.local => {
+                // The caller verified the 4-byte hash; the wrapped term takes this
+                // position in the current frame.
                 let _ = r.read_u32_be()?;
+                cursor.local_ext_depth += 1;
+                if cursor.local_ext_depth > MAX_LOCAL_EXT_NESTING {
+                    return Err(EtfDecodeErr::BadArg);
+                }
+                cursor.local_active = true;
+                cursor.pending_local = Some(frames.len());
                 None
             }
             other => return Err(EtfDecodeErr::UnsupportedTag(other)),
@@ -3619,6 +3678,10 @@ fn decode_body_slice(
         };
 
         loop {
+            if cursor.pending_local == Some(frames.len()) {
+                cursor.pending_local = None;
+                cursor.local_ext_depth = 0;
+            }
             let Some(top) = frames.last_mut() else {
                 return Ok(DecodeSlice::Done {
                     root: val,

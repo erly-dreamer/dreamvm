@@ -12,21 +12,21 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use dreamvm_core_heap::ProcWordVec;
-use dreamvm_core_heap::compare::beam_cmp_in_source;
+use dreamvm_core_heap::compare::{BeamCmpCursor, MapPairsCursor, beam_cmp_in_source};
 use dreamvm_core_heap::etf_wire::{
     DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
     EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, ExportEntries,
     IovecMark, LocalFunDecoder, LocalFunEncoder, LocalFunWireMeta, MAX_ATOM_CHARACTERS,
-    MAX_BIGINT_BYTES, MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_REF_IDS, RawWordSource,
-    ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT,
+    MAX_BIGINT_BYTES, MAX_ETF_BYTES, MAX_ETF_CONTAINERS, MAX_LOCAL_EXT_NESTING, MAX_REF_IDS,
+    RawWordSource, ResolveLocalFunFn, ScalarPair, TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT,
     TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT, TAG_FLOAT_EXT, TAG_INTEGER_EXT, TAG_LARGE_BIG_EXT,
     TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT, TAG_MAP_EXT, TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT,
     TAG_NEW_PID_EXT, TAG_NEW_PORT_EXT, TAG_NEW_REFERENCE_EXT, TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT,
     TAG_PID_EXT, TAG_PORT_EXT, TAG_RECORD_EXT, TAG_REFERENCE_EXT, TAG_SMALL_ATOM_EXT,
     TAG_SMALL_ATOM_UTF8_EXT, TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT,
-    TAG_STRING_EXT, TAG_V4_PORT_EXT, collect_map_pairs_iter, decode_etf_fast_probe,
-    decode_etf_v131_to_detached_checked, decode_etf_v131_to_heap_checked, encode_etf_fast_probe,
-    local_ref_wire_numbers,
+    TAG_STRING_EXT, TAG_V4_PORT_EXT, decode_etf_fast_probe, decode_etf_v131_to_detached_checked,
+    decode_etf_v131_to_heap_checked, encode_etf_fast_probe, local_ext_prefix_len,
+    local_ref_wire_numbers, read_bitstring,
 };
 use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_proc_vec};
 use dreamvm_core_word::{
@@ -43,8 +43,7 @@ use crate::SelectedBlockHash;
 /// ETF zlib-compressed term wrapper tag (`80`).
 pub const TAG_COMPRESSED: u8 = 80;
 
-/// ETF node-local hash wrapper tag (`121`).
-pub const TAG_LOCAL_EXT: u8 = 121;
+pub use dreamvm_core_heap::etf_wire::TAG_LOCAL_EXT;
 
 /// Default zip-bomb cap on declared and actual decompressed ETF payload size (`64 MiB`).
 pub const MAX_DECOMPRESSED_ETF_BYTES: usize = 64 * 1024 * 1024;
@@ -289,7 +288,8 @@ pub struct CoreIovecEncoding {
 }
 
 /// Encodes like [`term_to_binary_with_funs`] and also reports the payloads an
-/// iovec can reference. A compressed encoding is one block, so none are reported.
+/// iovec can reference. An encoding that compression shrank is one block, so none
+/// are reported.
 ///
 /// # Errors
 /// Returns [`CoreEtfErr`] under the conditions of [`term_to_binary_with_funs`].
@@ -325,40 +325,140 @@ pub fn term_to_binary_with_funs(
 /// Step outcome from [`CoreTermEncoder::step_chunk`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreEncodeStep {
-    /// More frames remain; caller may suspend and resume on a later turn.
+    /// Work remains; caller may suspend and resume on a later turn.
     Paused,
-    /// The entire term body has been encoded; call [`CoreTermEncoder::finish`].
+    /// The encoding is complete, hashed and compressed; call [`CoreTermEncoder::finish`].
     Done,
 }
 
 /// Explicit GC-safe workstack encoder for `term_to_binary/1,2` and
 /// `term_to_iovec/1,2`.
 ///
-/// All heap [`RawWord`]s live in `work_words` and `referenced[*].source`, so
-/// callers can sync them through a process root vector across GC pauses.
+/// Between [`Self::step_chunk`] calls the process heap may be collected: carry the
+/// encoder's heap words across with [`Self::sync_roots_to`] and
+/// [`Self::sync_roots_from`]. An error is final. It drops everything the encoder
+/// holds, and every later call returns it again.
 pub struct CoreTermEncoder {
     opts: CoreTermToBinaryOpts,
     iovec: bool,
     body_start: usize,
-    frames: Vec<EncodeFrame>,
-    work_words: Vec<RawWord>,
+    state: EncoderState,
     out: Vec<u8>,
     referenced: Vec<IovecMark>,
+    work: EncodeWork,
+}
+
+/// The containers being encoded, with every heap word they hold.
+#[derive(Default)]
+struct EncodeWork {
+    frames: Vec<EncodeFrame>,
+    words: Vec<RawWord>,
+    /// The pairs of each map being encoded, innermost last.
+    open_maps: Vec<Vec<RawWord>>,
+    /// The map whose pairs are being collected.
+    collecting: Option<MapPairsCursor>,
+    /// Sorts a `deterministic` map's pairs.
+    sorter: BeamCmpCursor,
+}
+
+enum EncoderState {
+    Encoding,
+    /// Hashes the first `cursor` bytes of the body for the `LOCAL_EXT` prefix.
+    Hashing {
+        cursor: usize,
+        hasher: SelectedBlockHash,
+    },
+    Compressing(Deflate),
+    Completed(CoreIovecEncoding),
+    Failed(CoreEtfErr),
+    Consumed,
+}
+
+/// A compressed frame being written.
+struct Deflate {
+    compressor: Compress,
+    /// The `131, 80, Size` header, then room for the largest stream worth keeping.
+    frame: Vec<u8>,
+    /// The last of the input is in: zlib takes nothing but `Finish` from here on.
+    finishing: bool,
 }
 
 enum EncodeFrame {
-    /// Pop one term from `work_words` and encode it.
+    /// Pop one term from `words` and encode it.
     Term,
-    /// Pop one list spine cursor from `work_words`.
+    /// Scan the list at `words[top - 1]` from the cell at `words[top]` on, having
+    /// seen `count` cells. While all were bytes, they are in `out` as a `STRING_EXT`
+    /// at `start`.
+    CountList {
+        start: usize,
+        count: u32,
+        string: bool,
+    },
+    /// Pop one list spine cursor from `words`.
     ListSpine,
-    /// Peek top of `work_words` as tuple word, encode `next`, pop when finished.
+    /// Peek top of `words` as tuple word, encode `next`, pop when finished.
     TupleElems { next: usize, arity: usize },
+    /// Collect a trie node of `collecting`.
+    CollectHamt,
+    /// Sort the pairs in `sorter`.
+    SortMap,
+    /// Encode the last open map's keys and values from word `next` on.
+    MapPairs { next: usize },
+    /// Copy the binary at the top of `words` from payload byte `pos` to `len`.
+    CopyBinary { pos: usize, len: usize },
     /// Patch the 4-byte `NEW_FUN_EXT` size at `size_offset`.
     PatchNewFunSize { size_offset: usize },
 }
 
+/// Work done against one [`CoreTermEncoder::step_chunk`] call's budget.
+struct StepBudget {
+    bytes: usize,
+    nodes: usize,
+    max_bytes: usize,
+    max_nodes: usize,
+    started: bool,
+}
+
+impl StepBudget {
+    /// Whether to stop before the next step. A call always takes at least one.
+    #[inline]
+    fn pauses(&mut self) -> bool {
+        core::mem::replace(&mut self.started, true) && self.is_spent(0)
+    }
+
+    /// Whether nothing is left once `bytes` more are billed.
+    #[inline]
+    fn is_spent(&self, bytes: usize) -> bool {
+        self.nodes >= self.max_nodes || self.bytes.saturating_add(bytes) >= self.max_bytes
+    }
+
+    fn bytes_left(&self) -> usize {
+        self.max_bytes.saturating_sub(self.bytes).max(1)
+    }
+
+    fn nodes_left(&self) -> usize {
+        self.max_nodes.saturating_sub(self.nodes).max(1)
+    }
+}
+
 /// Minimum byte length of an off-heap aligned binary to reference in an iovec.
 const IOVEC_REF_MIN_BYTES: usize = 64;
+
+/// List cells scanned for the price of one encoded node.
+const LIST_CELLS_PER_NODE: usize = 8;
+
+/// Pairs of a map sorted in one step when no key needs following. A flatmap's most.
+const DIRECT_SORT_PAIRS: usize = 32;
+
+/// Comparison fuel a sort spends between two looks at the byte budget.
+const SORT_FUEL_PER_STEP: usize = 64;
+
+/// Input and output of one zlib call. Fixed, so that how the work was sliced
+/// never shows in the compressed bytes.
+const DEFLATE_CHUNK_BYTES: usize = 4096;
+
+/// Length of a compressed frame's `131, 80, Size` header.
+const COMPRESSED_HEADER_BYTES: usize = 6;
 
 impl CoreTermEncoder {
     /// Initializes a single-pass ETF encoder for `root`.
@@ -387,10 +487,14 @@ impl CoreTermEncoder {
             opts,
             iovec,
             body_start,
-            frames: vec![EncodeFrame::Term],
-            work_words: vec![root],
+            state: EncoderState::Encoding,
             out,
             referenced: Vec::new(),
+            work: EncodeWork {
+                frames: vec![EncodeFrame::Term],
+                words: vec![root],
+                ..EncodeWork::default()
+            },
         })
     }
 
@@ -398,30 +502,71 @@ impl CoreTermEncoder {
     /// traces and relocates them across suspended turns.
     pub fn sync_roots_to(&self, roots: &mut ProcWordVec) {
         roots.clear();
-        for mark in &self.referenced {
-            roots.push(mark.source);
+        let marks = match &self.state {
+            EncoderState::Completed(encoding) => &encoding.referenced,
+            _ => &self.referenced,
+        };
+        roots.extend(marks.iter().map(|mark| mark.source));
+        roots.extend_from_slice(&self.work.words);
+        for pairs in &self.work.open_maps {
+            roots.extend_from_slice(pairs);
         }
-        roots.extend_from_slice(&self.work_words);
+        if let Some(map) = &self.work.collecting {
+            map.sync_roots_to(roots);
+        }
+        self.work.sorter.sync_roots_to(roots);
     }
 
     /// Restores potentially GC-relocated [`RawWord`]s from `roots` before
-    /// resuming [`Self::step_chunk`].
+    /// resuming [`Self::step_chunk`]. Roots other than those
+    /// [`Self::sync_roots_to`] wrote fail the encoding.
     pub fn sync_roots_from(&mut self, roots: &[RawWord]) {
-        let n_refs = self.referenced.len();
-        for (mark, &w) in self.referenced.iter_mut().zip(roots.iter().take(n_refs)) {
-            mark.source = w;
-        }
-        self.work_words.clear();
-        if let Some(rest) = roots.get(n_refs..) {
-            self.work_words.extend_from_slice(rest);
+        if self.restore_roots(roots).is_none() {
+            self.fail(CoreEtfErr::BadArg);
         }
     }
 
-    /// Encodes up to `max_bytes` of output or `max_nodes` term nodes, returning
-    /// `(step, bytes_produced, nodes_visited)`.
+    fn restore_roots(&mut self, mut roots: &[RawWord]) -> Option<()> {
+        let marks = match &mut self.state {
+            EncoderState::Failed(_) | EncoderState::Consumed => return Some(()),
+            EncoderState::Completed(encoding) => &mut encoding.referenced,
+            _ => &mut self.referenced,
+        };
+        for mark in marks {
+            mark.source = *roots.split_off_first()?;
+        }
+        for words in core::iter::once(&mut self.work.words).chain(&mut self.work.open_maps) {
+            let len = words.len();
+            words.copy_from_slice(roots.split_off(..len)?);
+        }
+        if let Some(map) = &mut self.work.collecting {
+            map.sync_roots_from(&mut roots)?;
+        }
+        self.work.sorter.sync_roots_from(&mut roots)?;
+        roots.is_empty().then_some(())
+    }
+
+    /// Drops all work and makes `err` the answer to every later call.
+    fn fail(&mut self, err: CoreEtfErr) {
+        self.state = EncoderState::Failed(err);
+        self.work = EncodeWork::default();
+        self.out = Vec::new();
+        self.referenced = Vec::new();
+    }
+
+    /// Works until `max_bytes` bytes or `max_nodes` nodes are spent, returning
+    /// `(step, bytes_spent, nodes_spent)`.
+    ///
+    /// Bytes are those written, compared in binaries, hashed, and fed to or produced
+    /// by zlib. Nodes are terms encoded, map nodes collected, map sort steps and
+    /// groups of scanned list cells. The budget is checked between steps. The steps
+    /// that can pass it are one small term (a number, atom, identity, binary of up to
+    /// 64 bytes, or the head of a fun or record), one list scan, 64 sort steps and
+    /// one 4 KiB zlib call.
     ///
     /// # Errors
-    /// Returns [`CoreEtfErr`] on invalid terms, unknown atoms/nodes, or limits.
+    /// Returns [`CoreEtfErr`] on invalid terms, unknown atoms/nodes, or limits, and
+    /// [`CoreEtfErr::BadArg`] after [`Self::finish`] took the encoding.
     pub fn step_chunk(
         &mut self,
         src: &impl RawWordSource,
@@ -430,113 +575,374 @@ impl CoreTermEncoder {
         max_bytes: usize,
         max_nodes: usize,
     ) -> Result<(CoreEncodeStep, usize, usize), CoreEtfErr> {
-        let start_out = self.out.len();
-        let mut nodes = 0usize;
-        let minor_version = self.opts.minor_version;
-        let local = self.opts.local;
-        let deterministic = self.opts.deterministic;
+        let mut budget = StepBudget {
+            bytes: 0,
+            nodes: 0,
+            max_bytes,
+            max_nodes,
+            started: false,
+        };
+        match self.run(src, ctx, resolve_fun, &mut budget) {
+            Ok(step) => Ok((step, budget.bytes, budget.nodes)),
+            Err(err) => {
+                self.fail(err);
+                Err(err)
+            }
+        }
+    }
 
-        while let Some(frame) = self.frames.pop() {
-            match frame {
-                EncodeFrame::ListSpine => {
-                    let cur = self.work_words.pop().ok_or(CoreEtfErr::BadArg)?;
-                    if is_cons_like(cur) {
-                        let pair = src
-                            .read_tail(cur, TAG_CONS)
-                            .and_then(|s| s.get(..2))
-                            .ok_or(CoreEtfErr::BadArg)?;
-                        self.frames.push(EncodeFrame::ListSpine);
-                        self.work_words.push(pair[1]);
-                        self.frames.push(EncodeFrame::Term);
-                        self.work_words.push(pair[0]);
-                    } else if cur.0 == NIL_RAW {
-                        self.out.push(TAG_NIL_EXT);
-                    } else {
-                        self.frames.push(EncodeFrame::Term);
-                        self.work_words.push(cur);
+    fn run(
+        &mut self,
+        src: &impl RawWordSource,
+        ctx: EtfContext<'_>,
+        resolve_fun: Option<ResolveLocalFunFn<'_>>,
+        budget: &mut StepBudget,
+    ) -> Result<CoreEncodeStep, CoreEtfErr> {
+        loop {
+            match &self.state {
+                EncoderState::Completed(_) => return Ok(CoreEncodeStep::Done),
+                EncoderState::Failed(err) => return Err(*err),
+                EncoderState::Consumed => return Err(CoreEtfErr::BadArg),
+                EncoderState::Encoding => {
+                    while !self.work.frames.is_empty() {
+                        if budget.pauses() {
+                            return Ok(CoreEncodeStep::Paused);
+                        }
+                        self.encode_step(src, ctx, resolve_fun, budget)?;
                     }
+                    self.end_encoding()?;
                 }
-                EncodeFrame::TupleElems { next, arity } => {
-                    let tuple_word = *self.work_words.last().ok_or(CoreEtfErr::BadArg)?;
-                    let tail = src
-                        .read_tail(tuple_word, TAG_TUPLE)
-                        .ok_or(CoreEtfErr::BadArg)?;
-                    let elems = tail.get(1..1 + arity).ok_or(CoreEtfErr::BadArg)?;
-                    let elem = *elems.get(next).ok_or(CoreEtfErr::BadArg)?;
-                    if next + 1 < arity {
-                        self.frames.push(EncodeFrame::TupleElems {
-                            next: next + 1,
-                            arity,
-                        });
-                    } else {
-                        let _ = self.work_words.pop();
+                EncoderState::Hashing { .. } => {
+                    if budget.pauses() {
+                        return Ok(CoreEncodeStep::Paused);
                     }
-                    self.frames.push(EncodeFrame::Term);
-                    self.work_words.push(elem);
+                    self.hash_step(budget)?;
                 }
-                EncodeFrame::PatchNewFunSize { size_offset } => {
-                    let byte_len = self
-                        .out
-                        .len()
-                        .checked_sub(size_offset)
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or(CoreEtfErr::SystemLimit)?;
-                    let dst = self
-                        .out
-                        .get_mut(size_offset..size_offset + 4)
-                        .ok_or(CoreEtfErr::BadArg)?;
-                    dst.copy_from_slice(&byte_len.to_be_bytes());
-                }
-                EncodeFrame::Term => {
-                    let w = self.work_words.pop().ok_or(CoreEtfErr::BadArg)?;
-                    nodes += 1;
-                    self.encode_one_term(
-                        src,
-                        w,
-                        ctx,
-                        minor_version,
-                        local,
-                        deterministic,
-                        resolve_fun,
-                    )?;
-                    if !self.frames.is_empty()
-                        && (nodes >= max_nodes || self.out.len() - start_out >= max_bytes)
-                    {
-                        return Ok((CoreEncodeStep::Paused, self.out.len() - start_out, nodes));
+                EncoderState::Compressing(_) => {
+                    if budget.pauses() {
+                        return Ok(CoreEncodeStep::Paused);
                     }
+                    self.compress_step(budget)?;
                 }
             }
         }
-        Ok((CoreEncodeStep::Done, self.out.len() - start_out, nodes))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn end_encoding(&mut self) -> Result<(), CoreEtfErr> {
+        if !self.opts.local {
+            return self.start_compressing();
+        }
+        let body_len = self.out.len() - self.body_start;
+        self.state = EncoderState::Hashing {
+            cursor: 0,
+            hasher: SelectedBlockHash::new(self.opts.local_hash_seed, body_len),
+        };
+        Ok(())
+    }
+
+    fn hash_step(&mut self, budget: &mut StepBudget) -> Result<(), CoreEtfErr> {
+        let EncoderState::Hashing { cursor, hasher } = &mut self.state else {
+            return Err(CoreEtfErr::BadArg);
+        };
+        let body = self.out.get(self.body_start..).ok_or(CoreEtfErr::BadArg)?;
+        let rest = body.get(*cursor..).ok_or(CoreEtfErr::BadArg)?;
+        let chunk = &rest[..rest.len().min(budget.bytes_left())];
+        hasher.push(chunk);
+        *cursor += chunk.len();
+        budget.bytes += chunk.len();
+        if *cursor < body.len() {
+            return Ok(());
+        }
+        let digest = hasher
+            .finish_with_last_iov_segment_len(last_iovec_fragment(
+                body.len(),
+                self.body_start,
+                &self.referenced,
+            ))
+            .ok_or(CoreEtfErr::BadArg)?;
+        self.out
+            .get_mut(2..6)
+            .ok_or(CoreEtfErr::BadArg)?
+            .copy_from_slice(&digest.to_be_bytes());
+        self.start_compressing()
+    }
+
+    fn start_compressing(&mut self) -> Result<(), CoreEtfErr> {
+        let level = self.opts.compressed.unwrap_or(0);
+        let body_len = self.out.len() - 1;
+        if level == 0 || body_len < 5 {
+            self.complete_plain();
+            return Ok(());
+        }
+        let declared_len = u32::try_from(body_len).map_err(|_| CoreEtfErr::SystemLimit)?;
+        // The frame must not outgrow the plain encoding.
+        let mut frame = vec![0u8; COMPRESSED_HEADER_BYTES + body_len - 5];
+        frame[0] = ETF_VERSION_MAGIC;
+        frame[1] = TAG_COMPRESSED;
+        frame[2..COMPRESSED_HEADER_BYTES].copy_from_slice(&declared_len.to_be_bytes());
+        self.state = EncoderState::Compressing(Deflate {
+            compressor: Compress::new(Compression::new(u32::from(level)), true),
+            frame,
+            finishing: false,
+        });
+        Ok(())
+    }
+
+    fn compress_step(&mut self, budget: &mut StepBudget) -> Result<(), CoreEtfErr> {
+        let EncoderState::Compressing(deflate) = &mut self.state else {
+            return Err(CoreEtfErr::BadArg);
+        };
+        let compressor = &mut deflate.compressor;
+        let (in_before, out_before) = (compressor.total_in(), compressor.total_out());
+        let input = usize::try_from(in_before)
+            .ok()
+            .and_then(|pos| self.out.get(1 + pos..))
+            .ok_or(CoreEtfErr::BadArg)?;
+        let room = usize::try_from(out_before)
+            .ok()
+            .and_then(|pos| deflate.frame.get_mut(COMPRESSED_HEADER_BYTES + pos..))
+            .ok_or(CoreEtfErr::BadArg)?;
+        let room_len = room.len();
+        deflate.finishing |= input.len() <= DEFLATE_CHUNK_BYTES;
+        let status = compressor.compress(
+            &input[..input.len().min(DEFLATE_CHUNK_BYTES)],
+            &mut room[..room_len.min(DEFLATE_CHUNK_BYTES)],
+            if deflate.finishing {
+                FlushCompress::Finish
+            } else {
+                FlushCompress::None
+            },
+        );
+        let consumed = (compressor.total_in() - in_before) as usize;
+        let produced = (compressor.total_out() - out_before) as usize;
+        budget.bytes += consumed.max(produced).max(1);
+        match status {
+            Ok(Status::StreamEnd) => {
+                let frame_len = deflate.frame.len() - (room_len - produced);
+                deflate.frame.truncate(frame_len);
+                let bytes = core::mem::take(&mut deflate.frame);
+                self.complete(CoreIovecEncoding {
+                    bytes,
+                    referenced: Vec::new(),
+                    prefix_len: 0,
+                });
+            }
+            Ok(_) if produced < room_len && consumed + produced > 0 => {}
+            // Compression does not pay (or failed): keep the plain encoding.
+            _ => self.complete_plain(),
+        }
+        Ok(())
+    }
+
+    fn complete_plain(&mut self) {
+        let encoding = CoreIovecEncoding {
+            bytes: core::mem::take(&mut self.out),
+            referenced: core::mem::take(&mut self.referenced),
+            prefix_len: if self.opts.local { 6 } else { 0 },
+        };
+        self.complete(encoding);
+    }
+
+    fn complete(&mut self, encoding: CoreIovecEncoding) {
+        self.state = EncoderState::Completed(encoding);
+        self.out = Vec::new();
+        self.referenced = Vec::new();
+    }
+
+    /// Takes the encoding once [`Self::step_chunk`] has returned
+    /// [`CoreEncodeStep::Done`].
+    ///
+    /// # Errors
+    /// Returns the error the encoding failed with, or [`CoreEtfErr::BadArg`] when it is
+    /// not done yet or was already taken.
+    pub fn finish(&mut self) -> Result<CoreIovecEncoding, CoreEtfErr> {
+        match core::mem::replace(&mut self.state, EncoderState::Consumed) {
+            EncoderState::Completed(encoding) => Ok(encoding),
+            state => {
+                let err = match &state {
+                    EncoderState::Failed(err) => *err,
+                    _ => CoreEtfErr::BadArg,
+                };
+                self.state = state;
+                Err(err)
+            }
+        }
+    }
+
+    /// Takes one step of the top frame.
+    fn encode_step(
+        &mut self,
+        src: &impl RawWordSource,
+        ctx: EtfContext<'_>,
+        resolve_fun: Option<ResolveLocalFunFn<'_>>,
+        budget: &mut StepBudget,
+    ) -> Result<(), CoreEtfErr> {
+        let written = self.out.len();
+        let minor_version = self.opts.minor_version;
+        let sort_atoms = self.sort_atoms(ctx);
+        let work = &mut self.work;
+        match work.frames.pop().ok_or(CoreEtfErr::BadArg)? {
+            EncodeFrame::Term => {
+                let w = work.words.pop().ok_or(CoreEtfErr::BadArg)?;
+                self.encode_one_term(src, w, ctx, resolve_fun, budget)?;
+            }
+            EncodeFrame::CountList {
+                start,
+                count,
+                string,
+            } => {
+                let cur = work.words.pop().ok_or(CoreEtfErr::BadArg)?;
+                work.count_list(src, cur, (start, count, string), &mut self.out, budget)?;
+            }
+            EncodeFrame::ListSpine => {
+                let mut cur = work.words.pop().ok_or(CoreEtfErr::BadArg)?;
+                while is_cons_like(cur) {
+                    let pair = read_cell(src, cur)?;
+                    let leaf = encode_leaf(pair[0], ctx.atoms, minor_version, &mut self.out)?;
+                    if leaf {
+                        budget.nodes += 1;
+                    }
+                    if !leaf || budget.is_spent(self.out.len() - written) {
+                        work.frames.push(EncodeFrame::ListSpine);
+                        work.words.push(pair[1]);
+                        if !leaf {
+                            self.encode_one_term(src, pair[0], ctx, resolve_fun, budget)?;
+                        }
+                        budget.bytes += self.out.len() - written;
+                        return Ok(());
+                    }
+                    cur = pair[1];
+                }
+                if cur.0 == NIL_RAW {
+                    self.out.push(TAG_NIL_EXT);
+                } else {
+                    work.push_term(cur);
+                }
+            }
+            EncodeFrame::TupleElems { next, arity } => {
+                let tuple_word = *work.words.last().ok_or(CoreEtfErr::BadArg)?;
+                let elems = src
+                    .read_tail(tuple_word, TAG_TUPLE)
+                    .and_then(|tail| tail.get(1..1 + arity))
+                    .ok_or(CoreEtfErr::BadArg)?;
+                let (at, elem) = encode_leaves(
+                    elems,
+                    next,
+                    written,
+                    (ctx.atoms, minor_version),
+                    &mut self.out,
+                    budget,
+                )?;
+                if at < arity {
+                    work.frames
+                        .push(EncodeFrame::TupleElems { next: at, arity });
+                } else {
+                    let _ = work.words.pop();
+                }
+                if let Some(elem) = elem {
+                    self.encode_one_term(src, elem, ctx, resolve_fun, budget)?;
+                }
+            }
+            EncodeFrame::MapPairs { next } => {
+                let pairs = work.open_maps.last().ok_or(CoreEtfErr::BadArg)?;
+                let (at, elem) = encode_leaves(
+                    pairs,
+                    next,
+                    written,
+                    (ctx.atoms, minor_version),
+                    &mut self.out,
+                    budget,
+                )?;
+                if at < pairs.len() {
+                    work.frames.push(EncodeFrame::MapPairs { next: at });
+                } else {
+                    let _ = work.open_maps.pop();
+                }
+                if let Some(elem) = elem {
+                    self.encode_one_term(src, elem, ctx, resolve_fun, budget)?;
+                }
+            }
+            EncodeFrame::CollectHamt => {
+                budget.nodes += 1;
+                let mut map = work.collecting.take().ok_or(CoreEtfErr::BadArg)?;
+                map.step(src).ok_or(CoreEtfErr::BadArg)?;
+                work.collect_or_open(src, map, sort_atoms);
+            }
+            EncodeFrame::SortMap => {
+                let granted = budget.nodes_left().min(SORT_FUEL_PER_STEP);
+                let mut fuel = granted;
+                let sorted = work.sorter.step(src, Some(ctx.atoms), &mut fuel).is_some();
+                budget.nodes += granted - fuel;
+                budget.bytes += work.sorter.take_compared_bytes();
+                if sorted {
+                    let pairs = work.sorter.take_sorted();
+                    work.open_map(pairs);
+                } else {
+                    work.frames.push(EncodeFrame::SortMap);
+                }
+            }
+            EncodeFrame::CopyBinary { pos, len } => {
+                let w = *work.words.last().ok_or(CoreEtfErr::BadArg)?;
+                let n = (len - pos).min(budget.bytes_left());
+                BitsView::read(src, w)
+                    .and_then(|bits| bits.append_bytes(pos, n, &mut self.out))
+                    .ok_or(CoreEtfErr::BadArg)?;
+                if pos + n < len {
+                    work.frames
+                        .push(EncodeFrame::CopyBinary { pos: pos + n, len });
+                } else {
+                    let _ = work.words.pop();
+                }
+            }
+            EncodeFrame::PatchNewFunSize { size_offset } => {
+                let byte_len = self
+                    .out
+                    .len()
+                    .checked_sub(size_offset)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or(CoreEtfErr::SystemLimit)?;
+                let dst = self
+                    .out
+                    .get_mut(size_offset..size_offset + 4)
+                    .ok_or(CoreEtfErr::BadArg)?;
+                dst.copy_from_slice(&byte_len.to_be_bytes());
+            }
+        }
+        // A list that turns out not to be a string takes its bytes back.
+        budget.bytes += self.out.len().saturating_sub(written);
+        Ok(())
+    }
+
+    /// The atom table to sort map keys with, if they are to be sorted.
+    fn sort_atoms<'a>(&self, ctx: EtfContext<'a>) -> Option<&'a AtomTable> {
+        self.opts.deterministic.then_some(ctx.atoms)
+    }
+
+    /// Encodes `w`, or its head with frames for the rest.
     fn encode_one_term(
         &mut self,
         src: &impl RawWordSource,
         w: RawWord,
         ctx: EtfContext<'_>,
-        minor_version: CoreMinorVersion,
-        local: bool,
-        deterministic: bool,
         resolve_fun: Option<ResolveLocalFunFn<'_>>,
+        budget: &mut StepBudget,
     ) -> Result<(), CoreEtfErr> {
+        budget.nodes += 1;
+        let sort_atoms = self.sort_atoms(ctx);
+        let CoreTermToBinaryOpts {
+            minor_version,
+            local,
+            ..
+        } = self.opts;
         let out = &mut self.out;
-        if let Some(v) = w.as_small() {
-            encode_small_i64_v1(v, out);
-            return Ok(());
-        }
-        if w.0 == NIL_RAW {
-            out.push(TAG_NIL_EXT);
+        let work = &mut self.work;
+        if encode_leaf(w, ctx.atoms, minor_version, out)? {
             return Ok(());
         }
         if w.0 == EMPTY_TUPLE_RAW {
             out.push(TAG_SMALL_TUPLE_EXT);
             out.push(0);
             return Ok(());
-        }
-        if let Some(atom_id) = w.as_atom() {
-            return encode_atom_core_id(atom_id, ctx.atoms, minor_version, out);
         }
         if let Some((local_pid_id, serial)) = w.local_pid_numbers() {
             out.push(TAG_NEW_PID_EXT);
@@ -554,15 +960,10 @@ impl CoreTermEncoder {
             return Ok(());
         }
         if is_cons_like(w) {
-            if write_string_ext_if_byte_list(src, w, out) {
-                return Ok(());
-            }
-            let len = count_cons_len_v1(src, w)?;
-            out.push(TAG_LIST_EXT);
-            out.extend_from_slice(&len.to_be_bytes());
-            self.frames.push(EncodeFrame::ListSpine);
-            self.work_words.push(w);
-            return Ok(());
+            let start = out.len();
+            out.extend_from_slice(&[TAG_STRING_EXT, 0, 0]);
+            work.words.push(w);
+            return work.count_list(src, w, (start, 0, true), out, budget);
         }
         if is_tuple_like(w) {
             let tail = src.read_tail(w, TAG_TUPLE).ok_or(CoreEtfErr::BadArg)?;
@@ -587,8 +988,8 @@ impl CoreTermEncoder {
                 if tail.get(1..1 + arity).is_none() {
                     return Err(CoreEtfErr::BadArg);
                 }
-                self.frames.push(EncodeFrame::TupleElems { next: 0, arity });
-                self.work_words.push(w);
+                work.frames.push(EncodeFrame::TupleElems { next: 0, arity });
+                work.words.push(w);
             }
             return Ok(());
         }
@@ -615,43 +1016,49 @@ impl CoreTermEncoder {
                     let limbs = tail.get(1..1 + limb_count).ok_or(CoreEtfErr::BadArg)?;
                     encode_bigint_v1(is_neg, limbs, out)?;
                 }
-                HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
-                    let written = out.len();
-                    encode_bitstring_v1(src, w, out)?;
-                    if self.iovec && out.get(written) == Some(&TAG_BINARY_EXT) {
-                        let payload_len = out.len() - written - 5;
-                        if payload_len > IOVEC_REF_MIN_BYTES {
-                            let aligned = match hdr & HDR_SUBTAG_MASK {
-                                HDR_REFC_BIN => true,
-                                HDR_SUB_BIN => RawWord::sub_bin_rem_bits(hdr).1 == 0,
-                                _ => false,
-                            };
-                            if aligned {
-                                self.referenced.push(IovecMark {
-                                    start: written + 5,
-                                    len: payload_len,
-                                    source: w,
-                                });
-                            }
+                HDR_HEAP_BIN => {
+                    let byte_len = RawWord::header_payload(hdr);
+                    let len32 = u32::try_from(byte_len).map_err(|_| CoreEtfErr::SystemLimit)?;
+                    out.push(TAG_BINARY_EXT);
+                    out.extend_from_slice(&len32.to_be_bytes());
+                    append_heap_bin(tail, byte_len, out).ok_or(CoreEtfErr::BadArg)?;
+                }
+                subtag @ (HDR_REFC_BIN | HDR_SUB_BIN) => {
+                    let bits = BitsView::read(src, w).ok_or(CoreEtfErr::BadArg)?;
+                    let len = bits.bit_len.div_ceil(8);
+                    let len32 = u32::try_from(len).map_err(|_| CoreEtfErr::SystemLimit)?;
+                    let tail_bits = (bits.bit_len % 8) as u8;
+                    if tail_bits == 0 {
+                        out.push(TAG_BINARY_EXT);
+                        out.extend_from_slice(&len32.to_be_bytes());
+                    } else {
+                        out.push(TAG_BIT_BINARY_EXT);
+                        out.extend_from_slice(&len32.to_be_bytes());
+                        out.push(tail_bits);
+                    }
+                    if len <= IOVEC_REF_MIN_BYTES {
+                        bits.append_bytes(0, len, out).ok_or(CoreEtfErr::BadArg)?;
+                    } else {
+                        let aligned =
+                            subtag == HDR_REFC_BIN || RawWord::sub_bin_rem_bits(hdr).1 == 0;
+                        if self.iovec && tail_bits == 0 && aligned {
+                            self.referenced.push(IovecMark {
+                                start: out.len(),
+                                len,
+                                source: w,
+                            });
                         }
+                        out.reserve(len);
+                        work.frames.push(EncodeFrame::CopyBinary { pos: 0, len });
+                        work.words.push(w);
                     }
                 }
                 HDR_FLATMAP | HDR_HAMT_NODE => {
-                    let mut pairs = collect_map_pairs_iter(src, w).ok_or(CoreEtfErr::BadArg)?;
-                    let len32 = u32::try_from(pairs.len()).map_err(|_| CoreEtfErr::SystemLimit)?;
-                    if deterministic && pairs.len() > 1 {
-                        pairs.sort_by(|(ka, _), (kb, _)| {
-                            beam_cmp_in_source(src, Some(ctx.atoms), *ka, *kb, true)
-                        });
-                    }
+                    let map = MapPairsCursor::new(src, w).ok_or(CoreEtfErr::BadArg)?;
+                    let len32 = u32::try_from(map.size()).map_err(|_| CoreEtfErr::SystemLimit)?;
                     out.push(TAG_MAP_EXT);
                     out.extend_from_slice(&len32.to_be_bytes());
-                    for &(k, v) in pairs.iter().rev() {
-                        self.frames.push(EncodeFrame::Term);
-                        self.work_words.push(v);
-                        self.frames.push(EncodeFrame::Term);
-                        self.work_words.push(k);
-                    }
+                    work.collect_or_open(src, map, sort_atoms);
                 }
                 HDR_COLD_HANDLE => {
                     let word1 = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
@@ -814,12 +1221,10 @@ impl CoreTermEncoder {
                         encode_atom_core_id(m_atom, ctx.atoms, minor_version, out)?;
                         encode_small_i64_v1(i64::from(arity), out);
                         encode_small_i64_v1(0, out);
-                        self.frames
+                        work.frames
                             .push(EncodeFrame::PatchNewFunSize { size_offset });
-                        self.frames.push(EncodeFrame::Term);
-                        self.work_words.push(fv);
-                        self.frames.push(EncodeFrame::Term);
-                        self.work_words.push(creator_w);
+                        work.push_term(fv);
+                        work.push_term(creator_w);
                     } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
                         if payload < 4 {
                             return Err(CoreEtfErr::BadArg);
@@ -854,14 +1259,12 @@ impl CoreTermEncoder {
                         encode_atom_core_id(m_atom, ctx.atoms, minor_version, out)?;
                         encode_small_i64_v1(i64::from(old_index), out);
                         encode_small_i64_v1(i64::from(old_uniq), out);
-                        self.frames
+                        work.frames
                             .push(EncodeFrame::PatchNewFunSize { size_offset });
                         for &fv in free_vars.iter().rev() {
-                            self.frames.push(EncodeFrame::Term);
-                            self.work_words.push(fv);
+                            work.push_term(fv);
                         }
-                        self.frames.push(EncodeFrame::Term);
-                        self.work_words.push(creator_w);
+                        work.push_term(creator_w);
                     } else {
                         let (meta, creator): (LocalFunWireMeta, RawWord) = resolve_fun
                             .and_then(|r| Some((r.lambda(flags, packed)?, r.creator()?)))
@@ -878,14 +1281,12 @@ impl CoreTermEncoder {
                         encode_atom_core_id(meta.mod_atom, ctx.atoms, minor_version, out)?;
                         encode_small_i64_v1(i64::from(meta.old_index), out);
                         encode_small_i64_v1(i64::from(meta.old_uniq), out);
-                        self.frames
+                        work.frames
                             .push(EncodeFrame::PatchNewFunSize { size_offset });
                         for &fv in free_vars.iter().rev() {
-                            self.frames.push(EncodeFrame::Term);
-                            self.work_words.push(fv);
+                            work.push_term(fv);
                         }
-                        self.frames.push(EncodeFrame::Term);
-                        self.work_words.push(creator);
+                        work.push_term(creator);
                     }
                 }
                 HDR_NATIVE_REC => {
@@ -919,8 +1320,7 @@ impl CoreTermEncoder {
                         encode_atom_core_id(fa, ctx.atoms, minor_version, out)?;
                     }
                     for &v in vals.iter().rev() {
-                        self.frames.push(EncodeFrame::Term);
-                        self.work_words.push(v);
+                        work.push_term(v);
                     }
                 }
                 _ => return Err(CoreEtfErr::UnsupportedTerm),
@@ -929,71 +1329,123 @@ impl CoreTermEncoder {
         }
         Err(CoreEtfErr::BadArg)
     }
+}
 
-    /// Finalizes `local` block hashing and optional zlib compression, returning
-    /// the finished [`CoreIovecEncoding`].
-    ///
-    /// # Errors
-    /// Returns [`CoreEtfErr`] if framing or compression limits are exceeded.
-    pub fn finish(mut self) -> Result<CoreIovecEncoding, CoreEtfErr> {
-        if self.opts.local {
-            let inner_body = self.out.get(self.body_start..).ok_or(CoreEtfErr::BadArg)?;
-            let mut hasher = SelectedBlockHash::new(self.opts.local_hash_seed, inner_body.len());
-            hasher.push(inner_body);
-            let digest = hasher
-                .finish_with_last_iov_segment_len(last_iovec_fragment(
-                    inner_body.len(),
-                    self.body_start,
-                    &self.referenced,
-                ))
-                .ok_or(CoreEtfErr::BadArg)?;
-            if let Some(hash_slot) = self.out.get_mut(2..6) {
-                hash_slot.copy_from_slice(&digest.to_be_bytes());
-            }
+impl EncodeWork {
+    fn push_term(&mut self, w: RawWord) {
+        self.frames.push(EncodeFrame::Term);
+        self.words.push(w);
+    }
+
+    /// Goes on with `map`: more collecting, then sorting if given `sort_atoms`, then its
+    /// keys and values.
+    fn collect_or_open(
+        &mut self,
+        src: &impl RawWordSource,
+        map: MapPairsCursor,
+        sort_atoms: Option<&AtomTable>,
+    ) {
+        if !map.is_done() {
+            self.collecting = Some(map);
+            self.frames.push(EncodeFrame::CollectHamt);
+            return;
         }
+        if sort_atoms.is_none() || map.size() < 2 {
+            return self.open_map(map.into_pairs());
+        }
+        if map.size() <= DIRECT_SORT_PAIRS && map.keys().all(|key| !is_pointer_like(key)) {
+            let mut pairs = map.into_pairs();
+            pairs
+                .as_chunks_mut::<2>()
+                .0
+                .sort_by(|[a, _], [b, _]| beam_cmp_in_source(src, sort_atoms, *a, *b, true));
+            return self.open_map(pairs);
+        }
+        self.sorter.start_sort(map);
+        self.frames.push(EncodeFrame::SortMap);
+    }
 
-        let compressed = matches!(self.opts.compressed, Some(level) if level > 0);
-        let bytes = match self.opts.compressed {
-            None | Some(0) => self.out,
-            Some(level) => {
-                let full_body = self.out.get(1..).ok_or(CoreEtfErr::BadArg)?;
-                let body_len = full_body.len();
-                if body_len < 5 {
-                    self.out
-                } else {
-                    let declared_len =
-                        u32::try_from(body_len).map_err(|_| CoreEtfErr::SystemLimit)?;
-                    let max_compressed = body_len.saturating_sub(5);
-                    let mut compressed_buf = vec![0u8; max_compressed];
-                    let mut compressor = Compress::new(Compression::new(u32::from(level)), true);
-                    let status =
-                        compressor.compress(full_body, &mut compressed_buf, FlushCompress::Finish);
-                    let total_out = usize::try_from(compressor.total_out()).unwrap_or(usize::MAX);
-                    if matches!(status, Ok(Status::StreamEnd)) && total_out <= max_compressed {
-                        let mut framed = Vec::with_capacity(6 + total_out);
-                        framed.push(ETF_VERSION_MAGIC);
-                        framed.push(TAG_COMPRESSED);
-                        framed.extend_from_slice(&declared_len.to_be_bytes());
-                        if let Some(comp_slice) = compressed_buf.get(..total_out) {
-                            framed.extend_from_slice(comp_slice);
-                        }
-                        framed
-                    } else {
-                        self.out
+    /// Scans the list on top of `words` from `cur` on, writing it as a `STRING_EXT` for
+    /// as long as it can be one. `scan` is the state an [`EncodeFrame::CountList`] keeps.
+    fn count_list(
+        &mut self,
+        src: &impl RawWordSource,
+        mut cur: RawWord,
+        scan: (usize, u32, bool),
+        out: &mut Vec<u8>,
+        budget: &mut StepBudget,
+    ) -> Result<(), CoreEtfErr> {
+        let (start, seen, mut string) = scan;
+        let cells = budget.nodes_left().saturating_mul(LIST_CELLS_PER_NODE);
+        let mut scanned = 0usize;
+        if string {
+            let cells = cells.min(budget.bytes_left());
+            let mut chunk = [0u8; 64];
+            while string && scanned < cells && is_cons_like(cur) {
+                let mut len = 0usize;
+                let room = chunk.len().min(cells - scanned);
+                for slot in &mut chunk[..room] {
+                    if !is_cons_like(cur) {
+                        break;
                     }
+                    let [head, tail] = *read_cell(src, cur)?;
+                    let Some(byte) = head.as_small().and_then(|n| u8::try_from(n).ok()) else {
+                        string = false;
+                        break;
+                    };
+                    *slot = byte;
+                    len += 1;
+                    cur = tail;
+                }
+                scanned += len;
+                string &= seen as usize + scanned <= usize::from(u16::MAX);
+                if string {
+                    out.extend_from_slice(&chunk[..len]);
+                } else {
+                    out.truncate(start);
                 }
             }
-        };
+        }
+        if !string {
+            while scanned < cells && is_cons_like(cur) {
+                cur = read_cell(src, cur)?[1];
+                scanned += 1;
+            }
+        }
+        budget.nodes += scanned / LIST_CELLS_PER_NODE;
+        let count = u32::try_from(scanned)
+            .ok()
+            .and_then(|scanned| seen.checked_add(scanned))
+            .ok_or(CoreEtfErr::SystemLimit)?;
+        if is_cons_like(cur) {
+            // Fewer cells than a node's worth still cost one, or they would be free.
+            budget.nodes += usize::from(scanned < LIST_CELLS_PER_NODE);
+            self.words.push(cur);
+            self.frames.push(EncodeFrame::CountList {
+                start,
+                count,
+                string,
+            });
+            return Ok(());
+        }
+        if string && cur.0 == NIL_RAW {
+            let _ = self.words.pop();
+            out.get_mut(start + 1..start + 3)
+                .ok_or(CoreEtfErr::BadArg)?
+                .copy_from_slice(&(count as u16).to_be_bytes());
+            return Ok(());
+        }
+        out.truncate(start);
+        out.push(TAG_LIST_EXT);
+        out.extend_from_slice(&count.to_be_bytes());
+        // The list's first cell is back on top of `words`.
+        self.frames.push(EncodeFrame::ListSpine);
+        Ok(())
+    }
 
-        Ok(CoreIovecEncoding {
-            bytes,
-            referenced: if compressed {
-                Vec::new()
-            } else {
-                self.referenced
-            },
-            prefix_len: if self.opts.local && !compressed { 6 } else { 0 },
-        })
+    fn open_map(&mut self, pairs: Vec<RawWord>) {
+        self.open_maps.push(pairs);
+        self.frames.push(EncodeFrame::MapPairs { next: 0 });
     }
 }
 
@@ -1037,39 +1489,37 @@ pub fn binary_to_term_to_heap_with_opts(
     local_funs: Option<&dyn LocalFunDecoder>,
 ) -> Result<CoreDecodedTerm, CoreEtfErr> {
     let prepared = prepare_binary_to_term(bytes, ctx.atoms, opts)?;
-    decode_prepared_to_heap(&prepared, heap, ctx, opts.used, exports, local_funs)
-        .map(|(decoded, _)| decoded)
+    decode_prepared_to_heap(
+        &prepared,
+        heap,
+        ctx,
+        opts.local_hash_seed,
+        opts.used,
+        exports,
+        local_funs,
+    )
+    .map(|(decoded, _)| decoded)
 }
 
 /// Decodes `prepared` into `heap`, as `{Term, BytesUsed}` when `used`,
 /// resolving `EXPORT_EXT` funs through `exports` and local funs through
-/// `local_funs`, with
-/// the work it cost in OTP's `binary_to_term` units ([`PreparedBinaryToTerm::units`]).
+/// `local_funs`, with the work it cost in OTP's `binary_to_term` units
+/// ([`PreparedBinaryToTerm::units`]). `local_hash_seed` is the decoding node's.
 ///
 /// # Errors
-/// Returns [`CoreEtfErr`] if the term is malformed or fails its checks.
+/// Returns [`CoreEtfErr`] if the term is malformed, or was prepared for another atom
+/// table or node ([`PreparedBinaryToTerm::validated_body_for_decode`]). `heap` is then
+/// unchanged.
 pub fn decode_prepared_to_heap(
     prepared: &PreparedBinaryToTerm<'_>,
     heap: &mut HeapMut<'_>,
     ctx: EtfContext<'_>,
+    local_hash_seed: Option<u32>,
     used: bool,
     exports: Option<ExportEntries<'_>>,
     local_funs: Option<&dyn LocalFunDecoder>,
 ) -> Result<(CoreDecodedTerm, u64), CoreEtfErr> {
-    // Validate `used_word` bounds before mutating `heap` so a post-decode
-    // `SystemLimit` cannot leave committed heap words, off-heap binaries, or
-    // `ColdRef` custody entries behind on `Err`.
-    let prechecked_span_word = if used {
-        match prepared.span {
-            Some(span) => Some(used_word(span)?),
-            None => {
-                let _ = used_word(prepared.v131.len())?;
-                None
-            }
-        }
-    } else {
-        None
-    };
+    prepared.validated_body_for_decode(ctx.atoms, local_hash_seed, used)?;
     let raw = decode_etf_v131_to_heap_checked(
         &prepared.v131,
         heap,
@@ -1083,10 +1533,8 @@ pub fn decode_prepared_to_heap(
     )?;
     let mut decoded = prepared.finish(raw.root, raw.bytes_consumed);
     if used {
-        let used_w = match prechecked_span_word {
-            Some(word) => word,
-            None => used_word(decoded.bytes_consumed)?,
-        };
+        // Validated above for the whole input, which the decoder cannot read past.
+        let used_w = used_word(decoded.bytes_consumed)?;
         decoded.root = heap.alloc_tuple2(decoded.root, used_w);
     }
     Ok((decoded, prepared.units + raw.units))
@@ -1125,16 +1573,8 @@ pub fn binary_to_term_to_detached_with_opts(
     ctx: EtfContext<'_>,
     opts: CoreBinaryToTermOpts,
 ) -> Result<(DetachedEtfSlab, usize), CoreEtfErr> {
-    let (mut slab, used) = binary_to_term_to_detached_with_exports(bytes, ctx, opts, None)?;
-    if opts.used {
-        let used_word = used_word(used)?;
-        let idx = slab.words.len();
-        slab.words.push(RawWord::tuple_header(2));
-        slab.words.push(slab.root);
-        slab.words.push(used_word);
-        slab.root = RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx);
-    }
-    Ok((slab, used))
+    let prepared = prepare_binary_to_term(bytes, ctx.atoms, opts)?;
+    decode_prepared_to_detached(&prepared, ctx, opts.local_hash_seed, opts.used, None)
 }
 
 /// Decodes the first term in ETF `bytes` into a fresh `DetachedEtfSlab` and returns it
@@ -1151,6 +1591,23 @@ pub fn binary_to_term_to_detached_with_exports(
     exports: Option<ExportEntries<'_>>,
 ) -> Result<(DetachedEtfSlab, usize), CoreEtfErr> {
     let prepared = prepare_binary_to_term(bytes, ctx.atoms, opts)?;
+    decode_prepared_to_detached(&prepared, ctx, opts.local_hash_seed, false, exports)
+}
+
+/// Decodes `prepared` into a fresh `DetachedEtfSlab`, as `{Term, BytesUsed}` when `used`,
+/// and returns it with the input bytes the term spans. `local_hash_seed` is the decoding
+/// node's.
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] under the conditions of [`decode_prepared_to_heap`].
+pub fn decode_prepared_to_detached(
+    prepared: &PreparedBinaryToTerm<'_>,
+    ctx: EtfContext<'_>,
+    local_hash_seed: Option<u32>,
+    used: bool,
+    exports: Option<ExportEntries<'_>>,
+) -> Result<(DetachedEtfSlab, usize), CoreEtfErr> {
+    prepared.validated_body_for_decode(ctx.atoms, local_hash_seed, used)?;
     let mut slab = DetachedEtfSlab::new();
     let raw = decode_etf_v131_to_detached_checked(
         &prepared.v131,
@@ -1164,26 +1621,34 @@ pub fn binary_to_term_to_detached_with_exports(
     )?;
     let decoded = prepared.finish(raw.root, raw.bytes_consumed);
     slab.root = decoded.root;
+    if used {
+        let used_w = used_word(decoded.bytes_consumed)?;
+        let idx = slab.words.len();
+        slab.words
+            .extend_from_slice(&[RawWord::tuple_header(2), slab.root, used_w]);
+        slab.root = RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx);
+    }
     Ok((slab, decoded.bytes_consumed))
 }
 
 /// A `binary_to_term` input made ready to decode: the v131 bytes to decode,
 /// with their options, and the input bytes the term spans.
 ///
-/// Preparing inflates a compressed binary, unwraps and hash-checks a
-/// `LOCAL_EXT` (`121`) term and, for `safe`, checks every atom the term names,
-/// all before anything is decoded.
+/// Preparing inflates a compressed binary, hash-checks every `LOCAL_EXT` (`121`)
+/// wrapper and, for `safe`, checks every atom the term names, all before anything is
+/// decoded. Those checks hold for the atom table and the node incarnation they were
+/// made against, so a decode under another is refused
+/// ([`Self::validated_body_for_decode`]).
 pub struct PreparedBinaryToTerm<'a> {
-    /// The bytes to decode, with their version byte.
-    pub v131: Cow<'a, [u8]>,
-    /// The options to decode them under.
-    pub opts: EtfDecodeOpts,
-    /// OTP's `binary_to_term` work units (`external.c`) the preparation cost:
-    /// a unit an inflated or hashed byte.
-    pub units: u64,
-    /// The input bytes the term spans, when preparing already knows them: a
-    /// compressed frame, or a `LOCAL_EXT` term. `None` takes the decoder's count.
+    v131: Cow<'a, [u8]>,
+    opts: EtfDecodeOpts,
+    units: u64,
+    /// The input bytes of a compressed frame. `None` takes the decoder's count.
     span: Option<usize>,
+    /// The atom table a `safe` preparation found every atom in.
+    safe_atom_table_id: Option<u64>,
+    /// The seed the term's `LOCAL_EXT` hashes matched.
+    local_seed_bound: Option<u32>,
 }
 
 /// Prepares `bytes` for `binary_to_term` under `opts`.
@@ -1199,125 +1664,78 @@ pub fn prepare_binary_to_term<'a>(
     atoms: &AtomTable,
     opts: CoreBinaryToTermOpts,
 ) -> Result<PreparedBinaryToTerm<'a>, CoreEtfErr> {
-    let Some((&ver, rest)) = bytes.split_first() else {
+    let Some((&ETF_VERSION_MAGIC, rest)) = bytes.split_first() else {
         return Err(CoreEtfErr::BadArg);
     };
-    if ver != ETF_VERSION_MAGIC {
-        return Err(CoreEtfErr::BadArg);
-    }
-    let Some(&tag) = rest.first() else {
-        return Err(CoreEtfErr::BadArg);
+    let (v131, inflated_len, span) = if rest.first() == Some(&TAG_COMPRESSED) {
+        let Some((len_bytes, zlib_stream)) = rest.get(1..).and_then(|s| s.split_first_chunk::<4>())
+        else {
+            return Err(CoreEtfErr::BadArg);
+        };
+        let declared_len = u32::from_be_bytes(*len_bytes) as usize;
+        let (inflated_v131, compressed_used) =
+            decompress_etf_body_bounded(zlib_stream, declared_len, opts.max_decompressed_bytes)?;
+        // `[used]` counts the whole compressed frame; the term need not fill
+        // the inflated bytes.
+        let span = COMPRESSED_HEADER_BYTES
+            .checked_add(compressed_used)
+            .ok_or(CoreEtfErr::SystemLimit)?;
+        (Cow::Owned(inflated_v131), declared_len as u64, Some(span))
+    } else {
+        (Cow::Borrowed(bytes), 0, None)
     };
+
+    let body = v131.get(1..).ok_or(CoreEtfErr::BadArg)?;
+    // The byte cap is on the term, not on the `LOCAL_EXT` wrappers in front of it.
+    let max_bytes = opts.max_decompressed_bytes.min(MAX_ETF_BYTES) + local_ext_prefix_len(body);
 
     // With `opts.safe`, every atom in the term (including `ATOM_UTF8_EXT`,
     // `SMALL_ATOM_UTF8_EXT`, `ATOM_EXT`, `SMALL_ATOM_EXT`, `EXPORT_EXT`, `NEW_FUN_EXT`,
     // `RECORD_EXT`, and external PID/Port/Ref node atoms) is checked before decoding with
     // `safe: false`, so known node atoms with previously unseen creations decode identically
     // to `erlang:binary_to_term(Bin, [safe])`.
-    let decode_opts = EtfDecodeOpts {
-        safe: false,
-        used: opts.used,
-        max_bytes: opts.max_decompressed_bytes,
-        max_containers: opts.max_containers,
-        local: false,
-    };
-    let safe_atoms = opts.safe.then_some(atoms);
-
-    if tag == TAG_COMPRESSED {
-        let Some((len_bytes, zlib_stream)) = rest.get(1..).and_then(|s| s.split_first_chunk::<4>())
-        else {
-            return Err(CoreEtfErr::BadArg);
-        };
-        let declared_len = u32::from_be_bytes(*len_bytes) as usize;
-        if declared_len == 0 {
-            return Err(CoreEtfErr::BadArg);
-        }
-        let (inflated_v131, compressed_used) =
-            decompress_etf_body_bounded(zlib_stream, declared_len, opts.max_decompressed_bytes)?;
-        // `[used]` counts the whole compressed frame; the term need not fill
-        // the inflated bytes.
-        let span_bytes = 6usize
-            .checked_add(compressed_used)
-            .ok_or(CoreEtfErr::SystemLimit)?;
-        if opts.used {
-            let _ = used_word(span_bytes)?;
-        }
-        let span = Some(span_bytes);
-        let body = inflated_v131.get(1..).ok_or(CoreEtfErr::BadArg)?;
-        if body.first() == Some(&TAG_LOCAL_EXT) {
-            let local = prepare_local(body, opts.local_hash_seed, decode_opts, safe_atoms)?;
-            return Ok(PreparedBinaryToTerm {
-                units: declared_len as u64 + local.units,
-                span,
-                ..local
-            });
-        }
-        if safe_atoms.is_some() || opts.local_hash_seed.is_some() {
-            let (extent, last_local) = term_extent_with_local(
-                body,
-                safe_atoms,
-                decode_opts.max_bytes,
-                decode_opts.max_containers,
-                opts.local_hash_seed.is_some(),
-            )?;
-            if let Some((hash_start, expected)) = last_local {
-                let seed = opts.local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
-                verify_local_ext_hash(seed, &body[hash_start..extent], expected)?;
-                return Ok(PreparedBinaryToTerm {
-                    v131: Cow::Owned(inflated_v131),
-                    opts: EtfDecodeOpts {
-                        local: true,
-                        ..decode_opts
-                    },
-                    units: declared_len as u64,
-                    span,
-                });
-            }
-        }
-        return Ok(PreparedBinaryToTerm {
-            v131: Cow::Owned(inflated_v131),
-            opts: decode_opts,
-            units: declared_len as u64,
-            span,
-        });
-    }
-    if tag == TAG_LOCAL_EXT {
-        return prepare_local(rest, opts.local_hash_seed, decode_opts, safe_atoms);
-    }
-    // The term decodes from the front of the input. When `safe` walks it
-    // anyway, when `local_hash_seed` permits inner `TAG_LOCAL_EXT` wrappers,
-    // or when the input is longer than the decoder accepts, inspect the term.
-    let mut final_opts = decode_opts;
-    let v131 = if safe_atoms.is_some()
-        || rest.len() > decode_opts.max_bytes
-        || (opts.local_hash_seed.is_some() && rest.contains(&TAG_LOCAL_EXT))
+    //
+    // The term decodes from the front of the input. It is walked first when `safe` asks
+    // for that, when it may hold a `LOCAL_EXT` wrapper, or when the input is longer than
+    // the decoder accepts.
+    let walked = if opts.safe
+        || body.len() > max_bytes
+        || (opts.local_hash_seed.is_some() && body.contains(&TAG_LOCAL_EXT))
     {
-        let (extent, last_local) = term_extent_with_local(
-            rest,
-            safe_atoms,
-            decode_opts.max_bytes,
-            decode_opts.max_containers,
-            opts.local_hash_seed.is_some(),
-        )?;
-        if let Some((hash_start, expected)) = last_local {
-            let seed = opts.local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
-            verify_local_ext_hash(seed, &rest[hash_start..extent], expected)?;
-            final_opts.local = true;
-        }
-        &bytes[..1 + extent]
+        Some(scan_term(
+            body,
+            opts.safe.then_some(atoms),
+            max_bytes,
+            opts.max_containers,
+            opts.local_hash_seed,
+        )?)
     } else {
-        bytes
+        None
+    };
+    if let (true, Some(span)) = (opts.used, span) {
+        let _ = used_word(span)?;
+    }
+    let has_local = walked.as_ref().is_some_and(|scan| scan.has_local);
+    let units = inflated_len + walked.as_ref().map_or(0, |scan| scan.hashed_bytes);
+    let v131 = match (walked, v131) {
+        (Some(scan), Cow::Borrowed(v131)) => Cow::Borrowed(&v131[..1 + scan.len]),
+        (_, v131) => v131,
     };
     Ok(PreparedBinaryToTerm {
-        v131: Cow::Borrowed(v131),
-        opts: final_opts,
-        units: 0,
-        span: None,
+        v131,
+        opts: EtfDecodeOpts {
+            safe: false,
+            used: opts.used,
+            max_bytes: opts.max_decompressed_bytes,
+            max_containers: opts.max_containers,
+            local: has_local,
+        },
+        units,
+        span,
+        safe_atom_table_id: opts.safe.then(|| atoms.table_id()),
+        local_seed_bound: opts.local_hash_seed.filter(|_| has_local),
     })
 }
-
-/// Maximum nesting depth of `TAG_LOCAL_EXT` (`121`) headers accepted in one term.
-const MAX_LOCAL_EXT_NESTING: usize = 64;
 
 fn verify_local_ext_hash(seed: u32, slice: &[u8], expected: u32) -> Result<(), CoreEtfErr> {
     let mut hasher = SelectedBlockHash::new(seed, slice.len());
@@ -1328,70 +1746,43 @@ fn verify_local_ext_hash(seed: u32, slice: &[u8], expected: u32) -> Result<(), C
     Ok(())
 }
 
-/// Prepares the `LOCAL_EXT` term at the front of `local_body`: its hash must
-/// match the term's own bytes before anything is decoded, as `decoded_size`
-/// checks it in `external.c`.
-fn prepare_local<'a>(
-    local_body: &[u8],
-    local_hash_seed: Option<u32>,
-    opts: EtfDecodeOpts,
-    safe_atoms: Option<&AtomTable>,
-) -> Result<PreparedBinaryToTerm<'a>, CoreEtfErr> {
-    let seed = local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
-    let mut cur = local_body;
-    let mut expected = 0u32;
-    let mut prefix_bytes = 0usize;
-    let mut depth = 0usize;
-    while let Some((hdr, rest)) = cur.split_first_chunk::<5>() {
-        if hdr[0] != TAG_LOCAL_EXT {
-            break;
-        }
-        depth += 1;
-        if depth > MAX_LOCAL_EXT_NESTING {
-            return Err(CoreEtfErr::BadArg);
-        }
-        expected = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
-        prefix_bytes += 5;
-        cur = rest;
-    }
-    if depth == 0 {
-        return Err(CoreEtfErr::BadArg);
-    }
-    let opts = EtfDecodeOpts {
-        local: true,
-        ..opts
-    };
-    let (extent, inner_local) =
-        term_extent_with_local(cur, safe_atoms, opts.max_bytes, opts.max_containers, true)?;
-    if depth.saturating_add(usize::from(inner_local.is_some())) > MAX_LOCAL_EXT_NESTING {
-        return Err(CoreEtfErr::BadArg);
-    }
-    let term = &cur[..extent];
-    let (hash_slice, hash_expected) = match inner_local {
-        Some((inner_start, inner_expected)) => (&term[inner_start..], inner_expected),
-        None => (term, expected),
-    };
-    verify_local_ext_hash(seed, hash_slice, hash_expected)?;
-    let span_bytes = 1usize
-        .checked_add(prefix_bytes)
-        .and_then(|n| n.checked_add(term.len()))
-        .ok_or(CoreEtfErr::SystemLimit)?;
-    if opts.used {
-        let _ = used_word(span_bytes)?;
-    }
-    let mut v131 = Vec::with_capacity(1 + term.len());
-    v131.push(ETF_VERSION_MAGIC);
-    v131.extend_from_slice(term);
-    Ok(PreparedBinaryToTerm {
-        units: v131.len() as u64,
-        v131: Cow::Owned(v131),
-        opts,
-        // The version byte, the `LOCAL_EXT` header(s) and the term.
-        span: Some(span_bytes),
-    })
-}
-
 impl PreparedBinaryToTerm<'_> {
+    /// The bytes to decode, with their version byte.
+    #[must_use]
+    pub fn v131(&self) -> &[u8] {
+        &self.v131
+    }
+
+    /// The options to decode them under.
+    #[must_use]
+    pub fn opts(&self) -> EtfDecodeOpts {
+        self.opts
+    }
+
+    /// The work the preparation cost: a unit an inflated or hashed byte.
+    #[must_use]
+    pub fn units(&self) -> u64 {
+        self.units
+    }
+
+    /// The input bytes a compressed frame spans; `None` for a plain term.
+    #[must_use]
+    pub fn span(&self) -> Option<usize> {
+        self.span
+    }
+
+    /// The atom table a `safe` preparation checked the term's atoms against.
+    #[must_use]
+    pub fn safe_atom_table_id(&self) -> Option<u64> {
+        self.safe_atom_table_id
+    }
+
+    /// The seed the term's `LOCAL_EXT` hashes matched, if it has any.
+    #[must_use]
+    pub fn local_seed_bound(&self) -> Option<u32> {
+        self.local_seed_bound
+    }
+
     /// The same preparation, owning its bytes, for a decode that outlives
     /// the input.
     #[must_use]
@@ -1401,7 +1792,39 @@ impl PreparedBinaryToTerm<'_> {
             opts: self.opts,
             units: self.units,
             span: self.span,
+            safe_atom_table_id: self.safe_atom_table_id,
+            local_seed_bound: self.local_seed_bound,
         }
+    }
+
+    /// The body to decode (after the version byte), once its checks are known to hold
+    /// for this decode. Every decode of a prepared term asks here first.
+    ///
+    /// # Errors
+    /// [`CoreEtfErr::BadArg`] when a `safe` preparation checked another atom table than
+    /// `atoms`, or `LOCAL_EXT` hashes matched another seed than `local_hash_seed`.
+    /// [`CoreEtfErr::SystemLimit`] when `used` and the byte count could not be reported.
+    pub fn validated_body_for_decode(
+        &self,
+        atoms: &AtomTable,
+        local_hash_seed: Option<u32>,
+        used: bool,
+    ) -> Result<&[u8], CoreEtfErr> {
+        let Some((&ETF_VERSION_MAGIC, body)) = self.v131.split_first() else {
+            return Err(CoreEtfErr::BadArg);
+        };
+        let atoms_match = self
+            .safe_atom_table_id
+            .is_none_or(|id| id == atoms.table_id());
+        let seed_matches =
+            self.local_seed_bound.is_none() || self.local_seed_bound == local_hash_seed;
+        if !atoms_match || !seed_matches {
+            return Err(CoreEtfErr::BadArg);
+        }
+        if used {
+            let _ = used_word(self.span.unwrap_or(self.v131.len()))?;
+        }
+        Ok(body)
     }
 
     /// The term decoded at `root` from the first `used` bytes of
@@ -1630,38 +2053,47 @@ fn check_safe_node(
     check_safe_atom(bytes, pos, atoms)
 }
 
-/// The byte length of the first term in `body` (after the version byte),
-/// walked without decoding it. With `safe_atoms`, every atom the term names
-/// must already exist, as `binary_to_term(Bin, [safe])` requires. A term
-/// longer than `max_bytes` is `system_limit`.
-#[cfg(test)]
-fn term_extent(
-    body: &[u8],
-    safe_atoms: Option<&AtomTable>,
-    max_bytes: usize,
-    max_containers: usize,
-    local: bool,
-) -> Result<usize, CoreEtfErr> {
-    term_extent_with_local(body, safe_atoms, max_bytes, max_containers, local)
-        .map(|(extent, _)| extent)
+/// What [`scan_term`] found.
+struct TermScan {
+    /// The term's length in bytes.
+    len: usize,
+    /// Bytes hashed to check `LOCAL_EXT` wrappers.
+    hashed_bytes: u64,
+    /// The term is or holds a `LOCAL_EXT` wrapper.
+    has_local: bool,
 }
 
-/// Like [`term_extent`], also returning `(hash_start, expected_hash)` for the
-/// last `TAG_LOCAL_EXT` (`121`) encountered inside `body`, matching OTP's
-/// single `(hash_start, expected_hash)` cursor in `external.c` `decoded_size`.
-fn term_extent_with_local(
+/// A `LOCAL_EXT` wrapper whose term has not ended yet.
+struct PendingLocal {
+    hash_start: usize,
+    expected: u32,
+    /// Terms still to come once the wrapped term has ended.
+    end_pending_terms: usize,
+}
+
+/// Walks the first term in `body` (after the version byte) without decoding it. With
+/// `safe_atoms`, every atom the term names must already exist, as
+/// `binary_to_term(Bin, [safe])` requires. A term longer than `max_bytes` is
+/// `system_limit`.
+///
+/// `LOCAL_EXT` wrappers need a `local_hash_seed`. They are checked as `decoded_size`
+/// (`external.c`) checks them: it remembers one wrapper, so a wrapper inside another replaces it, and a wrapped term is
+/// hashed as it ends, before the next term is read. Only while a wrapper is remembered may
+/// a pid, port or reference name its node `NIL`.
+fn scan_term(
     body: &[u8],
     safe_atoms: Option<&AtomTable>,
     max_bytes: usize,
     max_containers: usize,
-    local: bool,
-) -> Result<(usize, Option<(usize, u32)>), CoreEtfErr> {
+    local_hash_seed: Option<u32>,
+) -> Result<TermScan, CoreEtfErr> {
     let atoms = safe_atoms;
-    let eff_max_bytes = max_bytes.min(MAX_ETF_BYTES);
     let mut pos = 0usize;
     let mut pending_terms = 1usize;
     let mut local_ext_depth = 0usize;
-    let mut last_local_ext: Option<(usize, u32)> = None;
+    let mut pending_local: Option<PendingLocal> = None;
+    let mut has_local = false;
+    let mut hashed_bytes = 0u64;
     let max_pending = max_containers.saturating_add(1);
 
     while pending_terms > 0 {
@@ -1714,7 +2146,7 @@ fn term_extent_with_local(
             TAG_BINARY_EXT => {
                 let len = usize::try_from(safe_read_u32_be(body, &mut pos)?)
                     .map_err(|_| CoreEtfErr::SystemLimit)?;
-                if len > eff_max_bytes {
+                if len > max_bytes {
                     return Err(CoreEtfErr::SystemLimit);
                 }
                 let _ = safe_read_slice(body, &mut pos, len)?;
@@ -1722,7 +2154,7 @@ fn term_extent_with_local(
             TAG_BIT_BINARY_EXT => {
                 let len = usize::try_from(safe_read_u32_be(body, &mut pos)?)
                     .map_err(|_| CoreEtfErr::SystemLimit)?;
-                if len > eff_max_bytes {
+                if len > max_bytes {
                     return Err(CoreEtfErr::SystemLimit);
                 }
                 if len == 0 {
@@ -1739,12 +2171,12 @@ fn term_extent_with_local(
                 let _ = safe_read_slice(body, &mut pos, len)?;
             }
             TAG_NEW_PID_EXT | TAG_PID_EXT => {
-                check_safe_node(body, &mut pos, atoms, local)?;
+                check_safe_node(body, &mut pos, atoms, pending_local.is_some())?;
                 let rem_len = if tag == TAG_NEW_PID_EXT { 12 } else { 9 };
                 let _ = safe_read_slice(body, &mut pos, rem_len)?;
             }
             TAG_V4_PORT_EXT | TAG_NEW_PORT_EXT | TAG_PORT_EXT => {
-                check_safe_node(body, &mut pos, atoms, local)?;
+                check_safe_node(body, &mut pos, atoms, pending_local.is_some())?;
                 let rem_len = match tag {
                     TAG_V4_PORT_EXT => 12,
                     TAG_NEW_PORT_EXT => 8,
@@ -1757,12 +2189,12 @@ fn term_extent_with_local(
                 if id_count == 0 || id_count > MAX_REF_IDS {
                     return Err(CoreEtfErr::BadArg);
                 }
-                check_safe_node(body, &mut pos, atoms, local)?;
+                check_safe_node(body, &mut pos, atoms, pending_local.is_some())?;
                 let cr_len = if tag == TAG_NEWER_REFERENCE_EXT { 4 } else { 1 };
                 let _ = safe_read_slice(body, &mut pos, cr_len + id_count * 4)?;
             }
             TAG_REFERENCE_EXT => {
-                check_safe_node(body, &mut pos, atoms, local)?;
+                check_safe_node(body, &mut pos, atoms, pending_local.is_some())?;
                 let _ = safe_read_slice(body, &mut pos, 5)?;
             }
             TAG_EXPORT_EXT => {
@@ -1823,7 +2255,7 @@ fn term_extent_with_local(
                 }
                 for _ in 0..field_count {
                     check_safe_atom(body, &mut pos, atoms)?;
-                    if pos > eff_max_bytes {
+                    if pos > max_bytes {
                         return Err(CoreEtfErr::SystemLimit);
                     }
                 }
@@ -1879,27 +2311,40 @@ fn term_extent_with_local(
                     return Err(CoreEtfErr::SystemLimit);
                 }
             }
-            TAG_LOCAL_EXT if local => {
+            TAG_LOCAL_EXT if local_hash_seed.is_some() => {
                 local_ext_depth += 1;
                 if local_ext_depth > MAX_LOCAL_EXT_NESTING {
                     return Err(CoreEtfErr::BadArg);
                 }
+                has_local = true;
                 let expected = safe_read_u32_be(body, &mut pos)?;
-                last_local_ext = Some((pos, expected));
-                pending_terms = pending_terms
-                    .checked_add(1)
-                    .ok_or(CoreEtfErr::SystemLimit)?;
-                if pending_terms > max_pending {
-                    return Err(CoreEtfErr::SystemLimit);
-                }
+                pending_local = Some(PendingLocal {
+                    hash_start: pos,
+                    expected,
+                    end_pending_terms: pending_terms,
+                });
+                // The wrapped term takes the wrapper's place.
+                pending_terms += 1;
             }
             _ => return Err(CoreEtfErr::BadArg),
         }
-        if pos > eff_max_bytes {
+        if pos > max_bytes {
             return Err(CoreEtfErr::SystemLimit);
         }
+        if let Some(local) = pending_local.take_if(|local| local.end_pending_terms == pending_terms)
+        {
+            let seed = local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
+            let wrapped = body.get(local.hash_start..pos).ok_or(CoreEtfErr::BadArg)?;
+            verify_local_ext_hash(seed, wrapped, local.expected)?;
+            hashed_bytes += wrapped.len() as u64;
+            local_ext_depth = 0;
+        }
     }
-    Ok((pos, last_local_ext))
+    Ok(TermScan {
+        len: pos,
+        hashed_bytes,
+        has_local,
+    })
 }
 
 // ============================================================================
@@ -1921,6 +2366,63 @@ fn is_tuple_like(w: RawWord) -> bool {
 }
 
 #[inline]
+fn is_pointer_like(w: RawWord) -> bool {
+    is_cons_like(w) || is_tuple_like(w) || is_boxed_like(w)
+}
+
+#[inline]
+fn read_cell(src: &impl RawWordSource, cell: RawWord) -> Result<&[RawWord; 2], CoreEtfErr> {
+    src.read_tail(cell, TAG_CONS)
+        .and_then(|s| s.first_chunk())
+        .ok_or(CoreEtfErr::BadArg)
+}
+
+/// Encodes a small integer, an atom or `[]`; false for any other term.
+#[inline]
+fn encode_leaf(
+    w: RawWord,
+    atoms: &AtomTable,
+    minor_version: CoreMinorVersion,
+    out: &mut Vec<u8>,
+) -> Result<bool, CoreEtfErr> {
+    if let Some(v) = w.as_small() {
+        encode_small_i64_v1(v, out);
+    } else if w.0 == NIL_RAW {
+        out.push(TAG_NIL_EXT);
+    } else if let Some(atom_id) = w.as_atom() {
+        encode_atom_core_id(atom_id, atoms, minor_version, out)?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Encodes `elems` from `next` on up to one that is no leaf, or until the budget is spent.
+/// Returns where to go on and the element to encode before that. `written` is the length
+/// `out` had when this step began.
+#[inline]
+fn encode_leaves(
+    elems: &[RawWord],
+    mut next: usize,
+    written: usize,
+    (atoms, minor_version): (&AtomTable, CoreMinorVersion),
+    out: &mut Vec<u8>,
+    budget: &mut StepBudget,
+) -> Result<(usize, Option<RawWord>), CoreEtfErr> {
+    while let Some(&elem) = elems.get(next) {
+        next += 1;
+        if !encode_leaf(elem, atoms, minor_version, out)? {
+            return Ok((next, Some(elem)));
+        }
+        budget.nodes += 1;
+        if budget.is_spent(out.len() - written) {
+            break;
+        }
+    }
+    Ok((next, None))
+}
+
+#[inline]
 fn is_boxed_like(w: RawWord) -> bool {
     w.tag() == TAG_BOXED || matches!(w.as_overflow_ref(), Some((TAG_BOXED, _)))
 }
@@ -1931,10 +2433,11 @@ fn encode_atom_core_id(
     minor_version: CoreMinorVersion,
     out: &mut Vec<u8>,
 ) -> Result<(), CoreEtfErr> {
-    let text = atoms
-        .resolve(atom_id)
-        .ok_or(CoreEtfErr::UnknownAtom(atom_id))?;
-    encode_atom_core_str(&text, minor_version, out)
+    atoms
+        .with_str(atom_id, |text| {
+            encode_atom_core_str(text, minor_version, out)
+        })
+        .unwrap_or(Err(CoreEtfErr::UnknownAtom(atom_id)))
 }
 
 /// Writes this VM's node for a local pid, port or reference and returns the
@@ -2085,234 +2588,92 @@ fn encode_bigint_v1(is_neg: bool, limbs: &[RawWord], out: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
-fn unpack_heap_bin_v1(tail: &[RawWord], byte_len: usize) -> Option<Vec<u8>> {
-    let data_words = byte_len.div_ceil(8);
-    let words = tail.get(1..1 + data_words)?;
-    let mut out = Vec::with_capacity(byte_len);
+/// Appends the first `byte_len` bytes of the heap binary at `tail`.
+fn append_heap_bin(tail: &[RawWord], byte_len: usize, out: &mut Vec<u8>) -> Option<()> {
+    let words = tail.get(1..1 + byte_len.div_ceil(8))?;
     let mut rem = byte_len;
     for w in words {
         let take = rem.min(8);
-        let le = w.0.to_le_bytes();
-        if let Some(s) = le.get(..take) {
-            out.extend_from_slice(s);
-        }
+        out.extend_from_slice(w.0.to_le_bytes().get(..take)?);
         rem -= take;
     }
-    Some(out)
+    Some(())
 }
 
 fn read_exact_16_bytes(src: &impl RawWordSource, w: RawWord) -> Result<[u8; 16], CoreEtfErr> {
-    let tail = src.read_tail(w, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
-    let hdr = tail.first().ok_or(CoreEtfErr::BadArg)?.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN => {
-            if RawWord::header_payload(hdr) != 16 {
-                return Err(CoreEtfErr::BadArg);
-            }
-            let bytes = unpack_heap_bin_v1(tail, 16).ok_or(CoreEtfErr::BadArg)?;
-            bytes.try_into().map_err(|_| CoreEtfErr::BadArg)
-        }
-        HDR_REFC_BIN => {
-            if RawWord::header_payload(hdr) != 16 {
-                return Err(CoreEtfErr::BadArg);
-            }
-            let bin_id = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0 as u32;
-            let slice = src.read_bin_slice(bin_id, 16).ok_or(CoreEtfErr::BadArg)?;
-            slice.try_into().map_err(|_| CoreEtfErr::BadArg)
-        }
-        HDR_SUB_BIN => {
-            let mut tmp = Vec::with_capacity(21);
-            encode_bitstring_v1(src, w, &mut tmp)?;
-            if tmp.first() != Some(&TAG_BINARY_EXT) || tmp.len() != 21 {
-                return Err(CoreEtfErr::BadArg);
-            }
-            tmp.get(5..21)
-                .ok_or(CoreEtfErr::BadArg)?
-                .try_into()
-                .map_err(|_| CoreEtfErr::BadArg)
-        }
+    match read_bitstring(src, w) {
+        Some((bytes, 128)) => bytes.as_ref().try_into().map_err(|_| CoreEtfErr::BadArg),
         _ => Err(CoreEtfErr::BadArg),
     }
 }
 
-fn encode_bitstring_v1(
-    src: &impl RawWordSource,
-    w: RawWord,
-    out: &mut Vec<u8>,
-) -> Result<(), CoreEtfErr> {
-    let tail = src.read_tail(w, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
-    let hdr = tail.first().ok_or(CoreEtfErr::BadArg)?.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN => {
-            let byte_len = RawWord::header_payload(hdr);
-            let data_words = byte_len.div_ceil(8);
-            let words = tail.get(1..1 + data_words).ok_or(CoreEtfErr::BadArg)?;
-            let len32 = u32::try_from(byte_len).map_err(|_| CoreEtfErr::SystemLimit)?;
-            out.push(TAG_BINARY_EXT);
-            out.extend_from_slice(&len32.to_be_bytes());
-            let mut rem = byte_len;
-            for w in words {
-                let take = rem.min(8);
-                let le = w.0.to_le_bytes();
-                if let Some(s) = le.get(..take) {
-                    out.extend_from_slice(s);
-                }
-                rem -= take;
-            }
-            Ok(())
-        }
-        HDR_REFC_BIN => {
-            let byte_len = RawWord::header_payload(hdr);
-            let bin_id = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0 as u32;
-            let slice = src
-                .read_bin_slice(bin_id, byte_len)
-                .ok_or(CoreEtfErr::BadArg)?;
-            let len32 = u32::try_from(byte_len).map_err(|_| CoreEtfErr::SystemLimit)?;
-            out.push(TAG_BINARY_EXT);
-            out.extend_from_slice(&len32.to_be_bytes());
-            out.extend_from_slice(slice);
-            Ok(())
-        }
-        HDR_SUB_BIN => {
-            let sub = tail.first_chunk::<4>().ok_or(CoreEtfErr::BadArg)?;
-            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-            let orig = sub[1];
-            let byte_off = sub[2].0 as usize;
-            let byte_len = sub[3].0 as usize;
-            let orig_tail = src.read_tail(orig, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
-            let orig_hdr = orig_tail.first().ok_or(CoreEtfErr::BadArg)?.0;
-            let owned_orig: Vec<u8>;
-            let orig_slice: &[u8] = match orig_hdr & HDR_SUBTAG_MASK {
-                HDR_HEAP_BIN => {
-                    let total = RawWord::header_payload(orig_hdr);
-                    owned_orig = unpack_heap_bin_v1(orig_tail, total).ok_or(CoreEtfErr::BadArg)?;
-                    &owned_orig
-                }
-                HDR_REFC_BIN => {
-                    let total = RawWord::header_payload(orig_hdr);
-                    let bin_id = orig_tail.get(1).ok_or(CoreEtfErr::BadArg)?.0 as u32;
-                    src.read_bin_slice(bin_id, total)
-                        .ok_or(CoreEtfErr::BadArg)?
-                }
-                _ => return Err(CoreEtfErr::BadArg),
+/// The bits of a heap, refc or sub binary inside the bytes that back it.
+struct BitsView<'a> {
+    backing: Cow<'a, [u8]>,
+    bit_offset: usize,
+    bit_len: usize,
+}
+
+impl<'a> BitsView<'a> {
+    fn read(src: &'a impl RawWordSource, w: RawWord) -> Option<Self> {
+        let mut tail = src.read_tail(w, TAG_BOXED)?;
+        let mut hdr = tail.first()?.0;
+        let mut window = None;
+        if (hdr & HDR_SUBTAG_MASK) == HDR_SUB_BIN {
+            let &[_, orig, byte_off, byte_len] = tail.first_chunk()?;
+            let (len_rem, off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            let bits = |bytes: RawWord, rem: u8| {
+                usize::try_from(bytes.0)
+                    .ok()?
+                    .checked_mul(8)?
+                    .checked_add(usize::from(rem))
             };
-            let total_bits = byte_len
-                .checked_mul(8)
-                .and_then(|b| b.checked_add(usize::from(bit_len_rem)))
-                .ok_or(CoreEtfErr::SystemLimit)?;
-            if bit_off_rem == 0 && bit_len_rem == 0 {
-                let end = byte_off
-                    .checked_add(byte_len)
-                    .ok_or(CoreEtfErr::SystemLimit)?;
-                let sub_slice = orig_slice.get(byte_off..end).ok_or(CoreEtfErr::BadArg)?;
-                let len32 = u32::try_from(byte_len).map_err(|_| CoreEtfErr::SystemLimit)?;
-                out.push(TAG_BINARY_EXT);
-                out.extend_from_slice(&len32.to_be_bytes());
-                out.extend_from_slice(sub_slice);
-                return Ok(());
-            }
-            let out_bytes = total_bits.div_ceil(8);
-            let mut packed = Vec::with_capacity(out_bytes);
-            if bit_off_rem == 0 {
-                let end = byte_off
-                    .checked_add(out_bytes)
-                    .ok_or(CoreEtfErr::SystemLimit)?;
-                let src_sub = orig_slice.get(byte_off..end).ok_or(CoreEtfErr::BadArg)?;
-                packed.extend_from_slice(src_sub);
-            } else {
-                for i in 0..out_bytes {
-                    let idx0 = byte_off + i;
-                    let b0 = orig_slice.get(idx0).copied().unwrap_or(0);
-                    let b1 = orig_slice.get(idx0 + 1).copied().unwrap_or(0);
-                    packed.push((b0 << bit_off_rem) | (b1 >> (8 - bit_off_rem)));
-                }
-            }
-            if total_bits.is_multiple_of(8) {
-                let len32 = u32::try_from(out_bytes).map_err(|_| CoreEtfErr::SystemLimit)?;
-                out.push(TAG_BINARY_EXT);
-                out.extend_from_slice(&len32.to_be_bytes());
-                out.extend_from_slice(&packed);
-            } else {
-                let tail_bits = (total_bits % 8) as u8;
-                if let Some(last) = packed.last_mut() {
-                    *last &= 0xFFu8 << (8 - tail_bits);
-                }
-                let len32 = u32::try_from(out_bytes).map_err(|_| CoreEtfErr::SystemLimit)?;
-                out.push(TAG_BIT_BINARY_EXT);
-                out.extend_from_slice(&len32.to_be_bytes());
-                out.push(tail_bits);
-                out.extend_from_slice(&packed);
-            }
-            Ok(())
+            window = Some((bits(byte_off, off_rem)?, bits(byte_len, len_rem)?));
+            tail = src.read_tail(orig, TAG_BOXED)?;
+            hdr = tail.first()?.0;
         }
-        _ => Err(CoreEtfErr::BadArg),
+        let total = RawWord::header_payload(hdr);
+        let backing = match hdr & HDR_SUBTAG_MASK {
+            HDR_HEAP_BIN => {
+                let mut bytes = Vec::with_capacity(total);
+                append_heap_bin(tail, total, &mut bytes)?;
+                Cow::Owned(bytes)
+            }
+            HDR_REFC_BIN => Cow::Borrowed(src.read_bin_slice(tail.get(1)?.0 as u32, total)?),
+            _ => return None,
+        };
+        let total_bits = total.checked_mul(8)?;
+        let (bit_offset, bit_len) = window.unwrap_or((0, total_bits));
+        (bit_offset.checked_add(bit_len)? <= total_bits).then_some(Self {
+            backing,
+            bit_offset,
+            bit_len,
+        })
     }
-}
 
-fn write_string_ext_if_byte_list(
-    src: &impl RawWordSource,
-    head_cons: RawWord,
-    out: &mut Vec<u8>,
-) -> bool {
-    let mut cur = head_cons;
-    let mut stack_buf = [0u8; 256];
-    let mut stack_len = 0usize;
-    let mut heap_buf: Option<Vec<u8>> = None;
-
-    while is_cons_like(cur) {
-        let Some(pair) = src.read_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
-            return false;
-        };
-        let Some(ch) = pair[0].as_small() else {
-            return false;
-        };
-        if !(0..=255).contains(&ch) {
-            return false;
-        }
-        if let Some(buf) = &mut heap_buf {
-            if buf.len() >= u16::MAX as usize {
-                return false;
-            }
-            buf.push(ch as u8);
-        } else if stack_len < stack_buf.len() {
-            stack_buf[stack_len] = ch as u8;
-            stack_len += 1;
+    /// Appends payload bytes `pos..pos + n`, the bits past the end of the last one zeroed.
+    fn append_bytes(&self, pos: usize, n: usize, out: &mut Vec<u8>) -> Option<()> {
+        let first = self.bit_offset / 8 + pos;
+        let bytes = self.backing.get(first..)?;
+        let shift = self.bit_offset % 8;
+        if shift == 0 {
+            out.extend_from_slice(bytes.get(..n)?);
         } else {
-            let mut v = Vec::with_capacity(512);
-            v.extend_from_slice(&stack_buf);
-            v.push(ch as u8);
-            heap_buf = Some(v);
+            let next = bytes.iter().skip(1).chain(core::iter::once(&0));
+            out.extend(
+                bytes
+                    .iter()
+                    .zip(next)
+                    .take(n)
+                    .map(|(&hi, &lo)| (hi << shift) | (lo >> (8 - shift))),
+            );
         }
-        cur = pair[1];
+        let spare = (8 * (pos + n)).saturating_sub(self.bit_len);
+        if spare > 0 {
+            *out.last_mut()? &= 0xFF << spare;
+        }
+        Some(())
     }
-    if cur.0 != NIL_RAW {
-        return false;
-    }
-    let slice: &[u8] = match &heap_buf {
-        Some(v) => v.as_slice(),
-        None => &stack_buf[..stack_len],
-    };
-    if slice.is_empty() {
-        return false;
-    }
-    out.push(TAG_STRING_EXT);
-    out.extend_from_slice(&(slice.len() as u16).to_be_bytes());
-    out.extend_from_slice(slice);
-    true
-}
-
-fn count_cons_len_v1(src: &impl RawWordSource, head_cons: RawWord) -> Result<u32, CoreEtfErr> {
-    let mut cur = head_cons;
-    let mut count = 0u32;
-    while is_cons_like(cur) {
-        let pair = src
-            .read_tail(cur, TAG_CONS)
-            .and_then(|s| s.get(..2))
-            .ok_or(CoreEtfErr::BadArg)?;
-        count = count.checked_add(1).ok_or(CoreEtfErr::SystemLimit)?;
-        cur = pair[1];
-    }
-    Ok(count)
 }
 
 /// Allocates a UTF-8 byte slice as a `HeapBin` or `RefcBin` inside `DetachedEtfSlab`.
@@ -2411,10 +2772,20 @@ mod tests {
         );
     }
 
+    /// The byte length [`scan_term`] finds.
+    fn term_extent(
+        body: &[u8],
+        max_bytes: usize,
+        max_containers: usize,
+        local_hash_seed: Option<u32>,
+    ) -> Result<usize, CoreEtfErr> {
+        scan_term(body, None, max_bytes, max_containers, local_hash_seed).map(|scan| scan.len)
+    }
+
     #[test]
     fn term_extent_rejects_oversized_input_early_in_loop() {
         // Large tuple whose element #500 would be an invalid tag (255), far past `max_bytes = 32`.
-        // An in-loop `pos > eff_max_bytes` check stops at ~32 bytes with `SystemLimit` instead of
+        // An in-loop `pos > max_bytes` check stops at ~32 bytes with `SystemLimit` instead of
         // walking all the way to the invalid tag at element #500 (`BadArg`).
         let mut body = vec![TAG_LARGE_TUPLE_EXT];
         body.extend_from_slice(&600u32.to_be_bytes());
@@ -2428,7 +2799,7 @@ mod tests {
             body.push(1);
         }
         assert_eq!(
-            term_extent(&body, None, 32, 1024, false),
+            term_extent(&body, 32, 1024, None),
             Err(CoreEtfErr::SystemLimit)
         );
     }
@@ -2445,34 +2816,33 @@ mod tests {
             cold_table: None,
         };
 
-        // Nested `TAG_LOCAL_EXT` inside `term_extent` with `local == true` succeeds,
-        // while `local == false` rejects it.
-        let nested_in_tuple = [
-            TAG_SMALL_TUPLE_EXT,
-            1,
-            TAG_LOCAL_EXT,
-            1,
-            2,
-            3,
-            4,
-            TAG_SMALL_INTEGER_EXT,
-            42,
-        ];
-        assert_eq!(
-            term_extent(&nested_in_tuple, None, 1024, 1024, true),
-            Ok(nested_in_tuple.len())
-        );
-        assert_eq!(
-            term_extent(&nested_in_tuple, None, 1024, 1024, false),
-            Err(CoreEtfErr::BadArg)
-        );
-
         // Chained `TAG_LOCAL_EXT` (`<<131, 121, H:32, 121, H:32, 97, 42>>`) decodes with exact `[used]`.
         let seed = 0x1234_5678;
         let payload = [TAG_SMALL_INTEGER_EXT, 42];
         let mut h = SelectedBlockHash::new(seed, payload.len());
         h.push(&payload);
         let hash_bytes = h.finish().unwrap().to_be_bytes();
+        let wrapped = [&[TAG_LOCAL_EXT], &hash_bytes[..], &payload].concat();
+
+        // A nested `TAG_LOCAL_EXT` needs a seed and the right hash.
+        let mut nested_in_tuple = [&[TAG_SMALL_TUPLE_EXT, 1], &wrapped[..]].concat();
+        let extent = |body: &[u8], seed| term_extent(body, 1024, 1024, seed);
+        assert_eq!(
+            extent(&nested_in_tuple, Some(seed)),
+            Ok(nested_in_tuple.len())
+        );
+        assert_eq!(extent(&nested_in_tuple, None), Err(CoreEtfErr::BadArg));
+        nested_in_tuple[3] ^= 1;
+        assert_eq!(
+            extent(&nested_in_tuple, Some(seed)),
+            Err(CoreEtfErr::BadArg)
+        );
+
+        // Wrapped siblings do not nest, however many there are.
+        let mut siblings = vec![TAG_SMALL_TUPLE_EXT, 100];
+        siblings.extend(wrapped.repeat(100));
+        assert_eq!(extent(&siblings, Some(seed)), Ok(siblings.len()));
+
         let mut double_local = vec![ETF_VERSION_MAGIC, TAG_LOCAL_EXT];
         double_local.extend_from_slice(&hash_bytes);
         double_local.push(TAG_LOCAL_EXT);
@@ -2543,7 +2913,7 @@ mod tests {
         }
         deep.extend_from_slice(&payload);
         assert_eq!(
-            term_extent(&deep, None, 4096, 4096, true),
+            term_extent(&deep, 4096, 4096, Some(seed)),
             Err(CoreEtfErr::BadArg)
         );
     }
@@ -2700,6 +3070,8 @@ mod tests {
             opts: EtfDecodeOpts::default(),
             units: 0,
             span: Some(usize::MAX),
+            safe_atom_table_id: None,
+            local_seed_bound: None,
         };
 
         let mut owner = RegionOwner::with_capacity(256, 64);
@@ -2732,7 +3104,8 @@ mod tests {
                 assert_eq!(heap.young_top, top_before);
 
                 assert_eq!(
-                    decode_prepared_to_heap(&overflow_prepared, heap, ctx, true, None, None).err(),
+                    decode_prepared_to_heap(&overflow_prepared, heap, ctx, None, true, None, None)
+                        .err(),
                     Some(CoreEtfErr::SystemLimit)
                 );
                 assert!(

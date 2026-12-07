@@ -11872,7 +11872,7 @@ fn materialize_iovec_in_heap(
 /// Genuine mid-stream resumable continuation for large (`> 128 KiB` / `> 32K` nodes)
 /// `erlang:term_to_binary/1,2` and `erlang:term_to_iovec/1,2` calls.
 struct YieldingTermToBinary {
-    encoder: Option<dreamvm_etf::core_wire::CoreTermEncoder>,
+    encoder: dreamvm_etf::core_wire::CoreTermEncoder,
     iovec: bool,
     nodes: std::sync::Arc<dreamvm_core_word::NodeIdentityTable>,
     local_id: dreamvm_core_heap::etf_wire::VmIdentity,
@@ -11907,13 +11907,7 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for YieldingTermToBinary {
         use dreamvm_core_bif::yielding::CoreYieldStep;
         use dreamvm_etf::core_wire::{CoreEncodeStep, CoreEtfErr};
 
-        let Some(enc) = self.encoder.as_mut() else {
-            return CoreYieldStep::Failed {
-                err: BifErr::BadArg,
-                culprit: RawWord::nil(),
-                reductions: 1,
-            };
-        };
+        let enc = &mut self.encoder;
         enc.sync_roots_from(roots);
         let max_bytes = (reductions_budget.max(1) as usize).saturating_mul(256);
         let max_nodes = (reductions_budget.max(1) as usize).saturating_mul(64);
@@ -11941,75 +11935,54 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for YieldingTermToBinary {
                 max_nodes,
             )
         };
-        match step_res {
+        // After an error the encoder holds no roots.
+        enc.sync_roots_to(roots);
+        let (reds, encoding) = match step_res {
             Ok((CoreEncodeStep::Paused, _, _)) => {
-                enc.sync_roots_to(roots);
-                CoreYieldStep::BudgetExhausted {
+                return CoreYieldStep::BudgetExhausted {
                     reductions: reductions_budget,
-                }
+                };
             }
             Ok((CoreEncodeStep::Done, bytes_delta, nodes_delta)) => {
-                let reds =
-                    u32::try_from((bytes_delta >> 8).max(nodes_delta >> 6)).unwrap_or(u32::MAX);
-                let Some(enc) = self.encoder.take() else {
-                    return CoreYieldStep::Failed {
-                        err: BifErr::BadArg,
-                        culprit: RawWord::nil(),
-                        reductions: 1,
-                    };
-                };
-                match enc.finish() {
-                    Ok(encoding) => {
-                        let built = if self.iovec {
-                            materialize_iovec_in_heap(&mut ctx.heap, &encoding)
-                        } else {
-                            dreamvm_core_heap::binary::try_alloc_binary_raw(
-                                &mut ctx.heap,
-                                &encoding.bytes,
-                            )
-                        };
-                        match built {
-                            Ok(result) => CoreYieldStep::Complete {
-                                result,
-                                reductions: reds,
-                            },
-                            Err(_) => CoreYieldStep::Failed {
-                                err: BifErr::SystemLimit,
-                                culprit: RawWord::nil(),
-                                reductions: reds.max(1),
-                            },
-                        }
-                    }
-                    Err(CoreEtfErr::SystemLimit) => CoreYieldStep::Failed {
-                        err: BifErr::SystemLimit,
-                        culprit: RawWord::nil(),
-                        reductions: reds.max(1),
-                    },
-                    Err(_) => CoreYieldStep::Failed {
-                        err: BifErr::BadArg,
-                        culprit: RawWord::nil(),
-                        reductions: reds.max(1),
-                    },
-                }
+                (t2b_reductions(bytes_delta, nodes_delta), enc.finish())
             }
-            Err(CoreEtfErr::SystemLimit) => CoreYieldStep::Failed {
-                err: BifErr::SystemLimit,
-                culprit: RawWord::nil(),
-                reductions: 1,
+            Err(err) => (0, Err(err)),
+        };
+        let built = encoding.and_then(|encoding| {
+            if self.iovec {
+                materialize_iovec_in_heap(&mut ctx.heap, &encoding)
+            } else {
+                dreamvm_core_heap::binary::try_alloc_binary_raw(&mut ctx.heap, &encoding.bytes)
+            }
+            .map_err(|_| CoreEtfErr::SystemLimit)
+        });
+        match built {
+            Ok(result) => CoreYieldStep::Complete {
+                result,
+                reductions: reds,
             },
-            Err(_) => CoreYieldStep::Failed {
-                err: BifErr::BadArg,
+            Err(err) => CoreYieldStep::Failed {
+                err: match err {
+                    CoreEtfErr::SystemLimit => BifErr::SystemLimit,
+                    _ => BifErr::BadArg,
+                },
                 culprit: RawWord::nil(),
-                reductions: 1,
+                reductions: reds.max(1),
             },
         }
     }
 }
 
+/// Reductions for encoding work: one per 256 bytes or 64 nodes, whichever is more.
+fn t2b_reductions(bytes: usize, nodes: usize) -> u32 {
+    u32::try_from((bytes >> 8).max(nodes >> 6)).unwrap_or(u32::MAX)
+}
+
 /// Single-pass `erlang:term_to_binary/1,2` and `erlang:term_to_iovec/1,2`.
 ///
 /// Terms finishing within `128 KiB` / `32,768` nodes complete inline in Slice 0
-/// with zero continuation allocation and charge `encoded_bytes >> 8` reductions.
+/// with zero continuation allocation and charge [`t2b_reductions`] for their work,
+/// hashing and compression included.
 /// Larger terms suspend the live [`dreamvm_etf::core_wire::CoreTermEncoder`]
 /// workstack across turns, reporting the real public MFA.
 fn eval_term_to_binary_or_iovec(
@@ -12096,7 +12069,7 @@ fn eval_term_to_binary_or_iovec(
     match step {
         CoreEncodeStep::Done => {
             let mut encoding = encoder.finish().map_err(map_err)?;
-            let extra = u32::try_from(encoding.bytes.len() >> 8).unwrap_or(u32::MAX);
+            let extra = t2b_reductions(bytes_delta, nodes_delta);
             if extra > 0 {
                 set_pending_bif_extra_reductions(extra);
             }
@@ -12179,7 +12152,7 @@ fn eval_term_to_binary_or_iovec(
             }
         }
         CoreEncodeStep::Paused => {
-            let extra = u32::try_from((bytes_delta >> 8).max(nodes_delta >> 6)).unwrap_or(u32::MAX);
+            let extra = t2b_reductions(bytes_delta, nodes_delta);
             if extra > 0 {
                 set_pending_bif_extra_reductions(extra);
             }
@@ -12193,7 +12166,7 @@ fn eval_term_to_binary_or_iovec(
             encoder.sync_roots_to(&mut roots);
             Err(CoreBifFailure::Yield(Box::new(YieldingBif {
                 work: Box::new(YieldingTermToBinary {
-                    encoder: Some(encoder),
+                    encoder,
                     iovec,
                     nodes,
                     local_id: local_vm_id,
@@ -12332,7 +12305,7 @@ fn eval_binary_to_term_core(
         .flatten()
         .ok_or_else(bad_arg)?
         .map_err(|e| fail(&e))?;
-    if prepared.v131.len() > yielding_b2t::INLINE_DECODE_BYTES {
+    if prepared.v131().len() > yielding_b2t::INLINE_DECODE_BYTES {
         let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
             args_raw.len(),
             dreamvm_core_heap::OriginAlloc::new(),
@@ -12374,6 +12347,7 @@ fn eval_binary_to_term_core(
                 &prepared,
                 h,
                 etf_ctx,
+                opts.local_hash_seed,
                 opts.used,
                 Some(exports),
                 local_funs
@@ -12383,7 +12357,7 @@ fn eval_binary_to_term_core(
         })
         .ok_or_else(bad_arg)?;
     if decoded_res.is_ok() {
-        let extra = u32::try_from(prepared.v131.len() >> 8).unwrap_or(u32::MAX);
+        let extra = u32::try_from(prepared.v131().len() >> 8).unwrap_or(u32::MAX);
         if extra > 0 {
             set_pending_bif_extra_reductions(extra);
         }
