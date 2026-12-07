@@ -12,7 +12,9 @@ use std::process::Command;
 pub struct DiscoveredLeafCrate {
     /// Cargo package name (`name` in `[package]`).
     pub package_name: String,
-    /// Valid Rust identifier (`-` replaced with `_`).
+    /// Name of the library target by Cargo's rule: `[lib] name`, or the
+    /// package name with `-` replaced by `_`. Loaded generations are registered
+    /// under it, so `my-leaf` and its `libmy_leaf` agree.
     pub crate_ident: String,
     /// Absolute path to the crate's `Cargo.toml`.
     pub manifest_path: PathBuf,
@@ -29,6 +31,23 @@ pub struct DiscoveredLeafCrate {
     pub crate_type_without_rlib: Option<usize>,
     /// Directories of the SDK crates the crate depends on by `path`.
     pub sdk_path_deps: Vec<PathBuf>,
+    /// Repository URLs of the SDK crates the crate depends on by `git`.
+    pub sdk_git_deps: Vec<String>,
+}
+
+impl DiscoveredLeafCrate {
+    /// The [`crate_ident`](Self::crate_ident) of the leaf that
+    /// [`build_dev_leaf_cdylib`] built `cdylib` from, read from its file name.
+    /// `None` for a library that function did not build.
+    #[must_use]
+    pub fn crate_ident_of_cdylib(cdylib: &Path) -> Option<&str> {
+        // `libdreamvm_dev_shim_<crate_ident>_<manifest hash>`
+        let stem = cdylib.file_stem()?.to_str()?;
+        let (ident, _hash) = stem
+            .strip_prefix("libdreamvm_dev_shim_")?
+            .rsplit_once('_')?;
+        Some(ident)
+    }
 }
 
 /// What one package's dependencies ask of the DREAM SDK, read the same way
@@ -51,6 +70,8 @@ pub struct SdkDependencies {
     pub sdk: bool,
     /// Directories of the SDK crates depended on by `path`.
     pub sdk_path_deps: Vec<PathBuf>,
+    /// Repository URLs of the SDK crates depended on by `git`.
+    pub sdk_git_deps: Vec<String>,
 }
 
 /// Reads [`SdkDependencies`] from the package manifest `pkg_doc` in `pkg_dir`,
@@ -82,6 +103,7 @@ pub fn sdk_dependencies(
         for (key, val) in deps {
             let mut actual_pkg = key.as_str();
             let mut path_dep = None;
+            let mut git_dep = None;
             if let Some(tbl) = val.as_table() {
                 if let Some(p) = tbl.get("package").and_then(toml::Value::as_str) {
                     actual_pkg = p;
@@ -94,10 +116,12 @@ pub fn sdk_dependencies(
                     if let Some(path) = ws_tbl.get("path").and_then(toml::Value::as_str) {
                         path_dep = Some(workspace_root.join(path));
                     }
+                    git_dep = ws_tbl.get("git").and_then(toml::Value::as_str);
                 }
                 if let Some(path) = tbl.get("path").and_then(toml::Value::as_str) {
                     path_dep = Some(pkg_dir.join(path));
                 }
+                git_dep = tbl.get("git").and_then(toml::Value::as_str).or(git_dep);
             }
             let by_version = path_dep.is_none();
             match actual_pkg {
@@ -115,19 +139,22 @@ pub fn sdk_dependencies(
             }
             usage.sdk = true;
             usage.sdk_path_deps.extend(path_dep);
+            usage.sdk_git_deps.extend(git_dep.map(str::to_owned));
         }
     }
     usage
 }
 
 /// The Cargo workspace a package manifest belongs to.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CargoWorkspace {
     /// The directory of the workspace's root manifest; its `Cargo.lock` is the
     /// lockfile for every member.
     pub root: PathBuf,
     /// The root manifest's `[workspace.dependencies]`.
     pub dependencies: toml::Table,
+    /// The root manifest's `[patch]`, by source and then package name.
+    pub patches: toml::Table,
 }
 
 /// The workspace of the package manifest `manifest_path`, as Cargo resolves it:
@@ -172,15 +199,23 @@ pub fn cargo_workspace(manifest_path: &Path) -> Result<CargoWorkspace, String> {
         .to_path_buf();
     let raw = std::fs::read_to_string(&root_manifest)
         .map_err(|e| format!("cannot read {}: {e}", root_manifest.display()))?;
-    let doc: toml::Table = toml::from_str(&raw)
+    let mut doc: toml::Table = toml::from_str(&raw)
         .map_err(|e| format!("cannot parse {}: {e}", root_manifest.display()))?;
+    let patches = match doc.remove("patch") {
+        Some(toml::Value::Table(patches)) => patches,
+        _ => toml::Table::new(),
+    };
     let dependencies = doc
         .get("workspace")
         .and_then(|w| w.get("dependencies"))
         .and_then(toml::Value::as_table)
         .cloned()
         .unwrap_or_default();
-    Ok(CargoWorkspace { root, dependencies })
+    Ok(CargoWorkspace {
+        root,
+        dependencies,
+        patches,
+    })
 }
 
 /// The DREAM checkout that `sdk_crate_dir`, the target of a `path`
@@ -287,8 +322,9 @@ impl fmt::Display for DevCompileDiagnostic {
     }
 }
 
-/// Discovers zero-config leaf Rust crates under `project_root` (`native/*/Cargo.toml`,
-/// `crates/*/Cargo.toml`, or `deps/*/native/*/Cargo.toml` when `:force_build` is active).
+/// Discovers zero-config leaf Rust crates under `project_root` (`native/*/Cargo.toml` and
+/// `crates/*/Cargo.toml`). A symlinked crate directory is not followed; name such a crate in
+/// `[rust] manifest` instead.
 ///
 /// # Errors
 ///
@@ -301,7 +337,7 @@ pub fn discover_leaf_rust_crates(project_root: &Path) -> Result<Vec<DiscoveredLe
         if let Ok(entries) = std::fs::read_dir(base) {
             for entry in entries.flatten() {
                 let candidate = entry.path().join("Cargo.toml");
-                if candidate.is_file() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) && candidate.is_file() {
                     manifests.push(candidate);
                 }
             }
@@ -341,23 +377,28 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Result<Option<DiscoveredLeaf
     };
 
     // Skip pure binary crates that have `src/main.rs` and no `src/lib.rs` (those are outer hosts).
-    let lib_table = doc.get("lib");
-    let has_lib = crate_dir.join("src/lib.rs").is_file() || lib_table.is_some();
-    if !has_lib {
+    let lib = doc.get("lib").and_then(toml::Value::as_table);
+    let has_lib = crate_dir.join("src/lib.rs").is_file() || lib.is_some();
+    // A procedural macro runs inside the compiler; there is nothing to link.
+    let proc_macro = lib
+        .and_then(|lib| lib.get("proc-macro"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    if !has_lib || proc_macro {
         return Ok(None);
     }
-    let lib_root = crate_dir.join(
-        lib_table
-            .and_then(|lib| lib.get("path"))
+    let lib_key = |key| {
+        lib.and_then(|lib| lib.get(key))
             .and_then(toml::Value::as_str)
-            .unwrap_or("src/lib.rs"),
-    );
+    };
+    let crate_ident = lib_key("name").map_or_else(|| pkg_name.replace('-', "_"), str::to_owned);
+    let lib_root = crate_dir.join(lib_key("path").unwrap_or("src/lib.rs"));
 
     let workspace = cargo_workspace(manifest_path)?;
     let deps = sdk_dependencies(&doc, &crate_dir, &workspace.dependencies, &workspace.root);
 
     Ok(Some(DiscoveredLeafCrate {
-        crate_ident: pkg_name.replace('-', "_"),
+        crate_ident,
         package_name: pkg_name,
         manifest_path: manifest_path.to_path_buf(),
         crate_dir,
@@ -366,17 +407,44 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Result<Option<DiscoveredLeaf
         uses_dream_sdk: deps.sdk,
         crate_type_without_rlib: missing_rlib_crate_type(&raw),
         sdk_path_deps: deps.sdk_path_deps,
+        sdk_git_deps: deps.sdk_git_deps,
     }))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What Cargo resolves for `manifest_path` and all its dependencies.
+fn cargo_metadata(manifest_path: &Path) -> Result<serde_json::Value, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .args(["metadata", "--format-version", "1"])
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "cannot run `cargo metadata` for {}: {e}; install Rust from https://rustup.rs",
+                manifest_path.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo cannot read {}: {}",
+            manifest_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("`cargo metadata` printed invalid JSON: {e}"))
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct LeafCargoProfileSpec {
     /// Profile section name written into the wrapper's `Cargo.toml` (`[profile.<section>]`).
     toml_section: String,
     /// Optional `inherits = "..."` line for custom Cargo profiles (omitted for built-in profiles).
     inherits: Option<&'static str>,
-    /// `opt-level` value formatted as TOML (`0`, `1`, `2`, `3`, `"s"`, `"z"`).
-    opt_toml: String,
+    /// `opt-level`: an integer, or `"s"` or `"z"`.
+    opt_level: toml::Value,
     /// `debug-assertions` matching the host binary.
     debug_assertions: bool,
     /// Extra `cargo build` profile arguments (`[]`, `["--release"]`, or `["--profile", name]`).
@@ -390,18 +458,16 @@ impl LeafCargoProfileSpec {
         let (host_profile, raw_opt) = profile_flags
             .split_once(":opt=")
             .unwrap_or((profile_flags, "0"));
-        let opt_toml = if !raw_opt.is_empty() && raw_opt.chars().all(|c| c.is_ascii_digit()) {
-            raw_opt.to_owned()
-        } else if raw_opt.is_empty() {
-            "0".to_owned()
-        } else {
-            format!("{raw_opt:?}")
+        let opt_level = match raw_opt.parse::<i64>() {
+            Ok(level) => toml::Value::Integer(level),
+            Err(_) if raw_opt.is_empty() => toml::Value::Integer(0),
+            Err(_) => toml::Value::String(raw_opt.to_owned()),
         };
         match host_profile {
             "" | "debug" | "dev" => Self {
                 toml_section: "dev".to_owned(),
                 inherits: None,
-                opt_toml,
+                opt_level,
                 debug_assertions: host_debug_assertions,
                 cargo_args: Vec::new(),
                 force_dev_reload: !host_debug_assertions,
@@ -409,7 +475,7 @@ impl LeafCargoProfileSpec {
             "release" => Self {
                 toml_section: "release".to_owned(),
                 inherits: None,
-                opt_toml,
+                opt_level,
                 debug_assertions: host_debug_assertions,
                 cargo_args: vec!["--release".to_owned()],
                 force_dev_reload: true,
@@ -417,7 +483,7 @@ impl LeafCargoProfileSpec {
             "test" => Self {
                 toml_section: "test".to_owned(),
                 inherits: None,
-                opt_toml,
+                opt_level,
                 debug_assertions: host_debug_assertions,
                 cargo_args: vec!["--profile".to_owned(), "test".to_owned()],
                 force_dev_reload: !host_debug_assertions,
@@ -425,7 +491,7 @@ impl LeafCargoProfileSpec {
             "bench" => Self {
                 toml_section: "bench".to_owned(),
                 inherits: None,
-                opt_toml,
+                opt_level,
                 debug_assertions: host_debug_assertions,
                 cargo_args: vec!["--profile".to_owned(), "bench".to_owned()],
                 force_dev_reload: true,
@@ -437,7 +503,7 @@ impl LeafCargoProfileSpec {
                 } else {
                     "release"
                 }),
-                opt_toml,
+                opt_level,
                 debug_assertions: host_debug_assertions,
                 cargo_args: vec!["--profile".to_owned(), custom.to_owned()],
                 force_dev_reload: !host_debug_assertions,
@@ -445,15 +511,216 @@ impl LeafCargoProfileSpec {
         }
     }
 
-    fn toml_block(&self) -> String {
-        let mut out = format!("[profile.{}]\n", self.toml_section);
+    /// The `[profile]` table holding this one profile.
+    fn profile_table(&self) -> toml::Table {
+        let mut profile = toml::Table::new();
         if let Some(base) = self.inherits {
-            out.push_str(&format!("inherits = {base:?}\n"));
+            profile.insert("inherits".to_owned(), base.into());
         }
-        out.push_str(&format!("opt-level = {}\n", self.opt_toml));
-        out.push_str(&format!("debug-assertions = {}\n", self.debug_assertions));
-        out
+        profile.insert("opt-level".to_owned(), self.opt_level.clone());
+        profile.insert("debug-assertions".to_owned(), self.debug_assertions.into());
+        toml::Table::from_iter([(self.toml_section.clone(), profile.into())])
     }
+}
+
+/// The SDK packages a leaf may name, and each one's directory under the DREAM
+/// `crates/`. The wrapper supplies these from the host's sources.
+const SUPPLIED_PACKAGES: &[(&str, &str)] = &[
+    ("rustler", "dreamvm-rustler-shim"),
+    ("dreamvm", "dreamvm"),
+    ("dreamvm-liveview", "dreamvm-liveview"),
+    ("dreamvm-nif", "dreamvm-nif"),
+    ("dreamvm-core-bif", "dreamvm-core-bif"),
+    ("dreamvm-resources", "dreamvm-resources"),
+];
+
+/// DREAM's public repository, without scheme or `.git`.
+const DREAM_REPOSITORY: &str = "github.com/erly-dreamer/dreamvm";
+
+/// Whether `url` names [`DREAM_REPOSITORY`] over HTTPS or SSH.
+fn is_dream_repository(url: &str) -> bool {
+    let Some(location) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("ssh://git@"))
+    else {
+        return false;
+    };
+    let location = location.trim_end_matches('/');
+    location
+        .strip_suffix(".git")
+        .unwrap_or(location)
+        .eq_ignore_ascii_case(DREAM_REPOSITORY)
+}
+
+/// A `{ path = ... }` dependency on `dir`.
+fn path_dependency(dir: &Path) -> Result<toml::Table, String> {
+    let path = dir.to_str().ok_or_else(|| {
+        format!(
+            "{} is not valid UTF-8, which Cargo.toml requires",
+            dir.display()
+        )
+    })?;
+    Ok(toml::Table::from_iter([("path".to_owned(), path.into())]))
+}
+
+/// The wrapper's `[patch]`: the `[patch]` of the leaf's own workspace, which
+/// Cargo reads only from a root manifest, with the SDK packages replaced by the
+/// host's for crates.io and for every DREAM Git URL the leaf names.
+fn wrapper_patches(
+    leaf: &DiscoveredLeafCrate,
+    workspace: CargoWorkspace,
+    dream_crates_dir: &Path,
+) -> Result<toml::Table, String> {
+    let mut patches = workspace.patches;
+    for source in patches
+        .iter_mut()
+        .filter_map(|(_, source)| source.as_table_mut())
+    {
+        source.retain(|name, spec| {
+            let package = spec.get("package").and_then(toml::Value::as_str);
+            let package = package.unwrap_or(name);
+            !SUPPLIED_PACKAGES
+                .iter()
+                .any(|(supplied, _)| *supplied == package)
+        });
+        for (_, spec) in source.iter_mut() {
+            if let Some(path) = spec.get("path").and_then(toml::Value::as_str) {
+                let absolute = path_dependency(&workspace.root.join(path))?;
+                if let Some(spec) = spec.as_table_mut() {
+                    spec.extend(absolute);
+                }
+            }
+        }
+    }
+    let mut supplied = toml::Table::new();
+    for (package, dir) in SUPPLIED_PACKAGES {
+        let dependency = path_dependency(&dream_crates_dir.join(dir))?;
+        supplied.insert((*package).to_owned(), dependency.into());
+    }
+    let sources = std::iter::once("crates-io").chain(leaf.sdk_git_deps.iter().map(String::as_str));
+    for source in sources {
+        let table = patches
+            .entry(source)
+            .or_insert_with(|| toml::Table::new().into());
+        if let Some(table) = table.as_table_mut() {
+            table.extend(supplied.clone());
+        }
+    }
+    patches.retain(|_, source| source.as_table().is_none_or(|table| !table.is_empty()));
+    Ok(patches)
+}
+
+/// The wrapper's `Cargo.toml`.
+fn wrapper_manifest(
+    leaf: &DiscoveredLeafCrate,
+    workspace: CargoWorkspace,
+    wrapper_pkg: &str,
+    dream_crates_dir: &Path,
+    profile: &LeafCargoProfileSpec,
+) -> Result<String, String> {
+    // The runtime crate carries exactly the host's layout-relevant features,
+    // so the two agree on every type that crosses the boundary.
+    // `dev-reload-leaf` leaves the host's allocator table out of the leaf, so
+    // the leaf's allocator can only find the host's.
+    let mut features = vec!["dev-reload", "dev-reload-leaf"];
+    if profile.force_dev_reload {
+        features.push("force-dev-reload");
+    }
+    features.extend(
+        crate::dev_reload::abi::ABI_FEATURES
+            .split(',')
+            .filter(|name| !name.is_empty()),
+    );
+    let mut runtime = path_dependency(&dream_crates_dir.join("dreamvm-host-runtime"))?;
+    runtime.insert("default-features".to_owned(), false.into());
+    runtime.insert("features".to_owned(), features.into());
+
+    let mut user_leaf = path_dependency(&leaf.crate_dir)?;
+    user_leaf.insert("package".to_owned(), leaf.package_name.as_str().into());
+
+    let mut dependencies = toml::Table::from_iter([
+        ("user_leaf".to_owned(), user_leaf.into()),
+        ("dreamvm-host-runtime".to_owned(), runtime.into()),
+    ]);
+    let linked = ["dreamvm-core-bif", "dreamvm-resources"]
+        .into_iter()
+        .chain(leaf.uses_rustler.then_some("rustler"));
+    for (package, dir) in linked.filter_map(|name| {
+        SUPPLIED_PACKAGES
+            .iter()
+            .find(|(package, _)| *package == name)
+    }) {
+        let dependency = path_dependency(&dream_crates_dir.join(dir))?;
+        dependencies.insert((*package).to_owned(), dependency.into());
+    }
+
+    let package = toml::Table::from_iter([
+        ("name".to_owned(), wrapper_pkg.into()),
+        ("version".to_owned(), "0.1.0-dev".into()),
+        ("edition".to_owned(), "2024".into()),
+        ("publish".to_owned(), false.into()),
+    ]);
+    let lib = toml::Table::from_iter([("crate-type".to_owned(), vec!["cdylib"].into())]);
+    let manifest = toml::Table::from_iter([
+        ("package".to_owned(), package.into()),
+        ("workspace".to_owned(), toml::Table::new().into()),
+        ("profile".to_owned(), profile.profile_table().into()),
+        ("lib".to_owned(), lib.into()),
+        ("dependencies".to_owned(), dependencies.into()),
+        (
+            "patch".to_owned(),
+            wrapper_patches(leaf, workspace, dream_crates_dir)?.into(),
+        ),
+    ]);
+    toml::to_string(&manifest).map_err(|e| format!("cannot render the dev build wrapper: {e}"))
+}
+
+/// Why the packages Cargo resolved for a wrapper cannot be loaded into this
+/// host: an SDK package that comes from somewhere other than
+/// `dream_crates_dir`, so its types would not be the host's.
+fn foreign_sdk_package(
+    metadata: &serde_json::Value,
+    leaf: &DiscoveredLeafCrate,
+    dream_crates_dir: &Path,
+) -> Option<String> {
+    let host = dream_crates_dir.canonicalize().ok()?;
+    metadata["packages"].as_array()?.iter().find_map(|package| {
+        let name = package["name"].as_str()?;
+        let is_sdk = name == "rustler" || host.join(name).join("Cargo.toml").is_file();
+        let manifest = Path::new(package["manifest_path"].as_str()?);
+        let supplied = manifest
+            .canonicalize()
+            .is_ok_and(|manifest| manifest.starts_with(&host));
+        if !is_sdk || supplied {
+            return None;
+        }
+        let version = package["version"].as_str().unwrap_or("?");
+        let source = package["source"]
+            .as_str()
+            .map_or_else(|| manifest.display().to_string(), str::to_owned);
+        let supplied_dir = if name == "rustler" {
+            "dreamvm-rustler-shim"
+        } else {
+            name
+        };
+        let wanted = metadata["packages"]
+            .as_array()?
+            .iter()
+            .find(|other| {
+                other["manifest_path"].as_str().is_some_and(|path| {
+                    Path::new(path).parent().and_then(Path::file_name)
+                        == Some(std::ffi::OsStr::new(supplied_dir))
+                }) && other["source"].is_null()
+            })
+            .and_then(|other| other["version"].as_str())
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        Some(format!(
+            "Rust crate {:?} resolves `{name}` {version} from {source}, which is not the copy \
+             this `dreamvm` was built with; depend on it by version so `dreamvm` can supply \
+             it, for example `{name} = \"={wanted}\"`, in this crate and in any crate it uses",
+            leaf.package_name
+        ))
+    })
 }
 
 /// Builds a synthetic `dreamvm_dev_reload` wrapper `cdylib` around `leaf` inside `work_dir`
@@ -491,13 +758,26 @@ pub fn build_dev_leaf_cdylib(
             .parent()
             .is_some_and(|checkout| in_checkout(path, checkout))
     }) {
-        return Err(vec![DevCompileDiagnostic {
-            file: leaf.manifest_path.display().to_string(),
-            line: 1,
-            column: 1,
-            message: foreign_sdk_path_message(&leaf.package_name, path),
-            rendered: String::new(),
-        }]);
+        return Err(manifest_diagnostic(
+            leaf,
+            foreign_sdk_path_message(&leaf.package_name, path),
+        ));
+    }
+    if let Some(url) = leaf
+        .sdk_git_deps
+        .iter()
+        .find(|url| !is_dream_repository(url))
+    {
+        return Err(manifest_diagnostic(
+            leaf,
+            format!(
+                "Rust crate {:?} depends on the DREAM SDK from {url}, which is not DREAM's \
+                 repository (https://{DREAM_REPOSITORY}); depend on the SDK by version instead \
+                 (for example `dreamvm = \"={}\"`), and `dreamvm` supplies it",
+                leaf.package_name,
+                env!("CARGO_PKG_VERSION"),
+            ),
+        ));
     }
     let wrapper_pkg = wrapper_package_name(leaf);
     let wrapper_ident = wrapper_pkg.replace('-', "_");
@@ -513,85 +793,22 @@ pub fn build_dev_leaf_cdylib(
         }]);
     }
 
-    let host_runtime_crate = dream_crates_dir.join("dreamvm-host-runtime");
-    let rustler_shim_crate = dream_crates_dir.join("dreamvm-rustler-shim");
-    let native_crate = dream_crates_dir.join("dreamvm");
-    let liveview_crate = dream_crates_dir.join("dreamvm-liveview");
-    let nif_crate = dream_crates_dir.join("dreamvm-nif");
-    let core_bif_crate = dream_crates_dir.join("dreamvm-core-bif");
-    let resources_crate = dream_crates_dir.join("dreamvm-resources");
-
-    let mut extra_deps = String::new();
-    if leaf.uses_rustler {
-        extra_deps.push_str(&format!(
-            "rustler = {{ path = {:?} }}\n",
-            rustler_shim_crate
-        ));
-    }
-
     // The leaf's `.dreamvm_abi_stamp` must carry the host's exact profile and
     // optimization flags, including custom Cargo profiles (`release-fast`, `bench`, etc.).
     let profile_spec = LeafCargoProfileSpec::from_host_flags(
         env!("DREAMVM_DEV_PROFILE_FLAGS"),
         cfg!(debug_assertions),
     );
-    // Its runtime crate also carries exactly the host's layout-relevant
-    // features, so the two agree on every type that crosses the boundary.
-    let host_runtime_features = {
-        // `dev-reload-leaf` leaves the host's allocator table out of the leaf,
-        // so the leaf's allocator can only find the host's.
-        let mut features = vec!["dev-reload", "dev-reload-leaf"];
-        if profile_spec.force_dev_reload {
-            features.push("force-dev-reload");
-        }
-        features.extend(
-            crate::dev_reload::abi::ABI_FEATURES
-                .split(',')
-                .filter(|name| !name.is_empty()),
-        );
-        format!("{features:?}")
-    };
-    let profile_toml = profile_spec.toml_block();
-
-    let cargo_toml = format!(
-        r#"[package]
-name = "{wrapper_pkg}"
-version = "0.1.0-dev"
-edition = "2024"
-publish = false
-
-[workspace]
-
-{profile_toml}
-[lib]
-crate-type = ["cdylib"]
-
-[dependencies]
-user_leaf = {{ package = "{}", path = {:?} }}
-dreamvm-host-runtime = {{ path = {:?}, default-features = false, features = {host_runtime_features} }}
-dreamvm-core-bif = {{ path = {:?} }}
-dreamvm-resources = {{ path = {:?} }}
-{extra_deps}
-[patch.crates-io]
-rustler = {{ path = {:?} }}
-dreamvm = {{ path = {:?} }}
-dreamvm-liveview = {{ path = {:?} }}
-dreamvm-nif = {{ path = {:?} }}
-dreamvm-core-bif = {{ path = {:?} }}
-dreamvm-resources = {{ path = {:?} }}
-"#,
-        leaf.package_name,
-        leaf.crate_dir,
-        host_runtime_crate,
-        core_bif_crate,
-        resources_crate,
-        rustler_shim_crate,
-        native_crate,
-        liveview_crate,
-        nif_crate,
-        core_bif_crate,
-        resources_crate,
-    );
+    // A workspace Cargo cannot read fails the build below with Cargo's reason.
+    let workspace = cargo_workspace(&leaf.manifest_path).unwrap_or_default();
+    let cargo_toml = wrapper_manifest(
+        leaf,
+        workspace,
+        &wrapper_pkg,
+        dream_crates_dir,
+        &profile_spec,
+    )
+    .map_err(|message| manifest_diagnostic(leaf, message))?;
 
     let rustler_glue = if leaf.uses_rustler {
         r#"
@@ -627,7 +844,7 @@ dreamvm-resources = {{ path = {:?} }}
         ""
     };
 
-    let pkg_lit = &leaf.package_name;
+    let pkg_lit = &leaf.crate_ident;
     let lib_rs = format!(
         r#"#![allow(unsafe_code)]
 use user_leaf as _;
@@ -759,10 +976,27 @@ pub extern "C" fn __dreamvm_dev_register(
         }
     }
 
+    // Cargo's own resolution decides what the leaf links, including crates it
+    // reaches indirectly, so it is checked before anything is compiled.
+    let wrapper_toml = wrapper_dir.join("Cargo.toml");
+    let metadata = cargo_metadata(&wrapper_toml).map_err(|message| {
+        manifest_diagnostic(
+            leaf,
+            format!(
+                "{message}\nnote: this `dreamvm` supplies DREAM SDK {} to `{}`",
+                env!("CARGO_PKG_VERSION"),
+                leaf.package_name
+            ),
+        )
+    })?;
+    if let Some(message) = foreign_sdk_package(&metadata, leaf, dream_crates_dir) {
+        return Err(manifest_diagnostic(leaf, message));
+    }
+
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .arg("--manifest-path")
-        .arg(wrapper_dir.join("Cargo.toml"))
+        .arg(&wrapper_toml)
         .arg("--message-format=json")
         .env("CARGO_TARGET_DIR", cargo_target_dir);
     for arg in &profile_spec.cargo_args {
@@ -887,6 +1121,17 @@ pub extern "C" fn __dreamvm_dev_register(
     Err(diagnostics)
 }
 
+/// A diagnostic about the leaf's `Cargo.toml` as a whole.
+fn manifest_diagnostic(leaf: &DiscoveredLeafCrate, message: String) -> Vec<DevCompileDiagnostic> {
+    vec![DevCompileDiagnostic {
+        file: leaf.manifest_path.display().to_string(),
+        line: 1,
+        column: 1,
+        message,
+        rendered: String::new(),
+    }]
+}
+
 /// The single diagnostic for a cargo run that produced no recognized cdylib
 /// artifact and no `compiler-message` errors. A successful exit is its own
 /// outcome and takes precedence over stderr (which then holds warnings, not
@@ -906,8 +1151,9 @@ fn missing_artifact_message(status_success: bool, stderr: &[u8]) -> String {
 }
 
 /// The wrapper crate's package (and directory) name. Two projects sharing one
-/// Cargo target can each have a leaf with the same package name, so the name
+/// Cargo target can each have a leaf with the same library name, so the name
 /// also carries a short FNV-1a hash of the leaf's canonical manifest path.
+/// [`DiscoveredLeafCrate::crate_ident_of_cdylib`] reads the library name back.
 fn wrapper_package_name(leaf: &DiscoveredLeafCrate) -> String {
     let manifest =
         std::fs::canonicalize(&leaf.manifest_path).unwrap_or_else(|_| leaf.manifest_path.clone());
@@ -917,7 +1163,7 @@ fn wrapper_package_name(leaf: &DiscoveredLeafCrate) -> String {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
-    format!("dreamvm-dev-shim-{}-{:08x}", leaf.package_name, hash as u32)
+    format!("dreamvm-dev-shim-{}-{:08x}", leaf.crate_ident, hash as u32)
 }
 
 fn configure_dev_reload_rustflags(
@@ -1007,6 +1253,7 @@ mod tests {
             uses_dream_sdk: true,
             crate_type_without_rlib: None,
             sdk_path_deps: Vec::new(),
+            sdk_git_deps: Vec::new(),
         };
         let first = wrapper_package_name(&leaf("/projects/a/native/native_math"));
         let second = wrapper_package_name(&leaf("/projects/b/native/native_math"));
@@ -1141,8 +1388,11 @@ mod tests {
         let wrapper =
             std::fs::read_to_string(work.join(wrapper_package_name(&own)).join("Cargo.toml"))
                 .expect("generated wrapper manifest");
-        let runtime = host_crates.join("dreamvm-host-runtime");
-        assert!(wrapper.contains(&format!("{runtime:?}")), "{wrapper}");
+        let wrapper: toml::Table = toml::from_str(&wrapper).expect("wrapper manifest parses");
+        assert_eq!(
+            wrapper["dependencies"]["dreamvm-host-runtime"]["path"].as_str(),
+            host_crates.join("dreamvm-host-runtime").to_str()
+        );
 
         let unrelated = dir.path().join("vendored/crates/dreamvm");
         std::fs::create_dir_all(&unrelated).unwrap();
@@ -1332,13 +1582,12 @@ mod tests {
         assert_eq!(custom.inherits, Some("release"));
         assert_eq!(custom.cargo_args, vec!["--profile", "release-fast"]);
         assert!(custom.force_dev_reload);
-        let toml = custom.toml_block();
-        assert!(toml.contains("[profile.release-fast]"), "{toml}");
-        assert!(toml.contains("inherits = \"release\""), "{toml}");
-        assert!(toml.contains("opt-level = 3"), "{toml}");
+        let profile = &custom.profile_table()["release-fast"];
+        assert_eq!(profile["inherits"].as_str(), Some("release"));
+        assert_eq!(profile["opt-level"].as_integer(), Some(3));
 
         let size_opt = LeafCargoProfileSpec::from_host_flags("minsize:opt=z", false);
-        assert_eq!(size_opt.opt_toml, "\"z\"");
+        assert_eq!(size_opt.opt_level.as_str(), Some("z"));
         assert_eq!(size_opt.cargo_args, vec!["--profile", "minsize"]);
 
         let bench = LeafCargoProfileSpec::from_host_flags("bench:opt=3", false);
@@ -1348,53 +1597,207 @@ mod tests {
         assert!(bench.force_dev_reload);
     }
 
-    #[test]
-    fn wrapper_manifest_patches_all_workspace_sdk_crates() {
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("checkout");
-        for krate in [
-            "dreamvm",
-            "dreamvm-host-runtime",
-            "dreamvm-rustler-shim",
-            "dreamvm-liveview",
-            "dreamvm-nif",
-            "dreamvm-core-bif",
-            "dreamvm-resources",
-        ] {
-            let crate_dir = checkout.join("crates").join(krate);
-            std::fs::create_dir_all(&crate_dir).unwrap();
-            std::fs::write(crate_dir.join("Cargo.toml"), "").unwrap();
-        }
-        let leaf_dir = dir.path().join("app/native/sample");
-        std::fs::create_dir_all(leaf_dir.join("src")).unwrap();
-        std::fs::write(leaf_dir.join("src/lib.rs"), "").unwrap();
-        std::fs::write(
-            leaf_dir.join("Cargo.toml"),
-            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+    /// Writes a library crate and reads it back as a leaf.
+    fn library_leaf(crate_dir: &Path, manifest: &str) -> DiscoveredLeafCrate {
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(crate_dir.join("src/lib.rs"), "").unwrap();
+        std::fs::write(crate_dir.join("Cargo.toml"), manifest).unwrap();
+        parse_leaf_manifest(&crate_dir.join("Cargo.toml"))
+            .unwrap()
+            .expect("library leaf")
+    }
+
+    fn rendered_wrapper(leaf: &DiscoveredLeafCrate, dream_crates_dir: &Path) -> toml::Table {
+        let text = wrapper_manifest(
+            leaf,
+            cargo_workspace(&leaf.manifest_path).unwrap(),
+            &wrapper_package_name(leaf),
+            dream_crates_dir,
+            &LeafCargoProfileSpec::from_host_flags("debug:opt=0", true),
         )
         .unwrap();
-        let leaf = parse_leaf_manifest(&leaf_dir.join("Cargo.toml"))
-            .unwrap()
-            .expect("library leaf");
-        let work = dir.path().join("work");
-        let target = dir.path().join("target");
-        let _ = build_dev_leaf_cdylib(&leaf, &checkout.join("crates"), &work, &target);
-        let wrapper =
-            std::fs::read_to_string(work.join(wrapper_package_name(&leaf)).join("Cargo.toml"))
-                .expect("generated wrapper Cargo.toml");
-        for patched in [
-            "rustler =",
-            "dreamvm =",
-            "dreamvm-liveview =",
-            "dreamvm-nif =",
-            "dreamvm-core-bif =",
-            "dreamvm-resources =",
+        toml::from_str(&text).expect("wrapper manifest parses")
+    }
+
+    #[test]
+    fn the_wrapper_supplies_the_sdk_and_keeps_the_leafs_own_patches() {
+        let dir = tempfile::tempdir().unwrap();
+        // A quote in a path is what text interpolation got wrong.
+        let root = dir.path().join("it's \"quoted\" \u{e9}");
+        let leaf = library_leaf(
+            &root.join("app"),
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n[workspace]\n\
+             [dependencies]\n\
+             dreamvm = { git = \"https://github.com/erly-dreamer/dreamvm.git\" }\n\
+             [patch.crates-io]\nhelper = { path = \"vendor/helper\" }\n\
+             dreamvm = { path = \"vendor/dreamvm\" }\n\
+             sdk = { package = \"dreamvm-nif\", path = \"vendor/nif\" }\n\
+             [patch.\"https://example.com/forks\"]\nother = { git = \"https://example.com/other\" }\n",
+        );
+        let crates = root.join("checkout/crates");
+        let wrapper = rendered_wrapper(&leaf, &crates);
+
+        assert_eq!(wrapper["lib"]["crate-type"], vec!["cdylib"].into());
+        assert_eq!(
+            wrapper["dependencies"]["user_leaf"]["path"].as_str(),
+            leaf.crate_dir.to_str()
+        );
+        for source in ["crates-io", "https://github.com/erly-dreamer/dreamvm.git"] {
+            for (package, supplied) in SUPPLIED_PACKAGES {
+                assert_eq!(
+                    wrapper["patch"][source][package]["path"].as_str(),
+                    crates.join(supplied).to_str(),
+                    "{source} {package}"
+                );
+            }
+        }
+        let patches = wrapper["patch"]["crates-io"].as_table().unwrap();
+        assert_eq!(
+            patches["helper"]["path"].as_str(),
+            leaf.crate_dir.join("vendor/helper").to_str(),
+            "a relative patch path follows the leaf's workspace"
+        );
+        assert!(!patches.contains_key("sdk"), "{patches:?}");
+        assert!(
+            wrapper["patch"]["https://example.com/forks"]
+                .get("other")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_sdk_git_dependency_must_name_the_dream_repository() {
+        for url in [
+            "https://github.com/erly-dreamer/dreamvm",
+            "https://github.com/Erly-Dreamer/dreamvm.git/",
+            "ssh://git@github.com/erly-dreamer/dreamvm.git",
         ] {
-            assert!(
-                wrapper.contains(patched),
-                "expected `[patch.crates-io]` entry `{patched}` in:\n{wrapper}"
+            assert!(is_dream_repository(url), "{url}");
+        }
+        for url in [
+            "https://github.com/someone/dreamvm",
+            "https://github.com.example.com/erly-dreamer/dreamvm",
+            "http://github.com/erly-dreamer/dreamvm",
+        ] {
+            assert!(!is_dream_repository(url), "{url}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = library_leaf(
+            &dir.path().join("leaf"),
+            "[package]\nname = \"forked\"\nversion = \"0.1.0\"\n[dependencies]\n\
+             dreamvm = { git = \"https://github.com/someone/dreamvm\" }\n",
+        );
+        let work = dir.path().join("work");
+        let diagnostics =
+            build_dev_leaf_cdylib(&leaf, dir.path(), &work, &dir.path().join("target"))
+                .unwrap_err();
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("github.com/someone/dreamvm")
+                && diagnostics[0].message.contains("dreamvm = \"="),
+            "{diagnostics:?}"
+        );
+        assert!(!work.exists(), "a refused leaf writes no wrapper");
+    }
+
+    #[test]
+    fn an_sdk_copy_reached_through_another_crate_is_refused_before_building() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = |path: &Path, name: &str, deps: &str| {
+            library_leaf(
+                path,
+                &format!("[package]\nname = {name:?}\nversion = \"0.1.0\"\n{deps}"),
+            )
+        };
+        let crates = dir.path().join("host/crates");
+        for (name, supplied) in SUPPLIED_PACKAGES {
+            package(&crates.join(supplied), name, "");
+        }
+        let features: String = ["dev-reload", "dev-reload-leaf", "force-dev-reload"]
+            .into_iter()
+            .chain(crate::dev_reload::abi::ABI_FEATURES.split(','))
+            .filter(|name| !name.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|name| format!("{name} = []\n"))
+            .collect();
+        package(
+            &crates.join("dreamvm-host-runtime"),
+            "dreamvm-host-runtime",
+            &format!("[features]\n{features}"),
+        );
+        package(&dir.path().join("other/dreamvm"), "dreamvm", "");
+        package(
+            &dir.path().join("helper"),
+            "helper",
+            "[dependencies]\ndreamvm = { path = \"../other/dreamvm\" }\n",
+        );
+        let leaf = package(
+            &dir.path().join("leaf"),
+            "leaf",
+            "[dependencies]\nhelper = { path = \"../helper\" }\n",
+        );
+        let target = dir.path().join("target");
+        let diagnostics =
+            build_dev_leaf_cdylib(&leaf, &crates, &dir.path().join("work"), &target).unwrap_err();
+        assert!(
+            diagnostics[0].message.contains("resolves `dreamvm` 0.1.0")
+                && diagnostics[0].message.contains("other/dreamvm"),
+            "{diagnostics:?}"
+        );
+        assert!(!target.exists(), "nothing was compiled");
+    }
+
+    #[test]
+    fn a_hyphenated_or_renamed_library_keeps_one_name_through_its_cdylib() {
+        let dir = tempfile::tempdir().unwrap();
+        for (package, lib, ident) in [
+            ("my-leaf", "", "my_leaf"),
+            (
+                "my-other-leaf",
+                "[lib]\nname = \"renamed_lib\"\n",
+                "renamed_lib",
+            ),
+        ] {
+            let leaf = library_leaf(
+                &dir.path().join(package),
+                &format!("[package]\nname = {package:?}\nversion = \"0.1.0\"\n{lib}"),
+            );
+            assert_eq!(leaf.package_name, package);
+            assert_eq!(leaf.crate_ident, ident);
+            let cdylib = PathBuf::from(format!(
+                "/target/debug/lib{}.so",
+                wrapper_package_name(&leaf).replace('-', "_")
+            ));
+            assert_eq!(
+                DiscoveredLeafCrate::crate_ident_of_cdylib(&cdylib),
+                Some(ident)
             );
         }
+        assert_eq!(
+            DiscoveredLeafCrate::crate_ident_of_cdylib(Path::new("/lib/libssl.so")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_crate_directory_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = |name: &str| format!("[package]\nname = {name:?}\nversion = \"0.1.0\"\n");
+        library_leaf(&dir.path().join("elsewhere"), &manifest("elsewhere"));
+        let own = library_leaf(&dir.path().join("app/native/own"), &manifest("own"));
+        std::os::unix::fs::symlink(
+            dir.path().join("elsewhere"),
+            dir.path().join("app/native/linked"),
+        )
+        .unwrap();
+        assert_eq!(
+            discover_leaf_rust_crates(&dir.path().join("app")).unwrap(),
+            [own]
+        );
     }
 
     #[test]
@@ -1413,6 +1816,7 @@ mod tests {
             uses_dream_sdk: false,
             crate_type_without_rlib: None,
             sdk_path_deps: Vec::new(),
+            sdk_git_deps: Vec::new(),
         };
         let work = dir.path().join("work");
         // A directory where the generated `src/lib.rs` goes.

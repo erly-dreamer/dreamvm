@@ -409,7 +409,11 @@ impl Project {
             }
         }
         let mut wrote = false;
-        let companions = &self.config().rust_companion_modules;
+        let companions = self
+            .config()
+            .rust_companion_modules
+            .as_deref()
+            .unwrap_or_default();
         if !companions.is_empty() {
             let mut roots: Vec<PathBuf> =
                 leaves.iter().map(|leaf| leaf.crate_dir.clone()).collect();
@@ -1016,20 +1020,9 @@ pub(crate) fn preload_cdylibs_from_env() -> Result<(), String> {
         }
     };
     for cdylib in std::env::split_paths(&list) {
-        let name = cdylib
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(|stem| {
-                // `libdreamvm_dev_shim_<package>_<manifest hash>`
-                let name = stem
-                    .trim_start_matches("lib")
-                    .trim_start_matches("dreamvm_dev_shim_");
-                name.rsplit_once('_').map_or(name, |(package, _)| package)
-            })
-            .unwrap_or("leaf")
-            .to_owned();
+        let name = DiscoveredLeafCrate::crate_ident_of_cdylib(&cdylib).unwrap_or("leaf");
         registry
-            .load_crate_generation(&name, &cdylib)
+            .load_crate_generation(name, &cdylib)
             .map_err(|error| format!("cannot load Rust crate {}: {error}", cdylib.display()))?;
     }
     Ok(())

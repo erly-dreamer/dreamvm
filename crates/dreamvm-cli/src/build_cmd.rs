@@ -642,7 +642,7 @@ impl BuildManifest {
                 build_tool: eff.rust_build_tool,
                 rustflags: eff.rust_rustflags.clone(),
                 lockfile_path: None,
-                companion_modules: eff.rust_companion_modules.clone(),
+                companion_modules: eff.rust_companion_modules.clone().unwrap_or_default(),
             },
             build: ResolvedBuildPolicy {
                 profile: resolved.active_profile.clone(),

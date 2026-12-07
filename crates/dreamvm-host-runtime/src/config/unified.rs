@@ -692,7 +692,8 @@ pub struct RustTable {
     /// Extra `RUSTFLAGS` tokens passed to Cargo.
     #[serde(default)]
     pub rustflags: Option<Vec<String>>,
-    /// Pure-Rust `#[bif]` module names for which `.beam` discovery stubs are synthesized.
+    /// Pure-Rust `#[bif]` module names for which `.beam` discovery stubs are
+    /// synthesized; see [`EffectiveDreamConfig::rust_companion_modules`].
     #[serde(default)]
     pub companion_modules: Option<Vec<String>>,
 }
@@ -2743,8 +2744,11 @@ pub struct EffectiveDreamConfig {
     pub rust_build_tool: RustBuildTool,
     /// Extra `RUSTFLAGS` tokens.
     pub rust_rustflags: Vec<String>,
-    /// Synthesized `.beam` companion module stubs.
-    pub rust_companion_modules: Vec<String>,
+    /// Modules that get a synthesized `.beam` companion stub. `None` (the key
+    /// is absent) derives them from the functions the compiled Rust crates
+    /// register, `Some` of an empty list turns stubs off, and any other list
+    /// selects exactly those modules.
+    pub rust_companion_modules: Option<Vec<String>>,
 
     // [build]
     /// Optional default output path for `dreamvm build`.
@@ -4105,8 +4109,8 @@ pub fn resolve_launch(
         None,
         None,
         &layers,
-        |o| o.rust.companion_modules.clone(),
-        Vec::new(),
+        |o| o.rust.companion_modules.clone().map(Some),
+        None,
     );
 
     // -- [build] --
@@ -4796,11 +4800,15 @@ pub fn resolve_launch(
         str_entry("rust.cargo_profile", &rust_cargo_profile, r_rust_profile),
         str_entry("rust.build_tool", rust_build_tool.as_str(), r_rust_tool),
         list_entry("rust.rustflags", rust_rustflags, r_rustflags),
-        list_entry(
-            "rust.companion_modules",
-            rust_companion_modules,
-            r_companions,
-        ),
+        match rust_companion_modules {
+            Some(modules) => list_entry("rust.companion_modules", modules, r_companions),
+            None => EffectiveSettingEntry {
+                key: "rust.companion_modules",
+                display: "auto".to_owned(),
+                json: EffectiveJsonValue::Null,
+                provenance: r_companions,
+            },
+        },
         str_entry("build.target", &active_target, target_rung),
         opt_str_entry(
             "build.output",
@@ -6709,6 +6717,49 @@ mod tests {
         assert_eq!(tls.cert, Path::new("/etc/tls/cert.pem"));
         assert_eq!(tls.key, Path::new("/etc/tls/key.pem"));
         assert_eq!(tls.ca, Path::new("/etc/tls/ca.pem"));
+    }
+
+    #[test]
+    fn absent_companion_modules_differ_from_an_empty_list() {
+        let resolve = |rust: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("dreamvm.toml"),
+                format!("[project]\nname = \"app\"\n\n[rust]\n{rust}"),
+            )
+            .unwrap();
+            load_and_resolve_unified(
+                dir.path(),
+                ManifestSearch::StartDirOnly,
+                SubcommandKind::Run,
+                &UnifiedCliOverrides::default(),
+                &UnifiedEnvOverrides::default(),
+            )
+            .unwrap()
+            .resolved
+        };
+        let modules = |rust: &str| resolve(rust).effective.rust_companion_modules;
+        assert_eq!(modules(""), None);
+        assert_eq!(modules("companion_modules = []\n"), Some(Vec::new()));
+        assert_eq!(
+            modules("companion_modules = [\"a\"]\n"),
+            Some(vec!["a".to_owned()])
+        );
+        // A profile can turn off what the base derives or lists.
+        assert_eq!(
+            modules("companion_modules = [\"a\"]\n[profiles.dev.rust]\ncompanion_modules = []\n"),
+            Some(Vec::new())
+        );
+        let shown = |rust: &str| {
+            resolve(rust)
+                .entries
+                .into_iter()
+                .find(|entry| entry.key == "rust.companion_modules")
+                .unwrap()
+                .display
+        };
+        assert_eq!(shown(""), "auto");
+        assert_eq!(shown("companion_modules = []\n"), "[]");
     }
 
     #[test]

@@ -677,7 +677,7 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                 Some(PrebuiltCrate::Loaded(report)) => Ok(*report),
                 Some(PrebuiltCrate::Built(cdylib_path)) => session
                     .registry
-                    .load_crate_generation(&leaf.package_name, &cdylib_path)
+                    .load_crate_generation(&leaf.crate_ident, &cdylib_path)
                     .map_err(|err| {
                         eprintln!(
                             "[dreamvm dev] reload refused for `{}`: {err}",
@@ -698,7 +698,7 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                     ) {
                         Ok(cdylib_path) => session
                             .registry
-                            .load_crate_generation(&leaf.package_name, &cdylib_path)
+                            .load_crate_generation(&leaf.crate_ident, &cdylib_path)
                             .map_err(|err| {
                                 eprintln!(
                                     "[dreamvm dev] reload refused for `{}`: {err}",
@@ -2890,7 +2890,10 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
                             continue;
                         }
                     };
-                    match session.registry.load_crate_generation(name, &cdylib_path) {
+                    match session
+                        .registry
+                        .load_crate_generation(&leaf.crate_ident, &cdylib_path)
+                    {
                         Ok(report) => {
                             let failed = notify_live_vm_after_rust_reload(&session, name, &report);
                             reloaded += 1;
@@ -3490,7 +3493,7 @@ fn run_beam_outer(
         ) {
             Ok(cdylib_path) => match session
                 .registry
-                .load_crate_generation(&leaf.package_name, &cdylib_path)
+                .load_crate_generation(&leaf.crate_ident, &cdylib_path)
             {
                 Ok(report) => {
                     eprintln!("{}", format_reload_report_banner(&report));
@@ -4204,7 +4207,7 @@ fn beam_outer_watch_loop(
                                 leaf_compile_errors.remove(&leaf.manifest_path);
                                 let loaded = session
                                     .registry
-                                    .load_crate_generation(&leaf.package_name, &cdylib_path);
+                                    .load_crate_generation(&leaf.crate_ident, &cdylib_path);
                                 match loaded {
                                     Ok(report) => {
                                         failed_load_leaves.remove(&leaf.manifest_path);
