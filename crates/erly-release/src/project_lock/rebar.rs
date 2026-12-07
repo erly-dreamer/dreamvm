@@ -152,13 +152,8 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
     let mut inner: Option<Option<&[Term]>> = None;
 
     for entry in entries {
-        let tuple = match as_tuple(entry) {
-            Some(t) if t.len() == 2 => t,
-            _ => continue,
-        };
-        let key = match &tuple[0] {
-            Term::Atom(a) => a.as_str(),
-            _ => continue,
+        let Some((key, value)) = proplist_entry(entry) else {
+            continue;
         };
         match key {
             // rebar3's internal lock tuple is
@@ -167,13 +162,14 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
             // (`rebar_config.erl`). `update_source/3` then binds those to
             // `inner_checksum` / `outer_checksum` respectively
             // (`rebar_app_utils.erl`). So `pkg_hash` is the INNER hash.
-            // `proplists:get_value/3` reads the first entry for a key, so a
-            // repeated tag never replaces the first one.
+            // `proplists:get_value/3` stops at the first entry for a key
+            // whatever its shape, so a repeated tag never replaces the first
+            // one, even when the first is malformed.
             "pkg_hash" => {
-                inner.get_or_insert(as_proper_list(&tuple[1]));
+                inner.get_or_insert(value.and_then(as_proper_list));
             }
             "pkg_hash_ext" => {
-                outer.get_or_insert(as_proper_list(&tuple[1]));
+                outer.get_or_insert(value.and_then(as_proper_list));
             }
             _ => {}
         }
@@ -188,13 +184,30 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
     Some(result)
 }
 
+/// Classify one proplist element the way `proplists:get_value/3` does.
+///
+/// Returns its atom key and, for a `{Key, Value}` pair, the value. A bare atom
+/// or a tuple of any other size still has a key, and still ends the lookup for
+/// it with no value (`true` or the default, neither of which is a list).
+fn proplist_entry(entry: &Term) -> Option<(&str, Option<&Term>)> {
+    match entry {
+        Term::Atom(key) => Some((key.as_str(), None)),
+        Term::Tuple(elems) => match elems.as_slice() {
+            [Term::Atom(key), value] => Some((key.as_str(), Some(value))),
+            [Term::Atom(key), ..] => Some((key.as_str(), None)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Fold one `{Name, Hash}` proplist into `result`, writing each hash through
 /// `slot`.
 ///
-/// Elements that are not `{Name, Hash}` 2-tuples with a decodable name are
-/// skipped -- the second top-level term is best-effort enrichment and never
-/// fails the parse. A hash that is not a string reads as `None`. A repeated
-/// name keeps its first entry, even when that entry's hash is `None`.
+/// Elements that are not tuples keyed by a decodable name are skipped -- the second top-level term is best-effort enrichment and never
+/// fails the parse. A hash that is not a string, or a keyed tuple that is not
+/// a `{Name, Hash}` pair, reads as `None`. A repeated name keeps its first
+/// entry, even when that entry's hash is `None`.
 fn absorb_hashes(
     pairs: Option<&[Term]>,
     result: &mut HashMap<String, HashPair>,
@@ -203,14 +216,18 @@ fn absorb_hashes(
     // Walk the list backwards so the first entry for a name is written
     // last and wins, as with rebar3's `proplists:get_value(Name, Hashes)`.
     for pair in pairs.unwrap_or_default().iter().rev() {
-        let t = match as_tuple(pair) {
-            Some(t) if t.len() == 2 => t,
-            _ => continue,
-        };
-        let Some(name) = parse_string(&t[0]) else {
+        let Some(t) = as_tuple(pair) else {
             continue;
         };
-        *slot(result.entry(name).or_default()) = parse_string(&t[1]);
+        let Some(name) = t.first().and_then(parse_string) else {
+            continue;
+        };
+        // Any tuple keyed by the name ends the lookup; only a `{Name, Hash}`
+        // pair has a hash to read.
+        *slot(result.entry(name).or_default()) = match t {
+            [_, hash] => parse_string(hash),
+            _ => None,
+        };
     }
 }
 

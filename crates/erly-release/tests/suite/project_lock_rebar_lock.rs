@@ -270,6 +270,28 @@ fn repeated_hash_metadata_keeps_the_first_entry() {
 }
 
 #[test]
+fn a_malformed_first_hash_tag_shadows_a_later_valid_one() {
+    // `proplists:get_value(pkg_hash, ...)` stops at the first tuple keyed
+    // `pkg_hash` and returns the default for any shape but `{Key, Value}`, so
+    // the later well-formed entry is never reached. A bare atom ends the
+    // lookup the same way.
+    for shadow in ["{pkg_hash,ignored,ignored}", "pkg_hash"] {
+        let input = format!(
+            r#"{{"1.2.0",
+[{{<<"p">>,{{pkg,<<"p">>,<<"1.0.0">>}},0}}]}}.
+[{shadow},{{pkg_hash,[{{<<"p">>,<<"LATER">>}}]}},{{pkg_hash_ext,[{{<<"p">>,<<"OUTER">>}}]}}]."#
+        );
+        let lf = parse_rebar_lock(input.as_bytes()).expect("should parse");
+        assert_eq!(lf.packages[0].checksum_inner, None, "{shadow}");
+        assert_eq!(
+            lf.packages[0].checksum_outer.as_deref(),
+            Some("OUTER"),
+            "{shadow}"
+        );
+    }
+}
+
+#[test]
 fn malformed_second_term_is_tolerated() {
     // Second term is an atom, not a list -- parse must not fail; checksums
     // must be None (best-effort enrichment).
