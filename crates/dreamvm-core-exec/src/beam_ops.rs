@@ -15303,6 +15303,7 @@ pub fn is_native_bif_mfa_with_cs(
                 ("cmp_term", 2)
                     | ("term_to_string", 1 | 2)
                     | ("suspend_process", 2)
+                    | ("port_control", 3)
                     | ("process_display", 2)
                     | ("system_monitor", 1 | 3)
                     | ("trace_session_create", 3)

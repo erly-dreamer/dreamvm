@@ -7969,7 +7969,7 @@ fn retain_host_beam_bifs() -> usize {
     {
         count += dreamvm_bif_crypto::core_bif_link_anchor();
     }
-    #[cfg(any(feature = "fs", feature = "net", feature = "ports", feature = "os-mon"))]
+    #[cfg(any(feature = "fs", feature = "net", feature = "os-mon"))]
     {
         count += dreamvm_bif_io::core_bif_link_anchor();
     }
@@ -8127,16 +8127,17 @@ pub(crate) fn attach_socket_monitor(
     heap: &mut RegionOwner,
     atoms: &AtomTable,
 ) -> Result<dreamvm_core_actor::SocketMonitorAttach, u32> {
+    use dreamvm_bif_io::core_inet::CoreSocketMonitor;
     use dreamvm_core_actor::SocketMonitorAttach;
     let (id, socket) =
         parse_socket_monitor_target(target, heap, atoms).ok_or(dreamvm_core_word::ATOM_BADARG)?;
-    if registry.monitor_socket(id, watcher_pid, mon_ref_id) {
-        Ok(SocketMonitorAttach::Live {
+    match registry.monitor_socket(id, watcher_pid, mon_ref_id) {
+        CoreSocketMonitor::Attached => Ok(SocketMonitorAttach::Live {
             slot_idx: id.slot_idx,
             generation: id.generation,
-        })
-    } else {
-        Ok(SocketMonitorAttach::AlreadyClosed { socket })
+        }),
+        CoreSocketMonitor::Closed => Ok(SocketMonitorAttach::AlreadyClosed { socket }),
+        CoreSocketMonitor::NotASocket => Err(dreamvm_core_word::ATOM_BADARG),
     }
 }
 
@@ -8252,10 +8253,7 @@ impl HostBeamSubsystems {
     }
 
     fn close_all_on_vm_stop(&self, dir: &PidSlotDirectory) {
-        #[cfg_attr(
-            not(any(feature = "fs", feature = "net", feature = "ports")),
-            allow(unused_variables)
-        )]
+        #[cfg_attr(not(any(feature = "fs", feature = "net")), allow(unused_variables))]
         for raw in dir.all_live_pids() {
             #[cfg(feature = "fs")]
             let _ = self.file_registry.on_process_exit(raw);
@@ -8511,18 +8509,6 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         self.port_host
             .port_control_start(port, caller_pid, cmd, data, traces)
             .map_err(|e| self.map_port_err(e))
-    }
-
-    #[cfg(feature = "ports")]
-    fn port_control_replied(
-        &self,
-        ticket: &dreamvm_core_actor::PortControlTicket,
-        caller_pid: RawWord,
-        reply: &[u8],
-        traces: &mut dyn PortTraceSink,
-    ) {
-        self.port_host
-            .port_control_replied(ticket, caller_pid, reply, traces);
     }
 
     #[cfg(feature = "ports")]
@@ -9177,7 +9163,7 @@ impl CoreVm {
             };
 
             // The descriptors that sockets and inet ports select.
-            #[cfg(any(feature = "net", feature = "ports"))]
+            #[cfg(feature = "net")]
             let fd_custody = Arc::<dreamvm_bif_io::net::FdCustodyTable>::default();
 
             // Socket notification sink.
@@ -12672,8 +12658,9 @@ open_op() -> 16#03f1a301.
 
 %% Traces and profiles one port_control/3 that waits for the FIFO Path.
 netns_open(Path) ->
-    [ok = netns_open(Path, M) || M <- [erlang, erts_internal]],
-    ok.
+    Ms = [erlang, erts_internal],
+    [ok = netns_open(Path, M) || M <- Ms],
+    given_up(Path, Ms).
 
 netns_open(Path, M) ->
     Self = self(),
@@ -12690,6 +12677,8 @@ netns_open(Path, M) ->
         exit({reply, Reply})
     end),
     1 = erlang:trace(S, true, [send, 'receive']),
+    1 = erlang:trace_pattern({erts_internal, port_control, 3}, true, []),
+    1 = erlang:trace(Child, true, [call]),
     Profiler = spawn(fun() -> profile(S, []) end),
     erlang:system_profile(Profiler, [runnable_ports]),
     Child ! go,
@@ -12698,41 +12687,67 @@ netns_open(Path, M) ->
     Child ! early,
     timer:sleep(20),
     {status, waiting} = process_info(Child, status),
+    %% The port reports its reply also when the caller does not run.
+    true = erlang:suspend_process(Child),
     release(Path),
+    Sent = receive {trace, S, send, _, _} = T -> T after 5000 -> exit(no_trace) end,
+    Sent = {trace, S, send, {S, {control, <<0, "einval">>}}, Child},
+    true = erlang:resume_process(Child),
     Reply = receive {'DOWN', Mon, process, Child, {reply, R}} -> R end,
     %% A FIFO is no network namespace.
     [0 | "einval"] = Reply,
     erlang:system_profile(undefined, []),
     Profiler ! {events, Self},
     receive {profile, Events} -> [active, inactive] = Events end,
-    [{trace, S, 'receive', {Child, {control, {Open, <<1, 1, 0>>}}}},
-     {trace, S, send, {S, {control, <<0, "einval">>}}, Child}] =
-        traces(),
-    %% Tracing and profiling that end during the call report nothing after it.
+    Call = {trace, Child, call, {M, port_control, [S, Open, <<1, 1, 0>>]}},
+    Traced = [Call || M =:= erts_internal] ++
+        [{trace, S, 'receive', {Child, {control, {Open, <<1, 1, 0>>}}}}],
+    Traced = traces(),
+    1 = erlang:trace_pattern({erts_internal, port_control, 3}, false, []),
+    %% Tracing and profiling that end during the call report nothing after it,
+    %% not even to a profiler that registers again.
     Late = spawn(fun() -> profile(S, []) end),
     erlang:system_profile(Late, [runnable_ports]),
     {Quiet, QMon} = spawn_monitor(fun() -> M:port_control(S, Open, <<1, 1, 0>>) end),
     await_waiting(Quiet, 2000),
     1 = erlang:trace(S, false, [all]),
     erlang:system_profile(undefined, []),
+    erlang:system_profile(Late, [runnable_ports]),
     release(Path),
     receive {'DOWN', QMon, process, Quiet, normal} -> ok end,
+    erlang:system_profile(undefined, []),
     Late ! {events, Self},
     receive {profile, LateEvents} -> [] = LateEvents end,
     [{trace, S, 'receive', {Quiet, {control, _}}}] = traces(),
-    %% A kill ends the wait, and closing the port fails it.
-    {Killed, KMon} = spawn_monitor(fun() -> M:port_control(S, Open, <<1, 1, 0>>) end),
-    await_waiting(Killed, 2000),
-    exit(Killed, kill),
-    receive {'DOWN', KMon, process, Killed, killed} -> ok end,
-    release(Path),
-    {Closed, CMon} = spawn_monitor(fun() ->
-        exit(try M:port_control(S, Open, <<1, 1, 0>>) catch error:E -> E end)
-    end),
-    await_waiting(Closed, 2000),
     true = port_close(S),
-    receive {'DOWN', CMon, process, Closed, badarg} -> ok end,
-    release(Path).
+    ok.
+
+%% A kill ends the wait, and closing the port fails it.
+given_up(Path, Ms) ->
+    Open = open_op(),
+    Start = fun(M) ->
+        S = open_port({spawn_driver, "tcp_inet"}, [binary]),
+        ok = prim_inet:setopts(S, [{netns, Path}]),
+        {Pid, Mon} = spawn_monitor(fun() ->
+            exit(try M:port_control(S, Open, <<1, 1, 0>>) catch error:E -> E end)
+        end),
+        await_waiting(Pid, 2000),
+        {S, Pid, Mon}
+    end,
+    [begin
+        {S, Pid, Mon} = Start(M),
+        exit(Pid, kill),
+        receive {'DOWN', Mon, process, Pid, killed} -> ok end,
+        true = port_close(S)
+     end || M <- Ms],
+    [begin
+        {S, Pid, Mon} = Start(M),
+        true = port_close(S),
+        receive {'DOWN', Mon, process, Pid, badarg} -> ok end
+     end || M <- Ms],
+    %% With a writer, nothing waits to open the FIFO, now or later.
+    {ok, _} = file:open(Path, [read, write, raw]),
+    ok.
 
 %% Lets the one request that waits to open the FIFO go on.
 release(Path) ->
@@ -12812,8 +12827,21 @@ socket_monitors(_) ->
     Gone = erlang:monitor(socket, S),
     false = erlang:demonitor(Gone, [flush, info]),
     empty(),
-    badarg = try erlang:monitor(socket, {socket, Handle}) catch error:E -> E end,
+    [badarg = try erlang:monitor(socket, X) catch error:E -> E end
+     || X <- [{socket, Handle}, {'$socket', atomics:new(1, [])}]],
+    %% A socket that is collected closes.
+    {Last, Unread} = unreachable(),
+    true = erlang:garbage_collect(),
+    receive {'DOWN', Last, socket, {'$socket', _}, closed} -> ok
+    after 5000 -> exit(no_down)
+    end,
+    false = erlang:demonitor(Unread, [flush, info]),
+    empty(),
     ok.
+
+unreachable() ->
+    {ok, S} = socket:open(inet, dgram, udp, #{use_registry => false}),
+    {erlang:monitor(socket, S), erlang:monitor(socket, S)}.
 
 empty() -> receive M -> exit({unexpected, M}) after 50 -> ok end.
 
@@ -12948,9 +12976,12 @@ backlog(PortBin) ->
                 let timeout = Some(Duration::from_secs(20));
                 peer.set_read_timeout(timeout).expect("read timeout");
                 let mut got = Vec::new();
-                // The close may reset the connection.
-                let _ = peer.read_to_end(&mut got);
-                assert!(got.len() < 16 << 20, "the port outlived its VM");
+                match peer.read_to_end(&mut got) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    Err(e) => panic!("the port outlived its VM: {e}"),
+                }
+                assert!(got.len() < 16 << 20, "the port flushed all its output");
             },
         );
     }

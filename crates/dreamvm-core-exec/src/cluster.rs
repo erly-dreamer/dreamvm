@@ -10,7 +10,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::io_port_driver::{PortCmdResult, PortControlStart};
-use dreamvm_core_actor::trace_registry::{PortCallProfileSnapshot, ShardControl};
+use dreamvm_core_actor::port_trace::PortTraceSink;
+use dreamvm_core_actor::trace_registry::ShardControl;
 use dreamvm_core_actor::{
     ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome,
     AsyncHandle, AsyncPoll, AsyncTurnCtx, CopyLiteralsPhase, CopyLiteralsReplies,
@@ -50,6 +51,7 @@ use crate::interp::{
 use crate::polyglot::{
     PolyglotTurnScratch, poll_polyglot_home_turn, try_resume_suspended_continuation,
 };
+use crate::trace_ops::PortCallProfile;
 
 /// Ordered side-effect emitted during an actor turn (`Send`, `AliasSend`, `Link`, `Unlink`,
 /// `Monitor`, `Demonitor`, `Exit`), preserving strict OTP 21+ causal signal order.
@@ -5288,7 +5290,7 @@ fn take_answered_port_control(env: &mut InterpTurnEnv<'_, '_>) -> Option<Box<Por
     env.cold_suspended
         .as_mut()?
         .port_control_wait
-        .take_if(|wait| wait.outcome.is_some())
+        .take_if(|wait| wait.reply.is_some())
 }
 
 /// Parks the process in its `port_control/3` call at `pc`, which runs again
@@ -5320,58 +5322,6 @@ fn port_control_reply(
         list = alloc_cons_gc(env, RawWord::small(i64::from(b)), list);
     }
     Ok(list)
-}
-
-fn port_call_profile_snapshot(
-    kctx: &KernelTurnCtx<'_>,
-    port: RawWord,
-) -> Option<PortCallProfileSnapshot> {
-    let registry = kctx.dir.trace_registry.lock();
-    let spec = registry
-        .unwrap_or_else(|e| e.into_inner())
-        .profile
-        .clone()?;
-    Some(PortCallProfileSnapshot { spec, port })
-}
-
-/// [`crate::trace_ops::PortCallProfile::report`] for a call that parked, unless
-/// its profile has ended or changed since.
-fn report_parked_port_call(
-    env: &InterpTurnEnv<'_, '_>,
-    kctx: &mut KernelTurnCtx<'_>,
-    profile: &PortCallProfileSnapshot,
-    pc: usize,
-) {
-    let Some(atoms) = env.atoms else {
-        return;
-    };
-    let spec = &profile.spec;
-    let current = port_call_profile_snapshot(kctx, profile.port);
-    if current.is_none_or(|current| current.spec != *spec) {
-        return;
-    }
-    let mut send = |who: RawWord, active: bool, mfa: Option<(u32, u32, u32)>| {
-        kctx.events.push(KernelTurnEvent::TraceDeliver {
-            tracer: spec.receiver,
-            payload: crate::trace_ops::profile_message(atoms, spec.timestamp, who, active, mfa),
-            has_scheduler_id: None,
-        });
-    };
-    let caller =
-        (spec.runnable_procs && spec.exclusive && env.self_pid != spec.receiver).then(|| {
-            let function = env.module.function_containing_pc(pc as u32);
-            function.map(|f| (env.module.name_atom, f.fun_atom, u32::from(f.arity)))
-        });
-    if let Some(mfa) = caller {
-        send(env.self_pid, false, mfa);
-    }
-    if spec.runnable_ports {
-        send(profile.port, true, None);
-        send(profile.port, false, None);
-    }
-    if let Some(mfa) = caller {
-        send(env.self_pid, true, mfa);
-    }
 }
 
 pub fn try_eval_port_bif<'code>(
@@ -5607,19 +5557,20 @@ pub fn try_eval_port_bif<'code>(
                 let Some(wait) = take_answered_port_control(env) else {
                     return Some(Err(park_on_port_control(env, pc, reds)));
                 };
-                let reply = wait.outcome.unwrap_or(Err(ATOM_BADARG));
-                if let Ok(reply) = &reply {
-                    subs.port_control_replied(
-                        &wait.ticket,
-                        env.self_pid,
-                        reply,
-                        &mut crate::trace_ops::port_traces(kctx),
-                    );
+                let Some(reply) = wait.reply else {
+                    return Some(port_err(env, ATOM_BADARG));
+                };
+                let mut sink = crate::trace_ops::port_traces(kctx);
+                for trace in reply.traces {
+                    sink.port_trace(trace);
                 }
-                if let Some(profile) = wait.profile {
-                    report_parked_port_call(env, kctx, &profile, pc);
+                let profile = wait.profile;
+                let profile = profile.and_then(|p| PortCallProfile::resume(kctx, p));
+                if let Some(profile) = profile {
+                    profile.report(env, kctx, Some(pc));
                 }
-                return Some(match reply {
+                drain_quiescent_in_turn_messages(env, kctx);
+                return Some(match reply.outcome {
                     Ok(reply) => port_control_reply(env, &reply, wait.ticket.return_binary),
                     Err(err_a) => port_err(env, err_a),
                 });
@@ -5649,13 +5600,12 @@ pub fn try_eval_port_bif<'code>(
                 &mut crate::trace_ops::port_traces(kctx),
             );
             if let Ok(PortControlStart::Parked(ticket)) = res {
-                // The call reports its profile once it has run.
-                let profile = profile.and_then(|_| port_call_profile_snapshot(kctx, port_w));
                 ensure_cold_state(env.cold_suspended).port_control_wait =
                     Some(Box::new(PortControlWait {
                         ticket,
-                        profile,
-                        outcome: None,
+                        // The call reports its profile once it has run.
+                        profile: profile.map(PortCallProfile::park),
+                        reply: None,
                     }));
                 return Some(Err(park_on_port_control(env, pc, reds)));
             }
@@ -11680,7 +11630,7 @@ impl SchedulerShard {
                             .port_control_wait
                         {
                             Some(wait) if outcome.payload == PORT_CONTROL_WAIT_TRAP => {
-                                wait.outcome.is_some()
+                                wait.reply.is_some()
                             }
                             _ => c.process_info_reply.is_some(),
                         });

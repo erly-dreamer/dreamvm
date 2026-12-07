@@ -168,3 +168,63 @@ fn immutable_and_host_sendfile_ranges_and_cursors_match_stock_otp() {
     }
     let _ = vm.stop_blocking();
 }
+
+/// `file:sendfile/5` to a `socket` takes any count a `size_t` holds.
+const LARGE_COUNT_ERL: &str = r#"
+-module(sendfile_count_probe).
+-export([run/1]).
+
+run(Path) ->
+    [send(Path, Count) || Count <- [1 bsl 63, (1 bsl 64) - 1]].
+
+send(Path, Count) ->
+    {ok, L} = socket:open(inet, stream, tcp),
+    ok = socket:bind(L, #{family => inet, addr => {127, 0, 0, 1}, port => 0}),
+    ok = socket:listen(L),
+    {ok, To} = socket:sockname(L),
+    Parent = self(),
+    spawn_link(fun() ->
+        {ok, C} = socket:open(inet, stream, tcp),
+        ok = socket:connect(C, To),
+        Parent ! {received, receive_all(C, 0)}
+    end),
+    {ok, S} = socket:accept(L, 5000),
+    {ok, Fd} = file:open(Path, [read, raw, binary]),
+    Result = file:sendfile(Fd, S, 0, Count, []),
+    [ok = socket:close(X) || X <- [S, L]],
+    ok = file:close(Fd),
+    Got = receive {received, N} -> N after 5000 -> timeout end,
+    iolist_to_binary(io_lib:format("~0p", [{Result, Got}])).
+
+receive_all(C, N) ->
+    case socket:recv(C, 0, 5000) of
+        {ok, Bytes} -> receive_all(C, N + byte_size(Bytes));
+        {error, closed} -> N
+    end.
+"#;
+
+#[test]
+fn sendfile_takes_a_count_above_the_signed_range() {
+    let probe = dreamvm_test_toolchain::OtpOraclePool::global()
+        .expect("pinned OTP toolchain")
+        .compile_erl(LARGE_COUNT_ERL, Duration::from_secs(15))
+        .expect("the probe compiles");
+    let scratch = tempfile::tempdir().unwrap();
+    let host_path = scratch.path().join("asset.bin");
+    std::fs::write(&host_path, asset()).unwrap();
+    let (vm, immutable_path) = vm();
+    vm.node().load_beam_bytes(&probe.bytes).unwrap();
+    for path in [immutable_path, host_path.to_str().unwrap().to_owned()] {
+        let sent: Vec<String> = vm
+            .node()
+            .eval_blocking(
+                "sendfile_count_probe",
+                "run",
+                &[path],
+                Duration::from_secs(20),
+            )
+            .unwrap();
+        assert_eq!(sent, ["{{ok,262144},262144}"; 2]);
+    }
+    let _ = vm.stop_blocking();
+}

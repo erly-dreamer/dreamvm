@@ -40,6 +40,8 @@ pub enum ProfileTimestamp {
 /// `erlang:system_profile/2` settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemProfileSpec {
+    /// Tells this `system_profile/2` call from every other.
+    pub registration: u64,
     pub receiver: RawWord,
     pub exclusive: bool,
     pub scheduler: bool,
@@ -48,8 +50,8 @@ pub struct SystemProfileSpec {
     pub timestamp: ProfileTimestamp,
 }
 
-/// The `system_profile/2` report a port signal makes once it has run, kept
-/// while a `port_control/3` that runs off the scheduler is under way.
+/// The `system_profile/2` report a port signal makes once it has run, as
+/// registered when the signal was sent.
 #[derive(Clone, Debug)]
 pub struct PortCallProfileSnapshot {
     pub spec: SystemProfileSpec,

@@ -655,10 +655,16 @@ mod unix {
 
         /// Whether the number still refers to the socket it was registered for.
         pub(crate) fn is_valid(&self) -> bool {
+            self.admits(self.raw_fd())
+        }
+
+        /// Whether `fd`, the target itself or a duplicate of it, refers to the
+        /// socket the target was registered for.
+        pub(crate) fn admits(&self, fd: i32) -> bool {
             match self {
                 Self::Owned(_) => true,
-                Self::Unowned { fd, origin_inode } => {
-                    origin_inode.is_some() && fd_inode_identity(*fd).ok() == *origin_inode
+                Self::Unowned { origin_inode, .. } => {
+                    origin_inode.is_some() && fd_inode_identity(fd).ok() == *origin_inode
                 }
             }
         }

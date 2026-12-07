@@ -31,7 +31,9 @@ use crate::beam_ops::{
 };
 use crate::cluster::{KernelTurnCtx, KernelTurnEvent};
 use crate::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full};
-use dreamvm_core_actor::trace_registry::is_module_tracer;
+use dreamvm_core_actor::trace_registry::{
+    PortCallProfileSnapshot, SystemProfileSpec, is_module_tracer,
+};
 
 /// OTP's 64-bit small integers span `-2^59 ..= 2^59 - 1` (60 bits); DREAM's own smalls
 /// are wider, so `seq_trace` counters check OTP's range explicitly.
@@ -383,10 +385,7 @@ pub(crate) fn profile_message(
 /// A signal the running process is about to run in line on an open port, as
 /// `system_profile/2` reports it (`try_imm_drv_call` and
 /// `finalize_imm_drv_call`, io.c).
-pub struct PortCallProfile {
-    spec: dreamvm_core_actor::trace_registry::SystemProfileSpec,
-    port: RawWord,
-}
+pub struct PortCallProfile(PortCallProfileSnapshot);
 
 /// Readies `port` for a signal the running process is about to run on it in
 /// line. The turn's queued trace messages for `port` as a tracer go first, as
@@ -414,14 +413,28 @@ impl PortCallProfile {
         {
             return None;
         }
-        let spec = kctx
-            .dir
-            .trace_registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .profile
-            .clone()?;
-        Some(Self { spec, port })
+        let spec = Self::registered(kctx)?;
+        Some(Self(PortCallProfileSnapshot { spec, port }))
+    }
+
+    fn registered(kctx: &KernelTurnCtx<'_>) -> Option<SystemProfileSpec> {
+        let registry = kctx.dir.trace_registry.lock();
+        let registry = registry.unwrap_or_else(|e| e.into_inner());
+        registry.profile.clone()
+    }
+
+    /// Keeps the report for a call that parks.
+    pub(crate) fn park(self) -> PortCallProfileSnapshot {
+        self.0
+    }
+
+    /// The report a call made when it parked, unless its profile has ended or
+    /// been replaced since.
+    pub(crate) fn resume(
+        kctx: &KernelTurnCtx<'_>,
+        parked: PortCallProfileSnapshot,
+    ) -> Option<Self> {
+        (Self::registered(kctx).as_ref() == Some(&parked.spec)).then_some(Self(parked))
     }
 
     /// Reports the signal: under `exclusive` and `runnable_procs` the caller
@@ -434,15 +447,16 @@ impl PortCallProfile {
         kctx: &mut KernelTurnCtx<'_>,
         pc: Option<usize>,
     ) {
-        let (Some(atoms), receiver) = (env.atoms, self.spec.receiver) else {
+        let PortCallProfileSnapshot { spec, port } = self.0;
+        let (Some(atoms), receiver) = (env.atoms, spec.receiver) else {
             return;
         };
-        let caller = (self.spec.runnable_procs && self.spec.exclusive && env.self_pid != receiver)
-            .then(|| {
+        let caller =
+            (spec.runnable_procs && spec.exclusive && env.self_pid != receiver).then(|| {
                 pc.and_then(|pc| env.module.function_containing_pc(pc as u32))
                     .map(|f| (env.module.name_atom, f.fun_atom, u32::from(f.arity)))
             });
-        let ts = self.spec.timestamp;
+        let ts = spec.timestamp;
         let mut sink = port_traces(kctx);
         let mut send = |who: RawWord, active: bool, mfa: Option<(u32, u32, u32)>| {
             sink.deliver(
@@ -455,9 +469,9 @@ impl PortCallProfile {
         if let Some(mfa) = caller {
             send(env.self_pid, false, mfa);
         }
-        if self.spec.runnable_ports {
-            send(self.port, true, None);
-            send(self.port, false, None);
+        if spec.runnable_ports {
+            send(port, true, None);
+            send(port, false, None);
         }
         if let Some(mfa) = caller {
             send(env.self_pid, true, mfa);

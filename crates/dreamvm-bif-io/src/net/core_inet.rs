@@ -31,7 +31,7 @@ use dreamvm_core_bif::{
     BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
     RegionOwnerBifExt,
 };
-use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
+use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap, to_u64_in_heap};
 use dreamvm_core_heap::binary::{
     BinView, alloc_binary_raw, read_binary_any_offset_capped, read_binary_bytes_any_offset,
     read_binary_range_any_offset_in_heap, read_whole_byte_len_in_heap,
@@ -181,6 +181,61 @@ pub fn socket_registry_from_ctx(ctx: &BifCtx<'_>) -> Arc<CoreSocketRegistry> {
 #[must_use]
 pub fn socket_registry_from_env(env: &CoreBifEnv<'_, '_, '_>) -> Arc<CoreSocketRegistry> {
     socket_registry_from_ctx(env.ctx)
+}
+
+/// Where a registry's notifications go. Its sockets refer to it weakly, since
+/// the callback can own the table that holds them.
+type NotificationSink = RwLock<Option<CoreSocketSignalSink>>;
+
+/// Sends `notes` to `sink`'s callback, which runs without the lock.
+fn emit_to(sink: &NotificationSink, notes: &[CoreSocketNotification]) {
+    if notes.is_empty() {
+        return;
+    }
+    let callback = sink
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some(callback) = callback else {
+        return;
+    };
+    for &note in notes {
+        if match note {
+            CoreSocketNotification::Select { target_pid, .. }
+            | CoreSocketNotification::Abort { target_pid, .. }
+            | CoreSocketNotification::Down { target_pid, .. } => target_pid != RawWord::NIL,
+            CoreSocketNotification::Registry { .. } => true,
+        } {
+            callback(note);
+        }
+    }
+}
+
+/// The `'DOWN'` notes for the `monitors` taken from the closed socket `sock`.
+fn down_notes(
+    monitors: Vec<(RawWord, u64)>,
+    sock: ColdHandleId,
+    reason: &'static str,
+) -> impl Iterator<Item = CoreSocketNotification> {
+    monitors
+        .into_iter()
+        .map(move |(target_pid, mon_ref)| CoreSocketNotification::Down {
+            target_pid,
+            mon_ref,
+            sock,
+            reason,
+        })
+}
+
+/// What [`CoreSocketRegistry::monitor_socket`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreSocketMonitor {
+    /// The socket is open, and its `'DOWN'` follows when it closes.
+    Attached,
+    /// The socket is closed already. Nothing follows.
+    Closed,
+    /// The handle is no socket of this registry.
+    NotASocket,
 }
 
 /// Returns the active [`CoreSocketRegistry`] for the current thread or fallback default.
@@ -1232,6 +1287,8 @@ pub struct CoreSocketResource {
     from_fd: Option<CoreSocketFromFd>,
     control: Mutex<SocketControlState>,
     counters: CoreSocketCounters,
+    /// Hears of the monitors left when the last handle goes without a close.
+    sink: Weak<NotificationSink>,
 }
 
 impl CoreSocketResource {
@@ -1248,6 +1305,7 @@ impl CoreSocketResource {
         open_count: Arc<AtomicU64>,
         registry_index: SocketRegistryIndex,
         armed: ArmedSockets,
+        sink: Weak<NotificationSink>,
     ) -> io::Result<Self> {
         let raw_fd = backing.as_raw_fd();
         #[cfg(unix)]
@@ -1364,6 +1422,7 @@ impl CoreSocketResource {
                 write_state,
             }),
             counters: CoreSocketCounters::default(),
+            sink,
         })
     }
 
@@ -1540,6 +1599,41 @@ impl CoreSocketResource {
     #[cfg(not(unix))]
     fn has_valid_poll_target(&self) -> bool {
         true
+    }
+
+    /// Whether the socket is open and its descriptor number still names it.
+    fn descriptor_is_current(&self) -> bool {
+        let current = |key| self.armed.lock().is_current(key);
+        self.has_valid_poll_target() && self.fd_key.is_some_and(current)
+    }
+
+    /// A descriptor of its own for the open socket, or `None` once it closed.
+    /// A caller's descriptor is duplicated before it is checked, so the
+    /// duplicate cannot name a socket that has reused its number: that is
+    /// `EBADF`.
+    fn duplicate_output(&self) -> Option<io::Result<std::os::fd::OwnedFd>> {
+        let duplicate = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .duplicate();
+        #[cfg(unix)]
+        let duplicate = {
+            let target = self
+                .poll_fd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()?;
+            duplicate.and_then(|fd| {
+                if target.admits(fd.as_raw_fd()) {
+                    Ok(fd)
+                } else {
+                    Err(io::Error::from_raw_os_error(libc::EBADF))
+                }
+            })
+        };
+        Some(duplicate)
     }
 
     fn push_select_locked(
@@ -1823,6 +1917,8 @@ impl Drop for CoreSocketResource {
             pids.push(pid);
         }
         let taken_sendfile = ctrl.sendfile_source.take();
+        // Empty after an explicit close, which has told the observers.
+        let monitors = core::mem::take(&mut ctrl.monitors);
         if let Some(&id) = self.id.get() {
             let mut idx = self
                 .registry_index
@@ -1853,6 +1949,12 @@ impl Drop for CoreSocketResource {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         drop(taken);
+        if !monitors.is_empty()
+            && let (Some(&id), Some(sink)) = (self.id.get(), self.sink.upgrade())
+        {
+            let notes: Vec<_> = down_notes(monitors, id, "closed").collect();
+            emit_to(&sink, &notes);
+        }
     }
 }
 
@@ -2181,7 +2283,7 @@ pub struct CoreSocketRegistry {
     net_debug: AtomicBool,
     registry_index: SocketRegistryIndex,
     armed: ArmedSockets,
-    sink: RwLock<Option<CoreSocketSignalSink>>,
+    sink: Arc<NotificationSink>,
     liveness: RwLock<Option<CoreProcessLiveness>>,
     file_descriptors: RwLock<Option<CoreSendfileSourceLookup>>,
     net_policy: RwLock<CoreNetPolicy>,
@@ -2268,7 +2370,7 @@ impl CoreSocketRegistry {
             net_debug: AtomicBool::new(false),
             registry_index: Arc::new(Mutex::new(SocketRegistryIndexInner::default())),
             armed: ArmedSockets::new(custody),
-            sink: RwLock::new(None),
+            sink: Arc::default(),
             liveness: RwLock::new(None),
             file_descriptors: RwLock::new(None),
             net_policy: RwLock::new(CoreNetPolicy::HostUnrestricted),
@@ -2539,26 +2641,7 @@ impl CoreSocketRegistry {
     }
 
     fn emit_notifications(&self, notes: &[CoreSocketNotification]) {
-        if notes.is_empty() {
-            return;
-        }
-        let sink_opt = self
-            .sink
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(sink) = sink_opt {
-            for &note in notes {
-                if match note {
-                    CoreSocketNotification::Select { target_pid, .. }
-                    | CoreSocketNotification::Abort { target_pid, .. }
-                    | CoreSocketNotification::Down { target_pid, .. } => target_pid != RawWord::NIL,
-                    CoreSocketNotification::Registry { .. } => true,
-                } {
-                    sink(note);
-                }
-            }
-        }
+        emit_to(&self.sink, notes);
     }
 
     /// Returns the backing [`SharedColdResourceTable`].
@@ -2625,6 +2708,7 @@ impl CoreSocketRegistry {
             Arc::clone(&self.open_count),
             Arc::clone(&self.registry_index),
             self.armed.clone(),
+            Arc::downgrade(&self.sink),
         )?);
         self.open_count.fetch_add(1, Ordering::Relaxed);
         self.total_opened.fetch_add(1, Ordering::Relaxed);
@@ -2814,14 +2898,7 @@ impl CoreSocketRegistry {
                     reason: "closed",
                 });
             }
-            for (obs_pid, mon_ref) in monitors {
-                notes.push(CoreSocketNotification::Down {
-                    target_pid: obs_pid,
-                    mon_ref,
-                    sock: id,
-                    reason: down_reason,
-                });
-            }
+            notes.extend(down_notes(monitors, id, down_reason));
         }
         if retired || had_selects {
             self.wake_reactor();
@@ -2835,19 +2912,27 @@ impl CoreSocketRegistry {
     }
 
     /// Registers a socket monitor (`erlang:monitor(socket, Sock)`), whose
-    /// `'DOWN'` follows when the socket closes. Returns `false`, and sends
-    /// nothing, if `id` is closed already.
-    pub fn monitor_socket(&self, id: ColdHandleId, observer_pid: RawWord, mon_ref: u64) -> bool {
+    /// `'DOWN'` follows when the socket closes or its last handle goes.
+    pub fn monitor_socket(
+        &self,
+        id: ColdHandleId,
+        observer_pid: RawWord,
+        mon_ref: u64,
+    ) -> CoreSocketMonitor {
         let Some(arc) = self.get_socket(id) else {
-            return false;
+            return if self.get_closed_info(id).is_some() {
+                CoreSocketMonitor::Closed
+            } else {
+                CoreSocketMonitor::NotASocket
+            };
         };
         let mut ctrl = arc.control();
         if ctrl.closed {
-            return false;
+            return CoreSocketMonitor::Closed;
         }
         ctrl.monitors.push((observer_pid, mon_ref));
         arc.link_pid(observer_pid);
-        true
+        CoreSocketMonitor::Attached
     }
 
     /// Removes a socket monitor registration matching `mon_ref`.
@@ -3878,25 +3963,35 @@ fn decode_c_int<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     val: BifVal<'call>,
 ) -> Result<i32, BifRet<'call>> {
-    let w = val.raw();
-    if let Some(n) = read_int_i64(&env.ctx.heap, w).and_then(|v| i32::try_from(v).ok()) {
+    if let Some(n) = read_int_i64(&env.ctx.heap, val.raw()).and_then(|v| i32::try_from(v).ok()) {
         return Ok(n);
     }
-    let wu = unwrap_object_word(&env.ctx.heap, w);
-    let is_integer = w.as_small().is_some()
+    Err(if is_integer_word(&env.ctx.heap, val.raw()) {
+        integer_range_error(env, val)
+    } else {
+        BifRet::err(BifErr::BadArg)
+    })
+}
+
+fn is_integer_word(heap: &HeapMut<'_>, w: RawWord) -> bool {
+    let wu = unwrap_object_word(heap, w);
+    w.as_small().is_some()
         || ((wu.0 & TAG_MASK) == TAG_BOXED
-            && env
-                .ctx
-                .heap
+            && heap
                 .object_tail(wu, TAG_BOXED)
                 .and_then(|tail| tail.first())
-                .is_some_and(|hdr| (hdr.0 & HDR_SUBTAG_MASK) == HDR_BIG_INT));
-    if !is_integer {
-        return Err(BifRet::err(BifErr::BadArg));
-    }
-    let range = alloc_tuple2_raw(env.ctx, RawWord::atom(env.atoms.intern("integer_range")), w);
+                .is_some_and(|hdr| (hdr.0 & HDR_SUBTAG_MASK) == HDR_BIG_INT))
+}
+
+/// `{invalid, {integer_range, V}}` (`esock_make_error_integer_range`).
+fn integer_range_error<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    val: BifVal<'call>,
+) -> BifRet<'call> {
+    let tag = RawWord::atom(env.atoms.intern("integer_range"));
+    let range = alloc_tuple2_raw(env.ctx, tag, val.raw());
     let invalid = alloc_tuple2_raw(env.ctx, RawWord::atom(env.atoms.intern("invalid")), range);
-    Err(BifRet::ok(env.ctx.brand_raw(invalid)))
+    BifRet::ok(env.ctx.brand_raw(invalid))
 }
 
 fn decode_msg_flags<'call>(
@@ -8617,15 +8712,20 @@ pub fn cbif_prim_socket_nif_sendfile_5<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(1)) else {
+    let [sock_v, ref_v, offset_v, count_v, file_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    // Without a handle the call could not wait for the socket (`nif_sendfile`).
-    let Some(select_ref) = parse_select_ref_id(&env.ctx.heap, ref_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    let plan = match SendfilePlan::decode(env, *sock_v, *ref_v, *offset_v, *count_v) {
+        Ok(plan) => plan,
+        Err(ret) => return ret,
     };
+    if !is_reference_word(&env.ctx.heap, file_v.raw())
+        && read_cold_handle_in_heap(&env.ctx.heap, file_v.raw()).is_none()
+    {
+        return BifRet::err(BifErr::BadArg);
+    }
     queued_request_parking(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
-        cbif_prim_socket_nif_sendfile_5_now(env, args, select_ref)
+        cbif_prim_socket_nif_sendfile_5_now(env, args, plan)
     })
 }
 
@@ -8633,17 +8733,14 @@ pub fn cbif_prim_socket_nif_sendfile_5<'ctx, 'call, 'vm>(
 fn cbif_prim_socket_nif_sendfile_5_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
-    select_ref: u64,
+    plan: SendfilePlan,
 ) -> RequestBody<'call> {
-    let [sock_v, _ref_v, offset_v, count_v, file_v] = args else {
+    let [sock_v, _, _, _, file_v] = args else {
         return RequestBody::Finished(BifRet::err(BifErr::BadArity));
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
         Err(ret) => return RequestBody::Finished(ret),
-    };
-    let Some((offset, count)) = sendfile_range(env, *offset_v, *count_v) else {
-        return RequestBody::Finished(BifRet::err(BifErr::BadArg));
     };
     let (closed, busy) = {
         let ctrl = res.control();
@@ -8681,7 +8778,7 @@ fn cbif_prim_socket_nif_sendfile_5_now<'call>(
         ctrl.sendfile_source = Some(source);
     }
     res.counters.sendfile().started();
-    send_file_now(env, args, id, &res, select_ref, offset, count)
+    send_file_now(env, args, id, &res, plan)
 }
 
 /// `prim_socket:nif_sendfile/4` (`(SRef, SendRef, Offset, Count)`): continue
@@ -8690,15 +8787,15 @@ pub fn cbif_prim_socket_nif_sendfile_4<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(1)) else {
+    let [sock_v, ref_v, offset_v, count_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    // Without a handle the call could not wait for the socket (`nif_sendfile`).
-    let Some(select_ref) = parse_select_ref_id(&env.ctx.heap, ref_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    let plan = match SendfilePlan::decode(env, *sock_v, *ref_v, *offset_v, *count_v) {
+        Ok(plan) => plan,
+        Err(ret) => return ret,
     };
     queued_request_parking(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
-        cbif_prim_socket_nif_sendfile_4_now(env, args, select_ref)
+        cbif_prim_socket_nif_sendfile_4_now(env, args, plan)
     })
 }
 
@@ -8706,17 +8803,14 @@ pub fn cbif_prim_socket_nif_sendfile_4<'ctx, 'call, 'vm>(
 fn cbif_prim_socket_nif_sendfile_4_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
-    select_ref: u64,
+    plan: SendfilePlan,
 ) -> RequestBody<'call> {
-    let [sock_v, _ref_v, offset_v, count_v] = args else {
+    let [sock_v, ..] = args else {
         return RequestBody::Finished(BifRet::err(BifErr::BadArity));
     };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
         Err(ret) => return RequestBody::Finished(ret),
-    };
-    let Some((offset, count)) = sendfile_range(env, *offset_v, *count_v) else {
-        return RequestBody::Finished(BifRet::err(BifErr::BadArg));
     };
     let (closed, active) = {
         let ctrl = res.control();
@@ -8733,7 +8827,7 @@ fn cbif_prim_socket_nif_sendfile_4_now<'call>(
             alloc_tuple2_raw(env.ctx, inv, state),
         ));
     }
-    send_file_now(env, args, id, &res, select_ref, offset, count)
+    send_file_now(env, args, id, &res, plan)
 }
 
 /// `prim_socket:nif_sendfile/1`: close the duplicated file after an
@@ -8759,14 +8853,52 @@ pub fn cbif_prim_socket_nif_sendfile_1<'ctx, 'call, 'vm>(
     }
 }
 
-fn sendfile_range(
-    env: &CoreBifEnv<'_, '_, '_>,
-    offset_v: BifVal<'_>,
-    count_v: BifVal<'_>,
-) -> Option<(i64, usize)> {
-    let offset = read_int_i64(&env.ctx.heap, offset_v.raw())?;
-    let count = read_int_i64(&env.ctx.heap, count_v.raw()).and_then(|v| usize::try_from(v).ok())?;
-    Some((offset, count))
+/// The arguments of a `nif_sendfile/4,5` call.
+#[derive(Clone, Copy)]
+struct SendfilePlan {
+    select_ref: u64,
+    offset: i64,
+    /// 0 sends to the end of the file.
+    count: usize,
+}
+
+impl SendfilePlan {
+    /// Decodes the arguments as `nif_sendfile` does, before the call sees the
+    /// state of the socket or of its writers. `Err` is the call's result.
+    fn decode<'call>(
+        env: &mut CoreBifEnv<'_, 'call, '_>,
+        sock_v: BifVal<'call>,
+        ref_v: BifVal<'call>,
+        offset_v: BifVal<'call>,
+        count_v: BifVal<'call>,
+    ) -> Result<Self, BifRet<'call>> {
+        let badarg = || BifRet::err(BifErr::BadArg);
+        let id = extract_socket_handle(env.ctx, env.atoms, sock_v.raw()).map_err(BifRet::err)?;
+        let registry = socket_registry_from_env(env);
+        if registry.get_socket(id).is_none() && registry.get_closed_info(id).is_none() {
+            return Err(badarg());
+        }
+        let heap = &env.ctx.heap;
+        // Without a handle the call could not wait for the socket.
+        let select_ref = parse_select_ref_id(heap, ref_v.raw()).ok_or_else(badarg)?;
+        let offset = read_int_i64(heap, offset_v.raw());
+        let count = to_u64_in_heap(heap, count_v.raw()).and_then(|n| usize::try_from(n).ok());
+        match (offset, count) {
+            (Some(offset), Some(count)) => Ok(Self {
+                select_ref,
+                offset,
+                count,
+            }),
+            _ if [offset_v, count_v]
+                .iter()
+                .any(|v| !is_integer_word(heap, v.raw())) =>
+            {
+                Err(badarg())
+            }
+            (None, _) => Err(integer_range_error(env, offset_v)),
+            (_, None) => Err(integer_range_error(env, count_v)),
+        }
+    }
 }
 
 /// `{error, {invalid, What}}`.
@@ -8844,6 +8976,10 @@ enum ImmutableSendEnd {
 /// throughout, and its [`SendfileHold`] lets go of both if the caller exits.
 struct ImmutableSendfileYield {
     hold: SendfileHold,
+    /// A duplicate of a caller's descriptor (`dup => false`), whose number the
+    /// caller may close and reuse between quanta. A socket with a descriptor
+    /// of its own sends on that, so that a close takes effect at once.
+    pinned: Option<std::os::fd::OwnedFd>,
     select_ref: u64,
     bytes: Arc<[u8]>,
     /// What is left to send.
@@ -8859,6 +8995,7 @@ impl ImmutableSendfileYield {
     /// Sends `remaining` bytes from `offset`, or all from there if it is 0.
     fn new(
         hold: SendfileHold,
+        pinned: Option<std::os::fd::OwnedFd>,
         select_ref: u64,
         bytes: Arc<[u8]>,
         offset: u64,
@@ -8871,6 +9008,7 @@ impl ImmutableSendfileYield {
         };
         Self {
             hold,
+            pinned,
             select_ref,
             bytes,
             range: start..end,
@@ -8878,9 +9016,15 @@ impl ImmutableSendfileYield {
         }
     }
 
-    /// Sends up to a quantum. `None` means that there is more to send and the
-    /// socket may take it.
+    /// Sends up to a quantum without blocking. `None` means that there is more
+    /// to send and the socket may take it.
     fn send_quantum(&mut self) -> Option<ImmutableSendEnd> {
+        // The finish reports a closed socket as that.
+        let gone = || ImmutableSendEnd::Failed(io::Error::from_raw_os_error(libc::EBADF));
+        if !self.hold.socket.descriptor_is_current() {
+            return Some(gone());
+        }
+        // Held while sending, so that nothing is sent after a close.
         let guard = self
             .hold
             .socket
@@ -8889,6 +9033,11 @@ impl ImmutableSendfileYield {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(sock) = guard.as_ref() else {
             return Some(ImmutableSendEnd::Closed);
+        };
+        let output = match (sock, &self.pinned) {
+            (CoreSocketBacking::Owned(sock), _) => socket2::SockRef::from(sock),
+            (CoreSocketBacking::Unowned(_), Some(pinned)) => socket2::SockRef::from(pinned),
+            (CoreSocketBacking::Unowned(_), None) => return Some(gone()),
         };
         let counters = self.hold.socket.counters.sendfile();
         let quantum_end = self.range.end.min(self.range.start + Self::QUANTUM);
@@ -8900,7 +9049,8 @@ impl ImmutableSendfileYield {
                 return None;
             }
             let chunk = &self.bytes[self.range.start..quantum_end];
-            let result = sock.send_with_flags(chunk, libc::MSG_NOSIGNAL);
+            let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+            let result = output.send_with_flags(chunk, flags);
             let n = *result.as_ref().unwrap_or(&0);
             self.range.start += n;
             self.sent += n;
@@ -9106,6 +9256,23 @@ impl CoreSocketResource {
     }
 }
 
+/// [`CoreSocketResource::duplicate_output`] for a sendfile. `Err` is the reply
+/// of one that ends here.
+fn sendfile_output<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    res: &CoreSocketResource,
+) -> Result<std::os::fd::OwnedFd, BifRet<'call>> {
+    let Some(out) = res.duplicate_output() else {
+        return Err(alloc_error_atom(env.ctx, env.atoms, "closed"));
+    };
+    out.map_err(|e| {
+        let source = res.control().sendfile_source.take();
+        drop(source);
+        res.counters.sendfile_failed();
+        alloc_io_error(env.ctx, env.atoms, &e)
+    })
+}
+
 /// Transfers from the selected source. A transfer from an OS descriptor can
 /// wait on the file's filesystem, so it runs on the dirty I/O pool over
 /// duplicates of the socket and file descriptors, holding the caller's
@@ -9118,10 +9285,13 @@ fn send_file_now<'call>(
     args: &[BifVal<'call>],
     id: ColdHandleId,
     res: &Arc<CoreSocketResource>,
-    select_ref: u64,
-    offset: i64,
-    remaining: usize,
+    plan: SendfilePlan,
 ) -> RequestBody<'call> {
+    let SendfilePlan {
+        select_ref,
+        offset,
+        count: remaining,
+    } = plan;
     let Ok(offset) = u64::try_from(offset) else {
         // `sendfile(2)` rejects a negative offset.
         let run = SendfileRun {
@@ -9163,25 +9333,9 @@ fn send_file_now<'call>(
     };
     match prepared {
         PreparedSource::OsFd(input) => {
-            let out = {
-                let guard = res
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(sock) = guard.as_ref() else {
-                    return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
-                };
-                sock.duplicate()
-            };
-            let out = match out {
+            let out = match sendfile_output(env, res) {
                 Ok(out) => out,
-                Err(e) => {
-                    drop(input);
-                    let taken = res.control().sendfile_source.take();
-                    drop(taken);
-                    res.counters.sendfile_failed();
-                    return RequestBody::Finished(alloc_io_error(env.ctx, env.atoms, &e));
-                }
+                Err(ret) => return RequestBody::Finished(ret),
             };
             let hold = SendfileHold::new(socket_registry_from_env(env), res, id, env.self_pid);
             RequestBody::Parked(run_dirty_job(
@@ -9198,8 +9352,16 @@ fn send_file_now<'call>(
             ))
         }
         PreparedSource::ImmutableBytes(bytes) => {
+            let pinned = match res.from_fd {
+                Some(from) if !from.duplicated => match sendfile_output(env, res) {
+                    Ok(out) => Some(out),
+                    Err(ret) => return RequestBody::Finished(ret),
+                },
+                _ => None,
+            };
             let hold = SendfileHold::new(socket_registry_from_env(env), res, id, env.self_pid);
-            let mut send = ImmutableSendfileYield::new(hold, select_ref, bytes, offset, remaining);
+            let mut send =
+                ImmutableSendfileYield::new(hold, pinned, select_ref, bytes, offset, remaining);
             // The transfer ends the writer turn itself, now or in a later slice.
             RequestBody::Parked(match send.send_quantum() {
                 Some(end) => {
@@ -11763,7 +11925,10 @@ mod tests {
                 socktype: libc::SOCK_DGRAM,
                 protocol: 0,
                 owner_pid: RawWord::NIL,
-                from_fd: None,
+                from_fd: Some(CoreSocketFromFd {
+                    fd,
+                    duplicated: false,
+                }),
                 otp_opts: CoreSocketOtpOpts::default(),
                 connected: false,
             },
@@ -15494,6 +15659,159 @@ mod tests {
         });
     }
 
+    /// A `dup => false` socket on a donor, about to send immutable bytes.
+    #[cfg(target_os = "linux")]
+    fn borrowed_transfer(
+        reg: &Arc<CoreSocketRegistry>,
+    ) -> (
+        ColdRef,
+        Arc<CoreSocketResource>,
+        std::os::fd::OwnedFd,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (donor, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        donor.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let cold = publish_nodup(reg, donor.as_raw_fd());
+        let res = reg.get_socket(cold.id()).unwrap();
+        res.control().sendfile_source = Some(dreamvm_resources::SendfileSource::ImmutableBytes(
+            vec![b'i'; 4 << 20].into(),
+        ));
+        (cold, res, donor.into(), peer)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_immutable_sendfile_never_sends_on_a_reused_donor() {
+        use std::io::Read as _;
+        with_socket_env(|env, reg| {
+            let ebadf = [atom(env, "error"), atom(env, "ebadf")];
+            // The number is reused between two quanta, by a blocking socket.
+            let (cold, res, mut donor, mut peer) = borrowed_transfer(reg);
+            let mut work = start_immutable(env, &cold, 641, 0).expect_err("a yield");
+            let (other, mut other_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            other_peer.set_nonblocking(true).unwrap();
+            rustix::io::dup2(&other, &mut donor).unwrap();
+            let reply = step_immutable(env, work.as_mut()).expect("an end");
+            assert_eq!(elems(env, reply), ebadf);
+            assert!(res.control().sendfile_source.is_none());
+            assert!(!writer_is_held(&res));
+            drop(work);
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).expect("the pin is gone too");
+            assert_eq!(got.len(), ImmutableSendfileYield::QUANTUM);
+
+            // It is reused before the call.
+            let (cold, res, mut donor, _peer) = borrowed_transfer(reg);
+            rustix::io::dup2(&other, &mut donor).unwrap();
+            let reply = start_immutable(env, &cold, 642, 0);
+            let reply = reply.unwrap_or_else(|_| panic!("an end"));
+            assert_eq!(elems(env, reply), ebadf);
+            assert!(!writer_is_held(&res));
+            let sent = other_peer.read(&mut [0; 16]);
+            assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_immutable_sendfile_does_not_block_on_a_blocking_donor() {
+        with_socket_env(|env, reg| {
+            let (cold, _res, donor, _peer) = borrowed_transfer(reg);
+            rustix::io::ioctl_fionbio(&donor, false).unwrap();
+            let (tag, sent) = run_immutable(env, &cold, 651, 0);
+            assert_eq!(tag, atom(env, "select"));
+            assert!((1..4 << 20).contains(&sent), "sent {sent}");
+        });
+    }
+
+    #[test]
+    fn sendfile_checks_its_range_before_the_writer_queue() {
+        use std::io::Read as _;
+        with_socket_env(|env, reg| {
+            let (cold, res, mut peer) = immutable_transfer(env, reg, 16);
+            let other = RawWord::pid(901, 0);
+            res.enter_request(CoreRequestKind::Writer, other, 661);
+            let s = alloc_socket_handle_word(env.ctx, &cold);
+            let r = env.ctx.heap.alloc_local_ref(662);
+            let zero = RawWord::small(0);
+            let wide = dreamvm_core_heap::bigint::from_u128(&mut env.ctx.heap, 1 << 64);
+            let half = from_u64(&mut env.ctx.heap, 1 << 63);
+            let (negative, no_integer) = (RawWord::small(-1), atom(env, "x"));
+            let call = |env: &mut CoreBifEnv<'_, '_, '_>, offset, count| {
+                nif!(env, cbif_prim_socket_nif_sendfile_4, [s, r, offset, count])
+            };
+            for (offset, count, bad) in [
+                (zero, wide, wide),
+                (zero, negative, negative),
+                (half, zero, half),
+                (half, wide, half),
+            ] {
+                let reply = call(env, offset, count).expect("a reply");
+                let [invalid, range] = elems(env, reply)[..] else {
+                    panic!("a pair");
+                };
+                assert_eq!(invalid, atom(env, "invalid"));
+                assert_eq!(elems(env, range), [atom(env, "integer_range"), bad]);
+            }
+            assert_eq!(call(env, half, no_integer), Err(BifErr::BadArg));
+            assert_eq!(call(env, zero, half), Ok(atom(env, "select")));
+            res.control().requests.drop_pid(env.self_pid);
+            res.control().requests.drop_pid(other);
+
+            // A count past the end sends what there is.
+            let r = env.ctx.heap.alloc_local_ref(663);
+            let reply = nif!(env, cbif_prim_socket_nif_sendfile_4, [s, r, zero, half]);
+            let sent = elems(env, reply.expect("a reply"));
+            assert_eq!(sent, [RawWord::atom(ATOM_OK), RawWord::small(16)]);
+            assert_eq!(peer.read(&mut [0; 32]).unwrap(), 16);
+            // The range is checked on a closed socket too.
+            reg.retire_socket(cold.id());
+            let reply = nif!(env, cbif_prim_socket_nif_sendfile_4, [s, r, zero, wide]);
+            assert_eq!(elems(env, reply.expect("a reply"))[0], atom(env, "invalid"));
+        });
+    }
+
+    #[test]
+    fn a_collected_socket_tells_its_monitors_once() {
+        with_socket_env(|_env, reg| {
+            let notes = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&notes);
+            reg.set_notification_sink(Some(Arc::new(move |note| {
+                if let CoreSocketNotification::Down {
+                    target_pid,
+                    mon_ref,
+                    reason,
+                    ..
+                } = note
+                {
+                    seen.lock().unwrap().push((target_pid, mon_ref, reason));
+                }
+            })));
+            let watcher = RawWord::pid(78, 0);
+            let open = || {
+                let (a, _) = std::os::unix::net::UnixStream::pair().unwrap();
+                let (domain, kind) = (libc::AF_UNIX, libc::SOCK_STREAM);
+                reg.insert_socket(Socket::from(a), domain, kind, 0, RawWord::pid(79, 0))
+            };
+            let (collected, closed) = (open(), open());
+            for (sock, mon_ref) in [(&collected, 671), (&collected, 672), (&closed, 673)] {
+                let outcome = reg.monitor_socket(sock.id(), watcher, mon_ref);
+                assert_eq!(outcome, CoreSocketMonitor::Attached);
+            }
+            assert!(reg.demonitor_socket(collected.id(), 672));
+            let id = collected.id();
+            drop(collected);
+            assert_eq!(*notes.lock().unwrap(), [(watcher, 671, "closed")]);
+            // Nothing tells the retired handle from that of another table.
+            let gone = reg.monitor_socket(id, watcher, 674);
+            assert_eq!(gone, CoreSocketMonitor::NotASocket);
+            reg.retire_socket(closed.id());
+            drop(closed);
+            assert_eq!(notes.lock().unwrap().len(), 2);
+        });
+    }
+
     #[test]
     fn a_monitor_on_a_closed_socket_is_refused_without_a_message() {
         with_socket_env(|env, reg| {
@@ -15502,9 +15820,10 @@ mod tests {
             let seen = Arc::clone(&notes);
             reg.set_notification_sink(Some(Arc::new(move |note| seen.lock().unwrap().push(note))));
             let watcher = RawWord::pid(78, 0);
-            assert!(reg.monitor_socket(cold.id(), watcher, 631));
+            let monitor = |mon_ref| reg.monitor_socket(cold.id(), watcher, mon_ref);
+            assert_eq!(monitor(631), CoreSocketMonitor::Attached);
             reg.retire_socket(cold.id());
-            assert!(!reg.monitor_socket(cold.id(), watcher, 632));
+            assert_eq!(monitor(632), CoreSocketMonitor::Closed);
             let downs: Vec<u64> = notes
                 .lock()
                 .unwrap()

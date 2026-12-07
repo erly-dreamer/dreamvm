@@ -2777,26 +2777,32 @@ pub struct ParkedDirtySnapshot {
 }
 
 /// A `port_control/3` call a driver finishes off the scheduler.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PortControlTicket {
     /// Names the call in its [`SignalEnvelope::PortControlComplete`].
     pub request_id: u64,
-    pub port: RawWord,
     /// Whether the driver answers a binary. The port may be gone when the
     /// reply arrives.
     pub return_binary: bool,
-    /// The port's trace sessions when the call started, which see its reply.
-    pub tracers: Vec<port_trace::PortTracer>,
+}
+
+/// How a `port_control/3` call that a driver deferred ended.
+#[derive(Debug)]
+pub struct PortControlReply {
+    /// The driver's reply, or the atom the call fails with.
+    pub outcome: Result<Vec<u8>, u32>,
+    /// The reply's trace messages to tracers that are no processes, for the
+    /// caller's scheduler to write.
+    pub traces: Vec<port_trace::PortTrace>,
 }
 
 /// A process's wait for the reply to a [`PortControlTicket`]. The parked call
-/// runs again once `outcome` is there, and only builds its result.
+/// runs again once `reply` is there, and only builds its result.
 #[derive(Debug)]
 pub struct PortControlWait {
     pub ticket: PortControlTicket,
     pub profile: Option<trace_registry::PortCallProfileSnapshot>,
-    /// The driver's reply, or the atom the call fails with.
-    pub outcome: Option<Result<Vec<u8>, u32>>,
+    pub reply: Option<Box<PortControlReply>>,
 }
 
 pub struct ColdSuspendedState {

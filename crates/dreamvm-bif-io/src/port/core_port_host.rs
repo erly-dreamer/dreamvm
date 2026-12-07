@@ -24,7 +24,6 @@ use crate::port::inet::{CodeServerSource, InetHost, InetProto};
 use crate::port::ram_file::{RamFilePort, RamReply};
 use crate::port::trace_file::{TraceFileDriver, TraceFileStartError};
 use crate::port::trace_ip::TraceIpDriver;
-use dreamvm_core_actor::PortControlTicket;
 use dreamvm_core_actor::io_port_driver::{
     ActiveMode, DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK, DeferredIoTrapHost,
     DirectoryIoTrapHost, IoTrapHost, LastWords, PortAtomIds, PortCmdResult,
@@ -2535,20 +2534,6 @@ impl CorePortHost {
             self.table
                 .port_control_start(port, caller_pid, command, data, host)
         })?)
-    }
-
-    /// Reports the reply to a parked `port_control/3` call to its port's tracers.
-    pub fn port_control_replied(
-        &self,
-        ticket: &PortControlTicket,
-        caller_pid: RawWord,
-        reply: &[u8],
-        traces: &mut dyn PortTraceSink,
-    ) {
-        self.in_call(traces, |host| {
-            self.table
-                .parked_control_replied(ticket, caller_pid, reply, host);
-        });
     }
 
     /// Whether `port`'s driver accepts `port_command(Port, Data, [force])`.

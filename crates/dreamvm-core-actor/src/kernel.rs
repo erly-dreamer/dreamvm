@@ -1655,8 +1655,7 @@ pub enum SignalEnvelope {
     /// ([`crate::PortControlTicket`]). One for any other call is dropped.
     PortControlComplete {
         request_id: u64,
-        /// The driver's reply, or the atom the call fails with.
-        outcome: Result<Vec<u8>, u32>,
+        reply: Box<crate::PortControlReply>,
     },
     /// Per-actor `SHADOW_STACK` / `DEBUG_BREAK` gate mutation (`dreamvm_debug`).
     DebugControl(DebugControlOp),
@@ -3563,17 +3562,6 @@ pub trait CoreSubsystemHooks: Send + Sync {
             reply,
             return_binary: false,
         })
-    }
-
-    /// Reports the reply to a parked `port_control/3` call to its port's
-    /// tracers.
-    fn port_control_replied(
-        &self,
-        ticket: &crate::PortControlTicket,
-        caller_pid: RawWord,
-        reply: &[u8],
-        traces: &mut dyn PortTraceSink,
-    ) {
     }
 
     /// `erlang:port_call/3` / `erts_internal:port_call/3`.
@@ -7689,21 +7677,18 @@ pub fn fold_signal_into_actor(
             };
             SignalFoldResult::KeepRunning { woke }
         }
-        SignalEnvelope::PortControlComplete {
-            request_id,
-            outcome,
-        } => {
+        SignalEnvelope::PortControlComplete { request_id, reply } => {
             let Some(cold) = actor.exec.cold_suspended.as_mut() else {
                 return SignalFoldResult::KeepRunning { woke: false };
             };
             let Some(wait) = cold
                 .port_control_wait
                 .as_mut()
-                .filter(|w| w.ticket.request_id == request_id && w.outcome.is_none())
+                .filter(|w| w.ticket.request_id == request_id && w.reply.is_none())
             else {
                 return SignalFoldResult::KeepRunning { woke: false };
             };
-            wait.outcome = Some(outcome);
+            wait.reply = Some(reply);
             let woke = if matches!(
                 actor.hot.status,
                 ActorStatus::WaitingRecv | ActorStatus::WaitingTimer | ActorStatus::Suspended

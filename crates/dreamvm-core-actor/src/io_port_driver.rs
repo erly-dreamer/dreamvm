@@ -37,7 +37,7 @@ use crate::kernel::{
     flush_monitor_down_from_mailbox, read_local_ref_id,
 };
 use crate::port_trace::{self, PortTraceEvent, PortTracer};
-use crate::{Actor, PortControlTicket};
+use crate::{Actor, PortControlReply, PortControlTicket};
 
 /// Hard VM-wide port table ceiling (`SystemLimit`), OTP's `ERTS_PTAB_MAX_SIZE`.
 pub const MAX_PORTS: usize = 1 << 27;
@@ -289,9 +289,8 @@ pub struct PortInfo {
 pub enum DriverControl {
     /// The reply, or the atom the call fails with.
     Ready(Result<Vec<u8>, u32>),
-    /// The driver sends the caller exactly one
-    /// [`SignalEnvelope::PortControlComplete`](crate::SignalEnvelope::PortControlComplete)
-    /// with this id, also when the port closes first.
+    /// The driver ends the call exactly once, also when the port closes first
+    /// ([`DirectoryIoTrapHost::complete_port_control`]).
     Deferred { request_id: u64 },
 }
 
@@ -335,14 +334,26 @@ pub trait PortDriver: Send + Sync {
     }
 
     /// [`Self::control_from`] for a process that can park, so a driver may run
-    /// a request that blocks off the scheduler.
-    fn control_or_defer(&self, caller: RawWord, command: u32, data: &[u8]) -> DriverControl {
+    /// a request that blocks off the scheduler. `tracers` are the sessions
+    /// tracing the port, which then see the deferred reply.
+    fn control_or_defer(
+        &self,
+        caller: RawWord,
+        command: u32,
+        data: &[u8],
+        tracers: &[PortTracer],
+    ) -> DriverControl {
+        let _ = tracers;
         DriverControl::Ready(self.control_from(caller, command, data))
     }
 
-    /// The port closes behind output it still writes ([`Self::flush`]): fails
-    /// the deferred `port_control/3` calls. No table lock is held.
-    fn abort_pending_controls(&self) {}
+    /// The table has retired the port and reports its close after this: fails
+    /// the deferred `port_control/3` calls. A reply that was ready first still
+    /// goes out, traced to `tracers`, the sessions that traced the port until
+    /// now. No table lock is held.
+    fn abort_pending_controls(&self, tracers: &[PortTracer]) {
+        let _ = tracers;
+    }
 
     /// The processes the driver monitors (`driver_monitor_process`), one entry
     /// for each monitor. Runs under the port's lock, so it may only take locks
@@ -588,17 +599,23 @@ impl PortDriverKind {
     }
 
     #[inline]
-    pub fn control_or_defer(&self, caller: RawWord, command: u32, data: &[u8]) -> DriverControl {
+    pub fn control_or_defer(
+        &self,
+        caller: RawWord,
+        command: u32,
+        data: &[u8],
+        tracers: &[PortTracer],
+    ) -> DriverControl {
         match self {
-            Self::Custom(d) => d.control_or_defer(caller, command, data),
+            Self::Custom(d) => d.control_or_defer(caller, command, data, tracers),
             _ => DriverControl::Ready(self.control(command, data)),
         }
     }
 
     #[inline]
-    pub fn abort_pending_controls(&self) {
+    pub fn abort_pending_controls(&self, tracers: &[PortTracer]) {
         if let Self::Custom(d) = self {
-            d.abort_pending_controls();
+            d.abort_pending_controls(tracers);
         }
     }
 
@@ -1604,6 +1621,73 @@ fn trace_send(
     );
 }
 
+/// The `send` of a `port_control/3` reply: `{Port, {control, Reply}}`.
+fn control_reply_event(
+    port: RawWord,
+    tracers: &[PortTracer],
+    caller: RawWord,
+    reply: &[u8],
+) -> Option<PortTraceEvent> {
+    let (flag, what) = (port_trace::flags::SEND, port_trace::ATOM_SEND);
+    PortTraceEvent::new(port, tracers, flag, what, || {
+        let msg = port_trace::tuple_term(&[
+            port_trace::word(port),
+            port_trace::tuple_term(&[
+                port_trace::word(RawWord::atom(ATOM_CONTROL)),
+                port_trace::binary_term(reply),
+            ]),
+        ]);
+        vec![msg, port_trace::word(caller)]
+    })
+}
+
+impl DirectoryIoTrapHost {
+    /// Ends the `port_control/3` call `request_id` a driver deferred for
+    /// `caller`. The reply is traced to the sessions in `started`, which traced
+    /// `port` when the call started, as far as those in `now` still do.
+    /// Process tracers hear of it here, in the order the driver completes its
+    /// calls and the port closes, whatever becomes of the caller. Only a
+    /// scheduler can write to the others, so the caller's takes theirs along.
+    pub fn complete_port_control(
+        &self,
+        port: RawWord,
+        caller: RawWord,
+        request_id: u64,
+        outcome: Result<Vec<u8>, u32>,
+        (started, now): (&[PortTracer], &[PortTracer]),
+    ) {
+        let mut traces = Vec::new();
+        if let Ok(reply) = &outcome {
+            let tracers: Vec<PortTracer> = started
+                .iter()
+                .filter_map(|t| {
+                    let same = |n: &&PortTracer| (n.session, n.tracer) == (t.session, t.tracer);
+                    let flags = t.flags & now.iter().find(same)?.flags;
+                    Some(PortTracer { flags, ..*t })
+                })
+                .collect();
+            if let Some(event) = control_reply_event(port, &tracers, caller, reply) {
+                for trace in event.messages(&self.dir, self.atoms.trace_ts) {
+                    if trace.tracer.as_pid().is_none() {
+                        traces.push(trace);
+                        continue;
+                    }
+                    let message = SignalEnvelope::Message {
+                        from: port,
+                        payload: trace.payload,
+                    };
+                    let _ = self.dir.send_signal(trace.tracer, message);
+                }
+            }
+        }
+        let complete = SignalEnvelope::PortControlComplete {
+            request_id,
+            reply: Box::new(PortControlReply { outcome, traces }),
+        };
+        let _ = self.dir.send_signal(caller, complete);
+    }
+}
+
 /// `{connect, NewOwner}`, the request `port_sig_connect` reports.
 fn connect_request(new_owner: RawWord) -> DetachedTerm {
     port_trace::tuple_term(&[
@@ -2589,6 +2673,9 @@ impl PortTable {
             unlinked,
             format,
         } = retired;
+        if let Some(drv) = driver.as_ref().or(closing.as_ref()) {
+            drv.abort_pending_controls(&tracers);
+        }
         last(&LastWords {
             port,
             owner,
@@ -2617,9 +2704,6 @@ impl PortTable {
 
         if let Some(drv) = driver {
             drv.close();
-        }
-        if let Some(drv) = &closing {
-            drv.abort_pending_controls();
         }
         if let Some(tid) = ticket {
             let owner_home = owner.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
@@ -2745,6 +2829,9 @@ impl PortTable {
             write_rw(&self.dir).free_slots.push((local_id, next_gen));
         }
 
+        if let Some(drv) = driver.as_ref().or(flushing.as_ref()) {
+            drv.abort_pending_controls(&tracers);
+        }
         // `Port ! {Owner, close}`: `call_deliver_port_exit` reports the request,
         // then the port reports its close and the `closed` reply (the bare atom).
         trace_receive(host, port, &tracers, caller_pid, || {
@@ -2752,9 +2839,6 @@ impl PortTable {
         });
         if let Some(drv) = driver {
             drv.close();
-        }
-        if let Some(drv) = &flushing {
-            drv.abort_pending_controls();
         }
         if let Some(tid) = ticket {
             let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
@@ -4109,8 +4193,8 @@ impl PortTable {
         Ok(reply)
     }
 
-    /// `port_control/3` for a process that can park. A parked call's reply is
-    /// traced with [`Self::parked_control_replied`].
+    /// `port_control/3` for a process that can park. The driver traces the
+    /// reply to a parked call.
     pub fn port_control_start(
         &self,
         port: RawWord,
@@ -4121,7 +4205,7 @@ impl PortTable {
     ) -> Result<PortControlStart, PortError> {
         let (drv, return_binary, tracers) =
             self.driver_control_start(port, caller, cmd, data, host)?;
-        match drv.control_or_defer(caller, cmd, data) {
+        match drv.control_or_defer(caller, cmd, data, &tracers) {
             DriverControl::Ready(reply) => {
                 let reply = reply.map_err(|_| PortError::BadArg)?;
                 Self::trace_control_reply(port, &tracers, caller, &reply, host);
@@ -4133,9 +4217,7 @@ impl PortTable {
             DriverControl::Deferred { request_id } => {
                 Ok(PortControlStart::Parked(PortControlTicket {
                     request_id,
-                    port,
                     return_binary,
-                    tracers,
                 }))
             }
         }
@@ -4185,37 +4267,6 @@ impl PortTable {
         Ok((drv, return_binary, tracers))
     }
 
-    /// Reports the `reply` of a parked `port_control/3` call to the sessions
-    /// that have traced the port since the call started. A session that stopped
-    /// meanwhile hears nothing more, as OTP's `trace/3` waits for the call.
-    pub fn parked_control_replied(
-        &self,
-        ticket: &PortControlTicket,
-        caller: RawWord,
-        reply: &[u8],
-        host: &dyn IoTrapHost,
-    ) {
-        if ticket.tracers.is_empty() {
-            return;
-        }
-        let mut tracers = ticket.tracers.clone();
-        if let Some((generation, local_id)) = unpack_local_port(ticket.port)
-            && let Some(slot) = self.slot_arc(local_id)
-        {
-            let inner = lock_mutex(&slot.inner);
-            if inner.alive && inner.generation == generation {
-                for started in &mut tracers {
-                    let same = |now: &&PortTracer| {
-                        (now.session, now.tracer) == (started.session, started.tracer)
-                    };
-                    let flags = inner.tracers.iter().find(same).map_or(0, |now| now.flags);
-                    started.flags &= flags;
-                }
-            }
-        }
-        Self::trace_control_reply(ticket.port, &tracers, caller, reply, host);
-    }
-
     /// Reports the `reply` of a `port_control/3` call to `tracers`.
     fn trace_control_reply(
         port: RawWord,
@@ -4224,15 +4275,9 @@ impl PortTable {
         reply: &[u8],
         host: &dyn IoTrapHost,
     ) {
-        trace_send(host, port, tracers, caller, || {
-            port_trace::tuple_term(&[
-                port_trace::word(port),
-                port_trace::tuple_term(&[
-                    port_trace::word(RawWord::atom(ATOM_CONTROL)),
-                    port_trace::binary_term(reply),
-                ]),
-            ])
-        });
+        if let Some(event) = control_reply_event(port, tracers, caller, reply) {
+            host.deliver_port_trace(event);
+        }
     }
 
     /// Sets or clears `port`'s busy state for a driver that queues its own output

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_bif_io::core_inet::{
-    CoreInetBifRegistry, CoreSocketNotification, CoreSocketRegistry,
+    CoreInetBifRegistry, CoreSocketMonitor, CoreSocketNotification, CoreSocketRegistry,
     build_socket_notification_on_owner, with_core_socket_registry,
 };
 use dreamvm_core_actor::{
@@ -889,7 +889,10 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         // Register monitor + active recv select, then close `a_sock` -> emits `abort` + `'DOWN'`
         let mon_ref_id = 0xD004_0020_u64;
         let recv_ref_id = 0xBEEF_0021_u64;
-        assert!(reg.monitor_socket(a_id, pid_owner, mon_ref_id));
+        assert_eq!(
+            reg.monitor_socket(a_id, pid_owner, mon_ref_id),
+            CoreSocketMonitor::Attached
+        );
         let (_, r_sel2) = call_with_pid(
             &mut owner,
             pid_owner,

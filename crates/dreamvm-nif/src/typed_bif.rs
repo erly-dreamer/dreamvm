@@ -8,7 +8,7 @@
 use core::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, mpsc};
 
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
@@ -762,11 +762,22 @@ pub fn in_flight_dirty_bif_count(resources_key: usize) -> usize {
 /// workers drain or exit while parked.
 const MAX_DIRTY_POOL_PENDING: usize = 1_024;
 
+/// How many dirty I/O jobs run at once.
+#[doc(hidden)]
+pub const DIRTY_IO_WORKERS: usize = 16;
+
 type DirtyJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// A job waiting for a worker.
+struct QueuedJob {
+    run: DirtyJob,
+    /// For a job that its submitter can [cancel](DirtyHostJob::cancel).
+    host_job: Option<DirtyHostJob>,
+}
 
 #[derive(Default)]
 struct DirtyPoolQueue {
-    jobs: VecDeque<DirtyJob>,
+    jobs: VecDeque<QueuedJob>,
     shutdown: bool,
     /// Workers blocked on `ready`; a submit wakes one only when one sleeps.
     sleeping: usize,
@@ -960,7 +971,7 @@ impl DirtyPoolState {
             if let Some(job) = q.jobs.pop_front() {
                 self.queued.fetch_sub(1, Ordering::Release);
                 self.busy.fetch_add(1, Ordering::AcqRel);
-                return Some(job);
+                return Some(job.run);
             }
             if q.live_workers > 1 {
                 q.sleeping += 1;
@@ -1059,14 +1070,50 @@ impl DirtyPool {
     }
 
     fn try_submit(&self, job: DirtyJob) -> Result<(), DirtyJob> {
+        self.try_submit_queued(QueuedJob {
+            run: job,
+            host_job: None,
+        })
+    }
+
+    /// Takes `job` back from the queue, if no worker has taken it, and drops it
+    /// without the queue's lock.
+    fn remove_queued(&self, job: &DirtyHostJob) {
+        let removed = {
+            let mut q = self
+                .state
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = q.jobs.iter().position(|queued| {
+                let host_job = queued.host_job.as_ref();
+                host_job.is_some_and(|other| Arc::ptr_eq(&other.0, &job.0))
+            });
+            let removed = at.and_then(|at| q.jobs.remove(at));
+            if removed.is_some() {
+                self.state.queued.fetch_sub(1, Ordering::Release);
+            }
+            removed
+        };
+        if let Some(removed) = removed {
+            catch_and_discard(move || drop(removed));
+        }
+    }
+
+    fn try_submit_queued(&self, job: QueuedJob) -> Result<(), DirtyJob> {
         let mut q = self
             .state
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if q.shutdown || q.jobs.len() >= self.state.max_pending {
+        // A job cancelled before it got here is not in the queue to be removed.
+        let cancelled = job
+            .host_job
+            .as_ref()
+            .is_some_and(|host_job| host_job.0.load(Ordering::Acquire));
+        if q.shutdown || cancelled || q.jobs.len() >= self.state.max_pending {
             drop(q);
-            return Err(job);
+            return Err(job.run);
         }
         q.jobs.push_back(job);
         self.state.queued.fetch_add(1, Ordering::Release);
@@ -1089,7 +1136,7 @@ impl DirtyPool {
                 let job = q.jobs.pop_back().expect("just pushed job");
                 self.state.queued.fetch_sub(1, Ordering::Release);
                 drop(q);
-                return Err(job);
+                return Err(job.run);
             }
             // Existing live workers will still drain the queue.
         }
@@ -1124,7 +1171,7 @@ fn pool_for(schedule: TypedDirtySchedule) -> &'static DirtyPool {
         TypedDirtySchedule::Io => TYPED_DIRTY_IO.get_or_init(|| {
             DirtyPool::new(
                 "dream-typed-dirty-io",
-                16,
+                DIRTY_IO_WORKERS,
                 MAX_DIRTY_POOL_PENDING,
                 DIRTY_WORKER_SPIN,
             )
@@ -1497,17 +1544,41 @@ impl Drop for RunningJob {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirtyHostJobRefused;
 
+/// One job of [`try_submit_dirty_io_host_job`], for its submitter to cancel.
+/// The flag is set once the job has started or is cancelled.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct DirtyHostJob(Arc<AtomicBool>);
+
+impl DirtyHostJob {
+    /// Whether the caller is the first to start or cancel the job.
+    fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    /// Drops the job without running it and frees its place in the queue,
+    /// unless it has started. Dropping it runs what the job does when dropped.
+    pub fn cancel(&self) {
+        if self.claim() {
+            pool_for(TypedDirtySchedule::Io).remove_queued(self);
+        }
+    }
+}
+
 /// Queues `job`, a blocking host call for a port of the VM whose
 /// [`SharedColdResourceTable::table_id`] is `resources_key`, on the dirty I/O
 /// pool. It tells its caller the outcome itself. It may be dropped without
-/// running, so what it owns must tell the caller about that too.
+/// running, so what it owns must tell the caller about that too. `host_job`
+/// names this job alone, and can cancel it from before this call on.
 ///
 /// # Errors
 /// [`DirtyHostJobRefused`] if the VM does not schedule in real time
-/// ([`has_registered_vm`]) or the queue is full. `job` is dropped by then.
+/// ([`has_registered_vm`]), the queue is full or `host_job` is cancelled. `job`
+/// is dropped by then.
 #[doc(hidden)]
 pub fn try_submit_dirty_io_host_job(
     resources_key: usize,
+    host_job: &DirtyHostJob,
     job: impl FnOnce() + Send + 'static,
 ) -> Result<(), DirtyHostJobRefused> {
     let Some(vm) = lookup_registered_vm(resources_key) else {
@@ -1515,13 +1586,21 @@ pub fn try_submit_dirty_io_host_job(
         return Err(DirtyHostJobRefused);
     };
     let running = RunningJob::start(&vm.running);
-    let job: DirtyJob = Box::new(move || {
+    let started = host_job.clone();
+    let run: DirtyJob = Box::new(move || {
         let _running = running;
         let _caught = CaughtDispatch::new();
-        catch_and_discard(job);
+        catch_and_discard(move || {
+            if started.claim() {
+                job();
+            }
+        });
     });
     pool_for(TypedDirtySchedule::Io)
-        .try_submit(job)
+        .try_submit_queued(QueuedJob {
+            run,
+            host_job: Some(host_job.clone()),
+        })
         .map_err(|refused| {
             catch_and_discard(move || drop(refused));
             DirtyHostJobRefused
@@ -1912,9 +1991,56 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let owned = Dropped(tx);
         let unregistered = usize::MAX;
-        let refused = try_submit_dirty_io_host_job(unregistered, move || drop(owned));
+        let host_job = DirtyHostJob::default();
+        let refused = try_submit_dirty_io_host_job(unregistered, &host_job, move || drop(owned));
         assert_eq!(refused, Err(DirtyHostJobRefused));
         assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn a_removed_job_is_dropped_and_frees_its_place() {
+        let pool = DirtyPool::new("remove-test", 1, 1, Duration::ZERO);
+        let (go, gate) = mpsc::channel::<()>();
+        let (started, starts) = mpsc::channel();
+        let hold: DirtyJob = Box::new(move || {
+            let _ = started.send(());
+            let _ = gate.recv();
+        });
+        assert!(pool.try_submit(hold).is_ok());
+        let wait = Duration::from_secs(20);
+        starts.recv_timeout(wait).expect("the only worker is held");
+        let (ran, runs) = mpsc::channel::<()>();
+        let (removed, other) = (DirtyHostJob::default(), DirtyHostJob::default());
+        let queue = |host_job: &DirtyHostJob, ran: mpsc::Sender<()>| {
+            let run: DirtyJob = Box::new(move || {
+                let _ = ran.send(());
+            });
+            let host_job = Some(host_job.clone());
+            pool.try_submit_queued(QueuedJob { run, host_job }).is_ok()
+        };
+        assert!(queue(&removed, ran.clone()));
+        assert!(!queue(&other, ran.clone()), "the queue is full");
+        pool.remove_queued(&other);
+        assert!(!queue(&other, ran.clone()), "another job keeps its place");
+        pool.remove_queued(&removed);
+        assert!(removed.claim());
+        assert!(!queue(&removed, ran.clone()), "cancelled before it queued");
+        assert!(queue(&other, ran));
+        go.send(()).expect("worker waits");
+        runs.recv_timeout(wait).expect("the later job");
+        // Its sender is gone: the removed job was dropped, not run.
+        assert_eq!(
+            runs.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_host_job_starts_or_is_cancelled_but_never_both() {
+        let job = DirtyHostJob::default();
+        assert!(job.claim());
+        job.cancel();
+        assert!(!job.claim());
     }
 
     fn test_waker() -> Arc<dyn Fn(RawWord) -> bool + Send + Sync> {

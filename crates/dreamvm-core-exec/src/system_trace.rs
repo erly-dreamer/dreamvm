@@ -729,6 +729,7 @@ fn system_profile(
     let items = unpack_proper_list(env.heap, list);
     let spec = items.filter(|_| profiler_alive).and_then(|items| {
         let mut spec = SystemProfileSpec {
+            registration: dreamvm_core_actor::alloc_kernel_ref_id(),
             receiver: profiler,
             exclusive: false,
             scheduler: false,

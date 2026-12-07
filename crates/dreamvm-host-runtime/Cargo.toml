@@ -60,7 +60,9 @@ jit = ["aot", "dreamvm-core-jit/jit"]
 ets = ["beam-core", "dep:dreamvm-ets"]
 fs = ["beam-core", "dep:dreamvm-bif-io", "dreamvm-bif-io/fs"]
 net = ["beam-core", "dep:dreamvm-bif-io", "dreamvm-bif-io/net"]
-ports = ["beam-core", "dep:dreamvm-bif-io", "dreamvm-bif-io/ports"]
+# `dreamvm-bif-io/ports` links the `socket` NIFs too, and a VM's sockets and
+# `inet` ports share one descriptor table.
+ports = ["net", "dreamvm-bif-io/ports"]
 os-mon = ["beam-core", "dep:dreamvm-bif-io", "dreamvm-bif-io/os-mon"]
 io = ["fs", "net", "ports", "os-mon"]
 crypto = ["beam-core", "dep:dreamvm-bif-crypto", "dreamvm-bif-crypto/crypto", "dep:ring"]

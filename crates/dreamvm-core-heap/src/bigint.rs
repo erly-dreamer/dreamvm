@@ -307,6 +307,15 @@ pub fn is_integer_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> bool {
     read_int_in_heap(heap, raw).is_ok()
 }
 
+/// Extracts a `u64` from `Small` or 1-limb `BigInt` if it fits in `u64`.
+pub fn to_u64_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<u64> {
+    let src = read_int_in_heap(heap, raw).ok()?;
+    if src.is_zero() {
+        return Some(0);
+    }
+    (src.len() == 1 && !src.is_negative()).then(|| src.limb(0))
+}
+
 /// Extracts an `i64` from `Small` or 1-limb `BigInt` if it fits in `i64`.
 pub fn to_i64_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<i64> {
     let src = read_int_in_heap(heap, raw).ok()?;

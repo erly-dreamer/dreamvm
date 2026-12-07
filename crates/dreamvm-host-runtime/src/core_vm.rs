@@ -1420,10 +1420,8 @@ impl VmIsolate {
         let file_registry = live.file_registry;
         #[cfg(feature = "net")]
         let socket_registry = live.socket_registry;
-        #[cfg(all(feature = "net", feature = "ports"))]
+        #[cfg(feature = "ports")]
         let fd_custody = live.fd_custody;
-        #[cfg(all(not(feature = "net"), feature = "ports"))]
-        let fd_custody = Arc::default();
 
         let owners = Arc::new(dreamvm_resources::core_resource::CoreResourceOwnerRegistry::new());
         let local_id = shared_cs.local_vm_identity();
@@ -1651,10 +1649,8 @@ impl VmIsolate {
         let file_registry = live.file_registry;
         #[cfg(feature = "net")]
         let socket_registry = live.socket_registry;
-        #[cfg(all(feature = "net", feature = "ports"))]
+        #[cfg(feature = "ports")]
         let fd_custody = live.fd_custody;
-        #[cfg(all(not(feature = "net"), feature = "ports"))]
-        let fd_custody = Arc::default();
 
         let owners = Arc::new(dreamvm_resources::core_resource::CoreResourceOwnerRegistry::new());
         let local_id = shared_cs.local_vm_identity();
@@ -2436,7 +2432,7 @@ impl VmIsolate {
                 pool.clear_completed_records();
             }
         }
-        #[cfg(any(feature = "fs", feature = "net", feature = "ports"))]
+        #[cfg(any(feature = "fs", feature = "net"))]
         for raw in self.dir.all_live_pids() {
             #[cfg(feature = "fs")]
             let _ = self.file_registry.on_process_exit(raw);
@@ -4409,7 +4405,7 @@ fn wire_live_io_registries(
         file_registry,
         #[cfg(feature = "net")]
         socket_registry,
-        #[cfg(all(feature = "net", feature = "ports"))]
+        #[cfg(feature = "ports")]
         fd_custody,
     }
 }
@@ -4420,7 +4416,7 @@ struct LiveIoRegistries {
     #[cfg(feature = "net")]
     socket_registry: Arc<dreamvm_bif_io::core_inet::CoreSocketRegistry>,
     /// The VM's descriptor table, for its port host to share.
-    #[cfg(all(feature = "net", feature = "ports"))]
+    #[cfg(feature = "ports")]
     fd_custody: Arc<dreamvm_bif_io::net::FdCustodyTable>,
 }
 
@@ -5103,18 +5099,6 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         self.port_host
             .port_control_start(port, caller_pid, cmd, data, traces)
             .map_err(|e| self.map_port_err(e))
-    }
-
-    #[cfg(feature = "ports")]
-    fn port_control_replied(
-        &self,
-        ticket: &dreamvm_core_actor::PortControlTicket,
-        caller_pid: RawWord,
-        reply: &[u8],
-        traces: &mut dyn PortTraceSink,
-    ) {
-        self.port_host
-            .port_control_replied(ticket, caller_pid, reply, traces);
     }
 
     #[cfg(feature = "ports")]

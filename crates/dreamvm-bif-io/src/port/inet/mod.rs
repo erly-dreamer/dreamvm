@@ -54,7 +54,7 @@ use dreamvm_core_actor::kernel::{DetachedTerm, SignalEnvelope};
 use dreamvm_core_actor::port_trace::PortTracer;
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_word::{ATOM_BADARG, AtomTable, RawWord};
-use dreamvm_nif::typed_bif::{has_registered_vm, try_submit_dirty_io_host_job};
+use dreamvm_nif::typed_bif::{DirtyHostJob, has_registered_vm, try_submit_dirty_io_host_job};
 
 use addr::{Addr, Family};
 use opts::Opts;
@@ -453,18 +453,6 @@ impl InetHost {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Ends the deferred `port_control/3` call `request`, which its port has
-    /// given up. Call it without any port's lock held.
-    fn complete_netns(&self, request: &PendingNetns, outcome: Result<Vec<u8>, u32>) {
-        let (caller, request_id) = (request.caller, request.request_id);
-        self.netns_waiters().remove(&(caller.0, request_id));
-        let complete = SignalEnvelope::PortControlComplete {
-            request_id,
-            outcome,
-        };
-        let _ = self.trap.dir.send_signal(caller, complete);
-    }
-
     /// The exited `pid` waits for no `netns` request anymore.
     fn cancel_netns_of(&self, pid: RawWord) {
         let waits: Vec<(u64, u64)> = {
@@ -478,8 +466,13 @@ impl InetHost {
                 .collect()
         };
         for (request_id, port) in waits {
-            if let Some(port) = self.reactor.port(port) {
-                port.lock().take_netns(request_id);
+            let cancelled = self.reactor.port(port).and_then(|port| {
+                let mut desc = port.lock();
+                let at = desc.netns_at(request_id)?;
+                Some(desc.pending_netns.swap_remove(at))
+            });
+            if let Some(request) = cancelled {
+                request.job.cancel();
             }
         }
     }
@@ -557,6 +550,7 @@ impl InetHost {
         let mut desc = Desc::for_port(proto, Arc::clone(&self.custody), port.0);
         init(&mut desc);
         let inet = Arc::new(InetPort {
+            netns_publish: Mutex::default(),
             proto,
             host: Arc::clone(self),
             port,
@@ -585,6 +579,9 @@ impl InetHost {
 
 /// One inet port: its descriptor and the context to deliver from it.
 pub(crate) struct InetPort {
+    /// Held while the replies to `netns` requests go out, which keeps them in
+    /// order with each other and with the port's close. Taken before `desc`.
+    netns_publish: Mutex<()>,
     proto: InetProto,
     host: Arc<InetHost>,
     port: RawWord,
@@ -605,6 +602,20 @@ struct PendingNetns {
     caller: RawWord,
     /// For `OPEN`; `GETIFADDRS` changes nothing on the port.
     open: Option<PendingOpen>,
+    /// The sessions that traced the port when the request started.
+    tracers: Vec<PortTracer>,
+    job: DirtyHostJob,
+}
+
+/// The `netns` path to enter, and the socket to open there for `OPEN`.
+type NetnsWork = (Vec<u8>, Option<SocketSpec>);
+
+/// What a deferred request needs besides its `port_control/3` arguments.
+struct NetnsDeferral<'a> {
+    resources_key: usize,
+    request_id: u64,
+    tracers: &'a [PortTracer],
+    job: DirtyHostJob,
 }
 
 #[derive(Clone, Copy)]
@@ -645,18 +656,22 @@ impl Drop for NetnsCompletionGuard {
         let Some(port) = self.port.upgrade() else {
             return;
         };
-        // Gone already if the request was answered or given up.
-        let Some(request) = port.lock().take_netns(self.request_id) else {
-            return;
-        };
-        let outcome = if self.started {
-            Err(ATOM_BADARG)
-        } else {
-            // The dirty queue is full. `erlang:port_control/3` would return
-            // the atom `system_limit` as a reply, so the driver reports it.
-            Ok(error("system_limit"))
-        };
-        port.host.complete_netns(&request, outcome);
+        {
+            let mut desc = port.lock();
+            // Settled already if the work is done or the port gave it up.
+            if let Some(at) = desc.netns_at(self.request_id) {
+                let outcome = if self.started {
+                    Err(ATOM_BADARG)
+                } else {
+                    // The dirty queue is full. `erlang:port_control/3` would
+                    // return the atom `system_limit` as a reply, so the driver
+                    // reports it.
+                    Ok(error("system_limit"))
+                };
+                desc.settle_netns(at, outcome);
+            }
+        }
+        port.publish_netns(None);
     }
 }
 
@@ -676,6 +691,61 @@ impl SocketSpec {
 
 /// The `PortDriver` the port table holds for an inet port.
 struct InetDriver(Arc<InetPort>);
+
+impl InetDriver {
+    /// Runs the control request `cmd`. One that enters the port's `netns` is
+    /// deferred if `deferral` allows it, which is decided under the same lock
+    /// as the request is admitted and its path read: a concurrent `SETOPTS`
+    /// comes before or after all of that. `None` means it was deferred.
+    fn control_request(
+        &self,
+        caller: RawWord,
+        cmd: u32,
+        data: &[u8],
+        deferral: Option<&NetnsDeferral<'_>>,
+    ) -> Option<Result<Vec<u8>, u32>> {
+        // Resolve immutable sendfile handles before locking the per-port
+        // descriptor mutex so a provider callback that re-enters this port
+        // (for example via GETSTAT) cannot deadlock.
+        let mut sendfile_source = if self.0.proto == InetProto::Tcp && cmd == req::TCP_SENDFILE {
+            data.len()
+                .checked_sub(16)
+                .and_then(|handle_len| {
+                    dreamvm_resources::decode_immutable_sendfile_handle(&data[..handle_len])
+                })
+                .map(|id| self.0.host.dup_sendfile_handle(id))
+        } else {
+            None
+        };
+        let ((result, settled), mut cx, _) = self.0.run(caller, None, |desc, cx| {
+            desc.port_rev = desc.port_rev.wrapping_add(1);
+            let result = match deferral.filter(|_| desc.opts.netns.is_some()) {
+                Some(deferral) => desc.defer_netns(cx, cmd, data, deferral),
+                None => Err(match desc.proto {
+                    InetProto::Tcp => desc.tcp_ctl(cx, cmd, data, &mut sendfile_source),
+                    InetProto::Udp => desc.udp_ctl(cx, cmd, data),
+                }),
+            };
+            desc.supersede_netns_open(cmd);
+            (result, !desc.settled_netns.is_empty())
+        });
+        let refused = self.0.open_accepted(&mut cx);
+        self.0.apply(cx);
+        if settled {
+            self.0.publish_netns(None);
+        }
+        self.0.host.reactor.wake();
+        match (result, deferral) {
+            (Ok(work), Some(deferral)) => {
+                self.0.start_netns(deferral, work);
+                None
+            }
+            _ if refused => Some(Ok(error("system_limit"))),
+            (Err(reply), _) => Some(reply),
+            (Ok(_), None) => None,
+        }
+    }
+}
 
 /// A process waiting for an `inet_async` reply.
 #[derive(Clone, Copy, Debug)]
@@ -908,8 +978,13 @@ struct Desc {
     /// so in-port descriptor role switches (`GETFD` + `FDOPEN`) never close `F0`.
     original_socket: Option<Arc<OwnedFd>>,
     /// Requests a dirty worker runs in the `netns` namespace: at most one
-    /// `OPEN`, and any number of `GETIFADDRS`.
+    /// `OPEN`, and any number of `GETIFADDRS`. A request leaves this list once,
+    /// when its work is done, when another request supersedes it, when the
+    /// port starts to close, or when its caller exits.
     pending_netns: Vec<PendingNetns>,
+    /// How requests that left ended, until [`InetPort::publish_netns`] tells
+    /// their callers.
+    settled_netns: Vec<(PendingNetns, Result<Vec<u8>, u32>)>,
     /// The descriptor number `FDOPEN` was given, which `GETFD` reports.
     donor_fd: Option<i32>,
     /// `IGNOREFD`: readiness is not watched and sends only queue.
@@ -985,6 +1060,7 @@ impl Desc {
             fd_epoch: 0,
             original_socket: None,
             pending_netns: Vec::new(),
+            settled_netns: Vec::new(),
             donor_fd: None,
             ignored: false,
             closing: Closing::No,
@@ -1459,23 +1535,27 @@ impl Desc {
     }
 
     /// Checks an `OPEN` or `GETIFADDRS` request and leaves its `netns` work to
-    /// the caller, as a [`PendingNetns`]. `Err` is the request's reply.
+    /// the caller, as a [`PendingNetns`]. `Err` is the request's result.
     fn defer_netns(
         &mut self,
         cx: &mut Ctx<'_>,
         cmd: u32,
         data: &[u8],
-        request_id: u64,
-    ) -> Result<(Vec<u8>, Option<SocketSpec>), Vec<u8>> {
+        deferral: &NetnsDeferral<'_>,
+    ) -> Result<NetnsWork, Result<Vec<u8>, u32>> {
+        if self.closing != Closing::No {
+            return Err(Err(ATOM_BADARG));
+        }
         let spec = if cmd == req::OPEN {
-            Some(self.check_open(cx, data)?)
+            Some(self.check_open(cx, data).map_err(Ok)?)
         } else if self.is_open() && self.socket.is_some() {
             None
         } else {
-            return Err(error("exbadport"));
+            return Err(Ok(error("exbadport")));
         };
-        let path = self.netns().map_err(|e| io_error_reply(&e))?;
+        let path = self.netns().map_err(|e| Ok(io_error_reply(&e)))?;
         let path = path.unwrap_or_default().to_vec();
+        let request_id = deferral.request_id;
         self.pending_netns.push(PendingNetns {
             request_id,
             caller: cx.caller,
@@ -1483,6 +1563,8 @@ impl Desc {
                 family: spec.family,
                 netns_gen: self.fd_epoch,
             }),
+            tracers: deferral.tracers.to_vec(),
+            job: deferral.job.clone(),
         });
         cx.host
             .netns_waiters()
@@ -1490,23 +1572,36 @@ impl Desc {
         Ok((path, spec))
     }
 
-    /// Takes the request off the port. Whoever gets it answers its caller.
-    fn take_netns(&mut self, request_id: u64) -> Option<PendingNetns> {
-        let at = self
-            .pending_netns
+    /// Where the pending request `request_id` is.
+    fn netns_at(&self, request_id: u64) -> Option<usize> {
+        self.pending_netns
             .iter()
-            .position(|p| p.request_id == request_id)?;
-        Some(self.pending_netns.swap_remove(at))
+            .position(|p| p.request_id == request_id)
     }
 
-    /// Takes the pending `OPEN` off the port after `cmd`, if that closed the
-    /// port's socket or installed another.
-    fn take_superseded_open(&mut self, cmd: u32) -> Option<PendingNetns> {
-        let at = self.pending_netns.iter().position(|p| {
+    /// Ends the pending request at `at`.
+    fn settle_netns(&mut self, at: usize, outcome: Result<Vec<u8>, u32>) {
+        let request = self.pending_netns.swap_remove(at);
+        self.settled_netns.push((request, outcome));
+    }
+
+    /// The port starts to close: no pending request succeeds anymore.
+    fn abort_netns(&mut self) {
+        while !self.pending_netns.is_empty() {
+            self.settle_netns(0, Err(ATOM_BADARG));
+        }
+    }
+
+    /// Ends the pending `OPEN` after `cmd`, if that closed the port's socket or
+    /// installed another.
+    fn supersede_netns_open(&mut self, cmd: u32) {
+        let superseded = self.pending_netns.iter().position(|p| {
             p.open
                 .is_some_and(|open| cmd == req::CLOSE || open.netns_gen != self.fd_epoch)
-        })?;
-        Some(self.pending_netns.swap_remove(at))
+        });
+        if let Some(at) = superseded {
+            self.settle_netns(at, Ok(error("exbadseq")));
+        }
     }
 
     /// Duplicates the donor `raw` and registers the number for the duplicate's
@@ -1926,6 +2021,7 @@ impl Desc {
     /// `{inet_async, S, Ref, {error, closed}}` to every queued operation (port stop),
     /// returning any owned/duplicated sockets so the caller drops them outside the lock.
     fn stop(&mut self, cx: &mut Ctx<'_>) -> (Option<Arc<OwnedFd>>, Option<Arc<OwnedFd>>) {
+        self.abort_netns();
         if self.proto == InetProto::Tcp {
             self.tcp_close_check(cx);
         } else if let Some(op) = self.op.take() {
@@ -1950,6 +2046,7 @@ impl Desc {
     /// The port is ending: it selects nothing and runs no timer from here on,
     /// while `stop` still has its socket and pending operations.
     fn exiting(&mut self) {
+        self.abort_netns();
         self.clear_selections();
         self.event_mask = 0;
         self.timer = None;
@@ -2419,41 +2516,15 @@ impl InetPort {
         }
     }
 
-    /// Starts `cmd` on the dirty I/O pool if it enters the port's `netns` and
-    /// the VM can park its caller. Otherwise the driver answers it in place.
-    fn control_in_netns(
-        self: &Arc<Self>,
-        caller: RawWord,
-        cmd: u32,
-        data: &[u8],
-    ) -> Option<DriverControl> {
-        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
-        self.lock().opts.netns.as_ref()?;
-        let resources_key = (self.host.code)().resources.table_id();
-        if !has_registered_vm(resources_key) {
-            return None;
-        }
-        let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
-        let (deferred, cx, _) = self.run(caller, None, |desc, cx| {
-            desc.opts.netns.as_ref()?;
-            desc.port_rev = desc.port_rev.wrapping_add(1);
-            if desc.closing != Closing::No {
-                return Some(Err(Err(ATOM_BADARG)));
-            }
-            Some(desc.defer_netns(cx, cmd, data, request_id).map_err(Ok))
-        });
-        self.apply(cx);
-        let (path, spec) = match deferred? {
-            Ok(work) => work,
-            Err(reply) => return Some(DriverControl::Ready(reply)),
-        };
+    /// Runs the `netns` work of an admitted request on the dirty I/O pool.
+    fn start_netns(self: &Arc<Self>, deferral: &NetnsDeferral<'_>, (path, spec): NetnsWork) {
         let guard = NetnsCompletionGuard {
             port: Arc::downgrade(self),
-            request_id,
+            request_id: deferral.request_id,
             started: false,
         };
         // A refused job answers through the guard it drops.
-        let _ = try_submit_dirty_io_host_job(resources_key, move || {
+        let _ = try_submit_dirty_io_host_job(deferral.resources_key, &deferral.job, move || {
             guard.run(|| match spec {
                 Some(spec) => NetnsDone::Open(in_network_namespace(&path, || spec.create())),
                 None => {
@@ -2461,27 +2532,71 @@ impl InetPort {
                 }
             });
         });
-        Some(DriverControl::Deferred { request_id })
     }
 
-    /// Commits what a dirty worker did for `request_id` and answers its caller,
-    /// unless the port has given the request up.
+    /// Commits what a dirty worker did for `request_id`, unless the port has
+    /// given the request up or is closing. The worker's guard then publishes
+    /// it. The request stays pending until its work is committed, so a panic
+    /// on the way still gets an answer.
     fn finish_netns(&self, request_id: u64, done: NetnsDone) {
-        let (finished, cx, _) = self.run(RawWord::NIL, None, |desc, _| {
-            let request = desc.take_netns(request_id)?;
-            let reply = match (done, request.open) {
+        let ((), cx, _) = self.run(RawWord::NIL, None, |desc, _| {
+            // A kill retires the port without asking the driver to flush.
+            if desc.closing == Closing::No && !self.host.table.lookup_probe(self.port).is_alive() {
+                desc.end();
+            }
+            let Some(at) = desc.netns_at(request_id) else {
+                return;
+            };
+            let reply = match (done, desc.pending_netns[at].open) {
                 (NetnsDone::Open(created), Some(open)) if open.netns_gen == desc.fd_epoch => {
                     desc.finish_open(open.family, created)
                 }
                 (NetnsDone::Open(_), _) => error("exbadseq"),
                 (NetnsDone::Ifaddrs(reply), _) => reply,
             };
-            Some((request, reply))
+            desc.settle_netns(at, Ok(reply));
         });
         self.apply(cx);
-        if let Some((request, reply)) = finished {
-            self.host.reactor.wake();
-            self.host.complete_netns(&request, Ok(reply));
+        self.host.reactor.wake();
+    }
+
+    /// Tells callers how their `netns` requests ended. `closed` are the
+    /// sessions that traced the port until the table retired it. Without them
+    /// the port is to be live: the thread that retired it publishes otherwise,
+    /// before it reports the close. Call it without any port's lock held.
+    fn publish_netns(&self, closed: Option<&[PortTracer]>) {
+        let order = self
+            .netns_publish
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.lock().settled_netns.is_empty() {
+            return;
+        }
+        let live;
+        let tracers = match closed {
+            Some(tracers) => tracers,
+            None => match self.host.table.tracing(self.port) {
+                Some(tracers) => {
+                    live = tracers;
+                    &live
+                }
+                None => return,
+            },
+        };
+        let settled = std::mem::take(&mut self.lock().settled_netns);
+        let mut jobs = Vec::with_capacity(settled.len());
+        for (request, outcome) in settled {
+            let (caller, request_id) = (request.caller, request.request_id);
+            self.host.netns_waiters().remove(&(caller.0, request_id));
+            let traced = (request.tracers.as_slice(), tracers);
+            let trap = &self.host.trap;
+            trap.complete_port_control(self.port, caller, request_id, outcome, traced);
+            jobs.push(request.job);
+        }
+        // A cancelled job's guard publishes too.
+        drop(order);
+        for job in jobs {
+            job.cancel();
         }
     }
 
@@ -2609,6 +2724,7 @@ impl PortDriver for InetDriver {
             && desc.write_is_watched();
         if flushing {
             desc.closing = Closing::Flushing;
+            desc.abort_netns();
         } else {
             desc.end();
         }
@@ -2624,55 +2740,43 @@ impl PortDriver for InetDriver {
     }
 
     fn control_from(&self, caller: RawWord, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
-        let cmd = command.wrapping_sub(CONTROL_MAGIC);
-        // Resolve immutable sendfile handles before locking the per-port
-        // descriptor mutex so a provider callback that re-enters this port
-        // (for example via GETSTAT) cannot deadlock.
-        let mut sendfile_source = if self.0.proto == InetProto::Tcp && cmd == req::TCP_SENDFILE {
-            data.len()
-                .checked_sub(16)
-                .and_then(|handle_len| {
-                    dreamvm_resources::decode_immutable_sendfile_handle(&data[..handle_len])
-                })
-                .map(|id| self.0.host.dup_sendfile_handle(id))
-        } else {
-            None
-        };
-        let ((reply, superseded), mut cx, _) = self.0.run(caller, None, |desc, cx| {
-            desc.port_rev = desc.port_rev.wrapping_add(1);
-            let reply = match desc.proto {
-                InetProto::Tcp => desc.tcp_ctl(cx, cmd, data, &mut sendfile_source),
-                InetProto::Udp => desc.udp_ctl(cx, cmd, data),
-            };
-            (reply, desc.take_superseded_open(cmd))
-        });
-        if let Some(open) = superseded {
-            self.0.host.complete_netns(&open, Ok(error("exbadseq")));
-        }
-        let refused = self.0.open_accepted(&mut cx);
-        self.0.apply(cx);
-        self.0.host.reactor.wake();
-        if refused {
-            return Ok(error("system_limit"));
-        }
-        reply
+        self.control_request(caller, command.wrapping_sub(CONTROL_MAGIC), data, None)
+            .unwrap_or(Err(ATOM_BADARG))
     }
 
-    fn control_or_defer(&self, caller: RawWord, command: u32, data: &[u8]) -> DriverControl {
+    fn control_or_defer(
+        &self,
+        caller: RawWord,
+        command: u32,
+        data: &[u8],
+        tracers: &[PortTracer],
+    ) -> DriverControl {
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
         let cmd = command.wrapping_sub(CONTROL_MAGIC);
-        if matches!(cmd, req::OPEN | req::GETIFADDRS)
-            && let Some(control) = self.0.control_in_netns(caller, cmd, data)
-        {
-            return control;
+        let deferral = matches!(cmd, req::OPEN | req::GETIFADDRS)
+            .then(|| (self.0.host.code)().resources.table_id())
+            .filter(|&resources_key| has_registered_vm(resources_key))
+            .map(|resources_key| NetnsDeferral {
+                resources_key,
+                request_id: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
+                tracers,
+                job: DirtyHostJob::default(),
+            });
+        match self.control_request(caller, cmd, data, deferral.as_ref()) {
+            Some(reply) => DriverControl::Ready(reply),
+            None => DriverControl::Deferred {
+                request_id: deferral.map_or(0, |deferral| deferral.request_id),
+            },
         }
-        DriverControl::Ready(self.control_from(caller, command, data))
     }
 
-    fn abort_pending_controls(&self) {
-        let pending = std::mem::take(&mut self.0.lock().pending_netns);
-        for request in pending {
-            self.0.host.complete_netns(&request, Err(ATOM_BADARG));
+    fn abort_pending_controls(&self, tracers: &[PortTracer]) {
+        let mut desc = self.0.lock();
+        if desc.closing == Closing::No {
+            desc.end();
         }
+        drop(desc);
+        self.0.publish_netns(Some(tracers));
     }
 
     fn monitors(&self) -> Vec<RawWord> {
@@ -2701,7 +2805,7 @@ impl PortDriver for InetDriver {
             taken
         });
         drop(taken_sockets);
-        self.abort_pending_controls();
+        self.0.publish_netns(Some(&[]));
         self.0.host.demonitor_port(port);
         self.0.host.reactor.deregister(port.0);
         if let Some(cb) = self.0.host.on_close.get() {
@@ -2785,6 +2889,7 @@ fn deadline_after(ms: u32) -> Option<Instant> {
 mod tests {
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     use super::testing::{CALLER, Harness, connected};
     use super::*;
@@ -3175,6 +3280,7 @@ mod tests {
     /// A port that is in no port table.
     fn bare_port(harness: &Harness, desc: Desc) -> Arc<InetPort> {
         Arc::new(InetPort {
+            netns_publish: Mutex::default(),
             proto: desc.proto,
             host: Arc::clone(&harness.host),
             port: testing::PORT,
@@ -5671,6 +5777,8 @@ mod tests {
     struct Netns {
         harness: Harness,
         _realtime: dreamvm_nif::typed_bif::DirtyBifWakerGuard,
+        /// The VM's dirty jobs that wait or run.
+        jobs: Arc<AtomicUsize>,
         _dir: testing::LocalDir,
         fifo: Vec<u8>,
         caller: RawWord,
@@ -5680,12 +5788,13 @@ mod tests {
     impl Netns {
         fn new() -> Self {
             let harness = Harness::new();
+            let jobs = Arc::default();
             let realtime = dreamvm_nif::typed_bif::register_dirty_bif_waker(
                 (harness.host.code)().resources.table_id(),
                 Arc::new(AtomTable::with_bootstrap()),
                 Arc::default(),
                 Arc::new(|_| true),
-                Arc::default(),
+                Arc::clone(&jobs),
             );
             let dir = testing::LocalDir::new("netns");
             let fifo = dir.path("ns");
@@ -5699,6 +5808,7 @@ mod tests {
             Self {
                 harness,
                 _realtime: realtime,
+                jobs,
                 _dir: dir,
                 fifo,
                 caller,
@@ -5723,7 +5833,7 @@ mod tests {
         fn park(&self, port: RawWord, cmd: u32, data: &[u8]) -> u64 {
             match self.start(port, cmd, data) {
                 PortControlStart::Parked(ticket) => {
-                    assert_eq!((ticket.port, ticket.return_binary), (port, false));
+                    assert!(!ticket.return_binary);
                     ticket.request_id
                 }
                 ready => panic!("did not park: {ready:?}"),
@@ -5737,10 +5847,9 @@ mod tests {
             drained
                 .into_iter()
                 .filter_map(|sig| match sig {
-                    SignalEnvelope::PortControlComplete {
-                        request_id,
-                        outcome,
-                    } => Some((request_id, outcome)),
+                    SignalEnvelope::PortControlComplete { request_id, reply } => {
+                        Some((request_id, reply.outcome))
+                    }
                     _ => None,
                 })
                 .collect()
@@ -5758,6 +5867,15 @@ mod tests {
             }
         }
 
+        /// Keeps the FIFO from blocking a worker, for requests that are given
+        /// up: their jobs may have started or not.
+        #[must_use]
+        fn unblock(&self) -> OwnedFd {
+            let flags = rustix::fs::OFlags::RDWR;
+            let mode = rustix::fs::Mode::empty();
+            rustix::fs::open(self.fifo.as_slice(), flags, mode).expect("open the FIFO")
+        }
+
         /// Lets a worker's `open(2)` return. `setns(2)` then refuses the FIFO.
         fn release(&self) {
             let flags = rustix::fs::OFlags::WRONLY;
@@ -5767,6 +5885,7 @@ mod tests {
 
         fn assert_idle(&self, inet: &InetPort) {
             assert!(inet.lock().pending_netns.is_empty());
+            assert!(inet.lock().settled_netns.is_empty());
             assert!(self.harness.host.netns_waiters().is_empty());
         }
     }
@@ -5819,7 +5938,7 @@ mod tests {
         close(&vm.harness, port);
         assert_eq!(vm.replies(), [(id, Err(ATOM_BADARG))]);
         vm.assert_idle(&inet);
-        vm.release();
+        let _writer = vm.unblock();
         vm.harness.host.stop();
         assert_eq!(vm.replies(), []);
     }
@@ -5839,9 +5958,10 @@ mod tests {
             vm.caller,
             CONTROL_MAGIC + req::GETIFADDRS,
             &[],
+            &[],
         );
         assert!(matches!(late, DriverControl::Ready(Err(ATOM_BADARG))));
-        vm.release();
+        let _writer = vm.unblock();
     }
 
     #[test]
@@ -5865,7 +5985,7 @@ mod tests {
         inet.finish_netns(id, NetnsDone::Open(Ok(late)));
         assert_eq!(inet.lock().donor_fd, Some(donor.as_raw_fd()));
         assert_eq!(vm.replies(), []);
-        vm.release();
+        let _writer = vm.unblock();
         vm.harness.host.stop();
     }
 
@@ -5879,16 +5999,137 @@ mod tests {
         assert!(inet.lock().pending_netns.iter().any(|p| p.request_id == id));
         vm.harness.host.on_process_exit(vm.caller);
         vm.assert_idle(&inet);
-        vm.release();
+        let _writer = vm.unblock();
         vm.harness.host.stop();
         assert_eq!(vm.replies(), []);
     }
 
     #[test]
-    fn a_netns_job_that_never_ran_or_panicked_still_answers() {
+    fn a_cancelled_netns_request_never_starts() {
+        type Cancel = fn(&Netns, RawWord);
+        type Reply = Option<Result<Vec<u8>, u32>>;
+        let cancels: [(Cancel, Reply); 3] = [
+            (|vm, _| vm.harness.host.on_process_exit(vm.caller), None),
+            (|vm, port| close(&vm.harness, port), Some(Err(ATOM_BADARG))),
+            (
+                |vm, port| drop(vm.start(port, req::CLOSE, &[])),
+                Some(Ok(error("exbadseq"))),
+            ),
+        ];
+        let workers = dreamvm_nif::typed_bif::DIRTY_IO_WORKERS;
+        for (cancel, outcome) in cancels {
+            let vm = Netns::new();
+            let (port, inet) = vm.port(&vm.fifo);
+            // Every worker is held, so the request's job waits.
+            let gate = Arc::new(std::sync::Barrier::new(workers + 1));
+            let key = (vm.harness.host.code)().resources.table_id();
+            for _ in 0..workers {
+                let gate = Arc::clone(&gate);
+                let hold = move || {
+                    gate.wait();
+                    gate.wait();
+                };
+                try_submit_dirty_io_host_job(key, &DirtyHostJob::default(), hold)
+                    .expect("a free place in the queue");
+            }
+            gate.wait();
+            let id = vm.park(port, req::OPEN, OPEN_TCP);
+            assert_eq!(vm.jobs.load(Ordering::Relaxed), workers + 1);
+            cancel(&vm, port);
+            assert_eq!(vm.jobs.load(Ordering::Relaxed), workers);
+            let expected: Vec<_> = outcome.map(|reply| (id, reply)).into_iter().collect();
+            assert_eq!(vm.replies(), expected);
+            vm.assert_idle(&inet);
+            gate.wait();
+            // A job that had started would stay in `open(2)` of the FIFO.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while vm.jobs.load(Ordering::Relaxed) > 0 {
+                assert!(Instant::now() < deadline, "the cancelled job started");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(vm.replies(), []);
+            vm.harness.host.stop();
+        }
+    }
+
+    /// What a worker brings after the port started to close is dropped, also
+    /// before the table gets to tell the callers.
+    #[test]
+    fn a_netns_worker_commits_nothing_to_a_closing_port() {
+        let vm = Netns::new();
+        let (port, inet, _donor, _peer) = queued_port(&vm.harness);
+        inet.lock().opts.netns = Some(vm.fifo.clone());
+        let id = vm.park(port, req::GETIFADDRS, &[]);
+        assert!(InetDriver(Arc::clone(&inet)).flush());
+        inet.finish_netns(id, NetnsDone::Ifaddrs(ok(b"late")));
+        close(&vm.harness, port);
+        assert_eq!(vm.replies(), [(id, Err(ATOM_BADARG))]);
+        let _writer = vm.unblock();
+
         let vm = Netns::new();
         let (port, inet) = vm.port(&vm.fifo);
+        let id = vm.park(port, req::OPEN, OPEN_TCP);
+        assert!(!InetDriver(Arc::clone(&inet)).flush());
+        let late = testing::socket(AddressFamily::INET, SocketType::STREAM).expect("late");
+        inet.finish_netns(id, NetnsDone::Open(Ok(late)));
+        assert!(inet.lock().socket.is_none());
+        close(&vm.harness, port);
+        assert_eq!(vm.replies(), [(id, Err(ATOM_BADARG))]);
+        vm.assert_idle(&inet);
+        let _writer = vm.unblock();
+        vm.harness.host.stop();
+        assert_eq!(vm.replies(), []);
+    }
+
+    #[test]
+    fn a_netns_reply_committed_before_the_close_arrives_once() {
+        let vm = Netns::new();
+        let (port, inet) = vm.port(&vm.fifo);
+        let id = vm.park(port, req::OPEN, OPEN_TCP);
+        let socket = testing::socket(AddressFamily::INET, SocketType::STREAM).expect("socket");
+        inet.finish_netns(id, NetnsDone::Open(Ok(socket)));
+        assert_eq!(vm.replies(), []);
+        close(&vm.harness, port);
+        assert_eq!(vm.replies(), [(id, Ok(ok(&[])))]);
+        vm.assert_idle(&inet);
+        let _writer = vm.unblock();
+        vm.harness.host.stop();
+        assert_eq!(vm.replies(), []);
+    }
+
+    /// The FIFO would block an `OPEN` that enters it on this thread.
+    #[test]
+    fn a_netns_set_during_an_open_never_blocks_the_caller() {
+        let vm = Netns::new();
+        for _ in 0..200 {
+            let (port, inet) = open_tcp(&vm.harness);
+            let start = std::sync::Barrier::new(2);
+            let opened = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    inet.lock().opts.netns = Some(vm.fifo.clone());
+                });
+                start.wait();
+                vm.start(port, req::OPEN, OPEN_TCP)
+            });
+            match opened {
+                PortControlStart::Ready { reply, .. } => assert_eq!(reply, ok(&[])),
+                PortControlStart::Parked(ticket) => {
+                    vm.release();
+                    let reply = (ticket.request_id, Ok(error("einval")));
+                    assert_eq!(vm.await_reply(), reply);
+                }
+            }
+            close(&vm.harness, port);
+        }
+        vm.harness.host.stop();
+    }
+
+    #[test]
+    fn a_netns_job_that_never_ran_or_panicked_still_answers() {
         for (started, outcome) in [(false, Ok(error("system_limit"))), (true, Err(ATOM_BADARG))] {
+            let vm = Netns::new();
+            let (port, inet) = vm.port(&vm.fifo);
             let id = vm.park(port, req::OPEN, OPEN_TCP);
             drop(NetnsCompletionGuard {
                 port: Arc::downgrade(&inet),
@@ -5897,9 +6138,9 @@ mod tests {
             });
             assert_eq!(vm.replies(), [(id, outcome)]);
             vm.assert_idle(&inet);
-            vm.release();
+            let _writer = vm.unblock();
+            vm.harness.host.stop();
         }
-        vm.harness.host.stop();
     }
 
     /// Without a waker for parked callers the request is answered in place.
@@ -5909,7 +6150,7 @@ mod tests {
         let (_, inet) = open_tcp(&harness);
         inet.lock().opts.netns = Some(b"/nonexistent/ns".to_vec());
         let control =
-            InetDriver(inet).control_or_defer(CALLER, CONTROL_MAGIC + req::OPEN, OPEN_TCP);
+            InetDriver(inet).control_or_defer(CALLER, CONTROL_MAGIC + req::OPEN, OPEN_TCP, &[]);
         assert!(
             matches!(&control, DriverControl::Ready(Ok(reply)) if *reply == error("enoent")),
             "got {control:?}"
