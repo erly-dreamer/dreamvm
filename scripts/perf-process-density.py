@@ -395,8 +395,11 @@ def restore_signal_handlers(previous: Mapping[int, Any]) -> None:
 def apply_address_space_limit(pid: int, limit_kib: int) -> dict[str, int | None]:
     requested = limit_kib * 1024
     old_soft, old_hard = resource.prlimit(pid, resource.RLIMIT_AS)
-    effective = (
-        requested if old_hard == resource.RLIM_INFINITY else min(requested, old_hard)
+    # The soft limit is the one the kernel enforces, so a stricter inherited
+    # soft limit must survive; the hard limit bounds what may be set at all.
+    effective = min(
+        [requested]
+        + [bound for bound in (old_soft, old_hard) if bound != resource.RLIM_INFINITY]
     )
     resource.prlimit(pid, resource.RLIMIT_AS, (effective, effective))
     return {

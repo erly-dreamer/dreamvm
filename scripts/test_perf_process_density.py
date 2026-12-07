@@ -687,6 +687,35 @@ class PerfProcessDensityTest(unittest.TestCase):
                 entry.index("prim_file:close(Control)"),
             )
 
+    def test_address_space_cap_never_loosens_a_stricter_inherited_limit(self) -> None:
+        infinity = HARNESS.resource.RLIM_INFINITY
+        mib = 1024 * 1024
+        cases = (
+            # (inherited soft, inherited hard, requested KiB, effective bytes)
+            (64 * mib, 256 * mib, 128 * 1024, 64 * mib),  # stricter soft wins
+            (infinity, 256 * mib, 512 * 1024, 256 * mib),  # hard bounds
+            (infinity, infinity, 128 * 1024, 128 * mib),  # nothing inherited
+            (512 * mib, 512 * mib, 128 * 1024, 128 * mib),  # request is tighter
+        )
+        for soft, hard, requested_kib, effective in cases:
+            with self.subTest(soft=soft, hard=hard, requested_kib=requested_kib):
+                with mock.patch.object(
+                    HARNESS.resource,
+                    "prlimit",
+                    side_effect=[(soft, hard), None],
+                ) as prlimit:
+                    report = HARNESS.apply_address_space_limit(4242, requested_kib)
+                prlimit.assert_called_with(
+                    4242, HARNESS.resource.RLIMIT_AS, (effective, effective)
+                )
+                self.assertEqual(report["effective_kib"], effective // 1024)
+                self.assertEqual(report["requested_kib"], requested_kib)
+                self.assertEqual(
+                    report["inherited_soft_kib"],
+                    None if soft == infinity else soft // 1024,
+                )
+
+
 
 if __name__ == "__main__":
     unittest.main()
