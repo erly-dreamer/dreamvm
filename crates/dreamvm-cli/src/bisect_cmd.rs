@@ -366,23 +366,18 @@ fn run_probe_at_commit(
     blobs.extend(user_blobs);
 
     let cfg = ReplayScenarioConfig::new(art.clone(), blobs);
+    // The engine refuses a scenario whose entry module or `/0` export is gone; at this
+    // revision that is a changed input surface, not a probe failure.
     let mut engine = match SimReplayEngine::new(cfg) {
         Ok(eng) => eng,
-        Err(e) => return ProbeVerdict::Skip(e),
-    };
-    if let Some((mod_s, fun_s)) = art.scenario.split_once(':') {
-        let ma = engine.cluster.nodes[0].atoms.intern(mod_s);
-        let fa = engine.cluster.nodes[0].atoms.intern(fun_s);
-        if engine.cluster.nodes[0]
-            .code_server
-            .resolve_export(ma, fa, 0)
-            .is_none()
-        {
+        Err(e) if e.starts_with("replay entry module ") => {
             return ProbeVerdict::SurfaceDiverged(format!(
-                "entrypoint {mod_s}:{fun_s}/0 missing or changed arity"
+                "entrypoint {}/0 missing or changed arity ({e})",
+                art.scenario
             ));
         }
-    }
+        Err(e) => return ProbeVerdict::Skip(e),
+    };
     let budget = art.max_turns.max(1);
     let _ = engine.step_forward(budget);
     replay_verdict(&engine, budget)

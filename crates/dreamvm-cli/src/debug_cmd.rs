@@ -19,7 +19,7 @@ use dreamvm_core_actor::{
 use dreamvm_core_code::{CodeServer, beam_loader};
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_exec::sim_replay::{
-    CounterfactualMutation, ReplayScenarioConfig, SimReplayEngine,
+    CounterfactualMutation, ReplayScenarioConfig, ReplayStop, SimReplayEngine,
 };
 use dreamvm_core_exec::snapshot_cbor::format_pid_for_dump;
 use dreamvm_core_word::{AtomTable, RawWord};
@@ -2530,10 +2530,20 @@ fn run_debug_replay(
             // Without `--turn` the default target is the replay budget, which a scenario that
             // finishes earlier legitimately does not reach.
             Ok(reached) if turn.is_some() && reached != initial_target => {
+                let why = match engine.stop_reason() {
+                    Some(ReplayStop::IdleAdvanceLimit) => {
+                        "the scenario was still waiting on timers or deliveries when the replay \
+                         ran out of idle clock advances"
+                    }
+                    Some(ReplayStop::Quiescent) => {
+                        "the scenario went quiescent: nothing is runnable and no timer, \
+                         delivery or fault remains"
+                    }
+                    None => "no further turn could be run",
+                };
                 eprintln!(
                     "dreamvm debug replay: the replay stopped at turn {reached} before the \
-                     requested turn {initial_target}; the scenario has no schedulable work \
-                     past turn {reached}"
+                     requested turn {initial_target}: {why}"
                 );
                 return ExitCode::FAILURE;
             }

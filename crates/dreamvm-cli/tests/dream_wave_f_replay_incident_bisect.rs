@@ -786,8 +786,13 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
 }
 
 fn make_repro(tmp: &Path) -> std::path::PathBuf {
+    make_repro_from(tmp, REPLAY_BISECT_ERL)
+}
+
+/// Records the failing `wave_f_replay_mod:sim_entry` workload defined by `erl_src`.
+fn make_repro_from(tmp: &Path, erl_src: &str) -> std::path::PathBuf {
     let scenario_dir = tmp.join("scen");
-    compile_erl_to_dir(REPLAY_BISECT_ERL, "wave_f_replay_mod", &scenario_dir);
+    compile_erl_to_dir(erl_src, "wave_f_replay_mod", &scenario_dir);
     let scenario_path = tmp.join("repro.sim.cbor");
     let producer = cargo_bin_cmd!("dreamvm")
         .args([
@@ -1333,6 +1338,16 @@ fn replay_cmd(scenario: &Path, tmp: &Path) -> assert_cmd::Command {
     cmd
 }
 
+fn replay_std_cmd(scenario: &Path, tmp: &Path) -> Command {
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("dreamvm"));
+    cmd.args(["debug", "replay"])
+        .arg(scenario)
+        .arg("--pa")
+        .arg(tmp.join("scen"))
+        .arg("--json");
+    cmd
+}
+
 /// An explicit `--turn` the replay cannot reach is an error; the default target
 /// (the scenario's turn budget) may be unreachable because the scenario finished.
 #[test]
@@ -1346,14 +1361,41 @@ fn debug_replay_rejects_an_unreachable_initial_turn() {
         String::from_utf8_lossy(&ok.stderr)
     );
 
-    let out = replay_cmd(&scenario, tmp.path())
-        .args(["--turn", "1000000"])
-        .output()
-        .unwrap();
+    let mut cmd = replay_std_cmd(&scenario, tmp.path());
+    cmd.args(["--turn", "1000000"]);
+    let out = output_bounded(&mut cmd, std::time::Duration::from_secs(45));
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("stopped at turn") && stderr.contains("requested turn 1000000"),
+        stderr.contains("stopped at turn")
+            && stderr.contains("requested turn 1000000")
+            && stderr.contains("went quiescent"),
+        "{stderr}"
+    );
+}
+
+/// A replay that runs out of idle clock advances before the cluster goes quiet is not
+/// quiescent, and the diagnostic must not say it has no work left.
+#[test]
+fn debug_replay_distinguishes_idle_limit_from_quiescence() {
+    // The root arms far more timers than one replay step may wait on, addressed to a name
+    // nobody registered, then crashes: none of them ever yields runnable work.
+    let erl = "-module(wave_f_replay_mod).\n-export([sim_entry/0]).\n\
+        sim_entry() ->\n\
+            [erlang:send_after(N, nobody_home, tick) || N <- lists:seq(1, 600)],\n\
+            erlang:error(boom).\n";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario = make_repro_from(tmp.path(), erl);
+
+    let mut cmd = replay_std_cmd(&scenario, tmp.path());
+    cmd.args(["--turn", "1000000"]);
+    let out = output_bounded(&mut cmd, std::time::Duration::from_secs(45));
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("idle clock advances")
+            && !stderr.contains("quiescent")
+            && !stderr.contains("no schedulable work"),
         "{stderr}"
     );
 }
@@ -1431,14 +1473,13 @@ fn builtin_bisect(
     bad: &str,
     pa: &str,
 ) -> std::process::Output {
-    cargo_bin_cmd!("dreamvm")
-        .args(["debug", "bisect", "--scenario"])
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("dreamvm"));
+    cmd.args(["debug", "bisect", "--scenario"])
         .arg(scenario)
         .arg("--repo")
         .arg(repo)
-        .args(["--good", good, "--bad", bad, "--pa", pa, "--json"])
-        .output()
-        .expect("dreamvm debug bisect")
+        .args(["--good", good, "--bad", bad, "--pa", pa, "--json"]);
+    output_bounded(&mut cmd, std::time::Duration::from_secs(45))
 }
 
 /// An explicit `.erl` path is compiled and only its output is replayed; the
@@ -1500,4 +1541,43 @@ fn bisect_does_not_call_an_unfinished_replay_good() {
         stderr.contains("could not be tested") && stderr.contains("did not complete"),
         "{stderr}"
     );
+}
+
+/// A revision that drops the entry module, or its `/0` export while the module stays,
+/// changed the scenario's input surface; it is not a skipped probe.
+#[test]
+fn bisect_reports_surface_divergence_when_the_entry_is_missing() {
+    let other = "-module(other_mod).\n-export([run/0]).\nrun() -> ok.\n";
+    let wrong_arity = "-module(wave_f_replay_mod).\n-export([sim_entry/1]).\nsim_entry(_) -> ok.\n";
+    // (file kept at the middle revision, its source, whether the entry module file is removed)
+    let cases = [
+        ("src/other_mod.erl", other, true),
+        ("src/wave_f_replay_mod.erl", wrong_arity, false),
+    ];
+    for (file, source, remove_entry_module) in cases {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let scenario = make_repro(tmp.path());
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-b", "main"]);
+        let entry = "src/wave_f_replay_mod.erl";
+        let good = commit_file(&repo, entry, SIM_ENTRY_OK.as_bytes(), "good source");
+        if remove_entry_module {
+            git_in(&repo, &["rm", "-q", entry]);
+        }
+        let middle = commit_file(&repo, file, source.as_bytes(), "entry gone");
+        let bad = commit_file(&repo, entry, SIM_ENTRY_FAILS.as_bytes(), "bad source");
+
+        let out = builtin_bisect(&scenario, &repo, &good, &bad, "src");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{file}: stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(j["status"], "surface_diverged", "{file}: {j}");
+        assert!(j["message"].as_str().unwrap().contains(&middle), "{j}");
+    }
 }
