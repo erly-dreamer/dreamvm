@@ -34,8 +34,7 @@ impl CookieHome {
 
     /// Whether a missing cookie file selects the empty cookie, and it is missing.
     pub(super) fn uses_empty_cookie(&self, mode: CookieMode) -> bool {
-        mode == CookieMode::WarnIfMissing
-            && matches!(self.read(), Err(erly_epmd::cookie::CookieError::NotFound))
+        mode == CookieMode::WarnIfMissing && self.read().is_err_and(|error| is_absent(&error))
     }
 
     /// Whether other users can access the cookie file, which `auth` refuses.
@@ -46,6 +45,13 @@ impl CookieHome {
             Err(erly_epmd::cookie::CookieError::BadPermissions { .. })
         )
     }
+}
+
+/// Whether the search found no cookie file or had nowhere to look for one.
+/// Both leave the file missing, so the missing-cookie policy decides.
+fn is_absent(error: &erly_epmd::cookie::CookieError) -> bool {
+    use erly_epmd::cookie::CookieError;
+    matches!(error, CookieError::NotFound | CookieError::NoHomeAndNoXdg)
 }
 
 /// Resolve the cookie when `~/.erlang.cookie` is missing, according to the
@@ -274,7 +280,7 @@ pub(super) fn resolve_configured_cookie(
                 daemon_note!("dreamvm daemon: using the Erlang cookie file");
                 cookie.as_atom().as_str().to_owned()
             }
-            Err(erly_epmd::cookie::CookieError::NotFound) => {
+            Err(error) if is_absent(&error) => {
                 resolve_missing_cookie(config.security.cookie_mode, home)?
             }
             Err(erly_epmd::cookie::CookieError::BadPermissions { mode }) => {
@@ -365,5 +371,77 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert!(read().unwrap_err().contains("cannot read the file"));
+    }
+
+    fn guest_with_flags(flags: Vec<super::super::guest_args::GuestFlag>) -> GuestArgs {
+        GuestArgs {
+            flags,
+            ..GuestArgs::default()
+        }
+    }
+
+    fn environment(pairs: &[(&str, &Path)]) -> EnvStore {
+        EnvStore::from_pairs(pairs.iter().map(|(name, value)| (*name, value.as_os_str())))
+    }
+
+    /// `auth:read_cookie/0` searches the one `-home` value; the host's own
+    /// `HOME` is not consulted, and a second `-home` leaves only the XDG file.
+    #[test]
+    fn the_guests_single_home_flag_locates_the_cookie_file() {
+        use super::super::guest_args::guest_flag;
+
+        let boot_home = tempfile::tempdir().unwrap();
+        let other_home = tempfile::tempdir().unwrap();
+        write(
+            &boot_home.path().join(".erlang.cookie"),
+            b"boot-home\n",
+            0o600,
+        );
+        write(
+            &other_home.path().join(".erlang.cookie"),
+            b"env-home\n",
+            0o600,
+        );
+        let env = environment(&[("HOME", other_home.path())]);
+        let read = |guest: &GuestArgs| {
+            CookieHome::of_guest(guest, &env)
+                .read()
+                .map(|cookie| cookie.as_atom().as_str().to_owned())
+        };
+
+        let one = guest_with_flags(vec![guest_flag("-home", [boot_home.path()])]);
+        assert_eq!(read(&one).unwrap(), "boot-home");
+        let two = guest_with_flags(vec![
+            guest_flag("-home", [boot_home.path()]),
+            guest_flag("-home", [other_home.path()]),
+        ]);
+        assert!(matches!(
+            read(&two),
+            Err(erly_epmd::cookie::CookieError::NotFound)
+        ));
+    }
+
+    #[cfg(feature = "distribution")]
+    fn config_with(mode: CookieMode) -> VmConfig {
+        let mut config = VmConfig::default();
+        config.security.cookie_mode = mode;
+        config
+    }
+
+    /// With no `-home` and no `HOME`, the cookie file has no location at all.
+    /// That is a missing file, so the missing-cookie policy decides.
+    #[cfg(feature = "distribution")]
+    #[test]
+    fn a_cookie_file_without_any_location_follows_the_missing_cookie_policy() {
+        let nowhere = CookieHome::of_guest(&GuestArgs::default(), &environment(&[]));
+        assert!(nowhere.uses_empty_cookie(CookieMode::WarnIfMissing));
+        assert!(!nowhere.uses_empty_cookie(CookieMode::FailIfMissing));
+
+        let cookie = |mode| resolve_configured_cookie(&config_with(mode), &nowhere);
+        assert_eq!(cookie(CookieMode::WarnIfMissing).unwrap(), "");
+        let refused = cookie(CookieMode::FailIfMissing).unwrap_err().to_string();
+        assert!(refused.contains("fail-if-missing"), "{refused}");
+        // Nowhere to create the file either.
+        assert!(cookie(CookieMode::AutoMint).is_err());
     }
 }

@@ -49,7 +49,9 @@ pub(crate) struct DistBringup {
 
 impl DistBringup {
     /// Qualifies a `net_kernel:start` name the way `net_kernel:create_name/3` does
-    /// (`lib/kernel/src/net_kernel.erl:2404`).
+    /// (`lib/kernel/src/net_kernel.erl:2404`): the part from the first `@` is the
+    /// host, or is derived when it is only that `@`, and the part before it is
+    /// the head.
     ///
     /// On failure the `Err` carries the text OTP logs through `error_logger:info_msg/1`
     /// before `init/1` answers `{error, badarg}`.
@@ -60,24 +62,37 @@ impl DistBringup {
         } else {
             NodeNameMode::Short
         };
-        let qualified = match name.split_once('@') {
-            Some((_, "")) => return Err(INVALID),
-            Some(_) => {
-                if dreamvm_host_runtime::config::node_name_contradicts_domain(name, mode) {
-                    return Err(INVALID);
-                }
-                name.to_owned()
+        let (head, host) = name.split_at(name.find('@').unwrap_or(name.len()));
+        let host = if host.len() > 1 {
+            // `create_hostpart/2`: a short name cannot carry a dotted host, and
+            // `validate_hostname/1` takes the Latin-1 graphic characters.
+            if !longnames && host.contains('.') {
+                return Err("Can't set short node name!\nPlease check your configuration\n");
             }
-            None => match host_part_for_bare_name(mode) {
-                Ok(host) => format!("{name}@{host}"),
+            if !host[1..].chars().all(|c| ('!'..='\u{ff}').contains(&c)) {
+                return Err(INVALID);
+            }
+            host.to_owned()
+        } else {
+            match host_part_for_bare_name(mode) {
+                Ok(host) => format!("@{host}"),
                 Err(dreamvm_host_runtime::config::BareNameHostError::Short) => {
                     return Err("Can't set short node name!\nPlease check your configuration\n");
                 }
                 Err(dreamvm_host_runtime::config::BareNameHostError::Long) => {
                     return Err("Can't set long node name!\nPlease check your configuration\n");
                 }
-            },
+            }
         };
+        // `valid_name_head/1`.
+        if head.is_empty()
+            || !head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(INVALID);
+        }
+        let qualified = format!("{head}{host}");
         NodeName::parse(&qualified).map_err(|_| INVALID)?;
         Ok(qualified)
     }
@@ -153,11 +168,11 @@ impl DistBringup {
         epmd_addr: SocketAddr,
     ) -> Result<CoreDreamNode, DaemonError> {
         let config = &self.config;
-        let cookie = resolve_configured_cookie(config, &self.cookie_home)?;
         let invalid = |e: &dyn std::fmt::Display| {
             DaemonError::usage(format!("invalid node configuration: {e}"))
         };
-        let local_name = NodeName::parse(&opts.qualified_name).map_err(|e| invalid(&e))?;
+        let (local_name, cookie) =
+            name_and_cookie(config, &self.cookie_home, &opts.qualified_name)?;
         let mut node = CoreDreamNode::start(
             local_name,
             cookie,
@@ -219,6 +234,20 @@ impl DistBringup {
     }
 }
 
+/// The local node name and the cookie it authenticates with. The name comes
+/// first: resolving the cookie can create the cookie file, which a node that
+/// cannot start must not leave behind.
+fn name_and_cookie(
+    config: &VmConfig,
+    home: &CookieHome,
+    qualified_name: &str,
+) -> Result<(NodeName, String), DaemonError> {
+    let name = NodeName::parse(qualified_name)
+        .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?;
+    let cookie = resolve_configured_cookie(config, home)?;
+    Ok((name, cookie))
+}
+
 /// The operator note printed once a node accepts connections.
 fn listening_note(node: &CoreDreamNode, addr: SocketAddr, config: &VmConfig) -> String {
     let name = node.local_name();
@@ -264,5 +293,87 @@ impl NodeBringup for DistBringup {
         } else {
             tracing::info!("{note}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qualify(name: &str, longnames: bool) -> Result<String, &'static str> {
+        DistBringup::qualify(name, longnames)
+    }
+
+    const INVALID: &str = "Invalid node name!\nPlease check your configuration\n";
+
+    /// `create_name/3` takes everything from the first `@` as the host, and
+    /// answers `Can't set short node name!` for a dotted host under `-sname`.
+    #[test]
+    fn explicit_hosts_are_checked_like_create_name() {
+        assert_eq!(qualify("n@host", false).as_deref(), Ok("n@host"));
+        assert_eq!(qualify("n@host", true).as_deref(), Ok("n@host"));
+        assert_eq!(qualify("n@a.example", true).as_deref(), Ok("n@a.example"));
+        assert_eq!(
+            qualify("n@a.example", false),
+            Err("Can't set short node name!\nPlease check your configuration\n")
+        );
+        // `[!-\u{ff}]` only: no space, no control, nothing above U+00FF.
+        assert_eq!(qualify("n@a b", true), Err(INVALID));
+        assert_eq!(qualify("n@a\u{1}b", true), Err(INVALID));
+        assert_eq!(qualify("n@a\u{100}b", true), Err(INVALID));
+        assert_eq!(qualify("n@a\u{e9}b", true).as_deref(), Ok("n@a\u{e9}b"));
+    }
+
+    /// `valid_name_head/1`: ASCII letters, digits, `_` and `-`, and not empty.
+    #[test]
+    fn the_node_head_is_checked_like_valid_name_head() {
+        assert_eq!(qualify("a-B_9@host", false).as_deref(), Ok("a-B_9@host"));
+        for head in ["", "a b", "a.b", "a:b", "caf\u{e9}", "a/b"] {
+            assert_eq!(
+                qualify(&format!("{head}@host"), false),
+                Err(INVALID),
+                "{head:?}"
+            );
+        }
+        // The first `@` ends the head, so a second one belongs to the host.
+        assert_eq!(qualify("a@b@c", false), Err(INVALID));
+    }
+
+    /// `foo@` has no host part, so the host is derived as for a bare `foo`
+    /// (`create_hostpart/2` matches `[$@, _ | _]`, which `"@"` does not).
+    #[test]
+    fn an_empty_host_is_derived_like_a_bare_name() {
+        assert_eq!(qualify("foo@", false), qualify("foo", false));
+        assert_eq!(qualify("foo@", true), qualify("foo", true));
+        assert_eq!(qualify("@", false), qualify("", false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_invalid_node_name_creates_no_cookie_file() {
+        use super::super::guest_args::{GuestArgs, guest_flag};
+        use dreamvm_host_runtime::config::CookieMode;
+
+        let home = tempfile::tempdir().unwrap();
+        let guest = GuestArgs {
+            flags: vec![guest_flag("-home", [home.path()])],
+            ..GuestArgs::default()
+        };
+        let cookie_home = CookieHome::of_guest(
+            &guest,
+            &dreamvm_resources::env_store::EnvStore::from_pairs::<_, &str, &str>([]),
+        );
+        let mut config = VmConfig::default();
+        config.security.cookie_mode = CookieMode::AutoMint;
+
+        let refused = name_and_cookie(&config, &cookie_home, "not a node name").unwrap_err();
+        assert!(
+            refused.to_string().contains("invalid node configuration"),
+            "{refused}"
+        );
+        assert!(!home.path().join(".erlang.cookie").exists());
+
+        name_and_cookie(&config, &cookie_home, "n@host").unwrap();
+        assert!(home.path().join(".erlang.cookie").exists());
     }
 }

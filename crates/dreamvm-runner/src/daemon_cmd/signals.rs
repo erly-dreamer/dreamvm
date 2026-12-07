@@ -487,6 +487,12 @@ fn build_crashdump(
     dump
 }
 
+/// The instant `seconds` from now, or `None` when that is beyond what an
+/// `Instant` can hold: a dump budget that long never runs out.
+fn deadline_in(seconds: u64) -> Option<std::time::Instant> {
+    std::time::Instant::now().checked_add(std::time::Duration::from_secs(seconds))
+}
+
 /// `ERL_CRASH_DUMP_BYTES` as OTP's `erl_crash_dump.c` reads it; see
 /// [`parse_crash_dump_bytes`].
 fn crash_dump_byte_limit() -> Option<u64> {
@@ -690,7 +696,7 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
         return;
     }
     let timeout_duration = timeout_secs.map(std::time::Duration::from_secs);
-    let deadline = timeout_duration.and_then(|d| std::time::Instant::now().checked_add(d));
+    let deadline = timeout_secs.and_then(deadline_in);
     let _watchdog = timeout_duration.map(FatalDumpWatchdog::start);
 
     let path = std::env::var_os("ERL_CRASH_DUMP")
@@ -746,8 +752,7 @@ pub(crate) fn write_crashdump_now(
     if timeout_secs == Some(0) || byte_limit == Some(0) {
         return;
     }
-    let deadline = timeout_secs
-        .and_then(|s| std::time::Instant::now().checked_add(std::time::Duration::from_secs(s)));
+    let deadline = timeout_secs.and_then(deadline_in);
 
     let requested_path: std::path::PathBuf = std::env::var_os("ERL_CRASH_DUMP")
         .map(std::path::PathBuf::from)
@@ -896,7 +901,9 @@ pub(crate) fn sd_notify_stopping() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LimitedDump, calling_thread_label, crashdump_created, parse_crash_dump_bytes};
+    use super::{
+        LimitedDump, calling_thread_label, crashdump_created, deadline_in, parse_crash_dump_bytes,
+    };
     use std::io::Write as _;
 
     /// OTP's `crash_dump_limited_write` keeps a dump that fits its limit whole and cuts a
@@ -1010,6 +1017,45 @@ mod tests {
         assert_eq!(
             calling_thread_label("dreamvm-port-reader"),
             "dreamvm-port-reader"
+        );
+    }
+
+    /// The dump budget is whole seconds from the environment or a file, so any
+    /// `u64` can arrive; one `Instant` cannot hold is no deadline, not a panic.
+    #[test]
+    fn a_dump_budget_beyond_the_clock_is_no_deadline() {
+        assert!(deadline_in(30).is_some());
+        assert!(deadline_in(u64::MAX).is_none());
+    }
+
+    /// A SIGTERM after boot notifies `erl_signal_server` and, with nobody
+    /// receiving it, stops the VM. The phase lock is not held for either: the
+    /// notification can reach code that routes another signal.
+    #[test]
+    fn signal_routing_holds_no_lock_while_it_notifies() {
+        use super::{BOOT_SIGTERM, BootSigterm, UnreceivedSigterm, route_os_signal};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        super::set_boot_sigterm(BootSigterm {
+            code_server: std::sync::Weak::new(),
+            boot_stop: Arc::new(AtomicBool::new(false)),
+            dir: std::sync::Weak::new(),
+            unreceived: UnreceivedSigterm::Stop {
+                stop_flag: Arc::clone(&stop_flag),
+                dir: std::sync::Weak::new(),
+            },
+        });
+        let lock_free_while_notifying = AtomicBool::new(false);
+        route_os_signal(dreamvm_resources::os_signal::OsSignal::Term, &|| {
+            lock_free_while_notifying.store(BOOT_SIGTERM.try_lock().is_ok(), Ordering::SeqCst);
+            false
+        });
+        assert!(lock_free_while_notifying.load(Ordering::SeqCst));
+        assert!(
+            stop_flag.load(Ordering::SeqCst),
+            "an unreceived SIGTERM stops the VM"
         );
     }
 }

@@ -882,7 +882,6 @@ pub(crate) fn discover_otp_ebins_for_core_vm(
 }
 
 /// The sorted `<entry>/ebin` directories of the `dir` entries `select` names.
-#[cfg(feature = "cli")]
 fn ebin_dirs_in(dir: &Path, select: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>, DaemonError> {
     let read_error = |error: std::io::Error| {
         DaemonError::load(format!("cannot list {}: {error}", dir.display()))
@@ -1046,8 +1045,6 @@ fn run_inner(
         );
     }
 
-    install_fatal_panic_hook(&config.crashdump);
-
     print_banner(&config);
 
     if let Some(layout) = &release_layout {
@@ -1074,6 +1071,10 @@ fn run_inner(
         println!("dreamvm daemon: config OK (--check), not starting");
         return Ok(EXIT_SUCCESS);
     }
+
+    // Only a VM that starts replaces the process's panic hook: a check leaves
+    // the caller's own in place.
+    install_fatal_panic_hook(&config.crashdump);
 
     let _runtime_sys_config = match (&release_layout, sys_configs.release_runtime_config) {
         (Some(layout), Some(contents)) => Some(publish_release_runtime_config(
@@ -1142,6 +1143,34 @@ fn install_fatal_panic_hook(crashdump: &dreamvm_host_runtime::config::CrashdumpC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A configuration check starts nothing, so it leaves the caller's panic
+    /// hook alone; a hook it replaced would keep capturing for a daemon that
+    /// never ran. The hook is process-wide, so this test needs its own process.
+    #[test]
+    fn a_config_check_leaves_the_callers_panic_hook_installed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static CALLERS_HOOK_RAN: AtomicBool = AtomicBool::new(false);
+        std::panic::set_hook(Box::new(|_| CALLERS_HOOK_RAN.store(true, Ordering::SeqCst)));
+        let checked = DaemonArgs {
+            check: true,
+            ..DaemonArgs::default()
+        };
+        let exit = run_with_bundle_and_launch_state(
+            checked,
+            DaemonLaunchState::default(),
+            RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::empty()),
+        );
+        assert_eq!(
+            format!("{exit:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+
+        let _ = std::panic::catch_unwind(|| panic!("probe"));
+        assert!(CALLERS_HOOK_RAN.load(Ordering::SeqCst));
+        let _ = std::panic::take_hook();
+    }
 
     #[test]
     fn debug_output_hides_secrets_in_options_flags_and_variables() {
@@ -1297,18 +1326,11 @@ mod tests {
             );
             let args = DaemonArgs {
                 config: Some(cfg_path),
-                check: true,
                 ..DaemonArgs::default()
             };
-            assert_eq!(
-                run_inner(
-                    args,
-                    DaemonLaunchState::default(),
-                    RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::default()),
-                )
-                .expect("daemon --check in crashdump hook child"),
-                EXIT_SUCCESS
-            );
+            let resolved = config::resolve_config(&args, None, false, &[])
+                .expect("resolve the crashdump hook child configuration");
+            install_fatal_panic_hook(&resolved.config.crashdump);
             let _ = std::panic::catch_unwind(|| panic!("fatal crashdump probe ({case})"));
             return;
         }

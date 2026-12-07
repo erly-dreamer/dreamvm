@@ -281,7 +281,10 @@ pub(super) fn encode_hex(bytes: &[u8]) -> String {
 }
 
 /// What `init:parse_boot_args/1` makes of `guest`, or `None` when an argument is
-/// not UTF-8 or a `-S` names no module: `init` itself handles those.
+/// not UTF-8, a `-S` names no module, or an `-eval` does not have exactly one
+/// operand: `init` itself handles those. It folds one operand to the expression
+/// and several to a list, which `init:start_it/1` cannot scan, so a launch that
+/// splits an expression fails there and must do so on a cached boot too.
 pub(super) fn parse_guest_args(guest: &GuestArgs) -> Option<ParsedBootArgs> {
     fn mfa(mut words: Vec<String>) -> Option<(String, String, Vec<String>)> {
         let args = words.split_off(words.len().min(2));
@@ -320,9 +323,14 @@ pub(super) fn parse_guest_args(guest: &GuestArgs) -> Option<ParsedBootArgs> {
                     });
                 }
             }
-            "-eval" => parsed
-                .start_instructions
-                .push(ErlStartInstruction::Eval(values.join(" "))),
+            "-eval" => {
+                let [expression] = values.as_slice() else {
+                    return None;
+                };
+                parsed
+                    .start_instructions
+                    .push(ErlStartInstruction::Eval(expression.clone()));
+            }
             name => parsed
                 .raw_flags
                 .push((name.strip_prefix('-')?.to_owned(), values)),
@@ -355,18 +363,60 @@ pub(super) fn parse_guest_args(guest: &GuestArgs) -> Option<ParsedBootArgs> {
     Some(parsed)
 }
 
-fn dot_erlang_exists_for_clean_boot(raw_flags: &[(String, Vec<String>)]) -> bool {
-    if Path::new(".erlang").is_file() {
-        return true;
-    }
-    let home_dir = raw_flags
+/// Whether a `.erlang` file would run on a boot that has not disabled it.
+///
+/// `c:erlangrc/0` (the boot script's `{apply, {c, erlangrc, []}}`) reads
+/// `.erlang` from the `-home` directory and from
+/// `filename:basedir(user_config, "erlang")`. The working directory is checked
+/// too, which the pinned OTP no longer reads; looking at more places than OTP
+/// does only keeps a boot out of the cache.
+fn dot_erlang_exists_for_clean_boot(
+    args: &DaemonArgs,
+    raw_flags: &[(String, Vec<String>)],
+) -> bool {
+    let home = raw_flags
         .iter()
         .rfind(|(flag, vals)| flag == "home" && !vals.is_empty())
         .and_then(|(_, vals)| vals.last())
         .filter(|v| !v.is_empty())
         .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()));
-    home_dir.is_some_and(|home| Path::new(&home).join(".erlang").is_file())
+        .or_else(|| effective_beam_environment_value(args, "HOME"));
+    let environment = |name: &str| effective_beam_environment_value(args, name);
+    startup_file_dirs(
+        home,
+        environment("HOME"),
+        environment("XDG_CONFIG_HOME"),
+        environment("APPDATA"),
+    )
+    .iter()
+    .any(|dir| dir.join(".erlang").is_file())
+}
+
+/// The directories `.erlang` is searched in, from the `-home` value and the
+/// environment variables `filename:basedir(user_config, "erlang")` reads.
+fn startup_file_dirs(
+    home: Option<std::ffi::OsString>,
+    env_home: Option<std::ffi::OsString>,
+    xdg_config_home: Option<std::ffi::OsString>,
+    appdata: Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let user_config = if cfg!(windows) {
+        appdata.map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        env_home.map(|home| Path::new(&home).join("Library/Application Support"))
+    } else {
+        xdg_config_home
+            .map(PathBuf::from)
+            .or_else(|| env_home.map(|home| Path::new(&home).join(".config")))
+    };
+    [
+        Some(PathBuf::new()),
+        home.map(PathBuf::from),
+        user_config.map(|dir| dir.join("erlang")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,7 +564,7 @@ pub(super) fn select_boot_cache(
         }
     }
 
-    if !has_no_dot_erlang && dot_erlang_exists_for_clean_boot(&parsed.raw_flags) {
+    if !has_no_dot_erlang && dot_erlang_exists_for_clean_boot(args, &parsed.raw_flags) {
         return None;
     }
     if !saw_noshell_or_noinput {
@@ -586,7 +636,7 @@ pub(super) fn try_load_cached_snapshot(
     snap_path: &Path,
 ) -> Option<PrevalidatedBootImage> {
     ensure_private_dir(cache_dir).ok()?;
-    let bytes = read_snapshot_bounded(snap_path)?;
+    let (bytes, read) = read_snapshot_bounded(snap_path)?;
     match PrevalidatedBootImage::from_bytes(&bytes) {
         Ok(image) => Some(image),
         Err(err) => {
@@ -595,25 +645,57 @@ pub(super) fn try_load_cached_snapshot(
                 error = %err,
                 "discarding invalid or corrupt boot cache snapshot"
             );
-            let _ = fs::remove_file(snap_path);
+            discard_snapshot(snap_path, &read);
             None
         }
     }
 }
 
+/// Which file a snapshot was read from, so that a rejected one is the file
+/// removed: publication replaces the path with a new file at any time.
+#[derive(Debug, Eq, PartialEq)]
+struct SnapshotFile {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    device_and_inode: (u64, u64),
+}
+
+impl SnapshotFile {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            device_and_inode: (meta.dev(), meta.ino()),
+        }
+    }
+}
+
+/// Removes the rejected snapshot at `path`, unless another file has taken the
+/// path since it was read. Only the check and the removal are left to race.
+fn discard_snapshot(path: &Path, rejected: &SnapshotFile) {
+    if fs::symlink_metadata(path).is_ok_and(|meta| SnapshotFile::of(&meta) == *rejected) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Read a regular snapshot file through one handle, never past the size limit.
-fn read_snapshot_bounded(snap_path: &Path) -> Option<Vec<u8>> {
+fn read_snapshot_bounded(snap_path: &Path) -> Option<(Vec<u8>, SnapshotFile)> {
     use std::io::Read as _;
     let file = File::open(snap_path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_BOOT_SNAPSHOT_BYTES {
         return None;
     }
+    let read = SnapshotFile::of(&meta);
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).ok()?);
     file.take(MAX_BOOT_SNAPSHOT_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    (bytes.len() as u64 <= MAX_BOOT_SNAPSHOT_BYTES).then_some(bytes)
+    (bytes.len() as u64 <= MAX_BOOT_SNAPSHOT_BYTES).then_some((bytes, read))
 }
 
 /// Persist encoded snapshot `bytes`. Pruning deletes files, so the directory
@@ -767,7 +849,7 @@ mod tests {
                 guest_flag("-", ["beta"]),
                 guest_flag("-s", ["dreamvm_boot"]),
                 guest_flag("-run", ["my_mod", "go", "arg1"]),
-                guest_flag("-eval", ["io:format(\"hi~n\"),", "halt(0)."]),
+                guest_flag("-eval", ["io:format(\"hi~n\"), halt(0)."]),
             ],
             bare: vec!["alpha".into()],
             ..GuestArgs::default()
@@ -1111,5 +1193,60 @@ mod tests {
         let result = write_bytes_atomic_via(&dir.join("x.snap"), &occupied, b"payload");
         assert!(result.is_err(), "exclusive create must refuse");
         assert_eq!(fs::read(&occupied).expect("incumbent kept"), b"incumbent");
+    }
+
+    /// `init` folds several `-eval` operands to a list its scanner rejects
+    /// (`{not_character, Fragment}`), so such a launch is not served from the
+    /// cache, which would join the fragments and run what `init` refuses.
+    #[test]
+    fn an_eval_split_into_fragments_is_left_to_init() {
+        let guest = |operands: &[&str]| GuestArgs {
+            flags: vec![guest_flag("-eval", operands.iter().copied())],
+            ..GuestArgs::default()
+        };
+        assert!(parse_guest_args(&guest(&["halt()."])).is_some());
+        assert!(parse_guest_args(&guest(&["io:format(\"a\"),", "halt()."])).is_none());
+        assert!(parse_guest_args(&guest(&[])).is_none());
+    }
+
+    /// `c:erlangrc/0` searches `-home` and `filename:basedir(user_config, "erlang")`.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn startup_file_search_includes_the_user_config_directory() {
+        let os = |text: &str| Some(std::ffi::OsString::from(text));
+        let dirs = |home, env_home, xdg| startup_file_dirs(home, env_home, xdg, None);
+        assert_eq!(
+            dirs(os("/boot-home"), os("/env-home"), os("/xdg")),
+            [
+                PathBuf::new(),
+                PathBuf::from("/boot-home"),
+                PathBuf::from("/xdg/erlang")
+            ]
+        );
+        assert_eq!(
+            dirs(None, os("/env-home"), None),
+            [PathBuf::new(), PathBuf::from("/env-home/.config/erlang")]
+        );
+        assert_eq!(dirs(None, None, None), [PathBuf::new()]);
+    }
+
+    /// A rejected snapshot is removed only while it is the file that was read:
+    /// a snapshot published at its path since is a different file.
+    #[test]
+    fn a_rejected_snapshot_is_removed_only_while_it_is_the_file_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("u1000");
+        let snap = dir.join("bad.snap");
+        write_bytes_atomic(&dir, &snap, b"NOT_A_VALID_SNAPSHOT").expect("write bad snap");
+        let (_, read) = read_snapshot_bounded(&snap).expect("read");
+
+        // A concurrent writer publishes a snapshot of the same size.
+        write_bytes_atomic(&dir, &snap, b"ANOTHER_VALID_SNAP!!").expect("replace");
+        discard_snapshot(&snap, &read);
+        assert!(snap.exists(), "the replacement must survive");
+
+        let (_, read) = read_snapshot_bounded(&snap).expect("read replacement");
+        discard_snapshot(&snap, &read);
+        assert!(!snap.exists(), "the file that was read is removed");
     }
 }

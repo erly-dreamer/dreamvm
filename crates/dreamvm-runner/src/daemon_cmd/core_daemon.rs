@@ -252,6 +252,7 @@ fn run_core_node_inner(
     let config = with_policy_cookie(config, &cookie_home)?;
     select_guest_cookie(&mut guest.flags, &config, &cookie_home);
     select_guest_node(&mut guest, &args, selected_node.as_deref(), &config)?;
+    select_guest_shutdown_time(&mut guest.flags, args.shutdown_time);
 
     let mut start_apps: Vec<String> = Vec::new();
     for app in config.boot.start_apps.iter().chain(&args.start) {
@@ -312,28 +313,33 @@ fn run_core_node_inner(
         }
     }
 
-    let mut vm = if let Some(ref image) = restored_image {
-        build_core_vm_from_boot_snapshot(
-            image,
-            mode,
-            scheduler_total,
-            scheduler_online,
-            limits,
-            std::sync::Arc::clone(&environment),
-            jit_startup_grace.clone(),
-        )
-        .map_err(DaemonError::load)?
-    } else {
-        build_core_vm_configured_with_jit_grace(
-            mode,
-            scheduler_total,
-            scheduler_online,
-            limits,
-            std::sync::Arc::clone(&environment),
-            jit_startup_grace.clone(),
-        )
-        .map_err(DaemonError::load)?
-    };
+    let (mut vm, restored) = restored_or_cold(
+        restored_image.as_ref().map(|image| {
+            build_core_vm_from_boot_snapshot(
+                image,
+                mode,
+                scheduler_total,
+                scheduler_online,
+                limits,
+                std::sync::Arc::clone(&environment),
+                jit_startup_grace.clone(),
+            )
+        }),
+        || {
+            build_core_vm_configured_with_jit_grace(
+                mode,
+                scheduler_total,
+                scheduler_online,
+                limits,
+                std::sync::Arc::clone(&environment),
+                jit_startup_grace.clone(),
+            )
+        },
+    )
+    .map_err(DaemonError::load)?;
+    if !restored {
+        cached_boot = None;
+    }
     seed_vm_settings(vm.vm_context().settings(), &vm_flags);
     vm.dir()
         .set_dirty_cpu_schedulers(dirty_cpu_total, dirty_cpu_online);
@@ -408,7 +414,7 @@ fn run_core_node_inner(
                 };
                 (
                     Vec::new(),
-                    break_handler::install(owner, break_mode, vm_view),
+                    break_handler::install(owner, break_mode, vm_view, config.crashdump.clone()),
                 )
             }
         }
@@ -973,7 +979,7 @@ fn daemon_code_path(
 ) -> Result<CodePath, DaemonError> {
     let mut sources = launch_path_sources(args, config, bundle)?;
     if let Some(otp) = &otp {
-        sources.otp_lib_paths = otp.lib_ebins();
+        sources.otp_lib_paths = otp.lib_ebins()?;
         let loader_path =
             initial_loader_path(&args.launch_flags()?.flags, &config.code_paths, bundle);
         sources.boot_paths = boot_script_paths(guest, &loader_path, otp_root, otp)
@@ -1110,6 +1116,38 @@ fn select_guest_cookie(flags: &mut Vec<GuestFlag>, config: &VmConfig, home: &Coo
         None => guest_flag("-nocookie", [""; 0]),
     };
     flags.insert(0, winner);
+}
+
+/// The VM restored from the cached boot image, or the one `cold` builds when
+/// there is no image or it cannot become this VM, and whether it was restored.
+///
+/// An image that validated but cannot be restored is not the boot, as a cache
+/// with no image is not. A configuration both builds reject fails the cold build
+/// with its own error.
+fn restored_or_cold<T>(
+    restore: Option<Result<T, String>>,
+    cold: impl FnOnce() -> Result<T, String>,
+) -> Result<(T, bool), String> {
+    match restore {
+        Some(Ok(vm)) => Ok((vm, true)),
+        Some(Err(error)) => {
+            tracing::warn!("ignoring the cached boot snapshot: {error}");
+            cold().map(|vm| (vm, false))
+        }
+        None => cold().map(|vm| (vm, false)),
+    }
+}
+
+/// Give `init` the `--shutdown-time` deadline: its `-shutdown_time` flag, which
+/// replaces the launch's own. `0` is no deadline, so it removes them.
+fn select_guest_shutdown_time(flags: &mut Vec<GuestFlag>, shutdown_time: Option<u64>) {
+    let Some(milliseconds) = shutdown_time else {
+        return;
+    };
+    flags.retain(|(name, _)| name != "-shutdown_time");
+    if milliseconds > 0 {
+        flags.insert(0, guest_flag("-shutdown_time", [milliseconds.to_string()]));
+    }
 }
 
 /// Give OTP's `kernel` the node name the host resolved.
@@ -1375,10 +1413,10 @@ pub(super) enum OtpSource {
 
 impl OtpSource {
     /// The `ebin` directories under the root's `lib`.
-    fn lib_ebins(&self) -> Vec<PathBuf> {
+    fn lib_ebins(&self) -> Result<Vec<PathBuf>, DaemonError> {
         match self {
-            Self::OnDisk(root) => otp_lib_ebins_on_disk(root).unwrap_or_default(),
-            Self::Embedded(archive) => archive.lib_ebin_dirs(),
+            Self::OnDisk(root) => otp_lib_ebins_on_disk(root),
+            Self::Embedded(archive) => Ok(archive.lib_ebin_dirs()),
         }
     }
 }
@@ -1507,18 +1545,11 @@ pub(super) fn resolve_otp_source_opt(
     ))
 }
 
-pub(super) fn otp_lib_ebins_on_disk(root: &Path) -> Option<Vec<PathBuf>> {
-    let mut ebins: Vec<PathBuf> = std::fs::read_dir(root.join("lib"))
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    if ebins.is_empty() {
-        return None;
-    }
-    ebins.sort();
-    Some(ebins)
+/// The `ebin` directories of the applications under `root/lib`, in name order.
+/// A `lib` that cannot be listed in full is an error, not a shorter list: a
+/// code path that silently lacks libraries fails later, far from the cause.
+pub(super) fn otp_lib_ebins_on_disk(root: &Path) -> Result<Vec<PathBuf>, DaemonError> {
+    super::ebin_dirs_in(&root.join("lib"), |_| true)
 }
 
 /// The `ebin` directories of the selected Elixir (`DREAMVM_ELIXIR_ROOT`, then
@@ -1544,7 +1575,7 @@ pub(crate) fn elixir_source(
             root.display()
         )));
     }
-    Ok(Some(otp_lib_ebins_on_disk(root).unwrap_or_default()))
+    otp_lib_ebins_on_disk(root).map(Some)
 }
 
 /// The search path `dreamvm run` resolves its module on. [`run_boot_args`] gives
@@ -1558,7 +1589,12 @@ pub(crate) fn run_code_path(
     pz: Vec<PathBuf>,
 ) -> CodePath {
     let otp = resolve_otp_source_opt(None, config_otp_root, bundle).ok();
-    let otp_lib_paths = otp.as_ref().map(OtpSource::lib_ebins).unwrap_or_default();
+    // `run_boot_args` has already refused an OTP root whose libraries cannot be
+    // listed, so the error case is not reached.
+    let otp_lib_paths = otp
+        .as_ref()
+        .and_then(|otp| otp.lib_ebins().ok())
+        .unwrap_or_default();
     let sources = CodePathSources {
         pa,
         pz,
@@ -2559,6 +2595,8 @@ mod tests {
             ("+SP 50", (8, 3), (8, 3)),
             ("+SP 0", (1, 1), (1, 1)),
             ("+SDPcpu 25:50", (16, 6), (4, 3)),
+            // The largest admitted percentage cannot overflow the products.
+            ("+SDPcpu 2147483647", (16, 6), (16, 6)),
         ] {
             assert_eq!(counts(line).expect(line), (normal, dirty), "{line}");
         }
@@ -2573,6 +2611,7 @@ mod tests {
             "+SDcpu -6",
             "+SP 10:100",
             "+SP 10000",
+            "+SP 2147483647",
         ] {
             let error = counts(line).expect_err(line);
             assert_eq!(error.code, EXIT_EXCEPTION, "{line}");
@@ -2821,5 +2860,85 @@ mod tests {
             short.contains("explicit n@host.") && long.contains("explicit n@host."),
             "both hints end with the explicit-escape hatch: {short} / {long}"
         );
+    }
+
+    #[test]
+    fn a_cached_image_that_cannot_be_restored_falls_back_to_a_cold_build() {
+        let cold = || Ok::<_, String>("cold");
+        assert_eq!(
+            restored_or_cold(Some(Ok("restored")), cold),
+            Ok(("restored", true))
+        );
+        assert_eq!(restored_or_cold(None, cold), Ok(("cold", false)));
+        assert_eq!(
+            restored_or_cold(Some(Err("version".to_owned())), cold),
+            Ok(("cold", false))
+        );
+        // A refusal both builds share is the cold build's own.
+        assert_eq!(
+            restored_or_cold(Some(Err("restore".to_owned())), || Err::<&str, _>(
+                "cold".to_owned()
+            )),
+            Err("cold".to_owned())
+        );
+        assert_eq!(
+            restored_or_cold(Some(Ok("restored")), || -> Result<_, String> {
+                panic!("a restored VM needs no cold build")
+            }),
+            Ok(("restored", true))
+        );
+    }
+
+    #[test]
+    fn shutdown_time_replaces_the_guests_init_flag() {
+        let flags = |ms: Option<u64>| {
+            let mut flags = vec![
+                guest_flag("-shutdown_time", ["5000"]),
+                guest_flag("-noshell", [""; 0]),
+                guest_flag("-shutdown_time", ["7"]),
+            ];
+            select_guest_shutdown_time(&mut flags, ms);
+            flags
+                .iter()
+                .map(|(name, values)| {
+                    let values: Vec<_> = values.iter().map(lossy_text).collect();
+                    format!("{name} {}", values.join(" ")).trim_end().to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            flags(None),
+            ["-shutdown_time 5000", "-noshell", "-shutdown_time 7"]
+        );
+        assert_eq!(flags(Some(250)), ["-shutdown_time 250", "-noshell"]);
+        assert_eq!(flags(Some(0)), ["-noshell"]);
+    }
+
+    fn lossy_text(arg: &InitArg) -> String {
+        arg.as_os_str().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_library_directory_that_cannot_be_listed_is_an_error_not_an_empty_path() {
+        let root = tempfile::tempdir().unwrap();
+        let error = otp_lib_ebins_on_disk(root.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("cannot list") && error.contains("lib"),
+            "{error}"
+        );
+
+        let lib = root.path().join("lib");
+        std::fs::create_dir_all(lib.join("kernel-1/ebin")).unwrap();
+        std::fs::create_dir_all(lib.join("stdlib-1/ebin")).unwrap();
+        std::fs::create_dir_all(lib.join("no_ebin")).unwrap();
+        let listed = otp_lib_ebins_on_disk(root.path()).unwrap();
+        assert_eq!(
+            listed,
+            [lib.join("kernel-1/ebin"), lib.join("stdlib-1/ebin")]
+        );
+        // A root whose `lib` is a file lists nothing either.
+        let file_root = tempfile::tempdir().unwrap();
+        std::fs::write(file_root.path().join("lib"), b"").unwrap();
+        assert!(otp_lib_ebins_on_disk(file_root.path()).is_err());
     }
 }
