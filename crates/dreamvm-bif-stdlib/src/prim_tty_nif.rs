@@ -461,6 +461,18 @@ fn read_limit(env: &CoreBifEnv<'_, '_, '_>, count: RawWord) -> Option<usize> {
     env.as_u64(count).map(|n| n.min(1024) as usize)
 }
 
+/// What a read of ready input comes to, as `prim_tty_nif.c` settles it on Unix: the
+/// bytes read, nothing yet for `EAGAIN` or `EINTR`, `Err(None)` for end of input,
+/// which is the same whatever the count asked for, or the failing errno.
+fn ready_read_outcome(read: rustix::io::Result<usize>) -> Result<usize, Option<rustix::io::Errno>> {
+    match read {
+        Ok(0) => Err(None),
+        Ok(n) => Ok(n),
+        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(0),
+        Err(errno) => Err(Some(errno)),
+    }
+}
+
 pub(crate) fn impl_read_nif_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -486,12 +498,7 @@ pub(crate) fn impl_read_nif_3<'call>(
         if break_active() || !stdin_ready(Duration::ZERO) {
             Ok(0)
         } else {
-            match rustix::io::read(rustix::stdio::stdin(), &mut buf) {
-                Ok(0) if limit > 0 => Err(None),
-                Ok(n) => Ok(n),
-                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(0),
-                Err(errno) => Err(Some(errno)),
-            }
+            ready_read_outcome(rustix::io::read(rustix::stdio::stdin(), &mut buf))
         }
     };
     let n = match read {
@@ -1064,6 +1071,26 @@ mod tests {
                 assert_eq!(read_limit(&env, too_big), None);
             })
             .unwrap();
+    }
+
+    /// `prim_tty:reader_loop/2` forwards a `{read, 0}` request unchanged, so a ready
+    /// read that returns nothing is end of input for a zero count as for any other.
+    #[test]
+    fn a_ready_read_that_returns_no_bytes_is_closed_for_any_count() {
+        use rustix::io::Errno;
+
+        assert_eq!(ready_read_outcome(Ok(0)), Err(None));
+        assert_eq!(ready_read_outcome(Ok(5)), Ok(5));
+        assert_eq!(ready_read_outcome(Err(Errno::AGAIN)), Ok(0));
+        assert_eq!(ready_read_outcome(Err(Errno::INTR)), Ok(0));
+        assert_eq!(ready_read_outcome(Err(Errno::IO)), Err(Some(Errno::IO)));
+
+        // End of input, read into a zero-length buffer as `{read, 0}` does.
+        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert_eq!(
+            ready_read_outcome(rustix::io::read(&null, &mut [0u8; 0][..])),
+            Err(None)
+        );
     }
 
     #[test]
