@@ -4797,7 +4797,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     let outcome = match poll_code_op(env, cs, pc, CodeOpKind::Purge) {
                         Ok(Some(outcome)) => outcome,
                         Ok(None) => {
-                            let receipt = stage_code_op(env, cs, CodeOpKind::Purge, mod_a);
+                            let receipt = stage_code_op(env, cs, CodeOpKind::Purge, mod_a, None);
                             cs.enqueue_code_op(dreamvm_core_code::StagedCodeOp::Purge {
                                 module: mod_a,
                                 receipt,
@@ -15417,28 +15417,20 @@ impl SimCluster {
                 dreamvm_core_code::StagedCodeOp::FinishOnLoad {
                     module,
                     receipt,
+                    expected_gen,
                     keep,
                 } => {
-                    let generation = self.code_server.pending_id_of(module);
-                    let committed =
-                        keep && self.mutate_code_server(|cs| cs.commit_on_load(module).is_ok());
-                    if !committed {
-                        self.mutate_code_server(|cs| {
-                            cs.abort_on_load(module);
-                        });
+                    let outcome =
+                        self.mutate_code_server(|cs| cs.finish_on_load(module, expected_gen, keep));
+                    if outcome != CodeOpOutcome::Refused {
+                        for shard in &mut self.shards {
+                            shard.wake_on_load_waiters(module);
+                        }
                     }
-                    for shard in &mut self.shards {
-                        shard.wake_on_load_waiters(module);
-                    }
-                    let outcome = if committed {
-                        dreamvm_core_code::CodeOpOutcome::Loaded
-                    } else {
-                        dreamvm_core_code::CodeOpOutcome::OnLoadFailed
-                    };
                     CodeOpAnswer {
                         receipt,
                         module,
-                        generation,
+                        generation: Some(expected_gen),
                         outcome,
                     }
                 }
@@ -17615,25 +17607,19 @@ fn pool_service_code_traps(
             dreamvm_core_code::StagedCodeOp::FinishOnLoad {
                 module,
                 receipt,
+                expected_gen,
                 keep,
             } => {
-                let generation = working_cs.pending_id_of(module);
-                let cs_mut = Arc::make_mut(&mut working_cs);
-                let committed = keep && cs_mut.commit_on_load(module).is_ok();
-                if !committed {
-                    cs_mut.abort_on_load(module);
+                let outcome =
+                    Arc::make_mut(&mut working_cs).finish_on_load(module, expected_gen, keep);
+                if outcome != CodeOpOutcome::Refused {
+                    cs_mutated = true;
+                    broadcast_events.push(on_load_event(module, Some(expected_gen), None));
                 }
-                cs_mutated = true;
-                broadcast_events.push(on_load_event(module, generation, None));
-                let outcome = if committed {
-                    dreamvm_core_code::CodeOpOutcome::Loaded
-                } else {
-                    dreamvm_core_code::CodeOpOutcome::OnLoadFailed
-                };
                 CodeOpAnswer {
                     receipt,
                     module,
-                    generation,
+                    generation: Some(expected_gen),
                     outcome,
                 }
             }

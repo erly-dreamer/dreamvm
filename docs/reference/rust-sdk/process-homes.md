@@ -417,9 +417,12 @@ with `'static`, and they share the same capability surface (`pid()`,
   Reply}`) with post-timeout drain, leaving unrelated mailbox messages intact.
   `Duration::MAX` waits without a timer; finite durations round up to
   milliseconds. The timeout starts when `call` starts, and a call that expires
-  before the scheduler sends it is never sent. Timeouts surface as `CallError::Timeout` (`exit:timeout`),
-  self-calls as `CallError::CallingSelf` (`exit:calling_self`), and target
-  exits as `CallError::ServerDown(reason)` (`exit:Reason`).
+  before the scheduler sends it is never sent. In virtual time the timeout
+  starts when the scheduler sends the request, so a slow host never times a
+  simulated call out. Timeouts surface as `CallError::Timeout`
+  (`exit:timeout`), self-calls as `CallError::CallingSelf`
+  (`exit:calling_self`), and target exits as `CallError::ServerDown(reason)`
+  (`exit:Reason`).
 - **`resource_owner()` `Pid`-exit lifetime:** `cx.resource_owner()` borrows the
   calling `Pid`'s `ResourceOwner` for `Resource::new_owned`. `OnOwnerDown`
   hooks fire when that `Pid` exits (or on forced VM teardown), never when the

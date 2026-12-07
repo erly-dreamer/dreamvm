@@ -10190,30 +10190,14 @@ impl Node {
         spec: ProcessSpec<H>,
     ) -> Result<(ProcessHandle, BirthMonitorReceipt), SpawnError> {
         let mut wait = ReadyWait::Thread;
-        let (entry, watcher) = self
-            .core
-            .prepare_birth_monitor()
-            .map_err(|e| self.map_spawn_error(e))?;
         let (init_gate, init_rx) = InitGate::new(wait.waker(self));
-        let (core_spec, wait_init, init_timeout) =
-            match spec.into_core_spec(self.clone(), init_gate) {
-                Ok(parts) => parts,
-                Err(err) => {
-                    watcher.abort_before_spawn();
-                    return Err(err);
-                }
-            };
-        let core = match self.core.spawn_process_with_monitor(core_spec, Some(entry)) {
-            Ok(h) => h,
-            Err(e) => {
-                watcher.abort_before_spawn();
-                return Err(self.map_spawn_error(e));
-            }
-        };
+        let (core_spec, wait_init, init_timeout) = spec.into_core_spec(self.clone(), init_gate)?;
+        let (core, core_receipt) = self
+            .core
+            .spawn_process_monitored(core_spec)
+            .map_err(|e| self.map_spawn_error(e))?;
         let raw_pid = core.raw_pid();
-        let receipt = BirthMonitorReceipt {
-            core: watcher.into_receipt(raw_pid),
-        };
+        let receipt = BirthMonitorReceipt { core: core_receipt };
 
         if wait_init {
             let budget = init_timeout.unwrap_or(Duration::from_secs(5));
@@ -10285,7 +10269,7 @@ impl Node {
                 ))
             }
             Err(err) => {
-                watcher.abort_before_spawn();
+                dreamvm_core_actor::BirthWatcher::cancel(watcher);
                 Err(err)
             }
         }

@@ -2464,6 +2464,8 @@ pub enum StagedCodeOp {
     FinishOnLoad {
         module: u32,
         receipt: CodeOpReceiptKey,
+        /// The pending generation the caller saw, the only one this may finish.
+        expected_gen: u32,
         keep: bool,
     },
 }
@@ -2529,6 +2531,8 @@ pub struct PendingCodeOp {
     pub kind: CodeOpKind,
     /// The module whose [`CodeEvent`] wakes the process.
     pub module: u32,
+    /// The generation the operation must act on, when its caller chose one.
+    pub expected_gen: Option<u32>,
 }
 
 impl PendingCodeOp {
@@ -2541,13 +2545,22 @@ impl PendingCodeOp {
             kind: self.kind,
         }
     }
+
+    /// Whether `result` answers this operation: it concerns the same module and, when the
+    /// caller chose one, the same generation.
+    #[must_use]
+    pub fn is_answered_by(self, result: &CodeOpResult) -> bool {
+        result.module == self.module
+            && (self.expected_gen.is_none() || result.expected_gen == self.expected_gen)
+    }
 }
 
 /// The coordinator's receipt for one code operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CodeOpResult {
     pub module: u32,
-    /// The id of the generation the operation installed, staged, deleted or purged.
+    /// The id of the generation the operation installed, staged, deleted or purged, or
+    /// was asked to finish.
     pub expected_gen: Option<u32>,
     /// The [`CodeServer::view_version`] that holds the result. A process consumes the
     /// receipt once its scheduler's view has reached this version.
@@ -2606,7 +2619,8 @@ pub enum CodeOpOutcome {
     /// so the staged image was discarded without loading.
     OnLoadInProgress,
     /// The code server refused the staged image, for example because strict reload
-    /// checking found an incompatible export.
+    /// checking found an incompatible export, or `finish_after_on_load/2` named an image
+    /// that is no longer pending (`badarg`).
     Refused,
 }
 
@@ -7512,6 +7526,25 @@ impl CodeServer {
         }
         Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         true
+    }
+
+    /// `erlang:finish_after_on_load/2`: makes pending generation `expected_gen` current
+    /// (`keep`) or discards it. Any other pending generation is left alone and the request
+    /// is [`CodeOpOutcome::Refused`].
+    pub fn finish_on_load(
+        &mut self,
+        name_atom: u32,
+        expected_gen: u32,
+        keep: bool,
+    ) -> CodeOpOutcome {
+        if self.pending_id_of(name_atom) != Some(expected_gen) {
+            CodeOpOutcome::Refused
+        } else if keep && self.commit_on_load(name_atom).is_ok() {
+            CodeOpOutcome::Loaded
+        } else {
+            self.abort_on_load(name_atom);
+            CodeOpOutcome::OnLoadFailed
+        }
     }
 
     /// Registers a freshly lowered module synchronously. See

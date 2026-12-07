@@ -1492,6 +1492,40 @@ impl CoreNodeInner {
         )
     }
 
+    /// Keeps a running thread home's join handle for shutdown, and joins the threads
+    /// that have finished since.
+    fn retain_thread_home(&self, join: JoinHandle<()>) {
+        let mut finished = Vec::new();
+        {
+            let mut joins = self
+                .thread_joins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut idx = 0;
+            while idx < joins.len() {
+                if joins[idx].handle.is_finished() {
+                    finished.push(joins.swap_remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+            joins.push(ThreadJoinEntry {
+                handle: join,
+                kind: ThreadJoinKind::ThreadHome,
+            });
+        }
+        for done in finished {
+            let _ = done.handle.join();
+        }
+    }
+
+    /// The deadline of a call made now with `timeout`. Only a node attached to a
+    /// simulated VM runs on a virtual clock.
+    fn call_deadline(&self, timeout: Duration) -> CallDeadline {
+        let virtual_clock = self.attached && !self.dir.is_real_time_clock();
+        CallDeadline::for_clock(timeout, virtual_clock)
+    }
+
     /// Publishes the shared `NativeAccount` of `cohort_atom` on `raw_pid`'s
     /// `PidSlot`. The VM holds cohort accounts for its lifetime, so this suits a
     /// process whose home has no owner to keep a per-process lease alive.
@@ -3031,7 +3065,7 @@ impl CoreAsyncCtx {
             self.start_call(
                 target.into(),
                 req,
-                CallDeadline::from_timeout(timeout),
+                self.inner.call_deadline(timeout),
                 CallTimeout::WheelManaged,
             )
         }
@@ -3486,7 +3520,7 @@ impl CoreThreadCtx<'_> {
         if target_raw == self.raw_ctx.self_pid() {
             return Err(CallError::CallingSelf);
         }
-        let deadline = CallDeadline::from_timeout(timeout);
+        let deadline = self.inner.call_deadline(timeout);
         let req_det = self.inner.encode_detached(req).map_err(CallError::Encode)?;
         match self.raw_ctx.call_gen_server(target_raw, req_det, deadline) {
             Some(dreamvm_core_actor::CallWaitOutcome::Reply(reply_det)) => self
@@ -4445,6 +4479,17 @@ impl StackfulFiberDriver {
     }
 }
 
+/// The exception class atom `id` names, if it names one.
+#[cfg(feature = "fiber")]
+fn caught_class(id: u32) -> Option<ExceptionClass> {
+    match id {
+        dreamvm_core_word::ATOM_ERROR => Some(ExceptionClass::Error),
+        dreamvm_core_word::ATOM_EXIT => Some(ExceptionClass::Exit),
+        dreamvm_core_word::ATOM_THROW => Some(ExceptionClass::Throw),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "fiber")]
 impl FiberCoroutine for StackfulFiberDriver {
     #[allow(clippy::too_many_lines)]
@@ -4585,7 +4630,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                             enum WrappedOutcome {
                                 Ok(RawWord),
                                 UndefTarget,
-                                Caught(RawWord, RawWord),
+                                Caught(ExceptionClass, RawWord),
                             }
                             let parsed = raw_ctx
                                 .heap
@@ -4599,7 +4644,9 @@ impl FiberCoroutine for StackfulFiberDriver {
                                         )),
                                         ("undef_target", 1) => Some(WrappedOutcome::UndefTarget),
                                         ("caught", 3) => Some(WrappedOutcome::Caught(
-                                            read.tuple_element_1based(bw, 2)?.raw(),
+                                            caught_class(
+                                                read.tuple_element_1based(bw, 2)?.as_atom()?,
+                                            )?,
                                             read.tuple_element_1based(bw, 3)?.raw(),
                                         )),
                                         _ => None,
@@ -4620,14 +4667,10 @@ impl FiberCoroutine for StackfulFiberDriver {
                                     },
                                 )),
                                 Some(WrappedOutcome::Caught(class, reason)) => {
-                                    let cls_str = class
-                                        .as_atom()
-                                        .and_then(|id| self.inner.atom_name(id))
-                                        .unwrap_or_else(|| "error".to_owned());
                                     let reason = DetachedTerm::from_owner(raw_ctx.heap, reason);
                                     FiberResume::ApplyResult(Err(
                                         dreamvm_fiber::FiberApplyError::Caught {
-                                            class: ExceptionClass::from_class_str(&cls_str),
+                                            class,
                                             reason: self.inner.owned_term(&reason),
                                             stacktrace: dreamvm_nif::core_codec::OwnedTerm::nil(),
                                         },
@@ -5926,8 +5969,8 @@ pub(crate) struct BirthMonitorWatcher {
     inner: Arc<CoreNodeInner>,
 }
 
-impl BirthMonitorWatcher {
-    pub(crate) fn abort_before_spawn(self) {
+impl dreamvm_core_actor::BirthWatcher for BirthMonitorWatcher {
+    fn cancel(self) {
         self.state.mark_closed();
         let _ = self.inner.dir.send_signal(
             self.obs_pid,
@@ -5937,7 +5980,9 @@ impl BirthMonitorWatcher {
             },
         );
     }
+}
 
+impl BirthMonitorWatcher {
     pub(crate) fn into_receipt(self, child_raw_pid: RawWord) -> CoreBirthMonitorReceipt {
         let reference = local_erl_ref(&self.inner.node_atom, self.inner.creation(), self.mon_ref);
         let child_pid = self.inner.raw_to_erly_pid(child_raw_pid);
@@ -6362,7 +6407,8 @@ impl CoreNode {
         &self,
         spec: CoreProcessSpec,
     ) -> Result<CoreProcessHandle, CoreSpawnError> {
-        self.spawn_process_with_monitor(spec, None)
+        self.spawn_process_with_birth_monitor(spec, None)
+            .map(|(handle, _)| handle)
     }
 
     /// Spawns any [`CoreProcessSpec`] with an atomic [`CoreBirthMonitorReceipt`] installed
@@ -6371,38 +6417,47 @@ impl CoreNode {
         &self,
         spec: CoreProcessSpec,
     ) -> Result<(CoreProcessHandle, CoreBirthMonitorReceipt), CoreSpawnError> {
-        let (entry, watcher) = self.prepare_birth_monitor()?;
-        match self.spawn_process_with_monitor(spec, Some(entry)) {
-            Ok(handle) => {
-                let raw_pid = handle.raw_pid();
-                Ok((handle, watcher.into_receipt(raw_pid)))
-            }
-            Err(err) => {
-                watcher.abort_before_spawn();
-                Err(err)
-            }
-        }
+        let birth_monitor = self.prepare_birth_monitor()?;
+        let (handle, watcher) = self.spawn_process_with_birth_monitor(spec, Some(birth_monitor))?;
+        let watcher = watcher.expect("a committed spawn returns its birth watcher");
+        let raw_pid = handle.raw_pid();
+        Ok((handle, watcher.into_receipt(raw_pid)))
     }
 
-    pub(crate) fn spawn_process_with_monitor(
+    /// Spawns `spec`, observed from birth by `birth_monitor`. A failed or unwinding spawn
+    /// cancels the watcher and joins a thread home's thread before its body has run.
+    fn spawn_process_with_birth_monitor(
         &self,
         spec: CoreProcessSpec,
-        initial_monitor: Option<dreamvm_core_actor::MonitorEntry>,
-    ) -> Result<CoreProcessHandle, CoreSpawnError> {
-        if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(CoreSpawnError::VmStopped);
-        }
+        birth_monitor: Option<(dreamvm_core_actor::MonitorEntry, BirthMonitorWatcher)>,
+    ) -> Result<(CoreProcessHandle, Option<BirthMonitorWatcher>), CoreSpawnError> {
+        let (initial_monitor, watcher) = birth_monitor.unzip();
         let dir = &self.inner.dir;
-        // OTP checks the process limit before any other spawn resource.
-        let (sched_id, raw_pid, slot_idx) = dir
-            .try_reserve_pid_round_robin()
-            .ok_or(CoreSpawnError::ProcessLimitReached)?;
+        let reserved = if self.inner.stopped.load(Ordering::Acquire) {
+            Err(CoreSpawnError::VmStopped)
+        } else {
+            // OTP checks the process limit before any other spawn resource.
+            dir.try_reserve_pid_round_robin()
+                .ok_or(CoreSpawnError::ProcessLimitReached)
+        };
+        let (sched_id, raw_pid, slot_idx) = match reserved {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                if let Some(watcher) = watcher {
+                    dreamvm_core_actor::BirthWatcher::cancel(watcher);
+                }
+                return Err(error);
+            }
+        };
+        let mut custody = dreamvm_core_actor::SpawnCustody::with_birth_watcher(
+            dreamvm_core_actor::PidReservationGuard::new(dir, raw_pid),
+            watcher,
+        );
         // The name exists before the body runs, as `proc_lib` registers before `init`.
         if let Some(name) = spec.registered_name {
             let registered =
                 name != "undefined" && dir.register_name(self.inner.atoms.intern(&name), raw_pid);
             if !registered {
-                dir.release_pid(raw_pid);
                 return Err(CoreSpawnError::NameRegistrationFailed(name));
             }
         }
@@ -6453,20 +6508,22 @@ impl CoreNode {
             CoreProcessSpecKind::Thread { body, finalizer } => {
                 let cohort = self.inner.atoms.intern("thread");
                 let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
-                match self.start_thread_home(raw_pid, origin_slot, account, body, finalizer) {
-                    Ok(handle) => (
-                        SpawnTarget::RustThread(handle),
-                        128,
-                        128,
-                        "dreamvm_native",
-                        "thread",
-                        0,
-                    ),
-                    Err(error) => {
-                        dir.release_pid(raw_pid);
-                        return Err(error);
-                    }
-                }
+                let handle = self.start_thread_home(
+                    &mut custody,
+                    raw_pid,
+                    origin_slot,
+                    account,
+                    body,
+                    finalizer,
+                )?;
+                (
+                    SpawnTarget::RustThread(handle),
+                    128,
+                    128,
+                    "dreamvm_native",
+                    "thread",
+                    0,
+                )
             }
             CoreProcessSpecKind::Fiber(coro_builder) => {
                 let cohort = self.inner.atoms.intern("fiber");
@@ -6498,17 +6555,10 @@ impl CoreNode {
                 }
                 let inner_coro = {
                     let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-                    match dreamvm_resources::core_resource::with_core_resource_owner(
+                    dreamvm_resources::core_resource::with_core_resource_owner(
                         owner.clone(),
                         || coro_builder(Arc::clone(&self.inner)),
-                    ) {
-                        Ok(coro) => coro,
-                        Err(err) => {
-                            drop(drop_guard);
-                            dir.release_pid(raw_pid);
-                            return Err(err);
-                        }
-                    }
+                    )?
                 };
                 let coro = BoxedCoro {
                     _guard: drop_guard,
@@ -6539,7 +6589,7 @@ impl CoreNode {
         let initial_link = spec
             .initial_link
             .and_then(|parent| link_at_spawn(dir, parent, raw_pid).then_some(parent));
-        dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+        let spawn = PendingSpawn {
             pid: raw_pid,
             slot_idx,
             target,
@@ -6557,19 +6607,23 @@ impl CoreNode {
             trace: Vec::new(),
             seq_token: None,
             spawn_reply: None,
-        });
+        };
+        let watcher = dir.shards[sched_id as usize].enqueue_spawn_with_custody(spawn, custody);
 
-        Ok(CoreProcessHandle {
+        let handle = CoreProcessHandle {
             raw_pid,
             node: self.clone(),
-        })
+        };
+        Ok((handle, watcher))
     }
 
-    /// Admits and starts the OS thread for thread home `pid`, which is reserved
-    /// but not yet installed. The ceiling permit is released only after the
-    /// thread drains idle, so a saturated pool refuses rather than queues.
-    fn start_thread_home(
-        &self,
+    /// Admits the OS thread for thread home `pid`, which is reserved but not
+    /// yet installed, and hands it to `custody`: `body` runs once the process is
+    /// queued, or never. The ceiling permit is released only after the thread
+    /// drains idle, so a saturated pool refuses rather than queues.
+    fn start_thread_home<'a>(
+        &'a self,
+        custody: &mut dreamvm_core_actor::SpawnCustody<'a, BirthMonitorWatcher>,
         pid: RawWord,
         origin_slot: u16,
         account: dreamvm_alloc::NativeAccount,
@@ -6597,6 +6651,8 @@ impl CoreNode {
         });
         let inner = Arc::clone(&self.inner);
         let thread_bridge = Arc::clone(&bridge);
+        let gate = dreamvm_core_actor::ThreadStartGate::new();
+        let thread_gate = gate.clone();
         let join = std::thread::Builder::new()
             .name(format!("dream-thread-home-{}", pid.0))
             .spawn(move || {
@@ -6605,6 +6661,9 @@ impl CoreNode {
                 #[cfg(feature = "tokio")]
                 let _tokio = inner.tokio.enter();
                 let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+                if !thread_gate.wait_to_start() {
+                    return;
+                }
                 let mut tctx = ThreadCtx::new(pid, Arc::clone(&thread_bridge), wake);
                 let cpid = CorePid::from_raw(pid).unwrap_or_else(|| CorePid::new(0, 1));
                 let owner_handle = inner.owners.owner_for(cpid);
@@ -6657,29 +6716,7 @@ impl CoreNode {
                 kind: err.kind(),
                 message: err.to_string(),
             })?;
-        let mut finished = Vec::new();
-        {
-            let mut joins = self
-                .inner
-                .thread_joins
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut idx = 0;
-            while idx < joins.len() {
-                if joins[idx].handle.is_finished() {
-                    finished.push(joins.swap_remove(idx));
-                } else {
-                    idx += 1;
-                }
-            }
-            joins.push(ThreadJoinEntry {
-                handle: join,
-                kind: ThreadJoinKind::ThreadHome,
-            });
-        }
-        for done in finished {
-            let _ = done.handle.join();
-        }
+        custody.hold_thread(gate, join, |join| self.inner.retain_thread_home(join));
         Ok(handle)
     }
 
@@ -10948,6 +10985,163 @@ mod custody_unit_tests {
             !acked.load(Ordering::Acquire),
             "fiber body must not observe trap_exit ack after a caught apply failure"
         );
+        let _ = vm.stop();
+    }
+
+    #[cfg(all(feature = "fiber", feature = "beam-core"))]
+    #[test]
+    fn a_caught_reply_must_name_an_exception_class() {
+        use dreamvm_fiber::FiberApplyError;
+
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let apply_caught_reply = |class: RawWord| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let coro = PinnedCoroutine::from_body(
+                FiberBuild {
+                    label: "caught-class".to_owned(),
+                    stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+                },
+                move |fiber| {
+                    let _ = tx.send(fiber.apply_caught::<i64, OwnedTerm>("lists", "nope", &[]));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let mut driver = StackfulFiberDriver {
+                cached_owner: None,
+                coro,
+                inner: Arc::clone(inner),
+                self_pid: None,
+                activation_id: None,
+                on_init: None,
+                monitored_targets: HashMap::new(),
+                wait_state: StackfulWaitState::Initial,
+            };
+            let mut heap = RegionOwner::with_capacity(64, 8);
+            let mut fctx = FiberCtx {
+                self_pid: RawWord::local_pid(0, 1, 0),
+                activation_id: 1,
+                heap: &mut heap,
+                cold: &mut None,
+                mailbox: &mut dreamvm_core_actor::MailboxQueue::new(),
+                msg_head: &mut 0,
+                save_cursor: &mut 0,
+                popped_traces: &mut Vec::new(),
+                apply_outcome: None,
+                call_outcome: None,
+                accepted_down_refs: Vec::new(),
+                outbound: &mut Vec::new(),
+                traced_sends: None,
+            };
+            let step = driver.resume(&mut fctx);
+            assert!(
+                matches!(step, FiberStep::ApplyBeam { ref fun_name, .. } if fun_name == "apply_caught")
+            );
+            fctx.heap.reserve_young(4);
+            let idx = fctx.heap.alloc_young(4);
+            fctx.heap.young[idx] = RawWord::tuple_header(3);
+            fctx.heap.young[idx + 1] = RawWord::atom(inner.atoms.intern("caught"));
+            fctx.heap.young[idx + 2] = class;
+            fctx.heap.young[idx + 3] = RawWord::small(7);
+            let reply = RawWord::direct(dreamvm_core_word::TAG_TUPLE, SPACE_YOUNG, idx);
+            fctx.apply_outcome = Some(dreamvm_core_actor::BoundaryOutcome::Returned(reply));
+            let _ = driver.resume(&mut fctx);
+            rx.try_recv().expect("the fiber observed the reply")
+        };
+
+        for class in [
+            ExceptionClass::Error,
+            ExceptionClass::Exit,
+            ExceptionClass::Throw,
+        ] {
+            let word = RawWord::atom(inner.atoms.intern(class.as_str()));
+            assert!(matches!(
+                apply_caught_reply(word),
+                Err(FiberApplyError::Caught { class: got, .. }) if got == class
+            ));
+        }
+        for malformed in [
+            RawWord::atom(inner.atoms.intern("warning")),
+            RawWord::small(1),
+        ] {
+            let got = apply_caught_reply(malformed);
+            assert!(
+                matches!(got, Err(FiberApplyError::InvalidReply(_))),
+                "{got:?}"
+            );
+        }
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn an_unwound_spawn_never_runs_its_thread_body() {
+        use dreamvm_core_actor::{PidReservationGuard, SpawnCustody};
+
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = vm.node();
+        let (_, pid, _) = node.inner.dir.try_reserve_pid_round_robin().unwrap();
+        let (_, watcher) = node.prepare_birth_monitor().unwrap();
+        let birth = Arc::clone(&watcher.state);
+        let ran = Arc::new(AtomicBool::new(false));
+        let (body_ran, finalizer_ran) = (Arc::clone(&ran), Arc::clone(&ran));
+
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let mut custody = SpawnCustody::with_birth_watcher(
+                PidReservationGuard::new(&node.inner.dir, pid),
+                Some(watcher),
+            );
+            let _home = node
+                .start_thread_home(
+                    &mut custody,
+                    pid,
+                    0,
+                    dreamvm_alloc::NativeAccount::none(),
+                    Box::new(move |_| {
+                        body_ran.store(true, Ordering::Release);
+                        Ok(DetachedTerm::immediate(RawWord::nil()))
+                    }),
+                    Some(Box::new(move || {
+                        finalizer_ran.store(true, Ordering::Release);
+                    })),
+                )
+                .unwrap();
+            // An ungated body would run within this.
+            std::thread::sleep(Duration::from_millis(50));
+            panic!("unwound before the child was queued");
+        }));
+
+        assert!(unwound.is_err());
+        assert!(!ran.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&ran), 1, "the thread was joined");
+        assert_eq!(node.inner.thread_pool.active_permits(), 0);
+        assert!(node.inner.thread_joins.lock().unwrap().is_empty());
+        assert!(birth.state.lock().unwrap().closed);
+        assert!(!node.inner.dir.is_alive(pid));
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn a_monitored_spawn_that_unwinds_retires_its_observer_and_name() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = vm.node();
+        let live = || node.inner.dir.live_actors.load(Ordering::Acquire);
+        let before = live();
+        let spec = CoreProcessSpec {
+            registered_name: Some("unwound_child".to_owned()),
+            initial_link: None,
+            initial_call: None,
+            trap_exit: false,
+            kind: CoreProcessSpecKind::Fiber(Box::new(|_| panic!("builder unwound"))),
+        };
+        assert!(catch_unwind(AssertUnwindSafe(|| node.spawn_process_monitored(spec))).is_err());
+
+        assert!(node.whereis("unwound_child").is_none());
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while live() != before && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(live(), before, "the child pid and its observer are gone");
         let _ = vm.stop();
     }
 

@@ -1466,7 +1466,9 @@ impl<'y> Fiber<'y> {
         Resp: for<'a> BeamDecode<'a>,
     {
         self.check_live()?;
-        let deadline = CallDeadline::from_timeout(timeout);
+        // A fiber runs on its scheduler's thread, inside a simulation's clock scope.
+        let deadline =
+            CallDeadline::for_clock(timeout, dreamvm_core_heap::clock::is_virtual_clock_active());
         let req_slab = self.encode_slab(&req).map_err(FiberCallError::Encode)?;
         match self.park(FiberDesire::Call {
             dest: dest.into(),

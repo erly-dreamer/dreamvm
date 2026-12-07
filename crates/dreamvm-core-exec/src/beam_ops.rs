@@ -4251,17 +4251,20 @@ pub fn ensure_cold_state(
 }
 
 /// Stages a code operation for the calling process: allocates its receipt and remembers it
-/// for [`poll_code_op`].
+/// for [`poll_code_op`]. `expected_gen` is the generation it must act on, if the caller
+/// chose one.
 pub(crate) fn stage_code_op(
     env: &mut InterpTurnEnv<'_, '_>,
     cs: &CodeServer,
     kind: CodeOpKind,
     module: u32,
+    expected_gen: Option<u32>,
 ) -> CodeOpReceiptKey {
     let pending = PendingCodeOp {
         op_id: cs.alloc_code_op_id(),
         kind,
         module,
+        expected_gen,
     };
     ensure_cold_state(env.cold_suspended).pending_code_op = Some(pending);
     pending.receipt_key(env.self_pid.0)
@@ -4303,10 +4306,12 @@ pub(crate) fn poll_code_op(
         return Ok(None);
     };
     let key = pending.receipt_key(env.self_pid.0);
-    let Some(result) = cs.peek_code_op_outcome(key) else {
+    let Some(result) = cs
+        .peek_code_op_outcome(key)
+        .filter(|result| pending.is_answered_by(result))
+    else {
         return Err(await_code_op(env, pc, pending.module));
     };
-    debug_assert_eq!(result.module, pending.module);
     if result.published_cs_ver > cs.view_version() {
         *env.pc = pc as u32;
         *env.reductions_left = 0;
@@ -8622,7 +8627,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 let outcome =
                     poll_code_op(env, cs, pc, CodeOpKind::Delete).inspect_err(|_| *reds = 0)?;
                 let Some(outcome) = outcome else {
-                    let receipt = stage_code_op(env, cs, CodeOpKind::Delete, mod_a);
+                    let receipt = stage_code_op(env, cs, CodeOpKind::Delete, mod_a, None);
                     cs.enqueue_code_op(dreamvm_core_code::StagedCodeOp::Delete {
                         module: mod_a,
                         receipt,
@@ -8715,25 +8720,33 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 };
                 let outcome = poll_code_op(env, cs, pc, CodeOpKind::FinishOnLoad)
                     .inspect_err(|_| *reds = 0)?;
-                if outcome.is_none() {
-                    if cs.pending_on_load_entry(mod_a).is_none() {
-                        return raise_beam_error(
-                            env,
-                            pc,
-                            *reds,
-                            ATOM_ERROR,
-                            RawWord::atom(ATOM_BADARG),
-                        )
-                        .map(Some);
-                    }
-                    let receipt = stage_code_op(env, cs, CodeOpKind::FinishOnLoad, mod_a);
+                if outcome.is_none()
+                    && let Some((pending_gen, _)) = cs.pending_on_load_entry(mod_a)
+                {
+                    let receipt =
+                        stage_code_op(env, cs, CodeOpKind::FinishOnLoad, mod_a, Some(pending_gen));
                     cs.enqueue_code_op(dreamvm_core_code::StagedCodeOp::FinishOnLoad {
                         module: mod_a,
                         receipt,
+                        expected_gen: pending_gen,
                         keep,
                     });
                     *reds = 0;
                     return Err(await_code_op(env, pc, mod_a));
+                }
+                // Nothing is pending, or another call finished the image first.
+                if matches!(
+                    outcome,
+                    None | Some(dreamvm_core_code::CodeOpOutcome::Refused)
+                ) {
+                    return raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )
+                    .map(Some);
                 }
                 *reds = reds.saturating_sub(1);
                 return finish_bif_call_return(
@@ -15614,7 +15627,7 @@ fn eval_load_binary_bif(
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
     }
     // The coordinator installs the module decoded here rather than decoding the bytes again.
-    let receipt = stage_code_op(env, cs, CodeOpKind::LoadBinary, mod_atom);
+    let receipt = stage_code_op(env, cs, CodeOpKind::LoadBinary, mod_atom, None);
     cs.enqueue_binary_load_for(
         mod_atom,
         dreamvm_core_code::StagedImage::Decoded(Box::new(loaded)),
@@ -15963,8 +15976,8 @@ fn eval_finish_loading_bif(
     let wait_mod = to_install.last().map(|&(mod_a, _)| mod_a);
     let last = to_install.len().checked_sub(1);
     for (i, (mod_a, image)) in to_install.into_iter().enumerate() {
-        let receipt =
-            (Some(i) == last).then(|| stage_code_op(env, cs, CodeOpKind::FinishLoading, mod_a));
+        let receipt = (Some(i) == last)
+            .then(|| stage_code_op(env, cs, CodeOpKind::FinishLoading, mod_a, None));
         cs.enqueue_finish_loading(mod_a, image, receipt);
     }
     if let Some(wait_mod) = wait_mod {

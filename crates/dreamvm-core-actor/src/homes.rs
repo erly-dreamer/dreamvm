@@ -625,17 +625,23 @@ fn time_until(deadline: Instant) -> Duration {
 
 /// When a `$gen_call` stops waiting for its reply.
 ///
-/// The deadline is fixed when the call starts, so encoding the request and waiting for
-/// the scheduler to send it count against the caller's timeout.
+/// On the real clock the deadline is fixed when the call starts, so encoding the request
+/// and waiting for the scheduler to send it count against the caller's timeout. On a
+/// virtual clock the timeout starts when the scheduler sends the request, so host time
+/// never changes a simulated call's outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallDeadline {
     /// Wait until the server replies or exits.
     Infinite,
+    /// A point on the host's real clock.
     At(Instant),
+    /// Timer-wheel milliseconds from when the scheduler sends the request. `0` has
+    /// already expired.
+    RelativeMs(u64),
 }
 
 impl CallDeadline {
-    /// The deadline `timeout` from now. [`Duration::MAX`] means no deadline.
+    /// The real-clock deadline `timeout` from now. [`Duration::MAX`] means no deadline.
     #[must_use]
     pub fn from_timeout(timeout: Duration) -> Self {
         if timeout == Duration::MAX {
@@ -645,12 +651,24 @@ impl CallDeadline {
         }
     }
 
+    /// The deadline of a call on a scheduler whose clock is virtual (`virtual_clock`) or
+    /// real. [`Duration::MAX`] means no deadline.
+    #[must_use]
+    pub fn for_clock(timeout: Duration, virtual_clock: bool) -> Self {
+        if virtual_clock && timeout != Duration::MAX {
+            Self::RelativeMs(crate::duration_to_ms_ceil(timeout))
+        } else {
+            Self::from_timeout(timeout)
+        }
+    }
+
     /// Whether the deadline has passed at `now`.
     #[must_use]
     pub fn is_expired(self, now: Instant) -> bool {
         match self {
             Self::Infinite => false,
             Self::At(deadline) => now >= deadline,
+            Self::RelativeMs(ms) => ms == 0,
         }
     }
 
@@ -665,6 +683,7 @@ impl CallDeadline {
                 let remaining = time_until(deadline);
                 (!remaining.is_zero()).then_some(Some(remaining))
             }
+            Self::RelativeMs(ms) => (ms != 0).then(|| Some(Duration::from_millis(ms))),
         }
     }
 }
@@ -2973,6 +2992,30 @@ impl<'a> FiberCtx<'a> {
     pub fn flush_monitor(&mut self, mon_ref: u64) {
         crate::flush_monitors(self.cold, [mon_ref]);
     }
+
+    /// Records monitor `mon_ref` on `target` (`NIL` when remote) as the process's, made
+    /// by this fiber activation.
+    pub fn record_monitor(&mut self, mon_ref: u64, target: RawWord) {
+        let cold = self
+            .cold
+            .get_or_insert_with(crate::ColdSuspendedState::new_empty);
+        cold.outbound_monitors
+            .push(crate::OriginMonitor::by_id(mon_ref, target));
+        cold.fiber_monitor_owners
+            .push((mon_ref, self.activation_id));
+    }
+
+    /// Removes monitor `mon_ref` and its owner from the process, returning the monitor
+    /// if the process still held it.
+    pub fn remove_monitor(&mut self, mon_ref: u64) -> Option<crate::OriginMonitor> {
+        let cold = self.cold.as_mut()?;
+        cold.fiber_monitor_owners.retain(|&(id, _)| id != mon_ref);
+        let pos = cold
+            .outbound_monitors
+            .iter()
+            .position(|m| m.monitor_ref == mon_ref)?;
+        Some(cold.outbound_monitors.swap_remove(pos))
+    }
 }
 
 /// Scheduler-pinned (`pinned = true`) yielding coroutine whose live `RawWord` roots are
@@ -4596,7 +4639,75 @@ mod gen_call_from_tests {
     }
 
     #[test]
+    fn virtual_clock_deadlines_ignore_host_time() {
+        let on_virtual = |timeout| CallDeadline::for_clock(timeout, true);
+        assert_eq!(on_virtual(Duration::MAX), CallDeadline::Infinite);
+        let one_ms = on_virtual(Duration::from_micros(1));
+        assert_eq!(one_ms, CallDeadline::RelativeMs(1));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            one_ms.remaining_or_expired(),
+            Some(Some(Duration::from_millis(1)))
+        );
+        assert!(!one_ms.is_expired(Instant::now()));
+
+        let zero = on_virtual(Duration::ZERO);
+        assert_eq!(zero.remaining_or_expired(), None);
+        assert!(zero.is_expired(Instant::now()));
+        assert!(matches!(
+            CallDeadline::for_clock(Duration::from_millis(1), false),
+            CallDeadline::At(_)
+        ));
+    }
+
+    #[test]
+    fn a_fiber_monitor_is_recorded_with_its_activation() {
+        let mut heap = RegionOwner::with_capacity(8, 0);
+        let mut cold = None;
+        let mut ctx = FiberCtx {
+            self_pid: RawWord::local_pid(0, 1, 0),
+            activation_id: 9,
+            heap: &mut heap,
+            mailbox: &mut crate::MailboxQueue::new(),
+            msg_head: &mut 0,
+            save_cursor: &mut 0,
+            popped_traces: &mut Vec::new(),
+            apply_outcome: None,
+            call_outcome: None,
+            accepted_down_refs: Vec::new(),
+            outbound: &mut Vec::new(),
+            traced_sends: None,
+            cold: &mut cold,
+        };
+        assert_eq!(ctx.remove_monitor(5), None);
+        let target = RawWord::local_pid(0, 1, 2);
+        ctx.record_monitor(5, target);
+        ctx.record_monitor(6, RawWord::NIL);
+        let owners = |ctx: &FiberCtx<'_>| ctx.cold.as_ref().unwrap().fiber_monitor_owners.to_vec();
+        assert_eq!(owners(&ctx), [(5, 9), (6, 9)]);
+
+        assert_eq!(
+            ctx.remove_monitor(5),
+            Some(crate::OriginMonitor::by_id(5, target))
+        );
+        assert_eq!(ctx.remove_monitor(5), None);
+        assert_eq!(owners(&ctx), [(6, 9)]);
+        assert!(!ctx.cold.as_ref().unwrap().is_quiescent());
+        assert!(ctx.remove_monitor(6).is_some());
+        assert!(ctx.cold.as_ref().unwrap().is_quiescent());
+    }
+
+    #[test]
     fn an_expired_call_times_out_without_registering_or_sending() {
+        for deadline in [
+            CallDeadline::from_timeout(Duration::ZERO),
+            CallDeadline::RelativeMs(0),
+        ] {
+            expired_call_times_out_unsent(deadline);
+        }
+    }
+
+    fn expired_call_times_out_unsent(deadline: CallDeadline) {
         let dir = crate::kernel::PidSlotDirectory::new(1, 1, 2, 3);
         let (_, pid, _) = dir.reserve_pid_on(0);
         let (_, target, _) = dir.reserve_pid_on(0);
@@ -4604,7 +4715,7 @@ mod gen_call_from_tests {
         let mut pending = handle.call_gen_server_timeout(
             target,
             DetachedTerm::immediate(RawWord::small(1)),
-            CallDeadline::from_timeout(Duration::ZERO),
+            deadline,
         );
         let Some(AsyncDriverCommand::StartCall {
             target,

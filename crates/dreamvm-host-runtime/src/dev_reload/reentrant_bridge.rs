@@ -2208,7 +2208,7 @@ extern "C" fn host_thread_call_gen_cb(
                 match raw_ctx.call_gen_server(
                     target_raw,
                     req_det,
-                    leaf_call_deadline(has_timeout.then_some(timeout_ms)),
+                    leaf_call_deadline(host, has_timeout.then_some(timeout_ms)),
                 ) {
                     None => thread_err_step(DevStatus::Cancelled),
                     Some(CallWaitOutcome::Reply(reply)) => match host_export_slab(reply, vm_id) {
@@ -2631,8 +2631,8 @@ pub(crate) fn host_dev_reentrant_start<'ctx, 'call, 'vm>(
 }
 
 /// The deadline of a leaf's call, whose ABI carries a timeout in milliseconds.
-fn leaf_call_deadline(timeout_ms: Option<u64>) -> CallDeadline {
-    CallDeadline::from_timeout(timeout_ms.map_or(Duration::MAX, Duration::from_millis))
+fn leaf_call_deadline(host: &ReentrantBifHost, timeout_ms: Option<u64>) -> CallDeadline {
+    host.call_deadline(timeout_ms.map_or(Duration::MAX, Duration::from_millis))
 }
 
 enum DecodedAsyncStep {
@@ -2705,7 +2705,7 @@ fn decode_async_step(
             DecodedAsyncStep::CallGen {
                 dest,
                 req,
-                deadline: leaf_call_deadline(timeout_ms),
+                deadline: leaf_call_deadline(host, timeout_ms),
             }
         }
         Some(DevStepKind::Sleep) => DecodedAsyncStep::Sleep {

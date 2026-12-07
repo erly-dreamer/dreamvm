@@ -2864,6 +2864,9 @@ pub struct ColdSuspendedState {
     /// `monitor/3`'s `{tag, Tag}` per local monitor reference: the term that
     /// replaces `'DOWN'` in its down message. OTP keeps it on the monitor's origin.
     pub monitor_tags: Vec<(u64, DetachedTerm), OriginAlloc<Processes>>,
+    /// `(monitor_ref, activation_id)` of each outbound monitor a fiber activation made:
+    /// the fiber its `DOWN` belongs to.
+    pub fiber_monitor_owners: Vec<(u64, u64), OriginAlloc<Processes>>,
     pub max_heap: kernel::MaxHeapSize,
     /// `process_flag(message_queue_data, off_heap)`.
     pub off_heap_message_queue: bool,
@@ -3028,6 +3031,7 @@ impl ColdSuspendedState {
                 active_aliases: Vec::new_in(OriginAlloc::new()),
                 monitor_reply_demonitor: Vec::new_in(OriginAlloc::new()),
                 monitor_tags: Vec::new_in(OriginAlloc::new()),
+                fiber_monitor_owners: Vec::new_in(OriginAlloc::new()),
                 max_heap: kernel::MaxHeapSize::DEFAULT,
                 off_heap_message_queue: false,
                 min_heap_size: 233,
@@ -3156,6 +3160,7 @@ impl ColdSuspendedState {
             && self.active_aliases.is_empty()
             && self.monitor_reply_demonitor.is_empty()
             && self.monitor_tags.is_empty()
+            && self.fiber_monitor_owners.is_empty()
             && self.max_heap == kernel::MaxHeapSize::DEFAULT
             && !self.off_heap_message_queue
             && self.min_heap_size == 233
@@ -3223,15 +3228,16 @@ impl ColdSuspendedState {
     /// Clones the cold actor metadata a checkpoint may carry, applying the checkpoint
     /// capture policy: returns `None` while a native continuation (`ParkedBif`, staged
     /// native entry, parked activation, active `CallWaitEntry`, pending service step)
-    /// or an in-flight coordination (`TraceChangeWait`, dirty-NIF park) is parked on
-    /// this actor, whether or not the parked value is itself copyable. Every other
-    /// field clones as it stands; the refused slots reset to their empty values in
+    /// or an in-flight coordination (`TraceChangeWait`, dirty-NIF park, code operation)
+    /// is parked on this actor, whether or not the parked value is itself copyable. A
+    /// restored caller without its code operation's receipt would stage it again. Every
+    /// other field clones as it stands; the refused slots reset to their empty values in
     /// the copy instead of carrying parked state.
     pub fn try_clone_for_checkpoint(&self) -> Option<Box<Self, OriginAlloc<Processes>>> {
         #[cfg(feature = "beam")]
-        let has_parked_dirty_snap = self.parked_dirty_snapshot.is_some();
+        let awaits_beam_op = self.parked_dirty_snapshot.is_some() || self.pending_code_op.is_some();
         #[cfg(not(feature = "beam"))]
-        let has_parked_dirty_snap = false;
+        let awaits_beam_op = false;
         if !self.caller_frames.is_empty()
             || self.staged_native_entry.is_some()
             || !self.call_waits.is_empty()
@@ -3240,7 +3246,7 @@ impl ColdSuspendedState {
             || self.trace_change_wait.is_some()
             || self.port_control_wait.is_some()
             || self.parked_on_dirty_nif
-            || has_parked_dirty_snap
+            || awaits_beam_op
         {
             return None;
         }
@@ -3274,6 +3280,7 @@ impl ColdSuspendedState {
                 active_aliases: clone_proc_vec(&self.active_aliases),
                 monitor_reply_demonitor: clone_proc_vec(&self.monitor_reply_demonitor),
                 monitor_tags: clone_proc_vec(&self.monitor_tags),
+                fiber_monitor_owners: clone_proc_vec(&self.fiber_monitor_owners),
                 max_heap: self.max_heap,
                 off_heap_message_queue: self.off_heap_message_queue,
                 min_heap_size: self.min_heap_size,
@@ -6791,6 +6798,22 @@ mod tests {
             verdict.starts_with("inconclusive (incomplete FlightRing history, recorded span "),
             "got verdict: {verdict}"
         );
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn an_actor_awaiting_a_code_operation_has_no_checkpoint() {
+        let m = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let mut actor = Actor::new_beam(RawWord::local_pid(0, 0, 5), m, 64, 16);
+        actor.cold_mut().pending_code_op = Some(dreamvm_core_code::PendingCodeOp {
+            op_id: 1,
+            kind: dreamvm_core_code::CodeOpKind::Delete,
+            module: 1,
+            expected_gen: None,
+        });
+        assert!(actor.capture_slice_checkpoint().is_none());
+        actor.cold_mut().pending_code_op = None;
+        assert!(actor.capture_slice_checkpoint().is_some());
     }
 
     #[cfg(feature = "beam")]

@@ -1573,6 +1573,11 @@ impl ReentrantBifHost {
         self.allow_thread_workers.store(allow, Ordering::Release);
     }
 
+    /// The deadline of a call made now with `timeout`, on this VM's clock.
+    pub(crate) fn call_deadline(&self, timeout: Duration) -> CallDeadline {
+        CallDeadline::for_clock(timeout, !self.dir.is_real_time_clock())
+    }
+
     pub(crate) fn reserve(
         &self,
         _caller_pid: RawWord,
@@ -3223,7 +3228,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                     if target_raw == handle.self_pid() {
                         Err(BifCallError::from(CallError::CallingSelf))
                     } else {
-                        let deadline = CallDeadline::from_timeout(timeout);
+                        let deadline = host.call_deadline(timeout);
                         match host.encode_detached(&req) {
                             Ok(payload) => Ok(AsyncCallPrep::Host(
                                 handle.call_gen_server_timeout(target_raw, payload, deadline),
@@ -4291,9 +4296,9 @@ impl<'inv> BifFiberCtx<'inv> {
             });
             return map_call_resume::<Req::Reply>(res, &bridge.meta, foreign_pid);
         }
-        let deadline = CallDeadline::from_timeout(timeout);
-        let (fiber_dest, req_slab) = match &self.backend {
+        let (fiber_dest, req_slab, deadline) = match &self.backend {
             BifFiberBackend::Host { fiber, host } => {
+                let deadline = host.call_deadline(timeout);
                 host.check_send_surface()?;
                 host.check_dest_owner(&dst)
                     .map_err(|err| BifCallError::from(CallError::Destination(err)))?;
@@ -4304,7 +4309,7 @@ impl<'inv> BifFiberCtx<'inv> {
                 let slab = fiber
                     .encode_slab(&req)
                     .map_err(|err| BifCallError::from(CallError::Encode(err)))?;
-                (normalized.into_fiber_dest(), slab)
+                (normalized.into_fiber_dest(), slab, deadline)
             }
             #[cfg(all(
                 unix,
@@ -5118,7 +5123,7 @@ impl<'inv> BifThreadCtx<'inv> {
                 if target_raw == raw_ctx.self_pid() {
                     return Err(BifCallError::from(CallError::CallingSelf));
                 }
-                let deadline = CallDeadline::from_timeout(timeout);
+                let deadline = host.call_deadline(timeout);
                 let req_det = host
                     .encode_detached(&req)
                     .map_err(|err| BifCallError::from(CallError::Encode(err)))?;

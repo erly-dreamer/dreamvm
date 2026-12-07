@@ -714,3 +714,54 @@ fn code_op_receipts_belong_to_one_operation() {
         Some(result(CodeOpOutcome::Purged))
     );
 }
+
+#[test]
+fn a_receipt_answers_only_the_module_and_generation_asked_for() {
+    let result = |module, expected_gen| CodeOpResult {
+        module,
+        expected_gen,
+        published_cs_ver: 0,
+        outcome: CodeOpOutcome::Loaded,
+    };
+    let pending = |expected_gen| PendingCodeOp {
+        op_id: 1,
+        kind: CodeOpKind::FinishOnLoad,
+        module: 7,
+        expected_gen,
+    };
+    assert!(pending(Some(3)).is_answered_by(&result(7, Some(3))));
+    assert!(!pending(Some(3)).is_answered_by(&result(7, Some(4))));
+    assert!(!pending(Some(3)).is_answered_by(&result(7, None)));
+    assert!(!pending(Some(3)).is_answered_by(&result(8, Some(3))));
+    assert!(pending(None).is_answered_by(&result(7, Some(4))));
+    assert!(!pending(None).is_answered_by(&result(8, None)));
+}
+
+#[test]
+fn finish_on_load_leaves_another_pending_generation_alone() {
+    let mut server = CodeServer::new();
+    let name = 7;
+    let (first, _) = server.stage_on_load(module(name), RawWord::nil()).unwrap();
+    assert_eq!(
+        server.finish_on_load(name, first, false),
+        CodeOpOutcome::OnLoadFailed
+    );
+
+    let (second, _) = server.stage_on_load(module(name), RawWord::nil()).unwrap();
+    for keep in [true, false] {
+        assert_eq!(
+            server.finish_on_load(name, first, keep),
+            CodeOpOutcome::Refused
+        );
+        assert_eq!(server.pending_id_of(name), Some(second));
+    }
+    assert_eq!(
+        server.finish_on_load(name, second, true),
+        CodeOpOutcome::Loaded
+    );
+    assert_eq!(server.active_id_of(name), Some(second));
+    assert_eq!(
+        server.finish_on_load(name, second, true),
+        CodeOpOutcome::Refused
+    );
+}

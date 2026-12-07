@@ -1518,7 +1518,7 @@ run_fun_then_wait(F) ->
             .call_gen_server_timeout(
                 dummy_srv,
                 DetachedTerm::immediate(RawWord::small(1)),
-                CallDeadline::from_timeout(Duration::from_millis(20)),
+                CallDeadline::RelativeMs(20),
             )
             .await;
         match res {

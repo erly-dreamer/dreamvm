@@ -25,7 +25,7 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_bif::{
     BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration, CoreBifRegistry, PreparedReentrantBox,
-    ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr, SandboxPolicy,
+    ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr, SandboxPolicy, SandboxSurface,
 };
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{CodeServer, InlineBifKind, Opcode};
@@ -50,7 +50,9 @@ use dreamvm_host_runtime::{
     CoreShutdownOutcome, CoreVm, CoreVmConfig, Delivery, ProcessDest, ShutdownOutcome, Vm,
     VmConfig, atom,
 };
-use dreamvm_nif::core_codec::{BeamDecode, CoreDecodeError, OwnedTerm, TurnDecoder};
+use dreamvm_nif::core_codec::{
+    BeamDecode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnDecoder,
+};
 use dreamvm_nif::{BeamDecode as Decode, BeamEncode as Encode, Bytes, Request, Resource};
 use dreamvm_resources::NifResource;
 use dreamvm_resources::core_resource::CoreOnOwnerDown;
@@ -88,6 +90,7 @@ const BEAM_HELPER_ERL: &str = r#"-module(reent_conf_beam).
     gen_server_alias/0,
     gen_server_legacy/0,
     gen_server_crash/0,
+    stalled_call/1,
     run_surface_case/4,
     run_raii_case/2,
     run_empty_trace_case/1,
@@ -146,6 +149,15 @@ gen_server_alias() ->
         stop ->
             ok
     end.
+
+stalled_call(Mode) ->
+    Srv = spawn(fun gen_server_alias/0),
+    Res = case Mode of
+        async -> reent_conf_script:stalled_call_async(Srv);
+        fiber -> reent_conf_script:stalled_call_fiber(Srv)
+    end,
+    Srv ! stop,
+    Res.
 
 gen_server_legacy() ->
     receive
@@ -2048,6 +2060,44 @@ pub fn reent_conf_script_sleep60_fiber(cx: &mut BifFiberCtx<'_>) -> Result<i64, 
     Ok(202)
 }
 
+const STALLED_CALL_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// A [`ReentCalc`] whose encoding stalls the host for longer than the call's timeout.
+struct StalledCalc(i64);
+
+impl Encode for StalledCalc {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        std::thread::sleep(STALLED_CALL_TIMEOUT * 4);
+        ReentCalc { n: self.0 }.encode_beam(sink)
+    }
+}
+
+impl Request for StalledCalc {
+    type Reply = i64;
+}
+
+#[bif(module = "reent_conf_script", name = "stalled_call_async", typed)]
+pub async fn reent_conf_script_stalled_call_async(
+    cx: &mut BifAsyncCtx<'_>,
+    srv: Pid,
+) -> Result<i64, BifCallError> {
+    cx.call(ProcessDest::from(srv), StalledCalc(1), STALLED_CALL_TIMEOUT)
+        .await
+}
+
+#[bif(
+    module = "reent_conf_script",
+    name = "stalled_call_fiber",
+    typed,
+    schedule = "fiber"
+)]
+pub fn reent_conf_script_stalled_call_fiber(
+    cx: &mut BifFiberCtx<'_>,
+    srv: Pid,
+) -> Result<i64, BifCallError> {
+    cx.call(ProcessDest::from(srv), StalledCalc(2), STALLED_CALL_TIMEOUT)
+}
+
 #[bif(module = "reent_conf_script", name = "pending_external_async", typed)]
 pub async fn reent_conf_script_pending_async(
     _cx: &mut BifAsyncCtx<'_>,
@@ -3882,7 +3932,7 @@ async fn test_08_gen_call_parity_deadline_ties_and_spurious_wakes() {
             let mut req = Box::pin(handle.call_gen_server_timeout(
                 silent_srv,
                 DetachedTerm::immediate(RawWord::small(1)),
-                CallDeadline::from_timeout(Duration::from_millis(40)),
+                CallDeadline::RelativeMs(40),
             ));
             // Poll once to arm the `CallWait` + `TIMER_KIND_CALL_DEADLINE` at t=40ms.
             core::future::poll_fn(|cx| {
@@ -3966,7 +4016,7 @@ async fn test_08_gen_call_parity_deadline_ties_and_spurious_wakes() {
                 .call_gen_server_timeout(
                     silent_srv,
                     DetachedTerm::immediate(RawWord::small(2)),
-                    CallDeadline::from_timeout(Duration::from_millis(20)),
+                    CallDeadline::RelativeMs(20),
                 )
                 .await
             {
@@ -4620,6 +4670,21 @@ fn test_11_script_sandbox_virtual_clock_and_external_wait() {
             if class == "error" && reason.as_atom() == Some(atom("notsup"))),
         "ScriptSandbox must reject Thread BIFs with error:notsup, got {thr:?}"
     );
+}
+
+#[test]
+fn test_11b_a_host_stall_cannot_time_out_a_virtual_clock_call() {
+    let mut sandbox = ScriptSandbox::builder()
+        .with_surface(SandboxSurface::SupervisedActors)
+        .with_allow_reentrant_bifs(true)
+        .with_beam_module(&compiled_fixtures().beam_helper)
+        .build()
+        .expect("build ScriptSandbox");
+    for (mode, reply) in [("async", 101), ("fiber", 102)] {
+        let got: Result<i64, _> =
+            sandbox.eval_call("reent_conf_beam", "stalled_call", (atom(mode),), 100_000);
+        assert_eq!(got, Ok(reply), "{mode}");
+    }
 }
 
 // ============================================================================
