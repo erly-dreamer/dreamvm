@@ -3470,7 +3470,7 @@ fn impl_erlang_decode_packet_3<'call>(
     use crate::decode_packet::{Options, PacketType, parse_packet};
     use dreamvm_core_bif::BifErr;
     use dreamvm_core_heap::bigint::to_i64_in_heap;
-    use dreamvm_core_heap::binary::read_binary;
+    use dreamvm_core_heap::binary::read_binary_any_offset;
 
     let [type_v, bin_v, opts_v] = args else {
         return BifRet::err(BifErr::BadArity);
@@ -3540,7 +3540,9 @@ fn impl_erlang_decode_packet_3<'call>(
                 return BifRet::err(BifErr::BadArg);
             }
         }
-        let bview = read_binary(&read, read.brand(bin_raw));
+        // A shifted binary is parsed from a realigned copy; the packet's sub-binaries
+        // still refer to `bin_raw`.
+        let bview = read_binary_any_offset(&read, read.brand(bin_raw));
         bview.map(|bv| parse_packet(ptype, bv.as_slice(), &opts))
     };
     let Some(pval) = parsed_opt else {

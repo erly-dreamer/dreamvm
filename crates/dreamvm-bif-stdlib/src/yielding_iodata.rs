@@ -4,14 +4,13 @@
 //! Inputs up to `16_384` list cells / `64 KiB` run inline; larger inputs yield
 //! across turns and report their real public BIF MFA.
 
-use dreamvm_core_heap::binary::{BinView, alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{
+    BinView, alloc_binary_raw, read_binary_range_any_offset, read_whole_byte_len,
+};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
-use dreamvm_core_word::{
-    AtomTable, HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, TAG_BOXED,
-    TAG_CONS,
-};
+use dreamvm_core_word::{AtomTable, RawWord, TAG_CONS};
 
 use dreamvm_core_bif::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet};
@@ -52,57 +51,27 @@ fn read<'a, 'call>(heap: &'a HeapMut<'call>) -> TurnRead<'a, 'call> {
     )
 }
 
-/// Whether `w` is a bitstring, by its header.
-fn is_bitstring(heap: &HeapMut<'_>, w: RawWord) -> bool {
-    heap.object_tail(w, TAG_BOXED)
-        .and_then(|t| t.first())
-        .is_some_and(|h| {
-            matches!(
-                h.0 & HDR_SUBTAG_MASK,
-                HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN
-            )
-        })
-}
-
-/// The bytes of the bitstring `w` when it is a whole number of bytes, at any
-/// bit offset; `Err` otherwise.
-fn bitstring_bytes<'r>(
-    r: &'r TurnRead<'r, '_>,
-    heap: &HeapMut<'_>,
-    w: RawWord,
-) -> Result<BinView<'r>, ()> {
-    if let Some(view) = read_binary(r, r.brand(w)) {
-        return Ok(view);
-    }
-    crate::oracle_bifs::read_whole_binary_bytes(heap, w)
-        .map(BinView::Owned)
-        .ok_or(())
-}
-
 /// Whether `w` is a bitstring of whole bytes, at any bit offset, which
 /// `iolist_to_binary/1` returns as it is.
 #[must_use]
 pub fn is_whole_byte_bitstring(heap: &HeapMut<'_>, w: RawWord) -> bool {
-    is_bitstring(heap, w) && bitstring_bytes(&read(heap), heap, w).is_ok()
+    let r = read(heap);
+    read_whole_byte_len(&r, r.brand(w)).is_some()
 }
 
 /// A resumable walk over an iolist rooted at `roots[base]`; enclosing list
 /// tails live in `roots[base + 1..]`.
 pub struct IoWalk {
     base: usize,
-    partial: Option<usize>,
-    copying: bool,
+    /// Bytes already taken from the binary the walk paused inside.
+    partial: usize,
 }
 
 impl IoWalk {
     /// A walk of the term at `roots[base]`, which must be the last root.
     #[must_use]
-    pub fn new(base: usize, copying: bool) -> Self {
-        Self {
-            base,
-            partial: None,
-            copying,
-        }
+    pub fn new(base: usize) -> Self {
+        Self { base, partial: 0 }
     }
 
     /// Walks up to `max` bytes of iodata, feeding contiguous runs into `sink`.
@@ -147,7 +116,7 @@ impl IoWalk {
                         sink(&run[..run_len]);
                         run_len = 0;
                     }
-                    match self.take_bytes(&r, heap, head, &mut left, &mut sink) {
+                    match self.take_bytes(&r, head, &mut left, &mut sink) {
                         Ok(true) => {}
                         Ok(false) => {
                             roots.push(tail);
@@ -164,7 +133,7 @@ impl IoWalk {
                 run_len = 0;
             }
             if !obj.is_nil() {
-                match self.take_bytes(&r, heap, obj, &mut left, &mut sink) {
+                match self.take_bytes(&r, obj, &mut left, &mut sink) {
                     Ok(true) => {}
                     Ok(false) => break 'walk Walked::Paused,
                     Err(()) => break 'walk Walked::NotIodata,
@@ -182,32 +151,38 @@ impl IoWalk {
         (outcome, max - left)
     }
 
+    /// The next at most `max` bytes of the binary `w`, realigning only those,
+    /// and whether they reach its end; `Err` when `w` is not a whole-byte binary.
+    fn next_slice<'r, 'turn>(
+        &mut self,
+        r: &'r TurnRead<'r, 'turn>,
+        w: RawWord,
+        max: usize,
+    ) -> Result<(BinView<'r>, bool), ()> {
+        let word = r.brand(w);
+        let len = read_whole_byte_len(r, word).ok_or(())?;
+        let from = self.partial.min(len);
+        let step = (len - from).min(max);
+        let view = read_binary_range_any_offset(r, word, from, step).ok_or(())?;
+        let ended = from + step == len;
+        self.partial = if ended { 0 } else { from + step };
+        Ok((view, ended))
+    }
+
     /// Takes the rest of the binary `w`, or as much as `left` allows;
     /// `Ok(false)` when it stopped inside it.
     fn take_bytes(
         &mut self,
         r: &TurnRead<'_, '_>,
-        heap: &HeapMut<'_>,
         w: RawWord,
         left: &mut usize,
         sink: &mut impl FnMut(&[u8]),
     ) -> Result<bool, ()> {
-        if !is_bitstring(heap, w) {
-            return Err(());
-        }
-        let view = bitstring_bytes(r, heap, w)?;
+        let (view, ended) = self.next_slice(r, w, *left)?;
         let bytes = view.as_slice();
-        let from = self.partial.take().unwrap_or(0).min(bytes.len());
-        let rest = &bytes[from..];
-        if rest.len() > *left {
-            sink(&rest[..*left]);
-            self.partial = Some(from + *left);
-            *left = 0;
-            return Ok(false);
-        }
-        sink(rest);
-        *left -= rest.len();
-        Ok(true)
+        sink(bytes);
+        *left -= bytes.len();
+        Ok(ended)
     }
 
     /// Walks up to `units` work units, handing bytes to `sink`.
@@ -241,7 +216,7 @@ impl IoWalk {
                     obj = head;
                     continue;
                 } else if !head.is_nil() {
-                    match self.bitstring(&r, heap, head, &mut left, &mut sink) {
+                    match self.bitstring(&r, head, &mut left, &mut sink) {
                         Ok(true) => {}
                         Ok(false) => {
                             roots.push(tail);
@@ -258,7 +233,7 @@ impl IoWalk {
                 break 'walk Walked::Paused;
             }
             if !obj.is_nil() {
-                match self.bitstring(&r, heap, obj, &mut left, &mut sink) {
+                match self.bitstring(&r, obj, &mut left, &mut sink) {
                     Ok(true) => {}
                     Ok(false) => break 'walk Walked::Paused,
                     Err(()) => break 'walk Walked::NotIodata,
@@ -277,34 +252,22 @@ impl IoWalk {
     fn bitstring(
         &mut self,
         r: &TurnRead<'_, '_>,
-        heap: &HeapMut<'_>,
         w: RawWord,
         left: &mut i64,
         sink: &mut impl FnMut(Item<'_>),
     ) -> Result<bool, ()> {
-        if !is_bitstring(heap, w) {
-            return Err(());
-        }
-        let view = bitstring_bytes(r, heap, w)?;
-        let bytes = view.as_slice();
-        if !self.copying {
-            sink(Item::Bytes(bytes));
-            return Ok(true);
-        }
-        let from = self.partial.take().unwrap_or(0);
-        let rest = &bytes[from.min(bytes.len())..];
         let limit = ((*left).max(0) as usize)
             .saturating_add(1)
             .saturating_mul(COPY_BYTES_PER_UNIT);
-        if rest.len() > limit {
-            sink(Item::Bytes(&rest[..limit]));
-            self.partial = Some(from + limit);
+        let (view, ended) = self.next_slice(r, w, limit)?;
+        let bytes = view.as_slice();
+        sink(Item::Bytes(bytes));
+        if ended {
+            *left -= (bytes.len() >> COPY_BYTES_PER_UNIT_SHIFT) as i64;
+        } else {
             *left = 0;
-            return Ok(false);
         }
-        sink(Item::Bytes(rest));
-        *left -= (rest.len() >> COPY_BYTES_PER_UNIT_SHIFT) as i64;
-        Ok(true)
+        Ok(ended)
     }
 }
 
@@ -428,12 +391,9 @@ pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'
         .object_tail(list, TAG_CONS)
         .and_then(|c| c.get(..2))
         && tail.is_nil()
-        && is_bitstring(&ctx.heap, head)
+        && is_whole_byte_bitstring(&ctx.heap, head)
     {
-        let r = read(&ctx.heap);
-        if bitstring_bytes(&r, &ctx.heap, head).is_ok() {
-            return BifRet::ok(dreamvm_core_bif::BifVal::from_raw_unchecked_call(head));
-        }
+        return BifRet::ok(dreamvm_core_bif::BifVal::from_raw_unchecked_call(head));
     }
     let quota_cap = if dreamvm_core_heap::quota::has_active_isolate_quota() {
         dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
@@ -449,7 +409,7 @@ pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'
     let mut roots = ProcWordVec::with_capacity_in(4, OriginAlloc::new());
     roots.push(list);
     let mut buffer = Vec::new();
-    let mut walk = IoWalk::new(WALK, true);
+    let mut walk = IoWalk::new(WALK);
     let inline_units = INLINE_IOLIST_UNITS.min((INLINE_IOLIST_BYTES / COPY_BYTES_PER_UNIT) as u64);
     let (copied, copy_units) = walk.walk(&ctx.heap, &mut roots, inline_units, |item| {
         if quota_overflow_len.is_some() {
@@ -559,7 +519,7 @@ pub fn checksum_bif<'call, C: Checksum>(
 ) -> BifRet<'call> {
     let mut roots = ProcWordVec::with_capacity_in(4, OriginAlloc::new());
     roots.push(data);
-    let mut walk = IoWalk::new(0, true);
+    let mut walk = IoWalk::new(0);
     let (walked, bytes) = walk.walk_bytes(&ctx.heap, &mut roots, INLINE_CHECKSUM_BYTES, |run| {
         sum.update(run)
     });

@@ -11,7 +11,8 @@ use dreamvm_core_heap::bigint::{
 };
 use dreamvm_core_heap::binary::{
     BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw,
-    bitstring_referenced_byte_size_raw, extract_otp_bitstring_raw, read_binary, read_binary_range,
+    bitstring_referenced_byte_size_raw, extract_otp_bitstring_raw, read_binary_any_offset_in_heap,
+    read_binary_range, read_binary_range_any_offset, read_whole_byte_len_in_heap,
     sub_bitstring_slice_raw, unwrap_bit_window_in_heap,
 };
 use dreamvm_core_heap::cold_resources::{
@@ -616,36 +617,16 @@ fn cbif_unicode_bin_is_7bit_1<'call>(
     }))
 }
 
-/// Reads whole-byte binary bytes (`bit_len % 8 == 0`) from any `HeapBin`, `RefcBin`, `SubBin`
-/// (including bit-unaligned `SubBin` with `bit_len_rem == 0`), or `HDR_MATCH_CTX`!
-pub(crate) fn read_whole_binary_bytes(heap: &HeapMut<'_>, raw: RawWord) -> Option<Vec<u8>> {
-    {
-        let read = turn_read(heap);
-        if let Some(bv) = read_binary(&read, read.brand(raw)) {
-            return Some(bv.as_slice().to_vec());
-        }
-    }
-    let (orig_bin, base_bit_off, avail_bits) = unwrap_bit_window_in_heap(heap, raw)?;
-    if (avail_bits & 7) != 0 {
-        return None;
-    }
-    let out_bytes = avail_bits >> 3;
+/// Copies a whole-byte binary at any bit offset.
+fn copy_binary_bytes(heap: &HeapMut<'_>, raw: RawWord) -> Option<Vec<u8>> {
+    read_binary_any_offset_in_heap(heap, raw).map(BinView::into_vec)
+}
+
+/// Byte `pos` of a whole-byte binary at any bit offset.
+fn binary_byte_at(heap: &HeapMut<'_>, raw: RawWord, pos: usize) -> Option<u8> {
     let read = turn_read(heap);
-    let root_bv = read_binary(&read, read.brand(orig_bin))?;
-    let src = root_bv.as_slice();
-    let mut out = vec![0u8; out_bytes];
-    if (base_bit_off & 7) == 0 {
-        let off = base_bit_off >> 3;
-        out.copy_from_slice(src.get(off..off + out_bytes)?);
-    } else {
-        for k in 0..avail_bits {
-            let sbit = base_bit_off + k;
-            let sb = *src.get(sbit >> 3)?;
-            let bit = (sb >> (7 - (sbit & 7))) & 1;
-            out[k >> 3] |= bit << (7 - (k & 7));
-        }
-    }
-    Some(out)
+    let view = read_binary_range_any_offset(&read, read.brand(raw), pos, 1)?;
+    view.as_slice().first().copied()
 }
 
 fn alloc_float_in_heap(heap: &mut HeapMut<'_>, val: f64) -> RawWord {
@@ -907,7 +888,7 @@ fn binary_to_atom_impl<'call>(
     enc: AtomEnc,
     existing_only: bool,
 ) -> BifRet<'call> {
-    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, bin_w) else {
+    let Some(bytes) = copy_binary_bytes(&env.ctx.heap, bin_w) else {
         return BifRet::err(BifErr::BadArg);
     };
     let s: String = match enc {
@@ -1338,7 +1319,7 @@ fn cbif_erlang_binary_to_float_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
+    let Some(bytes) = copy_binary_bytes(&env.ctx.heap, args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(f) = parse_otp_float_bytes(&bytes) else {
@@ -1393,7 +1374,7 @@ fn cbif_erts_internal_binary_to_integer_2<'call>(
     let Some(base) = args[1].as_small().filter(|b| (2..=36).contains(b)) else {
         return atom(env, "badarg");
     };
-    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
+    let Some(bytes) = copy_binary_bytes(&env.ctx.heap, args[0].raw()) else {
         return atom(env, "badarg");
     };
     let (neg, digits) = match bytes.split_first() {
@@ -1693,10 +1674,7 @@ fn cbif_binary_first_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some(&b) = bytes.first() else {
+    let Some(b) = binary_byte_at(&env.ctx.heap, args[0].raw(), 0) else {
         return BifRet::err(BifErr::BadArg);
     };
     BifRet::ok(BifVal::small(b as i64))
@@ -1706,10 +1684,10 @@ fn cbif_binary_last_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some(&b) = bytes.last() else {
+    let heap = &env.ctx.heap;
+    let Some(b) = read_whole_byte_len_in_heap(heap, args[0].raw())
+        .and_then(|len| binary_byte_at(heap, args[0].raw(), len.checked_sub(1)?))
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     BifRet::ok(BifVal::small(b as i64))
@@ -1741,7 +1719,7 @@ fn longest_common_impl<'call>(
     };
     let mut bins = Vec::with_capacity(items.len());
     for item in items {
-        let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, item) else {
+        let Some(bytes) = copy_binary_bytes(&env.ctx.heap, item) else {
             return BifRet::err(BifErr::BadArg);
         };
         bins.push(bytes);
@@ -1781,10 +1759,7 @@ fn cbif_binary_at_2<'call>(
     if pos < 0 {
         return BifRet::err(BifErr::BadArg);
     }
-    let Some(bytes) = read_whole_binary_bytes(&env.ctx.heap, args[0].raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some(&b) = bytes.get(pos as usize) else {
+    let Some(b) = binary_byte_at(&env.ctx.heap, args[0].raw(), pos as usize) else {
         return BifRet::err(BifErr::BadArg);
     };
     BifRet::ok(BifVal::small(b as i64))
@@ -1804,7 +1779,7 @@ fn decode_unsigned_impl<'call>(
     bin_w: RawWord,
     little: bool,
 ) -> BifRet<'call> {
-    let Some(mut bytes) = read_whole_binary_bytes(&env.ctx.heap, bin_w) else {
+    let Some(mut bytes) = copy_binary_bytes(&env.ctx.heap, bin_w) else {
         return BifRet::err(BifErr::BadArg);
     };
     if bytes.is_empty() {
@@ -1966,7 +1941,7 @@ fn extract_patterns(
 /// A pattern `compile_pattern/1` accepts: one non-empty binary, or a non-empty proper
 /// list of them.
 fn extract_raw_patterns(heap: &HeapMut<'_>, pat_w: RawWord) -> Option<Vec<Vec<u8>>> {
-    if let Some(b) = read_whole_binary_bytes(heap, pat_w) {
+    if let Some(b) = copy_binary_bytes(heap, pat_w) {
         if b.is_empty() {
             return None;
         }
@@ -1978,7 +1953,7 @@ fn extract_raw_patterns(heap: &HeapMut<'_>, pat_w: RawWord) -> Option<Vec<Vec<u8
     }
     let mut out = Vec::with_capacity(items.len());
     for w in items {
-        let b = read_whole_binary_bytes(heap, w)?;
+        let b = copy_binary_bytes(heap, w)?;
         if b.is_empty() {
             return None;
         }
@@ -2319,13 +2294,13 @@ fn binary_matches_impl<'call>(
     pat_w: RawWord,
     opts_opt: Option<RawWord>,
 ) -> BifRet<'call> {
-    let Some(subj) = read_whole_binary_bytes(&env.ctx.heap, subj_w) else {
+    let Some(subj_len) = read_whole_byte_len_in_heap(&env.ctx.heap, subj_w) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some((start, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), opts_opt)
+    let Some((start, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj_len, opts_opt)
     else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -2359,7 +2334,7 @@ fn binary_split_impl<'call>(
     pat_w: RawWord,
     opts_opt: Option<RawWord>,
 ) -> BifRet<'call> {
-    let Some(subj) = read_whole_binary_bytes(&env.ctx.heap, subj_w) else {
+    let Some(subj_len) = read_whole_byte_len_in_heap(&env.ctx.heap, subj_w) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
@@ -2368,7 +2343,7 @@ fn binary_split_impl<'call>(
     let mut global = false;
     let mut trim = false;
     let mut trim_all = false;
-    let mut scope = (0usize, subj.len());
+    let mut scope = (0usize, subj_len);
     if let Some(opts_w) = opts_opt {
         let Some(opts) = read_proper_list_words(&env.ctx.heap, opts_w) else {
             return BifRet::err(BifErr::BadArg);
@@ -2386,8 +2361,7 @@ fn binary_split_impl<'call>(
                 }
             } else {
                 let single = env.ctx.heap.alloc_cons(opt, RawWord::nil());
-                let Some(b) =
-                    parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), Some(single))
+                let Some(b) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj_len, Some(single))
                 else {
                     return BifRet::err(BifErr::BadArg);
                 };

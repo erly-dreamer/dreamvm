@@ -35,8 +35,8 @@ use dreamvm_core_bif::{
 };
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
 use dreamvm_core_heap::binary::{
-    ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw, read_binary,
-    read_binary_bytes_any_offset,
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw,
+    read_binary_any_offset, read_binary_any_offset_capped,
 };
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
@@ -1561,28 +1561,13 @@ fn alloc_binary_term<'call>(ctx: &mut BifCtx<'call>, bytes: &[u8]) -> BifRet<'ca
     BifRet::ok(ctx.brand_raw(bin))
 }
 
-#[inline(always)]
-fn bin_view_slice<'a>(view: &'a dreamvm_core_heap::binary::BinView<'a>) -> &'a [u8] {
-    match view {
-        dreamvm_core_heap::binary::BinView::Borrowed(s) => s,
-        dreamvm_core_heap::binary::BinView::Inline { buf, len } => {
-            buf.get(..usize::from(*len)).unwrap_or(buf)
-        }
-        dreamvm_core_heap::binary::BinView::Owned(v) => v.as_slice(),
-    }
-}
-
 /// Copies a whole-byte binary, including one that starts at a bit offset
 /// inside its backing binary, as OTP's `erts_get_aligned_binary_bytes` does.
 fn read_bin_bytes(heap: &HeapMut<'_>, w: RawWord) -> Option<Vec<u8>> {
     let read = heap.as_turn_read();
-    let word = read.brand(w);
-    if let Some(view) = read_binary(&read, word) {
-        let bytes = bin_view_slice(&view);
-        return (bytes.len() <= MAX_FILE_IO_BYTES).then(|| bytes.to_vec());
-    }
-    let bytes = read_binary_bytes_any_offset(&read, word)?;
-    (bytes.len() <= MAX_FILE_IO_BYTES).then_some(bytes)
+    read_binary_any_offset_capped(&read, read.brand(w), MAX_FILE_IO_BYTES)
+        .ok()?
+        .map(BinView::into_vec)
 }
 
 trait HeapAsTurnRead {
@@ -1602,12 +1587,10 @@ fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<
     if root.0 == NIL_RAW {
         return Ok(Vec::new());
     }
-    if let Some(view) = read_binary(&read, read.brand(root)) {
-        let slice = bin_view_slice(&view);
-        if slice.len() > max_bytes {
-            return Err(BifErr::SystemLimit);
-        }
-        return Ok(slice.to_vec());
+    if let Some(view) = read_binary_any_offset_capped(&read, read.brand(root), max_bytes)
+        .map_err(BifErr::from_heap_err)?
+    {
+        return Ok(view.into_vec());
     }
     if ctx.as_cons(ctx.brand_raw(root)).is_none() {
         return Err(BifErr::BadArg);
@@ -1646,12 +1629,11 @@ fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<
             stack.push((hd.raw(), depth + 1, false));
             continue;
         }
-        if let Some(view) = read_binary(&read, read.brand(w)) {
-            let slice = bin_view_slice(&view);
-            if out.len().saturating_add(slice.len()) > max_bytes {
-                return Err(BifErr::SystemLimit);
-            }
-            out.extend_from_slice(slice);
+        let room = max_bytes.saturating_sub(out.len());
+        if let Some(view) = read_binary_any_offset_capped(&read, read.brand(w), room)
+            .map_err(BifErr::from_heap_err)?
+        {
+            out.extend_from_slice(view.as_slice());
             continue;
         }
         return Err(BifErr::BadArg);
@@ -1676,12 +1658,11 @@ fn decode_codepoint_list(
 ) -> Result<(Vec<u32>, Option<Vec<u8>>), BifErr> {
     {
         let read = ctx.heap.as_turn_read();
-        if let Some(view) = read_binary(&read, read.brand(root)) {
-            let s = bin_view_slice(&view);
-            if s.len() > MAX_FILE_PATH_BYTES {
-                return Err(BifErr::SystemLimit);
-            }
-            return Ok((Vec::new(), Some(s.to_vec())));
+        if let Some(view) =
+            read_binary_any_offset_capped(&read, read.brand(root), MAX_FILE_PATH_BYTES)
+                .map_err(BifErr::from_heap_err)?
+        {
+            return Ok((Vec::new(), Some(view.into_vec())));
         }
     }
     if root.0 == NIL_RAW {
@@ -5767,16 +5748,15 @@ pub fn cbif_prim_file_is_translatable_1<'ctx, 'call, 'vm>(
         crate::fs::NativeNameEncoding::Latin1 => true,
     };
     let read = env.ctx.heap.as_turn_read();
-    let word = read.brand(arg.raw());
     // Aligned binaries are read in place; a bit-shifted one is copied.
-    let ok = match read_binary(&read, word) {
-        Some(view) => classify(bin_view_slice(&view)),
-        None => match read_binary_bytes_any_offset(&read, word) {
-            Some(bytes) => classify(&bytes),
-            None => return BifRet::err(BifErr::BadArg),
-        },
+    let Some(view) = read_binary_any_offset(&read, read.brand(arg.raw())) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let atom = if ok { ATOM_TRUE } else { ATOM_FALSE };
+    let atom = if classify(view.as_slice()) {
+        ATOM_TRUE
+    } else {
+        ATOM_FALSE
+    };
     BifRet::ok(env.ctx.brand_raw(RawWord::atom(atom)))
 }
 

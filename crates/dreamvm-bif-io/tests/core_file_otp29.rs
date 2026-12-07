@@ -1473,3 +1473,94 @@ fn set_permissions_and_set_owner_reject_out_of_width_with_badarg_before_path() {
             .expect("bif ctx");
     });
 }
+
+/// `bytes` as a whole-byte window `shift` bits (`1..8`) into a parent binary.
+fn shifted_binary(ctx: &mut BifCtx<'_>, bytes: &[u8], shift: u8) -> RawWord {
+    let mut parent = vec![0u8; bytes.len() + 1];
+    for (i, &b) in bytes.iter().enumerate() {
+        parent[i] |= b >> shift;
+        parent[i + 1] = b << (8 - shift);
+    }
+    let parent = alloc_binary_raw(&mut ctx.heap, &parent);
+    alloc_sub_bin_raw(&mut ctx.heap, 0, shift, parent, 0, bytes.len()).unwrap()
+}
+
+#[test]
+fn file_paths_and_writes_accept_shifted_whole_byte_binaries_like_otp() {
+    let otp = OtpInstallation::discover().expect("discover OTP installation");
+    otp.require_pinned_version().expect("pinned OTP");
+    let dir = tempfile::tempdir().unwrap();
+    let otp_path = dir.path().join("otp.bin");
+    let dream_path = dir.path().join("dream.bin");
+    let oracle = run_erl_eval(
+        &otp,
+        &format!(
+            concat!(
+                "Shift = fun(B, N) -> S = byte_size(B), P = 8 - N, ",
+                "<<_:N, W:S/binary, _/bits>> = <<0:N, B/binary, 0:P>>, W end, ",
+                "{{ok, Fd}} = file:open(Shift(<<\"{}\">>, 3), [read, write, raw, binary]), ",
+                "ok = file:write(Fd, Shift(<<\"hello \">>, 5)), ",
+                "ok = file:write(Fd, [Shift(binary:copy(<<\"w\">>, 100), 7), $! | Shift(<<\"tail\">>, 1)]), ",
+                "ok = file:pwrite(Fd, 0, Shift(<<\"J\">>, 1)), ",
+                "io:format(\"~w\", [file:write(Fd, <<1:3>>)]), halt()."
+            ),
+            otp_path.display()
+        ),
+    );
+    assert_eq!(oracle, "{error,badarg}");
+
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(4096, 512);
+    with_core_file_registry(Arc::new(CoreFileRegistry::new()), || {
+        let mut call = |name, arity, build: &dyn Fn(&mut BifCtx<'_>) -> Vec<RawWord>| {
+            call_file(&mut owner, &atoms, &ets, "prim_file", name, arity, build)
+        };
+        // `prim_file:open/2` encodes the name before it opens the file.
+        let name = call("internal_name2native", 1, &|ctx| {
+            vec![shifted_binary(ctx, dream_path.as_os_str().as_bytes(), 3)]
+        });
+        let opened = call("open_nif", 2, &|ctx| {
+            let modes = alloc_atom_list(ctx, &atoms, &["read", "write", "binary"]);
+            vec![name, modes]
+        });
+        call("write_nif", 2, &|ctx| {
+            let fd = ctx.heap.young[opened.ptr_index() + 2];
+            vec![fd, shifted_binary(ctx, b"hello ", 5)]
+        });
+        call("write_nif", 2, &|ctx| {
+            let fd = ctx.heap.young[opened.ptr_index() + 2];
+            let (long, tail) = (
+                shifted_binary(ctx, &[b'w'; 100], 7),
+                shifted_binary(ctx, b"tail", 1),
+            );
+            let rest = ctx.heap.alloc_cons(RawWord::small(i64::from(b'!')), tail);
+            vec![fd, ctx.heap.alloc_cons(long, rest)]
+        });
+        call("pwrite_nif", 3, &|ctx| {
+            let fd = ctx.heap.young[opened.ptr_index() + 2];
+            vec![fd, RawWord::small(0), shifted_binary(ctx, b"J", 1)]
+        });
+        let fd = owner.young[opened.ptr_index() + 2];
+        let bits = call_file_ret(
+            &mut owner,
+            &atoms,
+            &ets,
+            RawWord::NIL,
+            ("prim_file", "write_nif", 2),
+            |ctx| {
+                let parent = alloc_binary_raw(&mut ctx.heap, &[0b0010_0000]);
+                vec![
+                    fd,
+                    alloc_sub_bin_raw(&mut ctx.heap, 3, 0, parent, 0, 0).unwrap(),
+                ]
+            },
+        );
+        assert!(matches!(bits.into_result(), Err(BifErr::BadArg)));
+    });
+
+    let written = std::fs::read(&dream_path).unwrap();
+    assert_eq!(written, std::fs::read(&otp_path).unwrap());
+    let expected = [&b"Jello "[..], &[b'w'; 100], b"!tail"].concat();
+    assert_eq!(written, expected);
+}

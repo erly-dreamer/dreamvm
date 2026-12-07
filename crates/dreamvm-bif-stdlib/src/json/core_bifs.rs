@@ -9,7 +9,9 @@ use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_sign_and_limbs, read_bigint_limbs};
-use dreamvm_core_heap::binary::{BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary_any_offset,
+};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw,
 };
@@ -340,7 +342,7 @@ fn flatten_iodata_jiffy(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Result<I
         return Ok(shared);
     }
     let read = env.turn_read();
-    if let Some(bv) = read_binary(&read, read.brand(root)) {
+    if let Some(bv) = read_binary_any_offset(&read, read.brand(root)) {
         return Ok(match bv {
             BinView::Inline { buf, len } => InputBytes::Inline { buf, len },
             BinView::Borrowed(s) => {
@@ -393,7 +395,7 @@ fn flatten_iodata_jiffy(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Result<I
                 let byte = u8::try_from(b).map_err(|_| true)?;
                 push_slice(&[byte]);
                 break;
-            } else if let Some(bv) = read_binary(&read, h) {
+            } else if let Some(bv) = read_binary_any_offset(&read, h) {
                 push_slice(bv.as_slice());
                 break;
             } else if hw.is_nil() {
@@ -405,7 +407,7 @@ fn flatten_iodata_jiffy(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Result<I
             }
         }
         if cur.tag() != TAG_CONS && !cur.is_nil() {
-            if let Some(bv) = read_binary(&read, read.brand(cur)) {
+            if let Some(bv) = read_binary_any_offset(&read, read.brand(cur)) {
                 push_slice(bv.as_slice());
             } else {
                 return Err(true);
@@ -542,7 +544,7 @@ fn encode_key_bytes(
         let s = env.atoms.resolve(aid).ok_or(BadJson::MemberKey(kw))?;
         return write_json_str(out, opts, s.as_bytes()).map_err(|()| BadJson::String(kw));
     }
-    if let Some(bv) = read_binary(read, read.brand(kw)) {
+    if let Some(bv) = read_binary_any_offset(read, read.brand(kw)) {
         return write_json_str(out, opts, bv.as_slice()).map_err(|()| BadJson::String(kw));
     }
     if kw.tag() == TAG_BOXED {
@@ -734,7 +736,7 @@ fn run_encode_ejson(
                         indent,
                         parent: word,
                     });
-                } else if let Some(bv) = read_binary(&read, read.brand(word)) {
+                } else if let Some(bv) = read_binary_any_offset(&read, read.brand(word)) {
                     write_json_str(&mut out, opts, bv.as_slice())
                         .map_err(|()| BadJson::String(word))?;
                 } else if word.tag() == TAG_BOXED {

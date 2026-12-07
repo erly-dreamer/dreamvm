@@ -7,7 +7,7 @@ use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::binary::{
-    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary, read_binary_bytes_any_offset,
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary_any_offset,
 };
 use dreamvm_core_heap::region::TurnRead;
 use dreamvm_core_heap::{BinBacking, TrackedBinBox};
@@ -115,7 +115,7 @@ fn extract_iolist_input(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Option<I
     }
     let read = env.turn_read();
     let root_bw = read.brand(root);
-    if let Some(bv) = read_binary(&read, root_bw) {
+    if let Some(bv) = read_binary_any_offset(&read, root_bw) {
         return Some(match bv {
             BinView::Inline { buf, len } => InputBytes::Inline { buf, len },
             BinView::Borrowed(s) => {
@@ -132,9 +132,6 @@ fn extract_iolist_input(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Option<I
             }
             BinView::Owned(v) => InputBytes::Owned(v),
         });
-    }
-    if let Some(bytes) = read_binary_bytes_any_offset(&read, root_bw) {
-        return Some(InputBytes::Owned(bytes));
     }
     if root.is_nil() {
         return Some(InputBytes::Empty);
@@ -171,11 +168,8 @@ fn extract_iolist_input(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Option<I
                 let byte = u8::try_from(b).ok()?;
                 push_slice(&[byte]);
                 break;
-            } else if let Some(bv) = read_binary(&read, h) {
+            } else if let Some(bv) = read_binary_any_offset(&read, h) {
                 push_slice(bv.as_slice());
-                break;
-            } else if let Some(bytes) = read_binary_bytes_any_offset(&read, h) {
-                push_slice(&bytes);
                 break;
             } else if hw.is_nil() {
                 break;
@@ -187,12 +181,7 @@ fn extract_iolist_input(env: &CoreBifEnv<'_, '_, '_>, root: RawWord) -> Option<I
         }
         if cur.tag() != TAG_CONS && !cur.is_nil() {
             let cur_bw = read.brand(cur);
-            if let Some(bv) = read_binary(&read, cur_bw) {
-                push_slice(bv.as_slice());
-            } else {
-                let bytes = read_binary_bytes_any_offset(&read, cur_bw)?;
-                push_slice(&bytes);
-            }
+            push_slice(read_binary_any_offset(&read, cur_bw)?.as_slice());
         }
     }
     Some(match spilled {
@@ -324,9 +313,7 @@ fn plan_ber_encode<'a>(
                         stack.push(PlanStack::Visit(c));
                     }
                 } else {
-                    let bv = read_binary(read, val_bw).or_else(|| {
-                        read_binary_bytes_any_offset(read, val_bw).map(BinView::Owned)
-                    })?;
+                    let bv = read_binary_any_offset(read, val_bw)?;
                     let content_len = bv.as_slice().len();
                     let total = encoded_tlv_len(tag, content_len).ok()?;
                     nodes.push(PlannedBerNode {
@@ -421,7 +408,7 @@ fn cbif_encode_per_complete<'call>(
     };
     let packed_res = {
         let read = env.turn_read();
-        if let Some(bv) = read_binary(&read, read.brand(arg0.raw())) {
+        if let Some(bv) = read_binary_any_offset(&read, read.brand(arg0.raw())) {
             let s = bv.as_slice();
             Some(if s.is_empty() {
                 Ok(Vec::new())
@@ -605,7 +592,7 @@ mod tests {
             .with_turn_read(decoded_word, |read, bw| {
                 assert_eq!(read.tuple_arity(bw), Some(2));
                 let tlv = read.tuple_element_1based(bw, 1).unwrap().raw();
-                let rest = read_binary(read, read.tuple_element_1based(bw, 2).unwrap())
+                let rest = read_binary_any_offset(read, read.tuple_element_1based(bw, 2).unwrap())
                     .unwrap()
                     .as_slice()
                     .to_vec();
@@ -631,7 +618,10 @@ mod tests {
 
         let reencoded = owner
             .with_turn_read(encoded_word, |read, bw| {
-                read_binary(read, bw).unwrap().as_slice().to_vec()
+                read_binary_any_offset(read, bw)
+                    .unwrap()
+                    .as_slice()
+                    .to_vec()
             })
             .expect("turn read");
         assert_eq!(reencoded, ber);
@@ -710,14 +700,20 @@ mod tests {
         let (dec_direct, dec_iolist, enc_out, per_out) = results;
         owner
             .with_turn_read(enc_out, |read, bw| {
-                let encoded = read_binary(read, bw).unwrap().as_slice().to_vec();
+                let encoded = read_binary_any_offset(read, bw)
+                    .unwrap()
+                    .as_slice()
+                    .to_vec();
                 assert_eq!(encoded, ber);
             })
             .unwrap();
 
         owner
             .with_turn_read(per_out, |read, bw| {
-                let per_bytes = read_binary(read, bw).unwrap().as_slice().to_vec();
+                let per_bytes = read_binary_any_offset(read, bw)
+                    .unwrap()
+                    .as_slice()
+                    .to_vec();
                 assert_eq!(per_bytes, vec![0xAA, 0x55]);
             })
             .unwrap();
@@ -726,10 +722,11 @@ mod tests {
             owner
                 .with_turn_read(dec, |read, bw| {
                     let tlv = read.tuple_element_1based(bw, 1).unwrap();
-                    let rest = read_binary(read, read.tuple_element_1based(bw, 2).unwrap())
-                        .unwrap()
-                        .as_slice()
-                        .to_vec();
+                    let rest =
+                        read_binary_any_offset(read, read.tuple_element_1based(bw, 2).unwrap())
+                            .unwrap()
+                            .as_slice()
+                            .to_vec();
                     assert!(rest.is_empty());
                     assert_eq!(
                         read.tuple_element_1based(tlv, 1).unwrap().as_small(),
@@ -742,10 +739,11 @@ mod tests {
                         read.tuple_element_1based(child, 1).unwrap().as_small(),
                         Some(0x04)
                     );
-                    let val = read_binary(read, read.tuple_element_1based(child, 2).unwrap())
-                        .unwrap()
-                        .as_slice()
-                        .to_vec();
+                    let val =
+                        read_binary_any_offset(read, read.tuple_element_1based(child, 2).unwrap())
+                            .unwrap()
+                            .as_slice()
+                            .to_vec();
                     assert_eq!(val, payload);
                 })
                 .unwrap();

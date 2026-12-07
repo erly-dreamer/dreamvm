@@ -14,8 +14,7 @@ use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_u64, read_bigint_limbs, to_i64_in_heap};
 use dreamvm_core_heap::binary::{
-    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_part_signed_raw, read_binary,
-    read_binary_bytes_any_offset,
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_part_signed_raw, read_binary_any_offset,
 };
 use dreamvm_core_heap::cold_resources::{
     ResourceArc, alloc_cold_handle_in_heap, read_cold_handle_in_heap,
@@ -120,8 +119,7 @@ fn ok_atom<'call>() -> BifRet<'call> {
 /// inside its parent is a binary too (`enif_inspect_binary` accepts it); its
 /// bytes are copied out once.
 fn bin_view<'a, 'turn>(read: &'a TurnRead<'a, 'turn>, w: RawWord) -> Option<BinView<'a>> {
-    let word = read.brand(w);
-    read_binary(read, word).or_else(|| read_binary_bytes_any_offset(read, word).map(BinView::Owned))
+    read_binary_any_offset(read, read.brand(w))
 }
 
 fn with_exact_bin<R>(
@@ -1089,7 +1087,10 @@ mod tests {
                 let frame = {
                     let read = env.turn_read();
                     let out = read.tuple_element_1based(read.brand(done), 2).unwrap();
-                    read_binary(&read, out).unwrap().as_slice().to_vec()
+                    read_binary_any_offset(&read, out)
+                        .unwrap()
+                        .as_slice()
+                        .to_vec()
                 };
                 let mut dctx = DecompressCtx::new().unwrap();
                 let CodecOutcome::Done { output } = dctx.stream(&frame, EndDirective::End).unwrap()
@@ -1142,7 +1143,10 @@ mod tests {
                 let frame = {
                     let read = env.turn_read();
                     let out = read.tuple_element_1based(read.brand(done), 2).unwrap();
-                    read_binary(&read, out).unwrap().as_slice().to_vec()
+                    read_binary_any_offset(&read, out)
+                        .unwrap()
+                        .as_slice()
+                        .to_vec()
                 };
                 let mut dctx = DecompressCtx::new().unwrap();
                 let CodecOutcome::Done { output } = dctx.stream(&frame, EndDirective::End).unwrap()
@@ -1165,7 +1169,10 @@ mod tests {
                 let frame2 = {
                     let read = env.turn_read();
                     let out = read.tuple_element_1based(read.brand(done2), 2).unwrap();
-                    read_binary(&read, out).unwrap().as_slice().to_vec()
+                    read_binary_any_offset(&read, out)
+                        .unwrap()
+                        .as_slice()
+                        .to_vec()
                 };
                 let mut dctx2 = DecompressCtx::new().unwrap();
                 let CodecOutcome::Done { output: output2 } =

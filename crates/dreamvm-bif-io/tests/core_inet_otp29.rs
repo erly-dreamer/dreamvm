@@ -18,7 +18,7 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_bif::{BifCtx, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::OriginAlloc;
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary, sub_bitstring_slice_raw};
 use dreamvm_core_heap::cold_resources::read_cold_handle_in_heap;
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
@@ -1525,5 +1525,137 @@ fn core_inet_otp29_nodup_negative_fd_admission_parity() {
         assert!(!close_fault);
         assert_eq!(close_res, RawWord::atom(ATOM_OK));
         assert_eq!(reg.open_socket_count(), 0);
+    });
+}
+
+/// `bytes` as a whole-byte window `shift` bits (`1..8`) into a parent binary.
+fn shifted_binary(ctx: &mut BifCtx<'_>, bytes: &[u8], shift: usize) -> RawWord {
+    let mut parent = vec![0u8; bytes.len() + 1];
+    for (i, &b) in bytes.iter().enumerate() {
+        parent[i] |= b >> shift;
+        parent[i + 1] = b << (8 - shift);
+    }
+    let parent = alloc_binary_raw(&mut ctx.heap, &parent);
+    sub_bitstring_slice_raw(&mut ctx.heap, parent, shift, bytes.len() * 8).unwrap()
+}
+
+#[test]
+fn send_and_sendv_accept_shifted_whole_byte_binaries_like_otp() {
+    let otp = OtpInstallation::discover().expect("discover OTP installation");
+    otp.require_pinned_version().expect("pinned OTP");
+    let oracle = run_erl_eval(
+        &otp,
+        concat!(
+            "{ok, L} = socket:open(inet, stream, tcp), ",
+            "ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}), ",
+            "ok = socket:listen(L), {ok, Addr} = socket:sockname(L), ",
+            "{ok, C} = socket:open(inet, stream, tcp), ok = socket:connect(C, Addr), ",
+            "{ok, A} = socket:accept(L), ",
+            "<<_:3, S:5/binary, _/bits>> = <<0:3, \"small\", 0:5>>, ",
+            "Z = binary:copy(<<\"z\">>, 200), ",
+            "<<_:7, B:200/binary, _/bits>> = <<0:7, Z/binary, 0:1>>, ",
+            "ok = socket:send(C, B), ok = socket:send(C, [S, B]), ok = socket:sendv(C, [S, <<\"-\">>, B]), ",
+            "{ok, R} = socket:recv(A, 611), ",
+            "true = R =:= iolist_to_binary([Z, \"small\", Z, \"small-\", Z]), ",
+            // `prim_socket` has no clause for the NIF's `{invalid, iov}`.
+            "{'EXIT', {{case_clause, {invalid, I}}, _}} = (catch socket:sendv(C, [<<1:3>>])), ",
+            "io:format(\"~w\", [I]), halt()."
+        ),
+    );
+    assert_eq!(oracle, "iov");
+
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = i64::from(peer.local_addr().unwrap().port());
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(4096, 512);
+    let atom = |name: &str| RawWord::atom(atoms.intern(name));
+    with_core_socket_registry(Arc::new(CoreSocketRegistry::new()), || {
+        let mut call = |name: &str, build: &dyn Fn(&mut BifCtx<'_>) -> Vec<RawWord>| {
+            let arity = match name {
+                "nif_open" | "nif_send" => 4,
+                _ => 3,
+            };
+            let (cold, res) =
+                call_inet(&mut owner, &atoms, &ets, "prim_socket", name, arity, build);
+            assert!(!cold);
+            match name {
+                "nif_open" => ok_payload(&owner, res),
+                _ => res,
+            }
+        };
+        let sock = call("nif_open", &|ctx| {
+            let opts = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+            let tcp = RawWord::small(i64::from(libc::IPPROTO_TCP));
+            vec![atom("inet"), atom("stream"), tcp, opts]
+        });
+        let connected = call("nif_connect", &|ctx| {
+            let addr = [
+                (atom("addr"), atom("loopback")),
+                (atom("family"), atom("inet")),
+                (atom("port"), RawWord::small(port)),
+            ];
+            let addr = alloc_flatmap_pairs_raw(&mut ctx.heap, &addr).unwrap();
+            vec![sock, alloc_test_local_ref(ctx, 1), addr]
+        });
+        assert!(connected == atom("ok") || connected == atom("select"));
+        let (mut stream, _) = peer.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut expect = |bytes: &[u8]| {
+            let mut got = vec![0u8; bytes.len()];
+            std::io::Read::read_exact(&mut stream, &mut got).unwrap();
+            assert_eq!(got, bytes);
+        };
+
+        // One binary: realigned inline up to 64 bytes and owned beyond.
+        let big = [b'z'; 200];
+        for (bytes, shift) in [(&b"small"[..], 3), (&big[..], 7)] {
+            let sent = call("nif_send", &|ctx| {
+                let data = shifted_binary(ctx, bytes, shift);
+                let send_ref = alloc_test_local_ref(ctx, 2);
+                vec![sock, data, RawWord::small(0), send_ref]
+            });
+            assert_eq!(sent, atom("ok"));
+            expect(bytes);
+        }
+
+        // A vectored send of shifted and aligned binaries, as iodata and as an iovec.
+        let iov = |ctx: &mut BifCtx<'_>| {
+            let small = shifted_binary(ctx, b"small", 3);
+            let dash = alloc_binary_raw(&mut ctx.heap, b"-");
+            let big = shifted_binary(ctx, &big, 7);
+            [big, dash, small]
+                .into_iter()
+                .fold(RawWord::NIL, |tail, head| ctx.heap.alloc_cons(head, tail))
+        };
+        let joined = [&b"small-"[..], &big].concat();
+        let sent = call("nif_send", &|ctx| {
+            let (data, send_ref) = (iov(ctx), alloc_test_local_ref(ctx, 3));
+            vec![sock, data, RawWord::small(0), send_ref]
+        });
+        assert_eq!(sent, atom("ok"));
+        expect(&joined);
+        let sent = call("nif_sendv", &|ctx| {
+            vec![sock, iov(ctx), alloc_test_local_ref(ctx, 4)]
+        });
+        assert_eq!(sent, atom("ok"));
+        expect(&joined);
+
+        // A bitstring with trailing bits is not an iovec element.
+        let invalid = call("nif_sendv", &|ctx| {
+            let parent = alloc_binary_raw(&mut ctx.heap, &[0b0010_0000]);
+            let bits = sub_bitstring_slice_raw(&mut ctx.heap, parent, 0, 3).unwrap();
+            let list = ctx.heap.alloc_cons(bits, RawWord::NIL);
+            vec![sock, list, alloc_test_local_ref(ctx, 5)]
+        });
+        owner
+            .with_turn_read(invalid, |read, root| {
+                let elem = |i| read.tuple_element_1based(root, i).map(|w| w.raw());
+                assert_eq!(elem(1), Some(atom("invalid")));
+                assert_eq!(elem(2), Some(atom("iov")));
+            })
+            .unwrap();
     });
 }

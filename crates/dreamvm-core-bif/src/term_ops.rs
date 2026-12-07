@@ -16,8 +16,8 @@ use dreamvm_core_heap::bigint::{
     to_i64_in_heap,
 };
 use dreamvm_core_heap::binary::{
-    ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw, alloc_sub_bin_raw,
-    extract_otp_bitstring_raw, try_alloc_binary_raw,
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw, alloc_sub_bin_raw,
+    extract_otp_bitstring_raw, read_root_window_in_heap, try_alloc_binary_raw,
 };
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ResourceArc, ResourceDtor, alloc_cold_handle_in_heap,
@@ -154,51 +154,6 @@ fn freeze_or_clone_refc(
         BinBacking::Shared(arc) => (total_len <= arc.len()).then(|| Arc::clone(arc)),
         BinBacking::Writable(_) => bins.freeze_to_shared(bin_id, total_len),
     }
-}
-
-fn read_root_byte(heap: &HeapMut<'_>, orig_word: RawWord, abs_byte: usize) -> Option<u8> {
-    let tail = heap.object_tail(orig_word, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN => {
-            let total = RawWord::header_payload(hdr);
-            if abs_byte >= total {
-                return None;
-            }
-            let w = tail.get(1 + (abs_byte >> 3))?.0;
-            Some(((w >> ((abs_byte & 7) * 8)) & 0xFF) as u8)
-        }
-        HDR_REFC_BIN => {
-            let total = RawWord::header_payload(hdr);
-            if abs_byte >= total {
-                return None;
-            }
-            let bin_id = tail.get(1)?.0 as u32;
-            heap.bins.get_slice(bin_id, total)?.get(abs_byte).copied()
-        }
-        _ => None,
-    }
-}
-
-fn extract_unaligned_whole_bytes(
-    heap: &HeapMut<'_>,
-    orig: RawWord,
-    byte_off: usize,
-    bit_off_rem: u8,
-    byte_len: usize,
-) -> Option<Vec<u8>> {
-    debug_assert!((1..8).contains(&bit_off_rem));
-    // Output byte `i` joins the low bits of root byte `byte_off + i` with the high bits of
-    // the next root byte, which a window of `byte_len` whole bytes always reaches.
-    let shift = u32::from(bit_off_rem);
-    let mut out = Vec::with_capacity(byte_len);
-    for i in 0..byte_len {
-        let at = byte_off.checked_add(i)?;
-        let hi = read_root_byte(heap, orig, at)?;
-        let lo = read_root_byte(heap, orig, at.checked_add(1)?)?;
-        out.push((hi << shift) | (lo >> (8 - shift)));
-    }
-    Some(out)
 }
 
 /// Bytes of a byte-aligned BEAM binary or bitstring. `Shared` holds an `Arc` to the
@@ -621,13 +576,16 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
                         _ => None,
                     }
                 } else {
-                    Some(AlignedBytes::Owned(extract_unaligned_whole_bytes(
-                        &self.ctx.heap,
-                        orig,
-                        byte_off,
-                        bit_off_rem,
-                        byte_len,
-                    )?))
+                    let heap = &self.ctx.heap;
+                    let view =
+                        read_root_window_in_heap(heap, orig, byte_off, bit_off_rem, byte_len)?;
+                    Some(match view {
+                        BinView::Inline { buf, len } => AlignedBytes::Inline {
+                            buf,
+                            len: usize::from(len),
+                        },
+                        other => AlignedBytes::Owned(other.into_vec()),
+                    })
                 }
             }
             _ => None,
@@ -667,66 +625,19 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
     pub fn copy_aligned_bitstring_bytes(&self, raw: RawWord) -> Option<Vec<u8>> {
         let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
         let hdr = tail.first()?.0;
-        match hdr & HDR_SUBTAG_MASK {
-            HDR_HEAP_BIN => {
-                let len = RawWord::header_payload(hdr);
-                let words = tail.get(1..1 + len.div_ceil(8))?;
-                unpack_heap_bin_words(words, 0, len)
-            }
-            HDR_REFC_BIN => {
-                let len = RawWord::header_payload(hdr);
-                let bin_id = tail.get(1)?.0 as u32;
-                Some(self.ctx.heap.bins.get_slice(bin_id, len)?.to_vec())
-            }
-            HDR_SUB_BIN | HDR_MATCH_CTX => {
+        let (orig, byte_off, bit_off_rem, byte_len) = match hdr & HDR_SUBTAG_MASK {
+            HDR_HEAP_BIN | HDR_REFC_BIN => (raw, 0, 0, RawWord::header_payload(hdr)),
+            _ => {
                 let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
                     sub_or_match_window(hdr, tail)?;
                 if bit_len_rem != 0 {
                     return None;
                 }
-                if bit_off_rem == 0 {
-                    let orig_tail = self.ctx.heap.object_tail(orig, TAG_BOXED)?;
-                    let orig_hdr = orig_tail.first()?.0;
-                    match orig_hdr & HDR_SUBTAG_MASK {
-                        HDR_REFC_BIN => {
-                            let total = RawWord::header_payload(orig_hdr);
-                            let end = byte_off.checked_add(byte_len)?;
-                            if end > total {
-                                return None;
-                            }
-                            let bin_id = orig_tail.get(1)?.0 as u32;
-                            Some(
-                                self.ctx
-                                    .heap
-                                    .bins
-                                    .get_slice(bin_id, total)?
-                                    .get(byte_off..end)?
-                                    .to_vec(),
-                            )
-                        }
-                        HDR_HEAP_BIN => {
-                            let total = RawWord::header_payload(orig_hdr);
-                            let end = byte_off.checked_add(byte_len)?;
-                            if end > total {
-                                return None;
-                            }
-                            let words = orig_tail.get(1..1 + total.div_ceil(8))?;
-                            unpack_heap_bin_words(words, byte_off, byte_len)
-                        }
-                        _ => None,
-                    }
-                } else {
-                    extract_unaligned_whole_bytes(
-                        &self.ctx.heap,
-                        orig,
-                        byte_off,
-                        bit_off_rem,
-                        byte_len,
-                    )
-                }
+                (orig, byte_off, bit_off_rem, byte_len)
             }
-            _ => None,
-        }
+        };
+        read_root_window_in_heap(&self.ctx.heap, orig, byte_off, bit_off_rem, byte_len)
+            .map(BinView::into_vec)
     }
 
     pub fn map_len(&self, raw: RawWord) -> Option<usize> {

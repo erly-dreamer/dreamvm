@@ -8,9 +8,7 @@ use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::to_i64_in_heap;
-use dreamvm_core_heap::binary::{
-    BinView, alloc_binary_raw, read_binary, read_binary_bytes_any_offset,
-};
+use dreamvm_core_heap::binary::{BinView, alloc_binary_raw, read_binary_any_offset};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw,
 };
@@ -168,12 +166,8 @@ fn with_binary_bytes<R>(
     f: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
     let read = env.turn_read();
-    let bw = read.brand(word);
-    if let Some(view) = read_binary(&read, bw) {
-        return Some(f(view.as_slice()));
-    }
-    let owned = read_binary_bytes_any_offset(&read, bw)?;
-    Some(f(&owned))
+    let view = read_binary_any_offset(&read, read.brand(word))?;
+    Some(f(view.as_slice()))
 }
 
 fn decode_utf8_cow(bytes: &[u8]) -> Cow<'_, str> {
@@ -182,20 +176,12 @@ fn decode_utf8_cow(bytes: &[u8]) -> Cow<'_, str> {
 
 fn decode_binary_string(env: &CoreBifEnv<'_, '_, '_>, word: RawWord) -> Option<String> {
     let read = env.turn_read();
-    let bw = read.brand(word);
-    if let Some(view) = read_binary(&read, bw) {
-        return Some(match view {
-            BinView::Owned(v) => match String::from_utf8(v) {
-                Ok(s) => s,
-                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-            },
-            other => decode_utf8_cow(other.as_slice()).into_owned(),
-        });
-    }
-    let owned = read_binary_bytes_any_offset(&read, bw)?;
-    Some(match String::from_utf8(owned) {
-        Ok(s) => s,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    Some(match read_binary_any_offset(&read, read.brand(word))? {
+        BinView::Owned(v) => match String::from_utf8(v) {
+            Ok(s) => s,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        },
+        other => decode_utf8_cow(other.as_slice()).into_owned(),
     })
 }
 

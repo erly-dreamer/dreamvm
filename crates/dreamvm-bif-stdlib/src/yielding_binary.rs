@@ -4,9 +4,7 @@
 //! Subjects up to `64 KiB` run inline; larger subjects yield across turns and
 //! report their real public BIF MFA.
 
-use dreamvm_core_heap::binary::{
-    BinView, extract_otp_bitstring_raw, read_binary, read_binary_bytes_any_offset,
-};
+use dreamvm_core_heap::binary::{BinView, extract_otp_bitstring_raw, read_binary_any_offset};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
@@ -271,13 +269,9 @@ impl BinarySearch {
             let brand = r.brand(subject);
             let view = match self.subject_bytes.take() {
                 Some(b) => Some(BinView::Owned(b)),
-                None => {
-                    // A whole-byte window shifted inside its parent (a binary
-                    // extracted after a non-byte-aligned prefix) is a valid
-                    // subject: realign it the way the setup reader admitted it.
-                    read_binary(&r, brand)
-                        .or_else(|| read_binary_bytes_any_offset(&r, brand).map(BinView::Owned))
-                }
+                // A whole-byte window shifted inside its parent (a binary
+                // extracted after a non-byte-aligned prefix) is a valid subject.
+                None => read_binary_any_offset(&r, brand),
             };
             let Some(view) = view else {
                 return CoreYieldStep::Failed {
@@ -289,8 +283,8 @@ impl BinarySearch {
             let subj = view.as_slice();
             let len = subj.len();
             let (done, reductions) = self.search(subj, reductions_budget);
-            // A subject the aligned view cannot borrow stays owned by the
-            // search while it continues, so the remaining slices do not recopy it.
+            // A long subject that had to be copied stays owned by the search
+            // while it continues, so the remaining slices do not recopy it.
             if let (false, BinView::Owned(b)) = (done, view) {
                 self.subject_bytes = Some(b);
             }

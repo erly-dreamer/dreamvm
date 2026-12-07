@@ -6,7 +6,9 @@
 
 use core::hint::cold_path;
 
-use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
+use dreamvm_core_heap::binary::{
+    BinView, ON_HEAP_BIN_LIMIT, read_binary_any_offset_in_heap, read_whole_byte_len_in_heap,
+};
 use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_exact_in_heap};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_pairs_with_atoms_raw,
@@ -1104,7 +1106,7 @@ pub fn bif_binary_to_integer_base<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     let (byte_len, parsed_fast) = {
-        let Some(bytes) = read_aligned_bin_in_heap(&ctx.heap, bin_val.raw()) else {
+        let Some(bytes) = read_binary_any_offset_in_heap(&ctx.heap, bin_val.raw()) else {
             return BifRet::err(BifErr::BadArg);
         };
         let slice = bytes.as_slice();
@@ -1373,13 +1375,13 @@ pub fn bif_binary_to_list<'call>(ctx: &mut BifCtx<'call>, bin_val: BifVal<'call>
         Owned(Vec<u8>),
     }
     let mat = {
-        let Some(bytes) = read_aligned_bin_in_heap(&ctx.heap, raw) else {
+        let Some(bytes) = read_binary_any_offset_in_heap(&ctx.heap, raw) else {
             return BifRet::err(BifErr::BadArg);
         };
         match bytes {
-            BinBytes::Inline { buf, len } => Materialized::Inline(buf, len),
-            BinBytes::Borrowed(s) => Materialized::Owned(s.to_vec()),
-            BinBytes::Owned(v) => Materialized::Owned(v),
+            BinView::Inline { buf, len } => Materialized::Inline(buf, len),
+            BinView::Borrowed(s) => Materialized::Owned(s.to_vec()),
+            BinView::Owned(v) => Materialized::Owned(v),
         }
     };
     let list = match &mat {
@@ -1424,7 +1426,7 @@ pub fn bif_binary_to_list_range<'call>(
         Owned(Vec<u8>),
     }
     let mat = {
-        let Some(bytes) = read_aligned_bin_in_heap(&ctx.heap, raw) else {
+        let Some(bytes) = read_binary_any_offset_in_heap(&ctx.heap, raw) else {
             return BifRet::err(BifErr::BadArg);
         };
         let Some(sub) = bytes.as_slice().get(start_idx..stop_idx) else {
@@ -1496,7 +1498,7 @@ pub fn bif_iolist_size<'call>(ctx: &mut BifCtx<'call>, iolist_val: BifVal<'call>
     if root.is_nil() {
         return BifRet::ok(BifVal::small(0));
     }
-    if let Some(len) = aligned_binary_byte_len(&ctx.heap, root) {
+    if let Some(len) = read_whole_byte_len_in_heap(&ctx.heap, root) {
         let w = encode_iolist_total(&mut ctx.heap, len as u128);
         return BifRet::ok(BifVal::from_raw_unchecked_call(w));
     }
@@ -1531,7 +1533,7 @@ pub fn bif_iolist_size<'call>(ctx: &mut BifCtx<'call>, iolist_val: BifVal<'call>
                         } else {
                             push_spill_stack(&inline_stack, &mut spill, tail);
                         }
-                    } else if let Some(len) = aligned_binary_byte_len(&ctx.heap, tail) {
+                    } else if let Some(len) = read_whole_byte_len_in_heap(&ctx.heap, tail) {
                         let Some(next_total) = total.checked_add(len as u128) else {
                             return BifRet::err(BifErr::SystemLimit);
                         };
@@ -1553,7 +1555,7 @@ pub fn bif_iolist_size<'call>(ctx: &mut BifCtx<'call>, iolist_val: BifVal<'call>
                 };
                 total = next_total;
             } else if !head.is_nil() {
-                if let Some(len) = aligned_binary_byte_len(&ctx.heap, head) {
+                if let Some(len) = read_whole_byte_len_in_heap(&ctx.heap, head) {
                     let Some(next_total) = total.checked_add(len as u128) else {
                         return BifRet::err(BifErr::SystemLimit);
                     };
@@ -1567,7 +1569,7 @@ pub fn bif_iolist_size<'call>(ctx: &mut BifCtx<'call>, iolist_val: BifVal<'call>
                 break;
             } else if is_cons_word(tail) {
                 cur = tail;
-            } else if let Some(len) = aligned_binary_byte_len(&ctx.heap, tail) {
+            } else if let Some(len) = read_whole_byte_len_in_heap(&ctx.heap, tail) {
                 let Some(next_total) = total.checked_add(len as u128) else {
                     return BifRet::err(BifErr::SystemLimit);
                 };
@@ -2277,7 +2279,7 @@ fn cbif_erlang_binary_to_list_1<'call>(
 
 /// The byte size of the binary `w`, if it is a whole-byte binary (aligned or bit-shifted).
 fn binary_len(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<usize> {
-    aligned_binary_byte_len(&env.ctx.heap, w)
+    read_whole_byte_len_in_heap(&env.ctx.heap, w)
 }
 
 fn cbif_erlang_binary_to_list_3<'call>(
@@ -2655,219 +2657,6 @@ fn cbif_erts_internal_map_hashmap_children_1<'call>(
 // ============================================================================
 // Internal Heap Inspection, Zero-Copy Binary Views, & Iterative Key Comparison
 // ============================================================================
-
-enum BinBytes<'a> {
-    Borrowed(&'a [u8]),
-    Inline {
-        buf: [u8; ON_HEAP_BIN_LIMIT],
-        len: u8,
-    },
-    Owned(Vec<u8>),
-}
-
-impl<'a> BinBytes<'a> {
-    #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(s) => s,
-            Self::Inline { buf, len } => buf.get(..(*len as usize)).unwrap_or(&[]),
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-fn read_aligned_bin_in_heap<'a>(heap: &'a HeapMut<'_>, raw: RawWord) -> Option<BinBytes<'a>> {
-    let tail = heap.object_tail(raw, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    let (orig_tail, byte_off, byte_len) = match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN | HDR_REFC_BIN => (tail, 0usize, RawWord::header_payload(hdr)),
-        HDR_SUB_BIN => {
-            let sub = tail.first_chunk::<4>()?;
-            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-            if bit_len_rem != 0 {
-                return None;
-            }
-            let orig = sub[1];
-            let byte_off = sub[2].0 as usize;
-            let byte_len = sub[3].0 as usize;
-            let orig_tail = heap.object_tail(orig, TAG_BOXED)?;
-            if bit_off_rem != 0 {
-                let bit_off = byte_off.checked_mul(8)?.checked_add(bit_off_rem as usize)?;
-                return extract_unaligned_byte_subbin(orig_tail, heap, bit_off, byte_len);
-            }
-            (orig_tail, byte_off, byte_len)
-        }
-        _ => return None,
-    };
-    extract_aligned_from_root(orig_tail, heap, byte_off, byte_len)
-}
-
-fn extract_aligned_from_root<'a>(
-    orig_tail: &'a [RawWord],
-    heap: &'a HeapMut<'_>,
-    byte_off: usize,
-    byte_len: usize,
-) -> Option<BinBytes<'a>> {
-    let hdr = orig_tail.first()?.0;
-    let end = byte_off.checked_add(byte_len)?;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_REFC_BIN => {
-            let total = RawWord::header_payload(hdr);
-            if end > total {
-                return None;
-            }
-            let bin_id = orig_tail.get(1)?.0 as u32;
-            let slice = heap.bins.get_slice(bin_id, total)?;
-            let sub = slice.get(byte_off..end)?;
-            Some(BinBytes::Borrowed(sub))
-        }
-        HDR_HEAP_BIN => {
-            let total = RawWord::header_payload(hdr);
-            if end > total {
-                return None;
-            }
-            let data_words = total.div_ceil(8);
-            let words = orig_tail.get(1..1 + data_words)?;
-            if byte_len <= ON_HEAP_BIN_LIMIT {
-                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
-                if let Some(dst_sub) = buf.get_mut(..byte_len) {
-                    for (i, dst) in dst_sub.iter_mut().enumerate() {
-                        let abs = byte_off + i;
-                        let w = words.get(abs >> 3).map_or(0, |rw| rw.0);
-                        *dst = ((w >> ((abs & 7) * 8)) & 0xFF) as u8;
-                    }
-                }
-                Some(BinBytes::Inline {
-                    buf,
-                    len: byte_len as u8,
-                })
-            } else {
-                let mut out = Vec::with_capacity(byte_len);
-                for abs in byte_off..end {
-                    let w = words.get(abs >> 3).map_or(0, |rw| rw.0);
-                    out.push(((w >> ((abs & 7) * 8)) & 0xFF) as u8);
-                }
-                Some(BinBytes::Owned(out))
-            }
-        }
-        _ => None,
-    }
-}
-
-fn extract_unaligned_byte_subbin<'a>(
-    orig_tail: &'a [RawWord],
-    heap: &'a HeapMut<'_>,
-    bit_off: usize,
-    byte_len: usize,
-) -> Option<BinBytes<'a>> {
-    let hdr = orig_tail.first()?.0;
-    let total_bits = RawWord::header_payload(hdr).checked_mul(8)?;
-    let need_bits = byte_len.checked_mul(8)?;
-    if bit_off.checked_add(need_bits)? > total_bits {
-        return None;
-    }
-    let shift = bit_off & 7;
-    let start_byte = bit_off >> 3;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_REFC_BIN => {
-            let total = RawWord::header_payload(hdr);
-            let bin_id = orig_tail.get(1)?.0 as u32;
-            let slice = heap.bins.get_slice(bin_id, total)?;
-            let win = slice.get(start_byte..start_byte.checked_add(byte_len + 1)?)?;
-            if byte_len <= ON_HEAP_BIN_LIMIT {
-                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
-                for (dst, pair) in buf.iter_mut().zip(win.array_windows::<2>()) {
-                    *dst = (pair[0] << shift) | (pair[1] >> (8 - shift));
-                }
-                Some(BinBytes::Inline {
-                    buf,
-                    len: byte_len as u8,
-                })
-            } else {
-                let mut out = Vec::with_capacity(byte_len);
-                for pair in win.array_windows::<2>() {
-                    out.push((pair[0] << shift) | (pair[1] >> (8 - shift)));
-                }
-                Some(BinBytes::Owned(out))
-            }
-        }
-        HDR_HEAP_BIN => {
-            let data_words = RawWord::header_payload(hdr).div_ceil(8);
-            let words = orig_tail.get(1..1 + data_words)?;
-            let read_byte = |idx: usize| -> u8 {
-                let w = words.get(idx >> 3).map_or(0, |rw| rw.0);
-                ((w >> ((idx & 7) * 8)) & 0xFF) as u8
-            };
-            if byte_len <= ON_HEAP_BIN_LIMIT {
-                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
-                if let Some(dst_sub) = buf.get_mut(..byte_len) {
-                    for (i, dst) in dst_sub.iter_mut().enumerate() {
-                        let b0 = read_byte(start_byte + i);
-                        let b1 = read_byte(start_byte + i + 1);
-                        *dst = (b0 << shift) | (b1 >> (8 - shift));
-                    }
-                }
-                Some(BinBytes::Inline {
-                    buf,
-                    len: byte_len as u8,
-                })
-            } else {
-                let mut out = Vec::with_capacity(byte_len);
-                for i in 0..byte_len {
-                    let b0 = read_byte(start_byte + i);
-                    let b1 = read_byte(start_byte + i + 1);
-                    out.push((b0 << shift) | (b1 >> (8 - shift)));
-                }
-                Some(BinBytes::Owned(out))
-            }
-        }
-        _ => None,
-    }
-}
-
-fn validate_root_bin_len(heap: &HeapMut<'_>, raw: RawWord) -> Option<usize> {
-    let tail = heap.object_tail(raw, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    let byte_len = RawWord::header_payload(hdr);
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN => {
-            let _ = tail.get(1..1 + byte_len.div_ceil(8))?;
-            Some(byte_len)
-        }
-        HDR_REFC_BIN => {
-            let bin_id = tail.get(1)?.0 as u32;
-            let _ = heap.bins.get_slice(bin_id, byte_len)?;
-            Some(byte_len)
-        }
-        _ => None,
-    }
-}
-
-fn aligned_binary_byte_len(heap: &HeapMut<'_>, raw: RawWord) -> Option<usize> {
-    let tail = heap.object_tail(raw, TAG_BOXED)?;
-    let hdr = tail.first()?.0;
-    match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN | HDR_REFC_BIN => validate_root_bin_len(heap, raw),
-        HDR_SUB_BIN => {
-            let sub = tail.first_chunk::<4>()?;
-            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-            if bit_len_rem != 0 {
-                return None;
-            }
-            let orig_bytes = validate_root_bin_len(heap, sub[1])?;
-            let orig_bits = orig_bytes.checked_mul(8)?;
-            let byte_off = sub[2].0 as usize;
-            let byte_len = sub[3].0 as usize;
-            let base_bit = byte_off.checked_mul(8)?.checked_add(bit_off_rem as usize)?;
-            let sub_bits = byte_len.checked_mul(8)?;
-            if base_bit.checked_add(sub_bits)? > orig_bits {
-                return None;
-            }
-            Some(byte_len)
-        }
-        _ => None,
-    }
-}
 
 /// Resolves a `HDR_REFC_BIN` or byte-aligned `HDR_SUB_BIN` over `HDR_REFC_BIN`
 /// into `(bin_id, byte_offset, slice_len)` for zero-`Vec` bulk cons writing.

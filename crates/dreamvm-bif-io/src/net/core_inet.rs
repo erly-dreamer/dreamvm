@@ -29,7 +29,9 @@ use dreamvm_core_bif::{
     RegionOwnerBifExt,
 };
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary, read_binary_bytes_any_offset};
+use dreamvm_core_heap::binary::{
+    BinView, alloc_binary_raw, read_binary_any_offset_capped, read_binary_bytes_any_offset,
+};
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
     alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
@@ -4124,25 +4126,11 @@ fn read_tuple<'a>(heap: &'a HeapMut<'a>, w: RawWord) -> Option<&'a [RawWord]> {
     tail.get(1..1 + arity)
 }
 
-#[inline(always)]
-fn bin_view_slice<'a>(view: &'a dreamvm_core_heap::binary::BinView<'a>) -> &'a [u8] {
-    match view {
-        dreamvm_core_heap::binary::BinView::Borrowed(s) => s,
-        dreamvm_core_heap::binary::BinView::Inline { buf, len } => {
-            buf.get(..usize::from(*len)).unwrap_or(buf)
-        }
-        dreamvm_core_heap::binary::BinView::Owned(v) => v.as_slice(),
-    }
-}
-
 fn read_bin_bytes(heap: &HeapMut<'_>, w: RawWord) -> Option<Vec<u8>> {
     let read = turn_read_for(heap);
-    let view = read_binary(&read, read.brand(w))?;
-    let bytes = bin_view_slice(&view);
-    if bytes.len() > MAX_INET_IO_BYTES {
-        return None;
-    }
-    Some(bytes.to_vec())
+    read_binary_any_offset_capped(&read, read.brand(w), MAX_INET_IO_BYTES)
+        .ok()?
+        .map(BinView::into_vec)
 }
 
 fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<u8>, BifErr> {
@@ -4150,12 +4138,10 @@ fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<
     if root.0 == NIL_RAW {
         return Ok(Vec::new());
     }
-    if let Some(view) = read_binary(&read, read.brand(root)) {
-        let s = bin_view_slice(&view);
-        if s.len() > max_bytes {
-            return Err(BifErr::SystemLimit);
-        }
-        return Ok(s.to_vec());
+    if let Some(view) = read_binary_any_offset_capped(&read, read.brand(root), max_bytes)
+        .map_err(BifErr::from_heap_err)?
+    {
+        return Ok(view.into_vec());
     }
     if ctx.as_cons(ctx.brand_raw(root)).is_none() {
         return Err(BifErr::BadArg);
@@ -4192,27 +4178,16 @@ fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<
             stack.push((hd.raw(), depth + 1, false));
             continue;
         }
-        if let Some(view) = read_binary(&read, read.brand(w)) {
-            let s = bin_view_slice(&view);
-            if out.len().saturating_add(s.len()) > max_bytes {
-                return Err(BifErr::SystemLimit);
-            }
-            out.extend_from_slice(s);
+        let room = max_bytes.saturating_sub(out.len());
+        if let Some(view) = read_binary_any_offset_capped(&read, read.brand(w), room)
+            .map_err(BifErr::from_heap_err)?
+        {
+            out.extend_from_slice(view.as_slice());
             continue;
         }
         return Err(BifErr::BadArg);
     }
     Ok(out)
-}
-
-fn read_string_bytes(ctx: &BifCtx<'_>, w: RawWord, max_bytes: usize) -> Result<Vec<u8>, BifErr> {
-    if let Some(b) = read_bin_bytes(&ctx.heap, w) {
-        if b.len() > max_bytes {
-            return Err(BifErr::SystemLimit);
-        }
-        return Ok(b);
-    }
-    read_iodata(ctx, w, max_bytes)
 }
 
 /// OTP `enif_get_string(.., ERL_NIF_LATIN1)` into a `cap`-byte buffer, as the
@@ -5708,11 +5683,13 @@ fn cbif_prim_socket_nif_send_4_now<'ctx, 'call, 'vm>(
     res.counters.write_tried();
     let (send_res, data_len) = {
         let read = turn_read_for(&env.ctx.heap);
-        if let Some(view) = read_binary(&read, read.brand(data_v.raw())) {
-            let slice = bin_view_slice(&view);
-            if slice.len() > MAX_INET_IO_BYTES {
-                return BifRet::err(BifErr::SystemLimit);
-            }
+        let data = read.brand(data_v.raw());
+        let whole = match read_binary_any_offset_capped(&read, data, MAX_INET_IO_BYTES) {
+            Ok(whole) => whole,
+            Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
+        };
+        if let Some(view) = whole {
+            let slice = view.as_slice();
             let r = {
                 let guard = res
                     .inner
@@ -5847,15 +5824,16 @@ fn cbif_prim_socket_nif_sendv_3_now<'ctx, 'call, 'vm>(
             if elems > MAX_INET_LIST_ELEMS {
                 return BifRet::err(BifErr::SystemLimit);
             }
-            let Some(view) = read_binary(&read, read.brand(hd.raw())) else {
-                invalid_iov = true;
-                break;
+            let room = MAX_INET_IO_BYTES - total_len;
+            let view = match read_binary_any_offset_capped(&read, read.brand(hd.raw()), room) {
+                Ok(Some(view)) => view,
+                Ok(None) => {
+                    invalid_iov = true;
+                    break;
+                }
+                Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
             };
-            let len = bin_view_slice(&view).len();
-            if total_len.saturating_add(len) > MAX_INET_IO_BYTES {
-                return BifRet::err(BifErr::SystemLimit);
-            }
-            total_len += len;
+            total_len += view.as_slice().len();
             views.push(view);
             cur = tl.raw();
         }
@@ -5865,7 +5843,7 @@ fn cbif_prim_socket_nif_sendv_3_now<'ctx, 'call, 'vm>(
         let slices: Vec<io::IoSlice<'_>> = views
             .iter()
             .filter_map(|v| {
-                let s = bin_view_slice(v);
+                let s = v.as_slice();
                 (!s.is_empty()).then(|| io::IoSlice::new(s))
             })
             .collect();
@@ -6478,13 +6456,13 @@ enum VectoredSendAbort {
 type VectoredSendResult = Result<(io::Result<usize>, usize), VectoredSendAbort>;
 
 /// Zero-copy `writev` (`send_vectored`) fast path for nested binary iodata lists (such as TLS
-/// `[Header5B, Ciphertext16KiB]`) containing up to `16` aligned binaries (`0` `Vec<u8>` copies).
+/// `[Header5B, Ciphertext16KiB]`) containing up to `16` binaries. Aligned binaries are
+/// sent in place; a bit-shifted one is realigned into its own view.
 fn try_send_vectored_iodata(
     read: &TurnRead<'_, '_>,
     root: RawWord,
     res: &CoreSocketResource,
 ) -> Option<VectoredSendResult> {
-    use dreamvm_core_heap::binary::BinView;
     use dreamvm_core_word::TAG_CONS;
 
     if root.is_nil() {
@@ -6503,13 +6481,14 @@ fn try_send_vectored_iodata(
         sp -= 1;
         let mut cur = stack[sp];
         while !cur.is_nil() {
-            if let Some(v) = read_binary(read, read.brand(cur)) {
-                let sl = bin_view_slice(&v);
-                if !sl.is_empty() {
-                    total_len = total_len.saturating_add(sl.len());
-                    if total_len > MAX_INET_IO_BYTES {
-                        return Some(Err(VectoredSendAbort::SystemLimit));
-                    }
+            let room = MAX_INET_IO_BYTES - total_len;
+            let Ok(view) = read_binary_any_offset_capped(read, read.brand(cur), room) else {
+                return Some(Err(VectoredSendAbort::SystemLimit));
+            };
+            if let Some(v) = view {
+                let len = v.as_slice().len();
+                if len != 0 {
+                    total_len += len;
                     if view_cnt >= views.len() {
                         return None;
                     }
@@ -6528,13 +6507,14 @@ fn try_send_vectored_iodata(
                 cur = tail;
                 continue;
             }
-            if let Some(v) = read_binary(read, head_bw) {
-                let sl = bin_view_slice(&v);
-                if !sl.is_empty() {
-                    total_len = total_len.saturating_add(sl.len());
-                    if total_len > MAX_INET_IO_BYTES {
-                        return Some(Err(VectoredSendAbort::SystemLimit));
-                    }
+            let room = MAX_INET_IO_BYTES - total_len;
+            let Ok(view) = read_binary_any_offset_capped(read, head_bw, room) else {
+                return Some(Err(VectoredSendAbort::SystemLimit));
+            };
+            if let Some(v) = view {
+                let len = v.as_slice().len();
+                if len != 0 {
+                    total_len += len;
                     if view_cnt >= views.len() {
                         return None;
                     }
@@ -6566,7 +6546,7 @@ fn try_send_vectored_iodata(
     let mut iov = [io::IoSlice::new(&[]); 16];
     for i in 0..view_cnt {
         if let Some(ref v) = views[i] {
-            iov[i] = io::IoSlice::new(bin_view_slice(v));
+            iov[i] = io::IoSlice::new(v.as_slice());
         }
     }
     let r = {
@@ -7693,7 +7673,7 @@ fn execute_setopt_target<'call>(
                     n.to_ne_bytes().to_vec()
                 }
                 OptShape::Str { max, .. } => {
-                    let Ok(mut s) = read_string_bytes(env.ctx, val_w, max) else {
+                    let Ok(mut s) = read_iodata(env.ctx, val_w, max) else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
                     if s.len() >= max {
@@ -9526,7 +9506,7 @@ pub fn cbif_prim_net_if_name2index_1<'ctx, 'call, 'vm>(
     let [name_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Ok(bytes) = read_string_bytes(env.ctx, name_v.raw(), libc::IF_NAMESIZE) else {
+    let Ok(bytes) = read_iodata(env.ctx, name_v.raw(), libc::IF_NAMESIZE) else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
     let Ok(cs) = CString::new(bytes) else {
@@ -13615,9 +13595,8 @@ mod tests {
                 let flags = alloc_list_words(env.ctx, &flags);
                 let got = nif!(env, cbif_prim_net_getnameinfo_2, [addr, flags])?;
                 let info = elems(env, got)[1];
-                let text = |key| {
-                    read_string_bytes(env.ctx, map_field(env, info, key).unwrap(), 256).unwrap()
-                };
+                let text =
+                    |key| read_iodata(env.ctx, map_field(env, info, key).unwrap(), 256).unwrap();
                 Ok::<_, BifErr>((text("host"), text("service")))
             };
             assert_eq!(
