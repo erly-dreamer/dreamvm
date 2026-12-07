@@ -1,14 +1,18 @@
-//! Cooperative chunked `lists:reverse/1,2` and `erlang:binary_to_list/1,3`
-//! over large inputs.
+//! Cooperative chunked `lists:reverse/1,2`, `lists:subtract/2` and
+//! `erlang:binary_to_list/1,3` over large inputs.
 //!
 //! Short inputs (`<= 16_384` cells or bytes) complete inline with zero
 //! continuation allocation and charge `work >> K` reductions. Larger inputs
 //! yield cooperatively across turns, reporting the real public BIF MFA.
 
+use std::collections::HashMap;
+
 use dreamvm_core_heap::binary::{
     read_binary_range_any_offset_in_heap, read_whole_byte_len_in_heap,
 };
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
+use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
+use dreamvm_core_heap::ets_full::hash_term_exact;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, RawWord, SPACE_YOUNG, TAG_CONS};
 
@@ -162,6 +166,196 @@ pub fn reverse<'call>(ctx: &mut BifCtx<'call>, list: RawWord, tail: RawWord) -> 
     roots.push(rem);
     roots.push(acc);
     yield_core_bif(Box::new(Reverse), roots)
+}
+
+/// Elements hashed, probed or linked per reduction (`>> 5`).
+const SUBTRACT_ITEMS_PER_RED_SHIFT: u32 = 5;
+
+const SUB_LHS: usize = 0;
+const SUB_RHS: usize = 1;
+const SUB_RESULT: usize = 2;
+const SUB_LHS_ORIGINAL: usize = 3;
+
+#[derive(Clone, Copy)]
+enum SubtractPhase {
+    /// Counting the right-hand elements.
+    Rhs,
+    /// Dropping the left-hand elements the counts still owe.
+    Lhs,
+    /// Linking the kept elements into the result, last first.
+    Build,
+}
+
+/// A `lists:subtract/2` continuation. `roots` hold the unread left and right
+/// lists, the result built so far and the original left list; the terms it
+/// keeps itself are traced through [`CoreYieldingBif::visit_roots`].
+pub struct Subtract {
+    phase: SubtractPhase,
+    /// One representative of each distinct right-hand element.
+    rhs: Vec<RawWord>,
+    /// Right-hand element hash to `(index into rhs, occurrences left to remove)`.
+    owed: HashMap<u64, Vec<(usize, usize)>>,
+    /// The left-hand elements that stay, in order.
+    kept: Vec<RawWord>,
+}
+
+impl Subtract {
+    fn new() -> Self {
+        Self {
+            phase: SubtractPhase::Rhs,
+            rhs: Vec::new(),
+            owed: HashMap::new(),
+            kept: Vec::new(),
+        }
+    }
+
+    /// Does up to `items` elements of work. `Err` is an improper list;
+    /// otherwise whether the result in `roots[SUB_RESULT]` is complete, and
+    /// the elements handled.
+    fn run(
+        &mut self,
+        ctx: &mut BifCtx<'_>,
+        atoms: &AtomTable,
+        roots: &mut [RawWord],
+        items: u64,
+    ) -> Result<(bool, u64), ()> {
+        let funs = atoms.fun_table();
+        let mut done = 0u64;
+        while done < items {
+            match self.phase {
+                SubtractPhase::Rhs => {
+                    let cursor = roots[SUB_RHS];
+                    if cursor.is_nil() {
+                        self.phase = SubtractPhase::Lhs;
+                        continue;
+                    }
+                    let (head, tail) = cons_parts(ctx, cursor).ok_or(())?;
+                    roots[SUB_RHS] = tail;
+                    let bucket = self
+                        .owed
+                        .entry(hash_term_exact(&ctx.heap, head, funs))
+                        .or_default();
+                    match bucket.iter_mut().find(|&&mut (at, _)| {
+                        beam_eq_exact_in_heap(&ctx.heap, Some(atoms), self.rhs[at], head)
+                    }) {
+                        Some((_, owed)) => *owed += 1,
+                        None => {
+                            bucket.push((self.rhs.len(), 1));
+                            self.rhs.push(head);
+                        }
+                    }
+                }
+                SubtractPhase::Lhs => {
+                    let cursor = roots[SUB_LHS];
+                    if cursor.is_nil() {
+                        if self.rhs.is_empty() {
+                            // Nothing to remove: the left list itself is the result.
+                            roots[SUB_RESULT] = roots[SUB_LHS_ORIGINAL];
+                            return Ok((true, done));
+                        }
+                        self.phase = SubtractPhase::Build;
+                        continue;
+                    }
+                    let (head, tail) = cons_parts(ctx, cursor).ok_or(())?;
+                    roots[SUB_LHS] = tail;
+                    if self.rhs.is_empty() {
+                        done += 1;
+                        continue;
+                    }
+                    let owed = self
+                        .owed
+                        .get_mut(&hash_term_exact(&ctx.heap, head, funs))
+                        .and_then(|bucket| {
+                            bucket.iter_mut().find(|&&mut (at, left)| {
+                                left > 0
+                                    && beam_eq_exact_in_heap(
+                                        &ctx.heap,
+                                        Some(atoms),
+                                        self.rhs[at],
+                                        head,
+                                    )
+                            })
+                        });
+                    match owed {
+                        Some((_, left)) => *left -= 1,
+                        None => self.kept.push(head),
+                    }
+                }
+                SubtractPhase::Build => {
+                    let Some(head) = self.kept.pop() else {
+                        return Ok((true, done));
+                    };
+                    roots[SUB_RESULT] = ctx.heap.alloc_cons(head, roots[SUB_RESULT]);
+                }
+            }
+            done += 1;
+        }
+        Ok((false, done))
+    }
+}
+
+/// The head and tail of a cons cell, or `None` for any other term.
+fn cons_parts(ctx: &BifCtx<'_>, cell: RawWord) -> Option<(RawWord, RawWord)> {
+    let &[head, tail] = ctx.heap.object_tail(cell, TAG_CONS)?.get(..2)? else {
+        return None;
+    };
+    Some((head, tail))
+}
+
+impl CoreYieldingBif for Subtract {
+    fn step(
+        &mut self,
+        ctx: &mut BifCtx<'_>,
+        atoms: &AtomTable,
+        _resources: &mut ColdResourceTable,
+        roots: &mut ProcWordVec,
+        reductions_budget: u32,
+    ) -> CoreYieldStep {
+        let items = u64::from(reductions_budget.max(1)) << SUBTRACT_ITEMS_PER_RED_SHIFT;
+        match self.run(ctx, atoms, roots, items) {
+            Err(()) => CoreYieldStep::Failed {
+                err: BifErr::BadArg,
+                culprit: RawWord::nil(),
+                reductions: reductions_budget,
+            },
+            Ok((true, done)) => CoreYieldStep::Complete {
+                result: roots[SUB_RESULT],
+                reductions: u32::try_from(done >> SUBTRACT_ITEMS_PER_RED_SHIFT).unwrap_or(u32::MAX),
+            },
+            Ok((false, _)) => CoreYieldStep::BudgetExhausted {
+                reductions: reductions_budget,
+            },
+        }
+    }
+
+    fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut RawWord)) {
+        self.rhs.iter_mut().chain(&mut self.kept).for_each(visit);
+    }
+}
+
+/// `lists:subtract(Lhs, Rhs)`: completes inline for up to `16_384` elements,
+/// otherwise yields in slices. Either list improper is `badarg`.
+pub fn subtract<'call>(
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    lhs: RawWord,
+    rhs: RawWord,
+) -> BifRet<'call> {
+    let mut roots = [lhs, rhs, RawWord::nil(), lhs];
+    let mut work = Subtract::new();
+    let Ok((complete, done)) = work.run(ctx, atoms, &mut roots, INLINE_LIST_CELLS) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let extra = u32::try_from(done >> SUBTRACT_ITEMS_PER_RED_SHIFT).unwrap_or(u32::MAX);
+    if extra > 0 {
+        ctx.charge_work(extra);
+    }
+    if complete {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(roots[SUB_RESULT]));
+    }
+    let mut parked = ProcWordVec::with_capacity_in(roots.len(), OriginAlloc::new());
+    parked.extend_from_slice(&roots);
+    yield_core_bif(Box::new(work), parked)
 }
 
 /// Bytes `binary_to_list` converts per reduction (`>> 8`).

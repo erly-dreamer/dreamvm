@@ -4,12 +4,9 @@
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, lists_key_search};
 use dreamvm_core_bif::yielding::decline_call;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_core_heap::ets_full::hash_term_exact;
-use dreamvm_core_heap::term_cmp::term_eq_exact;
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
 };
-use std::collections::HashMap;
 
 /// Maximum `lists:seq/2,3` length handled by the zero-`Vec` native fast path.
 /// Larger ranges (and invalid arguments) decline to `lists.beam` so huge
@@ -313,108 +310,14 @@ fn cbif_lists_reverse_1<'call>(
     crate::yielding_lists::reverse(env.ctx, head_root, RawWord::nil())
 }
 
-fn unpack_proper(env: &CoreBifEnv<'_, '_, '_>, mut cur: RawWord) -> Option<Vec<RawWord>> {
-    let read = env.turn_read();
-    let mut out = Vec::new();
-    while cur.tag() == TAG_CONS {
-        let (h, t) = read.as_cons(read.brand(cur))?;
-        out.push(h.raw());
-        cur = t.raw();
-    }
-    cur.is_nil().then_some(out)
-}
-
 fn cbif_lists_subtract<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [lhs_v, rhs_v] = args else {
+    let [lhs, rhs] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(lhs) = unpack_proper(env, lhs_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some(rhs) = unpack_proper(env, rhs_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    env.ctx.charge_items(lhs.len().saturating_add(rhs.len()));
-    if lhs.is_empty() || rhs.is_empty() {
-        return BifRet::ok(*lhs_v);
-    }
-
-    let kept: Vec<RawWord> = {
-        let read = env.turn_read();
-        let funs = env.atoms.fun_table();
-        let mut counts: HashMap<u64, Vec<(RawWord, usize)>> = HashMap::new();
-        for &r in &rhs {
-            let h = hash_term_exact(&read, r, funs);
-            let bucket = counts.entry(h).or_default();
-            if let Some(entry) = bucket
-                .iter_mut()
-                .find(|(w, _)| term_eq_exact(&read, Some(env.atoms), *w, r))
-            {
-                entry.1 += 1;
-            } else {
-                bucket.push((r, 1));
-            }
-        }
-        let mut out = Vec::with_capacity(lhs.len());
-        for l in lhs {
-            let h = hash_term_exact(&read, l, funs);
-            let mut removed = false;
-            if let Some(bucket) = counts.get_mut(&h)
-                && let Some(entry) = bucket
-                    .iter_mut()
-                    .find(|(w, rem)| *rem > 0 && term_eq_exact(&read, Some(env.atoms), *w, l))
-            {
-                entry.1 -= 1;
-                removed = true;
-            }
-            if !removed {
-                out.push(l);
-            }
-        }
-        out
-    };
-
-    if kept.is_empty() {
-        return BifRet::ok(BifVal::nil());
-    }
-    let count = kept.len();
-    let need = count * 2;
-    let top = env.ctx.heap.young_top;
-    if let Some(end) = top.checked_add(need)
-        && let Some(dst) = env.ctx.heap.young.get_mut(top..end)
-    {
-        for (i, cell) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            cell[0] = kept[i];
-            cell[1] = if i + 1 < count {
-                RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
-            } else {
-                RawWord::nil()
-            };
-        }
-        env.ctx.heap.young_top = end;
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-            TAG_CONS,
-            SPACE_YOUNG,
-            top,
-        )));
-    }
-    let ov = env.ctx.heap.overflow_mut();
-    let start = ov.words.len();
-    ov.words.reserve(need);
-    for (i, item) in kept.into_iter().enumerate() {
-        ov.words.push(item);
-        ov.words.push(if i + 1 < count {
-            RawWord::overflow_ref(TAG_CONS, start + (i + 1) * 2)
-        } else {
-            RawWord::nil()
-        });
-    }
-    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::overflow_ref(
-        TAG_CONS, start,
-    )))
+    crate::yielding_lists::subtract(env.ctx, env.atoms, lhs.raw(), rhs.raw())
 }
 
 inventory::submit! {
@@ -702,5 +605,159 @@ mod tests {
                 assert_eq!(got, expected);
             }
         }
+    }
+
+    /// `Lhs -- Rhs` over lists of small integers and floats, finished by
+    /// stepping any parked continuation with `budget` reductions a slice.
+    /// Returns the elements (`Err` for `badarg`) and the slices it took.
+    fn run_subtract(
+        lhs: &[Term],
+        rhs: &[Term],
+        improper: Option<bool>,
+        budget: u32,
+    ) -> (Result<Vec<Term>, ()>, usize) {
+        use dreamvm_core_bif::yielding::CoreYieldStep;
+        use dreamvm_core_heap::cold_resources::ColdResourceTable;
+
+        let mut owner = RegionOwner::with_capacity(1 << 19, 64);
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut slices = 0;
+        let (result, _) = owner
+            .with_bif_ctx(|ctx| {
+                let alloc = |ctx: &mut dreamvm_core_bif::BifCtx<'_>, terms: &[Term], tail| {
+                    terms.iter().rev().fold(tail, |acc, term| {
+                        let word = match *term {
+                            Term::Int(n) => RawWord::small(n),
+                            Term::Float(f) => ctx.heap.alloc_float(f),
+                        };
+                        ctx.heap.alloc_cons(word, acc)
+                    })
+                };
+                let bad_tail = RawWord::small(7);
+                let lhs_w = alloc(
+                    ctx,
+                    lhs,
+                    if improper == Some(true) {
+                        bad_tail
+                    } else {
+                        RawWord::nil()
+                    },
+                );
+                let rhs_w = alloc(
+                    ctx,
+                    rhs,
+                    if improper == Some(false) {
+                        bad_tail
+                    } else {
+                        RawWord::nil()
+                    },
+                );
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                let ret = cbif_lists_subtract(
+                    &mut env,
+                    &[
+                        BifVal::from_raw_unchecked_call(lhs_w),
+                        BifVal::from_raw_unchecked_call(rhs_w),
+                    ],
+                );
+                let outcome = match ret.into_result() {
+                    Ok(v) => Ok(v.raw()),
+                    Err(_) => match take_pending_cold_outcome().map(|b| *b) {
+                        Some(BifColdOutcome::Yield {
+                            mut work,
+                            mut roots,
+                        }) => {
+                            let mut cold = ColdResourceTable::new();
+                            loop {
+                                slices += 1;
+                                match work.step(env.ctx, env.atoms, &mut cold, &mut roots, budget) {
+                                    CoreYieldStep::Complete { result, .. } => break Ok(result),
+                                    CoreYieldStep::BudgetExhausted { .. } => {}
+                                    CoreYieldStep::Failed { .. } => break Err(()),
+                                    _ => panic!("unexpected yield step"),
+                                }
+                            }
+                        }
+                        _ => Err(()),
+                    },
+                };
+                outcome.map(|root| {
+                    let mut out = Vec::new();
+                    let mut cur = root;
+                    while let Some((h, t)) = env.as_cons(cur) {
+                        out.push(match h.as_small() {
+                            Some(n) => Term::Int(n),
+                            None => Term::Float(f64::from_bits(
+                                env.ctx
+                                    .heap
+                                    .object_tail(h, dreamvm_core_word::TAG_BOXED)
+                                    .unwrap()[1]
+                                    .0,
+                            )),
+                        });
+                        cur = t;
+                    }
+                    out
+                })
+            })
+            .expect("bif ctx");
+        (result, slices)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Term {
+        Int(i64),
+        Float(f64),
+    }
+
+    /// The first-occurrence removal `lists:subtract/2` is defined by.
+    fn subtract_reference(lhs: &[Term], rhs: &[Term]) -> Vec<Term> {
+        let mut out = lhs.to_vec();
+        for r in rhs {
+            if let Some(at) = out.iter().position(|l| l == r) {
+                out.remove(at);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn subtract_removes_first_occurrences_and_keeps_exact_term_equality() {
+        use Term::{Float, Int};
+        let ints = |v: &[i64]| v.iter().map(|&n| Int(n)).collect::<Vec<_>>();
+        let (got, slices) = run_subtract(&ints(&[1, 2, 3, 1, 2]), &ints(&[2, 1, 9]), None, 100);
+        assert_eq!((got, slices), (Ok(ints(&[3, 1, 2])), 0));
+        // `1 =:= 1.0` is false, so the float removes only the float.
+        let (got, _) = run_subtract(&[Int(1), Float(1.0), Int(1)], &[Float(1.0)], None, 100);
+        assert_eq!(got, Ok(vec![Int(1), Int(1)]));
+        let (got, _) = run_subtract(&[], &ints(&[1]), None, 100);
+        assert_eq!(got, Ok(vec![]));
+        let (got, _) = run_subtract(&ints(&[1, 2]), &[], None, 100);
+        assert_eq!(got, Ok(ints(&[1, 2])));
+        // Either list improper is `badarg`, even when the other is empty.
+        assert_eq!(
+            run_subtract(&ints(&[1]), &ints(&[1]), Some(true), 100).0,
+            Err(())
+        );
+        assert_eq!(
+            run_subtract(&ints(&[1]), &ints(&[1]), Some(false), 100).0,
+            Err(())
+        );
+        assert_eq!(run_subtract(&ints(&[1]), &[], Some(true), 100).0, Err(()));
+        assert_eq!(run_subtract(&[], &ints(&[1]), Some(false), 100).0, Err(()));
+    }
+
+    #[test]
+    fn subtract_of_long_lists_yields_in_slices_and_matches_the_reference() {
+        use Term::Int;
+        let lhs: Vec<Term> = (0..40_000i64).map(|n| Int(n % 997)).collect();
+        let rhs: Vec<Term> = (0..30_000i64).map(|n| Int(n * 7 % 1013)).collect();
+        let (got, slices) = run_subtract(&lhs, &rhs, None, 64);
+        assert_eq!(got, Ok(subtract_reference(&lhs, &rhs)));
+        assert!(slices > 10, "long inputs take many slices, took {slices}");
+        // An improper tail past the inline work limit is still `badarg`.
+        assert_eq!(run_subtract(&lhs, &rhs, Some(true), 64).0, Err(()));
+        assert_eq!(run_subtract(&lhs, &rhs, Some(false), 64).0, Err(()));
     }
 }
