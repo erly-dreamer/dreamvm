@@ -3,8 +3,6 @@
 //! `dreamvm-core-exec` (Interpreter) and `dreamvm-core-jit` (Cranelift) execute them natively.
 
 use std::borrow::Cow;
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::str::FromStr;
 
 use dreamvm_core_heap::bigint::{
     bigint_to_f64_in_heap, from_sign_and_limbs, from_u64, read_bigint_limbs,
@@ -28,6 +26,8 @@ use dreamvm_core_word::{
 
 use dreamvm_core_bif::registry::{CoreBifEntry, CoreBifEnv};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+
+use crate::inet_strict::{INVALID, ipv4_strict, ipv6_strict};
 
 /// Static table of stdlib/oracle core BIF entries contributed to `dreamvm-core-bif`.
 pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
@@ -904,36 +904,41 @@ fn binary_to_atom_impl<'call>(
     let Some(bytes) = copy_binary_bytes(&env.ctx.heap, bin_w) else {
         return BifRet::err(BifErr::BadArg);
     };
+    // Over the atom size limit, creation raises `system_limit`; lookup finds nothing.
+    let limit_error = if existing_only {
+        BifErr::BadArg
+    } else {
+        BifErr::SystemLimit
+    };
     let s: String = match enc {
         AtomEnc::Utf8 => {
             // `erts_atom_put_index`: the byte bound (`MAX_ATOM_SZ_LIMIT`) is checked
             // before the encoding.
             if bytes.len() > 4 * 255 {
-                return BifRet::err(if existing_only {
-                    BifErr::BadArg
-                } else {
-                    BifErr::SystemLimit
-                });
+                return BifRet::err(limit_error);
             }
-            let Ok(txt) = core::str::from_utf8(&bytes) else {
-                return BifRet::err(BifErr::BadArg);
+            // `erts_analyze_utf8_x` stops at the 255th character while bytes remain,
+            // so the character limit outranks an encoding error behind it.
+            let txt = match core::str::from_utf8(&bytes) {
+                Ok(txt) => txt,
+                Err(error) => {
+                    let leading = &bytes[..error.valid_up_to()];
+                    let chars = leading.iter().filter(|&&b| (b & 0xC0) != 0x80).count();
+                    return BifRet::err(if chars >= 255 {
+                        limit_error
+                    } else {
+                        BifErr::BadArg
+                    });
+                }
             };
             if txt.chars().count() > 255 {
-                return BifRet::err(if existing_only {
-                    BifErr::BadArg
-                } else {
-                    BifErr::SystemLimit
-                });
+                return BifRet::err(limit_error);
             }
             txt.to_owned()
         }
         AtomEnc::Latin1 => {
             if bytes.len() > 255 {
-                return BifRet::err(if existing_only {
-                    BifErr::BadArg
-                } else {
-                    BifErr::SystemLimit
-                });
+                return BifRet::err(limit_error);
             }
             bytes.iter().map(|&b| b as char).collect()
         }
@@ -1065,10 +1070,11 @@ fn format_float_with_opts(
         return Some(dreamvm_core_word::format_float_scientific(f, 20));
     };
     let opts = read_proper_list_words(heap, opts_w)?;
+    // The last format option wins; its precision is judged only once it is chosen.
     #[derive(Clone, Copy)]
     enum Mode {
-        Scientific(usize),
-        Decimals(usize),
+        Scientific(i64),
+        Decimals(i64),
         Short,
     }
     let mut mode = Mode::Scientific(20);
@@ -1088,26 +1094,23 @@ fn format_float_with_opts(
             let k_str = atoms.resolve(ts[1].as_atom()?)?;
             let n = ts[2].as_small()?;
             match k_str.as_str() {
-                // `sys_double_to_chars_fast` refuses a negative precision.
-                "decimals" if n >= 0 => mode = Mode::Decimals(n.min(OTP_FLOAT_BUF as i64) as usize),
-                // `%.*e` with a negative precision prints glibc's default of six.
-                "scientific" => {
-                    mode = Mode::Scientific(if n < 0 {
-                        6
-                    } else {
-                        n.min(OTP_FLOAT_BUF as i64) as usize
-                    });
-                }
+                "decimals" => mode = Mode::Decimals(n),
+                "scientific" => mode = Mode::Scientific(n),
                 _ => return None,
             }
         } else {
             return None;
         }
     }
+    let precision = |n: i64| usize::try_from(n).map(|n| n.min(OTP_FLOAT_BUF));
     let s = match mode {
         Mode::Short => dreamvm_core_word::format_float(f),
-        Mode::Decimals(n) => format_fixed_otp(f, n, compact),
-        Mode::Scientific(n) => dreamvm_core_word::format_float_scientific(f, n),
+        // `sys_double_to_chars_fast` refuses a negative precision.
+        Mode::Decimals(n) => format_fixed_otp(f, precision(n).ok()?, compact),
+        // `%.*e` with a negative precision prints glibc's default of six.
+        Mode::Scientific(n) => {
+            dreamvm_core_word::format_float_scientific(f, precision(n).unwrap_or(6))
+        }
     };
     // `do_float_to_charbuf` formats into `char fbuf[256]`: output that does not
     // fit with its NUL is `badarg`.
@@ -2786,14 +2789,21 @@ fn cbif_math_fmod_2<'call>(
 // `inet:*` Strict IPv4 / IPv6 Parsers (for `uri_string`)
 // ============================================================================
 
-fn read_ascii_charlist(heap: &HeapMut<'_>, w: RawWord) -> Option<String> {
+/// The characters of a proper list, any element that is not an ASCII
+/// character standing as [`INVALID`] so the address grammar rejects it.
+fn read_charlist(heap: &HeapMut<'_>, w: RawWord) -> Option<Vec<u8>> {
     let items = read_proper_list_words(heap, w)?;
-    let mut s = String::with_capacity(items.len());
-    for item in items {
-        let b = item.as_small().filter(|&v| (0..=127).contains(&v))? as u8;
-        s.push(b as char);
-    }
-    Some(s)
+    Some(
+        items
+            .into_iter()
+            .map(|item| {
+                item.as_small()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .filter(u8::is_ascii)
+                    .unwrap_or(INVALID)
+            })
+            .collect(),
+    )
 }
 
 fn inet_einval<'call>(env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
@@ -2806,19 +2816,14 @@ fn cbif_inet_parse_ipv4strict_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(s) = read_ascii_charlist(&env.ctx.heap, args[0].raw()) else {
+    let Some(chars) = read_charlist(&env.ctx.heap, args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Ok(ip) = Ipv4Addr::from_str(&s) else {
+    let Some(octets) = ipv4_strict(&chars) else {
         return inet_einval(env);
     };
-    let o = ip.octets();
-    let addr = env.ctx.heap.alloc_tuple(&[
-        RawWord::small(o[0] as i64),
-        RawWord::small(o[1] as i64),
-        RawWord::small(o[2] as i64),
-        RawWord::small(o[3] as i64),
-    ]);
+    let groups = octets.map(|octet| RawWord::small(i64::from(octet)));
+    let addr = env.ctx.heap.alloc_tuple(&groups);
     let ok = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_OK), addr);
     BifRet::ok(BifVal::from_raw_unchecked_call(ok))
 }
@@ -2827,18 +2832,14 @@ fn cbif_inet_parse_ipv6strict_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(s) = read_ascii_charlist(&env.ctx.heap, args[0].raw()) else {
+    let Some(chars) = read_charlist(&env.ctx.heap, args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Ok(ip) = Ipv6Addr::from_str(&s) else {
+    let Some(segments) = ipv6_strict(&chars) else {
         return inet_einval(env);
     };
-    let segs: Vec<RawWord> = ip
-        .segments()
-        .iter()
-        .map(|&v| RawWord::small(v as i64))
-        .collect();
-    let addr = env.ctx.heap.alloc_tuple(&segs);
+    let groups = segments.map(|segment| RawWord::small(i64::from(segment)));
+    let addr = env.ctx.heap.alloc_tuple(&groups);
     let ok = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_OK), addr);
     BifRet::ok(BifVal::from_raw_unchecked_call(ok))
 }
@@ -4451,6 +4452,122 @@ mod simd_kernel_tests {
                     );
                 })
                 .unwrap();
+        });
+    }
+}
+
+#[cfg(test)]
+mod otp_argument_order_tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use dreamvm_core_heap::region::RegionOwner;
+    use dreamvm_core_word::AtomTable;
+
+    fn with_env<R>(test: impl FnOnce(&mut CoreBifEnv<'_, '_, '_>) -> R) -> R {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(4096, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                test(&mut env)
+            })
+            .expect("bif ctx")
+            .0
+    }
+
+    /// Each expectation is what the pinned OTP's `binary_to_atom/2` and
+    /// `binary_to_existing_atom/2` raise.
+    #[test]
+    fn atom_character_limit_outranks_a_later_encoding_error() {
+        with_env(|env| {
+            let atom = |env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8], existing: bool| {
+                let bin = alloc_binary_raw(&mut env.ctx.heap, bytes);
+                binary_to_atom_impl(env, bin, AtomEnc::Utf8, existing)
+                    .into_result()
+                    .map(|_| ())
+            };
+            let bad = |bytes: &[u8]| [bytes, &[0xFF]].concat();
+            let limit = Err(BifErr::SystemLimit);
+            let badarg = Err(BifErr::BadArg);
+            // 255 characters, then a byte that is no character: the limit comes first.
+            assert_eq!(atom(env, &bad(&[b'a'; 255]), false), limit);
+            assert_eq!(atom(env, &bad(&[b'a'; 256]), false), limit);
+            // Lookup of a name that cannot exist is `badarg` either way.
+            assert_eq!(atom(env, &bad(&[b'a'; 255]), true), badarg);
+            // Fewer characters leave the encoding error to be the reason.
+            assert_eq!(atom(env, &bad(&[b'a'; 254]), false), badarg);
+            assert_eq!(atom(env, &[b'a'; 256], false), limit);
+            assert!(atom(env, &[b'a'; 255], false).is_ok());
+        });
+    }
+
+    /// Each expectation is what the pinned OTP's `float_to_binary(1.25, Options)` returns.
+    #[test]
+    fn float_precision_is_judged_for_the_last_format_option_only() {
+        with_env(|env| {
+            let key = |env: &mut CoreBifEnv<'_, '_, '_>, name: &str, n: i64| {
+                let name = RawWord::atom(env.atoms.intern(name));
+                env.ctx.heap.alloc_tuple2(name, RawWord::small(n))
+            };
+            let short = RawWord::atom(env.atoms.intern("short"));
+            let format = |env: &mut CoreBifEnv<'_, '_, '_>, options: &[RawWord]| {
+                let list = options
+                    .iter()
+                    .rev()
+                    .fold(RawWord::nil(), |acc, &o| env.ctx.heap.alloc_cons(o, acc));
+                format_float_with_opts(&env.ctx.heap, env.atoms, 1.25, Some(list))
+            };
+            let negative_decimals = key(env, "decimals", -1);
+            let scientific = key(env, "scientific", 3);
+            let negative_scientific = key(env, "scientific", -1);
+            let decimals = key(env, "decimals", 2);
+            assert_eq!(
+                format(env, &[negative_decimals, short]).as_deref(),
+                Some("1.25")
+            );
+            assert_eq!(
+                format(env, &[negative_decimals, scientific]).as_deref(),
+                Some("1.250e+00")
+            );
+            assert_eq!(
+                format(env, &[negative_scientific, decimals]).as_deref(),
+                Some("1.25")
+            );
+            assert_eq!(format(env, &[decimals, short]).as_deref(), Some("1.25"));
+            assert_eq!(format(env, &[negative_decimals]), None);
+            assert_eq!(format(env, &[short, negative_decimals]), None);
+        });
+    }
+
+    /// An address list holding something that is no ASCII character is not
+    /// an address (`einval`), not a bad argument.
+    #[test]
+    fn strict_address_parsers_answer_einval_for_non_characters() {
+        fn parse<'call>(
+            parser: for<'a> fn(&mut CoreBifEnv<'_, 'a, '_>, &[BifVal<'a>]) -> BifRet<'a>,
+            env: &mut CoreBifEnv<'_, 'call, '_>,
+            items: &[i64],
+        ) -> Vec<RawWord> {
+            let chars = items.iter().rev().fold(RawWord::nil(), |acc, &n| {
+                env.ctx.heap.alloc_cons(RawWord::small(n), acc)
+            });
+            let result = parser(env, &[BifVal::from_raw_unchecked_call(chars)])
+                .into_result()
+                .unwrap()
+                .raw();
+            env.tuple_elements(result).unwrap().to_vec()
+        }
+        with_env(|env| {
+            let einval = vec![
+                RawWord::atom(ATOM_ERROR),
+                RawWord::atom(env.atoms.intern("einval")),
+            ];
+            let v4 = [49, 46, 50, 46, 51, 46, 200];
+            assert_eq!(parse(cbif_inet_parse_ipv4strict_1, env, &v4), einval);
+            let v6 = [58, 58, 49, 0x1F600];
+            assert_eq!(parse(cbif_inet_parse_ipv6strict_1, env, &v6), einval);
         });
     }
 }

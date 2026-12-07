@@ -16,6 +16,7 @@ mod display_string_ffi;
 mod dist_ctrl;
 mod dreamvm_info;
 mod erts_debug;
+mod inet_strict;
 #[cfg(feature = "json")]
 pub mod json;
 pub mod lazy_html;
