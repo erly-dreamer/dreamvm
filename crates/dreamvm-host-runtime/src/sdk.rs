@@ -11883,6 +11883,11 @@ impl VmConfig {
         self
     }
 
+    #[cfg(all(feature = "beam-core", feature = "runtime-base", feature = "cluster"))]
+    pub(crate) const fn is_native_only(&self) -> bool {
+        self.force_native_only
+    }
+
     /// Pre-loads raw `.beam` module bytes at startup (`feature = "beam-core"`).
     #[cfg(feature = "beam-core")]
     #[must_use]

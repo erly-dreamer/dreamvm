@@ -231,15 +231,18 @@ pub(crate) fn parse_pattern(
             _ => {
                 if let Some(num_str) = verb_str.strip_prefix("LIMIT_MATCH=") {
                     let n = parse_u32_verb(num_str, verb_start)?;
-                    limit_match = Some(limit_match.map_or(n, |cur| cur.min(n)));
+                    limit_match = Some(n);
                     true
-                } else if let Some(num_str) = verb_str.strip_prefix("LIMIT_DEPTH=") {
+                } else if let Some(num_str) = verb_str
+                    .strip_prefix("LIMIT_DEPTH=")
+                    .or_else(|| verb_str.strip_prefix("LIMIT_RECURSION="))
+                {
                     let n = parse_u32_verb(num_str, verb_start)?;
-                    limit_depth = Some(limit_depth.map_or(n, |cur| cur.min(n)));
+                    limit_depth = Some(n);
                     true
                 } else if let Some(num_str) = verb_str.strip_prefix("LIMIT_HEAP=") {
                     let n = parse_u32_verb(num_str, verb_start)?;
-                    limit_heap = Some(limit_heap.map_or(n, |cur| cur.min(n)));
+                    limit_heap = Some(n);
                     true
                 } else {
                     // Not a leading compile-time verb; stop scanning leading verbs so the

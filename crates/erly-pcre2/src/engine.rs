@@ -140,6 +140,7 @@ enum UndoEntry {
         prev: u32,
     },
     Mark(Option<u32>),
+    CaptureDepth(usize),
 }
 
 /// Reusable, resumable match execution state.
@@ -178,6 +179,7 @@ pub struct MatchState {
     pos: usize,
     keep_start: usize,
     match_calls: u32,
+    capture_depth: usize,
     active_repeat: Option<ActiveRepeat>,
     frames: Vec<MatchFrame>,
     undo_trail: Vec<UndoEntry>,
@@ -222,6 +224,7 @@ impl MatchState {
             pos: 0,
             keep_start: 0,
             match_calls: 0,
+            capture_depth: 0,
             active_repeat: None,
             frames: Vec::new(),
             undo_trail: Vec::new(),
@@ -650,6 +653,7 @@ impl MatchState {
             self.keep_start = self.attempt_start;
             self.subject_start = 0;
             self.subject_end = subject.len();
+            self.capture_depth = 0;
             self.active_repeat = None;
             self.frames.clear();
             self.undo_trail.clear();
@@ -755,6 +759,11 @@ impl MatchState {
                     self.counter_slots[s] = prev;
                 }
                 UndoEntry::KeepStart(_) | UndoEntry::Mark(_) => {}
+                UndoEntry::CaptureDepth(prev) => {
+                    let cur = self.capture_depth;
+                    self.push_undo_checked(UndoEntry::CaptureDepth(cur))?;
+                    self.capture_depth = prev;
+                }
             }
         }
         self.active_calls.pop();
@@ -993,6 +1002,28 @@ impl MatchState {
                 }
                 Insn::SaveStart(group) => {
                     let idx = group as usize;
+                    if group > 0 {
+                        let prev_depth = self.capture_depth;
+                        let next_depth = prev_depth.saturating_add(1);
+                        if 1usize
+                            .saturating_add(self.frames.len())
+                            .saturating_add(next_depth)
+                            >= self.effective_depth_limit
+                        {
+                            self.phase = Phase::Finished;
+                            return PhaseOut::Done(Step::Error(
+                                MatchError::DepthLimit,
+                                *units_spent,
+                            ));
+                        }
+                        if let Err(err) =
+                            self.push_undo_checked(UndoEntry::CaptureDepth(prev_depth))
+                        {
+                            self.phase = Phase::Finished;
+                            return PhaseOut::Done(Step::Error(err, *units_spent));
+                        }
+                        self.capture_depth = next_depth;
+                    }
                     let prev = self.pending_starts[idx];
                     if let Err(err) =
                         self.push_undo_checked(UndoEntry::PendingStart { group, prev })
@@ -1005,6 +1036,18 @@ impl MatchState {
                 }
                 Insn::SaveEnd(group) => {
                     let idx = group as usize;
+                    if group > 0 {
+                        let prev_depth = self.capture_depth;
+                        if prev_depth > 0 {
+                            if let Err(err) =
+                                self.push_undo_checked(UndoEntry::CaptureDepth(prev_depth))
+                            {
+                                self.phase = Phase::Finished;
+                                return PhaseOut::Done(Step::Error(err, *units_spent));
+                            }
+                            self.capture_depth = prev_depth - 1;
+                        }
+                    }
                     let start = self.pending_starts[idx].unwrap_or(self.pos);
                     let prev = self.captures[idx];
                     if let Err(err) = self.push_undo_checked(UndoEntry::Capture { group, prev }) {
@@ -1385,6 +1428,19 @@ impl MatchState {
                                                 .collect();
                                             for g in inner_groups {
                                                 if let Some(start) = self.pending_starts[g].take() {
+                                                    if g > 0 && self.capture_depth > 0 {
+                                                        let prev_depth = self.capture_depth;
+                                                        if let Err(err) = self.push_undo_checked(
+                                                            UndoEntry::CaptureDepth(prev_depth),
+                                                        ) {
+                                                            self.phase = Phase::Finished;
+                                                            return PhaseOut::Done(Step::Error(
+                                                                err,
+                                                                *units_spent,
+                                                            ));
+                                                        }
+                                                        self.capture_depth = prev_depth - 1;
+                                                    }
                                                     if let Err(err) = self.push_undo_checked(
                                                         UndoEntry::PendingStart {
                                                             group: g as u32,
@@ -1624,20 +1680,25 @@ impl MatchState {
                     self.counter_slots[slot as usize] = 0;
                     self.pc += 1;
                 }
-                Insn::CounterIncLtJump {
+                Insn::CounterLoopTail {
                     slot,
-                    target_count,
-                    loop_pc,
+                    min,
+                    max,
+                    body_pc,
+                    greedy,
+                    progress_slot,
                 } => {
                     let prev = self.counter_slots[slot as usize];
-                    if let Err(err) = self.push_undo_checked(UndoEntry::Counter { slot, prev }) {
-                        self.phase = Phase::Finished;
-                        return PhaseOut::Done(Step::Error(err, *units_spent));
-                    }
                     if let Some(next) = prev.checked_add(1) {
-                        self.counter_slots[slot as usize] = next;
-                        if next < target_count {
-                            if loop_pc <= self.pc {
+                        if next < min {
+                            if let Err(err) =
+                                self.push_undo_checked(UndoEntry::Counter { slot, prev })
+                            {
+                                self.phase = Phase::Finished;
+                                return PhaseOut::Done(Step::Error(err, *units_spent));
+                            }
+                            self.counter_slots[slot as usize] = next;
+                            if body_pc <= self.pc {
                                 self.match_calls = self.match_calls.saturating_add(1);
                                 if self.match_calls > self.effective_match_limit {
                                     self.phase = Phase::Finished;
@@ -1647,9 +1708,56 @@ impl MatchState {
                                     ));
                                 }
                             }
-                            self.pc = loop_pc;
-                        } else {
+                            self.pc = body_pc;
+                        } else if max.is_some_and(|mx| next >= mx)
+                            || progress_slot
+                                .is_some_and(|ps| self.pos == self.progress_slots[ps as usize])
+                        {
                             self.pc += 1;
+                        } else {
+                            let after_pc = self.pc + 1;
+                            // For unbounded `{min,}`, cap the stored counter at `min` so long
+                            // subjects never overflow `u32` or record redundant counter undos.
+                            let stored = if max.is_none() { next.min(min) } else { next };
+                            if greedy {
+                                if let Err(err) = self.push_frame_checked(MatchFrame::Choice {
+                                    pc: after_pc,
+                                    pos: self.pos,
+                                    trail_len: self.undo_trail.len() as u32,
+                                }) {
+                                    self.phase = Phase::Finished;
+                                    return PhaseOut::Done(Step::Error(err, *units_spent));
+                                }
+                                if stored != prev {
+                                    if let Err(err) =
+                                        self.push_undo_checked(UndoEntry::Counter { slot, prev })
+                                    {
+                                        self.phase = Phase::Finished;
+                                        return PhaseOut::Done(Step::Error(err, *units_spent));
+                                    }
+                                    self.counter_slots[slot as usize] = stored;
+                                }
+                                self.pc = body_pc;
+                            } else {
+                                if stored != prev {
+                                    if let Err(err) =
+                                        self.push_undo_checked(UndoEntry::Counter { slot, prev })
+                                    {
+                                        self.phase = Phase::Finished;
+                                        return PhaseOut::Done(Step::Error(err, *units_spent));
+                                    }
+                                    self.counter_slots[slot as usize] = stored;
+                                }
+                                if let Err(err) = self.push_frame_checked(MatchFrame::Choice {
+                                    pc: body_pc,
+                                    pos: self.pos,
+                                    trail_len: self.undo_trail.len() as u32,
+                                }) {
+                                    self.phase = Phase::Finished;
+                                    return PhaseOut::Done(Step::Error(err, *units_spent));
+                                }
+                                self.pc = after_pc;
+                            }
                         }
                     } else {
                         failed = true;
@@ -1823,7 +1931,7 @@ impl MatchState {
         if self.match_calls > self.effective_match_limit {
             return Err(MatchError::MatchLimit);
         }
-        if self.frames.len() >= self.effective_depth_limit {
+        if self.frames.len().saturating_add(self.capture_depth) >= self.effective_depth_limit {
             return Err(MatchError::DepthLimit);
         }
         self.frames.push(frame);
@@ -1856,6 +1964,9 @@ impl MatchState {
                 }
                 UndoEntry::Mark(prev) => {
                     self.mark = prev;
+                }
+                UndoEntry::CaptureDepth(prev) => {
+                    self.capture_depth = prev;
                 }
             }
         }

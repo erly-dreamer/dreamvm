@@ -608,7 +608,7 @@ fn explicit_mix_build_wins_for_mix_and_preserves_non_mix_lib_dirs() {
     }
 
     let otp =
-        dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+        dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
     let erlc = otp.executable("erlc").expect("erlc");
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("rust_outer");
@@ -812,7 +812,7 @@ fn vm_config_from_project_dir_honors_available_parallelism_and_dreamvm_scheduler
             }
         }
         let out =
-            dreamvm_test::toolchain::output_bounded(&mut cmd, std::time::Duration::from_secs(30));
+            dreamvm_test_toolchain::output_bounded(&mut cmd, std::time::Duration::from_secs(30));
         assert!(
             out.status.success(),
             "child mode {mode} failed:\nstdout: {}\nstderr: {}",

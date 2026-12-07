@@ -6927,6 +6927,7 @@ fn stage_reentrant_bif_call(
             ets: ets_ref,
             resources: res_ref,
             persistent_terms: pt_ref,
+            regex_cache: env.code_server.map(|cs| &cs.regex_cache),
             schedulers,
             sandbox_surface,
             bif_visibility,

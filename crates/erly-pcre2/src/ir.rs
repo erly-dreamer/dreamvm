@@ -4,6 +4,10 @@ use crate::ast::{AnchorKind, RepeatMode};
 use crate::options::{Bsr, CompileOptions, Newline};
 use crate::ucd::{self, UnicodeProperty};
 
+/// Hard cap on compiled instructions, slots, and table elements shared between
+/// compilation and untrusted `ERLYRE01` binary decoding.
+pub(crate) const MAX_COMPILED_INSNS: usize = 1_000_000;
+
 /// 256-bit byte lookup table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BitSet {
@@ -319,11 +323,20 @@ pub(crate) enum Insn {
     CheckProgressOrExit { slot: u32, exit_pc: u32 },
     /// Initialize loop counter `slot` to 0.
     CounterInit { slot: u32 },
-    /// Increment loop counter `slot`; if `< target_count`, jump to `loop_pc`.
-    CounterIncLtJump {
+    /// Unified counted repeat tail (`child{min, max}` with `min >= 1`), compiling `child` once.
+    ///
+    /// Increments `counter[slot]` after an iteration of `body_pc`:
+    /// - if `next < min`, jumps unconditionally back to `body_pc` (mandatory iteration);
+    /// - if `max == Some(mx) && next >= mx`, exits by falling through to `pc + 1`;
+    /// - if `progress_slot == Some(pslot)` and `pos == progress_slots[pslot]`, exits to `pc + 1`;
+    /// - otherwise branches between `body_pc` and `pc + 1` according to `greedy`.
+    CounterLoopTail {
         slot: u32,
-        target_count: u32,
-        loop_pc: u32,
+        min: u32,
+        max: Option<u32>,
+        body_pc: u32,
+        greedy: bool,
+        progress_slot: Option<u32>,
     },
     /// Optional bounded repeat step: if `counter[slot] < max_extra`, increment and `Split`
     /// between `body_pc` and `after_pc` (order depends on `greedy`).

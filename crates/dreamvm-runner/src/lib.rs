@@ -196,7 +196,6 @@ mod result_format;
 pub mod run_cmd;
 #[cfg(all(feature = "cli", feature = "beam-std"))]
 mod rustler_compatibility;
-/// Embedded Erlang and Elixir toolchain dispatch and Mix helpers for host binaries.
 #[cfg(feature = "beam-std")]
 pub mod toolchain;
 #[cfg(all(test, feature = "cli", feature = "beam-std"))]

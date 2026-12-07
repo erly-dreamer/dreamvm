@@ -119,7 +119,7 @@ pub(crate) fn check_publishability(packages: &[PackageSpec]) -> Vec<String> {
     errors
 }
 
-/// Verify the target `49 = 43 publishable + 6 internal` workspace crate count.
+/// Verify the target `50 = 44 publishable + 6 internal` workspace crate count.
 pub(crate) fn check_workspace_counts(packages: &[PackageSpec]) -> Vec<String> {
     let total = packages.len();
     let publishable = packages.iter().filter(|p| p.publishable).count();

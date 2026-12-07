@@ -538,11 +538,11 @@ fn round_robin_spawn_delivers_causal_token_before_child_first_turn_on_peer_sched
              erlang:error(immediate_boom).\n",
     )
     .unwrap();
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let erlc = otp.executable("erlc").expect("erlc");
     let mut cmd = Command::new(erlc);
     cmd.arg("-o").arg(&dir).arg(&erl);
-    let out = dreamvm_test::toolchain::output_bounded(&mut cmd, std::time::Duration::from_secs(30));
+    let out = dreamvm_test_toolchain::output_bounded(&mut cmd, std::time::Duration::from_secs(30));
     assert!(
         out.status.success(),
         "erlc failed: {}",

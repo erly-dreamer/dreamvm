@@ -6,14 +6,16 @@
 //! panicking or allocating unbounded memory.
 
 use crate::ast::{AnchorKind, RepeatMode};
-use crate::ir::{BitSet, Code, ExtClass, ExtClassOp, Insn, StudyInfo, VerbOp, XClass};
+use crate::ir::{
+    BitSet, Code, ExtClass, ExtClassOp, Insn, MAX_COMPILED_INSNS, StudyInfo, VerbOp, XClass,
+};
 use crate::options::{Bsr, CompileOptions, DecodeError, Newline};
 use crate::ucd::UnicodeProperty;
 
 const MAGIC: &[u8; 8] = b"ERLYRE01";
 
 /// Hard structural cap on count fields to prevent memory bombs on untrusted inputs.
-const MAX_SECTION_ELEMS: usize = 1_000_000;
+const MAX_SECTION_ELEMS: usize = MAX_COMPILED_INSNS;
 
 impl Code {
     /// Serialize this compiled pattern into the `ERLYRE01` binary IR format.
@@ -594,11 +596,33 @@ impl Code {
                         return Err(DecodeError::new("counter slot out of bounds"));
                     }
                 }
-                Insn::CounterIncLtJump { slot, loop_pc, .. } => {
+                Insn::CounterLoopTail {
+                    slot,
+                    min,
+                    max,
+                    body_pc,
+                    progress_slot,
+                    ..
+                } => {
                     if slot >= counter_slot_count {
                         return Err(DecodeError::new("counter slot out of bounds"));
                     }
-                    check_pc(loop_pc)?;
+                    if min == 0 {
+                        return Err(DecodeError::new("CounterLoopTail min must be >= 1"));
+                    }
+                    if let Some(m) = max
+                        && min > m
+                    {
+                        return Err(DecodeError::new("CounterLoopTail min > max"));
+                    }
+                    if let Some(ps) = progress_slot
+                        && ps >= progress_slot_count
+                    {
+                        return Err(DecodeError::new(
+                            "CounterLoopTail progress slot out of bounds",
+                        ));
+                    }
+                    check_pc(body_pc)?;
                 }
                 Insn::CounterOptSplit {
                     slot,
@@ -1216,15 +1240,21 @@ fn encode_insn(w: &mut Writer, insn: Insn) {
             w.write_u8(38);
             w.write_u32(slot);
         }
-        Insn::CounterIncLtJump {
+        Insn::CounterLoopTail {
             slot,
-            target_count,
-            loop_pc,
+            min,
+            max,
+            body_pc,
+            greedy,
+            progress_slot,
         } => {
             w.write_u8(39);
             w.write_u32(slot);
-            w.write_u32(target_count);
-            w.write_u32(loop_pc);
+            w.write_u32(min);
+            w.write_opt_u32(max);
+            w.write_u32(body_pc);
+            w.write_u8(u8::from(greedy));
+            w.write_opt_u32(progress_slot);
         }
         Insn::CounterOptSplit {
             slot,
@@ -1462,10 +1492,13 @@ fn decode_insn(r: &mut Reader<'_>) -> Result<Insn, DecodeError> {
         38 => Ok(Insn::CounterInit {
             slot: r.read_u32()?,
         }),
-        39 => Ok(Insn::CounterIncLtJump {
+        39 => Ok(Insn::CounterLoopTail {
             slot: r.read_u32()?,
-            target_count: r.read_u32()?,
-            loop_pc: r.read_u32()?,
+            min: r.read_u32()?,
+            max: r.read_opt_u32()?,
+            body_pc: r.read_u32()?,
+            greedy: r.read_bool()?,
+            progress_slot: r.read_opt_u32()?,
         }),
         40 => Ok(Insn::CounterOptSplit {
             slot: r.read_u32()?,

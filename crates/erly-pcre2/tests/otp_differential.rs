@@ -2,7 +2,9 @@
 //! and live differential oracle against pinned Erlang/OTP 29.1.2 `re:run/3`.
 
 use std::process::Command;
+use std::time::Duration;
 
+use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 use erly_pcre2::{
     Bsr, Code, CompileOptions, Limits, MatchError, MatchOptions, MatchState, Newline, Step,
 };
@@ -313,18 +315,13 @@ fn phase2_and_phase3_resumability_budget_1_7_max_bit_identical() {
 
 /// Differential test comparing `erly-pcre2` directly against pinned OTP 29.1.2 (`erl` `re:run/3`).
 ///
-/// Runs all vectors in a single Erlang VM invocation to stay fast (<0.5s).
-/// If `erl` is not installed on PATH (e.g. a standalone Rust-only environment),
-/// skips cleanly rather than failing spuriously.
+/// Runs all vectors in a single bounded Erlang VM invocation to stay fast (<0.5s).
+/// If no pinned OTP installation is available in this environment, skips cleanly.
 #[test]
 fn differential_against_live_otp_29_pcre2() {
-    let has_erl = Command::new("erl")
-        .args(["-noshell", "-eval", "halt()."])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_erl {
+    let Ok(otp) = OtpInstallation::discover() else {
         return;
-    }
+    };
 
     struct VecCase {
         name: &'static str,
@@ -499,6 +496,89 @@ fn differential_against_live_otp_29_pcre2() {
             bsr: Bsr::AnyCrLf,
             ..c("bsr_anycrlf_vt", r"\R", "\x0B")
         },
+        // Single-loop counted repeats (nullable, conditional, greedy/lazy/possessive, nested)
+        c("counted_1_3_null_a", r"(a|){1,3}", "aa"),
+        c("counted_2_4_null_a", r"(a|){2,4}", "a"),
+        c("counted_2_inf_null_a", r"(a|){2,}", "a"),
+        c("counted_2_inf_lazy_aa", r"(a|){2,}?b", "aab"),
+        c("counted_2_4_lazy_aa", r"(a|){2,4}?b", "aab"),
+        c("counted_cond_0_4", r"(?(1)b|(a?)){0,4}", "b"),
+        c("counted_cond_1_4", r"(?(1)b|(a?)){1,4}", "b"),
+        c("counted_cond_2_4", r"(?(1)b|(a?)){2,4}", "b"),
+        c("counted_cond_2_inf", r"(?(1)b|(a?)){2,}", "b"),
+        c("counted_cond_3_5_miss", r"(?(1)b|(a?)){3,5}", "b"),
+        c(
+            "counted_iter2_empty_inf",
+            r"(?(1)b|(?(2)(c?)|(a))){2,}",
+            "ab",
+        ),
+        c(
+            "counted_iter2_empty_2_4",
+            r"(?(1)b|(?(2)(c?)|(a))){2,4}",
+            "ab",
+        ),
+        c(
+            "counted_iter2_empty_inf_lazy",
+            r"(?(1)b|(?(2)(c?)|(a))){2,}?bb$",
+            "abbb",
+        ),
+        c(
+            "counted_iter2_empty_2_4_lazy",
+            r"(?(1)b|(?(2)(c?)|(a))){2,4}?bb$",
+            "abbb",
+        ),
+        c("counted_bt_1_3", r"(ab|a){1,3}b", "aab"),
+        c("counted_bt_2_4", r"(ab|a){2,4}b", "aaab"),
+        c("counted_bt_2_inf", r"(ab|a){2,}b", "aaab"),
+        c("counted_bt_2_4_lazy", r"(a|ab){2,4}?c", "aabc"),
+        c("counted_poss_1_2", r"(a|ab){1,2}+c", "abc"),
+        c("counted_sub_call", r"((?:a){2,3})-(?1)", "aa-aaa"),
+        c(
+            "counted_nested_1_2",
+            r"(?:(?:(?:(?:(?:a){1,2}){1,2}){1,2}){1,2}){1,2}",
+            "aaaa",
+        ),
+        c(
+            "counted_nested_2_inf_hit",
+            r"(?:(?:(?:a){2,}){2,}){2,}",
+            "aaaaaaaa",
+        ),
+        c(
+            "counted_nested_2_inf_miss",
+            r"(?:(?:(?:a){2,}){2,}){2,}",
+            "aaaaaaa",
+        ),
+        // Inline `(*LIMIT_RECURSION=N)` and duplicate inline `(*LIMIT_*=N)` last-one-wins
+        c(
+            "limit_rec_2_err",
+            r"(*NO_START_OPT)(*LIMIT_RECURSION=2)(a|a)+b",
+            "aaaaaaac",
+        ),
+        c(
+            "limit_rec_dup_hi",
+            r"(*NO_START_OPT)(*LIMIT_RECURSION=2)(*LIMIT_RECURSION=200)(a|a)+b",
+            "aaaaaaac",
+        ),
+        c(
+            "limit_rec_dup_lo",
+            r"(*NO_START_OPT)(*LIMIT_RECURSION=200)(*LIMIT_RECURSION=2)(a|a)+b",
+            "aaaaaaac",
+        ),
+        c(
+            "limit_depth_rec_mix",
+            r"(*NO_START_OPT)(*LIMIT_DEPTH=2)(*LIMIT_RECURSION=200)(a|a)+b",
+            "aaaaaaac",
+        ),
+        c(
+            "limit_match_dup_hi",
+            r"(*NO_START_OPT)(*LIMIT_MATCH=5)(*LIMIT_MATCH=20000)(a+)+b",
+            "aaaaaaaaac",
+        ),
+        c(
+            "limit_match_dup_lo",
+            r"(*NO_START_OPT)(*LIMIT_MATCH=20000)(*LIMIT_MATCH=5)(a+)+b",
+            "aaaaaaaaac",
+        ),
     ];
 
     // Build a single Erlang expression evaluating every case and printing `idx:Result\n`.
@@ -544,17 +624,17 @@ fn differential_against_live_otp_29_pcre2() {
         "Cases = [{}], \
          lists:foreach(fun({{Idx, Pat, Sub, Opts}}) -> \
            {{ok, MP}} = re:compile(Pat, Opts), \
-           Res = re:run(Sub, MP, [{{capture, all, index}}]), \
+           Res = re:run(Sub, MP, [report_errors, {{capture, all, index}}]), \
            io:format(\"~p:~p~n\", [Idx, Res]) \
          end, Cases), \
          halt().",
         erl_items.join(", ")
     );
 
-    let output = Command::new("erl")
-        .args(["-noshell", "-eval", &eval_src])
-        .output()
-        .expect("spawn erl");
+    let mut cmd = Command::new(otp.executable("erl").expect("erl executable"));
+    cmd.args(["-noshell", "-eval", &eval_src])
+        .env("ERL_CRASH_DUMP", "/dev/null");
+    let output = output_bounded(&mut cmd, Duration::from_secs(30));
     assert!(
         output.status.success(),
         "erl failed: {}",
@@ -595,9 +675,9 @@ fn differential_against_live_otp_29_pcre2() {
             Limits::default(),
             7,
         );
-        let ours_formatted = match res.unwrap_or_else(|e| panic!("case `{}` err: {e}", tc.name)) {
-            None => format!("{idx}:nomatch"),
-            Some((caps, _)) => {
+        let ours_formatted = match res {
+            Ok(None) => format!("{idx}:nomatch"),
+            Ok(Some((caps, _))) => {
                 // OTP trims trailing `{-1, 0}` unset captures from `{capture, all, index}`.
                 let mut trimmed = caps.clone();
                 while trimmed.len() > 1 && trimmed.last() == Some(&None) {
@@ -612,6 +692,9 @@ fn differential_against_live_otp_29_pcre2() {
                     .collect();
                 format!("{idx}:{{match,[{}]}}", tuples.join(","))
             }
+            Err(MatchError::MatchLimit) => format!("{idx}:{{error,match_limit}}"),
+            Err(MatchError::DepthLimit) => format!("{idx}:{{error,match_limit_recursion}}"),
+            Err(e) => panic!("case `{}` unexpected err: {e}", tc.name),
         };
 
         assert_eq!(

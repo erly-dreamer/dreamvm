@@ -304,7 +304,11 @@ impl NamedVm {
     pub async fn start(vm: VmConfig, node: NamedNodeConfig) -> Result<Self, NamedNodeError> {
         let vm_cfg = vm.node_name(node.name.as_str());
         #[cfg(feature = "beam-core")]
-        let vm_cfg = vm_cfg.with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec());
+        let vm_cfg = if vm_cfg.is_native_only() {
+            vm_cfg
+        } else {
+            vm_cfg.with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec())
+        };
         let vm = Vm::start(vm_cfg).await?;
         match attach(&vm, &node).await {
             Ok((hooks, core, listen_addr)) => Ok(Self {
@@ -332,7 +336,11 @@ impl NamedVm {
     pub fn start_blocking(vm: VmConfig, node: NamedNodeConfig) -> Result<Self, NamedNodeError> {
         let vm_cfg = vm.node_name(node.name.as_str());
         #[cfg(feature = "beam-core")]
-        let vm_cfg = vm_cfg.with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec());
+        let vm_cfg = if vm_cfg.is_native_only() {
+            vm_cfg
+        } else {
+            vm_cfg.with_beam_bytes(DREAMVM_CLUSTER_BEAM.to_vec())
+        };
         let vm = Vm::start_blocking(vm_cfg)?;
         let Some(tokio) = vm.core().distribution_parts().map(|parts| parts.tokio) else {
             let _ = vm.stop_blocking();

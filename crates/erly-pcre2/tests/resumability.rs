@@ -519,3 +519,367 @@ fn match_limit_resets_per_attempt_start() {
         assert_eq!(res_err, Err(MatchError::MatchLimit), "limit={limit}");
     }
 }
+
+#[test]
+fn nested_counted_repeats_compile_in_linear_time_and_space() {
+    use std::time::Instant;
+
+    // Depth-30 `(?:(?:...a...){1,2}){1,2}` and `(?:(?:...a...){2,}){2,}`:
+    // Previously compiled each body twice (`2^30` instructions -> compile-time OOM/CPU DoS).
+    // Now each counted repeat emits a single loop compiling its child once (`O(depth)` insns).
+    let build_nested = |depth: usize, quant: &str| -> Vec<u8> {
+        let mut pat = Vec::new();
+        for _ in 0..depth {
+            pat.extend_from_slice(b"(?:");
+        }
+        pat.push(b'a');
+        for _ in 0..depth {
+            pat.push(b')');
+            pat.extend_from_slice(quant.as_bytes());
+        }
+        pat
+    };
+
+    let pat_1_2 = build_nested(30, "{1,2}");
+    let t0 = Instant::now();
+    let code_1_2 = Code::compile(&pat_1_2, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode)
+        .expect("depth-30 {1,2} must compile cleanly");
+    let elapsed_1_2 = t0.elapsed();
+    assert!(
+        elapsed_1_2.as_millis() < 100,
+        "depth-30 {{1,2}} compile took too long: {elapsed_1_2:?}"
+    );
+    assert!(
+        code_1_2.byte_size() < 8192,
+        "depth-30 {{1,2}} should be O(depth) bytes, got {}",
+        code_1_2.byte_size()
+    );
+    let rt_1_2 = Code::from_bytes(&code_1_2.to_bytes()).expect("ERLYRE01 roundtrip");
+    assert_eq!(code_1_2, rt_1_2);
+
+    let (m_one, _, _) = run_with_budget(
+        &code_1_2,
+        b"a",
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        64,
+    );
+    assert_eq!(m_one, Ok(Some(vec![Some((0, 1))])));
+    let (m_five, _, _) = run_with_budget(
+        &code_1_2,
+        b"aaaaa",
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        64,
+    );
+    assert_eq!(m_five, Ok(Some(vec![Some((0, 5))])));
+    let (m_no, _, _) = run_with_budget(
+        &code_1_2,
+        b"bbb",
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        64,
+    );
+    assert_eq!(m_no, Ok(None));
+
+    let pat_2_inf = build_nested(30, "{2,}");
+    let t1 = Instant::now();
+    let code_2_inf = Code::compile(&pat_2_inf, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode)
+        .expect("depth-30 {2,} must compile cleanly");
+    let elapsed_2_inf = t1.elapsed();
+    assert!(
+        elapsed_2_inf.as_millis() < 100,
+        "depth-30 {{2,}} compile took too long: {elapsed_2_inf:?}"
+    );
+    assert!(
+        code_2_inf.byte_size() < 8192,
+        "depth-30 {{2,}} should be O(depth) bytes, got {}",
+        code_2_inf.byte_size()
+    );
+    let rt_2_inf = Code::from_bytes(&code_2_inf.to_bytes()).expect("ERLYRE01 roundtrip");
+    assert_eq!(code_2_inf, rt_2_inf);
+
+    // Depth-30 `{2,}` requires 2^30 'a's, so short subjects reject cleanly.
+    let (r_b, _, _) = run_with_budget(
+        &code_2_inf,
+        b"b",
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        64,
+    );
+    assert_eq!(r_b, Ok(None));
+    let (r_a, _, _) = run_with_budget(
+        &code_2_inf,
+        b"a",
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        64,
+    );
+    assert_eq!(r_a, Ok(None));
+    let (r_aa, _, _) = run_with_budget(
+        &code_2_inf,
+        b"aaaa",
+        0,
+        MatchOptions::EMPTY,
+        Limits {
+            match_limit: Some(500),
+            ..Limits::default()
+        },
+        64,
+    );
+    assert!(matches!(r_aa, Ok(None) | Err(MatchError::MatchLimit)));
+
+    // Depth-30 nullable `{2,}` also stays O(depth) and terminates cleanly on empty input.
+    let mut pat_null = Vec::new();
+    for _ in 0..30 {
+        pat_null.extend_from_slice(b"(?:");
+    }
+    pat_null.extend_from_slice(b"a?");
+    for _ in 0..30 {
+        pat_null.extend_from_slice(b"){2,}");
+    }
+    let code_null = Code::compile(&pat_null, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode)
+        .expect("depth-30 nullable {2,} must compile cleanly");
+    assert!(
+        code_null.byte_size() < 8192,
+        "depth-30 nullable {{2,}} should be O(depth) bytes, got {}",
+        code_null.byte_size()
+    );
+}
+
+#[test]
+fn compile_time_instruction_and_literal_caps_reject_oversized_patterns() {
+    // Pattern emitting > MAX_COMPILED_INSNS (1,000,000) instructions (`a|a|...`: 3 insns/branch).
+    let mut big_alt = Vec::with_capacity(340_000 * 2);
+    for i in 0..340_000 {
+        if i > 0 {
+            big_alt.push(b'|');
+        }
+        big_alt.push(b'a');
+    }
+    let err_insns = Code::compile(&big_alt, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode)
+        .expect_err("oversized instruction stream must be rejected");
+    assert_eq!(err_insns.code, 120);
+    assert!(err_insns.message.contains("too large"), "err: {err_insns}");
+
+    // Pattern exceeding literal buffer cap (> 1,000,000 bytes).
+    let big_lit = vec![b'x'; 1_000_005];
+    let err_lit = Code::compile(&big_lit, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode)
+        .expect_err("oversized literal table must be rejected");
+    assert_eq!(err_lit.code, 120);
+    assert!(err_lit.message.contains("too large"), "err: {err_lit}");
+}
+
+#[test]
+fn limit_recursion_synonym_and_duplicate_inline_limit_verbs_match_pcre2() {
+    // 1. `(*LIMIT_RECURSION=N)` is a synonym for `(*LIMIT_DEPTH=N)`.
+    let subj = b"aaaaaaac";
+    let code_rec = Code::compile(
+        br"(*NO_START_OPT)(*LIMIT_RECURSION=2)(a|a)+b",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .expect("(*LIMIT_RECURSION=2) must compile");
+    let (res_rec, _, _) = run_with_budget(
+        &code_rec,
+        subj,
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        100,
+    );
+    assert_eq!(res_rec, Err(MatchError::DepthLimit));
+
+    // 2. Duplicate inline `(*LIMIT_MATCH=...)`: last-one-wins among inline verbs.
+    let sub_ml = b"aaaaaaaaac";
+    let code_ml_hi = Code::compile(
+        br"(*NO_START_OPT)(*LIMIT_MATCH=5)(*LIMIT_MATCH=20000)(a+)+b",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .expect("compile");
+    let (res_ml_hi, _, _) = run_with_budget(
+        &code_ml_hi,
+        sub_ml,
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        1000,
+    );
+    assert_eq!(
+        res_ml_hi,
+        Ok(None),
+        "last inline LIMIT_MATCH=20000 must win over 5"
+    );
+
+    let code_ml_lo = Code::compile(
+        br"(*NO_START_OPT)(*LIMIT_MATCH=20000)(*LIMIT_MATCH=5)(a+)+b",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .expect("compile");
+    let (res_ml_lo, _, _) = run_with_budget(
+        &code_ml_lo,
+        sub_ml,
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        1000,
+    );
+    assert_eq!(
+        res_ml_lo,
+        Err(MatchError::MatchLimit),
+        "last inline LIMIT_MATCH=5 must win over 20000"
+    );
+
+    // Runtime `Limits::match_limit` still takes `min(call_opt, inline)`.
+    let (res_ml_opt_lo, _, _) = run_with_budget(
+        &code_ml_hi,
+        sub_ml,
+        0,
+        MatchOptions::EMPTY,
+        Limits {
+            match_limit: Some(5),
+            ..Limits::default()
+        },
+        1000,
+    );
+    assert_eq!(res_ml_opt_lo, Err(MatchError::MatchLimit));
+    let (res_ml_opt_hi, _, _) = run_with_budget(
+        &code_ml_lo,
+        sub_ml,
+        0,
+        MatchOptions::EMPTY,
+        Limits {
+            match_limit: Some(20_000),
+            ..Limits::default()
+        },
+        1000,
+    );
+    assert_eq!(res_ml_opt_hi, Err(MatchError::MatchLimit));
+
+    // 3. Duplicate inline `(*LIMIT_DEPTH=...)` and `(*LIMIT_RECURSION=...)`: last-one-wins,
+    // including across mixed `LIMIT_DEPTH` / `LIMIT_RECURSION`.
+    for pat in [
+        &b"(*NO_START_OPT)(*LIMIT_DEPTH=2)(*LIMIT_DEPTH=200)(a|a)+b"[..],
+        &b"(*NO_START_OPT)(*LIMIT_RECURSION=2)(*LIMIT_RECURSION=200)(a|a)+b"[..],
+        &b"(*NO_START_OPT)(*LIMIT_DEPTH=2)(*LIMIT_RECURSION=200)(a|a)+b"[..],
+        &b"(*NO_START_OPT)(*LIMIT_RECURSION=2)(*LIMIT_DEPTH=200)(a|a)+b"[..],
+    ] {
+        let c =
+            Code::compile(pat, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode).expect("compile");
+        let (r, _, _) = run_with_budget(&c, subj, 0, MatchOptions::EMPTY, Limits::default(), 1000);
+        assert_eq!(
+            r,
+            Ok(None),
+            "last inline depth/recursion=200 must win for {:?}",
+            std::str::from_utf8(pat)
+        );
+        // Runtime `depth_limit = Some(2)` still overrides inline `200` downward via min().
+        let (r_opt, _, _) = run_with_budget(
+            &c,
+            subj,
+            0,
+            MatchOptions::EMPTY,
+            Limits {
+                depth_limit: Some(2),
+                ..Limits::default()
+            },
+            1000,
+        );
+        assert_eq!(r_opt, Err(MatchError::DepthLimit));
+    }
+
+    for pat in [
+        &b"(*NO_START_OPT)(*LIMIT_DEPTH=200)(*LIMIT_DEPTH=2)(a|a)+b"[..],
+        &b"(*NO_START_OPT)(*LIMIT_RECURSION=200)(*LIMIT_RECURSION=2)(a|a)+b"[..],
+        &b"(*NO_START_OPT)(*LIMIT_DEPTH=200)(*LIMIT_RECURSION=2)(a|a)+b"[..],
+        &b"(*NO_START_OPT)(*LIMIT_RECURSION=200)(*LIMIT_DEPTH=2)(a|a)+b"[..],
+    ] {
+        let c =
+            Code::compile(pat, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode).expect("compile");
+        let (r, _, _) = run_with_budget(&c, subj, 0, MatchOptions::EMPTY, Limits::default(), 1000);
+        assert_eq!(
+            r,
+            Err(MatchError::DepthLimit),
+            "last inline depth/recursion=2 must win for {:?}",
+            std::str::from_utf8(pat)
+        );
+        // Runtime `depth_limit = Some(200)` cannot raise inline `2`.
+        let (r_opt, _, _) = run_with_budget(
+            &c,
+            subj,
+            0,
+            MatchOptions::EMPTY,
+            Limits {
+                depth_limit: Some(200),
+                ..Limits::default()
+            },
+            1000,
+        );
+        assert_eq!(r_opt, Err(MatchError::DepthLimit));
+    }
+
+    // 4. Duplicate inline `(*LIMIT_HEAP=...)`: last-one-wins.
+    let mut long_a = vec![b'a'; 2000];
+    long_a.push(b'b');
+    let code_hp_hi = Code::compile(
+        br"(*LIMIT_HEAP=1)(*LIMIT_HEAP=20000)(a)*b",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .expect("compile");
+    let (r_hp_hi, _, _) = run_with_budget(
+        &code_hp_hi,
+        &long_a,
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        50_000,
+    );
+    assert!(matches!(r_hp_hi, Ok(Some(_))));
+
+    let code_hp_lo = Code::compile(
+        br"(*LIMIT_HEAP=20000)(*LIMIT_HEAP=1)(a)*b",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .expect("compile");
+    let (r_hp_lo, _, _) = run_with_budget(
+        &code_hp_lo,
+        &long_a,
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        50_000,
+    );
+    assert_eq!(r_hp_lo, Err(MatchError::HeapLimit));
+
+    // 5. `(*ACCEPT)` inside a positive lookaround restores `capture_depth` on closed inner captures.
+    let accept_code = Code::compile(
+        br"(*LIMIT_DEPTH=4)(?=(a(*ACCEPT)))((a))",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .expect("compile (*ACCEPT) lookahead depth test");
+    let (r_accept, _, _) = run_with_budget(
+        &accept_code,
+        b"a",
+        0,
+        MatchOptions::EMPTY,
+        Limits::default(),
+        7,
+    );
+    assert!(matches!(r_accept, Ok(Some(_))));
+}

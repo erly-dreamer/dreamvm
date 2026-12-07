@@ -14,5 +14,8 @@ description = "Pure-Rust, resumable PCRE2 10.47 regular expression engine for th
 [dependencies]
 memchr = { workspace = true }
 
+[dev-dependencies]
+dreamvm-test-toolchain = { workspace = true }
+
 [lints]
 workspace = true

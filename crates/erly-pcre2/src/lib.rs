@@ -95,6 +95,6 @@ impl Code {
         bsr: Bsr,
     ) -> Result<Self, CompileError> {
         let parsed = parser::parse_pattern(pattern, options, newline, bsr)?;
-        Ok(compiler::compile_pattern(parsed))
+        compiler::compile_pattern(parsed, pattern.len())
     }
 }

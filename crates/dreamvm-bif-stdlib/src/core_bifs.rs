@@ -5636,7 +5636,6 @@ mod counters_striped_tls_tests {
             .unwrap();
     }
 
-    #[cfg(feature = "regex")]
     #[test]
     fn re_two_tuple_capture_resets_type_and_match_limits_enforce_budget() {
         let atoms = Arc::new(AtomTable::with_bootstrap());

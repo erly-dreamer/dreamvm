@@ -423,12 +423,12 @@ fn sequential_unbound_spawns_spread_across_online_schedulers_and_preserve_pinnin
     let erl_path = scratch_dir.join("unbound_spread_suite.erl");
     std::fs::write(&erl_path, UNBOUND_SPREAD_SRC).unwrap();
 
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP 29.1.2");
     let erlc = otp.executable("erlc").expect("erlc executable");
     let mut erlc_cmd = Command::new(erlc);
     erlc_cmd.arg("-o").arg(&scratch_dir).arg(&erl_path);
     let erlc_out =
-        dreamvm_test::toolchain::output_bounded(&mut erlc_cmd, std::time::Duration::from_secs(30));
+        dreamvm_test_toolchain::output_bounded(&mut erlc_cmd, std::time::Duration::from_secs(30));
     assert!(
         erlc_out.status.success(),
         "erlc failed: {}",

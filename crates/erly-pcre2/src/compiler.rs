@@ -11,13 +11,19 @@ use crate::ast::{
     CharClass, ClassItem, CondKind, ExtClassAstOp, GroupKind, HirArena, HirId, HirNode,
     ParsedPattern, PosixClass, RecurseTarget, RepeatMode, Shorthand, VerbKind,
 };
-use crate::ir::{BitSet, Code, ExtClass, ExtClassOp, Insn, VerbOp, XClass};
-use crate::options::CompileOptions;
+use crate::ir::{BitSet, Code, ExtClass, ExtClassOp, Insn, MAX_COMPILED_INSNS, VerbOp, XClass};
+use crate::options::{CompileError, CompileOptions};
 use crate::study::{auto_possess_pass, match_ascii_posix, study_pattern};
 use crate::ucd::{self, UnicodeProperty};
 
+/// PCRE2 diagnostic code for `PCRE2_ERROR_PATTERN_TOO_LARGE`.
+const ERR_PATTERN_TOO_LARGE: i32 = 120;
+
 /// Compile a [`ParsedPattern`] into an immutable [`Code`].
-pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
+pub(crate) fn compile_pattern(
+    mut parsed: ParsedPattern,
+    pattern_len: usize,
+) -> Result<Code, CompileError> {
     auto_possess_pass(&mut parsed);
     let study = study_pattern(&parsed);
     let utf = parsed.options.contains(CompileOptions::UTF);
@@ -45,6 +51,7 @@ pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
 
     let mut compiler = Compiler {
         arena: &parsed.arena,
+        pattern_len,
         utf,
         has_then,
         nullable: &nullable,
@@ -64,10 +71,10 @@ pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
     };
     compiler.group_entry_seen[0] = true;
 
-    compiler.compile_root(parsed.root);
-    compiler.emit(Insn::Match);
+    compiler.compile_root(parsed.root)?;
+    compiler.emit(Insn::Match)?;
 
-    Code {
+    Ok(Code {
         insns: compiler.insns,
         literals: compiler.literals,
         bitsets: compiler.bitsets,
@@ -92,7 +99,7 @@ pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
         named_groups: parsed.named_groups,
         max_lookbehind: parsed.max_lookbehind,
         study,
-    }
+    })
 }
 
 fn class_has_explicit_cr_or_lf(cls: &CharClass) -> bool {
@@ -105,6 +112,7 @@ fn class_has_explicit_cr_or_lf(cls: &CharClass) -> bool {
 
 struct Compiler<'a> {
     arena: &'a HirArena,
+    pattern_len: usize,
     utf: bool,
     has_then: bool,
     nullable: &'a [bool],
@@ -188,9 +196,11 @@ enum Task {
         greedy: bool,
         progress_check_pc: Option<usize>,
     },
-    CountedMandatoryLoop {
+    CountedLoop {
         child: HirId,
         min: u32,
+        max: Option<u32>,
+        greedy: bool,
     },
     CountedOptionalLoop {
         child: HirId,
@@ -203,10 +213,13 @@ enum Task {
         progress_check_pc: Option<usize>,
         is_counter_opt: bool,
     },
-    EmitMandCounterTail {
+    EmitCountedLoopTail {
         slot: u32,
-        target_count: u32,
-        loop_pc: u32,
+        min: u32,
+        max: Option<u32>,
+        body_pc: u32,
+        greedy: bool,
+        progress_slot: Option<u32>,
     },
     /// Emit a `CheckProgressOrExit` placeholder and record its PC into a shared slot?
     /// Simpler: emit `CheckProgressOrExit` with a known exit placeholder patched right after!
@@ -218,36 +231,55 @@ enum Task {
 
 impl<'a> Compiler<'a> {
     #[inline]
+    fn pattern_too_large(&self) -> CompileError {
+        CompileError::new(
+            ERR_PATTERN_TOO_LARGE,
+            self.pattern_len,
+            "regular expression is too large",
+        )
+    }
+
+    #[inline]
     fn here(&self) -> u32 {
+        // `emit` caps `self.insns.len()` at `MAX_COMPILED_INSNS` (<= u32::MAX).
         self.insns.len() as u32
     }
 
     #[inline]
-    fn emit(&mut self, insn: Insn) -> usize {
+    fn emit(&mut self, insn: Insn) -> Result<usize, CompileError> {
+        if self.insns.len() >= MAX_COMPILED_INSNS {
+            return Err(self.pattern_too_large());
+        }
         let pc = self.insns.len();
         self.insns.push(insn);
-        pc
+        Ok(pc)
     }
 
-    fn alloc_progress_slot(&mut self) -> u32 {
+    fn alloc_progress_slot(&mut self) -> Result<u32, CompileError> {
+        if (self.progress_slots as usize) >= MAX_COMPILED_INSNS {
+            return Err(self.pattern_too_large());
+        }
         let s = self.progress_slots;
         self.progress_slots += 1;
-        s
+        Ok(s)
     }
 
-    fn alloc_counter_slot(&mut self) -> u32 {
+    fn alloc_counter_slot(&mut self) -> Result<u32, CompileError> {
+        if (self.counter_slots as usize) >= MAX_COMPILED_INSNS {
+            return Err(self.pattern_too_large());
+        }
         let s = self.counter_slots;
         self.counter_slots += 1;
-        s
+        Ok(s)
     }
 
-    fn compile_root(&mut self, root: HirId) {
+    fn compile_root(&mut self, root: HirId) -> Result<(), CompileError> {
         let mut stack: Vec<Task> = vec![Task::Node(root)];
 
         while let Some(task) = stack.pop() {
             match task {
                 Task::Emit(insn) => {
-                    self.emit(insn);
+                    self.emit(insn)?;
                 }
                 Task::PatchJumpHere(pc) => {
                     let target = self.here();
@@ -302,7 +334,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 Task::CondAfterYes { cond_pc, no_branch } => {
-                    let jmp_pc = self.emit(Insn::Jump(0));
+                    let jmp_pc = self.emit(Insn::Jump(0))?;
                     let no_target = self.here();
                     match self.insns[cond_pc] {
                         Insn::CondGroup { ref mut no_pc, .. }
@@ -319,7 +351,7 @@ impl<'a> Compiler<'a> {
                     slot,
                     patch_list_pc,
                 } => {
-                    let check_pc = self.emit(Insn::CheckProgressOrExit { slot, exit_pc: 0 });
+                    let check_pc = self.emit(Insn::CheckProgressOrExit { slot, exit_pc: 0 })?;
                     // Store `check_pc` inside the pending `EmitBackJump` or `PlusLoopTail` on the stack!
                     for t in stack.iter_mut().rev() {
                         match t {
@@ -344,7 +376,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 Task::Node(id) => {
-                    self.compile_node(id, &mut stack);
+                    self.compile_node(id, &mut stack)?;
                 }
                 Task::AltNext {
                     branches,
@@ -361,29 +393,30 @@ impl<'a> Compiler<'a> {
                             self.emit(Insn::StepBack {
                                 min_chars: mn,
                                 max_chars: mx,
-                            });
+                            })?;
                         }
                         stack.push(Task::Node(branches[idx]));
                     } else {
                         let split_pc = self.emit(Insn::AltSplit {
                             first: self.here() + 1,
                             second: 0,
-                        });
+                        })?;
                         if let Some(ref sbs) = step_backs {
                             let (mn, mx) = sbs[idx];
                             self.emit(Insn::StepBack {
                                 min_chars: mn,
                                 max_chars: mx,
-                            });
+                            })?;
                         }
+                        let branch_id = branches[idx];
                         stack.push(Task::AltFinishBranch {
-                            branches: branches.clone(),
+                            branches,
                             step_backs,
                             next_idx: idx + 1,
                             prev_split_pc: split_pc,
                             end_jumps,
                         });
-                        stack.push(Task::Node(branches[idx]));
+                        stack.push(Task::Node(branch_id));
                     }
                 }
                 Task::AltFinishBranch {
@@ -394,9 +427,9 @@ impl<'a> Compiler<'a> {
                     mut end_jumps,
                 } => {
                     if self.has_then {
-                        self.emit(Insn::AltEnd);
+                        self.emit(Insn::AltEnd)?;
                     }
-                    let jmp_pc = self.emit(Insn::Jump(0));
+                    let jmp_pc = self.emit(Insn::Jump(0))?;
                     end_jumps.push(jmp_pc);
                     let next_pc = self.here();
                     if let Insn::AltSplit { ref mut second, .. } = self.insns[prev_split_pc] {
@@ -431,7 +464,7 @@ impl<'a> Compiler<'a> {
                     self.emit(Insn::StepBack {
                         min_chars: fallback_bounds.0,
                         max_chars: fallback_bounds.1,
-                    });
+                    })?;
                     stack.push(Task::Node(body));
                 }
                 Task::RepeatStart {
@@ -440,7 +473,7 @@ impl<'a> Compiler<'a> {
                     max,
                     mode,
                 } => {
-                    self.schedule_repeat(child, min, max, mode, &mut stack);
+                    self.schedule_repeat(child, min, max, mode, &mut stack)?;
                 }
                 Task::StarLoop { child, greedy } => {
                     let loop_pc = self.here();
@@ -455,7 +488,7 @@ impl<'a> Compiler<'a> {
                             first: 0,
                             second: body_pc,
                         }
-                    });
+                    })?;
                     let child_nullable = self.nullable[child.0 as usize];
                     stack.push(Task::EmitBackJump {
                         target_pc: loop_pc,
@@ -464,8 +497,8 @@ impl<'a> Compiler<'a> {
                         is_counter_opt: false,
                     });
                     if child_nullable {
-                        let slot = self.alloc_progress_slot();
-                        self.emit(Insn::SaveProgress { slot });
+                        let slot = self.alloc_progress_slot()?;
+                        self.emit(Insn::SaveProgress { slot })?;
                         stack.push(Task::EmitProgressCheck {
                             slot,
                             patch_list_pc: split_pc,
@@ -482,8 +515,8 @@ impl<'a> Compiler<'a> {
                         progress_check_pc: None,
                     });
                     if child_nullable {
-                        let slot = self.alloc_progress_slot();
-                        self.emit(Insn::SaveProgress { slot });
+                        let slot = self.alloc_progress_slot()?;
+                        self.emit(Insn::SaveProgress { slot })?;
                         stack.push(Task::EmitProgressCheck {
                             slot,
                             patch_list_pc: body_pc as usize,
@@ -507,7 +540,7 @@ impl<'a> Compiler<'a> {
                             first: after_pc,
                             second: body_pc,
                         }
-                    });
+                    })?;
                     if let Some(chk_pc) = progress_check_pc
                         && let Insn::CheckProgressOrExit {
                             ref mut exit_pc, ..
@@ -516,35 +549,56 @@ impl<'a> Compiler<'a> {
                         *exit_pc = after_pc;
                     }
                 }
-                Task::CountedMandatoryLoop { child, min } => {
-                    let slot = self.alloc_counter_slot();
-                    self.emit(Insn::CounterInit { slot });
-                    let loop_pc = self.here();
-                    stack.push(Task::EmitMandCounterTail {
+                Task::CountedLoop {
+                    child,
+                    min,
+                    max,
+                    greedy,
+                } => {
+                    let slot = self.alloc_counter_slot()?;
+                    self.emit(Insn::CounterInit { slot })?;
+                    let body_pc = self.here();
+                    let progress_slot = if max.is_none() && self.nullable[child.0 as usize] {
+                        let pslot = self.alloc_progress_slot()?;
+                        self.emit(Insn::SaveProgress { slot: pslot })?;
+                        Some(pslot)
+                    } else {
+                        None
+                    };
+                    stack.push(Task::EmitCountedLoopTail {
                         slot,
-                        target_count: min,
-                        loop_pc,
+                        min,
+                        max,
+                        body_pc,
+                        greedy,
+                        progress_slot,
                     });
                     stack.push(Task::Node(child));
                 }
-                Task::EmitMandCounterTail {
+                Task::EmitCountedLoopTail {
                     slot,
-                    target_count,
-                    loop_pc,
+                    min,
+                    max,
+                    body_pc,
+                    greedy,
+                    progress_slot,
                 } => {
-                    self.emit(Insn::CounterIncLtJump {
+                    self.emit(Insn::CounterLoopTail {
                         slot,
-                        target_count,
-                        loop_pc,
-                    });
+                        min,
+                        max,
+                        body_pc,
+                        greedy,
+                        progress_slot,
+                    })?;
                 }
                 Task::CountedOptionalLoop {
                     child,
                     extra,
                     greedy,
                 } => {
-                    let slot = self.alloc_counter_slot();
-                    self.emit(Insn::CounterInit { slot });
+                    let slot = self.alloc_counter_slot()?;
+                    self.emit(Insn::CounterInit { slot })?;
                     let opt_pc = self.here();
                     let body_pc = opt_pc + 1;
                     let opt_insn_pc = self.emit(Insn::CounterOptSplit {
@@ -553,22 +607,13 @@ impl<'a> Compiler<'a> {
                         body_pc,
                         after_pc: 0,
                         greedy,
-                    });
-                    let child_nullable = self.nullable[child.0 as usize];
+                    })?;
                     stack.push(Task::EmitBackJump {
                         target_pc: opt_pc,
                         patch_after_pc: opt_insn_pc,
                         progress_check_pc: None,
                         is_counter_opt: true,
                     });
-                    if child_nullable {
-                        let pslot = self.alloc_progress_slot();
-                        self.emit(Insn::SaveProgress { slot: pslot });
-                        stack.push(Task::EmitProgressCheck {
-                            slot: pslot,
-                            patch_list_pc: opt_insn_pc,
-                        });
-                    }
                     stack.push(Task::Node(child));
                 }
                 Task::EmitBackJump {
@@ -577,7 +622,7 @@ impl<'a> Compiler<'a> {
                     progress_check_pc,
                     is_counter_opt,
                 } => {
-                    self.emit(Insn::Jump(target_pc));
+                    self.emit(Insn::Jump(target_pc))?;
                     let after_pc = self.here();
                     if is_counter_opt {
                         if let Insn::CounterOptSplit {
@@ -608,9 +653,10 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        Ok(())
     }
 
-    fn compile_node(&mut self, id: HirId, stack: &mut Vec<Task>) {
+    fn compile_node(&mut self, id: HirId, stack: &mut Vec<Task>) -> Result<(), CompileError> {
         match self.arena.get(id) {
             HirNode::Empty => {}
             HirNode::Char {
@@ -622,47 +668,53 @@ impl<'a> Compiler<'a> {
                 if !caseless {
                     let offset = self.literals.len() as u32;
                     push_encoded_cp(&mut self.literals, *cp, self.utf);
+                    if self.literals.len() > MAX_COMPILED_INSNS {
+                        return Err(self.pattern_too_large());
+                    }
                     let len = self.literals.len() as u32 - offset;
-                    self.emit(Insn::LiteralBytes { offset, len });
+                    self.emit(Insn::LiteralBytes { offset, len })?;
                 } else {
                     self.emit(Insn::LiteralChar {
                         cp: *cp,
                         caseless: true,
                         restrict: *restrict,
                         turkish: *turkish,
-                    });
+                    })?;
                 }
             }
             HirNode::Dot { dotall } => {
-                self.emit(Insn::Dot { dotall: *dotall });
+                self.emit(Insn::Dot { dotall: *dotall })?;
             }
             HirNode::NotNewline => {
-                self.emit(Insn::NotNewline);
+                self.emit(Insn::NotNewline)?;
             }
             HirNode::AnyByte => {
-                self.emit(Insn::AnyByte);
+                self.emit(Insn::AnyByte)?;
             }
             HirNode::AnyNewline => {
-                self.emit(Insn::AnyNewline);
+                self.emit(Insn::AnyNewline)?;
             }
             HirNode::ExtGrapheme => {
-                self.emit(Insn::ExtGrapheme);
+                self.emit(Insn::ExtGrapheme)?;
             }
             HirNode::KeepStart => {
-                self.emit(Insn::KeepStart);
+                self.emit(Insn::KeepStart)?;
             }
             HirNode::Anchor(kind) => {
-                self.emit(Insn::Anchor(*kind));
+                self.emit(Insn::Anchor(*kind))?;
             }
             HirNode::Class(cls) => {
-                self.compile_class(cls);
+                self.compile_class(cls)?;
             }
             HirNode::ExtClass(ast_ops) => {
+                if ast_ops.len() > MAX_COMPILED_INSNS {
+                    return Err(self.pattern_too_large());
+                }
                 let mut ops = Vec::with_capacity(ast_ops.len());
                 for op in ast_ops {
                     match op {
                         ExtClassAstOp::Atom(cls) => {
-                            let x_idx = self.build_xclass(cls);
+                            let x_idx = self.build_xclass(cls)?;
                             ops.push(ExtClassOp::AtomXClass(x_idx));
                         }
                         ExtClassAstOp::Not => ops.push(ExtClassOp::Not),
@@ -672,9 +724,12 @@ impl<'a> Compiler<'a> {
                         ExtClassAstOp::Xor => ops.push(ExtClassOp::Xor),
                     }
                 }
+                if self.ext_classes.len() >= MAX_COMPILED_INSNS {
+                    return Err(self.pattern_too_large());
+                }
                 let idx = self.ext_classes.len() as u32;
                 self.ext_classes.push(ExtClass { ops });
-                self.emit(Insn::ExtClass { idx });
+                self.emit(Insn::ExtClass { idx })?;
             }
             HirNode::Recurse { target, .. } => {
                 let group = match target {
@@ -684,10 +739,13 @@ impl<'a> Compiler<'a> {
                         unreachable!("named recursion resolved during parsing")
                     }
                 };
-                self.emit(Insn::Call { group });
+                self.emit(Insn::Call { group })?;
             }
             HirNode::Verb { kind, arg } => {
-                let interned = arg.as_ref().map(|bytes| self.intern_mark(bytes));
+                let interned = match arg.as_ref() {
+                    Some(bytes) => Some(self.intern_mark(bytes)?),
+                    None => None,
+                };
                 let (op, mark) = match *kind {
                     VerbKind::Accept => (VerbOp::Accept, interned),
                     VerbKind::Fail => (VerbOp::Fail, interned),
@@ -703,7 +761,7 @@ impl<'a> Compiler<'a> {
                     VerbKind::Then => (VerbOp::Then, interned),
                     VerbKind::Commit => (VerbOp::Commit, interned),
                 };
-                self.emit(Insn::Verb { op, mark });
+                self.emit(Insn::Verb { op, mark })?;
             }
             HirNode::BackrefNum {
                 group,
@@ -717,7 +775,7 @@ impl<'a> Compiler<'a> {
                     caseless: *caseless,
                     restrict: *restrict,
                     turkish: *turkish,
-                });
+                })?;
             }
             HirNode::BackrefNameId {
                 name_id,
@@ -730,7 +788,7 @@ impl<'a> Compiler<'a> {
                     caseless: *caseless,
                     restrict: *restrict,
                     turkish: *turkish,
-                });
+                })?;
             }
             HirNode::BackrefName { .. } => {
                 unreachable!("named backrefs resolved during parsing");
@@ -749,6 +807,9 @@ impl<'a> Compiler<'a> {
                     {
                         let offset = self.literals.len() as u32;
                         push_encoded_cp(&mut self.literals, *cp, self.utf);
+                        if self.literals.len() > MAX_COMPILED_INSNS {
+                            return Err(self.pattern_too_large());
+                        }
                         i += 1;
                         while i < items.len() {
                             if let HirNode::Char {
@@ -758,6 +819,9 @@ impl<'a> Compiler<'a> {
                             } = self.arena.get(items[i])
                             {
                                 push_encoded_cp(&mut self.literals, *cp2, self.utf);
+                                if self.literals.len() > MAX_COMPILED_INSNS {
+                                    return Err(self.pattern_too_large());
+                                }
                                 i += 1;
                             } else {
                                 break;
@@ -776,11 +840,11 @@ impl<'a> Compiler<'a> {
             }
             HirNode::Alt(branches) => {
                 if branches.is_empty() {
-                    return;
+                    return Ok(());
                 }
                 if branches.len() == 1 {
                     stack.push(Task::Node(branches[0]));
-                    return;
+                    return Ok(());
                 }
                 stack.push(Task::AltNext {
                     branches: branches.clone(),
@@ -804,13 +868,13 @@ impl<'a> Compiler<'a> {
                         self.group_entry_pcs[num as usize] = entry_pc;
                         self.group_entry_seen[num as usize] = true;
                     }
-                    self.emit(Insn::SaveStart(num));
+                    self.emit(Insn::SaveStart(num))?;
                     stack.push(Task::Emit(Insn::GroupReturn(num)));
                     stack.push(Task::Emit(Insn::SaveEnd(num)));
                     stack.push(Task::Node(*body));
                 }
                 GroupKind::Atomic => {
-                    self.emit(Insn::AtomicStart);
+                    self.emit(Insn::AtomicStart)?;
                     stack.push(Task::Emit(Insn::AtomicEnd));
                     stack.push(Task::Node(*body));
                 }
@@ -820,7 +884,7 @@ impl<'a> Compiler<'a> {
                         behind: false,
                         atomic: *atomic,
                         after: 0,
-                    });
+                    })?;
                     stack.push(Task::PatchLookaroundAfterHere(start_pc));
                     stack.push(Task::Emit(Insn::LookaroundEnd));
                     stack.push(Task::Node(*body));
@@ -832,7 +896,7 @@ impl<'a> Compiler<'a> {
                         behind: true,
                         atomic: *atomic,
                         after: 0,
-                    });
+                    })?;
                     stack.push(Task::PatchLookaroundAfterHere(start_pc));
                     stack.push(Task::Emit(Insn::LookaroundEnd));
                     stack.push(Task::LookbehindBody {
@@ -841,27 +905,30 @@ impl<'a> Compiler<'a> {
                     });
                 }
                 GroupKind::ScriptRun { atomic } => {
-                    let slot = self.alloc_progress_slot();
+                    let slot = self.alloc_progress_slot()?;
                     if *atomic {
-                        self.emit(Insn::AtomicStart);
-                        self.emit(Insn::SaveProgress { slot });
+                        self.emit(Insn::AtomicStart)?;
+                        self.emit(Insn::SaveProgress { slot })?;
                         stack.push(Task::Emit(Insn::CheckScriptRun { start_slot: slot }));
                         stack.push(Task::Emit(Insn::AtomicEnd));
                     } else {
-                        self.emit(Insn::SaveProgress { slot });
+                        self.emit(Insn::SaveProgress { slot })?;
                         stack.push(Task::Emit(Insn::CheckScriptRun { start_slot: slot }));
                     }
                     stack.push(Task::Node(*body));
                 }
                 GroupKind::Define => {
-                    let jmp_pc = self.emit(Insn::Jump(0));
+                    let jmp_pc = self.emit(Insn::Jump(0))?;
                     stack.push(Task::PatchJumpHere(jmp_pc));
                     stack.push(Task::Node(*body));
                 }
                 GroupKind::ScanSubstring { resolved, .. } => {
+                    if self.scan_lists.len() >= MAX_COMPILED_INSNS {
+                        return Err(self.pattern_too_large());
+                    }
                     let list_id = self.scan_lists.len() as u32;
                     self.scan_lists.push(resolved.clone());
-                    let start_pc = self.emit(Insn::ScanSubStart { list_id, after: 0 });
+                    let start_pc = self.emit(Insn::ScanSubStart { list_id, after: 0 })?;
                     stack.push(Task::PatchScanSubAfterHere(start_pc));
                     stack.push(Task::Emit(Insn::ScanSubEnd));
                     stack.push(Task::Node(*body));
@@ -885,9 +952,10 @@ impl<'a> Compiler<'a> {
                 yes_branch,
                 no_branch,
             } => {
-                self.compile_conditional(cond, *yes_branch, *no_branch, stack);
+                self.compile_conditional(cond, *yes_branch, *no_branch, stack)?;
             }
         }
+        Ok(())
     }
 
     fn schedule_repeat(
@@ -897,22 +965,22 @@ impl<'a> Compiler<'a> {
         max: Option<u32>,
         mode: RepeatMode,
         stack: &mut Vec<Task>,
-    ) {
+    ) -> Result<(), CompileError> {
         if max == Some(0) {
             // Still compile `child` behind a skip `Jump` so subroutine calls
             // like `(?1)(?:(b)){0}` can invoke capturing groups defined inside `{0}`.
-            let jmp_pc = self.emit(Insn::Jump(0));
+            let jmp_pc = self.emit(Insn::Jump(0))?;
             stack.push(Task::PatchJumpHere(jmp_pc));
             stack.push(Task::Node(child));
-            return;
+            return Ok(());
         }
         if min == 1 && max == Some(1) {
             if mode == RepeatMode::Possessive {
-                self.emit(Insn::AtomicStart);
+                self.emit(Insn::AtomicStart)?;
                 stack.push(Task::Emit(Insn::AtomicEnd));
             }
             stack.push(Task::Node(child));
-            return;
+            return Ok(());
         }
 
         // Fast single-atom repeat instructions (`RepeatByte`, `RepeatBitset`) for O(1)
@@ -928,18 +996,18 @@ impl<'a> Compiler<'a> {
                     min,
                     max,
                     mode,
-                });
-                return;
+                })?;
+                return Ok(());
             }
             HirNode::Class(cls) => {
-                if let Some(bs_idx) = self.try_compile_pure_bitset(cls) {
+                if let Some(bs_idx) = self.try_compile_pure_bitset(cls)? {
                     self.emit(Insn::RepeatBitset {
                         idx: bs_idx,
                         min,
                         max,
                         mode,
-                    });
-                    return;
+                    })?;
+                    return Ok(());
                 }
             }
             HirNode::BackrefNum {
@@ -952,18 +1020,17 @@ impl<'a> Compiler<'a> {
                     min,
                     max,
                     mode,
-                });
-                return;
+                })?;
+                return Ok(());
             }
             _ => {}
         }
 
         // Possessive quantifiers wrap the equivalent greedy repeat in `AtomicStart`..`AtomicEnd`.
         if mode == RepeatMode::Possessive {
-            self.emit(Insn::AtomicStart);
+            self.emit(Insn::AtomicStart)?;
             stack.push(Task::Emit(Insn::AtomicEnd));
-            self.schedule_repeat(child, min, max, RepeatMode::Greedy, stack);
-            return;
+            return self.schedule_repeat(child, min, max, RepeatMode::Greedy, stack);
         }
 
         let greedy = mode == RepeatMode::Greedy;
@@ -981,7 +1048,7 @@ impl<'a> Compiler<'a> {
                         first: 0,
                         second: body_pc,
                     }
-                });
+                })?;
                 if greedy {
                     stack.push(Task::PatchSplitSecondHere(split_pc));
                 } else {
@@ -995,11 +1062,6 @@ impl<'a> Compiler<'a> {
             (1, None) => {
                 stack.push(Task::PlusLoop { child, greedy });
             }
-            (m, None) => {
-                // `m >= 2` mandatory iterations followed by `*` / `*?`.
-                stack.push(Task::StarLoop { child, greedy });
-                stack.push(Task::CountedMandatoryLoop { child, min: m });
-            }
             (0, Some(mx)) => {
                 stack.push(Task::CountedOptionalLoop {
                     child,
@@ -1007,23 +1069,18 @@ impl<'a> Compiler<'a> {
                     greedy,
                 });
             }
-            (m, Some(mx)) if m == mx => {
-                stack.push(Task::CountedMandatoryLoop { child, min: m });
-            }
-            (m, Some(mx)) => {
-                let extra = mx - m;
-                stack.push(Task::CountedOptionalLoop {
+            (m, max) => {
+                // Single counter loop for all `{m,}` (`m >= 2`), `{m,m}`, and `{m,mx}` (`m >= 1`)
+                // so `child` is always compiled exactly once (`O(|pattern|)` bytecode size).
+                stack.push(Task::CountedLoop {
                     child,
-                    extra,
+                    min: m,
+                    max,
                     greedy,
                 });
-                if m == 1 {
-                    stack.push(Task::Node(child));
-                } else {
-                    stack.push(Task::CountedMandatoryLoop { child, min: m });
-                }
             }
         }
+        Ok(())
     }
 
     fn compile_conditional(
@@ -1032,14 +1089,14 @@ impl<'a> Compiler<'a> {
         yes_branch: HirId,
         no_branch: Option<HirId>,
         stack: &mut Vec<Task>,
-    ) {
+    ) -> Result<(), CompileError> {
         match cond {
             CondKind::GroupSet(group) => {
                 let cond_pc = self.emit(Insn::CondGroup {
                     group: *group,
                     yes_pc: 0,
                     no_pc: 0,
-                });
+                })?;
                 self.schedule_cond_branches(cond_pc, yes_branch, no_branch, stack);
             }
             CondKind::NamedGroupId(name_id) => {
@@ -1047,7 +1104,7 @@ impl<'a> Compiler<'a> {
                     name_id: *name_id,
                     yes_pc: 0,
                     no_pc: 0,
-                });
+                })?;
                 self.schedule_cond_branches(cond_pc, yes_branch, no_branch, stack);
             }
             CondKind::NamedGroupSet { .. } | CondKind::InRecursionNamed { .. } => {
@@ -1058,7 +1115,7 @@ impl<'a> Compiler<'a> {
                     group: *group,
                     yes_pc: 0,
                     no_pc: 0,
-                });
+                })?;
                 self.schedule_cond_branches(cond_pc, yes_branch, no_branch, stack);
             }
             CondKind::InRecursionNameId(name_id) => {
@@ -1066,7 +1123,7 @@ impl<'a> Compiler<'a> {
                     name_id: *name_id,
                     yes_pc: 0,
                     no_pc: 0,
-                });
+                })?;
                 self.schedule_cond_branches(cond_pc, yes_branch, no_branch, stack);
             }
             CondKind::Always(val) => {
@@ -1096,7 +1153,7 @@ impl<'a> Compiler<'a> {
                     atomic,
                     yes_pc: 0,
                     no_pc: 0,
-                });
+                })?;
                 // Schedule yes/no branches AFTER the assertion body + `LookaroundEnd`!
                 self.schedule_cond_branches(cond_pc, yes_branch, no_branch, stack);
                 stack.push(Task::Emit(Insn::LookaroundEnd));
@@ -1111,6 +1168,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     fn schedule_cond_branches(
@@ -1134,17 +1192,23 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn intern_mark(&mut self, bytes: &[u8]) -> u32 {
+    fn intern_mark(&mut self, bytes: &[u8]) -> Result<u32, CompileError> {
         if let Some(&id) = self.mark_intern.get(bytes) {
-            return id;
+            return Ok(id);
+        }
+        if self.marks.len() >= MAX_COMPILED_INSNS {
+            return Err(self.pattern_too_large());
         }
         let id = self.marks.len() as u32;
         self.marks.push(bytes.to_vec());
         self.mark_intern.insert(bytes.to_vec(), id);
-        id
+        Ok(id)
     }
 
-    fn build_xclass(&mut self, cls: &CharClass) -> u32 {
+    fn build_xclass(&mut self, cls: &CharClass) -> Result<u32, CompileError> {
+        if self.xclasses.len() >= MAX_COMPILED_INSNS {
+            return Err(self.pattern_too_large());
+        }
         let (low, ranges, props) = build_class_parts(cls);
         let idx = self.xclasses.len() as u32;
         self.xclasses.push(XClass {
@@ -1157,18 +1221,21 @@ impl<'a> Compiler<'a> {
             turkish: cls.turkish,
             utf: cls.utf,
         });
-        idx
+        Ok(idx)
     }
 
-    fn try_compile_pure_bitset(&mut self, cls: &CharClass) -> Option<u32> {
+    fn try_compile_pure_bitset(&mut self, cls: &CharClass) -> Result<Option<u32>, CompileError> {
         let (mut low, ranges, props) = build_class_parts(cls);
         if !cls.utf && props.is_empty() {
             if cls.negated {
                 low.invert();
             }
+            if self.bitsets.len() >= MAX_COMPILED_INSNS {
+                return Err(self.pattern_too_large());
+            }
             let idx = self.bitsets.len() as u32;
             self.bitsets.push(low);
-            return Some(idx);
+            return Ok(Some(idx));
         }
         if cls.utf
             && !cls.negated
@@ -1177,20 +1244,24 @@ impl<'a> Compiler<'a> {
             && low.words[2] == 0
             && low.words[3] == 0
         {
+            if self.bitsets.len() >= MAX_COMPILED_INSNS {
+                return Err(self.pattern_too_large());
+            }
             let idx = self.bitsets.len() as u32;
             self.bitsets.push(low);
-            return Some(idx);
+            return Ok(Some(idx));
         }
-        None
+        Ok(None)
     }
 
-    fn compile_class(&mut self, cls: &CharClass) {
-        if let Some(idx) = self.try_compile_pure_bitset(cls) {
-            self.emit(Insn::Bitset { idx });
-            return;
+    fn compile_class(&mut self, cls: &CharClass) -> Result<(), CompileError> {
+        if let Some(idx) = self.try_compile_pure_bitset(cls)? {
+            self.emit(Insn::Bitset { idx })?;
+            return Ok(());
         }
-        let idx = self.build_xclass(cls);
-        self.emit(Insn::XClass { idx });
+        let idx = self.build_xclass(cls)?;
+        self.emit(Insn::XClass { idx })?;
+        Ok(())
     }
 }
 

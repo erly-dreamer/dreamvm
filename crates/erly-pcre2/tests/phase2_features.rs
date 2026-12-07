@@ -714,11 +714,49 @@ fn adversarial_untrusted_ir_is_rejected_or_bounded_without_panics() {
     st.reset(&code, 0, MatchOptions::EMPTY, Limits::default());
     assert!(matches!(st.step(&code, b"abc", 100), Step::Match { .. }));
 
-    // 4. Backward `CounterIncLtJump` infinite loop is bounded by MatchLimit / HeapLimit.
+    // 4. Backward `CounterLoopTail` infinite loop is bounded by MatchLimit / HeapLimit,
+    // and invalid `CounterLoopTail` bounds (`min == 0`, `min > max`, OOB `progress_slot`)
+    // are rejected at decode time.
+    let mut bad_clt_zero = vec![39u8];
+    bad_clt_zero.extend_from_slice(&0u32.to_le_bytes()); // slot 0
+    bad_clt_zero.extend_from_slice(&0u32.to_le_bytes()); // min = 0 (invalid)
+    bad_clt_zero.push(0); // max = None
+    bad_clt_zero.extend_from_slice(&0u32.to_le_bytes()); // body_pc = 0
+    bad_clt_zero.push(1); // greedy = true
+    bad_clt_zero.push(0); // progress_slot = None
+    bad_clt_zero.push(0); // Match
+    assert!(Code::from_bytes(&build_ir(0, 1, 2, &bad_clt_zero)).is_err());
+
+    let mut bad_clt_minmax = vec![39u8];
+    bad_clt_minmax.extend_from_slice(&0u32.to_le_bytes()); // slot 0
+    bad_clt_minmax.extend_from_slice(&5u32.to_le_bytes()); // min = 5
+    bad_clt_minmax.push(1); // max = Some(2)
+    bad_clt_minmax.extend_from_slice(&2u32.to_le_bytes());
+    bad_clt_minmax.extend_from_slice(&0u32.to_le_bytes()); // body_pc = 0
+    bad_clt_minmax.push(1); // greedy = true
+    bad_clt_minmax.push(0); // progress_slot = None
+    bad_clt_minmax.push(0); // Match
+    assert!(Code::from_bytes(&build_ir(0, 1, 2, &bad_clt_minmax)).is_err());
+
+    let mut bad_clt_pslot = vec![39u8];
+    bad_clt_pslot.extend_from_slice(&0u32.to_le_bytes()); // slot 0
+    bad_clt_pslot.extend_from_slice(&1u32.to_le_bytes()); // min = 1
+    bad_clt_pslot.push(0); // max = None
+    bad_clt_pslot.extend_from_slice(&0u32.to_le_bytes()); // body_pc = 0
+    bad_clt_pslot.push(1); // greedy = true
+    bad_clt_pslot.push(1); // progress_slot = Some(0) (OOB since progress_slot_count = 0)
+    bad_clt_pslot.extend_from_slice(&0u32.to_le_bytes());
+    bad_clt_pslot.push(0); // Match
+    assert!(Code::from_bytes(&build_ir(0, 1, 2, &bad_clt_pslot)).is_err());
+
     let mut loop_insns = vec![39u8];
     loop_insns.extend_from_slice(&0u32.to_le_bytes()); // slot 0
-    loop_insns.extend_from_slice(&u32::MAX.to_le_bytes()); // target_count
-    loop_insns.extend_from_slice(&0u32.to_le_bytes()); // loop_pc = 0
+    loop_insns.extend_from_slice(&u32::MAX.to_le_bytes()); // min = u32::MAX
+    loop_insns.push(1); // max = Some(u32::MAX)
+    loop_insns.extend_from_slice(&u32::MAX.to_le_bytes());
+    loop_insns.extend_from_slice(&0u32.to_le_bytes()); // body_pc = 0
+    loop_insns.push(1); // greedy = true
+    loop_insns.push(0); // progress_slot = None
     loop_insns.push(0); // Match (terminator so fallthrough validation passes)
     let loop_code = Code::from_bytes(&build_ir(0, 1, 2, &loop_insns)).expect("valid structure");
     let mut st2 = MatchState::new(1);
