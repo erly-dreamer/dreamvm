@@ -18,7 +18,9 @@ use dreamvm_core_heap::term_printer::render_term;
 use dreamvm_core_word::{ATOM_ERROR, ATOM_OK, RawWord};
 use erly_crashdump::sim_reproducer::{SimCounterexampleArtifact, SimFaultEntry};
 
-use crate::sim_cluster_multi::{FabricSnapshot, MultiNodeSimCluster, SimHierarchyRng, erlang_text};
+use crate::sim_cluster_multi::{
+    FabricSnapshot, MultiNodeSimCluster, ReplayPick, ReplayStep, SimHierarchyRng, erlang_text,
+};
 use crate::snapshot_cbor::format_pid_for_dump;
 
 /// Configuration for initializing a [`SimReplayEngine`].
@@ -176,7 +178,7 @@ struct ClusterSliceCheckpoint {
     schedule_switches: usize,
     causal_steps: Vec<String>,
     fault_cursor: usize,
-    last_picked: Option<(usize, usize)>,
+    pick: ReplayPick,
     fabric: FabricSnapshot,
     nodes: Vec<NodeSliceCheckpoint>,
 }
@@ -194,13 +196,28 @@ impl ClusterSliceCheckpoint {
     }
 }
 
+/// Why the most recent forward step of a [`SimReplayEngine`] could not run a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayStop {
+    /// Nothing is runnable and no timer, delivery or fault remains: the run is over.
+    Quiescent,
+    /// Only timers and deliveries that never produced runnable work were left, and the
+    /// bound on idle clock advances ran out before the cluster went quiet. Stepping
+    /// again continues from there.
+    IdleAdvanceLimit,
+}
+
+/// Virtual-clock advances a single replay step may spend waiting for work.
+const IDLE_ADVANCE_LIMIT: usize = 256;
+
 /// Interactive deterministic replay engine supporting `goto_turn`, `step_back`, `step_cause`,
 /// and counterfactual branching.
 pub struct SimReplayEngine {
     cfg: ReplayScenarioConfig,
     pub cluster: MultiNodeSimCluster,
-    root_pid: Option<RawWord>,
-    last_picked: Option<(usize, usize)>,
+    root_pid: RawWord,
+    pick: ReplayPick,
+    stop: Option<ReplayStop>,
     cursor_turn: usize,
     focus: Option<(usize, RawWord)>,
     topology_epoch: u64,
@@ -218,16 +235,22 @@ pub struct SimReplayEngine {
 
 impl SimReplayEngine {
     /// Initializes a fresh deterministic replay session at turn `0` (post-spawn).
+    ///
+    /// The artifact's recorded scheduling (scheduler count, burst size and per-turn
+    /// reduction budget) is replayed unchanged. The scenario's entry process, from
+    /// `override_entry` or the artifact's `Module:Function` scenario, must be loaded on
+    /// the first node; an unusable entry is an error, never a session without a root.
     pub fn new(mut cfg: ReplayScenarioConfig) -> Result<Self, String> {
         cfg.checkpoint_interval = cfg.checkpoint_interval.max(1);
         let (cluster, root_pid) = Self::build_fresh_cluster(&cfg)?;
-        let initial_focus = root_pid.map(|p| (0usize, p));
+        let initial_focus = Some((0usize, root_pid));
         let last_world_fingerprints = Self::cluster_world_fingerprints(&cluster);
         let mut engine = Self {
             cfg,
             cluster,
             root_pid,
-            last_picked: None,
+            pick: ReplayPick::default(),
+            stop: None,
             cursor_turn: 0,
             focus: initial_focus,
             topology_epoch: 0,
@@ -255,7 +278,7 @@ impl SimReplayEngine {
 
     fn build_fresh_cluster(
         cfg: &ReplayScenarioConfig,
-    ) -> Result<(MultiNodeSimCluster, Option<RawWord>), String> {
+    ) -> Result<(MultiNodeSimCluster, RawWord), String> {
         let node_names: Vec<String> = if cfg.artifact.nodes.is_empty() {
             vec!["node_a@sim".to_owned()]
         } else {
@@ -264,7 +287,7 @@ impl SimReplayEngine {
         let node_refs: Vec<&str> = node_names.iter().map(String::as_str).collect();
         let scheds = cfg.artifact.schedulers_per_node.max(1);
         let mut cluster = MultiNodeSimCluster::new(&node_refs, scheds, cfg.artifact.master_seed);
-        cluster.set_burst_turns(1);
+        cluster.set_burst_turns(cfg.artifact.burst_turns);
         cluster.set_scheduled_faults(cfg.artifact.faults.clone());
         for sim in &cluster.nodes {
             sim.set_default_gates(dreamvm_core_actor::gate_bits::FLIGHT_RING);
@@ -272,39 +295,50 @@ impl SimReplayEngine {
         for blob in &cfg.beam_blobs {
             cluster.load_beam_on_all_nodes(blob)?;
         }
-        let entry = cfg
+        let (m, f) = cfg
             .override_entry
             .as_ref()
             .map(|(m, f)| (m.as_str(), f.as_str()))
-            .or_else(|| cfg.artifact.scenario.split_once(':'));
-        let root_pid = entry.and_then(|(m, f)| {
-            let ma = cluster.nodes[0].atoms.intern(m);
-            if cluster.nodes[0].code_server.get_active(ma).is_some() {
-                let p = cluster.nodes[0].spawn_beam_mfa(m, f, &[]);
-                for shard in &mut cluster.nodes[0].shards {
+            .or_else(|| cfg.artifact.scenario.split_once(':'))
+            .ok_or_else(|| {
+                format!(
+                    "replay scenario {:?} names no entry: expected `Module:Function` or an entry override",
+                    cfg.artifact.scenario
+                )
+            })?;
+        let root_atom = cluster.nodes[0].atoms.intern(m);
+        let Some(entry_module) = cluster.nodes[0].code_server.get_active(root_atom) else {
+            return Err(format!(
+                "replay entry module `{m}` is not loaded on {}",
+                cluster.node_names[0]
+            ));
+        };
+        let entry_fun = cluster.nodes[0].atoms.intern(f);
+        if !entry_module.exports.contains_key(&(entry_fun, 0)) {
+            return Err(format!(
+                "replay entry module `{m}` does not export `{f}/0`: the entry runs with no arguments"
+            ));
+        }
+        let root_pid = cluster.nodes[0].spawn_beam_mfa(m, f, &[]);
+        for shard in &mut cluster.nodes[0].shards {
+            shard.drain_spawns_and_signals();
+        }
+        for peer_sim in cluster.nodes.iter_mut().skip(1) {
+            let peer_ma = peer_sim.atoms.intern(m);
+            let peer_fa = peer_sim.atoms.intern("sim_peer_entry");
+            if peer_sim
+                .code_server
+                .get_active(peer_ma)
+                .is_some_and(|lm| lm.exports.contains_key(&(peer_fa, 0)))
+            {
+                let pp = peer_sim.spawn_beam_mfa(m, "sim_peer_entry", &[]);
+                let reg_atom = peer_sim.atoms.intern("sim_peer");
+                let _ = peer_sim.dir.register_name(reg_atom, pp);
+                for shard in &mut peer_sim.shards {
                     shard.drain_spawns_and_signals();
                 }
-                for peer_sim in cluster.nodes.iter_mut().skip(1) {
-                    let peer_ma = peer_sim.atoms.intern(m);
-                    let peer_fa = peer_sim.atoms.intern("sim_peer_entry");
-                    if peer_sim
-                        .code_server
-                        .get_active(peer_ma)
-                        .is_some_and(|lm| lm.exports.contains_key(&(peer_fa, 0)))
-                    {
-                        let pp = peer_sim.spawn_beam_mfa(m, "sim_peer_entry", &[]);
-                        let reg_atom = peer_sim.atoms.intern("sim_peer");
-                        let _ = peer_sim.dir.register_name(reg_atom, pp);
-                        for shard in &mut peer_sim.shards {
-                            shard.drain_spawns_and_signals();
-                        }
-                    }
-                }
-                Some(p)
-            } else {
-                None
             }
-        });
+        }
         Ok((cluster, root_pid))
     }
 
@@ -318,6 +352,21 @@ impl SimReplayEngine {
     #[must_use]
     pub fn recorded_turns(&self) -> &[ReplayTurnRecord] {
         &self.records
+    }
+
+    /// Why the latest forward step ran no turn, or `None` when it ran one (or none was
+    /// attempted yet). Tells quiescence from running out of idle clock advances.
+    #[inline]
+    #[must_use]
+    pub const fn stop_reason(&self) -> Option<ReplayStop> {
+        self.stop
+    }
+
+    /// The scenario's root process on the first node.
+    #[inline]
+    #[must_use]
+    pub const fn root_pid(&self) -> RawWord {
+        self.root_pid
     }
 
     #[inline]
@@ -421,10 +470,29 @@ impl SimReplayEngine {
             schedule_switches: self.cluster.schedule_switches,
             causal_steps: self.cluster.causal_steps.clone(),
             fault_cursor: self.cluster.fault_cursor(),
-            last_picked: self.last_picked,
+            pick: self.pick,
             fabric: self.cluster.fabric.capture_snapshot(),
             nodes: nodes_cp,
         });
+    }
+
+    /// Whether `Actor::restore_slice_checkpoint` will accept `slice` for `actor`: the
+    /// same pid, a BEAM home, and a module the code server resolves (or the one already
+    /// running). Checked for every actor before any actor is touched, because a
+    /// rejection after the first restore would leave the earlier actors rewound. The
+    /// slice's cold state needs no check: capture refused to snapshot anything that
+    /// cannot be cloned again, and the snapshot it kept clones the same way.
+    fn actor_accepts_slice(
+        actor: &dreamvm_core_actor::Actor,
+        slice: &ActorSliceCheckpoint,
+        code_server: &dreamvm_core_code::CodeServer,
+    ) -> bool {
+        let ExecutionHome::Beam(beam) = &actor.exec.home else {
+            return false;
+        };
+        actor.hot.pid == slice.hot.pid
+            && (code_server.get_arc_by_id(slice.active_mod_id).is_some()
+                || beam.active_mod_id == slice.active_mod_id)
     }
 
     fn try_restore_checkpoint_in_place(&mut self, cp_idx: usize) -> bool {
@@ -455,14 +523,47 @@ impl SimReplayEngine {
                     else {
                         return false;
                     };
-                    if live_actor.hot.pid != actor_cp.hot.pid {
+                    if !Self::actor_accepts_slice(live_actor, actor_cp, &sim.code_server) {
                         return false;
                     }
                 }
             }
         }
 
-        // Restore zero-swizzle `[RawWord]` actor slices + shard run queues + fabric state!
+        // Every actor accepted its slice, so the restores below cannot fail part-way:
+        // a rejection anywhere leaves the cluster, fabric, cursor, run queues and
+        // timers exactly as they were, and the next candidate (or the rebuild) starts
+        // from state no failed attempt has touched.
+        for (n_idx, n_cp) in cp.nodes.iter().enumerate() {
+            let sim = &mut self.cluster.nodes[n_idx];
+            let cs = &sim.code_server;
+            for (s_idx, s_cp) in n_cp.shards.iter().enumerate() {
+                let shard = &mut sim.shards[s_idx];
+                for (slot_idx, actor_cp) in &s_cp.actors {
+                    if let Some(Some(actor)) = shard.slots.get_mut(*slot_idx as usize) {
+                        let restored = actor.restore_slice_checkpoint(actor_cp, |mid| {
+                            cs.get_arc_by_id(mid).cloned()
+                        });
+                        if !restored {
+                            debug_assert!(false, "a pre-validated actor slice must restore");
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Every actor is restored: publish zero-swizzle shard run queues, timers and
+        // cluster + fabric state.
+        for (n_idx, n_cp) in cp.nodes.iter().enumerate() {
+            let sim = &mut self.cluster.nodes[n_idx];
+            sim.virtual_ms = n_cp.virtual_ms;
+            for (s_idx, s_cp) in n_cp.shards.iter().enumerate() {
+                let shard = &mut sim.shards[s_idx];
+                shard.run_queue.clone_from(&s_cp.run_queue);
+                shard.timer_wheel = s_cp.timer_wheel.clone();
+            }
+        }
         self.cluster.virtual_ms = cp.virtual_ms;
         self.cluster.epoch = cp.epoch;
         self.cluster.rng = cp.rng;
@@ -470,29 +571,10 @@ impl SimReplayEngine {
         self.cluster.schedule_switches = cp.schedule_switches;
         self.cluster.causal_steps.clone_from(&cp.causal_steps);
         self.cluster.set_fault_cursor(cp.fault_cursor);
-        self.cluster.fabric.restore_snapshot(&cp.fabric);
-        self.last_picked = cp.last_picked;
+        self.cluster.restore_fabric_snapshot(&cp.fabric);
+        self.pick = cp.pick;
+        self.stop = None;
         self.cursor_turn = cp.turn;
-
-        for (n_idx, n_cp) in cp.nodes.iter().enumerate() {
-            let sim = &mut self.cluster.nodes[n_idx];
-            sim.virtual_ms = n_cp.virtual_ms;
-            let cs = &sim.code_server;
-            for (s_idx, s_cp) in n_cp.shards.iter().enumerate() {
-                let shard = &mut sim.shards[s_idx];
-                shard.run_queue.clone_from(&s_cp.run_queue);
-                shard.timer_wheel = s_cp.timer_wheel.clone();
-                for (slot_idx, actor_cp) in &s_cp.actors {
-                    if let Some(Some(actor)) = shard.slots.get_mut(*slot_idx as usize)
-                        && !actor.restore_slice_checkpoint(actor_cp, |mid| {
-                            cs.get_arc_by_id(mid).cloned()
-                        })
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
         true
     }
 
@@ -520,18 +602,30 @@ impl SimReplayEngine {
             Vec::new()
         };
         let before_net_seq = self.cluster.fabric.next_frame_seq();
-        let budget = self.cfg.artifact.reduction_budget.max(100);
+        let budget = self.cfg.artifact.reduction_budget.max(1);
 
-        let Some((node_idx, sched_idx, actor_pid, entry_mfa)) =
-            self.cluster.step_single_turn_for_replay(
-                self.cursor_turn,
-                budget,
-                &mut self.last_picked,
-                permute_choice,
-            )
+        let step = self.cluster.step_single_turn_for_replay(
+            self.cursor_turn,
+            budget,
+            &mut self.pick,
+            permute_choice,
+            IDLE_ADVANCE_LIMIT,
+        );
+        let ReplayStep::Ran {
+            node_idx,
+            sched_idx,
+            actor_pid,
+            entry_mfa,
+        } = step
         else {
+            self.stop = Some(if matches!(step, ReplayStep::IdleLimit) {
+                ReplayStop::IdleAdvanceLimit
+            } else {
+                ReplayStop::Quiescent
+            });
             return false;
         };
+        self.stop = None;
 
         self.cursor_turn = next_turn;
         self.focus = Some((node_idx, actor_pid));
@@ -749,7 +843,8 @@ impl SimReplayEngine {
             let (fresh_cluster, root_pid) = Self::build_fresh_cluster(&self.cfg)?;
             self.cluster = fresh_cluster;
             self.root_pid = root_pid;
-            self.last_picked = None;
+            self.pick = ReplayPick::default();
+            self.stop = None;
             self.cursor_turn = 0;
             self.topology_epoch = 0;
             self.last_world_fingerprints = Self::cluster_world_fingerprints(&self.cluster);
@@ -881,11 +976,16 @@ impl SimReplayEngine {
                 node_b,
                 asymmetric,
             } => {
-                forked.cluster.fabric.partition(
+                if !forked.cluster.fabric.partition(
                     &[node_a.as_str()],
                     &[node_b.as_str()],
                     *asymmetric,
-                );
+                ) {
+                    return Err(format!(
+                        "partition({node_a}, {node_b}) blocks no new link: both names must resolve to distinct nodes of this cluster ({}) whose link is not already partitioned",
+                        self.cluster.node_names.join(", ")
+                    ));
+                }
                 format!(
                     "partition({node_a} {} {node_b})",
                     if *asymmetric { "->" } else { "<->" }
@@ -912,14 +1012,18 @@ impl SimReplayEngine {
                 "permute_runnable_turns".to_owned()
             }
             CounterfactualMutation::InjectFsFault { node, path, kind } => {
-                forked.cluster.apply_fault_entry(&SimFaultEntry {
+                if !forked.cluster.apply_fault_entry(&SimFaultEntry {
                     step: branch_turn,
                     kind: "fs_fault".to_owned(),
                     node_a: node.clone(),
                     node_b: path.clone(),
                     param: 0,
                     detail: kind.clone(),
-                });
+                }) {
+                    return Err(format!(
+                        "inject_fs_fault({node}, {path:?}, {kind}) changed nothing: unknown node or fault kind"
+                    ));
+                }
                 format!("inject_fs_fault({node}, {path:?}, {kind})")
             }
         };
@@ -945,21 +1049,17 @@ impl SimReplayEngine {
         })
     }
 
-    /// Whether the scenario's root process has exited and left its record. `false` when the
-    /// scenario has no root entrypoint.
+    /// Whether the scenario's root process has exited and left its record.
     #[must_use]
     pub fn root_completed(&self) -> bool {
-        self.root_pid
-            .is_some_and(|pid| self.cluster.nodes[0].has_completed_record(pid))
+        self.cluster.nodes[0].has_completed_record(self.root_pid)
     }
 
     /// Evaluates whether the replay cluster currently exhibits an uncaught exception, recorded
     /// abnormal incident, or `{error, ...}` return from the root entrypoint.
     #[must_use]
     pub fn evaluate_failure_reason(&self) -> Option<String> {
-        if let Some(pid) = self.root_pid
-            && let Some(rec) = self.cluster.nodes[0].completed_record(pid)
-        {
+        if let Some(rec) = self.cluster.nodes[0].completed_record(self.root_pid) {
             if rec.uncaught_exception.is_some() {
                 return Some(format!(
                     "uncaught_exception:{}",
@@ -1227,5 +1327,312 @@ impl SimReplayEngine {
             checkpoint_raw_words: cp_words,
             last_replay_steps: self.last_replay_steps,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_crashdump::sim_reproducer::SIM_REPRODUCER_SCHEMA_VERSION;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    const PROBE_ERL: &str = r#"-module(w1_replay_probe).
+-export([run/0, sim_peer_entry/0, spin/1]).
+
+run() ->
+    spawn(?MODULE, spin, [300]),
+    spawn(?MODULE, spin, [300]),
+    spin(300).
+
+sim_peer_entry() -> spin(300).
+
+spin(0) -> ok;
+spin(N) -> spin(N - 1).
+"#;
+
+    /// The probe module's `.beam`, compiled once per process and shared by every config.
+    fn probe_beam() -> &'static [u8] {
+        static BEAM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        BEAM.get_or_init(|| {
+            let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover OTP");
+            let dir = tempfile::tempdir().expect("temp dir");
+            let erl = dir.path().join("w1_replay_probe.erl");
+            std::fs::write(&erl, PROBE_ERL).expect("write erl");
+            let mut erlc = Command::new(otp.executable("erlc").expect("erlc"));
+            erlc.env("ERL_CRASH_DUMP", "/dev/null")
+                .arg("+deterministic")
+                .arg("-o")
+                .arg(dir.path())
+                .arg(&erl)
+                .stdin(Stdio::null());
+            let out = dreamvm_test_toolchain::output_bounded(&mut erlc, Duration::from_secs(120));
+            assert!(
+                out.status.success(),
+                "erlc failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::fs::read(dir.path().join("w1_replay_probe.beam")).expect("beam")
+        })
+    }
+
+    fn probe_config(burst_turns: usize, reduction_budget: u32) -> ReplayScenarioConfig {
+        let artifact = SimCounterexampleArtifact {
+            schema_version: SIM_REPRODUCER_SCHEMA_VERSION,
+            scenario: "w1_replay_probe:run".to_owned(),
+            master_seed: 0x51_4D,
+            nodes: vec!["node_x@sim".into(), "node_y@sim".into()],
+            schedulers_per_node: 1,
+            reduction_budget,
+            max_turns: 100_000,
+            burst_turns,
+            faults: Vec::new(),
+            original_fault_count: 0,
+            trace_digest: 0,
+            virtual_ms: 0,
+            schedule_switches: 0,
+            causal_steps: Vec::new(),
+            failure_reason: String::new(),
+        };
+        ReplayScenarioConfig::new(artifact, vec![probe_beam().to_vec()])
+    }
+
+    /// Replaying an artifact's recorded burst size and reduction budget walks the very
+    /// schedule the bulk driver ran, so both end on the same digest.
+    #[test]
+    fn replay_keeps_the_recorded_burst_and_budget() {
+        let mut digests = Vec::new();
+        for (burst_turns, budget) in [(1, 20), (4, 20), (3, 37)] {
+            let cfg = probe_config(burst_turns, budget);
+            let (mut bulk, _) = SimReplayEngine::build_fresh_cluster(&cfg).expect("bulk cluster");
+            let summary = bulk.run_until_quiescent(budget, 100_000);
+
+            let mut engine = SimReplayEngine::new(cfg).expect("replay engine");
+            engine.step_forward(100_000);
+            assert_eq!(engine.stop_reason(), Some(ReplayStop::Quiescent));
+            assert_eq!(engine.cursor_turn(), summary.turns, "burst {burst_turns}");
+            assert_eq!(
+                (
+                    engine.cluster.trace_digest,
+                    engine.cluster.schedule_switches
+                ),
+                (summary.trace_digest, summary.schedule_switches),
+                "burst {burst_turns}, budget {budget}"
+            );
+            digests.push(summary.trace_digest);
+        }
+        assert!(
+            digests[0] != digests[1] && digests[1] != digests[2],
+            "the probe must be sensitive to burst size and budget: {digests:?}"
+        );
+    }
+
+    #[test]
+    fn replay_needs_a_loadable_entry() {
+        let mut cfg = probe_config(1, 100);
+        cfg.artifact.scenario = "ghost_module:run".to_owned();
+        let err = SimReplayEngine::new(cfg.clone()).err().expect("no module");
+        assert!(err.contains("`ghost_module` is not loaded"), "{err}");
+
+        cfg.artifact.scenario = "just_a_label".to_owned();
+        let err = SimReplayEngine::new(cfg.clone()).err().expect("no entry");
+        assert!(err.contains("names no entry"), "{err}");
+
+        cfg.artifact.scenario = "w1_replay_probe:ghost_fun".to_owned();
+        let err = SimReplayEngine::new(cfg.clone()).err().expect("no export");
+        assert!(err.contains("does not export `ghost_fun/0`"), "{err}");
+        cfg.artifact.scenario = "w1_replay_probe:spin".to_owned();
+        let err = SimReplayEngine::new(cfg.clone())
+            .err()
+            .expect("wrong arity");
+        assert!(err.contains("does not export `spin/0`"), "{err}");
+
+        cfg.override_entry = Some(("w1_replay_probe".to_owned(), "run".to_owned()));
+        let engine = SimReplayEngine::new(cfg).expect("an override names the entry");
+        assert!(!engine.root_completed());
+        assert_eq!(
+            engine.inspect_turn(None).unwrap().focus_pid,
+            Some(engine.root_pid())
+        );
+    }
+
+    #[test]
+    fn counterfactuals_that_change_nothing_are_errors() {
+        let engine = SimReplayEngine::new(probe_config(1, 100)).expect("replay engine");
+        let partition = |a: &str, b: &str| {
+            engine.fork_counterfactual(
+                CounterfactualMutation::InjectPartition {
+                    node_a: a.to_owned(),
+                    node_b: b.to_owned(),
+                    asymmetric: false,
+                },
+                0,
+            )
+        };
+        assert!(partition("node_x@sim", "ghost@sim").is_err());
+        assert!(partition("node_x@sim", "node_x@sim").is_err());
+        assert_eq!(
+            partition("node_x@sim", "node_y@sim")
+                .expect("two real nodes")
+                .mutation_description,
+            "partition(node_x@sim <-> node_y@sim)"
+        );
+        let fs_fault = |node: &str, kind: &str| {
+            engine.fork_counterfactual(
+                CounterfactualMutation::InjectFsFault {
+                    node: node.to_owned(),
+                    path: "/data".to_owned(),
+                    kind: kind.to_owned(),
+                },
+                0,
+            )
+        };
+        assert!(fs_fault("ghost@sim", "enospc").is_err());
+        assert!(fs_fault("node_x@sim", "melted").is_err());
+        assert!(fs_fault("node_x@sim", "enospc").is_ok());
+    }
+
+    /// What a restore rewinds, per live actor in slot order.
+    fn actor_positions(engine: &SimReplayEngine) -> Vec<(u32, u64)> {
+        engine
+            .cluster
+            .nodes
+            .iter()
+            .flat_map(|sim| sim.shards.iter())
+            .flat_map(|shard| shard.slots.iter().flatten())
+            .map(|actor| (actor.hot.pc, actor.hot.total_reds))
+            .collect()
+    }
+
+    /// A checkpoint that one actor rejects leaves every actor, including those ahead of
+    /// it in restore order, exactly where it was, so the next candidate checkpoint or
+    /// the rebuild starts from untouched state.
+    #[test]
+    fn a_rejected_checkpoint_publishes_nothing() {
+        let mut cfg = probe_config(1, 20);
+        cfg.checkpoint_interval = 1;
+        let mut engine = SimReplayEngine::new(cfg).expect("replay engine");
+        engine.step_forward(8);
+        let digest_at_8 = engine.cluster.trace_digest;
+        let positions_at_8 = actor_positions(&engine);
+        // Far enough on that every actor ahead of the rejecting one has run again.
+        engine.step_forward(8);
+        assert_eq!(engine.cursor_turn(), 16);
+
+        let idx = engine
+            .checkpoints
+            .iter()
+            .position(|cp| cp.turn == 8)
+            .expect("a checkpoint at turn 8");
+        // The last actor in restore order rejects its slice; the others accept theirs.
+        let slices = &mut engine.checkpoints[idx];
+        let rejecting = slices
+            .nodes
+            .iter_mut()
+            .flat_map(|node| node.shards.iter_mut())
+            .flat_map(|shard| shard.actors.iter_mut())
+            .last()
+            .expect("an actor in the checkpoint");
+        rejecting.1.active_mod_id = u32::MAX;
+
+        let positions = actor_positions(&engine);
+        // An actor ahead of the rejecting one has moved on since the checkpoint, so a
+        // partial restore would visibly rewind it.
+        let ahead = positions.len() - 1;
+        assert_ne!(
+            positions[..ahead],
+            positions_at_8[..ahead],
+            "an accepted actor must differ from its checkpoint for the test to see a partial restore"
+        );
+        let before = (
+            engine.cursor_turn(),
+            engine.cluster.trace_digest,
+            engine.cluster.epoch,
+            engine.cluster.virtual_ms,
+            engine.pick.burst_left,
+        );
+        assert!(!engine.try_restore_checkpoint_in_place(idx));
+        assert_eq!(
+            before,
+            (
+                engine.cursor_turn(),
+                engine.cluster.trace_digest,
+                engine.cluster.epoch,
+                engine.cluster.virtual_ms,
+                engine.pick.burst_left,
+            )
+        );
+        assert_eq!(
+            positions,
+            actor_positions(&engine),
+            "an accepted actor was rewound"
+        );
+
+        // The seek, still facing the rejected slice, falls back to the previous
+        // checkpoint, replays the remaining turn and lands on the same state.
+        assert_eq!(engine.goto_turn(8).unwrap(), 8);
+        assert_eq!(
+            engine.last_replay_steps, 1,
+            "one turn past the turn-7 checkpoint"
+        );
+        assert_eq!(engine.cluster.trace_digest, digest_at_8);
+        assert_eq!(positions_at_8, actor_positions(&engine));
+        engine.step_forward(8);
+        assert_eq!(engine.cursor_turn(), 16);
+        assert_eq!(positions, actor_positions(&engine));
+
+        // The same checkpoint restores once every actor accepts it, and moves the actors
+        // the rejected attempt left alone: the comparison above is not vacuous.
+        let slices = &mut engine.checkpoints[idx];
+        let accepted = slices
+            .nodes
+            .iter_mut()
+            .flat_map(|node| node.shards.iter_mut())
+            .flat_map(|shard| shard.actors.iter_mut())
+            .last()
+            .expect("an actor in the checkpoint");
+        accepted.1.active_mod_id = engine.cluster.nodes[0]
+            .code_server
+            .active_id_of(engine.cluster.nodes[0].atoms.intern("w1_replay_probe"))
+            .expect("the probe module");
+        assert!(engine.try_restore_checkpoint_in_place(idx));
+        assert_ne!(positions, actor_positions(&engine));
+        assert_eq!(engine.cluster.trace_digest, digest_at_8);
+    }
+
+    /// A queue entry naming no process runs no turn. The replay moves on to the shards
+    /// that still have work, as the bulk driver does, instead of reporting quiescence.
+    #[test]
+    fn a_dispatch_that_runs_nothing_does_not_end_the_replay() {
+        let mut engine = SimReplayEngine::new(probe_config(1, 20)).expect("replay engine");
+        for _ in 0..64 {
+            engine.cluster.nodes[1].shards[0]
+                .run_queue
+                .push_front(9_999);
+        }
+        assert_eq!(engine.step_forward(12), 12, "{:?}", engine.stop_reason());
+        assert_eq!(engine.stop_reason(), None);
+    }
+
+    /// A permutation requested in the middle of a burst changes that burst's choice
+    /// instead of waiting for the next burst.
+    #[test]
+    fn a_counterfactual_permutation_applies_mid_burst() {
+        let mut plain = SimReplayEngine::new(probe_config(4, 20)).expect("replay engine");
+        let mut permuted = SimReplayEngine::new(probe_config(4, 20)).expect("replay engine");
+        assert_eq!(plain.step_forward(1), 1);
+        assert_eq!(permuted.step_forward(1), 1);
+        assert_eq!(plain.pick.burst_left, 3);
+        assert!(plain.step_one_internal(false));
+        assert!(permuted.step_one_internal(true));
+        assert_eq!(
+            plain.pick.burst_left, 2,
+            "the plain step continues the burst"
+        );
+        assert_eq!(
+            permuted.pick.burst_left, 3,
+            "the permuted step starts a new burst"
+        );
+        assert_ne!(plain.focus, permuted.focus);
     }
 }

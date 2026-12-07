@@ -120,6 +120,11 @@ $ dreamvm debug bisect --good "$GOOD_SHA" --bad HEAD --scenario incident.sim.cbo
     --command 'rebar3 compile || exit 125; dreamvm test --sim --pa _build/default/lib/my_app/ebin --replay "$DREAMVM_BISECT_SCENARIO"'
 ```
 
+  Replay starts the recorded scenario's entry function, so the `--pa`
+  directories must contain the entry module and that module must export the
+  entry function with no arguments (`Module:Function/0`). Otherwise replay
+  stops before running anything and names the missing module or export.
+
 - **Agent triage (`dreamvm mcp`):** serves DREAM's four-surface Model Context
   Protocol interface over stdio (read-only by default unless `--allow-mutating`
   is passed):

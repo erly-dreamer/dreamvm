@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, Weak};
 use dreamvm_core_actor::kernel::SpawnSeqTrace;
 use dreamvm_core_actor::{
     CoreMonitorNodesOpts, CoreNodeTypeOpt, CoreSubsystemHooks, DetachedSeqTraceToken, DetachedTerm,
-    MonitorOptAtoms, NewProcess, PendingSpawn, RemoteLink, SignalEnvelope, SpawnMemOpts,
-    SpawnReplyMode, SpawnTarget, TurnOutcome, parse_monitor_opts,
+    MaxHeapRequest, MonitorOptAtoms, NewProcess, PendingSpawn, ProcessPriority, RemoteLink,
+    SignalEnvelope, SpawnHeapRequest, SpawnMemOpts, SpawnReplyMode, SpawnTarget, TurnOutcome,
+    parse_monitor_opts,
 };
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_heap::binary::read_binary;
@@ -210,6 +211,15 @@ struct FabricState {
     monitor_all_nodes: BTreeMap<usize, Vec<(RawWord, CoreMonitorNodesOpts)>>,
     proc_monitors: Vec<RemoteProcMonitor>,
     proc_links: Vec<RemoteProcLink>,
+    /// `(node, pid)` of each process whose exit record the fabric asked for on behalf of
+    /// a monitor or link and that no host was already observing: remote-spawned children
+    /// (the fabric created them) and the targets of ordinary remote monitors and links
+    /// whose watch the fabric installed first. They are retired once no relationship
+    /// refers to the process, so a host's own watch is never dropped.
+    owned_exit_watches: BTreeSet<(usize, u64)>,
+    /// Exit watches requested since the last [`MultiNodeSimCluster::claim_new_exit_watches`]
+    /// ownership check; transient, never snapshotted.
+    watch_requests: Vec<(usize, u64)>,
     fs_faults: BTreeMap<(usize, String), FsFaultKind>,
     delivered_frames: u64,
     dropped_frames: u64,
@@ -232,6 +242,7 @@ pub(crate) struct FabricSnapshot {
     monitor_all_nodes: BTreeMap<usize, Vec<(RawWord, CoreMonitorNodesOpts)>>,
     proc_monitors: Vec<RemoteProcMonitor>,
     proc_links: Vec<RemoteProcLink>,
+    owned_exit_watches: BTreeSet<(usize, u64)>,
     fs_faults: BTreeMap<(usize, String), FsFaultKind>,
     delivered_frames: u64,
     dropped_frames: u64,
@@ -239,6 +250,13 @@ pub(crate) struct FabricSnapshot {
 }
 
 impl FabricState {
+    /// Asks `node` to keep the exit record of `pid` for the monitor or link being set up.
+    /// Whether the fabric or a host held the watch first is settled after the turn.
+    fn watch_exit(&mut self, node: usize, pid: RawWord) {
+        (self.endpoints[node].watch_pid)(pid);
+        self.watch_requests.push((node, pid.0));
+    }
+
     fn node_idx_by_name(&self, name: &str) -> Option<usize> {
         self.endpoints.iter().position(|e| e.name == name)
     }
@@ -541,6 +559,8 @@ impl SimNetFabric {
                 monitor_all_nodes: BTreeMap::new(),
                 proc_monitors: Vec::new(),
                 proc_links: Vec::new(),
+                owned_exit_watches: BTreeSet::new(),
+                watch_requests: Vec::new(),
                 fs_faults: BTreeMap::new(),
                 delivered_frames: 0,
                 dropped_frames: 0,
@@ -550,8 +570,10 @@ impl SimNetFabric {
     }
 
     /// Configures a symmetric (`asymmetric == false`) or one-way (`asymmetric == true`)
-    /// network partition between `group_a` and `group_b`.
-    pub fn partition(&self, group_a: &[&str], group_b: &[&str], asymmetric: bool) {
+    /// network partition between `group_a` and `group_b`. Returns whether any link
+    /// became blocked: names that resolve to no node, a node paired with itself, and
+    /// links that were already blocked change nothing.
+    pub fn partition(&self, group_a: &[&str], group_b: &[&str], asymmetric: bool) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let idx_a: Vec<usize> = group_a
             .iter()
@@ -561,28 +583,41 @@ impl SimNetFabric {
             .iter()
             .filter_map(|n| st.node_idx_by_name(&normalize_sim_control_node_name(n)))
             .collect();
+        let mut newly_blocked = false;
         for &a in &idx_a {
             for &b in &idx_b {
                 if a == b {
                     continue;
                 }
-                st.links.entry((a, b)).or_default().blocked = true;
+                let mut block = |from, to| {
+                    let policy = st.links.entry((from, to)).or_default();
+                    newly_blocked |= !policy.blocked;
+                    policy.blocked = true;
+                };
+                block(a, b);
                 if !asymmetric {
-                    st.links.entry((b, a)).or_default().blocked = true;
+                    block(b, a);
                 }
             }
         }
+        newly_blocked
     }
 
-    /// Clears all link blocks, packet drops, and artificial link delays across the fabric.
-    pub fn heal_network(&self) {
+    /// Clears all link blocks, packet drops, and artificial link delays across the
+    /// fabric. Returns whether any of them was in force: healing a clean fabric
+    /// changes nothing.
+    pub fn heal_network(&self) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
         for pol in st.links.values_mut() {
+            changed |=
+                pol.blocked || pol.drop_bps != 0 || pol.base_delay_ms != 0 || pol.jitter_ms != 0;
             pol.blocked = false;
             pol.drop_bps = 0;
             pol.base_delay_ms = 0;
             pol.jitter_ms = 0;
         }
+        changed
     }
 
     /// Resets the distribution link between `node_a` and `node_b`, dropping in-flight frames
@@ -599,7 +634,8 @@ impl SimNetFabric {
     }
 
     /// Configures one-way propagation delay and causal-FIFO-bounded jitter (`ms`).
-    pub fn set_link_delay(&self, from: &str, to: &str, base_delay_ms: u64, jitter_ms: u64) {
+    /// Returns whether `from` and `to` name two distinct nodes.
+    pub fn set_link_delay(&self, from: &str, to: &str, base_delay_ms: u64, jitter_ms: u64) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(a), Some(b)) = (
             st.node_idx_by_name(&normalize_sim_control_node_name(from)),
@@ -609,11 +645,14 @@ impl SimNetFabric {
             let entry = st.links.entry((a, b)).or_default();
             entry.base_delay_ms = base_delay_ms;
             entry.jitter_ms = jitter_ms;
+            return true;
         }
+        false
     }
 
-    /// Configures one-way packet drop rate in basis points (`0..=10_000`).
-    pub fn set_drop_rate_bps(&self, from: &str, to: &str, drop_bps: u16) {
+    /// Configures one-way packet drop rate in basis points (`0..=10_000`; larger values
+    /// clamp to `10_000`). Returns whether `from` and `to` name two distinct nodes.
+    pub fn set_drop_rate_bps(&self, from: &str, to: &str, drop_bps: u16) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(a), Some(b)) = (
             st.node_idx_by_name(&normalize_sim_control_node_name(from)),
@@ -621,7 +660,9 @@ impl SimNetFabric {
         ) && a != b
         {
             st.links.entry((a, b)).or_default().drop_bps = drop_bps.min(10_000);
+            return true;
         }
+        false
     }
 
     /// Injects a deterministic VFS fault on `node_name` for paths matching `path_prefix`.
@@ -711,6 +752,7 @@ impl SimNetFabric {
             monitor_all_nodes: st.monitor_all_nodes.clone(),
             proc_monitors: st.proc_monitors.clone(),
             proc_links: st.proc_links.clone(),
+            owned_exit_watches: st.owned_exit_watches.clone(),
             fs_faults: st.fs_faults.clone(),
             delivered_frames: st.delivered_frames,
             dropped_frames: st.dropped_frames,
@@ -718,8 +760,17 @@ impl SimNetFabric {
         }
     }
 
-    pub(crate) fn restore_snapshot(&self, snap: &FabricSnapshot) {
+    /// Rewinds the fabric to `snap` and returns the exit watches the fabric took
+    /// after the checkpoint, which the caller retires on their nodes once the lock
+    /// is released (the checkpoint no longer refers to them).
+    #[must_use]
+    pub(crate) fn restore_snapshot(&self, snap: &FabricSnapshot) -> Vec<(usize, u64)> {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped: Vec<(usize, u64)> = st
+            .owned_exit_watches
+            .difference(&snap.owned_exit_watches)
+            .copied()
+            .collect();
         st.rng = snap.rng;
         st.virtual_ms = snap.virtual_ms;
         st.pending_advance_ms = snap.pending_advance_ms;
@@ -734,10 +785,19 @@ impl SimNetFabric {
         st.monitor_all_nodes.clone_from(&snap.monitor_all_nodes);
         st.proc_monitors.clone_from(&snap.proc_monitors);
         st.proc_links.clone_from(&snap.proc_links);
+        st.owned_exit_watches.clone_from(&snap.owned_exit_watches);
+        st.watch_requests.clear();
+        // A rewind restores the monitors and links but not the host result tables, which
+        // an exit watch swept after the checkpoint left without the watch: reinstall each
+        // so the restored relationship still learns the real exit reason.
+        for &(node, pid) in &snap.owned_exit_watches {
+            (st.endpoints[node].watch_pid)(RawWord(pid));
+        }
         st.fs_faults.clone_from(&snap.fs_faults);
         st.delivered_frames = snap.delivered_frames;
         st.dropped_frames = snap.dropped_frames;
         st.delivered_log.clone_from(&snap.delivered_log);
+        dropped
     }
 
     fn earliest_delivery_ms(&self) -> Option<u64> {
@@ -1402,7 +1462,7 @@ impl CoreSubsystemHooks for SimNodeHooks {
         };
 
         if let Some(rp) = resolved_remote_pid {
-            (st.endpoints[peer_idx].watch_pid)(rp);
+            st.watch_exit(peer_idx, rp);
         } else {
             let obs = &st.endpoints[self.node_idx];
             deliver_remote_down(
@@ -1592,8 +1652,8 @@ impl CoreSubsystemHooks for SimNodeHooks {
                     && l.pid_a == remote_local_pid)
         });
         if !already {
-            (st.endpoints[self.node_idx].watch_pid)(caller_pid);
-            (st.endpoints[peer_idx].watch_pid)(remote_local_pid);
+            st.watch_exit(self.node_idx, caller_pid);
+            st.watch_exit(peer_idx, remote_local_pid);
             st.proc_links.push(RemoteProcLink {
                 node_a: self.node_idx,
                 pid_a: caller_pid,
@@ -1665,14 +1725,14 @@ impl CoreSubsystemHooks for SimNodeHooks {
     fn dist_spawn_request(
         &self,
         caller_pid: RawWord,
-        _group_leader: RawWord,
+        group_leader: RawWord,
         node_atom: u32,
         mod_atom: u32,
         fun_atom: u32,
         arg_list_word: RawWord,
         opts_list_word: RawWord,
         is_spawn_opt: bool,
-        _seq_trace: Option<SpawnSeqTrace>,
+        seq_trace: Option<SpawnSeqTrace>,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
     ) -> Result<(u64, bool), u32> {
@@ -1687,12 +1747,15 @@ impl CoreSubsystemHooks for SimNodeHooks {
         let mut reply_mode = SpawnReplyMode::Yes;
         let mut reply_tag = RawWord::atom(atoms.intern("spawn_reply"));
         let mut is_bad_opt = false;
+        // Like the live adapter, intercept only `link`, `monitor`, `reply` and `reply_tag`
+        // and forward every other option for the receiving node to accept or refuse.
+        let mut forwarded = Vec::with_capacity(raw_opts.len());
         for opt in raw_opts {
             if let Some(a) = opt.as_atom() {
                 match atoms.resolve(a).as_deref() {
                     Some("link") => want_link = true,
                     Some("monitor") => want_monitor = true,
-                    _ => {}
+                    _ => forwarded.push(opt),
                 }
             } else if let Some((name, value)) = heap
                 .with_turn_read(opt, |read, bw| {
@@ -1707,7 +1770,15 @@ impl CoreSubsystemHooks for SimNodeHooks {
                 .flatten()
             {
                 match atoms.resolve(name).as_deref() {
-                    Some("link") => want_link = true,
+                    Some("link") => {
+                        if is_link_opts(heap, atoms, value) {
+                            want_link = true;
+                        } else if is_spawn_opt {
+                            return Err(ATOM_BADARG);
+                        } else {
+                            is_bad_opt = true;
+                        }
+                    }
                     Some("reply" | "reply_tag") if is_spawn_opt => return Err(ATOM_BADARG),
                     Some("reply_tag") => reply_tag = value,
                     Some("reply") => {
@@ -1731,8 +1802,10 @@ impl CoreSubsystemHooks for SimNodeHooks {
                             None => is_bad_opt = true,
                         }
                     }
-                    _ => {}
+                    _ => forwarded.push(opt),
                 }
+            } else {
+                forwarded.push(opt);
             }
         }
 
@@ -1750,6 +1823,8 @@ impl CoreSubsystemHooks for SimNodeHooks {
         let pid_a_etf = encode_word_on_owner(heap, caller_pid, atoms, &cs.nodes, &local_vm_id)
             .ok_or(ATOM_BADARG)?;
 
+        let group_leader_etf =
+            encode_word_on_owner(heap, group_leader, atoms, &cs.nodes, &local_vm_id);
         let tag_etf = match monitor_tag {
             Some(tag) => Some(
                 encode_word_on_owner(heap, tag, atoms, &cs.nodes, &local_vm_id)
@@ -1819,19 +1894,36 @@ impl CoreSubsystemHooks for SimNodeHooks {
             return Ok((req_ref_id, want_monitor));
         };
 
+        // The receiving node's option check (`erts_parse_spawn_opts`): refused before any
+        // process exists.
+        let received =
+            parse_received_spawn_opts(heap, atoms, &forwarded, &peer_dir).and_then(|opts| {
+                let spawn_heap = peer_dir.resolve_spawn_heap(opts.heap)?;
+                Some((opts, spawn_heap))
+            });
+        let Some((received, spawn_heap)) = received else {
+            send_err_reply(atoms.intern("badopt"));
+            return Ok((req_ref_id, want_monitor));
+        };
+        let bound_scheduler = received.scheduler.map_or(0, |n| n as u16);
+
         let peer_m_atom = peer_atoms.intern(&mod_str);
         let peer_f_atom = peer_atoms.intern(&fun_str);
         let new = NewProcess {
             initial_call: Some((peer_m_atom, peer_f_atom, arity)),
+            max_heap: spawn_heap.max_heap,
+            off_heap_message_queue: received.mem.off_heap_message_queue,
             ..NewProcess::default()
         };
-        let Some((sched_id, child_pid, slot_idx)) = peer_dir.try_reserve_pid(None, &new) else {
+        let Some((sched_id, child_pid, slot_idx)) =
+            peer_dir.try_reserve_pid(bound_scheduler.checked_sub(1), &new)
+        else {
             send_err_reply(atoms.intern("system_limit"));
             return Ok((req_ref_id, want_monitor));
         };
 
         let peer_vm_id = peer_cs.local_vm_identity();
-        let mut child_tmp = RegionOwner::with_capacity(16, 2);
+        let child_tmp = RegionOwner::with_capacity(16, 2);
         let Some(pid_b_etf) = encode_word_on_owner(
             &child_tmp,
             child_pid,
@@ -1839,7 +1931,7 @@ impl CoreSubsystemHooks for SimNodeHooks {
             &peer_cs.nodes,
             &peer_vm_id,
         ) else {
-            let _ = &mut child_tmp;
+            peer_dir.release_pid(child_pid);
             send_err_reply(noconn_a);
             return Ok((req_ref_id, want_monitor));
         };
@@ -1868,19 +1960,38 @@ impl CoreSubsystemHooks for SimNodeHooks {
             initial_link: None,
             initial_remote_link,
             initial_monitor: None,
-            young_cap: 233,
+            young_cap: spawn_heap.young_cap,
             old_cap: 0,
-            mem_opts: SpawnMemOpts::default(),
-            group_leader: None,
+            mem_opts: SpawnMemOpts {
+                max_heap: Some(spawn_heap.max_heap),
+                min_heap_size: spawn_heap.min_heap_size,
+                bound_scheduler,
+                ..received.mem
+            },
+            // The child runs under the requester's group leader, a remote pid to it, so
+            // its I/O goes back to the requesting node.
+            group_leader: group_leader_etf
+                .and_then(|etf| decode_etf_on_endpoint(&peer_atoms, &peer_cs, &etf)),
             dictionary: Vec::new(),
             trace: Vec::new(),
-            seq_token: None,
+            seq_token: seq_trace.and_then(|seq| {
+                let token = DetachedSeqTraceToken {
+                    label: carry_term(&seq.token.label, atoms, &cs, &peer_atoms, &peer_cs)?,
+                    sender: carry_term(&seq.token.sender, atoms, &cs, &peer_atoms, &peer_cs)?,
+                    ..seq.token
+                };
+                Some((token.serial, token.serial, token))
+            }),
             spawn_reply: None,
         });
 
+        if want_link || want_monitor {
+            // The fabric created the child, so no host holds interest in its exit.
+            st.owned_exit_watches.insert((peer_idx, child_pid.0));
+        }
         if want_link {
-            (st.endpoints[self.node_idx].watch_pid)(caller_pid);
-            (st.endpoints[peer_idx].watch_pid)(child_pid);
+            st.watch_exit(self.node_idx, caller_pid);
+            st.watch_exit(peer_idx, child_pid);
             if let Some((num_b, ser_b)) = child_pid.local_pid_numbers() {
                 let slot_b_on_a = cs.nodes.intern(&peer_name, st.endpoints[peer_idx].creation);
                 let packed_b = (u64::from(ser_b) << 32) | u64::from(num_b);
@@ -1905,7 +2016,7 @@ impl CoreSubsystemHooks for SimNodeHooks {
         }
 
         if want_monitor {
-            (st.endpoints[peer_idx].watch_pid)(child_pid);
+            st.watch_exit(peer_idx, child_pid);
             st.proc_monitors.push(RemoteProcMonitor {
                 watcher_node: self.node_idx,
                 watcher_pid: caller_pid,
@@ -2549,8 +2660,7 @@ impl MultiNodeSimCluster {
                 if self.nodes[node_idx].shards[sched_idx].run_queue.is_empty() {
                     break;
                 }
-                if self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None)
-                {
+                if self.step_turn_claiming_exit_watches(node_idx, sched_idx, reduction_budget) {
                     turns += 1;
                     mix_digest(&mut self.trace_digest, node_idx as u64);
                     mix_digest(&mut self.trace_digest, sched_idx as u64);
@@ -2601,64 +2711,68 @@ impl MultiNodeSimCluster {
     }
 
     /// Applies one [`SimFaultEntry`] directly to the cluster and records a causal step.
-    pub fn apply_fault_entry(&mut self, fault: &SimFaultEntry) {
-        let resolve_name = |raw: &str, _names: &[String]| -> String {
-            normalize_sim_control_node_name(raw).into_owned()
-        };
-        let na = resolve_name(&fault.node_a, &self.node_names);
-        let nb = resolve_name(&fault.node_b, &self.node_names);
-        match fault.kind.as_str() {
-            "partition" => {
-                self.fabric.partition(&[na.as_str()], &[nb.as_str()], false);
-                self.record_step(format!("step {}: partition({na} <-> {nb})", fault.step));
-            }
-            "asymmetric_partition" => {
-                self.fabric.partition(&[na.as_str()], &[nb.as_str()], true);
-                self.record_step(format!(
-                    "step {}: asymmetric_partition({na} -> {nb})",
-                    fault.step
-                ));
-            }
-            "heal_network" => {
-                self.fabric.heal_network();
-                self.record_step(format!("step {}: heal_network()", fault.step));
-            }
-            "reset_link" => {
-                self.fabric.reset_link(&na, &nb);
-                self.record_step(format!("step {}: reset_link({na}, {nb})", fault.step));
-            }
-            "link_delay" => {
-                self.fabric.set_link_delay(&na, &nb, fault.param, 0);
-                self.record_step(format!(
-                    "step {}: set_link_delay({na} -> {nb}, {}ms)",
-                    fault.step, fault.param
-                ));
-            }
+    ///
+    /// Returns whether the fault changed the simulation. A fault naming an unknown node,
+    /// pairing a node with itself, resetting a link with no live connection, or carrying an
+    /// unknown kind changes nothing; its causal step says it was ignored instead of
+    /// claiming the requested change. Logged parameters are the effective ones.
+    pub fn apply_fault_entry(&mut self, fault: &SimFaultEntry) -> bool {
+        let na = normalize_sim_control_node_name(&fault.node_a).into_owned();
+        let nb = normalize_sim_control_node_name(&fault.node_b).into_owned();
+        let (applied, what) = match fault.kind.as_str() {
+            "partition" => (
+                self.fabric.partition(&[na.as_str()], &[nb.as_str()], false),
+                format!("partition({na} <-> {nb})"),
+            ),
+            "asymmetric_partition" => (
+                self.fabric.partition(&[na.as_str()], &[nb.as_str()], true),
+                format!("asymmetric_partition({na} -> {nb})"),
+            ),
+            "heal_network" => (self.fabric.heal_network(), "heal_network()".to_owned()),
+            "reset_link" => (
+                self.fabric.reset_link(&na, &nb),
+                format!("reset_link({na}, {nb})"),
+            ),
+            "link_delay" => (
+                self.fabric.set_link_delay(&na, &nb, fault.param, 0),
+                format!("set_link_delay({na} -> {nb}, {}ms)", fault.param),
+            ),
             "drop_rate" => {
-                self.fabric.set_drop_rate_bps(&na, &nb, fault.param as u16);
-                self.record_step(format!(
-                    "step {}: set_drop_rate({na} -> {nb}, {} bps)",
-                    fault.step, fault.param
-                ));
+                let bps = u16::try_from(fault.param).map_or(10_000, |bps| bps.min(10_000));
+                (
+                    self.fabric.set_drop_rate_bps(&na, &nb, bps),
+                    format!("set_drop_rate({na} -> {nb}, {bps} bps)"),
+                )
             }
-            "fs_fault" => {
-                if let Some(fk) = FsFaultKind::parse(&fault.detail) {
-                    self.fabric.inject_fs_fault(&na, &fault.node_b, fk);
-                    self.record_step(format!(
-                        "step {}: inject_fs_fault({na}, {:?}, {})",
-                        fault.step, fault.node_b, fault.detail
-                    ));
-                }
-            }
+            "fs_fault" => match FsFaultKind::parse(&fault.detail) {
+                Some(kind) => (
+                    self.fabric.inject_fs_fault(&na, &fault.node_b, kind),
+                    format!(
+                        "inject_fs_fault({na}, {:?}, {})",
+                        fault.node_b, fault.detail
+                    ),
+                ),
+                None => (
+                    false,
+                    format!(
+                        "inject_fs_fault({na}, {:?}, {}) with an unknown fault kind",
+                        fault.node_b, fault.detail
+                    ),
+                ),
+            },
             "advance_time" => {
                 self.advance_virtual_clock_to(self.virtual_ms.saturating_add(fault.param));
-                self.record_step(format!(
-                    "step {}: advance_time(+{}ms)",
-                    fault.step, fault.param
-                ));
+                (true, format!("advance_time(+{}ms)", fault.param))
             }
-            _ => {}
-        }
+            other => (false, format!("unknown fault kind {other:?}")),
+        };
+        let outcome = if applied {
+            ""
+        } else {
+            " ignored: changed nothing"
+        };
+        self.record_step(format!("step {}: {what}{outcome}", fault.step));
+        applied
     }
 
     fn record_step(&mut self, msg: String) {
@@ -2688,6 +2802,102 @@ impl MultiNodeSimCluster {
             for shard in &mut sim.shards {
                 shard.advance_timers_to(next_ms);
             }
+        }
+    }
+
+    /// The exit watches and exit records every node holds, as one number each: it grows
+    /// by one for each watch installed and stays put when a watched process exits and
+    /// its watch becomes a record.
+    fn exit_watch_totals(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .map(|sim| {
+                let (watched, completed) = sim.result_watch_and_completed_counts();
+                watched + completed
+            })
+            .collect()
+    }
+
+    /// Runs one turn of `(node_idx, sched_idx)`, then settles who owns the exit watches
+    /// that turn's monitors, links and remote spawns requested.
+    fn step_turn_claiming_exit_watches(
+        &mut self,
+        node_idx: usize,
+        sched_idx: usize,
+        reduction_budget: u32,
+    ) -> bool {
+        let before = self.exit_watch_totals();
+        let stepped =
+            self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None);
+        self.claim_new_exit_watches(&before);
+        stepped
+    }
+
+    /// Takes ownership of the exit watches requested since `before` that were new to
+    /// their node: a watch a host already held stays the host's, and so does its record.
+    /// A node counts as the fabric's only when its watch total grew by exactly the
+    /// number of distinct unowned pids requested on it; any other change leaves those
+    /// watches to their holder rather than risk dropping a host's record.
+    fn claim_new_exit_watches(&mut self, before: &[usize]) {
+        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.watch_requests.is_empty() {
+            return;
+        }
+        let requests = core::mem::take(&mut st.watch_requests);
+        let after = self.exit_watch_totals();
+        for node in 0..self.nodes.len() {
+            let fresh: BTreeSet<u64> = requests
+                .iter()
+                .filter(|&&(n, pid)| n == node && !st.owned_exit_watches.contains(&(n, pid)))
+                .map(|&(_, pid)| pid)
+                .collect();
+            if !fresh.is_empty() && after[node] == before[node] + fresh.len() {
+                st.owned_exit_watches
+                    .extend(fresh.into_iter().map(|pid| (node, pid)));
+            }
+        }
+    }
+
+    /// Rewinds the fabric to `snap` and retires the exit watches it took after the
+    /// checkpoint, so a rewind leaves no watch or record the checkpoint never had.
+    pub(crate) fn restore_fabric_snapshot(&mut self, snap: &FabricSnapshot) {
+        for (node_idx, pid) in self.fabric.restore_snapshot(snap) {
+            self.nodes[node_idx].discard_completed_record(RawWord(pid));
+        }
+    }
+
+    /// Retires the exit watch and any exit record the fabric owns for each process that
+    /// no monitor or link refers to any longer (demonitored, unlinked, completed or cut
+    /// by a disconnect), so a relationship that ended leaves no record behind.
+    fn release_unreferenced_exit_watches(&mut self) {
+        let released: Vec<(usize, u64)> = {
+            let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.owned_exit_watches.is_empty() {
+                return;
+            }
+            let mut referenced = BTreeSet::new();
+            for mon in &st.proc_monitors {
+                if let Some(pid) = mon.target_pid {
+                    referenced.insert((mon.target_node, pid.0));
+                }
+            }
+            for lnk in &st.proc_links {
+                referenced.insert((lnk.node_a, lnk.pid_a.0));
+                referenced.insert((lnk.node_b, lnk.pid_b.0));
+            }
+            let free: Vec<_> = st
+                .owned_exit_watches
+                .iter()
+                .filter(|watch| !referenced.contains(watch))
+                .copied()
+                .collect();
+            for watch in &free {
+                st.owned_exit_watches.remove(watch);
+            }
+            free
+        };
+        for (node_idx, pid) in released {
+            self.nodes[node_idx].discard_completed_record(RawWord(pid));
         }
     }
 
@@ -2809,6 +3019,7 @@ impl MultiNodeSimCluster {
                 },
             );
         }
+        self.release_unreferenced_exit_watches();
     }
 
     /// Runs the multi-node simulated cluster until all nodes & in-flight `SimNetFabric`
@@ -2942,8 +3153,7 @@ impl MultiNodeSimCluster {
                 if self.nodes[node_idx].shards[sched_idx].run_queue.is_empty() {
                     break;
                 }
-                if self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None)
-                {
+                if self.step_turn_claiming_exit_watches(node_idx, sched_idx, reduction_budget) {
                     turns += 1;
                     mix_digest(&mut self.trace_digest, node_idx as u64);
                     mix_digest(&mut self.trace_digest, sched_idx as u64);
@@ -2974,18 +3184,39 @@ impl MultiNodeSimCluster {
         self.next_fault_cursor = cursor;
     }
 
-    /// Steps the multi-node simulation forward by at most ONE actor turn, returning details
-    /// `(node_idx, sched_idx, actor_pid, entry_mfa)` if a turn ran, or `None` when quiescent.
+    /// Steps the simulation forward by at most ONE actor turn, scheduling exactly as
+    /// [`Self::run_until_quiescent`] does: a scheduler is chosen once per burst of
+    /// [`Self::set_burst_turns`] turns, and the turns after the first continue on it
+    /// without servicing faults, timers or the fabric in between.
+    ///
+    /// `idle_advance_limit` bounds the virtual-clock advances spent waiting for work
+    /// that never becomes runnable; running out is [`ReplayStep::IdleLimit`], distinct
+    /// from the quiescence [`ReplayStep::Quiescent`] reports.
     pub(crate) fn step_single_turn_for_replay(
         &mut self,
         current_turn: usize,
         reduction_budget: u32,
-        last_picked: &mut Option<(usize, usize)>,
+        pick: &mut ReplayPick,
         permute_choice: bool,
-    ) -> Option<(usize, usize, RawWord, Option<String>)> {
+        idle_advance_limit: usize,
+    ) -> ReplayStep {
         let _clock_guard = dreamvm_core_heap::clock::enter_virtual_clock_ns(
             self.virtual_ms.saturating_mul(1_000_000),
         );
+        // A permutation request ends the burst: the scheduler choice below is then made
+        // afresh and permuted, so the counterfactual is honoured mid-burst too.
+        if pick.burst_left > 0
+            && !permute_choice
+            && let Some((node_idx, sched_idx)) = pick.last
+            && !self.nodes[node_idx].shards[sched_idx].run_queue.is_empty()
+        {
+            pick.burst_left -= 1;
+            if let Some(ran) = self.run_replay_turn(node_idx, sched_idx, reduction_budget) {
+                return ran;
+            }
+        }
+        pick.burst_left = 0;
+
         let mut timer_advances = 0usize;
         let mut ready: Vec<(usize, usize)> = Vec::new();
 
@@ -3045,9 +3276,6 @@ impl MultiNodeSimCluster {
                 }) {
                     continue;
                 }
-                if timer_advances >= 256 {
-                    return None;
-                }
                 let mut earliest: Option<u64> = self.fabric.earliest_delivery_ms();
                 for sim in &self.nodes {
                     let shard_min = sim
@@ -3068,7 +3296,12 @@ impl MultiNodeSimCluster {
                 {
                     continue;
                 }
-                let next_ms = earliest?;
+                let Some(next_ms) = earliest else {
+                    return ReplayStep::Quiescent;
+                };
+                if timer_advances >= idle_advance_limit {
+                    return ReplayStep::IdleLimit;
+                }
                 timer_advances += 1;
                 self.advance_virtual_clock_to(next_ms);
                 continue;
@@ -3087,11 +3320,11 @@ impl MultiNodeSimCluster {
                     .rotate_left(1);
             }
 
-            if *last_picked != Some((node_idx, sched_idx)) {
-                if last_picked.is_some() {
+            if pick.last != Some((node_idx, sched_idx)) {
+                if pick.last.is_some() {
                     self.schedule_switches += 1;
                 }
-                *last_picked = Some((node_idx, sched_idx));
+                pick.last = Some((node_idx, sched_idx));
                 if self.causal_steps.len() < 24 {
                     self.causal_steps.push(format!(
                         "turn {current_turn} (@{}ms): run {}[sched {sched_idx}]",
@@ -3099,22 +3332,40 @@ impl MultiNodeSimCluster {
                     ));
                 }
             }
+            pick.burst_left = self.burst_turns.saturating_sub(1);
+            if let Some(ran) = self.run_replay_turn(node_idx, sched_idx, reduction_budget) {
+                return ran;
+            }
+            // The dispatch ran no turn (the queued slot was stale or not runnable). Like
+            // the bulk driver, choose again among the shards that still have work rather
+            // than reporting quiescence while one of them is runnable.
+            pick.burst_left = 0;
+        }
+    }
 
-            let front_slot = self.nodes[node_idx].shards[sched_idx]
-                .run_queue
-                .front()
-                .copied()?;
-            let (actor_pid, entry_mfa) = {
-                let sim = &self.nodes[node_idx];
-                match sim.shards[sched_idx]
-                    .slots
-                    .get(front_slot as usize)
-                    .and_then(|o| o.as_ref())
-                {
-                    Some(a) => {
-                        let mfa_opt = if let dreamvm_core_actor::ExecutionHome::Beam(ref beam) =
-                            a.exec.home
-                        {
+    /// Runs the next turn of `(node_idx, sched_idx)` for [`Self::step_single_turn_for_replay`].
+    /// `None` means the dispatch ran no turn: it consumed a queue entry that held no
+    /// runnable process, or the queue was empty.
+    fn run_replay_turn(
+        &mut self,
+        node_idx: usize,
+        sched_idx: usize,
+        reduction_budget: u32,
+    ) -> Option<ReplayStep> {
+        let front_slot = self.nodes[node_idx].shards[sched_idx]
+            .run_queue
+            .front()
+            .copied()?;
+        let (actor_pid, entry_mfa) = {
+            let sim = &self.nodes[node_idx];
+            match sim.shards[sched_idx]
+                .slots
+                .get(front_slot as usize)
+                .and_then(|o| o.as_ref())
+            {
+                Some(a) => {
+                    let mfa_opt =
+                        if let dreamvm_core_actor::ExecutionHome::Beam(ref beam) = a.exec.home {
                             let m = sim
                                 .code_server
                                 .get_by_id(beam.active_mod_id)
@@ -3130,26 +3381,53 @@ impl MultiNodeSimCluster {
                         } else {
                             None
                         };
-                        (a.hot.pid, mfa_opt)
-                    }
-                    None => (RawWord::NIL, None),
+                    (a.hot.pid, mfa_opt)
                 }
-            };
-
-            let _sim_guard = enter_active_sim_ctx(node_idx, self.fabric.clone());
-            dreamvm_core_heap::clock::set_virtual_clock_ns(
-                self.virtual_ms.saturating_mul(1_000_000),
-            );
-            if self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None) {
-                mix_digest(&mut self.trace_digest, node_idx as u64);
-                mix_digest(&mut self.trace_digest, sched_idx as u64);
-                mix_digest(&mut self.trace_digest, self.virtual_ms);
-                self.nodes[node_idx].shards[sched_idx].drain_spawns_and_signals();
-                return Some((node_idx, sched_idx, actor_pid, entry_mfa));
+                None => (RawWord::NIL, None),
             }
+        };
+
+        let _sim_guard = enter_active_sim_ctx(node_idx, self.fabric.clone());
+        dreamvm_core_heap::clock::set_virtual_clock_ns(self.virtual_ms.saturating_mul(1_000_000));
+        if !self.step_turn_claiming_exit_watches(node_idx, sched_idx, reduction_budget) {
             return None;
         }
+        mix_digest(&mut self.trace_digest, node_idx as u64);
+        mix_digest(&mut self.trace_digest, sched_idx as u64);
+        mix_digest(&mut self.trace_digest, self.virtual_ms);
+        self.nodes[node_idx].shards[sched_idx].drain_spawns_and_signals();
+        Some(ReplayStep::Ran {
+            node_idx,
+            sched_idx,
+            actor_pid,
+            entry_mfa,
+        })
     }
+}
+
+/// Scheduler choice carried between [`MultiNodeSimCluster::step_single_turn_for_replay`]
+/// calls: the scheduler last picked and how many turns remain in its burst.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReplayPick {
+    pub last: Option<(usize, usize)>,
+    pub burst_left: usize,
+}
+
+/// Result of one [`MultiNodeSimCluster::step_single_turn_for_replay`] call.
+#[derive(Debug)]
+pub(crate) enum ReplayStep {
+    /// One actor turn ran.
+    Ran {
+        node_idx: usize,
+        sched_idx: usize,
+        actor_pid: RawWord,
+        entry_mfa: Option<String>,
+    },
+    /// No runnable work, pending delivery, or timer remains.
+    Quiescent,
+    /// Only timers and deliveries that never produced runnable work were left, and the
+    /// idle-advance limit ran out before the cluster went quiet.
+    IdleLimit,
 }
 
 // ============================================================================
@@ -3417,8 +3695,17 @@ where
         }
     }
 
-    // Phase 2: Prefix turn-horizon binary search:
-    let mut best_max_turns = best_failure.summary.turns.max(1).min(initial_max_turns);
+    // Phase 2: Prefix turn-horizon binary search. Every probe so far ran at
+    // `initial_max_turns`, so the horizon is only narrowed to a tuple that was itself
+    // probed: first the turn count the failing run reported, then a bisection below it.
+    let mut best_max_turns = initial_max_turns;
+    let reported_turns = best_failure.summary.turns.max(1);
+    if reported_turns < initial_max_turns
+        && let Some(fail) = run_probe(&best_faults, reported_turns, 1)
+    {
+        best_max_turns = reported_turns;
+        best_failure = fail;
+    }
     let mut lo = 1usize;
     let mut hi = best_max_turns;
     while lo < hi {
@@ -3573,6 +3860,144 @@ fn decode_etf_on_endpoint(
         root = roots[0];
     }
     Some(DetachedTerm::from_owner(&mut owner, root))
+}
+
+/// Re-materializes `term` on another node through the external term format, as it
+/// would cross the wire, so the other node's atoms and node identities apply.
+fn carry_term(
+    term: &DetachedTerm,
+    from_atoms: &AtomTable,
+    from_cs: &CodeServer,
+    to_atoms: &AtomTable,
+    to_cs: &CodeServer,
+) -> Option<DetachedTerm> {
+    let mut owner = RegionOwner::with_capacity(32, 4);
+    let word = term.materialize_into(&mut owner);
+    let etf = encode_word_on_owner(
+        &owner,
+        word,
+        from_atoms,
+        &from_cs.nodes,
+        &from_cs.local_vm_identity(),
+    )?;
+    decode_etf_on_endpoint(to_atoms, to_cs, &etf)
+}
+
+/// The options a spawn request forwarded, as the receiving node accepts them.
+struct ReceivedSpawnOpts {
+    mem: SpawnMemOpts,
+    heap: SpawnHeapRequest,
+    scheduler: Option<i64>,
+}
+
+/// Whether `value` is a valid `{link, Opts}` option list (`erts_link_opts`): a proper
+/// list of link options, of which only `priority` exists. `{link, true}` is refused too.
+fn is_link_opts(heap: &RegionOwner, atoms: &AtomTable, value: RawWord) -> bool {
+    unpack_proper_list(heap, value).is_some_and(|opts| {
+        opts.iter().all(|opt| {
+            opt.as_atom()
+                .and_then(|a| atoms.resolve(a))
+                .is_some_and(|name| name == "priority")
+        })
+    })
+}
+
+/// The receiver's option check (`erts_parse_spawn_opts` without `reply` or `reply_tag`):
+/// exactly the process-creation options below are accepted, and any other option, bare
+/// atom or malformed value is `None`, answered `badopt`. Each element is checked for
+/// type and sign as it is read; the combined heap request is resolved once by the
+/// caller, so `[{max_heap_size, 1}, {max_heap_size, 10000}]` is judged by its last
+/// value, as `erl_process.c` does.
+fn parse_received_spawn_opts(
+    heap: &RegionOwner,
+    atoms: &AtomTable,
+    forwarded: &[RawWord],
+    peer_dir: &dreamvm_core_actor::PidSlotDirectory,
+) -> Option<ReceivedSpawnOpts> {
+    let name = |w: RawWord| w.as_atom().and_then(|a| atoms.resolve(a));
+    let non_negative = |w: RawWord| w.as_small().and_then(|n| u64::try_from(n).ok());
+    let boolean = |w: RawWord| match name(w)?.as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    };
+    let mut out = ReceivedSpawnOpts {
+        mem: SpawnMemOpts::default(),
+        heap: SpawnHeapRequest::default(),
+        scheduler: None,
+    };
+    for &opt in forwarded {
+        let (key, val) = heap
+            .with_turn_read(opt, |read, bw| {
+                if read.tuple_arity(bw)? != 2 {
+                    return None;
+                }
+                Some((
+                    read.tuple_element_1based(bw, 1)?.raw(),
+                    read.tuple_element_1based(bw, 2)?.raw(),
+                ))
+            })
+            .flatten()?;
+        match name(key)?.as_str() {
+            "priority" => out.mem.priority = ProcessPriority::from_name(&name(val)?)?,
+            "async_dist" => out.mem.async_dist = boolean(val)?,
+            "message_queue_data" => {
+                out.mem.off_heap_message_queue = match name(val)?.as_str() {
+                    "off_heap" => true,
+                    "on_heap" => false,
+                    _ => return None,
+                };
+            }
+            "min_heap_size" => {
+                out.heap.min_heap_size = Some(non_negative(val)?);
+            }
+            "max_heap_size" => {
+                out.heap.max_heap = Some(if let Some(size) = non_negative(val) {
+                    MaxHeapRequest {
+                        size,
+                        ..MaxHeapRequest::default()
+                    }
+                } else {
+                    // `erts_max_heap_size/3`: a map with a mandatory `size` and optional
+                    // boolean `kill`, `error_logger` and `include_shared_binaries`.
+                    let pairs = heap.with_turn_read(val, |read, _| {
+                        dreamvm_core_heap::term_cmp::collect_map_pairs(read, val)
+                    })?;
+                    let mut size = None;
+                    let mut request = MaxHeapRequest::default();
+                    for (k, v) in pairs {
+                        let flag = match name(k)?.as_str() {
+                            "size" => {
+                                size = Some(non_negative(v)?);
+                                continue;
+                            }
+                            "kill" => &mut request.kill,
+                            "error_logger" => &mut request.error_logger,
+                            "include_shared_binaries" => &mut request.include_shared_binaries,
+                            _ => continue,
+                        };
+                        *flag = Some(boolean(v)?);
+                    }
+                    request.size = size?;
+                    request
+                });
+            }
+            "min_bin_vheap_size" => out.mem.min_bin_vheap_size = non_negative(val)?,
+            "fullsweep_after" => {
+                out.mem.fullsweep_after =
+                    Some(u32::try_from(non_negative(val)?).unwrap_or(u32::MAX));
+            }
+            "scheduler" => {
+                let n = val.as_small()?;
+                if !(0..=peer_dir.num_schedulers() as i64).contains(&n) {
+                    return None;
+                }
+                out.scheduler = Some(n);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 fn deliver_remote_down(
@@ -3865,6 +4290,246 @@ mod tests {
         assert_eq!(shrunk.failure_reason, "split_brain");
         assert_eq!(shrunk.faults, [fault(3)]);
         assert_eq!(shrunk.max_turns, 40);
+    }
+
+    #[test]
+    fn shrinking_emits_only_a_horizon_that_was_probed() {
+        // The failure needs a 70-turn horizon, though the failing run reported 60
+        // turns. Emitting the reported count would name a horizon that never failed.
+        let shrunk = shrink_sim_counterexample(
+            "probe",
+            7,
+            &["a@sim"],
+            1,
+            1_000,
+            100,
+            &[],
+            |_, max_turns, _burst| {
+                if max_turns >= 70 {
+                    Some(probe_failure(
+                        SimFailureKind::InvariantFailed { tag: "late".into() },
+                        60,
+                    ))
+                } else {
+                    Some(probe_failure(SimFailureKind::Incomplete, max_turns))
+                }
+            },
+        )
+        .expect("the original run fails");
+        assert_eq!(shrunk.max_turns, 70);
+    }
+
+    fn fault(kind: &str, node_a: &str, node_b: &str, param: u64, detail: &str) -> SimFaultEntry {
+        SimFaultEntry {
+            step: 3,
+            kind: kind.into(),
+            node_a: node_a.into(),
+            node_b: node_b.into(),
+            param,
+            detail: detail.into(),
+        }
+    }
+
+    #[test]
+    fn scheduled_faults_report_what_they_changed() {
+        let mut sim = MultiNodeSimCluster::new(&["a", "b"], 1, 1);
+        // Faults that change nothing are recorded as ignored, not as applied.
+        for ignored in [
+            fault("reset_link", "a", "nowhere", 0, ""),
+            fault("partition", "a", "a", 0, ""),
+            fault("partition", "ghost", "b", 0, ""),
+            fault("link_delay", "a", "a", 9, ""),
+            fault("drop_rate", "ghost", "b", 5, ""),
+            fault("fs_fault", "ghost", "/tmp", 0, "enospc"),
+            fault("fs_fault", "a", "/tmp", 0, "melted"),
+            fault("lightning", "a", "b", 0, ""),
+        ] {
+            assert!(!sim.apply_fault_entry(&ignored), "{ignored:?}");
+            let step = sim.causal_steps.last().expect("a recorded step");
+            assert!(step.ends_with("ignored: changed nothing"), "{step}");
+        }
+        // Applied faults keep their plain description, with the effective parameters.
+        assert!(sim.apply_fault_entry(&fault("drop_rate", "a", "b", 70_000, "")));
+        assert_eq!(
+            sim.causal_steps.last().map(String::as_str),
+            Some("step 3: set_drop_rate(a@sim -> b@sim, 10000 bps)")
+        );
+        assert!(sim.apply_fault_entry(&fault("partition", "a", "b", 0, "")));
+        assert!(
+            !sim.apply_fault_entry(&fault("partition", "a", "b", 0, "")),
+            "the pair is already partitioned"
+        );
+        assert!(sim.apply_fault_entry(&fault("heal_network", "", "", 0, "")));
+        assert!(
+            !sim.apply_fault_entry(&fault("heal_network", "", "", 0, "")),
+            "nothing is left to heal"
+        );
+        assert!(sim.apply_fault_entry(&fault("reset_link", "a", "b", 0, "")));
+        assert!(
+            !sim.apply_fault_entry(&fault("reset_link", "a", "b", 0, "")),
+            "the link is already down"
+        );
+    }
+
+    /// A live pid on node 1 and a monitor of it from node 0, installed as the fabric's
+    /// own monitor and exit watch would be.
+    fn monitor_a_pid_on_node_1(sim: &MultiNodeSimCluster) -> RawWord {
+        let (_, pid, _) = sim.nodes[1]
+            .dir
+            .try_reserve_pid(None, &NewProcess::default())
+            .expect("a pid");
+        let mut st = sim.fabric.inner.lock().unwrap();
+        st.watch_exit(1, pid);
+        st.proc_monitors.push(RemoteProcMonitor {
+            watcher_node: 0,
+            watcher_pid: RawWord::NIL,
+            mon_ref_id: 7,
+            target_node: 1,
+            target_etf: Vec::new(),
+            target_pid: Some(pid),
+            tag_etf: None,
+        });
+        pid
+    }
+
+    #[test]
+    fn the_fabric_owns_only_the_exit_watches_it_installed_first() {
+        let mut sim = MultiNodeSimCluster::new(&["a", "b"], 1, 1);
+        let reserve = |sim: &MultiNodeSimCluster| {
+            let (_, pid, _) = sim.nodes[1]
+                .dir
+                .try_reserve_pid(None, &NewProcess::default())
+                .expect("a pid");
+            pid
+        };
+        let host_pid = reserve(&sim);
+        sim.nodes[1].watch_fn()(host_pid);
+
+        // A host watched it before the fabric asked, so the watch stays the host's.
+        let before = sim.exit_watch_totals();
+        sim.fabric.inner.lock().unwrap().watch_exit(1, host_pid);
+        sim.claim_new_exit_watches(&before);
+        assert!(
+            sim.fabric
+                .inner
+                .lock()
+                .unwrap()
+                .owned_exit_watches
+                .is_empty()
+        );
+
+        // Nobody watched this one: the fabric's request installs the watch and owns it.
+        let fabric_pid = reserve(&sim);
+        let before = sim.exit_watch_totals();
+        sim.fabric.inner.lock().unwrap().watch_exit(1, fabric_pid);
+        sim.claim_new_exit_watches(&before);
+        assert_eq!(
+            sim.fabric.inner.lock().unwrap().owned_exit_watches,
+            BTreeSet::from([(1, fabric_pid.0)])
+        );
+
+        // One new watch for two requests is ambiguous, settled in the host's favour.
+        let (other_host, other_new) = (reserve(&sim), reserve(&sim));
+        sim.nodes[1].watch_fn()(other_host);
+        let before = sim.exit_watch_totals();
+        {
+            let mut st = sim.fabric.inner.lock().unwrap();
+            st.watch_exit(1, other_host);
+            st.watch_exit(1, other_new);
+        }
+        sim.claim_new_exit_watches(&before);
+        assert_eq!(
+            sim.fabric.inner.lock().unwrap().owned_exit_watches.len(),
+            1,
+            "a node whose watches grew by less than the requests claims nothing"
+        );
+    }
+
+    #[test]
+    fn a_swept_exit_watch_is_back_after_a_rewind() {
+        let mut sim = MultiNodeSimCluster::new(&["a", "b"], 1, 1);
+        let pid = monitor_a_pid_on_node_1(&sim);
+        sim.fabric
+            .inner
+            .lock()
+            .unwrap()
+            .owned_exit_watches
+            .insert((1, pid.0));
+        assert_eq!(sim.nodes[1].result_watch_and_completed_counts(), (1, 0));
+        let checkpoint = sim.fabric.capture_snapshot();
+
+        // The monitor ends and the sweep retires the watch the fabric owned.
+        sim.fabric.inner.lock().unwrap().proc_monitors.clear();
+        sim.release_unreferenced_exit_watches();
+        assert_eq!(sim.nodes[1].result_watch_and_completed_counts(), (0, 0));
+
+        // Rewinding restores the monitor, so its exit watch must come back with it.
+        sim.restore_fabric_snapshot(&checkpoint);
+        assert_eq!(sim.nodes[1].result_watch_and_completed_counts(), (1, 0));
+    }
+
+    #[test]
+    fn a_rewind_retires_the_exit_watches_taken_after_the_checkpoint() {
+        let mut sim = MultiNodeSimCluster::new(&["a", "b"], 1, 1);
+        let checkpoint = sim.fabric.capture_snapshot();
+        let pid = monitor_a_pid_on_node_1(&sim);
+        sim.fabric
+            .inner
+            .lock()
+            .unwrap()
+            .owned_exit_watches
+            .insert((1, pid.0));
+        assert_eq!(sim.nodes[1].result_watch_and_completed_counts(), (1, 0));
+
+        sim.restore_fabric_snapshot(&checkpoint);
+        assert_eq!(
+            sim.nodes[1].result_watch_and_completed_counts(),
+            (0, 0),
+            "the checkpoint never had this watch"
+        );
+        assert!(
+            sim.fabric
+                .inner
+                .lock()
+                .unwrap()
+                .owned_exit_watches
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_replay_step_tells_an_idle_limit_from_quiescence() {
+        let mut sim = MultiNodeSimCluster::new(&["a", "b"], 1, 1);
+        // A frame due in the future and addressed to nothing: the cluster has no
+        // runnable work, only a delivery that never yields any.
+        sim.fabric
+            .inner
+            .lock()
+            .unwrap()
+            .in_flight
+            .push(InFlightFrame {
+                deliver_at_ms: 50,
+                seq: 1,
+                from_node: 0,
+                to_node: 1,
+                payload: WirePayload::SendReg {
+                    reg_name: "nobody".into(),
+                    etf_bytes: Vec::new(),
+                    sender_etf: Vec::new(),
+                    seq_token: None,
+                    causal_token: None,
+                },
+            });
+        let mut pick = ReplayPick::default();
+        assert!(matches!(
+            sim.step_single_turn_for_replay(0, 1_000, &mut pick, false, 0),
+            ReplayStep::IdleLimit
+        ));
+        assert!(matches!(
+            sim.step_single_turn_for_replay(0, 1_000, &mut pick, false, 1),
+            ReplayStep::Quiescent
+        ));
+        assert_eq!(sim.virtual_ms, 50);
     }
 
     #[test]
