@@ -2223,6 +2223,7 @@ impl<'a> LowerCtx<'a> {
                     let lbl = extract_label(Some(lbl_op), op)?;
                     pairs.push((arity, self.resolve_label(lbl)?));
                 }
+                keep_first_key(&mut pairs);
                 let jt_idx = self.jump_tables.len() as u32;
                 self.jump_tables
                     .push(JumpTableDesc::tuple_arity(pairs, fail_pc));
@@ -2658,9 +2659,14 @@ impl<'a> LowerCtx<'a> {
                         .iter()
                         .map(|&k| (k, RawWord::nil()))
                         .collect();
-                    self.sort_lit_map_pairs(&mut kv_tmp);
-                    let sorted_keys: Vec<RawWord> = kv_tmp.iter().map(|(k, _)| *k).collect();
-                    Some(self.push_lit_tuple(&sorted_keys))
+                    // A repeated key coalesces at run time, so the interpreter can never
+                    // reuse a tuple that keeps both copies.
+                    if self.sort_lit_map_pairs(&mut kv_tmp) {
+                        let sorted_keys: Vec<RawWord> = kv_tmp.iter().map(|(k, _)| *k).collect();
+                        Some(self.push_lit_tuple(&sorted_keys))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -3253,10 +3259,15 @@ impl<'a> LowerCtx<'a> {
                 let fail_lbl = extract_label(args.first(), op)?;
                 let fail_pc = self.resolve_label(fail_lbl)?;
                 let src = self.lower_src_op(args.get(1), op)?;
-                let external_only = matches!(
-                    args.get(2),
-                    Some(Operand::Atom(Some(a))) if a.as_str() == "external"
-                );
+                // `ops.tab` takes the scope as an atom: `external`, or any other
+                // (`auto_local`) for a record of this module's own.
+                let Some(Operand::Atom(Some(scope))) = args.get(2) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected scope atom",
+                    });
+                };
+                let external_only = scope.as_str() == "external";
                 let desc_idx = self.native_record_ops.len() as u32;
                 self.native_record_ops.push(NativeRecordOp::IsAccessible {
                     fail_pc,
@@ -3776,20 +3787,11 @@ impl<'a> LowerCtx<'a> {
         };
         let mut pairs: Vec<(RawWord, u32)> = Vec::with_capacity(items.len() / 2);
         let mut all_imm = true;
-        let mut all_small = !items.is_empty();
-        let mut min_small = i64::MAX;
-        let mut max_small = i64::MIN;
 
         for [key_op, lbl_op] in operand_pairs(items, "select_val")? {
             let lbl = extract_label(Some(lbl_op), "select_val")?;
             let target_pc = self.resolve_label(lbl)?;
             if let Some(key_word) = self.operand_to_immediate_key(key_op)? {
-                if let Some(s) = key_word.as_small() {
-                    min_small = min_small.min(s);
-                    max_small = max_small.max(s);
-                } else {
-                    all_small = false;
-                }
                 pairs.push((key_word, target_pc));
             } else {
                 all_imm = false;
@@ -3808,8 +3810,15 @@ impl<'a> LowerCtx<'a> {
             return Ok(JumpTableDesc::linear_literal(&lit_pairs, fail_pc));
         }
 
-        if all_small
-            && pairs.len() >= 4
+        // The literal form above tries its cases in order, so the first of a repeated
+        // key wins; every table form keeps exactly that case.
+        keep_first_key(&mut pairs);
+        if pairs.len() >= 4
+            && let Some(smalls) = pairs
+                .iter()
+                .map(|(k, _)| k.as_small())
+                .collect::<Option<Vec<i64>>>()
+            && let (Some(&min_small), Some(&max_small)) = (smalls.iter().min(), smalls.iter().max())
             && let Some(span) = max_small
                 .checked_sub(min_small)
                 .and_then(|d| d.checked_add(1))
@@ -3817,10 +3826,8 @@ impl<'a> LowerCtx<'a> {
             && span <= pairs.len().saturating_mul(4)
         {
             let mut dense = vec![fail_pc; span];
-            for &(k, target) in &pairs {
-                if let Some(s) = k.as_small() {
-                    dense[(s - min_small) as usize] = target;
-                }
+            for (&small, &(_, target)) in smalls.iter().zip(&pairs) {
+                dense[(small - min_small) as usize] = target;
             }
             return Ok(JumpTableDesc::dense_int(min_small, &dense, fail_pc));
         }
@@ -4173,6 +4180,13 @@ fn count_bs_match_commands(items: &[Operand]) -> Result<usize, BeamLoadError> {
     Ok(count)
 }
 
+/// Drops each later case of a repeated key, keeping the first (the order a chain of tests
+/// would try them in).
+fn keep_first_key<K: Copy + Eq + core::hash::Hash>(pairs: &mut Vec<(K, u32)>) {
+    let mut seen = std::collections::HashSet::with_capacity(pairs.len());
+    pairs.retain(|&(key, _)| seen.insert(key));
+}
+
 fn parse_bs_flags_bits(arg: Option<&Operand>, op: &'static str) -> Result<u8, BeamLoadError> {
     let mut bits_out: u8 = 0;
     match arg {
@@ -4180,24 +4194,12 @@ fn parse_bs_flags_bits(arg: Option<&Operand>, op: &'static str) -> Result<u8, Be
         Some(Operand::U(bits)) => {
             bits_out = (*bits & 0x1F) as u8;
         }
-        Some(Operand::Literal {
-            value: Term::List { elements, .. },
-            ..
-        }) => {
-            for elem in elements {
-                if let Term::Atom(a) = elem {
-                    match a.as_str() {
-                        "aligned" => bits_out |= BSF_ALIGNED,
-                        "little" => bits_out |= BSF_LITTLE,
-                        "signed" => bits_out |= BSF_SIGNED,
-                        "exact" => bits_out |= BSF_EXACT,
-                        "native" => bits_out |= BSF_NATIVE,
-                        _ => {}
-                    }
-                }
-            }
+        Some(Operand::Literal { value, .. }) => {
+            bits_out = literal_flag_bits(value).ok_or(BeamLoadError::MalformedOperand {
+                op,
+                detail: "bs_flags literal is not a proper list of known flags",
+            })?;
         }
-        Some(Operand::Literal { .. }) => {}
         _ => {
             return Err(BeamLoadError::MalformedOperand {
                 op,
@@ -4206,6 +4208,34 @@ fn parse_bs_flags_bits(arg: Option<&Operand>, op: &'static str) -> Result<u8, Be
         }
     }
     Ok(bits_out)
+}
+
+/// The bits of a literal flag list: the names `beam_asm:flag_to_bit/1` maps (and the two
+/// legacy ones the interpreter still decodes), with `{anno, _}` marks adding none.
+fn literal_flag_bits(value: &Term) -> Option<u8> {
+    let Term::List { elements, tail } = value else {
+        return matches!(value, Term::Nil).then_some(0);
+    };
+    if !matches!(**tail, Term::Nil) {
+        return None;
+    }
+    elements.iter().try_fold(0u8, |bits, elem| match elem {
+        Term::Atom(a) => Some(
+            bits | match a.as_str() {
+                "aligned" => BSF_ALIGNED,
+                "little" => BSF_LITTLE,
+                "signed" => BSF_SIGNED,
+                "exact" => BSF_EXACT,
+                "native" => BSF_NATIVE,
+                "big" | "unsigned" => 0,
+                _ => return None,
+            },
+        ),
+        Term::Tuple(mark) if matches!(mark.as_slice(), [Term::Atom(a), _] if a.as_str() == "anno") => {
+            Some(bits)
+        }
+        _ => None,
+    })
 }
 
 fn parse_bs_flags(arg: Option<&Operand>, op: &'static str) -> Result<(bool, bool), BeamLoadError> {
@@ -4498,5 +4528,169 @@ mod tests {
         }
         let labels = HashMap::from([(1, BS_START_PC24_RESUME - 1)]);
         assert!(start_match(&labels).is_ok());
+    }
+
+    fn atom_op(name: &str) -> Operand {
+        Operand::Atom(Some(
+            erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap(),
+        ))
+    }
+
+    /// Lowers `select_val` over `(key, label)` cases whose label `n` sits at pc `n * 10`.
+    fn select_val_table(keys: &[(i64, u32)]) -> JumpTableDesc {
+        let atoms = AtomTable::with_bootstrap();
+        let labels: HashMap<u32, u32> = (0..=20).map(|n| (n, n * 10)).collect();
+        let mut ctx = LowerCtx::new(0, &atoms, &labels);
+        let cases = keys
+            .iter()
+            .flat_map(|&(key, lbl)| [Operand::Integer(key), Operand::Label(lbl)])
+            .collect();
+        let insn = instruction(
+            "select_val",
+            vec![Operand::XReg(0), Operand::Label(9), Operand::List(cases)],
+        );
+        ctx.lower_one(&insn, 0, None).unwrap();
+        ctx.jump_tables.pop().expect("one table")
+    }
+
+    #[test]
+    fn select_val_keeps_the_first_case_of_a_repeated_key_in_every_table_form() {
+        // Dense: five keys over a small span.
+        let JumpTableDesc::DenseInt {
+            min_val, targets, ..
+        } = select_val_table(&[(1, 1), (2, 2), (3, 3), (1, 4), (4, 5), (2, 6)])
+        else {
+            panic!("expected a dense table");
+        };
+        assert_eq!(min_val, 1);
+        assert_eq!(&*targets, &[10, 20, 30, 50]);
+        // Sparse: sorted keys, one entry per key.
+        let JumpTableDesc::SortedWord { keys, targets, .. } =
+            select_val_table(&[(1000, 1), (5, 2), (1000, 3), (70_000, 4), (5, 5)])
+        else {
+            panic!("expected a sorted table");
+        };
+        assert_eq!(keys.len(), 3);
+        let at = |k: i64| keys.iter().position(|w| w.as_small() == Some(k)).unwrap();
+        assert_eq!(targets[at(1000)], 10);
+        assert_eq!(targets[at(5)], 20);
+        assert_eq!(targets[at(70_000)], 40);
+    }
+
+    #[test]
+    fn select_tuple_arity_keeps_the_first_case_of_a_repeated_arity() {
+        let atoms = AtomTable::with_bootstrap();
+        let labels: HashMap<u32, u32> = (0..=20).map(|n| (n, n * 10)).collect();
+        let mut ctx = LowerCtx::new(0, &atoms, &labels);
+        let cases = [(2, 1), (3, 2), (2, 3)]
+            .into_iter()
+            .flat_map(|(arity, lbl)| [Operand::U(arity), Operand::Label(lbl)])
+            .collect();
+        let insn = instruction(
+            "select_tuple_arity",
+            vec![Operand::XReg(0), Operand::Label(9), Operand::List(cases)],
+        );
+        ctx.lower_one(&insn, 0, None).unwrap();
+        let Some(JumpTableDesc::TupleArity {
+            arities, targets, ..
+        }) = ctx.jump_tables.pop()
+        else {
+            panic!("expected a tuple-arity table");
+        };
+        assert_eq!(arities.len(), 2);
+        let at = |a: u32| arities.iter().position(|&x| x == a).unwrap();
+        assert_eq!(targets[at(2)], 10);
+        assert_eq!(targets[at(3)], 20);
+    }
+
+    #[test]
+    fn is_record_accessible_requires_an_atom_scope() {
+        let atoms = AtomTable::with_bootstrap();
+        let labels = HashMap::from([(1, 8)]);
+        let lower = |scope: Option<Operand>| {
+            let mut ctx = LowerCtx::new(0, &atoms, &labels);
+            let mut args = vec![Operand::Label(1), Operand::XReg(0)];
+            args.extend(scope);
+            ctx.lower_one(&instruction("is_record_accessible", args), 0, None)
+                .map(|()| match ctx.native_record_ops.pop() {
+                    Some(NativeRecordOp::IsAccessible { external_only, .. }) => external_only,
+                    _ => panic!("expected an accessibility test"),
+                })
+        };
+        assert!(lower(Some(atom_op("external"))).unwrap());
+        assert!(!lower(Some(atom_op("auto_local"))).unwrap());
+        for scope in [None, Some(Operand::U(0)), Some(Operand::Atom(None))] {
+            assert!(
+                matches!(lower(scope), Err(BeamLoadError::MalformedOperand { .. })),
+                "a scope that is not an atom must fail the load"
+            );
+        }
+    }
+
+    #[test]
+    fn bs_flag_literals_must_be_proper_lists_of_known_flags() {
+        use erly_etf::Term;
+        let flags = |elements: Vec<Term>, tail: Term| Operand::Literal {
+            index: erly_beam::disasm::LiteralIndex::new(0),
+            value: Term::List {
+                elements,
+                tail: Box::new(tail),
+            },
+        };
+        let atom = |name: &str| Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap());
+        let bits = |arg: Operand| parse_bs_flags_bits(Some(&arg), "bs_get_integer2");
+        assert_eq!(
+            bits(flags(vec![atom("little"), atom("signed")], Term::Nil)).unwrap(),
+            BSF_LITTLE | BSF_SIGNED
+        );
+        assert_eq!(
+            bits(flags(
+                vec![atom("big"), Term::Tuple(vec![atom("anno"), Term::Nil])],
+                Term::Nil
+            ))
+            .unwrap(),
+            0
+        );
+        for bad in [
+            flags(vec![atom("little"), atom("sideways")], Term::Nil),
+            flags(vec![Term::SmallInteger(4)], Term::Nil),
+            flags(vec![atom("little")], atom("signed")),
+            Operand::Literal {
+                index: erly_beam::disasm::LiteralIndex::new(0),
+                value: Term::Binary(vec![1]),
+            },
+        ] {
+            assert!(
+                matches!(bits(bad), Err(BeamLoadError::MalformedOperand { .. })),
+                "an unsupported flag shape must be rejected, not truncated to a valid prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn put_map_assoc_prebuilds_a_key_tuple_only_for_distinct_literal_keys() {
+        let atoms = AtomTable::with_bootstrap();
+        let labels = HashMap::new();
+        let key_tuple = |keys: &[&str]| {
+            let mut ctx = LowerCtx::new(0, &atoms, &labels);
+            let pairs = keys
+                .iter()
+                .flat_map(|k| [atom_op(k), Operand::XReg(1)])
+                .collect();
+            let insn = instruction(
+                "put_map_assoc",
+                vec![
+                    Operand::Label(0),
+                    Operand::XReg(0),
+                    Operand::XReg(2),
+                    Operand::U(1),
+                    Operand::List(pairs),
+                ],
+            );
+            ctx.lower_one(&insn, 0, None).unwrap();
+            ctx.map_ops.pop().expect("map op").literal_key_tuple
+        };
+        assert!(key_tuple(&["b", "a"]).is_some());
+        assert!(key_tuple(&["a", "b", "a"]).is_none());
     }
 }

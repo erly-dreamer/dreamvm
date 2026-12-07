@@ -262,7 +262,8 @@ pub struct BreakpointChange {
 
 /// Applies a `call_count`, `call_time` or `call_memory` profile operation:
 /// `pause` pauses an existing profile, `restart` resets and resumes an existing
-/// profile, `set` installs or resets the profile, and when the function already
+/// profile (clearing first, so a paused profile admits no call until its
+/// accumulator is empty), `set` installs or resets the profile, and when the function already
 /// carries another function breakpoint (`has_breakpoint`), `pause` or `restart`
 /// on an absent profile class materializes it active (`beam_bp.c::set_function_break`).
 fn set_profile<T>(
@@ -276,8 +277,8 @@ fn set_profile<T>(
     match slot {
         Some(profile) if op == BreakOp::Pause => active(profile).store(false, Ordering::Relaxed),
         Some(profile) => {
-            active(profile).store(true, Ordering::Relaxed);
             reset(profile);
+            active(profile).store(true, Ordering::Relaxed);
         }
         None if !has_breakpoint && matches!(op, BreakOp::Restart | BreakOp::Pause) => {}
         None => *slot = Some(Arc::new(new())),
@@ -468,12 +469,7 @@ impl BreakpointTable {
         if !self.has_any() {
             return Vec::new();
         }
-        self.table
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&mfa)
-            .cloned()
-            .unwrap_or_default()
+        self.of_function(mfa)
     }
 
     /// Every session's breakpoint on `mfa`, newest first.
@@ -752,6 +748,45 @@ mod tests {
         apply_change(&mut bp, &change(BreakOp::Restart, COUNT), true);
         count.hit();
         assert_eq!(count.count(), 1);
+    }
+
+    #[test]
+    fn restart_clears_a_paused_profile_before_it_admits_calls() {
+        let paused = CallCount::new();
+        paused.active.store(false, Ordering::Relaxed);
+        paused.count.store(7, Ordering::Relaxed);
+        let mut slot = Some(Arc::new(paused));
+        let resets = core::cell::Cell::new(0);
+        set_profile(
+            &mut slot,
+            BreakOp::Restart,
+            true,
+            CallCount::new,
+            |c| &c.active,
+            |c| {
+                resets.set(resets.get() + 1);
+                // A call racing the restart is still refused here; if it were
+                // admitted now, the clearing below would erase it.
+                assert!(!c.is_active());
+                c.hit();
+                c.count.store(0, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(resets.get(), 1);
+        let count = slot.expect("profile kept");
+        assert!(count.is_active());
+        assert_eq!(count.count(), 0);
+    }
+
+    #[test]
+    fn table_lookups_share_one_view_and_dispatch_skips_an_empty_table() {
+        let table = BreakpointTable::default();
+        let mfa: Mfa = (1, 2, 0);
+        assert!(table.of(mfa).is_empty() && table.of_function(mfa).is_empty());
+        table.apply(&change(BreakOp::Set, COUNT), std::iter::once((mfa, true)));
+        assert_eq!(table.of(mfa).len(), 1);
+        assert_eq!(table.of_function(mfa).len(), 1);
+        assert!(Arc::ptr_eq(&table.of(mfa)[0], &table.of_function(mfa)[0]));
     }
 
     #[test]
