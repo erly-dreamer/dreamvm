@@ -5,8 +5,8 @@
 //! report their real public BIF MFA.
 
 use dreamvm_core_heap::binary::{
-    BinView, KeptBytes, extract_otp_bitstring_raw, read_binary_any_offset_in_heap,
-    realign_shifted_in_heap,
+    BinView, KeptBytes, extract_otp_bitstring_raw, keep_long_window_in_heap,
+    read_binary_any_offset_in_heap,
 };
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec, Processes};
@@ -351,9 +351,10 @@ impl BinarySearch {
             let subject_view = match self.subject_bytes.take() {
                 Some(copy) => Subject::Copy(copy),
                 // A whole-byte window shifted inside its parent (a binary extracted after a
-                // non-byte-aligned prefix) is a valid subject. A long one is realigned once
-                // into storage the process owns, which the search keeps across slices.
-                None => match realign_shifted_in_heap(&ctx.heap, subject) {
+                // non-byte-aligned prefix) is a valid subject. A long shifted window, or a
+                // long one inside a packed literal, is copied once into storage the process
+                // owns, which the search keeps across slices.
+                None => match keep_long_window_in_heap(&ctx.heap, subject) {
                     Err(err) => return fail(BifErr::from_heap_err(err)),
                     Ok(Some(copy)) => Subject::Copy(copy),
                     Ok(None) => match read_binary_any_offset_in_heap(&ctx.heap, subject) {
@@ -631,6 +632,48 @@ mod tests {
             true,
         );
         assert_eq!(kept.sizes.len(), 10 * PARTS_PER_RED + 2);
+    }
+
+    /// A packed heap binary above 64 bytes in the young heap, the shape of a BEAM literal.
+    fn packed_heap_bin(heap: &mut dreamvm_core_heap::region::HeapMut<'_>, bytes: &[u8]) -> RawWord {
+        let top = heap.young_top;
+        let words = bytes.len().div_ceil(8);
+        heap.young[top] = RawWord::heap_bin_header(bytes.len());
+        dreamvm_core_heap::region::pack_bytes_le_into_slice(
+            &mut heap.young[top + 1..top + 1 + words],
+            bytes,
+        );
+        heap.young_top = top + 1 + words;
+        RawWord::direct(
+            dreamvm_core_word::TAG_BOXED,
+            dreamvm_core_word::SPACE_YOUNG,
+            top,
+        )
+    }
+
+    /// A long packed literal subject, aligned or starting mid-byte, is copied once and kept
+    /// across the one-reduction slices, so the search is linear in the subject.
+    #[test]
+    fn packed_literal_subject_is_searched_across_slices() {
+        let text: Vec<u8> = b"ab,".repeat(10_000);
+        let mut parent = vec![text[0] >> 3];
+        parent.extend(text.windows(2).map(|w| (w[0] << 5) | (w[1] >> 3)));
+        parent.push(text[text.len() - 1] << 5);
+        for shifted in [false, true] {
+            let make = |heap: &mut dreamvm_core_heap::region::HeapMut<'_>| {
+                if !shifted {
+                    return packed_heap_bin(heap, &text);
+                }
+                let bin = packed_heap_bin(heap, &parent);
+                extract_otp_bitstring_raw(heap, bin, 3, text.len() * 8).expect("a shifted window")
+            };
+            let parts = drive_with(make, b",", split(true, false, false), false);
+            assert_eq!(parts.sizes.len(), 10_001);
+            assert!(parts.sizes[..10_000].iter().all(|&size| size == 2));
+            let matches = drive_with(make, b",", SearchKind::Matches, false);
+            assert_eq!(matches.sizes.len(), 10_000);
+            assert_eq!(matches.sizes[9_999], 29_999 * 1000 + 1);
+        }
     }
 
     /// A subject that starts mid-byte is copied once into the process's storage and searched

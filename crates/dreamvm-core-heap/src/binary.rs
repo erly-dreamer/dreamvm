@@ -18,7 +18,7 @@ use crate::cold_resources::ColdHandleId;
 use crate::origin_alloc::{OriginAlloc, Processes};
 use crate::region::{
     BinBacking, HeapErr, HeapMut, OffHeapBinTable, TrackedBinBox, TrackedBinVec, TurnRead,
-    alloc_tracked_bin_box, pack_bytes_le_into_slice,
+    alloc_tracked_bin_box, pack_bytes_le_into_slice, try_alloc_tracked_bin_box,
 };
 
 pub const ON_HEAP_BIN_LIMIT: usize = 64;
@@ -112,21 +112,26 @@ const INLINE_BIN_WORDS: usize = 1 + ON_HEAP_BIN_LIMIT / 8;
 /// Allocates a binary of at most `capacity` bytes whose contents `fill` writes in place, and
 /// returns it holding the `fill`-reported prefix.
 ///
-/// Every allocation that can fail happens *before* `fill` runs: the isolate binary quota for
-/// `capacity`, the buffer, an off-heap table slot and the heap words of the result. A caller
-/// that consumes input to produce the bytes (a `read` from a descriptor, a drain of a queue)
-/// therefore never loses it to a refusal: on `Err` `fill` has not been called, and after it
-/// nothing can fail. `fill` receives `capacity` zeroed bytes and returns how many it wrote;
-/// the result is never longer than `capacity`. A buffer written only in part stays whole
-/// behind a sub-binary of the written prefix, as in the pinned OTP, rather than being
-/// reallocated to a smaller size.
+/// Every allocation that can fail happens *before* `fill` runs: the isolate quota for the
+/// `capacity` buffer and for any growth of the off-heap table, the buffer, a table slot, and
+/// the heap words of the result plus `extra_words` for terms the caller builds around it. A
+/// caller that consumes input to produce the bytes (a `read` from a descriptor, a drain of a
+/// queue) therefore never loses it to a refusal: on `Err` `fill` has not been called, and
+/// after it nothing can fail. `fill` receives `capacity` zeroed bytes and returns how many it
+/// wrote; the result is never longer than `capacity`.
+///
+/// A buffer written in part is copied to exactly the written size, as in the pinned OTP. Only
+/// when that copy cannot be allocated does the whole buffer stay behind a sub-binary of the
+/// written prefix.
 pub fn try_alloc_binary_filled(
     heap: &mut HeapMut<'_>,
     capacity: usize,
+    extra_words: usize,
     fill: impl FnOnce(&mut [u8]) -> usize,
 ) -> Result<RawWord, HeapErr> {
+    let words = INLINE_BIN_WORDS.saturating_add(extra_words);
     if capacity <= ON_HEAP_BIN_LIMIT {
-        if !heap.try_reserve_words(INLINE_BIN_WORDS) {
+        if !heap.try_reserve_words(words) {
             return Err(HeapErr::SystemLimit);
         }
         let mut inline = [0u8; ON_HEAP_BIN_LIMIT];
@@ -134,7 +139,17 @@ pub fn try_alloc_binary_filled(
         return Ok(alloc_binary_raw(heap, &inline[..written]));
     }
     check_offheap_binary_quota(capacity)?;
-    if !heap.bins.try_reserve_slot() || !heap.try_reserve_words(INLINE_BIN_WORDS) {
+    // The buffer's reservation is pending, and a reservation asks only for what exceeds the
+    // pending bytes, so the table's growth is checked as an addition to the buffer.
+    let growth = heap.bins.growth_bytes();
+    if growth > 0
+        && let Some(false) = crate::quota::with_current_isolate_quota(|quota| {
+            quota.check_total_bytes(capacity.saturating_add(growth))
+        })
+    {
+        return Err(HeapErr::SystemLimit);
+    }
+    if !heap.bins.try_reserve_slot() || !heap.try_reserve_words(words) {
         return Err(HeapErr::SystemLimit);
     }
     let mut shared = Arc::new(TrackedBinBox::try_zeroed(capacity).ok_or(HeapErr::SystemLimit)?);
@@ -143,10 +158,17 @@ pub fn try_alloc_binary_filled(
     if written <= ON_HEAP_BIN_LIMIT {
         return Ok(alloc_binary_raw(heap, &shared[..written]));
     }
-    let whole = alloc_shared_refc_bin_raw(heap, shared);
     if written == capacity {
-        return Ok(whole);
+        return Ok(alloc_shared_refc_bin_raw(heap, shared));
     }
+    // Replacing the box in place keeps the `Arc` allocation and cannot fail beyond the copy.
+    if let Some(exact) = try_alloc_tracked_bin_box(&shared[..written])
+        && let Some(slot) = Arc::get_mut(&mut shared)
+    {
+        *slot = exact;
+        return Ok(alloc_shared_refc_bin_raw(heap, shared));
+    }
+    let whole = alloc_shared_refc_bin_raw(heap, shared);
     alloc_sub_bin_raw(heap, 0, 0, whole, 0, written)
 }
 
@@ -1059,30 +1081,47 @@ pub fn read_binary_any_offset_in_heap<'a>(
 /// Bytes a caller keeps across turns, in storage the process owns.
 pub type KeptBytes = Vec<u8, OriginAlloc<Processes>>;
 
-/// Realigns a bit-shifted whole-byte binary of more than 64 bytes once, straight from its
-/// backing into process-owned storage, for a caller that keeps the bytes across turns.
+/// Copies a whole-byte binary of more than 64 bytes once, straight from its backing into
+/// process-owned storage, for a caller that keeps the bytes across turns.
+///
+/// This covers the windows [`read_binary_any_offset_in_heap`] can only answer with a fresh
+/// untracked `Vec`: a bit-shifted window, which it realigns, and a byte-aligned one inside a
+/// packed heap binary such as a BEAM literal, which it unpacks. A byte-aligned window of an
+/// off-heap binary is borrowed, so it is not copied.
 ///
 /// The storage is admitted first, against the isolate quota and the allocator, so a refusal is
 /// `Err(HeapErr::SystemLimit)` before any byte moves and no copy of the subject exists
 /// outside accounted storage. `Ok(None)` means there is nothing to keep: the binary is not a
-/// whole-byte binary, or it is byte-aligned or short enough that
-/// [`read_binary_any_offset_in_heap`] borrows or inlines it.
-pub fn realign_shifted_in_heap(
+/// whole-byte binary the root covers, or it is short enough that
+/// [`read_binary_any_offset_in_heap`] inlines it, or it can be borrowed.
+pub fn keep_long_window_in_heap(
     heap: &HeapMut<'_>,
     raw: RawWord,
 ) -> Result<Option<KeptBytes>, HeapErr> {
     let Some(window) = WholeByteWindow::in_heap(heap, raw) else {
         return Ok(None);
     };
-    if window.bit_off_rem == 0 || window.byte_len <= ON_HEAP_BIN_LIMIT {
+    if window.byte_len <= ON_HEAP_BIN_LIMIT || window.checked_len(heap.bins).is_none() {
         return Ok(None);
     }
-    let Some(span) = window.byte_len.checked_add(1) else {
+    let shift = window.bit_off_rem;
+    let Some(hdr) = window.root_tail.first().map(|word| word.0) else {
         return Ok(None);
     };
-    let Some(BinView::Borrowed(source)) =
-        extract_bytes_from_root_tail(window.root_tail, heap.bins, window.byte_off, span)
-    else {
+    let total = RawWord::header_payload(hdr);
+    let source = match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => window
+            .root_tail
+            .get(1..1 + total.div_ceil(8))
+            .map(KeepSource::Packed),
+        HDR_REFC_BIN if shift != 0 => window
+            .root_tail
+            .get(1)
+            .and_then(|id| heap.bins.get_slice(id.0 as u32, total))
+            .map(KeepSource::Bytes),
+        _ => None,
+    };
+    let Some(source) = source else {
         return Ok(None);
     };
     if let Some(false) =
@@ -1094,11 +1133,34 @@ pub fn realign_shifted_in_heap(
     kept.try_reserve_exact(window.byte_len)
         .map_err(|_| HeapErr::SystemLimit)?;
     kept.extend(
-        source
-            .array_windows::<2>()
-            .map(|&[hi, lo]| join_shifted(hi, lo, window.bit_off_rem)),
+        (window.byte_off..window.byte_off + window.byte_len).map(|at| {
+            if shift == 0 {
+                source.byte(at)
+            } else {
+                join_shifted(source.byte(at), source.byte(at + 1), shift)
+            }
+        }),
     );
     Ok(Some(kept))
+}
+
+/// Where [`keep_long_window_in_heap`] reads a root's bytes from.
+enum KeepSource<'a> {
+    /// The data words of a heap binary.
+    Packed(&'a [RawWord]),
+    /// The off-heap bytes of a reference-counted binary.
+    Bytes(&'a [u8]),
+}
+
+impl KeepSource<'_> {
+    /// Byte `at`, which the caller has checked the root covers.
+    #[inline]
+    fn byte(&self, at: usize) -> u8 {
+        match self {
+            Self::Packed(words) => words[at / 8].0.to_le_bytes()[at % 8],
+            Self::Bytes(bytes) => bytes[at],
+        }
+    }
 }
 
 /// [`read_binary_any_offset`] for a binary of at most `max_bytes` bytes. A longer binary is
@@ -1373,7 +1435,7 @@ mod tests {
                     (200, 30),
                     (200, 0),
                 ] {
-                    let bin = try_alloc_binary_filled(heap, capacity, |buf| {
+                    let bin = try_alloc_binary_filled(heap, capacity, 0, |buf| {
                         assert_eq!(buf, vec![0; capacity]);
                         buf[..written].fill(9);
                         written
@@ -1381,8 +1443,8 @@ mod tests {
                     .unwrap();
                     assert_eq!(bytes_of(heap, bin), vec![9; written]);
                 }
-                let partial = try_alloc_binary_filled(heap, 200, |_| 100).unwrap();
-                assert_eq!(bitstring_referenced_byte_size_raw(heap, partial), Ok(200));
+                let partial = try_alloc_binary_filled(heap, 1024, 0, |_| 128).unwrap();
+                assert_eq!(bitstring_referenced_byte_size_raw(heap, partial), Ok(128));
             })
             .unwrap();
     }
@@ -1395,7 +1457,7 @@ mod tests {
         owner
             .with_heap_mut(|heap| {
                 assert!(heap.young.len() - heap.young_top < INLINE_BIN_WORDS);
-                let bin = try_alloc_binary_filled(heap, 200, |buf| {
+                let bin = try_alloc_binary_filled(heap, 200, 0, |buf| {
                     buf[..100].fill(5);
                     100
                 })
@@ -1420,12 +1482,12 @@ mod tests {
             .with_heap_mut(|heap| {
                 let bin = alloc_binary_raw(heap, &parent);
                 let shifted = extract_otp_bitstring_raw(heap, bin, 3, text.len() * 8).unwrap();
-                let kept = realign_shifted_in_heap(heap, shifted).unwrap().unwrap();
+                let kept = keep_long_window_in_heap(heap, shifted).unwrap().unwrap();
                 assert_eq!(kept.as_slice(), text);
 
                 let short = extract_otp_bitstring_raw(heap, bin, 3, 40 * 8).unwrap();
                 for none in [bin, short, RawWord::small(1)] {
-                    assert_eq!(realign_shifted_in_heap(heap, none), Ok(None));
+                    assert_eq!(keep_long_window_in_heap(heap, none), Ok(None));
                 }
 
                 let tight = IsolateQuotaAccount::new(IsolateMemoryQuota {
@@ -1433,8 +1495,91 @@ mod tests {
                     ..IsolateMemoryQuota::default()
                 });
                 let refused =
-                    with_isolate_quota(Some(&tight), || realign_shifted_in_heap(heap, shifted));
+                    with_isolate_quota(Some(&tight), || keep_long_window_in_heap(heap, shifted));
                 assert_eq!(refused, Err(HeapErr::SystemLimit));
+            })
+            .unwrap();
+    }
+
+    /// A long window of a packed heap binary, the shape of a BEAM literal, is copied once into
+    /// admitted storage whether it is shifted or byte-aligned; a window the reader can borrow
+    /// from an off-heap binary is left alone.
+    #[test]
+    fn a_long_packed_literal_window_is_kept_once_into_admitted_storage() {
+        let text: Vec<u8> = (0..200u32).map(|i| (i * 11 + 5) as u8).collect();
+        let mut parent = vec![text[0] >> 3];
+        parent.extend(text.windows(2).map(|w| (w[0] << 5) | (w[1] >> 3)));
+        parent.push(text[text.len() - 1] << 5);
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        owner
+            .with_heap_mut(|heap| {
+                let literal = heap.overflow_mut().alloc_heap_bin(&text);
+                let kept = keep_long_window_in_heap(heap, literal).unwrap().unwrap();
+                assert_eq!(kept.as_slice(), text);
+                let tail = extract_otp_bitstring_raw(heap, literal, 8 * 7, 8 * 100).unwrap();
+                let kept = keep_long_window_in_heap(heap, tail).unwrap().unwrap();
+                assert_eq!(kept.as_slice(), &text[7..107]);
+
+                let packed_parent = heap.overflow_mut().alloc_heap_bin(&parent);
+                let shifted =
+                    extract_otp_bitstring_raw(heap, packed_parent, 3, text.len() * 8).unwrap();
+                let kept = keep_long_window_in_heap(heap, shifted).unwrap().unwrap();
+                assert_eq!(kept.as_slice(), text);
+
+                let off_heap = alloc_binary_raw(heap, &text);
+                assert_eq!(keep_long_window_in_heap(heap, off_heap), Ok(None));
+
+                let tight = IsolateQuotaAccount::new(IsolateMemoryQuota {
+                    max_total_bytes: 100,
+                    ..IsolateMemoryQuota::default()
+                });
+                let refused =
+                    with_isolate_quota(Some(&tight), || keep_long_window_in_heap(heap, literal));
+                assert_eq!(refused, Err(HeapErr::SystemLimit));
+            })
+            .unwrap();
+    }
+
+    /// Growing the off-heap table is admitted with the buffer, so a refusal for the table's
+    /// room happens before `fill` runs and not after the input is consumed.
+    #[test]
+    fn filled_binary_admits_off_heap_table_growth_before_filling() {
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 1100,
+            ..IsolateMemoryQuota::default()
+        });
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        let (refused, _) = with_isolate_quota(Some(&quota), || {
+            owner
+                .with_heap_mut(|heap| {
+                    assert!(heap.bins.growth_bytes() > 100);
+                    let mut ran = false;
+                    let refused = try_alloc_binary_filled(heap, 1000, 0, |_| {
+                        ran = true;
+                        0
+                    });
+                    assert!(!ran, "the table's room is admitted before the fill");
+                    refused
+                })
+                .unwrap()
+        });
+        assert_eq!(refused, Err(HeapErr::SystemLimit));
+    }
+
+    /// Words the caller asks for beside the result are reserved before `fill` runs, even for a
+    /// result that fills the inline limit.
+    #[test]
+    fn filled_binary_reserves_the_callers_extra_words() {
+        let mut owner = RegionOwner::with_capacity(INLINE_BIN_WORDS + 3, 0);
+        owner
+            .with_heap_mut(|heap| {
+                let bin = try_alloc_binary_filled(heap, 64, 3, |buf| {
+                    buf.fill(1);
+                    64
+                })
+                .unwrap();
+                heap.alloc_tuple2(RawWord::small(1), bin);
+                assert!(!heap.has_overflow());
             })
             .unwrap();
     }
@@ -1606,17 +1751,17 @@ mod tests {
             owner
                 .with_heap_mut(|heap| {
                     let mut ran = false;
-                    let refused = try_alloc_binary_filled(heap, 1024, |_| {
+                    let refused = try_alloc_binary_filled(heap, 1024, 0, |_| {
                         ran = true;
                         0
                     });
                     assert!(!ran, "storage is admitted before the fill");
-                    let large = try_alloc_binary_filled(heap, 150, |dst| {
+                    let large = try_alloc_binary_filled(heap, 150, 0, |dst| {
                         dst[..100].fill(7);
                         100
                     })
                     .unwrap();
-                    let small = try_alloc_binary_filled(heap, 150, |dst| {
+                    let small = try_alloc_binary_filled(heap, 150, 0, |dst| {
                         dst[..3].copy_from_slice(b"abc");
                         3
                     })

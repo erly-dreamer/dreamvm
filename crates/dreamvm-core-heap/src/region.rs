@@ -403,6 +403,21 @@ impl OffHeapBinTable {
         (self.free_head as usize) < self.slots.len() || self.slots.try_reserve(1).is_ok()
     }
 
+    /// The bytes the slot table may add to the isolate's total when the next allocation
+    /// must grow it: none while a free slot or spare capacity remains, otherwise a doubling
+    /// of the table (at least four slots), the most `Vec` growth takes.
+    #[must_use]
+    pub fn growth_bytes(&self) -> usize {
+        if (self.free_head as usize) < self.slots.len() || self.slots.len() < self.slots.capacity()
+        {
+            return 0;
+        }
+        self.slots
+            .capacity()
+            .max(4)
+            .saturating_mul(size_of::<BinSlot>())
+    }
+
     fn insert_backing(&mut self, backing: BinBacking) -> u32 {
         let free_idx = self.free_head;
         if let Some(slot) = self.slots.get_mut(free_idx as usize) {

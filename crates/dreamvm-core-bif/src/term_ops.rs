@@ -792,17 +792,20 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
 
     /// A binary of at most `capacity` bytes that `fill` writes in place; `fill` returns the
     /// byte count it produced. Its storage is admitted (binary size limit and isolate quota)
-    /// before `fill` runs, so a refusal (`system_limit`) leaves whatever `fill` would have
-    /// consumed untouched.
+    /// before `fill` runs, along with `extra_words` of heap for the terms the caller builds
+    /// around the binary, so a refusal (`system_limit`) leaves whatever `fill` would have
+    /// consumed untouched and building the result cannot fail afterwards.
     pub fn alloc_bytes_filled(
         &mut self,
         capacity: usize,
+        extra_words: usize,
         fill: impl FnOnce(&mut [u8]) -> usize,
     ) -> Result<RawWord, BifErr> {
         if capacity > MAX_BINARY_BYTES {
             return Err(BifErr::SystemLimit);
         }
-        try_alloc_binary_filled(&mut self.ctx.heap, capacity, fill).map_err(BifErr::from_heap_err)
+        try_alloc_binary_filled(&mut self.ctx.heap, capacity, extra_words, fill)
+            .map_err(BifErr::from_heap_err)
     }
 
     pub fn alloc_shared_binary_window(

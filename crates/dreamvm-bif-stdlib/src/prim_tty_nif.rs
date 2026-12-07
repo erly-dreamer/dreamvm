@@ -484,6 +484,9 @@ pub(crate) fn impl_read_nif_3<'call>(
     }
 }
 
+/// Heap words of the `{ok, Binary}` tuple built around a read's binary.
+const OK_TUPLE_WORDS: usize = 3;
+
 /// What one `read_nif/3` read of `input` produced.
 #[derive(Debug)]
 enum ReadInput {
@@ -504,7 +507,7 @@ fn read_ready_input(
     limit: usize,
 ) -> Result<ReadInput, BifErr> {
     let mut ended = None;
-    let bin = env.alloc_bytes_filled(limit, |buf| {
+    let bin = env.alloc_bytes_filled(limit, OK_TUPLE_WORDS, |buf| {
         let _gate = stdin_read_gate();
         let read = if break_active() || !fd_ready(input, Duration::ZERO) {
             Ok(0)

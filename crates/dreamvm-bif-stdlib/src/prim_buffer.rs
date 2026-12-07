@@ -302,7 +302,7 @@ pub(crate) fn impl_prim_buffer_copying_read_2<'call>(
     // are copied straight into it: a result that cannot be allocated (`system_limit`) leaves
     // the buffer as it was and copies nothing. The bytes leave the queue once the caller owns
     // them, under the same guard.
-    let result = match env.alloc_bytes_filled(count, |dst| {
+    let result = match env.alloc_bytes_filled(count, 0, |dst| {
         queue.copy_front_into(dst);
         count
     }) {
