@@ -406,6 +406,7 @@ impl<R> ArbiterShard<R> {
     ///
     /// The store and PID allocator run with the directory unlocked and `key` reserved:
     /// a concurrent activation of `key` waits for the result, so neither may activate `key`.
+    /// Only the caller that provisions `key` takes an activation permit, not one waiting.
     pub fn locate_or_activate<F>(
         &self,
         key: &GrainKey,
@@ -419,23 +420,6 @@ impl<R> ArbiterShard<R> {
     {
         self.quorum.check_policy(options.partition, now_ms)?;
 
-        if let Some(existing) = self.directory.lookup(key) {
-            return Ok(ArbiterActivationResult {
-                residence: existing,
-                loaded: None,
-                was_existing: true,
-            });
-        }
-
-        let _permit = match options.activation {
-            ActivationMode::Single {
-                max_concurrent_activations,
-            } => self
-                .semaphore
-                .try_acquire_with_limit(max_concurrent_activations)?,
-            ActivationMode::StatelessWorker { .. } => self.semaphore.try_acquire()?,
-        };
-
         let existing = |residence| ArbiterActivationResult {
             residence,
             loaded: None,
@@ -444,6 +428,15 @@ impl<R> ArbiterShard<R> {
         let _reservation = match self.directory.lookup_or_reserve(key) {
             Ok(residence) => return Ok(existing(residence)),
             Err(reservation) => reservation,
+        };
+        // Dropped before the reservation, so a waiter woken by a failure can take the slot.
+        let _permit = match options.activation {
+            ActivationMode::Single {
+                max_concurrent_activations,
+            } => self
+                .semaphore
+                .try_acquire_with_limit(max_concurrent_activations)?,
+            ActivationMode::StatelessWorker { .. } => self.semaphore.try_acquire()?,
         };
         let min_epoch = self.mint_min_epoch()?;
         let (epoch, loaded) = match options.durability {

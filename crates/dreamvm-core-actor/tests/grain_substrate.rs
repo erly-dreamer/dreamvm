@@ -13,12 +13,12 @@ use dreamvm_core_actor::grain::{
     ForwardingBuffer, FsWalConfig, FsWalGrainStore, GrainDirectory, GrainEpoch, GrainError,
     GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
     InFlightDedup, InMemoryGrainStore, JournalFilter, JournalRecord, JournalReplayCursor,
-    JournalTurnKind, MAX_COALESCED_WAITERS, PartitionPolicy, PassivationOutcome,
-    PublishedClusterView, QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId,
-    ReminderLeaseToken, ReminderRecord, ReminderSchedule, ReminderScheduler, RequestDedupRing,
-    RequestId, RewriteLoadOutcome, SnapshotPayloadKind, SnapshotRecord, StaleEpoch,
-    StatelessWorkerPool, StorageError, StoreId, build_snapshot_record, filter_should_journal,
-    reminder_occurrence_id, wake_with_schema_upcast,
+    JournalTurnKind, ListKeysPage, LoadedGrainRecord, MAX_COALESCED_WAITERS, PartitionPolicy,
+    PassivationOutcome, PublishedClusterView, QuorumLease, ReentrancyGate, ReentrancyPolicy,
+    ReminderId, ReminderLeaseToken, ReminderRecord, ReminderSchedule, ReminderScheduler,
+    RequestDedupRing, RequestId, RewriteLoadOutcome, SnapshotPayloadKind, SnapshotRecord,
+    StaleEpoch, StatelessWorkerPool, StorageError, StoreId, build_snapshot_record,
+    filter_should_journal, reminder_occurrence_id, wake_with_schema_upcast,
 };
 use dreamvm_core_word::RawWord;
 use erly_symbols::Atom;
@@ -360,7 +360,10 @@ fn deterministic_effect_completion_replay_resumes_at_step_k_plus_1() {
     let (mut cursor, mut dedup_ring) =
         JournalReplayCursor::from_loaded(&loaded2, 64).expect("cursor");
     assert!(cursor.is_replaying());
-    let turn = cursor.begin_next_replay_turn().expect("interrupted turn");
+    let turn = cursor
+        .begin_next_replay_turn()
+        .unwrap()
+        .expect("interrupted turn");
     assert_eq!(turn.turn_seq, 1);
 
     let live_invocations = AtomicUsize::new(0);
@@ -472,7 +475,7 @@ fn request_id_in_flight_coalescing_and_post_prune_snapshot_dedup() {
                 let admission = {
                     let mut r = ring.lock().expect("ring");
                     let mut inf = inflight.lock().expect("inflight");
-                    inf.admit_or_coalesce_with(&mut r, req_id, tx, |_| false)
+                    inf.admit_or_coalesce_with(&mut r, req_id, tx, |_| false, &mut Vec::new())
                         .expect("under the waiter cap")
                 };
                 start_barrier.wait();
@@ -534,7 +537,7 @@ fn request_id_in_flight_coalescing_and_post_prune_snapshot_dedup() {
     let (_, mut post_ring) = JournalReplayCursor::from_loaded(&reloaded, 256).expect("replay");
     let mut inf = InFlightDedup::<()>::new();
     assert_eq!(
-        inf.admit_or_coalesce_with(&mut post_ring, req_id, (), |()| false),
+        inf.admit_or_coalesce_with(&mut post_ring, req_id, (), |()| false, &mut Vec::new()),
         Ok(DedupAdmission::CachedHit(Arc::from(&b"tx_ok"[..])))
     );
 }
@@ -753,7 +756,11 @@ fn schema_upcast_newer_schema_refusal_pagination_and_availability_branches() {
     )
     .expect("upcast wake");
     assert_eq!(hydrated.state, b"v1:root->v2->v3");
-    let j_turn = hydrated.cursor.begin_next_replay_turn().expect("turn 2");
+    let j_turn = hydrated
+        .cursor
+        .begin_next_replay_turn()
+        .unwrap()
+        .expect("turn 2");
     assert_eq!(j_turn.schema, 3);
     assert_eq!(j_turn.payload, b"v2:cmd->j3");
 
@@ -1391,7 +1398,10 @@ fn committed_replay_rejects_extra_and_missing_effects() {
     let loaded = store.fence_bump_and_load(&key, 0).expect("reload");
     let epoch = GrainEpoch(loaded.epoch);
     let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).expect("restore");
-    cursor.begin_next_replay_turn().expect("committed turn");
+    cursor
+        .begin_next_replay_turn()
+        .unwrap()
+        .expect("committed turn");
     let finish = |cursor: &mut JournalReplayCursor, reply: &[u8]| {
         cursor.finish_turn(&key, epoch, DurabilityMode::Journal, &store, reply)
     };
@@ -1873,22 +1883,35 @@ fn replay_preserves_upcast_progress_and_effect_position_on_errors() {
             Ok(vec![schema as u8 + 1])
         })
         .unwrap();
-    assert_eq!(cursor.begin_next_replay_turn().unwrap().payload, vec![3]);
+    assert_eq!(
+        cursor.begin_next_replay_turn().unwrap().unwrap().payload,
+        vec![3]
+    );
 
+    // The first append is the fence check, so nothing ran and nothing was written.
     store.faults().inject(
         Some(FaultOp::AppendJournal),
         Some(key.clone()),
         1,
-        FaultAction::FailIo("effect".into()),
+        FaultAction::FailIo("fence check".into()),
     );
     assert!(
         cursor
-            .run_or_replay_effect(&key, epoch, DurabilityMode::Journal, &store, || Ok(vec![7]))
+            .run_or_replay_effect(&key, epoch, DurabilityMode::Journal, &store, || {
+                panic!("ran without its fence check")
+            })
             .is_err()
+    );
+    let failed = GrainError::InvalidKey("callback".into());
+    assert_eq!(
+        cursor.run_or_replay_effect(&key, epoch, DurabilityMode::Journal, &store, || {
+            Err(failed.clone())
+        }),
+        Err(failed.clone())
     );
     assert!(
         !cursor.is_replaying(),
-        "failed append cannot supply a replay reply"
+        "a failed effect cannot supply a replay reply"
     );
     assert_eq!(
         cursor
@@ -1926,7 +1949,7 @@ fn completion_without_a_primary_cannot_replace_a_dedup_reply() {
     let mut inflight = InFlightDedup::new();
     let id = RequestId(1);
     assert_eq!(
-        inflight.admit_or_coalesce_with(&mut ring, id, (), |()| false),
+        inflight.admit_or_coalesce_with(&mut ring, id, (), |()| false, &mut Vec::new()),
         Ok(DedupAdmission::ExecutePrimary)
     );
     assert_eq!(
@@ -2095,9 +2118,9 @@ fn aborted_turn_is_skipped_on_replay_and_keeps_its_reply() {
         );
         assert!(dedup.lookup(DedupKey::Call(RequestId(8))).is_none());
         assert_eq!(cursor.last_turn_seq(), 3);
-        let resumed = cursor.begin_next_replay_turn().expect("tail turn");
+        let resumed = cursor.begin_next_replay_turn().unwrap().expect("tail turn");
         assert_eq!((resumed.turn_seq, resumed.committed_reply), (3, None));
-        assert!(cursor.begin_next_replay_turn().is_none());
+        assert_eq!(cursor.begin_next_replay_turn(), Ok(None));
     }
 
     let abort = JournalRecord::TurnAbort {
@@ -2876,8 +2899,15 @@ fn wal_frame_offsets(bytes: &[u8]) -> Vec<usize> {
     offsets
 }
 
-/// Version 4 only added a record tag, so relabelling the other frames gives the bytes a
-/// version 3 store wrote. Such a log recovers, and new frames join it.
+/// Recompute the checksum of the edited WAL frame at `at`.
+fn fix_wal_crc(bytes: &mut [u8], at: usize) {
+    let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap());
+    let crc = crc32fast::hash(&bytes[at + 16..at + 16 + len as usize]);
+    bytes[at + 12..at + 16].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Version 4 encodes the records version 3 had the same way, so relabelling their frames
+/// gives the bytes a version 3 store wrote. Such a log recovers, and new frames join it.
 #[test]
 fn fs_wal_recovers_a_version_3_log_and_appends_version_4_frames() {
     let dir = TempDirGuard::new("wal_v3");
@@ -2919,12 +2949,21 @@ fn fs_wal_recovers_a_version_3_log_and_appends_version_4_frames() {
         bytes[at + 4] = 3;
     }
     // Version 3 let a snapshot prune past its own turn: here through 2 instead of 1.
-    let (snapshot, next) = (v3_frames[2] + 16, v3_frames[3]);
+    let snapshot = v3_frames[2] + 16;
     let prune = snapshot + 1 + (4 + b"versions".len()) + (4 + b"v3".len()) + 8 + 1;
     assert_eq!((bytes[snapshot], bytes[prune]), (8, 1));
     bytes[prune] = 2;
-    let crc = crc32fast::hash(&bytes[snapshot..next]);
-    bytes[snapshot - 4..snapshot].copy_from_slice(&crc.to_le_bytes());
+    fix_wal_crc(&mut bytes, v3_frames[2]);
+    // A version 4 store never writes such a prune.
+    bytes[v3_frames[2] + 4] = 4;
+    fs::write(&wal, &bytes).unwrap();
+    assert_eq!(
+        FsWalGrainStore::open(&dir.0).err(),
+        Some(StorageError::CorruptData(
+            "journal prune passes the snapshot turn sequence".into()
+        ))
+    );
+    bytes[v3_frames[2] + 4] = 3;
     fs::write(&wal, &bytes).unwrap();
 
     let store = FsWalGrainStore::open(&dir.0).expect("recover version 3");
@@ -2996,6 +3035,12 @@ fn fence_and_snapshot_is_conditional_and_one_write_on_both_stores() {
         store
             .fence_bump_and_snapshot_if_epoch(&key, 7, 8, 2, &snapshot_at(8, 2, 1))
             .unwrap();
+        assert_eq!(
+            store.fence_bump_and_snapshot_if_epoch(&key, 8, 9, 1, &snapshot_at(9, 1, 1)),
+            Err(StorageError::CorruptData(
+                "snapshot turn sequence regresses".into()
+            ))
+        );
         assert_eq!(store.current_epoch(&key), Ok(8));
         assert!(matches!(
             store.append_journal(&key, 7, &[]),
@@ -3052,6 +3097,53 @@ fn fs_wal_torn_fence_and_snapshot_recovers_as_all_or_nothing() {
             assert_eq!(loaded.journal, records);
         }
     }
+
+    // A bad checksum on the last frame is a torn write; with a frame after it, corruption.
+    let mut bad_crc = full.clone();
+    *bad_crc.last_mut().unwrap() ^= 1;
+    fs::write(&wal, &bad_crc).unwrap();
+    let store = FsWalGrainStore::open(&dir.0).expect("a torn last frame");
+    assert_eq!(store.current_epoch(&key), Ok(1));
+    drop(store);
+    assert_eq!(fs::read(&wal).unwrap(), full[..before]);
+    bad_crc.extend_from_slice(&full[..before]);
+    fs::write(&wal, &bad_crc).unwrap();
+    assert!(matches!(
+        FsWalGrainStore::open(&dir.0).err(),
+        Some(StorageError::CorruptData(msg)) if msg.contains("CRC32 mismatch")
+    ));
+
+    // Version 3 had no such record.
+    let mut v3 = full.clone();
+    v3[before + 4] = 3;
+    fs::write(&wal, &v3).unwrap();
+    assert_eq!(
+        FsWalGrainStore::open(&dir.0).err(),
+        Some(StorageError::CorruptData(
+            "WAL format version 3 has no fence-and-snapshot record".into()
+        ))
+    );
+
+    // A second handoff frame whose snapshot goes back a turn, which no store writes.
+    let mut regressed = [&full[..], &full[before..]].concat();
+    let fields = full.len() + 16 + 1 + (4 + b"handoff".len()) + (4 + b"crash".len());
+    // Old and new epoch, prune, then the snapshot's epoch and turn.
+    for (field, (old, new)) in [(1, 2), (2, 3), (1, 0), (2, 3), (1, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let at = fields + field * 8;
+        assert_eq!(regressed[at], old);
+        regressed[at] = new;
+    }
+    fix_wal_crc(&mut regressed, full.len());
+    fs::write(&wal, &regressed).unwrap();
+    assert_eq!(
+        FsWalGrainStore::open(&dir.0).err(),
+        Some(StorageError::CorruptData(
+            "snapshot turn sequence regresses".into()
+        ))
+    );
 }
 
 #[test]
@@ -3176,8 +3268,15 @@ fn coalesced_waiters_are_capped_after_dropping_cancelled_ones() {
     let mut ring = RequestDedupRing::new(1);
     let mut inflight = InFlightDedup::<usize>::new();
     let id = RequestId(1);
+    let mut pruned = Vec::new();
     let mut admit = |waiter, cancelled: &[usize]| {
-        inflight.admit_or_coalesce_with(&mut ring, id, waiter, |w| cancelled.contains(w))
+        inflight.admit_or_coalesce_with(
+            &mut ring,
+            id,
+            waiter,
+            |w| cancelled.contains(w),
+            &mut pruned,
+        )
     };
     assert_eq!(admit(0, &[]), Ok(DedupAdmission::ExecutePrimary));
     for waiter in 1..MAX_COALESCED_WAITERS {
@@ -3200,6 +3299,7 @@ fn coalesced_waiters_are_capped_after_dropping_cancelled_ones() {
     let waiters = inflight.complete(&mut ring, id, &Ok(Arc::from(&b"done"[..])));
     assert_eq!(waiters.len(), MAX_COALESCED_WAITERS);
     assert!(!waiters.contains(&0) && !waiters.contains(&7));
+    assert_eq!(pruned, [0, 7], "cancelled waiters go to the caller to drop");
     assert!(waiters.ends_with(&[1001, 1002]));
 }
 
@@ -3211,7 +3311,7 @@ fn effect_steps_release_the_cursor_and_an_abandoned_write_poisons_it() {
     let loaded = store.fence_bump_and_load(&key, 0).unwrap();
     let epoch = GrainEpoch(loaded.epoch);
     let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).unwrap();
-    let seq = cursor.begin_live_turn(true);
+    let seq = cursor.begin_live_turn(true).unwrap();
     store
         .append_journal(&key, epoch.0, &[turn_start(seq, 1)])
         .unwrap();
@@ -3273,6 +3373,9 @@ fn effect_steps_release_the_cursor_and_an_abandoned_write_poisons_it() {
         .unwrap();
     cursor.poison_abandoned_write(effect);
     assert!(cursor.begin_effect_step(journal).is_err());
+    assert!(cursor.begin_live_turn(true).is_err());
+    assert!(cursor.begin_next_replay_turn().is_err());
+    assert_eq!(cursor.last_turn_seq(), seq);
     assert!(
         cursor
             .finish_turn(&key, epoch, journal, &store, &[])
@@ -3288,7 +3391,7 @@ fn effect_steps_release_the_cursor_and_an_abandoned_write_poisons_it() {
     let loaded = store.fence_bump_and_load(&key, 0).unwrap();
     assert_eq!(loaded.journal, [turn_start(seq, 1), completion, abandoned]);
     let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).unwrap();
-    cursor.begin_next_replay_turn().unwrap();
+    cursor.begin_next_replay_turn().unwrap().unwrap();
     for stored in [7, 8] {
         assert_eq!(
             cursor.begin_effect_step(journal),
@@ -3538,4 +3641,421 @@ fn arbiter_shards_share_one_coherent_cluster_view() {
     assert_eq!(seen.volatile_epoch_base, GrainEpoch::volatile(7, 0));
     assert_eq!(reader.mint_min_epoch(), Ok(GrainEpoch::volatile(7, 1)));
     assert_eq!((*held.ring, held.ring_view_epoch), ("ring 5", 5));
+}
+
+/// How [`LostReplyStore`] loses the result of a write it stored.
+#[derive(Clone, Copy)]
+enum LostReply {
+    Io,
+    Unwind,
+}
+
+/// An in-memory store that can apply its next journal append or reminder acknowledgement
+/// and then lose the result.
+#[derive(Default)]
+struct LostReplyStore {
+    inner: InMemoryGrainStore,
+    lose_next: Mutex<Option<LostReply>>,
+}
+
+impl LostReplyStore {
+    fn lose_next(&self, how: LostReply) {
+        *self.lose_next.lock().unwrap() = Some(how);
+    }
+
+    fn reply<T>(&self, stored: Result<T, StorageError>) -> Result<T, StorageError> {
+        let lost = self.lose_next.lock().unwrap().take();
+        match lost {
+            None => stored,
+            Some(LostReply::Io) => Err(StorageError::Io("reply lost".into())),
+            Some(LostReply::Unwind) => panic!("adapter"),
+        }
+    }
+}
+
+impl GrainStorageAdapter for LostReplyStore {
+    fn store_id(&self) -> StoreId {
+        self.inner.store_id()
+    }
+    fn fence_bump_and_load(
+        &self,
+        key: &GrainKey,
+        min_next_epoch: u64,
+    ) -> Result<LoadedGrainRecord, StorageError> {
+        self.inner.fence_bump_and_load(key, min_next_epoch)
+    }
+    fn append_journal(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        records: &[JournalRecord],
+    ) -> Result<(), StorageError> {
+        let stored = self.inner.append_journal(key, epoch, records);
+        if records.is_empty() {
+            return stored; // A fence check.
+        }
+        self.reply(stored)
+    }
+    fn put_reminder(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        reminder: &ReminderRecord,
+    ) -> Result<(), StorageError> {
+        self.inner.put_reminder(key, epoch, reminder)
+    }
+    fn ack_or_advance_reminder(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        id: ReminderId,
+        expected_due_epoch_ms: u64,
+        next_due_ms: Option<u64>,
+    ) -> Result<bool, StorageError> {
+        self.reply(self.inner.ack_or_advance_reminder(
+            key,
+            epoch,
+            id,
+            expected_due_epoch_ms,
+            next_due_ms,
+        ))
+    }
+    fn list_shard_reminders(
+        &self,
+        shard_idx: usize,
+        shard_count: usize,
+    ) -> Result<Vec<(GrainKey, ReminderRecord)>, StorageError> {
+        self.inner.list_shard_reminders(shard_idx, shard_count)
+    }
+
+    fn fence_bump_and_load_if_rewrite_needed(
+        &self,
+        _: &GrainKey,
+        _: u32,
+        _: u64,
+    ) -> Result<RewriteLoadOutcome, StorageError> {
+        unimplemented!()
+    }
+    fn fence_bump_and_snapshot_if_epoch(
+        &self,
+        _: &GrainKey,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: &SnapshotRecord,
+    ) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    fn put_snapshot(
+        &self,
+        _: &GrainKey,
+        _: u64,
+        _: &SnapshotRecord,
+        _: u64,
+    ) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    fn replace_snapshot_and_journal(
+        &self,
+        _: &GrainKey,
+        _: u64,
+        _: Option<&SnapshotRecord>,
+        _: &[JournalRecord],
+    ) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    fn cancel_reminder(&self, _: &GrainKey, _: u64, _: ReminderId) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    fn put_branch(&self, _: &GrainKey, _: &BranchRecord) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    fn list_branches(&self, _: &GrainKey) -> Result<Vec<BranchRecord>, StorageError> {
+        unimplemented!()
+    }
+    fn merge_branches(
+        &self,
+        _: &GrainKey,
+        _: u64,
+        _: Option<(&SnapshotRecord, u64)>,
+        _: &[BranchRecord],
+    ) -> Result<(), StorageError> {
+        unimplemented!()
+    }
+    fn has_state(&self, _: &GrainKey) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    fn purge_grain(&self, _: &GrainKey) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    fn list_keys_by_type(&self, _: &Atom, _: u64, _: usize) -> Result<ListKeysPage, StorageError> {
+        unimplemented!()
+    }
+}
+
+/// A completion stored without a reply is never followed by a second run of its callback:
+/// the cursor refuses everything, and the next activation replays the stored result.
+#[test]
+fn lost_effect_completion_reply_poisons_the_cursor() {
+    let journal = DurabilityMode::Journal;
+    for how in [LostReply::Io, LostReply::Unwind] {
+        let store = LostReplyStore::default();
+        let key = GrainKey::from_static("effects", b"lost");
+        let loaded = store.fence_bump_and_load(&key, 0).unwrap();
+        let epoch = GrainEpoch(loaded.epoch);
+        let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).unwrap();
+        let seq = cursor.begin_live_turn(true).unwrap();
+        store
+            .append_journal(&key, epoch.0, &[turn_start(seq, 1)])
+            .unwrap();
+
+        store.lose_next(how);
+        let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cursor.run_or_replay_effect(&key, epoch, journal, &store, || Ok(vec![7]))
+        }));
+        match how {
+            LostReply::Io => assert_eq!(
+                lost.unwrap(),
+                Err(GrainError::Storage(StorageError::Io("reply lost".into())))
+            ),
+            LostReply::Unwind => assert!(lost.is_err()),
+        }
+        let retried = cursor.run_or_replay_effect(&key, epoch, journal, &store, || {
+            panic!("the callback ran again")
+        });
+        assert!(retried.is_err());
+        assert!(
+            cursor
+                .finish_turn(&key, epoch, journal, &store, &[])
+                .is_err()
+        );
+        assert!(
+            cursor
+                .abort_turn(&key, epoch, journal, &store, None)
+                .is_err()
+        );
+        assert!(cursor.begin_live_turn(true).is_err());
+
+        let loaded = store.fence_bump_and_load(&key, 0).unwrap();
+        let epoch = GrainEpoch(loaded.epoch);
+        let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).unwrap();
+        cursor.begin_next_replay_turn().unwrap().unwrap();
+        assert_eq!(
+            cursor.run_or_replay_effect(&key, epoch, journal, &store, || {
+                panic!("the stored effect ran again")
+            }),
+            Ok(vec![7])
+        );
+        assert_eq!(
+            cursor.finish_turn(&key, epoch, journal, &store, &[]),
+            Ok(seq)
+        );
+    }
+}
+
+/// A completion the store refused because the activation is fenced was not written, so the
+/// turn still ends with the fence error.
+#[test]
+fn fenced_effect_completion_keeps_the_fence_error() {
+    let store = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("effects", b"fenced");
+    let journal = DurabilityMode::Journal;
+    let loaded = store.fence_bump_and_load(&key, 0).unwrap();
+    let epoch = GrainEpoch(loaded.epoch);
+    let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).unwrap();
+    cursor.begin_live_turn(true).unwrap();
+    let fenced = cursor.run_or_replay_effect(&key, epoch, journal, &store, || {
+        store.fence_bump_and_load(&key, 0).unwrap();
+        Ok(vec![7])
+    });
+    assert!(matches!(fenced, Err(GrainError::StaleEpoch(_))));
+    assert!(matches!(
+        cursor.abort_turn(&key, epoch, journal, &store, None),
+        Err(GrainError::StaleEpoch(_))
+    ));
+}
+
+#[test]
+fn turns_cannot_start_while_an_effect_is_outstanding() {
+    let journal = DurabilityMode::Journal;
+    let loaded = LoadedGrainRecord {
+        epoch: 1,
+        snapshot: None,
+        journal: vec![turn_start(1, 1), turn_commit(1), turn_start(2, 1)],
+        reminders: Vec::new(),
+    };
+    let assert_refused = |cursor: &mut JournalReplayCursor| {
+        assert!(cursor.begin_live_turn(true).is_err());
+        assert!(cursor.begin_next_replay_turn().is_err());
+        assert_eq!(cursor.last_turn_seq(), 3);
+        assert_eq!(cursor.active_turn_seq(), Some(3));
+        let queued: Vec<u64> = cursor.pending_turns().map(|turn| turn.turn_seq).collect();
+        assert_eq!(queued, [1, 2]);
+    };
+    for poison in [false, true] {
+        let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).unwrap();
+        // A live turn with replay turns still queued, so both starts have something to lose.
+        assert_eq!(cursor.begin_live_turn(true), Ok(3));
+        let Ok(EffectStep::Live(effect)) = cursor.begin_effect_step(journal) else {
+            panic!("expected a live effect");
+        };
+        assert_refused(&mut cursor); // In its callback.
+        cursor.exit_effect_callback();
+        assert_refused(&mut cursor); // Being written.
+        if poison {
+            cursor.poison_abandoned_write(effect);
+            assert_refused(&mut cursor);
+        } else {
+            cursor.finish_live_effect(effect).unwrap();
+            let replayed = cursor.begin_next_replay_turn().unwrap().unwrap();
+            assert_eq!(replayed.turn_seq, 1);
+            assert_eq!(cursor.begin_live_turn(true), Ok(4));
+        }
+    }
+}
+
+/// A claim that is dropped, or whose write unwinds, is retried as an acknowledgement: the
+/// occurrence is never dispatched to its handler again.
+#[test]
+fn abandoned_reminder_acks_are_retried_without_redelivery() {
+    let key = GrainKey::from_static("reminder", b"abandoned");
+    let id = ReminderId(1);
+    let store = LostReplyStore::default();
+    let epoch = GrainEpoch(store.fence_bump_and_load(&key, 0).unwrap().epoch);
+    let reminder = ReminderRecord {
+        reminder_id: id,
+        name: "repeat".into(),
+        schedule: ReminderSchedule::Repeating {
+            next_due_epoch_ms: 10,
+            interval_ms: 10,
+        },
+        payload: Vec::new(),
+    };
+    let stored_due = || {
+        let stored = store.list_shard_reminders(0, 1).unwrap();
+        stored.first().map(|(_, r)| r.schedule.next_due_epoch_ms())
+    };
+    let mut scheduler = ReminderScheduler::new();
+    scheduler
+        .register_and_persist(&store, key.clone(), epoch, reminder.clone())
+        .unwrap();
+    let retry = |scheduler: &mut ReminderScheduler, due_ms| {
+        assert_eq!(scheduler.peek_next_due_ms(), Some(due_ms));
+        let (due, acks) = scheduler.poll_due(due_ms);
+        assert!(due.is_empty(), "the handler would run again");
+        assert_eq!(acks.len(), 1);
+        acks[0].lease
+    };
+
+    // Dropped before its write, and rescheduled unchanged meanwhile.
+    let lease = scheduler.poll_due(10).0[0].lease;
+    let claim = scheduler.prepare_ack(&key, epoch, id, lease).unwrap();
+    assert_eq!(scheduler.peek_next_due_ms(), None);
+    drop(claim);
+    scheduler.schedule_local(key.clone(), epoch, reminder.clone());
+    scheduler.retry_dispatch(id, lease);
+    let lease = retry(&mut scheduler, 10);
+    assert_eq!(stored_due(), Some(10));
+    assert_eq!(
+        scheduler.ack_delivery(&store, &key, epoch, id, lease),
+        Ok(())
+    );
+    assert_eq!(stored_due(), Some(20));
+
+    // The adapter unwinds after advancing the reminder; the retry confirms the advance.
+    let lease = scheduler.poll_due(20).0[0].lease;
+    store.lose_next(LostReply::Unwind);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scheduler.ack_delivery(&store, &key, epoch, id, lease)
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(stored_due(), Some(30));
+    let lease = retry(&mut scheduler, 20);
+    assert_eq!(
+        scheduler.ack_delivery(&store, &key, epoch, id, lease),
+        Ok(())
+    );
+    assert_eq!(stored_due(), Some(30));
+    assert_eq!(scheduler.peek_next_due_ms(), Some(30));
+
+    // A claim abandoned after its reminder was replaced leaves the replacement alone.
+    let lease = scheduler.poll_due(30).0[0].lease;
+    let claim = scheduler.prepare_ack(&key, epoch, id, lease).unwrap();
+    let moved = ReminderRecord {
+        schedule: ReminderSchedule::OneShot { due_epoch_ms: 100 },
+        ..reminder
+    };
+    scheduler
+        .register_and_persist(&store, key.clone(), epoch, moved)
+        .unwrap();
+    drop(claim);
+    assert_eq!(scheduler.peek_next_due_ms(), Some(100));
+    let (due, acks) = scheduler.poll_due(100);
+    assert_eq!((due.len(), acks.len()), (1, 0));
+
+    // A one-shot deleted by an unwinding write is dropped once its retry finds it gone.
+    store.lose_next(LostReply::Unwind);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scheduler.ack_delivery(&store, &key, epoch, id, due[0].lease)
+    }));
+    assert!(unwound.is_err());
+    let lease = retry(&mut scheduler, 100);
+    assert_eq!(
+        scheduler.ack_delivery(&store, &key, epoch, id, lease),
+        Err(GrainError::ReminderNotFound(id))
+    );
+    assert_eq!(scheduler.active_count(), 0);
+}
+
+/// While one key is being provisioned, a second caller for it waits without a permit, so an
+/// unrelated key gets every permit that is left.
+#[test]
+fn same_key_followers_take_no_activation_permit() {
+    for limit in [1, 2] {
+        let arbiter = ArbiterShard::new(
+            1,
+            Arc::new(GrainDirectory::new()),
+            Arc::new(QuorumLease::single_node(0)),
+            Arc::new(ActivationSemaphore::new(limit)),
+        );
+        let store = InMemoryGrainStore::new();
+        let opts = GrainOptions::single().durability(DurabilityMode::None);
+        let key = GrainKey::from_static("permits", b"held");
+        let unrelated = GrainKey::from_static("permits", b"unrelated");
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let (arbiter, store, key) = (&arbiter, &store, &key);
+            let first = scope.spawn(move || {
+                arbiter.locate_or_activate(key, opts, store, 0, |_| {
+                    holding.send(()).unwrap();
+                    released.recv().unwrap();
+                    (RawWord::pid(1, 0), 0, 1)
+                })
+            });
+            held.recv().unwrap();
+            let follower = scope.spawn(move || {
+                arbiter.locate_or_activate(key, opts, store, 0, |_| panic!("activated twice"))
+            });
+            // Time for the follower to reach its wait, or to be refused.
+            std::thread::sleep(Duration::from_millis(50));
+            let refused = follower.is_finished();
+            let in_flight = arbiter.semaphore().in_flight();
+            let other = arbiter
+                .locate_or_activate(&unrelated, opts, store, 0, |_| (RawWord::pid(2, 0), 0, 1));
+            release.send(()).unwrap();
+
+            let first = first.join().unwrap().unwrap();
+            let follower = follower.join().unwrap().expect("the follower waits");
+            assert!(!refused);
+            assert_eq!(in_flight, 1, "only the provisioning caller holds a permit");
+            assert!(!first.was_existing && follower.was_existing);
+            assert_eq!(follower.residence, first.residence);
+            match limit {
+                1 => assert_eq!(other.unwrap_err(), GrainError::ActivationQueueFull),
+                _ => assert!(!other.unwrap().was_existing),
+            }
+        });
+        assert_eq!(arbiter.semaphore().in_flight(), 0);
+    }
 }

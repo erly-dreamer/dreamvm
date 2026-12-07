@@ -552,12 +552,21 @@ impl GrainRecordState {
                 "snapshot epoch differs from its writer fence".into(),
             ));
         }
+        Self::check_prune(snapshot, prune_journal_through)?;
+        Self::check_snapshot(stored_seq, snapshot)
+    }
+
+    /// Check that `snapshot` covers every turn its write prunes.
+    pub(super) fn check_prune(
+        snapshot: &SnapshotRecord,
+        prune_journal_through: u64,
+    ) -> Result<(), StorageError> {
         if prune_journal_through > snapshot.last_turn_seq {
             return Err(StorageError::CorruptData(
                 "journal prune passes the snapshot turn sequence".into(),
             ));
         }
-        Self::check_snapshot(stored_seq, snapshot)
+        Ok(())
     }
 
     pub(super) fn check_snapshot(

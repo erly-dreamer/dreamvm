@@ -2648,6 +2648,148 @@ mod reconcile_commit {
     }
 }
 
+/// An effect whose journal write fails without saying whether it was stored.
+mod uncertain_effect_write {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, LazyLock};
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, FaultAction, FaultOp, GrainError, GrainOptions, InMemoryGrainStore,
+    };
+    use dreamvm_host_runtime::grain_host::{SyncGrainCtx, SyncGrainSpec};
+
+    use super::standalone_host;
+
+    /// A payment whose first journal write fails.
+    struct Payment {
+        store: Arc<InMemoryGrainStore>,
+        fail_write: AtomicBool,
+        charges: AtomicUsize,
+    }
+
+    impl Payment {
+        fn new() -> Self {
+            Self {
+                store: Arc::new(InMemoryGrainStore::new()),
+                fail_write: AtomicBool::new(true),
+                charges: AtomicUsize::new(0),
+            }
+        }
+
+        fn charge(&self) -> Result<u64, GrainError> {
+            if self.fail_write.swap(false, Ordering::SeqCst) {
+                self.store.faults().inject(
+                    Some(FaultOp::AppendJournal),
+                    None,
+                    1,
+                    FaultAction::FailIo("effect write failed".into()),
+                );
+            }
+            self.charges.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
+        }
+    }
+
+    static SYNC: LazyLock<Payment> = LazyLock::new(Payment::new);
+
+    struct SyncPayer;
+
+    impl SyncGrainSpec for SyncPayer {
+        const GRAIN_TYPE: &'static str = "uncertain_sync_payer";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+        type Key = String;
+        type State = u64;
+        type Call = u64;
+        type Reply = u64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> u64 {
+            0
+        }
+
+        fn handle_call(amount: u64, ctx: &SyncGrainCtx<Self>) -> Result<u64, GrainError> {
+            if amount > 0 {
+                // Retries a failed effect, then goes on without it.
+                let charge = || ctx.effect(|| SYNC.charge());
+                let _ = charge().or_else(|_| charge());
+            }
+            Ok(ctx.update(|paid| {
+                *paid += amount;
+                *paid
+            }))
+        }
+    }
+
+    /// The running turn can neither rerun the effect nor commit without it; the next
+    /// activation resumes the turn.
+    #[test]
+    fn a_sync_turn_stops_and_is_resumed() {
+        let timeout = Duration::from_secs(5);
+        let (_atoms, host) = standalone_host();
+        host.register_sync_grain::<SyncPayer>(SYNC.store.clone())
+            .expect("register");
+        let grain = host.sync_grain::<SyncPayer>("a").expect("ref");
+        assert!(grain.call_blocking(5, timeout).is_err());
+        assert_eq!(SYNC.charges.load(Ordering::SeqCst), 1);
+        assert_eq!(grain.call_blocking(0, timeout), Ok(5));
+        assert_eq!(SYNC.charges.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(feature = "tokio")]
+    mod async_host {
+        use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
+
+        use super::{
+            DurabilityMode, GrainError, GrainOptions, LazyLock, Ordering, Payment, standalone_host,
+        };
+
+        static ASYNC: LazyLock<Payment> = LazyLock::new(Payment::new);
+
+        struct AsyncPayer;
+
+        impl GrainSpec for AsyncPayer {
+            const GRAIN_TYPE: &'static str = "uncertain_async_payer";
+            const OPTIONS: GrainOptions =
+                GrainOptions::single().durability(DurabilityMode::Journal);
+
+            type Key = String;
+            type State = u64;
+            type Call = u64;
+            type Reply = u64;
+            type Cast = ();
+
+            fn initial_state(_key: &String) -> u64 {
+                0
+            }
+
+            async fn handle_call(amount: u64, ctx: &GrainCtx<Self>) -> Result<u64, GrainError> {
+                if amount > 0 {
+                    let charge = || ctx.effect(|| ASYNC.charge());
+                    let _ = charge().or_else(|_| charge());
+                }
+                Ok(ctx.update(|paid| {
+                    *paid += amount;
+                    *paid
+                }))
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_async_turn_stops_and_is_resumed() {
+            let (_atoms, host) = standalone_host();
+            host.register_grain::<AsyncPayer>(ASYNC.store.clone())
+                .expect("register");
+            let grain = host.grain::<AsyncPayer>("a").expect("ref");
+            assert!(grain.call(5).await.is_err());
+            assert_eq!(ASYNC.charges.load(Ordering::SeqCst), 1);
+            assert_eq!(grain.call(0).await, Ok(5));
+            assert_eq!(ASYNC.charges.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
 mod schema_rewrite {
     use std::sync::Arc;
     use std::time::Duration;

@@ -2988,7 +2988,7 @@ fn create_forwarding_responder(host: &GrainHost, caller: Option<PendingCaller>) 
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            ReplyResponder::from_callback(move |res| {
+            ReplyResponder::from_cancellable_callback(Arc::clone(&cancelled), move |res| {
                 if let Some(host_arc) = watch_opt.as_ref().and_then(|w| {
                     w.host
                         .read()
@@ -7005,7 +7005,7 @@ fn impl_actor_begin_replay_turn<'call>(
     };
     let (turn, effects) = {
         let mut cur = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(turn) = cur.begin_next_replay_turn() else {
+        let Ok(Some(turn)) = cur.begin_next_replay_turn() else {
             return BifRet::err(BifErr::BadArg);
         };
         let Ok(effects) = cur.take_recorded_effects() else {
@@ -7527,6 +7527,7 @@ fn impl_actor_begin_turn<'call>(
                     c.resolve_bytes(&host, &atoms, &dir, &nodes, Ok(cached.to_vec()));
                     return env.ret_atom_str("skip");
                 }
+                let mut pruned = Vec::new();
                 let admission = {
                     let mut inf = actor
                         .in_flight_dedup
@@ -7536,8 +7537,16 @@ fn impl_actor_begin_turn<'call>(
                         .dedup_ring
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    inf.admit_or_coalesce_with(&mut ring, req_id, c, PendingCaller::is_cancelled)
+                    inf.admit_or_coalesce_with(
+                        &mut ring,
+                        req_id,
+                        c,
+                        PendingCaller::is_cancelled,
+                        &mut pruned,
+                    )
                 };
+                // Dropping a responder may run its callback: only unlocked.
+                drop(pruned);
                 match admission {
                     Ok(DedupAdmission::CachedHit(_) | DedupAdmission::CoalescedInFlight) => {
                         return env.ret_atom_str("skip");
@@ -7787,24 +7796,25 @@ fn impl_actor_begin_turn<'call>(
                             .cursor
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner);
-                        let turn_seq = cur.begin_live_turn(true);
-                        let append_res = actor_spawn.store.append_journal(
-                            &actor_spawn.key,
-                            actor_spawn.epoch.as_u64(),
-                            &[JournalRecord::TurnStart {
-                                turn_seq,
-                                schema: actor_spawn.options.schema,
-                                request_id: journal_req_id,
-                                kind: turn_kind,
-                                payload: journal_payload,
-                            }],
-                        );
+                        let started = cur.begin_live_turn(true).and_then(|turn_seq| {
+                            actor_spawn.store.append_journal(
+                                &actor_spawn.key,
+                                actor_spawn.epoch.as_u64(),
+                                &[JournalRecord::TurnStart {
+                                    turn_seq,
+                                    schema: actor_spawn.options.schema,
+                                    request_id: journal_req_id,
+                                    kind: turn_kind,
+                                    payload: journal_payload,
+                                }],
+                            )?;
+                            Ok(())
+                        });
                         drop(cur);
                         let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                             return;
                         };
-                        if let Err(se) = append_res {
-                            let gerr = GrainError::from(se);
+                        if let Err(gerr) = started {
                             abort_beam_actor_as_zombie(
                                 &host_spawn,
                                 &actor_spawn,
@@ -7863,20 +7873,22 @@ fn impl_actor_begin_turn<'call>(
                     return ret_wait_io(env, op_id);
                 }
                 let mut cur = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-                let turn_seq = cur.begin_live_turn(true);
-                if let Err(se) = actor.store.append_journal(
-                    &actor.key,
-                    actor.epoch.as_u64(),
-                    &[JournalRecord::TurnStart {
-                        turn_seq,
-                        schema: actor.options.schema,
-                        request_id: journal_req_id,
-                        kind: turn_kind,
-                        payload: journal_payload,
-                    }],
-                ) {
-                    drop(cur);
-                    let gerr = GrainError::from(se);
+                let started = cur.begin_live_turn(true).and_then(|turn_seq| {
+                    actor.store.append_journal(
+                        &actor.key,
+                        actor.epoch.as_u64(),
+                        &[JournalRecord::TurnStart {
+                            turn_seq,
+                            schema: actor.options.schema,
+                            request_id: journal_req_id,
+                            kind: turn_kind,
+                            payload: journal_payload,
+                        }],
+                    )?;
+                    Ok(())
+                });
+                drop(cur);
+                if let Err(gerr) = started {
                     // Deregister first, so a retry after the caller hears reaches a fresh
                     // activation rather than failing with this one.
                     abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &gerr);
@@ -8535,7 +8547,9 @@ fn finish_commit_turn_io(
                 effects,
             } => {
                 let mut cur = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-                let turn_seq = cur.begin_live_turn(false);
+                let turn_seq = cur
+                    .begin_live_turn(false)
+                    .inspect_err(|_| journal_write_failed = true)?;
                 drop(cur);
                 if frame.should_journal {
                     let mut records = Vec::with_capacity(2 + effects.len());
@@ -8787,7 +8801,7 @@ fn abort_journaled_turn(
             )
             .map(drop),
         BeamTurnJournalMode::ConcurrentLive { payload_etf, .. } if frame.should_journal => {
-            let turn_seq = cursor.begin_live_turn(false);
+            let turn_seq = cursor.begin_live_turn(false)?;
             cursor.abort_turn(
                 &actor.key,
                 actor.epoch,
@@ -9649,6 +9663,111 @@ kill() ->
         );
         let answered = slot.0.lock().expect("reply slot").clone();
         assert_eq!(answered, Some(Err(GrainError::GrainNotFound)));
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod forwarded_waiter_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use dreamvm_core_actor::grain::{
+        ChainId, GrainError, GrainOptions, InMemoryGrainStore, MAX_COALESCED_WAITERS,
+        ReentrancyPolicy, RequestId,
+    };
+    use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+    use dreamvm_core_heap::region::RegionOwner;
+    use dreamvm_core_word::{AtomTable, RawWord};
+    use tokio::sync::Notify;
+
+    use super::{PendingCaller, create_forwarding_responder};
+    use crate::grain_host::{
+        GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder, encode_grain_bytes,
+    };
+
+    static TURNS: AtomicUsize = AtomicUsize::new(0);
+    static RELEASE: Notify = Notify::const_new();
+
+    struct Held;
+
+    impl GrainSpec for Held {
+        const GRAIN_TYPE: &'static str = "forwarded_waiters";
+        // Without it the actor would not take retries while the turn runs.
+        const OPTIONS: GrainOptions =
+            GrainOptions::single().reentrancy(ReentrancyPolicy::Interleave);
+
+        type Key = String;
+        type State = ();
+        type Call = u64;
+        type Reply = u64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        async fn handle_call(n: u64, _ctx: &GrainCtx<Self>) -> Result<u64, GrainError> {
+            TURNS.fetch_add(1, Ordering::SeqCst);
+            RELEASE.notified().await;
+            Ok(n)
+        }
+    }
+
+    /// BEAM calls forwarded to another activation fill a request's waiter cap while they
+    /// wait. Once their callers give up, a live retry takes a place and gets the reply.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_forwarded_beam_callers_make_room_for_a_live_retry() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.register_grain::<Held>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let key = host.grain::<Held>("k").expect("ref").key().clone();
+        let send = async |reply| {
+            let call = GrainEnvelope::Call {
+                chain_id: ChainId(1),
+                request_id: Some(RequestId(7)),
+                payload: encode_grain_bytes(&3_u64).expect("encode"),
+                reply,
+            };
+            host.reroute_late_envelope(&key, call).await;
+        };
+
+        let mut owner = RegionOwner::with_capacity(8, 0);
+        let (slab, _) = owner
+            .with_heap_mut(|heap| DetachedTermSlab::from_heap(heap, RawWord::small(7)))
+            .expect("heap");
+        let reply_ref = Arc::new(slab.expect("reply ref"));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        for cancel_token in 0..MAX_COALESCED_WAITERS as u64 {
+            let caller = PendingCaller::Beam {
+                caller_pid: RawWord::pid(1, 0),
+                reply_ref: Arc::clone(&reply_ref),
+                cancelled: Arc::clone(&cancelled),
+                cancel_token,
+            };
+            send(create_forwarding_responder(&host, Some(caller))).await;
+        }
+        let (refused_reply, refused) = ReplyResponder::new_async();
+        send(refused_reply).await;
+        assert_eq!(
+            refused.await.expect("reply"),
+            Err(GrainError::ActivationQueueFull),
+            "every place is taken by a waiting caller"
+        );
+
+        cancelled.store(true, Ordering::Release);
+        let (live_reply, live) = ReplyResponder::new_async();
+        send(live_reply).await;
+        // One permit, kept until the turn waits for it.
+        RELEASE.notify_one();
+        assert_eq!(
+            live.await.expect("reply"),
+            Ok(encode_grain_bytes(&3_u64).expect("encode"))
+        );
+        assert_eq!(TURNS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            Arc::strong_count(&cancelled),
+            1,
+            "the cancelled callers were dropped"
+        );
     }
 }
 

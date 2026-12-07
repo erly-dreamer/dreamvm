@@ -41,8 +41,8 @@ pub use dreamvm_cluster::grain_dist::{ClusterGrainCoordinator, ClusterGrainResid
 pub mod storage {
     pub use dreamvm_host_runtime::grain_host::{
         BranchId, BranchMeta, BranchRecord, ChainId, DedupEntry, DedupKey, FaultAction, FaultOp,
-        GrainStorageAdapter, JournalRecord, JournalTurnKind, LoadedGrainRecord, MemFaultInjector,
-        ReminderRecord, SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StoreId,
-        decode_grain_bytes, encode_grain_bytes,
+        GrainStorageAdapter, JournalRecord, JournalTurnKind, ListKeysPage, LoadedGrainRecord,
+        MemFaultInjector, ReminderRecord, RewriteLoadOutcome, SnapshotPayloadKind, SnapshotRecord,
+        StaleEpoch, StoreId, decode_grain_bytes, encode_grain_bytes,
     };
 }

@@ -233,8 +233,10 @@ impl<W> InFlightDedup<W> {
     }
 
     /// Check committed cache first, then coalesce against in-flight executions, or admit as
-    /// primary. Coalescing first drops the request's waiters that `is_cancelled` reports as
-    /// no longer waiting; the turn itself keeps running even when none are left.
+    /// primary. Coalescing first moves the request's waiters that `is_cancelled` reports as
+    /// no longer waiting into `pruned`; the turn itself keeps running even when none are
+    /// left. Dropping a waiter may run its reply callback, so drop `pruned` after releasing
+    /// the locks around this tracker and `ring`.
     ///
     /// # Errors
     ///
@@ -246,12 +248,13 @@ impl<W> InFlightDedup<W> {
         request_id: RequestId,
         waiter: W,
         is_cancelled: impl Fn(&W) -> bool,
+        pruned: &mut Vec<W>,
     ) -> Result<DedupAdmission, W> {
         if let Some(reply) = ring.lookup(DedupKey::Call(request_id)) {
             return Ok(DedupAdmission::CachedHit(reply));
         }
         if let Some(waiters) = self.active.get_mut(&request_id) {
-            waiters.retain(|w| !is_cancelled(w));
+            pruned.extend(waiters.extract_if(.., |w| is_cancelled(w)));
             if waiters.len() >= MAX_COALESCED_WAITERS {
                 return Err(waiter);
             }

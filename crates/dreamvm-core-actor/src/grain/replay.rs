@@ -143,11 +143,14 @@ impl LiveEffect {
 }
 
 /// Closes a borrowed effect step on every exit, unwinding included: an unfinished live
-/// effect is cancelled, and a nested one leaves its enclosing callback.
+/// effect is cancelled, or poisons the cursor if its result may be stored, and a nested one
+/// leaves its enclosing callback.
 struct EffectScope<'a> {
     cursor: &'a mut JournalReplayCursor,
     /// `None` for a nested step, and once a live effect finishes.
     effect: Option<LiveEffect>,
+    /// The journal may hold the effect's result, though no append reported storing it.
+    maybe_stored: bool,
 }
 
 /// Deterministic crash-replay cursor for `DurabilityMode::Journal`.
@@ -355,9 +358,18 @@ impl JournalReplayCursor {
         }
     }
 
-    /// Pop the next trailing journal turn to replay (or finish if uncommitted).
-    pub fn begin_next_replay_turn(&mut self) -> Option<ReplayTurn> {
-        let turn = self.pending_turns.pop_front()?;
+    /// Pop the next trailing journal turn to replay (or finish if uncommitted), or `None`
+    /// when none is left.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::CorruptData`], leaving the queue and the active turn as they
+    /// were, while a live effect is in flight or once an abandoned write poisoned this cursor.
+    pub fn begin_next_replay_turn(&mut self) -> Result<Option<ReplayTurn>, GrainError> {
+        self.check_can_start_turn()?;
+        let Some(turn) = self.pending_turns.pop_front() else {
+            return Ok(None);
+        };
         let remaining_effects: VecDeque<RecordedEffect> = turn.effects.iter().cloned().collect();
         self.active = Some(ActiveReplayTurn::new(
             turn.turn_seq,
@@ -365,7 +377,7 @@ impl JournalReplayCursor {
             true,
             remaining_effects,
         ));
-        Some(turn)
+        Ok(Some(turn))
     }
 
     /// Take the active turn's remaining recorded effects for a caller that replays them
@@ -394,7 +406,14 @@ impl JournalReplayCursor {
     /// turn. Retry any recoverable effects or commit before starting another turn.
     /// `journaled` says whether the turn's `TurnStart` goes to the journal; the turn's
     /// effects, commit, and abort are journaled only with it.
-    pub fn begin_live_turn(&mut self, journaled: bool) -> u64 {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::CorruptData`], leaving the sequence and the active turn as
+    /// they were, while a live effect is in flight or once an abandoned write poisoned this
+    /// cursor.
+    pub fn begin_live_turn(&mut self, journaled: bool) -> Result<u64, GrainError> {
+        self.check_can_start_turn()?;
         self.last_turn_seq = self.last_turn_seq.saturating_add(1);
         self.active = Some(ActiveReplayTurn::new(
             self.last_turn_seq,
@@ -402,7 +421,7 @@ impl JournalReplayCursor {
             journaled,
             VecDeque::new(),
         ));
-        self.last_turn_seq
+        Ok(self.last_turn_seq)
     }
 
     /// Sequence of the active turn, if any.
@@ -421,8 +440,9 @@ impl JournalReplayCursor {
     /// 4. Call [`Self::finish_live_effect`].
     ///
     /// Call [`Self::cancel_live_effect`] instead when a step fails or is dropped before the
-    /// append starts, and [`Self::poison_abandoned_write`] when nobody will use the result
-    /// of an append that did start.
+    /// append starts, or the append fails having stored nothing. Call
+    /// [`Self::poison_abandoned_write`] when an append that did start may have stored the
+    /// result and nobody will use it.
     ///
     /// # Errors
     ///
@@ -504,8 +524,8 @@ impl JournalReplayCursor {
 
     /// Give up a live effect whose journal append started but whose caller is gone, or whose
     /// append failed without saying whether it was stored. The journal may now hold an
-    /// effect the running turn never saw, so this cursor starts no more effects and ends no
-    /// turn: the activation must stop, and the next one resumes from the journal.
+    /// effect the running turn never saw, so this cursor starts no more effects or turns and
+    /// ends no turn: the activation must stop, and the next one resumes from the journal.
     pub fn poison_abandoned_write(&mut self, effect: LiveEffect) {
         self.abandoned_write_poisoned = true;
         self.cancel_live_effect(effect);
@@ -521,9 +541,18 @@ impl JournalReplayCursor {
 
     fn check_not_poisoned(&self) -> Result<(), GrainError> {
         if self.abandoned_write_poisoned {
-            return Err(corrupt("an abandoned effect write left the turn unknown"));
+            return Err(corrupt(
+                "an effect write with an unknown outcome left the turn open",
+            ));
         }
         Ok(())
+    }
+
+    fn check_can_start_turn(&self) -> Result<(), GrainError> {
+        self.check_not_poisoned()?;
+        self.active
+            .as_ref()
+            .map_or(Ok(()), ActiveReplayTurn::check_no_live_effect)
     }
 
     /// Execute or replay an external effect (`call_grain`, `effect`, `persist`, `schedule_reminder`, `now_ms`).
@@ -532,8 +561,12 @@ impl JournalReplayCursor {
     /// When an incomplete tail turn exhausts recorded effects (`0..=k`), step `k + 1` flips
     /// `is_replaying()` to `false`, runs `run_live()`, and persists `EffectCompletion` to `store`.
     /// A journaled live effect checks the store's fence first, so a fenced activation does
-    /// not run it. Callback and append errors leave the ordinal unchanged. Retrying runs
-    /// the callback again, so the caller owns any external side effects of retries.
+    /// not run it. An error before the result is written leaves the ordinal free, as does
+    /// an append refused with [`StorageError::StaleEpoch`] or
+    /// [`StorageError::RecordTooLarge`]. Retrying then runs the callback again, so the
+    /// caller owns any external side effects of retries. After any other append error the
+    /// result may be stored, so the cursor is poisoned as by
+    /// [`Self::poison_abandoned_write`].
     ///
     /// The cursor stays borrowed throughout; [`Self::begin_effect_step`] releases it.
     pub fn run_or_replay_effect<F>(
@@ -555,6 +588,7 @@ impl JournalReplayCursor {
         let mut scope = EffectScope {
             cursor: self,
             effect,
+            maybe_stored: false,
         };
         if scope.effect.as_ref().is_some_and(|e| e.journaled) {
             // An empty append checks the fence without writing anything.
@@ -566,7 +600,14 @@ impl JournalReplayCursor {
             .as_ref()
             .and_then(|e| e.completion(&result_bytes))
         {
-            store.append_journal(key, epoch.as_u64(), &[record])?;
+            scope.maybe_stored = true;
+            let appended = store.append_journal(key, epoch.as_u64(), &[record]);
+            // These two refusals promise that nothing was written.
+            scope.maybe_stored = !matches!(
+                appended,
+                Err(StorageError::StaleEpoch(_) | StorageError::RecordTooLarge { .. })
+            );
+            appended?;
         }
         if let Some(effect) = scope.effect.take() {
             scope.cursor.finish_live_effect(effect)?;
@@ -653,6 +694,7 @@ impl JournalReplayCursor {
 impl Drop for EffectScope<'_> {
     fn drop(&mut self) {
         match self.effect.take() {
+            Some(effect) if self.maybe_stored => self.cursor.poison_abandoned_write(effect),
             Some(effect) => self.cursor.cancel_live_effect(effect),
             None => self.cursor.exit_effect_callback(),
         }
@@ -749,7 +791,7 @@ mod tests {
             reminders: Vec::new(),
         };
         let (mut cursor, _) = JournalReplayCursor::from_loaded(&loaded, 0).unwrap();
-        cursor.begin_live_turn(true);
+        cursor.begin_live_turn(true).unwrap();
         let set_next = |cursor: &mut JournalReplayCursor, idx| {
             cursor.active.as_mut().unwrap().next_effect_idx = idx;
         };

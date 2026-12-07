@@ -1,6 +1,7 @@
 //! Arbiter-owned durable reminders and pending storage acknowledgements.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::storage::{GrainStorageAdapter, ReminderRecord, ReminderSchedule};
 use super::types::{GrainEpoch, GrainError, GrainKey, ReminderId, RequestId, StorageError};
@@ -46,16 +47,47 @@ pub struct DueReminder {
     pub lease: ReminderLeaseToken,
 }
 
-/// A delivery claimed by [`ReminderScheduler::prepare_ack`]. Write it to storage, then settle
-/// it with [`ReminderScheduler::commit_ack`]; an unsettled claim never fires again.
+/// Claims dropped before [`ReminderScheduler::commit_ack`], which the scheduler picks up at
+/// its next poll.
+type AbandonedAcks = Arc<Mutex<Vec<AbandonedAck>>>;
+
 #[derive(Debug)]
-#[must_use = "an unsettled acknowledgement keeps its reminder from firing again"]
+struct AbandonedAck {
+    reminder_id: ReminderId,
+    lease: ReminderLeaseToken,
+    epoch: GrainEpoch,
+}
+
+fn lock_abandoned(acks: &AbandonedAcks) -> MutexGuard<'_, Vec<AbandonedAck>> {
+    acks.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A delivery claimed by [`ReminderScheduler::prepare_ack`]. Write it to storage, then settle
+/// it with [`ReminderScheduler::commit_ack`]. Dropping it instead, as when the write unwinds,
+/// leaves the result unknown: [`ReminderScheduler::poll_due`] hands the acknowledgement out
+/// again, and the handler does not rerun.
+#[derive(Debug)]
+#[must_use = "a dropped acknowledgement has to be written again"]
 pub struct PreparedReminderAck {
     key: GrainKey,
     epoch: GrainEpoch,
     reminder_id: ReminderId,
     lease: ReminderLeaseToken,
     next_due_ms: Option<u64>,
+    /// Where an unsettled claim goes when dropped; taken once it is settled.
+    abandoned: Option<AbandonedAcks>,
+}
+
+impl Drop for PreparedReminderAck {
+    fn drop(&mut self) {
+        if let Some(abandoned) = self.abandoned.take() {
+            lock_abandoned(&abandoned).push(AbandonedAck {
+                reminder_id: self.reminder_id,
+                lease: self.lease,
+                epoch: self.epoch,
+            });
+        }
+    }
 }
 
 impl PreparedReminderAck {
@@ -91,7 +123,7 @@ enum DeliveryState {
     AckPending,
     /// [`ReminderScheduler::poll_due`] handed the acknowledgement out for a retry.
     Acknowledging,
-    /// Claimed by [`ReminderScheduler::prepare_ack`] until its storage write settles.
+    /// Claimed by [`ReminderScheduler::prepare_ack`] until the claim is settled or dropped.
     AckCommitInFlight,
 }
 
@@ -105,12 +137,20 @@ struct ScheduledEntry {
     lease: ReminderLeaseToken,
 }
 
+impl ScheduledEntry {
+    /// Whether the claim of the dispatch `lease` names is still unsettled.
+    fn is_claimed(&self, lease: ReminderLeaseToken) -> bool {
+        self.lease == lease && self.delivery == DeliveryState::AckCommitInFlight
+    }
+}
+
 /// Orders durable reminders by deadline and matches acknowledgements to local deliveries.
 #[derive(Default)]
 pub struct ReminderScheduler {
     deadlines: BTreeSet<(u64, ReminderId)>,
     entries: HashMap<ReminderId, ScheduledEntry>,
     last_dispatch_gen: u64,
+    abandoned: AbandonedAcks,
 }
 
 impl ReminderScheduler {
@@ -129,7 +169,34 @@ impl ReminderScheduler {
     /// Next dispatch or storage retry deadline.
     #[must_use]
     pub fn peek_next_due_ms(&self) -> Option<u64> {
-        self.deadlines.first().map(|&(due, _)| due)
+        let queued = self.deadlines.first().map(|&(due, _)| due);
+        let abandoned = lock_abandoned(&self.abandoned)
+            .iter()
+            .filter(|ack| {
+                self.entries
+                    .get(&ack.reminder_id)
+                    .is_some_and(|entry| entry.is_claimed(ack.lease))
+            })
+            .map(|ack| ack.lease.due_epoch_ms)
+            .min();
+        queued.into_iter().chain(abandoned).min()
+    }
+
+    /// Queue every abandoned claim for an acknowledgement retry, unless its reminder was
+    /// cancelled or replaced since.
+    fn requeue_abandoned_acks(&mut self) {
+        for ack in lock_abandoned(&self.abandoned).drain(..) {
+            if let Some(entry) = self
+                .entries
+                .get_mut(&ack.reminder_id)
+                .filter(|entry| entry.is_claimed(ack.lease))
+            {
+                entry.epoch = entry.epoch.max(ack.epoch);
+                entry.delivery = DeliveryState::AckPending;
+                self.deadlines
+                    .insert((ack.lease.due_epoch_ms, ack.reminder_id));
+            }
+        }
     }
 
     /// Persist `reminder` under `epoch` fencing and schedule it locally.
@@ -212,6 +279,7 @@ impl ReminderScheduler {
     /// Return reminders due for dispatch and committed deliveries whose storage
     /// acknowledgement needs a retry.
     pub fn poll_due(&mut self, now_ms: u64) -> (Vec<DueReminder>, Vec<DueReminder>) {
+        self.requeue_abandoned_acks();
         let mut due_list = Vec::new();
         let mut ack_list = Vec::new();
         while let Some(&(due_ms, id)) = self.deadlines.first() {
@@ -278,6 +346,7 @@ impl ReminderScheduler {
 
     /// Claim the delivery `lease` names for a storage acknowledgement under `epoch`. Until
     /// [`Self::commit_ack`] settles the claim, [`Self::retry_dispatch`] leaves it alone.
+    /// Dropping the claim unsettled queues an acknowledgement retry.
     ///
     /// # Errors
     ///
@@ -326,6 +395,7 @@ impl ReminderScheduler {
                     interval_ms,
                 } => next_due_epoch_ms.checked_add(interval_ms.max(1)),
             },
+            abandoned: Some(Arc::clone(&self.abandoned)),
         })
     }
 
@@ -339,9 +409,10 @@ impl ReminderScheduler {
     /// retried from [`Self::poll_due`].
     pub fn commit_ack(
         &mut self,
-        prepared: PreparedReminderAck,
+        mut prepared: PreparedReminderAck,
         written: Result<bool, StorageError>,
     ) -> Result<(), GrainError> {
+        prepared.abandoned = None;
         let PreparedReminderAck {
             epoch,
             reminder_id,
@@ -349,9 +420,10 @@ impl ReminderScheduler {
             next_due_ms,
             ..
         } = prepared;
-        let entry = self.entries.get_mut(&reminder_id).filter(|entry| {
-            entry.lease == lease && entry.delivery == DeliveryState::AckCommitInFlight
-        });
+        let entry = self
+            .entries
+            .get_mut(&reminder_id)
+            .filter(|entry| entry.is_claimed(lease));
         let (rearm, result) = match written {
             Ok(true) => (
                 next_due_ms.map(|due| (due, DeliveryState::Scheduled)),

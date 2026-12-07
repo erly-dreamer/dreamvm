@@ -44,12 +44,12 @@ pub use dreamvm_core_actor::grain::{
     ForwarderReply, ForwardingBuffer, FsWalConfig, FsWalGrainStore, GrainDirectory, GrainEpoch,
     GrainError, GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
     InFlightDedup, InMemoryGrainStore, JournalFilter, JournalRecord, JournalReplayCursor,
-    JournalTurnKind, LoadedGrainRecord, MemFaultInjector, PartitionPolicy, PassivationOutcome,
-    QuorumLease, ReconcileRefusal, ReentrancyGate, ReentrancyPolicy, ReminderId,
-    ReminderLeaseToken, ReminderRecord, ReminderSchedule, ReminderScheduler, RequestDedupRing,
-    RequestId, RewriteLoadOutcome, SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StorageError,
-    StoreId, build_snapshot_record, checked_effect_ordinal, filter_should_journal,
-    reminder_occurrence_id, wake_with_schema_upcast,
+    JournalTurnKind, ListKeysPage, LoadedGrainRecord, MemFaultInjector, PartitionPolicy,
+    PassivationOutcome, QuorumLease, ReconcileRefusal, ReentrancyGate, ReentrancyPolicy,
+    ReminderId, ReminderLeaseToken, ReminderRecord, ReminderSchedule, ReminderScheduler,
+    RequestDedupRing, RequestId, RewriteLoadOutcome, SnapshotPayloadKind, SnapshotRecord,
+    StaleEpoch, StorageError, StoreId, build_snapshot_record, checked_effect_ordinal,
+    filter_should_journal, reminder_occurrence_id, wake_with_schema_upcast,
 };
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_nif::Bytes;
@@ -924,7 +924,11 @@ enum ReplyRoute {
     Sync(SyncReplySlot),
     #[cfg(feature = "tokio")]
     Async(tokio::sync::oneshot::Sender<Result<Vec<u8>, GrainError>>),
-    Callback(Box<dyn FnOnce(Result<Vec<u8>, GrainError>) + Send>),
+    Callback {
+        deliver: Box<dyn FnOnce(Result<Vec<u8>, GrainError>) + Send>,
+        /// Set once the caller stops waiting; `None` for a caller that never does.
+        cancelled: Option<Arc<AtomicBool>>,
+    },
 }
 
 impl ReplyRoute {
@@ -939,7 +943,7 @@ impl ReplyRoute {
             Self::Async(tx) => {
                 let _ = tx.send(res);
             }
-            Self::Callback(cb) => cb(res),
+            Self::Callback { deliver, .. } => deliver(res),
         }
     }
 }
@@ -996,7 +1000,22 @@ impl ReplyResponder {
     pub(crate) fn from_callback(
         cb: impl FnOnce(Result<Vec<u8>, GrainError>) + Send + 'static,
     ) -> Self {
-        Self::with_route(Some(ReplyRoute::Callback(Box::new(cb))))
+        Self::with_route(Some(ReplyRoute::Callback {
+            deliver: Box::new(cb),
+            cancelled: None,
+        }))
+    }
+
+    /// [`Self::from_callback`] for a caller that sets `cancelled` when it stops waiting.
+    #[cfg(feature = "beam-core")]
+    pub(crate) fn from_cancellable_callback(
+        cancelled: Arc<AtomicBool>,
+        cb: impl FnOnce(Result<Vec<u8>, GrainError>) + Send + 'static,
+    ) -> Self {
+        Self::with_route(Some(ReplyRoute::Callback {
+            deliver: Box::new(cb),
+            cancelled: Some(cancelled),
+        }))
     }
 
     /// A responder whose reply nobody awaits; resolving it discards the result.
@@ -1006,7 +1025,7 @@ impl ReplyResponder {
     }
 
     #[cfg(feature = "tokio")]
-    fn new_async() -> (
+    pub(crate) fn new_async() -> (
         Self,
         tokio::sync::oneshot::Receiver<Result<Vec<u8>, GrainError>>,
     ) {
@@ -1026,7 +1045,9 @@ impl ReplyResponder {
             Some(ReplyRoute::Sync(slot)) => Arc::strong_count(slot) == 1,
             #[cfg(feature = "tokio")]
             Some(ReplyRoute::Async(tx)) => tx.is_closed(),
-            Some(ReplyRoute::Callback(_)) => false,
+            Some(ReplyRoute::Callback { cancelled, .. }) => cancelled
+                .as_ref()
+                .is_some_and(|cancelled| cancelled.load(Ordering::Acquire)),
             None => true,
         }
     }
@@ -3275,6 +3296,17 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
         )
     }
 
+    /// Start a live main-copy turn. If an earlier turn was left open the activation stops,
+    /// so the next one resumes it.
+    fn begin_live_turn(&self, journaled: bool) -> Result<u64, GrainError> {
+        self.ctx
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_live_turn(journaled)
+            .inspect_err(|_| self.stop_activation())
+    }
+
     /// Commit the live main-copy turn. If its commit cannot be written the activation stops,
     /// so no later turn follows the open one and the next activation resumes it.
     fn commit_live_turn(&self, reply_bytes: &[u8]) -> Result<(), GrainError> {
@@ -3488,12 +3520,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             return Ok(reply_val);
         }
 
-        let _ = self
-            .ctx
-            .cursor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .begin_live_turn(false);
+        self.begin_live_turn(false)?;
         let reply_val = match G::handle_call(req, &self.ctx) {
             Ok(v) => v,
             Err(err) => return Err(self.abort_live_turn(err)),
@@ -3550,12 +3577,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 });
         }
 
-        let _ = self
-            .ctx
-            .cursor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .begin_live_turn(false);
+        self.begin_live_turn(false)?;
         if let Err(err) = G::handle_cast(msg, &self.ctx) {
             return Err(self.abort_live_turn(err));
         }
@@ -3660,12 +3682,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             return Ok(reply_bytes);
         }
 
-        let turn_seq = self
-            .ctx
-            .cursor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .begin_live_turn(should_journal);
+        let turn_seq = self.begin_live_turn(should_journal)?;
         if should_journal {
             self.local(
                 self.ctx
@@ -3773,12 +3790,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 });
         }
 
-        let turn_seq = self
-            .ctx
-            .cursor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .begin_live_turn(should_journal);
+        let turn_seq = self.begin_live_turn(should_journal)?;
         if should_journal {
             self.local(
                 self.ctx
@@ -3910,12 +3922,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             return Ok(());
         }
 
-        let turn_seq = self
-            .ctx
-            .cursor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .begin_live_turn(should_journal);
+        let turn_seq = self.begin_live_turn(should_journal)?;
         if should_journal {
             self.local(
                 self.ctx
@@ -4142,7 +4149,7 @@ fn hydrate_and_replay_isolated_sync<G: SyncGrainSpec>(
             .cursor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .begin_next_replay_turn();
+            .begin_next_replay_turn()?;
         let Some(turn) = next_turn else {
             break;
         };
@@ -4411,7 +4418,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
                 .cursor
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .begin_next_replay_turn();
+                .begin_next_replay_turn()?;
             let Some(turn) = next_replay else {
                 break;
             };
@@ -4886,7 +4893,7 @@ async fn hydrate_and_replay_isolated_async<G: GrainSpec>(
         let next_turn = cursor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .begin_next_replay_turn();
+            .begin_next_replay_turn()?;
         let Some(turn) = next_turn else {
             break;
         };
@@ -5370,7 +5377,7 @@ async fn wake_and_replay_async<G: GrainSpec>(
         let next_turn = cursor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .begin_next_replay_turn();
+            .begin_next_replay_turn()?;
         let Some(turn) = next_turn else {
             break;
         };
@@ -5777,6 +5784,14 @@ async fn run_async_grain_actor<G: GrainSpec>(
                 zombie_killed.store(true, Ordering::Release);
             };
 
+            let begin_live_turn = |cursor: &Mutex<JournalReplayCursor>, journaled: bool| {
+                cursor
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .begin_live_turn(journaled)
+                    .inspect_err(&stop_on_open_turn)
+            };
+
             // Close a main-copy turn whose handler failed with a `TurnAbort` record, so
             // recovery skips it. Returns the turn's error, or the storage error when the
             // abort cannot be written.
@@ -5938,7 +5953,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                         }
                         {
                             let mut c = cursor.lock().unwrap_or_else(PoisonError::into_inner);
-                            let _ = c.begin_live_turn(false);
+                            c.begin_live_turn(false).inspect_err(&stop_on_open_turn)?;
                             let _ = c.finish_turn(
                                 &key,
                                 epoch,
@@ -6105,10 +6120,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             JournalTurnKind::Call,
                         );
                         if let TurnJournalMode::Cursor(c) = &ctx.journal {
-                            let turn_seq = c
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .begin_live_turn(should_journal);
+                            let turn_seq = begin_live_turn(c, should_journal)?;
                             if should_journal {
                                 store
                                     .append_journal(
@@ -6210,10 +6222,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     };
                     let local_outcome: Result<LocalReply, GrainError> = async {
                         if let TurnJournalMode::Cursor(c) = &ctx.journal {
-                            let _ = c
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .begin_live_turn(false);
+                            begin_live_turn(c, false)?;
                         }
                         let handled: Result<G::Reply, GrainError> = async {
                             let LocalPayload::Typed(boxed) = payload;
@@ -6302,10 +6311,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             JournalTurnKind::Cast,
                         );
                         if let TurnJournalMode::Cursor(c) = &ctx.journal {
-                            let turn_seq = c
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .begin_live_turn(should_journal);
+                            let turn_seq = begin_live_turn(c, should_journal)?;
                             if should_journal {
                                 store
                                     .append_journal(
@@ -6430,10 +6436,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             Vec::new()
                         };
                         if let TurnJournalMode::Cursor(c) = &ctx.journal {
-                            let turn_seq = c
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .begin_live_turn(should_journal);
+                            let turn_seq = begin_live_turn(c, should_journal)?;
                             if should_journal {
                                 store
                                     .append_journal(
@@ -6877,6 +6880,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                         last_active_mono_ms.store(current_monotonic_ms(), Ordering::Release);
                         if let Some(req_id) = request_id {
                             let hit_reply = reply.clone();
+                            let mut pruned = Vec::new();
                             let admission = {
                                 let mut inf = in_flight_dedup
                                     .lock()
@@ -6889,8 +6893,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                     req_id,
                                     reply,
                                     ReplyResponder::is_cancelled,
+                                    &mut pruned,
                                 )
                             };
+                            // Dropping a responder may run its callback: only unlocked.
+                            drop(pruned);
                             let admission = match admission {
                                 Ok(admission) => admission,
                                 Err(refused) => {
@@ -10983,7 +10990,11 @@ impl GrainHost {
     }
 
     #[cfg(feature = "tokio")]
-    async fn reroute_late_envelope(self: &Arc<Self>, key: &GrainKey, env: GrainEnvelope) {
+    pub(crate) async fn reroute_late_envelope(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        env: GrainEnvelope,
+    ) {
         match self.resolve_or_activate_async(key).await {
             Ok(handle) => {
                 if let Err(unsent) = handle.tx.send(env) {

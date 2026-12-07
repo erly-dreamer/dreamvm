@@ -27,7 +27,8 @@ const WAL_MAGIC: [u8; 4] = *b"GWAL";
 /// Layout version of a frame's payload, written after the magic. It changes whenever the
 /// payload encoding does, so a log written in another layout is refused, not misread.
 const WAL_FORMAT_VERSION: u32 = 4;
-/// Oldest layout recovery reads. Version 4 only added [`WalTag::FenceAndSnapshot`], so a log
+/// Oldest layout recovery reads. Version 4 added [`WalTag::FenceAndSnapshot`] and stopped
+/// snapshots from pruning past their own turn. The encoding is otherwise the same, so a log
 /// may hold frames of both versions until compaction rewrites it.
 const MIN_READ_WAL_FORMAT_VERSION: u32 = 3;
 const WAL_HEADER_LEN: usize = 16; // 4B magic + 4B format version + 4B payload len + 4B crc32
@@ -1313,7 +1314,8 @@ fn recover_shard_wal(
             )));
         }
         let payload_file_offset = offset + WAL_HEADER_LEN as u64;
-        superseded_bytes += apply_wal_payload(&payload, payload_file_offset, shard_idx, records)?;
+        superseded_bytes +=
+            apply_wal_payload(version, &payload, payload_file_offset, shard_idx, records)?;
         offset += frame_len;
     }
 
@@ -1350,6 +1352,7 @@ fn remaining_is_zero(file: &mut File) -> Result<bool, StorageError> {
 }
 
 fn apply_wal_payload(
+    version: u32,
     payload: &[u8],
     payload_file_offset: u64,
     shard_idx: usize,
@@ -1357,6 +1360,19 @@ fn apply_wal_payload(
 ) -> Result<u64, StorageError> {
     let mut dec = Decoder::new(payload);
     let tag = WalTag::from_u8(dec.read_u8()?)?;
+    if version < 4 && tag == WalTag::FenceAndSnapshot {
+        return Err(StorageError::CorruptData(format!(
+            "WAL format version {version} has no fence-and-snapshot record"
+        )));
+    }
+    // Version 3 stores accepted a prune past the snapshot's own turn, so their logs may hold
+    // one.
+    let check_prune = |snapshot: &SnapshotRecord, prune_through: u64| {
+        if version < 4 {
+            return Ok(());
+        }
+        GrainRecordState::check_prune(snapshot, prune_through)
+    };
     let key = dec.read_key()?;
     if key.shard_index(FS_WAL_SHARDS) != shard_idx {
         return Err(StorageError::CorruptData(
@@ -1412,6 +1428,9 @@ fn apply_wal_payload(
                 return Err(StorageError::CorruptData(
                     "WAL snapshot epoch differs from its writer fence".into(),
                 ));
+            }
+            if let Some(prune_through) = prune_through {
+                check_prune(&snapshot, prune_through)?;
             }
             GrainRecordState::check_snapshot(rec.snapshot_seq(), &snapshot)?;
             let snap_idx = SnapshotIndex {
@@ -1525,6 +1544,7 @@ fn apply_wal_payload(
                         "WAL merge snapshot epoch differs from its writer fence".into(),
                     ));
                 }
+                check_prune(&snapshot, prune_through)?;
                 GrainRecordState::check_snapshot(rec.snapshot_seq(), &snapshot)?;
                 let snap_idx = SnapshotIndex {
                     last_turn_seq: snapshot.last_turn_seq,

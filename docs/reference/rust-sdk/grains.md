@@ -18,7 +18,7 @@ rationale and workload selection, see
 
 | Cargo feature combination | Exposed `dreamvm::grain` surface |
 | --- | --- |
-| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `ActivationMode`, `DurabilityMode`, `FsWalConfig`, `FsWalGrainStore`, `GrainCodec`, `GrainEpoch`, `GrainError`, `GrainHost`, `GrainHostInfo`, `GrainId`, `GrainKey`, `GrainOptions`, `HotGrainSnapshot`, `InMemoryGrainStore`, `JournalFilter`, `MergeFn`, `Node::evict_and_purge_grain_blocking`, `PartitionPolicy`, `ReconcileRefusal`, `ReentrancyPolicy`, `ReminderDelivery`, `ReminderId`, `ReminderSchedule`, `RequestId`, `StorageError`, `SyncGrainCtx`, `SyncGrainRef`, `SyncGrainSpec`; custom storage SPI and fault-injection types live under `dreamvm::grain::storage` (`GrainStorageAdapter`, `StoreId`, `StaleEpoch`, `LoadedGrainRecord`, `SnapshotRecord`, `SnapshotPayloadKind`, `JournalRecord`, `JournalTurnKind`, `ReminderRecord`, `BranchId`, `BranchMeta`, `BranchRecord`, `ChainId`, `DedupEntry`, `DedupKey`, `MemFaultInjector`, `FaultAction`, `FaultOp`, `encode_grain_bytes`, `decode_grain_bytes`) |
+| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `ActivationMode`, `DurabilityMode`, `FsWalConfig`, `FsWalGrainStore`, `GrainCodec`, `GrainEpoch`, `GrainError`, `GrainHost`, `GrainHostInfo`, `GrainId`, `GrainKey`, `GrainOptions`, `HotGrainSnapshot`, `InMemoryGrainStore`, `JournalFilter`, `MergeFn`, `Node::evict_and_purge_grain_blocking`, `PartitionPolicy`, `ReconcileRefusal`, `ReentrancyPolicy`, `ReminderDelivery`, `ReminderId`, `ReminderSchedule`, `RequestId`, `StorageError`, `SyncGrainCtx`, `SyncGrainRef`, `SyncGrainSpec`; custom storage SPI and fault-injection types live under `dreamvm::grain::storage` (`GrainStorageAdapter`, `StoreId`, `StaleEpoch`, `LoadedGrainRecord`, `RewriteLoadOutcome`, `ListKeysPage`, `SnapshotRecord`, `SnapshotPayloadKind`, `JournalRecord`, `JournalTurnKind`, `ReminderRecord`, `BranchId`, `BranchMeta`, `BranchRecord`, `ChainId`, `DedupEntry`, `DedupKey`, `MemFaultInjector`, `FaultAction`, `FaultOp`, `encode_grain_bytes`, `decode_grain_bytes`) |
 | `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_in_memory`, `Node::grain`, `Node::call_dynamic_grain`, `Node::call_dynamic_grain_blocking`, `Node::cast_dynamic_grain`, `GrainRef::call_with_timeout`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_blocking`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
 | `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `NamedVm::enable_cluster_grains`, `GrainRef::migrate_to`, `GrainRef::migrate_to_blocking`, `ClusterGrainCoordinator`, `ClusterGrainResidence` |
 
@@ -182,7 +182,10 @@ Available when `features = ["grains", "tokio"]` are active.
   re-running `op_fn` during crash replay. In `Journal` mode a live effect first
   checks that the activation still owns the grain; `op_fn` still runs before its
   outcome is journaled, so its work can happen even when the journal write then
-  fails.
+  fails. If that write fails without saying whether it was stored (an `Io` error,
+  for example), the turn cannot run another effect, commit, or abort: the call
+  fails, the activation stops, and the next activation resumes the turn from the
+  journal.
 - `now_ms(&self) -> Result<u64, GrainError>`: reads epoch milliseconds via
   `self.effect(...)` so crash replay observes the original timestamp.
 - `persist(&self) -> Result<(), GrainError>`: does nothing in
@@ -420,14 +423,34 @@ Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'sta
 - `fence_bump_and_load(&self, key: &GrainKey, min_next_epoch: u64) -> Result<LoadedGrainRecord, StorageError>`:
   atomically sets `max_epoch = max(max_epoch + 1, min_next_epoch)` and returns
   `(epoch, snapshot, journal, reminders)`.
+- `fence_bump_and_load_if_rewrite_needed(&self, key: &GrainKey, target_schema: u32, min_next_epoch: u64) -> Result<RewriteLoadOutcome, StorageError>`:
+  in one atomic step, compares the schema of the snapshot and of every retained
+  `JournalRecord::TurnStart` with `target_schema`. When one is older and none is
+  newer, it advances the fence as `fence_bump_and_load` does and returns
+  `RewriteLoadOutcome::FencedForRewrite(record)`. Otherwise the fence stays where
+  it is: `NewerSchema { found_schema }` when a stored schema is newer, and
+  `UpToDate` when nothing needs a rewrite or the key is absent.
+- `fence_bump_and_snapshot_if_epoch(&self, key: &GrainKey, expected_from_epoch: u64, new_epoch: u64, prune_through: u64, snapshot: &SnapshotRecord) -> Result<(), StorageError>`:
+  in one atomic step, moves the fence from `expected_from_epoch` to `new_epoch`,
+  stores `snapshot`, and prunes the journal through `prune_through`, so a crash
+  during a live handoff leaves either the old owner's records or the new
+  owner's. It writes nothing and returns `StaleEpoch` when the fence is not at
+  `expected_from_epoch`, or `CorruptData` when `new_epoch` is not
+  `expected_from_epoch + 1`, `snapshot.epoch` is not `new_epoch`, the snapshot
+  sequence regresses, or `prune_through` exceeds `snapshot.last_turn_seq`.
 - `put_snapshot(&self, key: &GrainKey, epoch: u64, snapshot: &SnapshotRecord, prune_journal_through: u64) -> Result<(), StorageError>`:
   writes `snapshot` and prunes journal entries with
   `turn_seq <= prune_journal_through` if and only if `epoch == max_epoch`
-  (returning `Err(StorageError::StaleEpoch(_))` otherwise).
+  (returning `Err(StorageError::StaleEpoch(_))` otherwise). It writes nothing and
+  returns `CorruptData` when `prune_journal_through` exceeds
+  `snapshot.last_turn_seq`, since that would drop turns the snapshot lacks.
 - `append_journal(&self, key: &GrainKey, epoch: u64, records: &[JournalRecord]) -> Result<(), StorageError>`:
   verifies `epoch == max_epoch` and strictly monotonic `(turn_seq, step_order)`
   before appending `records` (`Err(StorageError::NonMonotonicJournal { .. })` on
-  out-of-order steps).
+  out-of-order steps). An empty `records` only checks the fence. Return
+  `StaleEpoch` or `RecordTooLarge` only when nothing was written: after any other
+  error from writing an effect's result, the host assumes it may be stored and
+  stops the activation.
 - `replace_snapshot_and_journal(&self, key: &GrainKey, epoch: u64, snapshot: Option<&SnapshotRecord>, journal: &[JournalRecord]) -> Result<(), StorageError>`:
   in one atomic step under the `epoch` fence, replaces the whole retained
   journal with `journal` and, when given, the snapshot. Schema rewrite
@@ -435,9 +458,21 @@ Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'sta
   rewrite leaves either the old records or the rewritten ones. It writes
   nothing when the snapshot sequence regresses or `journal` is not strictly
   ordered after the resulting snapshot.
-- `put_reminder`, `ack_or_advance_reminder`, and `list_shard_reminders`: persist,
-  acknowledge/delete (`OneShot`) or advance (`Repeating`), and rehydrate
-  `ReminderId`-keyed timers by shard.
+- `put_reminder(&self, key: &GrainKey, epoch: u64, reminder: &ReminderRecord) -> Result<(), StorageError>`
+  and `list_shard_reminders(&self, shard_idx: usize, shard_count: usize) -> Result<Vec<(GrainKey, ReminderRecord)>, StorageError>`:
+  store a `ReminderId`-keyed timer under the `epoch` fence, and list the stored
+  timers of one shard.
+- `ack_or_advance_reminder(&self, key: &GrainKey, epoch: u64, reminder_id: ReminderId, expected_due_epoch_ms: u64, next_due_ms: Option<u64>) -> Result<bool, StorageError>`:
+  acknowledges the one occurrence due at `expected_due_epoch_ms`. `None` deletes
+  the reminder; `Some(next)` moves a `Repeating` one to its next deadline. It
+  returns `Ok(false)`, writing nothing, when the reminder is absent, its stored
+  deadline is not `expected_due_epoch_ms`, or `next` is earlier than that
+  deadline, so a late acknowledgement never consumes a later occurrence. An
+  acknowledgement from a deadline to itself returns `Ok(true)`: the host uses it
+  to confirm an advance whose result was lost.
+- `cancel_reminder(&self, key: &GrainKey, epoch: u64, reminder_id: ReminderId) -> Result<bool, StorageError>`:
+  deletes the reminder under the `epoch` fence, whichever occurrence is stored,
+  and returns `Ok(false)` when it is absent.
 - `put_branch` and `list_branches`: store and list `BranchRecord` timelines
   for `PartitionPolicy::Availability`. `put_branch` fails with
   `StorageError::BranchSealed` for a branch that was already merged.
@@ -460,10 +495,10 @@ Built-in `#![forbid(unsafe_code)]` implementations:
   enabled by default, torn-tail startup truncation, and single-frame atomic
   snapshot-and-prune commits and journal replacements. After a snapshot
   commits, the shard compacts when superseded data (pruned journal entries and
-  replaced snapshots) exceeds half the shard's log. Opening a store whose
-  frames carry another format version, including a store written before frames
-  carried one, fails with `StorageError::CorruptData`; stores are not migrated
-  between formats.
+  replaced snapshots) exceeds half the shard's log. It writes format version 4
+  and also reads version 3. Opening a store whose frames carry another format
+  version, including a store written before frames carried one, fails with
+  `StorageError::CorruptData`.
 
 ## `GrainError`
 
