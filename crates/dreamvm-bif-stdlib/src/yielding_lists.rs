@@ -38,15 +38,15 @@ fn is_cons_word(w: RawWord) -> bool {
 
 /// Reverses up to `max_cells` cells from `list` onto `acc` in slice-batched
 /// 256-cell chunks (`2 * N` words reserved once on `young` per chunk rather
-/// than per-cell `alloc_cons` checks); returns `None` for an improper list,
-/// otherwise `(remaining_list, new_acc, cells_taken)`.
+/// than per-cell `alloc_cons` checks); returns `(remaining_list, new_acc, cells_taken)`, or
+/// the cells it walked when `list` turns out to be improper.
 #[inline]
 fn reverse_cells_step(
     ctx: &mut BifCtx<'_>,
     mut list: RawWord,
     mut acc: RawWord,
     max_cells: u64,
-) -> Option<(RawWord, RawWord, u64)> {
+) -> Result<(RawWord, RawWord, u64), u64> {
     const BATCH: usize = 256;
     let mut buf = [RawWord::nil(); BATCH];
     let mut taken = 0u64;
@@ -54,15 +54,19 @@ fn reverse_cells_step(
         let limit = usize::try_from((max_cells - taken).min(BATCH as u64)).unwrap_or(BATCH);
         let mut n = 0usize;
         while n < limit && is_cons_word(list) {
-            let &[head, tail] = ctx.heap.object_tail(list, TAG_CONS)?.get(..2)? else {
-                return None;
+            let Some(&[head, tail]) = ctx
+                .heap
+                .object_tail(list, TAG_CONS)
+                .and_then(|cell| cell.get(..2))
+            else {
+                return Err(taken + n as u64);
             };
             buf[n] = head;
             list = tail;
             n += 1;
         }
         if !is_cons_word(list) && !list.is_nil() {
-            return None;
+            return Err(taken + n as u64);
         }
         if n > 0 {
             let any_overflow = (acc.0 & dreamvm_core_word::TAG_MASK)
@@ -104,9 +108,14 @@ fn reverse_cells_step(
         }
     }
     if !is_cons_word(list) && !list.is_nil() {
-        return None;
+        return Err(taken);
     }
-    Some((list, acc, taken))
+    Ok((list, acc, taken))
+}
+
+/// The reductions `cells` walked cells cost.
+fn cells_to_reductions(cells: u64) -> u32 {
+    u32::try_from(cells >> CELLS_PER_RED_SHIFT).unwrap_or(u32::MAX)
 }
 
 impl CoreYieldingBif for Reverse {
@@ -119,20 +128,22 @@ impl CoreYieldingBif for Reverse {
         reductions_budget: u32,
     ) -> CoreYieldStep {
         let cells = u64::from(reductions_budget.max(1)) << CELLS_PER_RED_SHIFT;
-        let Some((list, acc, taken)) = reverse_cells_step(ctx, roots[LIST], roots[ACC], cells)
-        else {
-            return CoreYieldStep::Failed {
-                err: BifErr::BadArg,
-                culprit: RawWord::nil(),
-                reductions: reductions_budget,
-            };
+        let (list, acc, taken) = match reverse_cells_step(ctx, roots[LIST], roots[ACC], cells) {
+            Ok(step) => step,
+            Err(walked) => {
+                return CoreYieldStep::Failed {
+                    err: BifErr::BadArg,
+                    culprit: RawWord::nil(),
+                    reductions: cells_to_reductions(walked),
+                };
+            }
         };
         roots[LIST] = list;
         roots[ACC] = acc;
         if list.is_nil() {
             CoreYieldStep::Complete {
                 result: acc,
-                reductions: u32::try_from(taken >> CELLS_PER_RED_SHIFT).unwrap_or(u32::MAX),
+                reductions: cells_to_reductions(taken),
             }
         } else {
             CoreYieldStep::BudgetExhausted {
@@ -151,13 +162,14 @@ pub fn reverse<'call>(ctx: &mut BifCtx<'call>, list: RawWord, tail: RawWord) -> 
     if !is_cons_word(list) {
         return BifRet::err(BifErr::BadArg);
     }
-    let Some((rem, acc, taken)) = reverse_cells_step(ctx, list, tail, INLINE_LIST_CELLS) else {
-        return BifRet::err(BifErr::BadArg);
+    let (rem, acc, taken) = match reverse_cells_step(ctx, list, tail, INLINE_LIST_CELLS) {
+        Ok(step) => step,
+        Err(walked) => {
+            ctx.charge_work(cells_to_reductions(walked));
+            return BifRet::err(BifErr::BadArg);
+        }
     };
-    let extra = u32::try_from(taken >> CELLS_PER_RED_SHIFT).unwrap_or(u32::MAX);
-    if extra > 0 {
-        ctx.charge_work(extra);
-    }
+    ctx.charge_work(cells_to_reductions(taken));
     if rem.is_nil() {
         return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
     }
@@ -714,3 +726,53 @@ pub fn binary_to_list_in_slices<'call>(bin: RawWord, lo: usize, hi: usize) -> Bi
 }
 
 const _: () = assert!(CELLS_PER_RED == 64);
+
+#[cfg(test)]
+mod reverse_tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_heap::RegionOwner;
+
+    /// `cells` cons cells ending in `tail`.
+    fn cells(ctx: &mut BifCtx<'_>, cells: usize, tail: RawWord) -> RawWord {
+        (0..cells).fold(tail, |acc, i| {
+            ctx.heap.alloc_cons(RawWord::small(i as i64), acc)
+        })
+    }
+
+    /// An improper list fails `lists:reverse/2` with the walk it cost, inline and resumed.
+    #[test]
+    fn improper_list_failure_reports_the_cells_walked() {
+        let mut owner = RegionOwner::with_capacity(1 << 14, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let improper = cells(ctx, 640, RawWord::small(9));
+                assert_eq!(
+                    reverse_cells_step(ctx, improper, RawWord::nil(), INLINE_LIST_CELLS).err(),
+                    Some(640)
+                );
+                // The inline BIF charges what the walk cost, a reduction per 64 cells.
+                let before = ctx.extra_reds;
+                assert_eq!(
+                    reverse(ctx, improper, RawWord::nil())
+                        .into_result()
+                        .map(|_| ()),
+                    Err(BifErr::BadArg)
+                );
+                assert_eq!(ctx.extra_reds - before, 10);
+
+                // A slice that gets through 128 cells before the bad tail reports 128 cells.
+                let improper = cells(ctx, 128, RawWord::small(9));
+                let mut roots = ProcWordVec::with_capacity_in(2, OriginAlloc::new());
+                roots.push(improper);
+                roots.push(RawWord::nil());
+                let atoms = AtomTable::new();
+                let mut resources = ColdResourceTable::new();
+                match Reverse.step(ctx, &atoms, &mut resources, &mut roots, 1_000) {
+                    CoreYieldStep::Failed { reductions, .. } => assert_eq!(reductions, 2),
+                    _ => panic!("an improper list must fail"),
+                }
+            })
+            .unwrap();
+    }
+}
