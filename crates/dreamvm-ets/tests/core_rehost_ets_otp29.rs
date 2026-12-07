@@ -1290,7 +1290,7 @@ fn terminal_multi_round_page_ends_at_eot_without_a_deferred_spec_handle() {
                 .expect("create table");
             for i in 1..=1_001_i64 {
                 let row = h.alloc_tuple2(RawWord::small(i), RawWord::small(i));
-                table.insert_in_heap(h, owner, row).expect("insert");
+                table.insert_in_heap(h, owner, None, row).expect("insert");
             }
             handle
         })
@@ -1365,7 +1365,7 @@ fn concurrent_write_concurrency_stress() {
                 registry
                     .resolve_table(&ctx.heap, handle)
                     .unwrap()
-                    .insert_in_heap(&mut ctx.heap, owner, row)
+                    .insert_in_heap(&mut ctx.heap, owner, None, row)
                     .unwrap();
             }
             handle
@@ -1398,10 +1398,12 @@ fn concurrent_write_concurrency_stress() {
                         let key = RawWord::small(i % 16);
                         let op = ctx.heap.alloc_tuple2(RawWord::small(2), RawWord::small(1));
                         table
-                            .update_counter_in_heap(&mut ctx.heap, p, key, op, None)
+                            .update_counter_in_heap(&mut ctx.heap, p, None, key, op, None)
                             .expect("update_counter");
                         if i % 17 == 0 {
-                            let got = table.lookup_in_heap(&mut ctx.heap, p, key).expect("lookup");
+                            let got = table
+                                .lookup_in_heap(&mut ctx.heap, p, None, key)
+                                .expect("lookup");
                             assert!(!got.is_nil());
                         }
                     }
@@ -1421,7 +1423,7 @@ fn concurrent_write_concurrency_stress() {
         .with_bif_ctx(|ctx| {
             for slot in 0..16_i64 {
                 let val = table
-                    .lookup_element_in_heap(&mut ctx.heap, owner, RawWord::small(slot), 2)
+                    .lookup_element_in_heap(&mut ctx.heap, owner, None, RawWord::small(slot), 2)
                     .expect("final lookup")
                     .as_small()
                     .expect("small count");
@@ -2305,8 +2307,8 @@ fn guardrails_overflow_deep_terms_and_per_table_memory_isolation() {
             }
             let row = ctx.heap.alloc_tuple2(deep, RawWord::small(1));
             let tbl = vm.ets.resolve_table(&ctx.heap, tbl_ref).unwrap();
-            tbl.insert_in_heap(&mut ctx.heap, p, row).unwrap();
-            tbl.member_in_heap(&ctx.heap, p, deep).unwrap()
+            tbl.insert_in_heap(&mut ctx.heap, p, None, row).unwrap();
+            tbl.member_in_heap(&ctx.heap, p, None, deep).unwrap()
         })
         .unwrap()
         .0;
@@ -2356,8 +2358,12 @@ fn guardrails_overflow_deep_terms_and_per_table_memory_isolation() {
     let ranks_tbl = vm.inspect(|h, _| ets_arc.resolve_table(h, t_ranks).unwrap());
     let old_lookup_ok = gc_reg
         .with_bif_ctx(|ctx| {
-            ranks_tbl.member_in_heap(&ctx.heap, p, roots[0]).unwrap()
-                && ranks_tbl.member_in_heap(&ctx.heap, p, roots[1]).unwrap()
+            ranks_tbl
+                .member_in_heap(&ctx.heap, p, None, roots[0])
+                .unwrap()
+                && ranks_tbl
+                    .member_in_heap(&ctx.heap, p, None, roots[1])
+                    .unwrap()
         })
         .unwrap()
         .0;
@@ -2763,7 +2769,7 @@ fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
                         let r1 =
                             ctx.heap
                                 .alloc_tuple(&[RawWord::small(i), RawWord::small(i * 2), act]);
-                        table.insert_in_heap(&mut ctx.heap, p, r1).unwrap();
+                        table.insert_in_heap(&mut ctx.heap, p, None, r1).unwrap();
                         let pk = ctx.heap.alloc_tuple(&[
                             p_atom,
                             RawWord::small(i % 4),
@@ -2771,7 +2777,7 @@ fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
                         ]);
                         let sv = ctx.heap.alloc_tuple2(sub_atom, RawWord::small(i));
                         let r2 = ctx.heap.alloc_tuple(&[pk, RawWord::small(i), sv]);
-                        table.insert_in_heap(&mut ctx.heap, p, r2).unwrap();
+                        table.insert_in_heap(&mut ctx.heap, p, None, r2).unwrap();
                         i += 4;
                     }
                 })
@@ -3251,17 +3257,17 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
                 let p = pid(10);
                 for i in 1..=500_i64 {
                     reg.with_bif_ctx(|ctx| {
-                    let _ = t1_tab.delete_key_in_heap(&ctx.heap, p, RawWord::small(101));
+                    let _ = t1_tab.delete_key_in_heap(&ctx.heap, p, None, RawWord::small(101));
                     // Iteration 1 keeps the seeded `{202, 0}` row so the
                     // batch is rejected; later iterations race worker 2.
                     if i > 1 {
-                        let _ = t1_tab.delete_key_in_heap(&ctx.heap, p, RawWord::small(202));
+                        let _ = t1_tab.delete_key_in_heap(&ctx.heap, p, None, RawWord::small(202));
                     }
                     let a = ctx.heap.alloc_tuple2(RawWord::small(101), RawWord::small(i));
                     let b = ctx.heap.alloc_tuple2(RawWord::small(202), RawWord::small(i));
                     let tail = ctx.heap.alloc_cons(b, RawWord::nil());
                     let lst = ctx.heap.alloc_cons(a, tail);
-                    let ok = t1_tab.insert_new_in_heap(&mut ctx.heap, p, lst).unwrap();
+                    let ok = t1_tab.insert_new_in_heap(&mut ctx.heap, p, None, lst).unwrap();
                     if i == 1 {
                         // The seeded row guarantees this batch conflicts; a
                         // buggy always-true insert_new must not skip the
@@ -3289,7 +3295,7 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
                     let b = ctx
                         .heap
                         .alloc_tuple2(RawWord::small(202), RawWord::small(-i));
-                    t2_tab.insert_in_heap(&mut ctx.heap, p, b).unwrap();
+                    t2_tab.insert_in_heap(&mut ctx.heap, p, None, b).unwrap();
                 })
                 .unwrap();
             }
@@ -5183,7 +5189,7 @@ fn select_replace_is_atomic_with_concurrent_point_ops_and_reads() {
                 .unwrap();
             for k in 1..=8i64 {
                 let row = h.alloc_tuple2(RawWord::small(k), RawWord::small(0));
-                tbl.insert_in_heap(h, owner, row).unwrap();
+                tbl.insert_in_heap(h, owner, None, row).unwrap();
             }
             tbl
         })
@@ -5214,7 +5220,9 @@ fn select_replace_is_atomic_with_concurrent_point_ops_and_reads() {
                         let body = list(h, &[wrapped]);
                         let clause = h.alloc_tuple(&[head, RawWord::nil(), body]);
                         let ms = list(h, &[clause]);
-                        let replaced = tbl.select_replace_in_heap(h, &atoms, worker_a, ms).unwrap();
+                        let replaced = tbl
+                            .select_replace_in_heap(h, &atoms, worker_a, None, ms)
+                            .unwrap();
                         assert_eq!(replaced, 8);
                     })
                     .unwrap();
@@ -5237,6 +5245,7 @@ fn select_replace_is_atomic_with_concurrent_point_ops_and_reads() {
                                 .update_counter_in_heap(
                                     h,
                                     worker_b,
+                                    None,
                                     RawWord::small(k),
                                     RawWord::small(1),
                                     None,
@@ -5257,7 +5266,7 @@ fn select_replace_is_atomic_with_concurrent_point_ops_and_reads() {
         .with_heap_mut(|h| {
             for k in 1..=8i64 {
                 let val = set_tbl
-                    .lookup_element_in_heap(h, owner, RawWord::small(k), 2)
+                    .lookup_element_in_heap(h, owner, None, RawWord::small(k), 2)
                     .unwrap();
                 assert_eq!(
                     val.as_small(),
@@ -5290,10 +5299,10 @@ fn select_replace_is_atomic_with_concurrent_point_ops_and_reads() {
                 )
                 .unwrap();
             let anchor = h.alloc_tuple2(key_atom, anchor_atom);
-            tbl.insert_in_heap(h, owner, anchor).unwrap();
+            tbl.insert_in_heap(h, owner, None, anchor).unwrap();
             for i in 0..4i64 {
                 let row = h.alloc_tuple2(key_atom, RawWord::small(i));
-                tbl.insert_in_heap(h, owner, row).unwrap();
+                tbl.insert_in_heap(h, owner, None, row).unwrap();
             }
             tbl
         })
@@ -5326,7 +5335,7 @@ fn select_replace_is_atomic_with_concurrent_point_ops_and_reads() {
                             Some(5),
                             "duplicate_bag info(size) observed torn count"
                         );
-                        let rows = tbl.lookup_in_heap(h, worker_b, key_atom).unwrap();
+                        let rows = tbl.lookup_in_heap(h, worker_b, None, key_atom).unwrap();
                         let mut cur = rows;
                         let mut count = 0usize;
                         let mut saw_anchor = false;
@@ -5375,7 +5384,9 @@ fn select_replace_is_atomic_with_concurrent_point_ops_and_reads() {
                         let body = list(h, &[wrapped]);
                         let clause = h.alloc_tuple(&[head, guards, body]);
                         let ms = list(h, &[clause]);
-                        let replaced = tbl.select_replace_in_heap(h, &atoms, worker_a, ms).unwrap();
+                        let replaced = tbl
+                            .select_replace_in_heap(h, &atoms, worker_a, None, ms)
+                            .unwrap();
                         assert_eq!(replaced, 4);
                     })
                     .unwrap();
@@ -5441,7 +5452,7 @@ fn update_element_and_update_counter_quota_audit_hook_does_not_deadlock() {
         move |_ev| {
             assert_eq!(reg.table_count(), 1);
             let _ = tbl.len();
-            tbl.delete_all_objects(owner).unwrap();
+            tbl.delete_all_objects(owner, None).unwrap();
             audit_hits.fetch_add(1, Ordering::Relaxed);
         }
     })));
@@ -5453,32 +5464,39 @@ fn update_element_and_update_counter_quota_audit_hook_does_not_deadlock() {
             let seed = h.alloc_tuple2(key, RawWord::small(0));
 
             // 1. `update_element/3` single-pair `{Pos, Val}` fast path.
-            tbl.insert_in_heap(h, owner, seed).unwrap();
+            tbl.insert_in_heap(h, owner, None, seed).unwrap();
             let pair_spec = h.alloc_tuple2(RawWord::small(2), big);
             let r1 = with_isolate_quota(Some(&acct), || {
-                tbl.update_element_in_heap(h, owner, key, pair_spec, None)
+                tbl.update_element_in_heap(h, owner, None, key, pair_spec, None)
             });
             assert_eq!(r1, Err(HeapErr::SystemLimit));
 
             // 2. `update_element/3` list-spec path.
-            tbl.insert_in_heap(h, owner, seed).unwrap();
+            tbl.insert_in_heap(h, owner, None, seed).unwrap();
             let list_spec = list(h, &[pair_spec]);
             let r2 = with_isolate_quota(Some(&acct), || {
-                tbl.update_element_in_heap(h, owner, key, list_spec, None)
+                tbl.update_element_in_heap(h, owner, None, key, list_spec, None)
             });
             assert_eq!(r2, Err(HeapErr::SystemLimit));
 
             // 3. `update_element/4` default-tuple path.
             let def_row = h.alloc_tuple2(key, big);
             let r3 = with_isolate_quota(Some(&acct), || {
-                tbl.update_element_in_heap(h, owner, key, list_spec, Some(def_row))
+                tbl.update_element_in_heap(h, owner, None, key, list_spec, Some(def_row))
             });
             assert_eq!(r3, Err(HeapErr::SystemLimit));
 
             // 4. `update_counter/4` default-tuple path.
             let counter_def = h.alloc_tuple(&[key, RawWord::small(0), big]);
             let r4 = with_isolate_quota(Some(&acct), || {
-                tbl.update_counter_in_heap(h, owner, key, RawWord::small(1), Some(counter_def))
+                tbl.update_counter_in_heap(
+                    h,
+                    owner,
+                    None,
+                    key,
+                    RawWord::small(1),
+                    Some(counter_def),
+                )
             });
             assert_eq!(r4, Err(HeapErr::SystemLimit));
         })
@@ -5656,6 +5674,28 @@ fn select_continuations_refuse_a_count_that_disagrees_with_their_rows() {
                 "{ty} continuation with count {count} and rows {rows:?}"
             );
         }
+        if ty == "ordered_set" {
+            // An accumulator that already fills the page leaves nothing to resume:
+            // the walk stops on `got == chunk`, which one more match would pass.
+            let full = |vm: &mut TestVm, held: i64| {
+                vm.inspect(|h, _| {
+                    let mut f = fields.clone();
+                    let rows: Vec<_> = (0..held).map(RawWord::small).collect();
+                    f[5] = list(h, &rows);
+                    f[7] = RawWord::small(held);
+                    h.alloc_tuple(&f)
+                })
+            };
+            let at_chunk = full(&mut vm, 3);
+            assert_eq!(
+                vm.call(owner, "select", 1, |_, _| vec![at_chunk]),
+                Err(BifErr::BadArg),
+                "an accumulator equal to the chunk is refused"
+            );
+            let below = full(&mut vm, 2);
+            vm.call(owner, "select", 1, |_, _| vec![below])
+                .expect("an accumulator below the chunk resumes");
+        }
         vm.call(owner, "delete", 1, |_, a| vec![atom(a, "cont_tab")])
             .unwrap();
     }
@@ -5691,7 +5731,7 @@ fn name_addressed_operations_refuse_a_retired_alias_under_the_table_lock() {
     region
         .with_heap_mut(|h| {
             let row = h.alloc_tuple2(key, RawWord::small(7));
-            table.insert_in_heap_via_name(h, owner, Some(old), row)
+            table.insert_in_heap(h, owner, Some(old), row)
         })
         .unwrap()
         .0
@@ -5707,33 +5747,20 @@ fn name_addressed_operations_refuse_a_retired_alias_under_the_table_lock() {
             let row = h.alloc_tuple2(key, RawWord::small(8));
             let counter_op = RawWord::small(1);
             [
+                table.lookup_in_heap(h, owner, Some(old), key).is_err(),
                 table
-                    .lookup_in_heap_via_name(h, owner, Some(old), key)
+                    .lookup_element_in_heap(h, owner, Some(old), key, 2)
                     .is_err(),
                 table
-                    .lookup_element_in_heap_via_name(h, owner, Some(old), key, 2)
+                    .lookup_element_default_in_heap(h, owner, Some(old), key, 2, RawWord::nil())
                     .is_err(),
                 table
-                    .lookup_element_default_in_heap_via_name(
-                        h,
-                        owner,
-                        Some(old),
-                        key,
-                        2,
-                        RawWord::nil(),
-                    )
-                    .is_err(),
-                table
-                    .lookup_immediate_element_via_name(owner, Some(old), key, 2)
+                    .lookup_immediate_element(owner, Some(old), key, 2)
                     .is_none(),
+                table.member_in_heap(h, owner, Some(old), key).is_err(),
+                table.insert_in_heap(h, owner, Some(old), row).is_err(),
                 table
-                    .member_in_heap_via_name(h, owner, Some(old), key)
-                    .is_err(),
-                table
-                    .insert_in_heap_via_name(h, owner, Some(old), row)
-                    .is_err(),
-                table
-                    .update_counter_in_heap_via_name(h, owner, Some(old), key, counter_op, None)
+                    .update_counter_in_heap(h, owner, Some(old), key, counter_op, None)
                     .is_err(),
             ]
         })
@@ -5743,10 +5770,8 @@ fn name_addressed_operations_refuse_a_retired_alias_under_the_table_lock() {
     // Neither the new name nor a table-id call is refused, and no refused call wrote.
     let (rows, _) = region
         .with_heap_mut(|h| {
-            let by_new = table
-                .lookup_in_heap_via_name(h, owner, Some(new), key)
-                .unwrap();
-            let by_id = table.lookup_in_heap(h, owner, key).unwrap();
+            let by_new = table.lookup_in_heap(h, owner, Some(new), key).unwrap();
+            let by_id = table.lookup_in_heap(h, owner, None, key).unwrap();
             (collect_list(h, by_new).len(), collect_list(h, by_id).len())
         })
         .unwrap();
@@ -5754,7 +5779,7 @@ fn name_addressed_operations_refuse_a_retired_alias_under_the_table_lock() {
     let (value, _) = region
         .with_heap_mut(|h| {
             table
-                .lookup_element_in_heap_via_name(h, owner, Some(new), key, 2)
+                .lookup_element_in_heap(h, owner, Some(new), key, 2)
                 .unwrap()
         })
         .unwrap();
@@ -5852,4 +5877,608 @@ fn restore_boot_snapshot_quota_audit_runs_outside_the_directory_guard() {
         "the refusal is audited against the intact directory"
     );
     assert_eq!(dest.table_count(), 1);
+}
+
+/// A row resource whose destructor parks inside the insert that retires it, so
+/// a test can queue other operations behind the table's read lock.
+struct ParkedDestructor {
+    table: Arc<dreamvm_ets::registry::CoreEtsTable>,
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Drop for ParkedDestructor {
+    fn drop(&mut self) {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        // A destructor may read its table's metadata, as a real resource may.
+        let _name = self.table.name_atom();
+    }
+}
+
+/// A named public table whose row `{1, Resource}` holds the only custody of a
+/// [`ParkedDestructor`].
+struct ParkedTable {
+    table: Arc<dreamvm_ets::registry::CoreEtsTable>,
+    handle: RawWord,
+    name: u32,
+    entered: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+    /// Keeps the resource's slot table alive for the test's duration.
+    _cold: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+}
+
+const PARK_OWNER: u32 = 70;
+
+fn parked_table(
+    reg: &Arc<CoreEtsRegistry>,
+    atoms: &Arc<AtomTable>,
+    name: &str,
+    table_type: TableType,
+) -> ParkedTable {
+    use dreamvm_core_heap::cold_resources::{SharedColdResourceTable, alloc_cold_handle_in_heap};
+    use dreamvm_ets::registry::CoreEtsCreateOptions;
+
+    let owner = pid(PARK_OWNER);
+    let name_atom = atoms.intern(name);
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let ((table, handle), _) = region
+        .with_heap_mut(|h| {
+            reg.create_table(
+                h,
+                atoms,
+                owner,
+                name_atom,
+                CoreEtsCreateOptions {
+                    table_type,
+                    access: AccessMode::Public,
+                    named_table: true,
+                    ..CoreEtsCreateOptions::default()
+                },
+                None,
+            )
+            .expect("create table")
+        })
+        .expect("heap mut");
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let cold = SharedColdResourceTable::new();
+    let custody = cold.alloc_resource_immediate_drop(ParkedDestructor {
+        table: Arc::clone(&table),
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    });
+    region
+        .with_heap_mut(|h| {
+            let data = alloc_cold_handle_in_heap(h, &custody);
+            let row = h.alloc_tuple2(RawWord::small(1), data);
+            table.insert_in_heap(h, owner, Some(name_atom), row)
+        })
+        .expect("heap mut")
+        .0
+        .expect("insert probe row");
+    drop(custody);
+    ParkedTable {
+        table,
+        handle,
+        name: name_atom,
+        entered,
+        release,
+        _cold: cold,
+    }
+}
+
+/// Starts the insert that replaces the probe row and parks in its destructor,
+/// still holding the table's read lock.
+fn park_replacing_insert(parked: &ParkedTable) -> thread::JoinHandle<()> {
+    let table = Arc::clone(&parked.table);
+    let name = parked.name;
+    let worker = thread::spawn(move || {
+        let mut region = RegionOwner::with_capacity(4096, 1024);
+        region
+            .with_heap_mut(|h| {
+                let row = h.alloc_tuple2(RawWord::small(1), RawWord::small(7));
+                table.insert_in_heap(h, pid(PARK_OWNER), Some(name), row)
+            })
+            .expect("heap mut")
+            .0
+            .expect("replacing insert");
+    });
+    parked
+        .entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the insert reached the probe's destructor");
+    worker
+}
+
+fn join_within<T>(worker: thread::JoinHandle<T>, what: &str) -> T {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !worker.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} did not finish: the table locks are deadlocked"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().expect(what)
+}
+
+#[test]
+fn rename_waits_for_a_resource_destructor_without_holding_the_directory_or_metadata_guards() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    for (n, table_type) in [TableType::Set, TableType::OrderedSet]
+        .into_iter()
+        .enumerate()
+    {
+        let parked = parked_table(&reg, &atoms, &format!("park_old_{n}"), table_type);
+        let new = atoms.intern(&format!("park_new_{n}"));
+        let inserter = park_replacing_insert(&parked);
+
+        // Rename queues for exclusive access while the insert's destructor, which
+        // reads the table's name, is still running under the insert's read lock.
+        let renamer = {
+            let reg = Arc::clone(&reg);
+            let handle = parked.handle;
+            thread::spawn(move || {
+                let mut region = RegionOwner::with_capacity(1024, 256);
+                region
+                    .with_heap_mut(|h| reg.rename_table(h, pid(PARK_OWNER), handle, new))
+                    .expect("heap mut")
+                    .0
+            })
+        };
+        thread::sleep(Duration::from_millis(150));
+        parked.release.send(()).unwrap();
+        join_within(inserter, "the replacing insert");
+        assert!(join_within(renamer, "rename").is_ok());
+        assert_eq!(parked.table.name_atom(), new);
+    }
+}
+
+#[test]
+fn name_addressed_bifs_refuse_a_name_retired_between_resolution_and_the_table_lock() {
+    use dreamvm_core_bif::BifErr;
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    type Build = fn(&mut HeapMut<'_>, &AtomTable, RawWord) -> Vec<RawWord>;
+    let ops: Vec<(&str, u8, Build)> = vec![
+        ("lookup", 2, |_, _, t| vec![t, RawWord::small(1)]),
+        ("member", 2, |_, _, t| vec![t, RawWord::small(1)]),
+        ("lookup_element", 3, |_, _, t| {
+            vec![t, RawWord::small(1), RawWord::small(2)]
+        }),
+        ("insert", 2, |h, _, t| {
+            vec![t, h.alloc_tuple2(RawWord::small(2), RawWord::small(9))]
+        }),
+        ("insert_new", 2, |h, _, t| {
+            vec![t, h.alloc_tuple2(RawWord::small(3), RawWord::small(9))]
+        }),
+        ("delete", 2, |_, _, t| vec![t, RawWord::small(1)]),
+        ("take", 2, |_, _, t| vec![t, RawWord::small(1)]),
+        ("update_element", 3, |h, _, t| {
+            vec![
+                t,
+                RawWord::small(1),
+                h.alloc_tuple2(RawWord::small(2), RawWord::small(99)),
+            ]
+        }),
+        ("first", 1, |_, _, t| vec![t]),
+        ("last", 1, |_, _, t| vec![t]),
+        ("next", 2, |_, _, t| vec![t, RawWord::small(0)]),
+        ("tab2list", 1, |_, _, t| vec![t]),
+        ("delete_all_objects", 1, |_, _, t| vec![t]),
+        ("match", 2, |_, a, t| vec![t, atom(a, "_")]),
+        ("select", 2, |h, a, t| {
+            let body = list(h, &[atom(a, "$_")]);
+            let clause = h.alloc_tuple(&[atom(a, "_"), RawWord::nil(), body]);
+            vec![t, list(h, &[clause])]
+        }),
+        ("select_count", 2, |h, a, t| {
+            let body = list(h, &[atom(a, "true")]);
+            let clause = h.alloc_tuple(&[atom(a, "_"), RawWord::nil(), body]);
+            vec![t, list(h, &[clause])]
+        }),
+        ("select", 3, |h, a, t| {
+            let body = list(h, &[atom(a, "$_")]);
+            let clause = h.alloc_tuple(&[atom(a, "_"), RawWord::nil(), body]);
+            vec![t, list(h, &[clause]), RawWord::small(1)]
+        }),
+    ];
+
+    for (n, table_type) in [TableType::Set, TableType::OrderedSet]
+        .into_iter()
+        .enumerate()
+    {
+        let old = format!("alias_old_{n}");
+        let new = format!("alias_new_{n}");
+        let parked = parked_table(&reg, &atoms, &old, table_type);
+        let old_atom = atom(&atoms, &old);
+        let inserter = park_replacing_insert(&parked);
+
+        // Rename queues first for exclusive access; every operation then
+        // resolves the old name, which is still current, and queues behind it.
+        let renamer = {
+            let reg = Arc::clone(&reg);
+            let handle = parked.handle;
+            let new_atom = atoms.intern(&new);
+            thread::spawn(move || {
+                let mut region = RegionOwner::with_capacity(1024, 256);
+                region
+                    .with_heap_mut(|h| reg.rename_table(h, pid(PARK_OWNER), handle, new_atom))
+                    .expect("heap mut")
+                    .0
+                    .expect("rename")
+            })
+        };
+        thread::sleep(Duration::from_millis(150));
+        let workers: Vec<_> = ops
+            .iter()
+            .map(|&(name, arity, build)| {
+                let (atoms, reg) = (Arc::clone(&atoms), Arc::clone(&reg));
+                thread::spawn(move || {
+                    let mut vm = TestVm::new_unlocked();
+                    vm.atoms = atoms;
+                    vm.ets = reg;
+                    let res = vm.call(pid(PARK_OWNER), name, arity, |h, a| build(h, a, old_atom));
+                    (name, arity, res)
+                })
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(150));
+        parked.release.send(()).unwrap();
+        join_within(inserter, "the replacing insert");
+        join_within(renamer, "rename");
+        for worker in workers {
+            let (name, arity, res) = join_within(worker, "a name-addressed call");
+            assert!(
+                matches!(res, Err(BifErr::BadArg)),
+                "{table_type:?} ets:{name}/{arity} acted on the table through its retired name: {res:?}"
+            );
+        }
+
+        // No refused call wrote: the table holds only the replacing insert's row.
+        let mut vm = TestVm::new_unlocked();
+        vm.atoms = Arc::clone(&atoms);
+        vm.ets = Arc::clone(&reg);
+        let new_atom = atom(&atoms, &new);
+        let rows = vm
+            .call(pid(PARK_OWNER), "tab2list", 1, |_, _| vec![new_atom])
+            .unwrap();
+        let decoded = vm.decode(rows);
+        assert_eq!(decoded, "[{1,7}]", "{table_type:?}");
+    }
+}
+
+#[test]
+fn rename_refuses_a_name_retired_before_it_commits_and_delete_by_the_old_name_is_refused() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let old = "dir_old";
+    let new = atoms.intern("dir_new");
+    let parked = parked_table(&reg, &atoms, old, TableType::Set);
+    let old_atom = atom(&atoms, old);
+    let inserter = park_replacing_insert(&parked);
+
+    // Rename queues for exclusive access first, then a second rename queues
+    // behind it having resolved the name that is still current.
+    let renamer = {
+        let (reg, handle) = (Arc::clone(&reg), parked.handle);
+        thread::spawn(move || {
+            let mut region = RegionOwner::with_capacity(1024, 256);
+            region
+                .with_heap_mut(|h| reg.rename_table(h, pid(PARK_OWNER), handle, new))
+                .expect("heap mut")
+                .0
+                .expect("the first queued rename commits")
+        })
+    };
+    thread::sleep(Duration::from_millis(150));
+    let second = {
+        let (atoms, reg) = (Arc::clone(&atoms), Arc::clone(&reg));
+        thread::spawn(move || {
+            let mut vm = TestVm::new_unlocked();
+            vm.atoms = atoms;
+            vm.ets = reg;
+            vm.call(pid(PARK_OWNER), "rename", 2, |_, a| {
+                vec![old_atom, atom(a, "dir_elsewhere")]
+            })
+        })
+    };
+    thread::sleep(Duration::from_millis(150));
+    parked.release.send(()).unwrap();
+    join_within(inserter, "the replacing insert");
+    join_within(renamer, "rename");
+    let res = join_within(second, "the second rename");
+    assert!(
+        matches!(res, Err(BifErr::BadArg)),
+        "ets:rename/2 acted on the table through its retired name: {res:?}"
+    );
+    assert_eq!(parked.table.name_atom(), new, "the table kept its new name");
+
+    // Deleting by the retired name is refused where the directory is mutated.
+    let mut vm = TestVm::new_unlocked();
+    vm.atoms = Arc::clone(&atoms);
+    vm.ets = Arc::clone(&reg);
+    let res = vm.call(pid(PARK_OWNER), "delete", 1, |_, _| vec![old_atom]);
+    assert!(matches!(res, Err(BifErr::BadArg)), "{res:?}");
+    let mut region = RegionOwner::with_capacity(256, 0);
+    let survivor = region
+        .with_heap_mut(|h| reg.resolve_table(h, RawWord::atom(new)).is_some())
+        .unwrap()
+        .0;
+    assert!(
+        survivor,
+        "delete/1 by the retired name left the table alone"
+    );
+}
+
+#[test]
+fn restore_keys_write_concurrency_on_creation_time_privacy() {
+    use dreamvm_ets::WriteConcurrency;
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let owner = pid(61);
+    let create = |region: &mut RegionOwner, name: &str| {
+        region
+            .with_heap_mut(|h| {
+                reg.create_table(
+                    h,
+                    &atoms,
+                    owner,
+                    atoms.intern(name),
+                    dreamvm_ets::CoreEtsCreateOptions {
+                        access: AccessMode::Public,
+                        write_concurrency: WriteConcurrency::ExplicitLocks(200),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap()
+            })
+            .unwrap()
+            .0
+    };
+
+    // A table created public that is private only now keeps its explicit locks.
+    let (late_private, handle) = create(&mut region, "late_private");
+    region
+        .with_heap_mut(|h| {
+            let opt = h.alloc_tuple2(atom(&atoms, "protection"), atom(&atoms, "private"));
+            reg.setopts_in_heap(h, &atoms, owner, handle, opt, None)
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(late_private.access(), AccessMode::Private);
+    assert!(!late_private.is_backend_private());
+    assert_eq!(
+        late_private.write_concurrency(),
+        WriteConcurrency::ExplicitLocks(128)
+    );
+
+    // A table created private never has explicit locks; an image that claims
+    // both is read as the private table it says it is.
+    let (_forged, _) = create(&mut region, "forged_private");
+
+    let (next_id, mut snaps) = reg.export_boot_snapshot();
+    let forged = snaps.last_mut().expect("the forged table's snapshot");
+    assert!(!forged.initial_private);
+    forged.initial_private = true;
+    let restored = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    restored.restore_boot_snapshot(next_id, snaps).unwrap();
+    let tables = restored.tables();
+    let find = |name: &str| {
+        tables
+            .iter()
+            .find(|t| t.name_atom() == atoms.intern(name))
+            .unwrap_or_else(|| panic!("restored table {name}"))
+    };
+
+    let late = find("late_private");
+    assert_eq!(late.access(), AccessMode::Private);
+    assert!(!late.is_backend_private());
+    assert_eq!(
+        late.write_concurrency(),
+        WriteConcurrency::ExplicitLocks(128),
+        "creation-time publicity keeps the explicit locks across a later `private`"
+    );
+    assert_eq!(late.inner().lock_count(), 128);
+
+    let forged = find("forged_private");
+    assert!(forged.is_backend_private());
+    assert_eq!(
+        forged.write_concurrency(),
+        WriteConcurrency::Off,
+        "a creation-time private table reports no explicit locks"
+    );
+    assert_eq!(
+        forged.inner().lock_count(),
+        1,
+        "and allocates only the private backend's lock"
+    );
+}
+
+#[test]
+fn snapshot_keeps_the_deleted_key_anchors_of_a_fixed_hash_traversal() {
+    let mut vm = TestVm::new();
+    let owner = pid(64);
+    for ty in ["set", "bag", "duplicate_bag"] {
+        let tab = vm
+            .call(owner, "new", 2, |h, a| {
+                vec![
+                    atom(a, "fixed_tab"),
+                    list(h, &[atom(a, ty), atom(a, "public"), atom(a, "named_table")]),
+                ]
+            })
+            .unwrap();
+        for k in 1..=12_i64 {
+            vm.call(owner, "insert", 2, |h, _| {
+                vec![tab, h.alloc_tuple2(RawWord::small(k), RawWord::small(k))]
+            })
+            .unwrap();
+        }
+        vm.call(owner, "safe_fixtable", 2, |_, _| {
+            vec![tab, RawWord::atom(ATOM_TRUE)]
+        })
+        .unwrap();
+
+        // A fixed traversal that deletes the key it stands on can still step on.
+        let first = vm.call(owner, "first", 1, |_, _| vec![tab]).unwrap();
+        vm.call(owner, "delete", 2, |_, _| vec![tab, first])
+            .unwrap();
+        vm.call(owner, "next", 2, |_, _| vec![tab, first])
+            .expect("the live table resumes from the deleted key");
+
+        let (next_id, snaps) = vm.ets.export_boot_snapshot();
+        let restored = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&vm.atoms)));
+        restored.restore_boot_snapshot(next_id, snaps).unwrap();
+        let live = std::mem::replace(&mut vm.ets, restored);
+
+        // The restored table rebuilds its slots, so it may order the keys after
+        // the anchor differently; the traversal must still resume from it and
+        // reach the end through live keys only, each once.
+        let end = vm.inspect(|_, a| atom(a, "$end_of_table"));
+        let (mut key, mut seen) = (first, Vec::new());
+        loop {
+            let next = vm
+                .call(owner, "next", 2, |_, _| vec![tab, key])
+                .unwrap_or_else(|e| panic!("{ty}: the restored table lost the anchor: {e:?}"));
+            if next == end {
+                break;
+            }
+            assert!(next != first && !seen.contains(&next), "{ty}: {next:?}");
+            seen.push(next);
+            assert!(seen.len() <= 11, "{ty}: the traversal does not terminate");
+            key = next;
+        }
+        // The anchor is the traversal's, not a row: the table still holds 11.
+        let size = vm
+            .call(owner, "info", 2, |_, a| vec![tab, atom(a, "size")])
+            .unwrap();
+        assert_eq!(size, RawWord::small(11), "{ty}");
+
+        vm.call(owner, "safe_fixtable", 2, |_, _| {
+            vec![tab, RawWord::atom(ATOM_FALSE)]
+        })
+        .unwrap();
+        vm.call(owner, "delete", 1, |_, _| vec![tab]).unwrap();
+        vm.ets = live;
+        vm.call(owner, "delete", 1, |_, _| vec![tab]).unwrap();
+    }
+}
+
+#[test]
+fn ordered_select_with_a_sparse_match_yields_between_rounds() {
+    use dreamvm_core_bif::yielding::{BifColdOutcome, CoreYieldStep, take_pending_cold_outcome};
+    use dreamvm_core_heap::cold_resources::ColdResourceTable;
+
+    let mut vm = TestVm::new();
+    let owner = pid(65);
+    let tab = vm
+        .call(owner, "new", 2, |h, a| {
+            vec![
+                atom(a, "sparse_tab"),
+                list(
+                    h,
+                    &[
+                        atom(a, "ordered_set"),
+                        atom(a, "public"),
+                        atom(a, "named_table"),
+                    ],
+                ),
+            ]
+        })
+        .unwrap();
+    // 2,999 rows that cannot match, then the only one that can.
+    const ROWS: i64 = 3_000;
+    for k in 1..=ROWS {
+        vm.call(owner, "insert", 2, |h, a| {
+            let tag = atom(a, if k == ROWS { "hit" } else { "miss" });
+            vec![tab, h.alloc_tuple2(RawWord::small(k), tag)]
+        })
+        .unwrap();
+    }
+
+    let atoms = Arc::clone(&vm.atoms);
+    let ets = Arc::clone(&vm.ets);
+    let (outcome, overflow) = vm
+        .region
+        .with_bif_ctx(|ctx: &mut BifCtx<'_>| {
+            let head = ctx
+                .heap
+                .alloc_tuple2(atom(&atoms, "_"), atom(&atoms, "hit"));
+            let body = list(&mut ctx.heap, &[atom(&atoms, "$_")]);
+            let clause = ctx.heap.alloc_tuple(&[head, RawWord::nil(), body]);
+            let spec = list(&mut ctx.heap, &[clause]);
+            let args = [tab, spec, RawWord::small(1)].map(BifVal::from_raw_unchecked_call);
+            let mut env = CoreEtsBifEnv {
+                ctx,
+                self_pid: owner,
+                atoms: &atoms,
+                ets: &ets,
+                cold: dreamvm_core_bif::registry::fallback_resource_table(),
+                is_process_alive: None,
+                on_transfer: None,
+                on_self_message: None,
+                scheduler_count: 1,
+            };
+            let ret = lookup_direct_bif("select", 3)(&mut env, &args);
+            assert!(
+                ret.is_cold_outcome(),
+                "a limit of 1 does not bound the scan: the first 1,000 rows have no match, \
+                 so the call gives the scheduler back instead of walking the table"
+            );
+            let Some(pending) = take_pending_cold_outcome() else {
+                panic!("a stashed yield");
+            };
+            let BifColdOutcome::Yield {
+                mut work,
+                mut roots,
+            } = *pending
+            else {
+                panic!("the ordered page yields as a cooperative BIF");
+            };
+
+            // A runnable peer gets the processor after the first round and after
+            // every slice that follows it: no slice walks more than one round.
+            let mut resources = ColdResourceTable::new();
+            let mut slices = 0;
+            let result = loop {
+                slices += 1;
+                assert!(slices <= 4, "the scan ends within its three rounds");
+                match work.step(env.ctx, &atoms, &mut resources, &mut roots, 4_000) {
+                    CoreYieldStep::BudgetExhausted { reductions }
+                    | CoreYieldStep::Yielded { reductions } => {
+                        assert!(
+                            (1..=1_000).contains(&reductions),
+                            "a slice is billed by the objects it evaluated: {reductions}"
+                        );
+                    }
+                    CoreYieldStep::Complete { result, reductions } => {
+                        assert!((1..=1_000).contains(&reductions));
+                        break result;
+                    }
+                    _ => panic!("the scan neither failed nor declined"),
+                }
+            };
+            assert_eq!(
+                slices, 2,
+                "rows 1,001..2,000 yield; rows 2,001..3,000 finish"
+            );
+            decode_term(&env.ctx.heap, &atoms, result)
+        })
+        .expect("bif ctx");
+    assert!(overflow.is_none());
+    assert!(
+        outcome.starts_with("{[{3000,hit}],{"),
+        "the page holds the one match and a continuation: {outcome}"
+    );
 }

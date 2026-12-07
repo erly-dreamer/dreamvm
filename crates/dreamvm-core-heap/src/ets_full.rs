@@ -4890,6 +4890,7 @@ impl CatreeTopology {
         OrderedWalk {
             last: last_key_in_heap,
             exhausted,
+            visited: visits,
         }
     }
 }
@@ -5347,6 +5348,60 @@ impl EtsTable {
     /// layout independently of this value.
     pub const fn lock_count(&self) -> usize {
         self.lock_count
+    }
+
+    /// Bytes the table's own structures hold under `OriginAlloc<Ets>`, read from
+    /// the buffers its storage owns: the lock-shard or topology-stripe array,
+    /// the shards' initial slot arrays, the counter stripes, and an adaptive
+    /// tree's first node chunk. Rows are not included (see [`Self::word_count`]).
+    ///
+    /// The result tracks the table's current allocations, so a caller wanting
+    /// the structural base reads it before the first insert.
+    pub fn base_bytes(&self) -> usize {
+        fn slots_bytes<T>(slots: &[T], overflow: &Vec<T, OriginAlloc<Ets>>) -> usize {
+            core::mem::size_of_val(slots) + overflow.capacity() * core::mem::size_of::<T>()
+        }
+        let counters = self
+            .counter_stripes
+            .as_deref()
+            .map_or(0, core::mem::size_of_val);
+        let storage = match &self.storage {
+            EtsStorage::Set(shards) => {
+                core::mem::size_of_val(&**shards)
+                    + shards
+                        .iter()
+                        .map(|s| {
+                            let shard = s.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            slots_bytes(&shard.slots, &shard.fixed_overflow)
+                        })
+                        .sum::<usize>()
+            }
+            EtsStorage::Bag { shards, .. } => {
+                core::mem::size_of_val(&**shards)
+                    + shards
+                        .iter()
+                        .map(|s| {
+                            let shard = s.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            slots_bytes(&shard.slots, &shard.fixed_overflow)
+                        })
+                        .sum::<usize>()
+            }
+            // The non-adaptive tree is embedded in the table and empty trees
+            // allocate nothing.
+            EtsStorage::OrderedSet(_) => 0,
+            EtsStorage::OrderedCatree(tree) => {
+                core::mem::size_of::<DbTableCATree>()
+                    + core::mem::size_of_val(&*tree.topology_stripes)
+                    + tree
+                        .read_topo()
+                        .chunks
+                        .iter()
+                        .filter_map(OnceLock::get)
+                        .map(|chunk| core::mem::size_of_val(&**chunk))
+                        .sum::<usize>()
+            }
+        };
+        counters + storage
     }
 
     /// Live row words. Concurrent mutations can be observed at different
@@ -7313,6 +7368,154 @@ impl EtsTable {
         rows
     }
 
+    /// The keys a fixed hash table keeps after `delete` so `ets:next/2` and
+    /// `ets:prev/2` can continue from them, one `[Key]` row per key.
+    ///
+    /// A one-element list is never a live row (rows are tuples), so an image can
+    /// carry these beside [`Self::export_rows`] and tell them apart. Ordered
+    /// tables keep no such keys: they continue from any key by order.
+    #[must_use]
+    pub fn export_fixed_anchors(&self) -> Vec<DetachedRow> {
+        fn anchor_row(ft: &FixedTombstoneKey) -> DetachedRow {
+            let mut words: EtsWordVec = Vec::new_in(OriginAlloc::new());
+            let base = match &ft.boxed_row {
+                Some(key_row) => {
+                    words.extend_from_slice(&key_row.words);
+                    key_row.words.len()
+                }
+                None => 0,
+            };
+            words.push(ft.key_word);
+            words.push(RawWord::nil());
+            DetachedRow::from_parts(
+                words,
+                Vec::new_in(OriginAlloc::new()),
+                Vec::new_in(OriginAlloc::new()),
+                RawWord::direct(TAG_CONS, SPACE_DETACHED, base),
+            )
+        }
+        let mut anchors = Vec::new();
+        if !self.is_fixed() {
+            return anchors;
+        }
+        match &self.storage {
+            EtsStorage::Set(shards) => {
+                for s in shards.iter() {
+                    let guard = s.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for slot in guard.iter_slots() {
+                        if let SetSlot::FixedTombstone(ft) = slot {
+                            anchors.push(anchor_row(ft));
+                        }
+                    }
+                }
+            }
+            EtsStorage::Bag { shards, .. } => {
+                for s in shards.iter() {
+                    let guard = s.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for slot in guard.iter_slots() {
+                        if let BagSlot::FixedTombstone(ft) = slot {
+                            anchors.push(anchor_row(ft));
+                        }
+                    }
+                }
+            }
+            EtsStorage::OrderedSet(_) | EtsStorage::OrderedCatree(_) => {}
+        }
+        anchors
+    }
+
+    /// Whether `row` is a `[Key]` anchor from [`Self::export_fixed_anchors`]
+    /// rather than a live tuple row.
+    #[must_use]
+    pub fn is_fixed_anchor_row(row: &DetachedRow) -> bool {
+        (row.root.0 & TAG_MASK) == TAG_CONS
+    }
+
+    /// Re-creates the deleted-key marker a [`Self::export_fixed_anchors`] row
+    /// describes: the key is stored and deleted again as a fixed table does.
+    ///
+    /// Call before the table's fixation is re-applied, and only for a hash table.
+    ///
+    /// # Errors
+    /// `HeapErr::BadArg` for a row that is not a well-formed `[Key]` anchor, or
+    /// for a table that keeps no such markers.
+    pub fn restore_fixed_anchor(&self, anchor: DetachedRow) -> Result<(), HeapErr> {
+        if !matches!(self.storage, EtsStorage::Set(_) | EtsStorage::Bag { .. })
+            || !Self::is_fixed_anchor_row(&anchor)
+        {
+            return Err(HeapErr::BadArg);
+        }
+        // The cons cell is the last object and holds the key and `[]`; the key
+        // row's words precede it, so a boxed key's pointers stay valid.
+        let cell = anchor.root.ptr_index();
+        let (key, tail) = match anchor.words.get(cell..) {
+            Some([key, tail]) => (*key, *tail),
+            _ => return Err(HeapErr::BadArg),
+        };
+        if !tail.is_nil()
+            || (key.is_direct_ptr()
+                && (key.ptr_space() != SPACE_DETACHED || key.ptr_index() >= cell))
+            || key.is_non_value()
+        {
+            return Err(HeapErr::BadArg);
+        }
+        // Wrap the key in a tuple with it at `keypos`, so the ordinary insert
+        // and delete paths place the marker.
+        let mut words = anchor.words;
+        words.truncate(cell);
+        words.push(RawWord::tuple_header(self.keypos_1based));
+        for pos in 1..=self.keypos_1based {
+            words.push(if pos == self.keypos_1based {
+                key
+            } else {
+                RawWord::nil()
+            });
+        }
+        let row = DetachedRow::from_parts(
+            words,
+            Vec::new_in(OriginAlloc::new()),
+            Vec::new_in(OriginAlloc::new()),
+            RawWord::direct(TAG_TUPLE, SPACE_DETACHED, cell),
+        );
+        let key = row
+            .root_tuple_element_1based(self.keypos_1based)
+            .ok_or(HeapErr::BadArg)?;
+        self.insert_detached_row(row.clone())?;
+        let atoms = self.atoms.as_deref();
+        let funs = atoms.and_then(AtomTable::fun_table);
+        let hash = hash_term_exact(&row, key, funs);
+        let removed = match &self.storage {
+            EtsStorage::Set(shards) => {
+                let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
+                let idx = guard
+                    .find_slot_index(&row, key, hash, atoms)
+                    .ok_or(HeapErr::BadArg)?;
+                let removed = guard.remove_at(idx, true).ok_or(HeapErr::BadArg)?;
+                self.record_deltas(-1, -(removed.words.len() as i64));
+                drop(guard);
+                drop(removed);
+                1
+            }
+            EtsStorage::Bag { shards, .. } => {
+                let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
+                let idx = guard
+                    .find_slot_index(&row, key, hash, atoms)
+                    .ok_or(HeapErr::BadArg)?;
+                let (rows, words) = guard.remove_bucket_at(idx, true).ok_or(HeapErr::BadArg)?;
+                let n = rows.len();
+                self.record_deltas(-(n as i64), -(words as i64));
+                drop(guard);
+                drop(rows);
+                n
+            }
+            EtsStorage::OrderedSet(_) | EtsStorage::OrderedCatree(_) => {
+                return Err(HeapErr::BadArg);
+            }
+        };
+        self.note_kept(removed);
+        Ok(())
+    }
+
     /// Inserts a pre-built [`DetachedRow`] directly into `self` without touching a `HeapMut`.
     pub fn insert_detached_row(&self, row: DetachedRow) -> Result<(), HeapErr> {
         let key_word = row
@@ -7584,7 +7787,11 @@ impl EtsTable {
                     }
                 }
                 let last = last.map(|entry| entry.row.copy_to_heap(heap, entry.key_word));
-                Ok(OrderedWalk { last, exhausted })
+                Ok(OrderedWalk {
+                    last,
+                    exhausted,
+                    visited: visits,
+                })
             }
             _ => Err(HeapErr::BadArg),
         }
@@ -8293,6 +8500,8 @@ pub struct OrderedWalk {
     pub last: Option<RawWord>,
     /// Whether the pass stopped on its visit budget.
     pub exhausted: bool,
+    /// How many objects the pass evaluated, which is what it costs.
+    pub visited: usize,
 }
 
 // ============================================================================
