@@ -16273,8 +16273,13 @@ impl PoolWorkerSpawner {
                         dir_c.statistics.msacc_enabled(),
                     );
                 }
+                let shutdown_det =
+                    DetachedTerm::immediate(RawWord::atom(atoms_c.intern("shutdown")));
                 for idx in 0..shard.slots.len() {
                     if let Some(actor) = shard.slots.get_mut(idx).and_then(Option::take) {
+                        if let Some(subs) = dir_c.subsystems() {
+                            subs.on_exit_owner_resources(actor.hot.pid, &shutdown_det);
+                        }
                         let origin_slot = dir_c
                             .slot_for_pid(actor.hot.pid)
                             .map_or(0, |s| s.native_origin_slot());
@@ -17093,14 +17098,14 @@ impl MultiSchedulerPool {
 
     /// Waits until `live_actors == 0` and all scheduler `spawn_inbox` queues have drained.
     pub fn wait_until_idle(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             let live = self.dir.live_actors.load(Ordering::Acquire);
             let any_spawns = self.dir.shards.iter().any(|s| s.has_pending_spawns());
             if live == 0 && !any_spawns {
                 return true;
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return false;
             }
             thread::sleep(Duration::from_micros(250));

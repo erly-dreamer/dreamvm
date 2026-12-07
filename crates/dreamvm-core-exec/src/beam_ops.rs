@@ -5981,7 +5981,63 @@ pub(crate) fn apply_native_outcome_to_beam(
     match outcome {
         dreamvm_core_actor::AsyncFunOutcome::Returned(val) => {
             env.reserve_x_regs(1);
+            let need_words = val.heap_words();
+            let free_words = env.heap.young.len().saturating_sub(env.heap.young_top);
+            let quota_res = if need_words > free_words
+                && dreamvm_core_heap::quota::has_active_isolate_quota()
+            {
+                let need_bytes = need_words.saturating_mul(core::mem::size_of::<RawWord>());
+                let reserved = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.try_reserve_total_bytes(need_bytes)
+                });
+                if matches!(reserved, Some(None)) {
+                    drop(val);
+                    let _ = crate::interp::take_isolate_quota_refusal(env);
+                    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                        *env.pc = call_site.call_pc;
+                        *env.reductions_left = 0;
+                        return Err(TurnOutcome::YIELD);
+                    }
+                    let reason = RawWord::atom(system_limit_atom(env));
+                    return match raise_reentrant_site_error(
+                        env,
+                        kctx,
+                        call_pc,
+                        reds,
+                        call_site.callee_mfa,
+                        is_tail,
+                        call_site.site_kind,
+                        reason,
+                        call_site.orig_args.as_slice(),
+                        None,
+                        None,
+                    ) {
+                        Ok(Some(next_pc)) => {
+                            *env.pc = next_pc as u32;
+                            *env.reductions_left = reds;
+                            Ok(next_pc)
+                        }
+                        Ok(None) => {
+                            let next_pc = call_pc + 1;
+                            *env.pc = next_pc as u32;
+                            *env.reductions_left = reds;
+                            Ok(next_pc)
+                        }
+                        Err(out) => Err(out),
+                    };
+                }
+                reserved.flatten()
+            } else {
+                None
+            };
             let val_w = val.materialize_into(env.heap);
+            drop(quota_res);
+            let _ = crate::interp::take_isolate_quota_refusal(env);
+            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                *env.pc = call_site.call_pc;
+                *env.reductions_left = 0;
+                return Err(TurnOutcome::YIELD);
+            }
             if exceeds_max_heap_kill(env) {
                 *env.pc = call_site.call_pc;
                 return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
@@ -6002,20 +6058,65 @@ pub(crate) fn apply_native_outcome_to_beam(
             }
         }
         dreamvm_core_actor::AsyncFunOutcome::Raised {
-            class_atom,
-            reason,
-            stacktrace,
-            error_info_module,
+            mut class_atom,
+            mut reason,
+            mut stacktrace,
+            mut error_info_module,
         } => {
             env.reserve_x_regs(4);
+            let need_words = reason.heap_words().saturating_add(
+                stacktrace
+                    .as_ref()
+                    .map_or(0, dreamvm_core_actor::DetachedTerm::heap_words),
+            );
+            let free_words = env.heap.young.len().saturating_sub(env.heap.young_top);
+            let quota_res = if need_words > free_words
+                && dreamvm_core_heap::quota::has_active_isolate_quota()
+            {
+                let need_bytes = need_words.saturating_mul(core::mem::size_of::<RawWord>());
+                let reserved = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.try_reserve_total_bytes(need_bytes)
+                });
+                if matches!(reserved, Some(None)) {
+                    let _ = crate::interp::take_isolate_quota_refusal(env);
+                    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                        *env.pc = call_site.call_pc;
+                        *env.reductions_left = 0;
+                        return Err(TurnOutcome::YIELD);
+                    }
+                    class_atom = ATOM_ERROR;
+                    reason = dreamvm_core_actor::DetachedTerm::immediate(RawWord::atom(
+                        system_limit_atom(env),
+                    ));
+                    stacktrace = None;
+                    error_info_module = None;
+                    None
+                } else {
+                    reserved.flatten()
+                }
+            } else {
+                None
+            };
             let reason_w = reason.materialize_into(env.heap);
-            let res = if let Some(st_det) = stacktrace {
-                // Path 2: Internal `BeamRaised` rethrow — preserve symbolic `X2` trace verbatim!
+            let st_w_opt = if let Some(st_det) = stacktrace {
                 let base = env.saved_words.len();
                 env.saved_words.push(reason_w);
                 let st_w = st_det.materialize_into(env.heap);
                 let r_reloc = env.saved_words.pop().unwrap_or(reason_w);
                 debug_assert_eq!(env.saved_words.len(), base);
+                Some((r_reloc, st_w))
+            } else {
+                None
+            };
+            drop(quota_res);
+            let _ = crate::interp::take_isolate_quota_refusal(env);
+            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                *env.pc = call_site.call_pc;
+                *env.reductions_left = 0;
+                return Err(TurnOutcome::YIELD);
+            }
+            let res = if let Some((r_reloc, st_w)) = st_w_opt {
+                // Path 2: Internal `BeamRaised` rethrow — preserve symbolic `X2` trace verbatim!
                 raise_or_unwind_with_kctx(env, kctx, call_pc, reds, class_atom, r_reloc, Some(st_w))
             } else {
                 // Native-origin exception (`BifErr`, `Codec`, or `{rust_panic, MsgBin}`):

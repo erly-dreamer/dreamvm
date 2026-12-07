@@ -60,6 +60,24 @@ pub enum FiberDesire {
         /// Monotonic deadline covering encoding, resolution, send, and reply wait (`None` = infinity).
         deadline: Option<Instant>,
     },
+    /// Synchronous-style cooperative OTP `$gen_call` request with a relative timer-wheel timeout
+    /// (`None` = infinity), compatible with virtual-clock sandboxes.
+    CallRelative {
+        /// Target server process or local registered name.
+        dest: FiberDest,
+        /// Detached encoded request payload.
+        req: Box<DetachedTermSlab>,
+        /// Relative timeout in milliseconds on the shard's timer wheel (`None` = infinity).
+        timeout_ms: Option<u64>,
+    },
+    /// Reads, or with `value` replaces, any compound key in this fiber's process dictionary
+    /// using BEAM exact equality (`=:=`).
+    PdictExact {
+        /// Detached encoded key term.
+        key: Box<DetachedTermSlab>,
+        /// Optional replacement value (`None` performs `get/1`; `Some` performs `put/2`).
+        value: Option<Box<DetachedTermSlab>>,
+    },
     /// Bidirectional process link.
     Link {
         /// The process to link.
@@ -142,6 +160,17 @@ impl std::fmt::Debug for FiberDesire {
                 .field("dest", dest)
                 .field("deadline", deadline)
                 .finish(),
+            Self::CallRelative {
+                dest, timeout_ms, ..
+            } => f
+                .debug_struct("CallRelative")
+                .field("dest", dest)
+                .field("timeout_ms", timeout_ms)
+                .finish(),
+            Self::PdictExact { value, .. } => f
+                .debug_struct("PdictExact")
+                .field("is_put", &value.is_some())
+                .finish(),
             Self::Link { target } => f.debug_struct("Link").field("target", target).finish(),
             Self::Unlink { target } => f.debug_struct("Unlink").field("target", target).finish(),
             Self::Monitor { target } => f.debug_struct("Monitor").field("target", target).finish(),
@@ -213,6 +242,8 @@ pub enum FiberResume {
     Registered(Result<(), String>),
     /// Completion of `ApplyBeam` or `EvalIsolated`.
     ApplyResult(Result<Box<DetachedTermSlab>, FiberApplyError>),
+    /// Previous value returned by `PdictExact` (`None` when the key was absent).
+    PdictValue(Option<Box<DetachedTermSlab>>),
 }
 
 impl std::fmt::Debug for FiberResume {
@@ -238,6 +269,8 @@ impl std::fmt::Debug for FiberResume {
                 .debug_tuple("ApplyResult")
                 .field(&Err::<(), _>(e))
                 .finish(),
+            Self::PdictValue(Some(_)) => f.write_str("PdictValue(Some(..))"),
+            Self::PdictValue(None) => f.write_str("PdictValue(None)"),
         }
     }
 }

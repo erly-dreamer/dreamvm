@@ -1167,6 +1167,15 @@ impl<'y> Fiber<'y> {
         resume
     }
 
+    /// Low-level cooperative park helper for host-runtime reentrant fiber contexts.
+    ///
+    /// Returns `None` if this fiber is already in teardown cancellation without an
+    /// active channel; resumes triggered during teardown still unwind cleanly.
+    #[doc(hidden)]
+    pub fn park_reentrant(&mut self, desire: FiberDesire) -> Option<FiberResume> {
+        self.park(desire).ok()
+    }
+
     /// Returns this fiber's immediate `RawWord` PID.
     #[inline(always)]
     #[must_use]

@@ -348,14 +348,18 @@ impl VmIsolate {
         inner.capture_snapshot_before_listen()
     }
 
-    /// Stops this isolate, closing resources and running pending resource finalizers.
+    /// Stops this isolate under a single monotonic `timeout`, draining active schedulers,
+    /// closing resources, joining spawned worker threads, and running pending resource finalizers.
+    ///
+    /// Returns [`VmIsolateShutdownOutcome::TimedOut`] if the drain or worker joins exceed
+    /// `timeout`, detaching any still-running worker threads cleanly until physical exit.
     #[must_use]
-    pub fn shutdown(self, _timeout: Duration) -> VmIsolateShutdownOutcome {
+    pub fn shutdown(self, timeout: Duration) -> VmIsolateShutdownOutcome {
         let inner = self
             .inner
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        inner.stop()
+        inner.stop_with_timeout(timeout)
     }
 }
 

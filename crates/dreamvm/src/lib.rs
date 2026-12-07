@@ -188,6 +188,37 @@ pub mod __private {
     pub use dreamvm_resources as resources;
     pub use erly_symbols as symbols;
     pub use inventory;
+    /// Runtime entry helpers for same-pid reentrant `#[bif(typed)]` expansions.
+    #[cfg(feature = "beam-core")]
+    #[doc(hidden)]
+    pub mod reentrant {
+        pub use dreamvm_core_bif::dev_abi::{
+            self, DEV_ABI_CONSTANTS_WORD_COUNT, DEV_ABI_LAYOUT_WORD_COUNT, DEV_ABI_SCHEMA_VERSION,
+            DevBinView, DevColdEntry, DevDropFn, DevHostOps, DevOwnedSlab, DevReentrantBifFactory,
+            DevReentrantBifRegistration, DevResumeFn, DevResumeIn, DevResumeKind, DevSlabView,
+            DevStartEnv, DevStartFn, DevStartOut, DevStaticStr, DevStatus, DevStepKind, DevStepOut,
+            DevWaker, dev_abi_constants_words, dev_abi_layout_words,
+        };
+        pub use dreamvm_core_bif::{
+            BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration, PreparedReentrantBox,
+            ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr, ReentrantStartFn,
+        };
+        pub use dreamvm_host_runtime::reentrant_bif::{
+            AsyncBifStartArgs, BeamRaised, BifAsyncCtx, BifCallError, BifThreadCtx,
+            PreparedReentrantTask, ReentrantLowerCallError, ReentrantLowerEncode,
+            ReentrantLowerRaiseError, ThreadBifStartArgs, box_async_task, box_thread_task,
+            decode_reentrant_arg_caught, drop_reentrant_arg_caught, panic_payload_to_outcome,
+            unreachable_reentrant_bif_stub,
+        };
+        #[cfg(feature = "fiber")]
+        pub use dreamvm_host_runtime::reentrant_bif::{
+            BifFiberCtx, FiberBifStartArgs, box_fiber_task,
+        };
+        pub use dreamvm_nif::core_codec::{BeamDecode, BeamEncode};
+        pub use dreamvm_nif::typed_bif::{
+            TypedBifNodeCtx, TypedBifOut, TypedBifRaiseError, make_typed_bif_decoder,
+        };
+    }
     #[cfg(feature = "tokio")]
     pub use tokio;
 }
@@ -437,6 +468,11 @@ pub mod bif {
     pub use dreamvm_bif_macro::{bif, bif_module};
     pub use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
     pub use dreamvm_core_code::register_nif_interception;
+    #[cfg(feature = "fiber")]
+    pub use dreamvm_host_runtime::reentrant_bif::BifFiberCtx;
+    pub use dreamvm_host_runtime::reentrant_bif::{
+        BeamRaised, BifAsyncCtx, BifCallError, BifThreadCtx,
+    };
     pub use dreamvm_nif::core_codec::{BifEnv, BifEnvDecode};
     pub use dreamvm_nif::typed_bif::TypedBifRaiseError;
 }

@@ -993,6 +993,13 @@ pub enum AsyncDriverCommand {
         value: Option<DetachedTerm>,
         seq: u64,
     },
+    /// Reads, or with a value replaces, any compound [`DetachedTerm`] `key` in
+    /// the process dictionary using BEAM exact equality (`=:=`).
+    PdictExact {
+        key: DetachedTerm,
+        value: Option<DetachedTerm>,
+        seq: u64,
+    },
 }
 
 /// Turn-scoped actor mailbox + heap lent into `AsyncSharedMailbox` ONLY while
@@ -1031,9 +1038,11 @@ struct AsyncSharedMailbox {
     /// The sequence of the next [`AsyncHandle::pdict`], which pairs its result
     /// with its command.
     pdict_next: u64,
-    /// Completed [`AsyncHandle::pdict`] results by sequence; an abandoned
-    /// future's entry stays until the actor ends.
+    /// Completed [`AsyncHandle::pdict`] / [`AsyncHandle::pdict_exact`] results by
+    /// sequence; entries for dropped futures are removed or ignored on delivery.
     pdict_results: Vec<(u64, Option<DetachedTerm>)>,
+    /// Sequences of in-flight pdict futures dropped before their reply arrived.
+    pdict_cancelled: Vec<u64>,
     /// Tracks an unsatisfied `AsyncRecv::poll` from the current turn even if a
     /// `poll_fn` wrapper dropped the temporary `AsyncRecv` before returning `Pending`.
     turn_unsatisfied_recv: Option<RecvFilter>,
@@ -1323,38 +1332,28 @@ impl AsyncHandle {
         key: RawWord,
         value: Option<DetachedTerm>,
     ) -> impl Future<Output = Option<DetachedTerm>> + '_ {
-        let mut command = Some(value);
-        let mut seq = None;
-        core::future::poll_fn(move |_cx| {
-            let Some(seq) = seq else {
-                // The sequence rides the command, so overlapping futures keep
-                // their own pairing.
-                self.update_and_poke(|g| {
-                    if g.recv_demands.is_empty() {
-                        g.turn_unsatisfied_recv = None;
-                        g.turn_waker_count_at_recv_drop = None;
-                    }
-                    let taken = g.pdict_next;
-                    g.pdict_next += 1;
-                    g.commands.push_back(AsyncDriverCommand::Pdict {
-                        key,
-                        value: command.take().expect("queued on the first poll only"),
-                        seq: taken,
-                    });
-                    seq = Some(taken);
-                });
-                return Poll::Pending;
-            };
-            let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let at = g.pdict_results.iter().position(|(s, _)| *s == seq);
-            match at {
-                Some(at) => {
-                    let (_, previous) = g.pdict_results.swap_remove(at);
-                    Poll::Ready(previous)
-                }
-                None => Poll::Pending,
-            }
-        })
+        AsyncPdictFuture {
+            handle: self,
+            command: Some(AsyncPdictOp::Atom { key, value }),
+            seq: None,
+            completed: false,
+        }
+    }
+
+    /// Reads `key` in this process's dictionary using BEAM exact equality (`=:=`),
+    /// first replacing its value when `value` is given, and resolves to the previous
+    /// value (`None` when absent vs `Some(undefined)` when explicitly stored).
+    pub fn pdict_exact(
+        &self,
+        key: DetachedTerm,
+        value: Option<DetachedTerm>,
+    ) -> impl Future<Output = Option<DetachedTerm>> + Send + '_ {
+        AsyncPdictFuture {
+            handle: self,
+            command: Some(AsyncPdictOp::Exact { key, value }),
+            seq: None,
+            completed: false,
+        }
     }
 
     /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`** via
@@ -1607,6 +1606,94 @@ impl Drop for Sleep<'_> {
     }
 }
 
+enum AsyncPdictOp {
+    Atom {
+        key: RawWord,
+        value: Option<DetachedTerm>,
+    },
+    Exact {
+        key: DetachedTerm,
+        value: Option<DetachedTerm>,
+    },
+}
+
+struct AsyncPdictFuture<'a> {
+    handle: &'a AsyncHandle,
+    command: Option<AsyncPdictOp>,
+    seq: Option<u64>,
+    completed: bool,
+}
+
+impl Future for AsyncPdictFuture<'_> {
+    type Output = Option<DetachedTerm>;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(seq) = this.seq else {
+            // The sequence rides the command, so overlapping futures keep
+            // their own pairing.
+            this.handle.update_and_poke(|g| {
+                if g.recv_demands.is_empty() {
+                    g.turn_unsatisfied_recv = None;
+                    g.turn_waker_count_at_recv_drop = None;
+                }
+                let taken = g.pdict_next;
+                g.pdict_next += 1;
+                let cmd = match this.command.take().expect("queued on the first poll only") {
+                    AsyncPdictOp::Atom { key, value } => AsyncDriverCommand::Pdict {
+                        key,
+                        value,
+                        seq: taken,
+                    },
+                    AsyncPdictOp::Exact { key, value } => AsyncDriverCommand::PdictExact {
+                        key,
+                        value,
+                        seq: taken,
+                    },
+                };
+                g.commands.push_back(cmd);
+                this.seq = Some(taken);
+            });
+            return Poll::Pending;
+        };
+        let mut g = this
+            .handle
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let at = g.pdict_results.iter().position(|(s, _)| *s == seq);
+        match at {
+            Some(at) => {
+                let (_, previous) = g.pdict_results.swap_remove(at);
+                this.completed = true;
+                Poll::Ready(previous)
+            }
+            None => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for AsyncPdictFuture<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let Some(seq) = self.seq else {
+            return;
+        };
+        let mut g = self
+            .handle
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = g.pdict_results.iter().position(|(s, _)| *s == seq) {
+            let _ = g.pdict_results.swap_remove(at);
+        } else {
+            g.pdict_cancelled.push(seq);
+        }
+    }
+}
+
 /// A same-pid apply the body awaits.
 ///
 /// Dropped before the driver takes it, the apply never starts. Once its BEAM
@@ -1712,7 +1799,7 @@ impl AsyncFutureHome {
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
     {
-        Self::build(pid, dir, false, None, factory)
+        Self::build(None, pid, dir, false, None, factory)
     }
 
     pub fn new_with_outcome<F, Fut>(
@@ -1725,7 +1812,30 @@ impl AsyncFutureHome {
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
     {
-        Self::build(pid, dir, false, Some(outcome_slot), factory)
+        Self::build(None, pid, dir, false, Some(outcome_slot), factory)
+    }
+
+    /// Constructs an [`AsyncFutureHome`] bound to a pre-allocated `activation_id`
+    /// and completion `outcome_slot` (used by same-pid reentrant BIFs).
+    pub fn new_with_id_and_outcome<F, Fut>(
+        activation_id: u64,
+        pid: RawWord,
+        dir: Arc<crate::kernel::PidSlotDirectory>,
+        outcome_slot: Arc<Mutex<Option<AsyncFunOutcome>>>,
+        factory: F,
+    ) -> Self
+    where
+        F: FnOnce(AsyncHandle) -> Fut,
+        Fut: Future<Output = RawWord> + Send + 'static,
+    {
+        Self::build(
+            Some(activation_id),
+            pid,
+            dir,
+            false,
+            Some(outcome_slot),
+            factory,
+        )
     }
 
     /// A home whose body is polled by a caller's executor through the returned
@@ -1737,7 +1847,7 @@ impl AsyncFutureHome {
         dir: Arc<crate::kernel::PidSlotDirectory>,
     ) -> (Self, AsyncHandle) {
         let mut caller_handle = None;
-        let home = Self::build(pid, dir, true, None, |handle| {
+        let home = Self::build(None, pid, dir, true, None, |handle| {
             let shared = Arc::clone(&handle.inner);
             caller_handle = Some(handle);
             core::future::poll_fn(move |_cx| {
@@ -1761,6 +1871,7 @@ impl AsyncFutureHome {
     }
 
     fn build<F, Fut>(
+        explicit_activation_id: Option<u64>,
         pid: RawWord,
         dir: Arc<crate::kernel::PidSlotDirectory>,
         external: bool,
@@ -1771,7 +1882,7 @@ impl AsyncFutureHome {
         F: FnOnce(AsyncHandle) -> Fut,
         Fut: Future<Output = RawWord> + Send + 'static,
     {
-        let activation_id = alloc_activation_id();
+        let activation_id = explicit_activation_id.unwrap_or_else(alloc_activation_id);
         let waker_state = Arc::new(AsyncTaskWaker {
             dir,
             pid: AtomicU64::new(pid.0),
@@ -1795,6 +1906,7 @@ impl AsyncFutureHome {
             apply_results: Vec::new(),
             pdict_next: 0,
             pdict_results: Vec::new(),
+            pdict_cancelled: Vec::new(),
             turn_unsatisfied_recv: None,
             turn_waker_count_at_recv_drop: None,
             external: external.then(|| ExternalSide {
@@ -1872,14 +1984,16 @@ impl AsyncFutureHome {
         g.apply_running.is_none() && !g.apply_queue.is_empty()
     }
 
-    /// Completes the [`AsyncHandle::pdict`] with sequence `seq` with the
-    /// previous value.
+    /// Completes the [`AsyncHandle::pdict`] / [`AsyncHandle::pdict_exact`] with
+    /// sequence `seq` with the previous value, dropping it immediately if the
+    /// awaiting future was already dropped.
     pub fn deliver_pdict_value(&mut self, seq: u64, previous: Option<DetachedTerm>) {
-        self.shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pdict_results
-            .push((seq, previous));
+        let mut g = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = g.pdict_cancelled.iter().position(|&s| s == seq) {
+            g.pdict_cancelled.swap_remove(pos);
+            return;
+        }
+        g.pdict_results.push((seq, previous));
     }
 
     /// The activation's dedicated sleep wheel timer fired; the next turn fires due sleeps.
@@ -2983,6 +3097,12 @@ pub enum ThreadOutboundEffect {
         key: RawWord,
         value: Option<DetachedTerm>,
     },
+    /// Reads, or with `value` replaces, any compound [`DetachedTerm`] `key` in the
+    /// actor's process dictionary using BEAM exact equality (`=:=`).
+    PdictExact {
+        key: DetachedTerm,
+        value: Option<DetachedTerm>,
+    },
     /// Run `M:F(Args)` as this process; the thread waits for the outcome.
     ApplyBeam {
         mod_name: String,
@@ -3518,6 +3638,97 @@ impl ThreadCtx {
         }
     }
 
+    /// Reads, or with `value` replaces, any compound [`DetachedTerm`] `key` in the
+    /// actor's process dictionary using BEAM exact equality (`=:=`). Returns `None`
+    /// when the bridge is closed or unattached.
+    pub fn pdict_exact(
+        &self,
+        key: DetachedTerm,
+        value: Option<DetachedTerm>,
+    ) -> Option<Option<DetachedTerm>> {
+        {
+            let mut g = self
+                .bridge
+                .to_thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.bridge.actor_killed.load(Ordering::Acquire)
+                || !self.bridge.scheduler_attached.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            g.pdict_done = false;
+            g.pdict_reply = None;
+        }
+        if !self
+            .bridge
+            .try_push_from_thread(ThreadOutboundEffect::PdictExact { key, value })
+        {
+            return None;
+        }
+        (self.wake_sched)();
+        let mut g = self
+            .bridge
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if g.pdict_done {
+                g.pdict_done = false;
+                return Some(g.pdict_reply.take());
+            }
+            if self.bridge.actor_killed.load(Ordering::Acquire) {
+                return None;
+            }
+            g = self
+                .bridge
+                .to_thread_cvar
+                .wait(g)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Waits up to `duration` on this thread bridge, waking immediately and returning
+    /// `false` if the owning actor terminates or the bridge closes.
+    #[must_use]
+    pub fn sleep_with_cancel(&self, duration: Duration) -> bool {
+        if duration.is_zero() {
+            return !self.bridge.actor_killed.load(Ordering::Acquire);
+        }
+        let deadline = Instant::now().checked_add(duration);
+        let mut g = self
+            .bridge
+            .to_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if self.bridge.actor_killed.load(Ordering::Acquire) {
+                return false;
+            }
+            match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return true;
+                    }
+                    g = self
+                        .bridge
+                        .to_thread_cvar
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                None => {
+                    g = self
+                        .bridge
+                        .to_thread_cvar
+                        .wait(g)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
     /// Performs a shard-managed OTP `$gen_call` (`CallWaitEntry`) without popping
     /// unrelated mailbox messages.
     pub fn call_gen_server(
@@ -3880,6 +4091,44 @@ mod async_handle_tests {
             Poll::Ready(Some(RawWord::small(42))),
             "the put resolves to the previous value"
         );
+    }
+
+    #[test]
+    fn dropped_pdict_future_discards_unread_reply() {
+        let dir = PidSlotDirectory::new(1, 10, 11, 12);
+        let (mut home, handle) = AsyncFutureHome::external(RawWord::pid(0, 0), dir);
+
+        // Case 1: dropped before delivery -> reply ignored when delivered.
+        let mut early = handle.pdict_exact(DetachedTerm::immediate(RawWord::small(1)), None);
+        assert!(matches!(
+            poll_pdict_word(Pin::new(&mut early)),
+            Poll::Pending
+        ));
+        drop(early);
+        let cmds = home.drain_commands();
+        let early_seq = match cmds.first() {
+            Some(AsyncDriverCommand::PdictExact { seq, .. }) => *seq,
+            _ => panic!("expected PdictExact"),
+        };
+        home.deliver_pdict_value(early_seq, Some(DetachedTerm::immediate(RawWord::small(99))));
+
+        // Case 2: delivered first, then dropped before polling -> entry removed on drop.
+        let mut late = handle.pdict_exact(DetachedTerm::immediate(RawWord::small(2)), None);
+        assert!(matches!(
+            poll_pdict_word(Pin::new(&mut late)),
+            Poll::Pending
+        ));
+        let cmds2 = home.drain_commands();
+        let late_seq = match cmds2.first() {
+            Some(AsyncDriverCommand::PdictExact { seq, .. }) => *seq,
+            _ => panic!("expected PdictExact"),
+        };
+        home.deliver_pdict_value(late_seq, Some(DetachedTerm::immediate(RawWord::small(77))));
+        drop(late);
+
+        let g = home.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(g.pdict_results.is_empty());
+        assert!(g.pdict_cancelled.is_empty());
     }
 
     /// A waiter checks the inbox predicates while holding `to_thread` before it

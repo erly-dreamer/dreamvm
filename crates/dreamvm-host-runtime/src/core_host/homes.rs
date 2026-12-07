@@ -149,11 +149,115 @@ pub(crate) fn lookup_atom_existing(atoms: &AtomTable, name: &str) -> Option<u32>
 }
 
 #[inline]
-fn duration_to_ms_ceil(dur: Duration) -> u64 {
+pub(crate) fn duration_to_ms_ceil(dur: Duration) -> u64 {
     let ms = dur.as_millis();
     let rem_nanos = dur.subsec_nanos() % 1_000_000;
     let rounded = if rem_nanos > 0 { ms + 1 } else { ms };
     u64::try_from(rounded).unwrap_or(u64::MAX)
+}
+
+/// Join handle paired with an exit signal set by the worker's outermost `Drop` guard
+/// (after releasing `ThreadPermit`), enabling bounded single-deadline shutdown joins.
+pub(crate) struct ThreadJoinEntry {
+    pub(crate) handle: JoinHandle<()>,
+    pub(crate) done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// Monotonic deadline shared across every phase of a VM or isolate shutdown.
+///
+/// Separates `Unbounded` (no timeout supplied) from `Saturated` (a finite timeout so
+/// large that `Instant::now().checked_add(timeout)` overflowed) so a huge finite
+/// timeout never collapses into `Unbounded`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ShutdownDeadline {
+    Unbounded,
+    At(Instant),
+    Saturated,
+}
+
+impl ShutdownDeadline {
+    pub(crate) fn from_timeout(timeout: Option<Duration>) -> Self {
+        match timeout {
+            None => Self::Unbounded,
+            Some(dur) => Instant::now()
+                .checked_add(dur)
+                .map_or(Self::Saturated, Self::At),
+        }
+    }
+
+    pub(crate) fn remaining(self) -> Option<Duration> {
+        match self {
+            Self::Unbounded | Self::Saturated => None,
+            Self::At(dl) => Some(dl.saturating_duration_since(Instant::now())),
+        }
+    }
+}
+
+struct SignalDoneOnDrop(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for SignalDoneOnDrop {
+    fn drop(&mut self) {
+        let mut finished = self
+            .0
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *finished = true;
+        drop(finished);
+        self.0.1.notify_all();
+    }
+}
+
+/// Joins worker threads in `joins` (skipping `me`) against a single monotonic `deadline`.
+///
+/// Under `ShutdownDeadline::At(dl)`, waits on each entry's `done` condvar up to `dl` and
+/// drops (detaches) `entry.handle` without calling blocking `JoinHandle::join`, so slow
+/// OS-thread TLS destructors or wedged C FFI cannot overrun `dl`. Once `*done` flips to
+/// `true`, the worker's outermost guard has already released its `ThreadPermit` and
+/// finished all VM-side work, so it counts as joined. Under `Unbounded` / `Saturated`,
+/// calls `JoinHandle::join` directly. Returns `true` iff every non-self worker finished
+/// within `deadline`.
+pub(crate) fn join_threads_with_deadline(
+    joins: Vec<ThreadJoinEntry>,
+    me: std::thread::ThreadId,
+    deadline: ShutdownDeadline,
+) -> bool {
+    let mut all_joined = true;
+    for entry in joins {
+        if entry.handle.thread().id() == me {
+            continue;
+        }
+        match deadline {
+            ShutdownDeadline::Unbounded | ShutdownDeadline::Saturated => {
+                let _ = entry.handle.join();
+            }
+            ShutdownDeadline::At(dl) => {
+                let mut finished = entry
+                    .done
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*finished {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (guard, _) = entry
+                        .done
+                        .1
+                        .wait_timeout(finished, rem)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    finished = guard;
+                }
+                if !*finished {
+                    all_joined = false;
+                }
+                drop(finished);
+                drop(entry.handle);
+            }
+        }
+    }
+    all_joined
 }
 
 struct OwnerDownOnDrop {
@@ -393,12 +497,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-struct ActiveThreadHomeGuard {
+pub(crate) struct ActiveThreadHomeGuard {
     prev: Option<u64>,
 }
 
 impl ActiveThreadHomeGuard {
-    fn enter(vm_id: u64) -> Self {
+    pub(crate) fn enter(vm_id: u64) -> Self {
         let prev = ACTIVE_THREAD_HOME_VM.with(|cell| cell.replace(Some(vm_id)));
         Self { prev }
     }
@@ -1281,7 +1385,7 @@ pub(crate) struct CoreNodeInner {
     pub(crate) env_store: Arc<EnvStore>,
     pub(crate) thread_pool: Arc<ThreadTierPool>,
     pub(crate) thread_acquire_timeout: Duration,
-    pub(crate) stopped: AtomicBool,
+    pub(crate) stopped: Arc<AtomicBool>,
     #[cfg(feature = "fiber")]
     pub(crate) wake_queue: Arc<FiberWakeQueue>,
     pub(crate) timers: Arc<HostTimerService>,
@@ -1320,7 +1424,7 @@ pub(crate) struct CoreNodeInner {
     pub(crate) slice_budget: SliceBudgetHandle,
     #[cfg_attr(not(feature = "beam-core"), allow(dead_code))]
     pub(crate) initial_beam_slice_budget: u32,
-    pub(crate) thread_joins: Mutex<Vec<JoinHandle<()>>>,
+    pub(crate) thread_joins: Arc<Mutex<Vec<ThreadJoinEntry>>>,
     pub(crate) cohort_accounts: Mutex<HashMap<u32, Arc<dreamvm_alloc::NativeAccount>>>,
     pub(crate) memory_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
     pub(crate) charged_atom_bytes: core::sync::atomic::AtomicUsize,
@@ -2127,6 +2231,8 @@ impl CoreNodeInner {
             published: false,
         };
 
+        let deadline = ShutdownDeadline::from_timeout(drain);
+
         // A scheduler worker that panicked is reported, like a stop hook that
         // panicked, once the stop has completed.
         let mut worker_panics: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
@@ -2138,7 +2244,9 @@ impl CoreNodeInner {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(ref mut pool) = pool_opt {
-                    let idle = drain.is_some_and(|timeout| pool.wait_until_idle(timeout));
+                    let idle = drain.is_none_or(|timeout| {
+                        pool.wait_until_idle(deadline.remaining().unwrap_or(timeout))
+                    });
                     pool.shutdown_and_join();
                     idle
                 } else {
@@ -2151,7 +2259,9 @@ impl CoreNodeInner {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(ref mut pool) = pool_opt {
-                    let idle = drain.is_some_and(|timeout| pool.wait_until_idle(timeout));
+                    let idle = drain.is_none_or(|timeout| {
+                        pool.wait_until_idle(deadline.remaining().unwrap_or(timeout))
+                    });
                     worker_panics = pool.shutdown_and_join();
                     idle
                 } else {
@@ -2159,7 +2269,7 @@ impl CoreNodeInner {
                 }
             }
         };
-        let outcome = if drained {
+        let mut outcome = if drained {
             CoreShutdownOutcome::Drained
         } else {
             CoreShutdownOutcome::TimedOut
@@ -2211,17 +2321,37 @@ impl CoreNodeInner {
                 );
             }
         }
+        if !self.attached {
+            #[cfg(feature = "beam-core")]
+            if let Some(ref subs) = self.subsystems {
+                let shutdown_det =
+                    DetachedTerm::immediate(RawWord::atom(self.atoms.intern("shutdown")));
+                for raw in self.dir.all_live_pids() {
+                    use dreamvm_core_actor::CoreSubsystemHooks as _;
+                    subs.on_exit_owner_resources(raw, &shutdown_det);
+                }
+            }
+            for raw in self.dir.all_live_pids() {
+                if let Some(cpid) = CorePid::from_raw(raw) {
+                    let _ = self
+                        .owners
+                        .fire_owner_down_with_reason(cpid, Some("shutdown"));
+                }
+            }
+        }
         self.owners.stop_vm();
-        let joins: Vec<JoinHandle<()>> = core::mem::take(
-            &mut *self
+        let joins: Vec<ThreadJoinEntry> = {
+            let mut guard = self
                 .thread_joins
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for j in joins {
-            if j.thread().id() != me {
-                let _ = j.join();
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stopped.store(true, Ordering::Release);
+            core::mem::take(&mut *guard)
+        };
+        let all_joined = join_threads_with_deadline(joins, me, deadline);
+        if !all_joined {
+            outcome = CoreShutdownOutcome::TimedOut;
+            publish.outcome = outcome;
         }
         if !self.attached {
             // Release all VM-side term custody (actor signal queues, timers,
@@ -3847,7 +3977,10 @@ impl Drop for StackfulFiberDriver {
     }
 }
 
-fn raw_word_to_slab_on_owner(owner: &mut RegionOwner, raw: RawWord) -> Option<DetachedTermSlab> {
+pub(crate) fn raw_word_to_slab_on_owner(
+    owner: &mut RegionOwner,
+    raw: RawWord,
+) -> Option<DetachedTermSlab> {
     owner
         .with_heap_mut(|h| DetachedTermSlab::from_heap(h, raw).ok())
         .and_then(|(opt, _)| opt)
@@ -3870,7 +4003,7 @@ fn slab_to_raw_word_on_owner(owner: &mut RegionOwner, slab: &DetachedTermSlab) -
 }
 
 #[cfg_attr(not(any(feature = "fiber", feature = "beam-core")), allow(dead_code))]
-fn slab_to_detached_term(slab: &DetachedTermSlab) -> Option<DetachedTerm> {
+pub(crate) fn slab_to_detached_term(slab: &DetachedTermSlab) -> Option<DetachedTerm> {
     let mut temp = RegionOwner::with_capacity(32, 8);
     let w = slab_to_raw_word_on_owner(&mut temp, slab)?;
     Some(DetachedTerm::from_owner(&mut temp, w))
@@ -4746,6 +4879,63 @@ impl FiberCoroutine for StackfulFiberDriver {
                             req_payload,
                             timeout_ms,
                         };
+                    }
+                    FiberDesire::CallRelative {
+                        dest,
+                        req,
+                        timeout_ms,
+                    } => {
+                        self.notify_init_ready();
+                        let target_raw = match self.resolve_fiber_dest(&dest) {
+                            Ok(Some(raw)) => raw,
+                            Ok(None) => {
+                                next_resume =
+                                    FiberResume::CallResult(Err(FiberCallError::ServerDown(
+                                        OwnedTerm::from_atom(Atom::known("noproc")),
+                                    )));
+                                continue;
+                            }
+                            Err(pid) => {
+                                next_resume = FiberResume::CallResult(Err(
+                                    FiberCallError::ForeignProcessHandle { pid },
+                                ));
+                                continue;
+                            }
+                        };
+                        if target_raw == raw_ctx.self_pid {
+                            next_resume = FiberResume::CallResult(Err(FiberCallError::CallingSelf));
+                            continue;
+                        }
+                        let Some(req_payload) = slab_to_detached_term(&req) else {
+                            next_resume = FiberResume::CallResult(Err(FiberCallError::VmStopped));
+                            continue;
+                        };
+                        self.wait_state = StackfulWaitState::WaitingCallOutcome;
+                        return FiberStep::StartCall {
+                            target: target_raw,
+                            req_payload,
+                            timeout_ms,
+                        };
+                    }
+                    FiberDesire::PdictExact { key, value } => {
+                        let prev = if let Some(key_det) = slab_to_detached_term(&key) {
+                            let val_det = value.as_deref().and_then(slab_to_detached_term);
+                            if value.is_some() && val_det.is_none() {
+                                None
+                            } else {
+                                dreamvm_core_actor::exchange_pdict_entry_exact(
+                                    raw_ctx.heap,
+                                    Some(&self.inner.atoms),
+                                    &key_det,
+                                    val_det.as_ref(),
+                                )
+                                .and_then(|det| detached_term_to_slab(&det))
+                                .map(Box::new)
+                            }
+                        } else {
+                            None
+                        };
+                        next_resume = FiberResume::PdictValue(prev);
                     }
                     FiberDesire::Link { target } => {
                         next_resume =
@@ -6391,9 +6581,12 @@ impl CoreNode {
         });
         let inner = Arc::clone(&self.inner);
         let thread_bridge = Arc::clone(&bridge);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_done = Arc::clone(&done);
         let join = std::thread::Builder::new()
             .name(format!("dream-thread-home-{}", pid.0))
             .spawn(move || {
+                let _signal_done = SignalDoneOnDrop(worker_done);
                 let _thread_home_guard = ActiveThreadHomeGuard::enter(inner.vm_id);
                 dreamvm_alloc::use_thread_caches();
                 #[cfg(feature = "tokio")]
@@ -6460,16 +6653,16 @@ impl CoreNode {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut idx = 0;
             while idx < joins.len() {
-                if joins[idx].is_finished() {
+                if joins[idx].handle.is_finished() {
                     finished.push(joins.swap_remove(idx));
                 } else {
                     idx += 1;
                 }
             }
-            joins.push(join);
+            joins.push(ThreadJoinEntry { handle: join, done });
         }
         for done in finished {
-            let _ = done.join();
+            let _ = done.handle.join();
         }
         Ok(handle)
     }
@@ -7917,6 +8110,8 @@ pub(crate) struct HostBeamSubsystems {
     /// Retires the grain activation of a BEAM process that exits.
     #[cfg(feature = "grains")]
     grain_exits: Arc<crate::grain_beam::GrainExitWatch>,
+    /// Shared same-pid reentrant `#[bif(typed)]` admission and commit authority.
+    reentrant_host: Arc<crate::reentrant_bif::ReentrantBifHost>,
 }
 
 #[cfg(feature = "beam-core")]
@@ -8513,6 +8708,37 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
     fn dist_delegate(&self) -> Option<&dyn dreamvm_core_actor::CoreSubsystemHooks> {
         self.external.get().map(|ext| ext.as_ref())
     }
+
+    fn reserve_reentrant_bif(
+        &self,
+        caller_pid: RawWord,
+        schedule: dreamvm_core_bif::ReentrantBifSchedule,
+    ) -> Result<
+        dreamvm_core_actor::ReentrantReservationGuard,
+        dreamvm_core_actor::ReentrantBifReserveErr,
+    > {
+        self.reentrant_host.reserve(caller_pid, schedule)
+    }
+
+    fn commit_reentrant_bif(
+        &self,
+        caller_pid: RawWord,
+        activation_id: u64,
+        schedule: dreamvm_core_bif::ReentrantBifSchedule,
+        reservation: dreamvm_core_actor::ReentrantReservationGuard,
+        prepared: dreamvm_core_bif::PreparedReentrantBox,
+        mfa: (u32, u32, u8),
+    ) -> Result<dreamvm_core_actor::NativeEntryPayload, dreamvm_core_actor::ReentrantBifReserveErr>
+    {
+        self.reentrant_host.commit(
+            caller_pid,
+            activation_id,
+            schedule,
+            reservation,
+            prepared,
+            mfa,
+        )
+    }
 }
 
 /// Shared state of a BEAM VM that [`CoreVm::attach`] hosts Rust processes on.
@@ -8606,6 +8832,10 @@ impl CoreVm {
         owners.set_node_identity(node_atom.clone(), config.creation);
         let env_store = Arc::new(config.env_store);
         let thread_pool = ThreadTierPool::new(config.max_threads);
+        let creation_cell = Arc::new(AtomicU32::new(config.creation));
+        let vm_id = alloc_vm_id();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let thread_joins = Arc::new(Mutex::new(Vec::new()));
         #[cfg(feature = "fiber")]
         let wake_queue = FiberWakeQueue::new();
 
@@ -9084,6 +9314,23 @@ impl CoreVm {
                 },
                 #[cfg(feature = "grains")]
                 grain_exits,
+                reentrant_host: crate::reentrant_bif::ReentrantBifHost::new(
+                    Arc::clone(&dir),
+                    Arc::clone(&atoms),
+                    Arc::clone(&shared_resources),
+                    Arc::clone(&nodes),
+                    pool.code_server_view(),
+                    Arc::clone(&owners),
+                    Arc::clone(&thread_pool),
+                    Arc::clone(&thread_joins),
+                    Arc::clone(&stopped),
+                    vm_quota.clone(),
+                    true,
+                    Some((node_atom.clone(), Arc::clone(&creation_cell))),
+                    Some(vm_id),
+                    #[cfg(feature = "tokio")]
+                    Some(tokio_handle.clone()),
+                ),
             });
             dir.set_subsystems(Some(
                 Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
@@ -9164,8 +9411,6 @@ impl CoreVm {
             0
         };
 
-        let creation_cell = Arc::new(AtomicU32::new(config.creation));
-        let vm_id = alloc_vm_id();
         let timers = HostTimerService::new(
             vm_id,
             Arc::clone(&atoms),
@@ -9186,7 +9431,7 @@ impl CoreVm {
             env_store,
             thread_pool,
             thread_acquire_timeout: config.thread_acquire_timeout,
-            stopped: AtomicBool::new(false),
+            stopped,
             #[cfg(feature = "fiber")]
             wake_queue,
             timers,
@@ -9217,7 +9462,7 @@ impl CoreVm {
             backend,
             slice_budget: SliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
-            thread_joins: Mutex::new(Vec::new()),
+            thread_joins,
             cohort_accounts: Mutex::new(HashMap::new()),
             memory_quota: vm_quota,
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
@@ -9347,7 +9592,7 @@ impl CoreVm {
             env_store,
             thread_pool,
             thread_acquire_timeout: config.thread_acquire_timeout,
-            stopped: AtomicBool::new(false),
+            stopped: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "fiber")]
             wake_queue,
             timers,
@@ -9378,7 +9623,7 @@ impl CoreVm {
             backend: CorePoolBackend::Native(Mutex::new(Some(pool))),
             slice_budget: SliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
-            thread_joins: Mutex::new(Vec::new()),
+            thread_joins: Arc::new(Mutex::new(Vec::new())),
             cohort_accounts: Mutex::new(HashMap::new()),
             memory_quota: vm_quota,
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
@@ -9445,7 +9690,7 @@ impl CoreVm {
             env_store: Arc::new(config.env_store),
             thread_pool: ThreadTierPool::new(config.max_threads),
             thread_acquire_timeout: config.thread_acquire_timeout,
-            stopped: AtomicBool::new(false),
+            stopped: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "fiber")]
             wake_queue: FiberWakeQueue::new(),
             timers,
@@ -9471,7 +9716,7 @@ impl CoreVm {
             backend: CorePoolBackend::Beam(Mutex::new(None)),
             slice_budget: SliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
-            thread_joins: Mutex::new(Vec::new()),
+            thread_joins: Arc::new(Mutex::new(Vec::new())),
             cohort_accounts: Mutex::new(HashMap::new()),
             memory_quota: vm_quota,
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),

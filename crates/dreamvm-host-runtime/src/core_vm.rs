@@ -11,8 +11,8 @@
 pub use crate::core_host::SlicePolicyError;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use dreamvm_core_actor::DetachedTerm;
 #[cfg(feature = "ports")]
@@ -1112,6 +1112,12 @@ pub struct VmIsolate {
     kernel_io_ready: bool,
     os_signals: Option<dreamvm_resources::os_signal::OsSignalOwner>,
     isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
+    owners: Arc<dreamvm_resources::core_resource::CoreResourceOwnerRegistry>,
+    #[allow(dead_code)]
+    pub(crate) thread_pool: Arc<dreamvm_core_actor::ThreadTierPool>,
+    thread_joins: Arc<Mutex<Vec<crate::core_host::homes::ThreadJoinEntry>>>,
+    stopped: Arc<AtomicBool>,
+    stopped_done: bool,
 }
 
 impl Default for VmIsolate {
@@ -1126,7 +1132,8 @@ impl Drop for VmIsolate {
     }
 }
 
-/// Shutdown summary produced when [`VmIsolate::stop`] or [`VmIsolate::run`] tears down a [`VmIsolate`].
+/// Shutdown summary produced when [`VmIsolate::stop`], [`VmIsolate::stop_with_timeout`],
+/// or [`VmIsolate::run`] tears down a [`VmIsolate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmIsolateShutdownOutcome {
     /// The VM had not halted; teardown ran to completion.
@@ -1136,6 +1143,11 @@ pub enum VmIsolateShutdownOutcome {
         /// Exit status passed to `erlang:halt` or `init:stop`.
         status: i32,
     },
+    /// The bounded shutdown deadline expired before idle drain or all OS worker threads joined.
+    ///
+    /// Any still-running worker threads are detached cleanly while retaining their
+    /// `Arc`-owned VM state and pool permits until physical thread exit.
+    TimedOut,
 }
 
 impl VmIsolate {
@@ -1419,14 +1431,27 @@ impl VmIsolate {
         };
         crate::core_host::homes::install_tty_select_sink(&dir, &atoms, res_key);
 
-        let vm_context =
-            dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&config.environment));
+        let owners = Arc::new(dreamvm_resources::core_resource::CoreResourceOwnerRegistry::new());
+        let local_id = shared_cs.local_vm_identity();
+        if let Ok(node_atom) = Atom::from_utf8(local_id.node_name.as_bytes()) {
+            owners.set_node_identity(node_atom, local_id.creation);
+        }
+        let thread_pool = dreamvm_core_actor::ThreadTierPool::new(
+            crate::reentrant_bif::DEFAULT_ISOLATE_MAX_REENTRANT_THREADS,
+        );
+        let thread_joins = Arc::new(Mutex::new(Vec::new()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let vm_context = dreamvm_resources::vm_settings::VmContext::with_owners(
+            Arc::clone(&config.environment),
+            Arc::clone(&owners),
+        );
         #[cfg(feature = "logging")]
         crate::logging::backend::install_vm_backend(&vm_context);
         let code_view = match &cluster {
             CoreClusterBackend::Single(sim) => sim.code_server_view(),
             CoreClusterBackend::Multi(pool) => pool.code_server_view(),
         };
+        let reentrant_code_view = code_view.clone();
         #[cfg(feature = "grains")]
         let grain_exits = crate::grain_beam::register_beam_vm_attachment(
             &atoms,
@@ -1477,6 +1502,28 @@ impl VmIsolate {
             0
         };
 
+        let reentrant_quota = isolate_state
+            .as_ref()
+            .map(|st| Arc::clone(&st.quota_account))
+            .or_else(|| vm_quota.clone());
+        let reentrant_host = crate::reentrant_bif::ReentrantBifHost::new(
+            Arc::clone(&dir),
+            Arc::clone(&atoms),
+            Arc::new(shared_resources.clone()),
+            Arc::clone(&shared_cs.nodes),
+            reentrant_code_view,
+            Arc::clone(&owners),
+            Arc::clone(&thread_pool),
+            Arc::clone(&thread_joins),
+            Arc::clone(&stopped),
+            reentrant_quota,
+            true,
+            None,
+            None,
+            #[cfg(feature = "tokio")]
+            None,
+        );
+
         let subsystems = Arc::new(CoreVmSubsystems {
             #[cfg(feature = "ports")]
             dir: Arc::downgrade(&dir),
@@ -1499,9 +1546,9 @@ impl VmIsolate {
                 )),
                 false => std::sync::OnceLock::new(),
             },
-            #[cfg(feature = "ports")]
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
+            owners: Arc::clone(&owners),
             ext_hooks: std::sync::OnceLock::new(),
             #[cfg(feature = "grains")]
             grain_exits,
@@ -1513,6 +1560,7 @@ impl VmIsolate {
                 let cs = Arc::clone(&shared_cs);
                 Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
             },
+            reentrant_host,
         });
         dir.set_subsystems(Some(
             Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
@@ -1543,6 +1591,11 @@ impl VmIsolate {
             kernel_io_ready: false,
             os_signals: None,
             isolate_state,
+            owners,
+            thread_pool,
+            thread_joins,
+            stopped,
+            stopped_done: false,
         }
     }
 
@@ -1614,8 +1667,21 @@ impl VmIsolate {
         };
         crate::core_host::homes::install_tty_select_sink(&dir, &atoms, res_key);
 
-        let vm_context =
-            dreamvm_resources::vm_settings::VmContext::new(Arc::clone(&config.environment));
+        let owners = Arc::new(dreamvm_resources::core_resource::CoreResourceOwnerRegistry::new());
+        let local_id = shared_cs.local_vm_identity();
+        if let Ok(node_atom) = Atom::from_utf8(local_id.node_name.as_bytes()) {
+            owners.set_node_identity(node_atom, local_id.creation);
+        }
+        let thread_pool = dreamvm_core_actor::ThreadTierPool::new(
+            crate::reentrant_bif::DEFAULT_ISOLATE_MAX_REENTRANT_THREADS,
+        );
+        let thread_joins = Arc::new(Mutex::new(Vec::new()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let reentrant_code_view = code_view.clone();
+        let vm_context = dreamvm_resources::vm_settings::VmContext::with_owners(
+            Arc::clone(&config.environment),
+            Arc::clone(&owners),
+        );
         #[cfg(feature = "logging")]
         crate::logging::backend::install_vm_backend(&vm_context);
         #[cfg(feature = "ports")]
@@ -1648,6 +1714,28 @@ impl VmIsolate {
             &shared_lits,
         );
 
+        let reentrant_quota = isolate_state
+            .as_ref()
+            .map(|st| Arc::clone(&st.quota_account))
+            .or_else(|| vm_quota.clone());
+        let reentrant_host = crate::reentrant_bif::ReentrantBifHost::new(
+            Arc::clone(&dir),
+            Arc::clone(&atoms),
+            Arc::new(shared_resources.clone()),
+            Arc::clone(&shared_cs.nodes),
+            reentrant_code_view,
+            Arc::clone(&owners),
+            Arc::clone(&thread_pool),
+            Arc::clone(&thread_joins),
+            Arc::clone(&stopped),
+            reentrant_quota,
+            true,
+            None,
+            None,
+            #[cfg(feature = "tokio")]
+            None,
+        );
+
         let subsystems = Arc::new(CoreVmSubsystems {
             #[cfg(feature = "ports")]
             dir: Arc::downgrade(&dir),
@@ -1669,9 +1757,9 @@ impl VmIsolate {
                 )),
                 false => std::sync::OnceLock::new(),
             },
-            #[cfg(feature = "ports")]
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
+            owners: Arc::clone(&owners),
             ext_hooks: std::sync::OnceLock::new(),
             #[cfg(feature = "grains")]
             grain_exits,
@@ -1687,6 +1775,7 @@ impl VmIsolate {
                 let cs = Arc::clone(&shared_cs);
                 Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
             },
+            reentrant_host,
         });
         dir.set_subsystems(Some(
             Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
@@ -1721,6 +1810,11 @@ impl VmIsolate {
             kernel_io_ready,
             os_signals: None,
             isolate_state,
+            owners,
+            thread_pool,
+            thread_joins,
+            stopped,
+            stopped_done: false,
         }
     }
 
@@ -1963,6 +2057,9 @@ impl VmIsolate {
         self.dir.set_local_node_atom(node_atom);
         let vm_id = dreamvm_core_heap::etf_wire::VmIdentity::new(&self.atoms, node_name, creation);
         self.shared_cs.set_local_vm_identity(vm_id);
+        if let Ok(erly_node) = Atom::from_utf8(node_name.as_bytes()) {
+            self.owners.set_node_identity(erly_node, creation);
+        }
     }
 
     /// Returns the shared live slice-budget handle for this VM.
@@ -2233,6 +2330,15 @@ impl VmIsolate {
         Ok(mod_name)
     }
 
+    /// Disables `schedule = "thread"` reentrant BIF admission on this isolate
+    /// (used by synchronous [`crate::script_sandbox::ScriptSandbox`], whose virtual
+    /// clock does not govern raw OS worker threads).
+    pub(crate) fn disable_reentrant_thread_workers(&self) {
+        self.subsystems
+            .reentrant_host
+            .set_allow_thread_workers(false);
+    }
+
     /// Stops the VM: joins any scheduler worker threads, closes ports, fences native
     /// callables, and runs pending resource finalizers.
     ///
@@ -2242,22 +2348,78 @@ impl VmIsolate {
         self.stop_in_place()
     }
 
+    /// Stops the VM under a single monotonic `timeout` covering idle scheduler drain,
+    /// actor and bridge teardown, resource owner-down hooks, and joining any spawned
+    /// OS worker threads.
+    ///
+    /// Returns [`VmIsolateShutdownOutcome::TimedOut`] if the drain or worker joins
+    /// exceed `timeout`; any still-running worker threads are detached cleanly while
+    /// retaining their `Arc`-owned VM state and pool permits until physical exit.
+    #[must_use]
+    pub fn stop_with_timeout(mut self, timeout: std::time::Duration) -> VmIsolateShutdownOutcome {
+        let deadline = crate::core_host::homes::ShutdownDeadline::from_timeout(Some(timeout));
+        self.stop_in_place_with_deadline(Some(timeout), deadline)
+    }
+
     fn stop_in_place(&mut self) -> VmIsolateShutdownOutcome {
+        self.stop_in_place_with_deadline(None, crate::core_host::homes::ShutdownDeadline::Unbounded)
+    }
+
+    fn stop_in_place_with_deadline(
+        &mut self,
+        timeout: Option<std::time::Duration>,
+        deadline: crate::core_host::homes::ShutdownDeadline,
+    ) -> VmIsolateShutdownOutcome {
+        self.stopped.store(true, Ordering::Release);
+        let drained = match (&mut self.cluster, timeout) {
+            (CoreClusterBackend::Multi(pool), Some(dur)) => {
+                pool.wait_until_idle(deadline.remaining().unwrap_or(dur))
+            }
+            _ => true,
+        };
         let halted = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => sim.halt_status(),
             CoreClusterBackend::Multi(pool) => pool.halt_status(),
         };
-        self.release_vm_custody();
+        let all_joined = self.release_vm_custody_with_deadline(deadline);
         self.os_signals.take();
-        match halted {
-            Some(status) => VmIsolateShutdownOutcome::Halted { status },
-            None => VmIsolateShutdownOutcome::Drained,
+        if !all_joined {
+            VmIsolateShutdownOutcome::TimedOut
+        } else if let Some(status) = halted {
+            VmIsolateShutdownOutcome::Halted { status }
+        } else if drained {
+            VmIsolateShutdownOutcome::Drained
+        } else {
+            VmIsolateShutdownOutcome::TimedOut
         }
     }
 
     fn release_vm_custody(&mut self) {
+        let _ = self
+            .release_vm_custody_with_deadline(crate::core_host::homes::ShutdownDeadline::Unbounded);
+    }
+
+    fn release_vm_custody_with_deadline(
+        &mut self,
+        deadline: crate::core_host::homes::ShutdownDeadline,
+    ) -> bool {
+        if self.stopped_done {
+            return true;
+        }
+        self.stopped_done = true;
+        self.stopped.store(true, Ordering::Release);
+        let shutdown_det = DetachedTerm::immediate(RawWord::atom(self.atoms.intern("shutdown")));
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
+                // Fire resource owner-down hooks before dropping actor heaps, matching
+                // normal `terminate_actor` ordering (`MultiSchedulerPool` does the same
+                // on each shard thread right before `drop_contained(actor)`).
+                {
+                    use dreamvm_core_actor::CoreSubsystemHooks as _;
+                    for raw in self.dir.all_live_pids() {
+                        self.subsystems.on_exit_owner_resources(raw, &shutdown_det);
+                    }
+                }
                 // Drop every actor's heap, mailbox, process dictionary, timer wheel,
                 // and completed result records before draining resource finalizers.
                 sim.shards.clear();
@@ -2298,6 +2460,26 @@ impl VmIsolate {
                 .ets_registry
                 .shutdown_owner_without_heir(table.owner_pid());
         }
+        {
+            use dreamvm_core_actor::CoreSubsystemHooks as _;
+            for raw in self.dir.all_live_pids() {
+                self.subsystems.on_exit_owner_resources(raw, &shutdown_det);
+            }
+        }
+        self.owners.stop_vm();
+        let joins = {
+            let mut guard = self
+                .thread_joins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stopped.store(true, Ordering::Release);
+            core::mem::take(&mut *guard)
+        };
+        let all_joined = crate::core_host::homes::join_threads_with_deadline(
+            joins,
+            std::thread::current().id(),
+            deadline,
+        );
         for raw in self.dir.all_live_pids() {
             let _ = self.dir.begin_exit(raw);
             self.dir.release_pid(raw);
@@ -2329,6 +2511,7 @@ impl VmIsolate {
             lease.drain_finalizers(usize::MAX);
         }
         let _ = self.shared_cs.resources.close();
+        all_joined
     }
 
     /// Boots a [`VmIsolate`] from `config`, runs `body(&mut vm)`, then calls
@@ -4404,9 +4587,9 @@ struct CoreVmSubsystems {
     /// deterministic run) such jobs run inline, since a job finishing on
     /// wall-clock time would make the schedule nondeterministic.
     dirty_bif_waker: std::sync::OnceLock<dreamvm_nif::typed_bif::DirtyBifWakerGuard>,
-    #[cfg(feature = "ports")]
     atoms: Arc<AtomTable>,
     resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+    owners: Arc<dreamvm_resources::core_resource::CoreResourceOwnerRegistry>,
     /// Upper-layer hooks, such as distribution, installed at most once
     /// so every process exit reads them without a lock.
     ext_hooks: std::sync::OnceLock<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>,
@@ -4423,6 +4606,8 @@ struct CoreVmSubsystems {
     charged_atom_bytes: core::sync::atomic::AtomicUsize,
     /// Where `prim_tty:write_nif/2` sends this VM's output: its host writer.
     tty_output: dreamvm_bif_stdlib::prim_tty_nif::TtyOutput,
+    /// Shared same-pid reentrant `#[bif(typed)]` admission and commit authority.
+    reentrant_host: Arc<crate::reentrant_bif::ReentrantBifHost>,
 }
 
 impl CoreVmSubsystems {
@@ -4583,6 +4768,19 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         let _ = self.ets_registry.notify_owner_exit(dead_pid);
         #[cfg(not(feature = "ets"))]
         let _ = dead_pid;
+    }
+
+    fn on_exit_owner_resources(&self, dead_pid: RawWord, reason: &DetachedTerm) {
+        if let Some(cpid) = dreamvm_resources::core_resource::CorePid::from_raw(dead_pid) {
+            let reason_str = reason
+                .as_atom()
+                .and_then(|a| self.atoms.resolve(a))
+                .unwrap_or_else(|| format!("{reason:?}"));
+            let _ = self
+                .owners
+                .fire_owner_down_with_reason(cpid, Some(&reason_str));
+        }
+        self.with_ext((), |ext| ext.on_exit_owner_resources(dead_pid, reason));
     }
 
     fn drain_resource_finalizers(
@@ -5024,6 +5222,37 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
 
     fn dist_delegate(&self) -> Option<&dyn dreamvm_core_actor::CoreSubsystemHooks> {
         self.ext_hooks.get().map(|ext| ext.as_ref())
+    }
+
+    fn reserve_reentrant_bif(
+        &self,
+        caller_pid: RawWord,
+        schedule: dreamvm_core_bif::ReentrantBifSchedule,
+    ) -> Result<
+        dreamvm_core_actor::ReentrantReservationGuard,
+        dreamvm_core_actor::ReentrantBifReserveErr,
+    > {
+        self.reentrant_host.reserve(caller_pid, schedule)
+    }
+
+    fn commit_reentrant_bif(
+        &self,
+        caller_pid: RawWord,
+        activation_id: u64,
+        schedule: dreamvm_core_bif::ReentrantBifSchedule,
+        reservation: dreamvm_core_actor::ReentrantReservationGuard,
+        prepared: dreamvm_core_bif::PreparedReentrantBox,
+        mfa: (u32, u32, u8),
+    ) -> Result<dreamvm_core_actor::NativeEntryPayload, dreamvm_core_actor::ReentrantBifReserveErr>
+    {
+        self.reentrant_host.commit(
+            caller_pid,
+            activation_id,
+            schedule,
+            reservation,
+            prepared,
+            mfa,
+        )
     }
 }
 

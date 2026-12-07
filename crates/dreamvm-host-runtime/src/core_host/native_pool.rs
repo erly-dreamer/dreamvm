@@ -1053,6 +1053,16 @@ fn drive_home_turn(
                         fh.deliver_pdict_value(seq, previous);
                         pdict_answered = true;
                     }
+                    AsyncDriverCommand::PdictExact { key, value, seq } => {
+                        let previous = dreamvm_core_actor::exchange_pdict_entry_exact(
+                            &mut actor.exec.heap,
+                            Some(atoms),
+                            &key,
+                            value.as_ref(),
+                        );
+                        fh.deliver_pdict_value(seq, previous);
+                        pdict_answered = true;
+                    }
                 }
             }
             let slept = fh.settle_sleeps(timer_wheel, pid);
@@ -1388,6 +1398,15 @@ fn drive_home_turn(
                         );
                         th.bridge.push_pdict_reply(prev);
                     }
+                    ThreadOutboundEffect::PdictExact { key, value } => {
+                        let prev = dreamvm_core_actor::exchange_pdict_entry_exact(
+                            &mut actor.exec.heap,
+                            Some(atoms),
+                            &key,
+                            value.as_ref(),
+                        );
+                        th.bridge.push_pdict_reply(prev);
+                    }
                     ThreadOutboundEffect::StartCall {
                         target,
                         req_payload,
@@ -1679,14 +1698,14 @@ impl NativeActorPool {
 
     /// Waits until `live_actors == 0` and all pending spawns have drained.
     pub fn wait_until_idle(&self, timeout: Duration) -> bool {
-        let deadline = dreamvm_core_actor::instant_after(timeout);
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             let live = self.dir.live_actors.load(Ordering::Acquire);
             let any_spawns = self.dir.shards.iter().any(|s| s.has_pending_spawns());
             if live == 0 && !any_spawns {
                 return true;
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return false;
             }
             thread::sleep(Duration::from_micros(250));

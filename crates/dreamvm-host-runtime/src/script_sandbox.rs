@@ -390,6 +390,28 @@ impl ScriptSandboxBuilder {
         self
     }
 
+    /// Enables or disables same-pid reentrant `#[bif(typed)]` (`Async` / `Fiber`),
+    /// captured async functions, and reentrant `call_fun` inside this sandbox.
+    ///
+    /// Defaults to `false` below [`SandboxSurface::TrustedNode`].
+    #[must_use]
+    pub const fn with_allow_reentrant_bifs(mut self, allow: bool) -> Self {
+        self.policy.allow_reentrant_bifs = allow;
+        self
+    }
+
+    /// Sets [`SandboxPolicy::allow_reentrant_thread_bifs`] on this builder.
+    ///
+    /// Synchronous [`ScriptSandbox`] instances execute on `SimCluster`'s virtual
+    /// clock, so `schedule = "thread"` reentrant BIFs are always rejected at
+    /// admission with `error:notsup` because raw OS threads wait outside the
+    /// virtual clock.
+    #[must_use]
+    pub const fn with_allow_reentrant_thread_bifs(mut self, allow: bool) -> Self {
+        self.policy.allow_reentrant_thread_bifs = allow;
+        self
+    }
+
     /// Sets the sandbox's [`IsolateMemoryQuota`].
     #[must_use]
     pub fn with_memory_quota(mut self, quota: IsolateMemoryQuota) -> Self {
@@ -494,6 +516,10 @@ impl ScriptSandboxBuilder {
             st.apply_realm_policies(&mut vm)?;
             vm
         };
+
+        // Synchronous `ScriptSandbox` runs on `SimCluster`'s virtual clock, so
+        // `schedule = "thread"` reentrant BIFs are always rejected with `error:notsup`.
+        vm.disable_reentrant_thread_workers();
 
         let mut pending_loads: Vec<(String, Vec<u8>)> = Vec::new();
         let mut code_path = CodePath::new();

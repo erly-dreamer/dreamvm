@@ -74,6 +74,8 @@ mod process_effects;
 #[cfg(feature = "runtime-base")]
 pub mod raw_gen_server;
 #[cfg(feature = "beam-core")]
+pub mod reentrant_bif;
+#[cfg(feature = "beam-core")]
 pub mod runtime_bundle;
 #[cfg(feature = "runtime-base")]
 pub mod scheduler_topology;

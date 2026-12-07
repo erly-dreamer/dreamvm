@@ -1773,6 +1773,42 @@ impl TermSink for HeapMutSink<'_, '_> {
 
     #[inline]
     fn write_binary(&mut self, bytes: &[u8]) -> Result<RawWord, CoreEncodeError> {
+        let _quota_res = if dreamvm_core_heap::quota::has_active_isolate_quota() {
+            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                return Err(CoreEncodeError::SystemLimit);
+            }
+            if bytes.len() > ON_HEAP_BIN_LIMIT {
+                let Some(res) = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    acct.try_reserve_binary_bytes(bytes.len())
+                })
+                .flatten() else {
+                    return Err(CoreEncodeError::SystemLimit);
+                };
+                Some(res)
+            } else {
+                let extra = (1 + bytes.len().div_ceil(8)) * core::mem::size_of::<RawWord>();
+                let free = self
+                    .heap
+                    .young
+                    .len()
+                    .saturating_sub(self.heap.young_top)
+                    .saturating_mul(core::mem::size_of::<RawWord>());
+                let need = extra.saturating_sub(free);
+                if need > 0 {
+                    let Some(res) = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        acct.try_reserve_total_bytes(need)
+                    })
+                    .flatten() else {
+                        return Err(CoreEncodeError::SystemLimit);
+                    };
+                    Some(res)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(alloc_binary_raw(self.heap, bytes))
     }
 

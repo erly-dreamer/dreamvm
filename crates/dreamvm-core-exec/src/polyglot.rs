@@ -596,6 +596,16 @@ fn drive_home_turn(
                         fh.deliver_pdict_value(seq, previous);
                         pdict_answered = true;
                     }
+                    AsyncDriverCommand::PdictExact { key, value, seq } => {
+                        let previous = dreamvm_core_actor::exchange_pdict_entry_exact(
+                            &mut actor.exec.heap,
+                            Some(atoms),
+                            &key,
+                            value.as_ref(),
+                        );
+                        fh.deliver_pdict_value(seq, previous);
+                        pdict_answered = true;
+                    }
                 }
             }
 
@@ -1003,6 +1013,15 @@ fn drive_home_turn(
                             &mut actor.exec.heap,
                             key,
                             value,
+                        );
+                        th.bridge.push_pdict_reply(prev);
+                    }
+                    ThreadOutboundEffect::PdictExact { key, value } => {
+                        let prev = dreamvm_core_actor::exchange_pdict_entry_exact(
+                            &mut actor.exec.heap,
+                            Some(atoms),
+                            &key,
+                            value.as_ref(),
                         );
                         th.bridge.push_pdict_reply(prev);
                     }
