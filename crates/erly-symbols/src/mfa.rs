@@ -3,7 +3,8 @@
 use core::fmt::{self, Write as _};
 use core::str::FromStr;
 
-use crate::{Atom, AtomError, parse_atom_name, write_atom_name};
+use crate::atom_quoting::parse_display_atom_name;
+use crate::{Atom, AtomError, write_atom_name};
 
 /// A `{Module, Function, Arity}` identity triple.
 ///
@@ -93,25 +94,26 @@ impl core::error::Error for MfaParseError {
 
 /// Parse an [`Mfa`] from the erly display form `module:function/arity`.
 ///
-/// Both `module` and `function` are Erlang-source atoms parsed by
+/// Both `module` and `function` use the atom syntax of
 /// [`crate::parse_atom_name`]: bare (`lists`) or single-quoted
-/// (`'hello world'`). The reader accepts every form
-/// [`crate::write_atom_name`] emits plus the additional escape
-/// sequences that reader documents, so it is a superset of the
-/// canonical display output.
+/// (`'hello world'`). Unlike that Erlang-source scanner, this reader accepts
+/// every [`Atom`], including names containing U+FFFE or U+FFFF, so it parses
+/// everything [`crate::write_atom_name`] emits plus the additional escape
+/// sequences that reader documents: a superset of the canonical display
+/// output.
 impl FromStr for Mfa {
     type Err = MfaParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Parse the module atom.
-        let (module_str, after_module) = parse_atom_name(s).ok_or(MfaParseError::Format)?;
+        let (module_str, after_module) = parse_display_atom_name(s).ok_or(MfaParseError::Format)?;
         // Consume ':'.
         let after_colon = after_module
             .strip_prefix(':')
             .ok_or(MfaParseError::Format)?;
         // Parse the function atom.
         let (function_str, after_function) =
-            parse_atom_name(after_colon).ok_or(MfaParseError::Format)?;
+            parse_display_atom_name(after_colon).ok_or(MfaParseError::Format)?;
         // Consume '/'.
         let arity_str = after_function
             .strip_prefix('/')
@@ -317,5 +319,21 @@ mod tests {
         let displayed = m.to_string();
         let parsed: Mfa = displayed.parse().expect("round-trips");
         assert_eq!(m, parsed);
+    }
+
+    #[test]
+    fn mfa_display_round_trips_unicode_noncharacters() {
+        // Valid Atoms that Erlang source cannot spell: the strict source
+        // scanner rejects them, but Display emits them, so FromStr must read
+        // its own output back.
+        for name in ["a\u{fffe}b", "\u{ffff}", "x\u{ffff}\u{fffe}"] {
+            let m = Mfa {
+                module: Atom::known(name),
+                function: Atom::known(name),
+                arity: 1,
+            };
+            let parsed: Mfa = m.to_string().parse().expect("display output parses");
+            assert_eq!(m, parsed);
+        }
     }
 }

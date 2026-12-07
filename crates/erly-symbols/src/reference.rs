@@ -8,7 +8,8 @@ use core::hash::{Hash, Hasher};
 use core::str::FromStr;
 
 use crate::ConstructionError;
-use crate::{Atom, AtomError, parse_atom_name, write_atom_name};
+use crate::atom_quoting::parse_display_atom_name;
+use crate::{Atom, AtomError, write_atom_name};
 
 /// Maximum number of `id` words a [`Ref`] can carry.
 ///
@@ -318,7 +319,7 @@ impl FromStr for Ref {
             return Err(RefParseError::Format);
         }
 
-        let (node_str, remainder) = parse_atom_name(inner).ok_or(RefParseError::Format)?;
+        let (node_str, remainder) = parse_display_atom_name(inner).ok_or(RefParseError::Format)?;
         let ids_str = remainder
             .strip_prefix('.')
             .filter(|ids| !ids.is_empty())

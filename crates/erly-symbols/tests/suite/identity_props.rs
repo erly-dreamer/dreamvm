@@ -752,3 +752,14 @@ proptest! {
         prop_assert!(matches!(&target_name, MonitorTarget::Name(a) if a == &atom));
     }
 }
+
+/// U+FFFE and U+FFFF are valid `Atom` characters that Erlang source cannot
+/// spell; `Display` still emits them, so `FromStr` must read them back.
+#[test]
+fn ref_display_round_trips_unicode_noncharacters() {
+    for node in ["a\u{fffe}b@host", "\u{ffff}@host"] {
+        let r = Ref::new(Atom::known(node), 0, &[1, 2]).expect("valid ref");
+        let parsed: Ref = r.to_string().parse().expect("display output parses");
+        assert_eq!(r, parsed);
+    }
+}

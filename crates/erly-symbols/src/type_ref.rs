@@ -13,8 +13,10 @@ use crate::{Atom, ModuleRef, write_atom_name};
 
 /// A reference to a declared type in a module: `M:T/A`.
 ///
-/// `arity` is `u8` for parity with [`FunctionRef`](crate::FunctionRef);
-/// OTP type declarations follow the same arity space.
+/// `arity` is `u8` for parity with [`FunctionRef`](crate::FunctionRef). That
+/// 255 limit is an erly restriction, not OTP's: OTP keys type declarations by
+/// the length of their parameter list, so a type of arity 256 or more is
+/// valid there but cannot be represented here.
 ///
 /// Equality, hashing, and ordering are component-wise (module, then
 /// name, then arity). Ord is required because `erly-syntax`'s

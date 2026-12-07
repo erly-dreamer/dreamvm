@@ -300,8 +300,29 @@ fn write_escaped_atom_char<W: core::fmt::Write>(out: &mut W, c: char) -> core::f
 /// quoted form, where escape sequences have to be decoded into a fresh
 /// buffer. Callers that need an owned name call `.into_owned()`.
 pub fn parse_atom_name(input: &str) -> Option<(Cow<'_, str>, &str)> {
+    parse_atom_name_in(input, Strictness::ErlangSource)
+}
+
+/// As [`parse_atom_name`], for the display forms of [`Mfa`](crate::Mfa) and
+/// [`Ref`](crate::Ref): accepts every name [`write_atom_name`] can emit,
+/// including those containing U+FFFE and U+FFFF, which are valid [`Atom`]s
+/// that Erlang source cannot spell.
+pub(crate) fn parse_display_atom_name(input: &str) -> Option<(Cow<'_, str>, &str)> {
+    parse_atom_name_in(input, Strictness::AtomDomain)
+}
+
+/// What a quoted atom may contain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strictness {
+    /// What `erl_scan` accepts: no U+FFFE or U+FFFF.
+    ErlangSource,
+    /// Any [`Atom`](crate::Atom) name.
+    AtomDomain,
+}
+
+fn parse_atom_name_in(input: &str, strictness: Strictness) -> Option<(Cow<'_, str>, &str)> {
     if input.starts_with('\'') {
-        parse_quoted_atom_name(input).map(|(name, rest)| (Cow::Owned(name), rest))
+        parse_quoted_atom_name(input, strictness).map(|(name, rest)| (Cow::Owned(name), rest))
     } else {
         parse_bare_atom_name(input).map(|(name, rest)| (Cow::Borrowed(name), rest))
     }
@@ -326,7 +347,7 @@ fn parse_bare_atom_name(input: &str) -> Option<(&str, &str)> {
     Some(input.split_at(end))
 }
 
-fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
+fn parse_quoted_atom_name(input: &str, strictness: Strictness) -> Option<(String, &str)> {
     // input starts with '\''
     let mut chars = input[1..].char_indices().peekable();
     // Escapes only ever shrink: no decoded name is longer than its source
@@ -343,7 +364,9 @@ fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
                 // backslash-escaped characters and `\x{...}` alike
                 // (`erl_scan.erl` `?UNICODE`). Surrogates and values above
                 // U+10FFFF are already unrepresentable as `char`.
-                if result.contains(['\u{fffe}', '\u{ffff}']) {
+                if strictness == Strictness::ErlangSource
+                    && result.contains(['\u{fffe}', '\u{ffff}'])
+                {
                     return None;
                 }
                 return Some((result, &input[consumed..]));
@@ -556,6 +579,22 @@ mod tests {
         assert!(matches!(bare, Cow::Borrowed(_)), "bare name must borrow");
         let (quoted, _) = parse_atom_name("'a b'").expect("parses");
         assert!(matches!(quoted, Cow::Owned(_)), "quoted name must own");
+    }
+
+    #[test]
+    fn display_parser_accepts_what_the_source_scanner_rejects() {
+        // The identity display forms must read back everything
+        // `write_atom_name` emits, including the two noncharacters.
+        for name in ["a\u{fffe}b", "\u{ffff}"] {
+            let mut written = String::new();
+            write_atom_name(&mut written, name).expect("writes");
+            assert!(parse_atom_name(&written).is_none(), "{written:?}");
+            let (parsed, rest) = parse_display_atom_name(&written).expect("display parses");
+            assert_eq!((parsed.as_ref(), rest), (name, ""));
+        }
+        for escaped in ["'\\x{fffe}'", "'\\x{FFFF}'"] {
+            assert!(parse_display_atom_name(escaped).is_some(), "{escaped}");
+        }
     }
 
     #[test]
