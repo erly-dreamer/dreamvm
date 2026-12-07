@@ -1412,10 +1412,7 @@ impl VmIsolate {
         #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
 
-        #[cfg(any(feature = "fs", feature = "net"))]
         let live = wire_live_io_registries(&code_path, &dir, &atoms, &shared_lits, res_key);
-        #[cfg(not(any(feature = "fs", feature = "net")))]
-        wire_live_io_registries(&code_path, &dir, &atoms, &shared_lits, res_key);
         #[cfg(feature = "fs")]
         let file_registry = live.file_registry;
         #[cfg(feature = "net")]
@@ -1520,6 +1517,7 @@ impl VmIsolate {
         );
 
         let subsystems = Arc::new(CoreVmSubsystems {
+            tty_select: live.tty_select,
             #[cfg(feature = "ports")]
             dir: Arc::downgrade(&dir),
             #[cfg(feature = "ets")]
@@ -1641,10 +1639,7 @@ impl VmIsolate {
         #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
 
-        #[cfg(any(feature = "fs", feature = "net"))]
         let live = wire_live_io_registries(&code_path, &dir, &atoms, &shared_lits, res_key);
-        #[cfg(not(any(feature = "fs", feature = "net")))]
-        wire_live_io_registries(&code_path, &dir, &atoms, &shared_lits, res_key);
         #[cfg(feature = "fs")]
         let file_registry = live.file_registry;
         #[cfg(feature = "net")]
@@ -1725,6 +1720,7 @@ impl VmIsolate {
         );
 
         let subsystems = Arc::new(CoreVmSubsystems {
+            tty_select: live.tty_select,
             #[cfg(feature = "ports")]
             dir: Arc::downgrade(&dir),
             #[cfg(feature = "ets")]
@@ -2507,6 +2503,7 @@ impl VmIsolate {
             );
             crate::grain_beam::unregister_beam_vm_attachment(&self.atoms);
         }
+        self.subsystems.tty_select.retire();
         // No process runs any more. The subsystems own the Rustler lease,
         // whose callbacks own the directory, so the directory lets go of them.
         self.dir.set_subsystems(None);
@@ -4363,7 +4360,7 @@ fn install_ets_host_hooks(
 
 /// The live per-VM registries both fresh and restored assembly install over
 /// their own code path and process directory. Fields follow the `fs` / `net`
-/// features; the tty select sink is installed unconditionally.
+/// features; the tty select target is installed unconditionally.
 fn wire_live_io_registries(
     code_path: &Arc<RwLock<CodePath>>,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
@@ -4399,8 +4396,8 @@ fn wire_live_io_registries(
         }
         reg
     };
-    crate::core_host::homes::install_tty_select_sink(dir, atoms, res_key);
     LiveIoRegistries {
+        tty_select: crate::core_host::homes::install_tty_select_target(dir, atoms, res_key),
         #[cfg(feature = "fs")]
         file_registry,
         #[cfg(feature = "net")]
@@ -4411,6 +4408,7 @@ fn wire_live_io_registries(
 }
 
 struct LiveIoRegistries {
+    tty_select: crate::core_host::homes::TtySelectTargetGuard,
     #[cfg(feature = "fs")]
     file_registry: Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
     #[cfg(feature = "net")]
@@ -4745,6 +4743,8 @@ fn notify_erl_signal_server(
 }
 
 struct CoreVmSubsystems {
+    /// Routes terminal readiness here. First, so it drops before `resources`.
+    tty_select: crate::core_host::homes::TtySelectTargetGuard,
     #[cfg(feature = "ports")]
     dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
     #[cfg(feature = "ets")]

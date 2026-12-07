@@ -7,11 +7,11 @@
 //! `tty_select/2` and `read_nif/3` re-arm a one-shot read readiness
 //! notification, as `enif_select(ERL_NIF_SELECT_READ)` does: a dedicated
 //! input thread waits for stdin and hands `{select, Tty, Ref, ready_input}`
-//! to the sink a VM installs with [`set_select_sink`]. No scheduler thread
+//! to the sink the host installs with [`install_select_sink`]. No scheduler thread
 //! waits for terminal input; `read_nif/3` reads only bytes that are ready.
 
 use std::os::fd::BorrowedFd;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use dreamvm_core_bif::registry::CoreBifEnv;
@@ -898,55 +898,107 @@ pub struct TtySelect {
     pub select_ref: (u32, u64),
 }
 
-/// Delivers `{select, Tty, Ref, ready_input}` for one [`TtySelect`].
-pub type TtySelectSink = Arc<dyn Fn(TtySelect) + Send + Sync>;
-
-static SELECT_SINK: RwLock<Option<TtySelectSink>> = RwLock::new(None);
-
-/// Installs or clears the delivery for read readiness. Standard input is one
-/// per OS process, so the last VM to install a sink receives it.
-pub fn set_select_sink(sink: Option<TtySelectSink>) {
-    *SELECT_SINK.write().unwrap_or_else(PoisonError::into_inner) = sink;
+/// What became of one [`TtySelect`] handed to a [`TtySelectSink`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtySelectDelivery {
+    /// The target process has the message.
+    Delivered,
+    /// The VM or the process that asked is gone, so the request is dropped.
+    VmOrTargetGone,
+    /// No sink is installed, so the request stays armed for a later try.
+    NoSink,
 }
 
+/// Delivers `{select, Tty, Ref, ready_input}` for one [`TtySelect`].
+pub type TtySelectSink = Arc<dyn Fn(&TtySelect) -> TtySelectDelivery + Send + Sync>;
+
+static SELECT_SINK: OnceLock<TtySelectSink> = OnceLock::new();
+
+/// Installs the process-wide delivery for read readiness, which every VM in
+/// the process shares. The first sink stays; later calls change nothing.
+pub fn install_select_sink(sink: TtySelectSink) {
+    let _ = SELECT_SINK.set(sink);
+}
+
+/// Drops the armed request when its tty belongs to the resource table
+/// `table_id`, whether or not input ever arrives. Returns whether it did.
+pub fn clear_armed_for_table(table_id: usize) -> bool {
+    WAITER.clear_for_table(table_id)
+}
+
+struct ArmedSelect {
+    /// The armed request and the generation [`InputWaiter::arm`] gave it.
+    request: Option<(u64, TtySelect)>,
+    last_gen: u64,
+}
+
+/// Holds the one armed request: a process has one standard input, so the
+/// latest request replaces an earlier one, another VM's included.
 struct InputWaiter {
-    armed: Mutex<Option<TtySelect>>,
+    armed: Mutex<ArmedSelect>,
     wake: Condvar,
 }
+
+static WAITER: InputWaiter = InputWaiter::new();
 
 impl InputWaiter {
     const fn new() -> Self {
         Self {
-            armed: Mutex::new(None),
+            armed: Mutex::new(ArmedSelect {
+                request: None,
+                last_gen: 0,
+            }),
             wake: Condvar::new(),
         }
     }
 
-    /// Arms a one-shot notification, replacing any earlier one.
-    fn arm(&self, request: TtySelect) {
-        *self.armed.lock().unwrap_or_else(PoisonError::into_inner) = Some(request);
-        self.wake.notify_one();
+    fn lock(&self) -> MutexGuard<'_, ArmedSelect> {
+        self.armed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hands the armed request to `sink`. Without a sink the request stays
-    /// armed for a later readiness, and nothing is delivered.
+    /// Arms a one-shot notification, replacing any earlier one.
+    fn arm(&self, request: TtySelect) {
+        let replaced = {
+            let mut armed = self.lock();
+            armed.last_gen += 1;
+            let generation = armed.last_gen;
+            armed.request.replace((generation, request))
+        };
+        self.wake.notify_one();
+        // Releasing a tty's custody can run its finalizer, so no lock is held.
+        drop(replaced);
+    }
+
+    /// Removes the armed request if `retire` accepts it, and drops it unlocked.
+    fn retire_if(&self, retire: impl FnOnce(&(u64, TtySelect)) -> bool) -> bool {
+        let retired = self.lock().request.take_if(|armed| retire(armed));
+        retired.is_some()
+    }
+
+    fn clear_for_table(&self, table_id: usize) -> bool {
+        self.retire_if(|(_, request)| request.tty.table_id() == table_id)
+    }
+
+    /// Hands the armed request to `sink`, which runs without a lock, and
+    /// returns whether the request is settled. Without a sink it stays armed
+    /// for a later readiness. A request armed while the sink ran stays armed.
     fn deliver(&self, sink: Option<&TtySelectSink>) -> bool {
-        let Some(sink) = sink else {
+        let Some((sampled, request)) = self.lock().request.clone() else {
             return false;
         };
-        let request = self
-            .armed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        request.map(|request| sink(request)).is_some()
+        match sink.map_or(TtySelectDelivery::NoSink, |sink| sink(&request)) {
+            TtySelectDelivery::Delivered | TtySelectDelivery::VmOrTargetGone => {
+                self.retire_if(|(generation, _)| *generation == sampled);
+                true
+            }
+            TtySelectDelivery::NoSink => false,
+        }
     }
 }
 
 /// The input thread's waiter, starting the thread on first use. A thread the
 /// host cannot start is `system_limit`, and the next call tries again.
 fn input_waiter() -> Result<&'static InputWaiter, BifErr> {
-    static WAITER: InputWaiter = InputWaiter::new();
     static STARTED: Mutex<bool> = Mutex::new(false);
     let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
     if !*started {
@@ -974,8 +1026,8 @@ fn input_thread(waiter: &'static InputWaiter) {
     const POLL: Duration = Duration::from_millis(100);
     loop {
         {
-            let mut armed = waiter.armed.lock().unwrap_or_else(PoisonError::into_inner);
-            while armed.is_none() {
+            let mut armed = waiter.lock();
+            while armed.request.is_none() {
                 armed = waiter
                     .wake
                     .wait(armed)
@@ -989,11 +1041,7 @@ fn input_thread(waiter: &'static InputWaiter) {
             }
             continue;
         }
-        let sink = SELECT_SINK
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if !waiter.deliver(sink.as_ref()) {
+        if !waiter.deliver(SELECT_SINK.get()) {
             std::thread::sleep(POLL);
         }
     }
@@ -1153,28 +1201,93 @@ mod tests {
         );
     }
 
-    #[test]
-    fn readiness_without_a_sink_keeps_the_request_armed() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let table = dreamvm_core_heap::cold_resources::SharedColdResourceTable::new();
+    /// A request of `table` whose select reference is `id`.
+    fn tty_select(
+        table: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+        id: u64,
+    ) -> TtySelect {
         let (tty, _arc) = table.alloc_resource_arc_sized(Arc::new(()), None, 0);
-        let waiter = InputWaiter::new();
-        waiter.arm(TtySelect {
+        TtySelect {
             target_pid: RawWord::nil(),
             tty,
-            select_ref: (0, 7),
-        });
-        assert!(!waiter.deliver(None));
+            select_ref: (0, id),
+        }
+    }
 
-        let delivered = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&delivered);
-        let sink: TtySelectSink = Arc::new(move |ready: TtySelect| {
-            seen.store(ready.select_ref.1 as usize, Ordering::SeqCst);
+    /// A sink that records each request's reference and answers `outcome`.
+    fn recording_sink(outcome: TtySelectDelivery) -> (TtySelectSink, Arc<Mutex<Vec<u64>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let sink: TtySelectSink = Arc::new(move |ready: &TtySelect| {
+            record.lock().unwrap().push(ready.select_ref.1);
+            outcome
         });
+        (sink, seen)
+    }
+
+    #[test]
+    fn tty_readiness_without_a_sink_keeps_the_request_armed() {
+        let table = dreamvm_core_heap::cold_resources::SharedColdResourceTable::new();
+        let waiter = InputWaiter::new();
+        waiter.arm(tty_select(&table, 7));
+        assert!(!waiter.deliver(None));
+        let (absent, _) = recording_sink(TtySelectDelivery::NoSink);
+        assert!(!waiter.deliver(Some(&absent)));
+
+        let (sink, seen) = recording_sink(TtySelectDelivery::Delivered);
         assert!(waiter.deliver(Some(&sink)));
-        assert_eq!(delivered.load(Ordering::SeqCst), 7);
         assert!(!waiter.deliver(Some(&sink)), "a request is delivered once");
+        assert_eq!(*seen.lock().unwrap(), [7]);
+    }
+
+    #[test]
+    fn a_tty_request_whose_target_is_gone_is_tried_once() {
+        let table = dreamvm_core_heap::cold_resources::SharedColdResourceTable::new();
+        let waiter = InputWaiter::new();
+        waiter.arm(tty_select(&table, 7));
+        let (sink, seen) = recording_sink(TtySelectDelivery::VmOrTargetGone);
+        assert!(waiter.deliver(Some(&sink)));
+        assert!(!waiter.deliver(Some(&sink)));
+        assert_eq!(*seen.lock().unwrap(), [7]);
+    }
+
+    /// The process a message wakes can arm again before the sink returns.
+    #[test]
+    fn a_tty_request_armed_while_the_sink_runs_stays_armed() {
+        for outcome in [
+            TtySelectDelivery::Delivered,
+            TtySelectDelivery::VmOrTargetGone,
+        ] {
+            let table = dreamvm_core_heap::cold_resources::SharedColdResourceTable::new();
+            let waiter = Arc::new(InputWaiter::new());
+            waiter.arm(tty_select(&table, 1));
+            let (rearm, next) = (Arc::clone(&waiter), tty_select(&table, 2));
+            let sink: TtySelectSink = Arc::new(move |ready: &TtySelect| {
+                assert_eq!(ready.select_ref.1, 1);
+                rearm.arm(next.clone());
+                outcome
+            });
+            assert!(waiter.deliver(Some(&sink)));
+
+            let (sink, seen) = recording_sink(TtySelectDelivery::Delivered);
+            assert!(waiter.deliver(Some(&sink)));
+            assert_eq!(*seen.lock().unwrap(), [2]);
+        }
+    }
+
+    #[test]
+    fn clearing_a_table_drops_only_its_own_tty_request() {
+        let ours = dreamvm_core_heap::cold_resources::SharedColdResourceTable::new();
+        let other = dreamvm_core_heap::cold_resources::SharedColdResourceTable::new();
+        let waiter = InputWaiter::new();
+        let request = tty_select(&ours, 7);
+        let id = request.tty.id();
+        waiter.arm(request);
+        assert!(!waiter.clear_for_table(other.table_id()));
+        assert!(ours.is_live(id), "the armed request holds its tty");
+        assert!(waiter.clear_for_table(ours.table_id()));
+        assert!(!ours.is_live(id), "the dropped request released its tty");
+        assert!(!waiter.clear_for_table(ours.table_id()));
     }
 
     #[test]

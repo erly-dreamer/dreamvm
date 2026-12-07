@@ -27,6 +27,8 @@ use crate::fiber_types::{FiberCallError, FiberSendError, ProcessEffectError, Pro
 use crate::process_effects::{
     EffectTarget, effect_target, exit_remote, link_remote, monitor_remote, unlink_remote,
 };
+#[cfg(feature = "beam-core")]
+use dreamvm_bif_stdlib::prim_tty_nif::{TtySelect, TtySelectDelivery};
 #[cfg(all(feature = "beam-core", feature = "ports"))]
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use dreamvm_core_actor::{
@@ -8031,34 +8033,34 @@ struct TtySelectTarget {
 static TTY_SELECT_TARGETS: Mutex<Vec<TtySelectTarget>> = Mutex::new(Vec::new());
 
 #[cfg(feature = "beam-core")]
-static TTY_SELECT_DISPATCHER_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+fn tty_select_targets() -> std::sync::MutexGuard<'static, Vec<TtySelectTarget>> {
+    TTY_SELECT_TARGETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
+/// Sends `{select, Tty, Ref, ready_input}` to the process that armed `ready`,
+/// in the VM whose resource table owns its tty.
 #[cfg(feature = "beam-core")]
-fn dispatch_tty_select(ready: dreamvm_bif_stdlib::prim_tty_nif::TtySelect) {
+fn dispatch_tty_select(ready: &TtySelect) -> TtySelectDelivery {
     use dreamvm_core_bif::RegionOwnerBifExt as _;
 
     if ready.tty.table_dropped() {
-        return;
+        return TtySelectDelivery::VmOrTargetGone;
     }
     let table_id = ready.tty.table_id();
-    let target = {
-        let mut targets = TTY_SELECT_TARGETS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        targets.retain(|entry| entry.dir.strong_count() > 0 && entry.atoms.strong_count() > 0);
-        targets
-            .iter()
-            .find(|entry| entry.table_id == table_id)
-            .map(|entry| (entry.dir.upgrade(), entry.atoms.upgrade()))
-    };
+    let target = tty_select_targets()
+        .iter()
+        .find(|entry| entry.table_id == table_id)
+        .map(|entry| (entry.dir.upgrade(), entry.atoms.upgrade()));
     let Some((Some(dir), Some(atoms))) = target else {
-        return;
+        return TtySelectDelivery::VmOrTargetGone;
     };
     let mut owner = RegionOwner::with_capacity(16, 0);
     let Some((tty, _)) = owner.with_bif_ctx(|ctx| {
         dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(&mut ctx.heap, &ready.tty)
     }) else {
-        return;
+        return TtySelectDelivery::VmOrTargetGone;
     };
     let select_ref =
         dreamvm_core_actor::alloc_local_ref_parts_on_owner(&mut owner, ready.select_ref);
@@ -8068,16 +8070,21 @@ fn dispatch_tty_select(ready: dreamvm_bif_stdlib::prim_tty_nif::TtySelect) {
         select_ref,
         RawWord::atom(atoms.intern("ready_input")),
     ]) else {
-        return;
+        return TtySelectDelivery::VmOrTargetGone;
     };
     let payload = DetachedTerm::from_owner(&mut owner, message);
-    let _ = dir.send_signal(
+    let sent = dir.send_signal(
         ready.target_pid,
         dreamvm_core_actor::SignalEnvelope::Message {
             from: RawWord::nil(),
             payload,
         },
     );
+    if sent {
+        TtySelectDelivery::Delivered
+    } else {
+        TtySelectDelivery::VmOrTargetGone
+    }
 }
 
 /// The socket an `erlang:monitor(socket, Target)` names, as `{'$socket',
@@ -8141,37 +8148,56 @@ pub(crate) fn attach_socket_monitor(
     }
 }
 
-/// Registers a VM in the process-wide `prim_tty` read-readiness dispatcher so
-/// `{select, Tty, Ref, ready_input}` is routed to the VM whose
-/// `SharedColdResourceTable` owns `Tty`, without clobbering sibling VMs.
+/// Registers a VM with the process-wide `prim_tty` read-readiness dispatcher,
+/// which routes `{select, Tty, Ref, ready_input}` to the VM whose resource
+/// table (`table_id`) owns `Tty`. Every VM in the process has its own entry,
+/// which lasts as long as the returned guard.
 #[cfg(feature = "beam-core")]
-pub(crate) fn install_tty_select_sink(
+pub(crate) fn install_tty_select_target(
     dir: &Arc<PidSlotDirectory>,
     atoms: &Arc<AtomTable>,
     table_id: usize,
-) {
-    {
-        let mut targets = TTY_SELECT_TARGETS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        targets.retain(|entry| {
-            entry.dir.strong_count() > 0
-                && entry.atoms.strong_count() > 0
-                && entry.table_id != table_id
-        });
-        targets.push(TtySelectTarget {
-            table_id,
-            dir: Arc::downgrade(dir),
-            atoms: Arc::downgrade(atoms),
-        });
-    }
-    TTY_SELECT_DISPATCHER_INSTALLED.get_or_init(|| {
-        dreamvm_bif_stdlib::prim_tty_nif::set_select_sink(Some(Arc::new(dispatch_tty_select)));
+) -> TtySelectTargetGuard {
+    tty_select_targets().push(TtySelectTarget {
+        table_id,
+        dir: Arc::downgrade(dir),
+        atoms: Arc::downgrade(atoms),
     });
+    dreamvm_bif_stdlib::prim_tty_nif::install_select_sink(Arc::new(dispatch_tty_select));
+    TtySelectTargetGuard { table_id }
+}
+
+/// A VM's entry with the `prim_tty` read-readiness dispatcher.
+///
+/// Its owner also holds the resource table, so `table_id` names no other
+/// table while the guard lives.
+#[cfg(feature = "beam-core")]
+pub(crate) struct TtySelectTargetGuard {
+    table_id: usize,
+}
+
+#[cfg(feature = "beam-core")]
+impl TtySelectTargetGuard {
+    /// Removes the entry and drops a request the VM left armed, even when
+    /// standard input never becomes ready. A stopping VM calls this once its
+    /// schedulers have ended, since handles can keep its subsystems longer.
+    pub(crate) fn retire(&self) {
+        tty_select_targets().retain(|entry| entry.table_id != self.table_id);
+        dreamvm_bif_stdlib::prim_tty_nif::clear_armed_for_table(self.table_id);
+    }
+}
+
+#[cfg(feature = "beam-core")]
+impl Drop for TtySelectTargetGuard {
+    fn drop(&mut self) {
+        self.retire();
+    }
 }
 
 #[cfg(feature = "beam-core")]
 pub(crate) struct HostBeamSubsystems {
+    /// Routes terminal readiness here. First, so it drops before `resources`.
+    tty_select: TtySelectTargetGuard,
     #[cfg(feature = "ets")]
     ets_registry: Arc<dreamvm_ets::registry::CoreEtsRegistry>,
     #[cfg(feature = "fs")]
@@ -8253,6 +8279,7 @@ impl HostBeamSubsystems {
     }
 
     fn close_all_on_vm_stop(&self, dir: &PidSlotDirectory) {
+        self.tty_select.retire();
         #[cfg_attr(not(any(feature = "fs", feature = "net")), allow(unused_variables))]
         for raw in dir.all_live_pids() {
             #[cfg(feature = "fs")]
@@ -9318,6 +9345,7 @@ impl CoreVm {
                 Arc::clone(&dir.native_jobs_running),
             );
             let subsystems = Arc::new(HostBeamSubsystems {
+                tty_select: install_tty_select_target(&dir, &atoms, res_key),
                 #[cfg(feature = "ets")]
                 ets_registry,
                 #[cfg(feature = "fs")]
@@ -9367,7 +9395,6 @@ impl CoreVm {
             dir.set_subsystems(Some(
                 Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
             ));
-            install_tty_select_sink(&dir, &atoms, shared_resources.table_id());
 
             (
                 dir,
@@ -12537,7 +12564,6 @@ mod custody_unit_tests {
     #[test]
     fn tty_select_sink_routes_to_owning_vm_after_sibling_vm_starts_and_stops() {
         use crate::{Delivery, ProcessSpec, Vm, VmConfig};
-        use dreamvm_bif_stdlib::prim_tty_nif::TtySelect;
 
         type SelectMsg = (Atom, OwnedTerm, OwnedTerm, Atom);
 
@@ -12583,11 +12609,12 @@ mod custody_unit_tests {
                 .alloc_resource_arc_sized(Arc::new(2_u32), None, 0);
 
         // While both VMs are live, VM A's TtySelect routes exclusively to VM A.
-        dispatch_tty_select(TtySelect {
+        let sent = dispatch_tty_select(&TtySelect {
             target_pid: proc_a.raw_pid(),
             tty: tty_a.clone(),
             select_ref: (0, 101),
         });
+        assert_eq!(sent, TtySelectDelivery::Delivered);
         let (tag1, _tty1, _ref1, event1) = a_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("VM A receives first ready_input while VM B is live");
@@ -12604,11 +12631,12 @@ mod custody_unit_tests {
         drop(proc_b);
         let _ = vm_b.stop_blocking();
 
-        dispatch_tty_select(TtySelect {
+        let sent = dispatch_tty_select(&TtySelect {
             target_pid: proc_a.raw_pid(),
             tty: tty_a,
             select_ref: (0, 102),
         });
+        assert_eq!(sent, TtySelectDelivery::Delivered);
         let (tag2, _tty2, _ref2, event2) = a_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("VM A still receives ready_input after VM B stopped and dropped");
@@ -12616,17 +12644,120 @@ mod custody_unit_tests {
         assert_eq!(event2, Atom::known("ready_input"));
 
         // Late notification for dropped VM B is discarded rather than misrouted to VM A.
-        dispatch_tty_select(TtySelect {
+        let sent = dispatch_tty_select(&TtySelect {
             target_pid: proc_b_raw,
             tty: tty_b,
             select_ref: (0, 103),
         });
+        assert_eq!(sent, TtySelectDelivery::VmOrTargetGone);
         assert!(
             a_rx.recv_timeout(Duration::from_millis(50)).is_err(),
             "dropped VM B's late tty readiness must not misroute to VM A"
         );
 
+        // A live VM whose process is gone has no one to deliver to.
+        let (tty_a, _custody_a) =
+            vm_a.node()
+                .core()
+                .inner
+                .resources
+                .alloc_resource_arc_sized(Arc::new(3_u32), None, 0);
+        let sent = dispatch_tty_select(&TtySelect {
+            target_pid: RawWord::pid(u32::MAX >> 8, 0),
+            tty: tty_a,
+            select_ref: (0, 104),
+        });
+        assert_eq!(sent, TtySelectDelivery::VmOrTargetGone);
+
         let _ = vm_a.stop_blocking();
+    }
+
+    /// Runs `prim_tty:tty_select/2` as a process of the VM that owns `resources`.
+    #[cfg(feature = "beam-core")]
+    fn arm_tty_select(atoms: &AtomTable, resources: &SharedColdResourceTable) {
+        use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistry};
+        use dreamvm_core_bif::{BifVal, RegionOwnerBifExt as _};
+
+        let nif = |name, arity| {
+            CoreBifRegistry::resolve_nif_stub_by_names("prim_tty", name, arity)
+                .expect("a linked prim_tty NIF")
+        };
+        let (create, select) = (nif("tty_create", 1), nif("tty_select", 2));
+        let ets = dreamvm_core_heap::ets::EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(256, 0);
+        let select_ref = alloc_local_ref_on_owner(&mut owner, alloc_kernel_ref_id());
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), atoms, &ets);
+                env.resources = resources;
+                let stdout = BifVal::from_raw_unchecked_call(RawWord::atom(atoms.intern("stdout")));
+                let created = CoreBifRegistry::call(create, &mut env, &[stdout]).into_result();
+                let created = created.expect("tty_create/1").raw();
+                let tty = env.tuple_elements(created).expect("{ok, Tty}")[1];
+                let args = [tty, select_ref].map(BifVal::from_raw_unchecked_call);
+                let armed = CoreBifRegistry::call(select, &mut env, &args).into_result();
+                assert_eq!(armed.expect("tty_select/2").raw(), RawWord::atom(ATOM_OK));
+            })
+            .expect("the NIFs run");
+    }
+
+    /// The child's standard input stays open and silent, so only the VM's end
+    /// can drop what it left armed.
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn a_stopped_vm_drops_its_armed_tty_select_while_stdin_is_silent() {
+        use crate::core_vm::VmIsolate;
+        use crate::{Vm, VmConfig};
+        use dreamvm_bif_stdlib::prim_tty_nif::clear_armed_for_table;
+
+        const CHILD: &str = "DREAMVM_TEST_SILENT_STDIN";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            let name = std::thread::current().name().expect("test name").to_owned();
+            child
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD, "1");
+            let run = dreamvm_test_toolchain::spawn_bounded_with_input(&mut child, b"")
+                .wait(Duration::from_secs(20));
+            assert!(
+                run.code() == 0 && run.stdout.contains("1 passed"),
+                "{}",
+                run.combined()
+            );
+            return;
+        }
+
+        let vm = Vm::start_blocking(VmConfig::new().schedulers(1)).expect("VM boots");
+        let inner = Arc::clone(&vm.node().core().inner);
+        let arm_vm = || arm_tty_select(&inner.atoms, &inner.resources);
+        let vm_table = inner.resources.table_id();
+
+        // Each isolate drops its own request, and leaves the other VM's alone.
+        for stop in [true, false] {
+            let isolate = VmIsolate::new();
+            let code = isolate.code_server();
+            let isolate_table = code.resources.table_id();
+            arm_tty_select(isolate.atoms(), &code.resources);
+            assert!(clear_armed_for_table(isolate_table), "the isolate armed");
+            arm_tty_select(isolate.atoms(), &code.resources);
+            if stop {
+                let _ = isolate.stop();
+            } else {
+                drop(isolate);
+            }
+            assert!(!clear_armed_for_table(isolate_table));
+
+            let sibling = VmIsolate::new();
+            arm_vm();
+            let _ = sibling.stop();
+            assert!(clear_armed_for_table(vm_table), "the VM's request survived");
+        }
+
+        // `inner` outlives the stop, as a process handle would.
+        arm_vm();
+        let _ = vm.stop_blocking();
+        assert!(!clear_armed_for_table(vm_table));
     }
 }
 
