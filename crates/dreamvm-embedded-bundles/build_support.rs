@@ -807,21 +807,41 @@ fn add_file_selected<W: std::io::Write + std::io::Seek>(
 
 /// The ZIP entry name for `relative`: its components joined by `/`.
 ///
-/// A component that is not UTF-8 has no faithful ZIP spelling, and a lossy one
-/// could merge two distinct files into one entry name, so it is refused.
-fn archive_name(relative: &Path) -> std::io::Result<String> {
+/// The path must be non-empty, relative and made only of normal components: the
+/// runtime refuses empty, `.`, `..` and rooted names. A component that is not
+/// UTF-8 has no faithful ZIP spelling (a lossy one could merge two distinct
+/// files into one entry name), and one containing `\` or NUL would be rejected
+/// when the runtime indexes the archive, so all are refused here.
+pub(crate) fn archive_name(relative: &Path) -> std::io::Result<String> {
     let mut name = String::new();
     for component in relative.components() {
-        let Some(part) = component.as_os_str().to_str() else {
+        let Component::Normal(part) = component else {
+            return Err(invalid_data(format!(
+                "{} is not a plain relative path and cannot be named in an archive",
+                relative.display()
+            )));
+        };
+        let Some(part) = part.to_str() else {
             return Err(invalid_data(format!(
                 "{} is not valid UTF-8 and cannot be named in an archive",
                 relative.display()
             )));
         };
+        if part.contains(['\\', '\0']) {
+            return Err(invalid_data(format!(
+                "{} has a backslash or NUL in a component and cannot be named in an archive",
+                relative.display()
+            )));
+        }
         if !name.is_empty() {
             name.push('/');
         }
         name.push_str(part);
+    }
+    if name.is_empty() {
+        return Err(invalid_data(
+            "an archive entry needs a non-empty relative name",
+        ));
     }
     Ok(name)
 }

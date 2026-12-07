@@ -32,6 +32,7 @@ use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
+use crate::archive::MAX_APP_RESOURCE_BYTES;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, MAX_APPLICATION_FILE_BYTES,
@@ -307,63 +308,88 @@ struct RawZipEntry {
     parsed_module_name: Option<String>,
 }
 
+/// Reads `reader` to its end, consuming at most `cap + 1` bytes; a result longer
+/// than `cap` means the stream overran the cap.
+fn read_capped(reader: impl Read, cap: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Reads every entry of a ZIP, bounding each body by its entry cap and by what
+/// is left of the aggregate budget before it is inflated. `descriptor` names an
+/// `.app` entry that is further capped at [`MAX_APP_RESOURCE_BYTES`].
 fn read_zip_entries(
     label: &str,
     zip_bytes: &[u8],
     max_entry_bytes: u64,
     max_total_bytes: u64,
+    descriptor: Option<&str>,
 ) -> Result<Vec<RawZipEntry>, ShakeError> {
+    let read_error = |detail: String| ShakeError::ArchiveRead {
+        archive: label.to_owned(),
+        detail,
+    };
     let mut archive =
-        zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| ShakeError::ArchiveRead {
-            archive: label.to_owned(),
-            detail: e.to_string(),
-        })?;
+        zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| read_error(e.to_string()))?;
     let mut out = Vec::with_capacity(archive.len());
     let mut total_uncompressed = 0_u64;
     for idx in 0..archive.len() {
-        let file = archive.by_index(idx).map_err(|e| ShakeError::ArchiveRead {
-            archive: label.to_owned(),
-            detail: e.to_string(),
-        })?;
+        let file = archive
+            .by_index(idx)
+            .map_err(|e| read_error(e.to_string()))?;
         let name = file.name().to_owned();
         let is_dir = file.is_dir();
         let compression = file.compression();
         let mode = file.unix_mode().unwrap_or(APPLICATION_FILE_MODE);
         let mut bytes = Vec::new();
         if !is_dir {
-            if file.size() > max_entry_bytes {
-                return Err(ShakeError::ArchiveRead {
-                    archive: label.to_owned(),
-                    detail: format!(
-                        "entry {name:?} declares {} uncompressed bytes (limit {max_entry_bytes})",
-                        file.size()
-                    ),
-                });
+            let is_descriptor = descriptor == Some(name.as_str());
+            let entry_cap = if is_descriptor {
+                max_entry_bytes.min(MAX_APP_RESOURCE_BYTES as u64)
+            } else {
+                max_entry_bytes
+            };
+            let remaining = max_total_bytes.saturating_sub(total_uncompressed);
+            let over_entry = |size: Option<u64>| {
+                if is_descriptor {
+                    ShakeError::UnreadableApp {
+                        archive: label.to_owned(),
+                        entry: name.clone(),
+                        detail: format!("resource exceeds the {entry_cap} byte limit"),
+                    }
+                } else {
+                    read_error(match size {
+                        Some(size) => format!(
+                            "entry {name:?} declares {size} uncompressed bytes (limit {entry_cap})"
+                        ),
+                        None => format!(
+                            "entry {name:?} exceeds uncompressed byte limit ({entry_cap} bytes)"
+                        ),
+                    })
+                }
+            };
+            let over_total = || {
+                read_error(format!(
+                    "archive exceeds total uncompressed byte limit ({max_total_bytes} bytes)"
+                ))
+            };
+            if file.size() > entry_cap {
+                return Err(over_entry(Some(file.size())));
             }
-            let mut limited = file.take(max_entry_bytes.saturating_add(1));
-            limited
-                .read_to_end(&mut bytes)
-                .map_err(|e| ShakeError::ArchiveRead {
-                    archive: label.to_owned(),
-                    detail: e.to_string(),
-                })?;
-            if bytes.len() as u64 > max_entry_bytes {
-                return Err(ShakeError::ArchiveRead {
-                    archive: label.to_owned(),
-                    detail: format!(
-                        "entry {name:?} exceeds uncompressed byte limit ({max_entry_bytes} bytes)"
-                    ),
-                });
+            if file.size() > remaining {
+                return Err(over_total());
             }
-            total_uncompressed = total_uncompressed
-                .checked_add(bytes.len() as u64)
-                .filter(|&sum| sum <= max_total_bytes)
-                .ok_or_else(|| ShakeError::ArchiveRead {
-                    archive: label.to_owned(),
-                    detail: format!(
-                        "archive exceeds total uncompressed byte limit ({max_total_bytes} bytes)"
-                    ),
-                })?;
+            // The header size is untrusted: bound the inflation itself.
+            bytes = read_capped(file, entry_cap.min(remaining))
+                .map_err(|e| read_error(e.to_string()))?;
+            if bytes.len() as u64 > entry_cap {
+                return Err(over_entry(None));
+            }
+            if bytes.len() as u64 > remaining {
+                return Err(over_total());
+            }
+            total_uncompressed += bytes.len() as u64;
         }
         out.push(RawZipEntry {
             name,
@@ -826,6 +852,7 @@ pub fn shake_bundle_archives(
             &app.zip_bytes,
             MAX_APPLICATION_FILE_BYTES,
             MAX_APPLICATION_TOTAL_BYTES,
+            Some(&format!("ebin/{}.app", app.name)),
         )?);
     }
     let mut otp_entries = match otp_zip {
@@ -834,6 +861,7 @@ pub fn shake_bundle_archives(
             b,
             MAX_ARCHIVE_ENTRY_BYTES,
             MAX_RUNTIME_ARCHIVE_TOTAL_BYTES,
+            None,
         )?),
         None => None,
     };
@@ -843,6 +871,7 @@ pub fn shake_bundle_archives(
             b,
             MAX_ARCHIVE_ENTRY_BYTES,
             MAX_RUNTIME_ARCHIVE_TOTAL_BYTES,
+            None,
         )?),
         None => None,
     };
@@ -1445,16 +1474,60 @@ mod tests {
     fn zip_intake_applies_entry_and_aggregate_budgets_before_retaining_bodies() {
         let bytes = zip_of(&[("a.beam", 64), ("b.beam", 200), ("c.beam", 64)]);
 
-        let detail = refusal(read_zip_entries("t.zip", &bytes, 100, 10_000));
+        let detail = refusal(read_zip_entries("t.zip", &bytes, 100, 10_000, None));
         assert!(
             detail.contains("\"b.beam\"") && detail.contains("limit 100"),
             "{detail}"
         );
 
-        let detail = refusal(read_zip_entries("t.zip", &bytes, 1_000, 300));
+        let detail = refusal(read_zip_entries("t.zip", &bytes, 1_000, 300, None));
         assert!(detail.contains("total uncompressed byte limit"), "{detail}");
 
-        let entries = read_zip_entries("t.zip", &bytes, 1_000, 328).expect("exactly at budget");
+        let entries =
+            read_zip_entries("t.zip", &bytes, 1_000, 328, None).expect("exactly at budget");
         assert_eq!(entries.len(), 3);
+    }
+
+    /// A body is never inflated past the entry cap or the aggregate budget left, even when
+    /// its header understates its size.
+    #[test]
+    fn bounded_reads_stop_one_byte_past_the_cap() {
+        struct Endless(u64);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += buf.len() as u64;
+                buf.fill(0);
+                Ok(buf.len())
+            }
+        }
+        let mut reader = Endless(0);
+        let bytes = read_capped(&mut reader, 10).unwrap();
+        assert_eq!(bytes.len(), 11);
+        assert!(reader.0 < 8 * 1024, "consumed {} bytes", reader.0);
+    }
+
+    /// An entry larger than the aggregate budget left is refused before its body is read.
+    #[test]
+    fn an_entry_beyond_the_remaining_aggregate_budget_is_refused_up_front() {
+        let bytes = zip_of(&[("a.beam", 100), ("b.beam", 1_000_000)]);
+        let detail = refusal(read_zip_entries("t.zip", &bytes, 10_000_000, 200, None));
+        assert!(detail.contains("total uncompressed byte limit"), "{detail}");
+    }
+
+    /// A bundled application's `.app` descriptor is held to the descriptor cap before parsing,
+    /// while other entries keep the generic cap.
+    #[test]
+    fn an_oversized_application_descriptor_is_refused_before_parsing() {
+        let too_big = MAX_APP_RESOURCE_BYTES + 1;
+        let bytes = zip_of(&[("ebin/x.app", too_big), ("priv/data.bin", too_big)]);
+        let error = read_zip_entries("x", &bytes, 10_000_000, 100_000_000, Some("ebin/x.app"))
+            .expect_err("descriptor over the cap");
+        assert!(
+            matches!(&error, ShakeError::UnreadableApp { entry, .. } if entry == "ebin/x.app"),
+            "{error}"
+        );
+        let bytes = zip_of(&[("priv/data.bin", too_big)]);
+        read_zip_entries("x", &bytes, 10_000_000, 100_000_000, Some("ebin/x.app"))
+            .expect("non-descriptor entries keep the generic cap");
     }
 }

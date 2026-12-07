@@ -766,3 +766,22 @@ fn run_bounded_does_not_wait_for_a_descendant_holding_the_pipes() {
     assert_eq!(run.stdout, b"done\n");
     assert!(started.elapsed() < Duration::from_secs(10));
 }
+
+#[test]
+fn archive_names_are_plain_relative_paths_the_runtime_accepts() {
+    assert_eq!(
+        build_support::archive_name(Path::new("lib/kernel/ebin/a.beam")).unwrap(),
+        "lib/kernel/ebin/a.beam"
+    );
+    for bad in ["", "/abs/a.beam", "../a.beam", "a/../b", "./a.beam"] {
+        let error = build_support::archive_name(Path::new(bad)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{bad:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_names_refuse_a_literal_backslash_component() {
+    let error = build_support::archive_name(Path::new("lib/odd\\name.beam")).unwrap_err();
+    assert!(error.to_string().contains("backslash"), "{error}");
+}

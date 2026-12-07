@@ -244,6 +244,14 @@ fn validate_crate_prefix(crate_prefix: &str) -> Result<(), SnapshotBuildError> {
 /// Captures `bundle` and formats a self-contained `64 B`-aligned safe-Rust `.rodata` module
 /// (`pub static BOOT_SNAPSHOT: LazyLock<PrevalidatedBootImage>`).
 ///
+/// `crate_prefix` is the Rust module path the generated `use` imports the
+/// runtime items from (`AlignedBytes`, `AlignedInsns`, `AlignedWords`, `Insn`,
+/// `PrevalidatedBootImage`, `RawWord`, `StaticActorOldSpec`,
+/// `StaticBootImageSpec` and `StaticModuleSpec`). Each of its segments must be
+/// an ASCII identifier (or `crate`, `self`, `super`, or a `r#` raw identifier),
+/// and that path must re-export those items as seen from the module that
+/// includes the generated source.
+///
 /// # Errors
 ///
 /// Returns [`SnapshotBuildError`] if `crate_prefix` is not a valid Rust module
@@ -258,6 +266,14 @@ pub fn capture_bundle_snapshot_rodata(
 }
 
 /// Captures `bundle` with `extra_support_modules` and formats the `.rodata` Rust module source.
+///
+/// `crate_prefix` is the Rust module path the generated `use` imports the
+/// runtime items from (`AlignedBytes`, `AlignedInsns`, `AlignedWords`, `Insn`,
+/// `PrevalidatedBootImage`, `RawWord`, `StaticActorOldSpec`,
+/// `StaticBootImageSpec` and `StaticModuleSpec`). Each of its segments must be
+/// an ASCII identifier (or `crate`, `self`, `super`, or a `r#` raw identifier),
+/// and that path must re-export those items as seen from the module that
+/// includes the generated source.
 ///
 /// # Errors
 ///

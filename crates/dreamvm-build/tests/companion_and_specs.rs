@@ -241,6 +241,42 @@ fn companion_writer_never_edits_descriptors_it_was_not_asked_to() {
     );
 }
 
+/// An inferred sole `.app` is held to the same rules as a named one: it must be a
+/// regular file and declare the application its file name gives.
+#[test]
+fn companion_writer_validates_an_inferred_sole_descriptor() {
+    let tmp = tempdir().expect("tempdir");
+
+    let misnamed = tmp.path().join("misnamed");
+    fs::create_dir_all(&misnamed).expect("create ebin");
+    let other = b"{application, other, [{vsn, \"1\"}, {modules, []}]}.\n";
+    fs::write(misnamed.join("demo.app"), other).expect("write demo.app");
+    let result = write_companion_stubs_to_ebin(&misnamed, None, &[companion("stub")]);
+    assert!(
+        matches!(result, Err(CompanionBuildError::AppNameMismatch { ref expected, ref actual, .. }) if expected == "demo" && actual == "other"),
+        "a sole descriptor declaring another application must be refused, got {result:?}"
+    );
+    assert!(!misnamed.join("stub.beam").exists());
+    assert_eq!(fs::read(misnamed.join("demo.app")).expect("read"), other);
+
+    #[cfg(unix)]
+    {
+        let linked = tmp.path().join("linked");
+        fs::create_dir_all(&linked).expect("create ebin");
+        let real = tmp.path().join("real.app");
+        let body = b"{application, demo, [{vsn, \"1\"}, {modules, []}]}.\n";
+        fs::write(&real, body).expect("write real descriptor");
+        std::os::unix::fs::symlink(&real, linked.join("demo.app")).expect("symlink");
+        let result = write_companion_stubs_to_ebin(&linked, None, &[companion("stub")]);
+        assert!(
+            result.is_err(),
+            "a symlinked sole descriptor must be refused, got {result:?}"
+        );
+        assert!(!linked.join("stub.beam").exists());
+        assert_eq!(fs::read(&real).expect("read"), body);
+    }
+}
+
 #[test]
 fn spec_check_discovers_and_stamps_clean_erlang_beams_on_disk() {
     let otp = OtpInstallation::discover().expect("pinned OTP");

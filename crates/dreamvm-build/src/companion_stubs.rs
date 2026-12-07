@@ -159,7 +159,8 @@ pub fn synthesize_companion_beam(
 /// When `target_app` is `Some(app_name)`, only `ebin_dir/<app_name>.app` is
 /// inspected and updated (verifying its declared application name matches
 /// `app_name`). When `target_app` is `None`, at most one `*.app` file may
-/// exist in `ebin_dir`; multiple `*.app` files fail closed with
+/// exist in `ebin_dir`, and it must be a regular file declaring the application
+/// its file name gives; multiple `*.app` files fail closed with
 /// [`CompanionBuildError::AmbiguousAppResource`].
 ///
 /// Every stub is synthesized, the target `.app` resource parsed, and every stub
@@ -193,20 +194,10 @@ pub fn write_companion_stubs_to_ebin(
     }
 
     std::fs::create_dir_all(ebin_dir)?;
-    let target_app_path: Option<PathBuf> = if let Some(expected_app) = target_app {
+    // The descriptor to update and the application name it must declare.
+    let target: Option<(PathBuf, String)> = if let Some(expected_app) = target_app {
         let candidate = ebin_dir.join(format!("{expected_app}.app"));
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.is_file() => Some(candidate),
-            Ok(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("{} exists and is not a regular file", candidate.display()),
-                )
-                .into());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        }
+        regular_file_exists(&candidate)?.then(|| (candidate, expected_app.to_owned()))
     } else {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(ebin_dir)? {
@@ -218,7 +209,18 @@ pub fn write_companion_stubs_to_ebin(
         found.sort();
         match found.len() {
             0 => None,
-            1 => found.into_iter().next(),
+            1 => {
+                let path = found.remove(0);
+                // The sole descriptor is held to the same rules as a named one:
+                // a regular file declaring the application its file name gives.
+                regular_file_exists(&path)?;
+                let expected = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                Some((path, expected))
+            }
             _ => {
                 return Err(CompanionBuildError::AmbiguousAppResource {
                     dir: ebin_dir.to_path_buf(),
@@ -232,14 +234,12 @@ pub fn write_companion_stubs_to_ebin(
     };
 
     let mut app_updates = Vec::new();
-    if let Some(path) = target_app_path {
+    if let Some((path, expected)) = target {
         let mut app = parse_app_resource(&std::fs::read(&path)?)?;
-        if let Some(expected) = target_app
-            && app.name.as_str() != expected
-        {
+        if app.name.as_str() != expected {
             return Err(CompanionBuildError::AppNameMismatch {
                 path,
-                expected: expected.to_owned(),
+                expected,
                 actual: app.name.as_str().to_owned(),
             });
         }
@@ -259,18 +259,7 @@ pub fn write_companion_stubs_to_ebin(
         .map(|(name, _)| ebin_dir.join(format!("{name}.beam")))
         .collect();
     for beam_path in &beam_paths {
-        match std::fs::symlink_metadata(beam_path) {
-            Ok(metadata) if !metadata.is_file() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("{} exists and is not a regular file", beam_path.display()),
-                )
-                .into());
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        regular_file_exists(beam_path)?;
     }
 
     let mut written = Vec::with_capacity(stubs.len());
@@ -289,6 +278,21 @@ pub fn write_companion_stubs_to_ebin(
         std::fs::write(&path, rendered.as_bytes())?;
     }
     Ok(written)
+}
+
+/// Whether `path` is an existing regular file (symlinks are not followed);
+/// `Ok(false)` when it does not exist, an error when it is anything else.
+fn regular_file_exists(path: &Path) -> Result<bool, CompanionBuildError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} exists and is not a regular file", path.display()),
+        )
+        .into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Copies an application subtree for staging. Like [`pack_application`], it

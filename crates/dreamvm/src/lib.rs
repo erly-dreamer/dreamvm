@@ -461,12 +461,22 @@ pub mod bif {
     //! With [`BifEnvDecode`] in scope, `env.decode::<T>(args[0])` decodes an
     //! argument into any [`Decode`](crate::codec::Decode) type and
     //! `env.encode(&value)` encodes a Rust result onto the calling process's
-    //! heap:
+    //! heap. The example below sums two `i64` operands and raises `badarith`
+    //! when the sum leaves the `i64` range; its hidden harness calls the
+    //! function directly, the way the VM does:
     //!
     //! ```
     //! use dreamvm::bif::{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif};
+    //! # use dreamvm::__private::core_bif::{
+    //! #     CoreBifEnv, RegionOwnerBifExt as _, SandboxSurface, TRUSTED_BIF_VISIBILITY_MASK,
+    //! # };
+    //! # use dreamvm::__private::core_heap::cold_resources::SharedColdResourceTable;
+    //! # use dreamvm::__private::core_heap::ets::EtsRegistry;
+    //! # use dreamvm::__private::core_heap::region::RegionOwner;
+    //! # use dreamvm::__private::core_word::{AtomTable, RawWord};
     //!
-    //! /// `native_example:sum_pair({Label, {A, B}})` answers `A + B`.
+    //! /// `native_example:sum_pair({Label, {A, B}})` answers `A + B` for `i64`
+    //! /// operands and raises `badarith` when the sum overflows.
     //! #[bif(module = "native_example", arity = 1)]
     //! fn sum_pair<'ctx, 'call, 'vm>(
     //!     env: &mut BifEnv<'ctx, 'call, 'vm>,
@@ -483,6 +493,42 @@ pub mod bif {
     //!         Err(_) => BifRet::err(BifErr::SystemLimit),
     //!     }
     //! }
+    //!
+    //! # /// Runs `sum_pair({"sum", {a, b}})`; `Ok` is whether the reply is the small integer `want`.
+    //! # fn call_sum_pair(a: i64, b: i64, want: i64) -> Result<bool, u8> {
+    //! #     let atoms = AtomTable::with_bootstrap();
+    //! #     let ets = EtsRegistry::new();
+    //! #     let resources = SharedColdResourceTable::new();
+    //! #     let mut owner = RegionOwner::with_capacity(1 << 12, 64);
+    //! #     let (outcome, _overflow) = owner
+    //! #         .with_bif_ctx(|ctx| {
+    //! #             let mut env = CoreBifEnv {
+    //! #                 ctx,
+    //! #                 self_pid: RawWord::nil(),
+    //! #                 atoms: &atoms,
+    //! #                 ets: &ets,
+    //! #                 resources: &resources,
+    //! #                 persistent_terms: None,
+    //! #                 regex_cache: None,
+    //! #                 schedulers: 1,
+    //! #                 sandbox_surface: SandboxSurface::TrustedNode,
+    //! #                 bif_visibility: &TRUSTED_BIF_VISIBILITY_MASK,
+    //! #                 bad_culprit: RawWord::nil(),
+    //! #             };
+    //! #             let arg = env.encode(&("sum".to_owned(), (a, b))).expect("encode operands");
+    //! #             let ret = sum_pair(&mut env, &[arg]);
+    //! #             match ret.err_code() {
+    //! #                 Some(code) => Err(code),
+    //! #                 None => Ok(ret == BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(want)))),
+    //! #             }
+    //! #         })
+    //! #         .expect("with_bif_ctx");
+    //! #     outcome
+    //! # }
+    //! assert_eq!(call_sum_pair(20, 22, 42), Ok(true));
+    //! assert_eq!(call_sum_pair(-5, 2, -3), Ok(true));
+    //! assert_eq!(call_sum_pair(i64::MAX, 1, 0), Err(BifErr::BadArith as u8));
+    //! assert_eq!(call_sum_pair(i64::MIN, -1, 0), Err(BifErr::BadArith as u8));
     //! ```
     //!
     //! When keeping an unchanged NIF wrapper module, pass the generated
