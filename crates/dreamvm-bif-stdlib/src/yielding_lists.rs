@@ -281,7 +281,7 @@ struct Search {
 ///
 /// Like OTP's, it orders the right-hand elements by `=:=` and looks up each
 /// left-hand element among them. Every comparison runs on a [`BeamCmpCursor`]
-/// under the slice's [`Budget`], so an element of any size, or a long run of
+/// under the slice's `Budget`, so an element of any size, or a long run of
 /// equal ones, cannot hold a scheduler beyond it.
 pub struct Subtract {
     phase: SubtractPhase,

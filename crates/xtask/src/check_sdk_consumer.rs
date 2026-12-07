@@ -117,10 +117,13 @@ const EXAMPLES: &[Consumer] = &[
         dependencies: &[
             ("dreamvm", Normal),
             ("dreamvm-liveview", Normal),
+            ("dreamvm", Development),
             ("dreamvm-acceptance", Development),
+            ("dreamvm-host-runtime", Development),
             ("dreamvm-test", Development),
             ("tokio", Development),
             ("serde_json", Development),
+            ("tempfile", Development),
         ],
         profile: Profile::Default,
         run_tests: false,
