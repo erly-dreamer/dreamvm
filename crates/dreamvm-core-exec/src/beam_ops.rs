@@ -1272,6 +1272,18 @@ impl YieldingBif {
         }
         env.saved_words.truncate(base);
     }
+
+    /// A shrinking full sweep after the work is done: of this call's words, only the
+    /// arguments and `result` stay alive.
+    fn collect_finished(&mut self, env: &mut InterpTurnEnv<'_, '_>, result: &mut RawWord) {
+        let base = env.saved_words.len();
+        env.saved_words.push(*result);
+        env.saved_words.extend_from_slice(&self.args);
+        gc_turn_roots_full(env, 0, true);
+        *result = env.saved_words[base];
+        self.args.copy_from_slice(&env.saved_words[base + 1..]);
+        env.saved_words.truncate(base);
+    }
 }
 
 fn cold_failure(
@@ -5864,9 +5876,7 @@ fn park_or_finish_yielding_bif(
                 })
                 .unwrap_or(false);
                 if over {
-                    env.saved_words.push(val);
-                    gc_turn_roots_full(env, 0, true);
-                    val = env.saved_words.pop().unwrap_or(val);
+                    bif.collect_finished(env, &mut val);
                     let _ = crate::interp::take_isolate_quota_refusal(env);
                     let still_over = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
                         if acct.binary_live_bytes() > acct.quota().max_binary_bytes {
@@ -5881,8 +5891,8 @@ fn park_or_finish_yielding_bif(
                     })
                     .unwrap_or(false);
                     if still_over {
-                        let _ = val;
-                        gc_turn_roots_full(env, 0, true);
+                        // Frees the result; the exception still names the arguments.
+                        bif.collect_finished(env, &mut RawWord::nil());
                         let _ = crate::interp::take_isolate_quota_refusal(env);
                         if dreamvm_core_heap::quota::is_current_isolate_terminated() {
                             *env.pc = pc as u32;
@@ -17139,6 +17149,137 @@ mod tests {
             .flatten()
             .expect("a binary");
         assert!(got[..] == want[..]);
+    }
+
+    #[test]
+    fn a_yielding_bif_over_quota_raises_with_its_arguments_intact() {
+        use dreamvm_core_bif::yielding::{CoreYieldStep, CoreYieldingBif};
+        use dreamvm_core_heap::ProcWordVec;
+        use dreamvm_core_heap::cold_resources::ColdResourceTable;
+        use dreamvm_core_heap::quota::{
+            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+
+        /// Completes with a binary no quota check stopped.
+        struct BigResult;
+        impl CoreYieldingBif for BigResult {
+            fn step(
+                &mut self,
+                ctx: &mut dreamvm_core_bif::BifCtx<'_>,
+                _: &AtomTable,
+                _: &mut ColdResourceTable,
+                _: &mut ProcWordVec,
+                _: u32,
+            ) -> CoreYieldStep {
+                CoreYieldStep::Complete {
+                    result: alloc_binary_raw(&mut ctx.heap, &[7; 100_000]),
+                    reductions: 1,
+                }
+            }
+        }
+
+        let atoms = AtomTable::with_bootstrap();
+        let module = CodeModule::new(1, &[Insn::ret(0)], [], &[], 0);
+        let mut heap = RegionOwner::with_capacity(256, 0);
+        let mut args = ProcWordVec::new_in(OriginAlloc::new());
+        let ((), overflow) = heap
+            .with_heap_mut(|h| {
+                // Dead words around the arguments, so each sweep moves them.
+                let dead = |h: &mut dreamvm_core_heap::region::HeapMut<'_>| {
+                    let _ = h.alloc_tuple2(RawWord::small(-1), RawWord::small(-2));
+                };
+                dead(h);
+                args.push(h.alloc_tuple2(RawWord::small(11), RawWord::small(12)));
+                dead(h);
+                args.push(h.alloc_cons(RawWord::small(13), RawWord::nil()));
+            })
+            .expect("heap");
+        assert!(overflow.is_none());
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut gc_reds = 0u32;
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut active_mod_id = 0u32;
+        let mut call_frames = Vec::new_in(OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(OriginAlloc::new());
+        let mut saved_words = Vec::new_in(OriginAlloc::new());
+        let mut cold_suspended = None;
+        let mut pc = 0u32;
+        let mut reductions_left = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut y_mark = 0usize;
+        let mut ic_table = [];
+        let mut env = InterpTurnEnv {
+            raising_bif: None,
+            self_pid: RawWord::pid(1, 1),
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reds,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module: &module,
+            active_mod_id: &mut active_mod_id,
+            code_server: None,
+            atoms: Some(&atoms),
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reductions_left,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut y_mark,
+            ic_table: &mut ic_table,
+        };
+        let bif = Box::new(YieldingBif {
+            work: Box::new(BigResult),
+            args,
+            roots: ProcWordVec::new_in(OriginAlloc::new()),
+        });
+        let mfa = (atoms.intern("erlang"), atoms.intern("term_to_binary"), 2u8);
+        // Raises `system_limit` when exhausted.
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_binary_bytes: 1_000,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        let outcome = with_isolate_quota(Some(&quota), || {
+            let mut reds = 4000;
+            park_or_finish_yielding_bif(&mut env, 0, &mut reds, mfa, false, bif, None)
+        })
+        .expect_err("uncaught");
+        assert_eq!(outcome.payload as u32, FAULT_UNCAUGHT_EXCEPTION);
+        assert_eq!(env.regs[0].as_atom(), Some(ATOM_ERROR));
+        let system_limit = RawWord::atom(atoms.intern("system_limit"));
+        assert_eq!(env.regs[1], system_limit);
+        assert!(env.saved_words.is_empty());
+        assert_eq!(quota.binary_live_bytes(), 0, "the result was collected");
+
+        // `[{erlang, term_to_binary, [{11, 12}, [13]], _} | _]`
+        let trace = env.regs[2];
+        env.heap
+            .with_turn_read(trace, |read, trace| {
+                let small = |word: dreamvm_core_word::BrandWord<'_>| word.as_small();
+                let (frame, _) = read.as_cons(trace).expect("a frame");
+                let field = |at| read.tuple_element_1based(frame, at).expect("field");
+                assert_eq!(field(1).as_atom(), Some(mfa.0));
+                assert_eq!(field(2).as_atom(), Some(mfa.1));
+                let (tuple, rest) = read.as_cons(field(3)).expect("first argument");
+                let (list, rest) = read.as_cons(rest).expect("second argument");
+                assert!(rest.raw().is_nil());
+                let elem = |at| read.tuple_element_1based(tuple, at).and_then(small);
+                assert_eq!((elem(1), elem(2)), (Some(11), Some(12)));
+                let (head, tail) = read.as_cons(list).expect("a list");
+                assert_eq!(small(head), Some(13));
+                assert!(tail.raw().is_nil());
+            })
+            .expect("turn read");
     }
 
     fn make_env_and_run_bs_int(

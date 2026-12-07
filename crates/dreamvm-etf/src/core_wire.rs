@@ -442,7 +442,8 @@ impl StepBudget {
     }
 }
 
-/// Minimum byte length of an off-heap aligned binary to reference in an iovec.
+/// Binaries longer than this are copied in slices and, when aligned, referenced in an
+/// iovec.
 const IOVEC_REF_MIN_BYTES: usize = 64;
 
 /// List cells scanned for the price of one encoded node.
@@ -984,14 +985,16 @@ impl CoreTermEncoder {
                     let limbs = tail.get(1..1 + limb_count).ok_or(CoreEtfErr::BadArg)?;
                     encode_bigint_v1(is_neg, limbs, out)?;
                 }
-                HDR_HEAP_BIN => {
+                HDR_HEAP_BIN if RawWord::header_payload(hdr) <= IOVEC_REF_MIN_BYTES => {
                     let byte_len = RawWord::header_payload(hdr);
-                    let len32 = u32::try_from(byte_len).map_err(|_| CoreEtfErr::SystemLimit)?;
                     out.push(TAG_BINARY_EXT);
-                    out.extend_from_slice(&len32.to_be_bytes());
-                    append_heap_bin(tail, byte_len, out).ok_or(CoreEtfErr::BadArg)?;
+                    out.extend_from_slice(&(byte_len as u32).to_be_bytes());
+                    BitsBacking::Packed(&tail[1..])
+                        .append(0, byte_len, out)
+                        .ok_or(CoreEtfErr::BadArg)?;
                 }
-                subtag @ (HDR_REFC_BIN | HDR_SUB_BIN) => {
+                // A longer heap binary is a literal, which is one whatever its size.
+                subtag @ (HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN) => {
                     let bits = BitsView::read(src, w).ok_or(CoreEtfErr::BadArg)?;
                     let len = bits.bit_len.div_ceil(8);
                     let len32 = u32::try_from(len).map_err(|_| CoreEtfErr::SystemLimit)?;
@@ -1008,7 +1011,7 @@ impl CoreTermEncoder {
                         bits.append_bytes(0, len, out).ok_or(CoreEtfErr::BadArg)?;
                     } else {
                         let aligned =
-                            subtag == HDR_REFC_BIN || RawWord::sub_bin_rem_bits(hdr).1 == 0;
+                            subtag != HDR_SUB_BIN || RawWord::sub_bin_rem_bits(hdr).1 == 0;
                         if self.iovec && tail_bits == 0 && aligned {
                             self.referenced.push(IovecMark {
                                 start: out.len(),
@@ -2065,7 +2068,8 @@ fn scan_term(
     let mut pending_local: Option<PendingLocal> = None;
     let mut has_local = false;
     let mut hashed_bytes = 0u64;
-    let max_pending = max_containers.saturating_add(1);
+    // The decoder's own cap.
+    let max_pending = max_containers.min(MAX_ETF_CONTAINERS) + 1;
 
     while pending_terms > 0 {
         pending_terms -= 1;
@@ -2559,18 +2563,6 @@ fn encode_bigint_v1(is_neg: bool, limbs: &[RawWord], out: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
-/// Appends the first `byte_len` bytes of the heap binary at `tail`.
-fn append_heap_bin(tail: &[RawWord], byte_len: usize, out: &mut Vec<u8>) -> Option<()> {
-    let words = tail.get(1..1 + byte_len.div_ceil(8))?;
-    let mut rem = byte_len;
-    for w in words {
-        let take = rem.min(8);
-        out.extend_from_slice(w.0.to_le_bytes().get(..take)?);
-        rem -= take;
-    }
-    Some(())
-}
-
 fn read_exact_16_bytes(src: &impl RawWordSource, w: RawWord) -> Result<[u8; 16], CoreEtfErr> {
     match read_bitstring(src, w) {
         Some((bytes, 128)) => bytes.as_ref().try_into().map_err(|_| CoreEtfErr::BadArg),
@@ -2578,9 +2570,44 @@ fn read_exact_16_bytes(src: &impl RawWordSource, w: RawWord) -> Result<[u8; 16],
     }
 }
 
+/// The bytes behind a [`BitsView`], read in place.
+enum BitsBacking<'a> {
+    /// A heap binary's payload, eight little-endian bytes to a word.
+    Packed(&'a [RawWord]),
+    Bytes(&'a [u8]),
+}
+
+impl BitsBacking<'_> {
+    fn byte(&self, at: usize) -> Option<u8> {
+        match self {
+            Self::Packed(words) => Some(words.get(at / 8)?.0.to_le_bytes()[at % 8]),
+            Self::Bytes(bytes) => bytes.get(at).copied(),
+        }
+    }
+
+    /// Appends bytes `start..start + n`.
+    fn append(&self, start: usize, n: usize, out: &mut Vec<u8>) -> Option<()> {
+        let end = start.checked_add(n)?;
+        match self {
+            Self::Packed(words) => {
+                let mut skip = start % 8;
+                let mut left = n;
+                for word in words.get(start / 8..end.div_ceil(8))? {
+                    let take = left.min(8 - skip);
+                    out.extend_from_slice(&word.0.to_le_bytes()[skip..skip + take]);
+                    left -= take;
+                    skip = 0;
+                }
+            }
+            Self::Bytes(bytes) => out.extend_from_slice(bytes.get(start..end)?),
+        }
+        Some(())
+    }
+}
+
 /// The bits of a heap, refc or sub binary inside the bytes that back it.
 struct BitsView<'a> {
-    backing: Cow<'a, [u8]>,
+    backing: BitsBacking<'a>,
     bit_offset: usize,
     bit_len: usize,
 }
@@ -2605,12 +2632,8 @@ impl<'a> BitsView<'a> {
         }
         let total = RawWord::header_payload(hdr);
         let backing = match hdr & HDR_SUBTAG_MASK {
-            HDR_HEAP_BIN => {
-                let mut bytes = Vec::with_capacity(total);
-                append_heap_bin(tail, total, &mut bytes)?;
-                Cow::Owned(bytes)
-            }
-            HDR_REFC_BIN => Cow::Borrowed(src.read_bin_slice(tail.get(1)?.0 as u32, total)?),
+            HDR_HEAP_BIN => BitsBacking::Packed(tail.get(1..1 + total.div_ceil(8))?),
+            HDR_REFC_BIN => BitsBacking::Bytes(src.read_bin_slice(tail.get(1)?.0 as u32, total)?),
             _ => return None,
         };
         let total_bits = total.checked_mul(8)?;
@@ -2625,19 +2648,17 @@ impl<'a> BitsView<'a> {
     /// Appends payload bytes `pos..pos + n`, the bits past the end of the last one zeroed.
     fn append_bytes(&self, pos: usize, n: usize, out: &mut Vec<u8>) -> Option<()> {
         let first = self.bit_offset / 8 + pos;
-        let bytes = self.backing.get(first..)?;
+        let written = out.len();
+        self.backing.append(first, n, out)?;
         let shift = self.bit_offset % 8;
-        if shift == 0 {
-            out.extend_from_slice(bytes.get(..n)?);
-        } else {
-            let next = bytes.iter().skip(1).chain(core::iter::once(&0));
-            out.extend(
-                bytes
-                    .iter()
-                    .zip(next)
-                    .take(n)
-                    .map(|(&hi, &lo)| (hi << shift) | (lo >> (8 - shift))),
-            );
+        if shift != 0 {
+            // Each byte takes its low bits from the next one, which is still unshifted.
+            let after = self.backing.byte(first + n).unwrap_or(0);
+            let bytes = &mut out[written..];
+            for at in 0..n {
+                let next = bytes.get(at + 1).copied().unwrap_or(after);
+                bytes[at] = (bytes[at] << shift) | (next >> (8 - shift));
+            }
         }
         let spare = (8 * (pos + n)).saturating_sub(self.bit_len);
         if spare > 0 {

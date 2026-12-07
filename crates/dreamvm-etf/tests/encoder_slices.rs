@@ -3,8 +3,12 @@
 use dreamvm_core_heap::binary::{alloc_binary_raw, alloc_sub_bin_raw};
 use dreamvm_core_heap::etf_wire::{EtfContext, VmIdentity};
 use dreamvm_core_heap::hamt::alloc_hamt_from_pairs;
+use dreamvm_core_heap::literal_pool::{ActiveLiteralArea, LiteralPool, LiteralSnapshot};
+use dreamvm_core_heap::literal_release::shift_literal_block;
 use dreamvm_core_heap::region::{HeapMut, RegionOwner};
-use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
+use dreamvm_core_word::{
+    AtomTable, NodeIdentityTable, RawWord, SPACE_LITERAL, SPACE_OLD, TAG_BOXED,
+};
 use dreamvm_etf::core_wire::{
     CoreBinaryToTermOpts, CoreEncodeStep, CoreEtfErr, CoreIovecEncoding, CoreTermEncoder,
     CoreTermToBinaryOpts, TAG_COMPRESSED, TAG_LOCAL_EXT, binary_to_term_to_detached_with_opts,
@@ -245,6 +249,104 @@ fn large_binaries_copy_in_slices_and_keep_their_iovec_marks() {
                 let start = 11 * 8 + usize::from(off_rem);
                 assert!((0..bits).all(|i| at(&want.bytes[data..], i) == at(&payload, start + i)));
             }
+        }
+    }
+}
+
+/// A sub binary: `(length remainder, offset remainder, byte offset, byte length)`.
+type Window = (u8, u8, usize, usize);
+
+/// `payload`, or `window` of it, as the loader lays out a literal, in an area about to
+/// be released.
+fn literal_binary(payload: &[u8], window: Option<Window>) -> (ActiveLiteralArea, RawWord) {
+    let mut words = vec![RawWord::heap_bin_header(payload.len())];
+    words.extend(payload.chunks(8).map(|chunk| {
+        let mut word = [0; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        RawWord(u64::from_le_bytes(word))
+    }));
+    let mut root = 0;
+    if let Some((len_rem, off_rem, offset, len)) = window {
+        root = words.len();
+        words.extend([
+            RawWord::sub_bin_header(len_rem, off_rem),
+            RawWord::direct(TAG_BOXED, SPACE_LITERAL, 0),
+            RawWord(offset as u64),
+            RawWord(len as u64),
+        ]);
+    }
+    let pool = LiteralPool::new();
+    let block = pool.insert(words.len(), [].into(), |base, dst| {
+        dst.copy_from_slice(&words);
+        shift_literal_block(dst, base);
+    });
+    pool.retire(block.base);
+    assert!(pool.switch_area());
+    let area = pool.active_area().expect("area");
+    let root = RawWord::direct(TAG_BOXED, SPACE_LITERAL, area.start + root);
+    (area, root)
+}
+
+#[test]
+fn large_literal_binaries_copy_within_the_byte_budget_and_survive_their_release() {
+    const MAX_BYTES: usize = 256;
+    let vm = Vm::new();
+    let payload = noise(100_003);
+    let windows = [
+        None,
+        Some((0, 0, 11, 90_000)),
+        // A bitstring literal.
+        Some((3, 0, 0, 100_002)),
+        Some((0, 5, 11, 90_000)),
+        // Up to the payload's last bit.
+        Some((6, 2, 13, 99_989)),
+    ];
+    for window in windows {
+        let (owner, root) = heap_with(|heap| {
+            let bin = alloc_binary_raw(heap, &payload);
+            window.map_or(bin, |(len_rem, off_rem, offset, len)| {
+                alloc_sub_bin_raw(heap, len_rem, off_rem, bin, offset, len).expect("sub")
+            })
+        });
+        let want = whole(&vm, &owner, root, Default::default(), true);
+
+        // Released before the given slice; 0 is never.
+        for release_at in [0, 1, 7] {
+            let (area, root) = literal_binary(&payload, window);
+            let mut owner = RegionOwner::with_literals(64, 0, area.snapshot.clone());
+            let mut enc = CoreTermEncoder::new(root, Default::default(), true).expect("options");
+            let mut slices = 0;
+            loop {
+                if slices > 0 && slices == release_at {
+                    let mut roots = Vec::new();
+                    enc.visit_roots(&mut |word| roots.push(*word));
+                    assert!(roots.contains(&root), "the copy is parked on the literal");
+                    owner.copy_literal_area(&mut roots, &area, area.len());
+                    owner.set_literals(LiteralSnapshot::default());
+                    assert!(roots.iter().all(|word| word.ptr_space() == SPACE_OLD));
+                    let mut moved = roots.into_iter();
+                    enc.visit_roots(&mut |word| *word = moved.next().expect("root"));
+                }
+                let (step, bytes, _) = owner
+                    .with_turn_read(RawWord::nil(), |read, _| {
+                        enc.step_chunk(read, vm.ctx(), None, MAX_BYTES, usize::MAX)
+                    })
+                    .expect("turn read")
+                    .expect("encode");
+                assert!(bytes <= MAX_BYTES, "{window:?}: {bytes}");
+                slices += 1;
+                if step == CoreEncodeStep::Done {
+                    break;
+                }
+            }
+            assert!(slices >= want.bytes.len() / MAX_BYTES, "{slices}");
+            let got = enc.finish().expect("finish");
+            assert!(got.bytes == want.bytes, "{window:?}, {release_at}");
+            let marks = |encoding: &CoreIovecEncoding| -> Vec<_> {
+                let marks = encoding.referenced.iter();
+                marks.map(|mark| (mark.start, mark.len)).collect()
+            };
+            assert_eq!(marks(&got), marks(&want), "{window:?}");
         }
     }
 }
