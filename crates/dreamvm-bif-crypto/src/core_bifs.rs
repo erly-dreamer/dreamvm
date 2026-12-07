@@ -2,7 +2,6 @@
 //! backed by `CoreBifEnv`, `SharedColdResourceTable` (`HDR_COLD_HANDLE`),
 //! and the crate's pure-Rust cryptographic engines.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
@@ -113,28 +112,53 @@ struct CoreHashRes {
 }
 
 struct CoreCipherRes {
-    state: Mutex<StreamState>,
-    /// Counts the changes made to `state`, always under its lock, so an update
-    /// that ran in slices can tell whether another call changed the context
-    /// while it was parked.
-    epoch: AtomicU64,
+    slot: Mutex<CipherSlot>,
+}
+
+/// A cipher context's state and the count of changes made to it. Every change
+/// goes through a method that bumps the count, and the slot is only reachable
+/// through the context's lock, so an update that ran in slices can tell
+/// whether another call changed the context while it was parked.
+struct CipherSlot {
+    state: StreamState,
+    epoch: u64,
+}
+
+impl CipherSlot {
+    fn state(&self) -> &StreamState {
+        &self.state
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn reset_direction(&mut self, encrypt: bool) {
+        self.state.reset_direction(encrypt);
+        self.epoch += 1;
+    }
+
+    /// Adopts the metadata a failed operation left on `failed`.
+    fn keep_failure_metadata(&mut self, failed: &StreamState) {
+        self.state.keep_failure_metadata(failed);
+        self.epoch += 1;
+    }
+
+    fn publish(&mut self, next: StreamState) {
+        self.state = next;
+        self.epoch += 1;
+    }
 }
 
 impl CoreCipherRes {
     fn new(state: StreamState) -> Self {
         Self {
-            state: Mutex::new(state),
-            epoch: AtomicU64::new(0),
+            slot: Mutex::new(CipherSlot { state, epoch: 0 }),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, StreamState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Records that the caller, holding the lock, changed the state.
-    fn changed(&self) {
-        self.epoch.fetch_add(1, Ordering::Relaxed);
+    fn lock(&self) -> MutexGuard<'_, CipherSlot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -601,7 +625,6 @@ fn impl_ng_crypto_init_nif<'call>(
         return raise_cipher(env, api_badarg(707, 0, "Expected cipher name atom"));
     };
     res.lock().reset_direction(encrypt);
-    res.changed();
     BifRet::ok(*arg0)
 }
 
@@ -609,7 +632,7 @@ fn run_cipher_state_and_publish<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     state_raw: RawWord,
     bad_state_line: i64,
-    input_len: usize,
+    max_output_len: impl FnOnce(&StreamState) -> usize,
     op: impl FnOnce(&mut StreamState) -> Result<Vec<u8>, CipherFailure>,
 ) -> BifRet<'call> {
     // Hold the context itself, not the resource table's shard lock, while the
@@ -621,23 +644,21 @@ fn run_cipher_state_and_publish<'call>(
     };
     let mut guard = res.lock();
     // Refuse an output that cannot be published before producing any of it.
-    if let Err(e) = admit_binary_result(guard.max_output_len(input_len)) {
+    if let Err(e) = admit_binary_result(max_output_len(guard.state())) {
         return BifRet::err(e);
     }
-    let mut next = guard.clone();
+    let mut next = guard.state().clone();
     let output = match op(&mut next) {
         Ok(bytes) => bytes,
         Err(f) => {
             guard.keep_failure_metadata(&next);
-            res.changed();
             return raise_cipher(env, f);
         }
     };
     let Ok(word) = try_alloc_binary_raw(&mut env.ctx.heap, &output) else {
         return BifRet::err(BifErr::SystemLimit);
     };
-    *guard = next;
-    res.changed();
+    guard.publish(next);
     env.ret_raw(word)
 }
 
@@ -686,6 +707,10 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for SlicedCipherUpdate {
             culprit: RawWord::nil(),
             reductions: 1,
         };
+        // Give up before more work if another call already changed the context.
+        if self.context.lock().epoch() != self.epoch {
+            return failed(BifErr::BadArg);
+        }
         let Some(next) = self.next.as_mut() else {
             return failed(BifErr::BadArg);
         };
@@ -708,15 +733,17 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for SlicedCipherUpdate {
             return CoreYieldStep::BudgetExhausted { reductions };
         }
 
-        let mut guard = self.context.lock();
-        if self.context.epoch.load(Ordering::Relaxed) != self.epoch {
-            return failed(BifErr::BadArg);
-        }
+        // Copy the output into the heap before taking the context's lock, which
+        // is then held only to check the epoch and swap the state in. A copy
+        // that fails, or loses the race, leaves the context as it was.
         let Ok(result) = try_alloc_binary_raw(&mut ctx.heap, &self.output) else {
             return failed(BifErr::SystemLimit);
         };
-        *guard = self.next.take().expect("state present until published");
-        self.context.changed();
+        let mut slot = self.context.lock();
+        if slot.epoch() != self.epoch {
+            return failed(BifErr::BadArg);
+        }
+        slot.publish(self.next.take().expect("state present until published"));
         CoreYieldStep::Complete { result, reductions }
     }
 }
@@ -733,16 +760,14 @@ fn start_sliced_cipher_update<'call>(
     };
     let (next, epoch) = {
         let guard = context.lock();
-        if let Err(e) = admit_binary_result(guard.max_output_len(input.len())) {
-            return BifRet::err(e);
-        }
-        (guard.clone(), context.epoch.load(Ordering::Relaxed))
+        (guard.state().clone(), guard.epoch())
     };
+    let max_output = next.max_update_output_len(input.len());
+    if let Err(e) = admit_binary_result(max_output) {
+        return BifRet::err(e);
+    }
     let mut output = Vec::new();
-    if output
-        .try_reserve_exact(next.max_output_len(input.len()))
-        .is_err()
-    {
+    if output.try_reserve_exact(max_output).is_err() {
         return BifRet::err(BifErr::SystemLimit);
     }
     dreamvm_core_bif::yielding::yield_core_bif(
@@ -774,9 +799,13 @@ fn impl_ng_crypto_update_nif<'call>(
     if data.len() > CIPHER_UPDATE_SLICE_THRESHOLD {
         return start_sliced_cipher_update(env, state_v.raw(), data);
     }
-    run_cipher_state_and_publish(env, state_v.raw(), 729, data.len(), |next| {
-        next.update(&data)
-    })
+    run_cipher_state_and_publish(
+        env,
+        state_v.raw(),
+        729,
+        |state| state.max_update_output_len(data.len()),
+        |next| next.update(&data),
+    )
 }
 
 fn impl_ng_crypto_final_nif<'call>(
@@ -786,7 +815,13 @@ fn impl_ng_crypto_final_nif<'call>(
     let Some(state_v) = args.first() else {
         return raise_cipher(env, api_badarg(771, 0, "Bad State"));
     };
-    run_cipher_state_and_publish(env, state_v.raw(), 771, 0, StreamState::finalize)
+    run_cipher_state_and_publish(
+        env,
+        state_v.raw(),
+        771,
+        StreamState::max_final_output_len,
+        StreamState::finalize,
+    )
 }
 
 fn impl_ng_crypto_get_data_nif<'call>(
@@ -796,7 +831,7 @@ fn impl_ng_crypto_get_data_nif<'call>(
     let Some(data) = args
         .first()
         .and_then(|v| env.get_resource_arc::<CoreCipherRes>(v.raw()))
-        .map(|res| res.lock().data())
+        .map(|res| res.lock().state().data())
     else {
         return raise_cipher(env, api_badarg(882, 0, "Bad State"));
     };
@@ -1627,7 +1662,12 @@ fn impl_dh_generate_key_nif<'call>(
     let Some(mpint) = args.get(2).and_then(|v| read_u32_ref(env, v.raw())) else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(length) = args.get(3).and_then(|v| read_u32_ref(env, v.raw())) else {
+    // `dh.c` takes any unsigned length up to `LONG_MAX` and clamps it below.
+    let Some(length) = args
+        .get(3)
+        .and_then(|v| env.as_u64(v.raw()))
+        .filter(|&length| length <= i64::MAX as u64)
+    else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
     if mpint != 0 || prime < BigUint::from(5_u8) {
@@ -1637,9 +1677,9 @@ fn impl_dh_generate_key_nif<'call>(
         use rand::RngCore as _;
         // As in OTP, a requested private-key length is clamped below the
         // modulus size before anything is generated.
-        let bits = match u64::from(length) {
+        let bits = match length {
             0 => prime.bits(),
-            wanted => wanted.min(prime.bits() - 1),
+            wanted => wanted.clamp(2, prime.bits() - 1),
         };
         let width = bits.div_ceil(8) as usize;
         let mut bytes = Vec::new();
@@ -1650,8 +1690,15 @@ fn impl_dh_generate_key_nif<'call>(
         if rand::rngs::OsRng.try_fill_bytes(&mut bytes).is_err() {
             return raise_key_failure(env, KeyFailure::Error);
         }
-        let range = &prime - BigUint::from(3_u8);
-        BigUint::from_bytes_be(&bytes) % range + BigUint::from(2_u8)
+        if length == 0 {
+            let range = &prime - BigUint::from(3_u8);
+            BigUint::from_bytes_be(&bytes) % range + BigUint::from(2_u8)
+        } else {
+            // Drop the bits past the requested length, so the exponent has at
+            // most that many; 2 is the least valid exponent.
+            bytes[0] &= u8::MAX >> (width as u64 * 8 - bits);
+            BigUint::from_bytes_be(&bytes).max(BigUint::from(2_u8))
+        }
     };
     let public = generator.modpow(&private, &prime);
     return_bin_pair(env, &public.to_bytes_be(), &private.to_bytes_be())
@@ -4466,7 +4513,6 @@ mod bif_contract_tests {
         with_env(|env, atoms| {
             let state = init(env, atoms, "aes_128_ctr", true, "undefined");
             let fresh = init(env, atoms, "aes_128_ctr", true, "undefined");
-            let over_cap = vec![0; MAX_BINARY_BYTES + 1];
             dreamvm_core_heap::quota::with_isolate_quota(Some(&small_quota()), || {
                 for len in [4096, CIPHER_UPDATE_SLICE_THRESHOLD + 1] {
                     assert!(
@@ -4478,10 +4524,20 @@ mod bif_contract_tests {
                     );
                 }
             });
+            // The cap itself is checked on the bound, not on a cap-sized input:
+            // a stream cipher's update fits exactly at the cap and not past it.
+            let context = env
+                .get_resource_arc::<CoreCipherRes>(state)
+                .expect("cipher context");
+            let guard = context.lock();
+            assert!(
+                admit_binary_result(guard.state().max_update_output_len(MAX_BINARY_BYTES)).is_ok()
+            );
             assert!(matches!(
-                start_update(env, state, &over_cap),
+                admit_binary_result(guard.state().max_update_output_len(MAX_BINARY_BYTES + 1)),
                 Err(BifErr::SystemLimit)
             ));
+            drop(guard);
             assert_eq!(metadata(env, atoms, state, "size"), RawWord::small(0));
             // The keystream did not advance.
             assert_eq!(
@@ -5282,12 +5338,14 @@ mod bif_contract_tests {
 
             // A requested private-key length beyond the modulus is clamped to
             // it, not allocated: the key still fits below the prime.
-            for length in [1, 100, 767, 768, 100_000, u32::MAX] {
+            // Repeated, so an exponent that ignored the length bound would show.
+            let lengths = [1, 100, 767, 768, 100_000, u32::MAX as i64, i64::MAX];
+            for length in lengths.into_iter().flat_map(|length| [length; 16]) {
                 let args = [
                     atom(atoms, "undefined"),
                     params,
                     RawWord::small(0),
-                    env.alloc_i64(i64::from(length)),
+                    env.alloc_i64(length),
                 ]
                 .map(BifVal::from_raw_unchecked_call);
                 let pair = cbif_dh_generate_key_nif_4(env, &args)
@@ -5297,6 +5355,11 @@ mod bif_contract_tests {
                 let tuple = env.ctx.heap.object_tail(pair, TAG_TUPLE).unwrap();
                 let private = BigUint::from_bytes_be(&bytes_of(env, tuple[2]));
                 assert!(private < p, "length {length}");
+                // The request caps the exponent's size, down to the modulus's.
+                assert!(
+                    private.bits() <= length.clamp(2, p.bits() as i64 - 1) as u64,
+                    "length {length}"
+                );
             }
         });
     }

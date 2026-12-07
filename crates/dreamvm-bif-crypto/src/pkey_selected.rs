@@ -178,6 +178,7 @@ pub(crate) fn rsa_sign_pkcs1(
             .sign(rsa::pkcs1v15::Pkcs1v15Sign::new_unprefixed(), hashed)
             .map_err(|_| PkeyFailure::Badarg),
         "sha" => sign!(sha1::Sha1),
+        "sha224" => sign!(sha2::Sha224),
         "sha256" => sign!(sha2::Sha256),
         "sha384" => sign!(sha2::Sha384),
         "sha512" => sign!(sha2::Sha512),
@@ -210,6 +211,7 @@ pub(crate) fn rsa_verify_pkcs1(
             )
             .is_ok()),
         "sha" => verify!(sha1::Sha1),
+        "sha224" => verify!(sha2::Sha224),
         "sha256" => verify!(sha2::Sha256),
         "sha384" => verify!(sha2::Sha384),
         "sha512" => verify!(sha2::Sha512),
@@ -380,44 +382,6 @@ pub(crate) struct RsaOptions {
     pub(crate) padding: RsaPadding,
 }
 
-/// An entropy source for `rsa`'s private-key blinding. Blinding draws through
-/// the infallible interface (`Rng::fill` panics on a failed `try_fill_bytes`),
-/// which `OsRng` answers with a panic when the system has no entropy. This
-/// records the failure and supplies zeros so the draw still ends; the caller
-/// discards the result and reports the failure.
-struct FallibleRng<R> {
-    inner: R,
-    failed: bool,
-}
-
-impl<R: rand::RngCore> rand::RngCore for FallibleRng<R> {
-    fn next_u32(&mut self) -> u32 {
-        let mut bytes = [0; 4];
-        self.fill_bytes(&mut bytes);
-        u32::from_le_bytes(bytes)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0; 8];
-        self.fill_bytes(&mut bytes);
-        u64::from_le_bytes(bytes)
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        if self.failed || self.inner.try_fill_bytes(dest).is_err() {
-            self.failed = true;
-            dest.fill(0);
-        }
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
-        self.fill_bytes(dest);
-        Ok(())
-    }
-}
-
-impl<R: rand::CryptoRng> rand::CryptoRng for FallibleRng<R> {}
-
 /// The RSA private-key operation behind raw and PSS signing: blinded, and
 /// checked against the public key so a faulty CRT result is never released.
 /// Entropy exhaustion and a failed check are both OTP's `EVP_PKEY_sign` error.
@@ -428,20 +392,23 @@ fn rsa_private_op(
     rsa_private_op_with(rand::rngs::OsRng, key, value)
 }
 
-fn rsa_private_op_with<R: rand::RngCore + rand::CryptoRng>(
-    rng: R,
+fn rsa_private_op_with<R: rand::RngCore>(
+    mut entropy: R,
     key: &rsa::RsaPrivateKey,
     value: &rsa::BigUint,
 ) -> Result<rsa::BigUint, PkeyFailure> {
-    let mut rng = FallibleRng {
-        inner: rng,
-        failed: false,
-    };
-    let result = rsa::hazmat::rsa_decrypt_and_check(key, Some(&mut rng), value);
-    match result {
-        Ok(signature) if !rng.failed => Ok(signature),
-        _ => Err(PkeyFailure::SIGN),
-    }
+    use rand::SeedableRng as _;
+    // Blinding draws a variable amount through the infallible `Rng` interface,
+    // which panics when the system has no entropy. Take the whole seed through
+    // the fallible one first, so a failure is reported before any private-key
+    // work and the blinding factor is never drawn from a stand-in.
+    let mut seed = <rand::rngs::StdRng as rand::SeedableRng>::Seed::default();
+    entropy
+        .try_fill_bytes(&mut seed)
+        .map_err(|_| PkeyFailure::SIGN)?;
+    let mut blinding = rand::rngs::StdRng::from_seed(seed);
+    rsa::hazmat::rsa_decrypt_and_check(key, Some(&mut blinding), value)
+        .map_err(|_| PkeyFailure::SIGN)
 }
 
 /// `rsa_no_padding` signing. OpenSSL accepts it only without a signature
@@ -512,6 +479,7 @@ pub(crate) fn rsa_verify_pss(
     }
     match digest {
         "sha" => verify!(sha1::Sha1),
+        "sha224" => verify!(sha2::Sha224),
         "sha256" => verify!(sha2::Sha256),
         "sha384" => verify!(sha2::Sha384),
         "sha512" => verify!(sha2::Sha512),
@@ -802,9 +770,9 @@ mod rsa_private_key_tests {
 
     impl rand::CryptoRng for NoEntropy {}
 
-    /// Blinding draws its factor through the infallible interface; losing
-    /// entropy there must come back as the signing error, not a panic or a
-    /// signature made with an unblinded (zero) factor.
+    /// Losing entropy must come back as the signing error before any
+    /// private-key work, not a panic or a signature made with a stand-in
+    /// blinding factor.
     #[test]
     fn private_operation_reports_lost_entropy_without_panicking() {
         use rsa::traits::PublicKeyParts;
@@ -851,6 +819,18 @@ mod rsa_private_key_tests {
         }
         let fitting = rsa_sign_pss("sha512", None, &hashed, &key, PssSalt::Explicit(62)).unwrap();
         assert!(rsa_verify_pss("sha512", &hashed, &fitting, public, 62).unwrap());
+
+        // SHA-224 signs and verifies like the other digests, with the default
+        // salt, an explicit one, and PKCS#1 v1.5.
+        let hashed = hash_digest("sha224", b"message").unwrap();
+        let public = key.to_public_key();
+        let signature = rsa_sign_pss("sha224", None, &hashed, &key, PssSalt::Unset).unwrap();
+        assert!(rsa_verify_pss("sha224", &hashed, &signature, public.clone(), 28).unwrap());
+        let explicit = rsa_sign_pss("sha224", None, &hashed, &key, PssSalt::Explicit(20)).unwrap();
+        assert!(rsa_verify_pss("sha224", &hashed, &explicit, public.clone(), 20).unwrap());
+        assert!(!rsa_verify_pss("sha224", &hashed, &explicit, public.clone(), 28).unwrap());
+        let pkcs1 = rsa_sign_pkcs1("sha224", &hashed, key.clone()).unwrap();
+        assert!(rsa_verify_pkcs1("sha224", &hashed, &pkcs1, public).unwrap());
 
         // A digest with room to spare keeps its own length.
         let short = hash_digest("sha256", b"message").unwrap();

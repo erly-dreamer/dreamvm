@@ -1799,15 +1799,19 @@ impl StreamState {
         }
     }
 
-    /// An upper bound on the bytes one `update` of `input_len` bytes, or the
-    /// `finalize` after it, can produce: the input, what the state has
-    /// buffered, and room for the final padded block.
-    pub(crate) fn max_output_len(&self, input_len: usize) -> usize {
-        const MAX_BLOCK_BYTES: usize = 16;
+    /// An upper bound on the bytes one `update` of `input_len` bytes can
+    /// produce: the input plus what the state has buffered. A stream cipher
+    /// emits exactly its input.
+    pub(crate) fn max_update_output_len(&self, input_len: usize) -> usize {
         input_len
             .saturating_add(self.residual.len())
             .saturating_add(self.rejected_pkcs_plaintext.len())
-            .saturating_add(MAX_BLOCK_BYTES)
+    }
+
+    /// An upper bound on the bytes `finalize` can produce: at most one block,
+    /// and none for a stream cipher.
+    pub(crate) fn max_final_output_len(&self) -> usize {
+        self.inner.residual_block_size().unwrap_or(0)
     }
 
     pub(crate) fn data(&self) -> CipherData {

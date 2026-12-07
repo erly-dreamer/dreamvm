@@ -63,9 +63,11 @@
 //!
 //! The crate denies unsafe Rust (`unsafe_code = "deny"`); its one exception
 //! is the Zstandard frame-header call in `zstd/backend.rs`, which crosses the
-//! `zstd-sys` FFI boundary. The default build links no C and needs no C
-//! toolchain: every algorithm it advertises is backed by `ring` or a
-//! RustCrypto crate. The optional `c-openssl` feature turns on an additive
+//! `zstd-sys` FFI boundary. The default build's `zstd` module compiles and
+//! links that C library, so the default build does need a C toolchain. The
+//! crypto, public-key, and password algorithms link no C and need no OpenSSL:
+//! every algorithm they advertise is backed by `ring` or a RustCrypto crate.
+//! The optional `c-openssl` feature turns on an additive
 //! OpenSSL backend for the exotic tail named above. It is purely additive:
 //! default builds keep their pure-Rust behaviour, and feature builds only fill
 //! sites that return `notsup` in the default build. Algorithms with no backend
