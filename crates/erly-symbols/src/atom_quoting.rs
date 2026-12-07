@@ -338,6 +338,14 @@ fn parse_quoted_atom_name(input: &str) -> Option<(String, &str)> {
             '\'' => {
                 // closing quote; remainder is everything after the quote
                 let consumed = 1 + i + 1; // opening '\'' + offset + closing '\''
+                // `erl_scan`'s Unicode predicate excludes the two BMP
+                // noncharacters U+FFFE and U+FFFF for literal characters,
+                // backslash-escaped characters and `\x{...}` alike
+                // (`erl_scan.erl` `?UNICODE`). Surrogates and values above
+                // U+10FFFF are already unrepresentable as `char`.
+                if result.contains(['\u{fffe}', '\u{ffff}']) {
+                    return None;
+                }
                 return Some((result, &input[consumed..]));
             }
             '\\' => {
@@ -557,6 +565,21 @@ mod tests {
         assert!(parse_atom_name("'\\x{FFFFFFFFF}'").is_none());
         // In u32 range but not a Unicode scalar value.
         assert!(parse_atom_name("'\\x{D800}'").is_none());
+        // U+FFFE / U+FFFF are outside erl_scan's Unicode grammar whichever
+        // way they are spelled; the neighbours stay valid.
+        for rejected in [
+            "'\\x{fffe}'",
+            "'\\x{FFFF}'",
+            "'\u{fffe}'",
+            "'\u{ffff}'",
+            "'\\\u{fffe}'",
+            "'a\\x{fffe}b'",
+        ] {
+            assert!(parse_atom_name(rejected).is_none(), "{rejected}");
+        }
+        for accepted in ["'\\x{fffd}'", "'\u{fffd}'", "'\\x{10ffff}'", "'\u{fdd0}'"] {
+            assert!(parse_atom_name(accepted).is_some(), "{accepted}");
+        }
         assert!(parse_atom_name("'\\x{110000}'").is_none());
         // The largest valid scalar still parses.
         let (parsed, rest) = parse_atom_name("'\\x{10FFFF}'").expect("max scalar parses");
