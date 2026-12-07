@@ -5,9 +5,11 @@ use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Workspace manifests every archive must carry: without them the extracted bundle is not a
+/// buildable Cargo workspace, so their absence fails the build instead of shrinking the archive.
+const REQUIRED_TOP_LEVEL_FILES: &[&str] = &["Cargo.toml", "Cargo.lock"];
+
 const TOP_LEVEL_FILES: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
     "LICENSE",
     "NOTICE",
     "otp-matrix.toml",
@@ -63,21 +65,51 @@ fn collect_workspace_inputs(
     emit_rerun: bool,
     out: &mut Vec<(String, PathBuf)>,
 ) -> std::io::Result<()> {
+    for name in REQUIRED_TOP_LEVEL_FILES {
+        let path = root.join(name);
+        if !is_file(&path)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "workspace manifest {} is missing; the embedded source archive needs it",
+                    path.display()
+                ),
+            ));
+        }
+        record_source_file(root, archive_root, &path, emit_rerun, out);
+    }
     for name in TOP_LEVEL_FILES {
         let path = root.join(name);
-        if path.is_file() {
+        if is_file(&path)? {
             record_source_file(root, archive_root, &path, emit_rerun, out);
         }
     }
     for name in TOP_LEVEL_TREES_OR_FILES {
         let path = root.join(name);
-        if path.is_dir() {
+        if is_dir(&path)? {
             collect_source_tree(root, archive_root, &path, emit_rerun, out)?;
-        } else if path.is_file() {
+        } else if is_file(&path)? {
             record_source_file(root, archive_root, &path, emit_rerun, out);
         }
     }
     Ok(())
+}
+
+/// `Path::is_file` without hiding permission or I/O errors: only a missing path is `false`.
+fn is_file(path: &Path) -> std::io::Result<bool> {
+    metadata_if_present(path).map(|meta| meta.is_some_and(|meta| meta.is_file()))
+}
+
+fn is_dir(path: &Path) -> std::io::Result<bool> {
+    metadata_if_present(path).map(|meta| meta.is_some_and(|meta| meta.is_dir()))
+}
+
+fn metadata_if_present(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn collect_source_tree(
@@ -145,9 +177,10 @@ fn record_source_file(
 }
 
 fn sorted_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .collect();
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        entries.push(entry?.path());
+    }
     entries.sort();
     Ok(entries)
 }
@@ -381,6 +414,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dream = temp.path().join("dreamvm");
         write_fixture(&dream.join("Cargo.toml"), b"[workspace]\n");
+        write_fixture(&dream.join("Cargo.lock"), b"version = 4\n");
         write_fixture(
             &dream.join("crates/example/src/lib.rs"),
             b"pub fn run() {}\n",

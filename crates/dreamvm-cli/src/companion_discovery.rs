@@ -87,7 +87,8 @@ pub(crate) fn discover_all_bif_module_names(crate_roots: &[PathBuf]) -> BTreeSet
 /// Every requested entry produces a deterministic [`CompanionModuleInput`]
 /// (with zero exports if no matching `#[bif]` was found in the scanned Rust
 /// sources). Normalization skips empty entries and repeated names, so one
-/// entry per distinct nonempty module name is produced.
+/// entry per distinct nonempty module name is produced. An export whose arity does not fit a
+/// BEAM export (above 255) in a requested module is an error, not a dropped entry.
 pub(crate) fn discover_companion_modules(
     companion_modules: &[String],
     crate_roots: &[PathBuf],
@@ -157,20 +158,22 @@ pub(crate) fn discover_companion_modules(
         if mod_name.is_empty() || !seen_mods.insert(mod_name.clone()) {
             continue;
         }
-        let exports = by_module
-            .get(mod_name)
-            .into_iter()
-            .flatten()
-            .filter_map(|(name, arity)| {
-                u8::try_from(*arity)
-                    .ok()
-                    .map(|arity_u8| CompanionExportSpec {
-                        name: name.clone(),
-                        arity: arity_u8,
-                        drmt_spec: None,
-                    })
-            })
-            .collect();
+        let mut exports = Vec::new();
+        for (name, arity) in by_module.get(mod_name).into_iter().flatten() {
+            // The stub serializer stores arity in one byte, the BEAM arity ceiling.
+            let arity = u8::try_from(*arity).map_err(|_| {
+                format!(
+                    "`#[bif]` export {mod_name}:{name}/{arity} has an arity above {}, which a \
+                     BEAM export cannot carry; lower the arity",
+                    u8::MAX
+                )
+            })?;
+            exports.push(CompanionExportSpec {
+                name: name.clone(),
+                arity,
+                drmt_spec: None,
+            });
+        }
         out.push(CompanionModuleInput {
             module: mod_name.clone(),
             exports,
@@ -608,6 +611,27 @@ mod tests {
             err.contains("crate::inventory::MOD") && err.contains("string literal"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn export_arity_beyond_a_beam_export_is_reported_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "#[bif(module = \"m\", arity = 255)]\nfn max(_c: u8, _a: u8) {}\n\
+             #[bif(module = \"m\", arity = 256)]\nfn over(_c: u8, _a: u8) {}\n\
+             #[bif(module = \"other\", arity = 300)]\nfn elsewhere(_c: u8, _a: u8) {}\n",
+        )
+        .unwrap();
+        let err = discover(dir.path(), "m").unwrap_err();
+        assert!(
+            err.contains("m:over/256") && err.contains("above 255"),
+            "{err}"
+        );
+        // Only requested modules are judged.
+        let found =
+            discover_companion_modules(&["other_requested".to_owned()], &[dir.path().into()]);
+        assert!(found.unwrap()[0].exports.is_empty());
     }
 
     #[test]

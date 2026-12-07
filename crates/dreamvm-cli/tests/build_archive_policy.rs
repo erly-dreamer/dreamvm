@@ -18,6 +18,7 @@ fn source_bundle_excludes_text_and_cbor_crash_dumps() {
     let temp = tempfile::tempdir().unwrap();
     let dream = temp.path().join("dreamvm");
     write(&dream.join("Cargo.toml"), b"[workspace]\n");
+    write(&dream.join("Cargo.lock"), b"version = 4\n");
     write(
         &dream.join("crates/example/src/lib.rs"),
         b"pub fn run() {}\n",
@@ -47,6 +48,28 @@ fn source_bundle_excludes_text_and_cbor_crash_dumps() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn source_bundle_requires_workspace_manifests() {
+    let temp = tempfile::tempdir().unwrap();
+    let dream = temp.path().join("dreamvm");
+    write(&dream.join("Cargo.toml"), b"[workspace]\n");
+    write(
+        &dream.join("crates/example/src/lib.rs"),
+        b"pub fn run() {}\n",
+    );
+
+    let error = build_support::pack_source_workspace(&dream).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("Cargo.lock"), "{error}");
+    let error = build_support::emit_source_rerun_and_stamp(0, &dream).unwrap_err();
+    assert!(error.to_string().contains("Cargo.lock"), "{error}");
+
+    write(&dream.join("Cargo.lock"), b"version = 4\n");
+    std::fs::remove_file(dream.join("Cargo.toml")).unwrap();
+    let error = build_support::pack_source_workspace(&dream).unwrap_err();
+    assert!(error.to_string().contains("Cargo.toml"), "{error}");
 }
 
 /// The forwarded `embedded-otp` feature exposes the production archive: this
