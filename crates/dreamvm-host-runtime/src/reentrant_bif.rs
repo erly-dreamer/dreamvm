@@ -200,44 +200,70 @@ impl From<BeamRaised> for BeamException {
 /// Propagating `Err(BifCallError::Raised(raised))` via `?` runs Rust RAII
 /// destructors and re-raises `(class, reason, stacktrace)` verbatim into the
 /// outer BEAM caller.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum BifCallError {
     /// Target BEAM code raised an uncaught `error`, `exit`, or `throw`.
-    #[error("BEAM raised {0}")]
-    Raised(#[source] BeamRaised),
+    Raised(Box<BeamRaised>),
     /// Fast BIF error sentinel (`badarg`, `badarity`, `badmap`, `badkey`, `system_limit`, `badarith`).
-    #[error("BIF error: {0:?}")]
     Bif(BifErr),
     /// Same-pid evaluation failure (`undef`, invalid name, arity mismatch, timeout, or codec).
-    #[error("BEAM eval error: {0}")]
-    Eval(#[source] EvalError),
+    Eval(Box<EvalError>),
     /// OTP `$gen_call` failure (`timeout`, `calling_self`, `ServerDown`, codec, or destination).
-    #[error("process call error: {0}")]
-    Call(#[source] CallError),
+    Call(Box<CallError>),
     /// Fire-and-forget process send failure (`NotRegistered`, codec, or destination).
-    #[error("process send error: {0}")]
-    Send(#[source] SendError),
+    Send(Box<SendError>),
     /// Term decode failure without retained source term context.
-    #[error("term decode error: {0}")]
-    Decode(#[source] CoreDecodeError),
+    Decode(CoreDecodeError),
     /// Reply decode failure retaining the source [`OwnedTerm`] and field/index path.
-    #[error("reply decode error: {0}")]
-    ResultDecode(#[source] DecodeFailure),
+    ResultDecode(Box<DecodeFailure>),
     /// The runtime returned an invalid reply envelope.
-    #[error("invalid reply envelope")]
     InvalidReply,
     /// Runtime dispatch failed before invoking the target.
-    #[error("dispatch failed: {0}")]
     Dispatch(String),
     /// Invocation was cancelled because the calling process exited, discarded its
     /// call stack via `erlang:hibernate/3`, or the VM stopped.
-    #[error("reentrant BIF invocation cancelled")]
     Cancelled,
 }
 
+impl fmt::Display for BifCallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Raised(e) => write!(f, "BEAM raised {e}"),
+            Self::Bif(e) => write!(f, "BIF error: {e:?}"),
+            Self::Eval(e) => write!(f, "BEAM eval error: {e}"),
+            Self::Call(e) => write!(f, "process call error: {e}"),
+            Self::Send(e) => write!(f, "process send error: {e}"),
+            Self::Decode(e) => write!(f, "term decode error: {e}"),
+            Self::ResultDecode(e) => write!(f, "reply decode error: {e}"),
+            Self::InvalidReply => f.write_str("invalid reply envelope"),
+            Self::Dispatch(msg) => write!(f, "dispatch failed: {msg}"),
+            Self::Cancelled => f.write_str("reentrant BIF invocation cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for BifCallError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Raised(e) => Some(e.as_ref()),
+            Self::Eval(e) => Some(e.as_ref()),
+            Self::Call(e) => Some(e.as_ref()),
+            Self::Send(e) => Some(e.as_ref()),
+            Self::Decode(e) => Some(e),
+            Self::ResultDecode(e) => Some(e.as_ref()),
+            Self::Bif(_) | Self::InvalidReply | Self::Dispatch(_) | Self::Cancelled => None,
+        }
+    }
+}
+
+const _: () = assert!(
+    core::mem::size_of::<BifCallError>() <= 64,
+    "BifCallError must stay compact (<= 64 B) and below clippy::result_large_err (128 B)"
+);
+
 impl From<BeamRaised> for BifCallError {
     fn from(raised: BeamRaised) -> Self {
-        Self::Raised(raised)
+        Self::Raised(Box::new(raised))
     }
 }
 
@@ -261,7 +287,7 @@ impl From<CoreDecodeError> for BifCallError {
 
 impl From<DecodeFailure> for BifCallError {
     fn from(err: DecodeFailure) -> Self {
-        Self::ResultDecode(err)
+        Self::ResultDecode(Box::new(err))
     }
 }
 
@@ -272,13 +298,13 @@ impl From<EvalError> for BifCallError {
                 class,
                 reason,
                 stacktrace,
-            } => Self::Raised(BeamRaised {
+            } => Self::Raised(Box::new(BeamRaised {
                 class,
                 reason,
                 stacktrace,
-            }),
+            })),
             EvalError::VmStopped => Self::Cancelled,
-            other => Self::Eval(other),
+            other => Self::Eval(Box::new(other)),
         }
     }
 }
@@ -287,7 +313,7 @@ impl From<CallError> for BifCallError {
     fn from(err: CallError) -> Self {
         match err {
             CallError::VmStopped => Self::Cancelled,
-            other => Self::Call(other),
+            other => Self::Call(Box::new(other)),
         }
     }
 }
@@ -296,7 +322,7 @@ impl From<SendError> for BifCallError {
     fn from(err: SendError) -> Self {
         match err {
             SendError::VmStopped => Self::Cancelled,
-            other => Self::Send(other),
+            other => Self::Send(Box::new(other)),
         }
     }
 }
@@ -304,24 +330,24 @@ impl From<SendError> for BifCallError {
 impl From<ImportError> for BifCallError {
     fn from(err: ImportError) -> Self {
         match err {
-            ImportError::Raised(exc) => Self::Raised(exc.into()),
+            ImportError::Raised(exc) => Self::from(BeamRaised::from(exc)),
             ImportError::VmStopped => Self::Cancelled,
             ImportError::Undef {
                 module,
                 function,
                 arity,
-            } => Self::Eval(EvalError::Undef {
+            } => Self::from(EvalError::Undef {
                 module,
                 function,
                 arity,
             }),
-            ImportError::Timeout => Self::Eval(EvalError::Timeout),
-            ImportError::Unavailable => Self::Eval(EvalError::Unavailable),
+            ImportError::Timeout => Self::from(EvalError::Timeout),
+            ImportError::Unavailable => Self::from(EvalError::Unavailable),
             ImportError::Encode(e) => Self::Bif(e.into_bif_err()),
             ImportError::Decode(e) => Self::Decode(e),
-            ImportError::ResultDecode(f) => Self::ResultDecode(f),
+            ImportError::ResultDecode(f) => Self::ResultDecode(Box::new(f)),
             ImportError::Dispatch { source } => Self::Dispatch(source.to_string()),
-            ImportError::WorkerUnavailable(s) => Self::Eval(EvalError::WorkerUnavailable(s)),
+            ImportError::WorkerUnavailable(s) => Self::from(EvalError::WorkerUnavailable(s)),
             ImportError::InvalidReply => Self::InvalidReply,
             ImportError::Domain(never) => match never {},
         }
@@ -548,87 +574,136 @@ impl BifCallError {
                 stacktrace: None,
                 error_info_module,
             },
-            Self::Call(CallError::Timeout) | Self::Eval(EvalError::Timeout) => {
-                AsyncFunOutcome::Raised {
+            Self::Call(call_err) => match *call_err {
+                CallError::Timeout => AsyncFunOutcome::Raised {
                     class_atom: ATOM_EXIT,
                     reason: DetachedTerm::immediate(RawWord::atom(atoms.intern("timeout"))),
                     stacktrace: None,
                     error_info_module: None,
+                },
+                CallError::CallingSelf => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_EXIT,
+                    reason: DetachedTerm::immediate(RawWord::atom(atoms.intern("calling_self"))),
+                    stacktrace: None,
+                    error_info_module: None,
+                },
+                CallError::ServerDown(reason) => {
+                    match encode_value_detached(&reason, atoms, resources) {
+                        Ok(det) => AsyncFunOutcome::Raised {
+                            class_atom: ATOM_EXIT,
+                            reason: det,
+                            stacktrace: None,
+                            error_info_module: None,
+                        },
+                        Err(err) => AsyncFunOutcome::Raised {
+                            class_atom: ATOM_ERROR,
+                            reason: bif_err_reason_detached(atoms, err.into_bif_err()),
+                            stacktrace: None,
+                            error_info_module: None,
+                        },
+                    }
                 }
-            }
-            Self::Call(CallError::CallingSelf) => AsyncFunOutcome::Raised {
-                class_atom: ATOM_EXIT,
-                reason: DetachedTerm::immediate(RawWord::atom(atoms.intern("calling_self"))),
-                stacktrace: None,
-                error_info_module: None,
+                CallError::Encode(err) => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: bif_err_reason_detached(atoms, err.into_bif_err()),
+                    stacktrace: None,
+                    error_info_module,
+                },
+                CallError::VmStopped => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_EXIT,
+                    reason: DetachedTerm::immediate(RawWord::atom(atoms.intern("cancelled"))),
+                    stacktrace: None,
+                    error_info_module: None,
+                },
+                _ => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
+                    stacktrace: None,
+                    error_info_module,
+                },
             },
-            Self::Call(CallError::ServerDown(reason)) => {
-                match encode_value_detached(&reason, atoms, resources) {
-                    Ok(det) => AsyncFunOutcome::Raised {
-                        class_atom: ATOM_EXIT,
-                        reason: det,
-                        stacktrace: None,
-                        error_info_module: None,
-                    },
-                    Err(err) => AsyncFunOutcome::Raised {
-                        class_atom: ATOM_ERROR,
-                        reason: bif_err_reason_detached(atoms, err.into_bif_err()),
-                        stacktrace: None,
-                        error_info_module: None,
-                    },
-                }
-            }
-            Self::Call(CallError::Encode(err))
-            | Self::Send(SendError::Encode(err))
-            | Self::Eval(EvalError::Encode(err)) => AsyncFunOutcome::Raised {
-                class_atom: ATOM_ERROR,
-                reason: bif_err_reason_detached(atoms, err.into_bif_err()),
-                stacktrace: None,
-                error_info_module,
+            Self::Send(send_err) => match *send_err {
+                SendError::Encode(err) => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: bif_err_reason_detached(atoms, err.into_bif_err()),
+                    stacktrace: None,
+                    error_info_module,
+                },
+                SendError::NotRegistered { .. } => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
+                    stacktrace: None,
+                    error_info_module,
+                },
+                SendError::VmStopped => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_EXIT,
+                    reason: DetachedTerm::immediate(RawWord::atom(atoms.intern("cancelled"))),
+                    stacktrace: None,
+                    error_info_module: None,
+                },
+                _ => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
+                    stacktrace: None,
+                    error_info_module,
+                },
             },
-            Self::Send(SendError::NotRegistered { .. }) => AsyncFunOutcome::Raised {
-                class_atom: ATOM_ERROR,
-                reason: DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
-                stacktrace: None,
-                error_info_module,
-            },
-            Self::Eval(EvalError::Undef { .. }) => AsyncFunOutcome::Raised {
-                class_atom: ATOM_ERROR,
-                reason: DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)),
-                stacktrace: None,
-                error_info_module,
-            },
-            Self::Cancelled
-            | Self::Call(CallError::VmStopped)
-            | Self::Send(SendError::VmStopped)
-            | Self::Eval(EvalError::VmStopped) => AsyncFunOutcome::Raised {
+            Self::Cancelled => AsyncFunOutcome::Raised {
                 class_atom: ATOM_EXIT,
                 reason: DetachedTerm::immediate(RawWord::atom(atoms.intern("cancelled"))),
                 stacktrace: None,
                 error_info_module: None,
             },
-            Self::Eval(EvalError::Raised {
-                class,
-                reason,
-                stacktrace,
-            }) => Self::Raised(BeamRaised {
-                class,
-                reason,
-                stacktrace,
-            })
-            .into_async_fun_outcome(atoms, resources, error_info_module),
-            Self::Eval(_)
-            | Self::Call(_)
-            | Self::Send(_)
-            | Self::Decode(_)
-            | Self::ResultDecode(_)
-            | Self::InvalidReply
-            | Self::Dispatch(_) => AsyncFunOutcome::Raised {
-                class_atom: ATOM_ERROR,
-                reason: DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
-                stacktrace: None,
-                error_info_module,
+            Self::Eval(eval_err) => match *eval_err {
+                EvalError::Timeout => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_EXIT,
+                    reason: DetachedTerm::immediate(RawWord::atom(atoms.intern("timeout"))),
+                    stacktrace: None,
+                    error_info_module: None,
+                },
+                EvalError::Encode(err) => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: bif_err_reason_detached(atoms, err.into_bif_err()),
+                    stacktrace: None,
+                    error_info_module,
+                },
+                EvalError::Undef { .. } => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)),
+                    stacktrace: None,
+                    error_info_module,
+                },
+                EvalError::VmStopped => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_EXIT,
+                    reason: DetachedTerm::immediate(RawWord::atom(atoms.intern("cancelled"))),
+                    stacktrace: None,
+                    error_info_module: None,
+                },
+                EvalError::Raised {
+                    class,
+                    reason,
+                    stacktrace,
+                } => Self::Raised(Box::new(BeamRaised {
+                    class,
+                    reason,
+                    stacktrace,
+                }))
+                .into_async_fun_outcome(atoms, resources, error_info_module),
+                _ => AsyncFunOutcome::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
+                    stacktrace: None,
+                    error_info_module,
+                },
             },
+            Self::Decode(_) | Self::ResultDecode(_) | Self::InvalidReply | Self::Dispatch(_) => {
+                AsyncFunOutcome::Raised {
+                    class_atom: ATOM_ERROR,
+                    reason: DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
+                    stacktrace: None,
+                    error_info_module,
+                }
+            }
         }
     }
 }
@@ -2025,7 +2100,7 @@ impl ReentrantBifHost {
         Resp: for<'de> BeamDecode<'de>,
     {
         self.decode_detached(det).map_err(|error| {
-            BifCallError::Eval(EvalError::Decode {
+            BifCallError::from(EvalError::Decode {
                 source: self.owned_term(det),
                 error,
             })
@@ -2056,13 +2131,13 @@ impl ReentrantBifHost {
         });
         match outcome {
             Some(Ok(val)) => Ok(val),
-            Some(Err((path, observed, error))) => Err(BifCallError::ResultDecode(DecodeFailure {
+            Some(Err((path, observed, error))) => Err(BifCallError::from(DecodeFailure {
                 raw_term: self.owned_term(det),
                 path,
                 observed,
                 error,
             })),
-            None => Err(BifCallError::ResultDecode(DecodeFailure {
+            None => Err(BifCallError::from(DecodeFailure {
                 raw_term: self.owned_term(det),
                 path: String::new(),
                 observed: "invalid pointer".to_owned(),
@@ -2116,7 +2191,7 @@ impl ReentrantBifHost {
         };
         match outcome {
             Ok(val) => Ok(val),
-            Err((path, observed, error)) => Err(BifCallError::ResultDecode(DecodeFailure {
+            Err((path, observed, error)) => Err(BifCallError::from(DecodeFailure {
                 raw_term: self.owned_term_from_slab(slab),
                 path,
                 observed,
@@ -2136,7 +2211,7 @@ impl ReentrantBifHost {
         for arg in args {
             det_args.push(
                 self.encode_detached(arg)
-                    .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?,
+                    .map_err(|e| BifCallError::from(EvalError::Encode(e)))?,
             );
         }
         Ok((module.to_owned(), function.to_owned(), det_args))
@@ -2242,10 +2317,10 @@ impl ReentrantBifHost {
     ) -> Result<Vec<DetachedTerm>, BifCallError> {
         let fun_det = self
             .encode_detached(fun)
-            .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+            .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
         let list_det = self
             .encode_cohort_list_detached(args)
-            .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+            .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
         Ok(vec![fun_det, list_det])
     }
 
@@ -2261,7 +2336,7 @@ impl ReentrantBifHost {
         if self.code_server.current().sandbox_surface().allows_send() {
             Ok(())
         } else {
-            Err(BifCallError::Eval(EvalError::Undef {
+            Err(BifCallError::from(EvalError::Undef {
                 module: "erlang".to_owned(),
                 function: "send".to_owned(),
                 arity: 2,
@@ -2277,7 +2352,7 @@ impl ReentrantBifHost {
         if self.code_server.current().sandbox_surface() >= SandboxSurface::SupervisedActors {
             Ok(())
         } else {
-            Err(BifCallError::Eval(EvalError::Undef {
+            Err(BifCallError::from(EvalError::Undef {
                 module: "erlang".to_owned(),
                 function: function.to_owned(),
                 arity,
@@ -2435,13 +2510,13 @@ impl ReentrantBifHost {
 
 pub(crate) fn validate_mfa_names(module: &str, function: &str) -> Result<(), BifCallError> {
     Atom::from_utf8(module.as_bytes()).map_err(|source| {
-        BifCallError::Eval(EvalError::InvalidModuleName {
+        BifCallError::from(EvalError::InvalidModuleName {
             name: module.to_owned(),
             source,
         })
     })?;
     Atom::from_utf8(function.as_bytes()).map_err(|source| {
-        BifCallError::Eval(EvalError::InvalidFunctionName {
+        BifCallError::from(EvalError::InvalidFunctionName {
             name: function.to_owned(),
             source,
         })
@@ -2661,7 +2736,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                     dev_leaf_intern_mfa(module, function).and_then(|(m, f)| {
                         dev_leaf_encode_slice_list(args, &bridge.meta)
                             .map(|a| AsyncApplyPrep::DevLeaf(m, f, a))
-                            .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))
+                            .map_err(|e| BifCallError::from(EvalError::Encode(e)))
                     })
                 }
             }
@@ -2673,7 +2748,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                     BifAsyncBackend::Host { handle, host },
                 ) => match handle.apply_beam_caught(&module, &function, det_args).await {
                     Ok(det) => host.decode_reply(&det),
-                    Err(caught) => Err(BifCallError::Raised(host.raised_from_caught(&caught))),
+                    Err(caught) => Err(BifCallError::from(host.raised_from_caught(&caught))),
                 },
                 #[cfg(all(
                     unix,
@@ -2699,7 +2774,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                         class_atom,
                         reason,
                         stacktrace,
-                    } => Err(BifCallError::Raised(dev_leaf_raised(
+                    } => Err(BifCallError::from(dev_leaf_raised(
                         class_atom,
                         &reason,
                         &stacktrace,
@@ -2754,7 +2829,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                     dev_leaf_intern_mfa(module, function).and_then(|(m, f)| {
                         dev_leaf_encode_slice_list(args, &bridge.meta)
                             .map(|a| AsyncApplyPrep::DevLeaf(m, f, a))
-                            .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))
+                            .map_err(|e| BifCallError::from(EvalError::Encode(e)))
                     })
                 }
             }
@@ -2836,7 +2911,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                 if self.is_cancelled() {
                     Err(BifCallError::Cancelled)
                 } else if Args::ARITY != expected as usize {
-                    Err(BifCallError::Eval(EvalError::ArityMismatch {
+                    Err(BifCallError::from(EvalError::ArityMismatch {
                         module: module.clone(),
                         function: function.clone(),
                         expected,
@@ -2845,7 +2920,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                 } else {
                     host.encode_cohort_detached(&args)
                         .map(AsyncCohortPrep::Host)
-                        .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))
+                        .map_err(|e| BifCallError::from(EvalError::Encode(e)))
                 }
             }
             #[cfg(all(
@@ -2857,7 +2932,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                 if bridge.is_cancelled() {
                     Err(BifCallError::Cancelled)
                 } else if Args::ARITY != expected as usize {
-                    Err(BifCallError::Eval(EvalError::ArityMismatch {
+                    Err(BifCallError::from(EvalError::ArityMismatch {
                         module: module.clone(),
                         function: function.clone(),
                         expected,
@@ -2867,7 +2942,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                     dev_leaf_intern_mfa(&module, &function).and_then(|(m, f)| {
                         dev_leaf_encode_cohort_list(&args, &bridge.meta)
                             .map(|a| AsyncCohortPrep::DevLeaf(m, f, a))
-                            .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))
+                            .map_err(|e| BifCallError::from(EvalError::Encode(e)))
                     })
                 }
             }
@@ -2969,7 +3044,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                 (AsyncCohortPrep::Host(det_args), BifAsyncBackend::Host { handle, host }) => {
                     match handle.apply_beam_caught("erlang", "apply", det_args).await {
                         Ok(det) => host.decode_reply_detailed(&det),
-                        Err(caught) => Err(BifCallError::Raised(host.raised_from_caught(&caught))),
+                        Err(caught) => Err(BifCallError::from(host.raised_from_caught(&caught))),
                     }
                 }
                 #[cfg(all(
@@ -2996,7 +3071,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                         class_atom,
                         reason,
                         stacktrace,
-                    } => Err(BifCallError::Raised(dev_leaf_raised(
+                    } => Err(BifCallError::from(dev_leaf_raised(
                         class_atom,
                         &reason,
                         &stacktrace,
@@ -3130,10 +3205,10 @@ impl<'inv> BifAsyncCtx<'inv> {
                 } else if let Err(err) = host.check_send_surface() {
                     Err(err)
                 } else if let Err(err) = host.check_dest_owner(&dst) {
-                    Err(BifCallError::Call(CallError::Destination(err)))
+                    Err(BifCallError::from(CallError::Destination(err)))
                 } else if let Some(target_raw) = host.resolve_dest(&dst) {
                     if target_raw == handle.self_pid() {
-                        Err(BifCallError::Call(CallError::CallingSelf))
+                        Err(BifCallError::from(CallError::CallingSelf))
                     } else {
                         match host.encode_detached(&req) {
                             Ok(payload) => {
@@ -3143,11 +3218,11 @@ impl<'inv> BifAsyncCtx<'inv> {
                                     handle.call_gen_server_timeout(target_raw, payload, timeout_ms),
                                 ))
                             }
-                            Err(err) => Err(BifCallError::Call(CallError::Encode(err))),
+                            Err(err) => Err(BifCallError::from(CallError::Encode(err))),
                         }
                     }
                 } else {
-                    Err(BifCallError::Call(CallError::noproc()))
+                    Err(BifCallError::from(CallError::noproc()))
                 }
             }
             #[cfg(all(
@@ -3173,7 +3248,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                                 }
                             })
                         })
-                        .map_err(|err| BifCallError::Call(CallError::Encode(err)))
+                        .map_err(|err| BifCallError::from(CallError::Encode(err)))
                 }
             }
         };
@@ -3183,12 +3258,12 @@ impl<'inv> BifAsyncCtx<'inv> {
                 (AsyncCallPrep::Host(pending), BifAsyncBackend::Host { host, .. }) => {
                     match pending.await {
                         Ok(reply) => host.decode_detached::<Req::Reply>(&reply).map_err(|err| {
-                            BifCallError::Call(CallError::decode(host.owned_term(&reply), err))
+                            BifCallError::from(CallError::decode(host.owned_term(&reply), err))
                         }),
-                        Err(CallWaitErr::Down(reason)) => Err(BifCallError::Call(
+                        Err(CallWaitErr::Down(reason)) => Err(BifCallError::from(
                             CallError::ServerDown(host.owned_term(&reason)),
                         )),
-                        Err(CallWaitErr::Timeout) => Err(BifCallError::Call(CallError::Timeout)),
+                        Err(CallWaitErr::Timeout) => Err(BifCallError::from(CallError::Timeout)),
                     }
                 }
                 #[cfg(all(
@@ -3248,14 +3323,14 @@ impl<'inv> BifAsyncCtx<'inv> {
                     SendRoute::Local(to) => {
                         let payload = host
                             .encode_detached(&msg)
-                            .map_err(|e| BifCallError::Send(SendError::Encode(e)))?;
+                            .map_err(|e| BifCallError::from(SendError::Encode(e)))?;
                         handle.send(to, payload);
                         Ok(())
                     }
                     SendRoute::Remote(remote) => {
                         let payload = host
                             .encode_detached(&msg)
-                            .map_err(|e| BifCallError::Send(SendError::Encode(e)))?;
+                            .map_err(|e| BifCallError::from(SendError::Encode(e)))?;
                         host.send_remote(handle.self_pid(), &remote, &payload);
                         Ok(())
                     }
@@ -3382,7 +3457,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                         }
                         DevLeafResumeVal::PdictAbsent => Ok(None),
                         DevLeafResumeVal::ApplyRaised { .. } => {
-                            Err(BifCallError::Eval(EvalError::Undef {
+                            Err(BifCallError::from(EvalError::Undef {
                                 module: "erlang".to_owned(),
                                 function: "get".to_owned(),
                                 arity: 1,
@@ -3477,7 +3552,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                         }
                         DevLeafResumeVal::PdictAbsent => Ok(None),
                         DevLeafResumeVal::ApplyRaised { .. } => {
-                            Err(BifCallError::Eval(EvalError::Undef {
+                            Err(BifCallError::from(EvalError::Undef {
                                 module: "erlang".to_owned(),
                                 function: "put".to_owned(),
                                 arity: 2,
@@ -3758,37 +3833,37 @@ impl<'inv> BifFiberCtx<'inv> {
                         module,
                         function,
                         arity,
-                    }))) => Err(BifCallError::Eval(EvalError::Undef {
+                    }))) => Err(BifCallError::from(EvalError::Undef {
                         module,
                         function,
                         arity,
                     })),
                     Some(FiberResume::ApplyResult(Err(FiberApplyError::BeamUnavailable))) => {
-                        Err(BifCallError::Eval(EvalError::Unavailable))
+                        Err(BifCallError::from(EvalError::Unavailable))
                     }
                     Some(FiberResume::ApplyResult(Err(FiberApplyError::Timeout))) => {
-                        Err(BifCallError::Eval(EvalError::Timeout))
+                        Err(BifCallError::from(EvalError::Timeout))
                     }
                     Some(FiberResume::ApplyResult(Err(FiberApplyError::Encode(e)))) => {
-                        Err(BifCallError::Eval(EvalError::Encode(e)))
+                        Err(BifCallError::from(EvalError::Encode(e)))
                     }
                     Some(FiberResume::ApplyResult(Err(FiberApplyError::Decode(e)))) => {
                         Err(BifCallError::Decode(e))
                     }
                     Some(FiberResume::ApplyResult(Err(FiberApplyError::ResultDecode(f)))) => {
-                        Err(BifCallError::ResultDecode(f))
+                        Err(BifCallError::ResultDecode(Box::new(f)))
                     }
                     Some(FiberResume::ApplyResult(Err(FiberApplyError::InvalidModuleName {
                         name,
                         source,
-                    }))) => Err(BifCallError::Eval(EvalError::InvalidModuleName {
+                    }))) => Err(BifCallError::from(EvalError::InvalidModuleName {
                         name,
                         source,
                     })),
                     Some(FiberResume::ApplyResult(Err(FiberApplyError::InvalidFunctionName {
                         name,
                         source,
-                    }))) => Err(BifCallError::Eval(EvalError::InvalidFunctionName {
+                    }))) => Err(BifCallError::from(EvalError::InvalidFunctionName {
                         name,
                         source,
                     })),
@@ -3797,7 +3872,7 @@ impl<'inv> BifFiberCtx<'inv> {
                         function,
                         expected,
                         got,
-                    }))) => Err(BifCallError::Eval(EvalError::ArityMismatch {
+                    }))) => Err(BifCallError::from(EvalError::ArityMismatch {
                         module,
                         function,
                         expected,
@@ -3831,12 +3906,12 @@ impl<'inv> BifFiberCtx<'inv> {
                 );
                 for arg in args {
                     builder.push(arg).map_err(|err| match err {
-                        ImportError::Encode(e) => BifCallError::Eval(EvalError::Encode(e)),
+                        ImportError::Encode(e) => BifCallError::from(EvalError::Encode(e)),
                         other => BifCallError::from(other),
                     })?;
                 }
                 builder.finish().map_err(|err| match err {
-                    ImportError::Encode(e) => BifCallError::Eval(EvalError::Encode(e)),
+                    ImportError::Encode(e) => BifCallError::from(EvalError::Encode(e)),
                     other => BifCallError::from(other),
                 })
             }
@@ -3858,7 +3933,7 @@ impl<'inv> BifFiberCtx<'inv> {
             BifFiberBackend::Host { host, .. } => {
                 let list_det = host
                     .encode_cohort_list_detached(args)
-                    .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+                    .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
                 let list_owned = host.owned_term(&list_det);
                 let (local_node, creation) = host.local_identity();
                 let mut builder = ImportArgBuilder::new(
@@ -3870,15 +3945,15 @@ impl<'inv> BifFiberCtx<'inv> {
                     creation,
                 );
                 builder.push(fun).map_err(|err| match err {
-                    ImportError::Encode(e) => BifCallError::Eval(EvalError::Encode(e)),
+                    ImportError::Encode(e) => BifCallError::from(EvalError::Encode(e)),
                     other => BifCallError::from(other),
                 })?;
                 builder.push(&list_owned).map_err(|err| match err {
-                    ImportError::Encode(e) => BifCallError::Eval(EvalError::Encode(e)),
+                    ImportError::Encode(e) => BifCallError::from(EvalError::Encode(e)),
                     other => BifCallError::from(other),
                 })?;
                 builder.finish().map_err(|err| match err {
-                    ImportError::Encode(e) => BifCallError::Eval(EvalError::Encode(e)),
+                    ImportError::Encode(e) => BifCallError::from(EvalError::Encode(e)),
                     other => BifCallError::from(other),
                 })
             }
@@ -3909,7 +3984,7 @@ impl<'inv> BifFiberCtx<'inv> {
     {
         match self.apply_caught(module, function, args)? {
             Ok(val) => Ok(val),
-            Err(raised) => Err(BifCallError::Raised(raised)),
+            Err(raised) => Err(BifCallError::from(raised)),
         }
     }
 
@@ -3941,7 +4016,7 @@ impl<'inv> BifFiberCtx<'inv> {
         if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
             let (mod_atom, fun_atom) = dev_leaf_intern_mfa(module, function)?;
             let args_list = dev_leaf_encode_slice_list(args, &bridge.meta)
-                .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+                .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
             return match bridge.park_step(PendingLeafStep::ApplyBeam {
                 mod_atom,
                 fun_atom,
@@ -3969,7 +4044,7 @@ impl<'inv> BifFiberCtx<'inv> {
             Ok(slab) => match &self.backend {
                 BifFiberBackend::Host { host, .. } => match host.decode_slab::<Resp>(&slab) {
                     Ok(val) => Ok(Ok(val)),
-                    Err(error) => Err(BifCallError::Eval(EvalError::Decode {
+                    Err(error) => Err(BifCallError::from(EvalError::Decode {
                         source: host.owned_term_from_slab(slab),
                         error,
                     })),
@@ -4007,7 +4082,7 @@ impl<'inv> BifFiberCtx<'inv> {
         }
         let mfa = target.borrow();
         if Args::ARITY != mfa.arity as usize {
-            return Err(BifCallError::Eval(EvalError::ArityMismatch {
+            return Err(BifCallError::from(EvalError::ArityMismatch {
                 module: mfa.module.as_str().to_owned(),
                 function: mfa.function.as_str().to_owned(),
                 expected: mfa.arity,
@@ -4023,7 +4098,7 @@ impl<'inv> BifFiberCtx<'inv> {
             let (mod_atom, fun_atom) =
                 dev_leaf_intern_mfa(mfa.module.as_str(), mfa.function.as_str())?;
             let args_list = dev_leaf_encode_cohort_list(&args, &bridge.meta)
-                .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+                .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
             drop(args);
             return match bridge.park_step(PendingLeafStep::ApplyBeam {
                 mod_atom,
@@ -4058,7 +4133,7 @@ impl<'inv> BifFiberCtx<'inv> {
                     &local_node,
                     creation,
                 )
-                .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?
+                .map_err(|e| BifCallError::from(EvalError::Encode(e)))?
             }
             #[cfg(all(
                 unix,
@@ -4096,7 +4171,7 @@ impl<'inv> BifFiberCtx<'inv> {
     {
         match self.call_fun_caught(fun, args)? {
             Ok(val) => Ok(val),
-            Err(raised) => Err(BifCallError::Raised(raised)),
+            Err(raised) => Err(BifCallError::from(raised)),
         }
     }
 
@@ -4197,9 +4272,9 @@ impl<'inv> BifFiberCtx<'inv> {
         if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
             let foreign_pid = dev_leaf_dest_foreign_pid(&dst);
             let dest_det = dev_leaf_encode_dest(&dst, &bridge.meta)
-                .map_err(|err| BifCallError::Call(CallError::Encode(err)))?;
+                .map_err(|err| BifCallError::from(CallError::Encode(err)))?;
             let req_det = dev_leaf_encode_value(&req, &bridge.meta)
-                .map_err(|err| BifCallError::Call(CallError::Encode(err)))?;
+                .map_err(|err| BifCallError::from(CallError::Encode(err)))?;
             let res = bridge.park_step(PendingLeafStep::CallGen {
                 dest: dest_det,
                 req: req_det,
@@ -4211,14 +4286,14 @@ impl<'inv> BifFiberCtx<'inv> {
             BifFiberBackend::Host { fiber, host } => {
                 host.check_send_surface()?;
                 host.check_dest_owner(&dst)
-                    .map_err(|err| BifCallError::Call(CallError::Destination(err)))?;
+                    .map_err(|err| BifCallError::from(CallError::Destination(err)))?;
                 let normalized = match dst.0 {
                     ProcessDestRepr::Handle(handle) => ProcessDest::raw_pid(handle.raw_pid()),
                     other => ProcessDest(other),
                 };
                 let slab = fiber
                     .encode_slab(&req)
-                    .map_err(|err| BifCallError::Call(CallError::Encode(err)))?;
+                    .map_err(|err| BifCallError::from(CallError::Encode(err)))?;
                 (normalized.into_fiber_dest(), slab)
             }
             #[cfg(all(
@@ -4238,28 +4313,28 @@ impl<'inv> BifFiberCtx<'inv> {
                     Some(FiberResume::CallResult(Ok(reply_slab))) => {
                         match host.decode_slab::<Req::Reply>(&reply_slab) {
                             Ok(val) => Ok(val),
-                            Err(err) => Err(BifCallError::Call(CallError::decode(
+                            Err(err) => Err(BifCallError::from(CallError::decode(
                                 host.owned_term_from_slab(*reply_slab),
                                 err,
                             ))),
                         }
                     }
                     Some(FiberResume::CallResult(Err(FiberCallError::Timeout))) => {
-                        Err(BifCallError::Call(CallError::Timeout))
+                        Err(BifCallError::from(CallError::Timeout))
                     }
                     Some(FiberResume::CallResult(Err(FiberCallError::CallingSelf))) => {
-                        Err(BifCallError::Call(CallError::CallingSelf))
+                        Err(BifCallError::from(CallError::CallingSelf))
                     }
                     Some(FiberResume::CallResult(Err(FiberCallError::ServerDown(reason)))) => {
-                        Err(BifCallError::Call(CallError::ServerDown(reason)))
+                        Err(BifCallError::from(CallError::ServerDown(reason)))
                     }
                     Some(FiberResume::CallResult(Err(FiberCallError::ForeignProcessHandle {
                         pid,
-                    }))) => Err(BifCallError::Call(CallError::Destination(
+                    }))) => Err(BifCallError::from(CallError::Destination(
                         NodeDestError::ForeignProcessHandle { pid },
                     ))),
                     Some(FiberResume::CallResult(Err(FiberCallError::Encode(e)))) => {
-                        Err(BifCallError::Call(CallError::Encode(e)))
+                        Err(BifCallError::from(CallError::Encode(e)))
                     }
                     Some(FiberResume::CallResult(Err(FiberCallError::Decode(e)))) => {
                         Err(BifCallError::Decode(e))
@@ -4319,7 +4394,7 @@ impl<'inv> BifFiberCtx<'inv> {
                 };
                 let slab = fiber
                     .encode_slab(&msg)
-                    .map_err(|e| BifCallError::Send(SendError::Encode(e)))?;
+                    .map_err(|e| BifCallError::from(SendError::Encode(e)))?;
                 (normalized.into_fiber_dest(), slab)
             }
             #[cfg(all(
@@ -4337,7 +4412,7 @@ impl<'inv> BifFiberCtx<'inv> {
                 Some(FiberResume::SendResult(Ok(()))) => Ok(()),
                 Some(FiberResume::SendResult(Err(FiberSendError::NoProc))) => {
                     if let Some(name) = named_for_err {
-                        Err(BifCallError::Send(SendError::NotRegistered {
+                        Err(BifCallError::from(SendError::NotRegistered {
                             name: Atom::from_utf8(name.as_bytes())
                                 .unwrap_or_else(|_| Atom::known("undefined")),
                         }))
@@ -4347,16 +4422,16 @@ impl<'inv> BifFiberCtx<'inv> {
                 }
                 Some(FiberResume::SendResult(Err(FiberSendError::ForeignProcessHandle {
                     pid,
-                }))) => Err(BifCallError::Send(SendError::Destination(
+                }))) => Err(BifCallError::from(SendError::Destination(
                     NodeDestError::ForeignProcessHandle { pid },
                 ))),
                 Some(FiberResume::SendResult(Err(FiberSendError::RemoteUnsupported { pid }))) => {
-                    Err(BifCallError::Send(SendError::Destination(
+                    Err(BifCallError::from(SendError::Destination(
                         NodeDestError::RemotePidUnsupported { pid },
                     )))
                 }
                 Some(FiberResume::SendResult(Err(FiberSendError::Encode(e)))) => {
-                    Err(BifCallError::Send(SendError::Encode(e)))
+                    Err(BifCallError::from(SendError::Encode(e)))
                 }
                 Some(FiberResume::SendResult(Err(FiberSendError::TimerWorkerSpawn(s)))) => {
                     Err(BifCallError::Dispatch(s))
@@ -4438,7 +4513,7 @@ impl<'inv> BifFiberCtx<'inv> {
                         .map_err(BifCallError::Decode)
                 }
                 DevLeafResumeVal::PdictAbsent => Ok(None),
-                DevLeafResumeVal::ApplyRaised { .. } => Err(BifCallError::Eval(EvalError::Undef {
+                DevLeafResumeVal::ApplyRaised { .. } => Err(BifCallError::from(EvalError::Undef {
                     module: "erlang".to_owned(),
                     function: "get".to_owned(),
                     arity: 1,
@@ -4516,7 +4591,7 @@ impl<'inv> BifFiberCtx<'inv> {
                         .map_err(BifCallError::Decode)
                 }
                 DevLeafResumeVal::PdictAbsent => Ok(None),
-                DevLeafResumeVal::ApplyRaised { .. } => Err(BifCallError::Eval(EvalError::Undef {
+                DevLeafResumeVal::ApplyRaised { .. } => Err(BifCallError::from(EvalError::Undef {
                     module: "erlang".to_owned(),
                     function: "put".to_owned(),
                     arity: 2,
@@ -4659,20 +4734,25 @@ impl FiberProcessImportHost for BifFiberCtx<'_> {
             },
             Ok(Err(raised)) => Err(ImportError::Raised(raised.into())),
             Err(BifCallError::Cancelled) => Err(ImportError::VmStopped),
-            Err(BifCallError::Eval(EvalError::Undef {
-                module,
-                function,
-                arity,
-            })) => Err(ImportError::Undef {
-                module,
-                function,
-                arity,
-            }),
-            Err(BifCallError::Eval(EvalError::Timeout)) => Err(ImportError::Timeout),
-            Err(BifCallError::Eval(EvalError::Unavailable)) => Err(ImportError::Unavailable),
-            Err(BifCallError::Eval(EvalError::Encode(e))) => Err(ImportError::Encode(e)),
+            Err(BifCallError::Eval(eval_err)) => match *eval_err {
+                EvalError::Undef {
+                    module,
+                    function,
+                    arity,
+                } => Err(ImportError::Undef {
+                    module,
+                    function,
+                    arity,
+                }),
+                EvalError::Timeout => Err(ImportError::Timeout),
+                EvalError::Unavailable => Err(ImportError::Unavailable),
+                EvalError::Encode(e) => Err(ImportError::Encode(e)),
+                other => Err(ImportError::Dispatch {
+                    source: Box::new(BifCallError::Eval(Box::new(other))),
+                }),
+            },
             Err(BifCallError::Decode(e)) => Err(ImportError::Decode(e)),
-            Err(BifCallError::ResultDecode(f)) => Err(ImportError::ResultDecode(f)),
+            Err(BifCallError::ResultDecode(f)) => Err(ImportError::ResultDecode(*f)),
             Err(other) => Err(ImportError::Dispatch {
                 source: Box::new(other),
             }),
@@ -4811,7 +4891,7 @@ impl<'inv> BifThreadCtx<'inv> {
     {
         match self.apply_caught(module, function, args)? {
             Ok(val) => Ok(val),
-            Err(raised) => Err(BifCallError::Raised(raised)),
+            Err(raised) => Err(BifCallError::from(raised)),
         }
     }
 
@@ -4853,7 +4933,7 @@ impl<'inv> BifThreadCtx<'inv> {
             BifThreadBackend::DevLeaf(bridge) => {
                 let (mod_atom, fun_atom) = dev_leaf_intern_mfa(module, function)?;
                 let args_list = dev_leaf_encode_slice_list(args, &bridge.meta)
-                    .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+                    .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
                 match bridge.apply_raw(mod_atom, fun_atom, args_list)? {
                     Ok(det) => dev_leaf_decode_reply(&det, &bridge.meta).map(Ok),
                     Err(raised) => Ok(Err(raised)),
@@ -4884,7 +4964,7 @@ impl<'inv> BifThreadCtx<'inv> {
         }
         let mfa = target.borrow();
         if Args::ARITY != mfa.arity as usize {
-            return Err(BifCallError::Eval(EvalError::ArityMismatch {
+            return Err(BifCallError::from(EvalError::ArityMismatch {
                 module: mfa.module.as_str().to_owned(),
                 function: mfa.function.as_str().to_owned(),
                 expected: mfa.arity,
@@ -4895,7 +4975,7 @@ impl<'inv> BifThreadCtx<'inv> {
             BifThreadBackend::Host { raw_ctx, host } => {
                 let det_args = host
                     .encode_cohort_detached(&args)
-                    .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+                    .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
                 drop(args);
                 match raw_ctx
                     .apply_beam(
@@ -4919,7 +4999,7 @@ impl<'inv> BifThreadCtx<'inv> {
                 let (mod_atom, fun_atom) =
                     dev_leaf_intern_mfa(mfa.module.as_str(), mfa.function.as_str())?;
                 let args_list = dev_leaf_encode_cohort_list(&args, &bridge.meta)
-                    .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+                    .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
                 drop(args);
                 match bridge.apply_raw(mod_atom, fun_atom, args_list)? {
                     Ok(det) => dev_leaf_decode_reply_detailed(&det, &bridge.meta).map(Ok),
@@ -4943,7 +5023,7 @@ impl<'inv> BifThreadCtx<'inv> {
     {
         match self.call_fun_caught(fun, args)? {
             Ok(val) => Ok(val),
-            Err(raised) => Err(BifCallError::Raised(raised)),
+            Err(raised) => Err(BifCallError::from(raised)),
         }
     }
 
@@ -5022,26 +5102,26 @@ impl<'inv> BifThreadCtx<'inv> {
             BifThreadBackend::Host { raw_ctx, host } => {
                 host.check_send_surface()?;
                 host.check_dest_owner(&dst)
-                    .map_err(|err| BifCallError::Call(CallError::Destination(err)))?;
+                    .map_err(|err| BifCallError::from(CallError::Destination(err)))?;
                 let Some(target_raw) = host.resolve_dest(&dst) else {
-                    return Err(BifCallError::Call(CallError::noproc()));
+                    return Err(BifCallError::from(CallError::noproc()));
                 };
                 if target_raw == raw_ctx.self_pid() {
-                    return Err(BifCallError::Call(CallError::CallingSelf));
+                    return Err(BifCallError::from(CallError::CallingSelf));
                 }
                 let req_det = host
                     .encode_detached(&req)
-                    .map_err(|err| BifCallError::Call(CallError::Encode(err)))?;
+                    .map_err(|err| BifCallError::from(CallError::Encode(err)))?;
                 match raw_ctx.call_gen_server(target_raw, req_det, timeout_ms) {
                     Some(CallWaitOutcome::Reply(reply)) => {
                         host.decode_detached::<Req::Reply>(&reply).map_err(|err| {
-                            BifCallError::Call(CallError::decode(host.owned_term(&reply), err))
+                            BifCallError::from(CallError::decode(host.owned_term(&reply), err))
                         })
                     }
-                    Some(CallWaitOutcome::Down(reason)) => Err(BifCallError::Call(
+                    Some(CallWaitOutcome::Down(reason)) => Err(BifCallError::from(
                         CallError::ServerDown(host.owned_term(&reason)),
                     )),
-                    Some(CallWaitOutcome::Timeout) => Err(BifCallError::Call(CallError::Timeout)),
+                    Some(CallWaitOutcome::Timeout) => Err(BifCallError::from(CallError::Timeout)),
                     None => Err(BifCallError::Cancelled),
                 }
             }
@@ -5052,7 +5132,7 @@ impl<'inv> BifThreadCtx<'inv> {
             ))]
             BifThreadBackend::DevLeaf(bridge) => {
                 let req_det = dev_leaf_encode_value(&req, &bridge.meta)
-                    .map_err(|err| BifCallError::Call(CallError::Encode(err)))?;
+                    .map_err(|err| BifCallError::from(CallError::Encode(err)))?;
                 bridge.call_raw(&dst, req_det, timeout_ms)
             }
         }
@@ -5082,7 +5162,7 @@ impl<'inv> BifThreadCtx<'inv> {
                     SendRoute::Local(to) => {
                         let payload = host
                             .encode_detached(&msg)
-                            .map_err(|e| BifCallError::Send(SendError::Encode(e)))?;
+                            .map_err(|e| BifCallError::from(SendError::Encode(e)))?;
                         if raw_ctx.is_cancelled() || host.stopped.load(Ordering::Acquire) {
                             return Err(BifCallError::Cancelled);
                         }
@@ -5092,7 +5172,7 @@ impl<'inv> BifThreadCtx<'inv> {
                     SendRoute::Remote(remote) => {
                         let payload = host
                             .encode_detached(&msg)
-                            .map_err(|e| BifCallError::Send(SendError::Encode(e)))?;
+                            .map_err(|e| BifCallError::from(SendError::Encode(e)))?;
                         if raw_ctx.is_cancelled() || host.stopped.load(Ordering::Acquire) {
                             return Err(BifCallError::Cancelled);
                         }
@@ -5377,7 +5457,7 @@ mod tests {
             reason: OwnedTerm::from_atom(Atom::known("boom")),
             stacktrace: OwnedTerm::nil(),
         };
-        let err_raised: Result<u64, BifCallError> = Err(BifCallError::Raised(raised));
+        let err_raised: Result<u64, BifCallError> = Err(BifCallError::from(raised));
         match (&&TypedBifOut::new(err_raised)).lower_reentrant_bif_ret(
             &atoms,
             &resources,
@@ -5396,7 +5476,7 @@ mod tests {
             other => panic!("expected verbatim Raised throw:boom with [], got {other:?}"),
         }
 
-        let err_timeout: Result<u64, BifCallError> = Err(BifCallError::Call(CallError::Timeout));
+        let err_timeout: Result<u64, BifCallError> = Err(BifCallError::from(CallError::Timeout));
         match (&&TypedBifOut::new(err_timeout)).lower_reentrant_bif_ret(&atoms, &resources, None) {
             AsyncFunOutcome::Raised {
                 class_atom,
@@ -5477,18 +5557,48 @@ mod tests {
 
     #[test]
     fn bif_call_error_lowering_covers_otp_variants() {
+        use std::error::Error as _;
+
+        assert!(
+            matches!(
+                BifCallError::from(EvalError::Timeout)
+                    .source()
+                    .and_then(|s| s.downcast_ref::<EvalError>()),
+                Some(EvalError::Timeout)
+            ),
+            "Box<EvalError> source must unwrap to &EvalError"
+        );
+        assert!(
+            BifCallError::from(CallError::CallingSelf)
+                .source()
+                .and_then(|s| s.downcast_ref::<CallError>())
+                .is_some(),
+            "Box<CallError> source must unwrap to &CallError"
+        );
+        assert!(
+            BifCallError::from(BeamRaised {
+                class: ExceptionClass::Error,
+                reason: OwnedTerm::from_atom(Atom::known("boom")),
+                stacktrace: OwnedTerm::nil(),
+            })
+            .source()
+            .and_then(|s| s.downcast_ref::<BeamRaised>())
+            .is_some(),
+            "Box<BeamRaised> source must unwrap to &BeamRaised"
+        );
+
         let atoms = AtomTable::new();
         let resources = SharedColdResourceTable::new();
 
         let cases: Vec<(BifCallError, u32, &str, Option<&'static str>)> = vec![
             (
-                BifCallError::Call(CallError::CallingSelf),
+                BifCallError::from(CallError::CallingSelf),
                 ATOM_EXIT,
                 "calling_self",
                 None,
             ),
             (
-                BifCallError::Call(CallError::ServerDown(OwnedTerm::from_atom(Atom::known(
+                BifCallError::from(CallError::ServerDown(OwnedTerm::from_atom(Atom::known(
                     "custom_down",
                 )))),
                 ATOM_EXIT,
@@ -5496,13 +5606,13 @@ mod tests {
                 None,
             ),
             (
-                BifCallError::Eval(EvalError::Timeout),
+                BifCallError::from(EvalError::Timeout),
                 ATOM_EXIT,
                 "timeout",
                 None,
             ),
             (
-                BifCallError::Eval(EvalError::Undef {
+                BifCallError::from(EvalError::Undef {
                     module: "m".into(),
                     function: "f".into(),
                     arity: 1,
@@ -5512,7 +5622,7 @@ mod tests {
                 Some("ei"),
             ),
             (
-                BifCallError::Send(SendError::NotRegistered {
+                BifCallError::from(SendError::NotRegistered {
                     name: Atom::known("missing"),
                 }),
                 ATOM_ERROR,
@@ -5521,7 +5631,7 @@ mod tests {
             ),
             (BifCallError::Cancelled, ATOM_EXIT, "cancelled", None),
             (
-                BifCallError::Call(CallError::Encode(CoreEncodeError::SystemLimit)),
+                BifCallError::from(CallError::Encode(CoreEncodeError::SystemLimit)),
                 ATOM_ERROR,
                 "system_limit",
                 Some("ei"),

@@ -3527,9 +3527,9 @@ pub(crate) fn dev_leaf_encode_call_fun_list<F: BeamEncode, Args: BeamCohortEncod
 ) -> Result<(u32, u32, DetachedTerm), BifCallError> {
     let (m, f) = dev_leaf_intern_mfa("erlang", "apply")?;
     let fun_det =
-        dev_leaf_encode_value(fun, meta).map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+        dev_leaf_encode_value(fun, meta).map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
     let args_det = dev_leaf_encode_cohort_list(args, meta)
-        .map_err(|e| BifCallError::Eval(EvalError::Encode(e)))?;
+        .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
     let mut owner = RegionOwner::with_capacity(32, 8);
     let fun_w = fun_det.materialize_into(&mut owner);
     let args_w = args_det.materialize_into(&mut owner);
@@ -3618,7 +3618,7 @@ pub(crate) fn dev_leaf_decode_reply<Resp: for<'de> BeamDecode<'de>>(
     meta: &DevLeafMeta,
 ) -> Result<Resp, BifCallError> {
     dev_leaf_decode_detached(det, meta).map_err(|error| {
-        BifCallError::Eval(EvalError::Decode {
+        BifCallError::from(EvalError::Decode {
             source: dev_leaf_owned_term(det, meta),
             error,
         })
@@ -3649,7 +3649,7 @@ pub(crate) fn dev_leaf_decode_reply_detailed<Resp: for<'de> BeamDecode<'de>>(
     });
     match outcome {
         Some(Ok(val)) => Ok(val),
-        Some(Err((path, observed, error))) => Err(BifCallError::ResultDecode(DecodeFailure {
+        Some(Err((path, observed, error))) => Err(BifCallError::from(DecodeFailure {
             raw_term: dev_leaf_owned_term(det, meta),
             path,
             observed,
@@ -3715,13 +3715,13 @@ pub(crate) fn dev_leaf_send_sync<M: BeamEncode>(
         return Err(BifCallError::Cancelled);
     }
     let dest_det =
-        dev_leaf_encode_dest(dst, meta).map_err(|e| BifCallError::Send(SendError::Encode(e)))?;
+        dev_leaf_encode_dest(dst, meta).map_err(|e| BifCallError::from(SendError::Encode(e)))?;
     let msg_det =
-        dev_leaf_encode_value(msg, meta).map_err(|e| BifCallError::Send(SendError::Encode(e)))?;
+        dev_leaf_encode_value(msg, meta).map_err(|e| BifCallError::from(SendError::Encode(e)))?;
     let map_alloc_err = |e: DevStatus| match e {
         DevStatus::Cancelled => BifCallError::Cancelled,
         DevStatus::SystemLimit | DevStatus::OutOfMemory => {
-            BifCallError::Send(SendError::Encode(CoreEncodeError::SystemLimit))
+            BifCallError::from(SendError::Encode(CoreEncodeError::SystemLimit))
         }
         _ => BifCallError::Bif(BifErr::BadArg),
     };
@@ -3742,25 +3742,25 @@ pub(crate) fn dev_leaf_send_sync<M: BeamEncode>(
                 }
                 _ => Atom::known("undefined"),
             };
-            Err(BifCallError::Send(SendError::NotRegistered { name }))
+            Err(BifCallError::from(SendError::NotRegistered { name }))
         }
         Some(DevStatus::Cancelled) => Err(BifCallError::Cancelled),
-        Some(DevStatus::NotSupported) => Err(BifCallError::Eval(EvalError::Undef {
+        Some(DevStatus::NotSupported) => Err(BifCallError::from(EvalError::Undef {
             module: "erlang".to_owned(),
             function: "send".to_owned(),
             arity: 2,
         })),
-        Some(DevStatus::SystemLimit | DevStatus::OutOfMemory) => Err(BifCallError::Send(
+        Some(DevStatus::SystemLimit | DevStatus::OutOfMemory) => Err(BifCallError::from(
             SendError::Encode(CoreEncodeError::SystemLimit),
         )),
         Some(DevStatus::BadArg) => match &dst.0 {
-            ProcessDestRepr::Handle(h) => Err(BifCallError::Send(SendError::Destination(
+            ProcessDestRepr::Handle(h) => Err(BifCallError::from(SendError::Destination(
                 NodeDestError::ForeignProcessHandle { pid: h.pid() },
             ))),
-            ProcessDestRepr::VmPid { pid, .. } => Err(BifCallError::Send(SendError::Destination(
+            ProcessDestRepr::VmPid { pid, .. } => Err(BifCallError::from(SendError::Destination(
                 NodeDestError::ForeignProcessHandle { pid: pid.clone() },
             ))),
-            ProcessDestRepr::Pid(pid) => Err(BifCallError::Send(SendError::Destination(
+            ProcessDestRepr::Pid(pid) => Err(BifCallError::from(SendError::Destination(
                 NodeDestError::RemotePidUnsupported { pid: pid.clone() },
             ))),
             _ => Err(BifCallError::Bif(BifErr::BadArg)),
@@ -3777,26 +3777,26 @@ pub(crate) fn map_call_resume<Reply: for<'de> BeamDecode<'de>>(
     match res {
         DevLeafResumeVal::CallReplied(reply) => dev_leaf_decode_detached::<Reply>(&reply, meta)
             .map_err(|err| {
-                BifCallError::Call(CallError::decode(dev_leaf_owned_term(&reply, meta), err))
+                BifCallError::from(CallError::decode(dev_leaf_owned_term(&reply, meta), err))
             }),
         DevLeafResumeVal::CallDown { code, reason } => match code {
-            CALL_DOWN_SELF => Err(BifCallError::Call(CallError::CallingSelf)),
-            CALL_DOWN_UNDEF => Err(BifCallError::Eval(EvalError::Undef {
+            CALL_DOWN_SELF => Err(BifCallError::from(CallError::CallingSelf)),
+            CALL_DOWN_UNDEF => Err(BifCallError::from(EvalError::Undef {
                 module: "erlang".to_owned(),
                 function: "send".to_owned(),
                 arity: 2,
             })),
             CALL_DOWN_FOREIGN => match foreign_pid {
-                Some(pid) => Err(BifCallError::Call(CallError::Destination(
+                Some(pid) => Err(BifCallError::from(CallError::Destination(
                     NodeDestError::ForeignProcessHandle { pid },
                 ))),
                 None => Err(BifCallError::Bif(BifErr::BadArg)),
             },
-            _ => Err(BifCallError::Call(CallError::ServerDown(
+            _ => Err(BifCallError::from(CallError::ServerDown(
                 dev_leaf_owned_term(&reason, meta),
             ))),
         },
-        DevLeafResumeVal::CallTimeout => Err(BifCallError::Call(CallError::Timeout)),
+        DevLeafResumeVal::CallTimeout => Err(BifCallError::from(CallError::Timeout)),
         _ => Err(BifCallError::Cancelled),
     }
 }
@@ -5048,7 +5048,7 @@ impl DevLeafThreadBridge {
     ) -> Result<Reply, BifCallError> {
         let foreign_pid = dev_leaf_dest_foreign_pid(dst);
         let dest_det = dev_leaf_encode_dest(dst, &self.meta)
-            .map_err(|e| BifCallError::Call(CallError::Encode(e)))?;
+            .map_err(|e| BifCallError::from(CallError::Encode(e)))?;
         let mut dest_g =
             OwnedSlabGuard(det_to_host_owned_slab(dest_det).map_err(map_leaf_alloc_err)?);
         let mut req_g =
@@ -5089,15 +5089,15 @@ impl DevLeafThreadBridge {
                                 )
                             }
                             Some(DevResumeKind::CallTimeout) => {
-                                Err(BifCallError::Call(CallError::Timeout))
+                                Err(BifCallError::from(CallError::Timeout))
                             }
                             _ => Err(BifCallError::InvalidReply),
                         },
                         Some(DevStatus::InvalidState) => {
-                            Err(BifCallError::Call(CallError::CallingSelf))
+                            Err(BifCallError::from(CallError::CallingSelf))
                         }
                         Some(DevStatus::NotSupported) => {
-                            Err(BifCallError::Eval(EvalError::Undef {
+                            Err(BifCallError::from(EvalError::Undef {
                                 module: "erlang".to_owned(),
                                 function: "send".to_owned(),
                                 arity: 2,
@@ -5105,7 +5105,7 @@ impl DevLeafThreadBridge {
                         }
                         Some(DevStatus::Cancelled) => Err(BifCallError::Cancelled),
                         Some(DevStatus::BadArg) => match foreign_pid {
-                            Some(pid) => Err(BifCallError::Call(CallError::Destination(
+                            Some(pid) => Err(BifCallError::from(CallError::Destination(
                                 NodeDestError::ForeignProcessHandle { pid },
                             ))),
                             None => Err(BifCallError::Bif(BifErr::BadArg)),
@@ -5153,7 +5153,7 @@ impl DevLeafThreadBridge {
                             _ => Err(BifCallError::InvalidReply),
                         },
                         Some(DevStatus::NotSupported) => {
-                            Err(BifCallError::Eval(EvalError::Undef {
+                            Err(BifCallError::from(EvalError::Undef {
                                 module: "erlang".to_owned(),
                                 function: "get".to_owned(),
                                 arity: 1,
@@ -5197,7 +5197,7 @@ impl DevLeafThreadBridge {
                             _ => Err(BifCallError::InvalidReply),
                         },
                         Some(DevStatus::NotSupported) => {
-                            Err(BifCallError::Eval(EvalError::Undef {
+                            Err(BifCallError::from(EvalError::Undef {
                                 module: "erlang".to_owned(),
                                 function: "put".to_owned(),
                                 arity: 2,
