@@ -183,9 +183,9 @@ Available when `features = ["grains", "tokio"]` are active.
   checks that the activation still owns the grain; `op_fn` still runs before its
   outcome is journaled, so its work can happen even when the journal write then
   fails. If that write fails without saying whether it was stored (an `Io` error,
-  for example), the turn cannot run another effect, commit, or abort: the call
-  fails, the activation stops, and the next activation resumes the turn from the
-  journal.
+  for example), the turn cannot run another effect, call another grain, commit,
+  or abort: the call fails, the activation stops, and the next activation resumes
+  the turn from the journal.
 - `now_ms(&self) -> Result<u64, GrainError>`: reads epoch milliseconds via
   `self.effect(...)` so crash replay observes the original timestamp.
 - `persist(&self) -> Result<(), GrainError>`: does nothing in

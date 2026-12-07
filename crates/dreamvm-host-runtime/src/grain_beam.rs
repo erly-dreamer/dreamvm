@@ -9670,6 +9670,7 @@ kill() ->
 mod forwarded_waiter_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use dreamvm_core_actor::grain::{
         ChainId, GrainError, GrainOptions, InMemoryGrainStore, MAX_COALESCED_WAITERS,
@@ -9756,18 +9757,20 @@ mod forwarded_waiter_tests {
         cancelled.store(true, Ordering::Release);
         let (live_reply, live) = ReplyResponder::new_async();
         send(live_reply).await;
-        // One permit, kept until the turn waits for it.
+        // The turn is still held, so only admitting the live retry can drop these callers.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&cancelled) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the live retry drops the cancelled callers");
         RELEASE.notify_one();
         assert_eq!(
             live.await.expect("reply"),
             Ok(encode_grain_bytes(&3_u64).expect("encode"))
         );
         assert_eq!(TURNS.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            Arc::strong_count(&cancelled),
-            1,
-            "the cancelled callers were dropped"
-        );
     }
 }
 

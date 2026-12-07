@@ -166,7 +166,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (338 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (340 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -267,7 +267,7 @@ The named modules below remain the complete facade.
 | `SyncGrainRef` | `dreamvm-host-runtime` |
 | `SyncGrainSpec` | `dreamvm-host-runtime` |
 
-### `dreamvm::grain::storage` (tier `experimental`, 20 items)
+### `dreamvm::grain::storage` (tier `experimental`, 22 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -282,9 +282,11 @@ The named modules below remain the complete facade.
 | `GrainStorageAdapter` | `dreamvm-host-runtime` |
 | `JournalRecord` | `dreamvm-host-runtime` |
 | `JournalTurnKind` | `dreamvm-host-runtime` |
+| `ListKeysPage` | `dreamvm-host-runtime` |
 | `LoadedGrainRecord` | `dreamvm-host-runtime` |
 | `MemFaultInjector` | `dreamvm-host-runtime` |
 | `ReminderRecord` | `dreamvm-host-runtime` |
+| `RewriteLoadOutcome` | `dreamvm-host-runtime` |
 | `SnapshotPayloadKind` | `dreamvm-host-runtime` |
 | `SnapshotRecord` | `dreamvm-host-runtime` |
 | `StaleEpoch` | `dreamvm-host-runtime` |

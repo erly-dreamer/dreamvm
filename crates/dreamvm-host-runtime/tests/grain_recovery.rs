@@ -2360,11 +2360,13 @@ mod reconcile_commit {
 
     use super::{HitCounter, SNAPSHOT, standalone_host};
 
-    /// An in-memory store whose reconcile commit can fail once, and whose next branch
-    /// listing can race with a branch writer.
+    /// An in-memory store whose reconcile commit can fail once, whose next branch listing
+    /// can race with a branch writer, and which can lose the reply to an effect write.
     #[derive(Default)]
-    struct Interposed {
+    pub(super) struct Interposed {
         inner: InMemoryGrainStore,
+        /// The next effect result is stored, but its append returns `Io`.
+        pub(super) lose_effect_reply: AtomicBool,
         fail_next_commit: AtomicBool,
         /// Written just after a later listing is taken, as a late branch turn would be: after
         /// skipping the given number of listings.
@@ -2414,7 +2416,12 @@ mod reconcile_commit {
             epoch: u64,
             records: &[JournalRecord],
         ) -> Result<(), StorageError> {
-            self.inner.append_journal(key, epoch, records)
+            self.inner.append_journal(key, epoch, records)?;
+            let effect = matches!(records, [JournalRecord::EffectCompletion { .. }]);
+            if effect && self.lose_effect_reply.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::Io("reply lost".into()));
+            }
+            Ok(())
         }
 
         fn put_reminder(
@@ -2741,8 +2748,10 @@ mod uncertain_effect_write {
     mod async_host {
         use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
 
+        use super::super::reconcile_commit::Interposed;
         use super::{
-            DurabilityMode, GrainError, GrainOptions, LazyLock, Ordering, Payment, standalone_host,
+            Arc, DurabilityMode, GrainError, GrainOptions, LazyLock, Ordering, Payment,
+            standalone_host,
         };
 
         static ASYNC: LazyLock<Payment> = LazyLock::new(Payment::new);
@@ -2786,6 +2795,100 @@ mod uncertain_effect_write {
             assert_eq!(ASYNC.charges.load(Ordering::SeqCst), 1);
             assert_eq!(grain.call(0).await, Ok(5));
             assert_eq!(ASYNC.charges.load(Ordering::SeqCst), 2);
+        }
+
+        /// Adds to its total: a call with `0` reads it.
+        struct Account;
+
+        impl GrainSpec for Account {
+            const GRAIN_TYPE: &'static str = "uncertain_call_target";
+            const OPTIONS: GrainOptions = GrainOptions::single();
+
+            type Key = String;
+            type State = u64;
+            type Call = u64;
+            type Reply = u64;
+            type Cast = ();
+
+            fn initial_state(_key: &String) -> u64 {
+                0
+            }
+
+            async fn handle_call(amount: u64, ctx: &GrainCtx<Self>) -> Result<u64, GrainError> {
+                Ok(ctx.update(|total| {
+                    *total += amount;
+                    *total
+                }))
+            }
+        }
+
+        /// Adds 1 to the [`Account`] with its own key, through a dynamic call when given
+        /// `true`. Retries a failed call once, then goes on without it.
+        struct RetryingCaller;
+
+        impl RetryingCaller {
+            async fn add_one(dynamic: bool, ctx: &GrainCtx<Self>) -> Result<u64, GrainError> {
+                if dynamic {
+                    ctx.call_dynamic_grain::<String, u64, u64>(Account::GRAIN_TYPE, ctx.id(), &1)
+                        .await
+                } else {
+                    ctx.call_grain::<Account, _>(ctx.id(), 1).await
+                }
+            }
+        }
+
+        impl GrainSpec for RetryingCaller {
+            const GRAIN_TYPE: &'static str = "uncertain_retrying_caller";
+            const OPTIONS: GrainOptions =
+                GrainOptions::single().durability(DurabilityMode::Journal);
+
+            type Key = String;
+            type State = Vec<u64>;
+            type Call = Option<bool>;
+            type Reply = Vec<u64>;
+            type Cast = ();
+
+            fn initial_state(_key: &String) -> Vec<u64> {
+                Vec::new()
+            }
+
+            async fn handle_call(
+                add: Option<bool>,
+                ctx: &GrainCtx<Self>,
+            ) -> Result<Vec<u64>, GrainError> {
+                if let Some(dynamic) = add {
+                    let mut added = Self::add_one(dynamic, ctx).await;
+                    if added.is_err() {
+                        added = Self::add_one(dynamic, ctx).await;
+                    }
+                    ctx.update(|seen| seen.extend(added.ok()));
+                }
+                Ok(ctx.state(Clone::clone))
+            }
+        }
+
+        /// A call whose outcome was stored without a reply runs its target once: the
+        /// handler's retry is refused before it is sent, and the next activation replays
+        /// the stored outcome.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_retried_call_does_not_run_its_target_again() {
+            let (_atoms, host) = standalone_host();
+            let store = Arc::new(Interposed::default());
+            host.register_grain::<Account>(store.clone())
+                .expect("register target");
+            host.register_grain::<RetryingCaller>(store.clone())
+                .expect("register caller");
+            for (key, dynamic) in [("typed", false), ("dynamic", true)] {
+                let account = host.grain::<Account>(key).expect("ref");
+                let caller = host.grain::<RetryingCaller>(key).expect("ref");
+                store.lose_effect_reply.store(true, Ordering::SeqCst);
+                assert!(caller.call(Some(dynamic)).await.is_err(), "{key}");
+                assert!(!store.lose_effect_reply.load(Ordering::SeqCst), "{key}");
+                assert_eq!(account.call(0).await, Ok(1), "{key}: target runs");
+
+                assert_eq!(caller.call(None).await, Ok(vec![1]), "{key}: resumed turn");
+                assert_eq!(account.call(0).await, Ok(1), "{key}: target runs");
+            }
         }
     }
 }

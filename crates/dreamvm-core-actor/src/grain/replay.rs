@@ -96,10 +96,32 @@ impl ActiveReplayTurn {
             ))),
         }
     }
+
+    fn check_can_begin_effect(&self) -> Result<(), GrainError> {
+        if self.active_effect_depth > 0 {
+            return Ok(());
+        }
+        self.check_no_live_effect()?;
+        if !self.remaining_effects.is_empty() {
+            return Ok(());
+        }
+        if self.committed {
+            return Err(corrupt(format!(
+                "unexpected effect {} during replay of committed turn {}",
+                self.next_effect_idx, self.turn_seq
+            )));
+        }
+        checked_effect_ordinal(self.next_effect_idx)?;
+        Ok(())
+    }
 }
 
 fn corrupt(msg: impl Into<String>) -> GrainError {
     GrainError::Storage(StorageError::CorruptData(msg.into()))
+}
+
+fn no_active_turn() -> GrainError {
+    corrupt("effect started with no active turn")
 }
 
 /// What [`JournalReplayCursor::begin_effect_step`] decided.
@@ -454,28 +476,18 @@ impl JournalReplayCursor {
         durability: DurabilityMode,
     ) -> Result<EffectStep, GrainError> {
         self.check_not_poisoned()?;
-        let active = self
-            .active
-            .as_mut()
-            .ok_or_else(|| corrupt("effect started with no active turn"))?;
+        let active = self.active.as_mut().ok_or_else(no_active_turn)?;
+        active.check_can_begin_effect()?;
         if active.active_effect_depth > 0 {
             active.active_effect_depth += 1;
             return Ok(EffectStep::Nested);
         }
-        active.check_no_live_effect()?;
         let effect_idx = active.next_effect_idx;
         if let Some(recorded) = active.remaining_effects.pop_front() {
             debug_assert_eq!(recorded.effect_idx, effect_idx);
             active.next_effect_idx += 1;
             return Ok(EffectStep::Replayed(recorded.result_bytes));
         }
-        if active.committed {
-            return Err(corrupt(format!(
-                "unexpected effect {effect_idx} during replay of committed turn {}",
-                active.turn_seq
-            )));
-        }
-        let effect_idx = checked_effect_ordinal(effect_idx)?;
         active.live_effect_in_flight = Some(effect_idx);
         active.active_effect_depth = 1;
         Ok(EffectStep::Live(LiveEffect {
@@ -483,6 +495,21 @@ impl JournalReplayCursor {
             effect_idx,
             journaled: durability == DurabilityMode::Journal && active.journaled,
         }))
+    }
+
+    /// Check that [`Self::begin_effect_step`] would succeed, without starting an effect. An
+    /// async caller that records its effect only once the result is in asks this before
+    /// doing the work, so it does none that the turn could not record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error [`Self::begin_effect_step`] would.
+    pub fn check_can_begin_effect(&self) -> Result<(), GrainError> {
+        self.check_not_poisoned()?;
+        self.active
+            .as_ref()
+            .ok_or_else(no_active_turn)?
+            .check_can_begin_effect()
     }
 
     /// Leave the callback of a [`EffectStep::Live`] or [`EffectStep::Nested`] step, whether

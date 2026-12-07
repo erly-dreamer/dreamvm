@@ -927,6 +927,7 @@ enum ReplyRoute {
     Callback {
         deliver: Box<dyn FnOnce(Result<Vec<u8>, GrainError>) + Send>,
         /// Set once the caller stops waiting; `None` for a caller that never does.
+        #[cfg_attr(not(any(feature = "beam-core", feature = "tokio")), allow(dead_code))]
         cancelled: Option<Arc<AtomicBool>>,
     },
 }
@@ -1034,6 +1035,7 @@ impl ReplyResponder {
     }
 
     /// Whether the caller stopped waiting, so nobody would read the reply.
+    #[cfg(any(feature = "beam-core", feature = "tokio"))]
     pub(crate) fn is_cancelled(&self) -> bool {
         match &*self
             .inner
@@ -2229,6 +2231,22 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
             .unwrap_or(GrainError::GrainNotFound))
     }
 
+    /// Refuse an outbound call this activation may not make or its turn could not record.
+    /// After a journal write with an unknown outcome, a handler that retries must not run
+    /// the target again.
+    fn ensure_can_call(&self) -> Result<(), GrainError> {
+        self.ensure_not_fenced()?;
+        match &self.journal {
+            TurnJournalMode::Cursor(cursor) => cursor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .check_can_begin_effect(),
+            TurnJournalMode::ConcurrentLive { .. } | TurnJournalMode::MinorityBranch { .. } => {
+                Ok(())
+            }
+        }
+    }
+
     /// Record an outbound call's outcome, success or failure, so replay returns it.
     fn record_call_outcome(&self, outcome: Result<Vec<u8>, GrainError>) -> Result<(), GrainError> {
         let recorded = match &self.journal {
@@ -2381,7 +2399,8 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     ///
     /// Returns the target's error, live or replayed, [`GrainError::StaleEpoch`] once this
     /// activation has been fenced, or a codec failure. A target's error does not fence this
-    /// activation.
+    /// activation. After a journal write with an unknown outcome, every later call in the
+    /// turn fails without contacting its target.
     pub async fn call_grain<Target, Req>(
         &self,
         target_key: &<Target::Key as GrainId>::Ref<'_>,
@@ -2396,7 +2415,7 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
             let target_reply: Target::Reply = decode_grain_bytes(&recorded?)?;
             return Req::from_grain_reply(target_reply);
         }
-        self.ensure_not_fenced()?;
+        self.ensure_can_call()?;
 
         let owned_target_id = <Target::Key as GrainId>::from_lookup(target_key);
         let prepared =
@@ -2434,7 +2453,8 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     ///
     /// Returns [`GrainError`] on invalid key, codec error, target failure (live or
     /// replayed), or once this activation has been fenced. A target's error does not fence
-    /// this activation.
+    /// this activation. After a journal write with an unknown outcome, every later call in
+    /// the turn fails without contacting its target.
     pub async fn call_dynamic_grain<K, Req, Resp>(
         &self,
         grain_type: &str,
@@ -2450,7 +2470,7 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         if let Some(recorded) = self.replayed_call_outcome() {
             return decode_grain_bytes(&recorded?);
         }
-        self.ensure_not_fenced()?;
+        self.ensure_can_call()?;
 
         let owned_id = K::from_lookup(id);
         let prepared = GrainKey::from_type_str(grain_type, owned_id.encode_grain_id())
@@ -9247,8 +9267,10 @@ impl GrainHost {
         )>,
         now_ms: u64,
     ) -> Result<(), GrainError> {
-        if let Some((_, _, _, effects, _)) = &journal_turn {
-            checked_effect_ordinal(effects.len())?;
+        if let Some((_, _, _, effects, _)) = &journal_turn
+            && let Some(last) = effects.len().checked_sub(1)
+        {
+            checked_effect_ordinal(last)?;
         }
         self.write_branch_record(store, key, branch_id, now_ms, |entry| {
             entry.schema = schema;
