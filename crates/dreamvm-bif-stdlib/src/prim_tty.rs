@@ -29,13 +29,43 @@ impl StdStream {
     }
 }
 
-static INITIAL_TTY_MODE: OnceLock<Mutex<Option<(StdStream, Termios)>>> = OnceLock::new();
-
-fn initial_tty_mode() -> &'static Mutex<Option<(StdStream, Termios)>> {
-    INITIAL_TTY_MODE.get_or_init(|| Mutex::new(None))
+/// The cooked `termios` of each output stream that entered raw mode, kept from the first time
+/// it did so. Each stream is its own terminal as far as its restore is concerned.
+#[derive(Default)]
+struct InitialModes {
+    out: Option<Termios>,
+    err: Option<Termios>,
 }
 
-/// Record the initial cooked `termios` snapshot the first time an output
+impl InitialModes {
+    fn slot(&mut self, stream: StdStream) -> &mut Option<Termios> {
+        match stream {
+            StdStream::Out => &mut self.out,
+            StdStream::Err => &mut self.err,
+        }
+    }
+
+    /// Keeps `cooked` for `stream` unless it has one; whether this was the first of any stream.
+    fn record(&mut self, stream: StdStream, cooked: Termios) -> bool {
+        let first = self.out.is_none() && self.err.is_none();
+        self.slot(stream).get_or_insert(cooked);
+        first
+    }
+
+    fn saved(&self) -> impl Iterator<Item = (StdStream, &Termios)> {
+        [(StdStream::Out, &self.out), (StdStream::Err, &self.err)]
+            .into_iter()
+            .filter_map(|(stream, cooked)| Some((stream, cooked.as_ref()?)))
+    }
+}
+
+static INITIAL_TTY_MODES: OnceLock<Mutex<InitialModes>> = OnceLock::new();
+
+fn initial_tty_modes() -> &'static Mutex<InitialModes> {
+    INITIAL_TTY_MODES.get_or_init(|| Mutex::new(InitialModes::default()))
+}
+
+/// Record the initial cooked `termios` snapshot the first time each output
 /// terminal enters raw mode, and mark `TTY_RAW_OUTPUT` active for `stdout`.
 pub fn save_initial_tty_mode(stderr: bool, cooked: Termios) {
     let stream = if stderr {
@@ -44,11 +74,11 @@ pub fn save_initial_tty_mode(stderr: bool, cooked: Termios) {
         TTY_RAW_OUTPUT.store(true, Ordering::Relaxed);
         StdStream::Out
     };
-    let mut initial = initial_tty_mode()
+    let first = initial_tty_modes()
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if initial.is_none() {
-        *initial = Some((stream, cooked));
+        .unwrap_or_else(|poison| poison.into_inner())
+        .record(stream, cooked);
+    if first {
         register_exit_restore();
     }
 }
@@ -74,15 +104,19 @@ pub fn set_raw_tty_active(active: bool) {
     TTY_RAW_OUTPUT.store(active, Ordering::Relaxed);
 }
 
-/// Restore the terminal to the cooked `termios` mode captured when raw mode was
-/// entered. Idempotent and a no-op when no interactive TTY was raised.
+/// Restore every terminal that entered raw mode to the cooked `termios` mode captured when
+/// it did. Idempotent and a no-op when no interactive TTY was raised.
 pub fn force_restore_tty() {
-    let snapshot = initial_tty_mode()
+    let modes: Vec<(StdStream, Termios)> = initial_tty_modes()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    if let Some((stream, ref termios_cooked)) = snapshot {
-        let _ = termios::tcsetattr(stream.borrowed(), OptionalActions::Drain, termios_cooked);
+        .saved()
+        .map(|(stream, cooked)| (stream, cooked.clone()))
+        .collect();
+    for (stream, cooked) in &modes {
+        let _ = termios::tcsetattr(stream.borrowed(), OptionalActions::Drain, cooked);
+    }
+    if !modes.is_empty() {
         TTY_RAW_OUTPUT.store(false, Ordering::Relaxed);
     }
 }
@@ -151,13 +185,48 @@ mod tests {
 
     #[test]
     fn force_restore_tty_is_noop_without_raw_tty() {
-        assert!(
-            initial_tty_mode()
+        assert_eq!(
+            initial_tty_modes()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .is_none()
+                .saved()
+                .count(),
+            0
         );
         force_restore_tty();
         force_restore_tty();
+    }
+
+    fn vmin(mode: &Termios) -> u8 {
+        mode.special_codes[termios::SpecialCodeIndex::VMIN]
+    }
+
+    fn cooked_termios() -> Termios {
+        let master =
+            rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
+                .expect("pty master");
+        termios::tcgetattr(&master).expect("pty termios")
+    }
+
+    /// Standard output and standard error are restored separately: the second stream to enter
+    /// raw mode has its own saved mode, and neither stream's later entry replaces its first.
+    #[test]
+    fn each_output_stream_keeps_its_own_cooked_mode() {
+        let mut cooked = cooked_termios();
+        let mut other = cooked.clone();
+        other.special_codes[termios::SpecialCodeIndex::VMIN] = 9;
+        cooked.special_codes[termios::SpecialCodeIndex::VMIN] = 1;
+
+        let mut modes = InitialModes::default();
+        assert!(modes.record(StdStream::Out, cooked.clone()));
+        assert!(!modes.record(StdStream::Err, other.clone()));
+        // A repeat entry keeps the mode saved first.
+        assert!(!modes.record(StdStream::Out, other.clone()));
+        let saved: Vec<_> = modes.saved().collect();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].0, StdStream::Out);
+        assert_eq!(vmin(saved[0].1), 1);
+        assert_eq!(saved[1].0, StdStream::Err);
+        assert_eq!(vmin(saved[1].1), 9);
     }
 }
