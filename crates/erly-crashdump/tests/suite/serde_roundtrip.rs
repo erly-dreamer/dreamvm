@@ -115,3 +115,36 @@ fn parse_warning_roundtrip() {
     let back: ParseWarning = serde_json::from_str(&json).unwrap();
     assert_eq!(w, back);
 }
+
+/// JSON written before `current_process_stack_trace` existed has no such key
+/// and must still deserialize, with an empty trace.
+#[test]
+fn scheduler_json_without_a_stack_trace_still_deserializes() {
+    let dump = b"=erl_crash_dump:0.5\nJan 1\nSlogan: test\nSystem version: Erlang/OTP 29\n\
+        Atoms: 0\nCalling Thread: scheduler:1\n\
+        =scheduler:1\nCurrent Process: <0.10.0>\n\
+        =dirty_cpu_scheduler:1\nCurrent Process: <0.10.0>\n=end\n";
+    let parsed = from_bytes(dump).unwrap();
+
+    let mut regular = serde_json::to_value(&parsed.schedulers[0]).unwrap();
+    assert!(
+        regular
+            .as_object_mut()
+            .unwrap()
+            .remove("current_process_stack_trace")
+            .is_some()
+    );
+    let regular: erly_crashdump::SchedulerInfo = serde_json::from_value(regular).unwrap();
+    assert!(regular.current_process_stack_trace.is_empty());
+
+    let mut dirty = serde_json::to_value(&parsed.dirty_schedulers[0]).unwrap();
+    assert!(
+        dirty
+            .as_object_mut()
+            .unwrap()
+            .remove("current_process_stack_trace")
+            .is_some()
+    );
+    let dirty: erly_crashdump::DirtySchedulerInfo = serde_json::from_value(dirty).unwrap();
+    assert!(dirty.current_process_stack_trace.is_empty());
+}

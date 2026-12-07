@@ -1275,6 +1275,7 @@ pub struct SchedulerInfo {
     /// (return-address frames, and the `skipping N frames` marker OTP
     /// prints for deep stacks). Empty when the scheduler was idle or the
     /// trace is absent.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub current_process_stack_trace: Vec<String>,
 }
 
@@ -1293,6 +1294,13 @@ pub struct DirtySchedulerInfo {
     pub sleep_info_aux_work: String,
     /// Process currently executing on this scheduler. `None` when idle.
     pub current_process: Option<erly_symbols::Pid>,
+    /// Internal process state flags of the current process, verbatim.
+    /// `None` when the line is absent.
+    pub current_process_internal_state: Option<String>,
+    /// Limited stack trace of the current process, verbatim and in dump
+    /// order. Empty when the scheduler was idle or the trace is absent.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub current_process_stack_trace: Vec<String>,
 }
 
 /// Discriminator for dirty schedulers and their run queues.

@@ -11,6 +11,57 @@ use crate::types::{
     DirtyRunQueue, DirtySchedulerInfo, DirtySchedulerType, ParseWarning, SchedulerInfo, WarningTag,
 };
 
+/// The current-process block OTP prints at the end of every scheduler section
+/// (`erl_process.c` `print_current_process_info`), identical for regular,
+/// dirty CPU and dirty I/O schedulers.
+#[derive(Default)]
+struct CurrentProcessBlock {
+    pid: Option<erly_symbols::Pid>,
+    state: Option<String>,
+    program_counter: Option<String>,
+    internal_state: Option<String>,
+    stack_trace: Vec<String>,
+    in_stack_trace: bool,
+}
+
+impl CurrentProcessBlock {
+    /// Consume `line` when it belongs to the block; `false` leaves it to the
+    /// caller's own keys.
+    ///
+    /// The block is last in the section, so every non-empty line after the
+    /// trace header is a trace line.
+    fn accept(&mut self, line: &str, local_node: &Atom) -> bool {
+        if self.in_stack_trace {
+            if !line.trim().is_empty() {
+                self.stack_trace.push(line.trim_end().to_string());
+            }
+            return true;
+        }
+        if line == "Current Process Limited Stack Trace:" {
+            self.in_stack_trace = true;
+            return true;
+        }
+        let Some(colon_pos) = line.find(": ") else {
+            return false;
+        };
+        let val = line[colon_pos + 2..].trim_end();
+        match &line[..colon_pos] {
+            "Current Process" => {
+                self.pid = if val.is_empty() {
+                    None
+                } else {
+                    parse_pid(val, local_node)
+                };
+            }
+            "Current Process State" => self.state = nonempty_owned(val),
+            "Current Process Internal State" => self.internal_state = nonempty_owned(val),
+            "Current Process Program counter" => self.program_counter = nonempty_owned(val),
+            _ => return false,
+        }
+        true
+    }
+}
+
 /// Parse all `=scheduler:N` sections in source order.
 ///
 /// Sections that lack a numeric id are skipped. A malformed body never
@@ -53,12 +104,7 @@ fn parse_scheduler_section(
     let mut run_queue_low_length: Option<u32> = None;
     let mut run_queue_port_length: Option<u32> = None;
     let mut run_queue_flags = String::new();
-    let mut current_process: Option<erly_symbols::Pid> = None;
-    let mut current_process_state: Option<String> = None;
-    let mut current_process_program_counter: Option<String> = None;
-    let mut current_process_internal_state: Option<String> = None;
-    let mut current_process_stack_trace: Vec<String> = Vec::new();
-    let mut in_stack_trace = false;
+    let mut current = CurrentProcessBlock::default();
 
     for (line_idx, line) in body.lines().enumerate() {
         let line_idx = line_idx as u32;
@@ -66,17 +112,7 @@ fn parse_scheduler_section(
         if line.starts_with('=') {
             break;
         }
-        // OTP prints the current-process block last in the section
-        // (`erl_process.c` `print_current_process_info`), so every
-        // non-empty line after the trace header is a trace line.
-        if in_stack_trace {
-            if !line.trim().is_empty() {
-                current_process_stack_trace.push(line.trim_end().to_string());
-            }
-            continue;
-        }
-        if line == "Current Process Limited Stack Trace:" {
-            in_stack_trace = true;
+        if current.accept(line, local_node) {
             continue;
         }
         let Some(colon_pos) = line.find(": ") else {
@@ -110,20 +146,6 @@ fn parse_scheduler_section(
                     parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue Flags" => run_queue_flags = val.to_string(),
-            "Current Process" => {
-                current_process = if val.is_empty() {
-                    None
-                } else {
-                    parse_pid(val, local_node)
-                };
-            }
-            "Current Process State" => current_process_state = nonempty_owned(val),
-            "Current Process Internal State" => {
-                current_process_internal_state = nonempty_owned(val);
-            }
-            "Current Process Program counter" => {
-                current_process_program_counter = nonempty_owned(val);
-            }
             _ => {}
         }
     }
@@ -139,11 +161,11 @@ fn parse_scheduler_section(
         run_queue_low_length,
         run_queue_port_length,
         run_queue_flags,
-        current_process,
-        current_process_state,
-        current_process_program_counter,
-        current_process_internal_state,
-        current_process_stack_trace,
+        current_process: current.pid,
+        current_process_state: current.state,
+        current_process_program_counter: current.program_counter,
+        current_process_internal_state: current.internal_state,
+        current_process_stack_trace: current.stack_trace,
     })
 }
 
@@ -181,12 +203,15 @@ fn parse_dirty_scheduler_section(
 
     let mut sleep_info_flags = String::new();
     let mut sleep_info_aux_work = String::new();
-    let mut current_process: Option<erly_symbols::Pid> = None;
+    let mut current = CurrentProcessBlock::default();
 
     for line in body.lines() {
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') {
             break;
+        }
+        if current.accept(line, local_node) {
+            continue;
         }
         let Some(colon_pos) = line.find(": ") else {
             continue;
@@ -197,13 +222,6 @@ fn parse_dirty_scheduler_section(
         match key {
             "Scheduler Sleep Info Flags" => sleep_info_flags = val.to_string(),
             "Scheduler Sleep Info Aux Work" => sleep_info_aux_work = val.to_string(),
-            "Current Process" => {
-                current_process = if val.is_empty() {
-                    None
-                } else {
-                    parse_pid(val, local_node)
-                };
-            }
             _ => {}
         }
     }
@@ -213,7 +231,9 @@ fn parse_dirty_scheduler_section(
         scheduler_type,
         sleep_info_flags,
         sleep_info_aux_work,
-        current_process,
+        current_process: current.pid,
+        current_process_internal_state: current.internal_state,
+        current_process_stack_trace: current.stack_trace,
     })
 }
 

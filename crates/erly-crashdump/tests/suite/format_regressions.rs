@@ -155,6 +155,12 @@ fn otp_summary_grammar() {
     assert_eq!(mfa.module.as_str(), "m:1");
     assert_eq!(mfa.function.as_str(), "f/2");
     assert_eq!(process.last_calls.len(), 1);
+    let erly_crashdump::SavedCall::Mfa(call) = &process.last_calls[0] else {
+        panic!("quoted MFA parsed as {:?}", process.last_calls[0]);
+    };
+    assert_eq!(call.module.as_str(), "m:1");
+    assert_eq!(call.function.as_str(), "f /2");
+    assert!(matches!(call.args, erly_crashdump::MfaArgsKind::Arity(3)));
     assert_eq!(process.links.len(), 2);
     assert_eq!(process.links[0].node().as_str(), "peer@host");
     assert_eq!(process.monitors.len(), 1);
@@ -256,6 +262,56 @@ fn scheduler_retains_internal_state_and_limited_stack_trace() {
     );
     // The trace does not leak into the next scheduler.
     let idle = &parsed.schedulers[1];
+    assert_eq!(idle.current_process_internal_state, None);
+    assert!(idle.current_process_stack_trace.is_empty());
+}
+
+#[test]
+fn dirty_schedulers_retain_internal_state_and_limited_stack_trace() {
+    // OTP emits the same current-process block for dirty CPU and dirty I/O
+    // schedulers as for regular ones.
+    let input = dump(
+        "0.5",
+        "=dirty_cpu_scheduler:1\nScheduler Sleep Info Flags: \n\
+         Scheduler Sleep Info Aux Work: \nCurrent Process: <0.10.0>\n\
+         Current Process State: Running\n\
+         Current Process Internal State: ACTIVE | DIRTY_CPU_PROC\n\
+         Current Process Program counter: 0x1 (m:f/1 + 4)\n\
+         Current Process Limited Stack Trace:\n\
+         0x2:SReturn addr 0x3 (m:f/1 + 4)\n\
+         =dirty_io_scheduler:1\nCurrent Process: <0.11.0>\n\
+         Current Process Internal State: ACTIVE | DIRTY_IO_PROC\n\
+         Current Process Limited Stack Trace:\n\
+         0x4: skipping 7 frames\n\
+         =dirty_io_scheduler:2\nCurrent Process: \n",
+    );
+    let parsed = from_bytes(input.as_bytes()).unwrap();
+    let [cpu, io, idle] = parsed.dirty_schedulers.as_slice() else {
+        panic!("{:?}", parsed.dirty_schedulers);
+    };
+    assert_eq!(
+        cpu.scheduler_type,
+        erly_crashdump::DirtySchedulerType::DirtyCpu
+    );
+    assert_eq!(
+        cpu.current_process_internal_state.as_deref(),
+        Some("ACTIVE | DIRTY_CPU_PROC")
+    );
+    assert_eq!(
+        cpu.current_process_stack_trace,
+        ["0x2:SReturn addr 0x3 (m:f/1 + 4)"]
+    );
+    assert_eq!(
+        io.scheduler_type,
+        erly_crashdump::DirtySchedulerType::DirtyIo
+    );
+    assert_eq!(
+        io.current_process_internal_state.as_deref(),
+        Some("ACTIVE | DIRTY_IO_PROC")
+    );
+    assert_eq!(io.current_process_stack_trace, ["0x4: skipping 7 frames"]);
+    // Neither the block nor the trace leaks into the next scheduler.
+    assert_eq!(idle.current_process, None);
     assert_eq!(idle.current_process_internal_state, None);
     assert!(idle.current_process_stack_trace.is_empty());
 }
