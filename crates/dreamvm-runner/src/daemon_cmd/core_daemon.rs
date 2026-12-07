@@ -1601,7 +1601,15 @@ pub(crate) fn run_code_path(
     code_paths: Vec<PathBuf>,
     pz: Vec<PathBuf>,
 ) -> Result<CodePath, DaemonError> {
-    let otp = resolve_otp_source_opt(None, config_otp_root, bundle).ok();
+    let explicit_root = config_otp_root.is_some()
+        || std::env::var_os("DREAMVM_OTP_ROOT").is_some_and(|root| !root.is_empty());
+    let otp = match resolve_otp_source_opt(None, config_otp_root, bundle) {
+        Ok(otp) => Some(otp),
+        // A root the user named that cannot be used is an error; having no
+        // OTP at all is not.
+        Err(error) if explicit_root => return Err(error),
+        Err(_) => None,
+    };
     run_code_path_from(otp, bundle, pa, code_paths, pz)
 }
 

@@ -1159,40 +1159,34 @@ mod tests {
     fn a_config_check_leaves_the_callers_panic_hook_installed() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        /// Puts back the panic hook found when it was made.
-        type Hook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send>;
-        struct RestoreHook(Option<Hook>);
-        impl Drop for RestoreHook {
-            fn drop(&mut self) {
-                // `set_hook` panics on a panicking thread.
-                if let Some(previous) = self.0.take()
-                    && !std::thread::panicking()
-                {
-                    drop(std::panic::take_hook());
-                    std::panic::set_hook(previous);
-                }
-            }
-        }
-
         static CALLERS_HOOK_RAN: AtomicBool = AtomicBool::new(false);
-        let _restore = RestoreHook(Some(std::panic::take_hook()));
+        let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| CALLERS_HOOK_RAN.store(true, Ordering::SeqCst)));
-        let checked = DaemonArgs {
-            check: true,
-            ..DaemonArgs::default()
-        };
-        let exit = run_with_bundle_and_launch_state(
-            checked,
-            DaemonLaunchState::default(),
-            RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::empty()),
-        );
-        assert_eq!(
-            format!("{exit:?}"),
-            format!("{:?}", std::process::ExitCode::SUCCESS)
-        );
+        // `set_hook` panics on a panicking thread, so the body runs under
+        // `catch_unwind` and the hook goes back even when an assertion fails.
+        let outcome = std::panic::catch_unwind(|| {
+            let checked = DaemonArgs {
+                check: true,
+                ..DaemonArgs::default()
+            };
+            let exit = run_with_bundle_and_launch_state(
+                checked,
+                DaemonLaunchState::default(),
+                RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::empty()),
+            );
+            assert_eq!(
+                format!("{exit:?}"),
+                format!("{:?}", std::process::ExitCode::SUCCESS)
+            );
 
-        let _ = std::panic::catch_unwind(|| panic!("probe"));
-        assert!(CALLERS_HOOK_RAN.load(Ordering::SeqCst));
+            let _ = std::panic::catch_unwind(|| panic!("probe"));
+            assert!(CALLERS_HOOK_RAN.load(Ordering::SeqCst));
+        });
+        drop(std::panic::take_hook());
+        std::panic::set_hook(previous);
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[test]
