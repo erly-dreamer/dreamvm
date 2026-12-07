@@ -337,10 +337,16 @@ incomplete`.
 
 | Exit | Meaning |
 | ---- | ------- |
-| `0` | The scan finished. Without `--deny-lints`, findings and skipped inputs do not fail it. An empty but readable tree is not an incomplete scan. |
-| `1` | `--deny-lints` and at least one finding. This takes precedence over `3`. |
-| `2` | Usage error, including a named path that does not exist or that the selected checks cannot read. It is rejected before scanning. |
-| `3` | The scan did not cover its input: skipped inputs left no Rust file scanned, or, under `--deny-lints`, any input was skipped. |
+| `0` | The scan finished. Without `--deny-lints`, findings and skipped inputs do not fail it as long as at least one Rust file was scanned. An empty but readable tree is not an incomplete scan. |
+| `1` | `--deny-lints` and at least one finding (this takes precedence over `3` for the scan), or, in project mode, `cargo check` failed. |
+| `2` | Usage error. A named path is rejected before scanning when it does not exist, its metadata cannot be read, or it is not a directory or a file the selected checks read. |
+| `3` | The scan did not cover its input: skipped inputs left no Rust file scanned (even without `--deny-lints`), or, under `--deny-lints`, any input was skipped. |
+
+An input that passes the path check can still be skipped. A readable directory
+holding an unreadable `.rs` file is scanned without that file, which is listed
+as skipped and so ends with `3` only under the conditions above. When a project
+run combines the scan and `cargo check`, the highest exit code of the two wins,
+so `3` outranks `1`.
 
 See [Native Rust lints](native-lints.md) for the full lint catalog and
 guidance on handling findings.

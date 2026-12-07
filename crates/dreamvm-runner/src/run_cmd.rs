@@ -331,7 +331,10 @@ pub(crate) fn dispatch(args: RunArgs, provider: &mut RuntimeBundleProvider) -> E
     match args.invocation() {
         RunInvocation::Call { target, mfa, terms } => {
             let terms: Vec<String> = terms.into_iter().map(str::to_owned).collect();
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             crate::cmd_run(
                 target.map(PathBuf::from),
                 mfa,
@@ -447,7 +450,11 @@ fn run_packaged(args: &RunArgs, provider: &mut RuntimeBundleProvider) -> ExitCod
             Ok(pair) => pair,
             Err(code) => return code,
         };
-    daemon_cmd::run_with_bundle_and_launch_state(daemon_args, launch_state, provider.resolve())
+    let bundle = match provider.resolve() {
+        Ok(bundle) => bundle,
+        Err(code) => return code,
+    };
+    daemon_cmd::run_with_bundle_and_launch_state(daemon_args, launch_state, bundle)
 }
 
 #[cfg(test)]

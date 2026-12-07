@@ -2379,10 +2379,19 @@ fn verify_application_specs(
         return Ok(());
     }
     let root = |root: &Option<PathBuf>| root.as_ref().map(|root| manifest_dir.join(root));
-    let library = crate::check_cmd::runtime_library_code_path(
+    let library = match crate::check_cmd::runtime_library_code_path(
         root(&manifest.toolchain.otp_root).as_deref(),
         root(&manifest.toolchain.elixir_root).as_deref(),
-    );
+    ) {
+        Ok(library) => library,
+        Err(error) => {
+            eprintln!(
+                "dreamvm build: --verify-specs failed: the runtime bundle compiled into this \
+                 executable is invalid: {error}"
+            );
+            return Err(EXIT_BUILD_FAILED);
+        }
+    };
     match dreamvm_build::spec_check::discover_beam_artifacts(applications).and_then(|inputs| {
         dreamvm_build::spec_check::verify_beam_artifacts_with_resolver(&inputs, false, |module| {
             library

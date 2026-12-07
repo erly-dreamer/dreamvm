@@ -173,7 +173,10 @@ fn run_with_bundle_provider(mut provider: dreamvm_runner::RuntimeBundleProvider)
             Command::New(args) => new_cmd::run(args),
             Command::Build(args) => build_cmd::run(args),
             Command::Dev(args) => {
-                let bundle = provider.resolve();
+                let bundle = match provider.resolve() {
+                    Ok(bundle) => bundle,
+                    Err(code) => return code,
+                };
                 dev_cmd::run(args, bundle)
             }
             Command::Check(args) => check_cmd::run(args),

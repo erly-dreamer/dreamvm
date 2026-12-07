@@ -300,13 +300,18 @@ pub(crate) fn runtime_library_ebins(
 /// Code path combining discovered host OTP/Elixir `ebin` directories with any
 /// embedded OTP/Elixir runtime archives so remote standard-library types such
 /// as `String.t()` resolve in standalone installs without host `elixir` on `PATH`.
+///
+/// # Errors
+///
+/// Returns the [`dreamvm_runner::RuntimeBundleError`] that rejected the
+/// compiled runtime archives, for the caller to report.
 pub(crate) fn runtime_library_code_path(
     otp_root: Option<&Path>,
     elixir_root: Option<&Path>,
-) -> dreamvm_core_code::CodePath {
+) -> Result<dreamvm_core_code::CodePath, dreamvm_runner::RuntimeBundleError> {
     let mut code_path = dreamvm_core_code::CodePath::new();
     code_path.add_paths(runtime_library_ebins(otp_root, elixir_root));
-    let bundle = dreamvm_runner::default_runtime_bundle();
+    let bundle = dreamvm_runner::try_default_runtime_bundle()?;
     if let Some(otp) = bundle.otp_archive() {
         code_path.add_paths(otp.lib_ebin_dirs());
         code_path.add_embedded_archive(otp.clone());
@@ -315,7 +320,7 @@ pub(crate) fn runtime_library_code_path(
         code_path.add_paths(elixir.lib_ebin_dirs());
         code_path.add_embedded_archive(elixir.clone());
     }
-    code_path
+    Ok(code_path)
 }
 
 fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String> {
@@ -344,7 +349,9 @@ fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String
     };
     let artifacts = discover_beam_artifacts(&roots).map_err(|err| err.to_string())?;
     let (otp_root, elixir_root) = project.map_or((None, None), Project::toolchain_roots);
-    let library = runtime_library_code_path(otp_root.as_deref(), elixir_root.as_deref());
+    let library = runtime_library_code_path(otp_root.as_deref(), elixir_root.as_deref()).map_err(
+        |error| format!("the runtime bundle compiled into this executable is invalid: {error}"),
+    )?;
     let report = match verify_beam_artifacts_with_resolver(&artifacts, args.stamp, |module| {
         library
             .resolve_module(module)

@@ -701,7 +701,9 @@ fn check_epmd(addr_str: &str) -> Check {
 /// bit set is a FAIL although the default mode only warns about the mode bits
 /// and boots. Absence is a PASS only while the default mode could create the
 /// owner-only cookie on first distributed boot, which needs a writable
-/// directory to put it in (`fail-if-missing` refuses to start instead).
+/// directory to put it in; the check is of the filesystem only, since the
+/// selected `cookie_mode` is config the doctor does not load (`warn-if-missing`
+/// starts with the empty cookie and `fail-if-missing` refuses to start).
 ///
 /// Permission check mirrors OTP `auth:check_attributes/4`
 /// (`lib/kernel/src/auth.erl`): the file must be regular and, on Unix, satisfy
@@ -804,12 +806,16 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
                         ),
                     );
                 }
+                // Only the filesystem is checked: the cookie mode is resolved
+                // from config the doctor does not load, so say what each mode
+                // does instead of promising the default's behavior.
                 return Check::pass(
                     "cookie file",
                     format!(
-                        "none found (searched: {searched}); with the default cookie mode \
-                         DREAM will create an owner-only cookie at {} on first \
-                         distributed boot",
+                        "none found (searched: {searched}); an owner-only cookie can be \
+                         created at {} (cookie_mode = auto-mint, the default, creates it on \
+                         first distributed boot; warn-if-missing starts with the empty \
+                         cookie and fail-if-missing refuses to start)",
                         create_at.display()
                     ),
                 );
@@ -846,6 +852,15 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
 /// nearest directory that already exists must accept new entries, since the
 /// daemon creates the missing directories below it.
 fn cookie_creation_blocker(path: &std::path::Path) -> Option<String> {
+    // The cookie read reports a dangling symlink as absent, but the daemon
+    // creates the file exclusively and finds the link already there, and the
+    // link still reads as absent afterwards.
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Some(format!(
+            "{} is a symbolic link to a path that does not exist",
+            path.display()
+        ));
+    }
     let mut dir = path.parent().unwrap_or(std::path::Path::new("."));
     loop {
         let probe = if dir.as_os_str().is_empty() {
@@ -1428,6 +1443,39 @@ mod tests {
             "an XDG-only cookie the daemon accepts must PASS the doctor probe: {:?}",
             check.reason
         );
+    }
+
+    /// A dangling `$HOME/.erlang.cookie` symlink reads as absent, but the
+    /// daemon's exclusive create finds the link in the way, so doctor must not
+    /// promise a cookie will be created there.
+    #[cfg(unix)]
+    #[test]
+    fn doctor_cookie_check_fails_on_a_dangling_symlink_at_the_creation_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("missing"), home.join(".erlang.cookie"))
+            .expect("dangling symlink");
+        let xdg = tmp.path().join("xdg");
+        let candidates = cookie_search_paths(Some(&home), Some(&xdg));
+        let check = check_cookie_at(&candidates);
+        assert!(!check.pass, "{}", check.reason);
+        assert!(
+            check.reason.contains("symbolic link") && check.reason.contains(".erlang.cookie"),
+            "{}",
+            check.reason
+        );
+    }
+
+    /// The pass states what it verified, not which cookie mode will run.
+    #[test]
+    fn doctor_cookie_check_pass_is_conditional_on_the_cookie_mode() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let candidates = cookie_search_paths(Some(&home), Some(&tmp.path().join("xdg")));
+        let check = check_cookie_at(&candidates);
+        assert!(check.pass, "{}", check.reason);
+        assert!(check.reason.contains("fail-if-missing refuses to start"));
     }
 
     /// When neither candidate exists, doctor explains the automatic creation

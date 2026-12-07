@@ -133,7 +133,7 @@ impl Settings {
                 "-ht" => {
                     if let Some(value) = args
                         .get(index + 1)
-                        .and_then(|v| scan_c_integer(v))
+                        .and_then(|v| scan_c_integer(v.as_bytes()))
                         .and_then(|v| u64::try_from(v).ok())
                         && (11..=65535).contains(&value)
                     {
@@ -160,14 +160,21 @@ impl Settings {
     }
 }
 
+/// `bytes` without the leading C whitespace `sscanf` and `atoi` skip.
+fn skip_c_space(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|&byte| !crate::is_c_space(byte))
+        .unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
 /// C `sscanf(text, "%i", &n)`: optional leading space and sign, then a decimal,
 /// `0x` hexadecimal or `0` octal integer. Text after the integer is ignored and
 /// a value too large for `i64` saturates, which every range check rejects.
 /// `None` when no integer starts the text.
-fn scan_c_integer(text: &str) -> Option<i64> {
-    let bytes = text
-        .trim_start_matches(|c: char| c.is_ascii_whitespace())
-        .as_bytes();
+fn scan_c_integer(text: &[u8]) -> Option<i64> {
+    let bytes = skip_c_space(text);
     let (negative, bytes) = match bytes.split_first() {
         Some((b'-', rest)) => (true, rest),
         Some((b'+', rest)) => (false, rest),
@@ -195,23 +202,40 @@ fn scan_c_integer(text: &str) -> Option<i64> {
     value.map(|value| if negative { -value } else { value })
 }
 
-/// C `atoi`: the leading decimal integer of `text`, or 0 when there is none,
-/// clamped to the `int` range.
-fn c_atoi(text: &str) -> i32 {
-    let bytes = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let (negative, digits) = match bytes.as_bytes().first() {
+/// C `atoi`: the leading decimal integer of `text` after C whitespace, or 0
+/// when there is none.
+///
+/// A value outside the `int` range saturates at `i32::MAX` / `i32::MIN`. C
+/// leaves that case undefined, and glibc truncates the `long` result, so
+/// `4294967296` wraps to `0` and would turn a very long crash-dump wait into no
+/// wait at all. DREAM keeps the sign and magnitude of what the operator wrote.
+fn c_atoi(text: &[u8]) -> i32 {
+    let bytes = skip_c_space(text);
+    let (negative, digits) = match bytes.first() {
         Some(b'-') => (true, &bytes[1..]),
         Some(b'+') => (false, &bytes[1..]),
         _ => (false, bytes),
     };
     let magnitude = digits
-        .bytes()
-        .map_while(|byte| char::from(byte).to_digit(10))
+        .iter()
+        .map_while(|&byte| char::from(byte).to_digit(10))
         .fold(0_i64, |acc, digit| {
             acc.saturating_mul(10).saturating_add(i64::from(digit))
         });
     let value = if negative { -magnitude } else { magnitude };
     i32::try_from(value).unwrap_or(if negative { i32::MIN } else { i32::MAX })
+}
+
+/// How long a crash dump may delay the reboot for `ERL_CRASH_DUMP_SECONDS`
+/// text: the seconds `atoi` reads, and the bound they set on the readiness
+/// wait. A negative value means no bound, as `wait_until_close_write_or_env_tmo`
+/// treats `tmo < 0`.
+fn crash_dump_wait(value: &[u8]) -> (i32, Option<Duration>) {
+    let seconds = c_atoi(value);
+    (
+        seconds,
+        u64::try_from(seconds).ok().map(Duration::from_secs),
+    )
 }
 
 #[cfg(unix)]
@@ -369,11 +393,10 @@ impl State {
             // The variable only has to be set: heart.c reads it with `atoi`, so
             // text that is not a number waits zero seconds.
             if let Some(value) = std::env::var_os("ERL_CRASH_DUMP_SECONDS") {
-                let seconds = c_atoi(&value.to_string_lossy());
+                let (seconds, bound) = crash_dump_wait(value.as_bytes());
                 print_error(&format!(
                     "Waiting for dump - timeout set to {seconds} seconds."
                 ));
-                let bound = u64::try_from(seconds).ok().map(Duration::from_secs);
                 // One readiness wait, as heart.c: any activity on the port,
                 // a heartbeat included, ends it.
                 let _ = wait_for_input(self.input, bound);
@@ -635,17 +658,49 @@ mod tests {
     }
 
     /// `ERL_CRASH_DUMP_SECONDS` is read with `atoi`: a prefix counts, and text
-    /// without digits is zero.
+    /// without digits is zero. Vertical tab and form feed are C whitespace.
     #[test]
     fn crash_dump_seconds_follow_atoi() {
-        assert_eq!(c_atoi("30"), 30);
-        assert_eq!(c_atoi("  12abc"), 12);
-        assert_eq!(c_atoi("-1"), -1);
-        assert_eq!(c_atoi("+7"), 7);
-        assert_eq!(c_atoi("soon"), 0);
-        assert_eq!(c_atoi(""), 0);
-        assert_eq!(c_atoi("99999999999999"), i32::MAX);
-        assert_eq!(c_atoi("-99999999999999"), i32::MIN);
+        assert_eq!(c_atoi(b"30"), 30);
+        assert_eq!(c_atoi(b"  12abc"), 12);
+        assert_eq!(c_atoi(b"\x0b\x0c\t30"), 30);
+        assert_eq!(c_atoi(b"-1"), -1);
+        assert_eq!(c_atoi(b"+7"), 7);
+        assert_eq!(c_atoi(b"soon"), 0);
+        assert_eq!(c_atoi(b""), 0);
+        assert_eq!(c_atoi(b"99999999999999"), i32::MAX);
+        assert_eq!(c_atoi(b"-99999999999999"), i32::MIN);
+    }
+
+    /// Values past `int` saturate where glibc's `atoi` would wrap
+    /// (`4294967296` to `0`): the wait stays as long as asked, and the
+    /// readiness wait takes the parsed value, not the text.
+    #[test]
+    fn crash_dump_wait_saturates_instead_of_wrapping() {
+        assert_eq!(
+            crash_dump_wait(b"4294967296"),
+            (i32::MAX, Some(Duration::from_secs(i32::MAX as u64)))
+        );
+        assert_eq!(
+            crash_dump_wait(b"\x0b30"),
+            (30, Some(Duration::from_secs(30)))
+        );
+        assert_eq!(crash_dump_wait(b"0"), (0, Some(Duration::ZERO)));
+        assert_eq!(crash_dump_wait(b"soon"), (0, Some(Duration::ZERO)));
+        assert_eq!(crash_dump_wait(b"-5"), (-5, None));
+    }
+
+    /// `\x0b` (vertical tab) is C whitespace, so `%i` skips it where Rust's
+    /// ASCII whitespace would not.
+    #[test]
+    fn heart_timeout_skips_vertical_tab_and_form_feed() {
+        let timeout = |value: &str| {
+            Settings::parse(&["-ht".to_owned(), value.to_owned()])
+                .beat_timeout
+                .as_secs()
+        };
+        assert_eq!(timeout("\x0b30"), 30);
+        assert_eq!(timeout("\x0c\x0b 0x1e"), 30);
     }
 
     fn leak(fd: rustix::fd::OwnedFd) -> rustix::fd::BorrowedFd<'static> {

@@ -43,18 +43,19 @@
 //!
 //! ## Deliberate, flagged divergences
 //!
-//! * **Canonical host names.** `ei_connect_xinit` names the client node after
-//!   `ei_gethostbyname(gethostname())->h_name`, the canonical name from the
-//!   resolver. Rust's resolver surface returns addresses, not canonical names,
-//!   so this entry uses `gethostname(2)` directly, shortened at the first `.`
-//!   unless `-name` was given. The two agree whenever the system hostname is
-//!   already canonical, which is the ordinary case; where they differ, the
-//!   difference shows up in the default host of a `-sname NAME` target.
+//! * **Canonical host names.** OTP names the client node, and the peer host of
+//!   a `NAME@HOST` target, after `ei_gethostbyname(host)->h_name`, the
+//!   resolver's canonical name, shortened at the first `.` unless `-name` was
+//!   given. Rust's standard resolver returns addresses, not canonical names,
+//!   so the canonical name comes from `getent ahostsv4` (the same NSS
+//!   `AF_INET` lookup) and the host as given stands in where `getent` is
+//!   unavailable or reports none, as on non-Unix targets.
 //! * **`-s` when the local address will not resolve.** OTP resolves the local
 //!   host *inside the forked child*, so the parent cannot see the failure and
 //!   reports `error = -51` after waiting the full ten seconds. This entry
 //!   resolves before spawning and reports `error = -99` immediately.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::process::ExitCode;
@@ -129,7 +130,7 @@ struct Flags {
     /// `-h NAME`: the client node's own alive name.
     hidden: Option<String>,
     /// `-a 'Mod Fun Args'`.
-    apply: Option<String>,
+    apply: Option<Vec<u8>>,
     /// `-x SCRIPT`: the program `-s` runs instead of `erl`.
     script: Option<String>,
 }
@@ -146,7 +147,7 @@ enum Parsed {
 ///
 /// `progname` is `argv[0]` verbatim: OTP interpolates it into every usage line,
 /// so a caller that invoked the tool by an absolute path sees that path back.
-pub(super) fn run(progname: &str, args: &[String]) -> ExitCode {
+pub(super) fn run(progname: &str, args: &[OsString]) -> ExitCode {
     let flags = match parse(progname, args) {
         Parsed::Go(flags) => *flags,
         Parsed::Stop(code) => return code,
@@ -175,7 +176,10 @@ pub(super) fn run(progname: &str, args: &[String]) -> ExitCode {
             if flags.debugp { "debugp" } else { "" },
             modname.as_deref().unwrap_or(""),
             module.as_ref().map_or(0, Vec::len),
-            flags.apply.as_deref().unwrap_or(""),
+            flags
+                .apply
+                .as_deref()
+                .map_or_else(Default::default, String::from_utf8_lossy),
         );
     }
 
@@ -201,28 +205,36 @@ pub(super) fn run(progname: &str, args: &[String]) -> ExitCode {
 }
 
 /// Scan the command line exactly as `erl_call.c:221-389` does.
-fn parse(progname: &str, args: &[String]) -> Parsed {
+///
+/// Arguments are native strings. Switch names and plain values are read as
+/// text, but the `-a` operand keeps its bytes: its module and function names
+/// are Latin-1 atoms, so a byte such as `0xE9` must reach the encoder as
+/// itself, not as a replacement character.
+fn parse(progname: &str, args: &[OsString]) -> Parsed {
     let mut flags = Flags {
         print_result_term: true,
         ..Flags::default()
     };
     let mut index = 0;
     while index < args.len() {
-        let arg = args[index].as_str();
+        let arg_text = args[index].to_string_lossy();
+        let arg = arg_text.as_ref();
+        let operand = args.get(index + 1);
+        let value_text = || operand.map(|value| value.to_string_lossy().into_owned());
         if !arg.starts_with('-') {
             return Parsed::Stop(usage_error(progname, arg));
         }
         match arg {
             "-sname" | "-name" => {
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = value_text() else {
                     return Parsed::Stop(usage_arg(progname, &format!("{arg} ")));
                 };
-                flags.node = Some(value.clone());
+                flags.node = Some(value);
                 flags.use_long_name = arg == "-name";
                 index += 1;
             }
             "-address" => {
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = value_text() else {
                     return Parsed::Stop(usage_arg(progname, "-address "));
                 };
                 // `[HOST:]PORT`. OTP splits on the FIRST colon and reads the
@@ -252,10 +264,10 @@ fn parse(progname: &str, args: &[String]) -> Parsed {
                 index += 1;
             }
             "-timeout" => {
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = value_text() else {
                     return Parsed::Stop(usage_arg(progname, "-timeout "));
                 };
-                let seconds = strtol(value);
+                let seconds = strtol(&value);
                 if seconds <= 0 || seconds >= (1 << 20) {
                     return Parsed::Stop(usage_error(progname, "-timeout"));
                 }
@@ -297,18 +309,19 @@ fn parse(progname: &str, args: &[String]) -> Parsed {
                     b'e' => flags.evalp = true,
                     b'm' => flags.modp = true,
                     b'c' | b'n' | b'h' | b'x' | b'a' => {
-                        let Some(value) = args.get(index + 1) else {
+                        let Some(value) = operand else {
                             return Parsed::Stop(usage_arg(progname, &format!("{arg} ")));
                         };
+                        let text = value.to_string_lossy().into_owned();
                         match letter {
-                            b'c' => flags.cookie = Some(value.clone()),
+                            b'c' => flags.cookie = Some(text),
                             b'n' => {
-                                flags.node = Some(value.clone());
+                                flags.node = Some(text);
                                 flags.use_long_name = true;
                             }
-                            b'h' => flags.hidden = Some(value.clone()),
-                            b'x' => flags.script = Some(value.clone()),
-                            _ => flags.apply = Some(value.clone()),
+                            b'h' => flags.hidden = Some(text),
+                            b'x' => flags.script = Some(text),
+                            _ => flags.apply = Some(native_bytes(value)),
                         }
                         index += 1;
                     }
@@ -492,36 +505,67 @@ fn module_name_of(source: &[u8]) -> Option<String> {
 struct PeerTarget {
     /// The peer's alive name; empty for `-address`, which names no node.
     alive: String,
-    /// The host part of the peer's node name, shortened unless `-name` was used.
+    /// The host part of the peer's node name: the resolver's canonical name,
+    /// shortened unless `-name` was used.
     host: String,
-    /// The host as the user gave it, which is what gets resolved.
-    resolve_host: String,
+    /// The host the connection is made to. `-address` dials the host as given
+    /// (`erl_call.c:544`); a node name dials its own host part.
+    dial_host: String,
+    /// Whether this host's own name would not resolve and the target is this
+    /// host, so loopback stands in (`erl_call.c:456, 502`). No other target
+    /// falls back.
+    loopback: bool,
 }
 
-fn peer_target(flags: &Flags, this_host: &str) -> PeerTarget {
-    let (alive, resolve_host, host) = match (&flags.port, &flags.node) {
-        (Some(_), _) => {
-            let host = flags
-                .hostname
-                .clone()
-                .unwrap_or_else(|| this_host.to_owned());
-            (String::new(), host.clone(), host)
-        }
+/// This host's name as the node names use it, and whether its own name failed
+/// to resolve (OTP's `use_localhost_fallback`).
+#[derive(Debug, Eq, PartialEq)]
+struct LocalHost {
+    name: String,
+    fallback: bool,
+}
+
+/// Work out the peer from the target flags. `lookup` is `ei_gethostbyname`'s
+/// canonical name; `Err` carries the host that did not resolve.
+fn peer_target(
+    flags: &Flags,
+    local: &LocalHost,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<PeerTarget, String> {
+    let (alive, given) = match (&flags.port, &flags.node) {
+        (Some(_), _) => (
+            String::new(),
+            flags.hostname.clone().unwrap_or_else(|| local.name.clone()),
+        ),
         (None, Some(node)) => match node.split_once('@') {
-            Some((alive, given)) => (
-                alive.to_owned(),
-                given.to_owned(),
-                shorten_host(given, flags.use_long_name),
-            ),
-            None => (node.clone(), this_host.to_owned(), this_host.to_owned()),
+            Some((alive, host)) => (alive.to_owned(), host.to_owned()),
+            None => (node.clone(), local.name.clone()),
         },
         (None, None) => unreachable!("run() rejects a command line with no target"),
     };
-    PeerTarget {
+    // On this host with an unresolvable own name the lookup is bound to fail,
+    // so OTP skips it and lets the connection use loopback (erl_call.c:502).
+    if local.fallback && given == local.name {
+        return Ok(PeerTarget {
+            alive,
+            host: local.name.clone(),
+            dial_host: local.name.clone(),
+            loopback: true,
+        });
+    }
+    let canonical = lookup(&given).ok_or_else(|| given.clone())?;
+    let host = shorten_host(&canonical, flags.use_long_name);
+    let dial_host = if flags.port.is_some() {
+        given
+    } else {
+        host.clone()
+    };
+    Ok(PeerTarget {
         alive,
         host,
-        resolve_host,
-    }
+        dial_host,
+        loopback: false,
+    })
 }
 
 /// Everything after argument parsing. Returns the process exit status.
@@ -540,46 +584,34 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
         }
     };
 
-    let this_host = match local_hostname(flags.use_long_name) {
-        Some(host) => host,
-        None => {
-            eprintln!("erl_call: failed to get host name: 0");
-            return 1;
-        }
+    let Some(local) = local_host(flags.use_long_name, canonical_host) else {
+        eprintln!("erl_call: failed to get host name: 0");
+        return 1;
     };
-    let self_name = format!("{alive}@{this_host}");
+    let self_name = format!("{alive}@{}", local.name);
 
     // Work out the peer's name and host. With `-address` the host defaults to
     // this one; otherwise anything after `@` in the target wins (erl_call.c:489).
-    let PeerTarget {
-        alive: peer_alive,
-        host: peer_host,
-        resolve_host,
-    } = peer_target(flags, &this_host);
-
-    // OTP resolves the target host for both forms before connecting
-    // (erl_call.c:509), except this host itself: when its own name does not
-    // resolve, OTP falls back to localhost and skips the check (erl_call.c:456,
-    // 502). A host that does resolve passes either way, so only another host
-    // is checked. The host is resolved as given; short-name formatting only
-    // shapes the node name afterwards (erl_call.c:517).
-    if resolve_host != this_host && !host_resolves(&resolve_host) {
-        eprintln!("erl_call: can't ei_gethostbyname({resolve_host})");
-        return 1;
-    }
-
-    let nodename = format!("{peer_alive}@{peer_host}");
+    // The target host must resolve for both forms (erl_call.c:509).
+    let target = match peer_target(flags, &local, canonical_host) {
+        Ok(target) => target,
+        Err(host) => {
+            eprintln!("erl_call: can't ei_gethostbyname({host})");
+            return 1;
+        }
+    };
+    let nodename = format!("{}@{}", target.alive, target.host);
     let cookie = resolve_cookie(flags);
 
     // Connect. `-s` may start the node first, but `-q` overrides `-s`
     // (erl_call.c:528).
     let mut session = if flags.startp && !flags.haltp {
-        match connect_or_start(flags, &self_name, &nodename, &peer_alive, &cookie).await {
+        match connect_or_start(flags, &self_name, &nodename, &target, &cookie).await {
             Ok(session) => session,
             Err(code) => return code,
         }
     } else {
-        match dial(flags, &self_name, &nodename, &peer_host, &cookie).await {
+        match dial(flags, &self_name, &nodename, &target, &cookie).await {
             Ok(session) => session,
             Err(()) => {
                 // A `-q` against an already-dead node is a success: the node is
@@ -676,7 +708,10 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
         };
         if flags.verbosep {
             eprintln!(
-                "erl_call: module = {module_text}, function = {function_text}, args = {args_text}"
+                "erl_call: module = {}, function = {}, args = {}",
+                String::from_utf8_lossy(&module_text),
+                String::from_utf8_lossy(&function_text),
+                String::from_utf8_lossy(&args_text),
             );
         }
         // The `-a` argument list is not Erlang source: it is `ei`'s own
@@ -689,16 +724,17 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
         // string as much as bare, makes the parse fail. `erly_etf`'s
         // `ei_term` parser models the term grammar, not the directive escape,
         // so the check is applied before handing it the text.
-        let parsed = if args_text.contains('~') {
+        let parsed = if args_text.contains(&b'~') {
             Err(())
         } else {
-            erly_etf::ei::ei_term::parse_term_only(args_text.as_bytes()).map_err(|_| ())
+            erly_etf::ei::ei_term::parse_term_only(&args_text).map_err(|_| ())
         };
         let Ok(args) = parsed else {
             eprint!(
                 "erl_call: Failed to parse arguments,\n\
                  see the documentation for allowed term types.\n\
-                 Arguments: {args_text}\n"
+                 Arguments: {}\n",
+                String::from_utf8_lossy(&args_text)
             );
             return EXIT_MINUS_ONE;
         };
@@ -735,33 +771,57 @@ fn print_result(flags: &Flags, reply: &Term) -> Result<(), u8> {
 
 /// `split_apply_string` (`erl_call.c:883`): up to three whitespace-separated
 /// fields, with defaults for the ones that are missing. Returns `None` for an
-/// argument that is empty or all whitespace.
-fn split_apply_string(apply: &str) -> Option<(String, String, String)> {
-    let rest = apply.trim_start_matches(|c: char| c.is_ascii_whitespace());
+/// argument that is empty or all whitespace. Works on bytes, as C does, so a
+/// Latin-1 module or function name arrives unaltered; whitespace is C
+/// `isspace`.
+fn split_apply_string(apply: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let rest = skip_space(apply);
     if rest.is_empty() {
         return None;
     }
     let (module, rest) = eat_token(rest);
-    let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let rest = skip_space(rest);
     if rest.is_empty() {
         // `-a mod` means `mod:start()`.
-        return Some((module, "start".to_owned(), "[]".to_owned()));
+        return Some((module, b"start".to_vec(), b"[]".to_vec()));
     }
     let (function, rest) = eat_token(rest);
-    let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let rest = skip_space(rest);
     if rest.is_empty() {
-        return Some((module, function, "[]".to_owned()));
+        return Some((module, function, b"[]".to_vec()));
     }
     // Everything left is the argument term, spaces included.
-    Some((module, function, rest.to_owned()))
+    Some((module, function, rest.to_vec()))
 }
 
-/// `EAT` (`erl_call.c:881`): take bytes up to the next ASCII space.
-fn eat_token(text: &str) -> (String, &str) {
-    let end = text
-        .find(|c: char| c.is_ascii_whitespace())
-        .unwrap_or(text.len());
-    (text[..end].to_owned(), &text[end..])
+/// `SKIP_SPACE` (`erl_call.c:880`).
+fn skip_space(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|&byte| !crate::is_c_space(byte))
+        .unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+/// `EAT` (`erl_call.c:881`): take bytes up to the next whitespace.
+fn eat_token(bytes: &[u8]) -> (Vec<u8>, &[u8]) {
+    let end = bytes
+        .iter()
+        .position(|&byte| crate::is_c_space(byte))
+        .unwrap_or(bytes.len());
+    (bytes[..end].to_vec(), &bytes[end..])
+}
+
+/// A command-line argument's bytes as the OS holds them.
+fn native_bytes(arg: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        std::os::unix::ffi::OsStrExt::as_bytes(arg).to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 /// Build a proper Erlang list.
@@ -796,27 +856,75 @@ fn shorten_host(host: &str, use_long_name: bool) -> String {
     }
 }
 
-/// The host part of this process's own node name.
-///
-/// See the module docs for why this is `gethostname(2)` rather than the
-/// resolver's canonical name.
+/// The host part of this process's own node name: the canonical name of
+/// `gethostname(2)`, shortened unless `-name` was given. When that name does
+/// not resolve OTP keeps the raw hostname and falls back to loopback
+/// (`erl_call.c:455`).
+fn local_host(use_long_name: bool, lookup: impl Fn(&str) -> Option<String>) -> Option<LocalHost> {
+    let raw = raw_hostname()?;
+    Some(match lookup(&raw) {
+        Some(canonical) => LocalHost {
+            name: shorten_host(&canonical, use_long_name),
+            fallback: false,
+        },
+        None => LocalHost {
+            name: shorten_host(&raw, use_long_name),
+            fallback: true,
+        },
+    })
+}
+
 #[cfg(unix)]
-fn local_hostname(use_long_name: bool) -> Option<String> {
-    let raw = nix::unistd::gethostname().ok()?;
-    let raw = raw.into_string().ok()?;
-    Some(shorten_host(&raw, use_long_name))
+fn raw_hostname() -> Option<String> {
+    nix::unistd::gethostname().ok()?.into_string().ok()
 }
 
 #[cfg(not(unix))]
-fn local_hostname(use_long_name: bool) -> Option<String> {
-    let raw = std::env::var("COMPUTERNAME").ok()?;
-    Some(shorten_host(&raw, use_long_name))
+fn raw_hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
 }
 
-/// Whether a host name resolves, standing in for `ei_gethostbyname`'s
-/// success check.
-fn host_resolves(host: &str) -> bool {
-    (host, 0u16).to_socket_addrs().is_ok()
+/// `ei_gethostbyname(host)->h_name`: the resolver's canonical name for a host
+/// that resolves, `None` for one that does not.
+fn canonical_host(host: &str) -> Option<String> {
+    (host, 0u16).to_socket_addrs().ok()?;
+    Some(resolver_canonical_name(host).unwrap_or_else(|| host.to_owned()))
+}
+
+/// The canonical name the system resolver reports for `host`. An address
+/// literal is its own name, as `gethostbyname` treats it.
+#[cfg(unix)]
+fn resolver_canonical_name(host: &str) -> Option<String> {
+    if host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let output = std::process::Command::new("getent")
+        .args(["ahostsv4", "--", host])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    canonical_from_ahosts(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(unix))]
+fn resolver_canonical_name(_host: &str) -> Option<String> {
+    None
+}
+
+/// The canonical name in `getent ahostsv4` output: the third column of the
+/// first line (`ADDRESS STREAM CANONICAL`); later lines leave it blank.
+#[cfg(unix)]
+fn canonical_from_ahosts(output: &str) -> Option<String> {
+    output
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(2)
+        .map(str::to_owned)
 }
 
 /// The cookie for the handshake: `-c` when given, else `~/.erlang.cookie`, which
@@ -842,7 +950,7 @@ async fn dial(
     flags: &Flags,
     self_name: &str,
     nodename: &str,
-    peer_host: &str,
+    target: &PeerTarget,
     cookie: &str,
 ) -> Result<Session, ()> {
     let local = NodeName::parse(self_name).map_err(|_| ())?;
@@ -854,8 +962,7 @@ async fn dial(
         .and_then(|raw| raw.parse::<u16>().ok())
         .filter(|&port| port > 0)
         .unwrap_or(4369);
-    let epmd_address = resolve_address(peer_host, epmd_port)
-        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], epmd_port)));
+    let epmd_address = target_address(target, epmd_port, resolve_address).ok_or(())?;
     let options = ConnectOptions {
         epmd_address,
         alive_resolution: AliveResolution::Replace,
@@ -871,9 +978,9 @@ async fn dial(
         // mismatch, which reports the peer's real name, and a second, separate
         // connection dials with that name. The peer sees both attempts.
         Some(port) => {
-            let address = resolve_address(peer_host, port).ok_or(())?;
-            let probe =
-                NodeName::parse(&format!("dream_erl_call_probe@{peer_host}")).map_err(|_| ())?;
+            let address = target_address(target, port, resolve_address).ok_or(())?;
+            let probe = NodeName::parse(&format!("dream_erl_call_probe@{}", target.dial_host))
+                .map_err(|_| ())?;
             match erly_dist::tokio::connect_at(address, &identity, &probe, cookie, &options).await {
                 Ok(connection) => connection,
                 Err(error) => {
@@ -901,6 +1008,21 @@ async fn dial(
     Ok(Session {
         connection,
         rpc: Rpc::new(caller, spawn_negotiated),
+    })
+}
+
+/// The socket address of the target's dial host. Only the local-host fallback
+/// target may fall back to loopback; a remote host that fails to resolve is a
+/// failed connection, not a connection to this machine.
+fn target_address(
+    target: &PeerTarget,
+    port: u16,
+    resolve: impl Fn(&str, u16) -> Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    resolve(&target.dial_host, port).or_else(|| {
+        target
+            .loopback
+            .then(|| SocketAddr::from(([127, 0, 0, 1], port)))
     })
 }
 
@@ -939,8 +1061,8 @@ fn resolve_address(host: &str, port: u16) -> Option<SocketAddr> {
 /// Encode an `erl_call` RPC module or function name using OTP `ei_x_encode_atom`
 /// Latin-1 semantics: each byte in `0..=255` maps to its Latin-1 codepoint,
 /// capped at 255 bytes (`ei_connect.c`).
-fn encode_rpc_atom(name: &str) -> Result<Atom, ()> {
-    Atom::from_latin1(name.as_bytes()).map_err(|_| ())
+fn encode_rpc_atom(name: &[u8]) -> Result<Atom, ()> {
+    Atom::from_latin1(name).map_err(|_| ())
 }
 
 /// Truncate `rex_stdout` payload bytes at the first NUL byte (`0x00`),
@@ -977,8 +1099,8 @@ impl Session {
     /// ordinary result term and the status stays 0.
     async fn call(
         &mut self,
-        module: &str,
-        function: &str,
+        module: impl AsRef<[u8]>,
+        function: impl AsRef<[u8]>,
         args: Term,
         fetch_stdout: bool,
     ) -> Result<Term, ()> {
@@ -989,14 +1111,14 @@ impl Session {
 
     async fn call_with_stdout<W: Write>(
         &mut self,
-        module: &str,
-        function: &str,
+        module: impl AsRef<[u8]>,
+        function: impl AsRef<[u8]>,
         args: Term,
         fetch_stdout: bool,
         stdout: &mut W,
     ) -> Result<Term, ()> {
-        let module = encode_rpc_atom(module)?;
-        let function = encode_rpc_atom(function)?;
+        let module = encode_rpc_atom(module.as_ref())?;
+        let function = encode_rpc_atom(function.as_ref())?;
         let gleader = if fetch_stdout {
             Term::Tuple(vec![
                 Term::Atom(Atom::known("send_stdout_to_caller")),
@@ -1087,23 +1209,22 @@ async fn connect_or_start(
     flags: &Flags,
     self_name: &str,
     nodename: &str,
-    peer_alive: &str,
+    target: &PeerTarget,
     cookie: &str,
 ) -> Result<Session, u8> {
-    let peer_host = nodename.split_once('@').map_or("", |(_, host)| host);
-    if let Ok(session) = dial(flags, self_name, nodename, peer_host, cookie).await {
+    if let Ok(session) = dial(flags, self_name, nodename, target, cookie).await {
         if flags.verbosep {
             eprintln!("erl_call: now connected to node {nodename}");
         }
         return Ok(session);
     }
 
-    if let Err(error) = start_node(flags, peer_alive, cookie) {
+    if let Err(error) = start_node(flags, &target.alive, cookie) {
         eprintln!("erl_call: unable to start node, error = {error}");
         return Err(1);
     }
 
-    match dial(flags, self_name, nodename, peer_host, cookie).await {
+    match dial(flags, self_name, nodename, target, cookie).await {
         Ok(session) => {
             if flags.verbosep {
                 eprintln!("erl_call: now connected to node \"{nodename}\"");
@@ -1210,7 +1331,7 @@ fn kill_child(mut child: std::process::Child) -> std::io::Result<()> {
 
 /// This host's first IPv4 address, for the address `erl_reply` dials back on.
 fn local_ipv4() -> Option<std::net::Ipv4Addr> {
-    let host = local_hostname(true)?;
+    let host = local_host(true, canonical_host)?.name;
     let found = (host.as_str(), 0u16)
         .to_socket_addrs()
         .ok()?
@@ -1229,6 +1350,10 @@ fn local_ipv4() -> Option<std::net::Ipv4Addr> {
 mod tests {
     use super::*;
 
+    fn os_args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
     #[test]
     fn strtol_matches_c_semantics() {
         assert_eq!(strtol("42"), 42);
@@ -1241,25 +1366,55 @@ mod tests {
 
     #[test]
     fn apply_string_fills_in_the_missing_fields() {
-        assert_eq!(
-            split_apply_string("erlang node []"),
-            Some(("erlang".into(), "node".into(), "[]".into()))
-        );
+        let split = |text: &[u8]| {
+            split_apply_string(text).map(|(module, function, args)| {
+                (
+                    String::from_utf8(module).unwrap(),
+                    String::from_utf8(function).unwrap(),
+                    String::from_utf8(args).unwrap(),
+                )
+            })
+        };
+        let fields = |m: &str, f: &str, a: &str| Some((m.to_owned(), f.to_owned(), a.to_owned()));
+        assert_eq!(split(b"erlang node []"), fields("erlang", "node", "[]"));
         // Only a module means `Mod:start()`.
-        assert_eq!(
-            split_apply_string("  mymod  "),
-            Some(("mymod".into(), "start".into(), "[]".into()))
-        );
-        assert_eq!(
-            split_apply_string("mymod myfun"),
-            Some(("mymod".into(), "myfun".into(), "[]".into()))
-        );
+        assert_eq!(split(b"  mymod  "), fields("mymod", "start", "[]"));
+        assert_eq!(split(b"mymod myfun"), fields("mymod", "myfun", "[]"));
         // The argument term keeps its internal spaces.
+        assert_eq!(split(b"lists seq [1, 5]"), fields("lists", "seq", "[1, 5]"));
+        assert_eq!(split(b"   "), None);
+        // C `isspace` separates fields: vertical tab and form feed included.
         assert_eq!(
-            split_apply_string("lists seq [1, 5]"),
-            Some(("lists".into(), "seq".into(), "[1, 5]".into()))
+            split(b"\x0bmymod\x0cmyfun\x0b[1]"),
+            fields("mymod", "myfun", "[1]")
         );
-        assert_eq!(split_apply_string("   "), None);
+    }
+
+    /// A module or function byte that is not UTF-8 reaches the atom encoder
+    /// as itself: `0xE9` is U+00E9 in Latin-1, not the three bytes of a
+    /// replacement character.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_apply_bytes_survive_parsing_and_latin1_encoding() {
+        use std::os::unix::ffi::OsStringExt;
+        let apply = OsString::from_vec(b"caf\xe9 f\xe9 []".to_vec());
+        let args = vec![
+            OsString::from("-sname"),
+            OsString::from("n"),
+            OsString::from("-a"),
+            apply,
+        ];
+        let Parsed::Go(flags) = parse("erl_call", &args) else {
+            panic!("a native -a operand must parse");
+        };
+        let (module, function, _) =
+            split_apply_string(&flags.apply.expect("-a operand")).expect("three fields");
+        assert_eq!(module, b"caf\xe9");
+        let atom = encode_rpc_atom(&module).expect("latin-1 atom");
+        let codepoints: Vec<u32> = atom.as_str().chars().map(u32::from).collect();
+        assert_eq!(codepoints, vec![99, 97, 102, 0xe9]);
+        let atom = encode_rpc_atom(&function).expect("latin-1 atom");
+        assert_eq!(atom.as_str().chars().last().map(u32::from), Some(0xe9));
     }
 
     #[test]
@@ -1280,7 +1435,7 @@ mod tests {
     #[test]
     fn address_and_timeout_ranges_are_rejected() {
         let stop = |args: &[&str]| {
-            let owned: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let owned = os_args(args);
             matches!(parse("erl_call", &owned), Parsed::Stop(_))
         };
         assert!(stop(&["-address", "0"]));
@@ -1296,7 +1451,7 @@ mod tests {
     #[test]
     fn port_only_address_keeps_an_earlier_host() {
         let parsed = |args: &[&str]| {
-            let owned: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let owned = os_args(args);
             let Parsed::Go(flags) = parse("erl_call", &owned) else {
                 panic!("{args:?} must parse");
             };
@@ -1312,43 +1467,159 @@ mod tests {
         assert_eq!(flags.hostname.as_deref(), Some("second"));
     }
 
-    #[test]
-    fn target_host_is_resolved_as_given_before_it_is_shortened() {
-        let flags = |args: &[&str]| {
-            let owned: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-            let Parsed::Go(flags) = parse("erl_call", &owned) else {
-                panic!("{args:?} must parse");
-            };
-            *flags
+    /// A resolver that knows one alias and reports its canonical name.
+    fn alias_lookup(host: &str) -> Option<String> {
+        match host {
+            "alias.example" => Some("real.example.com".to_owned()),
+            "me" => Some("me".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn flags_of(args: &[&str]) -> Flags {
+        let owned = os_args(args);
+        let Parsed::Go(flags) = parse("erl_call", &owned) else {
+            panic!("{args:?} must parse");
         };
-        let short = peer_target(&flags(&["-sname", "peer@node.example.com"]), "me");
+        *flags
+    }
+
+    fn resolving_local() -> LocalHost {
+        LocalHost {
+            name: "me".to_owned(),
+            fallback: false,
+        }
+    }
+
+    #[test]
+    fn target_host_is_the_canonical_name_shortened_for_the_node_name() {
+        let short = peer_target(
+            &flags_of(&["-sname", "peer@alias.example"]),
+            &resolving_local(),
+            alias_lookup,
+        )
+        .expect("alias resolves");
         assert_eq!(
             short,
             PeerTarget {
                 alive: "peer".to_owned(),
-                host: "node".to_owned(),
-                resolve_host: "node.example.com".to_owned(),
+                host: "real".to_owned(),
+                dial_host: "real".to_owned(),
+                loopback: false,
             }
         );
-        let long = peer_target(&flags(&["-name", "peer@node.example.com"]), "me");
-        assert_eq!(long.host, "node.example.com");
-        assert_eq!(long.resolve_host, "node.example.com");
-        let bare = peer_target(&flags(&["-sname", "peer"]), "me");
-        assert_eq!(
-            (bare.host.as_str(), bare.resolve_host.as_str()),
-            ("me", "me")
+        let long = peer_target(
+            &flags_of(&["-name", "peer@alias.example"]),
+            &resolving_local(),
+            alias_lookup,
+        )
+        .expect("alias resolves");
+        assert_eq!(long.host, "real.example.com");
+        assert_eq!(long.dial_host, "real.example.com");
+        let bare = peer_target(
+            &flags_of(&["-sname", "peer"]),
+            &resolving_local(),
+            alias_lookup,
+        )
+        .expect("this host resolves");
+        assert_eq!((bare.alive.as_str(), bare.host.as_str()), ("peer", "me"));
+        // `-address` dials the host as given and has no node name to rewrite.
+        let address = peer_target(
+            &flags_of(&["-address", "alias.example:9"]),
+            &resolving_local(),
+            alias_lookup,
+        )
+        .expect("alias resolves");
+        assert_eq!(address.dial_host, "alias.example");
+        assert_eq!(address.alive, "");
+    }
+
+    #[test]
+    fn unresolvable_target_is_reported_by_name() {
+        let error = peer_target(
+            &flags_of(&["-sname", "peer@nowhere.invalid"]),
+            &resolving_local(),
+            alias_lookup,
+        )
+        .expect_err("an unknown host must not resolve");
+        assert_eq!(error, "nowhere.invalid");
+    }
+
+    #[test]
+    fn loopback_fallback_is_only_for_this_host() {
+        let unresolved_local = LocalHost {
+            name: "me".to_owned(),
+            fallback: true,
+        };
+        // This host, whose own name does not resolve: skip the lookup.
+        let own = peer_target(&flags_of(&["-sname", "peer@me"]), &unresolved_local, |_| {
+            None
+        })
+        .expect("the local fallback skips resolution");
+        assert!(own.loopback);
+        // Any other host still has to resolve, and never falls back.
+        let other = peer_target(
+            &flags_of(&["-sname", "peer@alias.example"]),
+            &unresolved_local,
+            alias_lookup,
+        )
+        .expect("alias resolves");
+        assert!(!other.loopback);
+        assert!(
+            peer_target(
+                &flags_of(&["-sname", "peer@nowhere.invalid"]),
+                &unresolved_local,
+                alias_lookup,
+            )
+            .is_err()
         );
-        let address = peer_target(&flags(&["-address", "node.example.com:9"]), "me");
-        assert_eq!(address.host, "node.example.com");
-        assert_eq!(address.resolve_host, "node.example.com");
+    }
+
+    #[test]
+    fn dial_address_falls_back_to_loopback_only_for_the_local_fallback() {
+        let target = |loopback| PeerTarget {
+            alive: "peer".to_owned(),
+            host: "real".to_owned(),
+            dial_host: "real".to_owned(),
+            loopback,
+        };
+        let remote: SocketAddr = "192.0.2.7:4369".parse().unwrap();
+        let resolver = |host: &str, port: u16| {
+            assert_eq!(host, "real", "the canonical host is what gets dialled");
+            assert_eq!(port, 4369);
+            Some(remote)
+        };
+        assert_eq!(target_address(&target(false), 4369, resolver), Some(remote));
+        let down = |_: &str, _: u16| None;
+        assert_eq!(target_address(&target(false), 4369, down), None);
+        assert_eq!(
+            target_address(&target(true), 4369, down),
+            Some("127.0.0.1:4369".parse().unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_name_is_the_third_column_of_the_first_ahosts_line() {
+        let output = "192.0.2.7       STREAM real.example.com\n192.0.2.7       DGRAM  \n";
+        assert_eq!(
+            canonical_from_ahosts(output).as_deref(),
+            Some("real.example.com")
+        );
+        assert_eq!(canonical_from_ahosts("192.0.2.7 STREAM\n"), None);
+        assert_eq!(canonical_from_ahosts(""), None);
+    }
+
+    #[test]
+    fn address_literals_and_localhost_resolve_to_themselves() {
+        assert_eq!(canonical_host("127.0.0.1").as_deref(), Some("127.0.0.1"));
+        assert!(canonical_host("localhost").is_some());
+        assert_eq!(canonical_host("no-such-host.invalid"), None);
     }
 
     #[test]
     fn address_splits_host_from_port() {
-        let args: Vec<String> = ["-address", "myhost:36303"]
-            .iter()
-            .map(|a| (*a).to_owned())
-            .collect();
+        let args = os_args(&["-address", "myhost:36303"]);
         let Parsed::Go(flags) = parse("erl_call", &args) else {
             panic!("a valid -address must parse");
         };
@@ -1358,17 +1629,14 @@ mod tests {
 
     #[test]
     fn cookie_is_forgotten_when_dash_c_was_not_given() {
-        let args: Vec<String> = ["-sname", "node"].iter().map(|a| (*a).to_owned()).collect();
+        let args = os_args(&["-sname", "node"]);
         let Parsed::Go(flags) = parse("erl_call", &args) else {
             panic!("a bare -sname must parse");
         };
         assert!(flags.cookie.is_none());
 
         // An empty `-c ''` is still an explicit cookie.
-        let args: Vec<String> = ["-sname", "node", "-c", ""]
-            .iter()
-            .map(|a| (*a).to_owned())
-            .collect();
+        let args = os_args(&["-sname", "node", "-c", ""]);
         let Parsed::Go(flags) = parse("erl_call", &args) else {
             panic!("-c with an empty value must parse");
         };
@@ -1378,21 +1646,21 @@ mod tests {
     #[test]
     fn rpc_atom_uses_latin1_byte_semantics_and_255_byte_cap() {
         // ASCII passes through unchanged.
-        let ascii = encode_rpc_atom("erlang").expect("ascii atom");
+        let ascii = encode_rpc_atom(b"erlang").expect("ascii atom");
         assert_eq!(ascii.as_str(), "erlang");
 
         // Non-ASCII UTF-8 bytes map 1:1 to Latin-1 codepoints, matching ei_x_encode_atom.
-        let latin1 = encode_rpc_atom("caf\u{00e9}").expect("latin1 atom");
+        let latin1 = encode_rpc_atom("caf\u{00e9}".as_bytes()).expect("latin1 atom");
         let codepoints: Vec<u32> = latin1.as_str().chars().map(u32::from).collect();
         assert_eq!(codepoints, vec![99, 97, 102, 0xc3, 0xa9]);
 
         // Exactly 255 bytes succeeds; 256 bytes fails even if fewer than 255 Unicode chars.
         let max_ascii = "a".repeat(255);
-        assert!(encode_rpc_atom(&max_ascii).is_ok());
+        assert!(encode_rpc_atom(max_ascii.as_bytes()).is_ok());
         let over_ascii = "a".repeat(256);
-        assert!(encode_rpc_atom(&over_ascii).is_err());
+        assert!(encode_rpc_atom(over_ascii.as_bytes()).is_err());
         let over_utf8_bytes = "\u{00e9}".repeat(128); // 128 chars, 256 UTF-8 bytes
-        assert!(encode_rpc_atom(&over_utf8_bytes).is_err());
+        assert!(encode_rpc_atom(over_utf8_bytes.as_bytes()).is_err());
     }
 
     #[test]
@@ -1428,7 +1696,9 @@ mod tests {
             .map(|p| p.join("bin").join("erl_call"))
             .expect("erl_interface/bin/erl_call in pinned OTP");
 
-        let host = local_hostname(false).expect("local short hostname");
+        let host = local_host(false, canonical_host)
+            .expect("local short hostname")
+            .name;
         let unique = format!(
             "dream_ec_nul_{}_{}",
             std::process::id(),
@@ -1454,6 +1724,12 @@ mod tests {
             ..Flags::default()
         };
 
+        let target = PeerTarget {
+            alive: unique.clone(),
+            host: host.clone(),
+            dial_host: host.clone(),
+            loopback: false,
+        };
         let mut session = rt.block_on(async {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -1461,7 +1737,7 @@ mod tests {
                     &flags,
                     &format!("c19@{host}"),
                     &peer_nodename,
-                    &host,
+                    &target,
                     cookie,
                 )
                 .await

@@ -984,6 +984,14 @@ fn argv0_basename(argv0: &std::ffi::OsStr) -> Option<&str> {
     Some(name)
 }
 
+/// C `isspace` in the `C` locale: space, `\t`, `\n`, `\v`, `\f` and `\r`.
+/// `u8::is_ascii_whitespace` leaves out `\v`, which the C tools this crate
+/// mirrors (`sscanf`, `atoi`, `isspace`) skip.
+#[cfg(feature = "beam-std")]
+pub(crate) const fn is_c_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t'..=b'\r')
+}
+
 #[cfg(all(feature = "cli", feature = "beam-std"))]
 const LAUNCHER_OWN_OPTIONS: &[&str] = &["-h", "--help", "-V", "--version"];
 
@@ -1319,20 +1327,23 @@ fn dispatch_program_args(
                 );
                 ExitCode::FAILURE
             } else {
-                daemon_cmd::run_as_erl_tool_with_bundle(
-                    "erl",
-                    native_args,
-                    provider.resolve(),
-                    false,
-                )
+                match provider.resolve() {
+                    Ok(bundle) => {
+                        daemon_cmd::run_as_erl_tool_with_bundle("erl", native_args, bundle, false)
+                    }
+                    Err(code) => code,
+                }
             }
         }
         "erlc" | "escript" | "ct_run" | "dialyzer" | "typer" | "elixir" | "elixirc" | "iex"
-        | "mix" => dispatch_named_erl_tool(program, user_args, &provider.resolve()),
+        | "mix" => match provider.resolve() {
+            Ok(bundle) => dispatch_named_erl_tool(program, user_args, &bundle),
+            Err(code) => code,
+        },
         #[cfg(unix)]
-        "run_erl" => pipe_to::run_run_erl(&user_args),
+        "run_erl" => pipe_to::run_run_erl(&argv0, &user_args),
         #[cfg(unix)]
-        "to_erl" => pipe_to::run_to_erl(&user_args),
+        "to_erl" => pipe_to::run_to_erl(&argv0, &user_args),
         #[cfg(not(unix))]
         "run_erl" | "to_erl" => {
             eprintln!("dreamvm: {program}: this compatibility command is only supported on Unix");
@@ -1340,7 +1351,7 @@ fn dispatch_program_args(
         }
         "heart" => heart_cmd::run(&user_args),
         #[cfg(feature = "distribution")]
-        "erl_call" => erl_call_cmd::run(&argv0.to_string_lossy(), &user_args),
+        "erl_call" => erl_call_cmd::run(&argv0.to_string_lossy(), &native_args),
         #[cfg(not(feature = "distribution"))]
         "erl_call" => {
             eprintln!("dreamvm: erl_call requires Cargo feature `distribution`");
@@ -1473,20 +1484,27 @@ impl RuntimeBundleProvider {
         }
     }
 
-    /// Resolves and clones the active [`RuntimeBundle`] for a command that
-    /// cannot start without one.
+    /// [`try_resolve`](Self::try_resolve) for a command that cannot start
+    /// without a bundle. A rejected default bundle is reported with a one-line
+    /// diagnostic and returned as the [`EXIT_INTERNAL`] status, the way every
+    /// other startup failure ends, so the caller returns it through its own
+    /// cleanup (such as [`with_tty_restore`]) instead of the process exiting
+    /// from inside it.
     ///
-    /// A rejected default bundle ends the process with a one-line diagnostic
-    /// and [`EXIT_INTERNAL`], the way every other startup failure does, rather
-    /// than a panic backtrace.
-    pub fn resolve(&mut self) -> RuntimeBundle {
-        self.try_resolve().unwrap_or_else(|error| {
-            eprintln!(
-                "dreamvm: the runtime bundle compiled into this executable is invalid: {error}"
-            );
-            std::process::exit(i32::from(EXIT_INTERNAL))
-        })
+    /// # Errors
+    ///
+    /// Returns the exit status to end the command with.
+    pub fn resolve(&mut self) -> Result<RuntimeBundle, ExitCode> {
+        self.try_resolve().map_err(|error| bundle_rejected(&error))
     }
+}
+
+/// Report a rejected compiled bundle and name the status it ends the command
+/// with.
+#[cfg(feature = "beam-std")]
+pub fn bundle_rejected(error: &RuntimeBundleError) -> ExitCode {
+    eprintln!("dreamvm: the runtime bundle compiled into this executable is invalid: {error}");
+    ExitCode::from(EXIT_INTERNAL)
 }
 
 /// The bundle in `slot`, built by `build` on first use. A failed build leaves
@@ -1554,7 +1572,10 @@ pub fn dispatch_cli(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
     initialize_runtime_support();
 
     if is_emulator_self_exec(&args) {
-        let bundle = provider.resolve();
+        let bundle = match provider.resolve() {
+            Ok(bundle) => bundle,
+            Err(code) => return Some(code),
+        };
         return Some(daemon_cmd::run_as_erl_tool_with_bundle(
             "erl",
             native_args,
@@ -1577,13 +1598,19 @@ pub fn dispatch_runner_command(
         RunnerCommand::Config(args) => config_cmd::run(args),
         RunnerCommand::Inspect { what } => cmd_inspect(what),
         RunnerCommand::Daemon(args) => {
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             daemon_cmd::run_with_bundle(args.into_args(), bundle)
         }
         #[cfg(feature = "distribution")]
         RunnerCommand::Cluster(args) => cluster_cmd::run(args),
         RunnerCommand::Doctor(args) => {
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             doctor_cmd::run(args, &bundle)
         }
         RunnerCommand::Erl(args) => {
@@ -1592,52 +1619,82 @@ pub fn dispatch_runner_command(
                     Ok(pair) => pair,
                     Err(code) => return code,
                 };
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             daemon_cmd::run_with_bundle_and_launch_state(args, launch_state, bundle)
         }
         RunnerCommand::Erlc { args } => {
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             dispatch_named_erl_tool("erlc", args, &bundle)
         }
         RunnerCommand::Escript { args } => {
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             dispatch_named_erl_tool("escript", args, &bundle)
         }
         RunnerCommand::CtRun { args } => {
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             dispatch_named_erl_tool("ct_run", args, &bundle)
         }
         RunnerCommand::Dialyzer { args } => {
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             dispatch_named_erl_tool("dialyzer", args, &bundle)
         }
         RunnerCommand::Typer { args } => {
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             dispatch_named_erl_tool("typer", args, &bundle)
         }
         RunnerCommand::Elixir { args } => {
             if let Some(exit) = maybe_launch_pipe_to("elixir", &args) {
                 return exit;
             }
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             dispatch_named_erl_tool("elixir", args, &bundle)
         }
         RunnerCommand::Elixirc { args } => {
             if let Some(exit) = maybe_launch_pipe_to("elixirc", &args) {
                 return exit;
             }
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             dispatch_named_erl_tool("elixirc", args, &bundle)
         }
         RunnerCommand::Iex { args } => {
             if let Some(exit) = maybe_launch_pipe_to("iex", &args) {
                 return exit;
             }
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             dispatch_named_erl_tool("iex", args, &bundle)
         }
         RunnerCommand::Mix { args } => {
-            let bundle = provider.resolve();
+            let bundle = match provider.resolve() {
+                Ok(bundle) => bundle,
+                Err(code) => return code,
+            };
             dispatch_named_erl_tool("mix", args, &bundle)
         }
         RunnerCommand::Link(args) => link_cmd::run(&args),
@@ -3859,6 +3916,22 @@ mod unit_tests {
         assert!(write_checked(&mut Closed, "x").is_err());
     }
 
+    /// A buffered writer reports its failure when flushed, not when written.
+    #[test]
+    fn inspect_flush_failure_is_an_error_not_a_panic() {
+        struct FlushFails;
+        impl std::io::Write for FlushFails {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+        }
+        let error = write_checked(&mut FlushFails, "x").expect_err("the flush must surface");
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    }
+
     #[test]
     fn chunk_summary_reads_the_container_without_loading_code() {
         let bytes = dreamvm_test_support::fixtures::fixture_bytes("factorial");
@@ -3968,5 +4041,23 @@ mod unit_tests {
         assert!(slot.is_some());
         // Once built, the bundle is reused without building again.
         assert!(lazy_bundle(&mut slot, rejected).is_ok());
+    }
+
+    /// A rejected bundle comes back to the caller as the internal-error
+    /// status, for the caller's cleanup to run, rather than ending the process.
+    #[cfg(feature = "beam-std")]
+    #[test]
+    fn a_rejected_bundle_returns_the_internal_exit_status() {
+        let error = RuntimeBundle::from_archives(
+            RuntimeProfile::Otp,
+            None,
+            None,
+            ApplicationBundle::empty(),
+        )
+        .expect_err("an OTP profile with no OTP archive is rejected");
+        assert_eq!(
+            format!("{:?}", bundle_rejected(&error)),
+            format!("{:?}", ExitCode::from(EXIT_INTERNAL))
+        );
     }
 }

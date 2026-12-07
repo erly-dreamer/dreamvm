@@ -10,6 +10,8 @@
 
 use std::process::ExitCode;
 
+use dreamvm_host_runtime::config::launcher_operand_count;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CompatTool {
     Erl,
@@ -74,17 +76,24 @@ pub(crate) fn dispatch_for(basename: &str, args: &[String]) -> Option<ExitCode> 
     None
 }
 
-/// `erl -version`, alone or beside the launcher's own switches that take no
-/// value. erlexec.c turns `-version` into the emulator's version query
-/// (erlexec.c:855-860), which prints and exits whatever else was asked for.
-/// Anything not listed here may take a value of its own, which could be the
-/// text `-version`, so it is left to the launcher to sort out.
+/// Whether `erl`'s arguments hold the launcher's version query.
+///
+/// erlexec.c scans its arguments in order, turns `-version` into the
+/// emulator's version query (erlexec.c:855-860), and stops scanning at
+/// `-extra`. The emulator prints the version and exits whatever else was
+/// asked for, so `-eval ok` beside the query is never evaluated. An operand
+/// the launcher consumes with its flag (`-sname -version`) is skipped, and
+/// text after `-extra` belongs to the program.
 fn is_version_query(args: &[String]) -> bool {
-    const VALUELESS_SWITCHES: [&str; 3] = ["-noshell", "-noinput", "-hidden"];
-    args.iter().any(|arg| arg == "-version")
-        && args
-            .iter()
-            .all(|arg| arg == "-version" || VALUELESS_SWITCHES.contains(&arg.as_str()))
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        match arg.as_str() {
+            "-version" => return true,
+            "-extra" => return false,
+            _ => index += 1 + launcher_operand_count(args, index),
+        }
+    }
+    false
 }
 
 fn wants_help(tool: CompatTool, args: &[String]) -> bool {
@@ -557,13 +566,19 @@ mod tests {
     }
 
     #[test]
-    fn erl_version_query_is_found_beside_valueless_switches() {
+    fn erl_version_query_is_found_beside_other_launcher_arguments() {
         let args = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
         for query in [
             &["-version"][..],
             &["-noshell", "-version"],
             &["-version", "-noshell"],
             &["-noinput", "-noshell", "-version"],
+            &["-hidden", "-version"],
+            &["-version", "-hidden", "-noinput"],
+            // The query exits before anything else runs.
+            &["-version", "-eval", "ok"],
+            &["-eval", "ok", "-version"],
+            &["-sname", "n", "-version"],
         ] {
             assert_eq!(
                 dispatch_for("erl", &args(query)),
@@ -571,13 +586,15 @@ mod tests {
                 "{query:?} is the launcher's version query"
             );
         }
-        // Options with values may carry the text `-version` as that value, and
-        // without the query there is nothing to answer.
+        // Without the query there is nothing to answer; a launcher operand
+        // such as a node name consumes the text `-version`, and `-extra`
+        // hands the rest to the program.
         for other in [
             &["-noshell"][..],
-            &["-eval", "-version"],
+            &["-eval", "ok"],
             &["-sname", "-version"],
-            &["-version", "-eval", "ok"],
+            &["-extra", "-version"],
+            &["-noshell", "-extra", "-eval", "-version"],
         ] {
             assert_eq!(dispatch_for("erl", &args(other)), None, "{other:?}");
         }

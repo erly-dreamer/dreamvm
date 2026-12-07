@@ -8,9 +8,11 @@ use rustix::process::{Pid, Signal, kill_process, kill_process_group, setsid};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use signal_hook::consts::signal::{SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -267,7 +269,7 @@ fn launch_target(
 /// VM exits. A first operand ending in `/` names a directory in which the next
 /// free `erlang.pipe.<N>` pair is allocated; any other first operand is an
 /// explicit pipe base name used verbatim.
-pub(super) fn run_run_erl(args: &[String]) -> ExitCode {
+pub(super) fn run_run_erl(argv0: &OsStr, args: &[String]) -> ExitCode {
     // run_erl.c:255-258 prints the usage and exits 1 for anything shorter than
     // pipe, log, and command; the `-daemon` prefix is tested at argv[1] only.
     let (mode, operands) = match args.split_first() {
@@ -275,10 +277,10 @@ pub(super) fn run_run_erl(args: &[String]) -> ExitCode {
         _ => (LaunchMode::Foreground, args),
     };
     let [pipe, log, command @ ..] = operands else {
-        return run_erl_usage();
+        return run_erl_usage(argv0);
     };
     if command.is_empty() {
-        return run_erl_usage();
+        return run_erl_usage(argv0);
     }
     launch_target(
         "run_erl",
@@ -290,15 +292,18 @@ pub(super) fn run_run_erl(args: &[String]) -> ExitCode {
 }
 
 /// run_erl.c:1249-1252 -- the usage text and its exit-1 contract. run_erl
-/// names itself with `argv[0]` verbatim, path included.
-fn run_erl_usage() -> ExitCode {
-    let progname = std::env::args().next().unwrap_or_else(|| "run_erl".into());
-    eprintln!("Usage: {progname} (pipe_name|pipe_dir/) log_dir \"command [parameters ...]\"");
-    eprintln!(
-        "\nYou may also set the environment variables RUN_ERL_LOG_GENERATIONS\n\
-         and RUN_ERL_LOG_MAXSIZE to the number of log files to use and the\n\
-         size of the log file when to switch to the next log file"
+/// names itself with `argv[0]` verbatim, path included, whatever bytes it holds.
+fn run_erl_usage(argv0: &OsStr) -> ExitCode {
+    let mut text = b"Usage: ".to_vec();
+    text.extend_from_slice(argv0.as_bytes());
+    text.extend_from_slice(
+        b" (pipe_name|pipe_dir/) log_dir \"command [parameters ...]\"\n\
+          \nYou may also set the environment variables RUN_ERL_LOG_GENERATIONS\n\
+          and RUN_ERL_LOG_MAXSIZE to the number of log files to use and the\n\
+          size of the log file when to switch to the next log file\n",
     );
+    // A failed write to a closed stderr changes nothing: the status is the contract.
+    let _ = std::io::stderr().write_all(&text);
     ExitCode::FAILURE
 }
 
@@ -320,11 +325,11 @@ fn wait_for_supervisor(tool: &str, mut supervisor: Child) -> ExitCode {
 /// directory, or to an explicit FIFO basename. This follows OTP's version-1
 /// handshake and forwards terminal-size changes. Ctrl-D detaches without
 /// stopping the VM; Ctrl-C and SIGINT follow OTP's break path.
-pub(super) fn run_to_erl(args: &[String]) -> ExitCode {
+pub(super) fn run_to_erl(argv0: &OsStr, args: &[String]) -> ExitCode {
     let (force, pipe) = match parse_to_erl_args(args) {
         Ok(parsed) => parsed,
         Err(refusal) => {
-            eprint!("{refusal}");
+            let _ = std::io::stderr().write_all(&refusal.text(argv0));
             return ExitCode::FAILURE;
         }
     };
@@ -346,25 +351,47 @@ pub(super) fn run_to_erl(args: &[String]) -> ExitCode {
     }
 }
 
-/// The usage text `to_erl -h` prints (to_erl.c `usage`).
-const TO_ERL_USAGE: &str = "Usage: to_erl [-h|-F] [pipe_name|pipe_dir/]\n\
-     \t-h\tThis help text.\n\
-     \t-F\tForce connection even though pipe is locked by other to_erl process.\n";
+/// Why `to_erl` refuses its command line before opening a pipe.
+#[derive(Debug, Eq, PartialEq)]
+enum ToErlRefusal {
+    /// `-h...`: print the usage.
+    Usage,
+    /// Any other leading switch, named as given.
+    InvalidOption(String),
+}
+
+impl ToErlRefusal {
+    /// The standard-error bytes. The usage names the program with `argv[0]`
+    /// verbatim (to_erl.c `usage`), whatever bytes it holds.
+    fn text(&self, argv0: &OsStr) -> Vec<u8> {
+        match self {
+            Self::Usage => {
+                let mut text = b"Usage: ".to_vec();
+                text.extend_from_slice(argv0.as_bytes());
+                text.extend_from_slice(
+                    b" [-h|-F] [pipe_name|pipe_dir/]\n\
+                      \t-h\tThis help text.\n\
+                      \t-F\tForce connection even though pipe is locked by other to_erl process.\n",
+                );
+                text
+            }
+            Self::InvalidOption(option) => format!("Invalid option '{option}'\n").into_bytes(),
+        }
+    }
+}
 
 /// to_erl.c's `main` looks at the first argument only: `-h...` prints the
 /// usage, `-F...` forces the connection, and any other leading switch is
 /// refused as an invalid option before a pipe is opened. The next argument, if
 /// any, names the pipe, whatever it looks like.
-///
-/// `Err` carries the text for standard error.
-fn parse_to_erl_args(args: &[String]) -> Result<(bool, Option<&str>), String> {
+fn parse_to_erl_args(args: &[String]) -> Result<(bool, Option<&str>), ToErlRefusal> {
     let Some(first) = args.first().filter(|arg| arg.starts_with('-')) else {
         return Ok((false, args.first().map(String::as_str)));
     };
     let force = match first.as_bytes().get(1) {
-        Some(b'h') => return Err(TO_ERL_USAGE.to_owned()),
+        Some(b'h') => return Err(ToErlRefusal::Usage),
         Some(b'F') => true,
-        _ => return Err(format!("Invalid option '{first}'\n")),
+        _ => return Err(ToErlRefusal::InvalidOption(first.clone())),
     };
     Ok((force, args.get(1).map(String::as_str)))
 }
@@ -787,19 +814,40 @@ fn error_log_prefix() -> String {
 /// Format the current time with `strftime`-style `format` by running
 /// `date(1)`, which keeps libc's time formatting without an `unsafe` binding.
 /// `gmt` renders `gmtime()`'s zero-offset `GMT` zone. `None` when `date`
-/// cannot run or fails.
+/// cannot run, fails, or renders more than run_erl's `ALIVE_BUFFSIZ` buffer
+/// holds: a format can request an arbitrarily wide field, so at most one byte
+/// past the buffer is read before `date` is killed and reaped.
 pub(crate) fn strftime_via_date(format: &str, gmt: bool) -> Option<String> {
+    // The buffer plus the newline `date` appends, plus one byte to tell
+    // "exactly full" from "overflowed".
+    const READ_LIMIT: u64 = ALIVE_BUFFSIZ as u64 + 1;
     let mut command = Command::new("date");
     if gmt {
         command.env("TZ", "GMT0");
     }
-    let output = command.arg(format!("+{format}")).output().ok()?;
-    if !output.status.success() {
+    let mut child = command
+        .arg(format!("+{format}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    let read = match child.stdout.take() {
+        Some(stdout) => stdout.take(READ_LIMIT).read_to_end(&mut bytes),
+        None => Err(std::io::ErrorKind::BrokenPipe.into()),
+    };
+    if read.is_err() || bytes.len() as u64 >= READ_LIMIT {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    if !child.wait().ok()?.success() {
         return None;
     }
     // `date` appends one newline that strftime does not; any line break the
     // format itself produces is part of the timestamp.
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&bytes);
     Some(text.strip_suffix('\n').unwrap_or(&text).to_owned())
 }
 
@@ -2011,16 +2059,29 @@ mod tests {
         assert_eq!(parse(&["-F", "dir/"]), Ok((true, Some("dir/".to_owned()))));
         // Only the first argument is a switch; the next one names the pipe.
         assert_eq!(parse(&["-F", "-x"]), Ok((true, Some("-x".to_owned()))));
-        assert_eq!(parse(&["-h"]), Err(TO_ERL_USAGE.to_owned()));
-        assert_eq!(parse(&["-hx"]), Err(TO_ERL_USAGE.to_owned()));
+        assert_eq!(parse(&["-h"]), Err(ToErlRefusal::Usage));
+        assert_eq!(parse(&["-hx"]), Err(ToErlRefusal::Usage));
         // Anything else that starts with a dash is refused, not treated as a path.
         for unknown in ["-x", "--help", "-", "-/tmp/pipe"] {
             assert_eq!(
                 parse(&[unknown, "pipe"]),
-                Err(format!("Invalid option '{unknown}'\n")),
+                Err(ToErlRefusal::InvalidOption(unknown.to_owned())),
                 "{unknown}"
             );
         }
+    }
+
+    /// Both usages name the program with `argv[0]` verbatim, including bytes
+    /// that are not UTF-8, which `std::env::args` would panic on.
+    #[test]
+    fn usage_names_the_invocation_path_byte_for_byte() {
+        let argv0 = OsStr::from_bytes(b"/opt/\xff/to_erl");
+        let text = ToErlRefusal::Usage.text(argv0);
+        assert!(text.starts_with(b"Usage: /opt/\xff/to_erl [-h|-F] [pipe_name|pipe_dir/]\n"));
+        assert_eq!(
+            ToErlRefusal::InvalidOption("-x".to_owned()).text(argv0),
+            b"Invalid option '-x'\n"
+        );
     }
 
     #[test]
@@ -2572,6 +2633,25 @@ mod tests {
         let error =
             create_pipe_pair(&PipeTarget::Directory(temp.path().to_path_buf())).unwrap_err();
         assert!(error.contains("pipe number overflow"), "{error}");
+    }
+
+    /// The rendering path itself, not only its length check: GNU `date` pads a
+    /// numeric field to the requested width, so the year reaches the limit at
+    /// exactly the widths below.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rendered_timestamp_is_bounded_at_the_run_erl_buffer() {
+        let at_limit = alive_text(strftime_via_date("%255Y", false));
+        assert_eq!(at_limit.len(), 255);
+        assert_ne!(at_limit, ALIVE_FORMAT_FALLBACK);
+        for format in ["%256Y", "%257Y", "%2000000000Y"] {
+            assert_eq!(strftime_via_date(format, false), None, "{format}");
+            assert_eq!(
+                alive_text(strftime_via_date(format, false)),
+                ALIVE_FORMAT_FALLBACK,
+                "{format}"
+            );
+        }
     }
 
     #[test]
