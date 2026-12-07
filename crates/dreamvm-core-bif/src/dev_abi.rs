@@ -789,7 +789,7 @@ pub fn install_liveview_router(router: &'static LiveViewRouter) {
 }
 
 /// Number of `u64` words returned by [`dev_abi_layout_words`] (`<= 128`, fits one 1024-byte BLAKE3 chunk).
-pub const DEV_ABI_LAYOUT_WORD_COUNT: usize = 124;
+pub const DEV_ABI_LAYOUT_WORD_COUNT: usize = 126;
 
 /// Number of `u64` words returned by [`dev_abi_constants_words`] (`<= 128`, fits one 1024-byte BLAKE3 chunk).
 pub const DEV_ABI_CONSTANTS_WORD_COUNT: usize = 104;
@@ -804,7 +804,7 @@ const _: () = assert!(
 );
 
 /// Compile-time snapshot of `size_of`, `align_of`, and `offset_of!` for every
-/// `#[repr(C)]` type in `dev_abi`, suitable for single-chunk BLAKE3 hashing in `AbiStamp`.
+/// `#[repr(C)]` type in `dev_abi`, and of [`CoreBifEnv`]'s size, suitable for single-chunk BLAKE3 hashing in `AbiStamp`.
 #[must_use]
 pub const fn dev_abi_layout_words() -> [u64; DEV_ABI_LAYOUT_WORD_COUNT] {
     [
@@ -945,6 +945,9 @@ pub const fn dev_abi_layout_words() -> [u64; DEV_ABI_LAYOUT_WORD_COUNT] {
         offset_of!(DevReentrantBifRegistration, start_fn) as u64,
         offset_of!(DevReentrantBifRegistration, resume_fn) as u64,
         offset_of!(DevReentrantBifRegistration, drop_fn) as u64,
+        // CoreBifEnv (2), which a leaf's functions borrow from the host
+        size_of::<CoreBifEnv<'static, 'static, 'static>>() as u64,
+        align_of::<CoreBifEnv<'static, 'static, 'static>>() as u64,
     ]
 }
 

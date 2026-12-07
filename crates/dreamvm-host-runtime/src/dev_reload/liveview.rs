@@ -292,7 +292,7 @@ fn template<'ctx, 'call, 'vm>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     match current(env, args) {
-        Ok(slot) => (slot.template)(env, args),
+        Ok(slot) => env.enter_dev_leaf(|env| (slot.template)(env, args)),
         Err(err) => BifRet::err(err),
     }
 }
@@ -305,7 +305,7 @@ fn template_paired<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     match paired(env, template_args, *render_gen) {
-        Ok(slot) => (slot.template)(env, template_args),
+        Ok(slot) => env.enter_dev_leaf(|env| (slot.template)(env, template_args)),
         Err(err) => BifRet::err(err),
     }
 }
@@ -315,7 +315,7 @@ fn render_dynamics<'ctx, 'call, 'vm>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     match current(env, args) {
-        Ok(slot) => (slot.render_dynamics)(env, args),
+        Ok(slot) => env.enter_dev_leaf(|env| (slot.render_dynamics)(env, args)),
         Err(err) => BifRet::err(err),
     }
 }
@@ -328,7 +328,7 @@ fn render_dynamics_paired<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     match paired(env, dynamics_args, *render_gen) {
-        Ok(slot) => (slot.render_dynamics)(env, dynamics_args),
+        Ok(slot) => env.enter_dev_leaf(|env| (slot.render_dynamics)(env, dynamics_args)),
         Err(err) => BifRet::err(err),
     }
 }

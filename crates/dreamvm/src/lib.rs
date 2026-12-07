@@ -512,6 +512,8 @@ pub mod bif {
     //! #                 resources: &resources,
     //! #                 persistent_terms: None,
     //! #                 regex_cache: None,
+    //! #                 extensions: None,
+    //! #                 is_dev_leaf: false,
     //! #                 schedulers: 1,
     //! #                 sandbox_surface: SandboxSurface::TrustedNode,
     //! #                 bif_visibility: &TRUSTED_BIF_VISIBILITY_MASK,

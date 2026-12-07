@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use crate::extensions::VmExtensions;
 use crate::sandbox::{BifVisibilityMask, SandboxSurface, TRUSTED_BIF_VISIBILITY_MASK};
 use crate::{BifCtx, BifErr, BifRet, BifVal, bif_element, bif_hd, bif_tl};
 use dreamvm_core_heap::binary::{
@@ -65,6 +66,11 @@ pub struct CoreBifEnv<'ctx, 'call, 'vm> {
     /// Per-VM lazily initialized compiled regex program cache slot (borrowed
     /// directly from `CodeServerShared` with zero per-call refcount traffic).
     pub regex_cache: Option<&'vm std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>>,
+    /// The VM's typed Rust values. `None` outside a VM and in a reloaded library; read
+    /// them with [`Self::try_extension`].
+    pub extensions: Option<&'vm VmExtensions>,
+    /// Whether the call runs in a library that `dreamvm dev` reloaded.
+    pub is_dev_leaf: bool,
     /// The VM's scheduler count (OTP `erts_no_schedulers`).
     pub schedulers: usize,
     /// Active capability surface for the VM instance.
@@ -91,6 +97,8 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             resources: fallback_resource_table(),
             persistent_terms: None,
             regex_cache: None,
+            extensions: None,
+            is_dev_leaf: false,
             schedulers: 1,
             sandbox_surface: SandboxSurface::TrustedNode,
             bif_visibility: &TRUSTED_BIF_VISIBILITY_MASK,
@@ -1978,6 +1986,8 @@ impl CoreBifRegistry {
         let builtin_count = CORE_BIF_TABLE.len() + CONTRIB_CORE_BIFS.len();
         if slot < builtin_count {
             (snap.func)(env, args)
+        } else if slot >= DEV_DYNAMIC_BIF_BASE {
+            call_isolated(env, |env| env.enter_dev_leaf(|env| (snap.func)(env, args)))
         } else {
             call_isolated(env, |env| (snap.func)(env, args))
         }
@@ -2064,7 +2074,9 @@ impl CoreBifRegistry {
             clock_fn,
             |env| {
                 clear_bif_call_meta();
-                call_isolated(env, |env| (dev_entry.func)(env, args))
+                call_isolated(env, |env| {
+                    env.enter_dev_leaf(|env| (dev_entry.func)(env, args))
+                })
             },
         )
     }
@@ -2097,7 +2109,9 @@ impl CoreBifRegistry {
             if dev_entry.retired {
                 return crate::yielding::decline_call();
             }
-            return call_isolated(env, |env| (dev_entry.func)(env, args));
+            return call_isolated(env, |env| {
+                env.enter_dev_leaf(|env| (dev_entry.func)(env, args))
+            });
         }
         if let Some(entry) = CORE_BIF_TABLE.get(slot) {
             return (entry.func)(env, args);

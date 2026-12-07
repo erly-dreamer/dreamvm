@@ -25,7 +25,7 @@ use dreamvm_core_word::{HeaderWord, RawWord, TAG_MASK};
 pub const ABI_STAMP_MAGIC: [u8; 8] = *b"DRMDEV01";
 
 /// Current `.dreamvm_abi_stamp` wire revision.
-pub const ABI_STAMP_FORMAT_VERSION: u32 = 4;
+pub const ABI_STAMP_FORMAT_VERSION: u32 = 5;
 
 /// Enabled `dreamvm-host-runtime` features that change type layouts across the
 /// dev-reload boundary (comma-separated, sorted). A leaf `cdylib` must be
@@ -50,7 +50,7 @@ const _: () = assert!(
 );
 
 /// Current `DreamDevHostVtable` wire revision.
-pub const DEV_HOST_VTABLE_VERSION: u32 = 5;
+pub const DEV_HOST_VTABLE_VERSION: u32 = 6;
 
 /// Layout revision of the Rustler shim's `CoreResourceDomain`, which a leaf
 /// reads in the host's own allocation. The shim depends on this crate, so the
@@ -1322,11 +1322,11 @@ mod tests {
     }
 
     #[test]
-    fn abi_stamp_v4_and_vtable_v5_fold_dev_abi_subdigests() {
-        assert_eq!(ABI_STAMP_FORMAT_VERSION, 4);
-        assert_eq!(DEV_HOST_VTABLE_VERSION, 5);
-        assert_eq!(AbiStamp::HOST.format_version, 4);
-        assert_eq!(AbiStamp::HOST.vtable_version, 5);
+    fn abi_stamp_v5_and_vtable_v6_fold_dev_abi_subdigests() {
+        assert_eq!(ABI_STAMP_FORMAT_VERSION, 5);
+        assert_eq!(DEV_HOST_VTABLE_VERSION, 6);
+        assert_eq!(AbiStamp::HOST.format_version, 5);
+        assert_eq!(AbiStamp::HOST.vtable_version, 6);
         assert_eq!(AbiStamp::HOST.core_word_digest, core_word_abi_digest());
         let rust_layouts = reborrowed_rust_layout_words();
         #[cfg(feature = "beam-core")]

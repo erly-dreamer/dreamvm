@@ -22,11 +22,11 @@ use dreamvm_host_runtime::dev_reload::{
 };
 
 #[test]
-fn stamp_v4_vtable_v5_guards_register_failed_and_ffi_bounds_hold() {
-    assert_eq!(ABI_STAMP_FORMAT_VERSION, 4);
-    assert_eq!(DEV_HOST_VTABLE_VERSION, 5);
-    assert_eq!(AbiStamp::HOST.format_version, 4);
-    assert_eq!(AbiStamp::HOST.vtable_version, 5);
+fn stamp_v5_vtable_v6_guards_register_failed_and_ffi_bounds_hold() {
+    assert_eq!(ABI_STAMP_FORMAT_VERSION, 5);
+    assert_eq!(DEV_HOST_VTABLE_VERSION, 6);
+    assert_eq!(AbiStamp::HOST.format_version, 5);
+    assert_eq!(AbiStamp::HOST.vtable_version, 6);
     assert_eq!(AbiStamp::HOST.core_word_digest, core_word_abi_digest());
 
     // A corrupted `core_word_abi_digest` (simulating `dev_abi` or Rust layout drift)

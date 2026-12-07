@@ -16,6 +16,7 @@ pub mod canonical_bifs;
 pub mod declaration;
 pub mod dev_abi;
 pub mod dist_entries;
+pub mod extensions;
 pub mod match_spec;
 pub mod persistent_term_bifs;
 pub mod registry;
@@ -27,6 +28,7 @@ pub mod term_view;
 pub mod turn_signals;
 pub mod yielding;
 pub use declaration::BifDeclaration;
+pub use extensions::{ExtensionError, InitialExtensions, VmExtensions};
 pub use registry::{
     AdaptiveBifStats, CORE_BIF_TABLE, CoreBifContinuation, CoreBifEntry, CoreBifEnv, CoreBifFn,
     CoreBifParksCaller, CoreBifRegistration, CoreBifRegistry, CoreBifRowSnapshot,
@@ -394,6 +396,30 @@ impl<'call> BifCtx<'call> {
     #[inline(always)]
     pub fn brand_raw(&self, raw: RawWord) -> BifVal<'call> {
         BifVal::from_raw_unchecked_call(raw)
+    }
+
+    /// Nanoseconds of Erlang monotonic time, as `erlang:monotonic_time(nanosecond)`
+    /// returns. Only the difference between two readings means something; a reading can be
+    /// negative.
+    ///
+    /// Like the other clocks here, it reads the calling VM's clock. That is a virtual one
+    /// in a simulation or a sandbox, and in a deterministic simulation reading it can
+    /// advance it.
+    #[must_use]
+    pub fn monotonic_ns(&self) -> i64 {
+        dreamvm_core_heap::clock::monotonic_time_ns()
+    }
+
+    /// Nanoseconds since the VM's monotonic clock started, never negative.
+    #[must_use]
+    pub fn elapsed_monotonic_ns(&self) -> u128 {
+        dreamvm_core_heap::clock::elapsed_monotonic_ns()
+    }
+
+    /// Nanoseconds since the Unix epoch, as `erlang:system_time(nanosecond)` returns.
+    #[must_use]
+    pub fn system_time_ns(&self) -> i64 {
+        dreamvm_core_heap::clock::system_time_ns()
     }
 
     /// Charges additional reductions proportional to processed/emitted bytes (`bytes >> 8`).
