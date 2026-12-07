@@ -4,11 +4,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    Delivery, DownObject, Node, ProcessEffectError, ProcessExit, ProcessHandle, ProcessSpec,
-    ShutdownOutcome, ThreadCtx, TryRecvError, Vm, VmConfig, atom,
+    Delivery, DownObject, NoMessage, Node, ProcessEffectError, ProcessExit, ProcessHandle,
+    ProcessMonitor, ProcessSpec, ServiceContext, ServiceSpec, ShutdownOutcome, ThreadCtx,
+    TryRecvError, TypedAction, TypedGenServer, Vm, VmConfig, atom,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
-use erly_symbols::{Pid, Ref};
+use erly_symbols::{Atom, Pid, Ref};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -185,6 +186,141 @@ fn trapping_async_context_gets_an_exit_message_for_a_gone_linkee() {
         (gone.pid(), Some(atom("noproc")))
     );
     drop(gone);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// A pid of this node's earlier incarnation names no live process, even though
+/// its id and serial match a live one, and the answer does not need
+/// distribution.
+#[test]
+fn earlier_local_incarnation_is_a_dead_process_without_distribution() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let live = idle(node);
+    let live_pid = live.pid();
+    let stale = Pid::new(
+        live_pid.node().clone(),
+        live_pid.id(),
+        live_pid.serial(),
+        live_pid.creation().wrapping_add(1),
+    );
+
+    let (tx, rx) = mpsc::channel();
+    let probe = stale.clone();
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        ctx.ready();
+        let result = (|| -> Result<(), String> {
+            let err = ctx.link(&probe).unwrap_err();
+            if !matches!(err, ProcessEffectError::NoProcess { ref pid } if pid == &probe) {
+                return Err(format!("link to a stale pid: {err:?}"));
+            }
+            ctx.unlink(&probe).map_err(|e| e.to_string())?;
+            ctx.exit(&probe, "boom").map_err(|e| e.to_string())?;
+            let watch = ctx.monitor(&probe).map_err(|e| e.to_string())?;
+            let (mref, object, reason) = next_down(&mut ctx);
+            if (&mref, &object, reason.as_str()) != (watch.reference(), &probe, "noproc") {
+                return Err(format!("stale monitor: {mref:?} {object} {reason}"));
+            }
+            Ok(())
+        })();
+        let _ = tx.send(result);
+        Ok::<(), ProcessExit>(())
+    }))
+    .expect("driver starts");
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("driver reports")
+        .expect("a stale pid is a dead process");
+    assert!(
+        live.is_alive(),
+        "exit/2 to a stale pid must not reach the live process"
+    );
+
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(
+        ProcessSpec::async_task(move |mut ctx| async move {
+            ctx.ready();
+            let linked = ctx.link(&stale).map_err(|e| e.to_string());
+            let exit = match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {
+                Ok(Delivery::Exit { pid, reason, .. }) => Ok((pid, reason.as_atom())),
+                other => Err(format!("expected EXIT, got {other:?}")),
+            };
+            let _ = tx.send((linked, exit, stale));
+            Ok(())
+        })
+        .trap_exit(true),
+    )
+    .expect("async process starts");
+    let (linked, exit, stale) = rx.recv_timeout(TIMEOUT * 3).expect("async process reports");
+    linked.expect("a trapping caller links to a stale pid");
+    assert_eq!(exit.expect("EXIT message"), (stale, Some(atom("noproc"))));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// Monitors a pid, drops that monitor, and monitors it again, all in one
+/// callback, then reports the `DOWN` notifications it receives.
+struct StaleWatcher {
+    downs: mpsc::Sender<(Ref, Pid, Atom)>,
+    watched: Option<ProcessMonitor>,
+}
+
+impl TypedGenServer for StaleWatcher {
+    type Calls = NoMessage;
+    type Cast = Pid;
+    type Info = (Atom, Ref, Atom, Pid, Atom);
+
+    fn handle_cast(&mut self, pid: Pid, ctx: &mut ServiceContext<'_>) -> TypedAction<Self> {
+        let dropped = ctx.monitor(&pid).expect("monitor");
+        ctx.demonitor(&dropped).expect("demonitor");
+        self.watched = Some(ctx.monitor(&pid).expect("monitor again"));
+        TypedAction::Continue
+    }
+
+    fn handle_info(
+        &mut self,
+        (_down, reference, _process, pid, reason): (Atom, Ref, Atom, Pid, Atom),
+        _ctx: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
+        let kept = self.watched.as_ref().map(|m| m.reference().clone());
+        assert_eq!(kept, Some(reference.clone()), "only the kept monitor fires");
+        let _ = self.downs.send((reference, pid, reason));
+        TypedAction::Continue
+    }
+}
+
+/// `demonitor` of a monitor on a stale pid, in the callback that made it, drops
+/// the `noproc` `DOWN` still in flight; a monitor kept still gets it.
+#[test]
+fn demonitor_cancels_the_in_flight_down_of_an_earlier_incarnation() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let live = idle(node);
+    let live_pid = live.pid();
+    let stale = Pid::new(
+        live_pid.node().clone(),
+        live_pid.id(),
+        live_pid.serial(),
+        live_pid.creation().wrapping_add(1),
+    );
+
+    let (downs, rx) = mpsc::channel();
+    node.spawn_service_blocking(
+        ServiceSpec::typed(move || StaleWatcher {
+            downs: downs.clone(),
+            watched: None,
+        })
+        .named("stale_watcher"),
+    )
+    .expect("service starts");
+    node.cast_blocking(atom("stale_watcher"), stale.clone())
+        .expect("cast");
+
+    let (_, object, reason) = rx.recv_timeout(TIMEOUT).expect("the kept monitor fires");
+    assert_eq!((&object, reason), (&stale, atom("noproc")));
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the demonitored monitor's DOWN must not arrive"
+    );
+    drop(live);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 

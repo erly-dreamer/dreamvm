@@ -3692,6 +3692,19 @@ fn etf_to_detached_with_resources(
     DetachedTerm::from_owner(&mut owner, w)
 }
 
+/// A port's byte count, which OTP keeps in 64 bits: an integer, or a bignum
+/// past the 32-bit range.
+#[cfg(feature = "ports")]
+fn port_counter_etf(count: u64) -> EtfTerm {
+    match i32::try_from(count) {
+        Ok(small) => EtfTerm::Integer(small),
+        Err(_) => EtfTerm::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: count.to_le_bytes().to_vec(),
+        }),
+    }
+}
+
 /// Materializes `term` onto `owner` without running `collect_minor` on `owner`
 /// (preserving all unpassed live roots in `owner` such as `regs`, `saved_words`, and `mailbox`).
 fn etf_to_raw_word_on_owner(owner: &mut RegionOwner, atoms: &AtomTable, term: &EtfTerm) -> RawWord {
@@ -5318,11 +5331,11 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
                     Some(na) => tup2("registered_name", na),
                     None => EtfTerm::Nil,
                 },
-                "input" => tup2("input", EtfTerm::Integer(info.input_bytes as i32)),
-                "output" => tup2("output", EtfTerm::Integer(info.output_bytes as i32)),
+                "input" => tup2("input", port_counter_etf(info.input_bytes)),
+                "output" => tup2("output", port_counter_etf(info.output_bytes)),
                 "queue_size" => tup2(
                     "queue_size",
-                    EtfTerm::Integer(info.pending_output_bytes as i32),
+                    port_counter_etf(info.pending_output_bytes as u64),
                 ),
                 "os_pid" => tup2(
                     "os_pid",
@@ -5379,8 +5392,8 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             ),
             tup2("id", EtfTerm::Integer(info.local_id as i32)),
             tup2("connected", owner_etf()),
-            tup2("input", EtfTerm::Integer(info.input_bytes as i32)),
-            tup2("output", EtfTerm::Integer(info.output_bytes as i32)),
+            tup2("input", port_counter_etf(info.input_bytes)),
+            tup2("output", port_counter_etf(info.output_bytes)),
             tup2(
                 "os_pid",
                 match os_pid {
@@ -6456,6 +6469,36 @@ mod tests {
 
     use super::*;
     use erly_symbols::Ref as EtfRef;
+
+    /// `port_info` counters keep their 64 bits: a count past the 32-bit range
+    /// is a bignum, and one that fits a small integer is small.
+    #[cfg(feature = "ports")]
+    #[test]
+    fn port_counters_keep_their_64_bits() {
+        let cs = CodeServer::new();
+        let atoms = AtomTable::with_bootstrap();
+        let lits = cs.global_literals();
+        let word = |count: u64| {
+            let mut owner = RegionOwner::with_literals(64, 8, lits.clone());
+            let det = etf_to_detached(&atoms, &lits, &port_counter_etf(count));
+            let word = det.materialize_into(&mut owner);
+            let small = word.as_small();
+            let back = detached_to_etf_with_code(
+                &DetachedTerm::from_owner(&mut owner, word),
+                &atoms,
+                &lits,
+                None,
+            );
+            (small, back)
+        };
+        assert_eq!(word(7), (Some(7), EtfTerm::SmallInteger(7)));
+        assert_eq!(word(1 << 40).0, Some(1 << 40));
+        assert_eq!(word(1 << 60).0, None, "2^60 is past the 61-bit small range");
+        let (_, wide) = word(1 << 60);
+        assert_eq!(wide, port_counter_etf(1 << 60));
+        let (_, widest) = word(u64::MAX);
+        assert_eq!(widest, port_counter_etf(u64::MAX));
+    }
 
     /// Host references cross into VM terms and back unchanged, so no two
     /// distinct references can become the same VM reference: the third number's

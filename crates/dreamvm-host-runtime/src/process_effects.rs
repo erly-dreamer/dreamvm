@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use dreamvm_core_actor::{
-    CoreSubsystemHooks, DetachedTerm, ProcessEffect, RemoteLink, SignalEnvelope,
+    CoreSubsystemHooks, DetachedTerm, PidSlotDirectory, ProcessEffect, RemoteLink, SignalEnvelope,
 };
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::RawWord;
@@ -51,17 +51,51 @@ fn local_raw(inner: &CoreNodeInner, pid: &Pid) -> Result<RawWord, ProcessEffectE
 pub(crate) enum EffectTarget {
     /// A process of this VM.
     Local(RawWord),
-    /// A process on another node, reached through distribution.
+    /// A process on another node, reached through distribution, or one of this
+    /// node's earlier incarnation, which no process answers to: the `*_remote`
+    /// helpers here give that pid the answer OTP gives a dead process.
     Remote(Arc<dyn CoreSubsystemHooks>),
 }
 
-/// Resolves `pid`: a pid on another node needs this VM to run distribution.
+/// Whether `pid` names this node under an earlier creation. OTP answers such a
+/// pid as a dead process, whether or not distribution runs, so it never reaches
+/// the remote path.
+fn is_stale_local(inner: &CoreNodeInner, pid: &Pid) -> bool {
+    pid.node().as_str() == inner.node_atom.as_str() && pid.creation() != inner.creation()
+}
+
+/// Stands in for distribution toward a pid of this node's earlier incarnation:
+/// a link to it fails as `noproc`, and nothing else is sent anywhere.
+struct EarlierIncarnation {
+    noproc: u32,
+}
+
+impl CoreSubsystemHooks for EarlierIncarnation {
+    fn dist_link_remote(
+        &self,
+        _caller_pid: RawWord,
+        _remote_pid_word: RawWord,
+        _trap_exit: bool,
+        _heap: &mut RegionOwner,
+        _atoms: &dreamvm_core_word::AtomTable,
+    ) -> Result<(), u32> {
+        Err(self.noproc)
+    }
+}
+
+/// Resolves `pid`: a pid on another node needs this VM to run distribution; a
+/// pid of this node's earlier incarnation needs none.
 pub(crate) fn effect_target(
     inner: &CoreNodeInner,
     pid: &Pid,
 ) -> Result<EffectTarget, ProcessEffectError> {
     if let Some(raw) = erly_pid_to_local_raw_word(pid, inner.node_atom.as_str(), inner.creation()) {
         return Ok(EffectTarget::Local(raw));
+    }
+    if is_stale_local(inner, pid) {
+        return Ok(EffectTarget::Remote(Arc::new(EarlierIncarnation {
+            noproc: inner.dir.atom_noproc,
+        })));
     }
     match inner.dir.subsystems() {
         Some(hooks) if hooks.dist_is_alive() => Ok(EffectTarget::Remote(hooks)),
@@ -102,7 +136,10 @@ pub(crate) fn link<H: EffectHost>(host: &H, pid: &Pid) -> Result<(), ProcessEffe
 /// the exit distribution may answer it with acts through it. A link that cannot
 /// be set up exits `me` with `noconnection` through that link, as OTP's
 /// `erts_proc_sig_send_link_exit_noconnection` does; OTP's `link/1` never raises
-/// for a remote pid.
+/// for a remote pid. A pid of an earlier incarnation of this node is a dead
+/// local process instead: a caller that does not trap exits gets `noproc`, and a
+/// trapping one is linked and told at once, like a link to a process that just
+/// exited.
 pub(crate) fn link_remote(
     inner: &CoreNodeInner,
     hooks: &dyn CoreSubsystemHooks,
@@ -110,6 +147,9 @@ pub(crate) fn link_remote(
     trap_exit: bool,
     pid: &Pid,
 ) -> Result<(), ProcessEffectError> {
+    if !trap_exit && is_stale_local(inner, pid) {
+        return Err(ProcessEffectError::NoProcess { pid: pid.clone() });
+    }
     let mut heap = RegionOwner::with_capacity(16, 8);
     let pid_w = inner
         .encode_on(pid, &mut heap)
@@ -179,6 +219,23 @@ pub(crate) fn monitor_remote(
     pid: &Pid,
     monitor_ref: u64,
 ) -> Result<(), ProcessEffectError> {
+    if is_stale_local(inner, pid) {
+        // Nothing of the earlier incarnation is left to watch: `noproc` at once,
+        // through the monitor record the caller keeps, so `demonitor` cancels it.
+        let object = inner
+            .encode_detached(pid)
+            .map_err(ProcessEffectError::Encode)?;
+        let _ = inner.dir.send_signal(
+            me,
+            SignalEnvelope::RemoteDown {
+                monitor_ref,
+                object,
+                reason: DetachedTerm::immediate(RawWord::atom(inner.dir.atom_noproc)),
+                tag: None,
+            },
+        );
+        return Ok(());
+    }
     let mut heap = RegionOwner::with_capacity(16, 8);
     let pid_w = inner
         .encode_on(pid, &mut heap)
@@ -188,14 +245,25 @@ pub(crate) fn monitor_remote(
         .map_err(|_| ProcessEffectError::RemoteUnsupported { pid: pid.clone() })
 }
 
-/// Whether the process at `raw` has `trap_exit` set.
+/// Whether the live process `raw` has `trap_exit` set. A pid whose slot now
+/// holds a later process, or none, does not trap.
 fn traps_exits(inner: &CoreNodeInner, raw: RawWord) -> bool {
-    raw.as_pid()
-        .and_then(|(shard, _, slot)| inner.dir.shards.get(shard as usize)?.slot_arc(slot))
-        .is_some_and(|slot| {
-            slot.proc_flags_bits.load(Ordering::Acquire) & dreamvm_core_actor::PROC_FLAG_TRAP_EXIT
-                != 0
-        })
+    pid_traps_exits(&inner.dir, raw)
+}
+
+fn pid_traps_exits(dir: &PidSlotDirectory, raw: RawWord) -> bool {
+    let Some(slot) = raw.as_pid().and_then(|(shard, generation, slot)| {
+        let slot = dir.shards.get(shard as usize)?.slot_arc(slot)?;
+        Some((slot, generation))
+    }) else {
+        return false;
+    };
+    let (slot, generation) = slot;
+    // The flags are read first and the generation confirmed after: recycling a
+    // slot ends its liveness before the next process publishes any flags, so a
+    // pid still live afterwards read the flags of its own process.
+    let flags = slot.proc_flags_bits.load(Ordering::Acquire);
+    slot.matches_live(generation) && flags & dreamvm_core_actor::PROC_FLAG_TRAP_EXIT != 0
 }
 
 pub(crate) fn unlink<H: EffectHost>(host: &H, pid: &Pid) -> Result<(), ProcessEffectError> {
@@ -213,6 +281,9 @@ pub(crate) fn exit<H: EffectHost>(
     reason: impl IntoStopReason,
 ) -> Result<(), ProcessEffectError> {
     let inner = live_node(host)?;
+    if is_stale_local(inner, pid) {
+        return Ok(());
+    }
     let target = effect_target(inner, pid)?;
     let reason = inner
         .encode_detached(&reason.into_stop_reason())
@@ -231,23 +302,51 @@ pub(crate) fn monitor<H: EffectHost>(
     pid: &Pid,
 ) -> Result<ProcessMonitor, ProcessEffectError> {
     let inner = live_node(host)?;
-    let target = effect_target(inner, pid)?;
     let id = dreamvm_core_actor::alloc_kernel_ref_id();
     let reference = crate::core_host::homes::local_erl_ref(&inner.node_atom, inner.creation(), id);
-    // A remote monitor is recorded under `nil`, as a BEAM process records one,
-    // so `demonitor` finds it; distribution sends the monitor itself.
+    let target = effect_target(inner, pid)?;
+    // A remote monitor, and one of an earlier incarnation, is recorded under
+    // `nil`, as a BEAM process records one, so `demonitor` finds it; the
+    // `*_remote` helper sends the monitor itself.
     let target_raw = match target {
-        EffectTarget::Local(raw) => raw,
+        EffectTarget::Local(raw) => {
+            // A missing local target gets an immediate `noproc` DOWN, as in OTP.
+            host.push_effect(ProcessEffect::Monitor {
+                target: raw,
+                monitor_ref: id,
+            });
+            raw
+        }
         EffectTarget::Remote(hooks) => {
-            monitor_remote(inner, &*hooks, host.effect_self(), pid, id)?;
+            if is_stale_local(inner, pid) {
+                let object = inner
+                    .encode_detached(pid)
+                    .map_err(ProcessEffectError::Encode)?;
+                // Record the monitor before queuing `RemoteDown` so the
+                // notification cannot fold ahead of monitor registration.
+                host.push_effect(ProcessEffect::Monitor {
+                    target: RawWord::NIL,
+                    monitor_ref: id,
+                });
+                let _ = inner.dir.send_signal(
+                    host.effect_self(),
+                    SignalEnvelope::RemoteDown {
+                        monitor_ref: id,
+                        object,
+                        reason: DetachedTerm::immediate(RawWord::atom(inner.dir.atom_noproc)),
+                        tag: None,
+                    },
+                );
+            } else {
+                monitor_remote(inner, &*hooks, host.effect_self(), pid, id)?;
+                host.push_effect(ProcessEffect::Monitor {
+                    target: RawWord::NIL,
+                    monitor_ref: id,
+                });
+            }
             RawWord::NIL
         }
     };
-    // A missing local target gets an immediate `noproc` DOWN, as in OTP.
-    host.push_effect(ProcessEffect::Monitor {
-        target: target_raw,
-        monitor_ref: id,
-    });
     Ok(ProcessMonitor::new(reference, pid.clone(), id, target_raw))
 }
 
@@ -442,35 +541,213 @@ impl ServiceMonitors {
         core::mem::take(&mut *self.flushed.borrow_mut())
     }
 
-    /// Forgets the monitor whose `{'DOWN', Ref, process, _, _}` is `msg`.
+    /// Forgets the monitor whose complete `{'DOWN', Ref, process, Object, Reason}`
+    /// notification is `msg`: `Ref` is a monitor held here and `Object` is the
+    /// process it watches. A tuple that only starts like one, or names another
+    /// object, is a message.
     pub(crate) fn forget_down(&self, heap: &dreamvm_core_heap::RegionOwner, msg: RawWord) {
         if self.active.borrow().is_empty() || msg.tag() != dreamvm_core_word::TAG_TUPLE {
             return;
         }
-        let reference = heap
+        let parts = heap
             .with_turn_read(msg, |read, word| {
-                let tag = read.tuple_element_1based(word, 1)?;
-                if tag.raw() != RawWord::atom(dreamvm_core_word::ATOM_DOWN) {
+                if read.tuple_arity(word)? != 5 {
                     return None;
                 }
-                Some(read.tuple_element_1based(word, 2)?.raw())
+                let atom_at = |index| read.tuple_element_1based(word, index)?.raw().as_atom();
+                if atom_at(1)? != dreamvm_core_word::ATOM_DOWN
+                    || atom_at(3)? != dreamvm_core_word::ATOM_PROCESS
+                {
+                    return None;
+                }
+                Some((
+                    read.tuple_element_1based(word, 2)?.raw(),
+                    read.tuple_element_1based(word, 4)?.raw(),
+                ))
             })
             .flatten();
-        if let Some(id) = reference.and_then(|r| dreamvm_core_actor::read_local_ref_id(heap, r)) {
-            self.active.borrow_mut().remove(&id);
+        let Some((reference, object)) = parts else {
+            return;
+        };
+        let Some(id) = dreamvm_core_actor::read_local_ref_id(heap, reference) else {
+            return;
+        };
+        let mut active = self.active.borrow_mut();
+        let Some(&target) = active.get(&id) else {
+            return;
+        };
+        // A local monitor names its target's pid. A remote one, or one of an
+        // earlier incarnation, is recorded under `nil` and names an external
+        // pid or a `{Name, Node}`, never an immediate.
+        let names_target = if target == RawWord::NIL {
+            matches!(
+                object.tag(),
+                dreamvm_core_word::TAG_BOXED | dreamvm_core_word::TAG_TUPLE
+            )
+        } else {
+            object == target
+        };
+        if names_target {
+            active.remove(&id);
         }
     }
 
-    /// Demonitors everything still held by exiting service `observer`.
+    /// Demonitors everything still held by exiting service `observer`: a local
+    /// monitor at its target, a distributed one at distribution, which holds it.
     pub(crate) fn release(&self, inner: &CoreNodeInner, observer: RawWord) {
         for (monitor_ref, target) in self.active.borrow_mut().drain() {
-            let _ = inner.dir.send_signal(
-                target,
-                dreamvm_core_actor::SignalEnvelope::Demonitor {
-                    observer,
-                    monitor_ref,
-                },
-            );
+            if target == RawWord::NIL {
+                if let Some(hooks) = inner.dir.subsystems() {
+                    hooks.dist_demonitor_remote(observer, monitor_ref);
+                }
+            } else {
+                let _ = inner.dir.send_signal(
+                    target,
+                    SignalEnvelope::Demonitor {
+                        observer,
+                        monitor_ref,
+                    },
+                );
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, TAG_TUPLE};
+    use erly_symbols::Atom;
+
+    fn tuple(heap: &mut RegionOwner, elems: &[RawWord]) -> RawWord {
+        heap.reserve_young(elems.len() + 1);
+        let idx = heap.young_top;
+        heap.young[idx] = RawWord::tuple_header(elems.len());
+        heap.young[idx + 1..idx + 1 + elems.len()].copy_from_slice(elems);
+        heap.young_top = idx + 1 + elems.len();
+        RawWord::direct(TAG_TUPLE, dreamvm_core_word::SPACE_YOUNG, idx)
+    }
+
+    fn held(monitor_ref: u64, target: RawWord) -> ServiceMonitors {
+        let monitors = ServiceMonitors::default();
+        monitors.active.borrow_mut().insert(monitor_ref, target);
+        monitors
+    }
+
+    /// Only a complete `{'DOWN', Ref, process, Object, Reason}` of the process a
+    /// monitor watches retires it; an ordinary message that starts like one, or
+    /// names another object, leaves it held.
+    #[test]
+    fn forget_down_needs_the_complete_notification_of_the_watched_process() {
+        let mut heap = RegionOwner::with_capacity(64, 8);
+        let reference = dreamvm_core_actor::alloc_local_ref_on_owner(&mut heap, 7);
+        let down = RawWord::atom(ATOM_DOWN);
+        let process = RawWord::atom(ATOM_PROCESS);
+        let error = RawWord::atom(dreamvm_core_word::ATOM_ERROR);
+        let watched = RawWord::local_pid(0, 1, 5);
+        let other = RawWord::local_pid(0, 1, 6);
+
+        let monitors = held(7, watched);
+        for forged in [
+            tuple(&mut heap, &[down, reference]),
+            tuple(&mut heap, &[down, reference, process, watched]),
+            tuple(&mut heap, &[down, reference, error, watched, error]),
+            tuple(&mut heap, &[error, reference, process, watched, error]),
+            tuple(&mut heap, &[down, reference, process, error, error]),
+            tuple(&mut heap, &[down, reference, process, other, error]),
+        ] {
+            monitors.forget_down(&heap, forged);
+            assert!(monitors.active.borrow().contains_key(&7));
+        }
+
+        let complete = tuple(&mut heap, &[down, reference, process, watched, error]);
+        monitors.forget_down(&heap, complete);
+        assert!(monitors.active.borrow().is_empty());
+    }
+
+    /// A monitor recorded under `nil` (remote, or an earlier incarnation) names
+    /// an external pid or `{Name, Node}`, so an atom or a local pid does not
+    /// retire it.
+    #[test]
+    fn forget_down_of_a_remote_monitor_needs_a_remote_object() {
+        let mut heap = RegionOwner::with_capacity(64, 8);
+        let reference = dreamvm_core_actor::alloc_local_ref_on_owner(&mut heap, 7);
+        let down = RawWord::atom(ATOM_DOWN);
+        let process = RawWord::atom(ATOM_PROCESS);
+        let error = RawWord::atom(dreamvm_core_word::ATOM_ERROR);
+
+        let monitors = held(7, RawWord::NIL);
+        for forged in [error, RawWord::local_pid(0, 1, 5), RawWord::small(1)] {
+            let msg = tuple(&mut heap, &[down, reference, process, forged, error]);
+            monitors.forget_down(&heap, msg);
+            assert!(monitors.active.borrow().contains_key(&7));
+        }
+
+        let named = tuple(&mut heap, &[error, error]);
+        let msg = tuple(&mut heap, &[down, reference, process, named, error]);
+        monitors.forget_down(&heap, msg);
+        assert!(monitors.active.borrow().is_empty());
+    }
+
+    /// The selector every context shares answers a pid of this node's earlier
+    /// incarnation as a dead process, without distribution; a pid of another
+    /// node still needs distribution.
+    #[test]
+    fn effect_target_classifies_an_earlier_incarnation_without_distribution() {
+        let vm = crate::Vm::start_blocking(crate::VmConfig::new()).expect("VM boots");
+        let inner = &vm.node().core.inner;
+        let here = inner.node_atom.clone();
+        let stale = Pid::new(here.clone(), 7, 0, inner.creation().wrapping_add(1));
+        let live = Pid::new(here, 7, 0, inner.creation());
+        let elsewhere = Pid::new(Atom::known("other@nowhere"), 7, 0, inner.creation());
+
+        assert!(matches!(
+            effect_target(inner, &live),
+            Ok(EffectTarget::Local(_))
+        ));
+        let Ok(EffectTarget::Remote(hooks)) = effect_target(inner, &stale) else {
+            panic!("a stale pid is answered without distribution");
+        };
+        assert!(!hooks.dist_is_alive());
+        assert!(matches!(
+            effect_target(inner, &elsewhere),
+            Err(ProcessEffectError::RemoteUnsupported { .. })
+        ));
+        assert_eq!(vm.stop_blocking(), crate::ShutdownOutcome::Drained);
+    }
+
+    /// A pid reads the flags of its own process only: a recycled slot, a pid of
+    /// an older generation, and a pid naming no slot do not trap.
+    #[test]
+    fn pid_traps_exits_reads_only_the_live_generation() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        assert!(!pid_traps_exits(&dir, pid));
+
+        let (shard, generation, slot_idx) = pid.as_pid().expect("a pid");
+        let slot = dir.shards[shard as usize]
+            .slot_arc(slot_idx)
+            .expect("slot exists");
+        slot.proc_flags_bits
+            .store(dreamvm_core_actor::PROC_FLAG_TRAP_EXIT, Ordering::Release);
+        assert!(pid_traps_exits(&dir, pid));
+        let older = RawWord::local_pid(shard, generation.wrapping_sub(1) & 0x3FFF, slot_idx);
+        assert!(!pid_traps_exits(&dir, older));
+        assert!(!pid_traps_exits(
+            &dir,
+            RawWord::local_pid(shard, generation, slot_idx + 100)
+        ));
+
+        // The slot is recycled: its flags now belong to the next process.
+        dir.release_pid(pid);
+        let (_, next, _) = dir.reserve_pid_on(0);
+        let (_, next_gen, next_idx) = next.as_pid().expect("a pid");
+        assert!(next_idx != slot_idx || next_gen != generation);
+        slot.proc_flags_bits
+            .store(dreamvm_core_actor::PROC_FLAG_TRAP_EXIT, Ordering::Release);
+        assert!(
+            !pid_traps_exits(&dir, pid),
+            "the released pid must not read its slot's later flags"
+        );
     }
 }
