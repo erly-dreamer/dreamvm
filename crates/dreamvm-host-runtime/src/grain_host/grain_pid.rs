@@ -7,11 +7,12 @@ use dreamvm_core_actor::{
     AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm, PendingSpawn, PidSlotDirectory,
     SignalEnvelope, SpawnMemOpts, SpawnTarget,
 };
+use dreamvm_core_word::RawWord;
 use dreamvm_core_word::erly_bridge::intern_atom_checked;
-use dreamvm_core_word::{AtomTable, RawWord};
 use erly_symbols::Atom;
 
 use super::lock;
+use crate::core_host::homes::CoreNodeInner;
 
 /// Who a grain's process tells that it exited.
 #[derive(Default)]
@@ -68,17 +69,18 @@ impl OwnedGrainPid {
     ///
     /// Returns [`GrainError::HandoffFailed`] when the atom table is full.
     pub(crate) fn reserve(
-        dir: &Arc<PidSlotDirectory>,
-        atoms: &AtomTable,
+        core: &CoreNodeInner,
         grain_type: &Atom,
     ) -> Result<Option<Self>, GrainError> {
+        let dir = &core.dir;
         let atom = |name| {
-            intern_atom_checked(atoms, name).map_err(|e| GrainError::HandoffFailed(e.to_string()))
+            intern_atom_checked(&core.atoms, name)
+                .map_err(|e| GrainError::HandoffFailed(e.to_string()))
         };
         let module = atom("dreamvm_grain")?;
         let function = atom(grain_type.as_str())?;
         let shutdown = atom("shutdown")?;
-        let Some((sched_id, pid, slot_idx)) = dir.try_reserve_pid_round_robin() else {
+        let Some((sched_id, pid, slot_idx)) = core.reserve_pid() else {
             return Ok(None);
         };
         if let Some(slot) = dir.slot_for_pid(pid)

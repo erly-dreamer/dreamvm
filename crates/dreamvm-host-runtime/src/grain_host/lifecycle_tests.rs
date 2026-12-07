@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
@@ -201,6 +201,323 @@ async fn a_closed_worker_hands_its_waiting_calls_on() {
     RELEASED[5].add_permits(2);
     assert_eq!(first_answer.await.expect("answer"), value(1));
     assert_eq!(second_answer.await.expect("answer"), value(2));
+}
+
+/// Blocks the thread its turn runs on until the test lets go of it.
+struct Stuck;
+
+static STUCK: Semaphore = Semaphore::const_new(0);
+static LET_GO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl GrainSpec for Stuck {
+    const GRAIN_TYPE: &'static str = "stuck";
+    const OPTIONS: GrainOptions = GrainOptions::single().idle_timeout(None);
+
+    type Key = String;
+    type State = ();
+    type Call = bool;
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    async fn handle_call(stick: bool, _ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+        if stick {
+            STUCK.add_permits(1);
+            drop(LET_GO.lock());
+        }
+        Ok(())
+    }
+}
+
+/// A host shutdown waits for a grain that cannot stop only until the caller's deadline, and
+/// the longest timeout there is sets no deadline instead of overflowing.
+#[test]
+fn shutdown_keeps_to_its_callers_deadline() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    for (timeout, sticks) in [
+        (Duration::ZERO, true),
+        (Duration::from_millis(50), true),
+        (Duration::MAX, false),
+    ] {
+        let held = sticks.then(|| LET_GO.lock().expect("unpoisoned"));
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let (host, answer) = runtime.block_on(async {
+            let host = GrainHost::get_or_init_for_atoms(&atoms);
+            host.register_grain::<Stuck>(Arc::new(InMemoryGrainStore::new()))
+                .expect("register");
+            let key = host.grain::<Stuck>("k").expect("ref").key().clone();
+            let grain = host.resolve_or_activate_async(&key).await.expect("start");
+            let (reply, answer) = ReplyResponder::new_async();
+            let call = GrainEnvelope::Call {
+                chain_id: ChainId(1),
+                request_id: None,
+                payload: encode_grain_bytes(&sticks).expect("encode"),
+                reply,
+            };
+            grain.mail.deliver(call).expect("running");
+            if sticks {
+                STUCK.acquire().await.expect("open").forget();
+            }
+            (host, answer)
+        });
+        let started = std::time::Instant::now();
+        host.shutdown_and_release(None, true, timeout);
+        let took = started.elapsed();
+        let allowed = timeout.saturating_add(Duration::from_millis(150));
+        assert!(
+            took < allowed.min(Duration::from_secs(2)),
+            "{timeout:?} took {took:?}"
+        );
+        drop(held);
+        drop(answer);
+    }
+}
+
+/// Blocks in its turn or its passivation hook, by its key, until the test lets go of it.
+struct StuckSync;
+
+static SYNC_STUCK: Semaphore = Semaphore::const_new(0);
+static SYNC_LET_GO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SYNC_PASSIVATED: Semaphore = Semaphore::const_new(0);
+
+impl SyncGrainSpec for StuckSync {
+    const GRAIN_TYPE: &'static str = "stuck_sync";
+    const OPTIONS: GrainOptions = GrainOptions::single().idle_timeout(None);
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    fn handle_call((): (), ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        if ctx.id().ends_with("turn") {
+            SYNC_STUCK.add_permits(1);
+            drop(SYNC_LET_GO.lock());
+        }
+        Ok(())
+    }
+
+    fn on_passivate(ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        if ctx.id() == "hook" {
+            drop(SYNC_LET_GO.lock());
+        }
+        SYNC_PASSIVATED.add_permits(1);
+        Ok(())
+    }
+}
+
+fn stuck_sync_host() -> Arc<GrainHost> {
+    let host = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
+    host.register_sync_grain::<StuckSync>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    host
+}
+
+/// Asserts that `stop` returns within `timeout`, give or take scheduling.
+fn keeps_to<T>(timeout: Duration, stop: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let stopped = stop();
+    let took = started.elapsed();
+    let allowed = timeout + Duration::from_millis(150);
+    assert!(took < allowed, "{timeout:?} took {took:?}");
+    stopped
+}
+
+/// A synchronous grain whose callback does not return holds up neither a passivation, an
+/// eviction nor a host shutdown past its deadline, and a shutdown still passivates the others.
+#[test]
+fn a_stuck_synchronous_grain_is_left_at_the_deadline() {
+    let mut held = SYNC_LET_GO.lock().expect("unpoisoned");
+    for timeout in [Duration::ZERO, Duration::from_millis(50)] {
+        let host = stuck_sync_host();
+        let call = |id: &str| {
+            let grain = host.sync_grain::<StuckSync>(id).expect("ref");
+            let key = grain.key().clone();
+            (
+                key,
+                std::thread::spawn(move || grain.call_blocking((), HANG)),
+            )
+        };
+        let (stuck, stuck_turn) = call("turn");
+        let (evicted, evicted_turn) = call("evicted turn");
+        let began = std::time::Instant::now();
+        while SYNC_STUCK.available_permits() < 2 {
+            assert!(began.elapsed() < HANG, "both turns began");
+            std::thread::yield_now();
+        }
+        SYNC_STUCK.try_acquire_many(2).expect("two").forget();
+        call("idle").1.join().expect("join").expect("idle grain");
+
+        let passivated = keeps_to(timeout, || host.passivate_grain_blocking(&stuck, timeout));
+        assert!(matches!(passivated, Err(GrainError::HandoffFailed(_))));
+        let stopped = keeps_to(timeout, || {
+            host.evict_without_passivate_blocking(&evicted, timeout)
+        });
+        assert!(matches!(stopped, Err(GrainError::HandoffFailed(_))));
+        keeps_to(timeout, || {
+            host.shutdown_and_release(None, true, timeout);
+        });
+        let passivated = SYNC_PASSIVATED.try_acquire().map(|p| p.forget());
+        assert_eq!(passivated.is_ok(), !timeout.is_zero(), "the idle grain");
+
+        drop(held);
+        for turn in [stuck_turn, evicted_turn] {
+            turn.join().expect("join").expect("the turn goes on");
+        }
+        held = SYNC_LET_GO.lock().expect("unpoisoned");
+    }
+
+    // A passivation hook that does not return is left too.
+    let host = stuck_sync_host();
+    let grain = host.sync_grain::<StuckSync>("hook").expect("ref");
+    grain.call_blocking((), HANG).expect("call");
+    let timeout = Duration::from_millis(50);
+    keeps_to(timeout, || {
+        host.shutdown_and_release(None, true, timeout);
+    });
+    drop(held);
+}
+
+/// Waits for the test in a `true` call, and in its activation if its key is `starting`.
+struct Lone;
+
+static LONE_WAITS: Semaphore = Semaphore::const_new(0);
+static LONE_LET_GO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LONE_RUNS: AtomicBool = AtomicBool::new(false);
+static LONE_OVERLAPPED: AtomicBool = AtomicBool::new(false);
+
+impl Lone {
+    fn run(waits: bool) {
+        if LONE_RUNS.swap(true, Ordering::AcqRel) {
+            LONE_OVERLAPPED.store(true, Ordering::Release);
+        }
+        if waits {
+            LONE_WAITS.add_permits(1);
+            drop(LONE_LET_GO.lock());
+        }
+        LONE_RUNS.store(false, Ordering::Release);
+    }
+}
+
+impl SyncGrainSpec for Lone {
+    const GRAIN_TYPE: &'static str = "lone_sync";
+    const OPTIONS: GrainOptions = GrainOptions::single().idle_timeout(None);
+
+    type Key = String;
+    type State = ();
+    type Call = bool;
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    fn on_activate(ctx: &SyncGrainCtx<Self>, _restored: bool) -> Result<(), GrainError> {
+        Self::run(ctx.id() == "starting");
+        Ok(())
+    }
+
+    fn handle_call(waits: bool, _ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        Self::run(waits);
+        Ok(())
+    }
+}
+
+/// An eviction or purge that gives up on a synchronous grain leaves its key closed until the
+/// callback still running returns, so no second activation ever runs beside it. It waits no
+/// longer for an activation that is starting.
+#[test]
+fn a_timed_out_eviction_admits_no_second_synchronous_activation() {
+    type Evict = fn(&tokio::runtime::Runtime, &Arc<GrainHost>, &GrainKey, Duration) -> Evicted;
+    type Evicted = Result<(), GrainError>;
+    let evictions: [Evict; 3] = [
+        |_, host, key, timeout| host.evict_without_passivate_blocking(key, timeout),
+        |_, host, key, timeout| {
+            host.evict_and_purge_grain_blocking(key, timeout)
+                .map(|_| ())
+        },
+        |runtime, host, key, timeout| {
+            runtime
+                .block_on(host.evict_and_purge_grain(key, timeout))
+                .map(|_| ())
+        },
+    ];
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let timeout = Duration::from_millis(50);
+    for evict in evictions {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = {
+            let _runtime = runtime.enter();
+            GrainHost::get_or_init_for_atoms(&atoms)
+        };
+        host.register_sync_grain::<Lone>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let call = |id: &str, waits| {
+            let grain = host.sync_grain::<Lone>(id).expect("ref");
+            std::thread::spawn(move || grain.call_blocking(waits, HANG))
+        };
+        let waiting = || {
+            let began = std::time::Instant::now();
+            while LONE_WAITS.try_acquire().map(|p| p.forget()).is_err() {
+                assert!(began.elapsed() < HANG, "the callback began");
+                std::thread::yield_now();
+            }
+        };
+        let gives_up = |key: &GrainKey| {
+            let evicted = keeps_to(timeout, || evict(&runtime, &host, key, timeout));
+            assert!(matches!(evicted, Err(GrainError::HandoffFailed(_))));
+        };
+        let key = host.sync_grain::<Lone>("k").expect("ref").key().clone();
+
+        let held = LONE_LET_GO.lock().expect("unpoisoned");
+        let first = call("k", true);
+        waiting();
+        gives_up(&key);
+        // A second eviction has nothing to stop, and does not open the key either.
+        host.evict_without_passivate_blocking(&key, timeout)
+            .expect("no activation");
+        let second = call("k", false);
+        // A second activation would start at once.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!second.is_finished(), "the key is closed");
+        assert!(!LONE_OVERLAPPED.load(Ordering::Acquire));
+        drop(held);
+        for turn in [first, second] {
+            turn.join().expect("join").expect("call");
+        }
+        assert!(!LONE_OVERLAPPED.load(Ordering::Acquire));
+
+        // The longest timeout there is waits for the callback.
+        let held = LONE_LET_GO.lock().expect("unpoisoned");
+        let busy = call("k", true);
+        waiting();
+        std::thread::scope(|scope| {
+            let evicting = scope.spawn(|| evict(&runtime, &host, &key, Duration::MAX));
+            std::thread::sleep(timeout);
+            assert!(!evicting.is_finished(), "the callback still runs");
+            drop(held);
+            evicting.join().expect("join").expect("evicted");
+        });
+        busy.join().expect("join").expect("call");
+
+        let held = LONE_LET_GO.lock().expect("unpoisoned");
+        let starting = call("starting", false);
+        waiting();
+        gives_up(host.sync_grain::<Lone>("starting").expect("ref").key());
+        drop(held);
+        starting.join().expect("join").expect("call");
+    }
 }
 
 /// A stateless synchronous grain.

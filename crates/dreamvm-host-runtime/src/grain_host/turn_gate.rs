@@ -1,9 +1,12 @@
 //! Turn admission of a synchronous grain activation, whose turns run on their callers'
 //! threads: one at a time, a bounded number of callers waiting, and control first.
 
+use std::any::Any;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::grain::GrainError;
+use dreamvm_core_actor::instant_after;
 
 #[derive(Default)]
 struct GateState {
@@ -11,6 +14,9 @@ struct GateState {
     /// Callers of requests that wait or run.
     requests: usize,
     controls_waiting: usize,
+    /// Reservations installed while a turn is running; released atomically
+    /// when that turn ends so no turn interleaving can drop one early.
+    hold_until_idle: Vec<Box<dyn Any + Send>>,
 }
 
 /// Runs one turn at a time. Passivations, evictions and merges go ahead of waiting requests
@@ -33,15 +39,19 @@ impl Drop for TurnGuard<'_> {
         let mut state = self.gate.lock();
         state.running = false;
         state.requests -= usize::from(self.is_request);
+        let released = core::mem::take(&mut state.hold_until_idle);
         let next = if state.controls_waiting > 0 {
-            &self.gate.control_ready
+            Some(&self.gate.control_ready)
         } else if state.requests > 0 {
-            &self.gate.request_ready
+            Some(&self.gate.request_ready)
         } else {
-            return;
+            None
         };
         drop(state);
-        next.notify_one();
+        drop(released);
+        if let Some(next) = next {
+            next.notify_one();
+        }
     }
 }
 
@@ -81,19 +91,48 @@ impl TurnGate {
 
     /// Wait for the running turn to finish, ahead of every waiting request.
     pub(crate) fn enter_control(&self) -> TurnGuard<'_> {
+        loop {
+            if let Some(turn) = self.enter_control_by(instant_after(Duration::MAX)) {
+                return turn;
+            }
+        }
+    }
+
+    /// [`Self::enter_control`], or `None` if the turn still runs at `deadline`.
+    pub(crate) fn enter_control_by(&self, deadline: Instant) -> Option<TurnGuard<'_>> {
         let mut state = self.lock();
         state.controls_waiting += 1;
         while state.running {
-            state = self
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            (state, _) = self
                 .control_ready
-                .wait(state)
+                .wait_timeout(state, left)
                 .unwrap_or_else(PoisonError::into_inner);
         }
         state.controls_waiting -= 1;
+        if state.running {
+            // Requests wait for controls too, and the running turn wakes them as it ends.
+            return None;
+        }
         state.running = true;
-        TurnGuard {
+        Some(TurnGuard {
             gate: self,
             is_request: false,
+        })
+    }
+
+    /// Keep `token` alive until the currently running turn (if any) ends.
+    /// If no turn is running, `token` is dropped immediately outside the lock.
+    pub(crate) fn hold_until_idle(&self, token: impl Any + Send + 'static) {
+        let mut state = self.lock();
+        if state.running {
+            state.hold_until_idle.push(Box::new(token));
+        } else {
+            drop(state);
+            drop(token);
         }
     }
 
@@ -113,6 +152,7 @@ impl TurnGate {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     use dreamvm_core_actor::grain::GrainError;
 
@@ -148,5 +188,57 @@ mod tests {
         });
         assert_eq!(order.into_inner().expect("order"), ["control", "request"]);
         assert_eq!(gate.requests(), 0);
+    }
+
+    /// A control gives up at its deadline, and the next request then gets its turn.
+    #[test]
+    fn a_control_waits_only_until_its_deadline() {
+        let gate = TurnGate::new(2);
+        let running = gate.enter_request().expect("first request");
+        assert!(gate.enter_control_by(Instant::now()).is_none());
+        let soon = Instant::now() + Duration::from_millis(10);
+        assert!(gate.enter_control_by(soon).is_none());
+        assert!(Instant::now() >= soon);
+        std::thread::scope(|scope| {
+            scope.spawn(|| drop(gate.enter_request().expect("second request")));
+            while gate.requests() < 2 {
+                std::thread::yield_now();
+            }
+            drop(running);
+        });
+        assert!(gate.enter_control_by(Instant::now()).is_some());
+    }
+
+    /// `hold_until_idle` drops immediately when idle, and when installed during
+    /// a running turn (including a second turn after an earlier turn released
+    /// the gate) stays alive until that active turn ends.
+    #[test]
+    fn hold_until_idle_releases_atomically_when_the_active_turn_ends() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MarkOnDrop(Arc<AtomicBool>);
+        impl Drop for MarkOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let gate = TurnGate::new(2);
+        // Idle: dropped immediately.
+        let idle_dropped = Arc::new(AtomicBool::new(false));
+        gate.hold_until_idle(MarkOnDrop(Arc::clone(&idle_dropped)));
+        assert!(idle_dropped.load(Ordering::Acquire));
+
+        // Turn A ends, Turn B enters, reservation installed during Turn B:
+        // stays alive until Turn B drops.
+        let turn_a = gate.enter_request().expect("turn A");
+        drop(turn_a);
+        let turn_b = gate.enter_request().expect("turn B");
+        let turn_b_dropped = Arc::new(AtomicBool::new(false));
+        gate.hold_until_idle(MarkOnDrop(Arc::clone(&turn_b_dropped)));
+        assert!(!turn_b_dropped.load(Ordering::Acquire));
+        drop(turn_b);
+        assert!(turn_b_dropped.load(Ordering::Acquire));
     }
 }

@@ -1084,19 +1084,17 @@ impl BeamGrainState {
         Ok(())
     }
 
-    /// Best-effort passivates each resident BEAM grain within the remaining
-    /// `timeout` (a passivation error does not stop shutdown), sends
-    /// `evict_zombie` to its actor processes, then observes them all against
-    /// one shared `50 ms` window before killing any actor still alive, so
-    /// shutdown can outlast `timeout` by up to that observation window.
+    /// Best-effort passivates each resident BEAM grain before `deadline` (a
+    /// passivation error does not stop shutdown) and sends `evict_zombie` to its
+    /// actor processes. An actor still alive after one shared `50 ms` window, or
+    /// at `deadline` if that comes first, is killed.
     pub(crate) fn shutdown_all_actors(
         &self,
         host: &Arc<GrainHost>,
         core: &crate::core_host::homes::CoreNode,
         graceful: bool,
-        timeout: Duration,
+        deadline: std::time::Instant,
     ) {
-        let deadline = instant_after(timeout);
         if graceful {
             let resident_keys: Vec<GrainKey> = host
                 .slots
@@ -1108,16 +1106,14 @@ impl BeamGrainState {
                 })
                 .collect();
             for key in resident_keys {
-                let rem = deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(Duration::from_millis(500));
-                if !rem.is_zero() {
-                    let _ = host.passivate_grain_blocking(&key, rem);
+                if std::time::Instant::now() < deadline {
+                    let attempt = deadline.min(instant_after(Duration::from_millis(500)));
+                    let _ = host.passivate_grain_by(&key, attempt);
                 }
             }
         }
         let pids = self.stop_all_actors(host);
-        let grace = std::time::Instant::now() + Duration::from_millis(50);
+        let grace = deadline.min(instant_after(Duration::from_millis(50)));
         for pid in &pids {
             while core.is_alive_raw(*pid) && std::time::Instant::now() < grace {
                 std::thread::sleep(Duration::from_micros(250));

@@ -2567,6 +2567,9 @@ type LocalTurn<T> = Result<Result<T, GrainError>, LocalPayload>;
 
 pub(crate) trait SyncInstanceDriver: Send + Sync {
     fn handle_envelope(&self, env: GrainEnvelope) -> Delivery;
+    /// [`Self::handle_envelope`] for a control envelope, or `None`, with the envelope dropped,
+    /// if the running turn has not finished at `deadline`.
+    fn handle_control_by(&self, env: GrainEnvelope, deadline: Instant) -> Option<Delivery>;
     fn handle_local_call(&self, chain_id: ChainId, payload: LocalPayload) -> LocalTurn<LocalReply>;
     fn handle_local_cast(&self, chain_id: ChainId, payload: LocalPayload) -> LocalTurn<()>;
     fn last_active_mono_ms(&self) -> u64;
@@ -2580,6 +2583,8 @@ pub(crate) trait SyncInstanceDriver: Send + Sync {
     fn is_alive(&self) -> bool;
     /// Refuse every turn that has not started, without waiting for the one running.
     fn refuse_turns(&self);
+    /// [`Self::refuse_turns`], and keep `key` reserved until the running turn, if any, ends.
+    fn refuse_turns_reserving(&self, key: Arc<PurgeReservation>);
 }
 
 struct SyncActivation<G: SyncGrainSpec> {
@@ -2624,6 +2629,11 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
 
     fn refuse_turns(&self) {
         self.exited.store(true, Ordering::Release);
+    }
+
+    fn refuse_turns_reserving(&self, key: Arc<PurgeReservation>) {
+        self.refuse_turns();
+        self.turns.hold_until_idle(key);
     }
 
     fn last_active_mono_ms(&self) -> u64 {
@@ -2687,6 +2697,18 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
         } else {
             self.turns.enter_control()
         };
+        self.handle_admitted(env)
+    }
+
+    fn handle_control_by(&self, env: GrainEnvelope, deadline: Instant) -> Option<Delivery> {
+        let _turn_guard = self.turns.enter_control_by(deadline)?;
+        Some(self.handle_admitted(env))
+    }
+}
+
+impl<G: SyncGrainSpec> SyncActivation<G> {
+    /// Handle `env`, whose turn it is.
+    fn handle_admitted(&self, env: GrainEnvelope) -> Delivery {
         let _turn_key = self.turn_key.as_ref().map(TurnKeyScope::enter);
         if !self.is_alive() {
             return Err(env);
@@ -3429,6 +3451,30 @@ fn run_sync_passivations(passivations: Vec<SyncPassivation>) {
     }
 }
 
+/// Passivate the synchronous activations of a stopping host until `deadline`: first those
+/// that are idle, then those whose running turn finishes in time.
+fn passivate_until(mut drivers: Vec<Arc<dyn SyncInstanceDriver>>, deadline: Instant) {
+    for busy in [false, true] {
+        drivers.retain(|driver| {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let request = GrainEnvelope::PassivateIfIdle {
+                force: true,
+                now_mono_ms: 0,
+                done: None,
+            };
+            let wait_until = if busy { deadline } else { now };
+            // A hook that panics does not keep the others from passivating.
+            let handled = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                driver.handle_control_by(request, wait_until).is_some()
+            }));
+            matches!(handled, Ok(false))
+        });
+    }
+}
+
 /// Passivate a synchronous activation once its running turn finishes, and return whether it
 /// stopped. Its `alive` flag cannot tell: it is also clear while a passivation that may yet
 /// fail runs.
@@ -3442,19 +3488,16 @@ fn passivate_sync(driver: &dyn SyncInstanceDriver) -> bool {
     driver.handle_envelope(request).is_err() || matches!(*lock(&slot.0), Some(Ok(_)))
 }
 
-/// Stop a synchronous activation without passivating it, once its running turn finishes.
-fn evict_sync(driver: &dyn SyncInstanceDriver, done: Option<ReplyResponder>) {
+/// Let no other turn of a synchronous activation start, and return whether its running turn
+/// finished by `deadline`.
+fn stop_sync_by(driver: &dyn SyncInstanceDriver, deadline: Instant) -> bool {
+    driver.refuse_turns();
+    // Its place in line is what counts: a stopped activation handles no envelope.
     let evict = GrainEnvelope::EvictWithoutPassivate {
         reason: GrainError::GrainNotFound,
-        done,
+        done: None,
     };
-    // One that has already stopped is evicted.
-    if let Err(GrainEnvelope::EvictWithoutPassivate {
-        done: Some(done), ..
-    }) = driver.handle_envelope(evict)
-    {
-        done.resolve(Ok(Vec::new()));
-    }
+    driver.handle_control_by(evict, deadline).is_some()
 }
 
 /// What a synchronous activation starts with besides its key.
@@ -6136,36 +6179,20 @@ type StandaloneHostEntry = (Weak<AtomTable>, Arc<GrainHost>);
 static STANDALONE_GRAIN_HOSTS: LazyLock<RwLock<HashMap<usize, StandaloneHostEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Wait on a synchronous slot transition pair with no timeout.
-struct BlockingPurgeSlotGuard<'a> {
-    slots: &'a GrainSlotTable,
-    key: &'a GrainKey,
-    released: bool,
+/// Keeps a key that a purge or eviction took over from being activated. Dropping it frees
+/// the key.
+pub(crate) struct PurgeReservation {
+    slots: Arc<GrainSlotTable>,
+    key: GrainKey,
 }
 
-impl<'a> BlockingPurgeSlotGuard<'a> {
-    const fn new(slots: &'a GrainSlotTable, key: &'a GrainKey) -> Self {
-        Self {
-            slots,
-            key,
-            released: false,
-        }
-    }
-
-    fn release(&mut self) {
-        if !self.released {
-            self.released = true;
-            self.slots.end_purge(self.key);
-        }
-    }
-}
-
-impl Drop for BlockingPurgeSlotGuard<'_> {
+impl Drop for PurgeReservation {
     fn drop(&mut self) {
-        self.release();
+        self.slots.end_purge(&self.key);
     }
 }
 
+/// Wait on a synchronous slot transition pair with no timeout.
 pub(crate) fn wait_sync_slot(pair: &Arc<(Mutex<bool>, Condvar)>) {
     let (lock, cvar) = &**pair;
     let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -6175,7 +6202,6 @@ pub(crate) fn wait_sync_slot(pair: &Arc<(Mutex<bool>, Condvar)>) {
 }
 
 /// Wait on a synchronous slot transition pair until `deadline`; returns `true` if signalled.
-#[cfg(feature = "tokio")]
 fn wait_sync_slot_until(pair: &Arc<(Mutex<bool>, Condvar)>, deadline: Instant) -> bool {
     let (lock, cvar) = &**pair;
     let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -6432,12 +6458,40 @@ impl GrainHost {
         false
     }
 
+    /// [`passivate_until`] on a thread of its own, as a grain's hook may not return. The
+    /// receiver disconnects once it is done.
+    fn start_passivating(
+        &self,
+        drivers: Vec<Arc<dyn SyncInstanceDriver>>,
+        deadline: Instant,
+    ) -> std::sync::mpsc::Receiver<()> {
+        let (running, done) = std::sync::mpsc::channel::<()>();
+        // A grain's store may look for the runtime its turns run on.
+        #[cfg(feature = "tokio")]
+        let runtime = self.tokio_handle_opt();
+        let spawned = std::thread::Builder::new()
+            .name("dreamvm-grain-stop".into())
+            .spawn(move || {
+                let _running = running;
+                #[cfg(feature = "tokio")]
+                let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                passivate_until(drivers, deadline);
+            });
+        // Without a thread the grains stop unpassivated, as at an expired deadline.
+        drop(spawned);
+        done
+    }
+
+    /// Stop every activation and drop what the host holds. All waits share one deadline,
+    /// `timeout` from now; [`Duration::MAX`] sets none. A callback of a synchronous Rust grain
+    /// that is still running then goes on by itself, and no other starts.
     pub(crate) fn shutdown_and_release(
         self: &Arc<Self>,
         core: Option<&CoreNode>,
         graceful: bool,
         timeout: Duration,
     ) {
+        let deadline = instant_after(timeout);
         self.stopped.store(true, Ordering::Release);
         // An activation starting now checks `stopped` while it holds its type registry, so
         // once each registry was free it is either published, and stopped below, or refused.
@@ -6456,7 +6510,6 @@ impl GrainHost {
         #[cfg(all(feature = "cluster", feature = "tokio"))]
         self.close_incoming_handoffs();
 
-        let deadline = instant_after(timeout);
         let snapshot = self.slots.snapshot_residents();
 
         #[cfg(feature = "tokio")]
@@ -6468,46 +6521,60 @@ impl GrainHost {
             })
             .collect();
 
-        if graceful {
-            for (key, _, handle) in &snapshot {
-                let is_rust = match handle {
-                    ResidentHandle::Sync { .. } => true,
-                    #[cfg(feature = "tokio")]
-                    ResidentHandle::Async(_) => true,
-                    #[cfg(feature = "beam-core")]
-                    ResidentHandle::Beam(_) => false,
-                };
-                if is_rust {
-                    let rem = deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(500));
-                    if !rem.is_zero() {
-                        let _ = self.passivate_grain_blocking(key, rem);
-                    }
-                }
+        let mut sync_drivers = Vec::new();
+        for (_, _, handle) in &snapshot {
+            match handle {
+                ResidentHandle::Sync { driver, .. } => sync_drivers.push(Arc::clone(driver)),
+                #[cfg(any(feature = "tokio", feature = "beam-core"))]
+                _ => {}
             }
         }
+        if graceful && Instant::now() < deadline {
+            let sync_passivated =
+                (!sync_drivers.is_empty()).then(|| self.start_passivating(sync_drivers, deadline));
+            #[cfg(feature = "tokio")]
+            for (key, _, handle) in &snapshot {
+                if matches!(handle, ResidentHandle::Async(_)) {
+                    let attempt = deadline.min(instant_after(Duration::from_millis(500)));
+                    let _ = self.passivate_grain_by(key, attempt);
+                }
+            }
+            if let Some(done) = sync_passivated {
+                let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        // A branch activation that found its branch merged has left the slots, so nothing below
+        // evicts it. It ends once no handle to its mailbox is left.
+        drop(snapshot);
 
         #[cfg(feature = "beam-core")]
         {
             if let Some(core) = core {
-                self.beam.shutdown_all_actors(self, core, graceful, timeout);
+                self.beam
+                    .shutdown_all_actors(self, core, graceful, deadline);
             }
             self.beam.clear_all_registrations(self);
         }
         #[cfg(not(feature = "beam-core"))]
         let _ = core;
 
+        let mut stopping = Vec::new();
         let remaining_residents = self.slots.drain_all_residents();
         for (key, epoch, handle) in remaining_residents {
             self.directory.invalidate_if_epoch_at_most(&key, epoch);
             match handle {
                 #[cfg(feature = "tokio")]
                 ResidentHandle::Async(h) => h.evict_for_shutdown(),
-                ResidentHandle::Sync { driver, .. } => evict_sync(driver.as_ref(), None),
+                ResidentHandle::Sync { driver, .. } => {
+                    driver.refuse_turns();
+                    stopping.push(driver);
+                }
                 #[cfg(feature = "beam-core")]
                 ResidentHandle::Beam(_) => {}
             }
+        }
+        for driver in stopping {
+            stop_sync_by(driver.as_ref(), deadline);
         }
         for worker in self.sync_worker_pools.close_all() {
             worker.refuse_turns();
@@ -6521,9 +6588,7 @@ impl GrainHost {
             }
 
             if !async_finish_guards.is_empty() {
-                let wait_deadline = instant_after(
-                    timeout.clamp(Duration::from_millis(200), Duration::from_secs(2)),
-                );
+                let wait_deadline = deadline.min(instant_after(Duration::from_secs(2)));
                 let wait_all = || {
                     for finished in &async_finish_guards {
                         let mut done = finished.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -6803,7 +6868,7 @@ impl GrainHost {
         let reserved = match self.core.as_ref() {
             Some(core) => {
                 let core = core.upgrade().ok_or(GrainError::GrainNotFound)?;
-                OwnedGrainPid::reserve(&core.dir, &core.atoms, grain_type)?
+                OwnedGrainPid::reserve(&core, grain_type)?
             }
             None => OwnedGrainPid::numbered(self.bump_seq()),
         };
@@ -10089,11 +10154,21 @@ impl GrainHost {
     ///
     /// Returns [`GrainError`] if passivation fails, and [`GrainError::GrainNotFound`] when
     /// the activation stopped before it could take the request. A failed passivation
-    /// leaves the grain running with its unsaved state, unless its own write was fenced.
+    /// leaves the grain running with its unsaved state, unless its own write was fenced. A
+    /// synchronous grain still busy with a turn after `timeout` is left running too.
     pub fn passivate_grain_blocking(
         self: &Arc<Self>,
         key: &GrainKey,
         timeout: Duration,
+    ) -> Result<(), GrainError> {
+        self.passivate_grain_by(key, instant_after(timeout))
+    }
+
+    /// [`Self::passivate_grain_blocking`], giving up at `deadline`.
+    pub(crate) fn passivate_grain_by(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        deadline: Instant,
     ) -> Result<(), GrainError> {
         let Some((_, resident)) = self.slots.lookup_resident(key) else {
             return Ok(());
@@ -10123,15 +10198,18 @@ impl GrainHost {
                 );
             }
             ResidentHandle::Sync { driver, .. } => {
-                // An activation that stopped drops the request, which answers that it did.
-                let _ = driver.handle_envelope(GrainEnvelope::PassivateIfIdle {
+                let request = GrainEnvelope::PassivateIfIdle {
                     force: true,
                     now_mono_ms: current_monotonic_ms(),
                     done: Some(done),
-                });
+                };
+                // An activation that stopped drops the request, which answers that it did.
+                if driver.handle_control_by(request, deadline).is_none() {
+                    return Err(op_timed_out("passivation")(GrainError::CallTimedOut));
+                }
             }
         }
-        wait_sync_reply_blocking(&slot, timeout)
+        wait_sync_reply_blocking(&slot, deadline.saturating_duration_since(Instant::now()))
             .map(drop)
             .map_err(op_timed_out("passivation"))
     }
@@ -10145,6 +10223,10 @@ impl GrainHost {
     /// async Rust grain runs on, as with a current-thread runtime, the grain cannot stop
     /// meanwhile: the eviction fails after `timeout` and the waiting call then goes on.
     ///
+    /// A synchronous grain still busy with a turn after `timeout` starts no other turn, and
+    /// calls to its key wait until that turn ends. Meanwhile another eviction or purge of the
+    /// key finds no activation to wait for.
+    ///
     /// # Errors
     ///
     /// Returns [`GrainError::HandoffFailed`] if the activation does not confirm it stopped
@@ -10154,32 +10236,52 @@ impl GrainHost {
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<(), GrainError> {
-        let removed = self.begin_purge_blocking(key);
-        let mut guard = BlockingPurgeSlotGuard::new(&self.slots, key);
+        let deadline = instant_after(timeout);
+        let (removed, reserved) = self.begin_purge_blocking(key, deadline)?;
         match removed {
-            Some(resident) => self.evict_removed_blocking(resident, timeout, |_| guard.release()),
-            None => {
-                guard.release();
-                Ok(())
-            }
+            Some(resident) => self.evict_removed_blocking(resident, deadline, |_| drop(reserved)),
+            None => Ok(()),
         }
     }
 
-    /// Drop the directory entry of the main copy a purge `removed` here. Without one, the
-    /// entry names a copy on another node, which the purge did not stop.
-    fn forget_residence(
+    /// Take over `key`, which a purge has just acquired, from the activation it `removed`.
+    ///
+    /// The directory entry of a main copy goes too. Without one, the entry names a copy on
+    /// another node, which the purge did not stop. A synchronous activation starts no other
+    /// turn, and the one it is running shares the reservation: however soon the purge gives
+    /// up, no second activation runs beside it.
+    fn reserve_purged(
         &self,
         key: &GrainKey,
         removed: Option<(GrainEpoch, ResidentHandle)>,
-    ) -> Option<ResidentHandle> {
-        let (epoch, resident) = removed?;
-        if resident.branch().is_none() {
-            self.directory.invalidate_if_epoch_at_most(key, epoch);
-        }
-        Some(resident)
+    ) -> (Option<ResidentHandle>, Arc<PurgeReservation>) {
+        let reserved = Arc::new(PurgeReservation {
+            slots: Arc::clone(&self.slots),
+            key: key.clone(),
+        });
+        let removed = removed.map(|(epoch, resident)| {
+            if resident.branch().is_none() {
+                self.directory.invalidate_if_epoch_at_most(key, epoch);
+            }
+            match &resident {
+                ResidentHandle::Sync { driver } => {
+                    driver.refuse_turns_reserving(Arc::clone(&reserved));
+                }
+                #[cfg(any(feature = "tokio", feature = "beam-core"))]
+                _ => {}
+            }
+            resident
+        });
+        (removed, reserved)
     }
 
-    fn begin_purge_blocking(&self, key: &GrainKey) -> Option<ResidentHandle> {
+    /// Reserve `key` and remove its activation, waiting until `deadline` for one that is
+    /// starting.
+    fn begin_purge_blocking(
+        &self,
+        key: &GrainKey,
+        deadline: Instant,
+    ) -> Result<(Option<ResidentHandle>, Arc<PurgeReservation>), GrainError> {
         loop {
             let mut wait_pair: Option<Arc<(Mutex<bool>, Condvar)>> = None;
             match self.slots.try_begin_purge(key, || {
@@ -10187,10 +10289,12 @@ impl GrainHost {
                 wait_pair = Some(Arc::clone(&p));
                 SlotWaiter::Sync(p)
             }) {
-                PurgeProbe::Acquired(removed) => return self.forget_residence(key, removed),
+                PurgeProbe::Acquired(removed) => return Ok(self.reserve_purged(key, removed)),
                 PurgeProbe::Waiting => {
-                    if let Some(pair) = wait_pair {
-                        wait_sync_slot(&pair);
+                    if let Some(pair) = wait_pair
+                        && !wait_sync_slot_until(&pair, deadline)
+                    {
+                        return Err(op_timed_out("eviction")(GrainError::CallTimedOut));
                     }
                 }
             }
@@ -10205,11 +10309,13 @@ impl GrainHost {
     fn evict_removed_blocking(
         self: &Arc<Self>,
         removed: ResidentHandle,
-        timeout: Duration,
+        deadline: Instant,
         fenced: impl FnOnce(bool),
     ) -> Result<(), GrainError> {
+        #[cfg(any(feature = "tokio", feature = "beam-core"))]
         let (done, slot) = ReplyResponder::new_sync();
-        let done = Some(done);
+        #[cfg(any(feature = "tokio", feature = "beam-core"))]
+        let left = || deadline.saturating_duration_since(Instant::now());
         match removed {
             #[cfg(feature = "tokio")]
             ResidentHandle::Async(handle) => {
@@ -10218,7 +10324,7 @@ impl GrainHost {
                     .mail
                     .send(GrainEnvelope::EvictWithoutPassivate {
                         reason: GrainError::GrainNotFound,
-                        done,
+                        done: Some(done),
                     })
                     .is_err()
                 {
@@ -10226,32 +10332,33 @@ impl GrainHost {
                     return Ok(());
                 }
                 let stopped =
-                    wait_sync_reply_blocking(&slot, timeout).map_err(op_timed_out("eviction"));
+                    wait_sync_reply_blocking(&slot, left()).map_err(op_timed_out("eviction"));
                 fenced(stopped.is_ok());
                 stopped.map(drop)
             }
             #[cfg(feature = "beam-core")]
             ResidentHandle::Beam(actor) => {
-                let deadline = instant_after(timeout);
                 // The eviction fences and unregisters the activation at once, but its process
                 // stops only when it reads the eviction.
                 self.enqueue_envelope_to_beam_actor(
                     &actor,
                     GrainEnvelope::EvictWithoutPassivate {
                         reason: GrainError::GrainNotFound,
-                        done,
+                        done: Some(done),
                     },
                 );
                 fenced(true);
-                wait_sync_reply(&slot, timeout).map_err(op_timed_out("eviction"))?;
+                wait_sync_reply(&slot, left()).map_err(op_timed_out("eviction"))?;
                 self.beam.wait_for_actor_exit(&actor, deadline)
             }
             ResidentHandle::Sync { driver, .. } => {
-                evict_sync(driver.as_ref(), done);
-                fenced(true);
-                wait_sync_reply(&slot, timeout)
-                    .map(drop)
-                    .map_err(op_timed_out("eviction"))
+                let stopped = stop_sync_by(driver.as_ref(), deadline);
+                fenced(stopped);
+                if stopped {
+                    Ok(())
+                } else {
+                    Err(op_timed_out("eviction")(GrainError::CallTimedOut))
+                }
             }
         }
     }
@@ -10262,7 +10369,7 @@ impl GrainHost {
     fn purge_reserved(
         &self,
         key: &GrainKey,
-        guard: &mut BlockingPurgeSlotGuard<'_>,
+        reserved: Arc<PurgeReservation>,
     ) -> Result<bool, GrainError> {
         let store = self.store_for_grain_type(&key.grain_type);
         let purged = store.purge_grain(key);
@@ -10271,7 +10378,7 @@ impl GrainHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear_for_key(key);
-        guard.release();
+        drop(reserved);
         Ok(purged?)
     }
 
@@ -10316,17 +10423,15 @@ impl GrainHost {
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<bool, GrainError> {
-        let removed = self.begin_purge_blocking(key);
-        let mut guard = BlockingPurgeSlotGuard::new(&self.slots, key);
+        let deadline = instant_after(timeout);
+        let (removed, reserved) = self.begin_purge_blocking(key, deadline)?;
         let Some(removed) = removed else {
-            return self.purge_reserved(key, &mut guard);
+            return self.purge_reserved(key, reserved);
         };
         let mut purged = None;
-        let evicted = self.evict_removed_blocking(removed, timeout, |stopped| {
+        let evicted = self.evict_removed_blocking(removed, deadline, |stopped| {
             if stopped {
-                purged = Some(self.purge_reserved(key, &mut guard));
-            } else {
-                guard.release();
+                purged = Some(self.purge_reserved(key, reserved));
             }
         });
         match purged {
@@ -10356,39 +10461,26 @@ impl GrainHost {
         let runtime = self
             .tokio_handle_opt()
             .ok_or_else(|| GrainError::HandoffFailed("tokio runtime handle unavailable".into()))?;
+        let deadline = instant_after(timeout);
         let purge = runtime.spawn(async move {
-            struct PurgeSlotGuard {
-                host: Arc<GrainHost>,
-                key: GrainKey,
-                released: bool,
-            }
-            impl Drop for PurgeSlotGuard {
-                fn drop(&mut self) {
-                    if !self.released {
-                        self.host.slots.end_purge(&self.key);
-                    }
-                }
-            }
-
-            let removed = loop {
+            let left = || deadline.saturating_duration_since(Instant::now());
+            let timed_out = || op_timed_out("eviction")(GrainError::CallTimedOut);
+            let (removed, reserved) = loop {
                 let mut wait_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
                 match host.slots.try_begin_purge(&key, || {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     wait_rx = Some(rx);
                     SlotWaiter::Async(tx)
                 }) {
-                    PurgeProbe::Acquired(removed) => break host.forget_residence(&key, removed),
+                    PurgeProbe::Acquired(removed) => break host.reserve_purged(&key, removed),
                     PurgeProbe::Waiting => {
-                        if let Some(rx) = wait_rx {
-                            let _ = rx.await;
+                        if let Some(rx) = wait_rx
+                            && tokio::time::timeout(left(), rx).await.is_err()
+                        {
+                            return Err(timed_out());
                         }
                     }
                 }
-            };
-            let mut guard = PurgeSlotGuard {
-                host: Arc::clone(&host),
-                key: key.clone(),
-                released: false,
             };
 
             if let Some(resident) = removed {
@@ -10404,21 +10496,16 @@ impl GrainHost {
                             })
                             .is_ok()
                         {
-                            match tokio::time::timeout(timeout, done_rx).await {
+                            match tokio::time::timeout(left(), done_rx).await {
                                 Ok(Ok(Ok(_))) => {}
                                 Ok(Ok(Err(e))) => return Err(e),
                                 Ok(Err(_)) => {}
-                                Err(_) => {
-                                    return Err(GrainError::HandoffFailed(
-                                        "grain eviction timed out".into(),
-                                    ));
-                                }
+                                Err(_) => return Err(timed_out()),
                             }
                         }
                     }
                     #[cfg(feature = "beam-core")]
                     ResidentHandle::Beam(actor) => {
-                        let deadline = instant_after(timeout);
                         host.enqueue_envelope_to_beam_actor(
                             &actor,
                             GrainEnvelope::EvictWithoutPassivate {
@@ -10426,15 +10513,11 @@ impl GrainHost {
                                 done,
                             },
                         );
-                        match tokio::time::timeout(timeout, done_rx).await {
+                        match tokio::time::timeout(left(), done_rx).await {
                             Ok(Ok(Ok(_))) => {}
                             Ok(Ok(Err(e))) => return Err(e),
                             Ok(Err(_)) => {}
-                            Err(_) => {
-                                return Err(GrainError::HandoffFailed(
-                                    "grain eviction timed out".into(),
-                                ));
-                            }
+                            Err(_) => return Err(timed_out()),
                         }
                         let host_wait = Arc::clone(&host);
                         let wait_res = tokio::task::spawn_blocking(move || {
@@ -10455,20 +10538,11 @@ impl GrainHost {
                         }
                     }
                     ResidentHandle::Sync { driver, .. } => {
-                        let stop_task = tokio::task::spawn_blocking(move || {
-                            evict_sync(driver.as_ref(), done);
+                        let stop = tokio::task::spawn_blocking(move || {
+                            stop_sync_by(driver.as_ref(), deadline)
                         });
-                        match tokio::time::timeout(timeout, done_rx).await {
-                            Ok(Ok(Ok(_))) => {
-                                let _ = stop_task.await;
-                            }
-                            Ok(Ok(Err(e))) => return Err(e),
-                            Ok(Err(_)) => {}
-                            Err(_) => {
-                                return Err(GrainError::HandoffFailed(
-                                    "grain eviction timed out".into(),
-                                ));
-                            }
+                        if !matches!(tokio::time::timeout(left(), stop).await, Ok(Ok(true))) {
+                            return Err(timed_out());
                         }
                     }
                 }
@@ -10485,8 +10559,7 @@ impl GrainHost {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear_for_key(&key);
-            guard.released = true;
-            host.slots.end_purge(&key);
+            drop(reserved);
             purged
         });
         match purge.await {
