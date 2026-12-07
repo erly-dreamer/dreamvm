@@ -523,6 +523,26 @@ $ dreamvm mix test
 $ dreamvm iex -S mix
 ```
 
+In a directory with a `mix.exs`, `dreamvm mix` (and `mix` after `dreamvm link`)
+builds and loads the project's Rust crates before the task starts:
+
+- **Which crates:** libraries that depend on `dreamvm`, `dreamvm-liveview`,
+  `dreamvm-nif`, `dreamvm-core-bif`, or `rustler`, found through `Cargo.toml`,
+  `native/Cargo.toml`, `native/*`, and `crates/*` in the project, its umbrella
+  applications, and the dependencies active for `MIX_ENV` and `MIX_TARGET`.
+  Symlinked directories are not followed; name such a crate in
+  `[rust] manifest`.
+- **Failures:** a crate that fails to build stops the command with exit status
+  `1`. A fetched dependency that uses only Rustler is reported and skipped, so
+  tasks that never load its NIF still run.
+- **Nested Mix:** a `mix` started by the task reuses the loaded crates for the
+  same project, environment, and target, and prepares its own otherwise.
+- **Not prepared:** `--help`, `--version`, `elixir -S mix`, and `iex -S mix`.
+  Use `dreamvm dev` for a shell with the crates loaded.
+
+`dreamvm build` links only the crates `[rust]` selects, and warns about a
+`dreamvm` crate in another Mix package that the executable will not contain.
+
 Mix accepts `-h`/`--help` and `-v`/`--version`, plus `dreamvm mix help TASK`
 (`--search`, `--names`, `--aliases`). `elixir -S mix` and `iex -S mix` use the
 same bundled Mix entry point.

@@ -215,7 +215,7 @@ def sum(a, b), do: :probe_bif.sum(a, b)\nend\n",
         "dreamvm run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        stdout.contains(".dreamvm/companions/ebin/probe_bif.beam"),
+        stdout.contains(".dreamvm/companions/gen-") && stdout.contains("/ebin/probe_bif.beam"),
         "Mix pruned the companion module from the code path\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(

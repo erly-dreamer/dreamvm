@@ -91,7 +91,7 @@ fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
             )
         }
         ProjectShape::Beam => {
-            let native = project.prepare_native()?;
+            let native = project.prepare_native(mix_env)?;
             let mut envs = project.child_env(mix_env, Some(&native));
             envs.extend(overrides);
             project.compile_beam(mix_env, &envs, Some(&native))?;
@@ -159,9 +159,8 @@ fn run_beam_project(
         .as_ref()
         .filter(|p| p.kind == BeamProjectKind::Mix)
         .map(|p| p.dir.clone());
-    let mix_envs = [envs, native.mix_env().as_slice()].concat();
     let build = MixBuild::for_profile(project.profile());
-    let mix = |dir: &Path| crate::project::mix_command(dir, None, &build, &mix_envs);
+    let mix = |dir: &Path| crate::project::mix_command(dir, None, &build, envs, Some(native));
 
     let mut command = match (entry, &mix_dir) {
         (Some(ProjectEntry::Mix(task)), _) => {

@@ -177,6 +177,18 @@ impl ProducerCommand {
     ) -> Self {
         let mut command_args = tool.prefix_args.clone();
         command_args.extend(args.iter().map(std::ffi::OsString::from));
+        // The assembled executable links the Rust crates, so Mix must not
+        // build them for loading, and crates another project loads stay out.
+        let receipt = crate::mix_cmd::child_receipt(
+            project,
+            "prod",
+            Some(&workspace.deps_path),
+            &crate::project::NativePrep::default(),
+        );
+        let receipt = receipt
+            .ok()
+            .flatten()
+            .map(|receipt| (crate::mix_cmd::RECEIPT_ENV.into(), receipt));
         Self {
             program: tool.program.clone(),
             args: command_args,
@@ -196,8 +208,11 @@ impl ProducerCommand {
                 ),
             ]
             .into_iter()
+            .chain(receipt)
             .collect(),
-            env_remove: vec![std::ffi::OsString::from("MIX_BUILD_ROOT")],
+            env_remove: ["MIX_BUILD_ROOT", crate::project::PRELOAD_CDYLIBS_ENV]
+                .map(std::ffi::OsString::from)
+                .to_vec(),
         }
     }
 

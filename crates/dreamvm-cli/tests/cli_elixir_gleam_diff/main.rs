@@ -28,6 +28,8 @@ mod dream_iex_remsh_pty;
 mod dream_iex_tab_listing_diff;
 mod dream_iex_tab_setopts_diff;
 mod dream_mix_release_embedded_boot;
+#[cfg(unix)]
+mod dream_mix_rust_crates;
 mod dream_new_mixed;
 mod dream_plug_bandit_diff;
 mod dream_plug_crypto_pubsub_diff;

@@ -418,8 +418,8 @@ fn run_mix_producer(
         .with_package_cache(package_cache, ProducerPackageManager::Mix)
         .with_path(producer_path);
     if let Some(ebin) = companion_ebin {
-        let inherited = std::env::var_os("ERL_AFLAGS");
-        let aflags = crate::project::companion_erl_aflags(ebin, inherited.as_deref());
+        let generated = crate::project::companion_erl_aflags(ebin);
+        let aflags = crate::project::join_aflags(&generated, crate::mix_cmd::user_aflags());
         compile = compile.with_env("ERL_AFLAGS", aflags);
     }
     let compile_result = run_producer_command(&compile, producer.timeout_seconds);

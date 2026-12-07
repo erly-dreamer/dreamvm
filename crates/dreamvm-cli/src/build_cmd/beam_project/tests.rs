@@ -116,7 +116,7 @@ fn mix_command_plan_is_structured_and_forces_production() {
     );
     assert_eq!(
         command.env_remove,
-        [std::ffi::OsString::from("MIX_BUILD_ROOT")]
+        ["MIX_BUILD_ROOT", "DREAMVM_PRELOAD_CDYLIBS"].map(std::ffi::OsString::from)
     );
 
     let cache_root = tempfile::tempdir().unwrap();

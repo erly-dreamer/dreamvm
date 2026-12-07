@@ -180,7 +180,25 @@ error; `Cargo.toml` and `Cargo.lock` own the Rust dependency graph.
 | `cargo_profile` | string | `"release"` | Cargo build profile (`"release"` or custom `[profile.<name>]`). |
 | `build_tool` | `"cargo" \| "zigbuild" \| "cross"` | `"cargo"` | Cargo driver used by `dreamvm build`. |
 | `rustflags` | array of strings | `[]` | Extra compiler arguments, one per entry and never split on spaces (`panic = "abort"` is refused). |
-| `companion_modules` | array of strings | `[]` | Pure-Rust `#[bif]` module names for `.beam` discovery stubs. |
+| `companion_modules` | array of strings | unset | Which `#[bif]` modules get a companion `.beam` stub. See below. |
+
+A companion stub lets `code:which/1` and the Elixir, Gleam, and Erlang build
+tools find a module whose functions are written in Rust.
+
+| `companion_modules` | `dreamvm mix`, `run`, `test`, and `dev` | `dreamvm build` |
+| --- | --- | --- |
+| unset | A stub for every public `#[bif]` module the compiled crates register | No stubs |
+| `[]` | No stubs | No stubs |
+| `["shop_native"]` | Only the listed modules; one that no compiled crate registers is an error | Only the listed modules, read from the Rust sources |
+
+The Rust functions work without stubs. List the modules when an assembled
+executable relies on `code:which/1` or `code:ensure_loaded/1`. Rustler
+modules already have an Elixir or Erlang module, so they get no stub unless
+you list them. A stub never replaces a real module: a name that is also
+compiled in the project, or that belongs to Erlang/OTP or Elixir, is an error.
+With `[]`, a module written in both languages keeps its Elixir or Erlang
+functions, except that a Rust function replaces the one with the same name and
+arity.
 
 ### `[build]`
 

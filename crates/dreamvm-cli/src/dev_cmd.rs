@@ -34,6 +34,7 @@ use dreamvm_host_runtime::dev_reload::{
 };
 use erly_symbols::Atom;
 
+use crate::mix_graph::{GraphLeaf, MixGraph, canonical};
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
 static DEV_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -288,6 +289,14 @@ struct GlobalDevSession {
     registry: Arc<DevReloadRegistry>,
     /// Explicitly resolved leaf crates from `dreamvm.toml` (`None` uses `discover_leaf_rust_crates`).
     configured_leaves: Mutex<Option<Vec<DiscoveredLeafCrate>>>,
+    /// What Mix last resolved for the project, and the stamps of the files it depends on.
+    mix_packages: Mutex<Option<(Stamps, Arc<MixPackages>)>>,
+    /// Why Mix could not read the project when last asked.
+    mix_unreadable: Mutex<Option<String>>,
+    /// Crates of the Mix project's other packages, loaded at startup like its own.
+    package_leaves: Mutex<Vec<DiscoveredLeafCrate>>,
+    /// What each loaded crate registers, by crate manifest.
+    exports: Mutex<HashMap<PathBuf, crate::companions::LeafExports>>,
     /// Project environment variables (including `--port`) applied directly to the VM's `EnvStore`.
     project_env: Mutex<Vec<(String, std::ffi::OsString)>>,
     /// Libraries the startup prebuild built/loaded, by crate manifest, which the
@@ -296,6 +305,12 @@ struct GlobalDevSession {
     last_verdict: Mutex<String>,
     last_error_location: Mutex<Option<(String, usize)>>,
     live_vm: Mutex<Option<LiveVmDevHandle>>,
+}
+
+/// A Mix project's resolved packages and their Rust crates.
+struct MixPackages {
+    graph: MixGraph,
+    leaves: Vec<GraphLeaf>,
 }
 
 static GLOBAL_DEV_SESSION: LazyLock<Mutex<Option<Arc<GlobalDevSession>>>> =
@@ -310,15 +325,126 @@ impl GlobalDevSession {
     }
 
     fn resolved_leaves(&self) -> Result<Vec<DiscoveredLeafCrate>, String> {
-        if let Some(configured) = self
+        let configured = self
             .configured_leaves
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-        {
-            return Ok(configured);
+            .clone();
+        let mut leaves = match configured {
+            Some(configured) => configured,
+            None => discover_leaf_rust_crates(&self.project_root)?,
+        };
+        let packages = self
+            .package_leaves
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !packages.is_empty() {
+            let own: BTreeSet<PathBuf> = leaves
+                .iter()
+                .map(|leaf| canonical(&leaf.manifest_path))
+                .collect();
+            leaves.extend(
+                packages
+                    .iter()
+                    .filter(|leaf| !own.contains(&canonical(&leaf.manifest_path)))
+                    .cloned(),
+            );
         }
-        discover_leaf_rust_crates(&self.project_root)
+        Ok(leaves)
+    }
+
+    /// The Mix project's packages, resolved again when `mix.exs`, `mix.lock`, or `deps` changes.
+    /// `None` when this is no Mix project or Mix cannot read it.
+    fn mix_packages(&self) -> Result<Option<Arc<MixPackages>>, String> {
+        if !self.project_root.join("mix.exs").is_file() {
+            return Ok(None);
+        }
+        let inputs = ["mix.exs", "mix.lock", "deps"].map(|name| self.project_root.join(name));
+        let stamps = snapshot_files_mtimes(&inputs)?;
+        let mut cached = self
+            .mix_packages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((seen, packages)) = cached.as_ref()
+            && *seen == stamps
+        {
+            return Ok(Some(Arc::clone(packages)));
+        }
+        let mix_env = effective_mix_env(
+            &self
+                .project_env
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut unreadable = self
+            .mix_unreadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let graph = match MixGraph::probe(&self.project_root, &[], &[("MIX_ENV", &mix_env)]) {
+            Ok(graph) => graph,
+            Err(reason) => {
+                if unreadable.as_ref() != Some(&reason) {
+                    crate::project::note_unreadable_mix(&self.project_root, &reason);
+                }
+                *unreadable = Some(reason);
+                return Ok(None);
+            }
+        };
+        *unreadable = None;
+        let leaves = graph.leaf_crates()?;
+        let packages = Arc::new(MixPackages { graph, leaves });
+        *cached = Some((stamps, Arc::clone(&packages)));
+        Ok(Some(packages))
+    }
+
+    /// The native Rust crates of the project's dependencies: those Mix resolves for a Mix
+    /// project, and `deps/*` for any other.
+    fn dependency_leaves(&self) -> Result<Vec<DiscoveredLeafCrate>, String> {
+        if self.project_root.join("mix.exs").is_file() {
+            let packages = self.mix_packages()?;
+            return Ok(packages.map_or_else(Vec::new, |packages| {
+                packages
+                    .leaves
+                    .iter()
+                    .map(|found| found.leaf.clone())
+                    .collect()
+            }));
+        }
+        let mut leaves = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(self.project_root.join("deps")) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    leaves.extend(discover_leaf_rust_crates(&entry.path())?);
+                }
+            }
+        }
+        Ok(leaves)
+    }
+
+    /// [`Self::dependency_leaves`] for `--force-build`, which must not pass over crates because
+    /// Mix cannot name them.
+    fn forced_dependency_leaves(&self) -> Result<Vec<DiscoveredLeafCrate>, String> {
+        let leaves = self.dependency_leaves()?;
+        let unreadable = self
+            .mix_unreadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match unreadable.as_ref() {
+            Some(reason) => Err(format!(
+                "`--force-build` cannot find the project's dependencies: Mix cannot read {}: {reason}",
+                self.project_root.display()
+            )),
+            None => Ok(leaves),
+        }
+    }
+
+    /// Remembers what `leaf` registers, for its companion modules.
+    fn record_exports(&self, leaf: &DiscoveredLeafCrate, report: &DevCrateReloadReport) {
+        let exports = crate::companions::LeafExports::from_report(&leaf.package_name, report);
+        self.exports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(leaf.manifest_path.clone(), exports);
     }
 }
 
@@ -377,19 +503,6 @@ pub fn activate_implicit_mix_iex_dev_mode() {
         Ok(_) => DEV_MODE_ACTIVE.store(true, Ordering::Release),
         Err(err) => eprintln!("dreamvm dev: {err}; dev mode stays off"),
     }
-}
-
-/// The native Rust crates of the project's dependencies (`deps/*`).
-fn dependency_leaf_crates(project_root: &Path) -> Result<Vec<DiscoveredLeafCrate>, String> {
-    let mut leaves = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(project_root.join("deps")) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                leaves.extend(discover_leaf_rust_crates(&entry.path())?);
-            }
-        }
-    }
-    Ok(leaves)
 }
 
 /// Removes the per-process directories of loaded native generations that
@@ -536,6 +649,10 @@ fn ensure_global_dev_session(
         cargo_target_dir,
         registry,
         configured_leaves: Mutex::new(None),
+        mix_packages: Mutex::new(None),
+        mix_unreadable: Mutex::new(None),
+        package_leaves: Mutex::new(Vec::new()),
+        exports: Mutex::new(HashMap::new()),
         project_env: Mutex::new(Vec::new()),
         prebuilt: Mutex::new(HashMap::new()),
         last_verdict: Mutex::new("initial boot ready".to_owned()),
@@ -633,9 +750,10 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                 | ForeignNifClassification::NotFoundOrUnrecognized => {}
             }
 
-            // 2. Use resolved project leaves (`dreamvm.toml`, `native/*`, `crates/*`) + `deps/*`.
+            // 2. Use resolved project leaves (`dreamvm.toml`, `native/*`, `crates/*`), then those
+            //    of its dependencies.
             let discovered = session.resolved_leaves().and_then(|mut leaves| {
-                leaves.extend(dependency_leaf_crates(&session.project_root)?);
+                leaves.extend(session.dependency_leaves()?);
                 Ok(leaves)
             });
             let leaves = match discovered {
@@ -3449,23 +3567,6 @@ fn run_beam_outer(
         }
     };
 
-    // Prebuild the leaf Rust crates `dreamvm.toml` names, or `native/*` and `crates/*`.
-    let leaves = match args.project_leaves.clone() {
-        Some(leaves) => {
-            *session
-                .configured_leaves
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(leaves.clone());
-            leaves
-        }
-        None => match discover_leaf_rust_crates(root) {
-            Ok(leaves) => leaves,
-            Err(err) => {
-                eprintln!("dreamvm dev: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
-    };
     {
         let mut env_store = session
             .project_env
@@ -3479,6 +3580,36 @@ fn run_beam_outer(
             ));
         }
     }
+
+    // Prebuild the leaf Rust crates `dreamvm.toml` names, or `native/*` and `crates/*`, and those
+    // of the Mix project's other packages. A fetched Rustler package waits for its NIF to load.
+    if let Some(leaves) = args.project_leaves.clone() {
+        *session
+            .configured_leaves
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(leaves);
+    }
+    let leaves = session.mix_packages().and_then(|packages| {
+        if let Some(packages) = packages {
+            *session
+                .package_leaves
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = packages
+                .leaves
+                .iter()
+                .filter(|found| !found.optional())
+                .map(|found| found.leaf.clone())
+                .collect();
+        }
+        session.resolved_leaves()
+    });
+    let leaves = match leaves {
+        Ok(leaves) => leaves,
+        Err(err) => {
+            eprintln!("dreamvm dev: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut compile_errors = Vec::new();
     for leaf in &leaves {
         eprintln!(
@@ -3497,6 +3628,7 @@ fn run_beam_outer(
             {
                 Ok(report) => {
                     eprintln!("{}", format_reload_report_banner(&report));
+                    session.record_exports(leaf, &report);
                     session
                         .prebuilt
                         .lock()
@@ -3534,7 +3666,7 @@ fn run_beam_outer(
     // blocks that load; with `--force-build`, build them now so the load finds
     // an up-to-date build.
     if FORCE_BUILD_PRECOMPILED.load(Ordering::Acquire) {
-        let dependencies = match dependency_leaf_crates(root) {
+        let dependencies = match session.forced_dependency_leaves() {
             Ok(dependencies) => dependencies,
             Err(err) => {
                 eprintln!("dreamvm dev: {err}");
@@ -3544,7 +3676,13 @@ fn run_beam_outer(
                 Vec::new()
             }
         };
-        for leaf in &dependencies {
+        let pending = dependencies.iter().filter(|dependency| {
+            let manifest = canonical(&dependency.manifest_path);
+            !leaves
+                .iter()
+                .any(|leaf| canonical(&leaf.manifest_path) == manifest)
+        });
+        for leaf in pending {
             eprintln!(
                 "[dreamvm dev] prebuilding dependency Rust crate `{}`...",
                 leaf.package_name
@@ -3583,13 +3721,14 @@ fn run_beam_outer(
         profile: args.profile.clone(),
         locked: args.locked,
     };
-    let companion_ebin = match sync_companion_modules_to_dev_ebin(root, &dev_config, &leaves) {
-        Ok(ebin) => ebin,
-        Err(err) => {
-            eprintln!("dreamvm dev: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let companion_ebin =
+        match sync_companion_modules_to_dev_ebin(root, &dev_config, &session, &leaves) {
+            Ok(ebin) => ebin,
+            Err(err) => {
+                eprintln!("dreamvm dev: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     // Precompile Gleam / Rebar3 projects before booting the persistent in-process `VmIsolate`.
     // Mix compiles its sources when the VM starts.
@@ -3792,10 +3931,11 @@ struct DevConfigSelection {
 }
 
 /// Regenerates the project's companion stubs and returns their directory, or `None` when the
-/// project has none.
+/// project has none. The directory keeps its name while its contents follow each reload.
 fn sync_companion_modules_to_dev_ebin(
     root: &Path,
     selection: &DevConfigSelection,
+    session: &GlobalDevSession,
     leaves: &[DiscoveredLeafCrate],
 ) -> Result<Option<PathBuf>, String> {
     let project = crate::project::Project::discover_in(
@@ -3806,10 +3946,35 @@ fn sync_companion_modules_to_dev_ebin(
         selection.locked,
         dreamvm_host_runtime::config::unified::SubcommandKind::Dev,
     )?;
-    match project {
-        Some(project) => project.write_companions(leaves),
-        None => Ok(None),
+    let packages = session.mix_packages()?;
+    let graph_leaves = leaves
+        .iter()
+        .map(|leaf| GraphLeaf {
+            leaf: leaf.clone(),
+            fetched: false,
+        })
+        .collect();
+    let mut inputs = match (&project, &packages) {
+        (Some(project), _) => project.inputs_for("dev", graph_leaves),
+        (None, Some(_)) => crate::project::NativeInputs::new(root, graph_leaves),
+        (None, None) => return Ok(None),
+    };
+    if let Some(packages) = &packages {
+        inputs.ebins.extend(packages.graph.ebin_dirs());
     }
+    let exports: Vec<_> = {
+        let loaded = session
+            .exports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        leaves
+            .iter()
+            .filter_map(|leaf| loaded.get(&leaf.manifest_path).cloned())
+            .collect()
+    };
+    let modules = inputs.companion_modules(&exports, exports.len() == leaves.len())?;
+    let published = inputs.publish_companions(&modules)?;
+    Ok(published.map(|_| inputs.dir.join(".dreamvm/companions/ebin")))
 }
 
 fn collect_pa_flags_for_ebins(root: &Path, companion_ebin: Option<&Path>) -> Vec<String> {
@@ -4217,8 +4382,9 @@ fn beam_outer_watch_loop(
                                             leaf_stamps
                                                 .insert(leaf.manifest_path.clone(), stamps.clone());
                                         }
+                                        session.record_exports(leaf, &report);
                                         let companion_ebin = sync_companion_modules_to_dev_ebin(
-                                            root, dev_config, &leaves,
+                                            root, dev_config, session, &leaves,
                                         )
                                         .unwrap_or_else(|err| {
                                             eprintln!("dreamvm dev: {err}");
@@ -4894,7 +5060,7 @@ fn run_rust_outer(
         }
     };
     if let Err(err) =
-        crate::project::compile_beam_projects(&args.managed_beam, "dev", &args.project_env, &[])
+        crate::project::compile_beam_projects(&args.managed_beam, "dev", &args.project_env, None)
     {
         eprintln!("dreamvm dev: {err}");
         return ExitCode::FAILURE;
@@ -5961,7 +6127,7 @@ fn run_rust_outer_unix_supervisor(
                 &args.managed_beam,
                 "dev",
                 &args.project_env,
-                &[],
+                None,
             ) {
                 eprintln!("[dreamvm dev] {err}; the running generation keeps serving");
                 if let Some(ov) = &overlay {
@@ -6338,8 +6504,8 @@ mod rust_outer_supervisor_tests {
     fn run_restores_dev_mode_flags_and_releases_its_session() {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::write(
-            tmp.path().join("mix.exs"),
-            "defmodule Scoped.MixProject do\n  use Mix.Project\nend\n",
+            tmp.path().join("dreamvm.toml"),
+            "[project]\nname = \"scoped\"\nruntime = \"otp\"\n",
         )
         .unwrap();
         let mut args = test_dev_args();

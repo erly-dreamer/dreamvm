@@ -10,6 +10,81 @@ For packaging a Mix + Rust project into `build/<name>` with `dreamvm.toml`, see
 [Application assembly](assembly.md) and the
 [configuration reference](../reference/configuration.md).
 
+## Call your first Rust function from a Mix project
+
+You need `dreamvm` and [Rust](https://rustup.rs). Start from any Mix project;
+no `dreamvm.toml` is required.
+
+1. Create a Rust library under `native/`:
+
+   ```console
+   dreamvm mix new shop
+   cd shop
+   cargo new --lib native/fast-price
+   ```
+
+2. Add the DREAM SDK to `native/fast-price/Cargo.toml`:
+
+   ```toml
+   [dependencies]
+   dreamvm = "=0.1.0-dev"
+   ```
+
+3. Replace `native/fast-price/src/lib.rs`. `module` is the name Elixir calls:
+
+   ```rust,ignore
+   use dreamvm::bif::bif;
+
+   #[bif(module = "shop_native", typed)]
+   fn total_cents(price: i64, quantity: i64) -> i64 {
+       price * quantity
+   }
+   ```
+
+4. Call it from `test/shop_test.exs` like any Erlang module:
+
+   ```elixir
+   defmodule ShopTest do
+     use ExUnit.Case
+
+     test "Rust totals the cart" do
+       assert :shop_native.total_cents(250, 3) == 750
+     end
+   end
+   ```
+
+5. Run the tests:
+
+   ```console
+   $ dreamvm mix test
+   dreamvm: building Rust crate `fast-price`
+   ...
+   Result: 1 passed
+   ```
+
+The first run compiles the SDK and takes a few minutes; later runs rebuild only
+what changed. Any Mix task works the same way, as does plain `mix` after
+[`dreamvm link`](../reference/dreamvm-cli.md#compatibility-command-names-dreamvm-link).
+
+DREAM looks for Rust crates in the packages Mix uses for the current
+`MIX_ENV`: your project, its umbrella applications, `path:` dependencies, and
+fetched dependencies. It also writes a small companion `.beam` file for each
+`#[bif]` module, so the Elixir compiler and `:code.which/1` know
+`:shop_native`. These files live in `.dreamvm/`, which ignores itself in Git.
+
+If something goes wrong:
+
+| Message | What to do |
+| --- | --- |
+| ``Rust crate `x` failed to build`` | Fix the Rust error printed below it. |
+| `crate-type = ["cdylib", "rlib"]` | Add `"rlib"` to `crate-type` in the crate's `Cargo.toml`, as the message shows. |
+| ``defines the BEAM module `x`, and so does ...`` | An Elixir or Erlang module has the same name. Rename the Rust one, or set [`companion_modules = []`](../reference/configuration.md#rust) to let its Rust functions replace the Elixir ones of the same name and arity. |
+| ``Rust crates `a` and `b` both define the BEAM module `x` `` | Give each crate its own `module` name. |
+| `Rust crates are not loaded; Mix cannot read this project` | Fix the `mix.exs` error Mix prints next. |
+
+To ship the function in one executable, continue with
+[Application assembly](assembly.md).
+
 ## Supervise a Rust service from Elixir
 
 Register a service factory in Rust with `dreamvm::register_service!` and start
@@ -49,8 +124,7 @@ Elixir module atoms carry an `"Elixir."` prefix at the BEAM level:
   to generate checked Rust functions that map Elixir exceptions to
   `ImportError::Raised`. See [Call BEAM code from Rust](calling-beam-from-rust.md).
 - **Calling Rust from Elixir:** write `#[bif(module = "Elixir.MyApp.Native", typed)]`
-  (listing `"Elixir.MyApp.Native"` under `[rust] companion_modules` in
-  `dreamvm.toml` so `.beam` stubs are generated automatically), or keep an
+  and call `MyApp.Native` without defining it in Elixir, or keep an
   existing `@on_load :erlang.load_nif/2` module backed by a Rustler `0.37.4`
   crate. See [Call Rust from BEAM code](calling-rust-from-beam.md),
   [Migrating Rustler NIFs](migrating-nifs.md), and

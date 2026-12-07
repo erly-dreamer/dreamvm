@@ -846,6 +846,52 @@ pub(crate) fn discover_rust_crates(
     Ok(())
 }
 
+/// Report DREAM crates that `dreamvm mix`, `run`, and `test` load from the
+/// project's other Mix packages but the executable will not contain.
+fn note_unlinked_mix_crates(manifest: &BuildManifest, manifest_dir: &Path) {
+    use crate::mix_graph::{MixGraph, canonical};
+    let linked: BTreeSet<PathBuf> = manifest
+        .native
+        .crates
+        .iter()
+        .filter_map(|entry| entry.path.as_deref())
+        .map(|path| canonical(&manifest_dir.join(path).join("Cargo.toml")))
+        .collect();
+    if !manifest.rust.packages.is_empty() {
+        return; // The project picked its crates by name.
+    }
+    for spec in &manifest.beam_projects {
+        let BeamProjectSection::Mix(mix) = spec else {
+            continue;
+        };
+        let dir = manifest_dir.join(&mix.project);
+        if !dir.join("mix.exs").is_file() {
+            continue;
+        }
+        // Mix reports an unreadable project itself when the build reaches it.
+        let Ok(leaves) = MixGraph::probe(&dir, &[], &[("MIX_ENV", "prod")])
+            .and_then(|graph| graph.leaf_crates())
+        else {
+            continue;
+        };
+        for found in leaves {
+            let leaf = found.leaf;
+            if leaf.uses_dream_sdk && !linked.contains(&canonical(&leaf.manifest_path)) {
+                eprintln!(
+                    "dreamvm build: warning: Rust crate `{name}` in {dir} is not linked into the \
+                     executable\n\
+                     help: add `{name} = {{ path = {path:?} }}` to the crate `[rust] manifest` names, \
+                     and `use {ident} as _;` to its src/lib.rs",
+                    name = leaf.package_name,
+                    dir = leaf.crate_dir.display(),
+                    path = leaf.crate_dir,
+                    ident = leaf.crate_ident,
+                );
+            }
+        }
+    }
+}
+
 /// The manifests of the members of the Cargo workspace whose root manifest is
 /// `cargo_toml`, in `workspace_dir`. Cargo itself reports them, so member
 /// globs, `exclude`, and implicit path members are read as Cargo reads them.
@@ -2536,6 +2582,7 @@ fn generate_and_build(
         eprintln!("dreamvm build: {error}");
         EXIT_USAGE
     })?;
+    note_unlinked_mix_crates(&effective_manifest, &manifest_dir);
 
     let user_lock_bytes = match &effective_manifest.rust.lockfile_path {
         Some(path) => read_user_lockfile(path, options.locked)

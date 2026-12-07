@@ -303,7 +303,7 @@ fn run_suites(args: &TestArgs) -> Result<ExitCode, TestError> {
     }
 
     let native = if run_beam {
-        project.prepare_native()?
+        project.prepare_native("test")?
     } else {
         NativePrep::default()
     };
@@ -311,14 +311,8 @@ fn run_suites(args: &TestArgs) -> Result<ExitCode, TestError> {
     project.compile_beam("test", &envs, Some(&native))?;
 
     if run_beam {
-        let mix_envs = [envs.clone(), native.mix_env()].concat();
         for beam in &beam_projects {
-            let suite_envs = if beam.kind == BeamProjectKind::Mix {
-                &mix_envs
-            } else {
-                &envs
-            };
-            let code = run_beam_suite(beam, suite_envs, &args.filters, &args.runner_args)?;
+            let code = run_beam_suite(beam, &envs, &native, &args.filters, &args.runner_args)?;
             if code != 0 {
                 return Ok(exit_code(code));
             }
@@ -334,6 +328,7 @@ fn run_suites(args: &TestArgs) -> Result<ExitCode, TestError> {
 fn run_beam_suite(
     project: &BeamProject,
     envs: &[(String, OsString)],
+    native: &NativePrep,
     filters: &[String],
     runner_args: &[String],
 ) -> Result<i32, String> {
@@ -347,8 +342,9 @@ fn run_beam_suite(
                 return Ok(0);
             }
             let build = MixBuild::new("test").with_process_build_path();
+            let tool = project.tool.as_deref();
             let mut command =
-                crate::project::mix_command(&project.dir, project.tool.as_deref(), &build, envs)?;
+                crate::project::mix_command(&project.dir, tool, &build, envs, Some(native))?;
             command.arg("test").args(filters).args(runner_args);
             crate::project::run_child(command, "`mix test`")
         }
@@ -464,9 +460,16 @@ fn run_without_project(args: &TestArgs) -> Result<ExitCode, TestError> {
             dir: cwd,
             tool: None,
         };
+        let native = project.prepare_native("test")?;
+        let envs: Vec<_> = native
+            .preload_list()?
+            .map(|list| (crate::project::PRELOAD_CDYLIBS_ENV.to_owned(), list))
+            .into_iter()
+            .collect();
         return Ok(exit_code(run_beam_suite(
             &project,
-            &[],
+            &envs,
+            &native,
             &args.filters,
             &args.runner_args,
         )?));

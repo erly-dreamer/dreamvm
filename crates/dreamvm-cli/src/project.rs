@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
+use dreamvm_build::companion_stubs::CompanionModuleInput;
 use dreamvm_host_runtime::config::unified::{
     BeamProjectKind, EffectiveDreamConfig, ManifestSearch, MixBuild, ProjectRuntime,
     ResolvedDreamConfig, SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides,
@@ -24,6 +25,9 @@ use dreamvm_host_runtime::dev_reload::{
     parse_leaf_manifest,
 };
 use dreamvm_runner::toolchain::{self, MixOutput};
+
+use crate::companions::{self, LeafExports, StagedGeneration};
+use crate::mix_graph::{GraphLeaf, MixGraph, canonical};
 
 /// Process-list variable naming leaf `cdylib`s a child `dreamvm` loads at startup.
 pub(crate) const PRELOAD_CDYLIBS_ENV: &str = "DREAMVM_PRELOAD_CDYLIBS";
@@ -84,13 +88,31 @@ pub(crate) enum ProjectShape {
     Empty,
 }
 
-/// `[rust]` leaf crates prepared for loading into a BEAM-outer VM.
+/// Rust leaf crates prepared for loading into a BEAM-outer VM.
 #[derive(Debug, Default)]
 pub(crate) struct NativePrep {
     /// Built leaf `cdylib`s, in discovery order.
     pub cdylibs: Vec<PathBuf>,
-    /// `<project>/.dreamvm/companions/ebin`, when stubs or the LiveView adapter were written.
+    /// Directory of companion stubs and the LiveView adapter, when there are any.
     pub companion_ebin: Option<PathBuf>,
+    /// The stubs in `companion_ebin`.
+    pub companions: Vec<CompanionModuleInput>,
+}
+
+/// What [`NativePrep`] is made from.
+pub(crate) struct NativeInputs {
+    /// The directory whose `.dreamvm/companions` holds the result.
+    pub dir: PathBuf,
+    /// The directory whose Cargo configuration selects the target directory.
+    pub cargo_dir: PathBuf,
+    pub leaves: Vec<GraphLeaf>,
+    /// `[rust] companion_modules`.
+    pub companion_modules: Option<Vec<String>>,
+    /// The directory of `[rust] manifest`, scanned for listed companion
+    /// modules that no compiled crate can describe.
+    pub rust_dir: Option<PathBuf>,
+    /// Compiled BEAM directories a companion stub must not shadow.
+    pub ebins: Vec<PathBuf>,
 }
 
 impl Project {
@@ -137,8 +159,36 @@ impl Project {
             locked,
             ..UnifiedCliOverrides::default()
         };
+        Self::resolve(start_dir, subcommand, &cli, &env)
+    }
+
+    /// [`Project::discover_in`] from the files around `start_dir` alone,
+    /// ignoring a manifest, configuration, or profile an enclosing `dreamvm`
+    /// exported for another project.
+    ///
+    /// # Errors
+    ///
+    /// As [`Project::discover`].
+    pub(crate) fn discover_from_files(
+        start_dir: &Path,
+        subcommand: SubcommandKind,
+    ) -> Result<Option<Self>, String> {
+        let env = UnifiedEnvOverrides::from_lookup(|name| match name {
+            "DREAMVM_MANIFEST" | "DREAMVM_CONFIG" | "DREAMVM_PROFILE" => None,
+            _ => std::env::var_os(name),
+        })
+        .map_err(|error| error.to_string())?;
+        Self::resolve(start_dir, subcommand, &UnifiedCliOverrides::default(), &env)
+    }
+
+    fn resolve(
+        start_dir: &Path,
+        subcommand: SubcommandKind,
+        cli: &UnifiedCliOverrides,
+        env: &UnifiedEnvOverrides,
+    ) -> Result<Option<Self>, String> {
         let loaded =
-            load_and_resolve_unified(start_dir, ManifestSearch::Upward, subcommand, &cli, &env)
+            load_and_resolve_unified(start_dir, ManifestSearch::Upward, subcommand, cli, env)
                 .map_err(|error| error.to_string())?;
         let Some(manifest_path) = loaded.file else {
             return Ok(None);
@@ -150,7 +200,7 @@ impl Project {
             runtime_config_path,
             dir,
             resolved,
-            locked,
+            locked: cli.locked,
         }))
     }
 
@@ -317,8 +367,14 @@ impl Project {
         envs: &[(String, OsString)],
         native: Option<&NativePrep>,
     ) -> Result<(), String> {
-        let mix_envs = native.map(NativePrep::mix_env).unwrap_or_default();
-        compile_beam_projects(&self.beam_projects(), mix_env, envs, &mix_envs)
+        compile_beam_projects(&self.beam_projects(), mix_env, envs, native)?;
+        // A first build compiles modules that were not there to check before.
+        match native {
+            Some(native) => {
+                companions::check_collisions(&native.companions, &self.ebin_dirs(mix_env))
+            }
+            None => Ok(()),
+        }
     }
 
     /// The `[rust]` leaf library crates a BEAM-outer project loads into its VM:
@@ -348,108 +404,93 @@ impl Project {
         Ok(leaves)
     }
 
-    /// Build every leaf crate as a loadable `cdylib` and write companion
-    /// `.beam` stubs (plus the LiveView adapter when a leaf uses
-    /// `dreamvm-liveview`) into `.dreamvm/companions/ebin`.
+    /// Fetch Mix dependencies that were never fetched, then build the Rust
+    /// crates of the project and its active Mix packages, with their companion
+    /// `.beam` stubs.
     ///
     /// # Errors
     ///
-    /// Returns the rendered compiler diagnostics of the first leaf that fails to build.
-    pub(crate) fn prepare_native(&self) -> Result<NativePrep, String> {
-        let leaves = self.leaf_crates()?;
-        let mut prep = NativePrep::default();
-        if !leaves.is_empty() {
-            let dirs = LeafBuildDirs::for_cargo_dir(&self.cargo_dir())?;
-            for leaf in &leaves {
-                eprintln!("dreamvm: building Rust crate `{}`", leaf.package_name);
-                let cdylib = build_dev_leaf_cdylib(
-                    leaf,
-                    &dirs.dream_crates_dir,
-                    &dirs.work_dir,
-                    &dirs.cargo_target_dir,
-                )
-                .map_err(|diagnostics| {
-                    let mut message = format!("Rust crate `{}` failed to build", leaf.package_name);
-                    for d in &diagnostics {
-                        message.push_str(&format!(
-                            "\n  {}:{}:{}: {}",
-                            d.file, d.line, d.column, d.message
-                        ));
-                    }
-                    message
-                })?;
-                prep.cdylibs.push(cdylib);
+    /// Returns the compiler diagnostics of the first crate that fails to
+    /// build, or why its companions cannot be published.
+    pub(crate) fn prepare_native(&self, mix_env: &str) -> Result<NativePrep, String> {
+        for project in self.beam_projects() {
+            if project.kind == BeamProjectKind::Mix {
+                let build = MixBuild::new(mix_env).with_process_build_path();
+                fetch_mix_deps(&project, &build, &self.child_env(mix_env, None))?;
             }
         }
-        prep.companion_ebin = self.write_companions(&leaves)?;
-        Ok(prep)
+        self.native_inputs(mix_env)?.prepare()
     }
 
-    /// Write companion `.beam` stubs and, when a leaf uses `dreamvm-liveview`,
-    /// the LiveView adapter into `.dreamvm/companions/ebin`.
+    /// The crates [`Project::prepare_native`] builds.
     ///
     /// # Errors
     ///
-    /// Returns a message when sources cannot be scanned or files cannot be written.
-    pub(crate) fn write_companions(
+    /// As [`Project::leaf_crates`].
+    pub(crate) fn native_inputs(&self, mix_env: &str) -> Result<NativeInputs, String> {
+        let graphs: Vec<MixGraph> = self
+            .beam_projects()
+            .iter()
+            .filter(|project| {
+                project.kind == BeamProjectKind::Mix && project.dir.join("mix.exs").is_file()
+            })
+            .filter_map(|project| probe_or_note(&project.dir, mix_env))
+            .collect();
+        self.native_inputs_with(mix_env, &graphs)
+    }
+
+    /// [`Project::native_inputs`] for Mix projects already resolved to `graphs`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Project::leaf_crates`].
+    pub(crate) fn native_inputs_with(
         &self,
-        leaves: &[DiscoveredLeafCrate],
-    ) -> Result<Option<PathBuf>, String> {
-        let ebin = self.dir.join(".dreamvm/companions/ebin");
-        // The directory holds only generated stubs: rebuild it from the current module set so
-        // a removed companion cannot linger on the code path.
-        match std::fs::remove_dir_all(&ebin) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "cannot reset the generated companion directory {}: {error}",
-                    ebin.display()
-                ));
-            }
+        mix_env: &str,
+        graphs: &[MixGraph],
+    ) -> Result<NativeInputs, String> {
+        let mut leaves: Vec<GraphLeaf> = self
+            .leaf_crates()?
+            .into_iter()
+            .map(|leaf| GraphLeaf {
+                leaf,
+                fetched: false,
+            })
+            .collect();
+        for graph in graphs {
+            leaves.extend(graph.leaf_crates()?);
         }
-        let mut wrote = false;
-        let companions = self
-            .config()
-            .rust_companion_modules
-            .as_deref()
-            .unwrap_or_default();
-        if !companions.is_empty() {
-            let mut roots: Vec<PathBuf> =
-                leaves.iter().map(|leaf| leaf.crate_dir.clone()).collect();
-            if let Some(parent) = self.rust_manifest().as_deref().and_then(Path::parent)
-                && !roots.iter().any(|root| root == parent)
-            {
-                roots.push(parent.to_path_buf());
-            }
-            let modules =
-                crate::companion_discovery::discover_companion_modules(companions, &roots)?;
-            dreamvm_build::companion_stubs::write_companion_stubs_to_ebin(&ebin, None, &modules)
-                .map_err(|error| format!("cannot write companion modules: {error}"))?;
-            wrote = true;
+        // The same crate may be spelled two ways; the first spelling wins.
+        let mut seen = std::collections::BTreeSet::new();
+        leaves.retain(|found| seen.insert(canonical(&found.leaf.manifest_path)));
+        let mut inputs = self.inputs_for(mix_env, leaves);
+        inputs
+            .ebins
+            .extend(graphs.iter().flat_map(MixGraph::ebin_dirs));
+        Ok(inputs)
+    }
+
+    /// This project's settings applied to `leaves`.
+    pub(crate) fn inputs_for(&self, mix_env: &str, leaves: Vec<GraphLeaf>) -> NativeInputs {
+        NativeInputs {
+            dir: self.dir.clone(),
+            cargo_dir: self.cargo_dir(),
+            leaves,
+            companion_modules: self.config().rust_companion_modules.clone(),
+            rust_dir: self
+                .rust_manifest()
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+            ebins: self.ebin_dirs(mix_env),
         }
-        if leaves.iter().any(uses_liveview) {
-            std::fs::create_dir_all(&ebin)
-                .and_then(|()| {
-                    std::fs::write(ebin.join("Elixir.DreamVM.LiveView.beam"), LIVEVIEW_BEAM)
-                })
-                .and_then(|()| {
-                    std::fs::write(
-                        ebin.join("Elixir.DreamVM.LiveView.Adapter.beam"),
-                        LIVEVIEW_ADAPTER_BEAM,
-                    )
-                })
-                .map_err(|error| format!("cannot write {}: {error}", ebin.display()))?;
-            wrote = true;
-        }
-        Ok(wrote.then_some(ebin))
     }
 
     /// Environment a child process needs to reproduce this project's context:
     /// `DREAMVM_MANIFEST`, optional `DREAMVM_CONFIG` (only when a Rung 3
     /// runtime overlay is active), `DREAMVM_PROFILE`, `DREAMVM_PROJECT_LOCKED`,
     /// `DREAMVM_BEAM_LIB_DIRS`, configured runtime roots, and preloaded leaf
-    /// crates. Mix children also need [`NativePrep::mix_env`].
+    /// crates. [`mix_command`] adds what only Mix needs.
     pub(crate) fn child_env(
         &self,
         mix_env: &str,
@@ -499,38 +540,290 @@ impl Project {
             }
         }
         if let Some(native) = native
-            && !native.cdylibs.is_empty()
-            && let Ok(joined) = std::env::join_paths(&native.cdylibs)
+            && let Ok(Some(list)) = native.preload_list()
         {
-            envs.push((PRELOAD_CDYLIBS_ENV.to_owned(), joined));
+            envs.push((PRELOAD_CDYLIBS_ENV.to_owned(), list));
         }
         envs
     }
 }
 
-impl NativePrep {
-    /// The environment a Mix child adds to [`Project::child_env`]: an
-    /// `ERL_AFLAGS` that loads the companion modules before Mix prunes the
-    /// code path (see [`companion_erl_aflags`]). Other children find the
-    /// companion `ebin` on their code path directly.
-    pub(crate) fn mix_env(&self) -> Vec<(String, OsString)> {
-        self.companion_ebin
-            .iter()
-            .map(|ebin| {
-                let inherited = std::env::var_os("ERL_AFLAGS");
-                let aflags = companion_erl_aflags(ebin, inherited.as_deref());
-                ("ERL_AFLAGS".to_owned(), aflags)
-            })
-            .collect()
+impl BeamProject {
+    /// [`Project::prepare_native`] for a project with no `dreamvm.toml`. Only
+    /// Mix projects have their Rust crates found this way.
+    ///
+    /// # Errors
+    ///
+    /// As [`Project::prepare_native`].
+    pub(crate) fn prepare_native(&self, mix_env: &str) -> Result<NativePrep, String> {
+        if self.kind != BeamProjectKind::Mix {
+            return Ok(NativePrep::default());
+        }
+        let build = MixBuild::new(mix_env).with_process_build_path();
+        fetch_mix_deps(self, &build, &[])?;
+        match probe_or_note(&self.dir, mix_env) {
+            Some(graph) => NativeInputs::for_mix(&self.dir, &graph)?.prepare(),
+            None => Ok(NativePrep::default()),
+        }
     }
 }
 
-/// `ERL_AFLAGS` with [`companion_erl_flags`] for `ebin` ahead of the
-/// `inherited` `ERL_AFLAGS`, so a user `-extra` still comes after them. Each generated
-/// character that would split or quote a launcher argument is
-/// backslash-escaped, which OTP's `erl` and the `dreamvm` launchers both read
-/// literally.
-pub(crate) fn companion_erl_aflags(ebin: &Path, inherited: Option<&std::ffi::OsStr>) -> OsString {
+/// The Mix graph of `mix_dir` under `mix_env`, or `None` after a note when Mix
+/// cannot read the project. The Mix command that follows reports why in full.
+pub(crate) fn probe_or_note(mix_dir: &Path, mix_env: &str) -> Option<MixGraph> {
+    MixGraph::probe(mix_dir, &[], &[("MIX_ENV", mix_env)])
+        .inspect_err(|reason| note_unreadable_mix(mix_dir, reason))
+        .ok()
+}
+
+/// Says that Mix cannot read `mix_dir`, so its dependencies' crates are skipped.
+pub(crate) fn note_unreadable_mix(mix_dir: &Path, reason: &str) {
+    eprintln!(
+        "dreamvm: skipping Rust crates of Mix dependencies; Mix cannot read {}: {reason}",
+        mix_dir.display()
+    );
+}
+
+impl NativeInputs {
+    /// `leaves` with the default settings, for a project in `dir` with no
+    /// `dreamvm.toml` of its own.
+    pub(crate) fn new(dir: &Path, leaves: Vec<GraphLeaf>) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            cargo_dir: dir.to_path_buf(),
+            leaves,
+            companion_modules: None,
+            rust_dir: None,
+            ebins: Vec::new(),
+        }
+    }
+
+    /// The crates of a Mix project with no `dreamvm.toml` of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`MixGraph::leaf_crates`].
+    pub(crate) fn for_mix(mix_dir: &Path, graph: &MixGraph) -> Result<Self, String> {
+        let mut inputs = Self::new(mix_dir, graph.leaf_crates()?);
+        inputs.ebins = graph.ebin_dirs();
+        Ok(inputs)
+    }
+
+    /// Build the crates, read what they register, and publish both the
+    /// libraries and their companion stubs as one immutable generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when a crate fails to build or load, two crates
+    /// conflict, or the generation cannot be published. An
+    /// [optional](GraphLeaf::optional) crate that fails to build is reported
+    /// and left out.
+    pub(crate) fn prepare(&self) -> Result<NativePrep, String> {
+        if self.leaves.is_empty() {
+            let modules = self.companion_modules(&[], true)?;
+            let ebin = self.publish_companions(&modules)?;
+            return Ok(NativePrep {
+                cdylibs: Vec::new(),
+                companion_ebin: ebin,
+                companions: modules,
+            });
+        }
+        let mut names = std::collections::BTreeMap::new();
+        for GraphLeaf { leaf, .. } in &self.leaves {
+            if let Some(other) = names.insert(&leaf.crate_ident, &leaf.manifest_path) {
+                return Err(format!(
+                    "two Rust crates are named `{}`: {} and {}; rename one of them",
+                    leaf.crate_ident,
+                    other.display(),
+                    leaf.manifest_path.display()
+                ));
+            }
+        }
+
+        let dirs = LeafBuildDirs::for_cargo_dir(&self.cargo_dir)?;
+        let mut staged = StagedGeneration::new(&self.dir)?;
+        let mut libraries = Vec::new();
+        for found in &self.leaves {
+            let leaf = &found.leaf;
+            if found.optional() && leaf.crate_type_without_rlib.is_some() {
+                eprintln!(
+                    "dreamvm: not loading dependency crate `{}`: it builds only a C library \
+                     (`crate-type = [\"cdylib\"]`)",
+                    leaf.package_name
+                );
+                continue;
+            }
+            eprintln!("dreamvm: building Rust crate `{}`", leaf.package_name);
+            let built = build_dev_leaf_cdylib(
+                leaf,
+                &dirs.dream_crates_dir,
+                &dirs.work_dir,
+                &dirs.cargo_target_dir,
+            );
+            match built {
+                Ok(cdylib) => libraries.push((leaf, staged.add_cdylib(&cdylib)?)),
+                Err(diagnostics) => {
+                    let mut message = format!("Rust crate `{}` failed to build", leaf.package_name);
+                    for d in &diagnostics {
+                        message.push_str(&format!(
+                            "\n  {}:{}:{}: {}",
+                            d.file, d.line, d.column, d.message
+                        ));
+                    }
+                    if !found.optional() {
+                        return Err(message);
+                    }
+                    eprintln!("dreamvm: continuing without a dependency's crate: {message}");
+                }
+            }
+        }
+
+        let exports = self.read_exports(&libraries, &dirs.work_dir)?;
+        let modules = self.companion_modules(&exports, true)?;
+        companions::check_collisions(&modules, &self.ebins)?;
+        self.add_beams(&mut staged, &modules)?;
+        let generation = staged.publish()?;
+        Ok(NativePrep {
+            cdylibs: generation.cdylibs,
+            companion_ebin: generation.ebin,
+            companions: modules,
+        })
+    }
+
+    /// What each library registers, read by loading it into this process once
+    /// its ABI stamp is verified.
+    fn read_exports(
+        &self,
+        libraries: &[(&DiscoveredLeafCrate, PathBuf)],
+        work_dir: &Path,
+    ) -> Result<Vec<LeafExports>, String> {
+        let wanted = |leaf: &DiscoveredLeafCrate| match &self.companion_modules {
+            // Rustler functions belong to the Elixir module that loads them.
+            None => leaf.uses_dream_sdk,
+            Some(list) => !list.is_empty(),
+        };
+        let mut libraries = libraries.iter().filter(|(leaf, _)| wanted(leaf)).peekable();
+        if libraries.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        let scratch = tempfile::Builder::new()
+            .prefix("exports-")
+            .tempdir_in(work_dir)
+            .map_err(|error| format!("cannot write {}: {error}", work_dir.display()))?;
+        let registry = new_leaf_registry(scratch.path());
+        libraries
+            .map(|(leaf, library)| {
+                registry
+                    .load_crate_generation(&leaf.crate_ident, library)
+                    .map(|report| LeafExports::from_report(&leaf.package_name, &report))
+                    .map_err(|error| {
+                        format!("cannot load Rust crate `{}`: {error}", leaf.package_name)
+                    })
+            })
+            .collect()
+    }
+
+    /// The companion stubs for `exports`. `complete` says every crate that
+    /// could be compiled is in `exports`; otherwise, and when there is no
+    /// loadable crate at all, listed modules fall back to the Rust sources.
+    ///
+    /// # Errors
+    ///
+    /// As [`companions::companion_modules`].
+    pub(crate) fn companion_modules(
+        &self,
+        exports: &[LeafExports],
+        complete: bool,
+    ) -> Result<Vec<CompanionModuleInput>, String> {
+        let selection = self.companion_modules.as_deref();
+        let Some(listed) = selection else {
+            return companions::companion_modules(None, exports);
+        };
+        if listed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if complete && !self.leaves.is_empty() {
+            return companions::companion_modules(selection, exports);
+        }
+        let mut roots: Vec<PathBuf> = self
+            .leaves
+            .iter()
+            .map(|found| found.leaf.crate_dir.clone())
+            .collect();
+        roots.extend(self.rust_dir.clone().filter(|dir| !roots.contains(dir)));
+        crate::companion_discovery::discover_companion_modules(listed, &roots)
+    }
+
+    /// Publish `modules`, and the LiveView adapter when a crate uses
+    /// `dreamvm-liveview`, without any libraries. Returns their directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when they collide with a real module or cannot be
+    /// written.
+    pub(crate) fn publish_companions(
+        &self,
+        modules: &[CompanionModuleInput],
+    ) -> Result<Option<PathBuf>, String> {
+        companions::check_collisions(modules, &self.ebins)?;
+        if modules.is_empty() && !self.uses_liveview() {
+            companions::clear(&self.dir)?;
+            return Ok(None);
+        }
+        let mut staged = StagedGeneration::new(&self.dir)?;
+        self.add_beams(&mut staged, modules)?;
+        Ok(staged.publish()?.ebin)
+    }
+
+    fn add_beams(
+        &self,
+        staged: &mut StagedGeneration,
+        modules: &[CompanionModuleInput],
+    ) -> Result<(), String> {
+        staged.add_stubs(modules)?;
+        if self.uses_liveview() {
+            staged.add_beam("Elixir.DreamVM.LiveView", LIVEVIEW_BEAM)?;
+            staged.add_beam("Elixir.DreamVM.LiveView.Adapter", LIVEVIEW_ADAPTER_BEAM)?;
+        }
+        Ok(())
+    }
+
+    fn uses_liveview(&self) -> bool {
+        self.leaves.iter().any(|found| uses_liveview(&found.leaf))
+    }
+}
+
+impl NativePrep {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cdylibs.is_empty() && self.companion_ebin.is_none()
+    }
+
+    /// The `DREAMVM_PRELOAD_CDYLIBS` value, when there are crates to load.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when a path contains the list separator.
+    pub(crate) fn preload_list(&self) -> Result<Option<OsString>, String> {
+        if self.cdylibs.is_empty() {
+            return Ok(None);
+        }
+        std::env::join_paths(&self.cdylibs)
+            .map(Some)
+            .map_err(|error| format!("cannot list the Rust crates to load: {error}"))
+    }
+
+    /// The `ERL_AFLAGS` text that loads the companion modules before Mix
+    /// prunes the code path. Only Mix needs it: other children find the
+    /// companion `ebin` on their code path.
+    pub(crate) fn companion_aflags(&self) -> Option<String> {
+        self.companion_ebin.as_deref().map(companion_erl_aflags)
+    }
+}
+
+/// [`companion_erl_flags`] for `ebin` as `ERL_AFLAGS` text. Each character
+/// that would split or quote a launcher argument is backslash-escaped, which
+/// OTP's `erl` and the `dreamvm` launchers both read literally.
+pub(crate) fn companion_erl_aflags(ebin: &Path) -> String {
     let mut aflags = String::new();
     for flag in companion_erl_flags(ebin) {
         for c in flag.chars() {
@@ -541,8 +834,15 @@ pub(crate) fn companion_erl_aflags(ebin: &Path, inherited: Option<&std::ffi::OsS
         }
         aflags.push(' ');
     }
-    let mut aflags = OsString::from(aflags.trim_end());
-    if let Some(user) = inherited.filter(|user| !user.is_empty()) {
+    aflags.truncate(aflags.trim_end().len());
+    aflags
+}
+
+/// `generated` flags ahead of the `user`'s own `ERL_AFLAGS`, so a user
+/// `-extra` still comes after them.
+pub(crate) fn join_aflags(generated: &str, user: Option<OsString>) -> OsString {
+    let mut aflags = OsString::from(generated);
+    if let Some(user) = user {
         aflags.push(" ");
         aflags.push(user);
     }
@@ -643,8 +943,8 @@ pub(crate) fn cargo_binary_in(manifest: &Path, bin: Option<&str>) -> Option<Carg
 
 /// Fetch dependencies when needed and compile each BEAM subproject.
 ///
-/// `mix_env` selects `MIX_ENV` for Mix and the matching rebar3 profile;
-/// `mix_envs` are added to `envs` for Mix only (see [`NativePrep::mix_env`]).
+/// `mix_env` selects `MIX_ENV` for Mix and the matching rebar3 profile; Mix
+/// compiles against the companion modules of `native`.
 ///
 /// # Errors
 ///
@@ -653,22 +953,15 @@ pub(crate) fn compile_beam_projects(
     projects: &[BeamProject],
     mix_env: &str,
     envs: &[(String, OsString)],
-    mix_envs: &[(String, OsString)],
+    native: Option<&NativePrep>,
 ) -> Result<(), String> {
     for project in projects {
         match project.kind {
             BeamProjectKind::Mix => {
                 let build = MixBuild::new(mix_env).with_process_build_path();
-                let all_envs = [envs, mix_envs].concat();
-                if !project.dir.join("deps").is_dir() && project.dir.join("mix.lock").is_file() {
-                    let mut deps_cmd =
-                        mix_command(&project.dir, project.tool.as_deref(), &build, &all_envs)?;
-                    deps_cmd.arg("deps.get").stdin(Stdio::null());
-                    toolchain::run_mix_task(deps_cmd, "deps.get", &project.dir, MixOutput::Inherit)
-                        .map_err(|error| error.to_string())?;
-                }
-                let mut command =
-                    mix_command(&project.dir, project.tool.as_deref(), &build, &all_envs)?;
+                fetch_mix_deps(project, &build, envs)?;
+                let tool = project.tool.as_deref();
+                let mut command = mix_command(&project.dir, tool, &build, envs, native)?;
                 command.stdin(Stdio::null());
                 toolchain::compile_with_command(command, &project.dir, MixOutput::Inherit)
                     .map_err(|error| error.to_string())?;
@@ -686,6 +979,21 @@ pub(crate) fn compile_beam_projects(
         }
     }
     Ok(())
+}
+
+/// Run `mix deps.get` for a locked project whose dependencies were never fetched.
+fn fetch_mix_deps(
+    project: &BeamProject,
+    build: &MixBuild,
+    envs: &[(String, OsString)],
+) -> Result<(), String> {
+    if project.dir.join("deps").is_dir() || !project.dir.join("mix.lock").is_file() {
+        return Ok(());
+    }
+    let mut command = mix_command(&project.dir, project.tool.as_deref(), build, envs, None)?;
+    command.arg("deps.get").stdin(Stdio::null());
+    toolchain::run_mix_task(command, "deps.get", &project.dir, MixOutput::Inherit)
+        .map_err(|error| error.to_string())
 }
 
 fn uses_liveview(leaf: &DiscoveredLeafCrate) -> bool {
@@ -710,29 +1018,51 @@ fn uses_liveview(leaf: &DiscoveredLeafCrate) -> bool {
 
 /// Apply resolved project environment variables to a child command, clearing
 /// any inherited ambient `DREAMVM_CONFIG` when `envs` carries no Rung 3
-/// runtime overlay.
+/// runtime overlay, and the Rust crates an enclosing `dreamvm mix` prepared
+/// for its own project.
 pub(crate) fn apply_child_env(command: &mut Command, envs: &[(String, OsString)]) {
-    if !envs.iter().any(|(k, _)| k == "DREAMVM_CONFIG") {
-        command.env_remove("DREAMVM_CONFIG");
+    for name in [
+        "DREAMVM_CONFIG",
+        PRELOAD_CDYLIBS_ENV,
+        crate::mix_cmd::RECEIPT_ENV,
+    ] {
+        command.env_remove(name);
     }
+    match crate::mix_cmd::user_aflags() {
+        Some(aflags) => command.env("ERL_AFLAGS", aflags),
+        None => command.env_remove("ERL_AFLAGS"),
+    };
     command.envs(envs.iter().map(|(k, v)| (k, v)));
 }
 
 /// Mix in `dir` with `envs`, building into `build`: `tool` when the project
-/// names its own Mix executable, else this executable.
+/// names its own Mix executable, else this executable. Mix runs with the
+/// companion modules of `native` loaded, and with a receipt that keeps it from
+/// preparing the project's Rust crates again.
 ///
 /// # Errors
 ///
-/// Returns a message when this executable cannot be located.
+/// Returns a message when this executable cannot be located, or a prepared
+/// file has disappeared.
 pub(crate) fn mix_command(
     dir: &Path,
     tool: Option<&Path>,
     build: &MixBuild,
     envs: &[(String, OsString)],
+    native: Option<&NativePrep>,
 ) -> Result<Command, String> {
     let mut command =
         toolchain::mix_command(dir, build, tool).map_err(|error| error.to_string())?;
     apply_child_env(&mut command, envs);
+    let unprepared = NativePrep::default();
+    let native = native.unwrap_or(&unprepared);
+    if let Some(generated) = native.companion_aflags() {
+        let aflags = join_aflags(&generated, crate::mix_cmd::user_aflags());
+        command.env("ERL_AFLAGS", aflags);
+    }
+    if let Some(receipt) = crate::mix_cmd::child_receipt(dir, &build.env, None, native)? {
+        command.env(crate::mix_cmd::RECEIPT_ENV, receipt);
+    }
     Ok(command)
 }
 
@@ -1183,9 +1513,9 @@ mod tests {
                 ),
             );
             let project = load(tmp.path());
-            let leaves = project.leaf_crates().unwrap();
-            assert_eq!(leaves.len(), 1, "{deps}");
-            let ebin = project.write_companions(&leaves).unwrap();
+            let inputs = project.native_inputs_with("dev", &[]).unwrap();
+            assert_eq!(inputs.leaves.len(), 1, "{deps}");
+            let ebin = inputs.publish_companions(&[]).unwrap();
             assert_eq!(ebin.is_some(), expected, "{deps}");
             if let Some(ebin) = ebin {
                 for (beam, bytes) in [
@@ -1458,7 +1788,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ebin = tmp.path().join("companion ebin");
         write(&ebin.join("fast_bif.beam"), "");
-        let aflags = companion_erl_aflags(&ebin, Some(std::ffi::OsStr::new("-extra user_arg")));
+        let aflags = join_aflags(&companion_erl_aflags(&ebin), Some("-extra user_arg".into()));
         let aflags = aflags.to_string_lossy();
         let escaped_ebin = ebin.display().to_string().replace(' ', "\\ ");
         assert_eq!(

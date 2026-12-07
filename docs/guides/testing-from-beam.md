@@ -22,12 +22,20 @@ for linked Rust crates.
 
 ### Elixir (Mix / ExUnit)
 
-Run your Mix test suite directly under DREAM:
+Run your Mix test suite directly under DREAM, with or without a
+`dreamvm.toml`:
 
 ```console
 dreamvm mix test
 dreamvm mix test test/my_app/pricing_test.exs --seed 0
 ```
+
+`dreamvm mix` first builds and loads the Rust crates in your project and in the
+Mix dependencies active for that environment, so tests call `#[bif]` functions
+directly. A test that runs `mix` in the same project and environment reuses
+them; one that runs `mix` in another project gets that project's crates
+instead. See the
+[first Rust function walkthrough](elixir-with-rust.md#call-your-first-rust-function-from-a-mix-project).
 
 To run your Mix test suite on the assembled DREAM runtime with statically
 linked native Rust crates (while Mix compiles and loads BEAM test artifacts in

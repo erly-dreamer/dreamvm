@@ -2034,7 +2034,9 @@ fn once_fails_when_a_forced_dependency_build_fails() {
     let project = tmp.path();
     std::fs::write(
         project.join("mix.exs"),
-        "defmodule ForcedDep.MixProject do\n  use Mix.Project\nend\n",
+        "defmodule ForcedDep.MixProject do\n  use Mix.Project\n  def project do\n    \
+         [app: :forced_dep, version: \"0.1.0\", deps: [{:legacy_nif, path: \"deps/legacy_nif\"}]]\n  \
+         end\nend\n",
     )
     .unwrap();
     // A Rustler crate that builds only a `cdylib`, which DREAM cannot link.
@@ -2043,10 +2045,16 @@ fn once_fails_when_a_forced_dependency_build_fails() {
     std::fs::write(
         crate_dir.join("Cargo.toml"),
         "[package]\nname = \"legacy_nif\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-         [lib]\ncrate-type = [\"cdylib\"]\n",
+         [lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrustler = \"0.37\"\n",
     )
     .unwrap();
     std::fs::write(crate_dir.join("src/lib.rs"), "").unwrap();
+    std::fs::write(
+        project.join("deps/legacy_nif/mix.exs"),
+        "defmodule LegacyNif.MixProject do\n  use Mix.Project\n  \
+         def project, do: [app: :legacy_nif, version: \"0.1.0\"]\nend\n",
+    )
+    .unwrap();
 
     let run = |force: bool| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dreamvm"));
@@ -2073,6 +2081,33 @@ fn once_fails_when_a_forced_dependency_build_fails() {
         plain.status.success(),
         "{}",
         String::from_utf8_lossy(&plain.stderr)
+    );
+}
+
+/// A project Mix cannot read hides its dependencies, so `--force-build` built nothing.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn once_fails_when_mix_cannot_name_the_forced_dependencies() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("mix.exs"),
+        "defmodule ForcedDep.MixProject do\n  use Mix.Project\nend\n",
+    )
+    .unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+    cmd.args(["dev", "--once", "--no-overlay", "--force-build"])
+        .arg(tmp.path());
+    let out = output_bounded(&mut cmd, Duration::from_secs(60));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("`--force-build` cannot find the project's dependencies"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("skipping Rust crates").count(),
+        1,
+        "{stderr}"
     );
 }
 

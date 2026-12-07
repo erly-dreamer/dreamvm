@@ -34,6 +34,7 @@ mod bisect_cmd;
 mod build_cmd;
 mod check_cmd;
 mod companion_discovery;
+mod companions;
 mod debug_cmd;
 #[doc(hidden)]
 pub mod dev_cmd;
@@ -42,6 +43,8 @@ mod incident_cmd;
 pub mod init_cmd;
 mod lint_cmd;
 mod mcp_cmd;
+mod mix_cmd;
+mod mix_graph;
 mod new_cmd;
 mod project;
 mod run_cmd;
@@ -160,7 +163,19 @@ fn run_with_bundle_provider(mut provider: dreamvm_runner::RuntimeBundleProvider)
         if let Some(exit) = build_cmd::maybe_run_internal_producer_supervisor() {
             return exit;
         }
-        if let Err(message) = project::preload_cdylibs_from_env() {
+        // Mix decides for itself which crates to load: inherited ones may
+        // belong to another project.
+        let mix = mix_cmd::MixCommandLine::current();
+        if mix.linked {
+            let args = std::env::args_os()
+                .skip(1)
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            return mix_cmd::run(args, &mut provider);
+        }
+        if !mix.is_mix
+            && let Err(message) = project::preload_cdylibs_from_env()
+        {
             eprintln!("dreamvm: {message}");
             return ExitCode::from(EXIT_INTERNAL);
         }
@@ -186,6 +201,7 @@ fn run_with_bundle_provider(mut provider: dreamvm_runner::RuntimeBundleProvider)
             Command::Test(args) => test_cmd::run(args),
             Command::Runner(runner_cmd) => match *runner_cmd {
                 dreamvm_runner::RunnerCommand::Run(args) => run_cmd::run(args, &mut provider),
+                dreamvm_runner::RunnerCommand::Mix { args } => mix_cmd::run(args, &mut provider),
                 other => dreamvm_runner::dispatch_runner_command(other, &mut provider),
             },
         }
