@@ -309,6 +309,9 @@ fn run_probe_at_commit(
             }
         }
     }
+    // Explicit `.erl` sources are compiled below; only their output is replay input, so the
+    // source paths themselves must not reach the BEAM loader.
+    resolved_pa.retain(|p| p.is_dir() || p.extension().and_then(|s| s.to_str()) != Some("erl"));
     erl_files.sort();
     erl_files.dedup();
     include_dirs.sort();
@@ -380,11 +383,29 @@ fn run_probe_at_commit(
             ));
         }
     }
-    let _ = engine.step_forward(art.max_turns.max(1));
-    match engine.evaluate_failure_reason() {
-        Some(reason) => ProbeVerdict::Bad(reason),
-        None => ProbeVerdict::Good,
+    let budget = art.max_turns.max(1);
+    let _ = engine.step_forward(budget);
+    replay_verdict(&engine, budget)
+}
+
+/// Classifies a finished built-in replay. A failure is `Bad`. `Good` needs an affirmative
+/// result: the scenario's root process ran to completion without one. A replay that
+/// ended with the root still running proved nothing either way, so it is a `Skip` that says so.
+fn replay_verdict(engine: &SimReplayEngine, budget: usize) -> ProbeVerdict {
+    if let Some(reason) = engine.evaluate_failure_reason() {
+        return ProbeVerdict::Bad(reason);
     }
+    // The scenario's entry process is the only process the replay spawns from the host on
+    // node 0, so its exit record is the only completed record there.
+    let (_, completed) = engine.cluster.nodes[0].result_watch_and_completed_counts();
+    if completed == 0 {
+        return ProbeVerdict::Skip(format!(
+            "the scenario entry did not complete within {budget} replay turns (stopped at turn \
+             {}), so the revision is neither good nor bad",
+            engine.cursor_turn()
+        ));
+    }
+    ProbeVerdict::Good
 }
 
 fn collect_erl_files_recursive(

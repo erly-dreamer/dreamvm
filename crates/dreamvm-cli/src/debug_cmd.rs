@@ -267,6 +267,20 @@ pub(crate) fn verb_freeze_plan(
     }))
 }
 
+/// Appends the truncation markers of a [`query_crashdump_value`] projection that `into` lacks.
+fn collect_truncations(projection: &Value, into: &mut Vec<Value>) {
+    for marker in projection
+        .get("truncations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if !into.contains(marker) {
+            into.push(marker.clone());
+        }
+    }
+}
+
 /// Shared verb handler for `debug.rings` over a CBOR crashdump/snapshot file.
 pub(crate) fn verb_inspect_rings(path: &Path, incident: Option<u64>) -> Result<Value, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -283,6 +297,7 @@ pub(crate) fn verb_inspect_rings(path: &Path, incident: Option<u64>) -> Result<V
         &[String::from("shadow_stacks")],
         None,
     );
+    let mut truncations = Vec::new();
     let incidents_val = if let Some(inc_id) = incident {
         serde_json::to_value(
             dump.incidents
@@ -292,21 +307,24 @@ pub(crate) fn verb_inspect_rings(path: &Path, incident: Option<u64>) -> Result<V
         )
         .unwrap_or(Value::Null)
     } else {
-        query_crashdump_value(
+        let all = query_crashdump_value(
             &dump,
             SnapshotTier::Section,
             &[String::from("incidents")],
             None,
-        )
-        .get("incidents")
-        .cloned()
-        .unwrap_or(Value::Null)
+        );
+        collect_truncations(&all, &mut truncations);
+        all.get("incidents").cloned().unwrap_or(Value::Null)
     };
+    collect_truncations(&flight, &mut truncations);
+    collect_truncations(&shadow, &mut truncations);
     Ok(json!({
         "preface": dump.preface,
         "incidents": incidents_val,
         "flight_ring": flight.get("flight_ring").cloned().unwrap_or(Value::Null),
         "shadow_stacks": shadow.get("shadow_stacks").cloned().unwrap_or(Value::Null),
+        // Capture-time and per-section omissions; empty means every excerpt above is complete.
+        "truncations": truncations,
         "next_verbs": [
             "dreamvm inspect crashdump query <path> --tier section --section incidents",
             "dreamvm test --sim --replay"
@@ -2159,19 +2177,42 @@ impl DapSession {
     }
 }
 
-/// Reads one DAP `Content-Length: N\r\n\r\n` JSON frame.
+/// Longest accepted DAP header line, `Content-Length: N` included.
+const MAX_DAP_HEADER_LINE_BYTES: u64 = 8 * 1024;
+/// Most header lines accepted before the blank line that ends a DAP frame header.
+const MAX_DAP_HEADER_LINES: usize = 64;
+
+/// Reads one DAP `Content-Length: N\r\n\r\n` JSON frame. The header is bounded in line length and
+/// line count, and the body in size, before anything is allocated for it.
 pub(crate) fn read_dap_frame(reader: &mut impl BufRead) -> std::io::Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
     let mut line = String::new();
+    let mut header_lines = 0usize;
     loop {
         line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = reader
+            .by_ref()
+            .take(MAX_DAP_HEADER_LINE_BYTES + 1)
+            .read_line(&mut line)?;
         if n == 0 {
             return Ok(None);
+        }
+        if n as u64 > MAX_DAP_HEADER_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("DAP header line exceeds {MAX_DAP_HEADER_LINE_BYTES} bytes"),
+            ));
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
+        }
+        header_lines += 1;
+        if header_lines > MAX_DAP_HEADER_LINES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("DAP header has more than {MAX_DAP_HEADER_LINES} lines"),
+            ));
         }
         if let Some(rest) = trimmed
             .strip_prefix("Content-Length:")
@@ -2485,9 +2526,22 @@ fn run_debug_replay(
         }
     } else {
         let initial_target = turn.unwrap_or(max_turns);
-        if let Err(e) = engine.goto_turn(initial_target) {
-            eprintln!("dreamvm debug replay: {e}");
-            return ExitCode::FAILURE;
+        match engine.goto_turn(initial_target) {
+            // Without `--turn` the default target is the replay budget, which a scenario that
+            // finishes earlier legitimately does not reach.
+            Ok(reached) if turn.is_some() && reached != initial_target => {
+                eprintln!(
+                    "dreamvm debug replay: the replay stopped at turn {reached} before the \
+                     requested turn {initial_target}; the scenario has no schedulable work \
+                     past turn {reached}"
+                );
+                return ExitCode::FAILURE;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("dreamvm debug replay: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     }
 
@@ -2595,7 +2649,9 @@ fn run_debug_replay(
         }
     }
 
-    for cmd_group in commands {
+    // A failure after the engine has advanced still prints what was gathered up to it.
+    let mut failure: Option<(String, u8)> = None;
+    'script: for cmd_group in commands {
         for sub in cmd_group
             .split(';')
             .map(str::trim)
@@ -2605,35 +2661,26 @@ fn run_debug_replay(
                 Ok(val) if !val.is_null() => events.push(val),
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!("dreamvm debug replay: {e}");
-                    return ExitCode::from(crate::EXIT_USAGE);
+                    failure = Some((e, crate::EXIT_USAGE));
+                    break 'script;
                 }
             }
         }
     }
 
-    if interactive {
+    if interactive && failure.is_none() {
         let stdin = std::io::stdin();
-        for line in stdin.lock().lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if matches!(trimmed, "quit" | "exit" | "q") {
-                break;
-            }
-            match execute_replay_script_cmd(&mut engine, trimmed, max_turns) {
-                Ok(val) => {
-                    println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                }
-            }
+        if let Err(e) = run_interactive_replay(
+            &mut engine,
+            stdin.lock().lines(),
+            max_turns,
+            &mut std::io::stdout(),
+        ) {
+            failure = Some((e, crate::EXIT_INTERNAL));
         }
     }
 
-    let summary = json!({
+    let mut summary = json!({
         "scenario": art.scenario,
         "master_seed": format!("0x{:016x}", art.master_seed),
         "cursor_turn": engine.cursor_turn(),
@@ -2641,6 +2688,9 @@ fn run_debug_replay(
         "events": events,
         "counterfactual_branches": branch_outcomes,
     });
+    if let Some((message, _)) = &failure {
+        summary["error"] = json!(message);
+    }
     if want_json {
         println!("{}", serde_json::to_string(&summary).unwrap_or_default());
     } else {
@@ -2649,57 +2699,96 @@ fn run_debug_replay(
             serde_json::to_string_pretty(&summary).unwrap_or_default()
         );
     }
-    ExitCode::from(crate::EXIT_SUCCESS)
+    match failure {
+        Some((message, code)) => {
+            eprintln!("dreamvm debug replay: {message}");
+            ExitCode::from(code)
+        }
+        None => ExitCode::from(crate::EXIT_SUCCESS),
+    }
+}
+
+/// Runs the `--interactive` REPL over `lines` until EOF, `quit`, `exit` or `q`. A command that
+/// fails is reported and the session goes on; an unreadable input line ends it as an error
+/// instead of looking like end of input.
+fn run_interactive_replay(
+    engine: &mut SimReplayEngine,
+    lines: impl Iterator<Item = std::io::Result<String>>,
+    max_turns: usize,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    for line in lines {
+        let line = line.map_err(|e| format!("cannot read interactive input: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "quit" | "exit" | "q") {
+            break;
+        }
+        match execute_replay_script_cmd(engine, trimmed, max_turns) {
+            Ok(val) => {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or_default()
+                )
+                .map_err(|e| format!("cannot write interactive output: {e}"))?;
+            }
+            Err(e) => eprintln!("error: {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// What `dreamvm debug lineage TARGET` was asked about.
+#[derive(Debug, PartialEq, Eq)]
+enum LineageTarget<'a> {
+    /// An existing snapshot or crashdump file.
+    Artifact(&'a Path),
+    /// A live process (`<0.42.0>`) or registered name; the command only prints its arming spec.
+    Live(&'a str),
+}
+
+/// A target that exists as a file is an artifact. One that does not exist is a live process or
+/// registered name unless it is spelled like a path (a separator or a `.dump` / `.cbor`
+/// extension), in which case the missing or unreadable file is reported instead of being
+/// mistaken for a live target.
+fn classify_lineage_target(target: &str) -> Result<LineageTarget<'_>, String> {
+    let path = Path::new(target);
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(LineageTarget::Artifact(path)),
+        Ok(_) => Err(format!(
+            "{target} exists but is not a file; pass a snapshot or crashdump file, or a process"
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !looks_like_path(target) => {
+            Ok(LineageTarget::Live(target))
+        }
+        Err(e) => Err(format!(
+            "cannot read snapshot {target}: {e}; a live process is written as <0.42.0> or its \
+             registered name"
+        )),
+    }
+}
+
+fn looks_like_path(target: &str) -> bool {
+    target.contains(['/', '\\'])
+        || Path::new(target)
+            .extension()
+            .is_some_and(|ext| ext == "dump" || ext == "cbor")
 }
 
 fn run_debug_lineage(target: &str, incident: Option<u64>, want_json: bool) -> ExitCode {
-    let path = Path::new(target);
-    if path.is_file() {
-        let raw = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!(
-                    "dreamvm debug lineage: failed reading {}: {e}",
-                    path.display()
-                );
-                return ExitCode::from(crate::EXIT_LOAD_ERROR);
-            }
-        };
-        let dump = match read_crashdump(raw.as_slice()) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("dreamvm debug lineage: {}: {e}", path.display());
-                return ExitCode::from(crate::EXIT_LOAD_ERROR);
-            }
-        };
-        let mut items = Vec::new();
-        for inc in &dump.incidents {
-            if incident.is_some_and(|want| inc.incident_id != want) {
-                continue;
-            }
-            for ann in &inc.annotations {
-                if ann.principal == "dreamvm:state_lineage" {
-                    items.push(json!({
-                        "incident_id": inc.incident_id,
-                        "crashed_pid": inc.crashed_pid,
-                        "summary": ann.summary,
-                        "transitions": ann.proposed_next_steps,
-                    }));
-                }
-            }
+    let target = match classify_lineage_target(target) {
+        Ok(LineageTarget::Live(name)) => name,
+        Ok(LineageTarget::Artifact(path)) => {
+            return run_debug_lineage_artifact(path, incident, want_json);
         }
-        let out = json!({
-            "source": path.display().to_string(),
-            "lineage_incidents": items,
-        });
-        if want_json {
-            println!("{}", serde_json::to_string(&out).unwrap_or_default());
-        } else {
-            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        Err(e) => {
+            eprintln!("dreamvm debug lineage: {e}");
+            return ExitCode::from(crate::EXIT_LOAD_ERROR);
         }
-        return ExitCode::from(crate::EXIT_SUCCESS);
-    }
-
+    };
     let out = json!({
         "status": "lineage_spec",
         "target": target,
@@ -2715,6 +2804,52 @@ fn run_debug_lineage(target: &str, incident: Option<u64>, want_json: bool) -> Ex
             out["arm_call"].as_str().unwrap_or_default(),
             out["query_call"].as_str().unwrap_or_default()
         );
+    }
+    ExitCode::from(crate::EXIT_SUCCESS)
+}
+
+fn run_debug_lineage_artifact(path: &Path, incident: Option<u64>, want_json: bool) -> ExitCode {
+    let raw = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "dreamvm debug lineage: failed reading {}: {e}",
+                path.display()
+            );
+            return ExitCode::from(crate::EXIT_LOAD_ERROR);
+        }
+    };
+    let dump = match read_crashdump(raw.as_slice()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("dreamvm debug lineage: {}: {e}", path.display());
+            return ExitCode::from(crate::EXIT_LOAD_ERROR);
+        }
+    };
+    let mut items = Vec::new();
+    for inc in &dump.incidents {
+        if incident.is_some_and(|want| inc.incident_id != want) {
+            continue;
+        }
+        for ann in &inc.annotations {
+            if ann.principal == "dreamvm:state_lineage" {
+                items.push(json!({
+                    "incident_id": inc.incident_id,
+                    "crashed_pid": inc.crashed_pid,
+                    "summary": ann.summary,
+                    "transitions": ann.proposed_next_steps,
+                }));
+            }
+        }
+    }
+    let out = json!({
+        "source": path.display().to_string(),
+        "lineage_incidents": items,
+    });
+    if want_json {
+        println!("{}", serde_json::to_string(&out).unwrap_or_default());
+    } else {
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     }
     ExitCode::from(crate::EXIT_SUCCESS)
 }
@@ -3360,6 +3495,103 @@ waiter() -> receive stop -> ok end.
         assert!(
             s.code_server.cow_breakpoints_of_module(mod_atom).is_empty(),
             "reset_cluster must disarm CoW breakpoints on code_server"
+        );
+    }
+
+    #[test]
+    fn dap_header_is_bounded_before_the_body_is_read() {
+        let mut long_line = b"X-Pad: ".to_vec();
+        long_line.extend(std::iter::repeat_n(
+            b'a',
+            MAX_DAP_HEADER_LINE_BYTES as usize,
+        ));
+        long_line.extend_from_slice(b"\r\n\r\n");
+        let err = read_dap_frame(&mut std::io::Cursor::new(long_line)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("header line"), "{err}");
+
+        let many: String = (0..=MAX_DAP_HEADER_LINES)
+            .map(|n| format!("X-{n}: v\r\n"))
+            .collect::<String>()
+            + "Content-Length: 2\r\n\r\n{}";
+        let err = read_dap_frame(&mut std::io::Cursor::new(many.into_bytes())).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("more than"), "{err}");
+
+        // A header at both limits is still accepted.
+        let mut ok = String::new();
+        for n in 0..MAX_DAP_HEADER_LINES - 1 {
+            ok.push_str(&format!("X-{n}: v\r\n"));
+        }
+        ok.push_str("Content-Length: 2\r\n\r\n{}");
+        let frame = read_dap_frame(&mut std::io::Cursor::new(ok.into_bytes())).unwrap();
+        assert_eq!(frame, Some(json!({})));
+    }
+
+    #[test]
+    fn lineage_target_keeps_file_failures_on_the_artifact_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("snap.dump");
+        std::fs::write(&file, b"x").unwrap();
+        let file = file.to_str().unwrap();
+        assert!(matches!(
+            classify_lineage_target(file),
+            Ok(LineageTarget::Artifact(_))
+        ));
+        // Live targets stay live.
+        assert_eq!(
+            classify_lineage_target("<0.42.0>"),
+            Ok(LineageTarget::Live("<0.42.0>"))
+        );
+        assert_eq!(
+            classify_lineage_target("my_server"),
+            Ok(LineageTarget::Live("my_server"))
+        );
+        // A path-shaped target that is missing, a directory, or unreadable is an error.
+        let missing = tmp.path().join("gone.dump");
+        let err = classify_lineage_target(missing.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.contains("cannot read snapshot") && err.contains("<0.42.0>"),
+            "{err}"
+        );
+        assert!(classify_lineage_target("gone.cbor").is_err());
+        let err = classify_lineage_target(tmp.path().to_str().unwrap()).unwrap_err();
+        assert!(err.contains("not a file"), "{err}");
+    }
+
+    #[test]
+    fn ring_projection_carries_truncation_markers() {
+        use dreamvm_host_runtime::logging::crashdump::{
+            CrashDump, ShadowStackEntry, write_crashdump,
+        };
+        let mut dump = CrashDump::new("boom", "2026-12-07T00:00:00Z", "DREAM test");
+        dump.shadow_stacks = (0..150)
+            .map(|n| ShadowStackEntry {
+                pid: format!("<0.{n}.0>"),
+                frames: Vec::new(),
+                elided_gap: 0,
+            })
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rings.dump");
+        let mut bytes = Vec::new();
+        write_crashdump(&dump, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        let rings = verb_inspect_rings(&path, None).unwrap();
+        assert_eq!(rings["shadow_stacks"].as_array().unwrap().len(), 100);
+        assert_eq!(
+            rings["truncations"],
+            json!([{ "reason": "section_shadow_stacks_max_items", "omitted_bytes": 50 }])
+        );
+
+        dump.shadow_stacks.truncate(3);
+        let mut bytes = Vec::new();
+        write_crashdump(&dump, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            verb_inspect_rings(&path, None).unwrap()["truncations"],
+            json!([])
         );
     }
 }

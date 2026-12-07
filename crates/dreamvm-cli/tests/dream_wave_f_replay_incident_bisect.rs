@@ -1322,3 +1322,182 @@ build_churn(N, Acc) -> build_churn(N - 1, [{N, N + 1, N + 2} | Acc]).
         "OldSpace RefcBin must survive Minor GC after in-place checkpoint restore!"
     );
 }
+
+fn replay_cmd(scenario: &Path, tmp: &Path) -> assert_cmd::Command {
+    let mut cmd = cargo_bin_cmd!("dreamvm");
+    cmd.args(["debug", "replay"])
+        .arg(scenario)
+        .arg("--pa")
+        .arg(tmp.join("scen"))
+        .arg("--json");
+    cmd
+}
+
+/// An explicit `--turn` the replay cannot reach is an error; the default target
+/// (the scenario's turn budget) may be unreachable because the scenario finished.
+#[test]
+fn debug_replay_rejects_an_unreachable_initial_turn() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario = make_repro(tmp.path());
+    let ok = replay_cmd(&scenario, tmp.path()).output().unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let out = replay_cmd(&scenario, tmp.path())
+        .args(["--turn", "1000000"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("stopped at turn") && stderr.contains("requested turn 1000000"),
+        "{stderr}"
+    );
+}
+
+/// A scripted command that fails after earlier ones ran still reports their results.
+#[test]
+fn debug_replay_keeps_earlier_command_results_after_a_later_command_fails() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario = make_repro(tmp.path());
+    let out = replay_cmd(&scenario, tmp.path())
+        .args(["--command", "goto 1; inspect; bogus; goto 2"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "usage exit");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown replay command"));
+    let summary: Value = serde_json::from_slice(&out.stdout).expect("partial summary on stdout");
+    let actions: Vec<&str> = summary["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["goto", "inspect"], "{summary}");
+    assert!(
+        summary["error"].as_str().unwrap().contains("bogus"),
+        "{summary}"
+    );
+}
+
+/// An unreadable stdin line is an input failure, not a clean end of the session.
+#[test]
+fn debug_replay_interactive_input_failure_is_not_a_clean_exit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario = make_repro(tmp.path());
+    let clean = replay_cmd(&scenario, tmp.path())
+        .arg("--interactive")
+        .write_stdin("inspect\nquit\n")
+        .output()
+        .unwrap();
+    assert!(clean.status.success());
+
+    let out = replay_cmd(&scenario, tmp.path())
+        .arg("--interactive")
+        .write_stdin(&b"inspect\n\xff\xfe\n"[..])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "internal-error exit");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot read interactive input"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+const SIM_ENTRY_OK: &str =
+    "-module(wave_f_replay_mod).\n-export([sim_entry/0]).\nsim_entry() -> ok.\n";
+const SIM_ENTRY_FAILS: &str =
+    "-module(wave_f_replay_mod).\n-export([sim_entry/0]).\nsim_entry() -> erlang:error(boom).\n";
+const SIM_ENTRY_PARKS: &str = "-module(wave_f_replay_mod).\n-export([sim_entry/0]).\n\
+     sim_entry() -> receive never_sent -> ok end.\n";
+
+fn commit_file(repo: &Path, rel: &str, bytes: &[u8], message: &str) -> String {
+    let path = repo.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    git_in(repo, &["add", rel]);
+    git_in(repo, &["commit", "-m", message]);
+    git_in(repo, &["rev-parse", "HEAD"])
+}
+
+fn builtin_bisect(
+    scenario: &Path,
+    repo: &Path,
+    good: &str,
+    bad: &str,
+    pa: &str,
+) -> std::process::Output {
+    cargo_bin_cmd!("dreamvm")
+        .args(["debug", "bisect", "--scenario"])
+        .arg(scenario)
+        .arg("--repo")
+        .arg(repo)
+        .args(["--good", good, "--bad", bad, "--pa", pa, "--json"])
+        .output()
+        .expect("dreamvm debug bisect")
+}
+
+/// An explicit `.erl` path is compiled and only its output is replayed; the
+/// source text itself is not handed to the BEAM loader.
+#[test]
+fn bisect_compiles_explicit_erlang_sources_instead_of_loading_them_as_beam() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario = make_repro(tmp.path());
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    let src = "src/wave_f_replay_mod.erl";
+    let good = commit_file(&repo, src, SIM_ENTRY_OK.as_bytes(), "good source");
+    let bad = commit_file(&repo, src, SIM_ENTRY_FAILS.as_bytes(), "bad source");
+
+    let out = builtin_bisect(&scenario, &repo, &good, &bad, src);
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(j["status"], "found", "{j}");
+    assert_eq!(j["first_bad_commit"], bad.as_str());
+    assert!(
+        j["failure_reason"].as_str().unwrap().contains("boom"),
+        "{j}"
+    );
+}
+
+/// A replay whose entry process never finishes found no failure but proved nothing:
+/// it is not a `good` verdict.
+#[test]
+fn bisect_does_not_call_an_unfinished_replay_good() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scenario = make_repro(tmp.path());
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-b", "main"]);
+    let src = "src/wave_f_replay_mod.erl";
+    let finished = commit_file(&repo, src, SIM_ENTRY_OK.as_bytes(), "finishes");
+    let parked = commit_file(&repo, src, SIM_ENTRY_PARKS.as_bytes(), "parks");
+    let bad = commit_file(&repo, src, SIM_ENTRY_FAILS.as_bytes(), "fails");
+
+    // The finished revision is a real good endpoint.
+    let out = builtin_bisect(&scenario, &repo, &finished, &bad, src);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A revision that merely parks is untestable as `--good`.
+    let out = builtin_bisect(&scenario, &repo, &parked, &bad, src);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could not be tested") && stderr.contains("did not complete"),
+        "{stderr}"
+    );
+}
