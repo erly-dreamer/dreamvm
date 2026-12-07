@@ -10,7 +10,7 @@ description = "Cache-line-split unified actor record, mailbox, timer wheel, port
 
 [features]
 default = ["beam"]
-native-processes = ["dep:crc32fast", "dep:tracing"]
+native-processes = ["dep:crc32fast", "dep:erly-etf", "dep:tracing"]
 beam = ["native-processes", "dep:dreamvm-core-code", "dep:dreamvm-core-bif"]
 
 [dependencies]
@@ -22,7 +22,7 @@ dreamvm-core-bif = { workspace = true, optional = true }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
 erly-symbols = { workspace = true }
-erly-etf = { workspace = true }
+erly-etf = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true, optional = true }
 

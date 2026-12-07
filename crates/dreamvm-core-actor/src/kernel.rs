@@ -9218,6 +9218,8 @@ mod kernel_tests {
         assert_eq!(accepted(&actor.exec.home), [70]);
         let cold = actor.exec.cold_suspended.as_ref().unwrap();
         assert!(cold.fiber_monitor_owners.is_empty());
+        // Without `beam`, `Native` is the only kind of parked activation.
+        #[cfg_attr(not(feature = "beam"), allow(irrefutable_let_patterns))]
         let crate::ParkedActivation::Native(parked) = &cold.caller_frames[0] else {
             panic!("the parked fiber");
         };
