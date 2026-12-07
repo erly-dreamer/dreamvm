@@ -103,6 +103,7 @@ impl OwnedGrainPid {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         Ok(Some(Self {
             dir: Arc::downgrade(dir),
