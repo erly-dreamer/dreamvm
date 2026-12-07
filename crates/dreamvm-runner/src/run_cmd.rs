@@ -439,7 +439,7 @@ fn run_packaged(args: &RunArgs, provider: &mut RuntimeBundleProvider) -> ExitCod
         profile: args.effective_profile(),
         log_level: args.log_level.clone(),
         slice_reductions: args.slice_reductions.clone(),
-        erl_flags: flags,
+        erl_flags: flags.into_iter().map(Into::into).collect(),
         ..daemon_cmd::DaemonArgs::default()
     };
     let (daemon_args, launch_state) =

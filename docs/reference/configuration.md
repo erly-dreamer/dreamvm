@@ -209,8 +209,8 @@ Several `[vm]` and `[limits]` settings are resolved into
 `dreamvm config effective` for host/SDK configuration consumers while
 `dreamvm daemon` reads OTP runtime flags or relies on the service manager:
 
-- For the async I/O worker pool, `dreamvm daemon` reads `+A <N>` (in `vm.args`,
-  `ERL_FLAGS`, or trailing `--` arguments) or `ERL_THREAD_POOL_SIZE`
+- For the async I/O worker pool, `dreamvm daemon` reads `+A <N>` (in `vm.args`
+  or trailing `--` arguments) or `ERL_THREAD_POOL_SIZE`
   (defaulting to `1` when unset); `[vm] async_threads` is resolved in
   `dreamvm config effective` for host/SDK consumers.
 - For live node atom, port, and default process heap caps, `dreamvm daemon`
@@ -251,11 +251,11 @@ topology, and TLS/mTLS transport.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `node.name` | string | absent (`nonode@nohost`) | Node name (`name@host` or short `name`), supporting `${VAR}` environment interpolation. Overridden by `DREAMVM_NODE`/`RELEASE_NODE`, and on `dreamvm daemon` by `--name NODE` (long names), `--sname NODE` (short names), or the Erlang spelling after `--` (`dreamvm daemon -- -sname NODE`). |
-| `node.cookie` | string | absent (`$HOME/.erlang.cookie`) | Distribution cookie, supporting `${VAR}` interpolation. Overridden by `--cookie` or `DREAMVM_COOKIE`/`RELEASE_COOKIE`/`ERL_COOKIE`. |
-| `node.cookie_file` | path | `$HOME/.erlang.cookie` | Explicit cookie file path overriding the default `$HOME/.erlang.cookie`. |
+| `node.cookie` | string | absent (`$HOME/.erlang.cookie`) | Distribution cookie, supporting `${VAR}` interpolation. See [cookie precedence](#cookie-precedence) for what overrides it. |
+| `node.cookie_file` | path | `$HOME/.erlang.cookie` | Explicit cookie file path, used when nothing above it in [cookie precedence](#cookie-precedence) sets a cookie. An unreadable file is an error. |
 | `node.cookie_mode` | `"auto-mint" \| "warn-if-missing" \| "fail-if-missing"` | `"auto-mint"` | Policy when no cookie is configured and the cookie file is absent (see table below; snake_case aliases are also accepted). Overridden by `DREAMVM_COOKIE_MODE`. |
 | `node.epmd_mode` | `"auto" \| "embedded" \| "external" \| "private" \| "none"` | `"auto"` | EPMD discovery mode (see table below). Overridden by `--epmd-mode` or `DREAMVM_EPMD_MODE`. |
-| `node.epmd` | `"ip:port"` string | `"127.0.0.1:4369"` | Explicit EPMD socket address, parsed as a numeric `SocketAddr` (no DNS lookup; a bare host without port is rejected). Overridden by `--epmd-address`, `DREAMVM_EPMD_ADDRESS`, `DREAMVM_EPMD_PORT`, or `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT`. |
+| `node.epmd` | `"ip:port"` string | `"127.0.0.1:4369"` | Explicit EPMD socket address, parsed as a numeric `SocketAddr` (no DNS lookup; a bare host without port is rejected). Overridden by `--epmd-address`, `DREAMVM_EPMD_ADDRESS`, `DREAMVM_EPMD_PORT`, or `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT`. `ERL_EPMD_ADDRESS` is a comma-separated list: DREAM uses its first IPv4 or IPv6 address and rejects a list without one. |
 | `node.transport` | `"tcp" \| "tls" \| "quic"` | `"tcp"` | Distribution wire transport (`inet_tcp_dist`, `inet_tls_dist`, or `inet_quic_dist`). |
 | `node.topology` | `"full-mesh" \| "hub-tier"` | `"full-mesh"` | Cluster connection topology (`hub-tier` keeps `O(N)` worker sockets; snake_case aliases are also accepted). |
 | `node.seed_nodes` | array of `"name@host"` strings | `[]` | Peer nodes dialed on boot and reconnected on drop. The node's own name is ignored; order is preserved. |
@@ -265,6 +265,22 @@ topology, and TLS/mTLS transport.
 | `node.tls.key` | path (PEM) | absent | Node private key (PEM) matching `cert`. Overridden by `DREAMVM_TLS_KEY`. |
 | `node.tls.ca` | path (PEM) | absent | CA bundle (PEM) used to verify peers. Overridden by `DREAMVM_TLS_CA`. |
 | `node.tls.verify` | `"mutual" \| "server"` | `"mutual"` (when TLS configured) | TLS verification mode (see below). |
+
+<a id="cookie-precedence"></a>
+**Cookie precedence.** The first source that sets a cookie wins, for both
+`erlang:get_cookie/0` and the distribution handshake:
+
+| Order | Source | Empty value |
+| --- | --- | --- |
+| 1 | `--cookie` | The empty cookie (`''`) |
+| 2 | `-setcookie` or `-nocookie` in the launch flags (`vm.args`, `ERL_*FLAGS`, or the command line) | `-setcookie ""` is the empty cookie (`''`) |
+| 3 | `DREAMVM_COOKIE` | Selects `nocookie`, as `-nocookie` does |
+| 4 | `ERL_COOKIE` | Ignored; the search continues |
+| 5 | `[node] cookie` | The empty cookie (`''`) |
+| 6 | `[node] cookie_file` | |
+| 7 | `RELEASE_COOKIE` | Ignored; the search continues |
+| 8 | The release's `releases/COOKIE` file | |
+| 9 | `.erlang.cookie` in the `-home` directory (`$HOME` by default), then `$XDG_CONFIG_HOME/erlang/.erlang.cookie` (`$HOME/.config` when unset) | |
 
 **Cookie modes (`[node] cookie_mode`):**
 
@@ -329,7 +345,7 @@ Controls crashdump generation on fatal VM faults and `SIGUSR1` live dumps:
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | boolean | `true` | Whether a crashdump is written on a fatal fault (matches `erl`). |
-| `format` | `"both" \| "cbor" \| "text"` | `"both"` | Output format(s). Overridden by `--crashdump-format`. |
+| `format` | `"both" \| "cbor" \| "text"` | `"both"` | Output format(s). Overridden by `--crashdump-format` or `DREAMVM_CRASHDUMP_FORMAT`. |
 | `path` | path | `erl_crash.dump` in working directory | Output path. Overridden by `ERL_CRASH_DUMP`. |
 | `timeout` | duration in whole seconds | unset | Maximum dump write time; `0` turns crashdumps off. Overridden by `ERL_CRASH_DUMP_SECONDS`. |
 
@@ -406,10 +422,10 @@ Elixir, and Rust variables keep their upstream names verbatim.
 | Config, profile, target | `DREAMVM_MANIFEST`, `DREAMVM_CONFIG`, `DREAMVM_PROFILE`, `DREAMVM_TARGET` |
 | VM and limits | `DREAMVM_SCHEDULERS`, `DREAMVM_DIRTY_CPU_SCHEDULERS`, `DREAMVM_DIRTY_IO_SCHEDULERS`, `DREAMVM_ASYNC_THREADS`, `DREAMVM_SLICE_REDUCTIONS`, `DREAMVM_MAX_MEMORY`, `DREAMVM_MAX_PROCESSES`, `DREAMVM_MAX_ATOMS`, `DREAMVM_MAX_ETS_TABLES`, `DREAMVM_MAX_PORTS`, `DREAMVM_STRICT_VM_FLAGS`, `DREAMVM_TIMEOUT_SCALE` |
 | Node, distribution, TLS | `DREAMVM_NODE`, `DREAMVM_COOKIE`, `DREAMVM_COOKIE_MODE`, `DREAMVM_EPMD_MODE`, `DREAMVM_EPMD_ADDRESS`, `DREAMVM_EPMD_PORT`, `DREAMVM_TLS_CERT`, `DREAMVM_TLS_KEY`, `DREAMVM_TLS_CA` |
-| Logging and observability | `DREAMVM_LOG`, `DREAMVM_LOG_LEVEL`, `DREAMVM_LOG_FORMAT`, `DREAMVM_LOG_FILE`, `DREAMVM_HEALTH_BIND`, `DREAMVM_COMPAT_REPORT` |
+| Logging and observability | `DREAMVM_LOG`, `DREAMVM_LOG_LEVEL`, `DREAMVM_LOG_FORMAT`, `DREAMVM_LOG_FILE`, `DREAMVM_HEALTH_BIND`, `DREAMVM_CRASHDUMP_FORMAT`, `DREAMVM_COMPAT_REPORT` |
 | Runtime roots and caches | `DREAMVM_RELEASE_ROOT`, `DREAMVM_OTP_ROOT`, `DREAMVM_ELIXIR_ROOT`, `DREAMVM_BEAM_LIB_DIRS`, `DREAMVM_BOOT_CACHE_DIR`, `DREAMVM_NO_BOOT_CACHE`, `DREAMVM_NO_EVAL_CACHE` |
 | Build, dev, and profiling | `DREAMVM_BIN`, `DREAMVM_BUILD_SCRATCH_DIR`, `DREAMVM_BUILD_PACKAGE_CACHE`, `DREAMVM_BUILD_TOOL_CACHE`, `DREAMVM_BUILD_VERBOSE`, `DREAMVM_EMBED_OTP_ARCHIVE`, `DREAMVM_EMBED_OTP_ROOT`, `DREAMVM_EMBED_OTP_ZIP_POLICY`, `DREAMVM_EMBED_ELIXIR_ARCHIVE`, `DREAMVM_EMBED_ELIXIR_ROOT`, `DREAMVM_EMBED_ELIXIR_ZIP_POLICY`, `DREAMVM_DEV`, `DREAMVM_DEV_CRATES_DIR`, `DREAMVM_DEV_GENERATION`, `DREAMVM_JITDUMP`, `DREAMVM_PERF_MAP`, `DREAMVM_BISECT_SCENARIO`, `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`, `DREAMVM_BISECT_WORKTREE` |
-| Upstream OTP / Elixir / Rust (preserved verbatim) | `ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS`, `ERL_EPMD_ADDRESS`, `ERL_EPMD_PORT`, `ERL_DIST_PORT`, `ERL_LIBS`, `ERL_COOKIE`, `ERL_CRASH_DUMP`, `ERL_CRASH_DUMP_SECONDS`, `ERL_CRASH_DUMP_BYTES`, `ERL_INET_ETC_DIR`, `ERL_ROOTDIR`, `ROOTDIR`, `ERL_THREAD_POOL_SIZE`, `ELIXIR_ERL_OPTIONS`, `RELEASE_ROOT`, `RELEASE_VSN`, `RELEASE_NODE`, `RELEASE_COOKIE`, `RELEASE_DISTRIBUTION`, `RELEASE_SYS_CONFIG`, `RELEASE_VM_ARGS`, `RELEASE_BOOT_SCRIPT`, `RELEASE_TMP`, `RELEASE_PROG`, `MIX_ENV`, `HEX_HOME`, `HEART_COMMAND`, `HEART_NO_KILL`, `HEART_KILL_SIGNAL`, `RUN_ERL_DISABLE_FLOWCNTRL`, `RUN_ERL_LOG_GENERATIONS`, `RUN_ERL_LOG_MAXSIZE`, `RUST_LOG`, `RUST_MIN_STACK`, `CARGO_*` |
+| Upstream OTP / Elixir / Rust (preserved verbatim) | `ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS`, `ERL_OTP29_FLAGS`, `ERL_EPMD_ADDRESS`, `ERL_EPMD_PORT`, `ERL_DIST_PORT`, `ERL_LIBS`, `ERL_COOKIE`, `ERL_CRASH_DUMP`, `ERL_CRASH_DUMP_SECONDS`, `ERL_CRASH_DUMP_BYTES`, `ERL_INET_ETC_DIR`, `ERL_ROOTDIR`, `ROOTDIR`, `ERL_THREAD_POOL_SIZE`, `ELIXIR_ERL_OPTIONS`, `RELEASE_ROOT`, `RELEASE_VSN`, `RELEASE_NODE`, `RELEASE_COOKIE`, `RELEASE_DISTRIBUTION`, `RELEASE_SYS_CONFIG`, `RELEASE_VM_ARGS`, `RELEASE_BOOT_SCRIPT`, `RELEASE_TMP`, `RELEASE_PROG`, `MIX_ENV`, `HEX_HOME`, `HEART_COMMAND`, `HEART_NO_KILL`, `HEART_KILL_SIGNAL`, `RUN_ERL_DISABLE_FLOWCNTRL`, `RUN_ERL_LOG_GENERATIONS`, `RUN_ERL_LOG_MAXSIZE`, `RUST_LOG`, `RUST_MIN_STACK`, `CARGO_*` |
 
 `dreamvm build` reads only the variables that shape the executable it
 assembles: `DREAMVM_MANIFEST`, `DREAMVM_CONFIG`, `DREAMVM_PROFILE`,
@@ -418,9 +434,15 @@ variables above.
 Runtime settings such as `DREAMVM_SCHEDULERS` apply when the executable runs,
 so the build neither reads nor validates them.
 
-Empty environment values are ignored unless an empty string is semantically
-valid: `DREAMVM_COOKIE=""` is preserved as an explicit empty cookie atom (`''`),
-taking precedence over `RELEASE_COOKIE` and `ERL_COOKIE`.
+An empty environment variable counts as unset, with one exception:
+`DREAMVM_COOKIE=""` selects `nocookie`, as `-nocookie` does, and ends the search
+for a cookie. `ERL_COOKIE=""` falls through to the next source. For the empty
+cookie (`''`), pass `--cookie ""` or `-setcookie ""`.
+
+`dreamvm erl` and the other Erlang and Elixir launchers read their flags in this
+order: `vm.args`, `ERL_OTP29_FLAGS`, `ERL_AFLAGS`, the command line,
+`ERL_FLAGS`, `ERL_ZFLAGS`. `dreamvm daemon` reads `vm.args` and its trailing `--`
+arguments, and ignores the flag variables.
 
 ## Full example
 

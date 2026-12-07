@@ -18,6 +18,8 @@
 //! flags are surfaced for callers that need release-specific knobs DREAM does
 //! not model as typed fields.
 
+use std::ffi::OsStr;
+
 use erly_release::config::{VmArgs, VmFlag};
 
 use super::{
@@ -50,6 +52,10 @@ enum Glued {
     Any,
     /// One of these operands.
     OneOf(&'static [&'static str]),
+    /// Nothing: the operand is a separate argument, and one of these words.
+    /// `erl` exits on any other spelling, and so does
+    /// [`parse_vm_flags_checked`].
+    Separate(&'static [&'static str]),
 }
 
 /// How DREAM treats a flag `erl` accepts.
@@ -98,7 +104,7 @@ const ON_UNIX: FlagSupport = if cfg!(unix) {
 const FLAG_SPECS: &[VmFlagSpec] = {
     use FlagArity::{Conditional, Fixed, Variadic};
     use FlagSupport::{Passthrough, Supported, Unsupported};
-    use Glued::{Any, No, OneOf};
+    use Glued::{Any, No, OneOf, Separate};
     &[
         spec("+SDPcpu", ONE, Any, Supported),
         spec("+SDcpu", ONE, Any, Supported),
@@ -133,9 +139,7 @@ const FLAG_SPECS: &[VmFlagSpec] = {
             Supported,
         ),
         spec("+JPcover", ONE, Any, Supported),
-        // `erlexec` gives every `+Di...` token an operand, so a glued value is
-        // never one the emulator accepts.
-        spec("+Dibpl", ONE, Any, Supported),
+        spec("+Dibpl", ONE, Separate(&["true", "false"]), Supported),
         spec("+Di", ONE, No, Unsupported),
         spec("+D", NONE, No, Supported),
         spec("+J", ONE, No, Unsupported),
@@ -267,7 +271,7 @@ fn flag_spec(token: &str) -> Option<(&'static VmFlagSpec, Option<&str>)> {
         match spec.glued {
             _ if rest.is_empty() => Some((spec, None)),
             Glued::No => None,
-            Glued::Any | Glued::OneOf(_) => Some((spec, Some(rest))),
+            Glued::Any | Glued::OneOf(_) | Glued::Separate(_) => Some((spec, Some(rest))),
         }
     })
 }
@@ -297,36 +301,63 @@ pub fn vm_flag_support(token: &str) -> Option<FlagSupport> {
 ///
 /// No operand crosses `--`, which separates one source of flags from the next.
 #[must_use]
-pub fn launcher_operand_count(tokens: &[String], index: usize) -> usize {
-    let rest = &tokens[index + 1..];
-    match launcher_arity(&tokens[index]) {
-        FlagArity::Fixed(count) => rest
-            .iter()
-            .take(count)
-            .take_while(|operand| *operand != "--")
-            .count(),
-        FlagArity::Conditional(words) => {
-            usize::from(rest.first().is_some_and(|word| words.contains(&&**word)))
-        }
-        FlagArity::Variadic => rest
-            .iter()
-            .take_while(|operand| !operand.starts_with(['-', '+']))
-            .count(),
+pub fn launcher_operand_count(tokens: &[impl AsRef<OsStr>], index: usize) -> usize {
+    let mut rest = tokens[index + 1..].iter().map(AsRef::as_ref);
+    match launcher_arity(tokens[index].as_ref()) {
+        FlagArity::Fixed(count) => rest.take(count).take_while(|word| *word != "--").count(),
+        FlagArity::Conditional(words) => usize::from(
+            rest.next()
+                .is_some_and(|next| words.iter().any(|word| next == *word)),
+        ),
+        FlagArity::Variadic => rest.take_while(|word| !is_flag_token(word)).count(),
     }
+}
+
+/// Whether `token` starts an `erl` flag.
+#[must_use]
+pub fn is_flag_token(token: &OsStr) -> bool {
+    matches!(token.as_encoded_bytes().first(), Some(b'-' | b'+'))
+}
+
+/// Whether DREAM reads the operands of `flag` as text. Those of every other
+/// flag are paths or belong to the program, and stay native strings.
+#[must_use]
+pub fn flag_operands_are_text(flag: &str) -> bool {
+    const TEXT_FLAGS: &[&str] = &[
+        "-name",
+        "-sname",
+        "-setcookie",
+        "-mode",
+        "-kernel",
+        "-stdlib",
+        "-configfd",
+        "-epmd",
+        "-epmd_module",
+        "-start_epmd",
+        "-emu_type",
+        "-emu_flavor",
+        "-proto_dist",
+        "-dist_listen",
+        "-root",
+        "-elixir_root",
+    ];
+    flag.starts_with('+') || TEXT_FLAGS.contains(&flag)
 }
 
 /// Whether the flag at `tokens[index]` lacks an operand `erl` requires.
 #[must_use]
-pub fn launcher_operand_missing(tokens: &[String], index: usize) -> bool {
+pub fn launcher_operand_missing(tokens: &[impl AsRef<OsStr>], index: usize) -> bool {
     matches!(
-        launcher_arity(&tokens[index]),
+        launcher_arity(tokens[index].as_ref()),
         FlagArity::Fixed(count) if launcher_operand_count(tokens, index) < count
     )
 }
 
-fn launcher_arity(token: &str) -> FlagArity {
+fn launcher_arity(token: &OsStr) -> FlagArity {
+    let token = token.to_str().unwrap_or_default();
     match flag_spec(token) {
         Some((spec, None)) => spec.arity,
+        Some((spec, _)) if matches!(spec.glued, Glued::Separate(_)) => spec.arity,
         None if takes_tuning_operand(token) => ONE,
         _ => NONE,
     }
@@ -389,7 +420,23 @@ fn our_cookie(args: &VmArgs) -> Option<String> {
     }
     // A sole argument is an authentication atom even when empty. A bare
     // occurrence falls back through init_no_setcookie, including -nocookie.
-    first.args.first().cloned().or_else(no_cookie)
+    first.text(0).map(str::to_owned).or_else(no_cookie)
+}
+
+/// The node name OTP's kernel takes from the flags, as written, and its domain.
+///
+/// `erl_distribution:start_link/0` tries `-sname`, then `-name`. Of each it
+/// reads only the first occurrence, which counts when it has exactly one value:
+/// a later occurrence never replaces a malformed first one.
+#[must_use]
+pub fn launch_node(args: &VmArgs) -> Option<(&str, NodeNameMode)> {
+    let first = |name: &str| {
+        let flag = args.flags.iter().find(|flag| flag.name == name)?;
+        flag.text(0).filter(|_| flag.args.len() == 1)
+    };
+    first("-sname")
+        .map(|node| (node, NodeNameMode::Short))
+        .or_else(|| first("-name").map(|node| (node, NodeNameMode::Long)))
 }
 
 /// Project the node settings of a complete `erl` flag stream.
@@ -399,10 +446,9 @@ fn our_cookie(args: &VmArgs) -> Option<String> {
 /// them, so projecting the sources separately would honour a cookie OTP
 /// cancels.
 ///
-/// - `-sname` beats `-name` regardless of order, as in
-///   `inet_config:erl_dist_mode/0`, and the first non-empty value of the
-///   winning form is the node name. `${VAR}` references in it are substituted
-///   from the process environment.
+/// - [`launch_node`] selects the node name. `${VAR}` references in it are
+///   substituted from the process environment. An empty name selects none here,
+///   and OTP's kernel refuses it at boot.
 /// - `-setcookie` follows OTP's multiplicity rule: one occurrence with one
 ///   value sets this node's cookie, and any other combination acts as though
 ///   the flag were absent.
@@ -413,22 +459,14 @@ fn our_cookie(args: &VmArgs) -> Option<String> {
 /// Code paths (`-pa`, `-pz`) feed the code server directly, and the log level
 /// comes from the `kernel` application environment, so neither appears here.
 pub fn project_launch_stream(args: &VmArgs) -> LaunchOverrides {
-    let node = [
-        ("-sname", NodeNameMode::Short),
-        ("-name", NodeNameMode::Long),
-    ]
-    .into_iter()
-    .find_map(|(flag, mode)| {
-        args.flags_named(flag)
-            .find_map(|f| f.args.first().filter(|name| !name.is_empty()))
-            .map(|name| (substitute_env_vars(name), mode))
-    })
-    .filter(|(name, _)| !name.is_empty());
+    let node = launch_node(args)
+        .map(|(name, mode)| (substitute_env_vars(name), mode))
+        .filter(|(name, _)| !name.is_empty());
     let boot_mode = args
         .flags_named("-mode")
         .next()
         .and_then(|flag| match flag.args.as_slice() {
-            [value] => BootMode::parse(value),
+            [_] => flag.text(0).and_then(BootMode::parse),
             _ => Some(BootMode::Interactive),
         });
     LaunchOverrides {
@@ -528,7 +566,7 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
 
         if let Some(suffix) = flag.name.strip_prefix("+zdntgc") {
             let value = if suffix.is_empty() {
-                flag.args.first().map(String::as_str).unwrap_or("")
+                flag.text(0).unwrap_or("")
             } else {
                 suffix
             };
@@ -624,9 +662,8 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             let mode = match suffix {
                 // A following word that is not a mode belongs to something else.
                 "" => Some(
-                    flag.args
-                        .first()
-                        .and_then(|word| break_mode(word))
+                    flag.text(0)
+                        .and_then(break_mode)
                         .unwrap_or(BreakMode::Default),
                 ),
                 _ => break_mode(suffix),
@@ -642,16 +679,20 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             continue;
         }
 
-        if let Some(value) = flag
-            .name
-            .strip_prefix("+Dibpl")
-            .filter(|value| !value.is_empty())
+        if let Some((spec, glued)) = flag_spec(&flag.name)
+            && let Glued::Separate(words) = spec.glued
         {
-            invalid.push(InvalidVmFlag {
-                flag: "+Dibpl",
-                value: value.to_owned(),
-                expected: "true or false as a separate argument",
-            });
+            // `+Dibpl` is the one flag of this form.
+            let value = glued.or(flag.text(0)).unwrap_or("<missing>");
+            if glued.is_none() && words.contains(&value) {
+                flags.debugger_line_breakpoints = Some(value == "true");
+            } else {
+                invalid.push(InvalidVmFlag {
+                    flag: spec.name,
+                    value: value.to_owned(),
+                    expected: "true or false as a separate argument",
+                });
+            }
             continue;
         }
 
@@ -682,44 +723,27 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
 
         match flag.name.as_str() {
             "+D" => flags.debugger_enabled = true,
-            "+Dibpl" => match flag.args.first().map(String::as_str) {
-                Some("true") => flags.debugger_line_breakpoints = Some(true),
-                Some("false") => flags.debugger_line_breakpoints = Some(false),
-                _ => unknown.push(flag.name.clone()),
-            },
-            "+JPcover" => match flag
-                .args
-                .first()
-                .and_then(|val| parse_coverage_mode(val.as_str()))
-            {
+            "+JPcover" => match flag.text(0).and_then(parse_coverage_mode) {
                 Some(mode) => flags.coverage_mode = Some(mode),
                 None => unknown.push(flag.name.clone()),
             },
-            "+W" => match flag.args.first().and_then(|value| parse_warning_map(value)) {
+            "+W" => match flag.text(0).and_then(parse_warning_map) {
                 Some(warning_map) => flags.warning_map = Some(warning_map),
                 _ => unknown.push(flag.name.clone()),
             },
-            "+K" => match flag.args.first().map(String::as_str) {
+            "+K" => match flag.text(0) {
                 Some("true") => flags.kernel_poll = Some(true),
                 Some("false") => flags.kernel_poll = Some(false),
                 _ => unknown.push(flag.name.clone()),
             },
             // `+pc latin1|unicode` -- node-wide printable-character range.
-            "+pc" => match flag
-                .args
-                .first()
-                .and_then(|value| parse_printable_range(value))
-            {
+            "+pc" => match flag.text(0).and_then(parse_printable_range) {
                 Some(range) => flags.printable_range = Some(range),
                 _ => unknown.push(flag.name.clone()),
             },
             // `+C no_time_warp|single_time_warp|multi_time_warp` selects the
             // node's time-warp mode.
-            "+C" => match flag
-                .args
-                .first()
-                .and_then(|value| parse_time_warp_mode(value))
-            {
+            "+C" => match flag.text(0).and_then(parse_time_warp_mode) {
                 Some(mode) => flags.time_warp_mode = Some(mode),
                 _ => unknown.push(flag.name.clone()),
             },
@@ -937,7 +961,7 @@ fn store<T>(slot: &mut Option<T>, value: Option<T>) -> bool {
 /// outer `Option` says whether it is; the inner one is `None` for no value.
 fn flag_value<'a>(flag: &'a VmFlag, name: &str) -> Option<Option<&'a str>> {
     match flag.name.strip_prefix(name)? {
-        "" => Some(flag.args.first().map(String::as_str)),
+        "" => Some(flag.text(0)),
         glued => Some(Some(glued)),
     }
 }
@@ -1029,8 +1053,13 @@ pub fn validate_mode_flag(args: &VmArgs) -> Result<(), ConfigError> {
     if let Some(flag) = args.flags_named("-mode").next() {
         match flag.args.as_slice() {
             [] => {}
-            [value] if BootMode::parse(value).is_some() => {}
-            _ => return Err(ConfigError::BadBootMode(flag.args.join(" "))),
+            [_] if flag.text(0).and_then(BootMode::parse).is_some() => {}
+            words => {
+                let words = words.join(OsStr::new(" "));
+                return Err(ConfigError::BadBootMode(
+                    words.to_string_lossy().into_owned(),
+                ));
+            }
         }
     }
     Ok(())
@@ -1048,8 +1077,7 @@ pub fn vm_arg_value<'a>(args: &'a VmArgs, name: &str) -> Option<&'a str> {
     args.flags
         .iter()
         .find(|f| f.name == name)
-        .and_then(|f| f.args.first())
-        .map(String::as_str)
+        .and_then(|f| f.text(0))
 }
 
 /// Resolve distribution `epmd_module` from the two launcher argument forms.
@@ -1102,7 +1130,7 @@ pub fn resolve_epmd_module(
     // `-epmd_module Mod`: the init-argument form; first occurrence wins.
     let arg_module = args
         .flags_named("-epmd_module")
-        .find_map(|f| f.args.first().cloned());
+        .find_map(|f| f.text(0).map(str::to_owned));
 
     match (kernel_module, arg_module) {
         (Some(_), Some(_)) => Err(ConfigError::EpmdModuleConflict),
@@ -1276,6 +1304,21 @@ mod tests {
         assert_eq!(
             name.node,
             Some(("first@host".to_owned(), NodeNameMode::Long))
+        );
+    }
+
+    #[test]
+    fn a_malformed_first_node_name_is_not_replaced_by_a_later_one() {
+        for flags in [
+            "-sname a b\n-sname c\n",
+            "-sname\n-sname c\n",
+            "-sname \"\"\n-name c@h\n",
+        ] {
+            assert_eq!(project_launch_stream(&parse(flags)).node, None, "{flags}");
+        }
+        assert_eq!(
+            project_launch_stream(&parse("-sname a b\n-name c@h\n")).node,
+            Some(("c@h".to_owned(), NodeNameMode::Long))
         );
     }
 
@@ -1919,8 +1962,17 @@ mod tests {
         assert_eq!(disabled.debugger_line_breakpoints, Some(false));
         assert!(unknown.is_empty());
 
-        // OTP takes the value only as a separate argument.
-        assert!(parse_vm_flags_checked(&parse("+Dibplfalse\n")).is_err());
+        // OTP takes the value only as a separate argument, and exits otherwise.
+        for refused in ["+Dibplfalse", "+Dibplfalse true", "+Dibpl bogus", "+Dibpl"] {
+            assert_eq!(
+                vm_flag_support(refused.split(' ').next().unwrap()),
+                Some(FlagSupport::Supported)
+            );
+            assert!(
+                parse_vm_flags_checked(&parse(refused)).is_err(),
+                "{refused}"
+            );
+        }
 
         let (invalid, unknown) = parse_vm_flags(&parse("+Dibpl maybe\n"));
         assert_eq!(invalid.debugger_line_breakpoints, None);

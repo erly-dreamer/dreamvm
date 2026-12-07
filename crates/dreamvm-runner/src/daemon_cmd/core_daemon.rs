@@ -10,13 +10,15 @@ use dreamvm_cluster::NodeStartOptions;
 use dreamvm_core_code::{
     CodePath, CodePathSources, EMBEDDED_OTP_ROOT, EmbeddedArchive, RuntimeBundle, vm_args_code_dirs,
 };
-use dreamvm_host_runtime::config::{SchedulerConfig, SchedulerCountOp, VmConfig};
-use dreamvm_host_runtime::core_vm::VmIsolate;
+use dreamvm_host_runtime::config::{SchedulerConfig, SchedulerCountOp, VmConfig, launch_node};
+use dreamvm_host_runtime::core_vm::{InitArg, VmIsolate};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 
+use super::cookie::CookieHome;
 #[cfg(feature = "distribution")]
 use super::dist_bringup::DistBringup;
+use super::guest_args::{GuestArgs, GuestFlag, guest_flag};
 use super::*;
 use crate::core_engine::{
     CoreDistAttachment, CoreEngineMode, CoreVmLimits, build_core_vm_configured_with_jit_grace,
@@ -137,11 +139,6 @@ fn run_core_node_inner(
     bundle: RuntimeBundle,
     mode: CoreEngineMode,
 ) -> Result<u8, DaemonError> {
-    let effective_vm_args: Option<&Path> = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
-
     if let Some(name) = config.node.as_deref()
         && dreamvm_host_runtime::config::node_name_contradicts_domain(name, config.node_name_mode)
     {
@@ -152,6 +149,7 @@ fn run_core_node_inner(
         )));
     }
 
+    let selected_node = config.node.clone();
     let config = if let Some(ref name) = config.node
         && !name.contains('@')
     {
@@ -183,9 +181,6 @@ fn run_core_node_inner(
         vm_program_name()
     };
     let environment = build_beam_environment(args.beam_env, &args.beam_env_set)?;
-    for (name, value) in launch_state.native_env.drain(..) {
-        environment.put(name, value);
-    }
     let _self_tool_commands =
         expose_self_tool_commands(&environment, args.beam_env, &default_progname)
             .map_err(DaemonError::load)?;
@@ -198,6 +193,10 @@ fn run_core_node_inner(
             launch_state.loaded_sys_config.as_deref(),
         )?,
     };
+    // An explicit DREAM log level replaces even an OTP setting that is invalid.
+    let otp_level_differs = super::config::otp_logger_level(&env_tuples).map_or(true, |level| {
+        level.as_deref().unwrap_or("notice") != config.logging.level
+    });
     env_tuples.push((
         "kernel".to_owned(),
         EtfTerm::Atom(Atom::from_utf8(b"logger_level").expect("static atom")),
@@ -210,7 +209,6 @@ fn run_core_node_inner(
     let (code_path, otp_root_str, elixir_present) = build_core_daemon_code_path(
         &args,
         &config,
-        effective_vm_args,
         release_layout.is_some(),
         &bundle,
         &env_tuples,
@@ -223,10 +221,10 @@ fn run_core_node_inner(
         dirty_cpu_online,
     } = resolve_scheduler_counts(&config.scheduler)?;
 
-    let (vm_flags, _) = parse_effective_vm_flags(&args, effective_vm_args)?;
+    let (vm_flags, _) = parse_launch_vm_flags(&args)?;
     let limits = CoreVmLimits {
         process: resolve_process_limit(config.scheduler.max_processes)?,
-        atom: resolve_atom_limit(&args, effective_vm_args, config.scheduler.max_atoms)?,
+        atom: resolve_atom_limit(config.scheduler.max_atoms)?,
         slice_policy: crate::core_engine::core_slice_policy_from_config(
             config.scheduler.slice_reductions,
         ),
@@ -236,7 +234,6 @@ fn run_core_node_inner(
     let daemon = !launch_state.erlexec_prepared;
     let async_threads = resolved_async_threads(
         &args,
-        effective_vm_args,
         config.scheduler.async_threads,
         daemon,
         config.node.is_some(),
@@ -244,70 +241,59 @@ fn run_core_node_inner(
     let jit_startup_grace = launch_state
         .elixir_cli_startup
         .then(|| Arc::new(AtomicBool::new(true)));
-    let bindir = boot_bindir(&otp_root_str, &bundle);
-    let CoreInitArgs {
-        mut boot_args,
-        peer_cookies,
-        is_hidden,
-    } = assemble_core_init_args(
+    let bindir = boot_bindir(Path::new(&otp_root_str), &bundle);
+    let mut guest = assemble_guest_args(
         &args,
-        effective_vm_args,
         &otp_root_str,
-        bindir.clone(),
+        &bindir,
         release_layout.as_ref(),
         daemon && !args.shell,
         &default_progname,
-        &config,
     )?;
+    let cookie_home = CookieHome::of_guest(&guest, &environment);
+    select_guest_cookie(&mut guest.flags, &config, &cookie_home);
+    select_guest_node(&mut guest, &args, selected_node.as_deref(), &config)?;
 
-    let otp_level = super::config::effective_otp_logger_level(
-        &args,
-        release_layout.as_ref(),
-        effective_vm_args,
-        launch_state.loaded_sys_config.as_deref(),
-    )?;
     let mut start_apps: Vec<String> = Vec::new();
     for app in config.boot.start_apps.iter().chain(&args.start) {
         if !start_apps.contains(app) {
             start_apps.push(app.clone());
         }
     }
+    // DREAM's boot extensions run after OTP's boot script, before the command line's own
+    // `-s`, `-run` and `-eval` instructions: `dreamvm_boot` starts the `dreamvm.toml [project]
+    // start_apps` and `--start` applications, and for `dreamvm daemon` adds the
+    // `dream_ring_buffer` logger handler. An `erl`-family tool's log output stays OTP's.
+    let start_flag = guest_flag(
+        "-s",
+        ["dreamvm_boot", if daemon { "daemon" } else { "start" }]
+            .into_iter()
+            .chain(start_apps.iter().map(String::as_str)),
+    );
 
     let unicode_stdio = dreamvm_host_runtime::core_vm::host_locale_is_utf8();
     let mut cached_boot: Option<boot_cache::BootCacheSelection> = None;
     let mut restored_image: Option<dreamvm_host_runtime::core_vm::PrevalidatedBootImage> = None;
     if config.node.is_none() && config.dist.epmd.is_none() && config.dist.erl_dist_port.is_none() {
-        let mut candidate_boot_args = boot_args.clone();
-        if otp_level.as_deref().unwrap_or("notice") != config.logging.level {
-            insert_before_start_flags(
-                &mut candidate_boot_args,
-                &[
-                    "-kernel".to_owned(),
-                    "logger_level".to_owned(),
-                    config.logging.level.clone(),
-                ],
-            );
-        }
-        let mut flag = vec![
-            "-s".to_owned(),
-            "dreamvm_boot".to_owned(),
-            if daemon { "daemon" } else { "start" }.to_owned(),
-        ];
-        flag.extend(start_apps.iter().cloned());
-        insert_before_start_flags(&mut candidate_boot_args, &flag);
-        candidate_boot_args.splice(0..0, code_server_path_groups(&config.code_paths, &bundle));
+        let mut candidate = guest.clone();
+        add_boot_flags(
+            &mut candidate,
+            otp_level_differs,
+            &config,
+            &start_flag,
+            &bundle,
+        );
 
         if let Some(sel) = boot_cache::select_boot_cache(
             &args,
             &launch_state,
             &config,
             release_layout.as_ref(),
-            effective_vm_args,
             &vm_flags,
             &env_tuples,
             &bundle,
             &bindir,
-            &candidate_boot_args,
+            &candidate,
             unicode_stdio,
         ) {
             if let Some(img) = boot_cache::try_load_cached_snapshot(&sel.cache_dir, &sel.snap_path)
@@ -318,7 +304,7 @@ fn run_core_node_inner(
                 sel.profile,
                 &bundle,
                 unicode_stdio,
-                &sel.capture_boot_args,
+                &sel.capture_args,
             ) {
                 boot_cache::store_cached_snapshot(&sel.cache_dir, &sel.snap_path, &img.to_bytes());
                 restored_image = Some(img);
@@ -431,34 +417,28 @@ fn run_core_node_inner(
 
     #[cfg(feature = "distribution")]
     let hooks = {
-        let bringup = DistBringup::new(
-            config.clone(),
-            args.listen_port,
-            peer_cookies,
-            Arc::clone(vm.atoms()),
-            Arc::clone(&vm.code_server().nodes),
-            Arc::clone(vm.dir()),
-            vm.code_server_view(),
-        );
+        let bringup = DistBringup {
+            config: config.clone(),
+            cookie_home,
+            listen_port: args.listen_port,
+            peer_cookies: guest_peer_cookies(&guest),
+            atoms: Arc::clone(vm.atoms()),
+            nodes: Arc::clone(&vm.code_server().nodes),
+            dir: Arc::clone(vm.dir()),
+            code_server: vm.code_server_view(),
+        };
         if let Some(ref qualified_name) = config.node {
             let kernel_dist_listen_false = matches!(
                 dreamvm_host_runtime::config::kernel_env_value(&env_tuples, "dist_listen"),
                 Some(EtfTerm::Atom(a)) if a.as_str() == "false"
             );
-            let init_groups = init_flag_groups(&boot_args).0;
-            if kernel_dist_listen_false && !init_groups.iter().any(|(k, _)| k == "dist_listen") {
-                insert_before_start_flags(
-                    &mut boot_args,
-                    &["-dist_listen".to_owned(), "false".to_owned()],
-                );
+            if kernel_dist_listen_false && !guest.has("dist_listen") {
+                guest.insert_before_start_flags(guest_flag("-dist_listen", ["false"]));
             }
-            let dist_listen = match init_groups.iter().find(|(k, _)| k == "dist_listen") {
-                Some((_, groups)) => !groups
-                    .first()
-                    .and_then(|g| g.first())
-                    .is_some_and(|v| v == "false"),
-                None => !kernel_dist_listen_false,
-            };
+            let dist_listen = guest
+                .groups("dist_listen")
+                .next()
+                .is_none_or(|values| values.first().is_none_or(|v| v.as_os_str() != "false"));
             if dist_listen {
                 let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);
                 // As OTP's `net_kernel:init/1` decides, only `erl_epmd` registers with an
@@ -466,10 +446,10 @@ fn run_core_node_inner(
                 let erl_epmd = config.dist.epmd_mode
                     != dreamvm_host_runtime::config::EpmdMode::None
                     && config.dist.effective_epmd_module() == "erl_epmd"
-                    && !init_groups.iter().any(|(key, _)| key == "no_epmd");
+                    && !guest.has("no_epmd");
                 let prepared = runtime.block_on(bringup.prepare(&NodeStartOptions {
                     qualified_name: qualified_name.clone(),
-                    hidden: is_hidden,
+                    hidden: guest.has("hidden"),
                     net_ticktime,
                     tick_intensity,
                     listen: true,
@@ -509,7 +489,7 @@ fn run_core_node_inner(
     };
     #[cfg(not(feature = "distribution"))]
     let _hooks = {
-        let _ = (&peer_cookies, is_hidden, &mut epmd_port_override);
+        let _ = (&cookie_home, &mut epmd_port_override);
         if config.node.is_some() {
             return Err(DaemonError::usage(
                 "distributed node startup requires Cargo feature `distribution`",
@@ -536,62 +516,18 @@ fn run_core_node_inner(
     ];
     for (key, port) in derived {
         if let Some(port) = port
-            && !init_flag_groups(&boot_args).0.iter().any(|(k, _)| k == key)
+            && !guest.has(key)
         {
-            insert_before_start_flags(&mut boot_args, &[format!("-{key}"), port.to_string()]);
+            guest.insert_before_start_flags(guest_flag(format!("-{key}"), [port.to_string()]));
         }
     }
     if config.dist.epmd_mode == dreamvm_host_runtime::config::EpmdMode::None
         && config.node.is_some()
-        && !init_flag_groups(&boot_args)
-            .0
-            .iter()
-            .any(|(k, _)| k == "no_epmd")
+        && !guest.has("no_epmd")
     {
-        insert_before_start_flags(&mut boot_args, &["-no_epmd".to_owned()]);
+        guest.insert_before_start_flags(guest_flag("-no_epmd", [""; 0]));
     }
-    // Kernel starts `net_sup` only from the `-name` / `-sname` init flag
-    // (`erl_distribution:start_link/0`), so a name configured another way
-    // (`--name`, `DREAMVM_NODE`, `dreamvm.toml`) reaches it as that flag. Its
-    // `net_kernel` then exists while `kernel_config` waits for `sync_nodes_*`.
-    if let Some(node) = &config.node
-        && !init_flag_groups(&boot_args)
-            .0
-            .iter()
-            .any(|(key, _)| key == "name" || key == "sname")
-    {
-        let flag = if config.node_name_mode.is_long() {
-            "-name"
-        } else {
-            "-sname"
-        };
-        insert_before_start_flags(&mut boot_args, &[flag.to_owned(), node.clone()]);
-    }
-    // DREAM's own settings reach OTP as boot arguments. An explicit DREAM log level
-    // (`--log-level`, `DREAMVM_LOG_LEVEL`, `dreamvm.toml`) overrides OTP's sources the way a
-    // command-line `-kernel logger_level` overrides `-config`.
-    if otp_level.as_deref().unwrap_or("notice") != config.logging.level {
-        insert_before_start_flags(
-            &mut boot_args,
-            &[
-                "-kernel".to_owned(),
-                "logger_level".to_owned(),
-                config.logging.level.clone(),
-            ],
-        );
-    }
-    // DREAM's boot extensions run after OTP's boot script, before the command line's own
-    // `-s`, `-run` and `-eval` instructions: `dreamvm_boot` starts the `dreamvm.toml [project]
-    // start_apps` and `--start` applications, and for `dreamvm daemon` adds the
-    // `dream_ring_buffer` logger handler. An `erl`-family tool's log output stays OTP's.
-    let mut flag = vec![
-        "-s".to_owned(),
-        "dreamvm_boot".to_owned(),
-        if daemon { "daemon" } else { "start" }.to_owned(),
-    ];
-    flag.extend(start_apps.iter().cloned());
-    insert_before_start_flags(&mut boot_args, &flag);
-    boot_args.splice(0..0, code_server_path_groups(&config.code_paths, &bundle));
+    add_boot_flags(&mut guest, otp_level_differs, &config, &start_flag, &bundle);
 
     let seeds: Vec<NodeName> = config
         .cluster
@@ -626,12 +562,7 @@ fn run_core_node_inner(
     // An Elixir VM finds the public `DreamVM` modules whichever Elixir it
     // runs (embedded archive, `DREAMVM_ELIXIR_ROOT`, `[toolchain] elixir_root`,
     // or `-elixir_root`); they load on first use, as `-pz` code does.
-    let has_elixir_support = elixir_present
-        || init_flag_groups(&boot_args)
-            .0
-            .iter()
-            .any(|(flag, _)| flag == "elixir_root");
-    if has_elixir_support {
+    if elixir_present || guest.has("elixir_root") {
         let ebin = dreamvm_host_runtime::add_elixir_support_path(
             &mut vm
                 .code_path_handle()
@@ -639,10 +570,7 @@ fn run_core_node_inner(
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         if let Some(ebin) = ebin {
-            insert_before_start_flags(
-                &mut boot_args,
-                &["-pz".to_owned(), ebin.to_string_lossy().into_owned()],
-            );
+            guest.insert_before_start_flags(guest_flag("-pz", [init_path(&ebin)]));
         }
     }
     if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
@@ -653,7 +581,7 @@ fn run_core_node_inner(
         }
         return Ok(EXIT_SUCCESS);
     }
-    let (init_flags, plain_args) = init_flag_groups(&boot_args);
+    let (init_flags, plain_args) = guest.init_arguments();
     vm.set_init_args(init_flags, plain_args);
     if let Some(sel) = cached_boot {
         let raw_flags_etf = boot_cache::raw_flags_to_etf(&sel.parsed.raw_flags);
@@ -683,9 +611,9 @@ fn run_core_node_inner(
             &vm,
             &code_path,
             &otp_root_str,
-            &boot_args,
+            &guest,
             launch_state.elixir_cli_startup
-                && effective_vm_args.is_none()
+                && args.vm_args.is_none()
                 && config.code_paths.is_empty(),
         );
         if let Err((used, limit)) = vm.check_memory_limit() {
@@ -694,7 +622,7 @@ fn run_core_node_inner(
                 "boot: VM memory usage ({used} bytes) exceeds configured max_memory limit ({limit} bytes)"
             )));
         }
-        if let Err(e) = vm.boot_through_init(&boot_args) {
+        if let Err(e) = vm.boot_through_init(&guest.boot_args()) {
             abort_and_join_task(runtime, health_listener);
             return Err(DaemonError::load(format!("boot: {e}")));
         }
@@ -866,29 +794,14 @@ fn kernel_tick_options(env_tuples: &[EnvTuple]) -> (Duration, u32) {
 fn build_core_daemon_code_path(
     args: &DaemonArgs,
     config: &VmConfig,
-    effective_vm_args: Option<&Path>,
     has_release_layout: bool,
     bundle: &RuntimeBundle,
     env_tuples: &[EnvTuple],
 ) -> Result<(CodePath, String, bool), DaemonError> {
-    let mut pa: Vec<PathBuf> = Vec::new();
-    let mut pz: Vec<PathBuf> = Vec::new();
-
-    let flags = args.effective_flags(effective_vm_args)?;
-    if let Some(parsed) = &flags.vm_args {
-        let dirs = vm_args_code_dirs(parsed);
-        pa.extend(dirs.pa);
-        pz.extend(dirs.pz);
-    }
-    if !flags.inline.flags.is_empty() {
-        let mut dirs = vm_args_code_dirs(&flags.inline);
-        dirs.pa.append(&mut pa);
-        pa = dirs.pa;
-        pz.extend(dirs.pz);
-    }
-
+    let launch = args.launch_flags()?;
+    let dirs = vm_args_code_dirs(&launch.flags);
     let sources = CodePathSources {
-        pa,
+        pa: dirs.pa,
         pz: Vec::new(),
         library_dirs: Vec::new(),
         erl_libs: std::env::var_os("ERL_LIBS"),
@@ -901,7 +814,7 @@ fn build_core_daemon_code_path(
 
     let needs_otp_libs = args.shell
         || args.boot.is_some()
-        || !args.erl_flags.is_empty()
+        || !launch.is_empty()
         || !args.start.is_empty()
         || !config.boot.start_apps.is_empty()
         || has_release_layout
@@ -991,7 +904,7 @@ fn build_core_daemon_code_path(
     if !entries.iter().any(|p| p.as_os_str() == ".") {
         entries.push(PathBuf::from("."));
     }
-    for dir in pz {
+    for dir in dirs.pz {
         if !entries.contains(&dir) {
             entries.push(dir);
         }
@@ -1069,139 +982,176 @@ fn seed_vm_settings(
     }
 }
 
-/// The launcher's init flags in OTP's `BootArgs` shape (`erl_init:start/2`): each flag
-/// followed by its values, in command-line order, then `-extra` and the plain arguments.
-struct CoreInitArgs {
-    boot_args: Vec<String>,
-    peer_cookies: Vec<(String, String)>,
-    is_hidden: bool,
-}
-
 /// Give OTP's `auth` the cookie the host resolved.
 ///
 /// `auth:init_cookie/0` reads only the flags and the home cookie file. When the
 /// cookie came from anywhere else, its flag replaces every flag that sets this
 /// node's own cookie. `-setcookie Node Cookie` names a peer's cookie and stays.
-fn select_guest_cookie(pairs: &mut Vec<(String, Vec<String>)>, config: &VmConfig) {
-    let winner = match (&config.cookie_source, &config.cookie) {
-        (CookieSource::HomeFile | CookieSource::LaunchFlags, _) => return,
-        (CookieSource::Disabled, _) => ("-nocookie".to_owned(), Vec::new()),
-        (_, Some(cookie)) => ("-setcookie".to_owned(), vec![cookie.clone()]),
+fn select_guest_cookie(flags: &mut Vec<GuestFlag>, config: &VmConfig, home: &CookieHome) {
+    let cookie = match (&config.cookie_source, &config.cookie) {
+        (CookieSource::LaunchFlags, _) => return,
+        (CookieSource::Disabled, _) => None,
+        (_, Some(cookie)) => Some(cookie.as_str()),
+        // `auth` would create the file the host is told to do without.
+        (_, None) if home.uses_empty_cookie(config.security.cookie_mode) => Some(""),
         (_, None) => return,
     };
-    pairs.retain(|(name, values)| match name.as_str() {
+    flags.retain(|(name, values)| match name.as_str() {
         "-setcookie" => values.len() > 1,
         name => name != "-nocookie",
     });
-    pairs.insert(0, winner);
+    let winner = match cookie {
+        Some(cookie) => guest_flag("-setcookie", [InitArg::value(cookie)]),
+        None => guest_flag("-nocookie", [""; 0]),
+    };
+    flags.insert(0, winner);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn assemble_core_init_args(
+/// Give OTP's `kernel` the node name the host resolved.
+///
+/// Kernel starts distribution only from the `-name` / `-sname` flags
+/// (`erl_distribution:start_link/0`). When `selected` came from elsewhere
+/// (`--name`, `DREAMVM_NODE`, `dreamvm.toml`), its flag replaces them all, so
+/// `node()` is the name this VM listens under. `config` has it qualified.
+fn select_guest_node(
+    guest: &mut GuestArgs,
     args: &DaemonArgs,
-    effective_vm_args: Option<&Path>,
-    otp_root_str: &str,
-    bindir: PathBuf,
+    selected: Option<&str>,
+    config: &VmConfig,
+) -> Result<(), DaemonError> {
+    let Some(node) = &config.node else {
+        return Ok(());
+    };
+    let selected = selected.map(|name| (name, config.node_name_mode));
+    if launch_node(&args.launch_flags()?.flags) != selected {
+        guest
+            .flags
+            .retain(|(name, _)| !matches!(name.as_str(), "-name" | "-sname"));
+        let flag = if config.node_name_mode.is_long() {
+            "-name"
+        } else {
+            "-sname"
+        };
+        guest.insert_before_start_flags(guest_flag(flag, [InitArg::value(node)]));
+    }
+    Ok(())
+}
+
+/// The `-setcookie Node Cookie` pairs. `auth` ignores a node named twice.
+#[cfg(feature = "distribution")]
+fn guest_peer_cookies(guest: &GuestArgs) -> Vec<(String, String)> {
+    let text = |value: &InitArg| value.as_os_str().to_str().map(str::to_owned);
+    let mut cookies = std::collections::BTreeMap::new();
+    for values in guest.groups("setcookie") {
+        if let [node, cookie] = values
+            && let (Some(node), Some(cookie)) = (text(node), text(cookie))
+        {
+            cookies
+                .entry(node)
+                .and_modify(|cookie| *cookie = None)
+                .or_insert(Some(cookie));
+        }
+    }
+    cookies
+        .into_iter()
+        .filter_map(|(node, cookie)| Some((node, cookie?)))
+        .collect()
+}
+
+/// Add what every boot gets last: DREAM's log level, its start instruction and
+/// the configured code paths.
+fn add_boot_flags(
+    guest: &mut GuestArgs,
+    otp_level_differs: bool,
+    config: &VmConfig,
+    start_flag: &GuestFlag,
+    bundle: &RuntimeBundle,
+) {
+    // DREAM's own settings reach OTP as boot arguments. An explicit DREAM log level
+    // (`--log-level`, `DREAMVM_LOG_LEVEL`, `dreamvm.toml`) overrides OTP's sources the way a
+    // command-line `-kernel logger_level` overrides `-config`.
+    if otp_level_differs {
+        guest.insert_before_start_flags(guest_flag(
+            "-kernel",
+            ["logger_level", &config.logging.level],
+        ));
+    }
+    guest.insert_before_start_flags(start_flag.clone());
+    guest
+        .flags
+        .splice(0..0, code_server_path_groups(&config.code_paths, bundle));
+}
+
+/// The guest's boot arguments from the launch's flags and DREAM's own options.
+fn assemble_guest_args(
+    args: &DaemonArgs,
+    otp_root: &str,
+    bindir: &Path,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
     headless: bool,
     default_progname: &str,
-    config: &VmConfig,
-) -> Result<CoreInitArgs, DaemonError> {
-    let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
-    let mut plain_args: Vec<String> = Vec::new();
-    // A command-line `-S` (`++S`) ends the arguments, so it follows every flag
-    // added below.
-    let mut terminal_s: Option<Vec<String>> = None;
-
-    let flags = args.effective_flags(effective_vm_args)?;
-    if let Some(parsed) = &flags.vm_args {
-        for flag in &parsed.flags {
-            if flag.name == "-extra" {
-                plain_args.extend(flag.args.iter().cloned());
-            } else if flag.name != "-heart" || cfg!(unix) {
-                pairs.push((flag.name.clone(), flag.args.clone()));
-            }
-        }
-    }
-    for flag in &flags.inline.flags {
-        if flag.name == "-extra" {
-            plain_args.extend(flag.args.iter().cloned());
-        } else if flag.name != "-heart" || cfg!(unix) {
-            // A `-S` from an environment source is an ordinary flag, which a later `--`
-            // marks (`init:check/2` reads `-S` as a flag when one follows).
-            match flag.name.as_str() {
-                "++S" => terminal_s = Some(flag.args.clone()),
-                "-S" => {
-                    pairs.push(("-S".to_owned(), flag.args.clone()));
-                    pairs.push(("--".to_owned(), Vec::new()));
-                }
-                _ => pairs.push((flag.name.clone(), flag.args.clone())),
-            }
-        }
-    }
-
-    select_guest_cookie(&mut pairs, config);
-
-    let has_flag = |pairs: &[(String, Vec<String>)], key: &str| {
-        pairs
+) -> Result<GuestArgs, DaemonError> {
+    let launch = args.launch_flags()?;
+    let mut guest = GuestArgs {
+        flags: launch
+            .flags
+            .flags
             .iter()
-            .any(|(name, _)| name.trim_start_matches(['-', '+']) == key)
+            .filter(|flag| flag.name.starts_with('-') && (flag.name != "-heart" || cfg!(unix)))
+            .map(|flag| guest_flag(&flag.name, &flag.args))
+            .collect(),
+        bare: launch.bare.clone(),
+        extra: launch.extra.clone(),
+        terminal_s: launch.terminal_s.clone(),
     };
+
     // DREAM's own launch options name the boot script, its variables and the
     // configuration files that OTP's `erl` takes as `-boot`, `-boot_var` and `-config`.
-    if !has_flag(&pairs, "boot")
+    if !guest.has("boot")
         && let Some(boot) = &args.boot
     {
-        pairs.push(("-boot".to_owned(), vec![boot_option_operand(boot)]));
+        guest
+            .flags
+            .push(guest_flag("-boot", [boot_option_operand(boot)]));
     }
-    let given_boot_vars = extract_boot_var_flags(
-        &pairs
-            .iter()
-            .flat_map(|(name, values)| std::iter::once(name).chain(values))
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
-    for pair in args.boot_var.as_chunks::<2>().0 {
-        if !given_boot_vars
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|given| given[0] == pair[0])
-        {
-            pairs.push(("-boot_var".to_owned(), pair.to_vec()));
+    for [name, value] in args.boot_var.as_chunks::<2>().0 {
+        let given = guest.groups("boot_var").any(|values| {
+            values
+                .first()
+                .is_some_and(|given| given.as_os_str() == name)
+        });
+        if !given {
+            let value = init_path(Path::new(value));
+            guest
+                .flags
+                .push(guest_flag("-boot_var", [name.clone(), value]));
         }
     }
-    let mut config_files: Vec<String> = args
-        .sys_config
-        .iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
+    let mut config_files: Vec<_> = args.sys_config.iter().map(|path| init_path(path)).collect();
     if config_files.is_empty()
-        && !has_flag(&pairs, "config")
+        && !guest.has("config")
         && let Some(layout) = release_layout
     {
-        config_files.push(layout.sys_config.to_string_lossy().into_owned());
+        config_files.push(init_path(&layout.sys_config));
     }
     if !config_files.is_empty() {
-        pairs.push(("-config".to_owned(), config_files));
+        guest.flags.push(guest_flag("-config", config_files));
     }
 
     // A daemon without `--shell` never reads its standard input: it boots as
     // `erl -noinput` does (erlexec records `-noshell -noinput`), so kernel's
     // `user_sup` starts `user_drv` without an Eshell that would halt the node
     // on end of input. An explicit user-control flag keeps its own selection.
-    let explicit_user_mode = pairs.iter().any(|(name, _)| {
-        matches!(
-            name.trim_start_matches(['-', '+']),
-            "user" | "nouser" | "noshell" | "noinput" | "oldshell" | "master"
-        )
-    });
+    let explicit_user_mode = ["user", "nouser", "noshell", "noinput", "oldshell", "master"]
+        .iter()
+        .any(|flag| guest.has(flag));
     if headless && !explicit_user_mode {
-        pairs.push(("-noshell".to_owned(), Vec::new()));
-        pairs.push(("-noinput".to_owned(), Vec::new()));
+        guest
+            .flags
+            .extend(["-noshell", "-noinput"].map(|flag| guest_flag(flag, [""; 0])));
     }
 
-    let release_vars: &[(&str, &str)] = &[
+    for (variable, flag) in [
         ("RELEASE_VSN", "-release_vsn"),
         ("RELEASE_ROOT", "-release_root"),
         ("RELEASE_TMP", "-release_tmp"),
@@ -1209,83 +1159,27 @@ fn assemble_core_init_args(
         ("RELEASE_COMMAND", "-release_command"),
         ("RELEASE_DISTRIBUTION", "-release_distribution"),
         ("RELEASE_NODE", "-release_node"),
-    ];
-    for &(env_var, flag_name) in release_vars {
-        if let Ok(val) = std::env::var(env_var)
-            && !val.is_empty()
-        {
-            pairs.push((flag_name.to_owned(), vec![val]));
+    ] {
+        if let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
+            guest.flags.push(guest_flag(flag, [value]));
         }
     }
 
     // OTP's `erl` script leads with `-root`, `-bindir` (`init:boot/1` requires exactly one),
     // `-progname` and `-home`.
-    let mut leading: Vec<(String, Vec<String>)> = Vec::new();
-    if !has_flag(&pairs, "root") {
-        leading.push(("-root".to_owned(), vec![otp_root_str.to_owned()]));
-    }
-    if !has_flag(&pairs, "bindir") {
-        leading.push((
-            "-bindir".to_owned(),
-            vec![bindir.to_string_lossy().into_owned()],
-        ));
-    }
-    if !has_flag(&pairs, "progname") {
-        leading.push(("-progname".to_owned(), vec![default_progname.to_owned()]));
-    }
-    if !has_flag(&pairs, "home")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        leading.push((
-            "-home".to_owned(),
-            vec![home.to_string_lossy().into_owned()],
-        ));
-    }
-    pairs.splice(0..0, leading);
-
-    let is_hidden = has_flag(&pairs, "hidden");
-
-    let mut peer_cookies_map: std::collections::BTreeMap<String, Option<String>> =
-        std::collections::BTreeMap::new();
-    for (name, values) in &pairs {
-        if name == "-setcookie"
-            && let [node, cookie] = values.as_slice()
-        {
-            peer_cookies_map
-                .entry(node.clone())
-                .and_modify(|c| *c = None)
-                .or_insert_with(|| Some(cookie.clone()));
-        }
-    }
-    let peer_cookies: Vec<(String, String)> = peer_cookies_map
+    let leading = [
+        ("root", Some(otp_root.into())),
+        ("bindir", Some(bindir.into())),
+        ("progname", Some(default_progname.into())),
+        ("home", std::env::var_os("HOME")),
+    ];
+    let leading: Vec<GuestFlag> = leading
         .into_iter()
-        .filter_map(|(n, c)| c.map(|cookie| (n, cookie)))
+        .filter(|(name, _)| !guest.has(name))
+        .filter_map(|(name, value)| Some(guest_flag(format!("-{name}"), [value?])))
         .collect();
-
-    let mut boot_args = Vec::new();
-    for (name, values) in pairs {
-        if name.starts_with('-') {
-            boot_args.push(name);
-            boot_args.extend(values);
-        }
-    }
-    // After `-extra`, OTP's launcher passes even `-S` as plain arguments, in its
-    // own spelling.
-    let terminal_flag = if plain_args.is_empty() { "-S" } else { "++S" };
-    if !plain_args.is_empty() {
-        boot_args.push("-extra".to_owned());
-        boot_args.extend(plain_args);
-    }
-    if let Some(arguments) = terminal_s {
-        boot_args.push(terminal_flag.to_owned());
-        boot_args.extend(arguments);
-    }
-
-    Ok(CoreInitArgs {
-        boot_args,
-        peer_cookies,
-        is_hidden,
-    })
+    guest.flags.splice(0..0, leading);
+    Ok(guest)
 }
 
 /// `init:boot/1` arguments for `dreamvm run`, which boots OTP without a shell or `.erlang`,
@@ -1300,45 +1194,38 @@ pub(crate) fn run_boot_args(
     pa: &[PathBuf],
     code_paths: &[PathBuf],
     pz: &[PathBuf],
-) -> Result<Option<Vec<String>>, DaemonError> {
+) -> Result<Option<Vec<InitArg>>, DaemonError> {
     let (_, embedded, on_disk) =
         super::discover_otp_ebins_for_core_vm(None, config_otp_root, bundle)?;
     let root = match (embedded, on_disk) {
-        (Some(_), _) => EMBEDDED_OTP_ROOT.to_owned(),
-        (None, Some(root)) => root.to_string_lossy().into_owned(),
+        (Some(_), _) => PathBuf::from(EMBEDDED_OTP_ROOT),
+        (None, Some(root)) => root,
         (None, None) => return Ok(None),
     };
-    let bindir = boot_bindir(&root, bundle).to_string_lossy().into_owned();
-    let path_text = |dir: &PathBuf| dir.to_string_lossy().into_owned();
-    let mut boot_args = code_server_path_groups(code_paths, bundle);
+    let bindir = boot_bindir(&root, bundle);
+    let mut flags = code_server_path_groups(code_paths, bundle);
     // The code server adds a group's directories to the front one by one
     // (`code_server:add_pa_pz/3`), so the highest-precedence one goes last.
     if !pa.is_empty() {
-        boot_args.push("-pa".to_owned());
-        boot_args.extend(pa.iter().rev().map(path_text));
+        flags.push(guest_flag("-pa", pa.iter().rev().map(|dir| init_path(dir))));
     }
     if !pz.is_empty() {
-        boot_args.push("-pz".to_owned());
-        boot_args.extend(pz.iter().map(path_text));
+        flags.push(guest_flag("-pz", pz.iter().map(|dir| init_path(dir))));
     }
-    boot_args.extend([
-        "-root".to_owned(),
-        root.clone(),
-        "-bindir".to_owned(),
-        bindir,
-        "-progname".to_owned(),
-        invoked_program_name(),
-        "-noshell".to_owned(),
-        "-boot".to_owned(),
-        format!("{root}/bin/no_dot_erlang"),
-        "-s".to_owned(),
-        "dreamvm_boot".to_owned(),
-        "start".to_owned(),
-        "-s".to_owned(),
-        "dreamvm_boot".to_owned(),
-        "run_entry".to_owned(),
+    flags.extend([
+        guest_flag("-root", [&root]),
+        guest_flag("-bindir", [bindir]),
+        guest_flag("-progname", [invoked_program_name()]),
+        guest_flag("-noshell", [""; 0]),
+        guest_flag("-boot", [root.join("bin/no_dot_erlang")]),
+        guest_flag("-s", ["dreamvm_boot", "start"]),
+        guest_flag("-s", ["dreamvm_boot", "run_entry"]),
     ]);
-    Ok(Some(boot_args))
+    let guest = GuestArgs {
+        flags,
+        ..GuestArgs::default()
+    };
+    Ok(Some(guest.boot_args()))
 }
 
 /// The `-pa` groups that put `dreamvm.toml` `[project] code_paths` and an assembled executable's
@@ -1346,11 +1233,8 @@ pub(crate) fn run_boot_args(
 /// paths and above OTP. `init` puts the last `-pa` group first (`init:path_flags/1`),
 /// so these lead the boot arguments: the bundled ebins, and an `elixir` profile's
 /// embedded Elixir applications after them, come last among the `-pa` paths.
-pub(crate) fn code_server_path_groups(
-    code_paths: &[PathBuf],
-    bundle: &RuntimeBundle,
-) -> Vec<String> {
-    let bundled_ebins: Vec<String> = bundle
+fn code_server_path_groups(code_paths: &[PathBuf], bundle: &RuntimeBundle) -> Vec<GuestFlag> {
+    let bundled_ebins: Vec<_> = bundle
         .applications()
         .applications()
         .iter()
@@ -1361,83 +1245,31 @@ pub(crate) fn code_server_path_groups(
                 .into_iter()
                 .flat_map(|elixir| elixir.lib_ebin_dirs()),
         )
-        .map(|ebin| ebin.to_string_lossy().into_owned())
+        .map(|ebin| init_path(&ebin))
         .collect();
-    let toml_paths: Vec<String> = code_paths
+    let toml_paths: Vec<_> = code_paths
         .iter()
         .filter(|dir| dir.is_dir())
-        .map(|dir| dir.to_string_lossy().into_owned())
+        .map(|dir| init_path(dir))
         .collect();
     [bundled_ebins, toml_paths]
         .into_iter()
         .filter(|group| !group.is_empty())
-        .flat_map(|group| std::iter::once("-pa".to_owned()).chain(group))
+        .map(|group| guest_flag("-pa", group))
         .collect()
 }
 
 /// The `-bindir` `erl` passes: `erts-<vsn>/bin` under the OTP root, or for the embedded root
 /// the cache directory its `inet_gethost` port program is written to.
-fn boot_bindir(otp_root: &str, bundle: &RuntimeBundle) -> PathBuf {
-    dreamvm_core_code::otp_bindir(Path::new(otp_root), bundle.otp_archive()).unwrap_or_else(|| {
-        Path::new(otp_root)
+fn boot_bindir(otp_root: &Path, bundle: &RuntimeBundle) -> PathBuf {
+    dreamvm_core_code::otp_bindir(otp_root, bundle.otp_archive()).unwrap_or_else(|| {
+        otp_root
             .join(format!(
                 "erts-{}",
                 dreamvm_host_runtime::config::PINNED_ERTS_VERSION
             ))
             .join("bin")
     })
-}
-
-/// Inserts `flag` before the first `-s`, `-run`, `-eval` or `-S` start instruction (or before
-/// `-extra`), so `init` sees it among the flags and runs it after the boot script.
-fn insert_before_start_flags(boot_args: &mut Vec<String>, flag: &[String]) {
-    let at = boot_args
-        .iter()
-        .position(|arg| matches!(arg.as_str(), "-s" | "-run" | "-eval" | "-S" | "-extra"))
-        .unwrap_or(boot_args.len());
-    boot_args.splice(at..at, flag.iter().cloned());
-}
-
-/// One `init` flag and the value groups of its occurrences, as `init:get_argument/1` gives.
-type InitFlagGroup = (String, Vec<Vec<String>>);
-
-/// The flag groups and plain arguments `init:parse_boot_args/1` derives from `boot_args`, for
-/// the Rust `code` intercepts that read `-root` and `-elixir_root`.
-fn init_flag_groups(boot_args: &[String]) -> (Vec<InitFlagGroup>, Vec<String>) {
-    let mut groups: Vec<InitFlagGroup> = Vec::new();
-    let mut plain_args: Vec<String> = Vec::new();
-    let mut at = 0;
-    while at < boot_args.len() {
-        let arg = boot_args[at].as_str();
-        if arg == "-extra" {
-            plain_args.extend(boot_args[at + 1..].iter().cloned());
-            return (groups, plain_args);
-        }
-        if arg == "-S" && !boot_args[at + 1..].iter().any(|value| value == "--") {
-            return (groups, plain_args);
-        }
-        let values_end = boot_args[at + 1..]
-            .iter()
-            .position(|value| value.starts_with('-'))
-            .map_or(boot_args.len(), |offset| at + 1 + offset);
-        if arg == "--" {
-            plain_args.extend(boot_args[at + 1..values_end].iter().cloned());
-        } else if let Some(flag) = arg.strip_prefix('-')
-            && !matches!(flag, "s" | "run" | "eval" | "S" | "-")
-        {
-            append_init_flag_group(&mut groups, flag, boot_args[at + 1..values_end].to_vec());
-        }
-        at = values_end;
-    }
-    (groups, plain_args)
-}
-
-fn append_init_flag_group(list: &mut Vec<InitFlagGroup>, key: &str, vals: Vec<String>) {
-    if let Some((_, groups)) = list.iter_mut().find(|(k, _)| k == key) {
-        groups.push(vals);
-    } else {
-        list.push((key.to_owned(), vec![vals]));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,28 +1303,14 @@ pub(super) fn extract_root_from_args(args: &DaemonArgs) -> Result<Option<String>
     if let Some(root) = args.otp_root.as_deref() {
         return Ok(Some(root.to_owned()));
     }
-    let flags = args.effective_flags(args.vm_args.as_deref())?;
-    if let Some(dir) = flags
-        .inline
+    Ok(args
+        .launch_flags()?
+        .flags
         .flags
         .iter()
         .rev()
-        .filter(|f| f.name == "-root")
-        .find_map(|f| f.args.first().cloned())
-    {
-        return Ok(Some(dir));
-    }
-    if let Some(dir) = flags.vm_args.as_ref().and_then(|parsed| {
-        parsed
-            .flags
-            .iter()
-            .rev()
-            .filter(|f| f.name == "-root")
-            .find_map(|f| f.args.first().cloned())
-    }) {
-        return Ok(Some(dir));
-    }
-    Ok(None)
+        .filter(|flag| flag.name == "-root")
+        .find_map(|flag| flag.text(0).map(str::to_owned)))
 }
 
 pub(super) fn resolve_otp_source(
@@ -1700,47 +1518,51 @@ pub(crate) fn path_candidates(name: &str) -> Vec<PathBuf> {
 
 /// Scheduler threads to create, and how many of them start online.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SchedulerCounts {
-    total: usize,
-    online: usize,
-    dirty_cpu_total: usize,
-    dirty_cpu_online: usize,
+pub(super) struct SchedulerCounts {
+    pub(super) total: usize,
+    pub(super) online: usize,
+    pub(super) dirty_cpu_total: usize,
+    pub(super) dirty_cpu_online: usize,
 }
 
 /// The scheduler counts for this host.
-fn resolve_scheduler_counts(config: &SchedulerConfig) -> Result<SchedulerCounts, DaemonError> {
+///
+/// A debug build that nobody configured runs few schedulers, which keeps
+/// parallel test suites fast. Any explicit count is relative to the real host.
+pub(super) fn resolve_scheduler_counts(
+    config: &SchedulerConfig,
+) -> Result<SchedulerCounts, DaemonError> {
     const DEBUG_TEST_PIN: usize = 2;
 
-    let online = std::thread::available_parallelism().map_or(1, usize::from);
     let pinned = cfg!(debug_assertions)
         && config.scheduler_ops.is_empty()
+        && config.scheduler_percentages.is_none()
+        && config.dirty_cpu_ops.is_empty()
+        && config.dirty_cpu_percentages.is_none()
         && std::env::var_os("DREAMVM_SCHEDULERS_NO_TEST_PIN").is_none();
     if pinned {
-        let dirty = config.dirty_cpu_schedulers.unwrap_or(0);
-        let dirty = usize::try_from(dirty).unwrap_or(0);
-        let pin = DEBUG_TEST_PIN.max(dirty.min(online));
-        fold_scheduler_counts(config, pin, pin)
-    } else {
-        fold_scheduler_counts(config, configured_cpus().max(online), online)
+        return fold_scheduler_counts(config, DEBUG_TEST_PIN, DEBUG_TEST_PIN);
     }
+    let online = std::thread::available_parallelism().map_or(1, usize::from);
+    fold_scheduler_counts(
+        config,
+        configured_cpus().unwrap_or(online).max(online),
+        online,
+    )
 }
 
-/// Logical CPUs the host is configured with, including any that are offline or
-/// outside this process's affinity mask; 0 when the platform does not say.
-fn configured_cpus() -> usize {
-    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_prefix("cpu"))
-                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .count()
+/// Logical CPUs the host is configured with, as ERTS counts them: including any
+/// that are offline or outside this process's affinity mask. `None` when the
+/// platform does not say.
+fn configured_cpus() -> Option<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use nix::unistd::{SysconfVar, sysconf};
+        let count = sysconf(SysconfVar::_NPROCESSORS_CONF).ok().flatten()?;
+        usize::try_from(count).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    None
 }
 
 /// OTP's scheduler arithmetic (`early_init` in `erl_init.c`) for a host with
@@ -1814,30 +1636,13 @@ fn fold_scheduler_counts(
     })
 }
 
-pub(super) fn extract_async_threads(
-    args: &DaemonArgs,
-    effective_vm_args: Option<&Path>,
-) -> Result<Option<u32>, DaemonError> {
-    use dreamvm_host_runtime::config::parse_vm_flags;
-
-    let flags = args.effective_flags(effective_vm_args)?;
-    let synthetic = flags.combined_runtime_vm_args();
-    let (vm_flags, _) = parse_vm_flags(&synthetic);
-    Ok(vm_flags.async_threads)
-}
-
 fn beam_env_lookup(args: &DaemonArgs, key: &str) -> Option<String> {
-    if let Some(overlay) = args.beam_env_set.iter().rev().find_map(|entry| {
-        entry
-            .split_once('=')
-            .and_then(|(k, value)| (k == key).then_some(value))
-    }) {
-        return (!overlay.is_empty()).then(|| overlay.to_owned());
-    }
-    if args.beam_env == BeamEnvMode::Inherit {
-        return std::env::var(key).ok().filter(|v| !v.is_empty());
-    }
-    None
+    let value = match assigned_value(&args.beam_env_set, key) {
+        Some(value) => value.to_owned(),
+        None if args.beam_env == BeamEnvMode::Inherit => std::env::var_os(key)?,
+        None => return None,
+    };
+    value.into_string().ok().filter(|value| !value.is_empty())
 }
 
 fn resolve_effective_ets_limit(
@@ -1883,12 +1688,11 @@ fn resolve_effective_port_limit(
 
 pub(super) fn resolved_async_threads(
     args: &DaemonArgs,
-    effective_vm_args: Option<&Path>,
     configured_async_threads: Option<u32>,
     is_daemon: bool,
     is_distributed: bool,
 ) -> Result<usize, DaemonError> {
-    if let Some(requested) = extract_async_threads(args, effective_vm_args)? {
+    if let Some(requested) = parse_launch_vm_flags(args)?.0.async_threads {
         if !(1..=1024).contains(&requested) {
             return Err(DaemonError::usage(format!(
                 "bad number of async threads {requested} (+A accepts 1..1024)"
@@ -1896,13 +1700,8 @@ pub(super) fn resolved_async_threads(
         }
         return Ok(requested as usize);
     }
-    let overlay = args.beam_env_set.iter().rev().find_map(|entry| {
-        entry
-            .split_once('=')
-            .and_then(|(key, value)| (key == "ERL_THREAD_POOL_SIZE").then_some(value))
-    });
-    if let Some(configured) = overlay {
-        return Ok(otp_async_threads_from_env(configured));
+    if let Some(configured) = assigned_value(&args.beam_env_set, "ERL_THREAD_POOL_SIZE") {
+        return Ok(otp_async_threads_from_env(&configured.to_string_lossy()));
     }
     if let Some(configured) = configured_async_threads {
         return Ok((configured as usize).clamp(1, 1024));
@@ -2032,24 +1831,16 @@ const PRELOADED_BOOT_SKIP: &[&str] = &[
     "zlib",
 ];
 
-fn boot_uses_standard_clean_script(boot_args: &[String]) -> bool {
-    let mut it = boot_args
-        .iter()
-        .map(String::as_str)
-        .take_while(|&a| a != "-extra");
+fn boot_uses_standard_clean_script(guest: &GuestArgs) -> bool {
     // Init boots from the first `-boot`.
-    while let Some(tok) = it.next() {
-        if tok == "-boot"
-            && let Some(val) = it.next()
-        {
-            let stem = Path::new(val)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(val);
-            return matches!(stem, "no_dot_erlang" | "start_clean");
-        }
-    }
-    true
+    guest
+        .groups("boot")
+        .next()
+        .and_then(|values| values.first())
+        .is_none_or(|boot| {
+            let stem = Path::new(boot.as_os_str()).file_stem();
+            stem.is_some_and(|stem| stem == "no_dot_erlang" || stem == "start_clean")
+        })
 }
 
 fn parse_no_dot_primload_modules(script: &str, out: &mut Vec<String>) {
@@ -2210,53 +2001,50 @@ pub(super) fn standard_boot_capture_args(
     profile: boot_cache::BootCacheProfile,
     bundle: &RuntimeBundle,
     bindir: &Path,
-) -> Option<Vec<String>> {
+) -> Option<GuestArgs> {
     bundle.otp_archive()?;
     if profile == boot_cache::BootCacheProfile::Elixir && bundle.elixir_archive().is_none() {
         return None;
     }
     // Mirror `run_core_node_inner`, which prepends `code_server_path_groups`
     // for every bundled Elixir launch including `dreamvm erl`.
-    let mut capture_boot_args = code_server_path_groups(&[], bundle);
-    capture_boot_args.extend([
-        "-root".to_owned(),
-        EMBEDDED_OTP_ROOT.to_owned(),
-        "-bindir".to_owned(),
-        bindir.to_string_lossy().into_owned(),
-        "-progname".to_owned(),
-        "erl".to_owned(),
-        "-home".to_owned(),
-        "/".to_owned(),
-        "-noshell".to_owned(),
-        "-noinput".to_owned(),
-        "-boot".to_owned(),
+    let mut flags = code_server_path_groups(&[], bundle);
+    flags.extend([
+        guest_flag("-root", [EMBEDDED_OTP_ROOT]),
+        guest_flag("-bindir", [bindir]),
+        guest_flag("-progname", ["erl"]),
+        guest_flag("-home", ["/"]),
+        guest_flag("-noshell", [""; 0]),
+        guest_flag("-noinput", [""; 0]),
         // Qualified so a `no_dot_erlang.boot` in the working directory cannot
         // shadow the embedded script.
-        "$ROOT/no_dot_erlang".to_owned(),
+        guest_flag("-boot", ["$ROOT/no_dot_erlang"]),
     ]);
-    if profile == boot_cache::BootCacheProfile::Elixir {
-        capture_boot_args.extend(crate::elixir_root_flag_pair(Path::new(
-            dreamvm_core_code::EMBEDDED_ELIXIR_LIB,
-        )));
-    }
-    capture_boot_args.extend([
-        "-s".to_owned(),
-        "dreamvm_boot".to_owned(),
-        "snapshot_barrier".to_owned(),
-        match profile {
-            boot_cache::BootCacheProfile::Otp => "otp",
-            boot_cache::BootCacheProfile::Elixir => "elixir",
+    let image = match profile {
+        boot_cache::BootCacheProfile::Otp => "otp",
+        boot_cache::BootCacheProfile::Elixir => {
+            // As `elixir_root_flag_pair` launches the embedded Elixir.
+            let lib = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_LIB);
+            flags.push(guest_flag("-elixir_root", [lib]));
+            flags.push(guest_flag("-pa", [lib.join("elixir/ebin")]));
+            "elixir"
         }
-        .to_owned(),
-    ]);
-    Some(capture_boot_args)
+    };
+    flags.push(guest_flag(
+        "-s",
+        ["dreamvm_boot", "snapshot_barrier", image],
+    ));
+    Some(GuestArgs {
+        flags,
+        ..GuestArgs::default()
+    })
 }
 
 fn capture_standard_boot_snapshot(
     profile: boot_cache::BootCacheProfile,
     bundle: &RuntimeBundle,
     unicode_stdio: bool,
-    capture_boot_args: &[String],
+    capture_args: &GuestArgs,
 ) -> Option<dreamvm_host_runtime::core_vm::PrevalidatedBootImage> {
     let otp = bundle.otp_archive()?.clone();
     let mut entries = otp.lib_ebin_dirs();
@@ -2311,20 +2099,20 @@ fn capture_standard_boot_snapshot(
         }
     }
 
-    let (init_flags, plain_args) = init_flag_groups(capture_boot_args);
+    let (init_flags, plain_args) = capture_args.init_arguments();
     vm.set_init_args(init_flags, plain_args);
     prewarm_boot_and_elixir_modules(
         &vm,
         &code_path,
         EMBEDDED_OTP_ROOT,
-        capture_boot_args,
+        capture_args,
         profile == boot_cache::BootCacheProfile::Elixir,
     );
     if profile == boot_cache::BootCacheProfile::Elixir {
         prewarm_module_list_parallel(&vm, &code_path, SNAPSHOT_ELIXIR_EVAL_MODULES);
     }
     vm.enable_real_time_clock();
-    if let Err(err) = vm.boot_through_init(capture_boot_args) {
+    if let Err(err) = vm.boot_through_init(&capture_args.boot_args()) {
         tracing::debug!(error = %err, "snapshot capture: boot through init failed");
         return None;
     }
@@ -2355,7 +2143,7 @@ fn prewarm_boot_and_elixir_modules(
     vm: &dreamvm_host_runtime::core_vm::VmIsolate,
     code_path: &dreamvm_core_code::CodePath,
     otp_root_str: &str,
-    boot_args: &[String],
+    guest: &GuestArgs,
     include_elixir_cohort: bool,
 ) {
     if vm.code_server().is_from_boot_snapshot() || vm.atoms().limit().capacity() < 65_536 {
@@ -2369,7 +2157,7 @@ fn prewarm_boot_and_elixir_modules(
     let mut wanted: Vec<String> = Vec::with_capacity(240);
     let mut seen = std::collections::HashSet::with_capacity(280);
 
-    if boot_uses_standard_clean_script(boot_args) {
+    if boot_uses_standard_clean_script(guest) {
         let script_rel = format!(
             "releases/{}/no_dot_erlang.script",
             dreamvm_core_code::SUPPORTED_OTP_RELEASE
@@ -2499,39 +2287,33 @@ fn otp_async_threads_from_env(value: &str) -> usize {
     }
 }
 
-/// Validate pre-boot `+`-prefixed VM flags (`+t` atom capacity and unknown `+` flags).
+/// Validate what the emulator checks before boot: unknown `+` flags, the atom
+/// table size and the scheduler counts.
 pub(super) fn validate_preboot_vm_flags(
     args: &DaemonArgs,
-    effective_vm_args: Option<&Path>,
-    configured_max_atoms: Option<u64>,
+    config: &VmConfig,
 ) -> Result<(), DaemonError> {
     use dreamvm_host_runtime::config::report_unrecognized_vm_flags;
 
-    let (_, unknown) = parse_effective_vm_flags(args, effective_vm_args)?;
+    let (_, unknown) = parse_launch_vm_flags(args)?;
     report_unrecognized_vm_flags(&unknown).map_err(|e| DaemonError::usage(e.to_string()))?;
-    resolve_atom_limit(args, effective_vm_args, configured_max_atoms).map(|_| ())
+    resolve_atom_limit(config.scheduler.max_atoms)?;
+    resolve_scheduler_counts(&config.scheduler)?;
+    Ok(())
 }
 
-fn parse_effective_vm_flags(
+fn parse_launch_vm_flags(
     args: &DaemonArgs,
-    effective_vm_args: Option<&Path>,
 ) -> Result<(dreamvm_host_runtime::config::VmFlags, Vec<String>), DaemonError> {
-    let flags = args.effective_flags(effective_vm_args)?;
-    let synthetic = flags.combined_runtime_vm_args();
-    dreamvm_host_runtime::config::parse_vm_flags_checked(&synthetic)
+    dreamvm_host_runtime::config::parse_vm_flags_checked(&args.launch_flags()?.flags)
         .map_err(|error| DaemonError::emulator_flag(error.to_string()))
 }
 
 /// `+t` or `[limits] max_atoms` / `DREAMVM_MAX_ATOMS`, validated like `erl_init.c` (`bad atom table size`).
-fn resolve_atom_limit(
-    args: &DaemonArgs,
-    effective_vm_args: Option<&Path>,
-    configured_max_atoms: Option<u64>,
-) -> Result<dreamvm_core_word::AtomLimit, DaemonError> {
+fn resolve_atom_limit(requested: Option<u64>) -> Result<dreamvm_core_word::AtomLimit, DaemonError> {
     use dreamvm_core_word::AtomLimit;
 
-    let (vm_flags, _) = parse_effective_vm_flags(args, effective_vm_args)?;
-    match vm_flags.atom_table_size.or(configured_max_atoms) {
+    match requested {
         None => Ok(AtomLimit::DEFAULT),
         Some(requested) => AtomLimit::from_request(requested).ok_or_else(|| {
             DaemonError::emulator_flag(format!(
@@ -2583,16 +2365,11 @@ pub(crate) fn resolve_run_vm_settings(
     let counts = resolve_scheduler_counts(&config.scheduler)?;
     let default_args = DaemonArgs::default();
     let default_flags = dreamvm_host_runtime::config::VmFlags::default();
-    let async_threads = resolved_async_threads(
-        &default_args,
-        None,
-        config.scheduler.async_threads,
-        false,
-        false,
-    )?;
+    let async_threads =
+        resolved_async_threads(&default_args, config.scheduler.async_threads, false, false)?;
     let limits = CoreVmLimits {
         process: resolve_process_limit(config.scheduler.max_processes)?,
-        atom: resolve_atom_limit(&default_args, None, config.scheduler.max_atoms)?,
+        atom: resolve_atom_limit(config.scheduler.max_atoms)?,
         slice_policy: crate::core_engine::core_slice_policy_from_config(
             config.scheduler.slice_reductions,
         ),
@@ -2638,9 +2415,9 @@ mod tests {
     #[test]
     fn scheduler_counts_follow_otp_when_fewer_cpus_are_online_than_configured() {
         let counts = |line: &str| {
-            let tokens: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let tokens: Vec<_> = line.split_whitespace().map(Into::into).collect();
             let (flags, _) = dreamvm_host_runtime::config::parse_vm_flags_checked(
-                &super::super::config::erl_flags_to_vm_args(&tokens),
+                &super::super::config::erl_flags_to_vm_args(&tokens).0,
             )
             .expect(line);
             let config = SchedulerConfig {
@@ -2706,21 +2483,23 @@ mod tests {
             ("-nocookie", &[]),
             ("-noshell", &[]),
         ]
-        .map(|(name, values)| {
-            let values: Vec<String> = values.iter().map(|v| (*v).to_owned()).collect();
-            (name.to_owned(), values)
-        });
+        .map(|(name, values)| guest_flag(name, values));
         let select = |cookie_source, cookie: Option<&str>| {
-            let mut pairs = flags.to_vec();
+            let mut flags = flags.to_vec();
             let config = VmConfig {
                 cookie_source,
                 cookie: cookie.map(str::to_owned),
                 ..VmConfig::default()
             };
-            select_guest_cookie(&mut pairs, &config);
-            let words: Vec<String> = pairs
-                .into_iter()
-                .flat_map(|(name, values)| std::iter::once(name).chain(values))
+            select_guest_cookie(&mut flags, &config, &CookieHome::default());
+            let guest = GuestArgs {
+                flags,
+                ..GuestArgs::default()
+            };
+            let words: Vec<_> = guest
+                .boot_args()
+                .iter()
+                .map(|arg| arg.as_os_str().to_string_lossy().into_owned())
                 .collect();
             words.join(" ")
         };

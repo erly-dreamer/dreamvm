@@ -16,6 +16,8 @@
 //!   4. no name flag -> `nonode@nohost` (control, must remain unchanged)
 //!   5. mixed `-name`/`-sname` flags select the first `-sname` in either order
 //!   6. `-args_file` preserves the selected short-name or long-name value
+//!   7. only the first flag of each spelling counts, and it needs one value
+//!   8. a daemon's `--name` / `--sname` replaces the launch flags' name
 //!
 //! Each case is compared structurally against OTP's output:
 //!   - the `name@` prefix matches (same node-name part)
@@ -26,6 +28,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 #[allow(unused_imports)]
 use crate::support;
@@ -540,4 +543,77 @@ fn scratch_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dream-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
+}
+
+/// `erl_distribution` looks at the first `-sname`, then the first `-name`, and
+/// skips one that does not have exactly one value without trying a later one.
+#[test]
+fn only_the_first_name_flag_of_each_spelling_counts() {
+    let otp_root = support::otp_root().expect("pinned OTP");
+    for flags in [
+        &["-sname", "dreamfirst", "-sname", "dreamlater"][..],
+        &["-sname", "dreamextra", "word", "-sname", "dreamlater"],
+        &["-sname", "-sname", "dreamlater"],
+        &[
+            "-sname",
+            "dreamextra",
+            "word",
+            "-name",
+            "dreamlong@127.0.0.1",
+        ],
+    ] {
+        let mut otp = Command::new(support::tool_bin(&otp_root, "erl"));
+        let mut dream = Command::new(support::dream_bin());
+        dream.arg("erl").env("DREAMVM_OTP_ROOT", &otp_root);
+        let [otp, dream] = [&mut otp, &mut dream].map(|launcher| {
+            let output = support::output_bounded(
+                launcher
+                    .args(flags)
+                    .args(["-noshell", "-eval", NODE_EVAL])
+                    .env("DREAMVM_LOG", "off"),
+                Duration::from_secs(20),
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let node = stdout.lines().rfind(|line| line.contains('@'));
+            (output.status.code(), node.map(str::to_owned))
+        });
+        assert_eq!(otp.0, Some(0), "{flags:?}: pinned OTP");
+        assert_eq!(dream, otp, "{flags:?}");
+    }
+}
+
+#[test]
+fn explicit_daemon_name_replaces_every_launch_name_flag() {
+    let otp_root = support::otp_root().expect("pinned OTP");
+    let epmd_port = dreamvm_test::toolchain::free_port().to_string();
+    let directory = support::tempdir("daemon-name-override");
+    for (option, name) in [
+        ("--name", "dreamchosen@127.0.0.1"),
+        ("--sname", "dreamchosen@localhost"),
+    ] {
+        for flags in [
+            &["-sname", "dreamflag"][..],
+            &["-name", "dreamflag@127.0.0.1", "-sname", "dreamother"],
+            &["-sname", "dreamflag", "word", "-sname", "dreamother"],
+        ] {
+            let output = support::output_bounded(
+                Command::new(support::dream_bin())
+                    .args(["daemon", option, name, "--"])
+                    .args(flags)
+                    .args(["-eval", "io:format(\"NODE=~s~n\",[node()]),halt()."])
+                    .env("ERL_EPMD_PORT", &epmd_port)
+                    .env("DREAMVM_OTP_ROOT", &otp_root)
+                    .env("DREAMVM_LOG", "off")
+                    .current_dir(&directory),
+                Duration::from_secs(20),
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.lines().any(|line| line == format!("NODE={name}")),
+                "{option} {flags:?}: {:?}\nstdout={stdout}\nstderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 }

@@ -81,7 +81,9 @@ pub fn read_default() -> Result<Cookie, CookieError> {
     read_default_with(home.as_deref(), xdg_config_home.as_deref())
 }
 
-fn read_default_with(
+/// [`read_default`] with `home` and `xdg_config_home` in place of `$HOME` and
+/// `$XDG_CONFIG_HOME`, for a node started with another `-home`.
+pub fn read_default_with(
     home: Option<&OsStr>,
     xdg_config_home: Option<&OsStr>,
 ) -> Result<Cookie, CookieError> {
@@ -104,7 +106,9 @@ pub fn read_default_ignore_perms() -> Result<Cookie, CookieError> {
     read_default_ignore_perms_with(home.as_deref(), xdg_config_home.as_deref())
 }
 
-fn read_default_ignore_perms_with(
+/// [`read_default_ignore_perms`] with `home` and `xdg_config_home` in place of
+/// `$HOME` and `$XDG_CONFIG_HOME`.
+pub fn read_default_ignore_perms_with(
     home: Option<&OsStr>,
     xdg_config_home: Option<&OsStr>,
 ) -> Result<Cookie, CookieError> {
@@ -297,7 +301,9 @@ pub fn ensure_default() -> Result<Cookie, CookieError> {
     ensure_default_with(home.as_deref(), xdg_config_home.as_deref())
 }
 
-fn ensure_default_with(
+/// [`ensure_default`] with `home` and `xdg_config_home` in place of `$HOME` and
+/// `$XDG_CONFIG_HOME`.
+pub fn ensure_default_with(
     home: Option<&OsStr>,
     xdg_config_home: Option<&OsStr>,
 ) -> Result<Cookie, CookieError> {

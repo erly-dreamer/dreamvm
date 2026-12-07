@@ -31,6 +31,8 @@ mod dream_io_lib_pretty_wrap_diff;
 mod dream_jit_tail_loop_exit_signal_diff;
 mod dream_ka5_real_ac_boot_diff;
 #[cfg(unix)]
+mod dream_launch_stream_diff;
+#[cfg(unix)]
 mod dream_launcher_emu_flags_diff;
 mod dream_launcher_help;
 mod dream_launcher_symlink_dispatch;

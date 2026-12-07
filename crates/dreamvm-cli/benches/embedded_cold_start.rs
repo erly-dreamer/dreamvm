@@ -29,7 +29,7 @@ use std::sync::atomic::AtomicBool;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile, compiled_runtime_bundle};
 use dreamvm_core_code::EMBEDDED_OTP_ROOT;
-use dreamvm_host_runtime::core_vm::{CodePath, VmIsolate};
+use dreamvm_host_runtime::core_vm::{CodePath, InitArg, VmIsolate};
 use dreamvm_test::toolchain::OtpInstallation;
 
 fn embedded_otp_bundle() -> RuntimeBundle {
@@ -126,7 +126,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
 /// benchmark, and whoever runs it owns the time limit.
 fn boot_to_halt(vm: &mut VmIsolate, root: &Path, bindir: &Path) {
     let root = root.to_string_lossy();
-    let args: Vec<String> = [
+    let args = [
         "-root".to_owned(),
         root.to_string(),
         "-bindir".to_owned(),
@@ -139,7 +139,7 @@ fn boot_to_halt(vm: &mut VmIsolate, root: &Path, bindir: &Path) {
         "-eval".to_owned(),
         "halt().".to_owned(),
     ]
-    .into();
+    .map(InitArg::from);
     vm.set_init_args(
         vec![("root".to_owned(), vec![vec![root.to_string()]])],
         Vec::new(),

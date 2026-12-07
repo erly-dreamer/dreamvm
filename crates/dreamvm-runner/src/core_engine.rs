@@ -833,7 +833,7 @@ pub(crate) fn run_cmd_on_core_vm(
     code_path: CodePath,
     vm_config: &dreamvm_host_runtime::config::VmConfig,
     bundle: &RuntimeBundle,
-    boot_args: Option<Vec<String>>,
+    boot_args: Option<Vec<dreamvm_host_runtime::core_vm::InitArg>>,
     mode: CoreEngineMode,
 ) -> ExitCode {
     std::thread::scope(|s| {
@@ -871,7 +871,7 @@ fn run_cmd_on_core_vm_inner(
     mut code_path: CodePath,
     vm_config: &dreamvm_host_runtime::config::VmConfig,
     bundle: &RuntimeBundle,
-    boot_args: Option<Vec<String>>,
+    boot_args: Option<Vec<dreamvm_host_runtime::core_vm::InitArg>>,
     mode: CoreEngineMode,
 ) -> ExitCode {
     let Ok(arity_u8) = u8::try_from(arity) else {
@@ -931,7 +931,7 @@ fn run_cmd_on_core_vm_inner(
     let elixir_present = elixir_from_env_or_bundle
         || boot_args
             .as_ref()
-            .is_some_and(|args| args.iter().any(|a| a == "-elixir_root"))
+            .is_some_and(|args| args.iter().any(|a| a.as_os_str() == "-elixir_root"))
         || matches!(
             code_path.resolve_module_name_cow("Elixir.Enum"),
             Ok(Some(_))
@@ -940,8 +940,8 @@ fn run_cmd_on_core_vm_inner(
         && let Some(ebin) = dreamvm_host_runtime::add_elixir_support_path(&mut code_path)
         && let Some(args) = boot_args.as_mut()
     {
-        args.push("-pz".to_owned());
-        args.push(ebin.to_string_lossy().into_owned());
+        args.push("-pz".into());
+        args.push(ebin.into());
     }
 
     let mut vm = match build_core_vm_configured(

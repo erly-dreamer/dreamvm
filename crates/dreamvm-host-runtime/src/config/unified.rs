@@ -3353,6 +3353,51 @@ impl ResolvedDreamConfig {
         }
     }
 
+    /// Show the `+` emulator flags of a launch among the settings they replace.
+    ///
+    /// `schedulers` and `dirty_cpu_schedulers` are the totals the flags produce
+    /// on this host. Call it after [`Self::to_vm_config`], which takes the flags
+    /// themselves.
+    pub fn record_vm_flags(
+        &mut self,
+        vm_flags: &VmFlags,
+        schedulers: usize,
+        dirty_cpu_schedulers: usize,
+    ) {
+        let scheduler_flags =
+            !vm_flags.scheduler_ops.is_empty() || vm_flags.scheduler_percentages.is_some();
+        // `+S` and `+SP` also move the default dirty CPU scheduler count.
+        let dirty_cpu_flags =
+            !vm_flags.dirty_cpu_ops.is_empty() || vm_flags.dirty_cpu_percentages.is_some();
+        for (key, value) in [
+            ("limits.max_processes", vm_flags.max_processes),
+            ("limits.max_atoms", vm_flags.atom_table_size),
+            ("limits.max_ports", vm_flags.max_ports),
+            ("limits.max_ets_tables", vm_flags.max_tables.map(u64::from)),
+            ("vm.async_threads", vm_flags.async_threads.map(u64::from)),
+            (
+                "vm.dirty_io_schedulers",
+                vm_flags.dirty_io_schedulers.map(|n| n as u64),
+            ),
+            (
+                "vm.schedulers",
+                scheduler_flags.then_some(schedulers as u64),
+            ),
+            (
+                "vm.dirty_cpu_schedulers",
+                dirty_cpu_flags.then_some(dirty_cpu_schedulers as u64),
+            ),
+        ] {
+            if let Some(value) = value
+                && let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key)
+            {
+                entry.display = value.to_string();
+                entry.json = EffectiveJsonValue::Uint(value);
+                entry.provenance = ConfigRung::LaunchFlags;
+            }
+        }
+    }
+
     /// Record the text read from the cookie file this resolution selected
     /// ([`CookieSource::CookieFile`] or [`CookieSource::ReleaseFile`]), or
     /// `None` when `releases/COOKIE` does not exist, which leaves the home

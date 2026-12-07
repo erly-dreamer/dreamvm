@@ -51,9 +51,9 @@ dreamvm daemon --name n2@127.0.0.1 --cookie mycluster
 `--name` sets the fully qualified `name@host`. `--cookie` sets the shared
 secret authenticating the distribution handshake; nodes with different cookies
 cannot connect. Without `--cookie` (or `DREAMVM_COOKIE` / `ERL_COOKIE`), DREAM
-reads `$HOME/.erlang.cookie`, creating it if absent. Passing an explicit empty
-string (`--cookie ""` or `DREAMVM_COOKIE=""`) selects the empty cookie atom
-`''` rather than falling back to the cookie file.
+reads `$HOME/.erlang.cookie`, creating it if absent. `--cookie ""` selects
+the empty cookie atom `''` instead of the cookie file, and `DREAMVM_COOKIE=""`
+selects `nocookie`.
 
 > **Avoid duplicate `-setcookie` flags:** If `-setcookie` appears more than
 > once across `ERL_FLAGS`, `vm.args`, and command-line arguments, OTP's

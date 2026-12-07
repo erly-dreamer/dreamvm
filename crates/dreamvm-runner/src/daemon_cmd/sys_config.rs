@@ -1,5 +1,7 @@
 //! `sys.config`, `-configfd` and environment-tuple ingestion.
 
+use erly_release::config::otp_config_path_os;
+
 use super::*;
 
 /// One configured `sys.config` source: a `-config` file path or an inherited
@@ -19,14 +21,6 @@ pub(super) const CONFIG_FD_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 pub(super) const CONFIG_FD_WARNING_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(20);
-
-pub(super) fn otp_config_path(raw: &str) -> PathBuf {
-    if raw.ends_with(".config") {
-        PathBuf::from(raw)
-    } else {
-        PathBuf::from(format!("{raw}.config"))
-    }
-}
 
 pub(super) fn parse_config_descriptor(spelling: &str) -> Result<i32, DaemonError> {
     let digit_count = spelling.bytes().take_while(u8::is_ascii_digit).count();
@@ -56,7 +50,7 @@ pub(super) fn append_vm_config_sources(
         match flag.name.as_str() {
             "-config" => {
                 for path in &flag.args {
-                    sources.push(SysConfigSource::File(otp_config_path(path)));
+                    sources.push(SysConfigSource::File(otp_config_path_os(path)));
                 }
             }
             "-configfd" => {
@@ -66,9 +60,10 @@ pub(super) fn append_vm_config_sources(
                     ));
                 }
                 for spelling in &flag.args {
+                    let spelling = spelling.to_string_lossy();
                     sources.push(SysConfigSource::ConfigFd {
-                        spelling: spelling.clone(),
-                        descriptor: parse_config_descriptor(spelling)?,
+                        descriptor: parse_config_descriptor(&spelling)?,
+                        spelling: spelling.into_owned(),
                     });
                 }
             }
@@ -84,8 +79,7 @@ pub(super) fn append_vm_config_sources(
 /// 0. Release-discovered `sys.config` (lowest; only when no `--sys-config`
 ///    given and a layout was found).
 /// 1. `--sys-config` paths, in the order they appear on the command line.
-/// 2. `-config PATH...` and `-configfd FD...` entries from the effective
-///    `vm.args` and trailing `erl_flags`, preserving their interleaved source
+/// 2. `-config PATH...` and `-configfd FD...` entries of the launch's flags, in
 ///    order.
 ///
 /// This is OTP `-config` / `-configfd` parity: `erl` accepts multiple files
@@ -105,15 +99,7 @@ pub(super) fn daemon_sys_config_sources(
     }
     sources.extend(args.sys_config.iter().cloned().map(SysConfigSource::File));
 
-    let effective_vm_args = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.map(|layout| layout.vm_args.as_path()));
-    let flags = args.effective_flags(effective_vm_args)?;
-    if let Some(loaded) = &flags.vm_args {
-        append_vm_config_sources(&mut sources, loaded)?;
-    }
-    append_vm_config_sources(&mut sources, &flags.inline)?;
+    append_vm_config_sources(&mut sources, &args.launch_flags()?.flags)?;
 
     Ok(sources)
 }
@@ -128,7 +114,7 @@ pub(crate) struct ReprovidedConfigFd {
 }
 
 pub(super) struct PreparedSysConfigs {
-    pub(super) configs: Vec<LoadedSysConfig>,
+    pub(super) configs: Vec<SysConfig>,
     pub(super) reprovided_fds: Vec<ReprovidedConfigFd>,
 }
 
@@ -312,7 +298,7 @@ pub(super) fn read_sys_config_include(
     base_dir: &Path,
     embedded: Option<&dreamvm_core_code::EmbeddedArchive>,
 ) -> std::io::Result<Vec<u8>> {
-    let relative = otp_config_path(raw);
+    let relative = otp_config_path_os(raw.as_ref());
     let preferred = base_dir.join(&relative);
     if let Some(archive) = embedded
         && let Some(bytes) = archive.read_file(&preferred)
@@ -331,7 +317,7 @@ pub(super) fn parse_loaded_sys_config(
     include_dir: &Path,
     embedded: Option<&dreamvm_core_code::EmbeddedArchive>,
     descriptor: Option<i32>,
-) -> Result<LoadedSysConfig, DaemonError> {
+) -> Result<SysConfig, DaemonError> {
     let descriptor_source = descriptor.is_some();
     let config = erly_release::config::parse_sys_config(bytes).map_err(|error| {
         let message = format!("{display}: {error}");
@@ -351,7 +337,7 @@ pub(super) fn parse_loaded_sys_config(
                 DaemonError::usage(message)
             }
         })?;
-    Ok(LoadedSysConfig { display, config })
+    Ok(config)
 }
 
 pub(super) fn configfd_boot_context(
@@ -361,11 +347,17 @@ pub(super) fn configfd_boot_context(
     // Find the file init itself reads (`init.erl` `get_boot/2`): it appends
     // `.boot` to the operand and reads that path, then falls back to
     // `<root>/bin/<operand>.boot`; `$ROOT/NAME` names the fallback form.
-    let operand = effective_boot_operand(args).unwrap_or_else(|| "start".to_owned());
-    let named = match operand.strip_prefix("$ROOT/") {
-        Some(name) => name,
+    let operand =
+        effective_boot_operand(args, &args.launch_flags()?.flags).unwrap_or_else(|| "start".into());
+    let named = match operand
+        .to_str()
+        .and_then(|name| name.strip_prefix("$ROOT/"))
+    {
+        Some(name) => name.as_ref(),
         None => {
-            let direct = PathBuf::from(format!("{operand}.boot"));
+            let mut direct = operand.clone();
+            direct.push(".boot");
+            let direct = PathBuf::from(direct);
             if direct.is_file() {
                 return Ok((
                     direct
@@ -375,7 +367,7 @@ pub(super) fn configfd_boot_context(
                     None,
                 ));
             }
-            operand.as_str()
+            operand.as_os_str()
         }
     };
 
@@ -417,7 +409,7 @@ pub(super) fn configfd_boot_context(
 
 /// Reads and parses one `SysConfigSource::File`: its bytes, its own include
 /// directory, and a usage-class parse error carrying the path.
-fn load_file_sys_config(path: &Path) -> Result<LoadedSysConfig, DaemonError> {
+fn load_file_sys_config(path: &Path) -> Result<SysConfig, DaemonError> {
     let bytes = std::fs::read(path)
         .map_err(|error| DaemonError::usage(format!("cannot read {}: {error}", path.display())))?;
     let include_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -482,10 +474,25 @@ pub(super) fn load_daemon_sys_configs(
     })
 }
 
+/// The `sys.config` sources that are files, skipping `-configfd` descriptors.
+#[cfg(feature = "cli")]
+pub(super) fn load_disk_sys_configs(
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+) -> Result<Vec<SysConfig>, DaemonError> {
+    daemon_sys_config_sources(args, release_layout)?
+        .iter()
+        .filter_map(|source| match source {
+            SysConfigSource::File(path) => Some(load_file_sys_config(path)),
+            SysConfigSource::ConfigFd { .. } => None,
+        })
+        .collect()
+}
+
 pub(super) fn load_unprepared_file_sys_configs(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
-) -> Result<Vec<LoadedSysConfig>, DaemonError> {
+) -> Result<Vec<SysConfig>, DaemonError> {
     let mut loaded = Vec::new();
     for source in daemon_sys_config_sources(args, release_layout)? {
         let SysConfigSource::File(path) = source else {
@@ -505,10 +512,8 @@ pub(super) fn load_unprepared_file_sys_configs(
 /// 1. `.app` env defaults (rung 1, from `--boot-app` files).
 /// 2. Release-discovered `sys.config` (lowest sys.config precedence).
 /// 3. Explicit `--sys-config` files.
-/// 4. Ordered `-config` and `-configfd` entries from the effective `vm.args`
-///    and inline `erl_flags`.
-/// 5. Application environment entries from the effective `vm.args`.
-/// 6. Application environment entries from inline `erl_flags` (highest).
+/// 4. `-config` and `-configfd` entries of the launch's flags, in order.
+/// 5. `-Application Key Value` entries of the launch's flags (highest).
 ///
 /// No ETS writes. The sys.config contents themselves reach the VM as
 /// `-config` / `-configfd` boot flags, so the application controller applies
@@ -519,7 +524,7 @@ pub(super) fn load_unprepared_file_sys_configs(
 pub(super) fn collect_daemon_env_tuples(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
-    loaded_sys_config: Option<&[LoadedSysConfig]>,
+    loaded_sys_config: Option<&[SysConfig]>,
 ) -> Result<Vec<EnvTuple>, DaemonError> {
     let mut tuples: Vec<EnvTuple> = Vec::new();
 
@@ -540,24 +545,10 @@ pub(super) fn collect_daemon_env_tuples(
         &fallback
     };
     for loaded in configs {
-        tuples.extend(collect_env_tuples_from_sys_config(&loaded.config));
+        tuples.extend(collect_env_tuples_from_sys_config(loaded));
     }
 
-    let effective_vm_args = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.map(|layout| layout.vm_args.as_path()));
-    let flags = args.effective_flags(effective_vm_args)?;
-    if let Some(loaded) = &flags.vm_args {
-        let display = effective_vm_args
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "vm.args".to_owned());
-        tuples.extend(collect_command_env_tuples(loaded, &display)?);
-    }
-    tuples.extend(collect_command_env_tuples(
-        &flags.inline,
-        "inline Erlang flags",
-    )?);
+    tuples.extend(collect_command_env_tuples(&args.launch_flags()?.flags)?);
 
     Ok(tuples)
 }
@@ -571,7 +562,6 @@ pub(super) fn collect_daemon_env_tuples(
 /// those semantics because its set-table inserts are last-wins.
 pub(super) fn collect_command_env_tuples(
     args: &erly_release::config::VmArgs,
-    display: &str,
 ) -> Result<Vec<EnvTuple>, DaemonError> {
     let mut tuples = Vec::new();
 
@@ -589,9 +579,22 @@ pub(super) fn collect_command_env_tuples(
         }
 
         let mut occurrence = Vec::new();
-        for pair in flag.args.as_chunks::<2>().0 {
-            let key = parse_command_env_term(app, "key", &pair[0], display)?;
-            let value = parse_command_env_term(app, "value", &pair[1], display)?;
+        // The arguments can be secrets, and so can a parser's excerpt of them:
+        // the error names only the argument's position.
+        let term = |index: usize| {
+            let source = format!("{}.", flag.text(index)?);
+            erly_etf::consult::parse_term(source.as_bytes()).ok()
+        };
+        for index in (0..flag.args.len() / 2 * 2).step_by(2) {
+            let invalid = |role: &str, index: usize| {
+                DaemonError::usage(format!(
+                    "invalid -{app} application environment {role}: argument {} is not an \
+                     Erlang term",
+                    index + 1
+                ))
+            };
+            let key = term(index).ok_or_else(|| invalid("key", index))?;
+            let value = term(index + 1).ok_or_else(|| invalid("value", index + 1))?;
             occurrence.push((app.to_owned(), key, value));
         }
         occurrence.reverse();
@@ -601,18 +604,26 @@ pub(super) fn collect_command_env_tuples(
     Ok(tuples)
 }
 
-pub(super) fn parse_command_env_term(
-    app: &str,
-    role: &str,
-    raw: &str,
-    display: &str,
-) -> Result<erly_etf::Term, DaemonError> {
-    let source = format!("{raw}.");
-    erly_etf::consult::parse_term(source.as_bytes()).map_err(|error| {
-        DaemonError::usage(format!(
-            "{display}: invalid -{app} application environment {role} {raw:?}: {error}"
-        ))
-    })
+#[cfg(test)]
+mod command_env_tests {
+    use super::*;
+
+    #[test]
+    fn a_malformed_application_argument_is_reported_without_its_text() {
+        for flags in [
+            "-app db_password 'hunter2",
+            "-kernel api_token hunter2)",
+            "-app \"hunter2 value",
+            "-app ok 1 api_token <<hunter2",
+        ] {
+            let tokens: Vec<OsString> = flags.split(' ').map(OsString::from).collect();
+            let (flags, _) = erl_flags_to_vm_args(&tokens);
+            let error = collect_command_env_tuples(&flags).unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(shown.contains("application environment"), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -752,12 +763,12 @@ mod tests {
         let mut args = DaemonArgs::default();
         args.boot = Some(boot);
         args.erl_flags = vec![
-            "-configfd".to_owned(),
-            descriptor.to_string(),
-            "-config".to_owned(),
-            tmp.path().join("gate").to_string_lossy().into_owned(),
-            "-configfd".to_owned(),
-            format!("{descriptor}.config"),
+            "-configfd".into(),
+            descriptor.to_string().into(),
+            "-config".into(),
+            tmp.path().join("gate").into(),
+            "-configfd".into(),
+            format!("{descriptor}.config").into(),
         ];
         let bundle = dreamvm_core_code::RuntimeBundle::minimal(
             dreamvm_core_code::ApplicationBundle::empty(),
@@ -771,10 +782,10 @@ mod tests {
         };
         writer.join().expect("writer thread finishes");
 
-        assert_eq!(prepared.configs.len(), 3, "one LoadedSysConfig per source");
+        assert_eq!(prepared.configs.len(), 3, "one configuration per source");
         let kernel: erly_symbols::Atom = "kernel".parse().unwrap();
         let key: erly_symbols::Atom = "logger_level".parse().unwrap();
-        let merged = prepared.configs[2].config.merged_env();
+        let merged = prepared.configs[2].merged_env();
         match merged.get(&kernel).and_then(|env| env.get(&key)) {
             Some(erly_etf::Term::Atom(value)) => assert_eq!(
                 value.as_str(),

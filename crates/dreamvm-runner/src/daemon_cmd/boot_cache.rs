@@ -18,6 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::DaemonArgs;
 use super::DaemonLaunchState;
+use super::guest_args::GuestArgs;
 use crate::core_engine::{
     dev_mode_hooks_active, has_static_boot_snapshot, runner_support_modules_fingerprint,
 };
@@ -54,22 +55,20 @@ pub(super) enum ErlStartInstruction {
     Eval(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct ParsedBootArgs {
     pub(super) raw_flags: Vec<(String, Vec<String>)>,
     pub(super) start_instructions: Vec<ErlStartInstruction>,
     pub(super) plain_args: Vec<String>,
-    pub(super) empty_terminal_s: bool,
 }
 
-#[derive(Clone, Debug)]
 pub(super) struct BootCacheSelection {
     pub(super) profile: BootCacheProfile,
     pub(super) cache_dir: PathBuf,
     pub(super) snap_path: PathBuf,
     pub(super) parsed: ParsedBootArgs,
     /// The arguments the image at `snap_path` is captured with.
-    pub(super) capture_boot_args: Vec<String>,
+    pub(super) capture_args: GuestArgs,
 }
 
 pub(super) fn boot_cache_disabled() -> bool {
@@ -225,7 +224,7 @@ pub(super) fn boot_cache_key(
     profile: BootCacheProfile,
     bundle: &RuntimeBundle,
     unicode_stdio: bool,
-    capture_boot_args: &[String],
+    capture_args: &GuestArgs,
 ) -> Option<String> {
     let otp = bundle.otp_archive()?;
     let elixir_sha = match profile {
@@ -245,8 +244,8 @@ pub(super) fn boot_cache_key(
     hasher.update(std::env::consts::ARCH.as_bytes());
     hasher.update([0]);
     hasher.update(runner_support_modules_fingerprint());
-    for arg in capture_boot_args {
-        hasher.update(arg.as_bytes());
+    for arg in capture_args.boot_args() {
+        hasher.update(arg.as_os_str().as_encoded_bytes());
         hasher.update([0]);
     }
     // The image holds modules as loaded, with the Erlang functions a native
@@ -280,125 +279,76 @@ pub(super) fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Parses `boot_args` identically to OTP `init:parse_boot_args/1`.
-pub(super) fn parse_boot_args_for_cache(boot_args: &[String]) -> ParsedBootArgs {
-    let mut raw_flags: Vec<(String, Vec<String>)> = Vec::new();
-    let mut start_instructions: Vec<ErlStartInstruction> = Vec::new();
-    let mut plain_args: Vec<String> = Vec::new();
-    let mut empty_terminal_s = false;
+/// What `init:parse_boot_args/1` makes of `guest`, or `None` when an argument is
+/// not UTF-8 or a `-S` names no module: `init` itself handles those.
+pub(super) fn parse_guest_args(guest: &GuestArgs) -> Option<ParsedBootArgs> {
+    fn mfa(mut words: Vec<String>) -> Option<(String, String, Vec<String>)> {
+        let args = words.split_off(words.len().min(2));
+        let mut words = words.into_iter();
+        let module = words.next()?;
+        Some((
+            module,
+            words.next().unwrap_or_else(|| "start".to_owned()),
+            args,
+        ))
+    }
 
-    let mut i = 0usize;
-    while i < boot_args.len() {
-        let tok = boot_args[i].as_str();
-        if tok == "-extra" {
-            plain_args.extend(boot_args[i + 1..].iter().cloned());
-            break;
-        }
-        if tok == "--" {
-            i += 1;
-            continue;
-        }
-        if tok == "-s" || tok == "-run" {
-            let is_s = tok == "-s";
-            let (vals, next) = collect_flag_values(boot_args, i + 1);
-            if !vals.is_empty() {
-                let module = vals[0].clone();
-                let function = vals.get(1).cloned().unwrap_or_else(|| "start".to_owned());
-                let args = if vals.len() > 2 {
-                    vals[2..].to_vec()
-                } else {
-                    Vec::new()
-                };
-                start_instructions.push(if is_s {
-                    ErlStartInstruction::S {
+    let mut parsed = ParsedBootArgs::default();
+    for (name, values) in &guest.flags {
+        let values: Option<Vec<String>> = values
+            .iter()
+            .map(|value| value.as_os_str().to_str().map(str::to_owned))
+            .collect();
+        let values = values?;
+        match name.as_str() {
+            "-s" => {
+                if let Some((module, function, args)) = mfa(values) {
+                    parsed.start_instructions.push(ErlStartInstruction::S {
                         module,
                         function,
                         args,
-                    }
-                } else {
-                    ErlStartInstruction::Run {
+                    });
+                }
+            }
+            "-run" => {
+                if let Some((module, function, args)) = mfa(values) {
+                    parsed.start_instructions.push(ErlStartInstruction::Run {
                         module,
                         function,
                         args,
-                    }
-                });
+                    });
+                }
             }
-            i = next;
-            continue;
+            "-eval" => parsed
+                .start_instructions
+                .push(ErlStartInstruction::Eval(values.join(" "))),
+            name => parsed
+                .raw_flags
+                .push((name.strip_prefix('-')?.to_owned(), values)),
         }
-        if tok == "-eval" {
-            let (vals, next) = collect_flag_values(boot_args, i + 1);
-            start_instructions.push(ErlStartInstruction::Eval(vals.join(" ")));
-            i = next;
-            continue;
-        }
-        if tok == "-S" {
-            let has_end = boot_args[i + 1..].iter().any(|a| a.as_str() == "--");
-            if has_end {
-                let (vals, next) = collect_flag_values(boot_args, i + 1);
-                raw_flags.push(("S".to_owned(), vals));
-                i = next;
-                continue;
-            }
-            let rest: Vec<String> = boot_args[i + 1..]
-                .iter()
-                .map(|arg| {
-                    if arg == "\\--" {
-                        "--".to_owned()
-                    } else {
-                        arg.clone()
-                    }
-                })
-                .collect();
-            if let Some(module) = rest.first() {
-                let function = rest.get(1).cloned().unwrap_or_else(|| "start".to_owned());
-                let args = if rest.len() > 2 {
-                    rest[2..].to_vec()
-                } else {
-                    Vec::new()
-                };
-                start_instructions.push(ErlStartInstruction::TerminalS {
-                    module: module.clone(),
-                    function,
-                    args,
-                });
-            } else {
-                empty_terminal_s = true;
-            }
-            break;
-        }
-        if let Some(flag_name) = tok.strip_prefix('-') {
-            let (vals, next) = collect_flag_values(boot_args, i + 1);
-            raw_flags.push((flag_name.to_owned(), vals));
-            i = next;
-            continue;
-        }
-        plain_args.push(tok.to_owned());
-        i += 1;
     }
-
-    ParsedBootArgs {
-        raw_flags,
-        start_instructions,
-        plain_args,
-        empty_terminal_s,
+    if let Some(arguments) = guest.running_s() {
+        // `init` replaces `\--` with `--`.
+        let words: Option<Vec<String>> = arguments
+            .iter()
+            .map(|word| Some(if word == "\\--" { "--" } else { word.to_str()? }.to_owned()))
+            .collect();
+        let (module, function, args) = mfa(words?)?;
+        parsed
+            .start_instructions
+            .push(ErlStartInstruction::TerminalS {
+                module,
+                function,
+                args,
+            });
     }
-}
-
-fn collect_flag_values(boot_args: &[String], mut i: usize) -> (Vec<String>, usize) {
-    let mut vals = Vec::new();
-    while i < boot_args.len() {
-        let tok = boot_args[i].as_str();
-        if tok == "--" {
-            return (vals, i + 1);
-        }
-        if tok == "-extra" || tok.starts_with('-') {
-            break;
-        }
-        vals.push(boot_args[i].clone());
-        i += 1;
-    }
-    (vals, i)
+    let plain: Result<Vec<String>, _> = guest
+        .plain_args()
+        .into_iter()
+        .map(std::ffi::OsString::into_string)
+        .collect();
+    parsed.plain_args = plain.ok()?;
+    Some(parsed)
 }
 
 fn dot_erlang_exists_for_clean_boot(raw_flags: &[(String, Vec<String>)]) -> bool {
@@ -421,12 +371,11 @@ pub(super) fn select_boot_cache(
     launch_state: &DaemonLaunchState,
     config: &VmConfig,
     release_layout: Option<&ReleaseLayout>,
-    effective_vm_args: Option<&Path>,
     vm_flags: &VmFlags,
     env_tuples: &[EnvTuple],
     bundle: &RuntimeBundle,
     bindir: &Path,
-    boot_args: &[String],
+    guest: &GuestArgs,
     unicode_stdio: bool,
 ) -> Option<BootCacheSelection> {
     if boot_cache_disabled() || has_static_boot_snapshot() || dev_mode_hooks_active() {
@@ -435,7 +384,7 @@ pub(super) fn select_boot_cache(
     if !launch_state.erlexec_prepared || args.check || args.shell {
         return None;
     }
-    if release_layout.is_some() || effective_vm_args.is_some() {
+    if release_layout.is_some() || args.vm_args.is_some() {
         return None;
     }
     if args.otp_root.is_some()
@@ -511,10 +460,7 @@ pub(super) fn select_boot_cache(
         return None;
     }
 
-    let parsed = parse_boot_args_for_cache(boot_args);
-    if parsed.empty_terminal_s {
-        return None;
-    }
+    let parsed = parse_guest_args(guest)?;
 
     let mut saw_elixir_root = false;
     let mut saw_noshell_or_noinput = false;
@@ -558,7 +504,7 @@ pub(super) fn select_boot_cache(
                 }
                 saw_elixir_root = true;
             }
-            // Validated below by exact `-pa` group parity against `capture_boot_args`.
+            // Validated below by exact `-pa` group parity against the capture.
             "pa" => {}
             _ => return None,
         }
@@ -606,20 +552,11 @@ pub(super) fn select_boot_cache(
         BootCacheProfile::Otp
     };
 
-    let capture_boot_args =
-        super::core_daemon::standard_boot_capture_args(profile, bundle, bindir)?;
+    let capture_args = super::core_daemon::standard_boot_capture_args(profile, bundle, bindir)?;
     // Require exact `-pa` group parity between the launch and the snapshot
     // capture so cached boots always observe the same `code:get_path/0` and
     // `code:lib_dir/1` as uncached boots.
-    let capture_parsed = parse_boot_args_for_cache(&capture_boot_args);
-    fn pa_groups(raw_flags: &[(String, Vec<String>)]) -> Vec<&[String]> {
-        raw_flags
-            .iter()
-            .filter(|(flag, _)| flag == "pa")
-            .map(|(_, vals)| vals.as_slice())
-            .collect()
-    }
-    if pa_groups(&parsed.raw_flags) != pa_groups(&capture_parsed.raw_flags) {
+    if !guest.groups("pa").eq(capture_args.groups("pa")) {
         return None;
     }
 
@@ -627,14 +564,14 @@ pub(super) fn select_boot_cache(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| private_cache_subdir("boot-cache"))?;
-    let key = boot_cache_key(profile, bundle, unicode_stdio, &capture_boot_args)?;
+    let key = boot_cache_key(profile, bundle, unicode_stdio, &capture_args)?;
     let snap_path = cache_dir.join(format!("{key}.snap"));
     Some(BootCacheSelection {
         profile,
         cache_dir,
         snap_path,
         parsed,
-        capture_boot_args,
+        capture_args,
     })
 }
 
@@ -814,46 +751,36 @@ fn mfa_instr_etf(tag: &str, module: &str, function: &str, args: &[String]) -> Et
 
 #[cfg(test)]
 mod tests {
+    use super::super::guest_args::guest_flag;
     use super::*;
 
     #[test]
-    fn parse_boot_args_separates_flags_instructions_and_plain_args() {
-        let args: Vec<String> = [
-            "-root",
-            "/otp",
-            "-noshell",
-            "-boot",
-            "no_dot_erlang",
-            "-s",
-            "dreamvm_boot",
-            "start",
-            "-run",
-            "my_mod",
-            "go",
-            "arg1",
-            "-eval",
-            "io:format(\"hi~n\"),",
-            "halt(0).",
-            "-extra",
-            "-e",
-            "IO.puts(1)",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-
-        let parsed = parse_boot_args_for_cache(&args);
+    fn guest_args_split_into_flags_instructions_and_plain_args() {
+        let mut guest = GuestArgs {
+            flags: vec![
+                guest_flag("-root", ["/otp"]),
+                guest_flag("-noshell", [""; 0]),
+                guest_flag("-", ["beta"]),
+                guest_flag("-s", ["dreamvm_boot"]),
+                guest_flag("-run", ["my_mod", "go", "arg1"]),
+                guest_flag("-eval", ["io:format(\"hi~n\"),", "halt(0)."]),
+            ],
+            bare: vec!["alpha".into()],
+            ..GuestArgs::default()
+        };
+        let text = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        let parsed = parse_guest_args(&guest).unwrap();
         assert_eq!(
             parsed.raw_flags,
-            vec![
-                ("root".to_owned(), vec!["/otp".to_owned()]),
+            [
+                ("root".to_owned(), text(&["/otp"])),
                 ("noshell".to_owned(), vec![]),
-                ("boot".to_owned(), vec!["no_dot_erlang".to_owned()]),
+                (String::new(), text(&["beta"])),
             ]
         );
         assert_eq!(
             parsed.start_instructions,
-            vec![
+            [
                 ErlStartInstruction::S {
                     module: "dreamvm_boot".to_owned(),
                     function: "start".to_owned(),
@@ -862,54 +789,40 @@ mod tests {
                 ErlStartInstruction::Run {
                     module: "my_mod".to_owned(),
                     function: "go".to_owned(),
-                    args: vec!["arg1".to_owned()],
+                    args: text(&["arg1"]),
                 },
                 ErlStartInstruction::Eval("io:format(\"hi~n\"), halt(0).".to_owned()),
             ]
         );
+        assert_eq!(parsed.plain_args, ["alpha"]);
+
+        guest.terminal_s = Some(
+            ["tool", "run", "--", "\\--", "-extra"]
+                .map(Into::into)
+                .into(),
+        );
+        let parsed = parse_guest_args(&guest).unwrap();
+        assert_eq!(
+            parsed.start_instructions.last(),
+            Some(&ErlStartInstruction::TerminalS {
+                module: "tool".to_owned(),
+                function: "run".to_owned(),
+                // As in OTP, both literals reach the program as `--`.
+                args: text(&["--", "--", "-extra"]),
+            })
+        );
+
+        guest.extra = vec!["x".into()];
+        let parsed = parse_guest_args(&guest).unwrap();
+        assert_eq!(parsed.start_instructions.len(), 3);
         assert_eq!(
             parsed.plain_args,
-            vec!["-e".to_owned(), "IO.puts(1)".to_owned()]
-        );
-    }
-
-    #[test]
-    fn parse_boot_args_keeps_pre_extra_plain_args_lone_dash_and_terminal_s() {
-        let args: Vec<String> = [
-            "-noshell", "--", "alpha", "-", "beta", "-S", "my_tool", "run", "arg1", "\\--",
-            "-extra", "arg2",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-
-        let parsed = parse_boot_args_for_cache(&args);
-        assert_eq!(
-            parsed.raw_flags,
-            vec![
-                ("noshell".to_owned(), vec![]),
-                ("".to_owned(), vec!["beta".to_owned()]),
-            ]
-        );
-        assert_eq!(parsed.plain_args, vec!["alpha".to_owned()]);
-        assert!(!parsed.empty_terminal_s);
-        assert_eq!(
-            parsed.start_instructions,
-            vec![ErlStartInstruction::TerminalS {
-                module: "my_tool".to_owned(),
-                function: "run".to_owned(),
-                args: vec![
-                    "arg1".to_owned(),
-                    "--".to_owned(),
-                    "-extra".to_owned(),
-                    "arg2".to_owned(),
-                ],
-            }]
+            ["alpha", "x", "++S", "tool", "run", "\\--", "\\--", "-extra"]
         );
 
-        let bare_s = parse_boot_args_for_cache(&["-noshell".to_owned(), "-S".to_owned()]);
-        assert!(bare_s.empty_terminal_s);
-        assert!(bare_s.start_instructions.is_empty());
+        guest.extra.clear();
+        guest.terminal_s = Some(Vec::new());
+        assert!(parse_guest_args(&guest).is_none());
     }
 
     /// An image captured with other arguments holds another code path, so it
@@ -928,7 +841,10 @@ mod tests {
         )
         .expect("OTP bundle");
         let key = |args: &[&str]| {
-            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let args = GuestArgs {
+                flags: vec![guest_flag(args[0], &args[1..])],
+                ..GuestArgs::default()
+            };
             boot_cache_key(BootCacheProfile::Otp, &bundle, false, &args).expect("key")
         };
         assert_eq!(key(&["-pa", "a/ebin"]), key(&["-pa", "a/ebin"]));
@@ -970,54 +886,51 @@ mod tests {
             EtfTerm::Atom(Atom::from_static("notice")),
         )];
         let embedded_elixir_ebin = format!("{EMBEDDED_ELIXIR_LIB}/elixir/ebin");
-        let base_otp_args = vec![
-            "-pa".to_owned(),
-            embedded_elixir_ebin.clone(),
-            "-root".to_owned(),
-            dreamvm_core_code::EMBEDDED_OTP_ROOT.to_owned(),
-            "-bindir".to_owned(),
-            bindir.to_string_lossy().into_owned(),
-            "-progname".to_owned(),
-            "erl".to_owned(),
-            "-noshell".to_owned(),
-            "-boot".to_owned(),
-            "$ROOT/no_dot_erlang".to_owned(),
-            "-s".to_owned(),
-            "dreamvm_boot".to_owned(),
-            "start".to_owned(),
-        ];
+        let mut guest = GuestArgs {
+            flags: vec![
+                guest_flag("-pa", [&embedded_elixir_ebin]),
+                guest_flag("-root", [dreamvm_core_code::EMBEDDED_OTP_ROOT]),
+                guest_flag("-bindir", [bindir]),
+                guest_flag("-progname", ["erl"]),
+                guest_flag("-noshell", [""; 0]),
+                guest_flag("-boot", ["$ROOT/no_dot_erlang"]),
+                guest_flag("-s", ["dreamvm_boot", "start"]),
+            ],
+            ..GuestArgs::default()
+        };
         let sel = select_boot_cache(
             &args,
             &launch_state,
             &config,
             None,
-            None,
             &vm_flags,
             &env_tuples,
             &bundle,
             bindir,
-            &base_otp_args,
+            &guest,
             true,
         )
         .expect("matching OTP launch with bundle Elixir -pa is cacheable");
         assert_eq!(sel.profile, BootCacheProfile::Otp);
-        assert!(sel.capture_boot_args.contains(&embedded_elixir_ebin));
+        assert!(sel.capture_args.groups("pa").any(|dirs| {
+            dirs.iter()
+                .any(|dir| dir.as_os_str() == &*embedded_elixir_ebin)
+        }));
 
-        let mut extra_pa = base_otp_args;
-        extra_pa.insert(2, "-pa".to_owned());
-        extra_pa.insert(3, embedded_elixir_ebin);
+        guest
+            .flags
+            .insert(1, guest_flag("-pa", [&embedded_elixir_ebin]));
         assert!(
             select_boot_cache(
                 &args,
                 &launch_state,
                 &config,
                 None,
-                None,
                 &vm_flags,
                 &env_tuples,
                 &bundle,
                 bindir,
-                &extra_pa,
+                &guest,
                 true,
             )
             .is_none(),

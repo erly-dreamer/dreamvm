@@ -113,8 +113,9 @@ mod cookie;
 mod error;
 
 pub use cookie::{
-    Cookie, create_at_path, ensure_default, read_default, read_default_ignore_perms,
-    read_from_path, read_from_path_ignore_perms,
+    Cookie, create_at_path, ensure_default, ensure_default_with, read_default,
+    read_default_ignore_perms, read_default_ignore_perms_with, read_default_with, read_from_path,
+    read_from_path_ignore_perms,
 };
 pub use error::{CookieError, FileKind};
 

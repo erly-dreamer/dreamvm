@@ -201,7 +201,8 @@ proptest! {
         prop_assert_eq!(parsed.flags.len(), flags.len());
         for (parsed_flag, (name, args)) in parsed.flags.iter().zip(flags.iter()) {
             prop_assert_eq!(&parsed_flag.name, name);
-            prop_assert_eq!(&parsed_flag.args, args);
+            let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            prop_assert_eq!(&parsed_flag.args, &args);
         }
     }
 

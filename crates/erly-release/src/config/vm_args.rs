@@ -1,5 +1,7 @@
 //! `vm.args` parser and typed model.
 
+use std::ffi::OsString;
+
 use thiserror::Error;
 
 /// One `vm.args` file's content.
@@ -17,8 +19,18 @@ pub struct VmFlag {
     pub line: u32,
     /// The flag name as it appeared (`-name`, `+P`, etc.).
     pub name: String,
-    /// Whitespace-separated arguments to the flag. May be empty.
-    pub args: Vec<String>,
+    /// Arguments to the flag. May be empty. An `erl` argument is a native
+    /// string, which need not be UTF-8: a directory after `-pa`, say.
+    pub args: Vec<OsString>,
+}
+
+impl VmFlag {
+    /// The argument at `index` as text, or `None` when there is none or it is
+    /// not UTF-8.
+    #[must_use]
+    pub fn text(&self, index: usize) -> Option<&str> {
+        self.args.get(index)?.to_str()
+    }
 }
 
 impl VmArgs {
@@ -38,12 +50,12 @@ pub enum VmArgsError {
         offset: usize,
     },
     /// A flag-shaped token did not start with `-` or `+`.
-    #[error("malformed flag at line {line}: {token:?}")]
+    ///
+    /// The token itself is left out: it may be a misplaced cookie.
+    #[error("malformed flag at line {line}: expected a token starting with '-' or '+'")]
     MalformedFlag {
         /// 1-based source line.
         line: u32,
-        /// The offending token.
-        token: String,
     },
     /// The input holds a NUL byte, which no process argument can carry.
     #[error("contains an embedded NUL byte at byte offset {offset}")]
@@ -151,15 +163,12 @@ pub fn parse_vm_args(bytes: &[u8]) -> Result<VmArgs, VmArgsError> {
             continue;
         };
         if !name.starts_with('-') && !name.starts_with('+') {
-            return Err(VmArgsError::MalformedFlag {
-                line: line_no,
-                token: name,
-            });
+            return Err(VmArgsError::MalformedFlag { line: line_no });
         }
         flags.push(VmFlag {
             line: line_no,
             name,
-            args: tokens.collect(),
+            args: tokens.map(OsString::from).collect(),
         });
     }
 
@@ -306,7 +315,7 @@ mod tests {
         let v = parse("# comment\n\n# another\n-name foo@host\n").unwrap();
         assert_eq!(v.flags.len(), 1);
         assert_eq!(v.flags[0].name, "-name");
-        assert_eq!(v.flags[0].args, vec!["foo@host".to_string()]);
+        assert_eq!(v.flags[0].args, ["foo@host"]);
     }
 
     #[test]
@@ -321,15 +330,23 @@ mod tests {
         let v = parse("+K true\n+P 1048576\n").unwrap();
         assert_eq!(v.flags.len(), 2);
         assert_eq!(v.flags[0].name, "+K");
-        assert_eq!(v.flags[0].args, vec!["true".to_string()]);
+        assert_eq!(v.flags[0].args, ["true"]);
         assert_eq!(v.flags[1].name, "+P");
-        assert_eq!(v.flags[1].args, vec!["1048576".to_string()]);
+        assert_eq!(v.flags[1].args, ["1048576"]);
     }
 
     #[test]
     fn malformed_flag_errors() {
         let err = parse("not_a_flag value\n").unwrap_err();
-        assert!(matches!(err, VmArgsError::MalformedFlag { line: 1, .. }));
+        assert_eq!(err, VmArgsError::MalformedFlag { line: 1 });
+    }
+
+    #[test]
+    fn a_malformed_line_is_reported_without_its_text() {
+        let err = parse("-noshell\nhunter2 -setcookie\n").unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(shown.contains("line 2"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     #[test]
@@ -344,8 +361,8 @@ mod tests {
         let v = parse("-pa lib1\n-pa lib2\n-pa lib3\n").unwrap();
         let pa: Vec<_> = v.flags_named("-pa").collect();
         assert_eq!(pa.len(), 3);
-        assert_eq!(pa[0].args, vec!["lib1".to_string()]);
-        assert_eq!(pa[2].args, vec!["lib3".to_string()]);
+        assert_eq!(pa[0].args, ["lib1"]);
+        assert_eq!(pa[2].args, ["lib3"]);
     }
 
     #[test]
@@ -358,10 +375,7 @@ mod tests {
     #[test]
     fn whitespace_runs_collapse() {
         let v = parse("-name   n@h\t\textra\n").unwrap();
-        assert_eq!(
-            v.flags[0].args,
-            vec!["n@h".to_string(), "extra".to_string()]
-        );
+        assert_eq!(v.flags[0].args, ["n@h", "extra"]);
     }
 
     #[test]
@@ -388,7 +402,7 @@ mod tests {
         // strips the surrounding quotes and takes the content literally.
         let v = parse("-name \"node@host\"\n").unwrap();
         assert_eq!(v.flags[0].name, "-name");
-        assert_eq!(v.flags[0].args, vec!["node@host".to_string()]);
+        assert_eq!(v.flags[0].args, ["node@host"]);
     }
 
     #[test]
@@ -397,7 +411,7 @@ mod tests {
         // including spaces. The quotes are stripped, the space stays.
         let v = parse("-name 'a b'\n").unwrap();
         assert_eq!(v.flags[0].name, "-name");
-        assert_eq!(v.flags[0].args, vec!["a b".to_string()]);
+        assert_eq!(v.flags[0].args, ["a b"]);
     }
 
     #[test]
@@ -406,7 +420,7 @@ mod tests {
         // the line is discarded (Build -> Start -> BuildComment in OTP).
         let v = parse("-pa lib/foo # comment\n").unwrap();
         assert_eq!(v.flags[0].name, "-pa");
-        assert_eq!(v.flags[0].args, vec!["lib/foo".to_string()]);
+        assert_eq!(v.flags[0].args, ["lib/foo"]);
     }
 
     #[test]
@@ -424,19 +438,19 @@ mod tests {
         assert_eq!(v.flags[0].name, "-name");
         assert_eq!(
             v.flags[0].args,
-            vec!["node".to_string()],
+            ["node"],
             "mid-token # terminates the token"
         );
         assert_eq!(v.flags[1].name, "-pa");
-        assert_eq!(v.flags[1].args, vec!["a".to_string()]);
+        assert_eq!(v.flags[1].args, ["a"]);
     }
 
     #[test]
     fn quoted_hash_is_literal() {
         // BuildDQuoted / BuildSQuoted copy `#` verbatim (erlexec.c:1875-1902).
         let v = parse("-name \"node#1\"\n-pa 'a#b'\n").unwrap();
-        assert_eq!(v.flags[0].args, vec!["node#1".to_string()]);
-        assert_eq!(v.flags[1].args, vec!["a#b".to_string()]);
+        assert_eq!(v.flags[0].args, ["node#1"]);
+        assert_eq!(v.flags[1].args, ["a#b"]);
     }
 
     #[test]
@@ -444,15 +458,15 @@ mod tests {
         // AcceptNext: `\X` yields a literal X. `\#` escapes the comment
         // delimiter; `\ ` escapes the whitespace delimiter.
         let v = parse("-name a\\#b\n-foo a\\ b\n").unwrap();
-        assert_eq!(v.flags[0].args, vec!["a#b".to_string()]);
-        assert_eq!(v.flags[1].args, vec!["a b".to_string()]);
+        assert_eq!(v.flags[0].args, ["a#b"]);
+        assert_eq!(v.flags[1].args, ["a b"]);
     }
 
     #[test]
     fn trailing_backslash_is_line_local_escape() {
         let v = parse("-name foo\\\n").unwrap();
         assert_eq!(v.flags[0].name, "-name");
-        assert_eq!(v.flags[0].args, vec!["foo".to_string()]);
+        assert_eq!(v.flags[0].args, ["foo"]);
     }
 
     #[test]
@@ -461,9 +475,9 @@ mod tests {
         let v = parse("-name n@h\r-K true\r").unwrap();
         assert_eq!(v.flags.len(), 2);
         assert_eq!(v.flags[0].name, "-name");
-        assert_eq!(v.flags[0].args, vec!["n@h".to_string()]);
+        assert_eq!(v.flags[0].args, ["n@h"]);
         assert_eq!(v.flags[1].name, "-K");
-        assert_eq!(v.flags[1].args, vec!["true".to_string()]);
+        assert_eq!(v.flags[1].args, ["true"]);
     }
 
     #[test]

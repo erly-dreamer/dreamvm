@@ -1,16 +1,20 @@
 //! Release layout, configuration resolution, logging levels and `vm.args`.
 
+use std::ffi::OsStr;
+
 use dreamvm_host_runtime::config::{
     ConfigRung, CrashdumpFormat, LaunchContext, LoadedConfig, ManifestSearch, ReleaseConfig,
     ReleaseConfigDefaults, SlicePolicyConfig, SubcommandKind, UnifiedCliOverrides,
-    UnifiedEnvOverrides, UnifiedEpmdMode, launcher_operand_count, load_and_resolve_launch,
+    UnifiedEnvOverrides, UnifiedEpmdMode, VmFlags, is_flag_token, load_and_resolve_launch,
     load_and_resolve_unified, parse_vm_flags_checked, project_launch_stream,
 };
 use erly_release::config::{otp_config_path_os, strip_otp_config_suffix};
 
 use super::cookie::read_selected_cookie;
 #[cfg(feature = "cli")]
-use super::sys_config::{SysConfigSource, daemon_sys_config_sources, parse_loaded_sys_config};
+use super::core_daemon::resolve_scheduler_counts;
+#[cfg(feature = "cli")]
+use super::sys_config::load_disk_sys_configs;
 use super::*;
 
 /// Resolve the active OTP release root and discover the release layout.
@@ -77,6 +81,17 @@ pub(super) fn resolve_release_layout(
     None
 }
 
+/// Select the release's `vm.args` (`RELEASE_VM_ARGS`, else its own file) when
+/// `--vm-args` names none.
+pub(super) fn select_vm_args(args: &mut DaemonArgs, layout: &crate::release_layout::ReleaseLayout) {
+    if args.vm_args.is_none() {
+        let selected = std::env::var_os("RELEASE_VM_ARGS")
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| layout.vm_args.clone(), PathBuf::from);
+        args.vm_args = Some(selected);
+    }
+}
+
 /// Fill the launcher details implied by a standard OTP release tree.
 ///
 /// `--release-root` is a launch interface, not merely a shortcut for locating
@@ -88,11 +103,6 @@ pub(super) fn apply_release_layout_defaults(
     args: &mut DaemonArgs,
     layout: &crate::release_layout::ReleaseLayout,
 ) {
-    if args.vm_args.is_none() {
-        args.vm_args = std::env::var_os("RELEASE_VM_ARGS")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
-    }
     if args.sys_config.is_empty()
         && let Some(value) =
             std::env::var_os("RELEASE_SYS_CONFIG").filter(|value| !value.is_empty())
@@ -134,40 +144,21 @@ pub(super) fn apply_release_layout_defaults(
         .iter()
         .any(|pair| pair[0] == "RELEASE_LIB");
     if !has_release_lib {
-        args.boot_var.push("RELEASE_LIB".to_owned());
-        args.boot_var.push(
-            layout
-                .release_root
-                .join("lib")
-                .to_string_lossy()
-                .into_owned(),
-        );
+        args.boot_var.push("RELEASE_LIB".into());
+        args.boot_var.push(layout.release_root.join("lib").into());
     }
 
     let sys_config = strip_otp_config_suffix(args.sys_config.last().unwrap_or(&layout.sys_config));
     let vm_args = args.vm_args.as_ref().unwrap_or(&layout.vm_args);
-    let defaults = [
-        (
-            "RELEASE_ROOT",
-            layout.release_root.to_string_lossy().into_owned(),
-        ),
-        ("RELEASE_VSN", layout.release_vsn.clone()),
-        (
-            "RELEASE_SYS_CONFIG",
-            sys_config.to_string_lossy().into_owned(),
-        ),
-        ("RELEASE_VM_ARGS", vm_args.to_string_lossy().into_owned()),
-        (
-            "RELEASE_TMP",
-            layout
-                .release_root
-                .join("tmp")
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        ("RELEASE_MODE", "embedded".to_owned()),
-        ("RELEASE_BOOT_SCRIPT", "start".to_owned()),
-        ("RELEASE_COMMAND", "start".to_owned()),
+    let defaults: [(&str, OsString); 8] = [
+        ("RELEASE_ROOT", layout.release_root.clone().into()),
+        ("RELEASE_VSN", layout.release_vsn.clone().into()),
+        ("RELEASE_SYS_CONFIG", sys_config.as_os_str().to_owned()),
+        ("RELEASE_VM_ARGS", vm_args.clone().into()),
+        ("RELEASE_TMP", layout.release_root.join("tmp").into()),
+        ("RELEASE_MODE", "embedded".into()),
+        ("RELEASE_BOOT_SCRIPT", "start".into()),
+        ("RELEASE_COMMAND", "start".into()),
     ];
 
     prepend_missing_beam_environment_defaults(args, defaults);
@@ -247,9 +238,7 @@ pub(super) fn prepare_release_runtime_config(
     set_beam_environment_assignment(
         args,
         "RELEASE_SYS_CONFIG",
-        strip_otp_config_suffix(&staged_config)
-            .to_string_lossy()
-            .into_owned(),
+        strip_otp_config_suffix(&staged_config).as_os_str(),
     );
 
     Ok(Some(staged))
@@ -259,27 +248,19 @@ pub(super) fn effective_beam_environment_value(
     args: &DaemonArgs,
     name: &str,
 ) -> Option<std::ffi::OsString> {
-    let mut value = match args.beam_env {
-        BeamEnvMode::Inherit => std::env::var_os(name),
-        BeamEnvMode::Empty => None,
-    };
-    for assignment in &args.beam_env_set {
-        if let Some((key, assigned)) = assignment.split_once('=')
-            && key == name
-        {
-            value = Some(assigned.into());
-        }
-    }
-    value.filter(|value| !value.is_empty())
+    assigned_value(&args.beam_env_set, name)
+        .map(OsStr::to_owned)
+        .or_else(|| match args.beam_env {
+            BeamEnvMode::Inherit => std::env::var_os(name),
+            BeamEnvMode::Empty => None,
+        })
+        .filter(|value| !value.is_empty())
 }
 
-pub(super) fn set_beam_environment_assignment(args: &mut DaemonArgs, name: &str, value: String) {
-    args.beam_env_set.retain(|assignment| {
-        assignment
-            .split_once('=')
-            .is_none_or(|(key, _)| key != name)
-    });
-    args.beam_env_set.push(format!("{name}={value}"));
+pub(super) fn set_beam_environment_assignment(args: &mut DaemonArgs, name: &str, value: &OsStr) {
+    args.beam_env_set
+        .retain(|assignment| split_assignment(assignment).is_none_or(|(key, _)| key != name));
+    args.beam_env_set.push(assignment(name, value));
 }
 
 /// Add release variables whose defaults combine three sources: the host
@@ -325,18 +306,13 @@ pub(super) fn apply_resolved_release_environment(
 
 pub(super) fn prepend_missing_beam_environment_defaults(
     args: &mut DaemonArgs,
-    defaults: impl IntoIterator<Item = (&'static str, String)>,
+    defaults: impl IntoIterator<Item = (&'static str, impl AsRef<OsStr>)>,
 ) {
-    let explicit_names: std::collections::HashSet<&str> = args
-        .beam_env_set
-        .iter()
-        .filter_map(|assignment| assignment.split_once('=').map(|(name, _)| name))
-        .collect();
     let mut missing = Vec::new();
     for (name, value) in defaults {
         let inherited = args.beam_env == BeamEnvMode::Inherit && std::env::var_os(name).is_some();
-        if !inherited && !explicit_names.contains(name) {
-            missing.push(format!("{name}={value}"));
+        if !inherited && assigned_value(&args.beam_env_set, name).is_none() {
+            missing.push(assignment(name, value));
         }
     }
     missing.append(&mut args.beam_env_set);
@@ -371,62 +347,7 @@ pub(super) fn resolve_config(
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
     launch_state: Option<&DaemonLaunchState>,
 ) -> Result<VmConfig, DaemonError> {
-    // Effective vm.args path: CLI `--vm-args` wins (highest precedence); absent
-    // -> release-discovered vm.args (when a layout was found).
-    let effective_vm_args: Option<&Path> = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
-
     let erl_tool = launch_state.is_some_and(|ls| ls.erlexec_prepared);
-    let usage = |error: &dyn std::fmt::Display| DaemonError::usage(error.to_string());
-    let launch_flags = args
-        .effective_flags(effective_vm_args)?
-        .combined_runtime_vm_args();
-    let (vm_flags, _) = parse_vm_flags_checked(&launch_flags)
-        .map_err(|error| DaemonError::emulator_flag(error.to_string()))?;
-    let cli = daemon_cli_overrides(args, &launch_flags)?;
-    let env = UnifiedEnvOverrides::from_process_env().map_err(|e| usage(&e))?;
-    let LoadedConfig {
-        dir, mut resolved, ..
-    } = load_and_resolve_launch(
-        Path::new("."),
-        ManifestSearch::StartDirOnly,
-        if erl_tool {
-            SubcommandKind::Run
-        } else {
-            SubcommandKind::Daemon
-        },
-        &cli,
-        &env,
-        LaunchContext {
-            erl_tool,
-            release: release_layout.map(release_config_defaults),
-        },
-    )
-    .map_err(|e| usage(&e))?;
-    read_selected_cookie(&mut resolved, &dir)?;
-
-    // `kernel.logger_level` is OTP's conventional startup source. Keep it as
-    // the compatibility fallback when DREAM's CLI, environment, and config
-    // file are all silent. An explicit DREAM setting wins and is written back
-    // into the application environment later, so the BEAM logger and native
-    // backend start from one value.
-    if resolved.provenance_of("logging.level") == Some(&ConfigRung::Default)
-        && let Some(level) = effective_otp_logger_level(
-            args,
-            release_layout,
-            effective_vm_args,
-            launch_state.and_then(|s| s.loaded_sys_config.as_deref()),
-        )?
-    {
-        resolved.set_otp_log_level(&level, OTP_LOG_LEVEL_SOURCE);
-    }
-
-    // `epmd_module` is an OTP init argument or `kernel` setting rather than a
-    // DREAM config rung. Resolve its two accepted spellings exactly once here
-    // so both ordinary distribution and the early `-master` boundary see the
-    // same effective module.
     let fallback;
     let env = if let Some(env) = launch_state.and_then(|s| s.prepared_env.as_deref()) {
         env
@@ -438,25 +359,94 @@ pub(super) fn resolve_config(
         )?;
         &fallback
     };
+    let cli = daemon_cli_overrides(args, &args.launch_flags()?.flags)?;
+    let resolution = LaunchResolution {
+        search: ManifestSearch::StartDirOnly,
+        subcommand: if erl_tool {
+            SubcommandKind::Run
+        } else {
+            SubcommandKind::Daemon
+        },
+        erl_tool,
+        read_cookie: true,
+    };
+    resolve_launch_config(args, release_layout, &cli, env, resolution).map(|(_, config, _)| config)
+}
+
+/// How one command resolves a launch.
+struct LaunchResolution {
+    search: ManifestSearch,
+    subcommand: SubcommandKind,
+    erl_tool: bool,
+    read_cookie: bool,
+}
+
+/// Resolve and validate the configuration of a launch, for starting a VM and
+/// for `dreamvm config` alike. `env` is the launch's application environment.
+fn resolve_launch_config(
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+    cli: &UnifiedCliOverrides,
+    env: &[EnvTuple],
+    resolution: LaunchResolution,
+) -> Result<(LoadedConfig, VmConfig, VmFlags), DaemonError> {
+    let usage = |error: &dyn std::fmt::Display| DaemonError::usage(error.to_string());
+    let launch = args.launch_flags()?;
+    let (vm_flags, _) = parse_vm_flags_checked(&launch.flags)
+        .map_err(|error| DaemonError::emulator_flag(error.to_string()))?;
+    let overrides = UnifiedEnvOverrides::from_process_env().map_err(|e| usage(&e))?;
+    let mut loaded = load_and_resolve_launch(
+        Path::new("."),
+        resolution.search,
+        resolution.subcommand,
+        cli,
+        &overrides,
+        LaunchContext {
+            erl_tool: resolution.erl_tool,
+            release: release_layout.map(release_config_defaults),
+        },
+    )
+    .map_err(|e| usage(&e))?;
+    let LoadedConfig { dir, resolved, .. } = &mut loaded;
+    if resolution.read_cookie {
+        read_selected_cookie(resolved, dir)?;
+    }
+
+    // `kernel.logger_level` is OTP's conventional startup source. Keep it as
+    // the compatibility fallback when DREAM's CLI, environment, and config
+    // file are all silent. An explicit DREAM setting wins and is written back
+    // into the application environment later, so the BEAM logger and native
+    // backend start from one value.
+    if resolved.provenance_of("logging.level") == Some(&ConfigRung::Default)
+        && let Some(level) = otp_logger_level(env)?
+    {
+        resolved.set_otp_log_level(&level, OTP_LOG_LEVEL_SOURCE);
+    }
+
+    // `epmd_module` is an OTP init argument or `kernel` setting rather than a
+    // DREAM config rung. Resolve its two accepted spellings exactly once here
+    // so both ordinary distribution and the early `-master` boundary see the
+    // same effective module.
     let kernel_module = dreamvm_host_runtime::config::kernel_env_value(env, "epmd_module");
     let epmd_module = if resolved.effective.node_name.is_some() {
-        dreamvm_host_runtime::config::resolve_epmd_module(&launch_flags, kernel_module)
+        dreamvm_host_runtime::config::resolve_epmd_module(&launch.flags, kernel_module)
             .map_err(|e| usage(&e))?
     } else {
         // An unnamed boot does not consume registrar configuration. Preserve
         // that inert environment even when its registrar value is invalid.
         // Native on-demand startup has a separate validation/lifecycle gap.
-        launch_flags
+        launch
+            .flags
             .flags_named("-epmd_module")
-            .find_map(|flag| flag.args.first().cloned())
+            .find_map(|flag| flag.text(0).map(str::to_owned))
             .or_else(|| match kernel_module {
                 Some(erly_etf::Term::Atom(module)) => Some(module.as_str().to_owned()),
                 _ => None,
             })
     };
-    let config = resolved.to_vm_config(&dir, &vm_flags, epmd_module);
+    let config = resolved.to_vm_config(dir, &vm_flags, epmd_module);
     validate_logging_level(&config.logging.level)?;
-    Ok(config)
+    Ok((loaded, config, vm_flags))
 }
 
 /// How `dreamvm config effective` names OTP's log level setting.
@@ -550,80 +540,47 @@ fn daemon_cli_overrides(
 
 /// Resolve what `dreamvm daemon` would use, for `dreamvm config`.
 ///
-/// Reads configuration, release and cookie files only. It never reads an
+/// Reads and validates what a launch would, from files only. It never reads an
 /// inherited `-configfd` descriptor, stages a Mix runtime configuration, or
 /// creates `~/.erlang.cookie`. `read_cookie` is false for `config check`, so a
 /// build machine can check a file whose deployment secret it does not hold.
 #[cfg(feature = "cli")]
 pub(crate) fn resolve_for_inspection(
-    mut cli: UnifiedCliOverrides,
+    cli: UnifiedCliOverrides,
     read_cookie: bool,
 ) -> Result<LoadedConfig, DaemonError> {
-    let usage = |error: &dyn std::fmt::Display| DaemonError::usage(error.to_string());
-    let env = UnifiedEnvOverrides::from_process_env().map_err(|e| usage(&e))?;
-    let mut args = DaemonArgs::default();
-    let layout = resolve_release_layout(&args);
+    let (mut args, mut state) =
+        prepare_launch(None, DaemonArgs::default(), DaemonLaunchState::default())?;
+    let stream = state.stream.take().unwrap_or_default();
+    apply_launch_stream(&mut args, &mut state, stream)?;
+    let layout = state.release_layout;
     if let Some(layout) = &layout {
         apply_release_layout_defaults(&mut args, layout);
-        args.vm_args.get_or_insert_with(|| layout.vm_args.clone());
     }
-    let flags = EffectiveFlags::load(&args, args.vm_args.as_deref())?;
-    let launch_flags = flags.combined_runtime_vm_args();
-    args.effective_flags = Some(flags);
-    validate_mode_flag(&launch_flags).map_err(|e| usage(&e))?;
-    cli.launch = project_launch_stream(&launch_flags);
+    validate_beam_environment_assignments(&args.beam_env_set)?;
+    let files = load_disk_sys_configs(&args, layout.as_ref())?;
+    let env = collect_daemon_env_tuples(&args, layout.as_ref(), Some(&files))?;
 
-    let mut loaded = load_and_resolve_launch(
-        Path::new("."),
-        ManifestSearch::Upward,
-        SubcommandKind::Daemon,
-        &cli,
-        &env,
-        LaunchContext {
-            erl_tool: false,
-            release: layout.as_ref().map(release_config_defaults),
-        },
-    )
-    .map_err(|e| usage(&e))?;
-    if read_cookie {
-        read_selected_cookie(&mut loaded.resolved, &loaded.dir)?;
-    }
-    if loaded.resolved.provenance_of("logging.level") == Some(&ConfigRung::Default) {
-        let files = load_disk_sys_configs(&args, layout.as_ref())?;
-        if let Some(level) = effective_otp_logger_level(
-            &args,
-            layout.as_ref(),
-            args.vm_args.as_deref(),
-            Some(&files),
-        )? {
-            loaded
-                .resolved
-                .set_otp_log_level(&level, OTP_LOG_LEVEL_SOURCE);
-        }
-    }
+    let launch = daemon_cli_overrides(&args, &args.launch_flags()?.flags)?;
+    let cli = UnifiedCliOverrides {
+        epmd_mode: launch.epmd_mode,
+        launch: launch.launch,
+        ..cli
+    };
+    let resolution = LaunchResolution {
+        search: ManifestSearch::Upward,
+        subcommand: SubcommandKind::Daemon,
+        erl_tool: false,
+        read_cookie,
+    };
+    let (mut loaded, config, vm_flags) =
+        resolve_launch_config(&args, layout.as_ref(), &cli, &env, resolution)?;
+    validate_preboot_vm_flags(&args, &config)?;
+    let counts = resolve_scheduler_counts(&config.scheduler)?;
+    loaded
+        .resolved
+        .record_vm_flags(&vm_flags, counts.total, counts.dirty_cpu_total);
     Ok(loaded)
-}
-
-/// The `sys.config` sources that are files, skipping `-configfd` descriptors.
-#[cfg(feature = "cli")]
-fn load_disk_sys_configs(
-    args: &DaemonArgs,
-    release_layout: Option<&crate::release_layout::ReleaseLayout>,
-) -> Result<Vec<LoadedSysConfig>, DaemonError> {
-    daemon_sys_config_sources(args, release_layout)?
-        .into_iter()
-        .filter_map(|source| match source {
-            SysConfigSource::File(path) => Some(path),
-            SysConfigSource::ConfigFd { .. } => None,
-        })
-        .map(|path| {
-            let bytes = std::fs::read(&path).map_err(|error| {
-                DaemonError::usage(format!("cannot read {}: {error}", path.display()))
-            })?;
-            let include_dir = path.parent().unwrap_or_else(|| Path::new("."));
-            parse_loaded_sys_config(&bytes, path.display().to_string(), include_dir, None, None)
-        })
-        .collect()
 }
 
 pub(super) const LOGGING_LEVELS: &str =
@@ -639,127 +596,16 @@ pub(super) fn validate_logging_level(level: &str) -> Result<(), DaemonError> {
     }
 }
 
-/// Return the effective OTP `kernel.logger_level` startup value.
-///
-/// Application command-line environment (`-kernel logger_level LEVEL`) layers
-/// over `sys.config`, matching `application_controller:get_cmd_env/1`. The
-/// effective `vm.args` file is applied first and inline Erlang flags last.
-/// Within one `-kernel` occurrence the first value for a repeated key wins;
-/// across occurrences the later one wins, matching OTP's `get_cmd_env/1` fold.
-pub(super) fn effective_otp_logger_level(
-    args: &DaemonArgs,
-    release_layout: Option<&crate::release_layout::ReleaseLayout>,
-    effective_vm_args: Option<&Path>,
-    loaded_sys_config: Option<&[LoadedSysConfig]>,
-) -> Result<Option<String>, DaemonError> {
-    let mut effective = effective_sys_config_logger_level(args, release_layout, loaded_sys_config)?;
-
-    let flags = args.effective_flags(effective_vm_args)?;
-    if let Some(loaded) = &flags.vm_args {
-        effective = command_logger_level(loaded, "vm.args")?.or(effective);
-    }
-    effective = command_logger_level(&flags.inline, "inline Erlang flags")?.or(effective);
-
-    Ok(effective)
-}
-
-/// Extract the last effective `logger_level` from `-kernel` application
-/// environment arguments. Values use Erlang term syntax, just as OTP's
-/// `application_controller:make_term/1` does.
-pub(super) fn command_logger_level(
-    args: &erly_release::config::VmArgs,
-    display: &str,
-) -> Result<Option<String>, DaemonError> {
-    use erly_etf::Term as EtfTerm;
-    use erly_symbols::Atom;
-
-    let raw = args
-        .flags_named("-kernel")
-        .filter_map(|flag| {
-            flag.args
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .find(|pair| pair[0] == "logger_level")
-                .map(|pair| pair[1].as_str())
-        })
-        .last();
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-
-    // Reuse the sys.config term parser rather than maintaining a second,
-    // subtly different Erlang-literal parser for command-line values.
-    let source = format!("[{{kernel, [{{logger_level, {raw}}}]}}].");
-    let parsed = erly_release::config::parse_sys_config(source.as_bytes()).map_err(|error| {
-        DaemonError::usage(format!(
-            "{display}: invalid -kernel logger_level value {raw:?}: {error}"
-        ))
-    })?;
-    let kernel = Atom::from_utf8(b"kernel").expect("static atom");
-    let logger_level = Atom::from_utf8(b"logger_level").expect("static atom");
-    let env = parsed.merged_env();
-    let value = env
-        .get(&kernel)
-        .and_then(|env| env.get(&logger_level))
-        .expect("synthetic logger configuration contains the requested value");
-
-    match value {
-        EtfTerm::Atom(level)
-            if dreamvm_host_runtime::logging::Threshold::from_atom_name(level.as_str())
-                .is_some() =>
-        {
-            Ok(Some(level.as_str().to_owned()))
-        }
-        value => Err(DaemonError::usage(format!(
-            "{display}: -kernel logger_level must be one of {LOGGING_LEVELS}, got {value:?}"
-        ))),
-    }
-}
-
-/// Return the last effective `kernel.logger_level` from the prepared
-/// `sys.config` sources. Later config files have the same last-wins precedence
-/// used when the application environment is seeded.
-pub(super) fn effective_sys_config_logger_level(
-    args: &DaemonArgs,
-    release_layout: Option<&crate::release_layout::ReleaseLayout>,
-    loaded_sys_config: Option<&[LoadedSysConfig]>,
-) -> Result<Option<String>, DaemonError> {
-    use erly_etf::Term as EtfTerm;
-    use erly_symbols::Atom;
-
-    let fallback;
-    let configs = if let Some(configs) = loaded_sys_config {
-        configs
-    } else {
-        fallback = load_unprepared_file_sys_configs(args, release_layout)?;
-        &fallback
-    };
-
-    let kernel = Atom::from_utf8(b"kernel").expect("static atom");
-    let logger_level = Atom::from_utf8(b"logger_level").expect("static atom");
-    let mut effective: Option<(String, EtfTerm)> = None;
-    for loaded in configs {
-        if let Some(value) = loaded
-            .config
-            .merged_env()
-            .get(&kernel)
-            .and_then(|env| env.get(&logger_level))
-        {
-            effective = Some((loaded.display.clone(), value.clone()));
-        }
-    }
-
-    match &effective {
+/// The `kernel` `logger_level` OTP would start with, from the launch's
+/// application environment.
+pub(super) fn otp_logger_level(env: &[EnvTuple]) -> Result<Option<String>, DaemonError> {
+    match dreamvm_host_runtime::config::kernel_env_value(env, "logger_level") {
         None => Ok(None),
-        Some((_, EtfTerm::Atom(level)))
-            if dreamvm_host_runtime::logging::Threshold::from_atom_name(level.as_str())
-                .is_some() =>
-        {
+        Some(erly_etf::Term::Atom(level)) if validate_logging_level(level.as_str()).is_ok() => {
             Ok(Some(level.as_str().to_owned()))
         }
-        Some((display, value)) => Err(DaemonError::usage(format!(
-            "{display}: kernel.logger_level must be one of {LOGGING_LEVELS}, got {value:?}"
+        Some(value) => Err(DaemonError::usage(format!(
+            "kernel logger_level must be one of {LOGGING_LEVELS}, got {value:?}"
         ))),
     }
 }
@@ -793,157 +639,55 @@ pub(crate) fn load_unified_for_runtime(
     .map_err(|e| DaemonError::usage(e.to_string()))
 }
 
-/// Parse a `vm.args` file with recursive `-args_file` chaining and cycle
-/// detection.
+/// Group the ordinary flags of a launch the way OTP's `init` does, and return
+/// them with the plain arguments that belong to no flag.
 ///
-/// OTP's `erl` launcher supports nested `-args_file <path>` directives inside
-/// a `vm.args` file (`erlexec.c::read_args_file` calls itself recursively when
-/// it encounters `-args_file`). DREAM mirrors this: after parsing the bytes of
-/// the named file, any `-args_file <path>` flags it contains are read and
-/// spliced in at the point they appear, with the flags of each included file
-/// appended before the flags that come after the `-args_file` directive in the
-/// parent. Duplicate paths (a cycle) are detected; the offending path is
-/// reported as a loud usage error.
+/// A token starting with `-` opens a flag; the plain tokens after it are its
+/// arguments. A `+` flag belongs to the emulator and takes only its own
+/// operands, even ones that look like flags (`+S -1`), so the tokens after them
+/// still belong to the `-` flag before it. `--` ends a flag source: a plain
+/// token after it belongs to no flag. A lone `-` starts OTP's empty-atom flag.
 ///
-/// ## Cycle detection
-///
-/// OTP does not detect cycles (`erlexec.c` will follow a self-including file
-/// until the call stack overflows). DREAM enforces a strict no-revisit policy:
-/// a path that appears in the chain (directly or indirectly) is a loud usage
-/// error. The check uses canonical paths so a symlink and its target are
-/// treated as the same file.
-///
-/// ## Path resolution
-///
-/// A relative `-args_file` path is resolved from the launcher's current
-/// working directory. OTP passes every nested filename directly to
-/// `read_args_file`, whose file open uses that process working directory.
-/// An absolute path is used as-is.
-pub(super) fn read_vm_args(path: &Path) -> Result<erly_release::config::VmArgs, DaemonError> {
-    let text = LaunchStream::read_file(path)?.into_text()?;
-    if !text.native_env.is_empty() {
-        return Err(DaemonError::usage(format!(
-            "{}: an -env assignment is not valid UTF-8",
-            path.display()
-        )));
-    }
-    Ok(erl_flags_to_vm_args(&text.tokens))
-}
-
-/// Re-shape a flat argv flag stream (`["-name","n@h","-setcookie","c"]`) into
-/// `vm.args`-style one-flag-per-line text (`"-name n@h\n-setcookie c\n"`).
-///
-/// A token starting with `-` opens a new flag line; subsequent non-flag tokens
-/// are that flag's arguments. A `+` flag belongs to the emulator and takes only
-/// its own operands, even ones that look like flags (`+S -1`), so the tokens
-/// after them still belong to the `-` flag before it. Bare non-flag tokens that open
-/// no flag line are not dropped: like OTP's
-/// `init:parse_boot_args/1`, they are collected into plain-argument groups --
-/// published as a synthetic `--` flag ahead of a `++S` marker, folded into the
-/// `-extra` flag's arguments, or carried by a synthetic `-extra` group when no
-/// boundary exists. This is the bridge between an `erl`-style
-/// command line and the typed [`VmArgs`] model.
-///
-/// `-extra` terminates flag recognition (`init.erl::parse_boot_args/1`:
-/// everything after it is a plain argument for
-/// `init:get_plain_arguments/0`, even tokens that look like flags). All
-/// remaining tokens stay on the `-extra` flag's `args` so `configure_init_args`
-/// routes them into `plain_args` instead of minting phantom flags --
-/// real OTP opens a shell on `erl -extra -noshell`.
-/// Command-line `-S` is likewise terminal, but its remaining tokens become the
-/// single string-list argument to the selected MFA.
-///
-/// The grouping is built directly into [`VmArgs`] rather than serialised to
-/// `vm.args` text and re-parsed. `erl_flags` is already structured argv (one
-/// token per `Vec` element), so a value may legitimately contain bytes the
-/// `vm.args` text format cannot round-trip -- most notably an embedded newline
-/// (`elixir -e $'IO.puts(:a)\nIO.puts(:b)'`). The line-oriented parser splits
-/// on raw newlines *before* tokenising, so no escaping can keep such a value on
-/// one logical line; the round-trip split it in two and raised `MalformedFlag`,
-/// aborting the boot. OTP never serialises argv to `vm.args` for these flags
-/// either -- `erlexec` keeps the argv vector verbatim -- so building the typed
-/// model directly is what matches it.
-pub(super) fn erl_flags_to_vm_args(tokens: &[String]) -> erly_release::config::VmArgs {
+/// This builds [`VmArgs`](erly_release::config::VmArgs) directly rather than
+/// through `vm.args` text, which could not carry an argument holding a newline
+/// (`elixir -e $'IO.puts(:a)\nIO.puts(:b)'`).
+pub(super) fn erl_flags_to_vm_args(
+    tokens: &[OsString],
+) -> (erly_release::config::VmArgs, Vec<OsString>) {
     use erly_release::config::{VmArgs, VmFlag};
 
     let mut flags: Vec<VmFlag> = Vec::new();
-    let mut bare_plain: Vec<String> = Vec::new();
-    let mut in_extra = false;
-    let mut current_flag = None;
-    let mut operands = 0..0;
-    for (at, tok) in tokens.iter().enumerate() {
-        if operands.contains(&at) {
-            continue;
-        }
-        if !in_extra && tok == "--" {
-            // erlexec inserts this boundary between environment and command
-            // sources. It is not an init argument, but it prevents a plain
-            // token in the next source from becoming a value of the previous
-            // flag.
-            current_flag = None;
-            continue;
-        }
-        if !in_extra && (tok.starts_with('-') || tok.starts_with('+')) {
-            // The internal `++S` spelling marks command-line `-S` as an ending
-            // start argument. Every remaining token belongs to its one list
-            // argument, including values beginning with `-` or `+`. A literal
-            // `-S` from an environment source has a later `--` boundary and is
-            // an ordinary init flag. A lone `-` (not `--`) starts OTP's empty-atom
-            // flag (`{flag, ''}`).
-            in_extra = matches!(tok.as_str(), "-extra" | "++S");
-            // `line` mirrors the one-flag-per-line shape the text bridge used
-            // to produce; it is only surfaced in `MalformedFlag` diagnostics,
-            // which this direct construction cannot raise.
-            let line = u32::try_from(flags.len() + 1).unwrap_or(u32::MAX);
-            flags.push(VmFlag {
-                line,
-                name: tok.clone(),
-                args: Vec::new(),
-            });
-            if !in_extra && tok.starts_with('+') {
-                operands = at + 1..at + 1 + launcher_operand_count(tokens, at);
-                let flag = flags.last_mut().expect("just pushed");
-                flag.args.extend_from_slice(&tokens[operands.clone()]);
+    let mut bare = Vec::new();
+    let mut current = None;
+    let mut at = 0;
+    while let Some(token) = tokens.get(at) {
+        at += 1;
+        if token == "--" {
+            current = None;
+        } else if is_flag_token(token) {
+            let name = token.to_string_lossy().into_owned();
+            let mut args = Vec::new();
+            if name.starts_with('+') {
+                let end = at + launcher_operand_count(tokens, at - 1);
+                args.extend_from_slice(&tokens[at..end]);
+                at = end;
             } else {
-                current_flag = Some(flags.len() - 1);
+                current = Some(flags.len());
             }
-        } else if let Some(index) = current_flag {
-            flags[index].args.push(tok.clone());
-        } else {
-            // OTP `init:parse_boot_args/1` collects unflagged bare tokens
-            // (such as values following `--`) into plain args ahead of `-extra`.
-            bare_plain.push(tok.clone());
-        }
-    }
-    if !bare_plain.is_empty() {
-        if let Some(s_pos) = flags.iter().position(|f| f.name == "++S") {
-            let line = u32::try_from(s_pos + 1).unwrap_or(u32::MAX);
-            flags.insert(
-                s_pos,
-                VmFlag {
-                    line,
-                    name: "--".to_owned(),
-                    args: bare_plain,
-                },
-            );
-        } else if let Some(extra_flag) = flags.iter_mut().find(|f| f.name == "-extra") {
-            bare_plain.extend(std::mem::take(&mut extra_flag.args));
-            extra_flag.args = bare_plain;
-        } else {
             let line = u32::try_from(flags.len() + 1).unwrap_or(u32::MAX);
-            flags.push(VmFlag {
-                line,
-                name: "-extra".to_owned(),
-                args: bare_plain,
-            });
+            flags.push(VmFlag { line, name, args });
+        } else if let Some(index) = current {
+            flags[index].args.push(token.clone());
+        } else {
+            bare.push(token.clone());
         }
     }
-    VmArgs { flags }
+    (VmArgs { flags }, bare)
 }
 
 pub(super) fn build_beam_environment(
     mode: BeamEnvMode,
-    assignments: &[String],
+    assignments: &[OsString],
 ) -> Result<Arc<dreamvm_resources::env_store::EnvStore>, DaemonError> {
     validate_beam_environment_assignments(assignments)?;
     let environment = match mode {
@@ -954,9 +698,8 @@ pub(super) fn build_beam_environment(
     };
 
     for assignment in assignments {
-        let (key, value) = assignment
-            .split_once('=')
-            .expect("BEAM environment assignment validated above");
+        let (key, value) =
+            split_assignment(assignment).expect("BEAM environment assignment validated above");
         environment.put(key, value);
     }
 
@@ -1301,10 +1044,10 @@ fn prepend_env_path(environment: &dreamvm_resources::env_store::EnvStore, bin_di
 }
 
 pub(super) fn validate_beam_environment_assignments(
-    assignments: &[String],
+    assignments: &[OsString],
 ) -> Result<(), DaemonError> {
     for assignment in assignments {
-        let Some((key, value)) = assignment.split_once('=') else {
+        let Some((key, _)) = split_assignment(assignment) else {
             return Err(DaemonError::usage(
                 "--beam-env-set expects NAME=VALUE (for example --beam-env-set LANG=C.UTF-8)",
             ));
@@ -1314,7 +1057,7 @@ pub(super) fn validate_beam_environment_assignments(
                 "--beam-env-set requires a non-empty variable name",
             ));
         }
-        if key.contains('\0') || value.contains('\0') {
+        if assignment.as_encoded_bytes().contains(&0) {
             return Err(DaemonError::usage(
                 "--beam-env-set cannot contain a NUL byte",
             ));
@@ -1336,7 +1079,7 @@ mod vm_args_flag_tests {
         let parse = |flags: &[&str]| {
             resolve_config(
                 &DaemonArgs {
-                    erl_flags: flags.iter().map(|f| (*f).to_owned()).collect(),
+                    erl_flags: flags.iter().map(OsString::from).collect(),
                     ..DaemonArgs::default()
                 },
                 None,
@@ -1373,12 +1116,12 @@ mod vm_args_flag_tests {
         let tokens = [
             "-foo", "+S", "-1", "bar", "+hms", "233", "--", "+B", "plain",
         ];
-        let parsed = erl_flags_to_vm_args(&tokens.map(str::to_owned));
+        let (parsed, bare) = erl_flags_to_vm_args(&tokens.map(OsString::from));
         let groups: Vec<(&str, Vec<&str>)> = parsed
             .flags
             .iter()
             .map(|flag| {
-                let args = flag.args.iter().map(String::as_str).collect();
+                let args = flag.args.iter().filter_map(|arg| arg.to_str()).collect();
                 (flag.name.as_str(), args)
             })
             .collect();
@@ -1389,20 +1132,9 @@ mod vm_args_flag_tests {
                 ("+S", vec!["-1"]),
                 ("+hms", vec!["233"]),
                 ("+B", vec![]),
-                ("-extra", vec!["plain"]),
             ]
         );
-    }
-
-    #[test]
-    fn vm_args_files_keep_their_extra_arguments() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("vm.args");
-        std::fs::write(&path, "-foo 'a\nb' # note\n-extra one -two\n").unwrap();
-        let parsed = read_vm_args(&path).unwrap();
-        assert_eq!(parsed.flags[0].args, ["a\nb"]);
-        assert_eq!(parsed.flags[1].name, "-extra");
-        assert_eq!(parsed.flags[1].args, ["one", "-two"]);
+        assert_eq!(bare, ["plain"]);
     }
 
     /// The launcher's compat gate must forward a malformed attached operand
@@ -1418,7 +1150,7 @@ mod vm_args_flag_tests {
             "+SDcpugarbage",
             "+SDPcpugarbage",
         ] {
-            let tokens = [flag.to_owned()];
+            let tokens = [flag.into()];
             super::erlexec::check_compat_flag_support("erl", &tokens).unwrap_or_else(|err| {
                 panic!("the launcher gate must forward {flag} to the validator: {err}")
             });
@@ -1587,7 +1319,7 @@ mod shim_cache_tests {
 
     #[test]
     fn malformed_environment_assignment_diagnostic_omits_the_supplied_text() {
-        let err = validate_beam_environment_assignments(&["sample-token".to_owned()])
+        let err = validate_beam_environment_assignments(&["sample-token".into()])
             .expect_err("missing separator");
         assert!(err.message.contains("NAME=VALUE"));
         assert!(err.message.contains("for example"));

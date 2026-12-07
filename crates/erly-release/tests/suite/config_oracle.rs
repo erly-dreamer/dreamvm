@@ -191,7 +191,8 @@ fn init_invisible(flag: &VmFlag) -> bool {
 /// strip the leading `-`, keep the args verbatim.
 fn project(flag: &VmFlag) -> OtpFlag {
     let name = flag.name.strip_prefix('-').unwrap_or(&flag.name).to_owned();
-    (name, flag.args.clone())
+    let text = |index| flag.text(index).expect("the fixture is UTF-8").to_owned();
+    (name, (0..flag.args.len()).map(text).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -341,7 +342,7 @@ fn excluded_flags_are_still_parsed() {
             .flags
             .iter()
             .filter(|f| init_invisible(f))
-            .map(|f| (f.name.clone(), f.args.clone()))
+            .map(|f| (f.name.clone(), project(f).1))
             .collect();
         let expected: Vec<ExcludedRow> = expected
             .iter()

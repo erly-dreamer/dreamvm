@@ -481,7 +481,8 @@ pub fn bare_name_host_part(
 /// The fully-resolved VM configuration: every field concrete, defaults filled.
 ///
 /// This is the post-precedence view the rest of the VM consumes. Use
-/// [`resolve_from_unified`] to build it from the layered sources; [`VmConfig::default`]
+/// [`ResolvedDreamConfig::to_vm_config`](super::ResolvedDreamConfig::to_vm_config)
+/// to build it from the layered sources; [`VmConfig::default`]
 /// gives the built-in defaults alone (each field's own `Default`, which for
 /// the logging/crashdump knobs carries OTP's own defaults, not blank ones).
 ///

@@ -582,3 +582,17 @@ fn daemon_args_file_options_do_not_borrow_operands_from_the_command_line() {
             .stderr(predicate::str::contains(message));
     }
 }
+
+/// `--check` refuses scheduler counts the launch would refuse.
+#[test]
+fn daemon_check_rejects_a_scheduler_topology_the_launch_rejects() {
+    for check in [&["--check"][..], &[]] {
+        dreamvm_cli()
+            .arg("daemon")
+            .args(check)
+            .args(["--", "+S", "2:4", "+S", "8:8"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("schedulers"));
+    }
+}

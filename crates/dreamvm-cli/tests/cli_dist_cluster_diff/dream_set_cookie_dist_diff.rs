@@ -45,11 +45,12 @@
 //!   two lookup arms; a fix that only refreshed the default would fail here.
 //!
 //! Separate tests cover the cookie at startup (`-setcookie ""` inline, from an
-//! arguments file, and from `DREAMVM_COOKIE` / `ERL_COOKIE`, each with the
-//! node started named or left dormant and started later, and the initial
-//! liveness reported with every verdict), which peers an empty cookie
-//! authenticates, inbound handshakes after runtime cookie changes, and a
-//! distribution dial that is queued behind a suspended `auth` server.
+//! arguments file, and beside an empty `DREAMVM_COOKIE` / `ERL_COOKIE`, the
+//! home cookie file, and a cookie that looks like a flag, each with the node
+//! started named or left dormant and started later, and the initial liveness
+//! reported with every verdict), which peers an empty cookie authenticates,
+//! inbound handshakes after runtime cookie changes, and a distribution dial
+//! that is queued behind a suspended `auth` server.
 //!
 //! Only booleans, `pong`/`pang`, and the fixed atoms the probe itself chose are
 //! printed -- never a cookie value, a pid, or a port.
@@ -262,53 +263,126 @@ fn explicit_empty_cookie_authenticates_only_matching_peers() {
     }
 }
 
+/// Writes `home/.erlang.cookie` with the permissions `auth` requires.
+fn write_home_cookie(home: &Path, cookie: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = home.join(".erlang.cookie");
+    std::fs::write(&file, cookie).expect("write home cookie");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+        .expect("restrict home cookie");
+}
+
+/// Boots `dreamvm erl` with `flags` and `environment`, named or left dormant and
+/// started later, and checks that `auth` holds `cookie` and, given a `peer` that
+/// uses it, that the handshake with the peer succeeds.
+fn assert_startup_cookie(
+    otp_root: &Path,
+    epmd_port: u16,
+    flags: &[&std::ffi::OsStr],
+    environment: (&str, &str),
+    cookie: &str,
+    peer: Option<&str>,
+) {
+    for named in [false, true] {
+        let directory = support::tempdir("startup-cookie");
+        let name = format!("startup_cookie_{}_{}", std::process::id(), epmd_port);
+        let ping = peer.map_or("pong".to_owned(), |peer| {
+            format!("net_adm:ping(list_to_atom(\"{peer}@\" ++ Host))")
+        });
+        let expression = format!(
+            "Initial=is_alive(), \
+             case Initial of false -> {{ok,_}}=net_kernel:start([{name},shortnames]); true -> ok end, \
+             [_,Host]=string:split(atom_to_list(node()),\"@\"), \
+             io:format(\"CK=~p~n\",[{{Initial,erlang:get_cookie()=:='{cookie}',{ping}}}]), halt()."
+        );
+        let mut command = Command::new(support::dream_bin());
+        command.args(["erl", "+S", "2:2", "-noshell"]).args(flags);
+        if named {
+            command.args(["-sname", &name]);
+        }
+        let output = support::output_bounded(
+            command
+                .args(["-eval", &expression])
+                .env_remove("DREAMVM_COOKIE")
+                .env_remove("ERL_COOKIE")
+                .env_remove("RELEASE_COOKIE")
+                .env(environment.0, environment.1)
+                .env("ERL_EPMD_PORT", epmd_port.to_string())
+                .env("DREAMVM_OTP_ROOT", otp_root)
+                .env("DREAMVM_LOG", "off")
+                .env("RUST_LOG", "off")
+                .env_remove("ERL_OTP29_FLAGS")
+                .env_remove("ERL_FLAGS")
+                .env_remove("ERL_AFLAGS")
+                .env_remove("ERL_ZFLAGS")
+                .current_dir(&directory),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            ck_lines(&String::from_utf8_lossy(&output.stdout)),
+            [format!("{{{named},true,pong}}")],
+            "{} named={named}: {:?}\nstdout={}\nstderr={}",
+            environment.0,
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// `DREAMVM_COOKIE=""` disables the cookie as `-nocookie` does. `ERL_COOKIE=""`
+/// counts as unset, so the home cookie file applies.
 #[test]
 fn explicit_empty_environment_cookie_survives_launcher_startup() {
     let otp_root = support::otp_root().expect("pinned OTP distribution support");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private environment EPMD");
+    let home = support::tempdir("empty-environment-home");
+    write_home_cookie(&home, "home_file_cookie");
+    for (variable, cookie) in [
+        ("DREAMVM_COOKIE", "nocookie"),
+        ("ERL_COOKIE", "home_file_cookie"),
+    ] {
+        let flags = ["-home".as_ref(), home.as_os_str()];
+        assert_startup_cookie(&otp_root, epmd_port, &flags, (variable, ""), cookie, None);
+    }
+    // An explicit `-setcookie ""` still is the empty cookie, whatever the variable says.
+    let flags = ["-setcookie".as_ref(), "".as_ref()];
     for variable in ["DREAMVM_COOKIE", "ERL_COOKIE"] {
-        for named in [false, true] {
-            let directory = support::tempdir("empty-cookie-environment");
-            let name = format!(
-                "empty_env_{}_{}_{}",
-                std::process::id(),
-                variable.to_lowercase(),
-                u8::from(named)
-            );
-            let expression = EMPTY_COOKIE_VALUE_EVAL.replace("empty_cookie_probe", &name);
-            let mut command = Command::new(support::dream_bin());
-            command.args(["erl", "+S", "2:2", "-noshell"]);
-            if named {
-                command.args(["-sname", &name]);
-            }
-            let output = support::output_bounded(
-                command
-                    .args(["-eval", &expression])
-                    .env_remove("DREAMVM_COOKIE")
-                    .env_remove("ERL_COOKIE")
-                    .env(variable, "")
-                    .env("ERL_EPMD_PORT", epmd_port.to_string())
-                    .env("DREAMVM_OTP_ROOT", &otp_root)
-                    .env("DREAMVM_LOG", "off")
-                    .env("RUST_LOG", "off")
-                    .env_remove("ERL_FLAGS")
-                    .env_remove("ERL_AFLAGS")
-                    .env_remove("ERL_ZFLAGS")
-                    .current_dir(&directory),
-                Duration::from_secs(15),
-            );
-            assert!(
-                output.status.success(),
-                "{variable} named={named}: {:?}\nstdout={}\nstderr={}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                ck_lines(&String::from_utf8_lossy(&output.stdout)),
-                [format!("{{{named},true,true,true,true,true,true}}")],
-                "{variable} named={named}"
+        assert_startup_cookie(&otp_root, epmd_port, &flags, (variable, ""), "", None);
+    }
+}
+
+/// The guest's `auth` and the native handshake use one cookie, even one that
+/// looks like a flag and one read from the `-home` directory.
+#[test]
+fn flag_shaped_and_home_cookies_agree_between_auth_and_the_wire() {
+    let otp_root = support::otp_root().expect("pinned OTP distribution support");
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private agreement EPMD");
+    for (label, cookie) in [("flag", "-sentinel"), ("home", "home_wire_cookie")] {
+        let home = support::tempdir("cookie-agreement-home");
+        write_home_cookie(&home, cookie);
+        let peer = format!("cookie_{label}_peer_{}", std::process::id());
+        // OTP would read `-setcookie -sentinel` as two flags, so its peer
+        // takes the cookie from a file.
+        let _peer = PeerGuard::start_with(&otp_root, epmd_port, &peer, |command| {
+            command.env("HOME", home.as_os_str());
+        })
+        .expect("start peer");
+        if label == "flag" {
+            let environment = ("DREAMVM_COOKIE", cookie);
+            assert_startup_cookie(&otp_root, epmd_port, &[], environment, cookie, Some(&peer));
+        } else {
+            let flags = ["-home".as_ref(), home.as_os_str()];
+            let environment = ("ERL_COOKIE", "");
+            assert_startup_cookie(
+                &otp_root,
+                epmd_port,
+                &flags,
+                environment,
+                cookie,
+                Some(&peer),
             );
         }
     }
@@ -324,20 +398,27 @@ impl PeerGuard {
     /// Starts the peer and returns once it is registered with the private EPMD,
     /// which is when it can answer a handshake.
     fn start(otp_root: &Path, epmd_port: u16, node: &str, cookie: &str) -> std::io::Result<Self> {
+        Self::start_with(otp_root, epmd_port, node, |command| {
+            command.args(["-setcookie", cookie]);
+        })
+    }
+
+    /// As [`Self::start`], with the cookie set up by `configure`.
+    fn start_with(
+        otp_root: &Path,
+        epmd_port: u16,
+        node: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> std::io::Result<Self> {
+        let mut command = Command::new(otp_root.join("bin/erl"));
+        command
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args(["-noshell", "-sname", node])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure(&mut command);
         let mut peer = support::OwnedChild::try_spawn(
-            Command::new(otp_root.join("bin/erl"))
-                .env("ERL_EPMD_PORT", epmd_port.to_string())
-                .args([
-                    "-noshell",
-                    "-sname",
-                    node,
-                    "-setcookie",
-                    cookie,
-                    "-eval",
-                    "receive after infinity -> ok end.",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null()),
+            command.args(["-eval", "receive after infinity -> ok end."]),
         )?;
         let registered = format!("name {node} at port ");
         let deadline = std::time::Instant::now() + Duration::from_secs(20);

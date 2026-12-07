@@ -90,9 +90,10 @@ pub use unified::{
     resolve_unified, target_key_specificity,
 };
 pub use vm_args::{
-    FlagSupport, launcher_operand_count, launcher_operand_missing, parse_otp_prefix_i64,
-    parse_vm_flags, parse_vm_flags_checked, project_launch_stream, report_unrecognized_vm_flags,
-    resolve_epmd_module, validate_mode_flag, vm_arg_value, vm_flag_support,
+    FlagSupport, flag_operands_are_text, is_flag_token, launch_node, launcher_operand_count,
+    launcher_operand_missing, parse_otp_prefix_i64, parse_vm_flags, parse_vm_flags_checked,
+    project_launch_stream, report_unrecognized_vm_flags, resolve_epmd_module, validate_mode_flag,
+    vm_arg_value, vm_flag_support,
 };
 pub use vm_config::{
     BareNameHostError, BootConfig, BootMode, BreakMode, ConfigError, CookieMode, CookieSource,

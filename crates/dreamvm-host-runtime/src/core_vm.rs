@@ -10,6 +10,7 @@
 //! and optional native compilation via [`CoreJitBackend`].
 
 pub use crate::core_host::SlicePolicyError;
+use std::ffi::{OsStr, OsString};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -2616,7 +2617,10 @@ impl VmIsolate {
 
     /// Boots the VM the way ERTS does (`erl_start` in `erl_init.c`).
     #[doc(hidden)]
-    pub fn boot_through_init(&mut self, boot_args: &[String]) -> Result<RawWord, IsolateBootError> {
+    pub fn boot_through_init(
+        &mut self,
+        boot_args: &[InitArg],
+    ) -> Result<RawWord, IsolateBootError> {
         use dreamvm_core_actor::ProcessPriority::{High, Normal};
 
         self.preload_boot_support_modules()?;
@@ -2624,10 +2628,7 @@ impl VmIsolate {
             self.shared_cs.set_boot_in_progress();
         }
         let args = EtfTerm::List {
-            elements: boot_args
-                .iter()
-                .map(|arg| EtfTerm::Binary(arg.as_bytes().to_vec()))
-                .collect(),
+            elements: boot_args.iter().map(InitArg::to_term).collect(),
             tail: Box::new(EtfTerm::Nil),
         };
         // `erl_first_process_otp`: the first process, which becomes `init`.
@@ -2651,50 +2652,91 @@ impl VmIsolate {
     }
 }
 
+/// One argument of OTP's `init:boot/1`.
+///
+/// It has no `Debug`: an argument can be a cookie.
+#[doc(hidden)]
+#[derive(Clone, PartialEq, Eq)]
+pub enum InitArg {
+    /// A command-line argument, which `init` reads as a flag when it starts
+    /// with `-`.
+    Token(OsString),
+    /// A flag's value that starts with `-`. `init` looks for flags only among
+    /// binaries, so this one reaches it as an atom.
+    Value(Atom),
+}
+
+impl InitArg {
+    /// `text` as the value of the flag before it, however it is spelled.
+    #[must_use]
+    pub fn value(text: &str) -> Self {
+        match text.parse() {
+            Ok(atom) if text.starts_with('-') => Self::Value(atom),
+            _ => Self::from(text),
+        }
+    }
+
+    /// The argument's text, in the platform's encoding.
+    #[must_use]
+    pub fn as_os_str(&self) -> &OsStr {
+        match self {
+            Self::Token(token) => token,
+            Self::Value(atom) => OsStr::new(atom.as_str()),
+        }
+    }
+
+    /// Whether `init` reads the argument as a flag.
+    #[must_use]
+    pub fn is_flag(&self) -> bool {
+        matches!(self, Self::Token(token) if token.as_encoded_bytes().starts_with(b"-"))
+    }
+
+    fn to_term(&self) -> EtfTerm {
+        match self {
+            Self::Token(token) => EtfTerm::Binary(token.as_encoded_bytes().to_vec()),
+            Self::Value(atom) => EtfTerm::Atom(atom.clone()),
+        }
+    }
+}
+
+impl<T: Into<OsString>> From<T> for InitArg {
+    fn from(token: T) -> Self {
+        Self::Token(token.into())
+    }
+}
+
 /// Returns `true` when `boot_args` (before `-extra`) contains an OTP `-s` flag group
 /// invoking `dreamvm_boot:start`, `dreamvm_boot:daemon`, or
 /// `dreamvm_boot:snapshot_barrier` (each calls `dreamvm_internal:boot_script_done/0`
 /// once boot applications finish starting).
-fn boot_args_invoke_dreamvm_boot_start(boot_args: &[String]) -> bool {
-    let mut it = boot_args
+fn boot_args_invoke_dreamvm_boot_start(boot_args: &[InitArg]) -> bool {
+    let end = boot_args
         .iter()
-        .map(String::as_str)
-        .take_while(|&a| a != "-extra")
-        .peekable();
-    while let Some(tok) = it.next() {
-        if tok == "-s" {
-            let mut module: Option<&str> = None;
-            let mut function: Option<&str> = None;
-            while let Some(&v) = it.peek() {
-                if v.starts_with('-') {
-                    break;
-                }
-                if module.is_none() {
-                    module = Some(v);
-                } else if function.is_none() {
-                    function = Some(v);
-                }
-                it.next();
-            }
-            if module == Some("dreamvm_boot")
-                && matches!(
-                    function,
-                    None | Some("start" | "daemon" | "snapshot_barrier")
-                )
-            {
-                return true;
-            }
-        }
-    }
-    false
+        .position(|arg| arg.is_flag() && arg.as_os_str() == "-extra")
+        .unwrap_or(boot_args.len());
+    let boot_args = &boot_args[..end];
+    boot_args.iter().enumerate().any(|(index, flag)| {
+        let mut words = boot_args[index + 1..]
+            .iter()
+            .take_while(|arg| !arg.is_flag())
+            .map(InitArg::as_os_str);
+        flag.is_flag()
+            && flag.as_os_str() == "-s"
+            && words.next().is_some_and(|module| module == "dreamvm_boot")
+            && words.next().is_none_or(|function| {
+                ["start", "daemon", "snapshot_barrier"]
+                    .iter()
+                    .any(|name| function == *name)
+            })
+    })
 }
 
 #[cfg(test)]
 mod boot_in_progress_arg_tests {
-    use super::boot_args_invoke_dreamvm_boot_start;
+    use super::{InitArg, boot_args_invoke_dreamvm_boot_start};
 
-    fn s(args: &[&str]) -> Vec<String> {
-        args.iter().map(|&a| a.to_owned()).collect()
+    fn s(args: &[&str]) -> Vec<InitArg> {
+        args.iter().copied().map(InitArg::from).collect()
     }
 
     #[test]
@@ -6136,6 +6178,7 @@ mod tests {
             "-noshell".to_owned(),
         ];
         boot_args.extend_from_slice(args);
+        let boot_args: Vec<InitArg> = boot_args.into_iter().map(Into::into).collect();
         vm.set_init_args(vec![("root".to_owned(), vec![vec![root]])], Vec::new());
         vm.boot_through_init(&boot_args).expect("boot through init");
         vm.park_daemon_until_halt_or_stop(&core::sync::atomic::AtomicBool::new(false))

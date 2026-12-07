@@ -30,42 +30,24 @@ use dreamvm_host_runtime::config::DistTlsVerify;
 use dreamvm_host_runtime::config::{NodeNameMode, VmConfig};
 use erly_symbols::NodeName;
 
+use super::cookie::CookieHome;
 use super::{
     DaemonError, acquire_epmd, host_part_for_bare_name, notes_quiet, resolve_configured_cookie,
 };
 
 /// The configuration a node is started from, captured once per VM.
 pub(crate) struct DistBringup {
-    config: VmConfig,
-    listen_port: Option<u16>,
-    peer_cookies: Vec<(String, String)>,
-    atoms: Arc<AtomTable>,
-    nodes: Arc<NodeIdentityTable>,
-    dir: Arc<PidSlotDirectory>,
-    code_server: CodeServerView,
+    pub(super) config: VmConfig,
+    pub(super) cookie_home: CookieHome,
+    pub(super) listen_port: Option<u16>,
+    pub(super) peer_cookies: Vec<(String, String)>,
+    pub(super) atoms: Arc<AtomTable>,
+    pub(super) nodes: Arc<NodeIdentityTable>,
+    pub(super) dir: Arc<PidSlotDirectory>,
+    pub(super) code_server: CodeServerView,
 }
 
 impl DistBringup {
-    pub(crate) fn new(
-        config: VmConfig,
-        listen_port: Option<u16>,
-        peer_cookies: Vec<(String, String)>,
-        atoms: Arc<AtomTable>,
-        nodes: Arc<NodeIdentityTable>,
-        dir: Arc<PidSlotDirectory>,
-        code_server: CodeServerView,
-    ) -> Self {
-        Self {
-            config,
-            listen_port,
-            peer_cookies,
-            atoms,
-            nodes,
-            dir,
-            code_server,
-        }
-    }
-
     /// Qualifies a `net_kernel:start` name the way `net_kernel:create_name/3` does
     /// (`lib/kernel/src/net_kernel.erl:2404`).
     ///
@@ -171,7 +153,7 @@ impl DistBringup {
         epmd_addr: SocketAddr,
     ) -> Result<CoreDreamNode, DaemonError> {
         let config = &self.config;
-        let cookie = resolve_configured_cookie(config)?;
+        let cookie = resolve_configured_cookie(config, &self.cookie_home)?;
         let invalid = |e: &dyn std::fmt::Display| {
             DaemonError::usage(format!("invalid node configuration: {e}"))
         };

@@ -1,60 +1,51 @@
 //! Boot flags, host qualification, and launcher program name helpers.
 
+use std::ffi::OsStr;
+
 use super::*;
 
-/// Return the value of the first `-boot <value>` flag in the token stream, or
-/// `None` when no `-boot` appears. Init uses the first occurrence
-/// (`lists:keyfind`). Scanning stops at `-extra` or `++S`.
-pub(crate) fn extract_boot_flag(tokens: &[String]) -> Option<String> {
-    let mut i = 0;
-    while i < tokens.len() {
-        match tokens[i].as_str() {
-            "-extra" | "++S" => break,
-            "-boot" => return tokens.get(i + 1).cloned(),
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// Collect every `-boot_var Var Dir` binding in the token stream as a flat
-/// `[Var, Dir, Var, Dir, ...]` list.
-pub(crate) fn extract_boot_var_flags(tokens: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        match tokens[i].as_str() {
-            "-extra" | "++S" => break,
-            "-boot_var" => {
-                if let (Some(var), Some(dir)) = (tokens.get(i + 1), tokens.get(i + 2)) {
-                    out.push(var.clone());
-                    out.push(dir.clone());
-                }
-                i += 3;
-            }
-            _ => i += 1,
-        }
-    }
-    out
-}
-
-/// The `-boot` operand init receives for this launch: an erlexec `-boot`
-/// verbatim, otherwise DREAM's `--boot FILE` without its `.boot` suffix.
-pub(super) fn effective_boot_operand(args: &DaemonArgs) -> Option<String> {
-    extract_boot_flag(&args.erl_flags).or_else(|| args.boot.as_deref().map(boot_option_operand))
+/// The `-boot` operand init receives for this launch: the first `-boot` flag
+/// verbatim (`lists:keyfind`), otherwise DREAM's `--boot FILE`.
+pub(super) fn effective_boot_operand(
+    args: &DaemonArgs,
+    flags: &erly_release::config::VmArgs,
+) -> Option<OsString> {
+    flags
+        .flags_named("-boot")
+        .next()
+        .and_then(|flag| flag.args.first().cloned())
+        .or_else(|| args.boot.as_deref().map(boot_option_operand))
 }
 
 /// The init `-boot` operand for DREAM's `--boot FILE`, which names the file
 /// itself while init appends `.boot` to its operand.
-pub(super) fn boot_option_operand(path: &Path) -> String {
-    let boot = path.to_string_lossy();
-    boot.strip_suffix(".boot").unwrap_or(&boot).to_owned()
+pub(super) fn boot_option_operand(path: &Path) -> OsString {
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "boot")
+    {
+        init_path(&path.with_extension(""))
+    } else {
+        init_path(path)
+    }
+}
+
+/// `path` as an `init` flag's value. `init` would read a relative path that
+/// starts with `-` as a flag.
+pub(super) fn init_path(path: &Path) -> OsString {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Path::new(".").join(path).into_os_string()
+    } else {
+        path.as_os_str().to_owned()
+    }
 }
 
 /// Resolve `<root>/bin/<base>.boot`, init's fallback for a `-boot` operand,
 /// for either OTP source.
-pub(super) fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf> {
-    let rel = format!("bin/{base}.boot");
+pub(super) fn resolve_named_boot(base: &OsStr, otp: &OtpSource) -> Option<PathBuf> {
+    let mut rel = OsString::from("bin/");
+    rel.push(base);
+    rel.push(".boot");
     match otp {
         OtpSource::OnDisk(root) => {
             let candidate = root.join(&rel);
@@ -143,11 +134,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_boot_flags_use_the_first_operand_like_init() {
-        let tokens: Vec<String> = ["-noshell", "-boot", "start_clean", "-boot", "missing"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(extract_boot_flag(&tokens).as_deref(), Some("start_clean"));
+    fn the_first_boot_flag_wins_over_the_boot_option() {
+        let mut args = DaemonArgs {
+            boot: Some("-rel/start.boot".into()),
+            ..DaemonArgs::default()
+        };
+        let operand = |args: &DaemonArgs| {
+            let launch = args.launch_flags().unwrap();
+            effective_boot_operand(args, &launch.flags)
+        };
+        assert_eq!(operand(&args), Some("./-rel/start".into()));
+        args.erl_flags = ["-boot", "start_clean", "-boot", "missing"]
+            .map(OsString::from)
+            .into();
+        assert_eq!(operand(&args), Some("start_clean".into()));
     }
 }

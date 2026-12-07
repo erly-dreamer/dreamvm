@@ -1254,3 +1254,59 @@ fn dreamvm_run_with_config_applies_resolved_vm_topology_and_limits() {
         run_stdout.trim()
     );
 }
+
+/// `config effective` applies a release's `vm.args` and checks what startup
+/// checks: emulator flags, scheduler counts and the `sys.config` file.
+#[test]
+fn config_effective_validates_release_files_as_startup_does() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let version = dir.path().join("releases/1.0.0");
+    std::fs::create_dir_all(&version).unwrap();
+    std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+    std::fs::write(dir.path().join("releases/start_erl.data"), "17.0 1.0.0\n").unwrap();
+    std::fs::write(
+        dir.path().join("dreamvm.toml"),
+        "[project]\nname = \"rel\"\n",
+    )
+    .unwrap();
+    let write = |vm_args: &str, sys_config: &str| {
+        std::fs::write(version.join("vm.args"), vm_args).unwrap();
+        std::fs::write(version.join("sys.config"), sys_config).unwrap();
+    };
+    let run = |args: &[&str]| {
+        dreamvm_cli()
+            .current_dir(dir.path())
+            .env("DREAMVM_RELEASE_ROOT", dir.path())
+            // An explicit log level does not excuse a broken `sys.config`.
+            .env("DREAMVM_LOG_LEVEL", "error")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let effective = ["config", "effective", "--json"];
+    let check = ["daemon", "--check"];
+
+    write("+P 4096\n+S 4:2\n", "[{kernel, []}].\n");
+    let output = run(&effective);
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["settings"]["limits.max_processes"]["value"], 4096);
+    assert_eq!(json["settings"]["vm.schedulers"]["value"], 4);
+    assert!(run(&check).status.success());
+
+    for (vm_args, sys_config) in [
+        ("+S 2:4\n+S 8:8\n", "[].\n"),
+        ("+t 1\n", "[].\n"),
+        ("+P bogus\n", "[].\n"),
+        ("+P 4096\n", "[{kernel, [}].\n"),
+    ] {
+        write(vm_args, sys_config);
+        for command in [&effective[..], &check] {
+            let output = run(command);
+            assert!(
+                !output.status.success(),
+                "{command:?} accepted {vm_args:?} {sys_config:?}: {output:?}"
+            );
+        }
+    }
+}

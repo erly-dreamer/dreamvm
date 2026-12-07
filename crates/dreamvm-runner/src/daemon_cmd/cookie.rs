@@ -1,14 +1,56 @@
 //! Cookies, the banner, and EPMD startup helpers.
 
+use dreamvm_resources::env_store::EnvStore;
+
+use super::guest_args::GuestArgs;
 use super::*;
+
+/// Where this VM's cookie file is, for the guest's `auth` and the host alike.
+#[derive(Default)]
+pub(crate) struct CookieHome {
+    home: Option<OsString>,
+    xdg_config: Option<OsString>,
+}
+
+impl CookieHome {
+    /// As `auth:read_cookie/0` looks: the one value of a single `-home` flag,
+    /// then `filename:basedir(user_config, _)` in the guest's environment.
+    pub(super) fn of_guest(guest: &GuestArgs, environment: &EnvStore) -> Self {
+        let mut homes = guest.groups("home");
+        let home = match (homes.next(), homes.next()) {
+            (Some([home]), None) => Some(home.as_os_str().to_owned()),
+            _ => None,
+        };
+        let variable = |name: &str| environment.get(name).filter(|value| !value.is_empty());
+        let xdg_config = variable("XDG_CONFIG_HOME")
+            .or_else(|| Some(Path::new(&variable("HOME")?).join(".config").into()));
+        Self { home, xdg_config }
+    }
+
+    /// Whether a missing cookie file selects the empty cookie, and it is missing.
+    pub(super) fn uses_empty_cookie(&self, mode: CookieMode) -> bool {
+        mode == CookieMode::WarnIfMissing
+            && matches!(
+                erly_epmd::cookie::read_default_with(
+                    self.home.as_deref(),
+                    self.xdg_config.as_deref()
+                ),
+                Err(erly_epmd::cookie::CookieError::NotFound)
+            )
+    }
+}
 
 /// Resolve the cookie when `~/.erlang.cookie` is missing, according to the
 /// configured [`CookieMode`].
 #[cfg(feature = "distribution")]
-pub(super) fn resolve_missing_cookie(mode: CookieMode) -> Result<String, DaemonError> {
+fn resolve_missing_cookie(mode: CookieMode, home: &CookieHome) -> Result<String, DaemonError> {
     match mode {
         CookieMode::AutoMint => {
-            let c = erly_epmd::cookie::ensure_default().map_err(|e| {
+            let c = erly_epmd::cookie::ensure_default_with(
+                home.home.as_deref(),
+                home.xdg_config.as_deref(),
+            )
+            .map_err(|e| {
                 DaemonError::usage(format!("cannot read or create the Erlang cookie file: {e}"))
             })?;
             // `ensure_default` returns an existing cookie unchanged, so this
@@ -50,10 +92,17 @@ pub(super) fn resolve_missing_cookie(mode: CookieMode) -> Result<String, DaemonE
 /// second, and the typed error carries the mode but not which path was
 /// rejected, so these diagnostics name the file generically.
 #[cfg(feature = "distribution")]
-pub(super) fn resolve_bad_perm_cookie(
+fn resolve_bad_perm_cookie(
     mode: u32,
     cookie_mode: CookieMode,
+    home: &CookieHome,
 ) -> Result<String, DaemonError> {
+    let read = || {
+        erly_epmd::cookie::read_default_ignore_perms_with(
+            home.home.as_deref(),
+            home.xdg_config.as_deref(),
+        )
+    };
     // Unreachable in practice for this caller: `CookieError::BadPermissions`
     // is only produced by the Unix-gated mode check in `erly_epmd`, and this
     // helper is only invoked for that error. The fallback keeps the non-Unix
@@ -62,7 +111,7 @@ pub(super) fn resolve_bad_perm_cookie(
     {
         let _ = mode;
         let _ = cookie_mode;
-        return erly_epmd::cookie::read_default_ignore_perms()
+        return read()
             .map(|c| c.as_atom().as_str().to_owned())
             .map_err(|e| DaemonError::usage(format!("cannot read the Erlang cookie file: {e}")));
     }
@@ -76,7 +125,7 @@ pub(super) fn resolve_bad_perm_cookie(
                  (OTP requires mode & 0o077 == 0); proceeding anyway -- \
                  fix with: chmod 0600 <cookie file>"
             );
-            erly_epmd::cookie::read_default_ignore_perms()
+            read()
                 .map(|c| c.as_atom().as_str().to_owned())
                 .map_err(|e| {
                     DaemonError::usage(format!(
@@ -199,19 +248,21 @@ pub(super) fn start_custom_epmd(command: &str) -> Result<(), DaemonError> {
         .arg(command)
         .status()
         .map(|_| ())
-        .map_err(|error| {
-            DaemonError::load(format!(
-                "could not run custom EPMD command {command:?}: {error}"
-            ))
-        })
+        .map_err(|error| DaemonError::load(format!("could not run the -epmd command: {error}")))
 }
 
 /// Resolve the cookie used by one statically named configured node.
 #[cfg(feature = "distribution")]
-pub(super) fn resolve_configured_cookie(config: &VmConfig) -> Result<String, DaemonError> {
+pub(super) fn resolve_configured_cookie(
+    config: &VmConfig,
+    home: &CookieHome,
+) -> Result<String, DaemonError> {
     let cookie = match config.cookie.clone() {
         Some(explicit) => explicit,
-        None => match erly_epmd::cookie::read_default() {
+        None => match erly_epmd::cookie::read_default_with(
+            home.home.as_deref(),
+            home.xdg_config.as_deref(),
+        ) {
             Ok(cookie) => {
                 // The search may have taken the home path or the XDG path,
                 // so the note names no path.
@@ -219,10 +270,10 @@ pub(super) fn resolve_configured_cookie(config: &VmConfig) -> Result<String, Dae
                 cookie.as_atom().as_str().to_owned()
             }
             Err(erly_epmd::cookie::CookieError::NotFound) => {
-                resolve_missing_cookie(config.security.cookie_mode)?
+                resolve_missing_cookie(config.security.cookie_mode, home)?
             }
             Err(erly_epmd::cookie::CookieError::BadPermissions { mode }) => {
-                resolve_bad_perm_cookie(mode, config.security.cookie_mode)?
+                resolve_bad_perm_cookie(mode, config.security.cookie_mode, home)?
             }
             Err(error) => {
                 return Err(DaemonError::usage(format!(

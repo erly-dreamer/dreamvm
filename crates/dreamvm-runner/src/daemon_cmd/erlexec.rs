@@ -3,34 +3,11 @@
 use std::ffi::{OsStr, OsString};
 
 use dreamvm_host_runtime::config::{
-    FlagSupport, launcher_operand_count, launcher_operand_missing, vm_flag_support,
+    FlagSupport, flag_operands_are_text, is_flag_token, launcher_operand_count,
+    launcher_operand_missing, vm_flag_support,
 };
 
 use super::*;
-
-/// Print a launcher refusal with OTP's `error: ` prefix and return the
-/// `erlexec` exit code it carries. Each refusal keeps its own source; this is
-/// only the shared terminal projection.
-fn report_launcher_error(error: DaemonError) -> u8 {
-    eprintln!("error: {}", error.message);
-    error.code
-}
-
-/// Read an `erl` command line with its environment sources, and refuse flags
-/// DREAM does not support.
-pub(crate) fn prepare_erlexec_args(
-    tool: &str,
-    command_line: Vec<OsString>,
-) -> Result<LaunchText, std::process::ExitCode> {
-    LaunchStream::read(command_line, |name| std::env::var_os(name))
-        .and_then(LaunchStream::into_text)
-        .and_then(|mut text| {
-            text.tokens = normalize_erlexec_mode_flags(text.tokens).0;
-            check_compat_flag_support(tool, &text.tokens)?;
-            Ok(text)
-        })
-        .map_err(|error| std::process::ExitCode::from(report_launcher_error(error)))
-}
 
 /// Flag variables OTP reads before the command line, in order. The first is
 /// reserved for OTP's own use and names the release.
@@ -41,32 +18,29 @@ const TRAILING_FLAG_VARS: [&str; 2] = ["ERL_FLAGS", "ERL_ZFLAGS"];
 /// An `erl` launch as `erlexec` orders it (`initial_argv_massage`), with every
 /// argument's bytes intact.
 #[derive(Default)]
-pub(super) struct LaunchStream {
+pub(crate) struct LaunchStream {
     /// Flags from every source. A `--` ends each source, so a flag at the end of
     /// one cannot take its operand from the next.
-    ordinary: Vec<OsString>,
+    pub(super) ordinary: Vec<OsString>,
     /// What followed `-extra` in each source.
-    extra: Vec<OsString>,
+    pub(super) extra: Vec<OsString>,
     /// What followed `-S` on the command line. `-S` in a flag variable or an
     /// args file is an ordinary flag.
-    terminal_s: Option<Vec<OsString>>,
-}
-
-/// A [`LaunchStream`] as the text tokens DREAM's flag parsers read.
-#[derive(Default)]
-pub(crate) struct LaunchText {
-    pub(super) tokens: Vec<String>,
-    /// `-env` assignments that are not UTF-8.
-    pub(super) native_env: Vec<(OsString, OsString)>,
+    pub(super) terminal_s: Option<Vec<OsString>>,
 }
 
 impl LaunchStream {
-    /// Combine `command_line` with the flag variables `variable` returns.
+    /// Combine `vm_args`, read as a leading `-args_file`, with `command_line` and
+    /// the flag variables `variable` returns.
     pub(super) fn read(
+        vm_args: Option<&Path>,
         command_line: Vec<OsString>,
         variable: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, DaemonError> {
         let mut stream = Self::default();
+        if let Some(path) = vm_args {
+            stream.push_source(vec!["-args_file".into(), path.into()], false)?;
+        }
         let read_variables = |stream: &mut Self, names: [&str; 2]| {
             for name in names {
                 if let Some(value) = variable(name) {
@@ -80,13 +54,6 @@ impl LaunchStream {
         read_variables(&mut stream, LEADING_FLAG_VARS)?;
         stream.push_source(command_line, true)?;
         read_variables(&mut stream, TRAILING_FLAG_VARS)?;
-        Ok(stream)
-    }
-
-    /// The flags of an args file, and of those it names.
-    pub(super) fn read_file(path: &Path) -> Result<Self, DaemonError> {
-        let mut stream = Self::default();
-        stream.push_args_file(path, &mut Vec::new())?;
         Ok(stream)
     }
 
@@ -123,6 +90,9 @@ impl LaunchStream {
 
     /// Append the flags of the args file at `path`. `open` holds the files being
     /// read. Every filename is relative to the launcher's working directory.
+    ///
+    /// OTP follows a file that includes itself until it crashes; here an include
+    /// cycle is an error.
     fn push_args_file(&mut self, path: &Path, open: &mut Vec<PathBuf>) -> Result<(), DaemonError> {
         let shown = path.display();
         if open.len() >= MAX_ERLEXEC_ARGS_FILE_DEPTH {
@@ -168,56 +138,106 @@ impl LaunchStream {
         Ok(())
     }
 
-    /// The stream as one vector of text: the flags, `-extra` and its arguments,
-    /// then `++S` and its arguments. `init` reads `\--` there as a literal `--`.
+    /// Expand erlexec's high-level modes into the init actions seen by the VM.
     ///
-    /// The guest boots from text, so an argument of the program that is not UTF-8
-    /// keeps its valid parts. A flag's value has to be exact: one that is not
-    /// UTF-8 is an error, except for `-env`, which the host applies itself.
-    pub(super) fn into_text(self) -> Result<LaunchText, DaemonError> {
-        let lossy = |token: OsString| token.to_string_lossy().into_owned();
-        let shown: Vec<String> = self.ordinary.iter().cloned().map(lossy).collect();
-        let mut text = LaunchText::default();
-        let mut flag = "erl";
-        let mut at = 0;
-        while at < shown.len() {
-            let end = at + 1 + launcher_operand_count(&shown, at);
-            let exact = self.ordinary[at..end].iter().all(|t| t.to_str().is_some());
-            if let ("-env", [name, value]) = (shown[at].as_str(), &self.ordinary[at + 1..end]) {
-                validate_env_assignment(name, value)?;
-                text.native_env.retain(|(earlier, _)| earlier != name);
-                if !exact {
-                    text.native_env.push((name.clone(), value.clone()));
-                    at = end;
+    /// OTP rewrites `-compile` at the option's position to
+    /// `-noshell -noinput -s c lc_batch` and continues scanning. It rewrites
+    /// `-make` to `-noshell -noinput -s make all_or_nothing`, ignores every later
+    /// argument, and appends `-s erlang halt`. `-configfd 0` injects
+    /// `-noshell -noinput`, as standard input then carries the configuration. A
+    /// command-line `-S` injects `-noshell`, unless `-extra` arguments exist:
+    /// `init` then reads `-S` as one more of them.
+    ///
+    /// Keeping those transformations at the launcher boundary lets boot
+    /// selection, shell selection, `.erlang`, and `init:get_arguments/0` all
+    /// observe the same effective flags as OTP.
+    ///
+    /// Returns whether a rewrite occurred, in which case `dreamvm daemon --shell`
+    /// starts no shell either.
+    pub(super) fn normalize_modes(&mut self) -> bool {
+        const NO_SHELL: [&str; 2] = ["-noshell", "-noinput"];
+        let tokens = std::mem::take(&mut self.ordinary);
+        let flags = &mut self.ordinary;
+        let mut rewritten = false;
+        let mut i = 0;
+        while i < tokens.len() {
+            match tokens[i].to_str() {
+                Some("-compile") => {
+                    flags.extend(NO_SHELL.map(OsString::from));
+                    flags.extend(["-s", "c", "lc_batch"].map(OsString::from));
+                    rewritten = true;
+                    i += 1;
                     continue;
                 }
+                Some("-make") => {
+                    flags.extend(NO_SHELL.map(OsString::from));
+                    flags.extend(
+                        ["-s", "make", "all_or_nothing", "-s", "erlang", "halt"]
+                            .map(OsString::from),
+                    );
+                    self.extra.clear();
+                    self.terminal_s = None;
+                    return true;
+                }
+                // Unix erlexec replaces itself with `man` as soon as it reaches
+                // this mode. The remaining tokens belong to that command.
+                Some("-man") => {
+                    flags.extend_from_slice(&tokens[i..]);
+                    return rewritten;
+                }
+                Some("-configfd") if erlexec_operand(&tokens, i + 1) == Some("0".as_ref()) => {
+                    flags.extend(NO_SHELL.map(OsString::from));
+                    rewritten = true;
+                }
+                _ => {}
             }
-            if self.ordinary[at].to_str().is_some_and(is_erl_flag_token) {
-                flag = &shown[at];
+            let end = i + 1 + launcher_operand_count(&tokens, i);
+            flags.extend_from_slice(&tokens[i..end]);
+            i = end;
+        }
+        if self.terminal_s.is_some() && self.extra.is_empty() {
+            flags.push("-noshell".into());
+            rewritten = true;
+        }
+        rewritten
+    }
+
+    /// Refuse an argument DREAM reads as text when it is not UTF-8. The error
+    /// names the flag and not the argument, which may be a secret.
+    pub(super) fn check_text(&self) -> Result<(), DaemonError> {
+        let end = erlexec_man_index(&self.ordinary).unwrap_or(self.ordinary.len());
+        let tokens = &self.ordinary[..end];
+        let mut owner = "";
+        let mut i = 0;
+        while i < end {
+            let next = (i + 1 + launcher_operand_count(tokens, i)).min(end);
+            let (flag, operands) = if tokens[i] == "--" {
+                ("", &tokens[i..i])
+            } else if !is_flag_token(&tokens[i]) {
+                (owner, &tokens[i..next])
+            } else if let Some(flag) = tokens[i].to_str() {
+                (flag, &tokens[i + 1..next])
+            } else {
+                return Err(DaemonError::usage("a flag name is not valid UTF-8"));
+            };
+            // The words after a `+` flag's own operands belong to the `-` flag
+            // before it.
+            if !flag.starts_with('+') {
+                owner = flag;
             }
-            if !exact {
+            if flag_operands_are_text(flag) && operands.iter().any(|word| word.to_str().is_none()) {
                 return Err(DaemonError::usage(format!(
                     "an argument after '{flag}' is not valid UTF-8"
                 )));
             }
-            text.tokens.extend_from_slice(&shown[at..end]);
-            at = end;
+            i = next;
         }
-        if !self.extra.is_empty() {
-            text.tokens.push("-extra".to_owned());
-            text.tokens.extend(self.extra.into_iter().map(lossy));
-        }
-        if let Some(arguments) = self.terminal_s {
-            text.tokens.push("++S".to_owned());
-            text.tokens.extend(arguments.into_iter().map(|argument| {
-                if argument == "--" {
-                    "\\--".to_owned()
-                } else {
-                    lossy(argument)
-                }
-            }));
-        }
-        Ok(text)
+        Ok(())
+    }
+
+    /// Whether a command-line `-S` that would run names no module.
+    pub(super) fn terminal_s_missing_module(&self) -> bool {
+        self.extra.is_empty() && self.terminal_s.as_ref().is_some_and(Vec::is_empty)
     }
 }
 
@@ -237,9 +257,16 @@ fn native_tokens(
 
 const MAX_ERLEXEC_ARGS_FILE_DEPTH: usize = 128;
 
-fn validate_env_assignment(name: &OsStr, value: &OsStr) -> Result<(), DaemonError> {
-    let name = name.as_encoded_bytes();
-    if name.is_empty() || name.contains(&b'=') || name.contains(&0) {
+/// The `NAME VALUE` operands of the `-env` at `tokens[index]`.
+fn env_assignment(tokens: &[OsString], index: usize) -> Result<(&OsStr, &OsStr), DaemonError> {
+    let (Some(name), Some(value)) = (
+        erlexec_operand(tokens, index + 1),
+        erlexec_operand(tokens, index + 2),
+    ) else {
+        return Err(DaemonError::usage("-env requires NAME and VALUE"));
+    };
+    let bytes = name.as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0) {
         return Err(DaemonError::usage(
             "-env requires a non-empty environment name without '=' or NUL",
         ));
@@ -247,7 +274,7 @@ fn validate_env_assignment(name: &OsStr, value: &OsStr) -> Result<(), DaemonErro
     if value.as_encoded_bytes().contains(&0) {
         return Err(DaemonError::usage("-env value cannot contain a NUL byte"));
     }
-    Ok(())
+    Ok((name, value))
 }
 
 /// Apply the erlexec front-end options that select process state before boot.
@@ -256,101 +283,78 @@ fn validate_env_assignment(name: &OsStr, value: &OsStr) -> Result<(), DaemonErro
 /// before starting the emulator; they are not visible through
 /// `init:get_arguments/0`. `-start_epmd` is also consumed there, but its
 /// original tokens are forwarded to the emulator and appear as the
-/// `start_epmd` argument of `init:get_arguments/0`. Preserve every other
-/// token and stop interpreting options at `-extra`, where values belong to
-/// the program.
+/// `start_epmd` argument of `init:get_arguments/0`. Every other token is kept.
 pub(super) struct ErlexecFrontend {
-    pub(super) flags: Vec<String>,
-    pub(super) environment: Vec<String>,
+    pub(super) flags: Vec<OsString>,
+    /// `NAME=VALUE` assignments in order.
+    pub(super) environment: Vec<OsString>,
     pub(super) epmd_mode: Option<&'static str>,
     pub(super) epmd_start_command: Option<String>,
 }
 
 pub(super) fn extract_erlexec_frontend_flags(
-    tokens: Vec<String>,
+    tokens: &[OsString],
 ) -> Result<ErlexecFrontend, DaemonError> {
-    validate_emulator_selection(&tokens).map_err(DaemonError::usage)?;
-    let epmd_mode = parse_start_epmd(&tokens).map_err(DaemonError::usage)?;
-    let epmd_start_command = parse_epmd_start_command(&tokens).map_err(DaemonError::usage)?;
+    validate_emulator_selection(tokens).map_err(DaemonError::usage)?;
+    let epmd_mode = parse_start_epmd(tokens).map_err(DaemonError::usage)?;
+    let epmd_start_command = parse_epmd_start_command(tokens).map_err(DaemonError::usage)?;
 
     let mut flags = Vec::with_capacity(tokens.len());
-    let mut assignments = Vec::new();
-    let mut i = 0;
-
-    while i < tokens.len() {
-        if tokens[i] == "-extra" {
-            flags.extend(tokens[i..].iter().cloned());
-            break;
+    let mut environment = Vec::new();
+    for (index, flag) in launcher_flags(tokens) {
+        match flag {
+            "-env" => {
+                let (name, value) = env_assignment(tokens, index)?;
+                environment.push(assignment(name, value));
+            }
+            // Parsed above.
+            "-emu_type" | "-emu_flavor" | "-epmd" => {}
+            _ => {
+                let end = index + 1 + launcher_operand_count(tokens, index);
+                flags.extend_from_slice(&tokens[index..end]);
+            }
         }
-        if tokens[i] == "++S" {
-            // Keep the internal spelling until init-action collection. A
-            // literal `-S` from ERL_AFLAGS/ERL_FLAGS/ERL_ZFLAGS or an args
-            // file is separated by `--` and remains an ordinary init flag.
-            flags.push("++S".to_owned());
-            flags.extend(tokens[i + 1..].iter().cloned());
-            break;
-        }
-        if tokens[i] == "-env" {
-            let (Some(name), Some(value)) = (
-                erlexec_operand(&tokens, i + 1),
-                erlexec_operand(&tokens, i + 2),
-            ) else {
-                return Err(DaemonError::usage("-env requires NAME and VALUE"));
-            };
-            validate_env_assignment(name.as_ref(), value.as_ref())?;
-            assignments.push(format!("{name}={value}"));
-            i += 3;
-            continue;
-        }
-        if matches!(tokens[i].as_str(), "-emu_type" | "-emu_flavor") {
-            // Validation above proved that the positional value exists and
-            // names DREAM's sole emulator variant.
-            i += 2;
-            continue;
-        }
-        if tokens[i] == "-epmd" {
-            // Parsing above proved that the positional command exists. Like
-            // erlexec, consume it at the launcher boundary rather than
-            // exposing it through init:get_arguments/0.
-            i += 2;
-            continue;
-        }
-
-        let end = i + 1 + launcher_operand_count(&tokens, i);
-        flags.extend(tokens[i..end].iter().cloned());
-        i = end;
     }
 
     Ok(ErlexecFrontend {
         flags,
-        environment: assignments,
+        environment,
         epmd_mode,
         epmd_start_command,
     })
 }
 
-/// Return the last custom EPMD startup command selected before `-extra`.
+/// The position and text of each token that is not an operand `erlexec`
+/// consumes. A token that is not UTF-8 reads as empty text.
+fn launcher_flags(tokens: &[OsString]) -> impl Iterator<Item = (usize, &str)> {
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        let index = next;
+        let token = tokens.get(index)?;
+        next += 1 + launcher_operand_count(tokens, index);
+        Some((index, token.to_str().unwrap_or_default()))
+    })
+}
+
+/// [`erlexec_operand`] for a flag whose operand is text.
+fn text_operand(tokens: &[OsString], index: usize) -> Option<&str> {
+    erlexec_operand(tokens, index).and_then(OsStr::to_str)
+}
+
+/// Return the last custom EPMD startup command.
 ///
 /// OTP passes this string to `system(3)` on Unix when a named node needs EPMD.
 /// It is intentionally one positional value: callers that need arguments or
 /// shell operators quote the complete command as one launcher argument.
-pub(super) fn parse_epmd_start_command(tokens: &[String]) -> Result<Option<String>, String> {
+pub(super) fn parse_epmd_start_command(tokens: &[OsString]) -> Result<Option<String>, String> {
     let mut command = None;
-    let mut i = 0;
-
-    while i < tokens.len() {
-        let token = tokens[i].as_str();
-        if matches!(token, "-extra" | "++S") {
-            break;
-        }
-        if token == "-epmd" {
-            let value = erlexec_operand(tokens, i + 1)
+    for (index, flag) in launcher_flags(tokens) {
+        if flag == "-epmd" {
+            let value = text_operand(tokens, index + 1)
                 .ok_or_else(|| "flag '-epmd' requires a command".to_owned())?;
-            command = Some(value.clone());
+            command = Some(value.to_owned());
         }
-        i += 1 + launcher_operand_count(tokens, i);
     }
-
     Ok(command)
 }
 
@@ -359,17 +363,11 @@ pub(super) fn parse_epmd_start_command(tokens: &[String]) -> Result<Option<Strin
 /// `true` keeps the normal first-node-starts behavior (`auto`); `false`
 /// requires an already-running external daemon. As in OTP, the last occurrence
 /// wins and the spelling is a lowercase boolean.
-pub(super) fn parse_start_epmd(tokens: &[String]) -> Result<Option<&'static str>, String> {
+pub(super) fn parse_start_epmd(tokens: &[OsString]) -> Result<Option<&'static str>, String> {
     let mut mode = None;
-    let mut i = 0;
-
-    while i < tokens.len() {
-        let token = tokens[i].as_str();
-        if matches!(token, "-extra" | "++S") {
-            break;
-        }
-        if token == "-start_epmd" {
-            mode = Some(match erlexec_operand(tokens, i + 1).map(String::as_str) {
+    for (index, flag) in launcher_flags(tokens) {
+        if flag == "-start_epmd" {
+            mode = Some(match text_operand(tokens, index + 1) {
                 Some("true") => "auto",
                 Some("false") => "external",
                 Some(value) => {
@@ -380,9 +378,7 @@ pub(super) fn parse_start_epmd(tokens: &[String]) -> Result<Option<&'static str>
                 None => return Err("flag '-start_epmd' requires true or false".to_owned()),
             });
         }
-        i += 1 + launcher_operand_count(tokens, i);
     }
-
     Ok(mode)
 }
 
@@ -395,30 +391,19 @@ pub(super) fn parse_start_epmd(tokens: &[String]) -> Result<Option<&'static str>
 /// when Rust assertions are compiled in and `opt` otherwise, matching the
 /// value that executable reports through `system_info(emu_type)`. Other values
 /// must stay loud because they request a different executable.
-pub(super) fn validate_emulator_selection(tokens: &[String]) -> Result<(), String> {
-    let mut emu_type = dreamvm_host_runtime::config::compiled_emulator_type();
-    let mut emu_flavor = "smp";
-    let mut i = 0;
-
-    while i < tokens.len() {
-        let token = tokens[i].as_str();
-        if matches!(token, "-extra" | "++S") {
-            break;
-        }
-        if matches!(token, "-emu_type" | "-emu_flavor") {
-            let Some(value) = erlexec_operand(tokens, i + 1) else {
-                return Err(format!("flag '{token}' requires a value"));
-            };
-            if token == "-emu_type" {
-                emu_type = value;
-            } else {
-                emu_flavor = value;
-            }
-        }
-        i += 1 + launcher_operand_count(tokens, i);
-    }
-
+pub(super) fn validate_emulator_selection(tokens: &[OsString]) -> Result<(), String> {
     let current_type = dreamvm_host_runtime::config::compiled_emulator_type();
+    let mut emu_type = current_type;
+    let mut emu_flavor = "smp";
+    for (index, flag) in launcher_flags(tokens) {
+        let selected = match flag {
+            "-emu_type" => &mut emu_type,
+            "-emu_flavor" => &mut emu_flavor,
+            _ => continue,
+        };
+        *selected = text_operand(tokens, index + 1)
+            .ok_or_else(|| format!("flag '{flag}' requires a value"))?;
+    }
     if emu_type == current_type && emu_flavor == "smp" {
         Ok(())
     } else {
@@ -429,86 +414,6 @@ pub(super) fn validate_emulator_selection(tokens: &[String]) -> Result<(), Strin
     }
 }
 
-pub(super) fn is_erl_flag_token(t: &str) -> bool {
-    t.starts_with('-') || t.starts_with('+')
-}
-
-pub(super) fn init_shell_value_count(erl_flags: &[String], flag_index: usize) -> usize {
-    erl_flags[flag_index + 1..]
-        .iter()
-        .take_while(|t| !is_erl_flag_token(t))
-        .count()
-}
-
-/// Expand erlexec's high-level modes into the init actions seen by the VM.
-///
-/// OTP rewrites `-compile` at the option's position to
-/// `-noshell -noinput -s c lc_batch` and continues scanning. It rewrites
-/// `-make` to `-noshell -noinput -s make all_or_nothing`, ignores every later
-/// command-line token, and appends `-s erlang halt`. Command-line `-S` injects
-/// `-noshell` and makes every remaining token an argument to its terminal MFA.
-/// `-configfd 0` injects `-noshell -noinput`, as standard input then carries the
-/// configuration.
-/// Keeping those transformations at the launcher boundary lets boot selection,
-/// shell selection, `.erlang`, and `init:get_arguments/0` all observe the same
-/// effective flags as OTP.
-///
-/// The boolean reports whether a rewrite occurred, in which case `dreamvm
-/// daemon --shell` starts no shell either.
-pub(super) fn normalize_erlexec_mode_flags(tokens: Vec<String>) -> (Vec<String>, bool) {
-    let mut flags = Vec::with_capacity(tokens.len() + 7);
-    let mut rewritten = false;
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i] == "-extra" {
-            flags.extend(tokens[i..].iter().cloned());
-            return (flags, rewritten);
-        }
-        if tokens[i] == "-compile" {
-            flags.extend(["-noshell", "-noinput", "-s", "c", "lc_batch"].map(str::to_owned));
-            rewritten = true;
-            i += 1;
-            continue;
-        }
-        if tokens[i] == "++S" {
-            flags.push("-noshell".to_owned());
-            flags.extend(tokens[i..].iter().cloned());
-            return (flags, true);
-        }
-        if tokens[i] == "-configfd" && erlexec_operand(&tokens, i + 1).is_some_and(|fd| fd == "0") {
-            flags.extend(["-noshell", "-noinput"].map(str::to_owned));
-            rewritten = true;
-        }
-        if tokens[i] == "-make" {
-            flags.extend(
-                [
-                    "-noshell",
-                    "-noinput",
-                    "-s",
-                    "make",
-                    "all_or_nothing",
-                    "-s",
-                    "erlang",
-                    "halt",
-                ]
-                .map(str::to_owned),
-            );
-            return (flags, true);
-        }
-        if tokens[i] == "-man" {
-            // Unix erlexec replaces itself with `man` as soon as this mode is
-            // reached. Its remaining tokens belong to that external command,
-            // so later launcher-looking values must not be rewritten.
-            flags.extend(tokens[i..].iter().cloned());
-            return (flags, rewritten);
-        }
-        let end = i + 1 + launcher_operand_count(&tokens, i);
-        flags.extend(tokens[i..end].iter().cloned());
-        i = end;
-    }
-    (flags, rewritten)
-}
-
 /// Run OTP's `erl -man` launcher mode before constructing a VM.
 ///
 /// On Unix, erlexec sets `MANPATH` to the launcher's own `$ROOTDIR/man` and
@@ -516,89 +421,54 @@ pub(super) fn normalize_erlexec_mode_flags(tokens: Vec<String>) -> (Vec<String>,
 /// viewer or its pager owns the terminal, signals, streams, and exit status.
 /// A token beginning with `--` terminates the forwarded argv, matching the
 /// pinned erlexec's two-byte separator check.
-pub(super) fn dispatch_erlexec_man(
-    tokens: &[String],
-    native_env: &[(OsString, OsString)],
-) -> Option<u8> {
-    #[cfg(not(unix))]
-    let _ = native_env;
-    if let Some(i) = erlexec_man_index(tokens) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
+pub(super) fn dispatch_erlexec_man(tokens: &[OsString]) -> Option<u8> {
+    let man = erlexec_man_index(tokens)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
 
-            let environment = match erlexec_man_environment(tokens, i) {
-                Ok(environment) => environment,
-                Err(DaemonError { code, message, .. }) => {
-                    eprintln!("error: {message}");
-                    return Some(code);
-                }
-            };
-            let args = tokens[i + 1..]
+        let mut command = std::process::Command::new("man");
+        command.args(
+            tokens[man + 1..]
                 .iter()
-                .take_while(|arg| !arg.starts_with("--"));
-            // `exec` never returns on success; its return value is the OS
-            // refusal to replace this process. Pinned OTP prints the fixed
-            // launcher line without the operating-system cause, and the
-            // byte-exact man differential holds that shape.
-            let _ = std::process::Command::new("man")
-                .args(args)
-                .envs(environment)
-                .envs(native_env.iter().map(|(name, value)| (name, value)))
-                .env("MANPATH", erlexec_man_root().join("man"))
-                .exec();
-            eprintln!("erlexec: Could not execute the 'man' command.");
-            return Some(1);
+                .take_while(|arg| !arg.as_encoded_bytes().starts_with(b"--")),
+        );
+        // `-env` configures the replacement process just as it would have
+        // configured the emulator.
+        for (index, flag) in launcher_flags(&tokens[..man]) {
+            if flag == "-env" {
+                match env_assignment(&tokens[..man], index) {
+                    Ok((name, value)) => command.env(name, value),
+                    Err(DaemonError { code, message }) => {
+                        eprintln!("error: {message}");
+                        return Some(code);
+                    }
+                };
+            }
         }
-        #[cfg(not(unix))]
-        {
-            eprintln!("erlexec: -man not supported on Windows");
-            return Some(1);
-        }
+        // `exec` never returns on success; its return value is the OS
+        // refusal to replace this process. Pinned OTP prints the fixed
+        // launcher line without the operating-system cause, and the
+        // byte-exact man differential holds that shape.
+        let _ = command
+            .env("MANPATH", erlexec_man_root().join("man"))
+            .exec();
+        eprintln!("erlexec: Could not execute the 'man' command.");
     }
-    None
-}
-
-/// Collect erlexec `-env NAME VALUE` assignments that occur before `-man`.
-/// They configure the replacement process just as they would have configured
-/// the emulator; values after `-man` remain ordinary manual-viewer arguments.
-#[cfg(unix)]
-pub(super) fn erlexec_man_environment(
-    tokens: &[String],
-    man_index: usize,
-) -> Result<Vec<(String, String)>, DaemonError> {
-    let mut assignments = Vec::new();
-    let mut i = 0;
-    while i < man_index {
-        if tokens[i] == "-env" {
-            let (Some(name), Some(value)) = (
-                erlexec_operand(tokens, i + 1),
-                erlexec_operand(tokens, i + 2),
-            ) else {
-                return Err(DaemonError::usage("-env requires NAME and VALUE"));
-            };
-            validate_env_assignment(name.as_ref(), value.as_ref())?;
-            assignments.push((name.clone(), value.clone()));
-            i += 3;
-        } else {
-            i += 1 + launcher_operand_count(tokens, i);
-        }
+    #[cfg(not(unix))]
+    {
+        let _ = man;
+        eprintln!("erlexec: -man not supported on Windows");
     }
-    Ok(assignments)
+    Some(1)
 }
 
 /// Locate a real `-man` mode while respecting positional launcher values and
-/// the terminals beyond which erlexec no longer interprets flags.
-pub(super) fn erlexec_man_index(tokens: &[String]) -> Option<usize> {
-    let mut i = 0;
-    while i < tokens.len() {
-        match tokens[i].as_str() {
-            "-extra" | "++S" | "-make" => return None,
-            "-man" => return Some(i),
-            _ => i += 1 + launcher_operand_count(tokens, i),
-        }
-    }
-    None
+/// `-make`, after which erlexec interprets no more flags.
+pub(super) fn erlexec_man_index(tokens: &[OsString]) -> Option<usize> {
+    launcher_flags(tokens)
+        .take_while(|(_, flag)| *flag != "-make")
+        .find_map(|(index, flag)| (flag == "-man").then_some(index))
 }
 
 /// Find the disk installation root whose optional `man/` tree belongs to this
@@ -626,41 +496,15 @@ pub(super) fn erlexec_man_root() -> PathBuf {
     }
 }
 
-pub(super) fn terminal_s_missing_module(tokens: &[String]) -> bool {
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i] == "-extra" {
-            return false;
-        }
-        if tokens[i] == "++S" {
-            return i + 1 == tokens.len();
-        }
-        i += 1 + launcher_operand_count(tokens, i);
-    }
-    false
-}
-
 /// Return the positional operand at `index`, or `None` when it is absent or is
 /// the `--` that separates independent flag sources. erlexec's
 /// `NEXT_ARG_CHECK` refuses that separator as a consumed value, so an operand
 /// can never be borrowed from the next source.
-pub(super) fn erlexec_operand(tokens: &[String], index: usize) -> Option<&String> {
-    tokens.get(index).filter(|value| value.as_str() != "--")
-}
-
-pub(super) fn erl_shim_sees_flag(erl_flags: &[String], needle: &str) -> bool {
-    let mut i = 0;
-    while i < erl_flags.len() {
-        let tok = erl_flags[i].as_str();
-        if matches!(tok, "-extra" | "++S") {
-            break;
-        }
-        if tok == needle {
-            return true;
-        }
-        i += 1 + launcher_operand_count(erl_flags, i);
-    }
-    false
+pub(super) fn erlexec_operand(tokens: &[OsString], index: usize) -> Option<&OsStr> {
+    tokens
+        .get(index)
+        .map(OsString::as_os_str)
+        .filter(|value| *value != "--")
 }
 
 /// Decide whether an argv[0]=`erl` shim invocation boots the interactive
@@ -671,7 +515,7 @@ pub(super) fn erl_shim_sees_flag(erl_flags: &[String], needle: &str) -> bool {
 /// against OTP 29: `erl -noshell foo`, `erl -noshell -oldshell`, bare
 /// `erl -user`, and `erl -extra -noshell` all open a shell.
 ///
-/// Suppressors, after [`normalize_erlexec_mode_flags`] has replaced the modes
+/// Suppressors, after [`LaunchStream::normalize_modes`] has replaced the modes
 /// that `erlexec.c` rewrites into `-noshell`:
 ///
 /// - `-noshell` / `-noinput` (zero values) -- shell suppressed; noinput
@@ -683,30 +527,24 @@ pub(super) fn erl_shim_sees_flag(erl_flags: &[String], needle: &str) -> bool {
 ///   when `-detached` appears anywhere (the `keymember(detached, ...)`
 ///   gate in `user_sup:get_user/1`)
 /// - `-detached` -- erlexec injects `-noshell -noinput`
-///
-/// Scanning stops at `-extra` or the internal terminal `++S` marker: everything
-/// after either belongs to the program, not the launcher flag set.
-pub(crate) fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
-    let detached = erl_shim_sees_flag(erl_flags, "-detached");
+pub(super) fn erl_shim_wants_shell(tokens: &[OsString]) -> bool {
+    let detached = launcher_flags(tokens).any(|(_, flag)| flag == "-detached");
     let mut wants = true;
-    let mut i = 0;
-    while i < erl_flags.len() {
-        let tok = erl_flags[i].as_str();
-        if matches!(tok, "-extra" | "++S") {
-            break;
-        }
+    for (index, flag) in launcher_flags(tokens) {
         // user_sup matches flag arity after init groups plain values, while
         // erlexec skips known launcher flags positionally before init sees
         // them. Keep those two decisions separate.
-        let values = init_shell_value_count(erl_flags, i);
-        match (tok, values) {
+        let values = tokens[index + 1..]
+            .iter()
+            .take_while(|token| !is_flag_token(token))
+            .count();
+        match (flag, values) {
             ("-noshell" | "-noinput" | "-nouser", 0) => wants = false,
             ("-oldshell", 0) if !detached => wants = true,
             ("-user" | "-master", 1) => wants = false,
             ("-detached", _) => wants = false,
             _ => {}
         }
-        i += 1 + launcher_operand_count(erl_flags, i);
     }
     wants
 }
@@ -716,68 +554,53 @@ pub(crate) fn erl_shim_wants_shell(erl_flags: &[String]) -> bool {
 /// the shell after they return; the canonical launcher case is ct_run's
 /// `-s ct_run script_start -s erlang halt`. Starting DREAM's shell eagerly in
 /// that case leaks an Eshell banner and prompt before the tool output.
-pub(super) fn erl_shim_halts_before_shell(erl_flags: &[String]) -> bool {
-    erl_flags[..erl_flags
-        .iter()
-        .position(|token| matches!(token.as_str(), "-extra" | "++S"))
-        .unwrap_or(erl_flags.len())]
+pub(super) fn erl_shim_halts_before_shell(tokens: &[OsString]) -> bool {
+    tokens
         .windows(3)
         .any(|tokens| tokens[0] == "-s" && tokens[1] == "erlang" && tokens[2] == "halt")
 }
 
 pub(super) fn check_compat_flag_support(
     tool: &str,
-    erl_flags: &[String],
+    tokens: &[OsString],
 ) -> Result<(), DaemonError> {
     // Once erlexec reaches `-man`, every remaining token belongs to the
     // external viewer. Do not reject a man option merely because its spelling
     // resembles an unsupported VM flag.
-    let launcher_flags = erlexec_man_index(erl_flags)
-        .map(|index| &erl_flags[..=index])
-        .unwrap_or(erl_flags);
-    validate_emulator_selection(launcher_flags)
-        .map_err(|message| DaemonError::usage(format!("dreamvm: {tool}: {message}")))?;
-    parse_start_epmd(launcher_flags)
-        .map_err(|message| DaemonError::usage(format!("dreamvm: {tool}: {message}")))?;
-    parse_epmd_start_command(launcher_flags)
-        .map_err(|message| DaemonError::usage(format!("dreamvm: {tool}: {message}")))?;
-    validate_no_epmd_mode(launcher_flags)
-        .map_err(|message| DaemonError::usage(format!("dreamvm: {tool}: {message}")))?;
+    let tokens = &tokens[..erlexec_man_index(tokens).unwrap_or(tokens.len())];
+    let usage = |message| DaemonError::usage(format!("dreamvm: {tool}: {message}"));
+    validate_emulator_selection(tokens).map_err(usage)?;
+    parse_start_epmd(tokens).map_err(usage)?;
+    parse_epmd_start_command(tokens).map_err(usage)?;
+    validate_no_epmd_mode(tokens).map_err(usage)?;
 
-    let mut i = 0;
-    while i < launcher_flags.len() {
-        let tok = launcher_flags[i].as_str();
-        if matches!(tok, "-extra" | "++S") {
-            break;
-        }
+    for (index, flag) in launcher_flags(tokens) {
         // OTP 29 itself refuses `-smp disable` and its one-token spelling
         // `-smpdisable` ("Argument '-smp disable' not supported. Use \"+S 1\"
         // instead.", erlexec.c:512). This is the same refusal, not a DREAM
         // gap, so it is not recorded as one, and it exits 1 like erlexec's
         // `usage_aux`. The per-token classifier sees `-smp` (passthrough) +
         // `disable` (its consumed mode word), so the pair must be caught here.
-        if tok == "-smpdisable"
-            || (tok == "-smp"
-                && erlexec_operand(launcher_flags, i + 1).is_some_and(|v| v == "disable"))
+        if flag == "-smpdisable"
+            || (flag == "-smp" && text_operand(tokens, index + 1) == Some("disable"))
         {
             return Err(DaemonError::exception(format!(
                 "dreamvm: {tool}: argument '-smp disable' not supported. Use \"+S 1\" instead."
             )));
         }
-        if vm_flag_support(tok) == Some(FlagSupport::Unsupported) {
-            record_compat_flag_gap(tool, tok);
+        if vm_flag_support(flag) == Some(FlagSupport::Unsupported) {
+            record_compat_flag_gap(tool, flag);
             return Err(DaemonError::usage(format!(
-                "dreamvm: {tool}: flag '{tok}' not yet supported"
+                "dreamvm: {tool}: flag '{flag}' not yet supported"
             )));
         }
-        if (tok.starts_with('+') || matches!(tok, "-name" | "-sname"))
-            && launcher_operand_missing(launcher_flags, i)
+        if (flag.starts_with('+') || matches!(flag, "-name" | "-sname"))
+            && launcher_operand_missing(tokens, index)
         {
             return Err(DaemonError::emulator_flag(format!(
-                "dreamvm: {tool}: missing argument(s) for '{tok}'"
+                "dreamvm: {tool}: missing argument(s) for '{flag}'"
             )));
         }
-        i += 1 + launcher_operand_count(launcher_flags, i);
     }
     Ok(())
 }
@@ -793,26 +616,19 @@ pub(super) fn check_compat_flag_support(
 /// native transport authoritative. Accepting the flag there would silently do
 /// the opposite of what the operator requested, so that combination stays a
 /// clear error until DREAM has an alternative carrier.
-pub(super) fn validate_no_epmd_mode(tokens: &[String]) -> Result<(), String> {
+pub(super) fn validate_no_epmd_mode(tokens: &[OsString]) -> Result<(), String> {
     let mut no_epmd = false;
     let mut proto_dist = false;
     let mut starts_distribution = false;
-    let mut i = 0;
-
-    while i < tokens.len() {
-        let token = tokens[i].as_str();
-        if matches!(token, "-extra" | "++S") {
-            break;
-        }
-        no_epmd |= token == "-no_epmd";
-        starts_distribution |= matches!(token, "-name" | "-sname" | "-remsh");
-        if token == "-proto_dist" {
-            if erlexec_operand(tokens, i + 1).is_none() {
+    for (index, flag) in launcher_flags(tokens) {
+        no_epmd |= flag == "-no_epmd";
+        starts_distribution |= matches!(flag, "-name" | "-sname" | "-remsh");
+        if flag == "-proto_dist" {
+            if text_operand(tokens, index + 1).is_none() {
                 return Err("flag '-proto_dist' requires a protocol".to_owned());
             }
             proto_dist = true;
         }
-        i += 1 + launcher_operand_count(tokens, i);
     }
 
     if !no_epmd {
@@ -933,8 +749,8 @@ pub(crate) fn elixir_cli_flag_arity(tok: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
-    fn toks(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_owned()).collect()
+    fn toks(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -955,7 +771,7 @@ mod tests {
 
     #[test]
     fn extract_erlexec_frontend_flags_preserves_start_epmd_for_init() {
-        let frontend = extract_erlexec_frontend_flags(toks(&[
+        let frontend = extract_erlexec_frontend_flags(&toks(&[
             "-start_epmd",
             "false",
             "-noshell",
@@ -964,32 +780,19 @@ mod tests {
             "bar",
             "-epmd",
             "/bin/true",
-            "-extra",
-            "-start_epmd",
-            "bogus",
         ]))
         .expect("valid frontend flags");
 
         assert_eq!(frontend.epmd_mode, Some("external"));
         assert_eq!(frontend.epmd_start_command.as_deref(), Some("/bin/true"));
-        assert_eq!(frontend.environment, vec!["FOO=bar".to_owned()]);
-        assert_eq!(
-            frontend.flags,
-            toks(&[
-                "-start_epmd",
-                "false",
-                "-noshell",
-                "-extra",
-                "-start_epmd",
-                "bogus",
-            ])
-        );
+        assert_eq!(frontend.environment, ["FOO=bar"]);
+        assert_eq!(frontend.flags, ["-start_epmd", "false", "-noshell"]);
     }
 
     #[test]
     fn extract_erlexec_frontend_flags_preserves_repeated_start_epmd_in_order() {
         let frontend =
-            extract_erlexec_frontend_flags(toks(&["-start_epmd", "true", "-start_epmd", "false"]))
+            extract_erlexec_frontend_flags(&toks(&["-start_epmd", "true", "-start_epmd", "false"]))
                 .expect("valid repeated start_epmd");
 
         assert_eq!(frontend.epmd_mode, Some("external"));
@@ -1006,7 +809,7 @@ mod tests {
             toks(&["-env", "NAME", "--", "-noshell"]),
             toks(&["-env", "NAME"]),
         ] {
-            let Err(error) = extract_erlexec_frontend_flags(tokens.clone()) else {
+            let Err(error) = extract_erlexec_frontend_flags(&tokens) else {
                 panic!("an -env operand cannot be the source separator: {tokens:?}");
             };
             assert_eq!(error.message, "-env requires NAME and VALUE", "{tokens:?}");
@@ -1033,7 +836,7 @@ mod tests {
         command_line: &[&str],
         variables: &[(&str, &str)],
     ) -> Result<LaunchStream, DaemonError> {
-        LaunchStream::read(command_line.iter().map(OsString::from).collect(), |name| {
+        LaunchStream::read(None, toks(command_line), |name| {
             let (_, value) = variables.iter().find(|(known, _)| *known == name)?;
             Some(OsString::from(value))
         })
@@ -1041,7 +844,7 @@ mod tests {
 
     #[test]
     fn launch_sources_keep_otps_order_and_end_with_a_separator() {
-        let text = launch(
+        let stream = launch(
             &["-a", "-extra", "x"],
             &[
                 ("ERL_ZFLAGS", "-z -S not_terminal"),
@@ -1050,11 +853,9 @@ mod tests {
                 ("ERL_OTP29_FLAGS", "-o"),
             ],
         )
-        .unwrap()
-        .into_text()
         .unwrap();
         assert_eq!(
-            text.tokens,
+            stream.ordinary,
             [
                 "-o",
                 "--",
@@ -1069,34 +870,58 @@ mod tests {
                 "-S",
                 "not_terminal",
                 "--",
-                "-extra",
-                "x",
-                "y"
             ]
         );
+        assert_eq!(stream.extra, ["x", "y"]);
+        assert_eq!(stream.terminal_s, None);
+    }
+
+    #[test]
+    fn a_selected_vm_args_file_reads_like_a_leading_args_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vm.args");
+        // The last flag lacks its operand, which the next source must not supply.
+        std::fs::write(&file, "-foo 'a\nb' # note\n-S tool -env X\n").unwrap();
+        let selected = LaunchStream::read(Some(&file), toks(&["-noshell"]), |_| None).unwrap();
+        assert_eq!(
+            selected.ordinary,
+            [
+                "-foo", "a\nb", "-S", "tool", "-env", "X", "--", "--", "-noshell", "--"
+            ]
+        );
+        assert_eq!(selected.terminal_s, None);
+        assert!(extract_erlexec_frontend_flags(&selected.ordinary).is_err());
+
+        let named = ["-args_file".as_ref(), file.as_os_str()].map(OsStr::to_owned);
+        let named = LaunchStream::read(None, named.into(), |_| None).unwrap();
+        assert!(selected.ordinary.starts_with(&named.ordinary));
     }
 
     #[test]
     fn a_terminal_s_ends_the_command_line_and_keeps_a_literal_separator() {
-        let variables = [("ERL_FLAGS", "-later 1")];
-        for command_line in [
-            ["-foo", "-S", "mod", "--", "-args_file"],
-            ["-foo", "++S", "mod", "\\--", "-args_file"],
+        for (command_line, literal) in [
+            (["-foo", "-S", "mod", "--", "-args_file"], "--"),
+            (["-foo", "-S", "mod", "\\--", "-args_file"], "\\--"),
+            // `++S` is a vector another launcher already escaped.
+            (["-foo", "++S", "mod", "\\--", "-args_file"], "--"),
         ] {
-            let stream = launch(&command_line, &variables).unwrap();
-            assert_eq!(stream.ordinary, ["-foo", "--", "-later", "1", "--"]);
+            let mut stream = launch(&command_line, &[("ERL_FLAGS", "-later 1")]).unwrap();
+            assert!(stream.normalize_modes());
+            assert_eq!(
+                stream.ordinary,
+                ["-foo", "--", "-later", "1", "--", "-noshell"]
+            );
             assert_eq!(
                 stream.terminal_s.as_deref().unwrap(),
-                ["mod", "--", "-args_file"]
-            );
-            let (tokens, rewritten) =
-                normalize_erlexec_mode_flags(stream.into_text().unwrap().tokens);
-            assert!(rewritten);
-            assert_eq!(
-                tokens[5..],
-                ["-noshell", "++S", "mod", "\\--", "-args_file"]
+                ["mod", literal, "-args_file"]
             );
         }
+
+        // After `-extra`, `init` reads `-S` as a plain argument and runs a shell.
+        let mut stream = launch(&["-S"], &[("ERL_AFLAGS", "-extra x")]).unwrap();
+        assert!(!stream.normalize_modes());
+        assert!(!stream.terminal_s_missing_module());
+        assert!(erl_shim_wants_shell(&stream.ordinary));
     }
 
     #[test]
@@ -1107,26 +932,24 @@ mod tests {
             ("+K", "missing argument(s) for '+K'"),
             ("-sname", "missing argument(s) for '-sname'"),
         ] {
-            let tokens = launch(&[last], &[("ERL_FLAGS", "true")])
-                .unwrap()
-                .into_text()
-                .unwrap()
-                .tokens;
-            let error = check_compat_flag_support("erl", &tokens).unwrap_err();
+            let stream = launch(&[last], &[("ERL_FLAGS", "true")]).unwrap();
+            let error = check_compat_flag_support("erl", &stream.ordinary).unwrap_err();
             assert!(error.message.contains(problem), "{}", error.message);
         }
     }
 
     #[test]
     fn config_on_standard_input_suppresses_the_shell() {
-        let normalized = |tokens: &[&str]| normalize_erlexec_mode_flags(toks(tokens));
-        let (tokens, rewritten) = normalized(&["-configfd", "0"]);
-        assert!(rewritten);
-        assert_eq!(tokens, ["-noshell", "-noinput", "-configfd", "0"]);
-        assert!(!erl_shim_wants_shell(&tokens));
-        let (tokens, rewritten) = normalized(&["-configfd", "3"]);
-        assert!(!rewritten);
-        assert!(erl_shim_wants_shell(&tokens));
+        let mut stream = launch(&["-configfd", "0"], &[]).unwrap();
+        assert!(stream.normalize_modes());
+        assert_eq!(
+            stream.ordinary,
+            ["-noshell", "-noinput", "-configfd", "0", "--"]
+        );
+        assert!(!erl_shim_wants_shell(&stream.ordinary));
+        let mut stream = launch(&["-configfd", "3"], &[]).unwrap();
+        assert!(!stream.normalize_modes());
+        assert!(erl_shim_wants_shell(&stream.ordinary));
     }
 
     #[test]
@@ -1146,47 +969,36 @@ mod tests {
 
         let bytes = |bytes: &'static [u8]| OsStr::from_bytes(bytes).to_owned();
         let read = |command_line: Vec<OsString>| {
-            LaunchStream::read(command_line, |_| None).and_then(LaunchStream::into_text)
+            let stream = LaunchStream::read(None, command_line, |_| None).unwrap();
+            stream.check_text().map(|()| stream)
         };
-        let text = read(vec![
-            "-env".into(),
-            "A".into(),
-            "text".into(),
+        let stream = read(vec![
             "-env".into(),
             "A".into(),
             bytes(b"\xff"),
-            "-env".into(),
-            "B".into(),
-            bytes(b"\xff"),
-            "-env".into(),
-            "B".into(),
-            "later".into(),
+            "-pa".into(),
+            bytes(b"d\xff"),
             "-extra".into(),
             bytes(b"p\xff"),
         ])
         .unwrap();
-        assert_eq!(text.native_env, [("A".into(), bytes(b"\xff"))]);
+        assert_eq!(stream.extra, [bytes(b"p\xff")]);
+        let frontend = extract_erlexec_frontend_flags(&stream.ordinary).unwrap();
+        assert_eq!(frontend.environment, [bytes(b"A=\xff")]);
         assert_eq!(
-            text.tokens,
-            [
-                "-env",
-                "A",
-                "text",
-                "-env",
-                "B",
-                "later",
-                "--",
-                "-extra",
-                "p\u{fffd}"
-            ]
+            frontend.flags,
+            [OsString::from("-pa"), bytes(b"d\xff"), "--".into()]
         );
 
-        let error = read(vec!["-setcookie".into(), bytes(b"hunter2\xff")])
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.message,
-            "an argument after '-setcookie' is not valid UTF-8"
-        );
+        for words in [vec![], vec!["peer@h".into()]] {
+            let mut command_line = vec!["-setcookie".into()];
+            command_line.extend(words);
+            command_line.push(bytes(b"hunter2\xff"));
+            let error = read(command_line).err().unwrap();
+            assert_eq!(
+                error.message,
+                "an argument after '-setcookie' is not valid UTF-8"
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! `dreamvm daemon`: the long-lived `CoreVm` node-runner.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,19 +13,20 @@ use dreamvm_cluster::{EpmdLease, EpmdStrategy};
 use dreamvm_core_code::EmbeddedArchive;
 use dreamvm_core_code::RuntimeBundle;
 #[cfg(feature = "distribution")]
-use dreamvm_host_runtime::config::{CookieMode, EpmdMode};
+use dreamvm_host_runtime::config::EpmdMode;
 use dreamvm_host_runtime::config::{
-    CookieSource, EnvTuple, NodeNameMode, ResolvedDreamConfig, VmConfig,
+    CookieMode, CookieSource, EnvTuple, NodeNameMode, ResolvedDreamConfig, VmConfig,
     collect_env_tuples_from_app, collect_env_tuples_from_sys_config, is_sensitive_field,
-    validate_mode_flag,
+    launcher_operand_count, validate_mode_flag,
 };
+use erly_release::config::SysConfig;
 
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 use config::{
     apply_release_layout_defaults, apply_resolved_release_environment, build_beam_environment,
-    erl_flags_to_vm_args, expose_self_tool_commands, prepare_release_runtime_config, read_vm_args,
-    resolve_config, resolve_release_layout, validate_beam_environment_assignments,
+    erl_flags_to_vm_args, expose_self_tool_commands, prepare_release_runtime_config,
+    resolve_config, resolve_release_layout, select_vm_args, validate_beam_environment_assignments,
 };
 use cookie::print_banner;
 #[cfg(unix)]
@@ -46,17 +47,15 @@ use core_daemon::{discover_otp_root_auto, resolve_otp_source_opt};
 use dreamvm_host_runtime::config::vm_flag_support as compat_flag_support;
 pub(crate) use erlexec::elixir_cli_flag_arity;
 use erlexec::{
-    LaunchStream, LaunchText, dispatch_erlexec_man, erl_shim_halts_before_shell,
-    erl_shim_wants_shell, extract_erlexec_frontend_flags, normalize_erlexec_mode_flags,
-    prepare_erlexec_args, terminal_s_missing_module,
+    LaunchStream, check_compat_flag_support, dispatch_erlexec_man, erl_shim_halts_before_shell,
+    erl_shim_wants_shell, extract_erlexec_frontend_flags,
 };
 #[cfg(feature = "cli")]
 use init_args::invoked_program_name;
 use init_args::{
-    boot_option_operand, effective_boot_operand, host_part_for_bare_name, resolve_named_boot,
-    vm_program_name,
+    boot_option_operand, effective_boot_operand, host_part_for_bare_name, init_path,
+    resolve_named_boot, vm_program_name,
 };
-pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags};
 use signals::{
     BootSigterm, UnreceivedSigterm, daemon_crash_reason, set_boot_sigterm,
     set_otp_boot_dispositions, trap_daemon_operator_signals, trap_interrupt,
@@ -64,10 +63,7 @@ use signals::{
 pub(crate) use signals::{
     route_os_signal, sd_notify_ready, sd_notify_stopping, write_crashdump_now, write_halt_crashdump,
 };
-use sys_config::{
-    ReprovidedConfigFd, collect_daemon_env_tuples, load_daemon_sys_configs,
-    load_unprepared_file_sys_configs,
-};
+use sys_config::{ReprovidedConfigFd, collect_daemon_env_tuples, load_daemon_sys_configs};
 
 const BLOCKING_POOL_SIZE: usize = 512;
 
@@ -114,6 +110,7 @@ mod dist_bringup;
 pub(crate) use dist_bringup::DistBringup;
 mod erlexec;
 mod eval_cache;
+mod guest_args;
 mod init_args;
 mod signals;
 pub(crate) use signals::register_live_crashdump_vm;
@@ -130,20 +127,15 @@ pub enum BeamEnvMode {
     Empty,
 }
 
-#[derive(Debug)]
-pub(crate) struct LoadedSysConfig {
-    pub(crate) display: String,
-    pub(crate) config: erly_release::config::SysConfig,
-}
-
 /// Internal launch scratchpad mutated during boot, separated from the operator-facing
 /// [`DaemonArgs`].
 #[derive(Default)]
 pub(crate) struct DaemonLaunchState {
-    /// `-env` assignments that are not UTF-8, which override `--beam-env-set`.
-    pub(crate) native_env: Vec<(OsString, OsString)>,
+    /// Every flag source of the launch, read and not yet applied.
+    pub(crate) stream: Option<LaunchStream>,
+    pub(crate) release_layout: Option<crate::release_layout::ReleaseLayout>,
     pub(crate) epmd_start_command: Option<String>,
-    pub(crate) loaded_sys_config: Option<Vec<LoadedSysConfig>>,
+    pub(crate) loaded_sys_config: Option<Vec<SysConfig>>,
     pub(crate) reprovided_config_fds: Vec<ReprovidedConfigFd>,
     pub(crate) prepared_env: Option<Vec<EnvTuple>>,
     pub(crate) erlexec_prepared: bool,
@@ -153,7 +145,7 @@ pub(crate) struct DaemonLaunchState {
 /// `dreamvm daemon`: the shared options, then Erlang runtime flags only after
 /// `--`, so a misspelled option is a usage error instead of an Erlang flag.
 #[cfg(feature = "cli")]
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub struct DaemonCommand {
     #[command(flatten)]
     args: DaemonArgs,
@@ -169,7 +161,7 @@ pub struct DaemonCommand {
     /// name. A named DREAM node can also serve remote shells from other BEAM
     /// nodes.
     #[arg(last = true, value_name = "ERL_FLAGS")]
-    erl_flags: Vec<String>,
+    erl_flags: Vec<OsString>,
 }
 
 #[cfg(feature = "cli")]
@@ -187,7 +179,7 @@ impl DaemonCommand {
 /// `dreamvm erl`: the shared options, then `erl` emulator flags and arguments,
 /// which need no `--` as with `erl` itself.
 #[cfg(feature = "cli")]
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub struct ErlCommand {
     #[command(flatten)]
     args: DaemonArgs,
@@ -198,7 +190,7 @@ pub struct ErlCommand {
         allow_hyphen_values = true,
         value_name = "ERL_FLAGS"
     )]
-    erl_flags: Vec<String>,
+    erl_flags: Vec<OsString>,
 }
 
 #[cfg(feature = "cli")]
@@ -277,7 +269,7 @@ pub struct DaemonArgs {
     /// Repeat for additional variables. The first '=' separates name and value.
     /// An explicit PATH follows DREAM's private language-tool directory.
     #[cfg_attr(feature = "cli", arg(long = "beam-env-set", value_name = "NAME=VALUE"))]
-    pub beam_env_set: Vec<String>,
+    pub beam_env_set: Vec<OsString>,
 
     /// OTP release root directory.
     #[cfg_attr(feature = "cli", arg(long = "release-root", value_name = "DIR"))]
@@ -311,7 +303,7 @@ pub struct DaemonArgs {
         feature = "cli",
         arg(long = "boot-var", value_names = ["VAR", "VALUE"], num_args = 2, action = clap::ArgAction::Append)
     )]
-    pub boot_var: Vec<String>,
+    pub boot_var: Vec<OsString>,
 
     /// OTP application to start after the boot script.
     #[cfg_attr(feature = "cli", arg(long = "start", value_name = "APP"))]
@@ -363,11 +355,31 @@ pub struct DaemonArgs {
     /// Erlang runtime flags: the arguments after `--` for `dreamvm daemon`, or
     /// every argument after the options for `dreamvm erl`.
     #[cfg_attr(feature = "cli", arg(skip))]
-    pub erl_flags: Vec<String>,
+    pub erl_flags: Vec<OsString>,
 
-    /// Effective parsed VM and inline flags cached for reuse across boot resolution.
+    /// The parsed flags of the whole launch, once it is prepared.
     #[cfg_attr(feature = "cli", arg(skip))]
-    pub(crate) effective_flags: Option<EffectiveFlags>,
+    pub(crate) launch_flags: Option<LaunchFlags>,
+}
+
+#[cfg(feature = "cli")]
+impl std::fmt::Debug for DaemonCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonCommand")
+            .field("args", &self.args)
+            .field("erl_flags", &redacted_tokens(&self.erl_flags))
+            .finish()
+    }
+}
+
+#[cfg(feature = "cli")]
+impl std::fmt::Debug for ErlCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ErlCommand")
+            .field("args", &self.args)
+            .field("erl_flags", &redacted_tokens(&self.erl_flags))
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for DaemonArgs {
@@ -400,7 +412,7 @@ impl std::fmt::Debug for DaemonArgs {
             crashdump_format,
             slice_reductions,
             erl_flags,
-            effective_flags,
+            launch_flags,
         } = self;
         f.debug_struct("DaemonArgs")
             .field("manifest", manifest)
@@ -430,115 +442,212 @@ impl std::fmt::Debug for DaemonArgs {
             .field("crashdump_format", crashdump_format)
             .field("slice_reductions", slice_reductions)
             .field("erl_flags", &redacted_tokens(erl_flags))
-            .field("effective_flags", effective_flags)
+            .field("launch_flags", launch_flags)
             .finish()
     }
 }
 
 const REDACTED: &str = "<redacted>";
 
-/// `NAME=VALUE` assignments with the values of sensitive names hidden.
-fn redacted_assignments(assignments: &[String]) -> Vec<String> {
+/// `NAME=VALUE` as one native string.
+fn assignment(name: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> OsString {
+    let mut assignment = name.as_ref().to_owned();
+    assignment.push("=");
+    assignment.push(value);
+    assignment
+}
+
+/// The name and value of a `NAME=VALUE` assignment, split at the first `=`.
+fn split_assignment(assignment: &OsStr) -> Option<(&OsStr, &OsStr)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = assignment.as_bytes();
+        let at = bytes.iter().position(|byte| *byte == b'=')?;
+        Some((
+            OsStr::from_bytes(&bytes[..at]),
+            OsStr::from_bytes(&bytes[at + 1..]),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let (name, value) = assignment.to_str()?.split_once('=')?;
+        Some((name.as_ref(), value.as_ref()))
+    }
+}
+
+/// The value `assignments` gives `name`: the last one wins.
+fn assigned_value<'a>(assignments: &'a [OsString], name: &str) -> Option<&'a OsStr> {
     assignments
         .iter()
-        .map(|assignment| match assignment.split_once('=') {
-            Some((name, _)) if is_sensitive_field(name) => format!("{name}={REDACTED}"),
-            Some(_) => assignment.clone(),
+        .rev()
+        .filter_map(|assignment| split_assignment(assignment))
+        .find_map(|(key, value)| (key == name).then_some(value))
+}
+
+/// `NAME=VALUE` assignments with the values of sensitive names hidden.
+fn redacted_assignments(assignments: &[OsString]) -> Vec<String> {
+    assignments
+        .iter()
+        .map(|assignment| match split_assignment(assignment) {
+            Some((name, value)) => {
+                let name = name.to_string_lossy();
+                format!("{name}={}", shown_value(&name, value))
+            }
             None => REDACTED.to_owned(),
         })
         .collect()
 }
 
-/// `erl` flag tokens for `Debug` output, with anything that may be a secret
-/// hidden: every operand of a sensitive flag (`-setcookie`), the operand after
-/// a sensitive name (`-env API_TOKEN x`), and text that mentions one
-/// (`-eval "erlang:set_cookie(x)"`).
-fn redacted_tokens<T: AsRef<str>>(tokens: &[T]) -> Vec<String> {
-    let mut secret_flag = false;
-    let mut secret_name = false;
-    tokens
-        .iter()
-        .map(|token| {
-            let token = token.as_ref();
-            let sensitive = is_sensitive_field(token);
-            let is_name = token
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_'));
-            let is_flag = token.starts_with(['-', '+']);
-            let hide = (sensitive && !is_name) || (!is_flag && (secret_flag || secret_name));
-            if is_flag {
-                secret_flag = sensitive;
+/// The value of the variable `name`, hidden when the name is sensitive.
+fn shown_value<'a>(name: &str, value: &'a OsStr) -> std::borrow::Cow<'a, str> {
+    if is_sensitive_field(name) {
+        REDACTED.into()
+    } else {
+        value.to_string_lossy()
+    }
+}
+
+/// `erl` flag tokens for `Debug` output.
+///
+/// Which flag a token belongs to decides whether it is shown, never its own
+/// spelling: a cookie may start with `-`. Shown are the flags `erl` defines, the
+/// operands of `+` flags and of `-` flags that hold a name or a path, and `-env`
+/// values under a name that is not sensitive. Everything else may be a secret.
+fn redacted_tokens(tokens: &[impl AsRef<OsStr>]) -> Vec<String> {
+    const PLAIN_FLAGS: &[&str] = &[
+        "-args_file",
+        "-bindir",
+        "-boot",
+        "-boot_var",
+        "-config",
+        "-configfd",
+        "-home",
+        "-mode",
+        "-name",
+        "-pa",
+        "-path",
+        "-progname",
+        "-pz",
+        "-root",
+        "-sname",
+        "-start_epmd",
+    ];
+    let mut shown = Vec::with_capacity(tokens.len());
+    let mut plain = false;
+    while let Some(token) = tokens.get(shown.len()) {
+        let index = shown.len();
+        let token = token.as_ref().to_string_lossy();
+        if matches!(&*token, "-extra" | "-S" | "++S") {
+            shown.push(token.into_owned());
+            shown.resize(tokens.len(), REDACTED.to_owned());
+            break;
+        }
+        let end = index + 1 + launcher_operand_count(tokens, index);
+        let operands = tokens[index + 1..end].iter().map(AsRef::as_ref);
+        if token == "--" {
+            plain = false;
+            shown.push(token.into_owned());
+        } else if !token.starts_with(['-', '+']) {
+            let word = if plain { &*token } else { REDACTED };
+            shown.push(word.to_owned());
+        } else if compat_flag_support(&token).is_none() && token != "-args_file" {
+            // An application's flag, or a secret that looks like one.
+            plain &= token.starts_with('+');
+            shown.push(REDACTED.to_owned());
+            shown.extend(operands.map(|_| REDACTED.to_owned()));
+        } else if token == "-env" {
+            plain = false;
+            let operands: Vec<&OsStr> = operands.collect();
+            shown.push(token.into_owned());
+            if let [name, value] = operands[..] {
+                let name = name.to_string_lossy();
+                shown.push(name.clone().into_owned());
+                shown.push(shown_value(&name, value).into_owned());
+            } else {
+                shown.extend(operands.iter().map(|_| REDACTED.to_owned()));
             }
-            secret_name = sensitive && is_name && !is_flag;
-            if hide { REDACTED } else { token }.to_owned()
-        })
-        .collect()
+        } else {
+            let emulator = token.starts_with('+');
+            if !emulator {
+                plain = PLAIN_FLAGS.contains(&&*token);
+            }
+            let show = emulator || plain;
+            shown.push(token.into_owned());
+            shown.extend(operands.map(|word| {
+                let word = word.to_string_lossy();
+                if show { &*word } else { REDACTED }.to_owned()
+            }));
+        }
+    }
+    shown
 }
 
-/// Parsed `vm.args` and command-line `erl` flags. Its `Debug` output redacts
-/// secrets as [`DaemonArgs`] does.
+/// The flags of one launch, from `vm.args`, the flag variables and the command
+/// line together. Its `Debug` output redacts secrets as [`DaemonArgs`] does.
 #[derive(Clone)]
-pub(crate) struct EffectiveFlags {
-    pub(super) vm_args: Option<erly_release::config::VmArgs>,
-    pub(super) inline: erly_release::config::VmArgs,
+pub(crate) struct LaunchFlags {
+    pub(super) flags: erly_release::config::VmArgs,
+    /// Plain arguments that followed a source's end rather than a flag.
+    pub(super) bare: Vec<OsString>,
+    /// Arguments after `-extra`.
+    pub(super) extra: Vec<OsString>,
+    /// Arguments after a command-line `-S`, as written.
+    pub(super) terminal_s: Option<Vec<OsString>>,
 }
 
-impl std::fmt::Debug for EffectiveFlags {
+impl std::fmt::Debug for LaunchFlags {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let tokens = |args: &erly_release::config::VmArgs| {
-            let tokens: Vec<&String> = args
-                .flags
-                .iter()
-                .flat_map(|flag| std::iter::once(&flag.name).chain(&flag.args))
-                .collect();
-            redacted_tokens(&tokens)
-        };
-        f.debug_struct("EffectiveFlags")
-            .field("vm_args", &self.vm_args.as_ref().map(tokens))
-            .field("inline", &tokens(&self.inline))
+        let tokens: Vec<&OsStr> = self
+            .flags
+            .flags
+            .iter()
+            .flat_map(|flag| {
+                std::iter::once(OsStr::new(&flag.name))
+                    .chain(flag.args.iter().map(OsString::as_os_str))
+            })
+            .collect();
+        f.debug_struct("LaunchFlags")
+            .field("flags", &redacted_tokens(&tokens))
+            .field("bare", &self.bare.len())
+            .field("extra", &self.extra.len())
+            .field("terminal_s", &self.terminal_s.as_ref().map(Vec::len))
             .finish()
     }
 }
 
-impl EffectiveFlags {
-    fn load(args: &DaemonArgs, effective_vm_args: Option<&Path>) -> Result<Self, DaemonError> {
-        let vm_args = match effective_vm_args {
-            Some(path) => Some(read_vm_args(path)?),
-            None => None,
-        };
-        let inline = erl_flags_to_vm_args(&args.erl_flags);
-        Ok(Self { vm_args, inline })
+impl From<LaunchStream> for LaunchFlags {
+    fn from(stream: LaunchStream) -> Self {
+        let (flags, bare) = erl_flags_to_vm_args(&stream.ordinary);
+        Self {
+            flags,
+            bare,
+            extra: stream.extra,
+            terminal_s: stream.terminal_s,
+        }
     }
+}
 
-    pub(super) fn combined_runtime_vm_args(&self) -> erly_release::config::VmArgs {
-        let mut combined = self
-            .vm_args
-            .clone()
-            .unwrap_or(erly_release::config::VmArgs { flags: Vec::new() });
-        combined.flags.extend(
-            self.inline
-                .flags
-                .iter()
-                .filter(|flag| flag.name != "++S")
-                .cloned(),
-        );
-        combined
+impl LaunchFlags {
+    fn is_empty(&self) -> bool {
+        self.flags.flags.is_empty()
+            && self.bare.is_empty()
+            && self.extra.is_empty()
+            && self.terminal_s.is_none()
     }
 }
 
 impl DaemonArgs {
-    fn effective_flags(
-        &self,
-        effective_vm_args: Option<&Path>,
-    ) -> Result<std::borrow::Cow<'_, EffectiveFlags>, DaemonError> {
-        if let Some(ref flags) = self.effective_flags {
-            Ok(std::borrow::Cow::Borrowed(flags))
-        } else {
-            Ok(std::borrow::Cow::Owned(EffectiveFlags::load(
-                self,
-                effective_vm_args,
-            )?))
+    /// The launch's flags. Before the launch is prepared, those of `--vm-args`
+    /// and the command line.
+    fn launch_flags(&self) -> Result<std::borrow::Cow<'_, LaunchFlags>, DaemonError> {
+        use std::borrow::Cow;
+
+        if let Some(flags) = &self.launch_flags {
+            return Ok(Cow::Borrowed(flags));
         }
+        let stream = LaunchStream::read(self.vm_args.as_deref(), self.erl_flags.clone(), |_| None)?;
+        Ok(Cow::Owned(stream.into()))
     }
 }
 
@@ -637,50 +746,93 @@ pub(crate) fn elixir_cli_startup_eligible(tool: &str, user_args: &[String]) -> b
 #[cfg(any(test, feature = "cli"))]
 pub(crate) fn prepare_erl_tool_daemon_args(
     tool: &'static str,
-    mut args: DaemonArgs,
+    args: DaemonArgs,
 ) -> Result<(DaemonArgs, DaemonLaunchState), std::process::ExitCode> {
-    let elixir_cli_startup =
-        args.vm_args.is_none() && elixir_cli_startup_eligible(tool, &args.erl_flags);
-    let command_line = std::mem::take(&mut args.erl_flags);
-    let (args, launch_state) = prepare_erl_launch(
-        tool,
-        args,
-        command_line.into_iter().map(OsString::from).collect(),
-    )?;
-    Ok((
-        args,
-        DaemonLaunchState {
-            elixir_cli_startup,
-            ..launch_state
-        },
-    ))
+    let elixir_cli_startup = args.vm_args.is_none() && {
+        let words: Vec<String> = args
+            .erl_flags
+            .iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        elixir_cli_startup_eligible(tool, &words)
+    };
+    prepare_erl_launch(tool, args, elixir_cli_startup)
 }
 
-/// Read the `erl` command line `command_line` into `args`.
+/// Read the launch of an `erl`-family tool, reporting a refusal as `erlexec` does.
 fn prepare_erl_launch(
     tool: &'static str,
-    mut args: DaemonArgs,
-    command_line: Vec<OsString>,
+    args: DaemonArgs,
+    elixir_cli_startup: bool,
 ) -> Result<(DaemonArgs, DaemonLaunchState), std::process::ExitCode> {
-    let LaunchText {
-        tokens: erl_flags,
-        native_env,
-    } = prepare_erlexec_args(tool, command_line)?;
-    if args.boot.is_none() {
-        args.boot = extract_boot_flag(&erl_flags).map(PathBuf::from);
-    }
-    args.boot_var.extend(extract_boot_var_flags(&erl_flags));
-    let wants_shell = args.shell || erl_shim_wants_shell(&erl_flags);
-    let startup_halts = erl_shim_halts_before_shell(&erl_flags);
-    args.shell = wants_shell && !startup_halts;
-    args.erl_flags = erl_flags;
-    let launch_state = DaemonLaunchState {
+    let state = DaemonLaunchState {
         erlexec_prepared: true,
-        native_env,
+        elixir_cli_startup,
         ..DaemonLaunchState::default()
     };
+    let prepared = prepare_launch(Some(tool), args, state).map_err(|error| {
+        eprintln!("error: {}", error.message);
+        std::process::ExitCode::from(error.code)
+    })?;
     mark_quiet_launcher();
-    Ok((args, launch_state))
+    Ok(prepared)
+}
+
+/// Read every flag source of a launch, the selected `vm.args` file first.
+///
+/// `tool` is the `erl`-family tool being started. It also reads the `ERL_*FLAGS`
+/// variables, refuses flags DREAM does not support, and decides from the flags
+/// whether a shell starts. `dreamvm daemon` does none of these.
+fn prepare_launch(
+    tool: Option<&str>,
+    mut args: DaemonArgs,
+    mut state: DaemonLaunchState,
+) -> Result<(DaemonArgs, DaemonLaunchState), DaemonError> {
+    state.release_layout = resolve_release_layout(&args);
+    if let Some(layout) = &state.release_layout {
+        select_vm_args(&mut args, layout);
+    }
+    let command_line = std::mem::take(&mut args.erl_flags);
+    let mut stream = LaunchStream::read(args.vm_args.as_deref(), command_line, |name| {
+        tool.and_then(|_| std::env::var_os(name))
+    })?;
+    let rewritten = stream.normalize_modes();
+    stream.check_text()?;
+    if let Some(tool) = tool {
+        check_compat_flag_support(tool, &stream.ordinary)?;
+        args.shell = (args.shell || erl_shim_wants_shell(&stream.ordinary))
+            && !erl_shim_halts_before_shell(&stream.ordinary);
+    } else if rewritten {
+        args.shell = false;
+    }
+    state.stream = Some(stream);
+    Ok((args, state))
+}
+
+/// Apply the options the launcher consumes itself, and keep the rest as the
+/// launch's flags.
+fn apply_launch_stream(
+    args: &mut DaemonArgs,
+    state: &mut DaemonLaunchState,
+    mut stream: LaunchStream,
+) -> Result<(), DaemonError> {
+    let frontend = extract_erlexec_frontend_flags(&stream.ordinary)?;
+    stream.ordinary = frontend.flags;
+    args.launch_flags = Some(stream.into());
+    args.beam_env_set.extend(frontend.environment);
+    let custom_epmd = frontend.epmd_start_command;
+    if custom_epmd.is_some() && args.epmd_mode.is_some() {
+        return Err(DaemonError::usage(
+            "erl -epmd cannot be combined with --epmd-mode; choose one EPMD startup policy",
+        ));
+    }
+    if custom_epmd.is_some() {
+        args.epmd_mode = Some("external".to_owned());
+    } else if args.epmd_mode.is_none() {
+        args.epmd_mode = frontend.epmd_mode.map(str::to_owned);
+    }
+    state.epmd_start_command = custom_epmd.filter(|_| frontend.epmd_mode != Some("external"));
+    Ok(())
 }
 
 /// Bundle-aware OTP-compat entry point for a named tool (`erl`, `erlc`,
@@ -691,14 +843,14 @@ pub(crate) fn run_as_erl_tool_with_bundle(
     bundle: RuntimeBundle,
     elixir_cli_startup: bool,
 ) -> std::process::ExitCode {
-    let command_line = command_line.into_iter().map(Into::into).collect();
-    let (args, mut launch_state) =
-        match prepare_erl_launch(tool, DaemonArgs::default(), command_line) {
-            Ok(pair) => pair,
-            Err(code) => return code,
-        };
-    launch_state.elixir_cli_startup = elixir_cli_startup;
-    run_with_bundle_and_launch_state(args, launch_state, bundle)
+    let args = DaemonArgs {
+        erl_flags: command_line.into_iter().map(Into::into).collect(),
+        ..DaemonArgs::default()
+    };
+    match prepare_erl_launch(tool, args, elixir_cli_startup) {
+        Ok((args, launch_state)) => run_with_bundle_and_launch_state(args, launch_state, bundle),
+        Err(code) => code,
+    }
 }
 
 /// OTP `ebin` directories, the embedded OTP archive, and the on-disk OTP root.
@@ -805,59 +957,29 @@ impl DaemonError {
 
 fn run_inner(
     args: DaemonArgs,
-    mut launch_state: DaemonLaunchState,
+    launch_state: DaemonLaunchState,
     bundle: RuntimeBundle,
 ) -> Result<u8, DaemonError> {
-    let mut args = args;
-    let (expanded, batch_mode) = if launch_state.erlexec_prepared {
-        (std::mem::take(&mut args.erl_flags), false)
-    } else {
-        // `dreamvm daemon` reads no `ERL_*FLAGS` variables.
-        let command_line = std::mem::take(&mut args.erl_flags);
-        let command_line = command_line.into_iter().map(OsString::from).collect();
-        let text = LaunchStream::read(command_line, |_| None)?.into_text()?;
-        launch_state.native_env = text.native_env;
-        normalize_erlexec_mode_flags(text.tokens)
+    let (mut args, mut launch_state) = match launch_state.stream {
+        Some(_) => (args, launch_state),
+        None => prepare_launch(None, args, launch_state)?,
     };
-    if let Some(code) = dispatch_erlexec_man(&expanded, &launch_state.native_env) {
+    let stream = launch_state.stream.take().unwrap_or_default();
+    if let Some(code) = dispatch_erlexec_man(&stream.ordinary) {
         return Ok(code);
     }
-    if terminal_s_missing_module(&expanded) {
+    if stream.terminal_s_missing_module() {
         eprint!(
             "Error! The -S option must be followed by at least a module to start, such as \
              `-S Module` or `-S Module Function` to start with a function.\r\n\r\n"
         );
         return Ok(0);
     }
-    let expanded = if batch_mode {
-        args.shell = false;
-        if args.boot.is_none() {
-            args.boot = extract_boot_flag(&expanded).map(PathBuf::from);
-        }
-        expanded
-    } else {
-        expanded
-    };
-    let frontend = extract_erlexec_frontend_flags(expanded)?;
-    args.erl_flags = frontend.flags;
-    args.beam_env_set.extend(frontend.environment);
-    let custom_epmd = frontend.epmd_start_command;
-    if custom_epmd.is_some() && args.epmd_mode.is_some() {
-        return Err(DaemonError::usage(
-            "erl -epmd cannot be combined with --epmd-mode; choose one EPMD startup policy",
-        ));
-    }
-    if custom_epmd.is_some() {
-        args.epmd_mode = Some("external".to_owned());
-    } else if args.epmd_mode.is_none() {
-        args.epmd_mode = frontend.epmd_mode.map(str::to_owned);
-    }
-    launch_state.epmd_start_command =
-        custom_epmd.filter(|_| frontend.epmd_mode != Some("external"));
+    apply_launch_stream(&mut args, &mut launch_state, stream)?;
 
     SHELL_MODE.store(args.shell, std::sync::atomic::Ordering::Relaxed);
 
-    let release_layout = resolve_release_layout(&args);
+    let release_layout = launch_state.release_layout.take();
     let _runtime_sys_config = if let Some(layout) = release_layout.as_ref() {
         apply_release_layout_defaults(&mut args, layout);
         validate_beam_environment_assignments(&args.beam_env_set)?;
@@ -865,12 +987,6 @@ fn run_inner(
     } else {
         None
     };
-
-    let effective_vm_args: Option<&Path> = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
-    args.effective_flags = Some(EffectiveFlags::load(&args, effective_vm_args)?);
 
     let prepared_sys_configs = load_daemon_sys_configs(&args, release_layout.as_ref(), &bundle)?;
     launch_state.loaded_sys_config = Some(prepared_sys_configs.configs);
@@ -901,10 +1017,6 @@ fn run_inner(
         ));
     }
 
-    let pre_effective_vm_args: Option<&Path> = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
     let memory_accounting = dreamvm_alloc::VmAccounting::new();
     #[cfg(feature = "global-allocator")]
     {
@@ -916,7 +1028,7 @@ fn run_inner(
     let _boot_accounting = memory_accounting
         .context(dreamvm_alloc::AllocationCategory::Other)
         .enter();
-    validate_preboot_vm_flags(&args, pre_effective_vm_args, config.scheduler.max_atoms)?;
+    validate_preboot_vm_flags(&args, &config)?;
 
     {
         let format = if config.logging.format.eq_ignore_ascii_case("json") {
@@ -949,7 +1061,7 @@ fn run_inner(
             layout.release_root.display(),
             layout.release_vsn
         );
-        if args.vm_args.is_none() {
+        if args.vm_args.as_ref() == Some(&layout.vm_args) {
             daemon_note!(
                 "dreamvm daemon: vm.args (release default): {}",
                 layout.vm_args.display()
@@ -971,7 +1083,6 @@ fn run_inner(
     let is_daemon = !launch_state.erlexec_prepared;
     let async_threads = resolved_async_threads(
         &args,
-        pre_effective_vm_args,
         config.scheduler.async_threads,
         is_daemon,
         config.node.is_some(),
@@ -1031,21 +1142,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn daemon_args_debug_hides_secrets_in_options_flags_and_variables() {
-        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    fn debug_output_hides_secrets_in_options_flags_and_variables() {
+        let words = |text: &str| text.split(' ').map(OsString::from).collect::<Vec<_>>();
+        let erl_flags = words(
+            "-setcookie hunter2 -setcookie peer@h hunter2 -env DB_PASSWORD hunter2 \
+             -env API_TOKEN -hunter2 -env MODE -visible-value -noshell \
+             -eval erlang:set_cookie(hunter2) -kernel k hunter2 -app secret hunter2 \
+             -setcookie -hunter2 hunter2 -pa visible-path +S -1 -- hunter2 -extra hunter2 -pa hunter2",
+        );
         let mut args = DaemonArgs {
             cookie: Some("hunter2".to_owned()),
-            beam_env_set: words("API_TOKEN=hunter2 MODE=visible-mode"),
-            erl_flags: words(
-                "-setcookie hunter2 -setcookie peer@h hunter2 -env DB_PASSWORD hunter2 \
-                 -noshell -eval erlang:set_cookie(hunter2) -pa visible-path",
-            ),
+            beam_env_set: words("API_TOKEN=hunter2 MODE=visible-mode hunter2"),
+            erl_flags: erl_flags.clone(),
             ..DaemonArgs::default()
         };
-        args.effective_flags = Some(EffectiveFlags::load(&args, None).unwrap());
-        let shown = format!("{args:?}\n{args:#?}");
+        args.launch_flags = Some(args.launch_flags().unwrap().into_owned());
+        let mut shown = format!("{args:?}\n{args:#?}");
+        #[cfg(feature = "cli")]
+        {
+            let erl = ErlCommand {
+                args: DaemonArgs::default(),
+                erl_flags: erl_flags.clone(),
+            };
+            let daemon = DaemonCommand { args, erl_flags };
+            shown = format!("{shown}\n{erl:?}\n{daemon:?}");
+        }
         assert!(!shown.contains("hunter2"), "{shown}");
-        for visible in ["visible-mode", "visible-path", "-setcookie", "DB_PASSWORD"] {
+        for visible in [
+            "visible-mode",
+            "visible-path",
+            "-visible-value",
+            "-setcookie",
+            "DB_PASSWORD",
+            "\"-1\"",
+        ] {
             assert!(shown.contains(visible), "{visible}: {shown}");
         }
     }
@@ -1088,7 +1218,7 @@ mod tests {
     fn refused_launcher_preparation_leaves_quiet_mode_clear() {
         if let Some(missing) = std::env::var_os(REFUSED_PREPARATION_CHILD_ENV) {
             let args = DaemonArgs {
-                erl_flags: vec!["-args_file".to_owned(), missing.into_string().unwrap()],
+                erl_flags: vec!["-args_file".into(), missing],
                 ..DaemonArgs::default()
             };
             assert!(prepare_erl_tool_daemon_args("erl", args).is_err());
