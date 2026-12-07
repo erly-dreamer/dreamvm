@@ -101,6 +101,10 @@ pub enum JitCompileError {
     NotAdmitted {
         insns: usize,
     },
+    /// The module does not take the native code: it was cleared since the code's
+    /// compilation began, retired earlier code of the same unit, or runs code that was
+    /// published first and that the caller cannot use.
+    NotPublished,
     /// The host MFA driver starts a fresh actor and only accepts immediate words.
     NonImmediateMfaArgument {
         index: usize,
@@ -118,6 +122,14 @@ pub enum JitCompileError {
         expected: usize,
         got: usize,
     },
+}
+
+impl JitCompileError {
+    /// Whether the unit simply stays interpreted, with nothing wrong.
+    #[must_use]
+    pub const fn leaves_interpreted(&self) -> bool {
+        matches!(self, Self::NotAdmitted { .. } | Self::NotPublished)
+    }
 }
 
 impl core::fmt::Display for JitCompileError {
@@ -141,6 +153,9 @@ impl core::fmt::Display for JitCompileError {
                     )
                 }
             }
+            Self::NotPublished => f.write_str(
+                "module was cleared or runs other native code, so the unit's code was not published",
+            ),
             Self::NonImmediateMfaArgument { index } => {
                 write!(
                     f,
@@ -295,6 +310,12 @@ impl CompiledModule {
         }
     }
 
+    /// Whether the code was compiled for `surface` or a lower one.
+    #[inline]
+    pub(crate) fn runs_on(&self, surface: dreamvm_core_code::SandboxSurface) -> bool {
+        self.sandbox_surface as u8 <= surface as u8
+    }
+
     pub(crate) fn fast_rx_addrs(&self) -> Result<Vec<u64>, JitCompileError> {
         match &self.artifact {
             CompiledArtifact::Static(st) => Ok(st.fast_rx_addrs().to_vec()),
@@ -338,7 +359,9 @@ impl CompiledModule {
 /// `module.aot_key() == expected_aot_key`, publishing its entry and fast pointers so native
 /// execution enters `.text` immediately with `0` runtime compilation and `0` `mmap` syscalls.
 ///
-/// A module that already runs native code keeps it, and that code is returned.
+/// A module that already runs whole-module native code keeps it, and that code is returned.
+/// One that runs native code by function, or whose native code was retired, takes no
+/// artifact: [`JitCompileError::NotPublished`].
 pub fn bind_static_aot_module(
     module: &CodeModule,
     expected_aot_key: [u8; 32],
@@ -360,12 +383,10 @@ pub fn bind_static_aot_module(
         });
     }
     let compiled = Arc::new(CompiledModule::from_static_aot(artifact));
-    if !compiled.publish_module(module, epoch)?
-        && let Some(published) = published_module(module)
-    {
-        return Ok(published);
+    if compiled.publish_module(module, epoch)? {
+        return Ok(compiled);
     }
-    Ok(compiled)
+    published_module(module).ok_or(JitCompileError::NotPublished)
 }
 
 /// The whole-module native code `module` runs.
@@ -374,6 +395,38 @@ pub(crate) fn published_module(module: &CodeModule) -> Option<Arc<CompiledModule
         return None;
     }
     Arc::clone(module.jit_keepalive_ref()?).downcast().ok()
+}
+
+/// The native code `module` runs at `pc`, if a turn may enter it on `surface`.
+#[inline]
+pub(crate) fn enterable_code(
+    module: &CodeModule,
+    pc: u32,
+    surface: dreamvm_core_code::SandboxSurface,
+) -> Option<&CompiledModule> {
+    module
+        .jit_keepalive_for_pc(pc)?
+        .downcast_ref::<CompiledModule>()
+        .filter(|code| code.runs_on(surface))
+}
+
+/// [`enterable_code`], after binding the module's linked artifact if it has one for
+/// `surface` and no native code yet.
+fn bound_aot_code<'m>(
+    by_hash: &StaticAotArtifactMap,
+    module: &'m CodeModule,
+    pc: u32,
+    surface: dreamvm_core_code::SandboxSurface,
+) -> Option<&'m CompiledModule> {
+    if module.jit_keepalive_ref().is_none()
+        && let Some(&make_fn) = by_hash.get(&module.aot_key())
+    {
+        let artifact = make_fn();
+        if artifact.sandbox_surface() as u8 <= surface as u8 {
+            let _ = bind_static_aot_module(module, module.aot_key(), artifact);
+        }
+    }
+    enterable_code(module, pc, surface)
 }
 
 /// Execution telemetry recorded by `JitEngine` and [`AotRuntimeEngine`].
@@ -536,19 +589,12 @@ impl AotRuntimeEngine {
                     let Some(active_mod) = cs.get_by_id(active_mod_id) else {
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     };
-                    if active_mod.jit_keepalive_ref().is_none()
-                        && let Some(&make_fn) = by_hash.get(&active_mod.aot_key())
-                    {
-                        let _ = bind_static_aot_module(active_mod, active_mod.aot_key(), make_fn());
-                    }
                     let compiled_opt = if actor.parked_bif_mfa().is_none()
                         && !interpret_here
                         && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
                         && !cs.has_every_process_breakpoints()
                     {
-                        active_mod
-                            .jit_keepalive_for_pc(actor.hot.pc)
-                            .and_then(|any| any.downcast_ref::<CompiledModule>())
+                        bound_aot_code(&by_hash, active_mod, actor.hot.pc, cs.sandbox_surface())
                     } else {
                         None
                     };
@@ -688,16 +734,12 @@ impl AotRuntimeEngine {
                             let Some(next_mod) = cs.get_by_id(next_mod_id) else {
                                 break p;
                             };
-                            if next_mod.jit_keepalive_ref().is_none()
-                                && let Some(&make_fn) = by_hash.get(&next_mod.aot_key())
-                            {
-                                let _ =
-                                    bind_static_aot_module(next_mod, next_mod.aot_key(), make_fn());
-                            }
-                            let Some(next_c) = next_mod
-                                .jit_keepalive_for_pc(actor.hot.pc)
-                                .and_then(|any| any.downcast_ref::<CompiledModule>())
-                            else {
+                            let Some(next_c) = bound_aot_code(
+                                &by_hash,
+                                next_mod,
+                                actor.hot.pc,
+                                cs.sandbox_surface(),
+                            ) else {
                                 break p;
                             };
                             ctx.switch_to_module_in_place(next_mod_id, next_mod);
@@ -804,12 +846,7 @@ impl AotRuntimeEngine {
                     && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
                     && !code_server.has_every_process_breakpoints()
                 {
-                    active_mod
-                        .jit_keepalive_for_pc(actor.hot.pc)
-                        .and_then(|any| any.downcast_ref::<CompiledModule>())
-                        .filter(|c| {
-                            (c.sandbox_surface as u8) <= (code_server.sandbox_surface() as u8)
-                        })
+                    enterable_code(active_mod, actor.hot.pc, code_server.sandbox_surface())
                 } else {
                     None
                 };
@@ -922,12 +959,8 @@ impl AotRuntimeEngine {
                         let Some(next_mod) = code_server.get_by_id(next_mod_id) else {
                             break p;
                         };
-                        let Some(next_c) = next_mod
-                            .jit_keepalive_for_pc(actor.hot.pc)
-                            .and_then(|any| any.downcast_ref::<CompiledModule>())
-                            .filter(|c| {
-                                (c.sandbox_surface as u8) <= (code_server.sandbox_surface() as u8)
-                            })
+                        let Some(next_c) =
+                            enterable_code(next_mod, actor.hot.pc, code_server.sandbox_surface())
                         else {
                             break p;
                         };

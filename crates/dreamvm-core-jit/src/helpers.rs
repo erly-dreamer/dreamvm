@@ -122,7 +122,7 @@ pub fn tagged_export_rx_for_pc(
     let surface_ok = entry
         .owner
         .downcast_ref::<crate::runtime::CompiledModule>()
-        .is_some_and(|c| (c.sandbox_surface as u8) <= (active_surface as u8));
+        .is_some_and(|code| code.runs_on(active_surface));
     if !surface_ok {
         return 0;
     }
@@ -1660,6 +1660,7 @@ pub extern "C" fn rt_call_bif_site(
                         &mut actor.reds,
                         &mut ctx.rust_env.exec.cold_suspended,
                     );
+                    let _ = dreamvm_core_exec::beam_ops::take_error_cause();
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
                     actor.young_limit = if ctx.rust_env.exec.heap.needs_gc {
                         0
@@ -1679,6 +1680,7 @@ pub extern "C" fn rt_call_bif_site(
                         &mut actor.reds,
                         &mut ctx.rust_env.exec.cold_suspended,
                     );
+                    let _ = dreamvm_core_exec::beam_ops::take_error_cause();
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
                     let relocated = with_synced_env(actor, ctx, |env, _| {
                         let mut w = val;

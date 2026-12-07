@@ -102,21 +102,18 @@ seq(A, B, C) -> {defined, A, B, C}.
 fn compile(module: &str, src: &str) -> Vec<u8> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover pinned OTP");
     otp.require_canonical_beam().expect("canonical C BEAM");
-    let dir = std::env::temp_dir().join(format!("declined_{module}_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create directory");
-    let file = dir.join(format!("{module}.erl"));
+    let dir = tempfile::tempdir().expect("create directory");
+    let file = dir.path().join(format!("{module}.erl"));
     std::fs::write(&file, src).expect("write source");
     let output = dreamvm_test_toolchain::output_bounded(
         Command::new(otp.executable("erlc").expect("erlc"))
             .arg("-o")
-            .arg(&dir)
+            .arg(dir.path())
             .arg(&file),
         Duration::from_secs(15),
     );
     assert!(output.status.success(), "{output:?}");
-    let beam = std::fs::read(dir.join(format!("{module}.beam"))).expect("read beam");
-    let _ = std::fs::remove_dir_all(&dir);
-    beam
+    std::fs::read(dir.path().join(format!("{module}.beam"))).expect("read beam")
 }
 
 /// Asserts that `declined_caller:function(7)` returns `ok` after one BIF call.

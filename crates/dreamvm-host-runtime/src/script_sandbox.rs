@@ -601,7 +601,7 @@ impl ScriptSandboxBuilder {
                     if code_mod.uses_whole_module_jit() {
                         if let Err(err) =
                             compiler.get_or_compile_with_atoms(&cs, mod_id, Some(&atoms))
-                            && !matches!(err, dreamvm_core_jit::JitCompileError::NotAdmitted { .. })
+                            && !err.leaves_interpreted()
                         {
                             return Err(ScriptSandboxError::JitCompile(err.to_string()));
                         }
@@ -612,10 +612,8 @@ impl ScriptSandboxBuilder {
                                 mod_id,
                                 fi,
                                 Some(&atoms),
-                            ) && !matches!(
-                                err,
-                                dreamvm_core_jit::JitCompileError::NotAdmitted { .. }
-                            ) {
+                            ) && !err.leaves_interpreted()
+                            {
                                 return Err(ScriptSandboxError::JitCompile(err.to_string()));
                             }
                         }

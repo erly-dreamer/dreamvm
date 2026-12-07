@@ -7,8 +7,8 @@ use core::sync::atomic::Ordering;
 
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{
-    JIT_STATE_REFUSED, JIT_WARMUP_THRESHOLD, WHOLE_MODULE_COMPILING, WHOLE_MODULE_IDLE,
-    WHOLE_MODULE_READY, WHOLE_MODULE_REFUSED,
+    JIT_STATE_COMPILING, JIT_STATE_REFUSED, JIT_WARMUP_THRESHOLD, WHOLE_MODULE_COMPILING,
+    WHOLE_MODULE_IDLE, WHOLE_MODULE_READY, WHOLE_MODULE_REFUSED,
 };
 
 use super::*;
@@ -108,22 +108,139 @@ fn copied_code_servers_do_not_share_compiled_code() {
     assert_ne!(instance(&original), instance(&copy));
 
     let copy_code = jit.get_or_compile(&copy, id).expect("compile");
-    let original_code = jit.get_or_compile(&original, id).expect("compile");
-    assert!(!Arc::ptr_eq(&copy_code, &original_code));
-    for (cs, code) in [
-        (&original, &trusted_code),
-        (&original, &original_code),
-        (&copy, &copy_code),
-    ] {
+    assert_eq!(copy_code.sandbox_surface, SandboxSurface::PureScript);
+    assert!(Arc::ptr_eq(
+        &jit.get_or_compile(&copy, id).unwrap(),
+        &copy_code
+    ));
+    // The original keeps its code, which the new surface no longer admits.
+    assert!(is_unpublished(jit.get_or_compile(&original, id)));
+    for (cs, code) in [(&original, &trusted_code), (&copy, &copy_code)] {
         let key = (instance(cs), code.sandbox_surface);
         assert!(Arc::ptr_eq(&jit.cache.compiled_by_id[&key], code));
     }
-    assert_eq!(jit.cache.compiled_by_id.len(), 3);
+    assert_eq!(jit.cache.compiled_by_id.len(), 2);
     assert_eq!(jit.compiled_module_count(), 2);
-    for (cs, code) in [(&original, &original_code), (&copy, &copy_code)] {
-        assert_eq!(code.sandbox_surface, SandboxSurface::PureScript);
-        assert!(Arc::ptr_eq(&jit.get_or_compile(cs, id).unwrap(), code));
-    }
+}
+
+fn is_unpublished(compiled: Result<Arc<CompiledModule>, JitCompileError>) -> bool {
+    matches!(compiled, Err(JitCompileError::NotPublished))
+}
+
+#[test]
+fn code_compiled_before_a_clear_is_neither_cached_nor_returned() {
+    let mut jit = JitEngine::new(false).expect("host JIT");
+    let compiler = Arc::clone(&jit.compiler);
+    let (small, small_id) = small_module();
+    let (large, large_id, pc) = large_function();
+
+    let module = small.get_arc_by_id(small_id).unwrap();
+    let stale = module.jit_epoch();
+    module.clear_jit_entries_and_ics();
+    let lost = jit.get_or_compile_module_with(small_id, module, stale, &compiler, None, None);
+    assert!(is_unpublished(lost));
+    assert_eq!(module.rx_entry_for_pc(0), 0);
+
+    let module = large.get_arc_by_id(large_id).unwrap();
+    let func = module.func_slot_index_containing_pc(pc).unwrap();
+    let stale = module.jit_epoch();
+    module.clear_jit_entries_and_ics();
+    let literals = large.global_literals();
+    let lost = jit.get_or_compile_func_module_with(
+        large_id,
+        module,
+        stale,
+        func,
+        &compiler,
+        None,
+        Some(&literals),
+    );
+    assert!(is_unpublished(lost));
+    assert_eq!(module.rx_entry_for_pc(pc), 0);
+
+    assert_eq!(jit.compiled_module_count(), 0);
+    assert_eq!(jit.compiled_function_count(), 0);
+    // Both units can still be compiled at the current epoch.
+    jit.get_or_compile(&small, small_id).expect("compile");
+    jit.get_or_compile_for_pc(&large, large_id, pc)
+        .expect("compile");
+}
+
+#[test]
+fn a_module_with_retired_code_is_interpreted() {
+    let (cs, id) = small_module();
+    let atoms = AtomTable::with_bootstrap();
+    let mut jit = JitEngine::new(false).expect("host JIT");
+    let mut native_turns = || {
+        let args = [RawWord::small(7)];
+        let (result, stats) = jit
+            .execute_beam_mfa_with_stats(&cs, &atoms, "ok", "ok", &args, 128, 0)
+            .expect("run");
+        assert!(matches!(
+            result,
+            Some(BeamExecResult::Ok { value, .. }) if value == args[0]
+        ));
+        stats.native_turns
+    };
+    assert_eq!(native_turns(), 1);
+    cs.get_by_id(id).unwrap().clear_jit_entries_and_ics();
+    assert_eq!(native_turns(), 0);
+}
+
+#[test]
+fn a_function_that_loses_to_its_module_returns_the_modules_code() {
+    let (cs, id) = small_module();
+    let module = cs.get_arc_by_id(id).unwrap();
+    let mut jit = JitEngine::new(false).expect("host JIT");
+    let epoch = module.jit_epoch();
+    let late = jit
+        .compiler
+        .compile_function_with_context(module, 0, None, None)
+        .expect("compile");
+    let whole = jit.get_or_compile(&cs, id).expect("compile");
+
+    let current = jit.publish_unit(id, module, epoch, Some(0), late);
+    assert!(Arc::ptr_eq(&current.unwrap(), &whole));
+    assert_eq!(jit.compiled_function_count(), 0);
+    assert!(Arc::ptr_eq(jit.compiled_module(id).unwrap(), &whole));
+}
+
+#[test]
+fn a_module_that_loses_to_its_function_runs_the_functions_code() {
+    let (cs, id) = small_module();
+    let module = cs.get_arc_by_id(id).unwrap();
+    let mut jit = JitEngine::new(false).expect("host JIT");
+    let epoch = module.jit_epoch();
+    let late = jit
+        .compiler
+        .compile_module_with_context(module, None, None)
+        .expect("compile");
+    let function = jit.get_or_compile_function(&cs, id, 0).expect("compile");
+
+    assert!(is_unpublished(
+        jit.publish_unit(id, module, epoch, None, late)
+    ));
+    assert!(is_unpublished(jit.get_or_compile(&cs, id)));
+    let current = jit.get_or_compile_for_pc(&cs, id, 0).expect("published");
+    assert!(Arc::ptr_eq(&current, &function));
+    assert!(jit.cache.compiled_by_id.is_empty());
+}
+
+#[test]
+fn a_stale_refusal_keeps_the_next_claim() {
+    let (cs, id, pc) = large_function();
+    let module = cs.get_arc_by_id(id).unwrap();
+    let func = module.func_slot_index_containing_pc(pc).unwrap();
+    let state = || module.func_jit_slots()[func].state(Ordering::Acquire);
+    let stale = module.jit_epoch();
+    module.clear_jit_entries_and_ics();
+    let current = claim(&cs, id, pc);
+    assert_eq!(state(), JIT_STATE_COMPILING);
+
+    module.mark_func_jit_refused(stale, func);
+    assert_eq!(state(), JIT_STATE_COMPILING);
+    module.mark_func_jit_refused(current.epoch(), func);
+    assert_eq!(state(), JIT_STATE_REFUSED);
 }
 
 #[test]

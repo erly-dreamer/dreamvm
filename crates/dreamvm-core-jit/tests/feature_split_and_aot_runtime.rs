@@ -12,13 +12,16 @@
 //!    `AotRuntimeEngine` execute linked `.text` native entries with SHA-256 verification and
 //!    fall back cleanly to the interpreter upon hot-code reload (`0` Cranelift, `0` `mmap`).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_core_actor::ActorHot;
-use dreamvm_core_code::CodeServer;
+use dreamvm_core_actor::{ActorHot, DetachedTerm};
 use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::{CodeServer, SandboxSurface};
+use dreamvm_core_exec::SimCluster;
 use dreamvm_core_exec::beam_ops::BeamExecResult;
 use dreamvm_core_jit::helpers::{JIT_HELPERS, JitTurnCtx, RAW_KIND_COMPLETED, RawOutcomePair};
 use dreamvm_core_jit::{
@@ -331,4 +334,61 @@ fn the_aot_engine_drops_code_of_dead_modules() {
     }
     // The 256th of the 400 instances swept the dead ones out.
     assert!(engine.bound_module_count() < 256);
+}
+
+#[test]
+fn the_aot_runner_interprets_code_linked_for_a_higher_surface() {
+    const FAST_SLOTS: usize = 1;
+    fn trusted() -> StaticNativeArtifact {
+        wrap_demo_static_artifact(FAST_SLOTS)
+    }
+    fn pure() -> StaticNativeArtifact {
+        trusted().with_sandbox_surface(SandboxSurface::PureScript)
+    }
+    let name = dreamvm_core_word::ATOM_OK;
+    let key = [1; 32];
+    // `ok:ok(X)` returns X, and the linked code returns X * 7 + 3.
+    let run = |server: &CodeServer, make: fn() -> StaticNativeArtifact| {
+        let by_hash = Arc::new(HashMap::from([(key, make)]));
+        let mut runner = AotRuntimeEngine::custom_beam_runner(by_hash, 1_000);
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut sim = SimCluster::with_code_and_atoms(1, 7, Arc::new(server.clone()), atoms);
+        let six = DetachedTerm::Immediate(RawWord::small(6));
+        let pid = sim.spawn_beam_mfa("ok", "ok", &[six]);
+        sim.run_until_quiescent_with(1_000, 100, Some(&mut *runner));
+        match &sim.completed_record(pid).expect("completed").normal_return {
+            Some(DetachedTerm::Immediate(value)) => value.as_small().expect("a small"),
+            other => panic!("{other:?}"),
+        }
+    };
+    let insns = [dreamvm_core_code::Insn::ret(0)];
+    let mut module = dreamvm_core_code::CodeModule::new(name, &insns, [], &[], 0);
+    module.raw_sha256 = key;
+    module.exports.insert((name, 1), 0);
+    assert_eq!(module.fast_jit_slots_len(), FAST_SLOTS);
+    let mut server = CodeServer::new();
+    server.register_module(module);
+    assert_eq!(run(&server, trusted), 45);
+
+    let previous_view = server.clone();
+    server.set_sandbox_surface_mut(SandboxSurface::PureScript);
+    // The previous view still has the trusted code bound.
+    assert!(
+        previous_view
+            .get_active(name)
+            .unwrap()
+            .jit_keepalive_ref()
+            .is_some()
+    );
+    assert_eq!(run(&previous_view, trusted), 6);
+    // The detached module does not bind it again.
+    assert_eq!(run(&server, trusted), 6);
+    assert!(
+        server
+            .get_active(name)
+            .unwrap()
+            .jit_keepalive_ref()
+            .is_none()
+    );
+    assert_eq!(run(&server, pure), 45);
 }

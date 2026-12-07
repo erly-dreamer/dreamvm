@@ -551,6 +551,41 @@ fn lowering_the_surface_keeps_the_previous_views_native_entries() {
 }
 
 #[test]
+fn lowering_the_surface_separates_the_export_caches_of_cold_modules() {
+    let with_call = || {
+        let mut caller = module(7);
+        caller.export_ics = alloc_code_vec_with(1, |_| ExportIC::new());
+        caller
+    };
+    let mut server = CodeServer::new();
+    server.register_module(with_call());
+    let previous_view = server.clone();
+
+    server.set_sandbox_surface_mut(dreamvm_core_bif::SandboxSurface::PureScript);
+
+    let (old, new) = (
+        previous_view.get_active(7).unwrap(),
+        server.get_active(7).unwrap(),
+    );
+    assert!(!Arc::ptr_eq(old, new));
+    old.export_ics[0].populate_with_rx(5, 1, 0, 0x10);
+    assert_eq!(old.export_ics[0].probe_with_rx(5), Some((1, 0, 0x10)));
+    assert_eq!(new.export_ics[0].probe_with_rx(5), None);
+
+    // A module no one else holds is cleared in place.
+    let mut server = CodeServer::new();
+    server.register_module(with_call());
+    let cold = server.get_active(7).unwrap();
+    cold.export_ics[0].populate_with_rx(5, 1, 0, 0);
+    let (instance, epoch) = (cold.instance_id(), cold.jit_epoch());
+    server.set_sandbox_surface_mut(dreamvm_core_bif::SandboxSurface::PureScript);
+    let cleared = server.get_active(7).unwrap();
+    assert_eq!(cleared.instance_id(), instance);
+    assert_ne!(cleared.jit_epoch(), epoch);
+    assert_eq!(cleared.export_ics[0].probe_with_rx(5), None);
+}
+
+#[test]
 fn a_retired_function_has_no_native_entry() {
     let code = module(7);
     assert!(code.publish_func_jit_rx_with_fast(0, 0, 3, 4, Arc::new(())));

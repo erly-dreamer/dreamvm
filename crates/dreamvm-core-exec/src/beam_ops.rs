@@ -1577,7 +1577,7 @@ fn eval_core_bif_slot(
     slot: usize,
     args_raw: &mut [RawWord],
 ) -> Option<Result<RawWord, CoreBifFailure>> {
-    eval_core_bif_inner(env, atoms, slot, None, true, args_raw)
+    eval_core_bif_inner(env, atoms, slot, None, CoreBifSite::Call, args_raw)
 }
 
 fn eval_core_bif_snapshot(
@@ -1587,17 +1587,27 @@ fn eval_core_bif_snapshot(
     snap: &CoreBifRowSnapshot,
     args_raw: &mut [RawWord],
 ) -> Option<Result<RawWord, CoreBifFailure>> {
-    eval_core_bif_inner(env, atoms, slot, Some(snap), true, args_raw)
+    eval_core_bif_inner(env, atoms, slot, Some(snap), CoreBifSite::Call, args_raw)
+}
+
+/// Where the general evaluator's BIF call comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoreBifSite {
+    /// An external call, which can park its caller.
+    Call,
+    /// A `bif` instruction in a function body.
+    Body,
+    /// A `bif` instruction in a guard.
+    Guard,
 }
 
 /// Runs the BIF in `slot`, or the row `snap` of it. `None` when it could not run.
-/// `can_park` is whether the call site can park its caller.
 fn eval_core_bif_inner(
     env: &mut InterpTurnEnv<'_, '_>,
     atoms: &AtomTable,
     slot: usize,
     snap: Option<&CoreBifRowSnapshot>,
-    can_park: bool,
+    site: CoreBifSite,
     args_raw: &mut [RawWord],
 ) -> Option<Result<RawWord, CoreBifFailure>> {
     use dreamvm_core_bif::registry::{fallback_ets_registry, fallback_resource_table};
@@ -1649,7 +1659,7 @@ fn eval_core_bif_inner(
                     &wide_args
                 };
                 ctx.reductions_remaining = reductions_remaining;
-                ctx.can_park = can_park;
+                ctx.can_park = site == CoreBifSite::Call;
                 ctx.dirty_slot = dirty_slot.take();
                 let mut cenv = CoreBifEnv {
                     ctx,
@@ -1745,36 +1755,29 @@ fn eval_core_bif_inner(
         res
     };
 
+    let guard_mark =
+        |env: &InterpTurnEnv<'_, '_>| (site == CoreBifSite::Guard).then(|| env.heap.young_mark());
+    let mut mark = guard_mark(env);
     let mut heap_start = env.heap.young_top;
     let ((res, total_reds), overflow) = if dreamvm_core_heap::quota::has_active_isolate_quota() {
         let (first, tripped, gc_helpful) =
             dreamvm_core_heap::quota::with_provisional_quota_check(|| run_once(env, args_raw));
         let ((res1, reds1), ov1) = first?;
-        // Only a failure can come from the refused allocation; any other outcome has work
-        // that must not start twice.
-        if tripped
-            && matches!(
-                res1,
-                Some(Err(CoreBifFailure::Fast(..) | CoreBifFailure::Cold { .. }))
-            )
-        {
-            if ov1.is_some() || gc_helpful {
-                let saved_base = env.saved_words.len();
-                env.saved_words.extend_from_slice(args_raw);
-                if let Some(ov) = ov1 {
-                    gc_turn_roots(env, Some(&ov), 0);
-                }
+        match res1 {
+            // Only a failure can come from the refused allocation; any other outcome has
+            // work that must not start twice.
+            Some(Err(mut failure @ (CoreBifFailure::Fast(..) | CoreBifFailure::Cold { .. })))
+                if tripped =>
+            {
+                settle_slow_bif_failure(env, mark, heap_start, ov1, args_raw, &mut failure);
                 if gc_helpful {
-                    gc_turn_roots_full(env, 0, true);
+                    collect_full_with_args(env, args_raw);
                 }
-                let _ = crate::interp::take_isolate_quota_refusal(env);
-                args_raw.copy_from_slice(&env.saved_words[saved_base..]);
-                env.saved_words.truncate(saved_base);
+                mark = guard_mark(env);
+                heap_start = env.heap.young_top;
+                run_once(env, args_raw)?
             }
-            heap_start = env.heap.young_top;
-            run_once(env, args_raw)?
-        } else {
-            ((res1, reds1), ov1)
+            res1 => ((res1, reds1), ov1),
         }
     } else {
         run_once(env, args_raw)?
@@ -1817,12 +1820,7 @@ fn eval_core_bif_inner(
             }
             if crate::interp::take_isolate_quota_refusal(env) {
                 let _ = val;
-                let base = env.saved_words.len();
-                env.saved_words.extend_from_slice(args_raw);
-                gc_turn_roots_full(env, 0, true);
-                args_raw.copy_from_slice(&env.saved_words[base..]);
-                env.saved_words.truncate(base);
-                let _ = crate::interp::take_isolate_quota_refusal(env);
+                collect_full_with_args(env, args_raw);
                 return Some(Err(CoreBifFailure::Fast(
                     BifErr::SystemLimit,
                     RawWord::nil(),
@@ -1857,12 +1855,7 @@ fn eval_core_bif_inner(
                     .unwrap_or(false);
                     if still_over {
                         let _ = val;
-                        let base = env.saved_words.len();
-                        env.saved_words.extend_from_slice(args_raw);
-                        gc_turn_roots_full(env, 0, true);
-                        args_raw.copy_from_slice(&env.saved_words[base..]);
-                        env.saved_words.truncate(base);
-                        let _ = crate::interp::take_isolate_quota_refusal(env);
+                        collect_full_with_args(env, args_raw);
                         return Some(Err(CoreBifFailure::Fast(
                             BifErr::SystemLimit,
                             RawWord::nil(),
@@ -1872,88 +1865,48 @@ fn eval_core_bif_inner(
             }
             Some(Ok(val))
         }
-        Err(CoreBifFailure::Yield(mut bif)) => {
-            if let Some(ov) = overflow {
-                let base = env.saved_words.len();
-                env.saved_words.extend_from_slice(args_raw);
-                bif.collect_overflow(env, &ov, None);
-                args_raw.copy_from_slice(&env.saved_words[base..]);
-                env.saved_words.truncate(base);
-                if crate::interp::take_isolate_quota_refusal(env) {
-                    let base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(args_raw);
-                    gc_turn_roots_full(env, 0, true);
-                    args_raw.copy_from_slice(&env.saved_words[base..]);
-                    env.saved_words.truncate(base);
-                    let _ = crate::interp::take_isolate_quota_refusal(env);
-                    return Some(Err(CoreBifFailure::Fast(
-                        BifErr::SystemLimit,
-                        RawWord::nil(),
-                    )));
-                }
+        Err(mut failure) => {
+            let refused =
+                settle_slow_bif_failure(env, mark, heap_start, overflow, args_raw, &mut failure);
+            if refused && matches!(failure, CoreBifFailure::Yield(_) | CoreBifFailure::Trap(_)) {
+                collect_full_with_args(env, args_raw);
+                failure = CoreBifFailure::Fast(BifErr::SystemLimit, RawWord::nil());
             }
-            Some(Err(CoreBifFailure::Yield(bif)))
-        }
-        Err(CoreBifFailure::Trap(mut trap)) => {
-            if let Some(ov) = overflow {
-                // The trap's arguments and the call's own arguments both survive the
-                // collection: a refusal raises from the latter.
-                let base = env.saved_words.len();
-                let trap_len = trap.args.len();
-                env.saved_words.extend_from_slice(&trap.args);
-                env.saved_words.extend_from_slice(args_raw);
-                gc_turn_roots(env, Some(&ov), 0);
-                trap.args
-                    .copy_from_slice(&env.saved_words[base..base + trap_len]);
-                args_raw.copy_from_slice(&env.saved_words[base + trap_len..]);
-                env.saved_words.truncate(base);
-                if crate::interp::take_isolate_quota_refusal(env) {
-                    return Some(Err(CoreBifFailure::Fast(
-                        BifErr::SystemLimit,
-                        RawWord::nil(),
-                    )));
-                }
-            }
-            Some(Err(CoreBifFailure::Trap(trap)))
-        }
-        Err(CoreBifFailure::Fast(err, mut culprit)) => {
-            if let Some(ov) = overflow {
-                let base = env.saved_words.len();
-                env.saved_words.extend_from_slice(args_raw);
-                env.saved_words.push(culprit);
-                gc_turn_roots(env, Some(&ov), 0);
-                culprit = env.saved_words.pop().unwrap_or(culprit);
-                args_raw.copy_from_slice(&env.saved_words[base..]);
-                env.saved_words.truncate(base);
-                let _ = crate::interp::take_isolate_quota_refusal(env);
-            }
-            Some(Err(CoreBifFailure::Fast(err, culprit)))
-        }
-        Err(CoreBifFailure::Cold {
-            class_atom,
-            mut reason,
-            is_nif_error,
-        }) => {
-            if let Some(ov) = overflow {
-                let base = env.saved_words.len();
-                env.saved_words.extend_from_slice(args_raw);
-                env.saved_words.push(reason);
-                gc_turn_roots(env, Some(&ov), 0);
-                reason = env.saved_words.pop().unwrap_or(reason);
-                args_raw.copy_from_slice(&env.saved_words[base..]);
-                env.saved_words.truncate(base);
-                let _ = crate::interp::take_isolate_quota_refusal(env);
-            }
-            Some(Err(CoreBifFailure::Cold {
-                class_atom,
-                reason,
-                is_nif_error,
-            }))
-        }
-        Err(failure @ (CoreBifFailure::AwaitDirty | CoreBifFailure::Declined)) => {
             Some(Err(failure))
         }
     }
+}
+
+/// A shrinking full sweep that keeps a call's arguments, for memory a quota refused.
+#[cold]
+fn collect_full_with_args(env: &mut InterpTurnEnv<'_, '_>, args: &mut [RawWord]) {
+    let base = env.saved_words.len();
+    env.saved_words.extend_from_slice(args);
+    gc_turn_roots_full(env, 0, true);
+    args.copy_from_slice(&env.saved_words[base..]);
+    env.saved_words.truncate(base);
+    let _ = crate::interp::take_isolate_quota_refusal(env);
+}
+
+/// Settles the allocations of a BIF the general evaluator ended without a value, and
+/// returns whether a memory quota refused the collection. A failed guard BIF, which has a
+/// `guard_mark` from before the call, keeps none; yielded work still runs, so it keeps its
+/// words.
+fn settle_slow_bif_failure(
+    env: &mut InterpTurnEnv<'_, '_>,
+    guard_mark: Option<dreamvm_core_heap::region::YoungMark>,
+    heap_start: usize,
+    overflow: Option<dreamvm_core_heap::OverflowScratch>,
+    args: &mut [RawWord],
+    failure: &mut CoreBifFailure,
+) -> bool {
+    if let Some(mark) = guard_mark
+        && !matches!(failure, CoreBifFailure::Yield(_))
+    {
+        env.heap.rewind_young(mark);
+        return false;
+    }
+    settle_failed_bif_overflow(env, heap_start, overflow, args, failure)
 }
 
 /// Reductions beyond the first billed by the BIF call that just completed (`0` TLS writes when `0`).
@@ -2340,14 +2293,14 @@ fn try_eval_core_bif_fast_inner(
 
 /// Moves the words a call that did not return left in overflow scratch into the heap,
 /// updating the call's arguments and the words `failure` holds. `heap_start` is
-/// `young_top` from before the call.
+/// `young_top` from before the call. Returns whether a memory quota refused the collection.
 fn settle_failed_bif_overflow(
     env: &mut InterpTurnEnv<'_, '_>,
     heap_start: usize,
     overflow: Option<dreamvm_core_heap::OverflowScratch>,
     args: &mut [RawWord],
     failure: &mut CoreBifFailure,
-) {
+) -> bool {
     fn visit_words(failure: &mut CoreBifFailure, visit: &mut dyn FnMut(&mut RawWord)) {
         match failure {
             CoreBifFailure::Fast(_, word) | CoreBifFailure::Cold { reason: word, .. } => {
@@ -2359,7 +2312,7 @@ fn settle_failed_bif_overflow(
         }
     }
     let Some(ov) = overflow else {
-        return;
+        return false;
     };
     let base = env.saved_words.len();
     env.saved_words.extend_from_slice(args);
@@ -2383,7 +2336,7 @@ fn settle_failed_bif_overflow(
         }
     });
     env.saved_words.truncate(base);
-    let _ = crate::interp::take_isolate_quota_refusal(env);
+    crate::interp::take_isolate_quota_refusal(env)
 }
 
 /// Settles an external call the fast evaluator ended without a value: raises its
@@ -2632,8 +2585,7 @@ fn try_eval_mctx_erlang_bif(
 /// Evaluates an already-resolved public BIF `slot` (including special interpreter-owned
 /// `erlang:*` slots `>= BIF_SLOT_ERL_SPECIAL_MIN`), or returns `None` when no BIF ran.
 ///
-/// With `at_call`, an external call that can park its caller and has ruled out
-/// `parks_caller(slot)`; otherwise a `bif` instruction.
+/// An external call has ruled out `parks_caller(slot)`.
 #[allow(clippy::too_many_arguments)]
 fn eval_resolved_public_bif_slot(
     env: &mut InterpTurnEnv<'_, '_>,
@@ -2643,7 +2595,7 @@ fn eval_resolved_public_bif_slot(
     arity: u8,
     slot: usize,
     args_raw: &mut [RawWord],
-    at_call: bool,
+    site: CoreBifSite,
 ) -> Option<Result<RawWord, CoreBifFailure>> {
     match slot {
         BIF_SLOT_ERL_T2B | BIF_SLOT_ERL_T2IOV => {
@@ -2673,7 +2625,7 @@ fn eval_resolved_public_bif_slot(
                 arity,
                 include_dev,
             )?;
-            let made = eval_core_bif_inner(env, atoms, raw_slot, None, at_call, args_raw)?;
+            let made = eval_core_bif_inner(env, atoms, raw_slot, None, site, args_raw)?;
             // `make_fun_3` finds or makes the export entry (`erts_export_get_or_make_stub`).
             if made.is_ok()
                 && let (Some(cs), Some(m), Some(f), Some(Ok(a))) = (
@@ -2706,7 +2658,7 @@ fn eval_resolved_public_bif_slot(
                 return Some(Ok(alloc_ascii_charlist_gc(env, &text)));
             }
             let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
-            eval_core_bif_inner(env, atoms, raw_slot, None, at_call, args_raw)
+            eval_core_bif_inner(env, atoms, raw_slot, None, site, args_raw)
         }
         BIF_SLOT_ERL_BIN2ATOM => {
             if env
@@ -2717,10 +2669,13 @@ fn eval_resolved_public_bif_slot(
                 return None;
             }
             let raw_slot = CoreBifRegistry::resolve_atoms(atoms, mod_atom, fun_atom, arity)?;
-            eval_core_bif_inner(env, atoms, raw_slot, None, at_call, args_raw)
+            eval_core_bif_inner(env, atoms, raw_slot, None, site, args_raw)
         }
         _ => {
-            if !at_call && is_registry_bif_slot(slot) && CoreBifRegistry::parks_caller(slot) {
+            if site != CoreBifSite::Call
+                && is_registry_bif_slot(slot)
+                && CoreBifRegistry::parks_caller(slot)
+            {
                 let include_dev = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
                 let snap = CoreBifRegistry::snapshot_slot(slot, include_dev)?;
                 if !snap.is_public {
@@ -2730,9 +2685,9 @@ fn eval_resolved_public_bif_slot(
                     dreamvm_core_bif::registry::clear_bif_call_meta();
                     return Some(Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil())));
                 }
-                eval_core_bif_inner(env, atoms, slot, Some(&snap), at_call, args_raw)
+                eval_core_bif_inner(env, atoms, slot, Some(&snap), site, args_raw)
             } else {
-                eval_core_bif_inner(env, atoms, slot, None, at_call, args_raw)
+                eval_core_bif_inner(env, atoms, slot, None, site, args_raw)
             }
         }
     }
@@ -2748,6 +2703,7 @@ fn eval_site_core_bif(
     arity: u8,
     args_raw: &mut [RawWord],
     bif_ic: Option<&BifIC>,
+    site: CoreBifSite,
 ) -> Option<Result<RawWord, CoreBifFailure>> {
     // Only clear pending extra reductions here; `CoreBifRegistry::call` clears
     // `BIF_ERROR_CAUSE` and `PENDING_COLD_OUTCOME` directly before dispatch.
@@ -2760,7 +2716,7 @@ fn eval_site_core_bif(
         return Some(Ok(val));
     }
     let slot = resolve_public_bif_slot_ic(env, atoms, mod_atom, fun_atom, arity, bif_ic)?;
-    eval_resolved_public_bif_slot(env, atoms, mod_atom, fun_atom, arity, slot, args_raw, false)
+    eval_resolved_public_bif_slot(env, atoms, mod_atom, fun_atom, arity, slot, args_raw, site)
 }
 
 pub fn bif_err_to_reason_word(
@@ -2792,6 +2748,7 @@ pub fn clear_bif_call_meta() {
     let _ = take_bif_extra_reductions();
 }
 
+pub use dreamvm_core_bif::registry::take_error_cause;
 pub use dreamvm_core_bif::turn_signals;
 
 /// Takes the native sends a BIF just made for the process
@@ -2842,6 +2799,11 @@ pub fn eval_bif_site_with_kernel(
             site.arity,
             &mut args_buf[..arity_u],
             bif_ic,
+            if site.fail_pc == NO_FAIL_PC {
+                CoreBifSite::Body
+            } else {
+                CoreBifSite::Guard
+            },
         )
     };
     take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
@@ -8003,7 +7965,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     arity,
                     cached_slot,
                     args_slice,
-                    true,
+                    CoreBifSite::Call,
                 )
             };
             take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
@@ -9227,7 +9189,14 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 *env.reductions_left = *reds;
                 let _ = take_bif_extra_reductions();
                 let core_res = eval_resolved_public_bif_slot(
-                    env, atoms, mod_atom, fun_atom, arity, slot, args_slice, true,
+                    env,
+                    atoms,
+                    mod_atom,
+                    fun_atom,
+                    arity,
+                    slot,
+                    args_slice,
+                    CoreBifSite::Call,
                 );
                 take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
                 if let Some(core_res) = core_res {

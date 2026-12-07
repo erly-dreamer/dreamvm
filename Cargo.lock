@@ -1542,6 +1542,7 @@ dependencies = [
  "dreamvm-test-toolchain",
  "erly-crashdump",
  "rustix",
+ "tempfile",
  "tracing",
 ]
 

@@ -22,7 +22,9 @@ use dreamvm_core_code::{
 use dreamvm_core_exec::beam_ops::{BeamExecResult, ensure_cold_state, execute_beam_mfa};
 use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
-use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
+use dreamvm_core_heap::quota::{
+    IsolateMemoryQuota, IsolateQuotaAccount, with_current_isolate_quota, with_isolate_quota,
+};
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, RawWord};
 
@@ -143,6 +145,42 @@ fn yields<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> B
     yield_core_bif(Box::new(Doubled), roots)
 }
 
+/// Asks the memory quota for more than it allows and returns whether it refused.
+fn exceed_quota() -> bool {
+    with_current_isolate_quota(|quota| !quota.check_total_bytes(1 << 40)).unwrap_or(false)
+}
+
+/// Fails if the quota refuses its first call, and returns its argument from the next one.
+fn refused_once<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    count_call();
+    if CALLS.get() == 1 && exceed_quota() {
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    BifRet::ok(args[0])
+}
+
+fn refused<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> BifRet<'call> {
+    count_call();
+    assert!(exceed_quota());
+    BifRet::err(BifErr::SystemLimit)
+}
+
+fn refused_yield<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    assert!(exceed_quota());
+    yields(env, args)
+}
+
+fn refused_trap<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    assert!(exceed_quota());
+    trap(env, args)
+}
+
 macro_rules! probes {
     ($(($module:literal, $name:literal / $arity:literal, $func:path)),* $(,)?) => {
         $(dreamvm_core_code::inventory::submit! {
@@ -177,6 +215,10 @@ probes![
     ("erlang", "probe_trap" / 1, trap),
     ("erlang", "probe_await_dirty" / 1, await_dirty),
     ("erlang", "probe_yield" / 1, yields),
+    ("erlang", "probe_refused_once" / 1, refused_once),
+    ("erlang", "probe_refused" / 1, refused),
+    ("erlang", "probe_refused_yield" / 1, refused_yield),
+    ("erlang", "probe_refused_trap" / 1, refused_trap),
     ("bif_probe_declined", "now" / 1, decline),
     ("bif_probe_declined", "later" / 1, decline_later),
 ];
@@ -257,6 +299,7 @@ const CALLS_SOURCE: &str = "-module(bif_probe_calls).
 -export([body_throw/1, body_nif_error/1, body_operands/1]).
 -export([declined_now/1, declined_later/1, declined_tail/1, seq/1]).
 -export([trap/1, trapped/1, yield/1]).
+-export([refused_once/1, refused/1, refused_yield/1, refused_trap/1]).
 
 -define(CAUGHT(Call), try Call catch C:R:S -> {C, R, hd(S)} end).
 -define(INFO(Cause), [{error_info, #{module => erl_erts_errors, cause => Cause}}]).
@@ -307,6 +350,11 @@ seq(X) -> is({error, function_clause}, try lists:seq(X, 1) catch C:R -> {C, R} e
 trap(X) -> erlang:probe_trap(X) + 1.
 trapped(X) -> X * 3.
 yield(X) -> erlang:probe_yield(X) + 1.
+
+refused_once(X) -> erlang:probe_refused_once(X) + 1.
+refused(X) -> erlang:probe_refused(X) + 1.
+refused_yield(X) -> erlang:probe_refused_yield(X) + 1.
+refused_trap(X) -> erlang:probe_refused_trap(X) + 1.
 ";
 
 struct Vm {
@@ -591,17 +639,53 @@ fn a_declined_call_continues_in_its_loaded_definition() {
     }
 }
 
+/// A refused allocation is retried after a sweep only if the BIF failed: work it has
+/// already started must not start twice.
+#[test]
+fn a_memory_quota_refusal_retries_only_failed_bifs() {
+    for native in [false, true] {
+        let mut vm = Vm::with_probes();
+        let system_limit = Ended::Raised(
+            RawWord::atom(dreamvm_core_word::ATOM_ERROR),
+            RawWord::atom(vm.atoms.intern("system_limit")),
+        );
+        for (function, expected) in [
+            ("refused_once", (Ended::Ok(RawWord::small(8)), 2)),
+            ("refused", (system_limit, 2)),
+            ("refused_yield", (Ended::Ok(RawWord::small(15)), 1)),
+            ("refused_trap", (Ended::Ok(RawWord::small(22)), 1)),
+        ] {
+            for state in ["cold", "warm"] {
+                let quota = IsolateQuotaAccount::new(IsolateMemoryQuota::default());
+                let run = with_isolate_quota(Some(&quota), || {
+                    vm.run("bif_probe_calls", function, native)
+                });
+                assert_eq!(run, expected, "{function}: native {native}, {state}");
+            }
+        }
+    }
+}
+
 #[test]
 fn failed_bifs_do_not_collect_while_gc_is_delayed() {
-    let mut vm = Vm::with_probes();
+    let quota = IsolateQuotaAccount::new(IsolateMemoryQuota::unlimited());
     for (function, collections) in [("body_fail_big", 1), ("guard_fail_big", 0)] {
-        vm.turn(function, false, false); // Resolves the call site.
-        assert_eq!(
-            vm.turn(function, false, true),
-            (collections, 1),
-            "{function}"
-        );
-        assert_eq!(vm.turn(function, true, true), (0, 1), "{function}");
+        for (gc_delayed, collections) in [(false, collections), (true, 0)] {
+            for native in [false, true] {
+                for quota in [None, Some(&quota)] {
+                    let mut vm = Vm::with_probes();
+                    for state in ["cold", "warm"] {
+                        let turn =
+                            with_isolate_quota(quota, || vm.turn(function, gc_delayed, native));
+                        let case = format!(
+                            "{function}: delayed {gc_delayed}, native {native}, {state}, quota {}",
+                            quota.is_some()
+                        );
+                        assert_eq!(turn, (collections, 1), "{case}");
+                    }
+                }
+            }
+        }
     }
 }
 

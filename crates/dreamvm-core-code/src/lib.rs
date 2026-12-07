@@ -3165,27 +3165,21 @@ impl CodeModule {
         }
     }
 
-    /// Clears this instance if it holds nothing but claims, and otherwise leaves it alone
-    /// and returns a copy without native code, caches or hotness. The copy stands for the
-    /// same loaded module, so both count coverage together.
-    fn cleared_or_detached(&self) -> Option<Self> {
-        let mut state = self.lock_jit_state();
-        let holds_code = self.jit_keepalive.get().is_some()
-            || self.whole_module_claim.load(Ordering::Acquire) == WHOLE_MODULE_SPLIT;
-        let holds_caches = || {
-            self.export_ics
-                .iter()
-                .any(|ic| ic.cached_epoch.load(Ordering::Acquire) != 0)
-                || self
-                    .bif_ics
-                    .iter()
-                    .any(|ic| ic.raw_state() != BIF_IC_UNRESOLVED)
-        };
-        if !holds_code && !holds_caches() {
-            self.clear_local_state(&mut state);
-            return None;
+    /// Clears this instance in place when it is not `shared` and never held native code.
+    /// Otherwise leaves it alone and returns a copy without native code, caches or
+    /// hotness. The copy stands for the same loaded module, so both count coverage
+    /// together.
+    ///
+    /// A shared instance is copied even while it is cold: its export caches could later
+    /// take an entry from one code server whose owner the other one does not keep.
+    fn cleared_or_detached(&self, shared: bool) -> Option<Self> {
+        if !shared {
+            let mut state = self.lock_jit_state();
+            if self.accepts_jit_code(None) {
+                self.clear_local_state(&mut state);
+                return None;
+            }
         }
-        drop(state);
         let mut copy = self.clone_with_fresh_ics_without_jit();
         copy.coverage.clone_from(&self.coverage);
         Some(copy)
@@ -3721,10 +3715,28 @@ impl CodeModule {
         true
     }
 
-    /// Marks `func_idx` as refused so it is never re-queued. A published function
-    /// keeps its entry.
-    pub fn mark_func_jit_refused(&self, func_idx: usize) {
-        let _state = self.lock_jit_state();
+    /// Whether native code for the whole module, or for function `func_idx` alone, can
+    /// still be published. Retired code keeps its place, and a module is published either
+    /// as a whole or by function.
+    #[must_use]
+    pub fn accepts_jit_code(&self, func_idx: Option<usize>) -> bool {
+        self.jit_keepalive.get().is_none()
+            && match func_idx {
+                None => self.whole_module_claim.load(Ordering::Acquire) != WHOLE_MODULE_SPLIT,
+                Some(idx) => self
+                    .func_jit_keepalives
+                    .get(idx)
+                    .is_some_and(|owner| owner.get().is_none()),
+            }
+    }
+
+    /// Marks `func_idx` as refused so it is never re-queued, unless the module was cleared
+    /// since the given [`Self::jit_epoch`]. A published function keeps its entry.
+    pub fn mark_func_jit_refused(&self, expected_epoch: u32, func_idx: usize) {
+        let state = self.lock_jit_state();
+        if state.epoch != expected_epoch {
+            return;
+        }
         if let Some(slot) = self.func_jit_slots.get(func_idx)
             && slot.state.load(Ordering::Acquire) != JIT_STATE_READY
         {
@@ -5700,9 +5712,9 @@ impl CodeServer {
 
     /// Mutable variant of [`CodeServer::set_sandbox_policy`] for a `CodeServer` whose copies
     /// may be running. The copies share the policy, but keep their native entries and inline
-    /// caches: this `CodeServer` continues with fresh instances of the modules that have any,
-    /// which compile for the new policy. No copy starts a turn in native code compiled for
-    /// a higher surface.
+    /// caches: this `CodeServer` continues with fresh instances of the modules that anyone
+    /// else holds or that have native code, which compile for the new policy. No copy starts
+    /// a turn in native code compiled for a higher surface.
     pub fn set_sandbox_policy_mut(&mut self, policy: dreamvm_core_bif::SandboxPolicy) {
         // First, so that code compiled for the old policy misses its epoch.
         self.store_sandbox_policy(policy);
@@ -5711,18 +5723,22 @@ impl CodeServer {
             let Some(m) = self.modules_by_id[idx].as_ref() else {
                 continue;
             };
-            let Some(fresh) = m.cleared_or_detached().map(Arc::new) else {
+            let mut indexed: Vec<_> = self
+                .slots
+                .get_mut(&m.name_atom)
+                .into_iter()
+                .flat_map(|slot| [&mut slot.curr, &mut slot.old, &mut slot.pending])
+                .flatten()
+                .filter(|(id, _)| *id as usize == idx)
+                .map(|(_, module)| module)
+                .collect();
+            // This code server holds one reference by id and one per generation index.
+            let shared = Arc::strong_count(m) > 1 + indexed.len();
+            let Some(fresh) = m.cleared_or_detached(shared).map(Arc::new) else {
                 continue;
             };
-            if let Some(slot) = self.slots.get_mut(&m.name_atom) {
-                for (id, module) in [&mut slot.curr, &mut slot.old, &mut slot.pending]
-                    .into_iter()
-                    .flatten()
-                {
-                    if *id as usize == idx {
-                        *module = Arc::clone(&fresh);
-                    }
-                }
+            for module in &mut indexed {
+                **module = Arc::clone(&fresh);
             }
             self.modules_by_id[idx] = Some(fresh);
             replaced = true;

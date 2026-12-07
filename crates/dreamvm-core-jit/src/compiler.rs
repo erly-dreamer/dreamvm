@@ -17248,7 +17248,8 @@ impl JitEngine {
     }
 
     /// Compiles the appropriate unit covering `pc` (whole-module for `<= 512` insns or any module
-    /// already published whole-module, or the enclosing BEAM function for larger modules).
+    /// already published whole-module, or the enclosing BEAM function for larger modules and
+    /// modules already published by function).
     pub fn get_or_compile_for_pc(
         &mut self,
         code_server: &CodeServer,
@@ -17271,14 +17272,28 @@ impl JitEngine {
         let epoch = module.jit_epoch();
         let lits = code_server.global_literals();
         let compiler = self.compiler_for_surface(code_server.sandbox_surface())?;
-        if module.uses_whole_module_jit()
+        let func_idx = module.func_slot_index_containing_pc(pc);
+        let is_split = module.whole_module_claim(core::sync::atomic::Ordering::Acquire)
+            == dreamvm_core_code::WHOLE_MODULE_SPLIT;
+        if (module.uses_whole_module_jit() && !is_split)
             || module.module_rx_entry(core::sync::atomic::Ordering::Acquire) != 0
         {
-            self.get_or_compile_module_with(mod_id, module, epoch, &compiler, atoms, Some(&lits))
+            match self.get_or_compile_module_with(
+                mod_id,
+                module,
+                epoch,
+                &compiler,
+                atoms,
+                Some(&lits),
+            ) {
+                // A function can have been published first.
+                Err(JitCompileError::NotPublished) => self
+                    .published_unit(mod_id, module, func_idx, compiler.sandbox_surface())
+                    .ok_or(JitCompileError::NotPublished),
+                compiled => compiled,
+            }
         } else {
-            let func_idx = module
-                .func_slot_index_containing_pc(pc)
-                .ok_or(JitCompileError::NotAdmitted { insns: 0 })?;
+            let func_idx = func_idx.ok_or(JitCompileError::NotAdmitted { insns: 0 })?;
             self.get_or_compile_func_module_with(
                 mod_id,
                 module,
@@ -17288,6 +17303,21 @@ impl JitEngine {
                 atoms,
                 Some(&lits),
             )
+        }
+    }
+
+    /// The native code a turn enters at `pc`, compiled if needed, or `None` to interpret.
+    fn code_to_enter(
+        &mut self,
+        code_server: &CodeServer,
+        mod_id: u32,
+        pc: u32,
+        atoms: &AtomTable,
+    ) -> Result<Option<Arc<CompiledModule>>, JitCompileError> {
+        match self.get_or_compile_for_pc_with_atoms(code_server, mod_id, pc, Some(atoms)) {
+            Ok(code) => Ok(Some(code)),
+            Err(e) if e.leaves_interpreted() => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -17304,35 +17334,66 @@ impl JitEngine {
         literal_words: Option<&[RawWord]>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
         let surface = compiler.sandbox_surface();
-        let published =
-            || crate::runtime::published_module(module).filter(|c| c.sandbox_surface == surface);
-        if let Some(existing) = published() {
-            self.cache
-                .insert_module(mod_id, module, Arc::clone(&existing));
+        if let Some(existing) = self.published_unit(mod_id, module, None, surface) {
             return Ok(existing);
-        }
-        if let Some(existing) = self
-            .cache
-            .compiled_by_id
-            .get(&(module.instance_id(), surface))
-        {
-            return Ok(Arc::clone(existing));
         }
         if module.insns.len() > JIT_FUNC_INSN_LIMIT || !module.debug_line_sites.is_empty() {
             return Err(JitCompileError::NotAdmitted {
                 insns: module.insns.len(),
             });
         }
-        let compiled =
-            Arc::new(compiler.compile_module_with_context(module, atoms, literal_words)?);
-        let compiled = if compiled.publish_module(module, epoch)? {
-            compiled
-        } else {
-            published().unwrap_or(compiled)
-        };
+        if !module.accepts_jit_code(None) {
+            return Err(JitCompileError::NotPublished);
+        }
+        let compiled = compiler.compile_module_with_context(module, atoms, literal_words)?;
+        self.publish_unit(mod_id, module, epoch, None, compiled)
+    }
+
+    /// The code `module` runs for the whole module, or else for function `func_idx`, if it
+    /// can be entered on `surface`. Caches what it finds.
+    fn published_unit(
+        &mut self,
+        mod_id: u32,
+        module: &Arc<CodeModule>,
+        func_idx: Option<usize>,
+        surface: SandboxSurface,
+    ) -> Option<Arc<CompiledModule>> {
+        if let Some(code) = crate::runtime::published_module(module) {
+            if !code.runs_on(surface) {
+                return None;
+            }
+            self.cache.insert_module(mod_id, module, Arc::clone(&code));
+            return Some(code);
+        }
+        let func_idx = func_idx?;
+        let owner = Arc::clone(module.func_jit_keepalive(func_idx)?);
+        let code = owner.downcast::<CompiledModule>().ok()?;
+        if !code.runs_on(surface) {
+            return None;
+        }
         self.cache
-            .insert_module(mod_id, module, Arc::clone(&compiled));
-        Ok(compiled)
+            .insert_function(mod_id, module, func_idx, Arc::clone(&code));
+        Some(code)
+    }
+
+    /// Publishes the code `compiled` from `module` at `epoch`, for the whole module or for
+    /// function `func_idx`, and returns what the module runs now: code that was published
+    /// first stays. Code the module did not take is dropped, so it is never entered.
+    fn publish_unit(
+        &mut self,
+        mod_id: u32,
+        module: &Arc<CodeModule>,
+        epoch: u32,
+        func_idx: Option<usize>,
+        compiled: CompiledModule,
+    ) -> Result<Arc<CompiledModule>, JitCompileError> {
+        let compiled = Arc::new(compiled);
+        match func_idx {
+            None => compiled.publish_module(module, epoch)?,
+            Some(func_idx) => compiled.publish_function(module, epoch, func_idx)?,
+        };
+        self.published_unit(mod_id, module, func_idx, compiled.sandbox_surface)
+            .ok_or(JitCompileError::NotPublished)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -17347,53 +17408,23 @@ impl JitEngine {
         literal_words: Option<&[RawWord]>,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
         let surface = compiler.sandbox_surface();
-        if let Some(existing) =
-            crate::runtime::published_module(module).filter(|c| c.sandbox_surface == surface)
-        {
-            self.cache
-                .insert_module(mod_id, module, Arc::clone(&existing));
+        if let Some(existing) = self.published_unit(mod_id, module, Some(func_idx), surface) {
             return Ok(existing);
-        }
-        let published = || {
-            let owner = Arc::clone(module.func_jit_keepalive(func_idx)?);
-            let compiled = owner.downcast::<CompiledModule>().ok()?;
-            (compiled.sandbox_surface == surface).then_some(compiled)
-        };
-        if let Some(existing) = published() {
-            self.cache
-                .insert_function(mod_id, module, func_idx, Arc::clone(&existing));
-            return Ok(existing);
-        }
-        if let Some(existing) =
-            self.cache
-                .compiled_funcs
-                .get(&(module.instance_id(), func_idx, surface))
-        {
-            return Ok(Arc::clone(existing));
         }
         if !admits_function(module, func_idx) {
-            module.mark_func_jit_refused(func_idx);
+            module.mark_func_jit_refused(epoch, func_idx);
             let insns = module
                 .function_pc_range(func_idx)
                 .map_or(0, |(s, e)| e.saturating_sub(s));
             return Err(JitCompileError::NotAdmitted { insns });
         }
-        let compiled =
-            match compiler.compile_function_with_context(module, func_idx, atoms, literal_words) {
-                Ok(c) => Arc::new(c),
-                Err(e) => {
-                    module.mark_func_jit_refused(func_idx);
-                    return Err(e);
-                }
-            };
-        let compiled = if compiled.publish_function(module, epoch, func_idx)? {
-            compiled
-        } else {
-            published().unwrap_or(compiled)
-        };
-        self.cache
-            .insert_function(mod_id, module, func_idx, Arc::clone(&compiled));
-        Ok(compiled)
+        if !module.accepts_jit_code(Some(func_idx)) {
+            return Err(JitCompileError::NotPublished);
+        }
+        let compiled = compiler
+            .compile_function_with_context(module, func_idx, atoms, literal_words)
+            .inspect_err(|_| module.mark_func_jit_refused(epoch, func_idx))?;
+        self.publish_unit(mod_id, module, epoch, Some(func_idx), compiled)
     }
 
     /// Compiles and publishes the claimed unit of `mod_id`. The claim is settled either
@@ -17622,8 +17653,13 @@ impl JitEngine {
                     || (tiered_warmup && active_mod.rx_entry_for_pc(actor.hot.pc) != 0))
                     && actor.parked_bif_mfa().is_none()
                     && !interpret_here;
+                let compiled = if use_native {
+                    self.code_to_enter(code_server, active_mod_id, actor.hot.pc, atoms)?
+                } else {
+                    None
+                };
 
-                if !use_native {
+                let Some(mut compiled) = compiled else {
                     let handed_back = core::mem::take(&mut interpret_here);
                     stats.interp_turns += 1;
                     let mut osr_yielded = false;
@@ -17713,7 +17749,7 @@ impl JitEngine {
                         continue;
                     }
                     break out;
-                }
+                };
 
                 stats.native_turns += 1;
                 actor.hot.young_top = actor.exec.heap.young_top as u32;
@@ -17747,14 +17783,7 @@ impl JitEngine {
                         kernel: None,
                         callout_count: 0,
                     });
-                    let mut cur_mod_id = active_mod_id;
                     let pair = loop {
-                        let compiled = self.get_or_compile_for_pc_with_atoms(
-                            code_server,
-                            cur_mod_id,
-                            actor.hot.pc,
-                            Some(atoms),
-                        )?;
                         let p = compiled
                             .artifact
                             .enter_jit_module(&mut actor.hot, &mut ctx)
@@ -17801,8 +17830,13 @@ impl JitEngine {
                                 break p;
                             }
                         }
+                        let Some(next) =
+                            self.code_to_enter(code_server, next_mod_id, actor.hot.pc, atoms)?
+                        else {
+                            break p;
+                        };
                         ctx.switch_to_module_in_place(next_mod_id, next_mod);
-                        cur_mod_id = next_mod_id;
+                        compiled = next;
                     };
                     ctx.sync_native_depths_into_exec(&actor.hot);
                     stats.native_ext_calls += ctx.native_ext_calls;
@@ -17932,7 +17966,7 @@ impl JitEngine {
                     if allow_tierup && let Some(token) = active_mod.try_claim_tierup(actor.hot.pc) {
                         let res = self.compile_claimed(cs, active_mod_id, token);
                         if let Err(e) = res
-                            && !matches!(e, JitCompileError::NotAdmitted { .. })
+                            && !e.leaves_interpreted()
                         {
                             compile_err = Some(e);
                             return TurnOutcome::fault(FAULT_BAD_PC);
@@ -17952,8 +17986,19 @@ impl JitEngine {
                         || (tiered_warmup && active_mod.rx_entry_for_pc(actor.hot.pc) != 0))
                         && actor.parked_bif_mfa().is_none()
                         && !interpret_here;
+                    let compiled = if use_native {
+                        match self.code_to_enter(cs, active_mod_id, actor.hot.pc, atoms) {
+                            Ok(code) => code,
+                            Err(e) => {
+                                compile_err = Some(e);
+                                return TurnOutcome::fault(FAULT_BAD_PC);
+                            }
+                        }
+                    } else {
+                        None
+                    };
 
-                    if !use_native {
+                    let Some(mut compiled) = compiled else {
                         let handed_back = core::mem::take(&mut interpret_here);
                         let mut osr_yielded = false;
                         let out = {
@@ -18031,7 +18076,7 @@ impl JitEngine {
                             {
                                 let res = self.compile_claimed(cs, post_id, token);
                                 if let Err(e) = res
-                                    && !matches!(e, JitCompileError::NotAdmitted { .. })
+                                    && !e.leaves_interpreted()
                                 {
                                     compile_err = Some(e);
                                     return TurnOutcome::fault(FAULT_BAD_PC);
@@ -18040,7 +18085,7 @@ impl JitEngine {
                             if let Some(token) = active_mod.try_claim_tierup(actor.hot.pc) {
                                 let res = self.compile_claimed(cs, active_mod_id, token);
                                 if let Err(e) = res
-                                    && !matches!(e, JitCompileError::NotAdmitted { .. })
+                                    && !e.leaves_interpreted()
                                 {
                                     compile_err = Some(e);
                                     return TurnOutcome::fault(FAULT_BAD_PC);
@@ -18062,7 +18107,7 @@ impl JitEngine {
                             continue;
                         }
                         return out;
-                    }
+                    };
 
                     actor.hot.young_top = actor.exec.heap.young_top as u32;
                     actor.hot.young_limit = if actor.exec.heap.needs_gc
@@ -18102,21 +18147,7 @@ impl JitEngine {
                             }),
                             callout_count: 0,
                         });
-                        let mut cur_mod_id = active_mod_id;
                         let pair = loop {
-                            let compiled = match self.get_or_compile_for_pc_with_atoms(
-                                cs,
-                                cur_mod_id,
-                                actor.hot.pc,
-                                Some(atoms),
-                            ) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    ctx.sync_native_depths_into_exec(&actor.hot);
-                                    compile_err = Some(e);
-                                    return TurnOutcome::fault(FAULT_BAD_PC);
-                                }
-                            };
                             let p = match compiled
                                 .artifact
                                 .enter_jit_module(&mut actor.hot, &mut ctx)
@@ -18162,7 +18193,7 @@ impl JitEngine {
                                 if let Some(token) = next_mod.try_claim_tierup(actor.hot.pc) {
                                     let res = self.compile_claimed(cs, next_mod_id, token);
                                     if let Err(e) = res
-                                        && !matches!(e, JitCompileError::NotAdmitted { .. })
+                                        && !e.leaves_interpreted()
                                     {
                                         ctx.sync_native_depths_into_exec(&actor.hot);
                                         compile_err = Some(e);
@@ -18184,8 +18215,18 @@ impl JitEngine {
                                     break p;
                                 }
                             }
+                            let next =
+                                match self.code_to_enter(cs, next_mod_id, actor.hot.pc, atoms) {
+                                    Ok(Some(code)) => code,
+                                    Ok(None) => break p,
+                                    Err(e) => {
+                                        ctx.sync_native_depths_into_exec(&actor.hot);
+                                        compile_err = Some(e);
+                                        return TurnOutcome::fault(FAULT_BAD_PC);
+                                    }
+                                };
                             ctx.switch_to_module_in_place(next_mod_id, next_mod);
-                            cur_mod_id = next_mod_id;
+                            compiled = next;
                         };
                         ctx.sync_native_depths_into_exec(&actor.hot);
                         pair
@@ -18840,12 +18881,11 @@ impl SharedJitEngine {
                         // A BIF call parked in the last turn resumes in the interpreter, as does
                         // a pc the compiled code has no entry for.
                         let compiled_opt = if actor.parked_bif_mfa().is_none() && !interpret_here {
-                            active_mod
-                                .jit_keepalive_for_pc(actor.hot.pc)
-                                .and_then(|any| any.downcast_ref::<CompiledModule>())
-                                .filter(|c| {
-                                    (c.sandbox_surface as u8) <= (cs.sandbox_surface() as u8)
-                                })
+                            crate::runtime::enterable_code(
+                                active_mod,
+                                actor.hot.pc,
+                                cs.sandbox_surface(),
+                            )
                         } else {
                             None
                         };
@@ -19042,12 +19082,11 @@ impl SharedJitEngine {
                                 {
                                     shared_c.try_bind_static_aot(next_mod, cs.sandbox_surface());
                                 }
-                                let next_compiled = next_mod
-                                    .jit_keepalive_for_pc(actor.hot.pc)
-                                    .and_then(|any| any.downcast_ref::<CompiledModule>())
-                                    .filter(|c| {
-                                        (c.sandbox_surface as u8) <= (cs.sandbox_surface() as u8)
-                                    });
+                                let next_compiled = crate::runtime::enterable_code(
+                                    next_mod,
+                                    actor.hot.pc,
+                                    cs.sandbox_surface(),
+                                );
                                 let Some(next_c) = next_compiled else {
                                     if !cs.boot_in_progress() {
                                         next_mod.note_warmup_call(actor.hot.pc);
