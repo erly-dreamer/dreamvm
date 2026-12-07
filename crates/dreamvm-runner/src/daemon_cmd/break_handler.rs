@@ -13,8 +13,8 @@
 //! interrupt character so Ctrl-C reaches the shell (`erts_replace_intr`).
 
 use std::fmt::Write as _;
-use std::os::fd::BorrowedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use dreamvm_core_actor::{DetachedTerm, PidSlotDirectory, SignalEnvelope};
@@ -22,6 +22,7 @@ use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_host_runtime::config::{BreakMode, CrashdumpConfig};
 use dreamvm_resources::os_signal::{Disposition, OsSignal, OsSignalOwner, SignalTrap};
+use rustix::io::FdFlags;
 use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
 
 const HELP: &str = "BREAK: (a)bort (A)bort with dump (c)ontinue (p)roc info (i)nfo\n       (l)oaded (v)ersion (k)ill (D)b-tables (d)istribution\n";
@@ -37,52 +38,80 @@ pub(crate) struct BreakVm {
     pub(crate) ports: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
 }
 
+/// What the break menu reads about the running VM, and how a fatal `A` dumps.
 struct BreakState {
     vm: BreakVm,
-    /// The terminal mode at emulator start (`erl_sys_initial_tty_mode`).
-    initial_tty: Option<Termios>,
     /// Where and how the menu's crash dump is written, and whether it is.
     crashdump: CrashdumpConfig,
-    requested: AtomicBool,
-    doorbell: Doorbell,
 }
 
-/// What the break worker is doing.
+/// What the break worker is doing. SIGINT admission and the worker's
+/// lifecycle share one value under one lock, so no transition has a window in
+/// which a signal is seen by one side and missed by the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    /// Waiting for a SIGINT.
     Idle,
-    /// A SIGINT asked for the menu.
-    Requested,
-    /// The menu owns standard input.
+    /// A SIGINT asked for the menu; a second one exits the emulator.
+    Pending,
+    /// The menu owns standard input; a SIGINT exits the emulator.
     Menu,
-    /// The handler was dropped; the worker ends once it is no longer in the menu.
+    /// The handler was dropped; no menu opens and the worker ends.
     Stopped,
 }
 
-/// Wakes the break worker for a menu request and tells it to end.
-struct Doorbell {
-    phase: Mutex<Phase>,
-    wake: Condvar,
+/// What a SIGINT does (`sys.c::break_requested`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Interrupt {
+    /// The menu was requested.
+    Queued,
+    /// A break was already requested or open: exit the emulator.
+    Exit,
+    /// The handler is stopped.
+    Ignored,
 }
 
-impl Doorbell {
-    const fn new() -> Self {
-        Self {
+/// The break worker's phase, its menu input, and the pipe that cancels a menu
+/// waiting on that input.
+struct Control {
+    phase: Mutex<Phase>,
+    wake: Condvar,
+    /// The descriptor the menu reads keys from.
+    input: Box<dyn AsFd + Send + Sync>,
+    cancel_rx: OwnedFd,
+    cancel_tx: OwnedFd,
+}
+
+impl Control {
+    fn new(input: Box<dyn AsFd + Send + Sync>) -> rustix::io::Result<Self> {
+        let (cancel_rx, cancel_tx) = rustix::pipe::pipe()?;
+        // `pipe_with` is not portable (macOS has no `pipe2`).
+        rustix::io::fcntl_setfd(&cancel_rx, FdFlags::CLOEXEC)?;
+        rustix::io::fcntl_setfd(&cancel_tx, FdFlags::CLOEXEC)?;
+        Ok(Self {
             phase: Mutex::new(Phase::Idle),
             wake: Condvar::new(),
-        }
+            input,
+            cancel_rx,
+            cancel_tx,
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Phase> {
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Asks for the menu, unless one is already asked for, open, or stopped.
-    fn request(&self) {
+    /// Admits a SIGINT.
+    fn interrupt(&self) -> Interrupt {
         let mut phase = self.lock();
-        if *phase == Phase::Idle {
-            *phase = Phase::Requested;
-            self.wake.notify_one();
+        match *phase {
+            Phase::Idle => {
+                *phase = Phase::Pending;
+                self.wake.notify_one();
+                Interrupt::Queued
+            }
+            Phase::Pending | Phase::Menu => Interrupt::Exit,
+            Phase::Stopped => Interrupt::Ignored,
         }
     }
 
@@ -98,7 +127,7 @@ impl Doorbell {
                         .wait(phase)
                         .unwrap_or_else(PoisonError::into_inner);
                 }
-                Phase::Requested => {
+                Phase::Pending => {
                     *phase = Phase::Menu;
                     return true;
                 }
@@ -107,7 +136,7 @@ impl Doorbell {
         }
     }
 
-    /// Leaves the menu, so the next request opens another.
+    /// Leaves the menu, so the next SIGINT requests another.
     fn menu_closed(&self) {
         let mut phase = self.lock();
         if *phase == Phase::Menu {
@@ -115,35 +144,53 @@ impl Doorbell {
         }
     }
 
-    /// Stops the worker. Returns whether it is waiting for a request, and so
-    /// ends at once; one inside the menu ends when the menu does.
-    fn stop(&self) -> bool {
-        let mut phase = self.lock();
-        let idle = *phase != Phase::Menu;
-        *phase = Phase::Stopped;
+    /// Stops the worker and wakes a menu that is waiting for a key. The wake
+    /// byte stays in the pipe, so a menu that has not started waiting yet sees
+    /// it too.
+    fn stop(&self) {
+        *self.lock() = Phase::Stopped;
         self.wake.notify_one();
-        idle
+        let _ = rustix::io::write(&self.cancel_tx, &[0]);
+    }
+
+    /// `sys_get_key(0)`: the first byte of one read, `Eof` at end of input,
+    /// or `Cancelled` once the handler is stopped.
+    fn get_key(&self) -> Key {
+        let input = self.input.as_fd();
+        next_key(
+            || {
+                use rustix::event::{PollFd, PollFlags};
+                let mut fds = [
+                    PollFd::new(&self.cancel_rx, PollFlags::IN),
+                    PollFd::new(&input, PollFlags::IN | PollFlags::HUP),
+                ];
+                rustix::event::poll(&mut fds, None)?;
+                Ok(if fds[0].revents().is_empty() {
+                    Wake::Input
+                } else {
+                    Wake::Cancel
+                })
+            },
+            |buf| rustix::io::read(input, buf),
+        )
     }
 }
 
 /// The break handler's SIGINT trap and worker thread.
 ///
-/// Dropping it stops the trap, then the worker. The worker is joined when it
-/// is waiting for a request; one inside the menu is left to end with the menu,
-/// which owns standard input until its operator answers.
+/// Dropping it stops the trap, wakes a menu that is waiting for a key, and
+/// joins the worker, so no menu outlives the VM it reads.
 pub(super) struct BreakHandler {
     trap: Option<SignalTrap>,
-    state: Arc<BreakState>,
+    control: Arc<Control>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for BreakHandler {
     fn drop(&mut self) {
         drop(self.trap.take());
-        let idle = self.state.doorbell.stop();
-        if let Some(worker) = self.worker.take()
-            && idle
-        {
+        self.control.stop();
+        if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
@@ -195,18 +242,17 @@ pub(super) fn install(
         None => {}
     }
 
-    let state = Arc::new(BreakState {
-        vm,
-        initial_tty,
-        crashdump,
-        requested: AtomicBool::new(false),
-        doorbell: Doorbell::new(),
-    });
-    let runner = Arc::clone(&state);
-    let worker = match std::thread::Builder::new()
-        .name("dream-break".to_owned())
-        .spawn(move || break_thread(&runner))
-    {
+    let control = match Control::new(Box::new(std::io::stdin())) {
+        Ok(control) => Arc::new(control),
+        Err(error) => {
+            tracing::warn!("break handler wake pipe could not be created: {error}");
+            return None;
+        }
+    };
+    let state = BreakState { vm, crashdump };
+    let worker = match spawn_worker(Arc::clone(&control), initial_tty, move |control| {
+        do_break(&state, control);
+    }) {
         Ok(worker) => worker,
         Err(error) => {
             // A missing break handler is a degraded mode, not a startup abort:
@@ -215,13 +261,12 @@ pub(super) fn install(
             return None;
         }
     };
-    let requests = Arc::clone(&state);
+    let requests = Arc::clone(&control);
     let trap = owner.trap(OsSignal::Int, move |_, _| {
         // sys.c::break_requested: a second request exits at once.
-        if requests.requested.swap(true, Ordering::AcqRel) {
+        if requests.interrupt() == Interrupt::Exit {
             exit(ERTS_INTR_EXIT_STATUS);
         }
-        requests.doorbell.request();
     });
     let trap = match trap {
         Ok(trap) => Some(trap),
@@ -234,7 +279,7 @@ pub(super) fn install(
     // ends it.
     Some(BreakHandler {
         trap,
-        state,
+        control,
         worker: Some(worker),
     })
 }
@@ -247,22 +292,33 @@ fn exit(code: i32) -> ! {
     dreamvm_resources::process_exit::exit(code)
 }
 
-fn break_thread(state: &BreakState) {
-    while state.doorbell.wait_for_menu() {
+fn spawn_worker(
+    control: Arc<Control>,
+    initial_tty: Option<Termios>,
+    mut menu: impl FnMut(&Control) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("dream-break".to_owned())
+        .spawn(move || run_worker(&control, initial_tty.as_ref(), &mut menu))
+}
+
+/// Opens `menu` for each admitted SIGINT, with the terminal back in
+/// `initial_tty` (`erts_do_break_handling`), until the handler is stopped.
+fn run_worker(control: &Control, initial_tty: Option<&Termios>, menu: &mut dyn FnMut(&Control)) {
+    while control.wait_for_menu() {
         dreamvm_bif_stdlib::prim_tty::set_break_active(true);
         let stdin = rustix::stdio::stdin();
-        let saved = state.initial_tty.as_ref().and_then(|initial| {
+        let saved = initial_tty.and_then(|initial| {
             let current = termios::tcgetattr(stdin).ok()?;
             termios::tcsetattr(stdin, OptionalActions::Now, initial).ok()?;
             Some(current)
         });
-        do_break(state);
-        state.requested.store(false, Ordering::Release);
+        menu(control);
         if let Some(saved) = saved {
             let _ = termios::tcsetattr(stdin, OptionalActions::Now, &saved);
         }
         dreamvm_bif_stdlib::prim_tty::set_break_active(false);
-        state.doorbell.menu_closed();
+        control.menu_closed();
     }
 }
 
@@ -289,61 +345,66 @@ fn write_all(fd: BorrowedFd<'_>, mut bytes: &[u8]) {
     }
 }
 
-/// `sys_get_key(0)`: the first byte of one read, or `None` at end of input.
-fn get_key() -> Option<u8> {
-    let stdin = rustix::stdio::stdin();
-    next_key(
-        || {
-            let mut fds = [rustix::event::PollFd::new(
-                &stdin,
-                rustix::event::PollFlags::IN | rustix::event::PollFlags::HUP,
-            )];
-            rustix::event::poll(&mut fds, None).map(drop)
-        },
-        |buf| rustix::io::read(stdin, buf),
-    )
+/// What a menu key wait produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Key {
+    Byte(u8),
+    /// End of input, or an input error.
+    Eof,
+    /// The handler was stopped while the menu waited.
+    Cancelled,
+}
+
+/// What ended a wait for a key.
+enum Wake {
+    Input,
+    Cancel,
 }
 
 /// Waits until input is ready with `wait`, then reads it with `read`. Only a
 /// completed wait leads to a read, as `sys.c` reads only after `select`
 /// succeeds; an interrupted one waits again.
 fn next_key(
-    mut wait: impl FnMut() -> rustix::io::Result<()>,
+    mut wait: impl FnMut() -> rustix::io::Result<Wake>,
     mut read: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
-) -> Option<u8> {
+) -> Key {
     let mut buf = [0u8; 64];
     loop {
         match wait() {
-            Ok(()) => {}
+            Ok(Wake::Input) => {}
+            Ok(Wake::Cancel) => return Key::Cancelled,
             Err(rustix::io::Errno::INTR) => continue,
-            Err(_) => return None,
+            Err(_) => return Key::Eof,
         }
         match read(&mut buf) {
-            Ok(0) => return None,
-            Ok(_) => return Some(buf[0]),
+            Ok(0) => return Key::Eof,
+            Ok(_) => return Key::Byte(buf[0]),
             Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
-            Err(_) => return None,
+            Err(_) => return Key::Eof,
         }
     }
 }
 
-fn do_break(state: &BreakState) {
-    let tty = termios::isatty(rustix::stdio::stdin()) && termios::isatty(rustix::stdio::stdout());
+fn do_break(state: &BreakState, control: &Control) {
+    let tty = termios::isatty(control.input.as_fd()) && termios::isatty(rustix::stdio::stdout());
     let clearscreen = if tty { "\x1b[J" } else { "" };
     print(&format!("\n{clearscreen}{HELP}"));
     loop {
-        let Some(key) = get_key() else {
-            exit(0);
+        let key = match control.get_key() {
+            Key::Byte(key) => key,
+            Key::Eof => exit(0),
+            Key::Cancelled => return,
         };
         match key {
             b'q' | b'a' | b'*' => exit(0),
             b'A' => {
                 print("Crash dump requested by user\n");
                 // Like every other dump entry point, a disabled or zero-budget
-                // configuration writes nothing.
+                // configuration writes nothing; a positive budget is enforced
+                // from before the dump is built, as OTP arms its alarm first.
                 let dump = &state.crashdump;
                 if dump.enabled {
-                    crate::daemon_cmd::write_crashdump_now(
+                    crate::daemon_cmd::write_fatal_crashdump_now(
                         "Crash dump requested by user",
                         dump.path.as_deref(),
                         dump.dump_seconds,
@@ -391,7 +452,7 @@ fn do_break(state: &BreakState) {
                 return;
             }
             b'k' => {
-                process_killer(&state.vm);
+                process_killer(&state.vm, control);
                 return;
             }
             b'\n' => {}
@@ -503,7 +564,7 @@ fn process_info(vm: &BreakVm, pid: RawWord) -> String {
 /// `break.c::process_killer`: descending pid order (highest `(number, serial)`
 /// first, as break.c's descending process-table walk lands), one key per
 /// process.
-fn process_killer(vm: &BreakVm) {
+fn process_killer(vm: &BreakVm, control: &Control) {
     print("\n\nProcess Information\n\n--------------------------------------------------\n");
     let mut pids = live_pids(vm);
     pids.reverse();
@@ -513,11 +574,11 @@ fn process_killer(vm: &BreakVm) {
         }
         print(&process_info(vm, pid));
         print("(k)ill (n)ext (r)eturn:\n");
-        match get_key() {
-            None => exit(0),
-            Some(b'k') => kill(vm, pid),
-            Some(b'n') => {}
-            Some(_) => return,
+        match control.get_key() {
+            Key::Eof => exit(0),
+            Key::Byte(b'k') => kill(vm, pid),
+            Key::Byte(b'n') => {}
+            Key::Byte(_) | Key::Cancelled => return,
         }
     }
 }
@@ -761,7 +822,7 @@ mod tests {
                 if waits.fetch_add(1, Ordering::SeqCst) == 0 {
                     Err(Errno::INTR)
                 } else {
-                    Ok(())
+                    Ok(Wake::Input)
                 }
             },
             |buf| {
@@ -774,18 +835,18 @@ mod tests {
                 Ok(1)
             },
         );
-        assert_eq!(key, Some(b'p'));
+        assert_eq!(key, Key::Byte(b'p'));
     }
 
     #[test]
     fn key_reading_ends_at_end_of_input_and_on_errors() {
-        let read = |first: rustix::io::Result<usize>| next_key(|| Ok(()), |_| first);
-        assert_eq!(read(Ok(0)), None);
-        assert_eq!(read(Err(Errno::IO)), None);
-        assert_eq!(next_key(|| Err(Errno::BADF), |_| Ok(1)), None);
+        let read = |first: rustix::io::Result<usize>| next_key(|| Ok(Wake::Input), |_| first);
+        assert_eq!(read(Ok(0)), Key::Eof);
+        assert_eq!(read(Err(Errno::IO)), Key::Eof);
+        assert_eq!(next_key(|| Err(Errno::BADF), |_| Ok(1)), Key::Eof);
         let reads = AtomicUsize::new(0);
         let key = next_key(
-            || Ok(()),
+            || Ok(Wake::Input),
             |buf| {
                 if reads.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Err(Errno::AGAIN);
@@ -794,29 +855,21 @@ mod tests {
                 Ok(1)
             },
         );
-        assert_eq!(key, Some(b'c'));
+        assert_eq!(key, Key::Byte(b'c'));
     }
 
-    /// Runs a worker like `break_thread` over `doorbell`, counting its menus.
-    fn spawn_worker(
-        doorbell: &Arc<Doorbell>,
-        menus: &Arc<AtomicUsize>,
-        hold: Option<Arc<(Mutex<bool>, Condvar)>>,
-    ) -> std::thread::JoinHandle<()> {
-        let (doorbell, menus) = (Arc::clone(doorbell), Arc::clone(menus));
-        std::thread::spawn(move || {
-            while doorbell.wait_for_menu() {
-                menus.fetch_add(1, Ordering::SeqCst);
-                if let Some(hold) = &hold {
-                    let (open, closed) = &**hold;
-                    let mut open = open.lock().unwrap();
-                    while *open {
-                        open = closed.wait(open).unwrap();
-                    }
-                }
-                doorbell.menu_closed();
-            }
-        })
+    #[test]
+    fn a_cancelled_wait_reads_nothing() {
+        let key = next_key(
+            || Ok(Wake::Cancel),
+            |_| panic!("a cancelled menu must not read"),
+        );
+        assert_eq!(key, Key::Cancelled);
+    }
+
+    fn pipe_control() -> (Arc<Control>, OwnedFd) {
+        let (rx, tx) = rustix::pipe::pipe().unwrap();
+        (Arc::new(Control::new(Box::new(rx)).unwrap()), tx)
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -827,58 +880,131 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_stopped_idle_worker_ends_and_can_be_joined() {
-        let doorbell = Arc::new(Doorbell::new());
-        let menus = Arc::new(AtomicUsize::new(0));
-        let worker = spawn_worker(&doorbell, &menus, None);
-        doorbell.request();
-        wait_until("the first menu", || menus.load(Ordering::SeqCst) == 1);
-        wait_until("the menu to close", || *doorbell.lock() == Phase::Idle);
-        doorbell.request();
-        wait_until("the second menu", || menus.load(Ordering::SeqCst) == 2);
-        wait_until("the menu to close", || *doorbell.lock() == Phase::Idle);
-        assert!(doorbell.stop(), "an idle worker ends at once");
-        worker.join().unwrap();
-        doorbell.request();
-        assert_eq!(
-            menus.load(Ordering::SeqCst),
-            2,
-            "a stopped handler opens no menu"
-        );
+    /// A menu that closes after one key, like `do_break`'s `c`, and otherwise
+    /// waits on its input through the same cancellable read.
+    fn key_menu(
+        opened: &Arc<AtomicUsize>,
+        cancelled: &Arc<AtomicUsize>,
+    ) -> impl FnMut(&Control) + Send + 'static + use<> {
+        let (opened, cancelled) = (Arc::clone(opened), Arc::clone(cancelled));
+        move |control| {
+            opened.fetch_add(1, Ordering::SeqCst);
+            match control.get_key() {
+                Key::Byte(_) => {}
+                Key::Cancelled => {
+                    cancelled.fetch_add(1, Ordering::SeqCst);
+                }
+                Key::Eof => panic!("the test keeps the input open"),
+            }
+        }
     }
 
     #[test]
-    fn a_menu_is_not_reopened_while_it_is_open_and_ends_the_worker_when_it_closes() {
-        let doorbell = Arc::new(Doorbell::new());
-        let menus = Arc::new(AtomicUsize::new(0));
-        let hold = Arc::new((Mutex::new(true), Condvar::new()));
-        let worker = spawn_worker(&doorbell, &menus, Some(Arc::clone(&hold)));
-        doorbell.request();
-        wait_until("the menu to open", || *doorbell.lock() == Phase::Menu);
-        doorbell.request();
-        assert_eq!(
-            *doorbell.lock(),
-            Phase::Menu,
-            "no second request while open"
-        );
-        assert!(
-            !doorbell.stop(),
-            "a worker inside the menu cannot be joined yet"
-        );
-        *hold.0.lock().unwrap() = false;
-        hold.1.notify_one();
+    fn a_stopped_idle_worker_ends_and_can_be_joined() {
+        let (control, input) = pipe_control();
+        let (opened, cancelled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let worker =
+            spawn_worker(Arc::clone(&control), None, key_menu(&opened, &cancelled)).unwrap();
+        for round in 1..=2 {
+            assert_eq!(control.interrupt(), Interrupt::Queued);
+            rustix::io::write(&input, b"c").unwrap();
+            wait_until("the menu to close", || {
+                opened.load(Ordering::SeqCst) == round && *control.lock() == Phase::Idle
+            });
+        }
+        control.stop();
         worker.join().unwrap();
-        assert_eq!(menus.load(Ordering::SeqCst), 1);
+        assert_eq!(control.interrupt(), Interrupt::Ignored);
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            2,
+            "a stopped handler opens no menu"
+        );
+        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn a_request_pending_at_stop_opens_no_menu() {
-        let doorbell = Arc::new(Doorbell::new());
-        doorbell.request();
-        assert!(doorbell.stop());
+        let (control, _input) = pipe_control();
+        assert_eq!(control.interrupt(), Interrupt::Queued);
+        control.stop();
+        let (opened, cancelled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        spawn_worker(Arc::clone(&control), None, key_menu(&opened, &cancelled))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+    }
+
+    /// Dropping the handler while a menu waits for a key wakes the menu and
+    /// joins the worker; the input never delivers a key, so only the wake pipe
+    /// can end the wait.
+    #[test]
+    fn dropping_the_handler_wakes_an_open_menu_and_joins_the_worker() {
+        let (control, _input) = pipe_control();
+        let (opened, cancelled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let worker =
+            spawn_worker(Arc::clone(&control), None, key_menu(&opened, &cancelled)).unwrap();
+        let handler = BreakHandler {
+            trap: None,
+            control: Arc::clone(&control),
+            worker: Some(worker),
+        };
+        assert_eq!(control.interrupt(), Interrupt::Queued);
+        wait_until("the menu to open", || *control.lock() == Phase::Menu);
+        let (done, joined) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(handler);
+            let _ = done.send(());
+        });
+        joined
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the handler must not wait for the operator");
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        assert_eq!(*control.lock(), Phase::Stopped);
+    }
+
+    /// A SIGINT while a break is pending or open exits; one that arrives right
+    /// after the menu returns requests another menu instead of being lost.
+    #[test]
+    fn a_signal_after_the_menu_returns_requests_another_menu() {
+        let control = Control::new(Box::new(std::io::stdin())).unwrap();
+        assert_eq!(control.interrupt(), Interrupt::Queued);
+        assert_eq!(control.interrupt(), Interrupt::Exit, "pending");
+        assert!(control.wait_for_menu());
+        assert_eq!(control.interrupt(), Interrupt::Exit, "open");
+        control.menu_closed();
+        assert_eq!(control.interrupt(), Interrupt::Queued, "after the menu");
+        assert!(control.wait_for_menu());
+        control.menu_closed();
+        control.stop();
+        assert_eq!(control.interrupt(), Interrupt::Ignored);
+    }
+
+    /// Signals racing a worker that opens and closes menus as fast as it can
+    /// are each either queued into exactly one menu or rejected as a second
+    /// request; none is queued and then dropped.
+    #[test]
+    fn every_queued_signal_opens_exactly_one_menu() {
+        let (control, _input) = pipe_control();
         let menus = Arc::new(AtomicUsize::new(0));
-        spawn_worker(&doorbell, &menus, None).join().unwrap();
-        assert_eq!(menus.load(Ordering::SeqCst), 0);
+        let counted = Arc::clone(&menus);
+        let worker = spawn_worker(Arc::clone(&control), None, move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        let mut queued = 0;
+        for _ in 0..5_000 {
+            if control.interrupt() == Interrupt::Queued {
+                queued += 1;
+            }
+        }
+        wait_until("every queued menu to run", || {
+            menus.load(Ordering::SeqCst) == queued && *control.lock() == Phase::Idle
+        });
+        control.stop();
+        worker.join().unwrap();
+        assert_eq!(menus.load(Ordering::SeqCst), queued);
     }
 }

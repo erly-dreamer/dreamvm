@@ -133,6 +133,37 @@ fn bare_name_refusal_message(
     format!("Can't set {word} node name!\nPlease check your configuration\n({hint})")
 }
 
+/// Qualifies the `-sname`/`-name` boot's node name as `net_kernel:create_name/3`
+/// does, before anything is prepared for it: a name with no host part (`foo` or
+/// `foo@`) takes the host derived for the node name mode, and the result is
+/// held to the same head and host grammar the guest's distribution start
+/// applies, so a refused name never reaches cookie lookup, which can mint a
+/// cookie file.
+pub(super) fn qualify_boot_node(config: VmConfig) -> Result<VmConfig, DaemonError> {
+    let Some(name) = config.node.as_deref() else {
+        return Ok(config);
+    };
+    let host_part_empty = name.find('@').is_none_or(|at| at + 1 == name.len());
+    let candidate = if host_part_empty {
+        let head = name.strip_suffix('@').unwrap_or(name);
+        let host = host_part_for_bare_name(config.node_name_mode)
+            .map_err(|refusal| DaemonError::exception(bare_name_refusal_message(head, refusal)))?;
+        format!("{head}@{host}")
+    } else {
+        name.to_owned()
+    };
+    #[cfg(feature = "distribution")]
+    let candidate = DistBringup::qualify(&candidate, config.node_name_mode.is_long())
+        .map_err(|refusal| DaemonError::exception(refusal.trim_end().to_owned()))?;
+    if candidate != name {
+        daemon_note!("dreamvm daemon: qualified node name {name} -> {candidate}");
+    }
+    Ok(VmConfig {
+        node: Some(candidate),
+        ..config
+    })
+}
+
 fn run_core_node_inner(
     runtime: &tokio::runtime::Runtime,
     args: DaemonArgs,
@@ -153,26 +184,7 @@ fn run_core_node_inner(
     }
 
     let selected_node = config.node.clone();
-    let config = if let Some(ref name) = config.node
-        && !name.contains('@')
-    {
-        let host = match host_part_for_bare_name(config.node_name_mode) {
-            Ok(host) => host,
-            Err(refusal) => {
-                return Err(DaemonError::exception(bare_name_refusal_message(
-                    name, refusal,
-                )));
-            }
-        };
-        let qualified = format!("{name}@{host}");
-        daemon_note!("dreamvm daemon: qualified node name {name} -> {qualified}");
-        VmConfig {
-            node: Some(qualified),
-            ..config
-        }
-    } else {
-        config
-    };
+    let config = qualify_boot_node(config)?;
 
     // Compatibility tool launches (`erl`, `elixir`, `mix`, `iex`, `elixirc`,
     // etc.) always default `-progname` to `erl`, matching stock `bin/erl` /
@@ -1590,10 +1602,16 @@ pub(crate) fn run_code_path(
 ) -> CodePath {
     let otp = resolve_otp_source_opt(None, config_otp_root, bundle).ok();
     // `run_boot_args` has already refused an OTP root whose libraries cannot be
-    // listed, so the error case is not reached.
+    // listed, so only a tree that changed since is left; say so rather than
+    // resolve the module on a different inventory than the boot's.
     let otp_lib_paths = otp
         .as_ref()
-        .and_then(|otp| otp.lib_ebins().ok())
+        .map(|otp| {
+            otp.lib_ebins().unwrap_or_else(|error| {
+                tracing::warn!("OTP library inventory changed since boot arguments: {error}");
+                Vec::new()
+            })
+        })
         .unwrap_or_default();
     let sources = CodePathSources {
         pa,
@@ -2916,6 +2934,20 @@ mod tests {
 
     fn lossy_text(arg: &InitArg) -> String {
         arg.as_os_str().to_string_lossy().into_owned()
+    }
+
+    /// Library directory names are native paths: one that is not UTF-8 is
+    /// still a library.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_library_directory_with_a_non_utf8_name_is_listed() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"odd-\xff");
+        let ebin = root.path().join("lib").join(name).join("ebin");
+        std::fs::create_dir_all(&ebin).unwrap();
+        assert_eq!(otp_lib_ebins_on_disk(root.path()).unwrap(), [ebin]);
     }
 
     #[test]

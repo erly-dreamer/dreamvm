@@ -348,9 +348,42 @@ mod tests {
         assert_eq!(qualify("@", false), qualify("", false));
     }
 
+    fn named_boot(name: &str) -> VmConfig {
+        VmConfig {
+            node: Some(name.to_owned()),
+            ..VmConfig::default()
+        }
+    }
+
+    /// The named-boot entry applies the guest's own name grammar, and derives
+    /// a missing host for `foo@` as it does for a bare `foo`.
+    #[test]
+    fn a_named_boot_validates_and_qualifies_its_name() {
+        use super::super::core_daemon::qualify_boot_node;
+
+        let qualified = |name: &str| qualify_boot_node(named_boot(name)).map(|c| c.node);
+        for refused in ["bad.name@host", "a b@host", "@host", "n@a b"] {
+            let error = qualified(refused).unwrap_err();
+            assert!(
+                error.to_string().contains("Invalid node name!"),
+                "{refused:?}: {error}"
+            );
+        }
+        assert_eq!(qualified("n@host").unwrap().as_deref(), Some("n@host"));
+        match (qualified("foo@"), qualified("foo")) {
+            (Ok(trailing), Ok(bare)) => {
+                assert_eq!(trailing, bare);
+                assert!(trailing.is_some_and(|name| name.len() > "foo@".len()));
+            }
+            (Err(trailing), Err(bare)) => assert_eq!(trailing.to_string(), bare.to_string()),
+            (trailing, bare) => panic!("`foo@` and `foo` differ: {trailing:?} vs {bare:?}"),
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_invalid_node_name_creates_no_cookie_file() {
+        use super::super::core_daemon::qualify_boot_node;
         use super::super::guest_args::{GuestArgs, guest_flag};
         use dreamvm_host_runtime::config::CookieMode;
 
@@ -365,6 +398,13 @@ mod tests {
         );
         let mut config = VmConfig::default();
         config.security.cookie_mode = CookieMode::AutoMint;
+
+        // The wire name parser accepts this; the guest's local-name grammar
+        // does not, and the named boot refuses it before any cookie lookup.
+        let mut refused = config.clone();
+        refused.node = Some("bad.name@host".to_owned());
+        assert!(qualify_boot_node(refused).is_err());
+        assert!(!home.path().join(".erlang.cookie").exists());
 
         let refused = name_and_cookie(&config, &cookie_home, "not a node name").unwrap_err();
         assert!(

@@ -729,6 +729,24 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
     }
 }
 
+/// [`write_crashdump_now`] for a dump that ends the VM: a positive budget is
+/// enforced by the hard-exit watchdog armed before the dump is built, so
+/// snapshot capture or a blocked write cannot outlast it, as OTP arms its
+/// alarm before opening the dump file.
+pub(crate) fn write_fatal_crashdump_now(
+    slogan: &str,
+    crashdump_path: Option<&std::path::Path>,
+    erl_crash_dump_seconds: Option<u64>,
+    format: dreamvm_host_runtime::config::CrashdumpFormat,
+) {
+    let _watchdog = crash_dump_seconds_from_env()
+        .or(erl_crash_dump_seconds)
+        .filter(|seconds| *seconds > 0)
+        .map(std::time::Duration::from_secs)
+        .map(FatalDumpWatchdog::start);
+    write_crashdump_now(slogan, crashdump_path, erl_crash_dump_seconds, format);
+}
+
 /// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dreamvm.toml
 /// [observability.crashdump] path` / the default `erl_crash.dump`. A zero dump budget
 /// (`ERL_CRASH_DUMP_SECONDS=0`, `timeout = 0`, or `ERL_CRASH_DUMP_BYTES=0`) writes nothing,
@@ -1037,6 +1055,23 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        /// Puts back the route found when it was made, so the process-wide
+        /// state does not outlive the test.
+        struct RestoreBootSigterm(Option<BootSigterm>);
+        impl Drop for RestoreBootSigterm {
+            fn drop(&mut self) {
+                *BOOT_SIGTERM
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = self.0.take();
+            }
+        }
+
+        let _restore = RestoreBootSigterm(
+            BOOT_SIGTERM
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
         let stop_flag = Arc::new(AtomicBool::new(false));
         super::set_boot_sigterm(BootSigterm {
             code_server: std::sync::Weak::new(),

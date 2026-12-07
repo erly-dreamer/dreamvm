@@ -383,6 +383,7 @@ fn dot_erlang_exists_for_clean_boot(
         .or_else(|| effective_beam_environment_value(args, "HOME"));
     let environment = |name: &str| effective_beam_environment_value(args, name);
     startup_file_dirs(
+        Platform::HOST,
         home,
         environment("HOME"),
         environment("XDG_CONFIG_HOME"),
@@ -392,26 +393,53 @@ fn dot_erlang_exists_for_clean_boot(
     .any(|dir| dir.join(".erlang").is_file())
 }
 
-/// The directories `.erlang` is searched in, from the `-home` value and the
-/// environment variables `filename:basedir(user_config, "erlang")` reads.
+/// The operating-system families `filename:basedir/3` distinguishes.
+#[derive(Clone, Copy)]
+enum Platform {
+    Linux,
+    Macos,
+    Windows,
+}
+
+impl Platform {
+    const HOST: Self = if cfg!(windows) {
+        Self::Windows
+    } else if cfg!(target_os = "macos") {
+        Self::Macos
+    } else {
+        Self::Linux
+    };
+}
+
+/// The directories `.erlang` is searched in: the working directory, the
+/// `-home` value, and `filename:basedir(user_config, "erlang")`.
+///
+/// The user config base follows `filename.erl`: `XDG_CONFIG_HOME` on Linux and
+/// `APPDATA` on Windows when set, otherwise (and always on macOS) a directory
+/// under `HOME`, which is the first `-home` value when `HOME` is unset.
 fn startup_file_dirs(
+    platform: Platform,
     home: Option<std::ffi::OsString>,
     env_home: Option<std::ffi::OsString>,
     xdg_config_home: Option<std::ffi::OsString>,
     appdata: Option<std::ffi::OsString>,
 ) -> Vec<PathBuf> {
-    let user_config = if cfg!(windows) {
-        appdata.map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        env_home.map(|home| Path::new(&home).join("Library/Application Support"))
-    } else {
-        xdg_config_home
+    let under_home = |dir: &str| {
+        env_home
+            .as_ref()
+            .or(home.as_ref())
+            .map(|home| Path::new(home).join(dir))
+    };
+    let user_config = match platform {
+        Platform::Windows => appdata.map(PathBuf::from).or_else(|| under_home("Roaming")),
+        Platform::Macos => under_home("Library/Application Support"),
+        Platform::Linux => xdg_config_home
             .map(PathBuf::from)
-            .or_else(|| env_home.map(|home| Path::new(&home).join(".config")))
+            .or_else(|| under_home(".config")),
     };
     [
         Some(PathBuf::new()),
-        home.map(PathBuf::from),
+        home.as_ref().map(PathBuf::from),
         user_config.map(|dir| dir.join("erlang")),
     ]
     .into_iter()
@@ -631,71 +659,45 @@ pub(super) fn select_boot_cache(
 
 /// Load a cached snapshot from `cache_dir`, which must pass the same private
 /// directory check as a write because the snapshot carries code.
+///
+/// A rejected snapshot is left in place for the cold boot's atomic
+/// [`store_cached_snapshot`] to replace: removing it here would race a writer
+/// publishing a valid replacement at the same path.
 pub(super) fn try_load_cached_snapshot(
     cache_dir: &Path,
     snap_path: &Path,
 ) -> Option<PrevalidatedBootImage> {
     ensure_private_dir(cache_dir).ok()?;
-    let (bytes, read) = read_snapshot_bounded(snap_path)?;
-    match PrevalidatedBootImage::from_bytes(&bytes) {
+    decode_snapshot(snap_path, &read_snapshot_bounded(snap_path)?)
+}
+
+fn decode_snapshot(snap_path: &Path, bytes: &[u8]) -> Option<PrevalidatedBootImage> {
+    match PrevalidatedBootImage::from_bytes(bytes) {
         Ok(image) => Some(image),
         Err(err) => {
             tracing::debug!(
                 path = %snap_path.display(),
                 error = %err,
-                "discarding invalid or corrupt boot cache snapshot"
+                "ignoring invalid or corrupt boot cache snapshot"
             );
-            discard_snapshot(snap_path, &read);
             None
         }
     }
 }
 
-/// Which file a snapshot was read from, so that a rejected one is the file
-/// removed: publication replaces the path with a new file at any time.
-#[derive(Debug, Eq, PartialEq)]
-struct SnapshotFile {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    device_and_inode: (u64, u64),
-}
-
-impl SnapshotFile {
-    fn of(meta: &fs::Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt as _;
-        Self {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            #[cfg(unix)]
-            device_and_inode: (meta.dev(), meta.ino()),
-        }
-    }
-}
-
-/// Removes the rejected snapshot at `path`, unless another file has taken the
-/// path since it was read. Only the check and the removal are left to race.
-fn discard_snapshot(path: &Path, rejected: &SnapshotFile) {
-    if fs::symlink_metadata(path).is_ok_and(|meta| SnapshotFile::of(&meta) == *rejected) {
-        let _ = fs::remove_file(path);
-    }
-}
-
 /// Read a regular snapshot file through one handle, never past the size limit.
-fn read_snapshot_bounded(snap_path: &Path) -> Option<(Vec<u8>, SnapshotFile)> {
+fn read_snapshot_bounded(snap_path: &Path) -> Option<Vec<u8>> {
     use std::io::Read as _;
     let file = File::open(snap_path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_BOOT_SNAPSHOT_BYTES {
         return None;
     }
-    let read = SnapshotFile::of(&meta);
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).ok()?);
     file.take(MAX_BOOT_SNAPSHOT_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    (bytes.len() as u64 <= MAX_BOOT_SNAPSHOT_BYTES).then_some((bytes, read))
+    (bytes.len() as u64 <= MAX_BOOT_SNAPSHOT_BYTES).then_some(bytes)
 }
 
 /// Persist encoded snapshot `bytes`. Pruning deletes files, so the directory
@@ -1087,15 +1089,18 @@ mod tests {
         }
     }
 
+    /// A rejected snapshot is not unlinked: the cold boot that follows
+    /// replaces it by atomic rename.
     #[test]
-    fn try_load_cached_snapshot_deletes_corrupt_file() {
+    fn a_corrupt_snapshot_is_rejected_and_replaced_by_the_next_store() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("u1000");
         let snap = dir.join("bad.snap");
         write_bytes_atomic(&dir, &snap, b"NOT_A_VALID_SNAPSHOT").expect("write bad snap");
-        assert!(snap.exists());
         assert!(try_load_cached_snapshot(&dir, &snap).is_none());
-        assert!(!snap.exists(), "corrupt snapshot must be evicted");
+        assert_eq!(fs::read(&snap).expect("kept"), b"NOT_A_VALID_SNAPSHOT");
+        store_cached_snapshot(&dir, &snap, b"REPLACEMENT");
+        assert_eq!(fs::read(&snap).expect("replaced"), b"REPLACEMENT");
     }
 
     #[cfg(unix)]
@@ -1210,43 +1215,96 @@ mod tests {
     }
 
     /// `c:erlangrc/0` searches `-home` and `filename:basedir(user_config, "erlang")`.
-    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn startup_file_search_includes_the_user_config_directory() {
         let os = |text: &str| Some(std::ffi::OsString::from(text));
-        let dirs = |home, env_home, xdg| startup_file_dirs(home, env_home, xdg, None);
+        let dirs = startup_file_dirs;
+        let paths = |dirs: &[&str]| -> Vec<PathBuf> {
+            std::iter::once(PathBuf::new())
+                .chain(dirs.iter().map(PathBuf::from))
+                .collect()
+        };
         assert_eq!(
-            dirs(os("/boot-home"), os("/env-home"), os("/xdg")),
-            [
-                PathBuf::new(),
-                PathBuf::from("/boot-home"),
-                PathBuf::from("/xdg/erlang")
-            ]
+            dirs(
+                Platform::Linux,
+                os("/boot-home"),
+                os("/env-home"),
+                os("/xdg"),
+                None
+            ),
+            paths(&["/boot-home", "/xdg/erlang"])
         );
         assert_eq!(
-            dirs(None, os("/env-home"), None),
-            [PathBuf::new(), PathBuf::from("/env-home/.config/erlang")]
+            dirs(Platform::Linux, None, os("/env-home"), None, None),
+            paths(&["/env-home/.config/erlang"])
         );
-        assert_eq!(dirs(None, None, None), [PathBuf::new()]);
+        assert_eq!(dirs(Platform::Linux, None, None, None, None), paths(&[]));
+        assert_eq!(
+            dirs(
+                Platform::Macos,
+                os("/boot-home"),
+                os("/env-home"),
+                os("/xdg"),
+                None
+            ),
+            paths(&["/boot-home", "/env-home/Library/Application Support/erlang"])
+        );
+        assert_eq!(
+            dirs(
+                Platform::Windows,
+                None,
+                os("/env-home"),
+                None,
+                os("/appdata")
+            ),
+            paths(&["/appdata/erlang"])
+        );
     }
 
-    /// A rejected snapshot is removed only while it is the file that was read:
-    /// a snapshot published at its path since is a different file.
+    /// With `HOME` unset, `filename:basedir/2` falls back to the `-home`
+    /// argument (`basedir_join_home`), so `-home` alone also names the user
+    /// config directory.
     #[test]
-    fn a_rejected_snapshot_is_removed_only_while_it_is_the_file_read() {
+    fn an_explicit_home_alone_names_the_user_config_directory() {
+        let home = || Some(std::ffi::OsString::from("/boot-home"));
+        let paths = |dirs: &[&str]| -> Vec<PathBuf> {
+            std::iter::once(PathBuf::new())
+                .chain(dirs.iter().map(PathBuf::from))
+                .collect()
+        };
+        assert_eq!(
+            startup_file_dirs(Platform::Linux, home(), None, None, None),
+            paths(&["/boot-home", "/boot-home/.config/erlang"])
+        );
+        assert_eq!(
+            startup_file_dirs(Platform::Macos, home(), None, None, None),
+            paths(&[
+                "/boot-home",
+                "/boot-home/Library/Application Support/erlang"
+            ])
+        );
+        assert_eq!(
+            startup_file_dirs(Platform::Windows, home(), None, None, None),
+            paths(&["/boot-home", "/boot-home/Roaming/erlang"])
+        );
+    }
+
+    /// A reader that rejects the snapshot it read leaves the path alone, so a
+    /// snapshot published there in the meantime survives.
+    #[test]
+    fn rejecting_an_older_snapshot_keeps_a_concurrently_published_replacement() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("u1000");
         let snap = dir.join("bad.snap");
         write_bytes_atomic(&dir, &snap, b"NOT_A_VALID_SNAPSHOT").expect("write bad snap");
-        let (_, read) = read_snapshot_bounded(&snap).expect("read");
+        let older = read_snapshot_bounded(&snap).expect("read");
 
         // A concurrent writer publishes a snapshot of the same size.
         write_bytes_atomic(&dir, &snap, b"ANOTHER_VALID_SNAP!!").expect("replace");
-        discard_snapshot(&snap, &read);
-        assert!(snap.exists(), "the replacement must survive");
-
-        let (_, read) = read_snapshot_bounded(&snap).expect("read replacement");
-        discard_snapshot(&snap, &read);
-        assert!(!snap.exists(), "the file that was read is removed");
+        assert!(decode_snapshot(&snap, &older).is_none());
+        assert_eq!(
+            fs::read(&snap).expect("replacement survives"),
+            b"ANOTHER_VALID_SNAP!!"
+        );
     }
 }

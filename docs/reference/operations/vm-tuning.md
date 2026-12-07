@@ -116,14 +116,23 @@ a slow consumer.
 
 ### Shutdown deadline (`-shutdown_time`) and code mode (`-mode`)
 
-`dreamvm daemon` parses `--shutdown-time` / `-shutdown_time` for OTP flag
-compatibility, and `dreamvm.toml` resolves `[vm] shutdown_timeout` (exposed in
-`dreamvm config effective` and available to host/SDK configuration consumers).
-Because the daemon's `SIGTERM` path currently drains OTP applications through
-`init:stop/0` without enforcing a hard in-process self-termination timer,
+`dreamvm daemon --shutdown-time MS` bounds the shutdown drain the way OTP's
+`-shutdown_time` does: a positive `MS` is handed to `init`, which starts a
+timer when shutdown begins and, if applications are still stopping when it
+fires, forces the remaining processes to terminate. The option replaces any
+`-shutdown_time` in the launch arguments. `--shutdown-time 0` is DREAM's way to
+say "no deadline" and removes the flag, so the drain waits indefinitely; a
+native `-shutdown_time 0` on an `erl` command line instead starts an immediate
+timer. Without the option, a `-shutdown_time` in the launch arguments applies
+unchanged, and without either the drain is unbounded.
+
+`dreamvm.toml` `[vm] shutdown_timeout` is resolved in
+`dreamvm config effective` for host and SDK consumers; the daemon does not
+read it, and no kernel `shutdown_timeout` setting supplies the deadline. Also
 configure a finite OS stop timeout in your service manager (`TimeoutStopSec=`
 in `systemd` or `terminationGracePeriodSeconds` in Kubernetes, for example
-`35s`) as the hard wall-clock kill boundary.
+`35s`) as the hard wall-clock kill boundary, which covers a stall that `init`'s
+timer cannot, such as a boot that has not finished.
 
 Use `-mode embedded` for production `mix release` or `relx` deployments so
 missing modules fail at boot rather than mid-request and first-call latency

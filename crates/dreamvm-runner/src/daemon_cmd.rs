@@ -63,7 +63,8 @@ use signals::{
     set_otp_boot_dispositions, trap_daemon_operator_signals, trap_interrupt,
 };
 pub(crate) use signals::{
-    route_os_signal, sd_notify_ready, sd_notify_stopping, write_crashdump_now, write_halt_crashdump,
+    route_os_signal, sd_notify_ready, sd_notify_stopping, write_crashdump_now,
+    write_fatal_crashdump_now, write_halt_crashdump,
 };
 use sys_config::{collect_daemon_env_tuples, load_daemon_sys_configs};
 
@@ -327,10 +328,13 @@ pub struct DaemonArgs {
     #[cfg_attr(feature = "cli", arg(long = "epmd-mode", value_name = "MODE"))]
     pub epmd_mode: Option<String>,
 
-    /// Maximum milliseconds to wait for applications to shut down cleanly.
-    /// OTP's `-shutdown_time` equivalent. When omitted, the kernel application's
-    /// `shutdown_timeout` setting may supply the deadline; without either value,
-    /// DREAM waits indefinitely. `0` also means no deadline.
+    /// Maximum milliseconds `init` waits for the shutdown drain before it
+    /// forces the remaining processes to terminate (OTP's `-shutdown_time`).
+    /// A positive value is passed to `init` and replaces any `-shutdown_time`
+    /// in the launch arguments. `0` waits for the drain indefinitely, unlike a
+    /// native `-shutdown_time 0`, which starts an immediate timer. When
+    /// omitted, the launch arguments decide, and without one the drain is
+    /// unbounded.
     #[cfg_attr(feature = "cli", arg(long = "shutdown-time", value_name = "MS"))]
     pub shutdown_time: Option<u64>,
 
@@ -869,7 +873,8 @@ pub(crate) fn discover_otp_ebins_for_core_vm(
         .or_else(|| discover_otp_root_auto().map(OtpSource::OnDisk));
     Ok(match source {
         Some(OtpSource::OnDisk(root)) => {
-            let mut ebins = ebin_dirs_in(&root, |name| name.starts_with("erts-"))?;
+            let mut ebins =
+                ebin_dirs_in(&root, |name| name.as_encoded_bytes().starts_with(b"erts-"))?;
             ebins.extend(ebin_dirs_in(&root.join("lib"), |_| true)?);
             (ebins, None, Some(root))
         }
@@ -882,14 +887,16 @@ pub(crate) fn discover_otp_ebins_for_core_vm(
 }
 
 /// The sorted `<entry>/ebin` directories of the `dir` entries `select` names.
-fn ebin_dirs_in(dir: &Path, select: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>, DaemonError> {
+/// Entry names are native, so a library directory whose name is not UTF-8 is
+/// listed like any other.
+fn ebin_dirs_in(dir: &Path, select: impl Fn(&OsStr) -> bool) -> Result<Vec<PathBuf>, DaemonError> {
     let read_error = |error: std::io::Error| {
         DaemonError::load(format!("cannot list {}: {error}", dir.display()))
     };
     let mut ebins = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(read_error)? {
         let entry = entry.map_err(read_error)?;
-        if entry.file_name().to_str().is_some_and(&select) {
+        if select(&entry.file_name()) {
             let ebin = entry.path().join("ebin");
             if ebin.is_dir() {
                 ebins.push(ebin);
@@ -1146,12 +1153,29 @@ mod tests {
 
     /// A configuration check starts nothing, so it leaves the caller's panic
     /// hook alone; a hook it replaced would keep capturing for a daemon that
-    /// never ran. The hook is process-wide, so this test needs its own process.
+    /// never ran. The hook is process-wide, so the test puts back the hook it
+    /// found, and should still run alone for the panics it provokes.
     #[test]
     fn a_config_check_leaves_the_callers_panic_hook_installed() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        /// Puts back the panic hook found when it was made.
+        type Hook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send>;
+        struct RestoreHook(Option<Hook>);
+        impl Drop for RestoreHook {
+            fn drop(&mut self) {
+                // `set_hook` panics on a panicking thread.
+                if let Some(previous) = self.0.take()
+                    && !std::thread::panicking()
+                {
+                    drop(std::panic::take_hook());
+                    std::panic::set_hook(previous);
+                }
+            }
+        }
+
         static CALLERS_HOOK_RAN: AtomicBool = AtomicBool::new(false);
+        let _restore = RestoreHook(Some(std::panic::take_hook()));
         std::panic::set_hook(Box::new(|_| CALLERS_HOOK_RAN.store(true, Ordering::SeqCst)));
         let checked = DaemonArgs {
             check: true,
@@ -1169,7 +1193,6 @@ mod tests {
 
         let _ = std::panic::catch_unwind(|| panic!("probe"));
         assert!(CALLERS_HOOK_RAN.load(Ordering::SeqCst));
-        let _ = std::panic::take_hook();
     }
 
     #[test]
