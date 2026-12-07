@@ -362,6 +362,32 @@ pub(super) fn queued_request<'ctx, 'call, 'vm>(
     })
 }
 
+/// The key under which `ref_v` takes part in a request queue.
+///
+/// A local reference is its own id. An external reference carries no local id
+/// to arm a select with, yet OTP still queues its caller behind the current
+/// requestor by pid (`send_check_writer`), so it is keyed by a hash of its
+/// words with the top bit set, away from the ids of local references.
+pub(super) fn queue_key(heap: &HeapMut<'_>, ref_v: RawWord) -> Option<u64> {
+    if let Some(id) = parse_select_ref_id(heap, ref_v) {
+        return Some(id);
+    }
+    if !is_reference_word(heap, ref_v) {
+        return None;
+    }
+    let wu = unwrap_object_word(heap, ref_v);
+    let tail = heap.object_tail(wu, TAG_BOXED)?;
+    let (slot, ids, len) = dreamvm_core_word::erly_bridge::external_ref_parts(tail)?;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for part in [u64::from(slot.0), len as u64]
+        .into_iter()
+        .chain(ids[..len].iter().map(|&id| u64::from(id)))
+    {
+        hash = (hash ^ part).wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(hash | (1 << 63))
+}
+
 /// How a queued operation's body ended.
 pub(super) enum RequestBody<'call> {
     /// The operation finished; the queue moves on now.
@@ -391,7 +417,7 @@ pub(super) fn queued_request_parking<'ctx, 'call, 'vm>(
         return body(env).into_ret();
     };
     let pid = env.self_pid;
-    let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
+    let select_ref = queue_key(&env.ctx.heap, ref_v.raw());
     if select_ref.is_none() {
         // Only a reader's `zero` poll takes part without a handle.
         if kind != CoreRequestKind::Reader || !atom_eq(env.atoms, ref_v.raw(), "zero") {
@@ -440,7 +466,7 @@ pub(super) fn finish_parked_request<'call>(
     ref_v: BifVal<'call>,
     ret: BifRet<'call>,
 ) -> BifRet<'call> {
-    let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
+    let select_ref = queue_key(&env.ctx.heap, ref_v.raw());
     let Some(id) = extract_socket_handle(env.ctx, env.atoms, sock_v.raw()).ok() else {
         return ret;
     };

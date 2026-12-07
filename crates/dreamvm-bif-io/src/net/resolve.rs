@@ -1,10 +1,18 @@
-//! Hostname and resolver domain derivation matching OTP `inet_config:init/0`.
+//! Hostname and resolver domain derivation following OTP `inet_config:init/0`.
+//!
+//! The launcher needs the host part of a bare `-name` or `-sname` before the
+//! VM boots, so this module reproduces the stages of `inet_config` that do not
+//! depend on a running `inet_db`: the OS hostname, the `domain` line of the
+//! system `resolv.conf` (under `ERL_INET_ETC_DIR`), and the canonical-name
+//! recovery through the host's native resolver. It does not read an `inetrc`
+//! file (`ERL_INETRC` or `-kernel inetrc`); once the VM is up, OTP's own
+//! `inet_config` applies that file as usual.
 
 use std::path::{Path, PathBuf};
 
-/// What `inet_config` derives about this box: the hostname and resolver domain
-/// that `inet_db:gethostname/0` and `inet_db:res_option(domain)` report once the
-/// kernel application has started.
+/// What `inet_config` derives about this box without an `inetrc`: the hostname
+/// and resolver domain that `inet_db:gethostname/0` and
+/// `inet_db:res_option(domain)` report once the kernel application has started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolverIdentity {
     /// The hostname as `inet_db:gethostname/0` reports it: the OS hostname up
@@ -69,17 +77,39 @@ fn split_hostname(name: &str) -> (String, String) {
     }
 }
 
+/// The last `domain` directive of a `resolv.conf`, as `inet_parse:resolv/1`
+/// and `inet_db` apply it. OTP reads the file as bytes, ends a line at `\n`
+/// (dropping a `\r` before it) and cuts it at its first `#`; tokens are
+/// separated by spaces and tabs only, so a `\r` inside a line is token text.
+/// A `domain` or `search` token with a byte outside the visible ASCII range
+/// is refused by `inet_db`, which then applies none of the directives after it.
 fn resolv_conf_domain(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let visible = |token: &[u8]| token.iter().all(|b| (0x21..=0x7e).contains(b));
     let mut domain = None;
-    for line in text.lines() {
-        let body = line.split('#').next().unwrap_or_default();
-        let mut tokens = body.split([' ', '\t']).filter(|t| !t.is_empty());
-        if let (Some("domain"), Some(value), None) = (tokens.next(), tokens.next(), tokens.next()) {
-            domain = Some(value);
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let line = match line.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => line,
+        };
+        let body = line.split(|&b| b == b'#').next().unwrap_or_default();
+        let mut tokens = body
+            .split(|b| matches!(b, b' ' | b'\t'))
+            .filter(|t| !t.is_empty());
+        match tokens.next() {
+            Some(b"domain") => {
+                if let (Some(value), None) = (tokens.next(), tokens.next()) {
+                    if !visible(value) {
+                        break;
+                    }
+                    domain = Some(String::from_utf8_lossy(value).into_owned());
+                }
+            }
+            Some(b"search") if !tokens.all(visible) => break,
+            _ => {}
         }
     }
-    domain.map(str::to_owned)
+    domain
 }
 
 fn canonical_hostname_of(host: &str) -> Option<String> {
@@ -125,6 +155,82 @@ mod tests {
 
         std::fs::remove_file(dir.join("resolv.conf")).unwrap();
         assert_eq!(read(), None);
+    }
+
+    #[test]
+    fn a_comment_that_is_not_utf8_does_not_hide_the_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        let mut body = b"# caf\xe9 resolver\nnameserver 192.0.2.1\n".to_vec();
+        body.extend_from_slice(b"domain kept.example\r\n");
+        body.extend_from_slice(b"search \xff\xfe.example\n");
+        std::fs::write(&path, &body).unwrap();
+        assert_eq!(resolv_conf_domain(&path), Some("kept.example".to_owned()));
+
+        // The comment is cut off before the line is read as text.
+        std::fs::write(&path, b"domain example.test # caf\xe9\n").unwrap();
+        assert_eq!(resolv_conf_domain(&path), Some("example.test".to_owned()));
+    }
+
+    #[test]
+    fn an_invalid_domain_stops_the_directives_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        std::fs::write(&path, b"domain bad\xffname.example\n").unwrap();
+        assert_eq!(resolv_conf_domain(&path), None);
+
+        std::fs::write(
+            &path,
+            b"domain first.example\ndomain bad\xffname\ndomain later.example\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolv_conf_domain(&path),
+            Some("first.example".to_owned()),
+            "the directives before the bad one stand, those after it do not"
+        );
+    }
+
+    #[test]
+    fn a_carriage_return_inside_a_line_is_token_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        // `\r\n` ends a line; a lone `\r` neither ends nor separates tokens.
+        std::fs::write(&path, b"domain crlf.example\r\n").unwrap();
+        assert_eq!(resolv_conf_domain(&path), Some("crlf.example".to_owned()));
+        std::fs::write(
+            &path,
+            b"domain good.example\ndomain bad\rname\ndomain later\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolv_conf_domain(&path),
+            Some("good.example".to_owned()),
+            "an embedded \\r makes the domain invalid and stops the file"
+        );
+        // A `\r` after a separator starts a token of its own.
+        std::fs::write(&path, b"domain one.example \rx\n").unwrap();
+        assert_eq!(resolv_conf_domain(&path), None);
+        std::fs::write(&path, b"domain one.example\r").unwrap();
+        assert_eq!(
+            resolv_conf_domain(&path),
+            None,
+            "an unterminated \\r is text"
+        );
+    }
+
+    #[test]
+    fn an_invalid_search_stops_the_directives_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolv.conf");
+        std::fs::write(
+            &path,
+            b"domain first.example\nsearch ok.example bad\xffname\ndomain later.example\n",
+        )
+        .unwrap();
+        assert_eq!(resolv_conf_domain(&path), Some("first.example".to_owned()));
+        std::fs::write(&path, b"search ok.example\ndomain later.example\n").unwrap();
+        assert_eq!(resolv_conf_domain(&path), Some("later.example".to_owned()));
     }
 
     #[test]

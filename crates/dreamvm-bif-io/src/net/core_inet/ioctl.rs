@@ -11,13 +11,14 @@ use crate::net::socket_ioctl::{
 };
 
 /// The request named by argument 1 among `shapes`: `Ok(None)` for a number
-/// this host does not serve, `Err` (badarg) for a non-number.
+/// this host does not serve, `Err` (badarg) for anything that is not an
+/// unsigned long (`GET_ULONG`).
 fn request(
     env: &CoreBifEnv<'_, '_, '_>,
     w: RawWord,
     shapes: &[IoctlShape],
 ) -> Result<Option<(&'static str, libc::c_ulong)>, BifErr> {
-    let number = read_int_i64(&env.ctx.heap, w)
+    let number = to_u64_in_heap(&env.ctx.heap, w)
         .and_then(|v| libc::c_ulong::try_from(v).ok())
         .ok_or(BifErr::BadArg)?;
     Ok(IOCTL_REQUESTS
@@ -294,6 +295,9 @@ fn decode_sockaddr_field(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<[u8
             let port = i32::try_from(small("port")?).ok()? as u16;
             raw[2..4].copy_from_slice(&port.to_be_bytes());
             raw[4..8].copy_from_slice(&u32::try_from(small("flowinfo")?).ok()?.to_ne_bytes());
+            // `scope_id` is checked as OTP's decoder does, then dropped:
+            // DREAM sends the request as a 16-byte `ifreq` address, which has
+            // no room for it.
             u32::try_from(small("scope_id")?).ok()?;
             let addr = map_field(env, w, "addr")?;
             if !(atom_eq(env.atoms, addr, "any") || atom_eq(env.atoms, addr, "loopback")) {

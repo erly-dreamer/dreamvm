@@ -37,8 +37,8 @@ use dreamvm_core_heap::binary::{
     read_binary_range_any_offset_in_heap, read_whole_byte_len_in_heap,
 };
 use dreamvm_core_heap::cold_resources::{
-    ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
-    alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
+    ColdHandleId, ColdKind, ColdRef, ColdResourceTable, SharedColdResourceTable,
+    alloc_cold_handle_in_heap, alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::region::{HeapMut, RegionOwner, TurnRead};
@@ -98,6 +98,8 @@ pub const DEFAULT_RECV_CHUNK_BYTES: usize = 64 * 1024;
 /// Messages one `sendmmsg` call decodes and submits (OTP's `ESOCK_MMSG_MAX`,
 /// equal to Linux's `UIO_MAXIOV` batch cap).
 const SENDMMSG_BATCH_MAX: usize = 1024;
+/// `IOV_MAX` when the host cannot report it (Linux's `UIO_MAXIOV`).
+const IOV_MAX_FALLBACK: usize = 1024;
 /// Data and control bytes one `recvmmsg` call may reserve across its batch
 /// (`256 MiB`): room for 1024 maximum-size UDP datagrams with their control
 /// buffers.
@@ -1980,7 +1982,7 @@ impl Drop for CoreSocketResource {
         {
             // This socket's own handle is stale by now, and would not name a
             // socket to whoever gets it in the message.
-            let info = ClosedCoreSocketInfo::of(self, use_registry, states);
+            let info = ClosedCoreSocketInfo::of(self, use_registry, states, ClosedBy::Runtime);
             let closed = sink.closed_socket(info);
             let notes: Vec<_> = down_notes(monitors, closed.id(), "closed").collect();
             emit_to(&sink, &notes);
@@ -1998,6 +2000,16 @@ struct CoreSocketFromFd {
     duplicated: bool,
 }
 
+/// Who closed a socket, which decides whether `finalize_close` is still due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosedBy {
+    /// `socket:close/1`: its caller `pid` owes the one `finalize_close`.
+    Caller { pid: RawWord, finalized: bool },
+    /// The owner's exit or the last handle going away; nobody owes a
+    /// finalization.
+    Runtime,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ClosedCoreSocketInfo {
     domain: i32,
@@ -2009,10 +2021,16 @@ struct ClosedCoreSocketInfo {
     /// bits the socket had, as OTP's close and stop do.
     states: (u16, u16),
     from_fd: Option<CoreSocketFromFd>,
+    closed_by: ClosedBy,
 }
 
 impl ClosedCoreSocketInfo {
-    fn of(res: &CoreSocketResource, use_registry: bool, states: (u16, u16)) -> Self {
+    fn of(
+        res: &CoreSocketResource,
+        use_registry: bool,
+        states: (u16, u16),
+        closed_by: ClosedBy,
+    ) -> Self {
         Self {
             domain: res.domain,
             socktype: res.socktype,
@@ -2021,8 +2039,20 @@ impl ClosedCoreSocketInfo {
             counters: res.snapshot_counters(),
             states,
             from_fd: res.from_fd,
+            closed_by,
         }
     }
+}
+
+/// How [`CoreSocketRegistry::finalize_close`] found a socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinalizeClose {
+    NotASocket,
+    StillOpen,
+    Finalized,
+    AlreadyClosed,
+    /// A process other than the closer asked to finalize.
+    InvalidState,
 }
 
 /// Two-state socket entry inside [`SharedColdResourceTable`].
@@ -2539,6 +2569,25 @@ impl CoreSocketRegistry {
         op: &'static str,
         addr: Option<SocketAddr>,
     ) -> Result<(), NetDenied> {
+        self.egress_verdict(op, addr, true)
+    }
+
+    /// [`Self::net_egress_verdict`] for a send on an already connected socket,
+    /// whose `connect` spent the `max_connects` allowance.
+    fn connected_egress_verdict(
+        &self,
+        op: &'static str,
+        addr: Option<SocketAddr>,
+    ) -> Result<(), NetDenied> {
+        self.egress_verdict(op, addr, false)
+    }
+
+    fn egress_verdict(
+        &self,
+        op: &'static str,
+        addr: Option<SocketAddr>,
+        connect_charge: bool,
+    ) -> Result<(), NetDenied> {
         match self.net_policy() {
             CoreNetPolicy::HostUnrestricted => Ok(()),
             CoreNetPolicy::DenyAll { audit } => {
@@ -2565,7 +2614,8 @@ impl CoreSocketRegistry {
                 if !allowed {
                     return Err(NetDenied::new(audit, op, sa.to_string()));
                 }
-                if max_connects != u64::MAX
+                if connect_charge
+                    && max_connects != u64::MAX
                     && connect_count.fetch_add(1, Ordering::AcqRel) >= max_connects
                 {
                     connect_count.fetch_sub(1, Ordering::AcqRel);
@@ -2766,6 +2816,9 @@ impl CoreSocketRegistry {
     }
 
     fn get_socket(&self, id: ColdHandleId) -> Option<Arc<CoreSocketResource>> {
+        if id.kind != ColdKind::Resource {
+            return None;
+        }
         self.table
             .with_resource::<CoreSocketSlot, _>(id.slot_idx, id.generation, |slot| {
                 let guard = slot
@@ -2781,6 +2834,9 @@ impl CoreSocketRegistry {
     }
 
     fn get_closed_info(&self, id: ColdHandleId) -> Option<ClosedCoreSocketInfo> {
+        if id.kind != ColdKind::Resource {
+            return None;
+        }
         self.table
             .with_resource::<CoreSocketSlot, _>(id.slot_idx, id.generation, |slot| {
                 let guard = slot
@@ -2825,6 +2881,36 @@ impl CoreSocketRegistry {
         let transitioned = prev_open.is_some();
         drop(prev_open);
         transitioned
+    }
+
+    /// Completes the close that `socket:close/1` admitted, once, for the
+    /// process `caller` that closed it (`essio_fin_close` refuses any other).
+    fn finalize_close(&self, id: ColdHandleId, caller: RawWord) -> FinalizeClose {
+        if id.kind != ColdKind::Resource {
+            return FinalizeClose::NotASocket;
+        }
+        self.table
+            .with_resource::<CoreSocketSlot, _>(id.slot_idx, id.generation, |slot| {
+                let mut guard = slot
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &mut *guard {
+                    CoreSocketSlotState::Open(_) => FinalizeClose::StillOpen,
+                    CoreSocketSlotState::Closed(info) => match &mut info.closed_by {
+                        ClosedBy::Caller { pid, finalized } if !*finalized => {
+                            if *pid == caller {
+                                *finalized = true;
+                                FinalizeClose::Finalized
+                            } else {
+                                FinalizeClose::InvalidState
+                            }
+                        }
+                        _ => FinalizeClose::AlreadyClosed,
+                    },
+                }
+            })
+            .unwrap_or(FinalizeClose::NotASocket)
     }
 
     /// Transfers socket ownership under the socket control and reverse-index
@@ -2888,7 +2974,15 @@ impl CoreSocketRegistry {
         Ok(())
     }
 
-    fn retire_socket_with_reason(&self, id: ColdHandleId, down_reason: &'static str) -> bool {
+    /// Closes the socket for `closed_by`. Only the caller that takes the
+    /// descriptor from an open socket gets `true`; a racing close or a socket
+    /// already closed gets `false`.
+    fn retire_socket_with_reason(
+        &self,
+        id: ColdHandleId,
+        down_reason: &'static str,
+        closed_by: ClosedBy,
+    ) -> bool {
         {
             let mut idx = self
                 .registry_index
@@ -2918,9 +3012,14 @@ impl CoreSocketRegistry {
                     idx.unlink_pid(pid, id);
                 }
             }
-            let info = ClosedCoreSocketInfo::of(&arc, use_reg, states);
+            let info = ClosedCoreSocketInfo::of(&arc, use_reg, states, closed_by);
             drop(arc);
-            retired = self.transition_slot_to_closed(id, info) || was_open;
+            // Only the closer that took the descriptor moves the slot, so a
+            // racing close cannot replace the record of who closed it.
+            if was_open {
+                self.transition_slot_to_closed(id, info);
+                retired = true;
+            }
             if was_open && use_reg {
                 notes.push(CoreSocketNotification::Registry {
                     add: false,
@@ -2946,7 +3045,19 @@ impl CoreSocketRegistry {
     }
 
     fn retire_socket(&self, id: ColdHandleId) -> bool {
-        self.retire_socket_with_reason(id, "closed")
+        self.retire_socket_with_reason(id, "closed", ClosedBy::Runtime)
+    }
+
+    /// [`Self::retire_socket`] for `socket:close/1`, whose caller finalizes.
+    fn close_by_caller(&self, id: ColdHandleId, pid: RawWord) -> bool {
+        self.retire_socket_with_reason(
+            id,
+            "closed",
+            ClosedBy::Caller {
+                pid,
+                finalized: false,
+            },
+        )
     }
 
     /// Registers a socket monitor (`erlang:monitor(socket, Sock)`), whose
@@ -3291,11 +3402,12 @@ impl CoreSocketRegistry {
                         }
                     }
                 }
-                let info = ClosedCoreSocketInfo::of(&arc, use_reg, states);
+                let info = ClosedCoreSocketInfo::of(&arc, use_reg, states, ClosedBy::Runtime);
                 drop(arc);
                 // Later calls on any live handle answer `{error, closed}`, and GC sweeps
                 // `ClosedCoreSocketInfo` when the last `ColdRef` drops.
-                if self.transition_slot_to_closed(id, info) || was_open {
+                if was_open {
+                    self.transition_slot_to_closed(id, info);
                     closed_count += 1;
                 }
                 if was_open && use_reg {
@@ -4003,6 +4115,24 @@ fn decode_c_int<'call>(
 ) -> Result<i32, BifRet<'call>> {
     if let Some(n) = read_int_i64(&env.ctx.heap, val.raw()).and_then(|v| i32::try_from(v).ok()) {
         return Ok(n);
+    }
+    Err(if is_integer_word(&env.ctx.heap, val.raw()) {
+        integer_range_error(env, val)
+    } else {
+        BifRet::err(BifErr::BadArg)
+    })
+}
+
+/// An `sctp_assoc_t`, which OTP accepts as a signed or an unsigned 32-bit
+/// integer (`decode_sctp_assoc_t`).
+fn decode_sctp_assoc_id<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    val: BifVal<'call>,
+) -> Result<(), BifRet<'call>> {
+    let fits = read_int_i64(&env.ctx.heap, val.raw())
+        .is_some_and(|v| i32::try_from(v).is_ok() || u32::try_from(v).is_ok());
+    if fits {
+        return Ok(());
     }
     Err(if is_integer_word(&env.ctx.heap, val.raw()) {
         integer_range_error(env, val)
@@ -5725,6 +5855,9 @@ pub fn cbif_prim_socket_nif_send_4<'ctx, 'call, 'vm>(
     let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(3)) else {
         return cbif_prim_socket_nif_send_4_now(env, args);
     };
+    if let Err(ret) = require_send_ref(env, *ref_v) {
+        return ret;
+    }
     queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
         cbif_prim_socket_nif_send_4_now(env, args)
     })
@@ -5739,9 +5872,122 @@ pub fn cbif_prim_socket_nif_sendv_3<'ctx, 'call, 'vm>(
     let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(2)) else {
         return cbif_prim_socket_nif_sendv_3_now(env, args);
     };
+    if let Err(ret) = require_send_ref(env, *ref_v) {
+        return ret;
+    }
     queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
         cbif_prim_socket_nif_sendv_3_now(env, args)
     })
+}
+
+/// Binaries one vectored send hands the kernel: the host's `IOV_MAX`, which a
+/// longer vector sends window by window.
+fn host_iov_max() -> usize {
+    static IOV_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *IOV_MAX.get_or_init(|| {
+        nix::unistd::sysconf(nix::unistd::SysconfVar::IOV_MAX)
+            .ok()
+            .flatten()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .filter(|limit| *limit > 0)
+            .unwrap_or(IOV_MAX_FALLBACK)
+    })
+}
+
+/// The binaries one vectored send hands the kernel, and what follows them.
+struct IovWindow<'r> {
+    views: Vec<BinView<'r>>,
+    total_len: usize,
+    /// The list after the window: `[]` when the window holds the whole vector.
+    tail: RawWord,
+}
+
+/// Takes the first [`host_iov_max`] terms of `iov`, empty binaries included,
+/// as OTP's `enif_inspect_iovec` does. `None` is `{invalid, iov}`: a term in
+/// the window that is no binary, or a list that does not end in `[]`.
+fn inspect_iov<'r>(
+    ctx: &BifCtx<'_>,
+    read: &'r TurnRead<'_, '_>,
+    iov: RawWord,
+) -> Result<Option<IovWindow<'r>>, BifErr> {
+    let limit = host_iov_max();
+    let mut views = Vec::new();
+    let mut total_len = 0usize;
+    let mut cur = iov;
+    while views.len() < limit
+        && let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(cur))
+    {
+        let room = MAX_INET_IO_BYTES - total_len;
+        let view = match read_binary_any_offset_capped(read, read.brand(hd.raw()), room) {
+            Ok(Some(view)) => view,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(BifErr::from_heap_err(e)),
+        };
+        total_len += view.as_slice().len();
+        views.push(view);
+        cur = tl.raw();
+    }
+    if cur != RawWord::NIL && ctx.as_cons(ctx.brand_raw(cur)).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(IovWindow {
+        views,
+        total_len,
+        tail: cur,
+    }))
+}
+
+/// `tail` without its leading empty binaries: `[]` when no data follows.
+fn skip_empty_binaries(
+    ctx: &BifCtx<'_>,
+    read: &TurnRead<'_, '_>,
+    mut tail: RawWord,
+) -> Result<RawWord, BifErr> {
+    let mut skipped = 0usize;
+    while let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(tail)) {
+        match read_binary_any_offset_capped(read, read.brand(hd.raw()), 0) {
+            Ok(Some(view)) if view.as_slice().is_empty() => {}
+            _ => break,
+        }
+        skipped += 1;
+        if skipped > MAX_INET_LIST_ELEMS {
+            return Err(BifErr::SystemLimit);
+        }
+        tail = tl.raw();
+    }
+    Ok(tail)
+}
+
+/// OTP's send NIFs raise `badarg` for a send reference that is no reference;
+/// without one a send would not join its writer queue.
+fn require_send_ref<'call>(
+    env: &CoreBifEnv<'_, 'call, '_>,
+    ref_v: BifVal<'call>,
+) -> Result<(), BifRet<'call>> {
+    if is_reference_word(&env.ctx.heap, ref_v.raw()) {
+        Ok(())
+    } else {
+        Err(BifRet::err(BifErr::BadArg))
+    }
+}
+
+/// `{iov, Written}`: a stream send put its window out whole and the vector
+/// goes on. The caller sends the rest at once under the same writer turn, so
+/// nothing else writes in between.
+fn reply_iov_continuation<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    res: &CoreSocketResource,
+    select_ref: Option<u64>,
+    written: usize,
+) -> BifRet<'call> {
+    res.counters.write_partial(written);
+    if let Some(ref_id) = select_ref {
+        res.control().requests.mark_armed(ref_id);
+    }
+    let written_w = alloc_u64_word(&mut env.ctx.heap, written as u64);
+    let iov = RawWord::atom(env.atoms.intern("iov"));
+    let tup = alloc_tuple2_raw(env.ctx, iov, written_w);
+    BifRet::ok(env.ctx.brand_raw(tup))
 }
 
 fn cbif_prim_socket_nif_sendv_3_now<'ctx, 'call, 'vm>(
@@ -5758,35 +6004,23 @@ fn cbif_prim_socket_nif_sendv_3_now<'ctx, 'call, 'vm>(
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     res.counters.write_tried();
 
-    let (send_res, total_len) = {
+    let (send_res, total_len, tail_remains) = {
         let read = turn_read_for(&env.ctx.heap);
-        let mut views = Vec::new();
-        let mut total_len = 0usize;
-        let mut cur = iov_v.raw();
-        let mut invalid_iov = false;
-        let mut elems = 0usize;
-        while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
-            elems += 1;
-            if elems > MAX_INET_LIST_ELEMS {
-                return BifRet::err(BifErr::SystemLimit);
-            }
-            let room = MAX_INET_IO_BYTES - total_len;
-            let view = match read_binary_any_offset_capped(&read, read.brand(hd.raw()), room) {
-                Ok(Some(view)) => view,
-                Ok(None) => {
-                    invalid_iov = true;
-                    break;
-                }
-                Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
-            };
-            total_len += view.as_slice().len();
-            views.push(view);
-            cur = tl.raw();
-        }
-        if invalid_iov || cur != RawWord::NIL {
+        let window = match inspect_iov(env.ctx, &read, iov_v.raw()) {
+            Ok(Some(window)) => window,
+            Ok(None) => return alloc_nif_invalid(env.ctx, env.atoms, "iov"),
+            Err(e) => return BifRet::err(e),
+        };
+        // OTP's `essio_sendv` takes the tail as it stands, empty binaries
+        // included, where `essio_sendmsg` skips them.
+        let tail_remains = window.tail != RawWord::NIL;
+        // A packet cannot be sent in pieces, so a datagram socket refuses a
+        // vector that overflows the window.
+        if tail_remains && res.base_socktype() != libc::SOCK_STREAM {
             return alloc_nif_invalid(env.ctx, env.atoms, "iov");
         }
-        let slices: Vec<io::IoSlice<'_>> = views
+        let slices: Vec<io::IoSlice<'_>> = window
+            .views
             .iter()
             .filter_map(|v| {
                 let s = v.as_slice();
@@ -5805,10 +6039,11 @@ fn cbif_prim_socket_nif_sendv_3_now<'ctx, 'call, 'vm>(
         } else {
             sock.send_vectored(&slices)
         };
-        (r, total_len)
+        (r, window.total_len, tail_remains)
     };
 
     match send_res {
+        Ok(n) if n >= total_len && tail_remains => reply_iov_continuation(env, &res, select_ref, n),
         Ok(n) if n >= total_len => {
             res.counters.write_done(n);
             BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
@@ -5916,112 +6151,102 @@ pub fn cbif_prim_socket_nif_sendto_5<'ctx, 'call, 'vm>(
     let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(4)) else {
         return cbif_prim_socket_nif_sendto_5_now(env, args);
     };
+    if let Err(ret) = require_send_ref(env, *ref_v) {
+        return ret;
+    }
     queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
         cbif_prim_socket_nif_sendto_5_now(env, args)
     })
 }
 
-/// `prim_socket:nif_sendmsg/5` (`(SRef, Msg, Flags, Ref, HasCmsgs)`)
+/// `prim_socket:nif_sendmsg/5` (`(SRef, Msg, Flags, SendRef, IOV)`). `Msg`
+/// carries the optional `addr` and `ctrl`; the data to send is `IOV`, which
+/// `prim_socket:sendmsg/4` shortens to the unsent rest after a partial write
+/// while `Msg` keeps its original `iov`.
 pub fn cbif_prim_socket_nif_sendmsg_5<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [sock_v, msg_v, flags_v, ref_v, _extra_v] = args else {
+    let [sock_v, msg_v, flags_v, ref_v, _iov_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let read = turn_read_for(&env.ctx.heap);
-    let pairs = collect_map_pairs(&read, msg_v.raw());
-    let k_iov = RawWord::atom(env.atoms.intern("iov"));
-    let k_addr = RawWord::atom(env.atoms.intern("addr"));
-    let k_ctrl = RawWord::atom(env.atoms.intern("ctrl"));
-    let mut iov_w = None;
-    let mut addr_w = None;
-    let mut ctrl_w = None;
-    for (k, v) in pairs {
-        if k.0 == k_iov.0 {
-            iov_w = Some(v);
-        } else if k.0 == k_addr.0 {
-            addr_w = Some(v);
-        } else if k.0 == k_ctrl.0 {
-            ctrl_w = Some(v);
-        }
+    if let Err(ret) = require_send_ref(env, *ref_v) {
+        return ret;
     }
-    let Some(iov_raw) = iov_w else {
+    if !is_map_word(env, msg_v.raw()) {
         return BifRet::err(BifErr::BadArg);
+    }
+    // Invalid flags fail even behind another writer, as OTP decodes them
+    // before `send_check_writer`.
+    let flags = match decode_msg_flags(env, *flags_v) {
+        Ok(flags) => flags,
+        Err(ret) => return ret,
     };
-    if let Some(ctrl_raw) = ctrl_w {
-        return send_message_with_control(
-            env, *sock_v, iov_raw, addr_w, ctrl_raw, *flags_v, *ref_v,
-        );
-    }
-    let iov_b = env.ctx.brand_raw(iov_raw);
-    if let Some(addr_raw) = addr_w {
-        // `essio_sendmsg` names the message field: `{invalid, addr}`.
-        if decode_sockaddr(env.ctx, env.atoms, addr_raw).is_err() {
-            return alloc_nif_invalid(env.ctx, env.atoms, "addr");
-        }
-        let addr_b = env.ctx.brand_raw(addr_raw);
-        cbif_prim_socket_nif_sendto_5(env, &[*sock_v, iov_b, addr_b, *flags_v, *ref_v])
-    } else {
-        cbif_prim_socket_nif_send_4(env, &[*sock_v, iov_b, *flags_v, *ref_v])
-    }
-}
-
-/// `sendmsg(2)` carrying a `ctrl` list encoded within `{otp, sndctrlbuf}`.
-fn send_message_with_control<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    sock_v: BifVal<'call>,
-    iov_w: RawWord,
-    addr_w: Option<RawWord>,
-    ctrl_w: RawWord,
-    flags_v: BifVal<'call>,
-    ref_v: BifVal<'call>,
-) -> BifRet<'call> {
-    queued_request(env, CoreRequestKind::Writer, sock_v, ref_v, |env| {
-        send_message_with_control_now(env, sock_v, iov_w, addr_w, ctrl_w, flags_v, ref_v)
+    queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
+        cbif_prim_socket_nif_sendmsg_5_now(env, args, flags)
     })
 }
 
-/// [`send_message_with_control`] once the caller holds the writer turn.
-fn send_message_with_control_now<'call>(
+/// [`cbif_prim_socket_nif_sendmsg_5`] once the caller holds the writer turn.
+fn cbif_prim_socket_nif_sendmsg_5_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
-    sock_v: BifVal<'call>,
-    iov_w: RawWord,
-    addr_w: Option<RawWord>,
-    ctrl_w: RawWord,
-    flags_v: BifVal<'call>,
-    ref_v: BifVal<'call>,
+    args: &[BifVal<'call>],
+    flags: i32,
 ) -> BifRet<'call> {
+    let [sock_v, msg_v, _flags_v, ref_v, iov_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
     let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
         Err(ret) => return ret,
     };
-    let capacity = res.control().otp_opts.sndctrlbuf;
-    let Some(control) =
-        ancillary::encode_send_controls(env, ctrl_w, usize::try_from(capacity).unwrap_or(0))
-    else {
-        let inv = RawWord::atom(env.atoms.intern("invalid"));
-        let cause = RawWord::atom(env.atoms.intern("ctrl"));
-        let tup = alloc_tuple2_raw(env.ctx, inv, cause);
-        return BifRet::ok(env.ctx.brand_raw(tup));
-    };
-    let data = match read_iodata(env.ctx, iov_w, MAX_INET_IO_BYTES) {
-        Ok(d) => d,
-        Err(e) => return BifRet::err(e),
-    };
-    let address = match addr_w
+    // `essio_sendmsg` names the message field: `{invalid, addr}`.
+    let address = match map_field(env, msg_v.raw(), "addr")
         .map(|w| decode_sockaddr(env.ctx, env.atoms, w))
         .transpose()
     {
         Ok(a) => a,
         Err(_) => return alloc_nif_invalid(env.ctx, env.atoms, "addr"),
     };
-    let flags = match decode_msg_flags(env, flags_v) {
-        Ok(flags) => flags,
-        Err(ret) => return ret,
-    };
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
-    res.counters.write_tried();
+    let (chunks, total_len, tail_remains) = {
+        let read = turn_read_for(&env.ctx.heap);
+        let window = match inspect_iov(env.ctx, &read, iov_v.raw()) {
+            Ok(Some(window)) => window,
+            Ok(None) => return alloc_nif_invalid(env.ctx, env.atoms, "iov"),
+            Err(e) => return BifRet::err(e),
+        };
+        let tail_remains = match skip_empty_binaries(env.ctx, &read, window.tail) {
+            Ok(tail) => tail != RawWord::NIL,
+            Err(e) => return BifRet::err(e),
+        };
+        let chunks: Vec<Vec<u8>> = window
+            .views
+            .iter()
+            .map(|view| view.as_slice().to_vec())
+            .collect();
+        (chunks, window.total_len, tail_remains)
+    };
+    // A packet cannot be sent in pieces, so a datagram socket refuses a
+    // vector that overflows the window.
+    if tail_remains && res.base_socktype() != libc::SOCK_STREAM {
+        return alloc_nif_invalid(env.ctx, env.atoms, "iov");
+    }
+    let control = match map_field(env, msg_v.raw(), "ctrl") {
+        None => Vec::new(),
+        Some(ctrl_w) => {
+            let capacity = usize::try_from(res.control().otp_opts.sndctrlbuf).unwrap_or(0);
+            match ancillary::encode_send_controls(env, ctrl_w, capacity) {
+                Some(control) => control,
+                None => return alloc_nif_invalid(env.ctx, env.atoms, "ctrl"),
+            }
+        }
+    };
+    // The destination is checked under the lock the send takes, so a
+    // concurrent `connect` cannot move a message without an address between
+    // the verdict and the syscall. A denial is reported once the lock is gone,
+    // as the audit hook is the embedder's code.
+    let reg = socket_registry_from_env(env);
     let sent = {
         let guard = res
             .inner
@@ -6030,26 +6255,40 @@ fn send_message_with_control_now<'call>(
         let Some(sock) = guard.as_ref() else {
             return alloc_error_atom(env.ctx, env.atoms, "closed");
         };
-        let reg = socket_registry_from_env(env);
-        if !reg.is_net_unrestricted() {
-            let target_sa = match &address {
+        let verdict = if reg.is_net_unrestricted() {
+            Ok(())
+        } else {
+            let target = match &address {
                 Some(sa) => sa.as_socket(),
                 None => sock.peer_addr().ok().and_then(|a| a.as_socket()),
             };
-            if !reg.check_net_egress("sendmsg", target_sa) {
-                return alloc_error_atom(env.ctx, env.atoms, "eacces");
+            if address.is_some() {
+                reg.net_egress_verdict("sendmsg", target)
+            } else {
+                reg.connected_egress_verdict("sendmsg", target)
             }
+        };
+        verdict.map(|()| {
+            res.counters.write_tried();
+            crate::net::raw_sockopt::sendmsg_ordinal(
+                sock.as_raw_fd(),
+                &chunks,
+                flags | libc::MSG_NOSIGNAL,
+                address.as_ref(),
+                &control,
+            )
+        })
+    };
+    let sent = match sent {
+        Ok(sent) => sent,
+        Err(denied) => {
+            denied.report();
+            return alloc_error_atom(env.ctx, env.atoms, "eacces");
         }
-        crate::net::raw_sockopt::sendmsg_ordinal(
-            sock.as_raw_fd(),
-            std::slice::from_ref(&data),
-            flags | libc::MSG_NOSIGNAL,
-            address.as_ref(),
-            &control,
-        )
     };
     match sent {
-        Ok(n) if n >= data.len() => {
+        Ok(n) if n >= total_len && tail_remains => reply_iov_continuation(env, &res, select_ref, n),
+        Ok(n) if n >= total_len => {
             res.counters.write_done(n);
             BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
         }
@@ -6100,6 +6339,9 @@ pub fn cbif_prim_socket_nif_sendmmsg_4<'ctx, 'call, 'vm>(
     let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(3)) else {
         return cbif_prim_socket_nif_sendmmsg_4_now(env, args);
     };
+    if let Err(ret) = require_send_ref(env, *ref_v) {
+        return ret;
+    }
     queued_request(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
         cbif_prim_socket_nif_sendmmsg_4_now(env, args)
     })
@@ -7054,7 +7296,11 @@ fn receive_messages_now<'call>(
     }
 }
 
-/// `prim_socket:nif_close/1` & `prim_socket:nif_finalize_close/1`
+/// `prim_socket:nif_close/1` (`essio_close`): admits the close of an open
+/// socket. DREAM's stop callback has nothing to wait for, so the descriptor is
+/// released here and the answer is the plain `ok` that tells `socket:close/1`
+/// to finalize at once. A closed socket answers `{error, closed}` and a handle
+/// that is not a socket is `badarg`.
 pub fn cbif_prim_socket_nif_close_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -7066,8 +7312,37 @@ pub fn cbif_prim_socket_nif_close_1<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArg);
     };
     let reg = socket_registry_from_env(env);
-    let _ = reg.retire_socket(id);
-    BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+    if reg.get_socket(id).is_none() && reg.get_closed_info(id).is_none() {
+        return BifRet::err(BifErr::BadArg);
+    }
+    if reg.close_by_caller(id, env.self_pid) {
+        BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+    } else {
+        alloc_error_atom(env.ctx, env.atoms, "closed")
+    }
+}
+
+/// `prim_socket:nif_finalize_close/1` (`essio_fin_close`): completes a close
+/// that [`cbif_prim_socket_nif_close_1`] admitted, once. Finalizing a socket
+/// that was never closed raises `{invalid, state}` as OTP does for a socket
+/// that is not closing; one that is finalized, or that closed when its owner
+/// exited, answers `{error, closed}`. The descriptor is released by then.
+pub fn cbif_prim_socket_nif_finalize_close_1<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [sock_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let Ok(id) = extract_socket_handle(env.ctx, env.atoms, sock_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match socket_registry_from_env(env).finalize_close(id, env.self_pid) {
+        FinalizeClose::NotASocket => BifRet::err(BifErr::BadArg),
+        FinalizeClose::StillOpen | FinalizeClose::InvalidState => raise_invalid_state(env),
+        FinalizeClose::Finalized => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
+        FinalizeClose::AlreadyClosed => alloc_error_atom(env.ctx, env.atoms, "closed"),
+    }
 }
 
 /// `prim_socket:nif_shutdown/2` (`(SRef, read | write | read_write) -> ok | {error, Reason}`)
@@ -7153,10 +7428,33 @@ pub fn cbif_prim_socket_nif_socknames_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [sock_v, _assoc] = args else {
+    socket_names(env, args, cbif_prim_socket_nif_sockname_1)
+}
+
+/// The plural `socknames`/`peernames` adapters: `(SRef, AssocId)` where
+/// `AssocId` is an `sctp_assoc_t` (`decode_sctp_assoc_t`, checked once the
+/// handle names a socket, open or not), answering the one address of the
+/// socket's single endpoint as a list. DREAM does not host SCTP multihoming,
+/// so every association of a socket shares that endpoint.
+fn socket_names<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    name: impl FnOnce(&mut CoreBifEnv<'ctx, 'call, 'vm>, &[BifVal<'call>]) -> BifRet<'call>,
+) -> BifRet<'call> {
+    let [sock_v, assoc_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let r = cbif_prim_socket_nif_sockname_1(env, &[*sock_v]);
+    let Ok(id) = extract_socket_handle(env.ctx, env.atoms, sock_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let reg = socket_registry_from_env(env);
+    if reg.get_socket(id).is_none() && reg.get_closed_info(id).is_none() {
+        return BifRet::err(BifErr::BadArg);
+    }
+    if let Err(ret) = decode_sctp_assoc_id(env, *assoc_v) {
+        return ret;
+    }
+    let r = name(env, &[*sock_v]);
     let Ok(val) = r.into_result() else {
         return r;
     };
@@ -7206,21 +7504,7 @@ pub fn cbif_prim_socket_nif_peernames_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [sock_v, _assoc] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let r = cbif_prim_socket_nif_peername_1(env, &[*sock_v]);
-    let Ok(val) = r.into_result() else {
-        return r;
-    };
-    if let Some(tup) = read_tuple(&env.ctx.heap, val.raw())
-        && let [tag, sa] = tup
-        && tag.0 == RawWord::atom(ATOM_OK).0
-    {
-        let list = alloc_list_words(env.ctx, &[*sa]);
-        return alloc_ok_tuple(env.ctx, list);
-    }
-    BifRet::ok(val)
+    socket_names(env, args, cbif_prim_socket_nif_peername_1)
 }
 
 #[derive(Clone, Copy)]
@@ -7659,10 +7943,14 @@ fn execute_setopt_target<'call>(
         }
         ResolvedOptTarget::Raw { level, opt } => {
             // OTP `esock_setopt_native` takes iodata first (`GET_BIN`).
-            let iodata = (val_w.is_nil() || env.ctx.as_cons(env.ctx.brand_raw(val_w)).is_some())
-                .then(|| read_iodata(env.ctx, val_w, MAX_INET_IO_BYTES).ok())
-                .flatten();
-            let bytes = if let Some(b) = read_bin_bytes(&env.ctx.heap, val_w).or(iodata) {
+            // A term that is not iodata falls through to the integer and
+            // boolean forms below; one past the size cap is a resource limit.
+            let bytes = match read_iodata(env.ctx, val_w, MAX_INET_IO_BYTES) {
+                Ok(bytes) => Some(bytes),
+                Err(BifErr::SystemLimit) => return BifRet::err(BifErr::SystemLimit),
+                Err(_) => None,
+            };
+            let bytes = if let Some(b) = bytes {
                 b
             } else if let Some(b) = read_bool(val_w) {
                 let v: i32 = if b { 1 } else { 0 };
@@ -7762,14 +8050,14 @@ fn execute_setopt_target<'call>(
                     res.control().otp_opts.sndctrlbuf = n;
                 }
                 1010 => {
-                    let Some(b) = read_bool(val_w) else {
+                    // OTP `esock_setopt_otp_use_registry`: registration can
+                    // only be turned on.
+                    if read_bool(val_w) != Some(true) {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
-                    };
+                    }
                     let notify_add = {
                         let mut ctrl = res.control();
-                        let prev = ctrl.otp_opts.use_registry;
-                        ctrl.otp_opts.use_registry = prev || b;
-                        b && !prev
+                        !core::mem::replace(&mut ctrl.otp_opts.use_registry, true)
                     };
                     if notify_add {
                         socket_registry_from_env(env).emit_notifications(&[
@@ -8321,11 +8609,7 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
         ),
     ];
     let io_backend_w = alloc_map_from_raw_pairs(env.ctx, &io_backend_pairs);
-    let iov_max = nix::unistd::sysconf(nix::unistd::SysconfVar::IOV_MAX)
-        .ok()
-        .flatten()
-        .filter(|limit| *limit > 0)
-        .unwrap_or(1024);
+    let iov_max = i64::try_from(host_iov_max()).unwrap_or(i64::MAX);
     let false_w = RawWord::atom(env.atoms.intern("false"));
     // The default `use_registry/1` set for sockets opened from now on.
     let use_registry = reg.default_use_registry.load(Ordering::Acquire);
@@ -8629,8 +8913,9 @@ pub fn cbif_prim_socket_nif_supports_1<'ctx, 'call, 'vm>(
     let [key_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
+    // `esock_supports_1` answers `[]` for any key it does not name.
     let Some(cat) = atom_name_owned(env.atoms, key_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+        return BifRet::ok(env.ctx.brand_raw(RawWord::NIL));
     };
     match cat.as_str() {
         "ioctl_requests" => {
@@ -9725,7 +10010,18 @@ pub fn cbif_prim_net_if_names_0<'ctx, 'call, 'vm>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    match selected_if_names_host() {
+    if_names_reply(env, selected_if_names_host())
+}
+
+/// The `{ok, [{Index, Name}]}` or `{error, Reason}` answer for one
+/// `if_nameindex(3)` result. A table the provider could not read is a
+/// resource limit; one whose entries are malformed is a data error and
+/// answers `{error, eio}` instead.
+fn if_names_reply<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    host: SelectedIfNamesHost,
+) -> BifRet<'call> {
+    match host {
         SelectedIfNamesHost::Names(entries) => {
             let mut items = Vec::with_capacity(entries.len());
             for (idx, name) in entries {
@@ -9740,9 +10036,8 @@ pub fn cbif_prim_net_if_names_0<'ctx, 'call, 'vm>(
             alloc_ok_tuple(env.ctx, list_w)
         }
         SelectedIfNamesHost::Error(reason) => alloc_error_atom(env.ctx, env.atoms, reason),
-        SelectedIfNamesHost::SystemLimit | SelectedIfNamesHost::Corrupt => {
-            BifRet::err(BifErr::SystemLimit)
-        }
+        SelectedIfNamesHost::SystemLimit => BifRet::err(BifErr::SystemLimit),
+        SelectedIfNamesHost::Corrupt => alloc_error_atom(env.ctx, env.atoms, "eio"),
     }
 }
 
@@ -10160,7 +10455,7 @@ declare_core_inet_bifs!(
         1,
         2,
         false,
-        cbif_prim_socket_nif_close_1
+        cbif_prim_socket_nif_finalize_close_1
     ),
     (
         "prim_socket",
@@ -14154,14 +14449,16 @@ mod tests {
             let (zero, nil) = (RawWord::small(0), RawWord::NIL);
             let mut sends = 0;
             loop {
+                // `prim_socket:sendmsg/4` hands each call the unsent rest as
+                // the vector while the message keeps its original `iov`.
                 let bin = alloc_binary_raw(&mut env.ctx.heap, &rest);
                 let iov = alloc_list_words(env.ctx, &[bin]);
                 let msg = alloc_map_from_raw_pairs(
                     env.ctx,
-                    &[(atom(env, "ctrl"), nil), (atom(env, "iov"), iov)],
+                    &[(atom(env, "ctrl"), nil), (atom(env, "iov"), nil)],
                 );
                 let got =
-                    nif!(env, cbif_prim_socket_nif_sendmsg_5, [s, msg, zero, r, nil]).unwrap();
+                    nif!(env, cbif_prim_socket_nif_sendmsg_5, [s, msg, zero, r, iov]).unwrap();
                 sends += 1;
                 if got == RawWord::atom(ATOM_OK) {
                     break;
@@ -15907,6 +16204,907 @@ mod tests {
                 })
                 .collect();
             assert_eq!(downs, [631]);
+        });
+    }
+
+    fn list_len(env: &CoreBifEnv<'_, '_, '_>, mut list: RawWord) -> usize {
+        let mut len = 0;
+        while let Some((_, tail)) = env.ctx.as_cons(env.ctx.brand_raw(list)) {
+            len += 1;
+            list = tail.raw();
+        }
+        len
+    }
+
+    /// A TCP socket owned by the calling process, and its handle.
+    fn adopt_tcp(env: &mut CoreBifEnv<'_, '_, '_>, reg: &Arc<CoreSocketRegistry>) -> RawWord {
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        adopt(
+            env,
+            reg,
+            sock,
+            libc::AF_INET,
+            libc::SOCK_STREAM,
+            libc::IPPROTO_TCP,
+        )
+    }
+
+    #[test]
+    fn closing_a_closed_socket_is_refused_and_finalizing_needs_a_prior_close() {
+        use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
+
+        with_socket_env(|env, reg| {
+            let s = adopt_tcp(env, reg);
+            let ok = RawWord::atom(ATOM_OK);
+
+            // `essio_fin_close` raises `{invalid, state}` for a socket that
+            // is not closing.
+            let _ = take_pending_cold_outcome();
+            let args = [env.ctx.brand_raw(s)];
+            assert!(cbif_prim_socket_nif_finalize_close_1(env, &args).is_cold_outcome());
+            match take_pending_cold_outcome().as_deref() {
+                Some(BifColdOutcome::Exception {
+                    class: ExcClass::Error,
+                    reason_raw,
+                    ..
+                }) => assert_eq!(
+                    elems(env, *reason_raw),
+                    [atom(env, "invalid"), atom(env, "state")]
+                ),
+                other => panic!("expected error:{{invalid, state}}, got {other:?}"),
+            }
+            assert_eq!(reg.open_socket_count(), 1, "finalize must not close");
+
+            assert_eq!(nif!(env, cbif_prim_socket_nif_close_1, [s]), Ok(ok));
+            assert_eq!(reg.open_socket_count(), 0);
+            let again = nif!(env, cbif_prim_socket_nif_close_1, [s]).unwrap();
+            assert_eq!(elems(env, again), [atom(env, "error"), atom(env, "closed")]);
+            // The close that `socket:close/1` admitted completes, once.
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_finalize_close_1, [s]),
+                Ok(ok)
+            );
+            let again = nif!(env, cbif_prim_socket_nif_finalize_close_1, [s]).unwrap();
+            assert_eq!(elems(env, again), [atom(env, "error"), atom(env, "closed")]);
+
+            let bogus = atom(env, "bogus");
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_close_1, [bogus]),
+                Err(BifErr::BadArg)
+            );
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_finalize_close_1, [bogus]),
+                Err(BifErr::BadArg)
+            );
+        });
+    }
+
+    #[test]
+    fn only_the_close_that_took_the_socket_finalizes_it() {
+        with_socket_env(|env, reg| {
+            let ok = RawWord::atom(ATOM_OK);
+            // A closed-by-owner-exit tombstone is nobody's to finalize.
+            let s = adopt_tcp(env, reg);
+            reg.on_process_exit(env.self_pid);
+            let got = nif!(env, cbif_prim_socket_nif_finalize_close_1, [s]).unwrap();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "closed")]);
+            let got = nif!(env, cbif_prim_socket_nif_close_1, [s]).unwrap();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "closed")]);
+
+            // Of racing closes exactly one is the closer, and it finalizes once.
+            let closer = env.self_pid;
+            for _ in 0..32 {
+                let s = adopt_tcp(env, reg);
+                let id = extract_socket_handle(env.ctx, env.atoms, s).unwrap();
+                let barrier = std::sync::Barrier::new(8);
+                let won = std::thread::scope(|scope| {
+                    let racers: Vec<_> = (0..8)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                barrier.wait();
+                                reg.close_by_caller(id, closer)
+                            })
+                        })
+                        .collect();
+                    racers
+                        .into_iter()
+                        .filter_map(|racer| racer.join().unwrap().then_some(()))
+                        .count()
+                });
+                assert_eq!(won, 1, "one close takes the socket");
+                assert_eq!(
+                    nif!(env, cbif_prim_socket_nif_finalize_close_1, [s]),
+                    Ok(ok)
+                );
+                let got = nif!(env, cbif_prim_socket_nif_finalize_close_1, [s]).unwrap();
+                assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "closed")]);
+            }
+        });
+    }
+
+    #[test]
+    fn only_the_closing_process_finalizes_its_close() {
+        use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
+
+        with_socket_env(|env, reg| {
+            let ok = RawWord::atom(ATOM_OK);
+            let closer = env.self_pid;
+            let s = adopt_tcp(env, reg);
+            assert_eq!(nif!(env, cbif_prim_socket_nif_close_1, [s]), Ok(ok));
+
+            // Another process cannot consume the closer's finalization
+            // (`essio_fin_close` raises `{invalid, state}` for it).
+            env.self_pid = RawWord::small(2);
+            let _ = take_pending_cold_outcome();
+            let args = [env.ctx.brand_raw(s)];
+            assert!(cbif_prim_socket_nif_finalize_close_1(env, &args).is_cold_outcome());
+            match take_pending_cold_outcome().as_deref() {
+                Some(BifColdOutcome::Exception {
+                    class: ExcClass::Error,
+                    reason_raw,
+                    ..
+                }) => assert_eq!(
+                    elems(env, *reason_raw),
+                    [atom(env, "invalid"), atom(env, "state")]
+                ),
+                other => panic!("expected error:{{invalid, state}}, got {other:?}"),
+            }
+
+            // The closer still finalizes once, then sees `{error, closed}`.
+            env.self_pid = closer;
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_finalize_close_1, [s]),
+                Ok(ok)
+            );
+            let again = nif!(env, cbif_prim_socket_nif_finalize_close_1, [s]).unwrap();
+            assert_eq!(elems(env, again), [atom(env, "error"), atom(env, "closed")]);
+        });
+    }
+
+    #[test]
+    fn a_handle_of_another_kind_never_resolves_to_a_socket() {
+        with_socket_env(|env, reg| {
+            let s = adopt_tcp(env, reg);
+            let id = extract_socket_handle(env.ctx, env.atoms, s).unwrap();
+            let forged = ColdHandleId {
+                kind: ColdKind::MagicRef,
+                ..id
+            };
+            assert!(reg.get_socket(id).is_some());
+            assert!(reg.get_socket(forged).is_none());
+            assert!(reg.get_closed_info(forged).is_none());
+            reg.retire_socket(id);
+            assert!(reg.get_closed_info(id).is_some());
+            assert!(reg.get_closed_info(forged).is_none());
+        });
+    }
+
+    #[test]
+    fn supports_answers_an_empty_list_for_a_key_it_does_not_name() {
+        with_socket_env(|env, _reg| {
+            for key in [
+                RawWord::small(1),
+                RawWord::NIL,
+                atom(env, "nonsense"),
+                env.ctx.heap.alloc_local_ref(7),
+            ] {
+                assert_eq!(
+                    nif!(env, cbif_prim_socket_nif_supports_1, [key]),
+                    Ok(RawWord::NIL)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn the_registry_option_can_only_be_turned_on() {
+        with_socket_env(|env, reg| {
+            let notes = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&notes);
+            reg.set_notification_sink(Some(Arc::new(move |note| seen.lock().unwrap().push(note))));
+            let s = adopt_tcp(env, reg);
+            let res = reg.get_socket(extract_socket_handle(env.ctx, env.atoms, s).unwrap());
+            let res = res.unwrap();
+            let (otp, zero) = (atom(env, "otp"), RawWord::small(0));
+            let set = |env: &mut CoreBifEnv<'_, '_, '_>, value| {
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_setopt_5,
+                    [s, otp, RawWord::small(1010), value, zero]
+                )
+                .unwrap()
+            };
+            let (on, off) = (RawWord::atom(ATOM_TRUE), RawWord::atom(ATOM_FALSE));
+            let invalid_value = |env: &CoreBifEnv<'_, '_, '_>, got| {
+                elems(env, got) == [atom(env, "invalid"), atom(env, "value")]
+            };
+
+            res.control().otp_opts.use_registry = false;
+            let got = set(env, off);
+            assert!(invalid_value(env, got), "disabling is refused");
+            assert!(!res.control().otp_opts.use_registry);
+            assert!(notes.lock().unwrap().is_empty());
+
+            assert_eq!(set(env, on), RawWord::atom(ATOM_OK));
+            assert!(res.control().otp_opts.use_registry);
+            assert_eq!(notes.lock().unwrap().len(), 1, "enabling registers once");
+            assert_eq!(set(env, on), RawWord::atom(ATOM_OK));
+            assert_eq!(notes.lock().unwrap().len(), 1);
+
+            let got = set(env, off);
+            assert!(invalid_value(env, got), "an enabled socket stays enabled");
+            assert!(res.control().otp_opts.use_registry);
+        });
+    }
+
+    #[test]
+    fn a_raw_option_value_beyond_the_iodata_cap_is_a_system_limit() {
+        with_socket_env(|env, reg| {
+            let s = adopt_tcp(env, reg);
+            let chunk = vec![0u8; 1 << 20];
+            let bin = alloc_binary_raw(&mut env.ctx.heap, &chunk);
+            let list = alloc_list_words(env.ctx, &vec![bin; MAX_INET_IO_BYTES / chunk.len() + 1]);
+            let (level, opt) = (
+                RawWord::small(i64::from(libc::SOL_SOCKET)),
+                RawWord::small(i64::from(libc::SO_SNDBUF)),
+            );
+            assert_eq!(
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_setopt_5,
+                    [s, level, opt, list, RawWord::small(1)]
+                ),
+                Err(BifErr::SystemLimit)
+            );
+            // So is a binary of that size.
+            let huge = alloc_binary_raw(&mut env.ctx.heap, &vec![0u8; MAX_INET_IO_BYTES + 1]);
+            assert_eq!(
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_setopt_5,
+                    [s, level, opt, huge, RawWord::small(1)]
+                ),
+                Err(BifErr::SystemLimit)
+            );
+            // A list that is no iodata is still the option's own value error.
+            let junk = alloc_list_words(env.ctx, &[atom(env, "junk")]);
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_setopt_5,
+                [s, level, opt, junk, RawWord::small(1)]
+            )
+            .unwrap();
+            let [error, detail] = elems(env, got)[..] else {
+                panic!("expected an error tuple");
+            };
+            assert_eq!(error, atom(env, "error"));
+            assert_eq!(
+                elems(env, detail),
+                [atom(env, "invalid"), atom(env, "value")]
+            );
+        });
+    }
+
+    #[test]
+    fn plural_name_calls_check_their_association_argument() {
+        with_socket_env(|env, reg| {
+            let s = adopt_tcp(env, reg);
+            let zero = RawWord::small(0);
+            let got = nif!(env, cbif_prim_socket_nif_socknames_2, [s, zero]).unwrap();
+            let [ok, addrs] = elems(env, got)[..] else {
+                panic!("expected {{ok, Addrs}}");
+            };
+            assert_eq!(ok, RawWord::atom(ATOM_OK));
+            assert_eq!(list_len(env, addrs), 1);
+
+            let word = atom(env, "assoc");
+            let huge = RawWord::small(1 << 40);
+            for names in [
+                cbif_prim_socket_nif_socknames_2,
+                cbif_prim_socket_nif_peernames_2,
+            ] {
+                let args = [env.ctx.brand_raw(s), env.ctx.brand_raw(word)];
+                assert_eq!(names(env, &args).into_result(), Err(BifErr::BadArg));
+                let args = [env.ctx.brand_raw(s), env.ctx.brand_raw(huge)];
+                let got = names(env, &args).into_result().unwrap().raw();
+                let [invalid, range] = elems(env, got)[..] else {
+                    panic!("expected an integer_range tuple");
+                };
+                assert_eq!(invalid, atom(env, "invalid"));
+                assert_eq!(elems(env, range)[0], atom(env, "integer_range"));
+                // The socket is checked before the association.
+                let bogus = atom(env, "bogus");
+                let args = [env.ctx.brand_raw(bogus), env.ctx.brand_raw(word)];
+                assert_eq!(names(env, &args).into_result(), Err(BifErr::BadArg));
+            }
+        });
+    }
+
+    #[test]
+    fn the_association_is_checked_before_a_closed_socket_is_refused() {
+        with_socket_env(|env, reg| {
+            let s = adopt_tcp(env, reg);
+            // `sctp_assoc_t` is read as a signed or an unsigned 32-bit integer.
+            for assoc in [i64::from(i32::MIN), 0, i64::from(u32::MAX)] {
+                let got = nif!(
+                    env,
+                    cbif_prim_socket_nif_socknames_2,
+                    [s, RawWord::small(assoc)]
+                )
+                .unwrap();
+                assert_eq!(elems(env, got)[0], RawWord::atom(ATOM_OK), "{assoc}");
+            }
+            let beyond = RawWord::small(i64::from(u32::MAX) + 1);
+            let below = RawWord::small(i64::from(i32::MIN) - 1);
+            let word = atom(env, "assoc");
+            nif!(env, cbif_prim_socket_nif_close_1, [s]).unwrap();
+            for names in [
+                cbif_prim_socket_nif_socknames_2,
+                cbif_prim_socket_nif_peernames_2,
+            ] {
+                for bad in [beyond, below] {
+                    let args = [env.ctx.brand_raw(s), env.ctx.brand_raw(bad)];
+                    let got = names(env, &args).into_result().unwrap().raw();
+                    let [invalid, range] = elems(env, got)[..] else {
+                        panic!("expected an integer_range tuple");
+                    };
+                    assert_eq!(invalid, atom(env, "invalid"));
+                    assert_eq!(elems(env, range)[0], atom(env, "integer_range"));
+                }
+                let args = [env.ctx.brand_raw(s), env.ctx.brand_raw(word)];
+                assert_eq!(names(env, &args).into_result(), Err(BifErr::BadArg));
+                let args = [env.ctx.brand_raw(s), env.ctx.brand_raw(RawWord::small(0))];
+                let got = names(env, &args).into_result().unwrap().raw();
+                assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "closed")]);
+            }
+        });
+    }
+
+    #[test]
+    fn the_interface_table_keeps_a_data_error_apart_from_a_resource_limit() {
+        with_socket_env(|env, _reg| {
+            let got = if_names_reply(env, SelectedIfNamesHost::SystemLimit);
+            assert_eq!(got.into_result(), Err(BifErr::SystemLimit));
+            let got = if_names_reply(env, SelectedIfNamesHost::Corrupt)
+                .into_result()
+                .unwrap()
+                .raw();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "eio")]);
+            let got = if_names_reply(env, SelectedIfNamesHost::Error("enomem"))
+                .into_result()
+                .unwrap()
+                .raw();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "enomem")]);
+        });
+    }
+
+    #[test]
+    fn sendmsg_sends_its_vector_argument_not_the_iov_kept_in_the_message() {
+        with_socket_env(|env, reg| {
+            let (s, mut peer) = adopt_unix_pair(env, reg, libc::SOCK_STREAM);
+            let (zero, nil) = (RawWord::small(0), RawWord::NIL);
+            let stale = alloc_binary_raw(&mut env.ctx.heap, b"stale");
+            let kept = alloc_list_words(env.ctx, &[stale]);
+            let fresh = alloc_binary_raw(&mut env.ctx.heap, b"fresh");
+            let rest = alloc_list_words(env.ctx, &[fresh]);
+            let iov = atom(env, "iov");
+            for (n, with_ctrl) in [(70, false), (71, true)] {
+                let mut pairs = vec![(iov, kept)];
+                if with_ctrl {
+                    pairs.push((atom(env, "ctrl"), nil));
+                }
+                let msg = alloc_map_from_raw_pairs(env.ctx, &pairs);
+                let r = env.ctx.heap.alloc_local_ref(n);
+                assert_eq!(
+                    nif!(env, cbif_prim_socket_nif_sendmsg_5, [s, msg, zero, r, rest]),
+                    Ok(RawWord::atom(ATOM_OK))
+                );
+                let mut got = [0u8; 5];
+                std::io::Read::read_exact(&mut peer, &mut got).unwrap();
+                assert_eq!(&got, b"fresh", "ctrl: {with_ctrl}");
+            }
+            let not_a_map = RawWord::small(1);
+            let r = env.ctx.heap.alloc_local_ref(72);
+            assert_eq!(
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_sendmsg_5,
+                    [s, not_a_map, zero, r, rest]
+                ),
+                Err(BifErr::BadArg)
+            );
+        });
+    }
+
+    #[test]
+    fn a_denied_sendmsg_is_audited_after_the_socket_lock_is_released() {
+        with_socket_env(|env, reg| {
+            let (s, _peer) = adopt_unix_pair(env, reg, libc::SOCK_STREAM);
+            let res = reg.get_socket(extract_socket_handle(env.ctx, env.atoms, s).unwrap());
+            let res = res.unwrap();
+            let lock_was_free = Arc::new(AtomicU64::new(0));
+            let (probe, seen) = (Arc::clone(&res), Arc::clone(&lock_was_free));
+            reg.set_net_policy(CoreNetPolicy::DenyAll {
+                audit: Some(Arc::new(move |_op, _target| {
+                    seen.fetch_add(u64::from(probe.inner.try_lock().is_ok()), Ordering::SeqCst);
+                })),
+            });
+            let bin = alloc_binary_raw(&mut env.ctx.heap, b"x");
+            let iov = alloc_list_words(env.ctx, &[bin]);
+            let ctrl = atom(env, "ctrl");
+            let plain = alloc_map_from_raw_pairs(env.ctx, &[]);
+            let controlled = alloc_map_from_raw_pairs(env.ctx, &[(ctrl, RawWord::NIL)]);
+            for (n, msg) in [(73, plain), (82, controlled)] {
+                let r = env.ctx.heap.alloc_local_ref(n);
+                let got = nif!(
+                    env,
+                    cbif_prim_socket_nif_sendmsg_5,
+                    [s, msg, RawWord::small(0), r, iov]
+                )
+                .unwrap();
+                assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "eacces")]);
+            }
+            assert_eq!(lock_was_free.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn a_sendmsg_without_an_address_is_checked_against_the_peer_it_goes_to() {
+        use std::net::UdpSocket;
+
+        with_socket_env(|env, reg| {
+            let timeout = Some(std::time::Duration::from_secs(10));
+            let allowed = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let denied = UdpSocket::bind("127.0.0.1:0").unwrap();
+            allowed.set_read_timeout(timeout).unwrap();
+            denied
+                .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+                .unwrap();
+            let (allowed_addr, denied_addr) =
+                (allowed.local_addr().unwrap(), denied.local_addr().unwrap());
+            let audited = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&audited);
+            reg.set_net_policy(CoreNetPolicy::EgressAllowlist {
+                cidrs: Arc::from(vec![IpCidr::parse("127.0.0.0/8").unwrap()]),
+                allow_ports: Arc::from(vec![allowed_addr.port()]),
+                allow_loopback_bind: true,
+                max_connects: u64::MAX,
+                connect_count: Arc::new(AtomicU64::new(0)),
+                audit: Some(Arc::new(move |op, target| {
+                    seen.lock().unwrap().push(format!("{op} {target}"));
+                })),
+            });
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+            sock.connect(&denied_addr.into()).unwrap();
+            let s = adopt(env, reg, sock, libc::AF_INET, libc::SOCK_DGRAM, 0);
+            let res = reg
+                .get_socket(extract_socket_handle(env.ctx, env.atoms, s).unwrap())
+                .unwrap();
+            let bin = alloc_binary_raw(&mut env.ctx.heap, b"hi");
+            let iov = alloc_list_words(env.ctx, &[bin]);
+            let msg = alloc_map_from_raw_pairs(env.ctx, &[]);
+            let send = |env: &mut CoreBifEnv<'_, '_, '_>, n| {
+                let r = env.ctx.heap.alloc_local_ref(n);
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_sendmsg_5,
+                    [s, msg, RawWord::small(0), r, iov]
+                )
+                .unwrap()
+            };
+
+            // The datagram goes to the peer the socket has now, which the
+            // policy refuses; nothing leaves.
+            let got = send(env, 83);
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "eacces")]);
+            assert_eq!(*audited.lock().unwrap(), [format!("sendmsg {denied_addr}")]);
+            assert!(denied.recv(&mut [0u8; 8]).is_err());
+
+            // After a reconnect to an allowed peer it is that peer that is
+            // checked, and that peer that receives it.
+            res.inner
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .connect(&allowed_addr.into())
+                .unwrap();
+            assert_eq!(send(env, 84), RawWord::atom(ATOM_OK));
+            let mut got = [0u8; 8];
+            assert_eq!(allowed.recv(&mut got).unwrap(), 2);
+            assert_eq!(&got[..2], b"hi");
+            assert_eq!(audited.lock().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_connected_sendmsg_does_not_spend_the_connect_allowance_again() {
+        use std::net::UdpSocket;
+
+        with_socket_env(|env, reg| {
+            let allowed = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let blocked = UdpSocket::bind("127.0.0.1:0").unwrap();
+            allowed
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let (allowed_addr, blocked_addr) =
+                (allowed.local_addr().unwrap(), blocked.local_addr().unwrap());
+            // The one connection `connect` was allowed is spent already.
+            let connect_count = Arc::new(AtomicU64::new(1));
+            reg.set_net_policy(CoreNetPolicy::EgressAllowlist {
+                cidrs: Arc::from(vec![IpCidr::parse("127.0.0.0/8").unwrap()]),
+                allow_ports: Arc::from(vec![allowed_addr.port()]),
+                allow_loopback_bind: true,
+                max_connects: 1,
+                connect_count: Arc::clone(&connect_count),
+                audit: None,
+            });
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+            sock.connect(&allowed_addr.into()).unwrap();
+            let s = adopt(env, reg, sock, libc::AF_INET, libc::SOCK_DGRAM, 0);
+            let res = reg
+                .get_socket(extract_socket_handle(env.ctx, env.atoms, s).unwrap())
+                .unwrap();
+            let bin = alloc_binary_raw(&mut env.ctx.heap, b"hi");
+            let iov = alloc_list_words(env.ctx, &[bin]);
+            let plain = alloc_map_from_raw_pairs(env.ctx, &[]);
+
+            for n in [85, 86] {
+                let r = env.ctx.heap.alloc_local_ref(n);
+                assert_eq!(
+                    nif!(
+                        env,
+                        cbif_prim_socket_nif_sendmsg_5,
+                        [s, plain, RawWord::small(0), r, iov]
+                    ),
+                    Ok(RawWord::atom(ATOM_OK)),
+                    "plain sendmsg {n} to the connected peer"
+                );
+                assert_eq!(allowed.recv(&mut [0u8; 8]).unwrap(), 2);
+            }
+            assert_eq!(connect_count.load(Ordering::SeqCst), 1);
+            assert_eq!(res.snapshot_counters().write_tries, 2);
+
+            // A peer the policy refuses is still refused, and a refused send
+            // is not a tried write.
+            let addr = alloc_map_from_raw_pairs(
+                env.ctx,
+                &[
+                    (atom(env, "family"), atom(env, "inet")),
+                    (atom(env, "addr"), atom(env, "loopback")),
+                    (
+                        atom(env, "port"),
+                        RawWord::small(i64::from(blocked_addr.port())),
+                    ),
+                ],
+            );
+            let to_blocked = alloc_map_from_raw_pairs(env.ctx, &[(atom(env, "addr"), addr)]);
+            let r = env.ctx.heap.alloc_local_ref(87);
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_sendmsg_5,
+                [s, to_blocked, RawWord::small(0), r, iov]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "eacces")]);
+            assert_eq!(res.snapshot_counters().write_tries, 2);
+        });
+    }
+
+    /// An external reference's words, placed on the heap.
+    fn alloc_external_ref(env: &mut CoreBifEnv<'_, '_, '_>, ids: &[u32]) -> RawWord {
+        let words =
+            dreamvm_core_word::erly_bridge::external_ref_words(dreamvm_core_word::NodeSlot(1), ids)
+                .unwrap();
+        let words = words.as_words();
+        let top = env.ctx.heap.young_top;
+        env.ctx.heap.young[top..top + words.len()].copy_from_slice(words);
+        env.ctx.heap.young_top = top + words.len();
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+    }
+
+    #[test]
+    fn a_sendmsg_checks_its_flags_and_queues_an_external_reference_behind_a_writer() {
+        with_socket_env(|env, reg| {
+            let (s, _peer) = adopt_unix_pair(env, reg, libc::SOCK_STREAM);
+            let res = reg
+                .get_socket(extract_socket_handle(env.ctx, env.atoms, s).unwrap())
+                .unwrap();
+            let limit = host_iov_max();
+            let one = alloc_binary_raw(&mut env.ctx.heap, b"x");
+            let iov = iov_with_an_empty_binary(env, limit, &[one]);
+            let (first, second) = (env.self_pid, RawWord::small(2));
+            let r1 = env.ctx.heap.alloc_local_ref(88);
+            let got = nif!(env, cbif_prim_socket_nif_sendv_3, [s, iov, r1]).unwrap();
+            assert_eq!(elems(env, got)[0], atom(env, "iov"));
+
+            // The first writer holds the turn; a rival's flags are still
+            // checked before it is queued.
+            env.self_pid = second;
+            let msg = alloc_map_from_raw_pairs(env.ctx, &[]);
+            let rest = alloc_list_words(env.ctx, &[one]);
+            let r2 = env.ctx.heap.alloc_local_ref(89);
+            assert_eq!(
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_sendmsg_5,
+                    [s, msg, atom(env, "no_flags"), r2, rest]
+                ),
+                Err(BifErr::BadArg)
+            );
+            assert!(
+                !res.control()
+                    .requests
+                    .is_waiting(CoreRequestKind::Writer, second),
+                "a call that fails to decode is not queued"
+            );
+
+            // An external reference queues like a local one, and its queue key
+            // depends only on the reference's own fields, not later heap words.
+            let external = alloc_external_ref(env, &[1, 2, 3]);
+            let key_before = requests::queue_key(&env.ctx.heap, external).unwrap();
+            let _after = alloc_binary_raw(&mut env.ctx.heap, b"later-heap-allocation");
+            let key_after = requests::queue_key(&env.ctx.heap, external).unwrap();
+            assert_eq!(key_before, key_after);
+            assert_eq!(
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_sendmsg_5,
+                    [s, msg, RawWord::small(0), external, rest]
+                ),
+                Ok(atom(env, "select"))
+            );
+            assert!(
+                res.control()
+                    .requests
+                    .is_waiting(CoreRequestKind::Writer, second)
+            );
+            env.self_pid = first;
+        });
+    }
+
+    /// A stream socket pair, the first end adopted as an open socket and the
+    /// second end ready to be read with a bound on every wait.
+    fn adopt_unix_pair(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        reg: &Arc<CoreSocketRegistry>,
+        socktype: i32,
+    ) -> (RawWord, std::os::unix::net::UnixStream) {
+        use std::os::unix::net::UnixStream;
+        let (a, b) = UnixStream::pair().unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let s = adopt(env, reg, Socket::from(a), libc::AF_UNIX, socktype, 0);
+        (s, b)
+    }
+
+    /// An `iov` of `ones` one-byte binaries with an empty one after the
+    /// first `ones - 1`, so the last `ones` terms count one more than the
+    /// bytes they carry, then `rest`.
+    fn iov_with_an_empty_binary(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        window: usize,
+        rest: &[RawWord],
+    ) -> RawWord {
+        let one = alloc_binary_raw(&mut env.ctx.heap, b"x");
+        let empty = alloc_binary_raw(&mut env.ctx.heap, b"");
+        let mut items = vec![one; window - 1];
+        items.push(empty);
+        items.extend_from_slice(rest);
+        alloc_list_words(env.ctx, &items)
+    }
+
+    #[test]
+    fn a_vectored_send_hands_the_kernel_one_window_and_keeps_the_tail() {
+        with_socket_env(|env, reg| {
+            let (s, mut peer) = adopt_unix_pair(env, reg, libc::SOCK_STREAM);
+            let limit = host_iov_max();
+            let one = alloc_binary_raw(&mut env.ctx.heap, b"x");
+            // The window holds `limit` terms, empty binaries counted, so one
+            // byte fewer goes out than the window has binaries. What follows
+            // it, a term that is no binary, is only judged on its own turn.
+            let junk = RawWord::small(7);
+            let iov = iov_with_an_empty_binary(env, limit, &[one, junk]);
+            let r = env.ctx.heap.alloc_local_ref(74);
+            let got = nif!(env, cbif_prim_socket_nif_sendv_3, [s, iov, r]).unwrap();
+            assert_eq!(
+                elems(env, got),
+                [atom(env, "iov"), RawWord::small(limit as i64 - 1)]
+            );
+            let mut sent = vec![0u8; limit - 1];
+            std::io::Read::read_exact(&mut peer, &mut sent).unwrap();
+
+            // The caller re-sends the rest, which is validated on its turn.
+            let rest = alloc_list_words(env.ctx, &[one, junk]);
+            let got = nif!(env, cbif_prim_socket_nif_sendv_3, [s, rest, r]).unwrap();
+            assert_eq!(elems(env, got), [atom(env, "invalid"), atom(env, "iov")]);
+
+            let rest = alloc_list_words(env.ctx, &[one]);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_sendv_3, [s, rest, r]),
+                Ok(RawWord::atom(ATOM_OK))
+            );
+        });
+    }
+
+    #[test]
+    fn a_datagram_vector_past_the_window_is_refused_whole() {
+        with_socket_env(|env, reg| {
+            let (s, peer) = adopt_unix_pair(env, reg, libc::SOCK_DGRAM);
+            let limit = host_iov_max();
+            let one = alloc_binary_raw(&mut env.ctx.heap, b"x");
+            let iov = iov_with_an_empty_binary(env, limit, &[one]);
+            let r = env.ctx.heap.alloc_local_ref(75);
+            let invalid = [atom(env, "invalid"), atom(env, "iov")];
+            let got = nif!(env, cbif_prim_socket_nif_sendv_3, [s, iov, r]).unwrap();
+            assert_eq!(elems(env, got), invalid);
+            let msg = alloc_map_from_raw_pairs(env.ctx, &[]);
+            let zero = RawWord::small(0);
+            let got = nif!(env, cbif_prim_socket_nif_sendmsg_5, [s, msg, zero, r, iov]).unwrap();
+            assert_eq!(elems(env, got), invalid);
+            peer.set_nonblocking(true).unwrap();
+            assert!(std::io::Read::read(&mut &peer, &mut [0u8; 1]).is_err());
+
+            // Empty binaries after the window leave nothing to send, which
+            // `sendmsg` sees and `sendv` does not.
+            let empty = alloc_binary_raw(&mut env.ctx.heap, b"");
+            let iov = iov_with_an_empty_binary(env, limit, &[empty]);
+            let got = nif!(env, cbif_prim_socket_nif_sendv_3, [s, iov, r]).unwrap();
+            assert_eq!(elems(env, got), invalid);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_sendmsg_5, [s, msg, zero, r, iov]),
+                Ok(RawWord::atom(ATOM_OK))
+            );
+        });
+    }
+
+    #[test]
+    fn a_competing_writer_waits_through_an_iov_continuation() {
+        with_socket_env(|env, reg| {
+            let (s, mut peer) = adopt_unix_pair(env, reg, libc::SOCK_STREAM);
+            let res = reg
+                .get_socket(extract_socket_handle(env.ctx, env.atoms, s).unwrap())
+                .unwrap();
+            let limit = host_iov_max();
+            let one = alloc_binary_raw(&mut env.ctx.heap, b"x");
+            let iov = iov_with_an_empty_binary(env, limit, &[one]);
+            let (first, second) = (env.self_pid, RawWord::small(2));
+            let (r1, r2) = (
+                env.ctx.heap.alloc_local_ref(76),
+                env.ctx.heap.alloc_local_ref(77),
+            );
+            let got = nif!(env, cbif_prim_socket_nif_sendv_3, [s, iov, r1]).unwrap();
+            assert_eq!(elems(env, got)[0], atom(env, "iov"));
+
+            // Another writer queues behind the one whose vector goes on.
+            env.self_pid = second;
+            let rival = alloc_list_words(env.ctx, &[one]);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_sendv_3, [s, rival, r2]),
+                Ok(atom(env, "select"))
+            );
+            env.self_pid = first;
+            let held_by_first = |res: &Arc<CoreSocketResource>| {
+                res.control()
+                    .requests
+                    .held_by_other(CoreRequestKind::Writer, second)
+            };
+            assert!(held_by_first(&res), "the turn stays with the first writer");
+
+            let rest = alloc_list_words(env.ctx, &[one]);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_sendv_3, [s, rest, r1]),
+                Ok(RawWord::atom(ATOM_OK))
+            );
+            assert!(!held_by_first(&res), "the turn passed on when it was done");
+            let mut sent = vec![0u8; limit];
+            std::io::Read::read_exact(&mut peer, &mut sent).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_send_reference_that_is_no_reference_is_a_bad_argument() {
+        with_socket_env(|env, reg| {
+            let (s, _peer) = adopt_unix_pair(env, reg, libc::SOCK_STREAM);
+            let one = alloc_binary_raw(&mut env.ctx.heap, b"x");
+            let iov = alloc_list_words(env.ctx, &[one]);
+            let (zero, not_a_ref) = (RawWord::small(0), atom(env, "undefined"));
+            let msg = alloc_map_from_raw_pairs(env.ctx, &[]);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_sendv_3, [s, iov, not_a_ref]),
+                Err(BifErr::BadArg)
+            );
+            assert_eq!(
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_sendmsg_5,
+                    [s, msg, zero, not_a_ref, iov]
+                ),
+                Err(BifErr::BadArg)
+            );
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_send_4, [s, iov, zero, not_a_ref]),
+                Err(BifErr::BadArg)
+            );
+        });
+    }
+
+    #[test]
+    fn sendmsg_takes_a_vector_of_binaries_and_nothing_else() {
+        with_socket_env(|env, reg| {
+            let (s, _peer) = adopt_unix_pair(env, reg, libc::SOCK_STREAM);
+            let (zero, nil) = (RawWord::small(0), RawWord::NIL);
+            let one = alloc_binary_raw(&mut env.ctx.heap, b"x");
+            let iodata_not_iov = alloc_list_words(env.ctx, &[RawWord::small(65)]);
+            let improper = env.ctx.heap.alloc_cons(one, RawWord::small(1));
+            let ctrl = atom(env, "ctrl");
+            let plain = alloc_map_from_raw_pairs(env.ctx, &[]);
+            let controlled = alloc_map_from_raw_pairs(env.ctx, &[(ctrl, nil)]);
+            for (n, msg) in [(78, plain), (79, controlled)] {
+                for bad in [iodata_not_iov, improper, one] {
+                    let r = env.ctx.heap.alloc_local_ref(n);
+                    let got =
+                        nif!(env, cbif_prim_socket_nif_sendmsg_5, [s, msg, zero, r, bad]).unwrap();
+                    assert_eq!(elems(env, got), [atom(env, "invalid"), atom(env, "iov")]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_stream_sendmsg_goes_on_in_windows_like_sendv() {
+        with_socket_env(|env, reg| {
+            let (s, mut peer) = adopt_unix_pair(env, reg, libc::SOCK_STREAM);
+            let limit = host_iov_max();
+            let (zero, nil) = (RawWord::small(0), RawWord::NIL);
+            let one = alloc_binary_raw(&mut env.ctx.heap, b"x");
+            let ctrl = atom(env, "ctrl");
+            let plain = alloc_map_from_raw_pairs(env.ctx, &[]);
+            let controlled = alloc_map_from_raw_pairs(env.ctx, &[(ctrl, nil)]);
+            for (n, msg) in [(80, plain), (81, controlled)] {
+                let iov = iov_with_an_empty_binary(env, limit, &[one]);
+                let r = env.ctx.heap.alloc_local_ref(n);
+                let got =
+                    nif!(env, cbif_prim_socket_nif_sendmsg_5, [s, msg, zero, r, iov]).unwrap();
+                assert_eq!(
+                    elems(env, got),
+                    [atom(env, "iov"), RawWord::small(limit as i64 - 1)]
+                );
+                let rest = alloc_list_words(env.ctx, &[one]);
+                assert_eq!(
+                    nif!(env, cbif_prim_socket_nif_sendmsg_5, [s, msg, zero, r, rest]),
+                    Ok(RawWord::atom(ATOM_OK))
+                );
+                let mut sent = vec![0u8; limit];
+                std::io::Read::read_exact(&mut peer, &mut sent).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn an_ioctl_request_is_any_unsigned_long() {
+        with_socket_env(|env, reg| {
+            let s = adopt_tcp(env, reg);
+            // `GET_ULONG` takes the whole `unsigned long` range, so a number
+            // this host does not serve is `enotsup`, not a bad argument.
+            #[allow(clippy::useless_conversion)] // `c_ulong` is `u32` on 32-bit hosts
+            let (largest, highest_bit) = (
+                u64::from(libc::c_ulong::MAX),
+                u64::from((libc::c_ulong::MAX >> 1) + 1),
+            );
+            for number in [largest, highest_bit] {
+                let request = alloc_u64_word(&mut env.ctx.heap, number);
+                let got = nif!(env, cbif_prim_socket_nif_ioctl_2, [s, request]).unwrap();
+                assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "enotsup")]);
+            }
+            let negative = RawWord::small(-1);
+            let word = atom(env, "nread");
+            for bad in [negative, word] {
+                assert_eq!(
+                    nif!(env, cbif_prim_socket_nif_ioctl_2, [s, bad]),
+                    Err(BifErr::BadArg)
+                );
+            }
         });
     }
 }
