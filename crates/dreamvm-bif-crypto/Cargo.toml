@@ -13,6 +13,7 @@ crypto = [
     "dep:dreamvm-core-bif",
     "dep:dreamvm-core-heap",
     "dep:dreamvm-core-word",
+    "dep:dreamvm-nif",
     "dep:dreamvm-resources",
     "dep:erly-symbols",
     "dep:inventory",
@@ -68,6 +69,7 @@ zstd = [
     "dep:dreamvm-core-bif",
     "dep:dreamvm-core-heap",
     "dep:dreamvm-core-word",
+    "dep:dreamvm-nif",
     "dep:dreamvm-resources",
     "dep:erly-symbols",
     "dep:inventory",
@@ -82,6 +84,7 @@ c-openssl = ["crypto", "dep:openssl"]
 dreamvm-core-bif = { workspace = true, optional = true }
 dreamvm-core-heap = { workspace = true, optional = true }
 dreamvm-core-word = { workspace = true, optional = true }
+dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0-dev", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev", optional = true }
 erly-symbols = { workspace = true, optional = true }
 inventory = { workspace = true, optional = true }

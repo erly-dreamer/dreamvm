@@ -2483,19 +2483,27 @@ pub(crate) enum DirectBinOut {
     Owned(Vec<u8>),
 }
 
+/// Admits a `len`-byte output and reserves its tracked backing, charging it
+/// to the isolate once; [`DirectBinOut::alloc_on_heap`] moves it into the heap.
+fn reserve_tracked_output(
+    len: usize,
+) -> Result<dreamvm_core_heap::region::TrackedBinVec, CipherFailure> {
+    crate::core_bifs::reserve_tracked_output(len).map_err(|_| CipherFailure::Allocation)
+}
+
 impl DirectBinOut {
-    /// Publishes the output as a binary result, refusing it with
-    /// [`HeapErr::SystemLimit`](dreamvm_core_heap::HeapErr::SystemLimit) when it would
-    /// exceed the isolate's off-heap binary quota, exactly like the ordinary
-    /// `try_alloc_binary_raw` publisher.
+    /// Publishes the output as a binary result. A tracked output was admitted
+    /// against the absolute cap and the isolate's off-heap binary quota when it
+    /// was reserved and its allocation was charged then, so it moves into the
+    /// heap without a second charge; the other shapes are admitted here, exactly
+    /// like the ordinary `try_alloc_binary_raw` publisher.
     #[inline]
     pub(crate) fn alloc_on_heap(
         self,
         heap: &mut dreamvm_core_heap::HeapMut<'_>,
     ) -> Result<dreamvm_core_word::RawWord, dreamvm_core_heap::HeapErr> {
         use dreamvm_core_heap::binary::{
-            ON_HEAP_BIN_LIMIT, alloc_shared_refc_bin_raw, check_offheap_binary_quota,
-            try_alloc_binary_raw,
+            ON_HEAP_BIN_LIMIT, alloc_shared_refc_bin_raw, try_alloc_binary_raw,
         };
         match self {
             Self::Inline { buf, len } => try_alloc_binary_raw(heap, &buf[..usize::from(len)]),
@@ -2503,7 +2511,6 @@ impl DirectBinOut {
                 try_alloc_binary_raw(heap, &vec)
             }
             Self::Tracked(vec) => {
-                check_offheap_binary_quota(vec.len())?;
                 let shared =
                     std::sync::Arc::new(dreamvm_core_heap::region::TrackedBinBox::from(vec));
                 Ok(alloc_shared_refc_bin_raw(heap, shared))
@@ -2648,7 +2655,6 @@ pub(crate) fn run_one_time_cipher_direct(
 ) -> Result<Option<DirectBinOut>, CipherFailure> {
     use aes::cipher::InnerIvInit as _;
     use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
-    use dreamvm_core_heap::origin_alloc::OriginAlloc;
 
     if iv_is_undefined {
         return Ok(None);
@@ -2714,9 +2720,7 @@ pub(crate) fn run_one_time_cipher_direct(
                 len: data.len() as u8,
             }));
         }
-        let mut out: dreamvm_core_heap::region::TrackedBinVec = Vec::new_in(OriginAlloc::new());
-        out.try_reserve_exact(data.len())
-            .map_err(|_| CipherFailure::Allocation)?;
+        let mut out = reserve_tracked_output(data.len())?;
         out.extend_from_slice(data);
         let Some(()) = with_cached_aes_block_key(key, |c| apply_ctr(c, &mut out)) else {
             return Ok(None);
@@ -2744,9 +2748,7 @@ pub(crate) fn run_one_time_cipher_direct(
                     len: data.len() as u8,
                 }));
             }
-            let mut out: dreamvm_core_heap::region::TrackedBinVec = Vec::new_in(OriginAlloc::new());
-            out.try_reserve_exact(data.len())
-                .map_err(|_| CipherFailure::Allocation)?;
+            let mut out = reserve_tracked_output(data.len())?;
             out.extend_from_slice(data);
             cipher.apply_keystream(&mut out);
             return Ok(Some(DirectBinOut::Tracked(out)));
@@ -2766,7 +2768,6 @@ fn ring_aead_direct_fast(
     tag: &AeadTag<'_>,
 ) -> Result<Option<AeadDirectOutput>, CipherFailure> {
     use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
-    use dreamvm_core_heap::origin_alloc::OriginAlloc;
     use ring::aead::{self, Aad, Nonce};
 
     if !matches!(tag, AeadTag::Length(16))
@@ -2806,10 +2807,7 @@ fn ring_aead_direct_fast(
                     },
                 }))
             } else {
-                let mut ct: dreamvm_core_heap::region::TrackedBinVec =
-                    Vec::new_in(OriginAlloc::new());
-                ct.try_reserve_exact(data.len())
-                    .map_err(|_| CipherFailure::Allocation)?;
+                let mut ct = reserve_tracked_output(data.len())?;
                 ct.extend_from_slice(data);
                 let Ok(t) = ring_key.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut ct)
                 else {
@@ -2850,10 +2848,7 @@ fn ring_aead_direct_fast(
                     len: data.len() as u8,
                 })))
             } else {
-                let mut buf: dreamvm_core_heap::region::TrackedBinVec =
-                    Vec::new_in(OriginAlloc::new());
-                buf.try_reserve_exact(data.len())
-                    .map_err(|_| CipherFailure::Allocation)?;
+                let mut buf = reserve_tracked_output(data.len())?;
                 buf.extend_from_slice(data);
                 if ring_key
                     .open_in_place_separate_tag(nonce, Aad::from(aad), expected, &mut buf, 0..)
@@ -3082,7 +3077,6 @@ impl AeadState {
         split: Option<usize>,
     ) -> Result<AeadAppendedDirectOutput, CipherFailure> {
         use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
-        use dreamvm_core_heap::origin_alloc::OriginAlloc;
 
         if let Some(ring_key) = self.ring_key.as_ref()
             && let Ok(nonce) = ring::aead::Nonce::try_assume_unique_for_key(iv)
@@ -3109,10 +3103,7 @@ impl AeadState {
                             }));
                         }
                     } else {
-                        let mut out: dreamvm_core_heap::region::TrackedBinVec =
-                            Vec::new_in(OriginAlloc::new());
-                        out.try_reserve_exact(total)
-                            .map_err(|_| CipherFailure::Allocation)?;
+                        let mut out = reserve_tracked_output(total)?;
                         out.extend_from_slice(data_bytes);
                         if let Ok(tag) = ring_key.seal_in_place_separate_tag(
                             nonce,
@@ -3152,11 +3143,7 @@ impl AeadState {
                             Ok(AeadAppendedDirectOutput::AuthenticationFailed)
                         };
                     }
-                    let mut plain: dreamvm_core_heap::region::TrackedBinVec =
-                        Vec::new_in(OriginAlloc::new());
-                    plain
-                        .try_reserve_exact(ciphertext.len())
-                        .map_err(|_| CipherFailure::Allocation)?;
+                    let mut plain = reserve_tracked_output(ciphertext.len())?;
                     plain.extend_from_slice(ciphertext);
                     return if ring_key
                         .open_in_place_separate_tag(

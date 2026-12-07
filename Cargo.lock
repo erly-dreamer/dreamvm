@@ -1256,6 +1256,7 @@ dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "dreamvm-nif",
  "dreamvm-resources",
  "dreamvm-test-toolchain",
  "ed25519-dalek",

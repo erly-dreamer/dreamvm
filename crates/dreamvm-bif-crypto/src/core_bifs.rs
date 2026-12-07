@@ -24,8 +24,8 @@ use crate::cipher_selected::{
     init_stream_state_raw, run_one_time_cipher, run_one_time_cipher_direct,
 };
 use crate::generate_key::{
-    KeyFailure, RsaRequest, RsaWorkError, compute_ec_named, compute_evp_key, generate_ec_named,
-    generate_evp_key, rsa_generate_work,
+    KeyFailure, RsaRequest, RsaWorkError, RsaWorkResult, compute_ec_named, compute_evp_key,
+    generate_ec_named, generate_evp_key, rsa_generate_work,
 };
 use crate::mac::{MacFailure, compute_mac};
 use crate::mlkem::{KemFailure, Variant as MlKemVariant, decapsulate, encapsulate};
@@ -254,7 +254,7 @@ fn read_u64_positive(env: &CoreBifEnv<'_, '_, '_>, term: RawWord) -> Result<u64,
 /// Refuses a binary result the common publisher would refuse (the absolute
 /// binary cap, then the isolate's off-heap binary quota), so callers decide
 /// before they reserve or generate the output rather than after.
-fn admit_binary_result(len: usize) -> Result<(), BifErr> {
+pub(crate) fn admit_binary_result(len: usize) -> Result<(), BifErr> {
     if len > MAX_BINARY_BYTES
         || (len > dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT
             && dreamvm_core_heap::binary::check_offheap_binary_quota(len).is_err())
@@ -262,6 +262,33 @@ fn admit_binary_result(len: usize) -> Result<(), BifErr> {
         return Err(BifErr::SystemLimit);
     }
     Ok(())
+}
+
+/// Admits a `len`-byte binary result and reserves exactly that much tracked
+/// backing for it. The admission reserves the bytes in flight and the
+/// allocation consumes that reservation, so the output is charged to the
+/// isolate once, from now until it is dropped or published. Publishing moves
+/// the same backing into the heap without another charge.
+pub(crate) fn reserve_tracked_output(
+    len: usize,
+) -> Result<dreamvm_core_heap::region::TrackedBinVec, BifErr> {
+    admit_binary_result(len)?;
+    let mut out: dreamvm_core_heap::region::TrackedBinVec =
+        Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+    out.try_reserve_exact(len)
+        .map_err(|_| BifErr::SystemLimit)?;
+    Ok(out)
+}
+
+/// Publishes a finished tracked output as a binary, moving its backing into
+/// the heap.
+fn publish_tracked_output(
+    heap: &mut dreamvm_core_heap::HeapMut<'_>,
+    out: dreamvm_core_heap::region::TrackedBinVec,
+) -> Result<RawWord, BifErr> {
+    crate::cipher_selected::DirectBinOut::Tracked(out)
+        .alloc_on_heap(heap)
+        .map_err(|_| BifErr::SystemLimit)
 }
 
 fn raise_error_name<'call>(env: &CoreBifEnv<'_, 'call, '_>, name: &str) -> BifRet<'call> {
@@ -414,8 +441,10 @@ const XOF_BYTES_PER_REDUCTION: usize = 16;
 /// a copy of its state, and the output is published after the last slice.
 struct SlicedXofRead {
     reader: crate::streaming::XofReaderInner,
-    out: Vec<u8>,
-    produced: usize,
+    /// The output so far, in backing reserved (and charged to the isolate) in
+    /// full when the read began; the last slice moves it into the heap.
+    out: dreamvm_core_heap::region::TrackedBinVec,
+    total: usize,
 }
 
 impl dreamvm_core_bif::yielding::CoreYieldingBif for SlicedXofRead {
@@ -429,23 +458,28 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for SlicedXofRead {
     ) -> dreamvm_core_bif::yielding::CoreYieldStep {
         use dreamvm_core_bif::yielding::CoreYieldStep;
 
-        let start = self.produced;
+        let start = self.out.len();
         let end = (reductions_budget.max(1) as usize)
             .saturating_mul(XOF_BYTES_PER_REDUCTION)
             .saturating_add(start)
-            .min(self.out.len());
+            .min(self.total);
+        // Within the reserved capacity: no reallocation, no further charge.
+        self.out.resize(end, 0);
         self.reader.read(&mut self.out[start..end]);
-        self.produced = end;
         let reductions = u32::try_from((end - start).div_ceil(XOF_BYTES_PER_REDUCTION))
             .unwrap_or(u32::MAX)
             .max(1);
-        if end < self.out.len() {
+        if end < self.total {
             return CoreYieldStep::BudgetExhausted { reductions };
         }
-        match try_alloc_binary_raw(&mut ctx.heap, &self.out) {
+        let out = core::mem::replace(
+            &mut self.out,
+            Vec::new_in(dreamvm_core_heap::OriginAlloc::new()),
+        );
+        match publish_tracked_output(&mut ctx.heap, out) {
             Ok(result) => CoreYieldStep::Complete { result, reductions },
-            Err(_) => CoreYieldStep::Failed {
-                err: BifErr::SystemLimit,
+            Err(err) => CoreYieldStep::Failed {
+                err,
                 culprit: RawWord::nil(),
                 reductions,
             },
@@ -478,6 +512,20 @@ fn impl_hash_final_xof_nif<'call>(
             }
         }
         HashOrXofInner::Xof(hash) => {
+            if out_len > XOF_SLICE_THRESHOLD {
+                let out = match reserve_tracked_output(out_len) {
+                    Ok(out) => out,
+                    Err(e) => return BifRet::err(e),
+                };
+                return dreamvm_core_bif::yielding::yield_core_bif(
+                    Box::new(SlicedXofRead {
+                        reader: hash.into_reader(),
+                        out,
+                        total: out_len,
+                    }),
+                    dreamvm_core_heap::ProcWordVec::new_in(dreamvm_core_heap::OriginAlloc::new()),
+                );
+            }
             if let Err(e) = admit_binary_result(out_len) {
                 return BifRet::err(e);
             }
@@ -487,16 +535,6 @@ fn impl_hash_final_xof_nif<'call>(
             }
             buf.resize(out_len, 0);
             let mut reader = hash.into_reader();
-            if out_len > XOF_SLICE_THRESHOLD {
-                return dreamvm_core_bif::yielding::yield_core_bif(
-                    Box::new(SlicedXofRead {
-                        reader,
-                        out: buf,
-                        produced: 0,
-                    }),
-                    dreamvm_core_heap::ProcWordVec::new_in(dreamvm_core_heap::OriginAlloc::new()),
-                );
-            }
             reader.read(&mut buf);
             env.ctx.charge_work(
                 u32::try_from(out_len.div_ceil(XOF_BYTES_PER_REDUCTION)).unwrap_or(u32::MAX),
@@ -1457,9 +1495,10 @@ fn impl_mac_nif<'call>(
     }
 }
 
-/// Reductions billed for one HMAC round of a sliced PBKDF2 derivation. A round
-/// is two hash compressions, so this keeps a slice near the time budget a
-/// scheduler turn gives other work.
+/// Reductions billed for one round of a sliced PBKDF2 derivation: an HMAC round
+/// or two compressions of the password or salt being hashed. Two hash
+/// compressions at this price keep a slice near the time budget a scheduler
+/// turn gives other work.
 const PBKDF2_REDUCTIONS_PER_ROUND: u32 = 4;
 
 /// A PBKDF2 derivation running in slices. OTP hands a request over its direct
@@ -1490,10 +1529,10 @@ impl dreamvm_core_bif::yielding::CoreYieldingBif for SlicedPbkdf2 {
         if !self.job.is_done() {
             return CoreYieldStep::BudgetExhausted { reductions };
         }
-        match try_alloc_binary_raw(&mut ctx.heap, self.job.key()) {
+        match publish_tracked_output(&mut ctx.heap, self.job.take_key()) {
             Ok(result) => CoreYieldStep::Complete { result, reductions },
-            Err(_) => CoreYieldStep::Failed {
-                err: BifErr::SystemLimit,
+            Err(err) => CoreYieldStep::Failed {
+                err,
                 culprit: RawWord::nil(),
                 reductions,
             },
@@ -1635,7 +1674,7 @@ fn pbkdf2_job<'call>(
     {
         return Err(BifRet::err(e));
     }
-    let direct = Pbkdf2Job::is_direct(iter_count, out_len);
+    let direct = Pbkdf2Job::is_direct(iter_count, out_len, pw.len().saturating_add(salt.len()));
     match Pbkdf2Job::new(digest, &pw, &salt, iter_count, out_len) {
         Ok(job) => Ok((job, direct)),
         Err(Pbkdf2WorkError::LowLevel) => Err(raise_crypto_nif_error(
@@ -1755,6 +1794,10 @@ fn return_bin_pair<'call>(
     env.ret_raw(tup)
 }
 
+/// `crypto:rsa_generate_key_nif/2`: OTP registers it as a dirty CPU job
+/// (`rsa.c`), since prime search can run for seconds. The arguments are checked
+/// on the caller's turn; the key is generated on the dirty CPU pool from owned
+/// inputs and its components are built on the caller's turn.
 fn impl_rsa_generate_key_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -1769,7 +1812,21 @@ fn impl_rsa_generate_key_nif<'call>(
         modulus_bits: bits as usize,
         exponent: rsa::BigUint::from_bytes_be(&exp_b),
     };
-    match rsa_generate_work(req, CancelToken::never()) {
+    dreamvm_nif::typed_bif::run_dirty_job(
+        env,
+        args,
+        dreamvm_nif::typed_bif::TypedDirtySchedule::Cpu,
+        move || rsa_generate_work(req, CancelToken::never()),
+        finish_rsa_generate_key,
+    )
+}
+
+fn finish_rsa_generate_key<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    _args: &[BifVal<'call>],
+    generated: RsaWorkResult,
+) -> BifRet<'call> {
+    match generated {
         Ok(key) => {
             let mut vals = Vec::with_capacity(key.components.len());
             for comp in &key.components {
@@ -4314,6 +4371,18 @@ mod zero_copy_aead_tests {
                     assert_eq!(one_time(&mut env), Err(BifErr::SystemLimit));
                     assert_eq!(aead(&mut env), Err(BifErr::SystemLimit));
                 });
+                // A result that fits is charged once: 192 bytes of headroom hold a
+                // 128-byte result (the output is admitted before it is allocated and
+                // moves into the heap without a second charge).
+                for run in [&one_time as &dyn Fn(&mut _) -> _, &aead] {
+                    let roomy = std::sync::Arc::new(IsolateQuotaAccount::new(IsolateMemoryQuota {
+                        max_binary_bytes: 192,
+                        ..IsolateMemoryQuota::default()
+                    }));
+                    with_isolate_quota(Some(&roomy), || {
+                        assert_eq!(run(&mut env), Ok(()));
+                    });
+                }
             })
             .unwrap();
     }
@@ -4789,9 +4858,11 @@ mod bif_contract_tests {
     /// A PBKDF2 request over OTP's direct threshold (`pbkdf2_hmac.c`) yields
     /// instead of deriving on the scheduler: the call itself runs no round, each
     /// slice is a bounded number of rounds, and the key published at the end is
-    /// the one the direct path derives (RFC 7914 vector for 4096 iterations).
+    /// the pinned OTP 29.1.2 vector for 4096 iterations of
+    /// `pbkdf2_hmac(sha256, "password", "salt", 4096, 32)`; the 100-iteration
+    /// inline result matches the independent `pbkdf2` crate.
     #[test]
-    fn large_pbkdf2_runs_in_slices_and_matches_the_inline_derivation() {
+    fn large_pbkdf2_runs_in_slices_and_matches_the_pinned_otp_vector() {
         use dreamvm_core_bif::yielding::CoreYieldStep;
         const KEY_4096: &str = "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a";
 
@@ -4800,7 +4871,9 @@ mod bif_contract_tests {
             let Ok(inline) = start_pbkdf2(env, atoms, 100) else {
                 panic!("100 iterations must run inline");
             };
-            assert_eq!(inline.len(), 32);
+            let mut reference = [0u8; 32];
+            pbkdf2::pbkdf2_hmac::<sha2::Sha256>(b"password", b"salt", 100, &mut reference);
+            assert_eq!(inline, reference);
 
             let Err(mut parked) = start_pbkdf2(env, atoms, 4096) else {
                 panic!("4096 iterations must yield");
@@ -4819,6 +4892,136 @@ mod bif_contract_tests {
             assert_eq!(slices, 4096_usize.div_ceil(10));
             let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(hex, KEY_4096);
+        });
+    }
+
+    /// A parked PBKDF2 or XOF output is tracked binary memory from the call
+    /// that parks it: it counts against the isolate while parked (so a second
+    /// request that would not fit beside it is refused), dropping the parked
+    /// work gives the bytes back, and finishing moves the same backing into the
+    /// heap without charging it a second time.
+    #[test]
+    fn parked_pbkdf2_and_xof_outputs_count_against_the_isolate_until_dropped() {
+        use dreamvm_core_bif::yielding::{BifColdOutcome, CoreYieldStep};
+        use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount};
+
+        const PBKDF2_LEN: usize = 4096;
+        const XOF_LEN: usize = XOF_SLICE_THRESHOLD + 1;
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_binary_bytes: 100_000,
+            ..IsolateMemoryQuota::default()
+        });
+        let live = || quota.binary_live_bytes();
+
+        fn park(ret: BifRet<'_>) -> Result<ParkedUpdate, BifErr> {
+            if !ret.is_cold_outcome() {
+                return Err(ret.into_result().map(|_| ()).unwrap_err());
+            }
+            match take_pending_cold_outcome().map(|outcome| *outcome) {
+                Some(BifColdOutcome::Yield { work, roots }) => Ok((work, roots)),
+                _ => panic!("expected a yield"),
+            }
+        }
+
+        with_env(|env, atoms| {
+            let sha = RawWord::atom(atoms.intern("sha256"));
+            let password = alloc_binary_raw(&mut env.ctx.heap, b"password");
+            let salt = alloc_binary_raw(&mut env.ctx.heap, b"salt");
+            let shake = RawWord::atom(atoms.intern("shake256"));
+            let state = call(env, cbif_hash_init_nif_1, &[shake]).unwrap();
+            let pbkdf2_args = [
+                sha,
+                password,
+                salt,
+                RawWord::small(200),
+                RawWord::small(PBKDF2_LEN as i64),
+            ]
+            .map(BifVal::from_raw_unchecked_call);
+            let xof_args =
+                [state, RawWord::small(8 * XOF_LEN as i64)].map(BifVal::from_raw_unchecked_call);
+
+            dreamvm_core_heap::quota::with_isolate_quota(Some(&quota), || {
+                assert_eq!(live(), 0);
+                let mut pbkdf2 = park(cbif_pbkdf2_hmac_nif_5(env, &pbkdf2_args)).expect("parks");
+                assert_eq!(live(), PBKDF2_LEN, "the parked key is charged");
+                let xof = park(cbif_hash_final_xof_nif_2(env, &xof_args)).expect("parks");
+                assert_eq!(live(), PBKDF2_LEN + XOF_LEN);
+
+                // Beside the two parked outputs a second read does not fit.
+                assert!(matches!(
+                    park(cbif_hash_final_xof_nif_2(env, &xof_args)),
+                    Err(BifErr::SystemLimit)
+                ));
+                assert_eq!(live(), PBKDF2_LEN + XOF_LEN, "a refusal charges nothing");
+
+                // Abandoning a parked read releases its bytes.
+                drop(xof);
+                assert_eq!(live(), PBKDF2_LEN);
+                let again = park(cbif_hash_final_xof_nif_2(env, &xof_args)).expect("fits again");
+                drop(again);
+
+                // Finishing publishes the same backing: one charge, not two.
+                let CoreYieldStep::Complete { result, .. } =
+                    run_to_end(env, atoms, &mut pbkdf2, 4000)
+                else {
+                    panic!("the derivation completes");
+                };
+                assert_eq!(bytes_of(env, result).len(), PBKDF2_LEN);
+                assert_eq!(live(), PBKDF2_LEN, "the published key is charged once");
+            });
+        });
+    }
+
+    /// `crypto:rsa_generate_key_nif/2` generates on the dirty CPU path and builds
+    /// its components on the caller's turn; arguments OTP refuses are refused
+    /// before any job starts.
+    #[test]
+    fn rsa_generate_key_runs_as_a_dirty_job_and_refuses_bad_input_first() {
+        with_env(|env, _atoms| {
+            let exponent = alloc_binary_raw(&mut env.ctx.heap, &[1, 0, 1]);
+            let list = call(
+                env,
+                cbif_rsa_generate_key_nif_2,
+                &[RawWord::small(256), exponent],
+            )
+            .unwrap();
+            let mut components = Vec::new();
+            let mut cur = list;
+            while let Some((head, tail)) = env.as_cons(cur) {
+                components.push(bytes_of(env, head));
+                cur = tail;
+            }
+            assert_eq!(components.len(), 8, "e, n, d, p, q, dP, dQ, qInv");
+            assert_eq!(components[0], [1, 0, 1]);
+            assert_eq!(components[1].len(), 32, "a 256-bit modulus");
+
+            // Refused on the caller's turn, before a job is scheduled.
+            assert_eq!(
+                call(
+                    env,
+                    cbif_rsa_generate_key_nif_2,
+                    &[RawWord::small(255), exponent]
+                ),
+                Err(BifErr::BadArg)
+            );
+            assert_eq!(
+                call(
+                    env,
+                    cbif_rsa_generate_key_nif_2,
+                    &[RawWord::small(256), RawWord::small(65537)]
+                ),
+                Err(BifErr::BadArg)
+            );
+            // An even exponent passes the argument checks and fails in the job.
+            let even = alloc_binary_raw(&mut env.ctx.heap, &[2]);
+            assert!(
+                call(
+                    env,
+                    cbif_rsa_generate_key_nif_2,
+                    &[RawWord::small(256), even]
+                )
+                .is_err()
+            );
         });
     }
 

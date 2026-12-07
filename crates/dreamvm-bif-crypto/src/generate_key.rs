@@ -40,7 +40,7 @@ pub(crate) enum RsaWorkError {
     Cancelled,
 }
 
-type RsaWorkResult = Result<RsaKeyBytes, RsaWorkError>;
+pub(crate) type RsaWorkResult = Result<RsaKeyBytes, RsaWorkError>;
 
 pub(crate) fn rsa_generate_work(request: RsaRequest, cancel: CancelToken) -> RsaWorkResult {
     if cancel.is_cancelled() {

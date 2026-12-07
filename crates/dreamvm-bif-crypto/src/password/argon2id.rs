@@ -16,6 +16,15 @@
 //! - Salt length = 16 bytes (randomly generated)
 //! - Hash length = 32 bytes
 //!
+//! ## Working memory
+//!
+//! A hash or verification holds `m` KiB of working memory for its duration. A
+//! memory cost above [`MAX_WORKING_MEMORY_BYTES`] (1 GiB) is refused with
+//! `PasswordError::HashFailed` before any of it is touched, as is one the host
+//! cannot reserve. Every other check on the parameters, algorithm, version,
+//! salt, and output length also runs before that memory is committed, so a
+//! malformed request costs nothing.
+//!
 //! ## Reference
 //!
 //! RFC 9106 (Argon2), OWASP Password Storage Cheat Sheet 2023.
@@ -25,6 +34,11 @@ use argon2::password_hash::{Error as PhcError, Output, ParamsString, PasswordHas
 use argon2::{Algorithm, Argon2, Block, Version};
 
 use super::{PasswordError, generate_salt};
+
+/// The most working memory (1 GiB) one Argon2 hash or verification may commit.
+/// A stored hash's cost parameter comes from untrusted text, and a host that
+/// overcommits memory would accept a far larger reservation than it can back.
+pub const MAX_WORKING_MEMORY_BYTES: usize = 1 << 30;
 
 /// Parameters for Argon2id hashing.
 ///
@@ -78,13 +92,18 @@ pub fn hash_argon2id(password: &[u8], params: &Argon2idParams) -> Result<String,
     )
     .map_err(|e| PasswordError::InvalidParams(format!("argon2 params: {e}")))?;
 
-    let mut blocks = reserve_blocks(&argon2_params)?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
+    if !(Output::MIN_LENGTH..=Output::MAX_LENGTH).contains(&params.output_len) {
+        return Err(PasswordError::HashFailed(
+            "argon2id hash: output length outside the PHC range".to_owned(),
+        ));
+    }
     let salt = generate_salt()?;
     let mut salt_buf = [0u8; 64];
     let salt_bytes = salt
         .decode_b64(&mut salt_buf)
         .map_err(|e| PasswordError::HashFailed(format!("argon2id salt: {e}")))?;
+    let mut blocks = reserve_blocks(&argon2_params, MAX_WORKING_MEMORY_BYTES)?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
     let output = Output::init_with(params.output_len, |out| {
         Ok(argon2.hash_password_into_with_memory(password, salt_bytes, out, &mut blocks)?)
     })
@@ -125,7 +144,6 @@ pub fn verify_argon2id(password: &[u8], hash_str: &str) -> Result<bool, Password
     };
     let stored_params = argon2::Params::try_from(&parsed)
         .map_err(|e| PasswordError::InvalidHash(format!("argon2id params: {e}")))?;
-    let mut blocks = reserve_blocks(&stored_params)?;
     fn invalid(e: impl std::fmt::Display) -> PasswordError {
         PasswordError::InvalidHash(format!("argon2id verify: {e}"))
     }
@@ -136,9 +154,20 @@ pub fn verify_argon2id(password: &[u8], hash_str: &str) -> Result<bool, Password
         .transpose()
         .map_err(invalid)?
         .unwrap_or_default();
-    let argon2 = Argon2::new(algorithm, version, stored_params);
     let mut salt_buf = [0u8; 64];
     let salt_bytes = salt.decode_b64(&mut salt_buf).map_err(invalid)?;
+    if salt_bytes.len() < argon2::MIN_SALT_LEN {
+        return Err(invalid("salt too short"));
+    }
+    if stored_params
+        .output_len()
+        .is_some_and(|len| len != expected.len())
+    {
+        return Err(invalid("output length differs from the stored parameter"));
+    }
+    // Everything the hash call would reject is rejected; only now commit memory.
+    let mut blocks = reserve_blocks(&stored_params, MAX_WORKING_MEMORY_BYTES)?;
+    let argon2 = Argon2::new(algorithm, version, stored_params);
     let computed = Output::init_with(expected.len(), |out| {
         Ok(argon2.hash_password_into_with_memory(password, salt_bytes, out, &mut blocks)?)
     });
@@ -152,15 +181,21 @@ pub fn verify_argon2id(password: &[u8], hash_str: &str) -> Result<bool, Password
     }
 }
 
-/// Reserves Argon2's working memory fallibly and hands it to the hash call, so a
-/// memory cost the host cannot supply is a typed error rather than an allocation
-/// abort inside the dependency, and the allocation checked is the one used.
-fn reserve_blocks(params: &argon2::Params) -> Result<Vec<Block>, PasswordError> {
+/// Reserves Argon2's working memory fallibly, up to `budget` bytes, and hands it
+/// to the hash call, so a memory cost the budget or host cannot supply is a typed
+/// error rather than an allocation abort inside the dependency, and the
+/// allocation checked is the one used. A refusal touches no memory.
+fn reserve_blocks(params: &argon2::Params, budget: usize) -> Result<Vec<Block>, PasswordError> {
     let count = params.block_count();
+    let refused = || PasswordError::HashFailed("memory cost cannot be allocated".to_owned());
+    if count
+        .checked_mul(core::mem::size_of::<Block>())
+        .is_none_or(|bytes| bytes > budget)
+    {
+        return Err(refused());
+    }
     let mut blocks = Vec::new();
-    blocks
-        .try_reserve_exact(count)
-        .map_err(|_| PasswordError::HashFailed("memory cost cannot be allocated".to_owned()))?;
+    blocks.try_reserve_exact(count).map_err(|_| refused())?;
     blocks.resize(count, Block::default());
     Ok(blocks)
 }
@@ -168,6 +203,65 @@ fn reserve_blocks(params: &argon2::Params) -> Result<Vec<Block>, PasswordError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The budget refuses before any block is allocated, deterministically and
+    /// independently of how much memory the host has.
+    #[test]
+    fn working_memory_budget_refuses_before_allocating() {
+        let params = argon2::Params::new(64, 1, 1, Some(32)).unwrap();
+        let needed = params.block_count() * core::mem::size_of::<Block>();
+        assert!(reserve_blocks(&params, needed).is_ok());
+        assert!(matches!(
+            reserve_blocks(&params, needed - 1),
+            Err(PasswordError::HashFailed(_))
+        ));
+        let huge = argon2::Params::new(u32::MAX, 1, 1, Some(32)).unwrap();
+        assert!(matches!(
+            reserve_blocks(&huge, MAX_WORKING_MEMORY_BYTES),
+            Err(PasswordError::HashFailed(_))
+        ));
+    }
+
+    /// Input a hash call would reject is rejected before working memory is
+    /// committed: with a memory cost over the budget, the error is the cheap
+    /// check's, not the memory refusal.
+    #[test]
+    fn cheap_validation_precedes_the_memory_reservation() {
+        let big = "m=4294967295,t=1,p=1";
+        for (hash, what) in [
+            (
+                format!("$argon2id$v=99${big}$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA"),
+                "version",
+            ),
+            (
+                format!("$argon2id$v=19${big}$c2Fs$aGFzaGhhc2hoYXNoaGFzaA"),
+                "salt",
+            ),
+            (
+                format!("$scrypt${big}$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA"),
+                "algorithm",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    verify_argon2id(b"pw", &hash),
+                    Err(PasswordError::InvalidHash(_))
+                ),
+                "{what}: {hash}"
+            );
+        }
+        let params = Argon2idParams {
+            m_cost: u32::MAX,
+            output_len: 5,
+            ..Argon2idParams::default()
+        };
+        match hash_argon2id(b"pw", &params) {
+            Err(PasswordError::HashFailed(message)) => {
+                assert!(message.contains("output length"), "{message}");
+            }
+            other => panic!("expected the output-length refusal, got {other:?}"),
+        }
+    }
 
     #[test]
     fn verify_reports_an_unreservable_memory_cost_instead_of_aborting() {

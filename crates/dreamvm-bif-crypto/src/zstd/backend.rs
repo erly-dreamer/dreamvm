@@ -37,8 +37,12 @@
 //!
 //! Dictionary loading and preparation (`ZSTD_CCtx_loadDictionary`,
 //! `ZSTD_createCDict` and their decompression counterparts) is one libzstd call
-//! that cannot be resumed. OTP runs it on a dirty CPU scheduler; DREAM has no
-//! dirty-scheduler owner for built-in functions, so it runs in the call.
+//! that cannot be resumed. OTP registers the four NIFs that do it
+//! (`load_compress_dictionary_nif`, `load_decompress_dictionary_nif`,
+//! `create_cdict_nif`, `create_ddict_nif`) as dirty CPU jobs, and so does DREAM:
+//! each checks its arguments and copies the dictionary bytes on the caller's
+//! turn, runs the libzstd call on the dirty CPU pool, and publishes its result
+//! on the caller's turn, with the context resource kept alive meanwhile.
 
 use std::collections::HashMap;
 

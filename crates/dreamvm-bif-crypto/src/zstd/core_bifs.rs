@@ -25,6 +25,7 @@ use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_CONS,
     TAG_TUPLE,
 };
+use dreamvm_nif::typed_bif::{TypedDirtySchedule, run_dirty_job};
 use dreamvm_resources::Resource;
 
 use super::backend::{
@@ -462,46 +463,71 @@ fn cbif_init_decompress<'call>(
     init_ctx(env, args, DecompressCtx::new)
 }
 
-fn cbif_load_cdict<'call>(
+/// A dictionary load run off the scheduler: libzstd's answer, or the context
+/// having been closed meanwhile.
+type LoadOutcome = Result<Result<(), backend::ZstdError>, ResErr>;
+
+/// Copies bytes out of the heap so a dirty job can own them; `None` when the
+/// copy cannot be allocated.
+fn copy_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len()).ok()?;
+    copy.extend_from_slice(bytes);
+    Some(copy)
+}
+
+fn finish_load<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
+    _args: &[BifVal<'call>],
+    outcome: LoadOutcome,
 ) -> BifRet<'call> {
-    let [ctx_v, dict_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let res = ctx_or_raise!(env, CompressCtx, ctx_v.raw());
-    let loaded = match with_iodata_arg(env, dict_v.raw(), |bytes| {
-        with_ctx(&res, |c| c.load_dictionary(bytes))
-    }) {
-        Ok(loaded) => loaded,
-        Err(err) => return BifRet::err(err.into()),
-    };
-    match loaded {
+    match outcome {
         Ok(Ok(())) => ok_atom(),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
     }
 }
 
-fn cbif_load_ddict<'call>(
+/// `load_*_dictionary_nif`: OTP registers both as dirty CPU jobs, since
+/// libzstd digests the whole dictionary. The context and dictionary bytes are
+/// checked on the caller's turn, then the load runs on the dirty CPU pool with
+/// the context resource kept alive, and the result is published on the
+/// caller's turn.
+fn load_dictionary<'call, C: Send + 'static>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
+    load: fn(&mut C, &[u8]) -> Result<(), backend::ZstdError>,
 ) -> BifRet<'call> {
     let [ctx_v, dict_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let res = ctx_or_raise!(env, DecompressCtx, ctx_v.raw());
-    let loaded = match with_iodata_arg(env, dict_v.raw(), |bytes| {
-        with_ctx(&res, |d| d.load_dictionary(bytes))
-    }) {
-        Ok(loaded) => loaded,
+    let res = ctx_or_raise!(env, C, ctx_v.raw());
+    let bytes = match with_iodata_arg(env, dict_v.raw(), copy_bytes) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return BifRet::err(BifErr::SystemLimit),
         Err(err) => return BifRet::err(err.into()),
     };
-    match loaded {
-        Ok(Ok(())) => ok_atom(),
-        Ok(Err(e)) => raise_zstd_err(env, &e.0),
-        Err(re) => raise_res_err(env, re),
-    }
+    run_dirty_job(
+        env,
+        args,
+        TypedDirtySchedule::Cpu,
+        move || with_ctx(&res, |c| load(c, &bytes)),
+        finish_load,
+    )
+}
+
+fn cbif_load_cdict<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    load_dictionary(env, args, CompressCtx::load_dictionary)
+}
+
+fn cbif_load_ddict<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    load_dictionary(env, args, DecompressCtx::load_dictionary)
 }
 
 fn cbif_ref_cdict<'call>(
@@ -647,12 +673,9 @@ fn cbif_set_pledged_size<'call>(
     }
 }
 
-/// `compress_stream_nif` / `decompress_stream_nif`: the context, then the
-/// end directive, then the input binary (`codec_nif`). When the step's result
-/// cannot be returned (the output is over the isolate's binary quota), the
-/// session is reset, as `zstd_nif.c` resets it after any raised error, so the
-/// context stays usable.
-/// Reductions one percent of a timeslice (a 4,000-reduction slice) stands for.
+/// Reductions one percent of a timeslice stands for. OTP's `codec_nif` bills in
+/// percent of the caller's timeslice; this runtime measures the 4,000-reduction
+/// reference slice, so one percent is 40 reductions.
 const REDUCTIONS_PER_TIMESLICE_PERCENT: u32 = 40;
 
 /// What a codec step that consumed `consumed` input bytes costs. OTP's
@@ -664,6 +687,14 @@ fn codec_step_work(consumed: usize) -> u32 {
     percent * REDUCTIONS_PER_TIMESLICE_PERCENT
 }
 
+/// `compress_stream_nif` / `decompress_stream_nif`: the context, then the
+/// input binary, then the end directive (`codec_nif`). When the step's result
+/// cannot be returned (the output is over the isolate's binary quota), the
+/// session is reset, as `zstd_nif.c` resets it after any raised error, so the
+/// context stays usable.
+///
+/// The step is billed for the input it consumed: `unconsumed_from` when the
+/// codec left input over (OTP's `in_buffer.pos`), else the whole input.
 fn codec_stream<'call, C: Send + 'static>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -772,23 +803,11 @@ fn cbif_decompress_close<'call>(
     ctx_op(env, args, |d: &mut Option<DecompressCtx>| drop(d.take()))
 }
 
-fn cbif_create_cdict<'call>(
+fn finish_create_cdict<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
+    _args: &[BifVal<'call>],
+    created: Option<CompressDict>,
 ) -> BifRet<'call> {
-    let [dict_v, level_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let Some(level) =
-        to_i64_in_heap(&env.ctx.heap, level_v.raw()).and_then(|v| i32::try_from(v).ok())
-    else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some(created) = with_exact_bin(env, dict_v.raw(), |bytes| {
-        backend::create_cdict(bytes, level)
-    }) else {
-        return BifRet::err(BifErr::BadArg);
-    };
     match created {
         Some(dict) => {
             let cold = env
@@ -805,16 +824,11 @@ fn cbif_create_cdict<'call>(
     }
 }
 
-fn cbif_create_ddict<'call>(
+fn finish_create_ddict<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
+    _args: &[BifVal<'call>],
+    created: Option<DecompressDict>,
 ) -> BifRet<'call> {
-    let [dict_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let Some(created) = with_exact_bin(env, dict_v.raw(), backend::create_ddict) else {
-        return BifRet::err(BifErr::BadArg);
-    };
     match created {
         Some(dict) => {
             let cold = env
@@ -829,6 +843,58 @@ fn cbif_create_ddict<'call>(
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
         }
     }
+}
+
+/// `create_cdict_nif`: a dirty CPU job in OTP, as digesting the dictionary is
+/// the expensive step. The level and dictionary bytes are checked and copied on
+/// the caller's turn; the dictionary is built on the dirty CPU pool and wrapped
+/// in a resource on the caller's turn.
+fn cbif_create_cdict<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [dict_v, level_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let Some(level) =
+        to_i64_in_heap(&env.ctx.heap, level_v.raw()).and_then(|v| i32::try_from(v).ok())
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let bytes = match with_exact_bin(env, dict_v.raw(), copy_bytes) {
+        Some(Some(bytes)) => bytes,
+        Some(None) => return BifRet::err(BifErr::SystemLimit),
+        None => return BifRet::err(BifErr::BadArg),
+    };
+    run_dirty_job(
+        env,
+        args,
+        TypedDirtySchedule::Cpu,
+        move || backend::create_cdict(&bytes, level),
+        finish_create_cdict,
+    )
+}
+
+/// `create_ddict_nif`: as [`cbif_create_cdict`], for a decompression dictionary.
+fn cbif_create_ddict<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let [dict_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let bytes = match with_exact_bin(env, dict_v.raw(), copy_bytes) {
+        Some(Some(bytes)) => bytes,
+        Some(None) => return BifRet::err(BifErr::SystemLimit),
+        None => return BifRet::err(BifErr::BadArg),
+    };
+    run_dirty_job(
+        env,
+        args,
+        TypedDirtySchedule::Cpu,
+        move || backend::create_ddict(&bytes),
+        finish_create_ddict,
+    )
 }
 
 fn cbif_dict_id_cdict<'call>(
@@ -1207,6 +1273,168 @@ mod tests {
                     Err(BifErr::BadArg)
                 );
                 assert_eq!(env.ctx.extra_reds, 6 * 40);
+            })
+            .unwrap();
+    }
+
+    /// A step that leaves input unconsumed (`ContinueRem`) is billed for what it
+    /// consumed (OTP's `in_buffer.pos`), not for the whole input handed to it: a
+    /// frame of one empty megabyte followed by incompressible bytes fills the
+    /// first output chunk after a few hundred input bytes.
+    #[test]
+    fn partially_consumed_steps_are_charged_by_the_bytes_consumed() {
+        let mut x = 0x1234_5678_9abc_def0_u64;
+        let mut data = vec![0u8; 1 << 20];
+        data.extend((0..40 * 1024).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        }));
+        let mut cctx = CompressCtx::new().unwrap();
+        let (mut frame, mut pending) = (Vec::new(), &data[..]);
+        loop {
+            match cctx.stream(pending, EndDirective::End).unwrap() {
+                CodecOutcome::ContinueRem {
+                    unconsumed_from,
+                    output,
+                } => {
+                    frame.extend_from_slice(&output);
+                    pending = &pending[unconsumed_from..];
+                }
+                CodecOutcome::Continue { output } | CodecOutcome::Flush { output } => {
+                    frame.extend_from_slice(&output);
+                    pending = &[];
+                }
+                CodecOutcome::Done { output } => {
+                    frame.extend_from_slice(&output);
+                    break;
+                }
+            }
+        }
+        let CodecOutcome::ContinueRem {
+            unconsumed_from, ..
+        } = DecompressCtx::new()
+            .unwrap()
+            .stream(&frame, EndDirective::Continue)
+            .unwrap()
+        else {
+            panic!("the first output chunk fills before the input is consumed");
+        };
+        let (partial, whole) = (
+            codec_step_work(unconsumed_from),
+            codec_step_work(frame.len()),
+        );
+        assert!(partial < whole, "{partial} must be less than {whole}");
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(65536, 256);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let dctx = call(&mut env, cbif_init_decompress, &[]).unwrap();
+                let input = alloc_binary_raw(&mut env.ctx.heap, &frame);
+                let step = call(
+                    &mut env,
+                    cbif_decompress_stream,
+                    &[dctx, input, RawWord::small(0)],
+                )
+                .unwrap();
+                let read = env.turn_read();
+                let tag = read.tuple_element_1based(read.brand(step), 1).unwrap();
+                assert_eq!(
+                    env.atoms.resolve(tag.raw().as_atom().unwrap()).as_deref(),
+                    Some("continue")
+                );
+                assert_eq!(
+                    read.tuple_arity(read.brand(step)),
+                    Some(3),
+                    "with a remainder"
+                );
+                assert_eq!(env.ctx.extra_reds, partial);
+            })
+            .unwrap();
+    }
+
+    /// The four dictionary leaves OTP runs as dirty CPU jobs complete on the
+    /// caller's turn and agree with each other: a dictionary built by
+    /// `create_cdict`/`create_ddict` and one loaded into a context by
+    /// `load_*_dictionary` compress and decompress the same payload, while
+    /// arguments OTP refuses are refused before any job is scheduled.
+    #[test]
+    fn dictionary_leaves_complete_and_refuse_bad_arguments_first() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(32768, 256);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let dict = b"common-prefix-shared-across-records-".repeat(32);
+                let payload = b"common-prefix-shared-across-records-payload-42";
+                let dict_w = alloc_binary_raw(&mut env.ctx.heap, &dict);
+                let ok = RawWord::atom(ATOM_OK);
+
+                let cdict =
+                    call(&mut env, cbif_create_cdict, &[dict_w, RawWord::small(3)]).unwrap();
+                let ddict = call(&mut env, cbif_create_ddict, &[dict_w]).unwrap();
+                assert_eq!(
+                    call(&mut env, cbif_dict_id_cdict, &[cdict]),
+                    call(&mut env, cbif_dict_id_ddict, &[ddict]),
+                    "both dictionaries carry the one dictionary id"
+                );
+
+                let cctx = call(&mut env, cbif_init_compress, &[]).unwrap();
+                let dctx = call(&mut env, cbif_init_decompress, &[]).unwrap();
+                assert_eq!(call(&mut env, cbif_load_cdict, &[cctx, dict_w]), Ok(ok));
+                assert_eq!(call(&mut env, cbif_load_ddict, &[dctx, dict_w]), Ok(ok));
+                let payload_w = alloc_binary_raw(&mut env.ctx.heap, payload);
+                let end = RawWord::small(2);
+                let framed = call(&mut env, cbif_compress_stream, &[cctx, payload_w, end]).unwrap();
+                let frame = {
+                    let read = env.turn_read();
+                    let out = read.tuple_element_1based(read.brand(framed), 2).unwrap();
+                    read_binary(&read, out).unwrap().as_slice().to_vec()
+                };
+                assert_eq!(
+                    backend::dict_id_from_frame(&frame),
+                    backend::dict_id_from_dict(&dict)
+                );
+                let frame_w = alloc_binary_raw(&mut env.ctx.heap, &frame);
+                let plain = call(&mut env, cbif_decompress_stream, &[dctx, frame_w, end]).unwrap();
+                let read = env.turn_read();
+                let out = read.tuple_element_1based(read.brand(plain), 2).unwrap();
+                assert_eq!(read_binary(&read, out).unwrap().as_slice(), payload);
+
+                // Refused on the caller's turn, before a job is scheduled.
+                let level = RawWord::small(3);
+                assert_eq!(
+                    call(&mut env, cbif_create_cdict, &[ok, level]),
+                    Err(BifErr::BadArg)
+                );
+                assert_eq!(
+                    call(&mut env, cbif_create_cdict, &[dict_w, ok]),
+                    Err(BifErr::BadArg)
+                );
+                assert_eq!(
+                    call(&mut env, cbif_create_ddict, &[ok]),
+                    Err(BifErr::BadArg)
+                );
+                assert_eq!(
+                    call(&mut env, cbif_load_cdict, &[cctx, ok]),
+                    Err(BifErr::BadArg)
+                );
+                // A decompression context is not a compression context.
+                assert_eq!(
+                    call(&mut env, cbif_load_cdict, &[dctx, dict_w]),
+                    Err(BifErr::BadArg)
+                );
+                assert_eq!(
+                    call(&mut env, cbif_load_ddict, &[cctx, dict_w]),
+                    Err(BifErr::BadArg)
+                );
             })
             .unwrap();
     }

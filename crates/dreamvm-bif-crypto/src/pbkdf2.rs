@@ -67,6 +67,11 @@
 //! salt. DREAM preserves that order. The job allocates its output once, before
 //! the first round, and reuses fixed digest-sized buffers for every round.
 
+use dreamvm_core_heap::OriginAlloc;
+use dreamvm_core_heap::region::TrackedBinVec;
+use hmac::digest::OutputSizeUser;
+use hmac::digest::core_api::BlockSizeUser;
+use hmac::digest::typenum::Unsigned;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
@@ -127,51 +132,227 @@ pub(crate) enum WorkError {
     Allocation,
 }
 
-/// The HMAC key schedule for each eligible digest.
-enum Prf {
-    Sha1(Hmac<Sha1>),
-    Sha224(Hmac<Sha224>),
-    Sha256(Hmac<Sha256>),
-    Sha384(Hmac<Sha384>),
-    Sha512(Hmac<Sha512>),
-    Sha512_224(Hmac<Sha512_224>),
-    Sha512_256(Hmac<Sha512_256>),
+/// One digest's HMAC, from password normalization through the rounds.
+///
+/// Setup is incremental so a long password or salt is hashed in budgeted
+/// chunks rather than in one unbudgeted call: a password longer than the
+/// digest's block is hashed into the HMAC key chunk by chunk (the RFC 2104
+/// key normalization `HMAC` performs itself for such keys), and the salt is
+/// absorbed once into a keyed state that every output block then clones to
+/// append its own counter.
+trait Prf: Send {
+    /// Bytes of the digest's output.
+    fn digest_len(&self) -> usize;
+    /// Advances setup by at most `compressions` hash compressions and returns
+    /// those spent; a call makes progress while setup is incomplete.
+    fn setup(&mut self, compressions: u64) -> u64;
+    /// Whether setup is complete and the rounds may run.
+    fn is_ready(&self) -> bool;
+    /// `U_1 = HMAC(P, S || INT(counter))` into `u` and `t`.
+    fn first_round(&self, counter: u32, u: &mut [u8], t: &mut [u8]);
+    /// `n` rounds of `U_j = HMAC(P, U_{j-1})`, folding each into `t`.
+    fn rounds(&self, n: u32, u: &mut [u8], t: &mut [u8]);
+}
+
+macro_rules! prf {
+    ($name:ident, $digest:ty) => {
+        struct $name {
+            /// The password while a long one is being hashed into the key.
+            password: Vec<u8>,
+            salt: Vec<u8>,
+            /// Bytes of `password` or `salt` already absorbed.
+            at: usize,
+            stage: Stage,
+            key_hasher: $digest,
+            /// The HMAC keyed by the password.
+            keyed: Option<Hmac<$digest>>,
+            /// `keyed` with the salt absorbed.
+            salted: Option<Hmac<$digest>>,
+        }
+
+        impl $name {
+            const BLOCK: usize = <<$digest as BlockSizeUser>::BlockSize as Unsigned>::USIZE;
+
+            fn new(password: &[u8], salt: Vec<u8>) -> Result<Self, WorkError> {
+                let mut machine = Self {
+                    password: Vec::new(),
+                    salt,
+                    at: 0,
+                    stage: Stage::Salt,
+                    key_hasher: <$digest as hmac::digest::Digest>::new(),
+                    keyed: None,
+                    salted: None,
+                };
+                if password.len() > Self::BLOCK {
+                    machine.password = copy_fallibly(password)?;
+                    machine.stage = Stage::Key;
+                } else {
+                    // A key within one block is keyed directly: two compressions.
+                    machine.keyed = Some(Hmac::new_from_slice(password).map_err(key_error)?);
+                    machine.salted = machine.keyed.clone();
+                }
+                Ok(machine)
+            }
+        }
+
+        impl Drop for $name {
+            fn drop(&mut self) {
+                p256::elliptic_curve::zeroize::Zeroize::zeroize(&mut self.password);
+            }
+        }
+
+        impl Prf for $name {
+            fn digest_len(&self) -> usize {
+                <<$digest as OutputSizeUser>::OutputSize as Unsigned>::USIZE
+            }
+
+            fn setup(&mut self, compressions: u64) -> u64 {
+                let chunk = usize::try_from(compressions)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(Self::BLOCK)
+                    .max(Self::BLOCK);
+                match self.stage {
+                    Stage::Key => {
+                        let end = self.password.len().min(self.at.saturating_add(chunk));
+                        hmac::digest::Digest::update(
+                            &mut self.key_hasher,
+                            &self.password[self.at..end],
+                        );
+                        let spent = ((end - self.at) / Self::BLOCK) as u64;
+                        self.at = end;
+                        if end == self.password.len() {
+                            p256::elliptic_curve::zeroize::Zeroize::zeroize(&mut self.password);
+                            self.password = Vec::new();
+                            let key = hmac::digest::Digest::finalize_reset(&mut self.key_hasher);
+                            // The digest is within one block, so HMAC takes it as is.
+                            self.keyed = Hmac::new_from_slice(&key).ok();
+                            self.at = 0;
+                            self.stage = Stage::Salt;
+                        }
+                        spent
+                    }
+                    Stage::Salt => {
+                        let Some(keyed) = &self.keyed else {
+                            self.stage = Stage::Ready;
+                            return 0;
+                        };
+                        let salted = self.salted.get_or_insert_with(|| keyed.clone());
+                        let end = self.salt.len().min(self.at.saturating_add(chunk));
+                        Mac::update(salted, &self.salt[self.at..end]);
+                        let spent = ((end - self.at) / Self::BLOCK) as u64;
+                        self.at = end;
+                        if end == self.salt.len() {
+                            self.salt = Vec::new();
+                            self.stage = Stage::Ready;
+                        }
+                        spent
+                    }
+                    Stage::Ready => 0,
+                }
+            }
+
+            fn is_ready(&self) -> bool {
+                self.stage == Stage::Ready
+            }
+
+            fn first_round(&self, counter: u32, u: &mut [u8], t: &mut [u8]) {
+                let mut mac = self.salted.clone().expect("setup complete");
+                Mac::update(&mut mac, &counter.to_be_bytes());
+                u.copy_from_slice(&mac.finalize().into_bytes());
+                t.copy_from_slice(u);
+            }
+
+            fn rounds(&self, n: u32, u: &mut [u8], t: &mut [u8]) {
+                let keyed = self.keyed.as_ref().expect("setup complete");
+                for _ in 0..n {
+                    let mut mac = keyed.clone();
+                    Mac::update(&mut mac, u);
+                    let next = mac.finalize().into_bytes();
+                    for ((u, t), next) in u.iter_mut().zip(t.iter_mut()).zip(next) {
+                        *u = next;
+                        *t ^= next;
+                    }
+                }
+            }
+        }
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Hashing a password longer than the block into the HMAC key.
+    Key,
+    /// Absorbing the salt into the keyed HMAC.
+    Salt,
+    Ready,
+}
+
+prf!(PrfSha1, Sha1);
+prf!(PrfSha224, Sha224);
+prf!(PrfSha256, Sha256);
+prf!(PrfSha384, Sha384);
+prf!(PrfSha512, Sha512);
+prf!(PrfSha512_224, Sha512_224);
+prf!(PrfSha512_256, Sha512_256);
+
+/// A fallible copy: a request's password and salt are bounded by the binaries
+/// that hold them, but the copy must fail the call rather than the process.
+fn copy_fallibly(bytes: &[u8]) -> Result<Vec<u8>, WorkError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len())
+        .map_err(|_| WorkError::Allocation)?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
 }
 
 /// A PBKDF2 derivation that runs in bounded steps (RFC 8018 section 5.2).
 ///
 /// OTP hands a request over [`Self::DIRECT_MAX_ITERATIONS`] iterations or
 /// [`Self::DIRECT_MAX_LENGTH`] bytes to a dirty CPU scheduler; this runtime
-/// instead advances the job a bounded number of HMAC rounds per scheduler turn.
-/// The job holds the HMAC key schedule, not the password, and the output buffer
-/// is allocated in full before any round runs.
+/// instead advances the job a bounded amount of work per scheduler turn. Work
+/// is counted in rounds, one round being two hash compressions: an HMAC round,
+/// or two compressions of the password or salt being hashed. The output is
+/// reserved in full, as tracked binary memory, before any work runs, so it
+/// counts against the isolate while the job is parked and the finished key
+/// moves into the heap without a copy.
 pub(crate) struct Job {
-    prf: Prf,
-    salt: Vec<u8>,
+    prf: Box<dyn Prf>,
     rounds: u32,
-    out: Vec<u8>,
+    /// The key, filled one finished block at a time into its reserved space.
+    out: TrackedBinVec,
+    out_len: usize,
     /// Index of the output block being derived.
     block: usize,
     /// HMAC rounds already run for `block`; `0` before its first round.
     done: u32,
     /// `U_done` of the current block.
-    u: Vec<u8>,
+    u: [u8; MAX_DIGEST_LEN],
     /// Running XOR of the current block's `U` values.
-    t: Vec<u8>,
+    t: [u8; MAX_DIGEST_LEN],
 }
+
+const MAX_DIGEST_LEN: usize = 64;
 
 impl Job {
     /// A request of at most this many iterations and bytes of output runs on
     /// the calling turn in OTP too (`pbkdf2_hmac.c`).
     pub(crate) const DIRECT_MAX_ITERATIONS: u64 = 100;
     pub(crate) const DIRECT_MAX_LENGTH: u64 = 64;
+    /// OTP does not weigh the password or salt; this runtime runs a request
+    /// inline only when hashing them stays within a few hundred compressions.
+    pub(crate) const DIRECT_MAX_INPUT: usize = 16 * 1024;
 
-    /// Whether OTP runs this request without leaving the ordinary scheduler.
-    pub(crate) fn is_direct(iterations: u64, out_len: u64) -> bool {
-        iterations <= Self::DIRECT_MAX_ITERATIONS && out_len <= Self::DIRECT_MAX_LENGTH
+    /// Whether the request runs in the call: OTP runs it without leaving the
+    /// ordinary scheduler and its password and salt are small.
+    pub(crate) fn is_direct(iterations: u64, out_len: u64, input_len: usize) -> bool {
+        iterations <= Self::DIRECT_MAX_ITERATIONS
+            && out_len <= Self::DIRECT_MAX_LENGTH
+            && input_len <= Self::DIRECT_MAX_INPUT
     }
 
-    /// Validates the request and allocates its output; no round has run.
+    /// Validates the request and reserves its output; no round has run. The
+    /// caller has admitted `out_len` against the isolate's binary quota, which
+    /// this reservation consumes.
     pub(crate) fn new(
         digest: Digest,
         password: &[u8],
@@ -188,61 +369,46 @@ impl Job {
             return Err(WorkError::LowLevel);
         }
         let out_len = usize::try_from(out_len).map_err(|_| WorkError::Allocation)?;
-        let mut out = Vec::new();
+        let mut out: TrackedBinVec = Vec::new_in(OriginAlloc::new());
         out.try_reserve_exact(out_len)
             .map_err(|_| WorkError::Allocation)?;
-        out.resize(out_len, 0);
-        // HMAC accepts a key of any length.
-        let prf = match digest {
-            Digest::Sha1 => Prf::Sha1(Hmac::new_from_slice(password).map_err(key_error)?),
-            Digest::Sha224 => Prf::Sha224(Hmac::new_from_slice(password).map_err(key_error)?),
-            Digest::Sha256 => Prf::Sha256(Hmac::new_from_slice(password).map_err(key_error)?),
-            Digest::Sha384 => Prf::Sha384(Hmac::new_from_slice(password).map_err(key_error)?),
-            Digest::Sha512 => Prf::Sha512(Hmac::new_from_slice(password).map_err(key_error)?),
-            Digest::Sha512_224 => {
-                Prf::Sha512_224(Hmac::new_from_slice(password).map_err(key_error)?)
-            }
-            Digest::Sha512_256 => {
-                Prf::Sha512_256(Hmac::new_from_slice(password).map_err(key_error)?)
-            }
+        let salt = copy_fallibly(salt)?;
+        let prf: Box<dyn Prf> = match digest {
+            Digest::Sha1 => Box::new(PrfSha1::new(password, salt)?),
+            Digest::Sha224 => Box::new(PrfSha224::new(password, salt)?),
+            Digest::Sha256 => Box::new(PrfSha256::new(password, salt)?),
+            Digest::Sha384 => Box::new(PrfSha384::new(password, salt)?),
+            Digest::Sha512 => Box::new(PrfSha512::new(password, salt)?),
+            Digest::Sha512_224 => Box::new(PrfSha512_224::new(password, salt)?),
+            Digest::Sha512_256 => Box::new(PrfSha512_256::new(password, salt)?),
         };
-        let mut salt_copy = Vec::new();
-        salt_copy
-            .try_reserve_exact(salt.len())
-            .map_err(|_| WorkError::Allocation)?;
-        salt_copy.extend_from_slice(salt);
         Ok(Self {
             prf,
-            salt: salt_copy,
             rounds: rounds as u32,
             out,
+            out_len,
             block: 0,
             done: 0,
-            u: Vec::new(),
-            t: Vec::new(),
+            u: [0; MAX_DIGEST_LEN],
+            t: [0; MAX_DIGEST_LEN],
         })
     }
 
     /// Whether every output byte has been derived.
     pub(crate) fn is_done(&self) -> bool {
-        self.block * self.digest_len() >= self.out.len()
+        self.out.len() >= self.out_len
     }
 
-    fn digest_len(&self) -> usize {
-        match &self.prf {
-            Prf::Sha1(_) => 20,
-            Prf::Sha224(_) | Prf::Sha512_224(_) => 28,
-            Prf::Sha256(_) | Prf::Sha512_256(_) => 32,
-            Prf::Sha384(_) => 48,
-            Prf::Sha512(_) => 64,
-        }
-    }
-
-    /// Runs at most `max_rounds` HMAC rounds and returns how many it ran.
+    /// Runs at most `max_rounds` rounds of work and returns how many it ran.
     /// A finished job runs none.
     pub(crate) fn advance(&mut self, max_rounds: u64) -> u64 {
         let mut ran = 0;
         while ran < max_rounds && !self.is_done() {
+            if !self.prf.is_ready() {
+                let compressions = self.prf.setup((max_rounds - ran).saturating_mul(2));
+                ran += compressions.div_ceil(2);
+                continue;
+            }
             let remaining = u64::from(self.rounds - self.done);
             let n = (max_rounds - ran).min(remaining);
             // `n <= remaining <= u32::MAX`
@@ -256,49 +422,24 @@ impl Job {
 
     /// Runs `n` rounds of the current block, starting it first when `done == 0`.
     fn run_rounds(&mut self, n: u32) -> u64 {
-        macro_rules! run {
-            ($prf:expr) => {{
-                let mut remaining = n;
-                if self.done == 0 {
-                    // U_1 = HMAC(P, S || INT(i)), INT being 32-bit big-endian from 1.
-                    let mut mac = $prf.clone();
-                    mac.update(&self.salt);
-                    mac.update(&(self.block as u32 + 1).to_be_bytes());
-                    self.u = mac.finalize().into_bytes().to_vec();
-                    self.t = self.u.clone();
-                    self.done = 1;
-                    remaining -= 1;
-                }
-                for _ in 0..remaining {
-                    // U_j = HMAC(P, U_{j-1}); T ^= U_j.
-                    let mut mac = $prf.clone();
-                    mac.update(&self.u);
-                    let next = mac.finalize().into_bytes();
-                    for ((u, t), next) in self.u.iter_mut().zip(self.t.iter_mut()).zip(next) {
-                        *u = next;
-                        *t ^= next;
-                    }
-                }
-                self.done += remaining;
-            }};
+        let len = self.prf.digest_len();
+        let (u, t) = (&mut self.u[..len], &mut self.t[..len]);
+        let mut remaining = n;
+        if self.done == 0 {
+            // U_1 = HMAC(P, S || INT(i)), INT being 32-bit big-endian from 1.
+            self.prf.first_round(self.block as u32 + 1, u, t);
+            self.done = 1;
+            remaining -= 1;
         }
-        match &self.prf {
-            Prf::Sha1(prf) => run!(prf),
-            Prf::Sha224(prf) => run!(prf),
-            Prf::Sha256(prf) => run!(prf),
-            Prf::Sha384(prf) => run!(prf),
-            Prf::Sha512(prf) => run!(prf),
-            Prf::Sha512_224(prf) => run!(prf),
-            Prf::Sha512_256(prf) => run!(prf),
-        }
+        self.prf.rounds(remaining, u, t);
+        self.done += remaining;
         u64::from(n)
     }
 
-    /// Moves the finished block's `T` into the output and starts the next.
+    /// Appends the finished block's `T` to the output and starts the next.
     fn finish_block(&mut self) {
-        let start = self.block * self.t.len();
-        let len = self.t.len().min(self.out.len() - start);
-        self.out[start..start + len].copy_from_slice(&self.t[..len]);
+        let len = self.prf.digest_len().min(self.out_len - self.out.len());
+        self.out.extend_from_slice(&self.t[..len]);
         self.block += 1;
         self.done = 0;
     }
@@ -306,6 +447,11 @@ impl Job {
     /// The derived key. Complete only once [`Self::is_done`].
     pub(crate) fn key(&self) -> &[u8] {
         &self.out
+    }
+
+    /// Moves the derived key's tracked backing out, leaving the job empty.
+    pub(crate) fn take_key(&mut self) -> TrackedBinVec {
+        core::mem::replace(&mut self.out, Vec::new_in(OriginAlloc::new()))
     }
 }
 
@@ -454,7 +600,11 @@ mod tests {
                         Digest::Sha384 => 48,
                         Digest::Sha512 => 64,
                     });
-                    assert_eq!(ran, u64::from(rounds) * blocks as u64);
+                    assert_eq!(
+                        ran,
+                        u64::from(rounds) * blocks as u64,
+                        "short inputs cost no setup rounds"
+                    );
                     assert_eq!(job.advance(10), 0, "a finished job runs no more rounds");
                     assert_eq!(
                         job.key(),
@@ -468,9 +618,47 @@ mod tests {
 
     #[test]
     fn small_requests_match_otps_direct_threshold() {
-        assert!(Job::is_direct(100, 64));
-        assert!(!Job::is_direct(101, 64));
-        assert!(!Job::is_direct(100, 65));
-        assert!(!Job::is_direct(600_000, 32));
+        assert!(Job::is_direct(100, 64, 0));
+        assert!(!Job::is_direct(101, 64, 0));
+        assert!(!Job::is_direct(100, 65, 0));
+        assert!(!Job::is_direct(600_000, 32, 0));
+        // OTP ignores the password and salt; a large input is sliced here.
+        assert!(Job::is_direct(100, 64, Job::DIRECT_MAX_INPUT));
+        assert!(!Job::is_direct(1, 1, Job::DIRECT_MAX_INPUT + 1));
+    }
+
+    /// A password longer than the digest's block and a salt of several blocks
+    /// derive what the `pbkdf2` crate does, however finely the work is stepped,
+    /// and the hashing of both is billed by the bytes it covers.
+    #[test]
+    fn long_password_and_salt_are_hashed_in_budgeted_steps() {
+        let password: Vec<u8> = (0..1000_u32).map(|i| (i % 251) as u8).collect();
+        let salt: Vec<u8> = (0..700_u32).map(|i| (i % 241) as u8).collect();
+        for digest in [Digest::Sha1, Digest::Sha256, Digest::Sha512] {
+            let mut expected = [0u8; 40];
+            match digest {
+                Digest::Sha1 => pbkdf2::pbkdf2_hmac::<Sha1>(&password, &salt, 3, &mut expected),
+                Digest::Sha256 => {
+                    pbkdf2::pbkdf2_hmac::<Sha256>(&password, &salt, 3, &mut expected);
+                }
+                _ => pbkdf2::pbkdf2_hmac::<Sha512>(&password, &salt, 3, &mut expected),
+            }
+            for step in [1_u64, 5, 1_000] {
+                let mut job = Job::new(digest, &password, &salt, 3, 40).unwrap();
+                let mut setup_steps = 0;
+                while !job.prf.is_ready() {
+                    let n = job.advance(step);
+                    assert!((1..=step).contains(&n), "{digest:?} step {step} ran {n}");
+                    setup_steps += 1;
+                }
+                // Both inputs together span a dozen or more compressions even for
+                // SHA-512, so a one-round step needs several steps to get through them.
+                if step == 1 {
+                    assert!(setup_steps > 4, "{digest:?}: {setup_steps} setup steps");
+                }
+                job.advance(u64::MAX);
+                assert_eq!(job.key(), expected, "{digest:?} step {step}");
+            }
+        }
     }
 }

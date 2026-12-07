@@ -50,19 +50,23 @@
 //! reduction costs. A PBKDF2 request over OTP's direct threshold (more than
 //! 100 iterations or 64 bytes of output, which OTP hands to a dirty CPU
 //! scheduler in `pbkdf2_hmac.c`) runs in reduction-budgeted slices on the
-//! calling process's own turns and publishes the key when the last slice ends;
-//! an XOF read of more than 64 KiB (`hash_final_xof_nif`, which OTP generates
+//! calling process's own turns and publishes the key when the last slice ends,
+//! as does one whose password and salt together exceed 16 KiB, whose hashing is
+//! billed by the bytes it covers; the output of both sliced jobs is reserved,
+//! and charged to the isolate, before any work and handed to the heap without a
+//! copy; an XOF read of more than 64 KiB (`hash_final_xof_nif`, which OTP generates
 //! in the call) is sliced the same way, billed for the bytes each slice makes.
-//! RSA key generation and Zstandard dictionary preparation run in the call: OTP
-//! registers `rsa_generate_key_nif` on the ordinary scheduler, DREAM has no
-//! dirty-scheduler owner for built-in functions, and each is one call into a
-//! library that cannot be resumed.
-//! OTP keeps modular
+//! RSA key generation (`rsa_generate_key_nif`) and the four Zstandard
+//! dictionary load and preparation leaves are dirty CPU jobs in OTP and here:
+//! each checks its arguments and takes owned copies of its inputs on the
+//! calling process's turn, runs on the dirty CPU pool, and builds its result
+//! on the caller's turn. A VM that does not schedule in real time runs the job
+//! in the call. OTP keeps modular
 //! exponentiation, RSA encrypt/decrypt, ordinary signing, verification, and
 //! every ML-KEM/ML-DSA operation direct; DREAM does the same. ML-DSA is not
 //! OTP's heavy signing case: that separate entry is selected only for
 //! SLH-DSA. OTP also moves large cipher updates to a dirty scheduler; this
-//! crate has no dirty path, so an update over a size threshold runs in
+//! crate slices them instead, so an update over a size threshold runs in
 //! reduction-budgeted slices that yield between chunks and publish the output
 //! only when the last slice completes. The crate owns no async runtime of its
 //! own.
