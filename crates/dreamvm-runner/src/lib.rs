@@ -1311,7 +1311,7 @@ fn dispatch_named_erl_tool(tool: &str, user_args: Vec<String>, bundle: &RuntimeB
         "ct_run" => daemon_cmd::run_as_erl_tool_with_bundle(
             "ct_run",
             ct_run_erl_flags(user_args),
-            bundle.clone(),
+            bundle.without_elixir(),
             elixir_cli_startup,
         ),
         "dialyzer" => daemon_cmd::run_as_erl_tool_with_bundle(

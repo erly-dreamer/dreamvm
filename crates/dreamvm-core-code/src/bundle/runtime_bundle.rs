@@ -341,6 +341,23 @@ impl RuntimeBundle {
         self.elixir.as_ref()
     }
 
+    /// Return a copy of this bundle with any embedded Elixir archive omitted.
+    ///
+    /// Pure-OTP tool entrypoints such as `ct_run` use this so embedded Elixir
+    /// code-path entries are not added to OTP-only tool runs.
+    pub fn without_elixir(&self) -> Self {
+        let profile = match self.profile {
+            RuntimeProfile::Elixir => RuntimeProfile::Otp,
+            other => other,
+        };
+        Self {
+            profile,
+            otp: self.otp.clone(),
+            elixir: None,
+            applications: self.applications.clone(),
+        }
+    }
+
     /// Install all selected code paths and archive handles behind existing paths.
     ///
     /// Installation is additive: it never removes or reorders prior entries,

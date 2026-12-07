@@ -15,7 +15,7 @@ use crate::ucd;
 /// Maximum bytes validated per `std::str::from_utf8` SIMD chunk in `Phase::ValidateUtf8`.
 const UTF8_MAX_CHUNK_BYTES: usize = 4096;
 /// Bytes scanned per work unit during `memchr` fast-forwarding in `Phase::ScanStart`.
-const SCAN_CHUNK_BYTES: usize = 16;
+const SCAN_CHUNK_BYTES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {

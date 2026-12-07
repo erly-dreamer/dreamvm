@@ -90,12 +90,9 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
     assert!(stdout1.contains("\"first\""));
     assert!(stdout1.contains("\"val_one\""));
     assert!(stdout1.contains(&cwd_a.path().to_string_lossy().into_owned()));
-    // DREAM reports its own argv[0] basename as the progname (as OTP reports
-    // a bare `erl`), rendered by Elixir as a `~c` charlist.
-    assert!(
-        stdout1.contains(r#"[[~c"dreamvm"]]"#),
-        "progname: {stdout1}"
-    );
+    // Compatibility tool launches (`elixir`, `erl`, ...) default `-progname` to
+    // `"erl"` just like stock OTP/Elixir scripts, rendered as a `~c` charlist.
+    assert!(stdout1.contains(r#"[[~c"erl"]]"#), "progname: {stdout1}");
 
     let snaps = find_files_with_ext(&cache_home.path().join("dreamvm/boot-cache"), "snap");
     assert_eq!(snaps.len(), 1, "expected 1 boot snapshot: {snaps:?}");
@@ -135,10 +132,7 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
     assert!(stdout2.contains("\"second_arg\""));
     assert!(stdout2.contains("\"val_two\""));
     assert!(stdout2.contains(&cwd_b.path().to_string_lossy().into_owned()));
-    assert!(
-        stdout2.contains(r#"[[~c"dreamvm"]]"#),
-        "progname: {stdout2}"
-    );
+    assert!(stdout2.contains(r#"[[~c"erl"]]"#), "progname: {stdout2}");
     assert!(!stdout2.contains("val_one"));
     // The second run still finds exactly one snapshot, so no second image
     // was minted. That count cannot tell a cache hit from a bypass, so

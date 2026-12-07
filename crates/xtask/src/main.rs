@@ -556,6 +556,9 @@ pub(crate) fn usage() {
          and aggregate results"
     );
     eprintln!(
+        "  gen-pcre2-ucd      regenerate Unicode 16.0.0 property tables for crates/erly-pcre2"
+    );
+    eprintln!(
         "  bif-gap-sweep         call every native function OTP's own modules import on the pinned \
          OTP and on dreamvm; fails if one exists on OTP and not on dreamvm"
     );

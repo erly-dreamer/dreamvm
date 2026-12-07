@@ -142,6 +142,7 @@ binary(macro_tests)
 | binary(resource_ui)
 | binary(surface_ui)
 | binary(selected_derive)
+| binary(reentrant_bif_ui)
 '''
 test-group = 'trybuild'
 

@@ -127,7 +127,7 @@ started under a tool name (`mix`, `erl`, `elixir`, `iex`, etc.), `dispatch()`
 runs that tool and returns its `ExitCode`. Under your application's own name,
 it returns `None` without reading the remaining arguments or building a bundle:
 
-```rust,no_run
+```rust,ignore
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 

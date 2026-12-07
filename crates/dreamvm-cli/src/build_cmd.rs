@@ -4954,17 +4954,24 @@ mod tests {
         for (profile, mut expected) in [
             (
                 "none",
-                vec!["actors", "fiber", "alloc-jemalloc", "global-allocator"],
+                vec![
+                    "actors",
+                    "fiber",
+                    "alloc-jemalloc",
+                    "cli",
+                    "global-allocator",
+                ],
             ),
             (
                 "minimal",
-                vec!["server", "alloc-jemalloc", "global-allocator"],
+                vec!["server", "alloc-jemalloc", "cli", "global-allocator"],
             ),
             (
                 "otp",
                 vec![
                     "server",
                     "alloc-jemalloc",
+                    "cli",
                     "global-allocator",
                     "embedded-otp",
                 ],
@@ -4974,6 +4981,7 @@ mod tests {
                 vec![
                     "server",
                     "alloc-jemalloc",
+                    "cli",
                     "global-allocator",
                     "embedded-otp",
                     "embedded-elixir",
