@@ -45,6 +45,68 @@ pub enum VmArgsError {
         /// The offending token.
         token: String,
     },
+    /// The input holds a NUL byte, which no process argument can carry.
+    #[error("contains an embedded NUL byte at byte offset {offset}")]
+    EmbeddedNul {
+        /// Byte offset of the first NUL.
+        offset: usize,
+    },
+}
+
+/// Split an `-args_file` or an `ERL_FLAGS`-style variable into arguments, as
+/// OTP's `build_args_from_string` (`erts/etc/common/erlexec.c`) does.
+///
+/// The input is one flat stream of bytes, so a quoted argument can span lines
+/// and an argument need not be UTF-8:
+///
+/// - ASCII whitespace, vertical tab included, separates arguments.
+/// - `'...'` and `"..."` keep everything up to the matching quote, or the end
+///   of input, literally. A backslash inside quotes is an ordinary character,
+///   and empty quotes make an empty argument.
+/// - Outside quotes, `\` keeps the next byte literally.
+/// - With `allow_comments`, an unquoted `#` ends the argument and starts a
+///   comment that runs to the end of the line. OTP allows comments in files
+///   only.
+///
+/// ```
+/// use erly_release::config::tokenize_erlexec_bytes;
+///
+/// let args = tokenize_erlexec_bytes(b"-name a@b # node\n-eval 'x() ->\n ok.'", true)?;
+/// assert_eq!(args, [&b"-name"[..], b"a@b", b"-eval", b"x() ->\n ok."]);
+/// # Ok::<(), erly_release::config::VmArgsError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`VmArgsError::EmbeddedNul`] when the input holds a NUL byte anywhere. OTP
+/// silently ignores everything from a NUL on; refusing it keeps a damaged file
+/// from dropping flags.
+pub fn tokenize_erlexec_bytes(
+    bytes: &[u8],
+    allow_comments: bool,
+) -> Result<Vec<Vec<u8>>, VmArgsError> {
+    if let Some(offset) = bytes.iter().position(|byte| *byte == 0) {
+        return Err(VmArgsError::EmbeddedNul { offset });
+    }
+    let mut tokens = Vec::new();
+    let mut token: Option<Vec<u8>> = None;
+    let mut rest = bytes.iter().copied();
+    while let Some(byte) = rest.next() {
+        match byte {
+            b' ' | b'\n' | b'\r' | b'\t' | 0x0b | 0x0c => tokens.extend(token.take()),
+            b'#' if allow_comments => {
+                tokens.extend(token.take());
+                rest.by_ref().find(|byte| *byte == b'\n');
+            }
+            b'\'' | b'"' => token
+                .get_or_insert_default()
+                .extend(rest.by_ref().take_while(|inner| *inner != byte)),
+            b'\\' => token.get_or_insert_default().extend(rest.next()),
+            _ => token.get_or_insert_default().push(byte),
+        }
+    }
+    tokens.extend(token);
+    Ok(tokens)
 }
 
 /// Parse a `vm.args` file into a typed [`VmArgs`] value.
@@ -194,6 +256,43 @@ mod tests {
 
     fn parse(src: &str) -> Result<VmArgs, VmArgsError> {
         parse_vm_args(src.as_bytes())
+    }
+
+    #[test]
+    fn erlexec_tokens_follow_otp_quoting_comment_and_escape_rules() {
+        let text = |bytes: &[u8], comments| -> Vec<String> {
+            tokenize_erlexec_bytes(bytes, comments)
+                .unwrap()
+                .into_iter()
+                .map(|token| String::from_utf8(token).unwrap())
+                .collect()
+        };
+        for (input, expected) in [
+            ("", &[][..]),
+            (" \x0b\x0c\r\n", &[]),
+            ("a \t b", &["a", "b"]),
+            ("a#b\nc", &["a", "c"]),
+            ("# only a comment", &[]),
+            ("a\\#b \\ c", &["a#b", " c"]),
+            ("'x\ny' \"\" ''", &["x\ny", "", ""]),
+            // The second quote closes the string, so ` b` starts a new token.
+            (r#""a\" b""#, &["a\\", "b"]),
+            ("a'b c'd", &["ab cd"]),
+            ("'open # end", &["open # end"]),
+            ("a\\", &["a"]),
+            ("\\", &[""]),
+        ] {
+            assert_eq!(text(input.as_bytes(), true), expected, "{input:?}");
+        }
+        assert_eq!(text(b"a#b # c", false), ["a#b", "#", "c"]);
+        assert_eq!(
+            tokenize_erlexec_bytes(b"-pa \xff/ebin", false).unwrap(),
+            [&b"-pa"[..], b"\xff/ebin"]
+        );
+        assert_eq!(
+            tokenize_erlexec_bytes(b"a 'b\0c'", true),
+            Err(VmArgsError::EmbeddedNul { offset: 4 })
+        );
     }
 
     #[test]

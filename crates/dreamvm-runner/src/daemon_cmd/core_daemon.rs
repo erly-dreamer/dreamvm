@@ -10,7 +10,7 @@ use dreamvm_cluster::NodeStartOptions;
 use dreamvm_core_code::{
     CodePath, CodePathSources, EMBEDDED_OTP_ROOT, EmbeddedArchive, RuntimeBundle, vm_args_code_dirs,
 };
-use dreamvm_host_runtime::config::VmConfig;
+use dreamvm_host_runtime::config::{SchedulerConfig, SchedulerCountOp, VmConfig};
 use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
@@ -183,6 +183,9 @@ fn run_core_node_inner(
         vm_program_name()
     };
     let environment = build_beam_environment(args.beam_env, &args.beam_env_set)?;
+    for (name, value) in launch_state.native_env.drain(..) {
+        environment.put(name, value);
+    }
     let _self_tool_commands =
         expose_self_tool_commands(&environment, args.beam_env, &default_progname)
             .map_err(DaemonError::load)?;
@@ -213,22 +216,12 @@ fn run_core_node_inner(
         &env_tuples,
     )?;
 
-    let (scheduler_total, scheduler_online, dirty_cpu_total, dirty_cpu_online) = {
-        let counts = resolve_scheduler_counts_with_percentages(
-            config.scheduler.scheduler_count,
-            config.scheduler.scheduler_online_count,
-            config.scheduler.scheduler_percentages,
-            config.scheduler.dirty_cpu_schedulers,
-        )?;
-        let (dirty_total, dirty_online) = resolve_dirty_cpu_scheduler_counts(
-            counts.total,
-            counts.online,
-            config.scheduler.dirty_cpu_schedulers,
-            config.scheduler.dirty_cpu_schedulers_online,
-            config.scheduler.dirty_cpu_percentages,
-        )?;
-        (counts.total, counts.online, dirty_total, dirty_online)
-    };
+    let SchedulerCounts {
+        total: scheduler_total,
+        online: scheduler_online,
+        dirty_cpu_total,
+        dirty_cpu_online,
+    } = resolve_scheduler_counts(&config.scheduler)?;
 
     let (vm_flags, _) = parse_effective_vm_flags(&args, effective_vm_args)?;
     let limits = CoreVmLimits {
@@ -1116,6 +1109,9 @@ fn assemble_core_init_args(
 ) -> Result<CoreInitArgs, DaemonError> {
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
     let mut plain_args: Vec<String> = Vec::new();
+    // A command-line `-S` (`++S`) ends the arguments, so it follows every flag
+    // added below.
+    let mut terminal_s: Option<Vec<String>> = None;
 
     let flags = args.effective_flags(effective_vm_args)?;
     if let Some(parsed) = &flags.vm_args {
@@ -1131,11 +1127,10 @@ fn assemble_core_init_args(
         if flag.name == "-extra" {
             plain_args.extend(flag.args.iter().cloned());
         } else if flag.name != "-heart" || cfg!(unix) {
-            // A command-line `-S` (`++S`) ends the arguments. A `-S` from an environment
-            // source is an ordinary flag, which erlexec marks with a later `--` boundary
-            // (`init:check/2` reads `-S` as a flag when one follows).
+            // A `-S` from an environment source is an ordinary flag, which a later `--`
+            // marks (`init:check/2` reads `-S` as a flag when one follows).
             match flag.name.as_str() {
-                "++S" => pairs.push(("-S".to_owned(), flag.args.clone())),
+                "++S" => terminal_s = Some(flag.args.clone()),
                 "-S" => {
                     pairs.push(("-S".to_owned(), flag.args.clone()));
                     pairs.push(("--".to_owned(), Vec::new()));
@@ -1274,9 +1269,16 @@ fn assemble_core_init_args(
             boot_args.extend(values);
         }
     }
+    // After `-extra`, OTP's launcher passes even `-S` as plain arguments, in its
+    // own spelling.
+    let terminal_flag = if plain_args.is_empty() { "-S" } else { "++S" };
     if !plain_args.is_empty() {
         boot_args.push("-extra".to_owned());
         boot_args.extend(plain_args);
+    }
+    if let Some(arguments) = terminal_s {
+        boot_args.push(terminal_flag.to_owned());
+        boot_args.extend(arguments);
     }
 
     Ok(CoreInitArgs {
@@ -1696,146 +1698,120 @@ pub(crate) fn path_candidates(name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Scheduler threads to create, and how many of them start online.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct SchedulerCounts {
-    pub(super) total: usize,
-    pub(super) online: usize,
+struct SchedulerCounts {
+    total: usize,
+    online: usize,
+    dirty_cpu_total: usize,
+    dirty_cpu_online: usize,
 }
 
-pub(super) fn resolve_scheduler_counts_with_percentages(
-    scheduler_count: Option<i32>,
-    scheduler_online_count: Option<i32>,
-    percentages: Option<(u32, u32)>,
-    dirty_cpu_schedulers: Option<i32>,
-) -> Result<SchedulerCounts, DaemonError> {
+/// The scheduler counts for this host.
+fn resolve_scheduler_counts(config: &SchedulerConfig) -> Result<SchedulerCounts, DaemonError> {
     const DEBUG_TEST_PIN: usize = 2;
 
-    let env_count = std::env::var("DREAMVM_SCHEDULERS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i32>().ok());
-    let no_test_pin = std::env::var_os("DREAMVM_SCHEDULERS_NO_TEST_PIN").is_some();
-    let real_host_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .max(1);
-    let host_default = if cfg!(debug_assertions)
-        && !no_test_pin
-        && scheduler_count.is_none()
-        && scheduler_online_count.is_none()
-        && env_count.is_none()
-    {
-        match dirty_cpu_schedulers {
-            Some(d) if d > 0 => DEBUG_TEST_PIN.max((d as usize).min(real_host_cores)),
-            _ => DEBUG_TEST_PIN,
-        }
+    let online = std::thread::available_parallelism().map_or(1, usize::from);
+    let pinned = cfg!(debug_assertions)
+        && config.scheduler_ops.is_empty()
+        && std::env::var_os("DREAMVM_SCHEDULERS_NO_TEST_PIN").is_none();
+    if pinned {
+        let dirty = config.dirty_cpu_schedulers.unwrap_or(0);
+        let dirty = usize::try_from(dirty).unwrap_or(0);
+        let pin = DEBUG_TEST_PIN.max(dirty.min(online));
+        fold_scheduler_counts(config, pin, pin)
     } else {
-        real_host_cores
-    };
-
-    let total_spec = scheduler_count.or(env_count);
-    let resolve_half = |label: &str, spec: Option<i32>| -> Result<usize, DaemonError> {
-        let resolved = match spec {
-            None | Some(0) => host_default as i64,
-            Some(n) if n > 0 => n as i64,
-            Some(n) => host_default as i64 + n as i64,
-        };
-        if !(1..=1024).contains(&resolved) {
-            return Err(DaemonError::usage(format!(
-                "+S: resolved {label} count must be between 1 and 1024, got {resolved}"
-            )));
-        }
-        Ok(resolved as usize)
-    };
-
-    let mut total = resolve_half("scheduler", total_spec)?;
-    let mut online = match scheduler_online_count {
-        Some(spec) => resolve_half("online scheduler", Some(spec))?,
-        None => host_default.min(total),
-    };
-
-    if let Some((p_tot, p_onln)) = percentages {
-        total = (total * p_tot as usize / 100).max(1);
-        online = (online * p_onln as usize / 100).max(1);
-        if total > 1024 {
-            return Err(DaemonError::usage(format!(
-                "+SP: resolved scheduler count ({total}) cannot exceed 1024"
-            )));
-        }
+        fold_scheduler_counts(config, configured_cpus().max(online), online)
     }
-
-    if online > total {
-        return Err(DaemonError::usage(format!(
-            "+S: online scheduler count ({online}) cannot exceed total schedulers ({total})"
-        )));
-    }
-
-    Ok(SchedulerCounts { total, online })
 }
 
-pub(super) fn resolve_dirty_cpu_scheduler_counts(
-    normal_total: usize,
-    normal_online: usize,
-    dirty_cpu: Option<i32>,
-    dirty_cpu_online: Option<i32>,
-    percentages: Option<(u32, u32)>,
-) -> Result<(usize, usize), DaemonError> {
-    let mut total = match dirty_cpu {
-        None | Some(0) => normal_total,
-        Some(n) if n > 0 => n as usize,
-        Some(n) => {
-            let offset = normal_total as i64 + n as i64;
-            if offset < 1 {
-                return Err(DaemonError::usage(format!(
-                    "+SDcpu: dirty CPU scheduler count ({offset}) must be at least 1"
-                )));
-            }
-            offset as usize
-        }
+/// Logical CPUs the host is configured with, including any that are offline or
+/// outside this process's affinity mask; 0 when the platform does not say.
+fn configured_cpus() -> usize {
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return 0;
     };
-    if !(1..=1024).contains(&total) {
-        return Err(DaemonError::usage(format!(
-            "+SDcpu: dirty CPU scheduler count ({total}) must be between 1 and 1024"
-        )));
-    }
-    let mut online = match dirty_cpu_online {
-        Some(0) => normal_online,
-        Some(n) if n > 0 => n as usize,
-        Some(n) => {
-            let offset = normal_online as i64 + n as i64;
-            if offset < 1 {
-                return Err(DaemonError::usage(format!(
-                    "+SDcpu: dirty CPU scheduler online count ({offset}) must be at least 1"
-                )));
-            }
-            offset as usize
-        }
-        None if dirty_cpu.is_some() => total.min(normal_online),
-        None => normal_online,
-    };
-    if !(1..=1024).contains(&online) {
-        return Err(DaemonError::usage(format!(
-            "+SDcpu: dirty CPU scheduler online count ({online}) must be between 1 and 1024"
-        )));
-    }
-    if online > total {
-        return Err(DaemonError::usage(format!(
-            "+SDcpu: dirty CPU scheduler online count ({online}) cannot exceed total dirty CPU schedulers ({total})"
-        )));
-    }
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("cpu"))
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count()
+}
 
-    if let Some((p_tot, p_onln)) = percentages {
-        total = (total * p_tot as usize / 100).max(1);
-        online = (online * p_onln as usize / 100).max(1);
-        if online > total {
-            return Err(DaemonError::usage(format!(
-                "+SDPcpu: dirty CPU scheduler online count ({online}) cannot exceed total dirty CPU schedulers ({total})"
+/// OTP's scheduler arithmetic (`early_init` in `erl_init.c`) for a host with
+/// `configured` CPUs, `online` of them available to this process.
+///
+/// Dirty CPU counts are relative to the host, like normal ones, and only then
+/// capped by the normal counts. Where OTP would stop with a usage message, so
+/// does this.
+fn fold_scheduler_counts(
+    config: &SchedulerConfig,
+    configured: usize,
+    online: usize,
+) -> Result<SchedulerCounts, DaemonError> {
+    const MAX: i64 = 1024;
+    let host = (configured as i64, online as i64);
+    let check = |flag: &str, (total, online): (i64, i64)| {
+        if !(1..=MAX).contains(&total) {
+            return Err(DaemonError::emulator_flag(format!(
+                "{flag}: the scheduler count must be from 1 to {MAX}, got {total}"
             )));
         }
-    }
+        if online < 1 {
+            return Err(DaemonError::emulator_flag(format!(
+                "{flag}: the online scheduler count must be at least 1, got {online}"
+            )));
+        }
+        if online > total {
+            return Err(DaemonError::emulator_flag(format!(
+                "{flag}: online scheduler count ({online}) cannot exceed total schedulers ({total})"
+            )));
+        }
+        Ok((total, online))
+    };
+    let fold = |flag: &str, ops: &[SchedulerCountOp]| {
+        ops.iter().try_fold(host, |(_, current), op| {
+            let total = op.total.map_or(host.0, i64::from);
+            // An omitted online count copies a zero or negative total as
+            // written, so `+S -1` takes one from each count.
+            let online = op.online.map_or(total.min(current), i64::from);
+            let resolve = |n: i64, host: i64| if n > 0 { n } else { host + n };
+            check(flag, (resolve(total, host.0), resolve(online, host.1)))
+        })
+    };
+    let scale = |count: i64, percent: u32| count * i64::from(percent) / 100;
 
-    total = total.min(normal_total).max(1);
-    online = online.min(normal_online).min(total).max(1);
-    Ok((total, online))
+    let (mut total, mut online) = fold("+S", &config.scheduler_ops)?;
+    if let Some((total_pct, online_pct)) = config.scheduler_percentages
+        && (total_pct, online_pct) != (100, 100)
+    {
+        (total, online) = check(
+            "+SP",
+            (
+                scale(total, total_pct).max(1),
+                scale(online, online_pct).max(1),
+            ),
+        )?;
+    }
+    let (mut dirty_total, mut dirty_online) = fold("+SDcpu", &config.dirty_cpu_ops)?;
+    if let Some((total_pct, online_pct)) = config.dirty_cpu_percentages {
+        dirty_total = scale(dirty_total, total_pct);
+        dirty_online = scale(dirty_online, online_pct);
+    }
+    let dirty_total = dirty_total.clamp(1, total);
+    // OTP leaves the online count above the total when `+SDPcpu` asks for it.
+    let dirty_online = dirty_online.clamp(1, online.min(dirty_total));
+    Ok(SchedulerCounts {
+        total: total as usize,
+        online: online as usize,
+        dirty_cpu_total: dirty_total as usize,
+        dirty_cpu_online: dirty_online as usize,
+    })
 }
 
 pub(super) fn extract_async_threads(
@@ -2604,19 +2580,7 @@ pub(crate) struct ResolvedRunVmSettings {
 pub(crate) fn resolve_run_vm_settings(
     config: &VmConfig,
 ) -> Result<ResolvedRunVmSettings, DaemonError> {
-    let counts = resolve_scheduler_counts_with_percentages(
-        config.scheduler.scheduler_count,
-        config.scheduler.scheduler_online_count,
-        config.scheduler.scheduler_percentages,
-        config.scheduler.dirty_cpu_schedulers,
-    )?;
-    let (dirty_cpu_total, dirty_cpu_online) = resolve_dirty_cpu_scheduler_counts(
-        counts.total,
-        counts.online,
-        config.scheduler.dirty_cpu_schedulers,
-        config.scheduler.dirty_cpu_schedulers_online,
-        config.scheduler.dirty_cpu_percentages,
-    )?;
+    let counts = resolve_scheduler_counts(&config.scheduler)?;
     let default_args = DaemonArgs::default();
     let default_flags = dreamvm_host_runtime::config::VmFlags::default();
     let async_threads = resolved_async_threads(
@@ -2637,8 +2601,8 @@ pub(crate) fn resolve_run_vm_settings(
     Ok(ResolvedRunVmSettings {
         scheduler_total: counts.total,
         scheduler_online: counts.online,
-        dirty_cpu_total,
-        dirty_cpu_online,
+        dirty_cpu_total: counts.dirty_cpu_total,
+        dirty_cpu_online: counts.dirty_cpu_online,
         dirty_io_schedulers: config.dirty_io_schedulers,
         async_threads,
         limits,
@@ -2666,6 +2630,70 @@ mod tests {
     impl Drop for DropFlag {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Expected values follow `early_init` in OTP's `erl_init.c` for a host with
+    /// 16 configured CPUs and an affinity mask or quota that leaves 6.
+    #[test]
+    fn scheduler_counts_follow_otp_when_fewer_cpus_are_online_than_configured() {
+        let counts = |line: &str| {
+            let tokens: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (flags, _) = dreamvm_host_runtime::config::parse_vm_flags_checked(
+                &super::super::config::erl_flags_to_vm_args(&tokens),
+            )
+            .expect(line);
+            let config = SchedulerConfig {
+                scheduler_ops: flags.scheduler_ops,
+                dirty_cpu_ops: flags.dirty_cpu_ops,
+                scheduler_percentages: flags.scheduler_percentages,
+                dirty_cpu_percentages: flags.dirty_cpu_percentages,
+                ..SchedulerConfig::default()
+            };
+            fold_scheduler_counts(&config, 16, 6).map(|counts| {
+                (
+                    (counts.total, counts.online),
+                    (counts.dirty_cpu_total, counts.dirty_cpu_online),
+                )
+            })
+        };
+        for (line, normal, dirty) in [
+            ("", (16, 6), (16, 6)),
+            ("+S 0", (16, 6), (16, 6)),
+            ("+S -1", (15, 5), (15, 5)),
+            ("+S 4", (4, 4), (4, 4)),
+            ("+S 10", (10, 6), (10, 6)),
+            ("+S :3", (16, 3), (16, 3)),
+            ("+S 10:-1", (10, 5), (10, 5)),
+            ("+S 10:0", (10, 6), (10, 6)),
+            // Later flags start from the online count earlier ones left.
+            ("+S 8:2 +S 10", (10, 2), (10, 2)),
+            ("+S 8:2 +S 0", (16, 6), (16, 6)),
+            // Dirty counts are relative to the host, then capped.
+            ("+S 4:2 +SDcpu -1", (4, 2), (4, 2)),
+            ("+S 4:2 +SDcpu 12:5", (4, 2), (4, 2)),
+            ("+SDcpu -14:1", (16, 6), (2, 1)),
+            ("+SDcpu 0", (16, 6), (16, 6)),
+            ("+SP 50", (8, 3), (8, 3)),
+            ("+SP 0", (1, 1), (1, 1)),
+            ("+SDPcpu 25:50", (16, 6), (4, 3)),
+        ] {
+            assert_eq!(counts(line).expect(line), (normal, dirty), "{line}");
+        }
+        for line in [
+            "+S -6",
+            "+S -16",
+            "+S 1025",
+            "+S 2:3",
+            // Invalid when read, though a later flag would replace it.
+            "+S 2:3 +S 4",
+            "+S 4:2 +SDcpu 2:3",
+            "+SDcpu -6",
+            "+SP 10:100",
+            "+SP 10000",
+        ] {
+            let error = counts(line).expect_err(line);
+            assert_eq!(error.code, EXIT_EXCEPTION, "{line}");
         }
     }
 

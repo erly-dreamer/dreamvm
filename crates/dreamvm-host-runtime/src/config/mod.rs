@@ -90,17 +90,18 @@ pub use unified::{
     resolve_unified, target_key_specificity,
 };
 pub use vm_args::{
-    parse_scheduler_arg, parse_scheduler_percentage_arg, parse_vm_flags, parse_vm_flags_checked,
-    project_launch_stream, report_unrecognized_vm_flags, resolve_epmd_module, validate_mode_flag,
-    vm_arg_value,
+    FlagSupport, launcher_operand_count, launcher_operand_missing, parse_otp_prefix_i64,
+    parse_vm_flags, parse_vm_flags_checked, project_launch_stream, report_unrecognized_vm_flags,
+    resolve_epmd_module, validate_mode_flag, vm_arg_value, vm_flag_support,
 };
 pub use vm_config::{
     BareNameHostError, BootConfig, BootMode, BreakMode, ConfigError, CookieMode, CookieSource,
     CrashdumpConfig, CrashdumpFormat, DEFAULT_SLICE_REDUCTIONS, DistConfig, DistTlsParams,
     DistTlsVerify, EpmdMode, FilenameEncoding, FilenameWarningMode, HealthConfig, LoggingConfig,
     NodeNameMode, NodeTableGcDelay, PrintableRange, ReleaseConfig, SchedulerBindType,
-    SchedulerConfig, SecurityConfig, SlicePolicyConfig, TimeWarpMode, VmConfig, VmCoverageMode,
-    VmFlags, WarningMap, bare_name_host_part, node_name_contradicts_domain, substitute_env_vars,
+    SchedulerConfig, SchedulerCountOp, SecurityConfig, SlicePolicyConfig, TimeWarpMode, VmConfig,
+    VmCoverageMode, VmFlags, WarningMap, bare_name_host_part, node_name_contradicts_domain,
+    substitute_env_vars,
 };
 
 pub use crate::config_pins::*;

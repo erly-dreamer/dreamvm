@@ -51,6 +51,8 @@
 //!   duplicate application and environment keys before projecting the map.
 //! - [`parse_vm_args`] / [`VmArgs`] / [`VmFlag`] - parse and walk
 //!   `vm.args`.
+//! - [`tokenize_erlexec_bytes`] - split a file or `ERL_FLAGS` value into
+//!   arguments exactly as the `erl` launcher does.
 //! - [`VmArgs::flags_named`] - iterate every occurrence of a flag by
 //!   exact name.
 //! - [`SysConfigError`] / [`VmArgsError`] - typed errors for each
@@ -89,6 +91,8 @@ pub use erly_etf::consult::ParseError as ErlTermParseError;
 pub use erly_symbols::Atom;
 
 pub use sys_config::{
-    ResolveError, SysConfig, SysConfigEntry, SysConfigError, parse_sys_config, render_sys_config,
+    RedactedSysConfigError, ResolveError, SysConfig, SysConfigEntry, SysConfigError,
+    describe_redacted_term, otp_config_path_os, parse_sys_config, render_sys_config,
+    strip_otp_config_suffix, sys_config_allows_includes,
 };
-pub use vm_args::{VmArgs, VmArgsError, VmFlag, parse_vm_args};
+pub use vm_args::{VmArgs, VmArgsError, VmFlag, parse_vm_args, tokenize_erlexec_bytes};

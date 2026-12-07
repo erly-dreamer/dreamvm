@@ -832,6 +832,21 @@ impl SchedulerBindType {
     }
 }
 
+/// One `+S` or `+SDcpu` occurrence: `N`, `N:M`, `N:`, or `:M`.
+///
+/// Zero selects the host's count and a negative value subtracts from it. An
+/// omitted total is the host's. An omitted online count keeps the previous one,
+/// capped at a positive total, and otherwise equals the total as written: `+S -1`
+/// takes one from each host count. Repeated flags therefore build on each other,
+/// as `+S 4:2 +S 8` gives eight schedulers with two online.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerCountOp {
+    /// Scheduler threads to create.
+    pub total: Option<i32>,
+    /// Scheduler threads online at startup.
+    pub online: Option<i32>,
+}
+
 /// Scheduler knobs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SchedulerConfig {
@@ -896,6 +911,14 @@ pub struct SchedulerConfig {
     /// Initially-online half of `+SDcpu`.
     pub dirty_cpu_schedulers_online: Option<i32>,
 
+    /// The `+S` operations to apply in order, or the configured count as one.
+    /// [`Self::scheduler_count`] and [`Self::scheduler_online_count`] are the
+    /// last of them.
+    pub scheduler_ops: Vec<SchedulerCountOp>,
+
+    /// The `+SDcpu` operations, as [`Self::scheduler_ops`].
+    pub dirty_cpu_ops: Vec<SchedulerCountOp>,
+
     /// `+SDPcpu <P>` / `+SDPcpu <P1:P2>`, dirty CPU scheduler thread percentages.
     pub dirty_cpu_percentages: Option<(u32, u32)>,
 
@@ -915,6 +938,9 @@ pub struct SchedulerConfig {
     /// `scheduler_bindings` in `erlang:system_info/1`. `+sbt` requires support
     /// and topology; `+stbt` tolerates their absence. See [`SchedulerBindType`].
     pub scheduler_bind_type: Option<SchedulerBindType>,
+
+    /// Whether the bind type came from `+sbt` rather than `+stbt`.
+    pub scheduler_bind_strict: bool,
 
     /// Preemption slice reduction budget per scheduler turn (`slice_reductions`).
     ///
@@ -1207,6 +1233,10 @@ pub struct VmFlags {
     /// [`Self::schedulers`]. `None` with a total present is ordinary `+S N`.
     pub schedulers_online: Option<i32>,
 
+    /// Every `+S` in order. [`Self::schedulers`] and [`Self::schedulers_online`]
+    /// are the last one's operands.
+    pub scheduler_ops: Vec<SchedulerCountOp>,
+
     /// `+t <N>`, atom table capacity.
     ///
     /// OTP default: 1 048 576. The CLI checks the OTP range (8 192 to
@@ -1250,6 +1280,9 @@ pub struct VmFlags {
     /// Initially-online half of `+SDcpu`.
     pub dirty_cpu_schedulers_online: Option<i32>,
 
+    /// Every `+SDcpu` in order, as [`Self::scheduler_ops`].
+    pub dirty_cpu_ops: Vec<SchedulerCountOp>,
+
     /// `+SDPcpu <P>` / `+SDPcpu <P1:P2>`, dirty CPU scheduler percentage.
     pub dirty_cpu_percentages: Option<(u32, u32)>,
 
@@ -1287,6 +1320,10 @@ pub struct VmFlags {
     /// `erlang:system_info/1` reports the requested policy through
     /// `scheduler_bind_type` and actual placement through `scheduler_bindings`.
     pub scheduler_bind_type: Option<SchedulerBindType>,
+
+    /// Whether the bind type came from `+sbt`, which fails startup on a host
+    /// that cannot bind, rather than `+stbt`.
+    pub scheduler_bind_strict: bool,
 
     /// `+fnl` / `+fnu[wie]` / `+fna[wie]`, filename encoding at the OS
     /// boundary.

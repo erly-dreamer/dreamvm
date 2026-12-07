@@ -210,10 +210,14 @@ proptest! {
         // Tighten the "doesn't panic" property to a typed-outcome property:
         // every input either parses or surfaces InvalidUtf8 / MalformedFlag.
         // Catches a future regression that turns an error path into a panic.
-        match parse_vm_args(&bytes) {
-            Ok(_) => {}
-            Err(VmArgsError::InvalidUtf8 { .. }) | Err(VmArgsError::MalformedFlag { .. }) => {}
-        }
+        let parsed = parse_vm_args(&bytes);
+        prop_assert!(
+            matches!(
+                parsed,
+                Ok(_) | Err(VmArgsError::InvalidUtf8 { .. } | VmArgsError::MalformedFlag { .. })
+            ),
+            "{parsed:?}"
+        );
     }
 
     #[test]

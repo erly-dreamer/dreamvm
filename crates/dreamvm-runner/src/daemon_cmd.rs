@@ -1,5 +1,6 @@
 //! `dreamvm daemon`: the long-lived `CoreVm` node-runner.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use dreamvm_core_code::RuntimeBundle;
 #[cfg(feature = "distribution")]
 use dreamvm_host_runtime::config::{CookieMode, EpmdMode};
 use dreamvm_host_runtime::config::{
-    CookieSource, EnvTuple, NodeNameMode, ResolvedDreamConfig, VmConfig, VmFlags,
+    CookieSource, EnvTuple, NodeNameMode, ResolvedDreamConfig, VmConfig,
     collect_env_tuples_from_app, collect_env_tuples_from_sys_config, is_sensitive_field,
     validate_mode_flag,
 };
@@ -42,12 +43,12 @@ pub(crate) use core_daemon::{
 };
 #[cfg(feature = "cli")]
 use core_daemon::{discover_otp_root_auto, resolve_otp_source_opt};
+use dreamvm_host_runtime::config::vm_flag_support as compat_flag_support;
+pub(crate) use erlexec::elixir_cli_flag_arity;
 use erlexec::{
-    compat_flag_support, dispatch_erlexec_man, erl_shim_halts_before_shell,
-    expand_args_file_in_erl_flags, extract_erlexec_frontend_flags, terminal_s_missing_module,
-};
-pub(crate) use erlexec::{
-    elixir_cli_flag_arity, erl_shim_wants_shell, normalize_erlexec_mode_flags, prepare_erlexec_args,
+    LaunchStream, LaunchText, dispatch_erlexec_man, erl_shim_halts_before_shell,
+    erl_shim_wants_shell, extract_erlexec_frontend_flags, normalize_erlexec_mode_flags,
+    prepare_erlexec_args, terminal_s_missing_module,
 };
 #[cfg(feature = "cli")]
 use init_args::invoked_program_name;
@@ -137,8 +138,10 @@ pub(crate) struct LoadedSysConfig {
 
 /// Internal launch scratchpad mutated during boot, separated from the operator-facing
 /// [`DaemonArgs`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct DaemonLaunchState {
+    /// `-env` assignments that are not UTF-8, which override `--beam-env-set`.
+    pub(crate) native_env: Vec<(OsString, OsString)>,
     pub(crate) epmd_start_command: Option<String>,
     pub(crate) loaded_sys_config: Option<Vec<LoadedSysConfig>>,
     pub(crate) reprovided_config_fds: Vec<ReprovidedConfigFd>,
@@ -524,13 +527,6 @@ impl EffectiveFlags {
 }
 
 impl DaemonArgs {
-    pub(crate) fn default_for_launcher(erl_flags: Vec<String>) -> Self {
-        Self {
-            erl_flags,
-            ..Default::default()
-        }
-    }
-
     fn effective_flags(
         &self,
         effective_vm_args: Option<&Path>,
@@ -575,6 +571,7 @@ pub(crate) fn elixir_cli_startup_eligible(tool: &str, user_args: &[String]) -> b
     }
     if [
         "ELIXIR_ERL_OPTIONS",
+        "ERL_OTP29_FLAGS",
         "ERL_AFLAGS",
         "ERL_FLAGS",
         "ERL_ZFLAGS",
@@ -637,13 +634,38 @@ pub(crate) fn elixir_cli_startup_eligible(tool: &str, user_args: &[String]) -> b
 }
 
 /// Prepare daemon arguments and launch state for an `erl` tool or subcommand invocation.
+#[cfg(any(test, feature = "cli"))]
 pub(crate) fn prepare_erl_tool_daemon_args(
     tool: &'static str,
     mut args: DaemonArgs,
 ) -> Result<(DaemonArgs, DaemonLaunchState), std::process::ExitCode> {
     let elixir_cli_startup =
         args.vm_args.is_none() && elixir_cli_startup_eligible(tool, &args.erl_flags);
-    let erl_flags = prepare_erlexec_args(tool, args.erl_flags)?;
+    let command_line = std::mem::take(&mut args.erl_flags);
+    let (args, launch_state) = prepare_erl_launch(
+        tool,
+        args,
+        command_line.into_iter().map(OsString::from).collect(),
+    )?;
+    Ok((
+        args,
+        DaemonLaunchState {
+            elixir_cli_startup,
+            ..launch_state
+        },
+    ))
+}
+
+/// Read the `erl` command line `command_line` into `args`.
+fn prepare_erl_launch(
+    tool: &'static str,
+    mut args: DaemonArgs,
+    command_line: Vec<OsString>,
+) -> Result<(DaemonArgs, DaemonLaunchState), std::process::ExitCode> {
+    let LaunchText {
+        tokens: erl_flags,
+        native_env,
+    } = prepare_erlexec_args(tool, command_line)?;
     if args.boot.is_none() {
         args.boot = extract_boot_flag(&erl_flags).map(PathBuf::from);
     }
@@ -654,7 +676,7 @@ pub(crate) fn prepare_erl_tool_daemon_args(
     args.erl_flags = erl_flags;
     let launch_state = DaemonLaunchState {
         erlexec_prepared: true,
-        elixir_cli_startup,
+        native_env,
         ..DaemonLaunchState::default()
     };
     mark_quiet_launcher();
@@ -665,15 +687,16 @@ pub(crate) fn prepare_erl_tool_daemon_args(
 /// `escript`, etc.).
 pub(crate) fn run_as_erl_tool_with_bundle(
     tool: &'static str,
-    erl_flags: Vec<String>,
+    command_line: Vec<impl Into<OsString>>,
     bundle: RuntimeBundle,
     elixir_cli_startup: bool,
 ) -> std::process::ExitCode {
-    let args = DaemonArgs::default_for_launcher(erl_flags);
-    let (args, mut launch_state) = match prepare_erl_tool_daemon_args(tool, args) {
-        Ok(pair) => pair,
-        Err(code) => return code,
-    };
+    let command_line = command_line.into_iter().map(Into::into).collect();
+    let (args, mut launch_state) =
+        match prepare_erl_launch(tool, DaemonArgs::default(), command_line) {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
     launch_state.elixir_cli_startup = elixir_cli_startup;
     run_with_bundle_and_launch_state(args, launch_state, bundle)
 }
@@ -789,10 +812,14 @@ fn run_inner(
     let (expanded, batch_mode) = if launch_state.erlexec_prepared {
         (std::mem::take(&mut args.erl_flags), false)
     } else {
-        let expanded = expand_args_file_in_erl_flags(std::mem::take(&mut args.erl_flags))?;
-        normalize_erlexec_mode_flags(expanded)
+        // `dreamvm daemon` reads no `ERL_*FLAGS` variables.
+        let command_line = std::mem::take(&mut args.erl_flags);
+        let command_line = command_line.into_iter().map(OsString::from).collect();
+        let text = LaunchStream::read(command_line, |_| None)?.into_text()?;
+        launch_state.native_env = text.native_env;
+        normalize_erlexec_mode_flags(text.tokens)
     };
-    if let Some(code) = dispatch_erlexec_man(&expanded) {
+    if let Some(code) = dispatch_erlexec_man(&expanded, &launch_state.native_env) {
         return Ok(code);
     }
     if terminal_s_missing_module(&expanded) {
@@ -1060,10 +1087,10 @@ mod tests {
     #[test]
     fn refused_launcher_preparation_leaves_quiet_mode_clear() {
         if let Some(missing) = std::env::var_os(REFUSED_PREPARATION_CHILD_ENV) {
-            let args = DaemonArgs::default_for_launcher(vec![
-                "-args_file".to_owned(),
-                missing.into_string().unwrap(),
-            ]);
+            let args = DaemonArgs {
+                erl_flags: vec!["-args_file".to_owned(), missing.into_string().unwrap()],
+                ..DaemonArgs::default()
+            };
             assert!(prepare_erl_tool_daemon_args("erl", args).is_err());
             assert!(
                 !notes_quiet(),

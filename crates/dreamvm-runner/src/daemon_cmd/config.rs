@@ -3,9 +3,10 @@
 use dreamvm_host_runtime::config::{
     ConfigRung, CrashdumpFormat, LaunchContext, LoadedConfig, ManifestSearch, ReleaseConfig,
     ReleaseConfigDefaults, SlicePolicyConfig, SubcommandKind, UnifiedCliOverrides,
-    UnifiedEnvOverrides, UnifiedEpmdMode, load_and_resolve_launch, load_and_resolve_unified,
-    project_launch_stream,
+    UnifiedEnvOverrides, UnifiedEpmdMode, launcher_operand_count, load_and_resolve_launch,
+    load_and_resolve_unified, parse_vm_flags_checked, project_launch_stream,
 };
+use erly_release::config::{otp_config_path_os, strip_otp_config_suffix};
 
 use super::cookie::read_selected_cookie;
 #[cfg(feature = "cli")]
@@ -100,7 +101,7 @@ pub(super) fn apply_release_layout_defaults(
         args.sys_config.push(if base.is_file() {
             base
         } else {
-            base.with_extension("config")
+            otp_config_path_os(base.as_os_str())
         });
     }
     if args.boot.is_none() {
@@ -143,11 +144,7 @@ pub(super) fn apply_release_layout_defaults(
         );
     }
 
-    let sys_config = args
-        .sys_config
-        .last()
-        .unwrap_or(&layout.sys_config)
-        .with_extension("");
+    let sys_config = strip_otp_config_suffix(args.sys_config.last().unwrap_or(&layout.sys_config));
     let vm_args = args.vm_args.as_ref().unwrap_or(&layout.vm_args);
     let defaults = [
         (
@@ -250,8 +247,7 @@ pub(super) fn prepare_release_runtime_config(
     set_beam_environment_assignment(
         args,
         "RELEASE_SYS_CONFIG",
-        staged_config
-            .with_extension("")
+        strip_otp_config_suffix(&staged_config)
             .to_string_lossy()
             .into_owned(),
     );
@@ -376,9 +372,7 @@ pub(super) fn resolve_config(
     launch_state: Option<&DaemonLaunchState>,
 ) -> Result<VmConfig, DaemonError> {
     // Effective vm.args path: CLI `--vm-args` wins (highest precedence); absent
-    // -> release-discovered vm.args (when a layout was found). This is threaded
-    // into `projected_vm_args` and `collect_vm_args_flags` so the release
-    // vm.args participates in the OTP-flag projection and `+P`/`+e` parsing.
+    // -> release-discovered vm.args (when a layout was found).
     let effective_vm_args: Option<&Path> = args
         .vm_args
         .as_deref()
@@ -386,10 +380,11 @@ pub(super) fn resolve_config(
 
     let erl_tool = launch_state.is_some_and(|ls| ls.erlexec_prepared);
     let usage = |error: &dyn std::fmt::Display| DaemonError::usage(error.to_string());
-    let vm_flags = collect_vm_args_flags(args, effective_vm_args)?;
     let launch_flags = args
         .effective_flags(effective_vm_args)?
         .combined_runtime_vm_args();
+    let (vm_flags, _) = parse_vm_flags_checked(&launch_flags)
+        .map_err(|error| DaemonError::emulator_flag(error.to_string()))?;
     let cli = daemon_cli_overrides(args, &launch_flags)?;
     let env = UnifiedEnvOverrides::from_process_env().map_err(|e| usage(&e))?;
     let LoadedConfig {
@@ -769,142 +764,6 @@ pub(super) fn effective_sys_config_logger_level(
     }
 }
 
-/// A `+NAME`-family flag's value: the flag's own value argument when the name
-/// matches exactly (as `+SDio 16`), its inline suffix otherwise (as
-/// `+SDio16`), and `None` for a flag this family does not apply to. The outer
-/// `Option` answers "does this family apply"; the inner one carries the value.
-fn attached_flag_value<'a>(
-    flag: &'a erly_release::config::VmFlag,
-    name: &str,
-) -> Option<Option<&'a str>> {
-    if flag.name == name {
-        return Some(flag.args.first().map(String::as_str));
-    }
-    flag.name.strip_prefix(name).map(|suffix| {
-        if suffix.is_empty() {
-            flag.args.first().map(String::as_str)
-        } else {
-            Some(suffix)
-        }
-    })
-}
-
-/// Collect all `+`-prefixed VM-capacity flags from the `--vm-args` file and
-/// any inline `--` erl-flags, returning a parsed [`VmFlags`].
-///
-/// `vm_args_path` is the effective vm.args path: `args.vm_args` (CLI explicit)
-/// or a release-discovered fallback, computed by the caller. Passing `None`
-/// means no vm.args file (inline erl_flags only).
-///
-/// This is a lightweight parse for config-resolution time (before the
-/// scheduler is built). The parsed vm.args and erl flags are cached so
-/// later consumers such as `configure_vm_flags` reuse them without re-reading
-/// or re-parsing.
-pub(super) fn collect_vm_args_flags(
-    args: &DaemonArgs,
-    vm_args_path: Option<&Path>,
-) -> Result<VmFlags, DaemonError> {
-    use dreamvm_host_runtime::config::{
-        parse_scheduler_arg, parse_scheduler_percentage_arg, parse_vm_flags_checked,
-    };
-
-    let flags = args.effective_flags(vm_args_path)?;
-    let collected: Vec<erly_release::config::VmFlag> = flags.combined_runtime_vm_args().flags;
-
-    // `+S`, `+SDio`, `+SP`, `+SDcpu`, and `+SDPcpu` are startup topology
-    // contracts, not advisory tuning flags. OTP aborts startup for a missing or
-    // malformed value; do the same before the general unknown-flag warning path
-    // can silently fall back to defaults.
-    for flag in &collected {
-        // A glued suffix belongs to another `+S`-family flag when the name
-        // carries that family's prefix; any other non-empty suffix is a
-        // malformed `+S` value (as `+Sgarbage`), which pinned OTP aborts
-        // through `erts_usage` rather than ignoring.
-        let other_s_family = ["+SDio", "+SDcpu", "+SDPcpu", "+SP", "+sbt", "+stbt"]
-            .iter()
-            .any(|family| flag.name.starts_with(family));
-        let value = if flag.name == "+S" {
-            flag.args.first().map(String::as_str)
-        } else if other_s_family {
-            None
-        } else {
-            flag.name
-                .strip_prefix("+S")
-                .filter(|value| !value.is_empty())
-        };
-        if flag.name == "+S" && value.is_none() {
-            return Err(DaemonError::emulator_flag("+S requires a scheduler count"));
-        }
-        if let Some(value) = value
-            && parse_scheduler_arg(value).is_none()
-        {
-            return Err(DaemonError::emulator_flag(format!(
-                "invalid +S scheduler specification {value:?}; expected N, N:M, N:, or :M"
-            )));
-        }
-
-        if let Some(val) = attached_flag_value(flag, "+SDio") {
-            let Some(val) = val else {
-                return Err(DaemonError::emulator_flag(
-                    "+SDio requires a dirty I/O scheduler count",
-                ));
-            };
-            match val.parse::<usize>() {
-                Ok(n) if (1..=1024).contains(&n) => {}
-                _ => {
-                    return Err(DaemonError::emulator_flag(format!(
-                        "invalid +SDio dirty I/O scheduler count {val:?}; expected an integer from 1 to 1024"
-                    )));
-                }
-            }
-        }
-
-        if let Some(val) = attached_flag_value(flag, "+SP") {
-            let Some(val) = val else {
-                return Err(DaemonError::emulator_flag(
-                    "+SP requires a scheduler percentage specification",
-                ));
-            };
-            if parse_scheduler_percentage_arg(val).is_none() {
-                return Err(DaemonError::emulator_flag(format!(
-                    "invalid +SP scheduler percentage specification {val:?}; expected P, P1:P2, P:, or :P"
-                )));
-            }
-        }
-
-        if let Some(val) = attached_flag_value(flag, "+SDcpu") {
-            let Some(val) = val else {
-                return Err(DaemonError::emulator_flag(
-                    "+SDcpu requires a dirty CPU scheduler count",
-                ));
-            };
-            if parse_scheduler_arg(val).is_none() {
-                return Err(DaemonError::emulator_flag(format!(
-                    "invalid +SDcpu dirty CPU scheduler specification {val:?}; expected D, D1:D2, D:, or :D"
-                )));
-            }
-        }
-
-        if let Some(val) = attached_flag_value(flag, "+SDPcpu") {
-            let Some(val) = val else {
-                return Err(DaemonError::emulator_flag(
-                    "+SDPcpu requires a dirty CPU scheduler percentage specification",
-                ));
-            };
-            if parse_scheduler_percentage_arg(val).is_none() {
-                return Err(DaemonError::emulator_flag(format!(
-                    "invalid +SDPcpu dirty CPU scheduler percentage specification {val:?}; expected P, P1:P2, P:, or :P"
-                )));
-            }
-        }
-    }
-
-    let synthetic = erly_release::config::VmArgs { flags: collected };
-    let (vm_flags, _) = parse_vm_flags_checked(&synthetic)
-        .map_err(|error| DaemonError::emulator_flag(error.to_string()))?;
-    Ok(vm_flags)
-}
-
 /// Load the configuration for a daemon, `run`, or launcher command: an explicit
 /// `--config`, else `DREAMVM_CONFIG`, else `./dreamvm.toml` (never a parent
 /// directory), with `--profile` / `DREAMVM_PROFILE`, `[profiles.*]`,
@@ -961,15 +820,23 @@ pub(crate) fn load_unified_for_runtime(
 /// `read_args_file`, whose file open uses that process working directory.
 /// An absolute path is used as-is.
 pub(super) fn read_vm_args(path: &Path) -> Result<erly_release::config::VmArgs, DaemonError> {
-    let expanded = super::erlexec::read_erlexec_args_file(path)?;
-    Ok(erl_flags_to_vm_args(&expanded.before_extra))
+    let text = LaunchStream::read_file(path)?.into_text()?;
+    if !text.native_env.is_empty() {
+        return Err(DaemonError::usage(format!(
+            "{}: an -env assignment is not valid UTF-8",
+            path.display()
+        )));
+    }
+    Ok(erl_flags_to_vm_args(&text.tokens))
 }
 
 /// Re-shape a flat argv flag stream (`["-name","n@h","-setcookie","c"]`) into
 /// `vm.args`-style one-flag-per-line text (`"-name n@h\n-setcookie c\n"`).
 ///
-/// A token starting with `-` or `+` opens a new flag line; subsequent
-/// non-flag tokens are that flag's arguments. Bare non-flag tokens that open
+/// A token starting with `-` opens a new flag line; subsequent non-flag tokens
+/// are that flag's arguments. A `+` flag belongs to the emulator and takes only
+/// its own operands, even ones that look like flags (`+S -1`), so the tokens
+/// after them still belong to the `-` flag before it. Bare non-flag tokens that open
 /// no flag line are not dropped: like OTP's
 /// `init:parse_boot_args/1`, they are collected into plain-argument groups --
 /// published as a synthetic `--` flag ahead of a `++S` marker, folded into the
@@ -1003,7 +870,11 @@ pub(super) fn erl_flags_to_vm_args(tokens: &[String]) -> erly_release::config::V
     let mut bare_plain: Vec<String> = Vec::new();
     let mut in_extra = false;
     let mut current_flag = None;
-    for tok in tokens {
+    let mut operands = 0..0;
+    for (at, tok) in tokens.iter().enumerate() {
+        if operands.contains(&at) {
+            continue;
+        }
         if !in_extra && tok == "--" {
             // erlexec inserts this boundary between environment and command
             // sources. It is not an init argument, but it prevents a plain
@@ -1029,7 +900,13 @@ pub(super) fn erl_flags_to_vm_args(tokens: &[String]) -> erly_release::config::V
                 name: tok.clone(),
                 args: Vec::new(),
             });
-            current_flag = Some(flags.len() - 1);
+            if !in_extra && tok.starts_with('+') {
+                operands = at + 1..at + 1 + launcher_operand_count(tokens, at);
+                let flag = flags.last_mut().expect("just pushed");
+                flag.args.extend_from_slice(&tokens[operands.clone()]);
+            } else {
+                current_flag = Some(flags.len() - 1);
+            }
         } else if let Some(index) = current_flag {
             flags[index].args.push(tok.clone());
         } else {
@@ -1457,8 +1334,12 @@ mod vm_args_flag_tests {
     #[test]
     fn malformed_topology_flags_fail_with_the_emulator_flag_exit_class() {
         let parse = |flags: &[&str]| {
-            collect_vm_args_flags(
-                &DaemonArgs::default_for_launcher(flags.iter().map(|f| (*f).to_owned()).collect()),
+            resolve_config(
+                &DaemonArgs {
+                    erl_flags: flags.iter().map(|f| (*f).to_owned()).collect(),
+                    ..DaemonArgs::default()
+                },
+                None,
                 None,
             )
         };
@@ -1485,6 +1366,43 @@ mod vm_args_flag_tests {
 
         assert!(parse(&["+SDio", "16"]).is_ok());
         assert!(parse(&["+SDio16"]).is_ok());
+    }
+
+    #[test]
+    fn emulator_flags_take_only_their_own_operands() {
+        let tokens = [
+            "-foo", "+S", "-1", "bar", "+hms", "233", "--", "+B", "plain",
+        ];
+        let parsed = erl_flags_to_vm_args(&tokens.map(str::to_owned));
+        let groups: Vec<(&str, Vec<&str>)> = parsed
+            .flags
+            .iter()
+            .map(|flag| {
+                let args = flag.args.iter().map(String::as_str).collect();
+                (flag.name.as_str(), args)
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("-foo", vec!["bar"]),
+                ("+S", vec!["-1"]),
+                ("+hms", vec!["233"]),
+                ("+B", vec![]),
+                ("-extra", vec!["plain"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn vm_args_files_keep_their_extra_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vm.args");
+        std::fs::write(&path, "-foo 'a\nb' # note\n-extra one -two\n").unwrap();
+        let parsed = read_vm_args(&path).unwrap();
+        assert_eq!(parsed.flags[0].args, ["a\nb"]);
+        assert_eq!(parsed.flags[1].name, "-extra");
+        assert_eq!(parsed.flags[1].args, ["one", "-two"]);
     }
 
     /// The launcher's compat gate must forward a malformed attached operand

@@ -22,13 +22,331 @@ use erly_release::config::{VmArgs, VmFlag};
 
 use super::{
     BootMode, BreakMode, ConfigError, FilenameEncoding, LaunchOverrides, NodeNameMode,
-    NodeTableGcDelay, PrintableRange, SchedulerBindType, TimeWarpMode, VmCoverageMode, VmFlags,
-    WarningMap, substitute_env_vars,
+    NodeTableGcDelay, PrintableRange, SchedulerBindType, SchedulerCountOp, TimeWarpMode,
+    VmCoverageMode, VmFlags, WarningMap, substitute_env_vars,
 };
 
-const MIN_PROCESS_OR_PORT_LIMIT: u64 = 1_024;
-const MAX_PROCESS_OR_PORT_LIMIT: u64 = 134_217_727;
-const MAX_DIST_BUFFER_KB: u64 = (i32::MAX as u64) / 1_024;
+const MIN_PROCESS_OR_PORT_LIMIT: i64 = 1_024;
+const MAX_PROCESS_OR_PORT_LIMIT: i64 = 134_217_727;
+const MAX_DIST_BUFFER_KB: i64 = (i32::MAX as i64) / 1_024;
+
+/// How many of the tokens after a flag OTP's `erlexec` takes as its operands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlagArity {
+    /// Exactly this many, whatever they look like (`+S -1`).
+    Fixed(usize),
+    /// One, and only when it is one of these words.
+    Conditional(&'static [&'static str]),
+    /// Every token up to the next flag.
+    Variadic,
+}
+
+/// What may follow a flag's name within the same token (`+P4096`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Glued {
+    /// Nothing: a longer token is a different flag.
+    No,
+    /// Any operand. [`parse_vm_flags_checked`] reports a bad one.
+    Any,
+    /// One of these operands.
+    OneOf(&'static [&'static str]),
+}
+
+/// How DREAM treats a flag `erl` accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlagSupport {
+    /// DREAM applies it.
+    Supported,
+    /// It reaches `init` unchanged, or has no effect on this VM.
+    Passthrough,
+    /// DREAM does not implement it, and refuses it rather than ignoring it.
+    Unsupported,
+}
+
+/// One `erl` flag: its operands and DREAM's support for it.
+struct VmFlagSpec {
+    name: &'static str,
+    arity: FlagArity,
+    glued: Glued,
+    support: FlagSupport,
+}
+
+const fn spec(
+    name: &'static str,
+    arity: FlagArity,
+    glued: Glued,
+    support: FlagSupport,
+) -> VmFlagSpec {
+    VmFlagSpec {
+        name,
+        arity,
+        glued,
+        support,
+    }
+}
+
+const ONE: FlagArity = FlagArity::Fixed(1);
+const NONE: FlagArity = FlagArity::Fixed(0);
+const ON_UNIX: FlagSupport = if cfg!(unix) {
+    FlagSupport::Supported
+} else {
+    FlagSupport::Unsupported
+};
+
+/// Flags with operands of their own, or with emulator effects. A name that is a
+/// prefix of another comes after it.
+const FLAG_SPECS: &[VmFlagSpec] = {
+    use FlagArity::{Conditional, Fixed, Variadic};
+    use FlagSupport::{Passthrough, Supported, Unsupported};
+    use Glued::{Any, No, OneOf};
+    &[
+        spec("+SDPcpu", ONE, Any, Supported),
+        spec("+SDcpu", ONE, Any, Supported),
+        spec("+SDio", ONE, Any, Supported),
+        spec("+SP", ONE, Any, Supported),
+        spec("+S", ONE, Any, Supported),
+        spec("+P", ONE, Any, Supported),
+        spec("+Q", ONE, Any, Supported),
+        spec("+t", ONE, Any, Supported),
+        spec("+A", ONE, Any, Supported),
+        // `+ec` compresses every ETS table.
+        spec("+ec", NONE, No, Unsupported),
+        spec("+e", ONE, Any, Supported),
+        spec("+zdbbl", ONE, Any, Supported),
+        spec("+zdntgc", ONE, Any, Supported),
+        spec("+stbt", ONE, Any, Supported),
+        spec("+sbt", ONE, Any, Supported),
+        spec("+B", Conditional(&["c", "d", "i"]), Any, Supported),
+        spec("+K", ONE, OneOf(&["true", "false"]), Supported),
+        spec("+W", ONE, OneOf(&["w", "e", "i"]), Supported),
+        spec("+pc", ONE, OneOf(&["latin1", "unicode"]), Supported),
+        spec(
+            "+C",
+            ONE,
+            OneOf(&["no_time_warp", "single_time_warp", "multi_time_warp"]),
+            Supported,
+        ),
+        spec(
+            "+fn",
+            NONE,
+            OneOf(&["l", "u", "uw", "ui", "ue", "a", "aw", "ai", "ae"]),
+            Supported,
+        ),
+        spec("+JPcover", ONE, Any, Supported),
+        // `erlexec` gives every `+Di...` token an operand, so a glued value is
+        // never one the emulator accepts.
+        spec("+Dibpl", ONE, Any, Supported),
+        spec("+Di", ONE, No, Unsupported),
+        spec("+D", NONE, No, Supported),
+        spec("+J", ONE, No, Unsupported),
+        spec("+IOPt", ONE, No, Unsupported),
+        spec("+IOPp", ONE, No, Unsupported),
+        spec("+IOt", ONE, No, Unsupported),
+        spec("+IOp", ONE, No, Unsupported),
+        spec("+IOs", ONE, No, Unsupported),
+        spec("+a", ONE, No, Unsupported),
+        spec("+i", ONE, No, Unsupported),
+        spec("+n", ONE, No, Unsupported),
+        spec("+T", ONE, No, Unsupported),
+        spec("+R", ONE, No, Unsupported),
+        spec("-env", Fixed(2), No, Passthrough),
+        spec("-name", ONE, No, Passthrough),
+        spec("-sname", ONE, No, Passthrough),
+        spec("-proto_dist", ONE, No, Passthrough),
+        spec("-start_epmd", ONE, No, Passthrough),
+        spec("-emu_type", ONE, No, Passthrough),
+        spec("-emu_flavor", ONE, No, Passthrough),
+        spec("-boot", ONE, No, Passthrough),
+        spec("-epmd", ONE, No, ON_UNIX),
+        spec("-config", Variadic, No, Passthrough),
+        spec("-configfd", Variadic, No, ON_UNIX),
+        spec(
+            "-smp",
+            Conditional(&["auto", "enable", "disable"]),
+            No,
+            Passthrough,
+        ),
+        spec("-man", NONE, No, Supported),
+    ]
+};
+
+/// Flags that `init` or DREAM's launcher reads, and which `erlexec` forwards
+/// without operands of its own.
+const INIT_FLAGS: &[&str] = &[
+    "-boot_var",
+    "-mode",
+    "-noshell",
+    "-noinput",
+    "-nouser",
+    "-oldshell",
+    "-user",
+    "-extra",
+    "-s",
+    "-run",
+    "-eval",
+    "-setcookie",
+    "-pa",
+    "-pz",
+    "-path",
+    "-root",
+    "-bindir",
+    "-progname",
+    "-home",
+    "-remsh",
+    "-hidden",
+    "-dist_listen",
+    "-connect_all",
+    "-kernel",
+    "-stdlib",
+    "-elixir_root",
+    "-heart",
+    "-make",
+    "-compile",
+    "-S",
+    "-master",
+    "-no_epmd",
+    "-origin",
+    "-smpenable",
+    "-smpauto",
+    "-nohup",
+    "-detached",
+];
+
+/// Launcher flags whose OTP behaviour DREAM does not reproduce. OTP itself
+/// refuses `-smpdisable`.
+const UNSUPPORTED_FLAGS: &[&str] = &[
+    "-version",
+    "-emu_args",
+    "-emu_args_exit",
+    "-emu_name_exit",
+    "-emu_qouted_cmd_exit",
+    "-smpdisable",
+];
+
+/// Emulator tuning flags DREAM ignores with a warning, but whose operand must
+/// not be taken for something else: the `plus*_val_switches` of `erlexec.c`.
+const TUNING_FLAGS: &[(&str, &[&str])] = &[
+    (
+        "+h",
+        &[
+            "", "ms", "mbs", "pds", "max", "maxk", "maxel", "maxib", "mqd",
+        ],
+    ),
+    ("+p", &["ad"]),
+    ("+r", &["g"]),
+    (
+        "+s",
+        &[
+            "bwtdcpu", "bwtdio", "bwt", "cl", "ct", "ecio", "fwi", "wct", "wtdcpu", "wtdio", "wt",
+            "ws", "ss", "ssdcpu", "ssdio", "pp", "ub",
+        ],
+    ),
+    ("+z", &["ebwt", "osrl", "hft"]),
+    (
+        "+M",
+        &[
+            "ea", "umadtn", "ummc", "uycs", "usac", "im", "is", "lpm", "Mamcbf", "Mrmcbf", "Mmcs",
+            "Mscs", "Mscrfsd", "Msco", "Mscrpm", "Mlp", "Ye", "Ym", "Ytp", "Ytt", "Iscs", "Xscs",
+            "dai",
+        ],
+    ),
+];
+
+/// `+M` switches that follow an allocator letter, and those letters.
+const ALLOCATORS: &str = "uBIDEFHLRSTZ";
+const ALLOCATOR_SWITCHES: &[&str] = &[
+    "as", "asbcst", "atags", "acul", "acnl", "acfml", "acful", "cp", "e", "t", "lmbcs", "mbcgs",
+    "mbsd", "mmbcs", "mmmbc", "mmsbc", "msbclt", "ramv", "rmbcmt", "rsbcmt", "rsbcst", "sbct",
+    "smbcs",
+];
+
+/// The registry entry for `token`, and the operand glued to its name, if any.
+fn flag_spec(token: &str) -> Option<(&'static VmFlagSpec, Option<&str>)> {
+    FLAG_SPECS.iter().find_map(|spec| {
+        let rest = token.strip_prefix(spec.name)?;
+        match spec.glued {
+            _ if rest.is_empty() => Some((spec, None)),
+            Glued::No => None,
+            Glued::Any | Glued::OneOf(_) => Some((spec, Some(rest))),
+        }
+    })
+}
+
+/// DREAM's support for the flag `token`, or `None` for one `erl` does not
+/// define: an application's own flag, or a misspelled one.
+#[must_use]
+pub fn vm_flag_support(token: &str) -> Option<FlagSupport> {
+    if INIT_FLAGS.contains(&token) {
+        return Some(FlagSupport::Passthrough);
+    }
+    if UNSUPPORTED_FLAGS.contains(&token) {
+        return Some(FlagSupport::Unsupported);
+    }
+    let (spec, operand) = flag_spec(token)?;
+    match (spec.glued, operand) {
+        (Glued::OneOf(words), Some(word)) if !words.contains(&word) => {
+            Some(FlagSupport::Unsupported)
+        }
+        // A bare `+fn` selects nothing.
+        (Glued::OneOf(_), None) if spec.arity == NONE => None,
+        _ => Some(spec.support),
+    }
+}
+
+/// How many tokens after `tokens[index]` belong to it on an `erl` command line.
+///
+/// No operand crosses `--`, which separates one source of flags from the next.
+#[must_use]
+pub fn launcher_operand_count(tokens: &[String], index: usize) -> usize {
+    let rest = &tokens[index + 1..];
+    match launcher_arity(&tokens[index]) {
+        FlagArity::Fixed(count) => rest
+            .iter()
+            .take(count)
+            .take_while(|operand| *operand != "--")
+            .count(),
+        FlagArity::Conditional(words) => {
+            usize::from(rest.first().is_some_and(|word| words.contains(&&**word)))
+        }
+        FlagArity::Variadic => rest
+            .iter()
+            .take_while(|operand| !operand.starts_with(['-', '+']))
+            .count(),
+    }
+}
+
+/// Whether the flag at `tokens[index]` lacks an operand `erl` requires.
+#[must_use]
+pub fn launcher_operand_missing(tokens: &[String], index: usize) -> bool {
+    matches!(
+        launcher_arity(&tokens[index]),
+        FlagArity::Fixed(count) if launcher_operand_count(tokens, index) < count
+    )
+}
+
+fn launcher_arity(token: &str) -> FlagArity {
+    match flag_spec(token) {
+        Some((spec, None)) => spec.arity,
+        None if takes_tuning_operand(token) => ONE,
+        _ => NONE,
+    }
+}
+
+fn takes_tuning_operand(token: &str) -> bool {
+    let listed = TUNING_FLAGS.iter().any(|(family, switches)| {
+        token
+            .strip_prefix(family)
+            .is_some_and(|switch| switches.contains(&switch))
+    });
+    listed
+        || token.starts_with("+J")
+        || token.starts_with("+Di")
+        || token.strip_prefix("+M").is_some_and(|switch| {
+            switch
+                .strip_prefix(|letter| ALLOCATORS.contains(letter))
+                .is_some_and(|switch| ALLOCATOR_SWITCHES.contains(&switch))
+        })
+}
 
 /// This node's own cookie from `-setcookie`, under OTP's multiplicity rule.
 ///
@@ -136,11 +454,9 @@ pub fn project_launch_stream(args: &VmArgs) -> LaunchOverrides {
 /// | `+e`    | `max_tables`           | single integer           |
 /// | `+zdbbl`| `dist_buf_busy_limit`  | single integer (KB)      |
 /// | `+zdntgc` / `+zdntgcVALUE` | `node_table_gc_delay` | `0..100000000` or `infinity` |
-/// | `+Bd`   | `break_mode`           | (none)                   |
-/// | `+Bi`   | `break_mode`           | (none)                   |
-/// | `+Bc`   | `break_mode`           | (none)                   |
+/// | `+B` / `+BX` | `break_mode`      | `c`, `d`, `i`, or none   |
 /// | `+W` / `+WVALUE` | `warning_map` | `w`, `e`, or `i` |
-/// | `+K`    | `kernel_poll`          | `true` or `false`        |
+/// | `+K` / `+KVALUE` | `kernel_poll` | `true` or `false`        |
 /// | `+Dibpl` | `debugger_line_breakpoints` | `true` or `false` |
 /// | `+JPcover` / `+JPcoverVALUE` | `coverage_mode` | `true`, `false`, `function`, `function_counters`, `line`, `line_counters` |
 /// | `+stbt` / `+stbtX` | `scheduler_bind_type`  | bind-type string         |
@@ -167,17 +483,18 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
 
 /// Parse VM flags for node startup.
 ///
-/// Unlike [`parse_vm_flags`], this rejects malformed or out-of-range `+P`,
-/// `+Q`, `+zdbbl`, and `+zdntgc` values. OTP exits through its usage path for these
-/// recognized invalid settings; silently selecting a default could start a
-/// node with materially different resource limits.
+/// Unlike [`parse_vm_flags`], this rejects a missing, malformed or out-of-range
+/// value of a flag that sets a limit, the scheduler topology, the break handler
+/// or the bind type. OTP exits through its usage path for these; silently
+/// selecting a default could start a materially different node.
+///
+/// Numbers follow OTP's C parsing: leading whitespace and a sign are accepted,
+/// and anything after the digits is ignored (`+P 4096x` means 4096).
 ///
 /// # Errors
 ///
-/// Returns [`ConfigError::BadVmFlag`] for the first recognized capacity flag
-/// (`+P`, `+Q`, `+zdbbl`, `+zdntgc`) whose value is missing, non-numeric, or outside
-/// OTP's accepted range. Unrecognised flags remain in the returned list, not
-/// the error.
+/// Returns [`ConfigError::BadVmFlag`] for the first such flag. Unrecognised
+/// flags remain in the returned list, not the error.
 pub fn parse_vm_flags_checked(args: &VmArgs) -> Result<(VmFlags, Vec<String>), ConfigError> {
     let (flags, unknown, mut invalid) = parse_vm_flags_inner(args);
     if let Some(entry) = invalid.drain(..).next() {
@@ -281,14 +598,46 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
         }
 
         if let Some((name, value)) = numeric_flag_arg(flag) {
-            parse_numeric_flag(name, value, &mut flags, &mut unknown, &mut invalid);
+            parse_numeric_flag(name, value, &mut flags, &mut invalid);
             continue;
         }
 
-        if let Some(bt_arg) = scheduler_bind_type_arg(&flag.name, flag.args.first()) {
-            match SchedulerBindType::parse(bt_arg) {
-                Some(bt) => flags.scheduler_bind_type = Some(bt),
-                None => unknown.push(flag.name.clone()),
+        if let Some((name, strict, value)) = [("+sbt", true), ("+stbt", false)]
+            .into_iter()
+            .find_map(|(name, strict)| Some((name, strict, flag_value(flag, name)?)))
+        {
+            match value.and_then(SchedulerBindType::parse) {
+                Some(bind_type) => {
+                    flags.scheduler_bind_type = Some(bind_type);
+                    flags.scheduler_bind_strict = strict;
+                }
+                None => invalid.push(InvalidVmFlag {
+                    flag: name,
+                    value: value.unwrap_or("<missing>").to_owned(),
+                    expected: "u, ns, ts, ps, s, nnts, nnps, tnnps, or db",
+                }),
+            }
+            continue;
+        }
+
+        if let Some(suffix) = flag.name.strip_prefix("+B") {
+            let mode = match suffix {
+                // A following word that is not a mode belongs to something else.
+                "" => Some(
+                    flag.args
+                        .first()
+                        .and_then(|word| break_mode(word))
+                        .unwrap_or(BreakMode::Default),
+                ),
+                _ => break_mode(suffix),
+            };
+            match mode {
+                Some(mode) => flags.break_mode = Some(mode),
+                None => invalid.push(InvalidVmFlag {
+                    flag: "+B",
+                    value: suffix.to_owned(),
+                    expected: "c, d, or i",
+                }),
             }
             continue;
         }
@@ -298,9 +647,22 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             .strip_prefix("+Dibpl")
             .filter(|value| !value.is_empty())
         {
+            invalid.push(InvalidVmFlag {
+                flag: "+Dibpl",
+                value: value.to_owned(),
+                expected: "true or false as a separate argument",
+            });
+            continue;
+        }
+
+        if let Some(value) = flag
+            .name
+            .strip_prefix("+K")
+            .filter(|value| !value.is_empty())
+        {
             match value {
-                "true" => flags.debugger_line_breakpoints = Some(true),
-                "false" => flags.debugger_line_breakpoints = Some(false),
+                "true" => flags.kernel_poll = Some(true),
+                "false" => flags.kernel_poll = Some(false),
                 _ => unknown.push(flag.name.clone()),
             }
             continue;
@@ -333,9 +695,6 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
                 Some(mode) => flags.coverage_mode = Some(mode),
                 None => unknown.push(flag.name.clone()),
             },
-            "+Bd" => flags.break_mode = Some(BreakMode::Default),
-            "+Bi" => flags.break_mode = Some(BreakMode::Ignore),
-            "+Bc" => flags.break_mode = Some(BreakMode::Cooperative),
             "+W" => match flag.args.first().and_then(|value| parse_warning_map(value)) {
                 Some(warning_map) => flags.warning_map = Some(warning_map),
                 _ => unknown.push(flag.name.clone()),
@@ -365,9 +724,9 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
                 _ => unknown.push(flag.name.clone()),
             },
             // Other `+` flags that OTP passes through to the emulator
-            // (+R, +T, +M*, +n, +i, +SP, +SDcpu/SDio, +IOt, +IOp,
-            // +B with trailing arg, +Di, +J, etc.).  Accept-and-ignore so a
-            // stock `vm.args` from an OTP release does not error out.
+            // (+R, +T, +M*, +n, +i, +IOt, +IOp, +Di, +J, etc.). Accept and
+            // ignore them so a stock `vm.args` from an OTP release does not
+            // error out.
             _ => unknown.push(flag.name.clone()),
         }
     }
@@ -424,189 +783,172 @@ fn parse_coverage_mode(value: &str) -> Option<VmCoverageMode> {
     }
 }
 
-/// Parse OTP's documented `+S` grammar without resolving host-relative values.
-///
-/// The two returned values are the total and initially-online halves. Either
-/// half may be omitted only when a colon is present (`N:` / `:M`); both cannot
-/// be omitted. Signed values are retained because zero and negatives are
-/// meaningful relative to the host defaults.
-pub fn parse_scheduler_arg(value: &str) -> Option<(Option<i32>, Option<i32>)> {
-    let parse_half = |half: &str| {
-        if half.is_empty() {
-            Some(None)
-        } else {
-            half.parse::<i32>().ok().map(Some)
-        }
+/// C's `%d`, `atoi` and `strtol` reading of `text`: the number it starts with
+/// after optional whitespace and a sign, and the rest.
+fn number_prefix(text: &str) -> Option<(i64, &str)> {
+    let start = text.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let sign = usize::from(start.starts_with(['-', '+']));
+    let digits = start[sign..]
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(start.len() - sign);
+    let (number, rest) = start.split_at(sign + digits);
+    Some((number.parse().ok()?, rest))
+}
+
+/// The number an OTP emulator flag value starts with. `1024foo` is 1024, as
+/// OTP reads it. A value with no leading number, or one that overflows, is
+/// `None`.
+#[must_use]
+pub fn parse_otp_prefix_i64(value: &str) -> Option<i64> {
+    number_prefix(value).map(|(number, _)| number)
+}
+
+/// OTP's `sscanf(value, "%d:%d")`, then `":%d"`.
+fn parse_number_pair(value: &str) -> Option<(Option<i32>, Option<i32>)> {
+    let second = |text: &str| -> Option<i32> {
+        let (number, _) = number_prefix(text.strip_prefix(':')?)?;
+        i32::try_from(number).ok()
     };
-
-    if let Some((total, online)) = value.split_once(':') {
-        if online.contains(':') {
-            return None;
-        }
-        let total = parse_half(total)?;
-        let online = parse_half(online)?;
-        (total.is_some() || online.is_some()).then_some((total, online))
-    } else {
-        value.parse::<i32>().ok().map(|total| (Some(total), None))
+    match number_prefix(value) {
+        Some((first, rest)) => Some((Some(i32::try_from(first).ok()?), second(rest))),
+        None => second(value).map(|number| (None, Some(number))),
     }
 }
 
-/// Parse OTP's documented `+SP` and `+SDPcpu` percentage grammar.
+/// Parse an operand of `+S` or `+SDcpu`: `N`, `N:M`, `N:`, or `:M`.
 ///
-/// Returns `(total_percentage, online_percentage)`. Values must be non-negative.
-/// Parse `+SP` and `+SDPcpu` scheduler percentages into `(total_pct, online_pct)`.
-///
-/// Follows OTP `erl_init.c:955-977`:
-/// - `:P` sets `total = 100, online = P`
-/// - `P` or `P:` sets `total = P, online = min(P, 100)`
-/// - `P1:P2` sets `total = P1, online = P2`
-/// - Rejects `0` values or values that fail parsing as `u32`.
-pub fn parse_scheduler_percentage_arg(value: &str) -> Option<(u32, u32)> {
-    if let Some((total_str, online_str)) = value.split_once(':') {
-        if online_str.contains(':') {
-            return None;
-        }
-        if total_str.is_empty() {
-            let ponln = online_str.parse::<u32>().ok()?;
-            if ponln == 0 {
-                return None;
-            }
-            Some((100, ponln))
-        } else if online_str.is_empty() {
-            let ptot = total_str.parse::<u32>().ok()?;
-            if ptot == 0 {
-                return None;
-            }
-            let ponln = ptot.min(100);
-            Some((ptot, ponln))
-        } else {
-            let ptot = total_str.parse::<u32>().ok()?;
-            let ponln = online_str.parse::<u32>().ok()?;
-            if ptot == 0 || ponln == 0 {
-                return None;
-            }
-            Some((ptot, ponln))
-        }
-    } else {
-        let ptot = value.parse::<u32>().ok()?;
-        if ptot == 0 {
-            return None;
-        }
-        let ponln = ptot.min(100);
-        Some((ptot, ponln))
-    }
+/// Zero and negative values are kept, since they are relative to the host.
+fn parse_scheduler_arg(value: &str) -> Option<SchedulerCountOp> {
+    parse_number_pair(value).map(|(total, online)| SchedulerCountOp { total, online })
 }
 
-/// Normalizes the capacity flags that OTP accepts glued (`+P4096`) or with a
-/// separate argument (`+P 4096`) into the canonical flag and its value, if any.
+/// Parse an operand of `+SP` or `+SDPcpu` into total and online percentages.
+///
+/// `:P` leaves the total at 100, and `P` or `P:` caps the online half at 100.
+/// Negative percentages are refused.
+fn parse_scheduler_percentage_arg(value: &str) -> Option<(u32, u32)> {
+    let (total, online) = parse_number_pair(value)?;
+    let total = u32::try_from(total.unwrap_or(100)).ok()?;
+    let online = match online {
+        Some(online) => u32::try_from(online).ok()?,
+        None => total.min(100),
+    };
+    Some((total, online))
+}
+
+/// The capacity and topology flags, which OTP accepts glued (`+P4096`) or with a
+/// separate argument (`+P 4096`), as the canonical flag and its value, if any.
 fn numeric_flag_arg(flag: &VmFlag) -> Option<(&'static str, Option<&str>)> {
-    for prefix in [
-        "+SDPcpu", "+SDcpu", "+SDio", "+SP", "+zdbbl", "+P", "+Q", "+S", "+t", "+A", "+e",
-    ] {
-        let Some(suffix) = flag.name.strip_prefix(prefix) else {
-            continue;
-        };
-        if suffix.is_empty() {
-            return Some((prefix, flag.args.first().map(String::as_str)));
-        }
-        let glued = suffix.as_bytes().first().is_some_and(|byte| {
-            matches!(prefix, "+P" | "+Q" | "+zdbbl")
-                || byte.is_ascii_digit()
-                || matches!(byte, b'-' | b'+')
-                || (matches!(prefix, "+S" | "+SP" | "+SDcpu" | "+SDPcpu") && *byte == b':')
-        });
-        if glued {
-            return Some((prefix, Some(suffix)));
-        }
+    if flag.name == "+ec" {
+        return None;
     }
-    None
+    [
+        "+SDPcpu", "+SDcpu", "+SDio", "+SP", "+zdbbl", "+P", "+Q", "+S", "+t", "+A", "+e",
+    ]
+    .into_iter()
+    .find_map(|name| Some((name, flag_value(flag, name)?)))
 }
 
 fn parse_numeric_flag(
     name: &'static str,
     value: Option<&str>,
     flags: &mut VmFlags,
-    unknown: &mut Vec<String>,
     invalid: &mut Vec<InvalidVmFlag>,
 ) {
-    let expected = match name {
-        "+zdbbl" => "an integer from 1 to 2097151 kilobytes",
-        _ => "an integer from 1024 to 134217727",
+    let number = value.and_then(parse_otp_prefix_i64);
+    let bounded = |min: i64, max: i64| {
+        number
+            .filter(|n| (min..=max).contains(n))
+            .and_then(|n| u64::try_from(n).ok())
     };
-    let limit = MIN_PROCESS_OR_PORT_LIMIT..=MAX_PROCESS_OR_PORT_LIMIT;
-    match (name, value) {
+    let small = |min: i64, max: i64| bounded(min, max).and_then(|n| u32::try_from(n).ok());
+    let table = || bounded(MIN_PROCESS_OR_PORT_LIMIT, MAX_PROCESS_OR_PORT_LIMIT);
+    let accepted = match name {
         // OTP's legacy request selects a table implementation, not a
         // capacity. DREAM retains its own representation and prior limit.
-        ("+P" | "+Q", Some("legacy")) => {}
-        ("+P" | "+Q" | "+zdbbl", None) => invalid.push(InvalidVmFlag {
-            flag: name,
-            value: "<missing>".to_owned(),
-            expected,
-        }),
-        ("+P", Some(value)) => {
-            flags.max_processes = parse_bounded_u64(value, name, invalid, limit, expected);
-        }
-        ("+Q", Some(value)) => {
-            flags.max_ports = parse_bounded_u64(value, name, invalid, limit, expected);
-        }
-        ("+zdbbl", Some(value)) => {
-            flags.dist_buf_busy_limit = parse_dist_buffer_limit(value, invalid);
-        }
-        // OTP accepts `N`, `N:M`, `N:`, and `:M`. Zero resets either side to
-        // its host default; negative values are offsets from that default.
-        // Host-relative resolution happens in the CLI.
-        ("+S", value) => match value.and_then(parse_scheduler_arg) {
-            Some((total, online)) => {
-                flags.schedulers = total;
-                flags.schedulers_online = online;
+        "+P" | "+Q" if value == Some("legacy") => true,
+        "+P" => store(&mut flags.max_processes, table()),
+        "+Q" => store(&mut flags.max_ports, table()),
+        "+zdbbl" => store(
+            &mut flags.dist_buf_busy_limit,
+            bounded(1, MAX_DIST_BUFFER_KB).map(|kilobytes| kilobytes * 1_024),
+        ),
+        // The launcher checks the atom limit's own range.
+        "+t" => store(&mut flags.atom_table_size, bounded(0, i64::MAX)),
+        "+A" => store(&mut flags.async_threads, small(0, 1024)),
+        "+e" => store(&mut flags.max_tables, small(0, i64::from(i32::MAX))),
+        "+SDio" => store(
+            &mut flags.dirty_io_schedulers,
+            small(1, 1024).map(|n| n as usize),
+        ),
+        "+SP" => store(
+            &mut flags.scheduler_percentages,
+            value.and_then(parse_scheduler_percentage_arg),
+        ),
+        "+SDPcpu" => store(
+            &mut flags.dirty_cpu_percentages,
+            value.and_then(parse_scheduler_percentage_arg),
+        ),
+        // Each occurrence starts from what the one before it left, so the
+        // launcher applies them in order once it knows the host's counts.
+        "+S" | "+SDcpu" => {
+            let op = value.and_then(parse_scheduler_arg);
+            if let Some(op) = op {
+                if name == "+S" {
+                    flags.scheduler_ops.push(op);
+                    (flags.schedulers, flags.schedulers_online) = (op.total, op.online);
+                } else {
+                    flags.dirty_cpu_ops.push(op);
+                    flags.dirty_cpu_schedulers = op.total;
+                    flags.dirty_cpu_schedulers_online = op.online;
+                }
             }
-            None => unknown.push(name.to_owned()),
-        },
-        ("+SDio", value) => match value.and_then(|v| v.parse::<usize>().ok()) {
-            Some(n) if (1..=1024).contains(&n) => flags.dirty_io_schedulers = Some(n),
-            _ => unknown.push(name.to_owned()),
-        },
-        ("+SP", value) => match value.and_then(parse_scheduler_percentage_arg) {
-            Some(percentages) => flags.scheduler_percentages = Some(percentages),
-            None => unknown.push(name.to_owned()),
-        },
-        ("+SDcpu", value) => match value.and_then(parse_scheduler_arg) {
-            Some((total, online)) => {
-                flags.dirty_cpu_schedulers = total;
-                flags.dirty_cpu_schedulers_online = online;
-            }
-            None => unknown.push(name.to_owned()),
-        },
-        ("+SDPcpu", value) => match value.and_then(parse_scheduler_percentage_arg) {
-            Some(percentages) => flags.dirty_cpu_percentages = Some(percentages),
-            None => unknown.push(name.to_owned()),
-        },
-        ("+t", value) => match value.and_then(|v| v.parse().ok()) {
-            Some(n) => flags.atom_table_size = Some(n),
-            None => unknown.push(name.to_owned()),
-        },
-        ("+A", value) => match value.and_then(|v| v.parse().ok()) {
-            Some(n) => flags.async_threads = Some(n),
-            None => unknown.push(name.to_owned()),
-        },
-        ("+e", value) => match value.and_then(|v| v.parse().ok()) {
-            Some(n) => flags.max_tables = Some(n),
-            None => unknown.push(name.to_owned()),
-        },
+            op.is_some()
+        }
         _ => unreachable!("numeric_flag_arg returned an unsupported flag"),
+    };
+    if !accepted {
+        invalid.push(InvalidVmFlag {
+            flag: name,
+            value: value.unwrap_or("<missing>").to_owned(),
+            expected: match name {
+                "+P" | "+Q" => "an integer from 1024 to 134217727",
+                "+zdbbl" => "an integer from 1 to 2097151 kilobytes",
+                "+A" => "an integer from 0 to 1024",
+                "+SDio" => "an integer from 1 to 1024",
+                "+S" | "+SDcpu" => "N, N:M, N:, or :M",
+                "+SP" | "+SDPcpu" => "percentages P, P1:P2, P:, or :P",
+                _ => "a non-negative integer",
+            },
+        });
     }
 }
 
-fn scheduler_bind_type_arg<'a>(name: &'a str, first_arg: Option<&'a String>) -> Option<&'a str> {
-    if name == "+sbt" || name == "+stbt" {
-        return first_arg.map(String::as_str);
+/// Store a parsed value, reporting whether there was one.
+fn store<T>(slot: &mut Option<T>, value: Option<T>) -> bool {
+    let accepted = value.is_some();
+    if accepted {
+        *slot = value;
     }
-    name.strip_prefix("+stbt")
-        .filter(|suffix| !suffix.is_empty())
-        .or_else(|| {
-            name.strip_prefix("+sbt")
-                .filter(|suffix| !suffix.is_empty())
-        })
+    accepted
+}
+
+/// The value of `flag` when it is `name`, whether separate or glued on. The
+/// outer `Option` says whether it is; the inner one is `None` for no value.
+fn flag_value<'a>(flag: &'a VmFlag, name: &str) -> Option<Option<&'a str>> {
+    match flag.name.strip_prefix(name)? {
+        "" => Some(flag.args.first().map(String::as_str)),
+        glued => Some(Some(glued)),
+    }
+}
+
+fn break_mode(word: &str) -> Option<BreakMode> {
+    match word {
+        "c" => Some(BreakMode::Cooperative),
+        "d" => Some(BreakMode::Default),
+        "i" => Some(BreakMode::Ignore),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -663,37 +1005,6 @@ fn report_unrecognized_vm_flags_inner(unknown: &[String], strict: bool) -> Resul
         );
     }
     Ok(())
-}
-
-fn parse_bounded_u64(
-    value: &str,
-    flag: &'static str,
-    invalid: &mut Vec<InvalidVmFlag>,
-    range: std::ops::RangeInclusive<u64>,
-    expected: &'static str,
-) -> Option<u64> {
-    match value.parse::<u64>() {
-        Ok(value) if range.contains(&value) => Some(value),
-        _ => {
-            invalid.push(InvalidVmFlag {
-                flag,
-                value: value.to_owned(),
-                expected,
-            });
-            None
-        }
-    }
-}
-
-fn parse_dist_buffer_limit(value: &str, invalid: &mut Vec<InvalidVmFlag>) -> Option<u64> {
-    parse_bounded_u64(
-        value,
-        "+zdbbl",
-        invalid,
-        1..=MAX_DIST_BUFFER_KB,
-        "an integer from 1 to 2097151 kilobytes",
-    )
-    .map(|kilobytes| kilobytes * 1_024)
 }
 
 /// Validate the `-mode` flag value in a parsed [`VmArgs`].
@@ -1070,12 +1381,121 @@ mod tests {
     }
 
     #[test]
-    fn plus_s_rejects_malformed_specs() {
-        for source in ["+S :\n", "+S nope\n", "+S 4:nope\n", "+S 4:2:1\n"] {
-            let (flags, unknown) = parse_vm_flags(&parse(source));
-            assert_eq!(flags.schedulers, None, "source: {source:?}");
-            assert_eq!(flags.schedulers_online, None, "source: {source:?}");
-            assert_eq!(unknown, vec!["+S"], "source: {source:?}");
+    fn numeric_flags_read_the_number_their_value_starts_with() {
+        for (value, total, online) in [
+            ("4foo", Some(4), None),
+            ("4:nope", Some(4), None),
+            ("4:2:1", Some(4), Some(2)),
+        ] {
+            let args = parse(&format!("+S {value}\n"));
+            let (flags, _) = parse_vm_flags_checked(&args).expect(value);
+            assert_eq!(flags.scheduler_ops, [SchedulerCountOp { total, online }]);
+        }
+        let (flags, _) = parse_vm_flags_checked(&parse("+P 2000x\n+Q +3000\n+A7.5\n")).unwrap();
+        assert_eq!(flags.max_processes, Some(2000));
+        assert_eq!(flags.max_ports, Some(3000));
+        assert_eq!(flags.async_threads, Some(7));
+
+        for source in [
+            "+S :\n",
+            "+S nope\n",
+            "+S\n",
+            "+S 99999999999\n",
+            "+SDcpu x\n",
+            "+SP -1\n",
+            "+P x2000\n",
+            "+A -1\n",
+            "+e 99999999999999999999\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_vm_flags_checked(&parse(source)),
+                    Err(ConfigError::BadVmFlag { .. })
+                ),
+                "source: {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_scheduler_flags_are_kept_in_order() {
+        let (flags, _) = parse_vm_flags_checked(&parse("+S 8:2\n+SDcpu 4\n+S -1\n")).unwrap();
+        let op = |total, online| SchedulerCountOp { total, online };
+        assert_eq!(
+            flags.scheduler_ops,
+            [op(Some(8), Some(2)), op(Some(-1), None)]
+        );
+        assert_eq!(flags.dirty_cpu_ops, [op(Some(4), None)]);
+    }
+
+    #[test]
+    fn break_mode_takes_only_its_own_letters() {
+        for (source, mode) in [
+            ("+B\n", BreakMode::Default),
+            ("+B i\n", BreakMode::Ignore),
+            ("+Bc\n", BreakMode::Cooperative),
+            ("+Bd\n", BreakMode::Default),
+        ] {
+            let (flags, unknown) = parse_vm_flags_checked(&parse(source)).expect(source);
+            assert_eq!(flags.break_mode, Some(mode), "{source:?}");
+            assert!(unknown.is_empty(), "{source:?}");
+        }
+        assert!(parse_vm_flags_checked(&parse("+Bx\n")).is_err());
+    }
+
+    #[test]
+    fn launcher_operands_follow_erlexec() {
+        let count = |line: &str| {
+            let tokens: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            launcher_operand_count(&tokens, 0)
+        };
+        for (line, expected) in [
+            ("+S -1 x", 1),
+            ("+S4 x", 0),
+            ("+P --", 0),
+            ("+B i", 1),
+            ("+B x", 0),
+            ("+Dibpl true", 1),
+            ("+K true", 1),
+            ("+ec 1", 0),
+            ("+hms 233", 1),
+            ("+MBas aobf", 1),
+            ("+MMmcs 30", 1),
+            ("+MBe true", 1),
+            ("+Mfoo x", 0),
+            ("-env A B C", 2),
+            ("-env A --", 1),
+            ("-name -x", 1),
+            ("-smp enable", 1),
+            ("-smp x", 0),
+            ("-config a b -x", 2),
+            ("-foo a", 0),
+        ] {
+            assert_eq!(count(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn flag_support_separates_dreams_flags_from_unknown_ones() {
+        use FlagSupport::{Passthrough, Supported, Unsupported};
+        for (flag, expected) in [
+            ("+P4096", Some(Supported)),
+            ("+Pbad", Some(Supported)),
+            ("+Sgarbage", Some(Supported)),
+            ("+sbtu", Some(Supported)),
+            ("+Ktrue", Some(Supported)),
+            ("+Kmaybe", Some(Unsupported)),
+            ("+Wx", Some(Unsupported)),
+            ("+fnu", Some(Supported)),
+            ("+ec", Some(Unsupported)),
+            ("+R", Some(Unsupported)),
+            ("+hms", None),
+            ("+ZZfuture", None),
+            ("-noshell", Some(Passthrough)),
+            ("-emu_args", Some(Unsupported)),
+            ("-myapp", None),
+        ] {
+            assert_eq!(vm_flag_support(flag), expected, "{flag}");
         }
     }
 
@@ -1111,22 +1531,12 @@ mod tests {
             ("+SP 150:\n", Some((150, 100))),
             ("+SP 50\n", Some((50, 50))),
             ("+SP50:25\n", Some((50, 25))),
+            ("+SP 0\n", Some((0, 0))),
+            ("+SP :0\n", Some((100, 0))),
         ] {
             let (flags, unknown) = parse_vm_flags(&parse(source));
             assert_eq!(flags.scheduler_percentages, expected, "source: {source:?}");
             assert!(unknown.is_empty(), "source: {source:?}");
-        }
-
-        for source in [
-            "+SP 0\n",
-            "+SP 0:25\n",
-            "+SP 25:0\n",
-            "+SP :0\n",
-            "+SP 0:\n",
-        ] {
-            let (flags, unknown) = parse_vm_flags(&parse(source));
-            assert_eq!(flags.scheduler_percentages, None, "source: {source:?}");
-            assert_eq!(unknown, vec!["+SP"], "source: {source:?}");
         }
     }
 
@@ -1444,11 +1854,17 @@ mod tests {
     }
 
     #[test]
-    fn glued_plus_sbt_invalid_value_pushes_to_unknown() {
-        let args = parse("+sbtx\n");
-        let (flags, unknown) = parse_vm_flags(&args);
-        assert_eq!(flags.scheduler_bind_type, None);
-        assert!(unknown.contains(&"+sbtx".to_string()));
+    fn only_plus_sbt_is_strict_and_neither_accepts_an_unknown_type() {
+        for (source, strict) in [("+sbt u\n", true), ("+stbt u\n", false)] {
+            let (flags, _) = parse_vm_flags_checked(&parse(source)).expect(source);
+            assert_eq!(flags.scheduler_bind_strict, strict, "{source:?}");
+        }
+        for source in ["+sbtx\n", "+sbt x\n", "+stbt x\n", "+stbt\n"] {
+            assert!(
+                parse_vm_flags_checked(&parse(source)).is_err(),
+                "{source:?}"
+            );
+        }
     }
 
     #[test]
@@ -1503,9 +1919,8 @@ mod tests {
         assert_eq!(disabled.debugger_line_breakpoints, Some(false));
         assert!(unknown.is_empty());
 
-        let (glued, unknown) = parse_vm_flags(&parse("+Dibplfalse\n"));
-        assert_eq!(glued.debugger_line_breakpoints, Some(false));
-        assert!(unknown.is_empty());
+        // OTP takes the value only as a separate argument.
+        assert!(parse_vm_flags_checked(&parse("+Dibplfalse\n")).is_err());
 
         let (invalid, unknown) = parse_vm_flags(&parse("+Dibpl maybe\n"));
         assert_eq!(invalid.debugger_line_breakpoints, None);

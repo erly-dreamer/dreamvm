@@ -1227,6 +1227,13 @@ pub(crate) fn dispatch_program(provider: &mut RuntimeBundleProvider) -> Option<E
 }
 
 #[cfg(feature = "beam-std")]
+fn lossy_args(args: &[std::ffi::OsString]) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[cfg(feature = "beam-std")]
 fn dispatch_program_args(
     mut raw_args: impl Iterator<Item = std::ffi::OsString>,
     provider: &mut RuntimeBundleProvider,
@@ -1249,9 +1256,8 @@ fn dispatch_program_args(
         return None;
     }
 
-    let user_args: Vec<String> = raw_args
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    let native_args: Vec<std::ffi::OsString> = raw_args.collect();
+    let user_args = lossy_args(&native_args);
     if let Some(exit) = compat_help::dispatch_for(program, &user_args) {
         return Some(exit);
     }
@@ -1270,7 +1276,12 @@ fn dispatch_program_args(
                 );
                 ExitCode::FAILURE
             } else {
-                daemon_cmd::run_as_erl_tool_with_bundle("erl", user_args, provider.resolve(), false)
+                daemon_cmd::run_as_erl_tool_with_bundle(
+                    "erl",
+                    native_args,
+                    provider.resolve(),
+                    false,
+                )
             }
         }
         "erlc" | "escript" | "ct_run" | "dialyzer" | "typer" | "elixir" | "elixirc" | "iex"
@@ -1447,9 +1458,8 @@ pub fn dispatch_cli(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
 
     let mut raw_args = std::env::args_os();
     let argv0 = raw_args.next();
-    let args: Vec<String> = raw_args
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    let native_args: Vec<std::ffi::OsString> = raw_args.collect();
+    let args = lossy_args(&native_args);
     if is_otp_discovery_probe()
         && (is_emulator_self_exec(&args) || args.first().is_some_and(|a| a == "erl"))
     {
@@ -1470,7 +1480,10 @@ pub fn dispatch_cli(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
     if is_emulator_self_exec(&args) {
         let bundle = provider.resolve();
         return Some(daemon_cmd::run_as_erl_tool_with_bundle(
-            "erl", args, bundle, false,
+            "erl",
+            native_args,
+            bundle,
+            false,
         ));
     }
 

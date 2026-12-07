@@ -22,8 +22,8 @@ use unicode_width::UnicodeWidthStr as _;
 use super::vm_config::{
     BootConfig, BootMode, ClusterConfig, CookieMode, CookieSource, CrashdumpConfig,
     CrashdumpFormat, DistConfig, DistTlsParams, DistTlsVerify, EpmdMode, HealthConfig, LogRotation,
-    LoggingConfig, NodeNameMode, ReleaseConfig, SchedulerConfig, SecurityConfig, SlicePolicyConfig,
-    VmConfig, VmFlags, name_domain_forced_by, substitute_env_vars,
+    LoggingConfig, NodeNameMode, ReleaseConfig, SchedulerConfig, SchedulerCountOp, SecurityConfig,
+    SlicePolicyConfig, VmConfig, VmFlags, name_domain_forced_by, substitute_env_vars,
 };
 
 // ---------------------------------------------------------------------------
@@ -3505,11 +3505,28 @@ impl ResolvedDreamConfig {
             configured(key) && !matches!(self.provenance_of(key), Some(ConfigRung::Env(_)))
         };
         let anchor = |key: &str, path: &Path| self.anchor_path(key, path, manifest_dir);
-        let count = |key: &str, value: Option<usize>| {
+        // `erl` flags replace a configured count.
+        let count_ops = |flags: &[SchedulerCountOp], key: &str, value: Option<usize>| {
+            if !flags.is_empty() {
+                return flags.to_vec();
+            }
             value
                 .filter(|_| configured(key))
-                .and_then(|n| i32::try_from(n).ok())
+                .map(|n| SchedulerCountOp {
+                    total: Some(i32::try_from(n).unwrap_or(i32::MAX)),
+                    online: None,
+                })
+                .into_iter()
+                .collect()
         };
+        let scheduler_ops = count_ops(&vm_flags.scheduler_ops, "vm.schedulers", e.schedulers);
+        let dirty_cpu_ops = count_ops(
+            &vm_flags.dirty_cpu_ops,
+            "vm.dirty_cpu_schedulers",
+            e.dirty_cpu_schedulers,
+        );
+        let last_total = |ops: &[SchedulerCountOp]| ops.last().and_then(|op| op.total);
+        let last_online = |ops: &[SchedulerCountOp]| ops.last().and_then(|op| op.online);
         let max_ets_tables = configured("limits.max_ets_tables")
             .then(|| u32::try_from(e.max_ets_tables).unwrap_or(u32::MAX));
 
@@ -3570,18 +3587,17 @@ impl ResolvedDreamConfig {
                     configured("vm.async_threads")
                         .then(|| u32::try_from(e.async_threads).unwrap_or(1024))
                 }),
-                scheduler_count: vm_flags
-                    .schedulers
-                    .or_else(|| count("vm.schedulers", e.schedulers)),
-                scheduler_online_count: vm_flags.schedulers_online,
+                scheduler_count: last_total(&scheduler_ops),
+                scheduler_online_count: last_online(&scheduler_ops),
                 scheduler_percentages: vm_flags.scheduler_percentages,
-                dirty_cpu_schedulers: vm_flags
-                    .dirty_cpu_schedulers
-                    .or_else(|| count("vm.dirty_cpu_schedulers", e.dirty_cpu_schedulers)),
-                dirty_cpu_schedulers_online: vm_flags.dirty_cpu_schedulers_online,
+                dirty_cpu_schedulers: last_total(&dirty_cpu_ops),
+                dirty_cpu_schedulers_online: last_online(&dirty_cpu_ops),
+                scheduler_ops,
+                dirty_cpu_ops,
                 dirty_cpu_percentages: vm_flags.dirty_cpu_percentages,
                 kernel_poll: vm_flags.kernel_poll,
                 scheduler_bind_type: vm_flags.scheduler_bind_type.clone(),
+                scheduler_bind_strict: vm_flags.scheduler_bind_strict,
                 slice_reductions: e.slice_reductions,
             },
             dist: DistConfig {
@@ -7266,7 +7282,10 @@ mod tests {
         let flags = VmFlags {
             max_processes: Some(9000),
             max_tables: Some(700),
-            schedulers: Some(5),
+            scheduler_ops: vec![SchedulerCountOp {
+                total: Some(5),
+                online: Some(2),
+            }],
             kernel_poll: Some(true),
             ..Default::default()
         };
@@ -7274,7 +7293,9 @@ mod tests {
         assert_eq!(scheduler.max_processes, Some(9000));
         assert_eq!(scheduler.max_ets_tables, Some(700));
         assert_eq!(scheduler.max_ets_tables_quota, Some(600));
+        assert_eq!(scheduler.scheduler_ops, flags.scheduler_ops);
         assert_eq!(scheduler.scheduler_count, Some(5));
+        assert_eq!(scheduler.scheduler_online_count, Some(2));
         assert_eq!(scheduler.kernel_poll, Some(true));
     }
 

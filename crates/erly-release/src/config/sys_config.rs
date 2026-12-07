@@ -1,7 +1,9 @@
 //! `sys.config` / `app.config` parser and typed model.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
@@ -44,12 +46,102 @@ pub enum SysConfigEntry {
     },
 }
 
-/// `sys.config` parse / validation error.
+/// The file a `-config` operand names: the operand with `.config` appended
+/// unless it already ends that way.
+///
+/// The suffix is literal text rather than a file extension, so `app.prod`
+/// names `app.prod.config`.
+pub fn otp_config_path_os(operand: &OsStr) -> PathBuf {
+    let mut path = operand.to_os_string();
+    if !operand.as_encoded_bytes().ends_with(b".config") {
+        path.push(".config");
+    }
+    path.into()
+}
+
+/// `path` without a literal `.config` suffix, as `RELEASE_SYS_CONFIG` and
+/// `-config` spell it.
+pub fn strip_otp_config_suffix(path: &Path) -> PathBuf {
+    if path.extension() == Some(OsStr::new("config")) {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Whether OTP expands the include entries of the configuration file `path`.
+/// `application_controller` does so only for a file named `sys.config`.
+pub fn sys_config_allows_includes(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == "sys.config" || name == "sys")
+}
+
+/// Where a `sys.config` stopped parsing, and why, without any of its content.
+///
+/// A configuration file holds secrets, and a syntax error can be reported well
+/// away from the one that caused it, so no part of the text is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("parse error at {line}:{col}: {problem}{}", .expected.map_or(String::new(), |e| format!(", expected {e}")))]
+pub struct RedactedSysConfigError {
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based character column.
+    pub col: u32,
+    /// What kind of mistake the parser found.
+    pub problem: &'static str,
+    /// What the grammar allows there, when the parser knows.
+    pub expected: Option<&'static str>,
+}
+
+impl From<erly_etf::consult::ParseError> for RedactedSysConfigError {
+    fn from(error: erly_etf::consult::ParseError) -> Self {
+        use erly_etf::consult::ParseErrorKind as Kind;
+
+        let (problem, expected) = match error.kind {
+            Kind::EmptyInput => ("empty input", None),
+            Kind::UnexpectedEndOfInput { expected } => ("unexpected end of input", Some(expected)),
+            Kind::UnexpectedToken { expected, .. } => ("unexpected token", Some(expected)),
+            Kind::UnterminatedString => ("unterminated string literal", None),
+            Kind::UnterminatedAtom => ("unterminated atom literal", None),
+            Kind::UnterminatedBinary => ("unterminated binary literal", None),
+            Kind::BadCharEscape { .. }
+            | Kind::BadStringEscape { .. }
+            | Kind::BadAtomEscape { .. } => ("bad escape sequence", None),
+            Kind::BadInteger { .. } => ("bad integer", None),
+            Kind::BadFloat { .. } => ("bad float", None),
+            Kind::BadBinarySegment { .. } => ("bad binary segment", None),
+            Kind::BinarySegmentTooLarge { .. } => ("binary segment too large", None),
+            Kind::UnsupportedSyntax { .. } => ("unsupported syntax", Some("a literal term")),
+            Kind::TrailingContent => ("trailing content after period", None),
+            Kind::InvalidUtf8 { .. } => ("invalid UTF-8", None),
+            _ => ("invalid term", None),
+        };
+        Self {
+            line: error.line,
+            col: error.col,
+            problem,
+            expected,
+        }
+    }
+}
+
+/// The kind and size of `term`, such as `tuple of 3`, with none of its content.
+pub fn describe_redacted_term(term: &Term) -> String {
+    let kind = term_kind(term);
+    match term {
+        Term::Tuple(elements) => format!("{kind} of {}", elements.len()),
+        Term::List { elements, .. } => format!("{kind} of {}", elements.len()),
+        Term::Map(pairs) => format!("{kind} of {}", pairs.len()),
+        _ => kind.to_owned(),
+    }
+}
+
+/// `sys.config` parse / validation error. No variant repeats a configured value.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SysConfigError {
     /// The underlying Erlang term parse failed.
-    #[error("parse error: {0}")]
-    Parse(#[from] erly_etf::consult::ParseError),
+    #[error("{0}")]
+    Parse(RedactedSysConfigError),
     /// The file contained zero terms. OTP's reader takes the first
     /// term as the config; an empty file is a structural error.
     #[error("sys.config file is empty (no terms)")]
@@ -68,11 +160,17 @@ pub enum SysConfigError {
         /// Kind name of the offending term (`atom`, `tuple`, ...).
         kind: &'static str,
     },
-    /// A malformed list element, repeated application, or repeated key.
-    #[error("invalid or duplicate config entry ({})", erly_etf::describe_term(.term))]
+    /// A top-level list element that is neither `{App, Env}` nor a file name.
+    #[error("invalid config entry ({shape})")]
     InvalidEntry {
-        /// The offending term, preserved for diagnostics.
-        term: Term,
+        /// What the element is, from [`describe_redacted_term`].
+        shape: String,
+    },
+    /// A repeated application in an included file, or a repeated key.
+    #[error("duplicate config entry `{name}`")]
+    DuplicateEntry {
+        /// The application or key.
+        name: Atom,
     },
     /// The first element of a top-level 2-tuple was not an atom.
     #[error("entry's first element is not an atom (got: {kind})")]
@@ -261,9 +359,7 @@ impl SysConfig {
                 let checked = if names.insert(name) {
                     validate_env(env)
                 } else {
-                    Err(SysConfigError::InvalidEntry {
-                        term: Term::Atom(name.clone()),
-                    })
+                    Err(SysConfigError::DuplicateEntry { name: name.clone() })
                 };
                 checked.map_err(|source| ResolveError::Parse {
                     path: path.clone(),
@@ -280,9 +376,7 @@ fn validate_env(env: &[(Atom, Term)]) -> Result<(), SysConfigError> {
     let mut keys = HashSet::new();
     for (key, _) in env {
         if !keys.insert(key) {
-            return Err(SysConfigError::InvalidEntry {
-                term: Term::Atom(key.clone()),
-            });
+            return Err(SysConfigError::DuplicateEntry { name: key.clone() });
         }
     }
     Ok(())
@@ -352,7 +446,8 @@ pub fn render_sys_config(config: &SysConfig) -> String {
 /// The file must contain one list followed by a period. A second valid
 /// term yields [`SysConfigError::TrailingTerm`].
 pub fn parse_sys_config(bytes: &[u8]) -> Result<SysConfig, SysConfigError> {
-    let terms = erly_etf::consult::parse_terms_from_binary(bytes)?;
+    let terms = erly_etf::consult::parse_terms_from_binary(bytes)
+        .map_err(|error| SysConfigError::Parse(error.into()))?;
     let count = terms.len();
     if count > 1 {
         return Err(SysConfigError::TrailingTerm { count });
@@ -403,7 +498,9 @@ fn parse_entry(mut term: Term) -> Result<SysConfigEntry, SysConfigError> {
         Ok(None) => {}
         Err(value) => return Err(SysConfigError::InvalidIncludeCodepoint { value }),
     }
-    Err(SysConfigError::InvalidEntry { term })
+    Err(SysConfigError::InvalidEntry {
+        shape: describe_redacted_term(&term),
+    })
 }
 
 fn parse_env_list(term: &mut Term) -> Result<Vec<(Atom, Term)>, SysConfigError> {
@@ -586,6 +683,56 @@ mod tests {
 
     fn parse(src: &str) -> Result<SysConfig, SysConfigError> {
         parse_sys_config(src.as_bytes())
+    }
+
+    #[test]
+    fn errors_never_repeat_configured_values() {
+        for source in [
+            "[{app, [{password, \"hunter2\"} {x, 1}]}].",
+            "[{app, [{password, hunter2 hunter2}]}].",
+            "[{app, [{password, \"hunter2}]}].",
+            "[{app, [{password, \"\\xZhunter2\"}]}].",
+            "[{app, [{password, Hunter2}]}].\nhunter2",
+            "[{app, [{password, 99#hunter2}]}].",
+            "[{app, [{password, <<hunter2>>}]}].",
+            "[hunter2].",
+            "[{hunter2, \"hunter2\", hunter2}].",
+            "[{\"hunter2\", []}].",
+            "[{app, [hunter2]}].",
+            "hunter2.",
+        ] {
+            let error = parse(source).expect_err(source);
+            let mut next: Option<&dyn std::error::Error> = Some(&error);
+            while let Some(error) = next {
+                let shown = format!("{error} {error:?}").to_lowercase();
+                assert!(!shown.contains("hunter2"), "{source}\n{shown}");
+                next = error.source();
+            }
+        }
+        assert_eq!(
+            parse("[{a, b, c}].").unwrap_err().to_string(),
+            "invalid config entry (tuple of 3)"
+        );
+    }
+
+    #[test]
+    fn config_suffix_is_literal_text() {
+        for (operand, file, base) in [
+            ("sys", "sys.config", "sys"),
+            ("rel/app.prod", "rel/app.prod.config", "rel/app.prod"),
+            ("sys.config", "sys.config", "sys"),
+        ] {
+            let path = otp_config_path_os(OsStr::new(operand));
+            assert_eq!(path, Path::new(file));
+            assert_eq!(strip_otp_config_suffix(&path), Path::new(base));
+        }
+        assert_eq!(
+            strip_otp_config_suffix(Path::new("app.prod")),
+            Path::new("app.prod")
+        );
+        assert!(sys_config_allows_includes(Path::new("/rel/sys.config")));
+        assert!(!sys_config_allows_includes(Path::new("/rel/app.config")));
+        assert!(!sys_config_allows_includes(Path::new("/rel/my.sys.config")));
     }
 
     #[test]
