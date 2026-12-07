@@ -4479,7 +4479,6 @@ fn run_rust_outer(
         let mut cmd = Command::new(&bin_path);
         cmd.args(&args.runner_args)
             .current_dir(root)
-            .stdin(Stdio::null())
             .env("DREAMVM_DEV", "1");
         crate::project::apply_child_env(&mut cmd, &args.project_env);
         let status = cmd.status();

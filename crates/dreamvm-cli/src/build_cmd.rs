@@ -3391,25 +3391,16 @@ fn verify_locked_resolution(
         None
     };
 
-    // A package either lock pins with a checksum must resolve to a checksum a lock pins.
-    let mut pinned: BTreeMap<ExternalPkgKey, Vec<(&str, String)>> = BTreeMap::new();
+    // Every lock that pins a checksum for a resolved external package must match it.
+    let resolved_checksums = collect_package_checksums(&resolved_doc);
     for (origin, doc) in &pins {
         for (key, checksum) in collect_package_checksums(doc) {
-            pinned.entry(key).or_default().push((origin, checksum));
-        }
-    }
-    let resolved_checksums = collect_package_checksums(&resolved_doc);
-    for (key, locks) in pinned {
-        if !resolved_external.contains(&key) {
-            continue;
-        }
-        let carried = resolved_checksums.get(&key);
-        if !locks.iter().any(|(_, checksum)| Some(checksum) == carried) {
-            let (name, version, source) = key;
-            return Err(format!(
-                "{} pins a checksum for {name} {version} ({source}) that the resolved Cargo.lock does not carry; update and commit Cargo.lock first",
-                locks[0].0
-            ));
+            if resolved_external.contains(&key) && resolved_checksums.get(&key) != Some(&checksum) {
+                let (name, version, source) = key;
+                return Err(format!(
+                    "{origin} pins a checksum for {name} {version} ({source}) that the resolved Cargo.lock does not carry; update and commit Cargo.lock first"
+                ));
+            }
         }
     }
 
@@ -5028,7 +5019,7 @@ fn persist_over_existing(
             format!("generated path {} has no parent", path.display()),
         )
     })?;
-    let backup = tempfile::Builder::new()
+    let mut backup = tempfile::Builder::new()
         .prefix(".replaced-")
         .tempfile_in(parent)?
         .into_temp_path();
@@ -5045,7 +5036,7 @@ fn persist_over_existing(
         Err(error) => {
             if std::fs::rename(&backup, path).is_err() {
                 // The backup is the only copy left; dropping its `TempPath` would delete it.
-                let _ = backup.keep();
+                backup.disable_cleanup(true);
             }
             let _ = std::fs::set_permissions(path, existing.permissions());
             Err(error.error)
@@ -9562,5 +9553,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         let dropped = lock(None);
         verify_locked_resolution(dropped.as_bytes(), &allowed, sdk_lock.as_bytes(), None)
             .expect_err("a dropped checksum on an SDK-only package is drift");
+    }
+
+    /// Two locks pinning the same package with different checksums cannot both match the
+    /// resolution, whichever one it carries.
+    #[test]
+    fn locked_resolution_rejects_conflicting_lock_checksums() {
+        let dir = cargo_test_tempdir().unwrap();
+        let lock = |checksum: &str| {
+            format!(
+                "version = 4\n\n[[package]]\nname = \"itoa\"\nversion = \"1.0.15\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                 checksum = \"{checksum}\"\n"
+            )
+        };
+        let bundled = lock(&"a".repeat(64));
+        let user = lock(&"b".repeat(64));
+        let path = dir.path().join("Cargo.lock");
+        std::fs::write(&path, &user).unwrap();
+        let mut allowed = BTreeSet::new();
+        collect_external_packages_from_lock(&toml::from_str(&bundled).unwrap(), &mut allowed);
+        let orig = (path.clone(), user.clone().into_bytes());
+
+        let error = verify_locked_resolution(
+            bundled.as_bytes(),
+            &allowed,
+            bundled.as_bytes(),
+            Some(&orig),
+        )
+        .expect_err("the user lock disagrees with the resolution");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        let error =
+            verify_locked_resolution(user.as_bytes(), &allowed, bundled.as_bytes(), Some(&orig))
+                .expect_err("the bundled lock disagrees with the resolution");
+        assert!(error.contains("bundled runtime"), "{error}");
     }
 }
