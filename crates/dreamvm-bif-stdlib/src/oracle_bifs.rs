@@ -1723,6 +1723,40 @@ fn cbif_binary_longest_common_suffix_1<'call>(
     longest_common_impl(env, args[0].raw(), true)
 }
 
+/// OTP's `MAX_ARITYVAL`: the most elements a tuple, and so a `longest_common_*` operand
+/// list, may have is one less.
+const MAX_ARITYVAL: usize = (1 << 24) - 1;
+
+/// Admits `list` as OTP's `start_longest_common` does, before any binary is copied: a
+/// bitstring element that is not whole bytes is `badarg`, then `limit` or more elements is
+/// `system_limit`, which comes before an improper tail or an empty list is `badarg`.
+fn check_common_operands(heap: &HeapMut<'_>, list: RawWord, limit: usize) -> Result<(), BifErr> {
+    let (mut count, mut cur) = (0usize, list);
+    while (cur.0 & TAG_MASK) == TAG_CONS
+        || ((cur.0 & TAG_MASK) == TAG_OVERFLOW && ((cur.0 >> 3) & TAG_MASK) == TAG_CONS)
+    {
+        let &[head, tail] = heap
+            .object_tail(cur, TAG_CONS)
+            .and_then(|cell| cell.get(..2))
+            .ok_or(BifErr::BadArg)?
+        else {
+            return Err(BifErr::BadArg);
+        };
+        if read_whole_byte_len_in_heap(heap, head).is_none() {
+            return Err(BifErr::BadArg);
+        }
+        count += 1;
+        cur = tail;
+    }
+    if count >= limit {
+        Err(BifErr::SystemLimit)
+    } else if !cur.is_nil() || count == 0 {
+        Err(BifErr::BadArg)
+    } else {
+        Ok(())
+    }
+}
+
 /// The byte length shared at the start (or, for `suffix`, the end) of every binary
 /// in a non-empty proper list, charging `scanned >> 10` inline reductions.
 fn longest_common_impl<'call>(
@@ -1730,6 +1764,9 @@ fn longest_common_impl<'call>(
     list: RawWord,
     suffix: bool,
 ) -> BifRet<'call> {
+    if let Err(err) = check_common_operands(&env.ctx.heap, list, MAX_ARITYVAL) {
+        return BifRet::err(err);
+    }
     let Some(items) = read_proper_list_words(&env.ctx.heap, list) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -4569,5 +4606,53 @@ mod otp_argument_order_tests {
             let v6 = [58, 58, 49, 0x1F600];
             assert_eq!(parse(cbif_inet_parse_ipv6strict_1, env, &v6), einval);
         });
+    }
+}
+
+#[cfg(test)]
+mod longest_common_tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_heap::region::RegionOwner;
+
+    #[test]
+    fn operand_limit_is_otps_max_arityval() {
+        assert_eq!(MAX_ARITYVAL, 16_777_215);
+    }
+
+    /// Invalid element, then the count limit, then an improper tail or no element at all.
+    #[test]
+    fn operands_fail_in_otps_order() {
+        let mut owner = RegionOwner::with_capacity(1 << 12, 64);
+        owner
+            .with_bif_ctx(|ctx| {
+                let empty = alloc_binary_raw(&mut ctx.heap, b"");
+                let bad = RawWord::small(1);
+                // Three bits are a bitstring but not a binary.
+                let byte = alloc_binary_raw(&mut ctx.heap, &[0b0010_0000]);
+                let bits = sub_bitstring_slice_raw(&mut ctx.heap, byte, 0, 3).unwrap();
+                let list = |ctx: &mut dreamvm_core_bif::BifCtx<'_>, items: &[RawWord], tail| {
+                    items
+                        .iter()
+                        .rev()
+                        .fold(tail, |acc, &item| ctx.heap.alloc_cons(item, acc))
+                };
+                let nil = RawWord::nil();
+                let cases = [
+                    (list(ctx, &[empty; 3], nil), Err(BifErr::SystemLimit)),
+                    (list(ctx, &[empty; 3], bad), Err(BifErr::SystemLimit)),
+                    (list(ctx, &[empty; 2], nil), Ok(())),
+                    (list(ctx, &[empty; 2], bad), Err(BifErr::BadArg)),
+                    (list(ctx, &[empty, bad, empty], nil), Err(BifErr::BadArg)),
+                    (list(ctx, &[empty, empty, bad], nil), Err(BifErr::BadArg)),
+                    (list(ctx, &[empty, bits], nil), Err(BifErr::BadArg)),
+                    (nil, Err(BifErr::BadArg)),
+                    (bad, Err(BifErr::BadArg)),
+                ];
+                for (at, (operands, want)) in cases.into_iter().enumerate() {
+                    assert_eq!(check_common_operands(&ctx.heap, operands, 3), want, "{at}");
+                }
+            })
+            .unwrap();
     }
 }
