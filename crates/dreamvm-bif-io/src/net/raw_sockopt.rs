@@ -100,6 +100,7 @@ pub(crate) fn local_sun_path(address: &socket2::SockAddr) -> &[u8] {
 /// Moves the calling thread back to the namespace it left. Dropping it
 /// restores the namespace, so an unwinding closure cannot leave the thread
 /// behind; the normal path calls [`NamespaceRestore::finish`] to see the error.
+/// A dirty worker that cannot move back runs no further job.
 struct NamespaceRestore(Option<std::os::fd::OwnedFd>);
 
 impl NamespaceRestore {
@@ -121,24 +122,43 @@ impl Drop for NamespaceRestore {
 fn restore_namespace(original: &std::os::fd::OwnedFd) -> io::Result<()> {
     use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
     move_into_link_name_space(original.as_fd(), Some(LinkNameSpaceType::Network))
+        .inspect_err(|_| dreamvm_nif::typed_bif::mark_current_dirty_worker_tainted())
         .map_err(io::Error::from)
 }
 
-/// Runs `f` on the calling thread inside the network namespace the file at `path`
-/// names, then moves the thread back to the namespace it was in before. This is
+/// Runs `f` inside the network namespace the file at `path` names. This is
 /// how `inet_drv.c` brackets a socket's creation and `getifaddrs(3)` (`setns(2)`
 /// with `CLONE_NEWNET`). `path` is read as the C string OTP passes to `open(2)`:
-/// bytes from the first NUL on are ignored. Only the calling thread changes
-/// namespace, and only `f` runs on it meanwhile. If `f` panics the thread is
-/// moved back on a best-effort basis: a failure to move back while unwinding
-/// cannot be reported.
+/// bytes from the first NUL on are ignored.
+///
+/// `setns(2)` moves one thread. A dirty worker moves itself and then back. For
+/// any other caller `f` runs on a thread of its own, so a scheduler never
+/// leaves its namespace.
 ///
 /// # Errors
-/// The error opening either namespace file or entering `path`'s, otherwise
-/// `f`'s. When the thread cannot move back, that failure is returned instead,
-/// whatever `f` returned, because the thread is then left in the wrong
-/// namespace.
-pub fn in_network_namespace<T>(path: &[u8], f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+/// The error starting the thread, opening either namespace file or entering
+/// `path`'s, otherwise `f`'s. When the thread cannot move back, that failure is
+/// returned instead, whatever `f` returned.
+///
+/// # Panics
+/// If `f` panics.
+pub fn in_network_namespace<T: Send>(
+    path: &[u8],
+    f: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
+    if dreamvm_nif::typed_bif::dirty_worker_may_switch_namespace()? {
+        return on_this_thread_in_namespace(path, f);
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("dream-netns".to_owned())
+            .spawn_scoped(scope, || on_this_thread_in_namespace(path, f))?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+fn on_this_thread_in_namespace<T>(path: &[u8], f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     use std::os::unix::ffi::OsStrExt;
 
     use rustix::fs::{Mode, OFlags, open};

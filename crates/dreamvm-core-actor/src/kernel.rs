@@ -34,7 +34,7 @@ use dreamvm_core_word::{
     SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
 
-use crate::io_port_driver::{PortCmdResult, PortNotice};
+use crate::io_port_driver::{PortCmdResult, PortControlStart, PortNotice};
 use crate::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use crate::{
     Actor, ActorSeqToken, ActorStatus, AsyncActorBody, DetachedSeqTraceToken, LocalTimerWheel,
@@ -1527,6 +1527,13 @@ pub enum SignalEnvelope {
         named_target_atom: u32,
         reason: DetachedTerm,
     },
+    /// The [`Self::Down`] of a socket an `erlang:monitor(socket, _)` watched.
+    SocketDown {
+        monitor_ref: u64,
+        /// The `{'$socket', Handle}` the message names.
+        socket: DetachedTerm,
+        reason: DetachedTerm,
+    },
     Exit {
         from: RawWord,
         reason: DetachedTerm,
@@ -1644,6 +1651,13 @@ pub enum SignalEnvelope {
     /// A dirty NIF job this process started has finished off the scheduler. The
     /// process re-runs the parked call, which takes the job's result.
     DirtyNifDone,
+    /// The reply to the `port_control/3` call this process is parked in
+    /// ([`crate::PortControlTicket`]). One for any other call is dropped.
+    PortControlComplete {
+        request_id: u64,
+        /// The driver's reply, or the atom the call fails with.
+        outcome: Result<Vec<u8>, u32>,
+    },
     /// Per-actor `SHADOW_STACK` / `DEBUG_BREAK` gate mutation (`dreamvm_debug`).
     DebugControl(DebugControlOp),
     /// Wakes a specific native activation (`(pid, activation_id)`) without clearing
@@ -1652,6 +1666,18 @@ pub enum SignalEnvelope {
         activation_id: u64,
     },
     PollHome,
+}
+
+/// What `erlang:monitor(socket, _)` found.
+#[derive(Debug)]
+pub enum SocketMonitorAttach {
+    /// The socket is open and now monitored.
+    Live { slot_idx: u32, generation: u32 },
+    /// The socket is closed: nothing monitors it, and no signal follows.
+    AlreadyClosed {
+        /// The `{'$socket', Handle}` the `'DOWN'` message names.
+        socket: DetachedTerm,
+    },
 }
 
 /// One step of the suspend protocol between a suspender and its suspendee.
@@ -3521,10 +3547,32 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(ATOM_BADARG)
     }
 
-    /// Whether `erlang:port_control/3` on `port` answers a binary (the driver set
-    /// `PORT_CONTROL_FLAG_BINARY`) instead of the default byte list.
-    fn port_control_returns_binary(&self, port: RawWord) -> bool {
-        false
+    /// `erlang:port_control/3` from a process that can park: the driver may
+    /// answer later with a [`SignalEnvelope::PortControlComplete`].
+    fn port_control_start(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        cmd: u32,
+        data: &[u8],
+        traces: &mut dyn PortTraceSink,
+    ) -> Result<PortControlStart, u32> {
+        let reply = self.port_control(port, caller_pid, cmd, data, traces)?;
+        Ok(PortControlStart::Ready {
+            reply,
+            return_binary: false,
+        })
+    }
+
+    /// Reports the reply to a parked `port_control/3` call to its port's
+    /// tracers.
+    fn port_control_replied(
+        &self,
+        ticket: &crate::PortControlTicket,
+        caller_pid: RawWord,
+        reply: &[u8],
+        traces: &mut dyn PortTraceSink,
+    ) {
     }
 
     /// `erlang:port_call/3` / `erts_internal:port_call/3`.
@@ -3626,7 +3674,8 @@ pub trait CoreSubsystemHooks: Send + Sync {
         false
     }
 
-    /// `erlang:monitor(socket, {'$socket', Handle})`, returning `(slot_idx, generation)` on success.
+    /// `erlang:monitor(socket, {'$socket', Handle})`. A live socket that closes
+    /// sends a [`SignalEnvelope::SocketDown`].
     fn monitor_socket(
         &self,
         sock_word: RawWord,
@@ -3634,7 +3683,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         mon_ref_id: u64,
         heap: &mut RegionOwner,
         atoms: &AtomTable,
-    ) -> Result<(u32, u32), u32> {
+    ) -> Result<SocketMonitorAttach, u32> {
         Err(ATOM_BADARG)
     }
 
@@ -4320,6 +4369,8 @@ pub struct PidSlotDirectory {
     pub atom_kill: u32,
     pub atom_killed: u32,
     pub atom_noproc: u32,
+    /// The atom `socket`, or 0 in a VM without sockets.
+    atom_socket: AtomicU32,
     local_node_atom: AtomicU32,
     reg_names: Mutex<(HashMap<u32, RawWord>, HashMap<u64, u32>)>,
     system_seq_tracer: RwLock<Option<RawWord>>,
@@ -4411,6 +4462,7 @@ impl PidSlotDirectory {
             atom_kill,
             atom_killed,
             atom_noproc,
+            atom_socket: AtomicU32::new(0),
             local_node_atom: AtomicU32::new(0),
             reg_names: Mutex::new((HashMap::new(), HashMap::new())),
             system_seq_tracer: RwLock::new(None),
@@ -4439,6 +4491,11 @@ impl PidSlotDirectory {
             causal_contexts: crate::CausalContextRegistry::new(),
             pending_literal_collector_notices: AtomicUsize::new(0),
         })
+    }
+
+    /// Records the atom `socket`, which a socket's `'DOWN'` message names.
+    pub fn set_atom_socket(&self, atom: u32) {
+        self.atom_socket.store(atom, Ordering::Release);
     }
 
     /// Takes any previously undelivered `copy_literals` collector notices.
@@ -5630,6 +5687,7 @@ impl PidSlotDirectory {
                 | SignalEnvelope::Unlink { .. }
                 | SignalEnvelope::Demonitor { .. }
                 | SignalEnvelope::Down { .. }
+                | SignalEnvelope::SocketDown { .. }
                 | SignalEnvelope::Exit { .. }
                 | SignalEnvelope::RemoteExit { .. }
                 | SignalEnvelope::RemoteLinked { .. }
@@ -5639,6 +5697,7 @@ impl PidSlotDirectory {
                 | SignalEnvelope::AliasExit { .. }
                 | SignalEnvelope::ProcessInfoReply { .. }
                 | SignalEnvelope::DirtyNifDone
+                | SignalEnvelope::PortControlComplete { .. }
                 | SignalEnvelope::DebugControl(_)
                 | SignalEnvelope::Suspend(
                     SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
@@ -6884,6 +6943,85 @@ fn apply_intercepted_reply_tokens(
     }
 }
 
+/// What a fired monitor watched.
+enum DownTarget {
+    /// The process or port `id`, monitored by the registered `name` unless
+    /// that is 0.
+    Local { id: RawWord, name: u32 },
+    /// A socket, as its `{'$socket', Handle}` term.
+    Socket(DetachedTerm),
+}
+
+/// Turns a fired monitor into its `{'DOWN', Ref, Kind, Object, Reason}`
+/// message, unless the monitor is already gone.
+fn fold_down(
+    actor: &mut Actor,
+    monitor_ref: u64,
+    target: DownTarget,
+    reason: DetachedTerm,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+) -> SignalFoldResult {
+    actor.deactivate_alias(monitor_ref);
+    let owned = actor.remove_outbound_monitor(monitor_ref).is_some();
+    if actor.take_flushed_monitor(monitor_ref) {
+        return SignalFoldResult::KeepRunning { woke: false };
+    }
+    // OTP converts an incoming `MONITOR_DOWN` signal into a mailbox message only
+    // while its origin monitor is still registered on the observer
+    // (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c). BEAM and ThreadHome
+    // processes register every outbound monitor in `outbound_monitors`, so checking
+    // ownership here drops late/duplicate DOWNs even if `flushed_monitors` evicted
+    // older keys.
+    if matches!(
+        actor.hot.home_tag,
+        crate::HomeTag::Beam | crate::HomeTag::RustThread
+    ) && !owned
+    {
+        return SignalFoldResult::KeepRunning { woke: false };
+    }
+    let heap = &mut actor.exec.heap;
+    let reason_word = reason.materialize_into(heap);
+    let (kind, object) = match target {
+        DownTarget::Socket(socket) => (
+            dir.atom_socket.load(Ordering::Acquire),
+            socket.materialize_into(heap),
+        ),
+        DownTarget::Local { id, name } => {
+            // A port's DOWN carries `port` (`erts_proc_sig_send_monitor_down`).
+            let kind = if id.as_port().is_some() {
+                ATOM_PORT
+            } else {
+                ATOM_PROCESS
+            };
+            let object = if name == 0 {
+                id
+            } else {
+                heap.reserve_young(3);
+                let idx = heap.young_top;
+                heap.young[idx] = RawWord::tuple_header(2);
+                heap.young[idx + 1] = RawWord::atom(name);
+                heap.young[idx + 2] = RawWord::atom(dir.local_node_atom());
+                heap.young_top = idx + 3;
+                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+            };
+            (kind, object)
+        }
+    };
+    let priority = actor.take_prio_monitor(monitor_ref);
+    let woke = enqueue_down_typed_tuple(
+        actor,
+        monitor_ref,
+        kind,
+        object,
+        reason_word,
+        priority,
+        dir.seq_tokens_used(),
+        wheel,
+    );
+    SignalFoldResult::KeepRunning { woke }
+}
+
 #[cold]
 fn try_intercept_call_wait_signal(
     actor: &mut Actor,
@@ -7356,55 +7494,19 @@ pub fn fold_signal_into_actor(
             named_target_atom,
             reason,
         } => {
-            actor.deactivate_alias(monitor_ref);
-            let owned = actor.remove_outbound_monitor(monitor_ref).is_some();
-            if actor.take_flushed_monitor(monitor_ref) {
-                return SignalFoldResult::KeepRunning { woke: false };
-            }
-            // OTP converts an incoming `MONITOR_DOWN` signal into a mailbox message only
-            // while its origin monitor is still registered on the observer
-            // (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c). BEAM and ThreadHome
-            // processes register every outbound monitor in `outbound_monitors`, so checking
-            // ownership here drops late/duplicate DOWNs even if `flushed_monitors` evicted
-            // older keys.
-            if matches!(
-                actor.hot.home_tag,
-                crate::HomeTag::Beam | crate::HomeTag::RustThread
-            ) && !owned
-            {
-                return SignalFoldResult::KeepRunning { woke: false };
-            }
-            let reason_word = reason.materialize_into(&mut actor.exec.heap);
-            let dead_obj = if named_target_atom != 0 {
-                let node_atom = dir.local_node_atom();
-                actor.exec.heap.reserve_young(3);
-                let idx = actor.exec.heap.young_top;
-                actor.exec.heap.young[idx] = RawWord::tuple_header(2);
-                actor.exec.heap.young[idx + 1] = RawWord::atom(named_target_atom);
-                actor.exec.heap.young[idx + 2] = RawWord::atom(node_atom);
-                actor.exec.heap.young_top = idx + 3;
-                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
-            } else {
-                dead_pid
+            let target = DownTarget::Local {
+                id: dead_pid,
+                name: named_target_atom,
             };
-            // A port's DOWN carries `port` (`erts_proc_sig_send_monitor_down`).
-            let kind = if dead_pid.as_port().is_some() {
-                ATOM_PORT
-            } else {
-                ATOM_PROCESS
-            };
-            let priority = actor.take_prio_monitor(monitor_ref);
-            let woke = enqueue_down_typed_tuple(
-                actor,
-                monitor_ref,
-                kind,
-                dead_obj,
-                reason_word,
-                priority,
-                dir.seq_tokens_used(),
-                wheel,
-            );
-            SignalFoldResult::KeepRunning { woke }
+            fold_down(actor, monitor_ref, target, reason, dir, wheel)
+        }
+        SignalEnvelope::SocketDown {
+            monitor_ref,
+            socket,
+            reason,
+        } => {
+            let target = DownTarget::Socket(socket);
+            fold_down(actor, monitor_ref, target, reason, dir, wheel)
         }
         SignalEnvelope::Exit {
             from,
@@ -7582,6 +7684,32 @@ pub fn fold_signal_into_actor(
                     .cold_suspended
                     .get_or_insert_with(crate::ColdSuspendedState::new_empty)
                     .dirty_nif_done = true;
+                false
+            };
+            SignalFoldResult::KeepRunning { woke }
+        }
+        SignalEnvelope::PortControlComplete {
+            request_id,
+            outcome,
+        } => {
+            let Some(cold) = actor.exec.cold_suspended.as_mut() else {
+                return SignalFoldResult::KeepRunning { woke: false };
+            };
+            let Some(wait) = cold
+                .port_control_wait
+                .as_mut()
+                .filter(|w| w.ticket.request_id == request_id && w.outcome.is_none())
+            else {
+                return SignalFoldResult::KeepRunning { woke: false };
+            };
+            wait.outcome = Some(outcome);
+            let woke = if matches!(
+                actor.hot.status,
+                ActorStatus::WaitingRecv | ActorStatus::WaitingTimer | ActorStatus::Suspended
+            ) {
+                actor.wake_from_park()
+            } else {
+                cold.parked_on_internal_wait = false;
                 false
             };
             SignalFoldResult::KeepRunning { woke }

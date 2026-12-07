@@ -24,11 +24,13 @@ use crate::port::inet::{CodeServerSource, InetHost, InetProto};
 use crate::port::ram_file::{RamFilePort, RamReply};
 use crate::port::trace_file::{TraceFileDriver, TraceFileStartError};
 use crate::port::trace_ip::TraceIpDriver;
+use dreamvm_core_actor::PortControlTicket;
 use dreamvm_core_actor::io_port_driver::{
     ActiveMode, DEFAULT_HIGH_WATERMARK, DEFAULT_LOW_WATERMARK, DeferredIoTrapHost,
     DirectoryIoTrapHost, IoTrapHost, LastWords, PortAtomIds, PortCmdResult,
-    PortConfig as CoreActorPortConfig, PortDriver, PortDriverKind, PortError, PortInfo, PortNotice,
-    PortPacketFormat, PortProbeResult, PortTable, SyncWriteOutcome, deliver_port_notices,
+    PortConfig as CoreActorPortConfig, PortControlStart, PortDriver, PortDriverKind, PortError,
+    PortInfo, PortNotice, PortPacketFormat, PortProbeResult, PortTable, SyncWriteOutcome,
+    deliver_port_notices,
 };
 use dreamvm_core_actor::kernel::{
     DetachedTerm, PidSlotDirectory, ProcessSlab, SignalEnvelope, SlabCustody,
@@ -2516,10 +2518,36 @@ impl CorePortHost {
         })?)
     }
 
-    /// Whether `erlang:port_control/3` on `port` answers a binary instead of a byte list.
-    #[must_use]
-    pub fn port_control_returns_binary(&self, port: RawWord) -> bool {
-        self.table.port_control_returns_binary(port)
+    /// [`Self::port_control`] for a process that can park until the driver
+    /// completes the call.
+    ///
+    /// # Errors
+    /// As [`Self::port_control`].
+    pub fn port_control_start(
+        &self,
+        port: RawWord,
+        caller_pid: RawWord,
+        command: u32,
+        data: &[u8],
+        traces: &mut dyn PortTraceSink,
+    ) -> Result<PortControlStart, CorePortErr> {
+        Ok(self.in_call(traces, |host| {
+            self.table
+                .port_control_start(port, caller_pid, command, data, host)
+        })?)
+    }
+
+    /// Reports the reply to a parked `port_control/3` call to its port's tracers.
+    pub fn port_control_replied(
+        &self,
+        ticket: &PortControlTicket,
+        caller_pid: RawWord,
+        reply: &[u8],
+        traces: &mut dyn PortTraceSink,
+    ) {
+        self.in_call(traces, |host| {
+            PortTable::trace_control_reply(ticket.port, &ticket.tracers, caller_pid, reply, host);
+        });
     }
 
     /// Whether `port`'s driver accepts `port_command(Port, Data, [force])`.

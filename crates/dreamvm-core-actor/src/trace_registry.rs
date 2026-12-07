@@ -48,6 +48,14 @@ pub struct SystemProfileSpec {
     pub timestamp: ProfileTimestamp,
 }
 
+/// The `system_profile/2` report a port signal makes once it has run, kept
+/// while a `port_control/3` that runs off the scheduler is under way.
+#[derive(Clone, Debug)]
+pub struct PortCallProfileSnapshot {
+    pub spec: SystemProfileSpec,
+    pub port: RawWord,
+}
+
 /// The tracer a dynamic trace session was created with (`erts_term_to_tracer`).
 #[derive(Clone, Debug)]
 pub enum SessionTracer {

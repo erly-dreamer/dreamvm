@@ -31,10 +31,10 @@ mod testing;
 mod udp;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::net::core_inet::NetDenied;
@@ -47,13 +47,14 @@ use crate::net::{
     current_core_socket_registry, in_network_namespace, inet_drv_ctl, peer_name, socket_name,
 };
 use dreamvm_core_actor::io_port_driver::{
-    DirectoryIoTrapHost, DriverExit, IoTrapHost, LastWords, PortConfig, PortDriver, PortDriverKind,
-    PortError, PortTable, SyncWriteOutcome,
+    DirectoryIoTrapHost, DriverControl, DriverExit, IoTrapHost, LastWords, PortConfig, PortDriver,
+    PortDriverKind, PortError, PortTable, SyncWriteOutcome,
 };
 use dreamvm_core_actor::kernel::{DetachedTerm, SignalEnvelope};
 use dreamvm_core_actor::port_trace::PortTracer;
 use dreamvm_core_code::CodeServer;
-use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_core_word::{ATOM_BADARG, AtomTable, RawWord};
+use dreamvm_nif::typed_bif::{has_registered_vm, try_submit_dirty_io_host_job};
 
 use addr::{Addr, Family};
 use opts::Opts;
@@ -244,6 +245,13 @@ impl AcceptMonitors {
         }
     }
 
+    /// The processes watched for `port`, one entry for each watch.
+    fn of_port(&self, port: u64) -> Vec<RawWord> {
+        let pids = self.by_port.get(&port).into_iter().flatten();
+        pids.flat_map(|(&pid, &count)| std::iter::repeat_n(RawWord(pid), count))
+            .collect()
+    }
+
     fn remove_pid(&mut self, pid: u64) -> Option<Vec<u64>> {
         let ports: Vec<u64> = self.by_pid.remove(&pid)?.into_keys().collect();
         for &port in &ports {
@@ -272,6 +280,9 @@ pub struct InetHost {
     /// `driver_monitor_process`: active accept caller/listener watches, retired
     /// on accept completion, timeout, caller exit, or listener retirement.
     monitors: Mutex<AcceptMonitors>,
+    /// The port each deferred `netns` request runs for, by its caller and
+    /// request id. These are not driver monitors.
+    netns_waiters: Mutex<BTreeMap<(u64, u64), u64>>,
     /// Lookup for immutable bundled `prim_file` handles passed to `TCP_REQ_SENDFILE`.
     sendfile_sources: std::sync::RwLock<Option<dreamvm_resources::SendfileSourceLookup>>,
     /// Optional host callback run once `InetDriver::close` finishes retiring a port.
@@ -335,6 +346,7 @@ impl InetHost {
             reactor: Arc::new(Reactor::new(Arc::clone(&custody))),
             custody,
             monitors: Mutex::new(AcceptMonitors::default()),
+            netns_waiters: Mutex::default(),
             sendfile_sources: std::sync::RwLock::new(None),
             on_close: OnceLock::new(),
         }
@@ -435,9 +447,47 @@ impl InetHost {
             .remove_port(port.0);
     }
 
+    fn netns_waiters(&self) -> MutexGuard<'_, BTreeMap<(u64, u64), u64>> {
+        self.netns_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ends the deferred `port_control/3` call `request`, which its port has
+    /// given up. Call it without any port's lock held.
+    fn complete_netns(&self, request: &PendingNetns, outcome: Result<Vec<u8>, u32>) {
+        let (caller, request_id) = (request.caller, request.request_id);
+        self.netns_waiters().remove(&(caller.0, request_id));
+        let complete = SignalEnvelope::PortControlComplete {
+            request_id,
+            outcome,
+        };
+        let _ = self.trap.dir.send_signal(caller, complete);
+    }
+
+    /// The exited `pid` waits for no `netns` request anymore.
+    fn cancel_netns_of(&self, pid: RawWord) {
+        let waits: Vec<(u64, u64)> = {
+            let mut waiters = self.netns_waiters();
+            let ids: Vec<u64> = waiters
+                .range((pid.0, 0)..=(pid.0, u64::MAX))
+                .map(|(&(_, request_id), _)| request_id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| Some((id, waiters.remove(&(pid.0, id))?)))
+                .collect()
+        };
+        for (request_id, port) in waits {
+            if let Some(port) = self.reactor.port(port) {
+                port.lock().take_netns(request_id);
+            }
+        }
+    }
+
     /// A process exited: the ports it waited on drop its waits
     /// (`tcp_inet_process_exit`).
     pub fn on_process_exit(&self, pid: RawWord) {
+        self.cancel_netns_of(pid);
         let Some(ports) = self
             .monitors
             .lock()
@@ -546,6 +596,82 @@ pub(crate) struct InetPort {
     /// table's lock.
     code: Arc<CodeServer>,
     desc: Mutex<Desc>,
+}
+
+/// A `port_control/3` request whose `netns` work a dirty worker runs, while its
+/// caller is parked.
+struct PendingNetns {
+    request_id: u64,
+    caller: RawWord,
+    /// For `OPEN`; `GETIFADDRS` changes nothing on the port.
+    open: Option<PendingOpen>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingOpen {
+    family: Family,
+    /// `fd_epoch` when the request started: the socket is installed only if no
+    /// other was meanwhile.
+    netns_gen: u64,
+}
+
+/// What a dirty worker did for a [`PendingNetns`].
+enum NetnsDone {
+    Open(std::io::Result<OwnedFd>),
+    /// The finished reply.
+    Ifaddrs(Vec<u8>),
+}
+
+/// Answers a [`PendingNetns`], also when its job panics or never runs.
+struct NetnsCompletionGuard {
+    /// Weak: a job can wait in `open(2)` for longer than its host lives.
+    port: Weak<InetPort>,
+    request_id: u64,
+    started: bool,
+}
+
+impl NetnsCompletionGuard {
+    fn run(mut self, work: impl FnOnce() -> NetnsDone) {
+        self.started = true;
+        let done = work();
+        if let Some(port) = self.port.upgrade() {
+            port.finish_netns(self.request_id, done);
+        }
+    }
+}
+
+impl Drop for NetnsCompletionGuard {
+    fn drop(&mut self) {
+        let Some(port) = self.port.upgrade() else {
+            return;
+        };
+        // Gone already if the request was answered or given up.
+        let Some(request) = port.lock().take_netns(self.request_id) else {
+            return;
+        };
+        let outcome = if self.started {
+            Err(ATOM_BADARG)
+        } else {
+            // The dirty queue is full. `erlang:port_control/3` would return
+            // the atom `system_limit` as a reply, so the driver reports it.
+            Ok(error("system_limit"))
+        };
+        port.host.complete_netns(&request, outcome);
+    }
+}
+
+/// The socket an `OPEN` request asks for.
+#[derive(Clone, Copy)]
+struct SocketSpec {
+    family: Family,
+    kind: rustix::net::SocketType,
+    protocol: Option<rustix::net::Protocol>,
+}
+
+impl SocketSpec {
+    fn create(self) -> std::io::Result<OwnedFd> {
+        Ok(sys::socket(self.family.os(), self.kind, self.protocol)?)
+    }
 }
 
 /// The `PortDriver` the port table holds for an inet port.
@@ -781,6 +907,9 @@ struct Desc {
     /// Original driver-allocated socket (`OPEN`) retained until the port drops
     /// so in-port descriptor role switches (`GETFD` + `FDOPEN`) never close `F0`.
     original_socket: Option<Arc<OwnedFd>>,
+    /// Requests a dirty worker runs in the `netns` namespace: at most one
+    /// `OPEN`, and any number of `GETIFADDRS`.
+    pending_netns: Vec<PendingNetns>,
     /// The descriptor number `FDOPEN` was given, which `GETFD` reports.
     donor_fd: Option<i32>,
     /// `IGNOREFD`: readiness is not watched and sends only queue.
@@ -855,6 +984,7 @@ impl Desc {
             port_rev: 0,
             fd_epoch: 0,
             original_socket: None,
+            pending_netns: Vec::new(),
             donor_fd: None,
             ignored: false,
             closing: Closing::No,
@@ -1237,30 +1367,44 @@ impl Desc {
         ok(&port.to_be_bytes())
     }
 
-    /// Creates the socket for `OPEN`: `[Family, Type, Protocol]`.
+    /// `OPEN`: `[Family, Type, Protocol]`.
     fn open(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
+        match self.check_open(cx, data) {
+            Ok(spec) => {
+                let created = self.in_netns(|| spec.create());
+                self.finish_open(spec.family, created)
+            }
+            Err(reply) => reply,
+        }
+    }
+
+    /// The socket `OPEN` is to create, or the reply that refuses the request.
+    fn check_open(&self, cx: &mut Ctx<'_>, data: &[u8]) -> Result<SocketSpec, Vec<u8>> {
         let [af, kind, proto] = *data else {
-            return error("einval");
+            return Err(error("einval"));
         };
         let Some(family) = Family::from_code(af) else {
-            return error("eafnosupport");
+            return Err(error("eafnosupport"));
         };
         let is_ip = matches!(family, Family::Inet | Family::Inet6);
         if !cx.permit(current_core_socket_registry().net_open_verdict(is_ip, false)) {
-            return error("eacces");
+            return Err(error("eacces"));
         }
         let (want_kind, sock_type, protocols): (u8, _, &[u8]) = match self.proto {
             InetProto::Tcp => (1, rustix::net::SocketType::STREAM, &[0, 1, 4]),
             InetProto::Udp => (2, rustix::net::SocketType::DGRAM, &[0, 2]),
         };
         if kind != want_kind {
-            return error("einval");
+            return Err(error("einval"));
         }
         if !protocols.contains(&proto) {
-            return error("eprotonosupport");
+            return Err(error("eprotonosupport"));
         }
         if self.state != STATE_CLOSED {
-            return error("exbadseq");
+            return Err(error("exbadseq"));
+        }
+        if self.pending_netns.iter().any(|p| p.open.is_some()) {
+            return Err(error("ealready"));
         }
         let protocol = match (family, proto) {
             (Family::Local, _) | (_, 0) => None,
@@ -1271,7 +1415,15 @@ impl Desc {
             )
             .into(),
         };
-        let created = self.in_netns(|| Ok(sys::socket(family.os(), sock_type, protocol)?));
+        Ok(SocketSpec {
+            family,
+            kind: sock_type,
+            protocol,
+        })
+    }
+
+    /// Installs the socket created for `OPEN`.
+    fn finish_open(&mut self, family: Family, created: std::io::Result<OwnedFd>) -> Vec<u8> {
         match created {
             Ok(fd) => {
                 self.install_socket(fd);
@@ -1284,17 +1436,77 @@ impl Desc {
         }
     }
 
-    /// Runs `f` in the `netns` option's network namespace, if one is set.
-    fn in_netns<T>(&self, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    /// The `netns` option's network namespace file, if one is set and the
+    /// network policy lets the port use it.
+    fn netns(&self) -> std::io::Result<Option<&[u8]>> {
         match &self.opts.netns {
-            Some(path) => {
-                if !current_core_socket_registry().is_net_unrestricted() {
-                    return Err(std::io::Error::from_raw_os_error(libc::EACCES));
-                }
-                in_network_namespace(path, f)
+            Some(_) if !current_core_socket_registry().is_net_unrestricted() => {
+                Err(std::io::Error::from_raw_os_error(libc::EACCES))
             }
+            netns => Ok(netns.as_deref()),
+        }
+    }
+
+    /// Runs `f` in the `netns` option's network namespace, if one is set.
+    fn in_netns<T: Send>(
+        &self,
+        f: impl FnOnce() -> std::io::Result<T> + Send,
+    ) -> std::io::Result<T> {
+        match self.netns()? {
+            Some(path) => in_network_namespace(path, f),
             None => f(),
         }
+    }
+
+    /// Checks an `OPEN` or `GETIFADDRS` request and leaves its `netns` work to
+    /// the caller, as a [`PendingNetns`]. `Err` is the request's reply.
+    fn defer_netns(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        cmd: u32,
+        data: &[u8],
+        request_id: u64,
+    ) -> Result<(Vec<u8>, Option<SocketSpec>), Vec<u8>> {
+        let spec = if cmd == req::OPEN {
+            Some(self.check_open(cx, data)?)
+        } else if self.is_open() && self.socket.is_some() {
+            None
+        } else {
+            return Err(error("exbadport"));
+        };
+        let path = self.netns().map_err(|e| io_error_reply(&e))?;
+        let path = path.unwrap_or_default().to_vec();
+        self.pending_netns.push(PendingNetns {
+            request_id,
+            caller: cx.caller,
+            open: spec.map(|spec| PendingOpen {
+                family: spec.family,
+                netns_gen: self.fd_epoch,
+            }),
+        });
+        cx.host
+            .netns_waiters()
+            .insert((cx.caller.0, request_id), self.port_key);
+        Ok((path, spec))
+    }
+
+    /// Takes the request off the port. Whoever gets it answers its caller.
+    fn take_netns(&mut self, request_id: u64) -> Option<PendingNetns> {
+        let at = self
+            .pending_netns
+            .iter()
+            .position(|p| p.request_id == request_id)?;
+        Some(self.pending_netns.swap_remove(at))
+    }
+
+    /// Takes the pending `OPEN` off the port after `cmd`, if that closed the
+    /// port's socket or installed another.
+    fn take_superseded_open(&mut self, cmd: u32) -> Option<PendingNetns> {
+        let at = self.pending_netns.iter().position(|p| {
+            p.open
+                .is_some_and(|open| cmd == req::CLOSE || open.netns_gen != self.fd_epoch)
+        })?;
+        Some(self.pending_netns.swap_remove(at))
     }
 
     /// Duplicates the donor `raw` and registers the number for the duplicate's
@@ -2207,6 +2419,76 @@ impl InetPort {
         }
     }
 
+    /// Starts `cmd` on the dirty I/O pool if it enters the port's `netns` and
+    /// the VM can park its caller. Otherwise the driver answers it in place.
+    fn control_in_netns(
+        self: &Arc<Self>,
+        caller: RawWord,
+        cmd: u32,
+        data: &[u8],
+    ) -> Option<DriverControl> {
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+        if self.lock().opts.netns.is_none() {
+            return None;
+        }
+        let resources_key = (self.host.code)().resources.table_id();
+        if !has_registered_vm(resources_key) {
+            return None;
+        }
+        let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        let (deferred, cx, _) = self.run(caller, None, |desc, cx| {
+            if desc.opts.netns.is_none() {
+                return None;
+            }
+            desc.port_rev = desc.port_rev.wrapping_add(1);
+            if desc.closing != Closing::No {
+                return Some(Err(Err(ATOM_BADARG)));
+            }
+            Some(desc.defer_netns(cx, cmd, data, request_id).map_err(Ok))
+        });
+        self.apply(cx);
+        let (path, spec) = match deferred? {
+            Ok(work) => work,
+            Err(reply) => return Some(DriverControl::Ready(reply)),
+        };
+        let guard = NetnsCompletionGuard {
+            port: Arc::downgrade(self),
+            request_id,
+            started: false,
+        };
+        // A refused job answers through the guard it drops.
+        let _ = try_submit_dirty_io_host_job(resources_key, move || {
+            guard.run(|| match spec {
+                Some(spec) => NetnsDone::Open(in_network_namespace(&path, || spec.create())),
+                None => {
+                    NetnsDone::Ifaddrs(reply(in_network_namespace(&path, inet_drv_ctl::getifaddrs)))
+                }
+            });
+        });
+        Some(DriverControl::Deferred { request_id })
+    }
+
+    /// Commits what a dirty worker did for `request_id` and answers its caller,
+    /// unless the port has given the request up.
+    fn finish_netns(&self, request_id: u64, done: NetnsDone) {
+        let (finished, cx, _) = self.run(RawWord::NIL, None, |desc, _| {
+            let request = desc.take_netns(request_id)?;
+            let reply = match (done, request.open) {
+                (NetnsDone::Open(created), Some(open)) if open.netns_gen == desc.fd_epoch => {
+                    desc.finish_open(open.family, created)
+                }
+                (NetnsDone::Open(_), _) => error("exbadseq"),
+                (NetnsDone::Ifaddrs(reply), _) => reply,
+            };
+            Some((request, reply))
+        });
+        self.apply(cx);
+        if let Some((request, reply)) = finished {
+            self.host.reactor.wake();
+            self.host.complete_netns(&request, Ok(reply));
+        }
+    }
+
     /// The connected process, also of a port flushing its close. A held
     /// command's port is live, so this never takes the held slot's lock.
     fn owner(&self) -> RawWord {
@@ -2360,13 +2642,17 @@ impl PortDriver for InetDriver {
         } else {
             None
         };
-        let (reply, mut cx, _) = self.0.run(caller, None, |desc, cx| {
+        let ((reply, superseded), mut cx, _) = self.0.run(caller, None, |desc, cx| {
             desc.port_rev = desc.port_rev.wrapping_add(1);
-            match desc.proto {
+            let reply = match desc.proto {
                 InetProto::Tcp => desc.tcp_ctl(cx, cmd, data, &mut sendfile_source),
                 InetProto::Udp => desc.udp_ctl(cx, cmd, data),
-            }
+            };
+            (reply, desc.take_superseded_open(cmd))
         });
+        if let Some(open) = superseded {
+            self.0.host.complete_netns(&open, Ok(error("exbadseq")));
+        }
         let refused = self.0.open_accepted(&mut cx);
         self.0.apply(cx);
         self.0.host.reactor.wake();
@@ -2376,8 +2662,34 @@ impl PortDriver for InetDriver {
         reply
     }
 
+    fn control_or_defer(&self, caller: RawWord, command: u32, data: &[u8]) -> DriverControl {
+        let cmd = command.wrapping_sub(CONTROL_MAGIC);
+        if matches!(cmd, req::OPEN | req::GETIFADDRS)
+            && let Some(control) = self.0.control_in_netns(caller, cmd, data)
+        {
+            return control;
+        }
+        DriverControl::Ready(self.control_from(caller, command, data))
+    }
+
+    fn abort_pending_controls(&self) {
+        let pending = std::mem::take(&mut self.0.lock().pending_netns);
+        for request in pending {
+            self.0.host.complete_netns(&request, Err(ATOM_BADARG));
+        }
+    }
+
+    fn monitors(&self) -> Vec<RawWord> {
+        self.0
+            .host
+            .monitors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .of_port(self.0.port.0)
+    }
+
     fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
-        Err(dreamvm_core_word::ATOM_BADARG)
+        Err(ATOM_BADARG)
     }
 
     fn close(&self) {
@@ -2393,6 +2705,7 @@ impl PortDriver for InetDriver {
             taken
         });
         drop(taken_sockets);
+        self.abort_pending_controls();
         self.0.host.demonitor_port(port);
         self.0.host.reactor.deregister(port.0);
         if let Some(cb) = self.0.host.on_close.get() {

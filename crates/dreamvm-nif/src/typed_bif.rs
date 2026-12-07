@@ -9,7 +9,7 @@ use core::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, mpsc};
 
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::term_ops::alloc_tuple_in_heap;
@@ -585,7 +585,11 @@ fn lookup_registered_vm(resources_key: usize) -> Option<Arc<RegisteredDirtyVm>> 
         .cloned()
 }
 
-fn has_registered_vm(resources_key: usize) -> bool {
+/// Whether the VM with this [`SharedColdResourceTable::table_id`] schedules in
+/// real time, so that a process of it can park while a dirty worker runs.
+#[doc(hidden)]
+#[must_use]
+pub fn has_registered_vm(resources_key: usize) -> bool {
     DIRTY_VM_WAKERS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -799,7 +803,142 @@ const DIRTY_WORKER_SPIN: core::time::Duration = core::time::Duration::from_micro
 /// so bursty concurrency reclaims thread stacks and allocator arenas.
 const DIRTY_WORKER_IDLE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(30);
 
+/// What the current thread is to the dirty pools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirtyWorker {
+    No,
+    Clean,
+    /// A worker stuck in another network namespace. It exits after its job.
+    Tainted,
+}
+
+thread_local! {
+    static DIRTY_WORKER: Cell<DirtyWorker> = const { Cell::new(DirtyWorker::No) };
+}
+
+/// The thread that replaces [tainted](mark_current_dirty_worker_tainted)
+/// workers. It never changes namespace, and so neither do the workers it starts.
+static DIRTY_SPAWNER: Mutex<Option<mpsc::Sender<Arc<DirtyPoolState>>>> = Mutex::new(None);
+
+/// Asks whether the current thread may move to another network namespace for a
+/// moment. Only a dirty worker may: one that cannot move back is replaced.
+///
+/// # Errors
+/// The thread that replaces workers could not start.
+#[doc(hidden)]
+pub fn dirty_worker_may_switch_namespace() -> std::io::Result<bool> {
+    if DIRTY_WORKER.get() == DirtyWorker::No {
+        return Ok(false);
+    }
+    let mut spawner = DIRTY_SPAWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if spawner.is_none() {
+        if DIRTY_WORKER.get() == DirtyWorker::Tainted {
+            return Err(std::io::ErrorKind::ResourceBusy.into());
+        }
+        let (requests, pools) = mpsc::channel::<Arc<DirtyPoolState>>();
+        std::thread::Builder::new()
+            .name("dirty-pool-spawner".to_owned())
+            .spawn(move || pools.iter().for_each(|pool| pool.replace_workers()))?;
+        *spawner = Some(requests);
+    }
+    Ok(true)
+}
+
+/// Records that the current dirty worker could not leave the network namespace
+/// it moved to. It runs no further job.
+#[doc(hidden)]
+pub fn mark_current_dirty_worker_tainted() {
+    if DIRTY_WORKER.get() == DirtyWorker::Clean {
+        DIRTY_WORKER.set(DirtyWorker::Tainted);
+    }
+}
+
+fn take_current_dirty_worker_tainted() -> bool {
+    DIRTY_WORKER.replace(DirtyWorker::Clean) == DirtyWorker::Tainted
+}
+
+/// Has the spawner start the workers that `pool`'s queue lacks.
+fn request_clean_worker(pool: &Arc<DirtyPoolState>) {
+    let spawner = DIRTY_SPAWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(requests) = spawner.as_ref() {
+        let _ = requests.send(Arc::clone(pool));
+    }
+}
+
 impl DirtyPoolState {
+    /// Starts a worker, which inherits the current thread's network namespace.
+    fn spawn_worker(pool: &Arc<Self>, q: &mut DirtyPoolQueue) -> bool {
+        let idx = q.next_worker_id;
+        let st = Arc::clone(pool);
+        let Ok(handle) = std::thread::Builder::new()
+            .name(format!("{}-{idx}", pool.prefix))
+            .spawn(move || Self::run_worker(&st))
+        else {
+            return false;
+        };
+        q.next_worker_id = idx.wrapping_add(1);
+        q.live_workers += 1;
+        #[cfg(test)]
+        q.handles.push(handle);
+        #[cfg(not(test))]
+        drop(handle);
+        true
+    }
+
+    fn run_worker(pool: &Arc<Self>) {
+        DIRTY_WORKER.set(DirtyWorker::Clean);
+        let mut spin = false;
+        while let Some(job) = pool.next_job(spin) {
+            catch_and_discard(job);
+            pool.busy.fetch_sub(1, Ordering::Release);
+            if take_current_dirty_worker_tainted() {
+                let mut q = pool
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.live_workers = q.live_workers.saturating_sub(1);
+                let waiting = !q.shutdown && !q.jobs.is_empty();
+                drop(q);
+                if waiting {
+                    request_clean_worker(pool);
+                }
+                return;
+            }
+            spin = true;
+        }
+    }
+
+    /// Runs on the spawner: starts workers until the queue has enough.
+    fn replace_workers(self: Arc<Self>) {
+        const RETRY: core::time::Duration = core::time::Duration::from_millis(10);
+        loop {
+            let mut q = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let needed = self
+                .busy
+                .load(Ordering::Acquire)
+                .saturating_add(q.jobs.len())
+                .min(self.max_workers);
+            if q.shutdown || q.jobs.is_empty() || q.live_workers >= needed {
+                return;
+            }
+            if !Self::spawn_worker(&self, &mut q) {
+                if q.live_workers > 0 {
+                    return;
+                }
+                // Nobody else would run these jobs.
+                drop(q);
+                std::thread::sleep(RETRY);
+            }
+        }
+    }
+
     /// Takes the next job, polling for up to `spin` after a job and sleeping
     /// after that; `None` once the pool shuts down or an excess idle worker retires.
     fn next_job(&self, spin: bool) -> Option<DirtyJob> {
@@ -937,38 +1076,22 @@ impl DirtyPool {
             .load(Ordering::Acquire)
             .saturating_add(q.jobs.len());
         if q.live_workers < self.state.max_workers && needed > q.live_workers {
-            let idx = q.next_worker_id;
-            let st = Arc::clone(&self.state);
-            match std::thread::Builder::new()
-                .name(format!("{}-{idx}", self.state.prefix))
-                .spawn(move || {
-                    let mut spin = false;
-                    while let Some(job) = st.next_job(spin) {
-                        catch_and_discard(job);
-                        st.busy.fetch_sub(1, Ordering::Release);
-                        spin = true;
-                    }
-                }) {
-                Ok(handle) => {
-                    q.next_worker_id = idx.wrapping_add(1);
-                    q.live_workers += 1;
-                    #[cfg(test)]
-                    q.handles.push(handle);
-                    #[cfg(not(test))]
-                    drop(handle);
-                    drop(q);
-                    return Ok(());
-                }
-                Err(_) if q.live_workers == 0 => {
-                    let job = q.jobs.pop_back().expect("just pushed job");
-                    self.state.queued.fetch_sub(1, Ordering::Release);
-                    drop(q);
-                    return Err(job);
-                }
-                Err(_) => {
-                    // Existing live workers will still drain the queue.
-                }
+            if DIRTY_WORKER.get() == DirtyWorker::Tainted {
+                // A thread it started would inherit its network namespace.
+                drop(q);
+                request_clean_worker(&self.state);
+                return Ok(());
             }
+            if DirtyPoolState::spawn_worker(&self.state, &mut q) {
+                return Ok(());
+            }
+            if q.live_workers == 0 {
+                let job = q.jobs.pop_back().expect("just pushed job");
+                self.state.queued.fetch_sub(1, Ordering::Release);
+                drop(q);
+                return Err(job);
+            }
+            // Existing live workers will still drain the queue.
         }
         // A polling worker may take the job, but it can take only one, and
         // a job it is busy with can wait on the host for any time.
@@ -1369,6 +1492,42 @@ impl Drop for RunningJob {
     }
 }
 
+/// The dirty I/O queue did not take a job ([`try_submit_dirty_io_host_job`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyHostJobRefused;
+
+/// Queues `job`, a blocking host call for a port of the VM whose
+/// [`SharedColdResourceTable::table_id`] is `resources_key`, on the dirty I/O
+/// pool. It tells its caller the outcome itself. It may be dropped without
+/// running, so what it owns must tell the caller about that too.
+///
+/// # Errors
+/// [`DirtyHostJobRefused`] if the VM does not schedule in real time
+/// ([`has_registered_vm`]) or the queue is full. `job` is dropped by then.
+#[doc(hidden)]
+pub fn try_submit_dirty_io_host_job(
+    resources_key: usize,
+    job: impl FnOnce() + Send + 'static,
+) -> Result<(), DirtyHostJobRefused> {
+    let Some(vm) = lookup_registered_vm(resources_key) else {
+        catch_and_discard(move || drop(job));
+        return Err(DirtyHostJobRefused);
+    };
+    let running = RunningJob::start(&vm.running);
+    let job: DirtyJob = Box::new(move || {
+        let _running = running;
+        let _caught = CaughtDispatch::new();
+        catch_and_discard(job);
+    });
+    pool_for(TypedDirtySchedule::Io)
+        .try_submit(job)
+        .map_err(|refused| {
+            catch_and_discard(move || drop(refused));
+            DirtyHostJobRefused
+        })
+}
+
 /// Runs `job`, a blocking host call that holds no VM state, on the `schedule`
 /// worker pool without holding the caller's scheduler, then `finish`es its
 /// output on the caller's own scheduler, where it can read the process heap,
@@ -1675,8 +1834,88 @@ mod tests {
     use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
     use dreamvm_core_heap::region::RegionOwner;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
     use std::time::Duration;
+
+    /// Queues a job that says which thread ran it, and whether that thread may
+    /// switch namespaces.
+    fn submit_probe(pool: &DirtyPool, ran: &mpsc::Sender<(String, bool)>) {
+        let ran = ran.clone();
+        let job: DirtyJob = Box::new(move || {
+            let name = std::thread::current().name().unwrap_or("").to_owned();
+            let may = dirty_worker_may_switch_namespace().expect("spawner");
+            let _ = ran.send((name, may));
+        });
+        assert!(pool.try_submit(job).is_ok());
+    }
+
+    #[test]
+    fn tainted_worker_exits_and_the_clean_spawner_replaces_it() {
+        let pool = DirtyPool::new("taint-test", 1, 8, Duration::ZERO);
+        let (ran, results) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        let first = ran.clone();
+        let job: DirtyJob = Box::new(move || {
+            assert!(dirty_worker_may_switch_namespace().expect("spawner"));
+            gate.recv().expect("gate");
+            mark_current_dirty_worker_tainted();
+            let name = std::thread::current().name().unwrap_or("").to_owned();
+            let _ = first.send((name, true));
+        });
+        assert!(pool.try_submit(job).is_ok());
+        // Queued behind the only worker: nobody submits after it is gone.
+        submit_probe(&pool, &ran);
+        go.send(()).expect("worker waits");
+        let wait = Duration::from_secs(20);
+        let tainted = results.recv_timeout(wait).expect("tainted job");
+        let replaced = results.recv_timeout(wait).expect("queued job");
+        assert_eq!(tainted, ("taint-test-0".to_owned(), true));
+        assert_eq!(replaced, ("taint-test-1".to_owned(), true));
+        assert_eq!(pool.live_worker_count(), 1);
+    }
+
+    #[test]
+    fn tainted_worker_leaves_spawning_to_the_clean_spawner() {
+        let pool = Arc::new(DirtyPool::new("taint-submit", 2, 8, Duration::ZERO));
+        let (ran, results) = mpsc::channel();
+        let (held, holds) = mpsc::channel();
+        let submitter = Arc::clone(&pool);
+        let job: DirtyJob = Box::new(move || {
+            dirty_worker_may_switch_namespace().expect("spawner");
+            mark_current_dirty_worker_tainted();
+            submit_probe(&submitter, &ran);
+            drop(submitter);
+            let _ = held.send(());
+        });
+        assert!(pool.try_submit(job).is_ok());
+        let wait = Duration::from_secs(20);
+        holds.recv_timeout(wait).expect("tainted job");
+        let (name, _) = results.recv_timeout(wait).expect("nested job");
+        assert_eq!(name, "taint-submit-1");
+    }
+
+    #[test]
+    fn only_dirty_workers_may_switch_namespace() {
+        assert!(!dirty_worker_may_switch_namespace().expect("no spawner needed"));
+        mark_current_dirty_worker_tainted();
+        assert!(!take_current_dirty_worker_tainted());
+        DIRTY_WORKER.set(DirtyWorker::No);
+    }
+
+    #[test]
+    fn refused_host_job_is_dropped_before_the_refusal() {
+        struct Dropped(mpsc::Sender<()>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let owned = Dropped(tx);
+        let unregistered = usize::MAX;
+        let refused = try_submit_dirty_io_host_job(unregistered, move || drop(owned));
+        assert_eq!(refused, Err(DirtyHostJobRefused));
+        assert_eq!(rx.try_recv(), Ok(()));
+    }
 
     fn test_waker() -> Arc<dyn Fn(RawWord) -> bool + Send + Sync> {
         Arc::new(|_pid| false)

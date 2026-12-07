@@ -324,10 +324,10 @@ pub use kernel::{
     PROC_FLAG_NATIVE_PENDING_MASK, PROC_FLAG_NATIVE_PENDING_SHIFT, PROC_FLAG_PRIORITY_MESSAGES,
     PROC_FLAG_SUSPENDED, PROC_FLAG_SYSTEM, PROC_FLAG_TRAP_EXIT, PROC_FLAG_WAITING, PendingSpawn,
     PidSlot, PidSlotDirectory, ProcessLimit, ProcessSlab, SchedulerDoorbell, SchedulerShardDir,
-    SignalEnvelope, SignalFoldResult, SlabCustody, SpawnMemOpts, SpawnTarget, SuspendSignal,
-    TermTooLarge, alias_gen_tag, alias_matches_generation, alias_matches_pid, alloc_kernel_ref_id,
-    alloc_local_ref_on_owner, alloc_local_ref_parts_on_owner, cancel_all_call_waits,
-    cancel_call_waits_for_activation_in_turn, enqueue_down_object_tuple,
+    SignalEnvelope, SignalFoldResult, SlabCustody, SocketMonitorAttach, SpawnMemOpts, SpawnTarget,
+    SuspendSignal, TermTooLarge, alias_gen_tag, alias_matches_generation, alias_matches_pid,
+    alloc_kernel_ref_id, alloc_local_ref_on_owner, alloc_local_ref_parts_on_owner,
+    cancel_all_call_waits, cancel_call_waits_for_activation_in_turn, enqueue_down_object_tuple,
     enqueue_down_object_tuple_ext, enqueue_down_ref_tuple, enqueue_down_typed_tuple,
     enqueue_exit_tuple, enqueue_exit_tuple_ext, flush_monitor_down_from_mailbox,
     fold_signal_into_actor, mod_id_bloom_mask, monitor_node_when_not_alive, pack_alias_ref_id,
@@ -2776,6 +2776,29 @@ pub struct ParkedDirtySnapshot {
     pub snapshot: dreamvm_core_bif::CoreBifRowSnapshot,
 }
 
+/// A `port_control/3` call a driver finishes off the scheduler.
+#[derive(Clone, Debug)]
+pub struct PortControlTicket {
+    /// Names the call in its [`SignalEnvelope::PortControlComplete`].
+    pub request_id: u64,
+    pub port: RawWord,
+    /// Whether the driver answers a binary. The port may be gone when the
+    /// reply arrives.
+    pub return_binary: bool,
+    /// The port's trace sessions when the call started, which see its reply.
+    pub tracers: Vec<port_trace::PortTracer>,
+}
+
+/// A process's wait for the reply to a [`PortControlTicket`]. The parked call
+/// runs again once `outcome` is there, and only builds its result.
+#[derive(Debug)]
+pub struct PortControlWait {
+    pub ticket: PortControlTicket,
+    pub profile: Option<trace_registry::PortCallProfileSnapshot>,
+    /// The driver's reply, or the atom the call fails with.
+    pub outcome: Option<Result<Vec<u8>, u32>>,
+}
+
 pub struct ColdSuspendedState {
     /// `process_flag(scheduler, N)` / `{scheduler, N}` binding, `0` when unbound.
     pub bound_scheduler: u16,
@@ -2800,8 +2823,9 @@ pub struct ColdSuspendedState {
     /// other messages do not end (`code_server:call/1`).
     pub parked_on_code_op: bool,
     /// Parked waiting on an internal scheduler/runtime completion (`AwaitDirty`,
-    /// `ProcessInfoWait`, or `TraceChangeWait`): ordinary mailbox messages must not
-    /// spuriously wake the actor before the internal completion signal arrives.
+    /// `ProcessInfoWait`, `PortControlWait`, or `TraceChangeWait`): ordinary
+    /// mailbox messages must not spuriously wake the actor before the internal
+    /// completion signal arrives.
     pub parked_on_internal_wait: bool,
     pub last_fault_pc: u32,
     /// The fault code a process that faulted stopped with, which a monitor set up
@@ -2908,6 +2932,8 @@ pub struct ColdSuspendedState {
     pub isolate_quota_refused: bool,
     /// The process whose `process_info` reply this process is parked on.
     pub process_info_wait: Option<RawWord>,
+    /// The `port_control/3` call this process is parked in.
+    pub port_control_wait: Option<Box<PortControlWait>>,
     /// That reply, once it arrives, for the re-run call to take.
     pub process_info_reply: Option<DetachedTerm>,
     /// A `trace/3` parked until the tracees it changed acknowledge the change.
@@ -3028,6 +3054,7 @@ impl ColdSuspendedState {
                 max_heap_reached: None,
                 isolate_quota_refused: false,
                 process_info_wait: None,
+                port_control_wait: None,
                 process_info_reply: None,
                 trace_change_wait: None,
                 dirty_nif_done: false,
@@ -3150,6 +3177,7 @@ impl ColdSuspendedState {
             && self.max_heap_reached.is_none()
             && !self.isolate_quota_refused
             && self.process_info_wait.is_none()
+            && self.port_control_wait.is_none()
             && self.process_info_reply.is_none()
             && self.trace_change_wait.is_none()
             && !self.dirty_nif_done
@@ -3197,6 +3225,7 @@ impl ColdSuspendedState {
             || self.pending_service_step.is_some()
             || self.parked_bif.is_some()
             || self.trace_change_wait.is_some()
+            || self.port_control_wait.is_some()
             || self.parked_on_dirty_nif
             || has_parked_dirty_snap
         {
@@ -3269,6 +3298,7 @@ impl ColdSuspendedState {
                 max_heap_reached: self.max_heap_reached,
                 isolate_quota_refused: self.isolate_quota_refused,
                 process_info_wait: self.process_info_wait,
+                port_control_wait: None,
                 process_info_reply: self.process_info_reply.clone(),
                 trace_change_wait: None,
                 dirty_nif_done: self.dirty_nif_done,

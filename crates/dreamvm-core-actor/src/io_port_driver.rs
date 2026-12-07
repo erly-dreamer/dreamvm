@@ -32,12 +32,12 @@ use dreamvm_core_word::{
     ATOM_ERROR, ATOM_NORMAL, ATOM_OK, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_TUPLE,
 };
 
-use crate::Actor;
 use crate::kernel::{
     DetachedTerm, PidSlotDirectory, ProcBinVec, ProcessSlab, SignalEnvelope, SlabCustody,
     flush_monitor_down_from_mailbox, read_local_ref_id,
 };
 use crate::port_trace::{self, PortTraceEvent, PortTracer};
+use crate::{Actor, PortControlTicket};
 
 /// Hard VM-wide port table ceiling (`SystemLimit`), OTP's `ERTS_PTAB_MAX_SIZE`.
 pub const MAX_PORTS: usize = 1 << 27;
@@ -265,6 +265,9 @@ pub struct PortInfo {
     pub links: Vec<RawWord>,
     /// Processes monitoring the port, oldest first (`port_info(Port, monitored_by)`).
     pub monitored_by: Vec<RawWord>,
+    /// Processes the port's driver monitors (`port_info(Port, monitors)`), one
+    /// entry for each monitor.
+    pub monitors: Vec<RawWord>,
     pub input_bytes: u64,
     pub output_bytes: u64,
     pub input_msgs: u64,
@@ -280,6 +283,29 @@ pub struct PortInfo {
 // ============================================================================
 // PortDriver Trait & Monomorphized Built-In Drivers
 // ============================================================================
+
+/// How a driver answers a `port_control/3` it may finish off the scheduler.
+#[derive(Debug)]
+pub enum DriverControl {
+    /// The reply, or the atom the call fails with.
+    Ready(Result<Vec<u8>, u32>),
+    /// The driver sends the caller exactly one
+    /// [`SignalEnvelope::PortControlComplete`](crate::SignalEnvelope::PortControlComplete)
+    /// with this id, also when the port closes first.
+    Deferred { request_id: u64 },
+}
+
+/// A started `port_control/3` ([`PortTable::port_control_start`]).
+#[derive(Debug)]
+pub enum PortControlStart {
+    Ready {
+        reply: Vec<u8>,
+        /// Whether the call answers a binary instead of a byte list.
+        return_binary: bool,
+    },
+    /// The caller parks until the driver completes the call.
+    Parked(PortControlTicket),
+}
 
 /// Sans-IO synchronous nonblocking port driver interface (`0` `Box<dyn Future>`).
 pub trait PortDriver: Send + Sync {
@@ -306,6 +332,23 @@ pub trait PortDriver: Send + Sync {
     fn control_from(&self, caller: RawWord, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
         let _ = caller;
         self.control(command, data)
+    }
+
+    /// [`Self::control_from`] for a process that can park, so a driver may run
+    /// a request that blocks off the scheduler.
+    fn control_or_defer(&self, caller: RawWord, command: u32, data: &[u8]) -> DriverControl {
+        DriverControl::Ready(self.control_from(caller, command, data))
+    }
+
+    /// The port closes behind output it still writes ([`Self::flush`]): fails
+    /// the deferred `port_control/3` calls. No table lock is held.
+    fn abort_pending_controls(&self) {}
+
+    /// The processes the driver monitors (`driver_monitor_process`), one entry
+    /// for each monitor. Runs under the port's lock, so it may only take locks
+    /// that are never held while calling into the table.
+    fn monitors(&self) -> Vec<RawWord> {
+        Vec::new()
     }
 
     /// `port_command/2,3` from `caller`. Retries after a partial or blocked
@@ -541,6 +584,29 @@ impl PortDriverKind {
         match self {
             Self::Custom(d) => d.control_from(caller, command, data),
             _ => self.control(command, data),
+        }
+    }
+
+    #[inline]
+    pub fn control_or_defer(&self, caller: RawWord, command: u32, data: &[u8]) -> DriverControl {
+        match self {
+            Self::Custom(d) => d.control_or_defer(caller, command, data),
+            _ => DriverControl::Ready(self.control(command, data)),
+        }
+    }
+
+    #[inline]
+    pub fn abort_pending_controls(&self) {
+        if let Self::Custom(d) = self {
+            d.abort_pending_controls();
+        }
+    }
+
+    #[inline]
+    pub fn monitors(&self) -> Vec<RawWord> {
+        match self {
+            Self::Custom(d) => d.monitors(),
+            _ => Vec::new(),
         }
     }
 
@@ -1690,7 +1756,8 @@ struct Retired {
     owner: RawWord,
     sched_home: u16,
     tracers: Vec<PortTracer>,
-    closing: bool,
+    /// The driver of a port that closes behind output it still writes.
+    closing: Option<Arc<PortDriverKind>>,
     /// `Some(was_linked)` when the owner was unlinked.
     unlinked: Option<bool>,
     format: PortPacketFormat,
@@ -2486,7 +2553,7 @@ impl PortTable {
             owner: RawWord(owner),
             sched_home: inner.sched_home,
             tracers: core::mem::take(&mut inner.tracers),
-            closing,
+            closing: inner.driver.as_ref().filter(|_| closing).cloned(),
             unlinked: unlink.then_some(owner_was_linked),
             format: inner.packet_format,
         };
@@ -2551,6 +2618,9 @@ impl PortTable {
         if let Some(drv) = driver {
             drv.close();
         }
+        if let Some(drv) = &closing {
+            drv.abort_pending_controls();
+        }
         if let Some(tid) = ticket {
             let owner_home = owner.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
             host.complete_io_trap(tid, port, owner, owner_home);
@@ -2572,7 +2642,7 @@ impl PortTable {
         for waiter_raw in waiters {
             host.resume_busy_waiter(RawWord(waiter_raw), port);
         }
-        if closing {
+        if closing.is_some() {
             self.complete_close_start(port, generation, local_id, slot, host);
         }
     }
@@ -2604,7 +2674,7 @@ impl PortTable {
             owner_pid,
             sched_home,
             tracers,
-            closing,
+            flushing,
         ) = {
             let mut inner = lock_mutex(&slot.inner);
             let sched_home = inner.sched_home;
@@ -2619,7 +2689,8 @@ impl PortTable {
             // it out before the port stops: it stays installed and the slot stays
             // listed until its [`PortTable::finish_close`]. A driver without
             // eligible output stops now and discards it.
-            let closing = inner.driver.as_ref().is_some_and(|d| d.flush());
+            let flushing = inner.driver.as_ref().filter(|d| d.flush()).cloned();
+            let closing = flushing.is_some();
             inner.closing = closing;
             inner.close_start_in_progress = closing;
             inner.finish_close_pending = false;
@@ -2666,7 +2737,7 @@ impl PortTable {
             slot.sync_probe(&inner);
             (
                 next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home, tracers,
-                closing,
+                flushing,
             )
         };
 
@@ -2682,6 +2753,9 @@ impl PortTable {
         if let Some(drv) = driver {
             drv.close();
         }
+        if let Some(drv) = &flushing {
+            drv.abort_pending_controls();
+        }
         if let Some(tid) = ticket {
             let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
             host.complete_io_trap(tid, port, owner_pid, owner_home);
@@ -2694,7 +2768,7 @@ impl PortTable {
             port_trace::ATOM_CLOSED,
             || vec![port_trace::word(RawWord::atom(atom_normal))],
         );
-        if !closing {
+        if flushing.is_none() {
             trace_send(host, port, &tracers, caller_pid, || {
                 port_trace::word(RawWord::atom(atom_closed))
             });
@@ -2709,7 +2783,7 @@ impl PortTable {
         for waiter_raw in waiters {
             host.resume_busy_waiter(RawWord(waiter_raw), port);
         }
-        if closing {
+        if flushing.is_some() {
             self.complete_close_start(port, generation, local_id, &slot, host);
         } else {
             host.deliver_port_status(caller_pid, port, atom_closed);
@@ -3997,6 +4071,10 @@ impl PortTable {
             connected_owner: RawWord(inner.connected_owner),
             links: inner.links.iter().copied().map(RawWord).collect(),
             monitored_by: inner.monitors.iter().map(|m| RawWord(m.watcher)).collect(),
+            monitors: inner
+                .driver
+                .as_ref()
+                .map_or_else(Vec::new, |driver| driver.monitors()),
             input_bytes: inner.input_bytes,
             output_bytes: inner.output_bytes,
             input_msgs: inner.input_msgs,
@@ -4014,6 +4092,7 @@ impl PortTable {
         })
     }
 
+    /// `port_control/3` for a caller that waits for the reply in place.
     pub fn port_control(
         &self,
         port: RawWord,
@@ -4022,28 +4101,68 @@ impl PortTable {
         data: &[u8],
         host: &dyn IoTrapHost,
     ) -> Result<Vec<u8>, PortError> {
-        self.driver_control(port, caller, cmd, data, host)
+        let (drv, _, tracers) = self.driver_control_start(port, caller, cmd, data, host)?;
+        let reply = drv
+            .control_from(caller, cmd, data)
+            .map_err(|_| PortError::BadArg)?;
+        Self::trace_control_reply(port, &tracers, caller, &reply, host);
+        Ok(reply)
     }
 
-    /// `erts_port_control` (`io.c`): a traced port reports the request as
-    /// `'receive'` `{Caller, {control, {Cmd, Data}}}` and its reply as `send`
-    /// `{Port, {control, Reply}}` to the caller. (No driver DREAM implements has
-    /// OTP's `call` callback, so `port_call/3` reports nothing.)
-    fn driver_control(
+    /// `port_control/3` for a process that can park. A parked call's reply is
+    /// traced with [`Self::trace_control_reply`].
+    pub fn port_control_start(
         &self,
         port: RawWord,
         caller: RawWord,
         cmd: u32,
         data: &[u8],
         host: &dyn IoTrapHost,
-    ) -> Result<Vec<u8>, PortError> {
+    ) -> Result<PortControlStart, PortError> {
+        let (drv, return_binary, tracers) =
+            self.driver_control_start(port, caller, cmd, data, host)?;
+        match drv.control_or_defer(caller, cmd, data) {
+            DriverControl::Ready(reply) => {
+                let reply = reply.map_err(|_| PortError::BadArg)?;
+                Self::trace_control_reply(port, &tracers, caller, &reply, host);
+                Ok(PortControlStart::Ready {
+                    reply,
+                    return_binary,
+                })
+            }
+            DriverControl::Deferred { request_id } => {
+                Ok(PortControlStart::Parked(PortControlTicket {
+                    request_id,
+                    port,
+                    return_binary,
+                    tracers,
+                }))
+            }
+        }
+    }
+
+    /// `erts_port_control` (`io.c`): a traced port reports the request as
+    /// `'receive'` `{Caller, {control, {Cmd, Data}}}` and its reply as `send`
+    /// `{Port, {control, Reply}}` to the caller. (No driver DREAM implements has
+    /// OTP's `call` callback, so `port_call/3` reports nothing.)
+    ///
+    /// Returns the driver, whether it answers binaries, and the port's trace
+    /// sessions, all read from the live port at once.
+    fn driver_control_start(
+        &self,
+        port: RawWord,
+        caller: RawWord,
+        cmd: u32,
+        data: &[u8],
+        host: &dyn IoTrapHost,
+    ) -> Result<(Arc<PortDriverKind>, bool, Vec<PortTracer>), PortError> {
         let Some((generation, local_id)) = unpack_local_port(port) else {
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
             return Err(PortError::BadArg);
         };
-        let (drv, tracers) = {
+        let (drv, return_binary, tracers) = {
             let inner = lock_mutex(&slot.inner);
             if !inner.alive || inner.generation != generation {
                 return Err(PortError::BadArg);
@@ -4051,7 +4170,8 @@ impl PortTable {
             let Some(drv) = inner.driver.as_ref().map(Arc::clone) else {
                 return Err(PortError::BadArg);
             };
-            (drv, inner.tracers.clone())
+            let return_binary = drv.control_returns_binary();
+            (drv, return_binary, inner.tracers.clone())
         };
         trace_receive(host, port, &tracers, caller, || {
             port_trace::tuple_term(&[
@@ -4062,19 +4182,27 @@ impl PortTable {
                 ]),
             ])
         });
-        let reply = drv
-            .control_from(caller, cmd, data)
-            .map_err(|_| PortError::BadArg)?;
-        trace_send(host, port, &tracers, caller, || {
+        Ok((drv, return_binary, tracers))
+    }
+
+    /// Reports the `reply` of a `port_control/3` call to `tracers`, the port's
+    /// sessions when the call started.
+    pub fn trace_control_reply(
+        port: RawWord,
+        tracers: &[PortTracer],
+        caller: RawWord,
+        reply: &[u8],
+        host: &dyn IoTrapHost,
+    ) {
+        trace_send(host, port, tracers, caller, || {
             port_trace::tuple_term(&[
                 port_trace::word(port),
                 port_trace::tuple_term(&[
                     port_trace::word(RawWord::atom(ATOM_CONTROL)),
-                    port_trace::binary_term(&reply),
+                    port_trace::binary_term(reply),
                 ]),
             ])
         });
-        Ok(reply)
     }
 
     /// Sets or clears `port`'s busy state for a driver that queues its own output
@@ -4120,23 +4248,6 @@ impl PortTable {
                 .driver
                 .as_ref()
                 .is_some_and(|driver| driver.soft_busy())
-    }
-
-    /// Whether `port_control/3` on `port` answers a binary instead of a byte list.
-    pub fn port_control_returns_binary(&self, port: RawWord) -> bool {
-        let Some((generation, local_id)) = unpack_local_port(port) else {
-            return false;
-        };
-        let Some(slot) = self.slot_arc(local_id) else {
-            return false;
-        };
-        let inner = lock_mutex(&slot.inner);
-        inner.alive
-            && inner.generation == generation
-            && inner
-                .driver
-                .as_ref()
-                .is_some_and(|driver| driver.control_returns_binary())
     }
 
     pub fn port_call(&self, port: RawWord, cmd: u32, data: &[u8]) -> Result<Vec<u8>, PortError> {
