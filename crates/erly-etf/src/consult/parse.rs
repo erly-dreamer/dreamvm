@@ -335,7 +335,7 @@ impl<'a> Parser<'a> {
             TokenKind::Minus => self.parse_prefix_minus().map(ParseStep::Complete),
             other => {
                 let (line, col) = (t.line, t.col);
-                let found = format!("{other:?}");
+                let found = found_token(other);
                 Err(ParseError {
                     line,
                     col,
@@ -2166,6 +2166,7 @@ fn found_token(kind: &TokenKind) -> String {
     match kind {
         TokenKind::Atom(_) => "atom".to_string(),
         TokenKind::QuotedAtom(_) => "quoted atom".to_string(),
+        TokenKind::Reserved(word) => format!("reserved word `{word}`"),
         TokenKind::Integer(_) => "integer literal".to_string(),
         TokenKind::NegativeInteger(_) => "negative integer literal".to_string(),
         TokenKind::Float(_) => "float literal".to_string(),

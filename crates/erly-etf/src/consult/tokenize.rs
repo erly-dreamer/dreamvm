@@ -28,8 +28,12 @@ pub(crate) struct Token {
 /// The shape of a token.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TokenKind {
-    /// An unquoted atom or keyword starting with a lowercase Latin-1 letter.
+    /// An unquoted atom starting with a lowercase Latin-1 letter.
     Atom(String),
+    /// An unquoted Erlang reserved word other than `fun` (`case`, `and`,
+    /// ...). `erl_scan` returns these as keyword tokens, which no term
+    /// production accepts; a reserved word is an atom only when quoted.
+    Reserved(String),
     /// A single-quoted atom (already unescaped).
     QuotedAtom(String),
     /// An integer literal (decimal or base-prefixed). Stored as raw string
@@ -685,9 +689,11 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        // 'fun' is the only keyword we need to distinguish.
         if s == "fun" {
             return Ok(TokenKind::Fun);
+        }
+        if erly_symbols::is_reserved_word(&s) {
+            return Ok(TokenKind::Reserved(s));
         }
         Ok(TokenKind::Atom(s))
     }

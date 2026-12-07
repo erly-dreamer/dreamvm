@@ -209,3 +209,27 @@ fn reserved_keyword_atoms_round_trip_via_quoted_form() {
         assert_eq!(reparsed, parsed, "round-trip changed value for `{kw}`");
     }
 }
+
+/// Every `erl_scan` reserved word is a keyword token, not an atom, so a
+/// bare one is a syntax error (OTP 29.1.2 `file:consult` answers
+/// `{error, {1, erl_parse, ["syntax error before: ", ...]}}`); the quoted
+/// spelling is the atom.
+#[test]
+fn bare_reserved_words_are_rejected_and_quoted_ones_are_atoms() {
+    for word in [
+        "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case",
+        "catch", "cond", "div", "else", "end", "if", "let", "maybe", "not", "of", "or", "orelse",
+        "receive", "rem", "try", "when", "xor",
+    ] {
+        for src in [format!("{word}."), format!("{{a, {word}}}.")] {
+            let err = parse_term(src.as_bytes()).unwrap_err();
+            assert!(
+                matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+                "bare `{word}` in {src:?} must be a syntax error, got {err:?}"
+            );
+        }
+        assert_eq!(parse_term(format!("'{word}'.").as_bytes()), Ok(atom(word)));
+    }
+    // A reserved word as a prefix of a longer name is an ordinary atom.
+    assert_eq!(parse_term(b"case_x."), Ok(atom("case_x")));
+}
