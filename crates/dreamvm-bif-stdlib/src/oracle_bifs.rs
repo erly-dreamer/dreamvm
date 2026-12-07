@@ -1958,6 +1958,18 @@ struct CompiledPattern {
     patterns: Vec<Vec<u8>>,
 }
 
+impl CompiledPattern {
+    /// The program for `patterns`, which must be what `compile_pattern/1` admits: at least
+    /// one pattern, none of them empty. The tag follows from how many there are.
+    fn new(patterns: Vec<Vec<u8>>) -> Option<Self> {
+        if patterns.is_empty() || patterns.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let tag = if patterns.len() == 1 { "bm" } else { "ac" };
+        Some(Self { tag, patterns })
+    }
+}
+
 /// `MagicRefPayload::Custom` kind of a [`CompiledPattern`].
 const COMPILED_PATTERN_KIND: u32 = dreamvm_core_heap::cold_resources::COMPILED_PATTERN_MAGIC_KIND;
 
@@ -2023,53 +2035,57 @@ fn extract_raw_patterns(heap: &HeapMut<'_>, pat_w: RawWord) -> Option<Vec<Vec<u8
     Some(out)
 }
 
+/// Captures and restores [`CompiledPattern`] magic references in boot snapshots.
+struct CompiledPatternSerializer;
+
+impl dreamvm_core_heap::cold_resources::BootColdSerializer for CompiledPatternSerializer {
+    fn try_capture(
+        &self,
+        any: &(dyn core::any::Any + Send + Sync + 'static),
+    ) -> Option<dreamvm_core_heap::cold_resources::BootColdDescriptor> {
+        let cp = any.downcast_ref::<CompiledPattern>()?;
+        Some(
+            dreamvm_core_heap::cold_resources::BootColdDescriptor::CompiledPattern {
+                is_bm: cp.tag == "bm",
+                patterns: cp.patterns.clone(),
+            },
+        )
+    }
+
+    fn try_rehydrate(
+        &self,
+        desc: &dreamvm_core_heap::cold_resources::BootColdDescriptor,
+    ) -> Option<dreamvm_core_heap::cold_resources::RehydratedBootCold> {
+        let dreamvm_core_heap::cold_resources::BootColdDescriptor::CompiledPattern {
+            is_bm,
+            patterns,
+        } = desc
+        else {
+            return None;
+        };
+        // A descriptor is as `compile_pattern/1` would have built it, role included.
+        let pattern = CompiledPattern::new(patterns.clone())?;
+        if (pattern.tag == "bm") != *is_bm {
+            return None;
+        }
+        let bytes = patterns.iter().map(Vec::len).sum();
+        Some((
+            std::sync::Arc::new(pattern),
+            None,
+            bytes,
+            core::any::type_name::<CompiledPattern>(),
+        ))
+    }
+}
+
 /// Registers the idempotent [`dreamvm_core_heap::cold_resources::BootColdSerializer`]
 /// for `binary:compile_pattern/1` (`CompiledPattern`) magic references (`SNAP-1`).
 pub fn ensure_compiled_pattern_serializer_registered() {
-    use dreamvm_core_heap::cold_resources::{
-        BootColdDescriptor, BootColdSerializer, ResourceDtor, register_boot_cold_serializer,
-    };
-    struct CompiledPatternSerializer;
-    impl BootColdSerializer for CompiledPatternSerializer {
-        fn try_capture(
-            &self,
-            any: &(dyn core::any::Any + Send + Sync + 'static),
-        ) -> Option<BootColdDescriptor> {
-            let cp = any.downcast_ref::<CompiledPattern>()?;
-            Some(BootColdDescriptor::CompiledPattern {
-                is_bm: cp.tag == "bm",
-                patterns: cp.patterns.clone(),
-            })
-        }
-
-        fn try_rehydrate(
-            &self,
-            desc: &BootColdDescriptor,
-        ) -> Option<(
-            std::sync::Arc<dyn core::any::Any + Send + Sync + 'static>,
-            Option<ResourceDtor>,
-            usize,
-            &'static str,
-        )> {
-            let BootColdDescriptor::CompiledPattern { is_bm, patterns } = desc else {
-                return None;
-            };
-            let tag = if *is_bm { "bm" } else { "ac" };
-            let bytes = patterns.iter().map(Vec::len).sum();
-            Some((
-                std::sync::Arc::new(CompiledPattern {
-                    tag,
-                    patterns: patterns.clone(),
-                }),
-                None,
-                bytes,
-                core::any::type_name::<CompiledPattern>(),
-            ))
-        }
-    }
     static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INIT.get_or_init(|| {
-        register_boot_cold_serializer(std::sync::Arc::new(CompiledPatternSerializer));
+        dreamvm_core_heap::cold_resources::register_boot_cold_serializer(std::sync::Arc::new(
+            CompiledPatternSerializer,
+        ));
     });
 }
 
@@ -2083,10 +2099,13 @@ fn cbif_binary_compile_pattern_1<'call>(
     let Some(patterns) = extract_raw_patterns(&env.ctx.heap, args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let tag = if patterns.len() == 1 { "bm" } else { "ac" };
+    let Some(pattern) = CompiledPattern::new(patterns) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let tag = pattern.tag;
     let cold = env.resources.alloc_magic_ref(MagicRefPayload::Custom {
         kind_tag: COMPILED_PATTERN_KIND,
-        data: std::sync::Arc::new(CompiledPattern { tag, patterns }),
+        data: std::sync::Arc::new(pattern),
     });
     let reference = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
     let tag_atom = RawWord::atom(env.atoms.intern(tag));
@@ -4588,6 +4607,26 @@ mod otp_argument_order_tests {
             assert_eq!(format(env, &[negative_decimals]), None);
             assert_eq!(format(env, &[short, negative_decimals]), None);
         });
+    }
+
+    /// A restored compiled pattern is one `compile_pattern/1` could have built: patterns
+    /// that are not empty, in the role their count gives.
+    #[test]
+    fn compiled_pattern_restore_refuses_what_compile_pattern_would_not_build() {
+        use dreamvm_core_heap::cold_resources::{BootColdDescriptor, BootColdSerializer};
+        let restore = |is_bm: bool, patterns: Vec<Vec<u8>>| {
+            CompiledPatternSerializer
+                .try_rehydrate(&BootColdDescriptor::CompiledPattern { is_bm, patterns })
+                .is_some()
+        };
+        assert!(restore(true, vec![b"a".to_vec()]));
+        assert!(restore(false, vec![b"a".to_vec(), b"b".to_vec()]));
+        // No patterns, an empty pattern, and a role the pattern count does not give.
+        assert!(!restore(true, vec![]));
+        assert!(!restore(false, vec![]));
+        assert!(!restore(false, vec![b"a".to_vec(), Vec::new()]));
+        assert!(!restore(false, vec![b"a".to_vec()]));
+        assert!(!restore(true, vec![b"a".to_vec(), b"b".to_vec()]));
     }
 
     /// OTP's `make_tuple/2,3` admit arities up to `MAX_ARITYVAL`, `2^24 - 1`; one
