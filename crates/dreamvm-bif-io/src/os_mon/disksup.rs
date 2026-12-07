@@ -83,6 +83,8 @@ fn is_remote_device(device: &str) -> bool {
 /// One enumerated local mount before statvfs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
+    /// Device field from `/proc/mounts` field 1 (`tmpfs`, `/dev/sda1`, ...).
+    pub device: String,
     /// Mount point path as the kernel wrote it, unescaped; the `Id` in
     /// disksup's tuples is its display text. The bytes need not be UTF-8.
     pub mount_point: Vec<u8>,
@@ -105,13 +107,14 @@ pub fn parse_mounts(contents: &[u8]) -> Vec<Mount> {
             let mut fields = line
                 .split(u8::is_ascii_whitespace)
                 .filter(|field| !field.is_empty());
-            let device = String::from_utf8_lossy(fields.next()?);
+            let device = String::from_utf8_lossy(fields.next()?).into_owned();
             let mount_point = unescape_mount(fields.next()?);
             let fstype = String::from_utf8_lossy(fields.next()?).into_owned();
             if is_skipped_fstype(&fstype) || is_remote_device(&device) {
                 return None;
             }
             Some(Mount {
+                device,
                 mount_point,
                 fstype,
             })
@@ -152,41 +155,52 @@ pub struct DiskUsage {
     /// Total size in KiB (`ceil(f_blocks * f_frsize / 1024)`).
     pub total_kib: u128,
     /// Available-to-unprivileged size in KiB
-    /// (`ceil(f_bavail * f_frsize / 1024)`).
-    pub available_kib: u128,
+    /// (`ceil(f_bavail * f_frsize / 1024)`). Negative when the filesystem
+    /// reports a reserve overrun, as GNU `df` prints it.
+    pub available_kib: i128,
     /// Integer percent used, computed like GNU `df`.
     pub capacity: u64,
+}
+
+/// Reinterpret an unsigned `f_bavail` the way GNU `df` does: a set top bit
+/// means the provider reported a negative count (reserved blocks exceed free
+/// blocks).
+fn signed_bavail(bavail: u64) -> i128 {
+    i128::from(i64::from_ne_bytes(bavail.to_ne_bytes()))
 }
 
 /// Compute the `df`-equivalent capacity percent from raw statvfs block counts.
 ///
 /// GNU coreutils `df`: `pct = ceil(100 * used / (used + available))` with
-/// `used = f_blocks - f_bfree`, `available = f_bavail`. A filesystem with zero
-/// total blocks reports 0 (df prints `-`/`0%` there). Saturates at 100.
+/// `used = f_blocks - f_bfree`, `available = f_bavail` read as a signed count.
+/// A negative `available` shrinks the denominator, so an overrun filesystem
+/// reports more than 100% (90 used, -5 available is 106%). A filesystem with a
+/// non-positive denominator reports 0 (`df` prints `-` there).
 ///
 /// # Panics
 ///
-/// Never panics. `pct.min(100)` is at most 100 before the `u64` conversion,
-/// which always fits.
+/// Never panics for any `u64` inputs; the percentage of a `u64` ratio fits a
+/// `u64` unless the denominator is below 1, which returns 0 first.
 pub fn df_capacity(blocks: u64, bfree: u64, bavail: u64) -> u64 {
-    let used = u128::from(blocks.saturating_sub(bfree));
-    let denom = used + u128::from(bavail);
-    if denom == 0 {
+    let used = i128::from(blocks.saturating_sub(bfree));
+    let denom = used + signed_bavail(bavail);
+    if denom <= 0 {
         return 0;
     }
     // ceil(100 * used / denom) via integer arithmetic.
-    let pct = (used * 100).div_ceil(denom);
-    u64::try_from(pct.min(100)).expect("capacity is bounded to 100")
+    let pct = (used * 100 + denom - 1) / denom;
+    u64::try_from(pct).unwrap_or(u64::MAX)
 }
 
 /// Convert statvfs block counts (`f_blocks`/`f_bavail`, in `f_frsize` units) to
-/// KiB, matching GNU `df -k`'s 1024-byte blocks:
-/// `ceil(count * frsize / 1024)`.
-fn blocks_to_kib(count: u64, frsize: u64) -> u128 {
+/// KiB, matching GNU `df -k`'s 1024-byte blocks: `ceil(count * frsize / 1024)`
+/// of the magnitude, with the sign applied afterwards as `df` prints it.
+fn blocks_to_kib(count: i128, frsize: u64) -> i128 {
     // count * frsize is bytes; GNU df rounds a partial 1024-byte reporting
-    // block upward. Use u128 to avoid overflow on a very large filesystem
-    // before the divide.
-    (u128::from(count) * u128::from(frsize)).div_ceil(1024)
+    // block upward. |count| < 2^63 and frsize < 2^64 fit i128 before the divide.
+    let kib = (count.unsigned_abs() * u128::from(frsize)).div_ceil(1024);
+    let kib = i128::try_from(kib).unwrap_or(i128::MAX);
+    if count < 0 { -kib } else { kib }
 }
 
 /// Build a [`DiskUsage`] from a mount point and a raw statvfs result.
@@ -203,8 +217,8 @@ pub fn usage_from_statvfs(
 ) -> DiskUsage {
     DiskUsage {
         id,
-        total_kib: blocks_to_kib(blocks, frsize),
-        available_kib: blocks_to_kib(bavail, frsize),
+        total_kib: blocks_to_kib(i128::from(blocks), frsize).unsigned_abs(),
+        available_kib: blocks_to_kib(signed_bavail(bavail), frsize),
         capacity: df_capacity(blocks, bfree, bavail),
     }
 }
@@ -231,6 +245,18 @@ pub fn statvfs_usage(path: &Path) -> io::Result<DiskUsage> {
         st.f_bavail,
         st.f_frsize,
     ))
+}
+
+/// `stat(2)` the mount point for its device id, then [`statvfs_usage`] it.
+#[cfg(target_os = "linux")]
+fn stat_mount(path: &Path) -> io::Result<(u64, DiskUsage)> {
+    let dev = rustix::fs::stat(path).map_err(io::Error::from)?.st_dev;
+    Ok((dev, statvfs_usage(path)?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stat_mount(_path: &Path) -> io::Result<(u64, DiskUsage)> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -270,33 +296,79 @@ pub fn enumerate_local_disks_cancellable(cancel: &CancelToken) -> Vec<DiskUsage>
     let Ok(contents) = std::fs::read("/proc/mounts") else {
         return Vec::new();
     };
-    enumerate_mounts_with(cancel, &contents, statvfs_usage)
+    enumerate_mounts_with(cancel, &contents, stat_mount)
 }
 
-/// Stat every parsed mount in the raw `/proc/mounts` bytes.
+/// Stat every parsed mount in the raw `/proc/mounts` bytes and keep one row per
+/// live device, as GNU `df` selects mounts.
 ///
 /// The kernel writes mount paths as raw bytes. Each path reaches `stat` as the
 /// bytes it was written in, so a mount whose name is not UTF-8 is measured like
-/// any other; only the row's `id` text is lossy.
+/// any other; only the row's `id` text is lossy. `stat` answers the mount's
+/// `st_dev` and its usage; rows that report zero blocks are dropped after the
+/// device selection, so a pseudo mount never hides a real one.
 fn enumerate_mounts_with(
     cancel: &CancelToken,
     contents: &[u8],
-    mut stat: impl FnMut(&Path) -> io::Result<DiskUsage>,
+    mut stat: impl FnMut(&Path) -> io::Result<(u64, DiskUsage)>,
 ) -> Vec<DiskUsage> {
     use std::os::unix::ffi::OsStrExt;
 
-    let mut disks = Vec::new();
+    struct Entry {
+        mount: Mount,
+        dev: u64,
+        usage: DiskUsage,
+    }
+
+    let mut entries: Vec<Option<Entry>> = Vec::new();
     for mount in parse_mounts(contents) {
         if cancel.is_cancelled() {
             break;
         }
-        if let Ok(usage) = stat(Path::new(std::ffi::OsStr::from_bytes(&mount.mount_point)))
-            && usage.total_kib > 0
-        {
-            disks.push(usage);
+        let Ok((dev, usage)) = stat(Path::new(std::ffi::OsStr::from_bytes(&mount.mount_point)))
+        else {
+            continue;
+        };
+        // A later mount on the same directory hides the earlier one.
+        for earlier in entries.iter_mut() {
+            if earlier
+                .as_ref()
+                .is_some_and(|e| e.mount.mount_point == mount.mount_point)
+            {
+                *earlier = None;
+            }
         }
+        // A device mounted more than once (bind mounts, `/dev` and `/dev/shm`)
+        // reports once, under the mount `df` prefers.
+        let same_dev = entries
+            .iter_mut()
+            .find(|e| e.as_ref().is_some_and(|e| e.dev == dev));
+        if let Some(slot) = same_dev {
+            if prefers_new_mount(&slot.as_ref().expect("matched above").mount, &mount) {
+                *slot = None;
+            } else {
+                continue;
+            }
+        }
+        entries.push(Some(Entry { mount, dev, usage }));
     }
-    disks
+    entries
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.usage)
+        .filter(|usage| usage.total_kib > 0)
+        .collect()
+}
+
+/// GNU `df`'s choice between two mounts of one device: a real device name
+/// (contains `/`) beats a pseudo name such as `tmpfs`, then the mount nearer
+/// the root (shorter path) wins, and the earlier mount wins a tie.
+fn prefers_new_mount(old: &Mount, new: &Mount) -> bool {
+    let (old_real, new_real) = (old.device.contains('/'), new.device.contains('/'));
+    if new_real != old_real {
+        return new_real;
+    }
+    new.mount_point.len() < old.mount_point.len()
 }
 
 #[cfg(test)]
@@ -401,7 +473,23 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
         // OTP performs these additions as arbitrary-precision Erlang integer
         // arithmetic after parsing `df`; the Rust transform must likewise
         // keep the mathematical ratio rather than overflow.
-        assert_eq!(df_capacity(u64::MAX, 0, u64::MAX), 50);
+        let max_avail = i64::MAX as u64;
+        assert_eq!(df_capacity(max_avail, 0, max_avail), 50);
+    }
+
+    #[test]
+    fn overrun_filesystem_keeps_negative_availability_and_exceeds_100_percent() {
+        // 90 used, -5 available, 1 KiB blocks: GNU df prints -5 and 106%.
+        let negative = u64::MAX - 4; // -5 as the unsigned statvfs field
+        assert_eq!(df_capacity(100, 10, negative), 106);
+        let usage = usage_from_statvfs("/full".into(), 100, 10, negative, 1024);
+        assert_eq!(usage.available_kib, -5);
+        assert_eq!(usage.capacity, 106);
+        // The magnitude rounds up before the sign applies, as df prints it.
+        let usage = usage_from_statvfs("/full".into(), 100, 10, negative, 512);
+        assert_eq!(usage.available_kib, -3);
+        // A non-positive denominator has no percentage.
+        assert_eq!(df_capacity(100, 10, u64::MAX - 89), 0);
     }
 
     #[test]
@@ -417,9 +505,10 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
     #[test]
     fn kib_conversion_retains_the_exact_statvfs_product() {
         let expected = u128::from(u64::MAX) * 2;
-        let usage = usage_from_statvfs("/huge".into(), u64::MAX, 0, u64::MAX, 2 * 1024);
+        let max_avail = i64::MAX as u64;
+        let usage = usage_from_statvfs("/huge".into(), u64::MAX, 0, max_avail, 2 * 1024);
         assert_eq!(usage.total_kib, expected);
-        assert_eq!(usage.available_kib, expected);
+        assert_eq!(usage.available_kib, i128::from(i64::MAX) * 2);
     }
 
     #[test]
@@ -439,12 +528,9 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
             if calls == 1 {
                 drop(guard.take());
             }
-            Ok(usage_from_statvfs(
-                mount.to_string_lossy().into_owned(),
-                1,
-                0,
-                1,
-                1024,
+            Ok((
+                calls,
+                usage_from_statvfs(mount.to_string_lossy().into_owned(), 1, 0, 1, 1024),
             ))
         });
 
@@ -462,12 +548,9 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
         let mut looked_up = Vec::new();
         let disks = enumerate_mounts_with(&CancelToken::never(), &mounts, |mount| {
             looked_up.push(mount.as_os_str().as_bytes().to_vec());
-            Ok(usage_from_statvfs(
-                mount.to_string_lossy().into_owned(),
-                1,
-                0,
-                1,
-                1024,
+            Ok((
+                u64::try_from(looked_up.len()).expect("small"),
+                usage_from_statvfs(mount.to_string_lossy().into_owned(), 1, 0, 1, 1024),
             ))
         });
         assert_eq!(
@@ -477,6 +560,71 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
         );
         let ids: Vec<&str> = disks.iter().map(|disk| disk.id.as_str()).collect();
         assert_eq!(ids, ["/", "/mnt/\u{fffd}t\u{fffd}", "/home"]);
+    }
+
+    /// Enumerate `mounts`, answering each mount point's device id from `devs`.
+    fn enumerate_with_devs(mounts: &str, devs: &[(&str, u64)]) -> Vec<String> {
+        enumerate_mounts_with(&CancelToken::never(), mounts.as_bytes(), |path| {
+            let name = path.to_str().expect("test paths are UTF-8");
+            let dev = devs
+                .iter()
+                .find_map(|(mount, dev)| (*mount == name).then_some(*dev))
+                .expect("every test mount has a device id");
+            Ok((dev, usage_from_statvfs(name.to_owned(), 1, 0, 1, 1024)))
+        })
+        .into_iter()
+        .map(|disk| disk.id)
+        .collect()
+    }
+
+    #[test]
+    fn mounts_sharing_a_device_report_once_under_the_shorter_mount() {
+        // `/dev` and `/dev/shm` are different tmpfs instances on some hosts and
+        // one device on others; a shared device id reports the mount nearer
+        // the root.
+        let ids = enumerate_with_devs(
+            "devtmpfs /dev devtmpfs rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n",
+            &[("/dev", 5), ("/dev/shm", 5)],
+        );
+        assert_eq!(ids, ["/dev"]);
+        // Distinct devices stay distinct.
+        let ids = enumerate_with_devs(
+            "devtmpfs /dev devtmpfs rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n",
+            &[("/dev", 5), ("/dev/shm", 6)],
+        );
+        assert_eq!(ids, ["/dev", "/dev/shm"]);
+    }
+
+    #[test]
+    fn bind_mounts_report_once_whichever_order_the_kernel_lists_them() {
+        let ids = enumerate_with_devs(
+            "/dev/sda1 /srv/bind ext4 rw 0 0\n/dev/sda1 /data ext4 rw 0 0\n",
+            &[("/srv/bind", 8), ("/data", 8)],
+        );
+        assert_eq!(ids, ["/data"]);
+        let ids = enumerate_with_devs(
+            "/dev/sda1 /data ext4 rw 0 0\n/dev/sda1 /srv/bind ext4 rw 0 0\n",
+            &[("/srv/bind", 8), ("/data", 8)],
+        );
+        assert_eq!(ids, ["/data"]);
+    }
+
+    #[test]
+    fn a_real_device_name_beats_a_pseudo_name_on_the_same_device() {
+        let ids = enumerate_with_devs(
+            "tmpfs /a tmpfs rw 0 0\n/dev/sda1 /deeper/b ext4 rw 0 0\n",
+            &[("/a", 9), ("/deeper/b", 9)],
+        );
+        assert_eq!(ids, ["/deeper/b"]);
+    }
+
+    #[test]
+    fn an_overmounted_directory_reports_only_the_mount_on_top() {
+        let ids = enumerate_with_devs(
+            "/dev/sda1 /mnt ext4 rw 0 0\n/dev/sdb1 /mnt ext4 rw 0 0\n/dev/sdc1 /home ext4 rw 0 0\n",
+            &[("/mnt", 1), ("/home", 3)],
+        );
+        assert_eq!(ids, ["/mnt", "/home"]);
     }
 
     #[cfg(target_os = "linux")]

@@ -106,9 +106,11 @@ fn core_file_full_lifecycle_and_otp29_posix_parity() {
     let mut owner = RegionOwner::with_capacity(4096, 512);
 
     with_core_file_registry(Arc::clone(&reg), || {
-        let p_a = dream_a.as_os_str().as_bytes().to_vec();
-        let p_b = dream_b.as_os_str().as_bytes().to_vec();
-        let dir_b = dir.path().as_os_str().as_bytes().to_vec();
+        // Native names are NUL-terminated, as `prim_file:internal_name2native/1` leaves them.
+        let native = |path: &std::path::Path| [path.as_os_str().as_bytes(), &[0]].concat();
+        let p_a = native(&dream_a);
+        let p_b = native(&dream_b);
+        let dir_b = native(dir.path());
 
         let open_w = call_file(
             &mut owner,
@@ -999,6 +1001,9 @@ fn core_file_otp29_native_name_decoding_and_normalization_match_otp() {
     let reg = Arc::new(CoreFileRegistry::new());
     let atoms = AtomTable::with_bootstrap();
     let ets = EtsRegistry::new();
+    // Settings live on a VM entered for this test alone, so parallel tests never
+    // see each other's filename policy.
+    let _vm = enter_isolated_vm();
     set_native_name_encoding(Some(NativeNameEncoding::Utf8));
     with_core_file_registry(Arc::clone(&reg), || {
         let mut mismatches = Vec::new();
@@ -1109,7 +1114,6 @@ fn core_file_otp29_native_name_decoding_and_normalization_match_otp() {
         let inner = owner.young[cwd.ptr_index() + 2];
         assert_eq!(render_name_result(&owner, &atoms, inner), "{error,warning}");
     });
-    set_native_name_encoding(None);
 }
 
 #[cfg(target_os = "linux")]
@@ -1560,6 +1564,19 @@ fn file_paths_and_writes_accept_shifted_whole_byte_binaries_like_otp() {
     assert_eq!(written, expected);
 }
 
+/// Enters a fresh VM on this thread, so filename settings a test installs stay
+/// out of every other test; the settings revert when the guard drops.
+fn enter_isolated_vm() -> dreamvm_resources::vm_settings::ContextGuard {
+    use dreamvm_resources::env_store::EnvStore;
+    use dreamvm_resources::vm_settings::{VmContext, enter};
+
+    enter(VmContext::new(Arc::new(EnvStore::from_pairs::<
+        _,
+        &str,
+        &str,
+    >([]))))
+}
+
 #[test]
 fn is_translatable_checks_utf8_across_blocks_of_a_shifted_binary() {
     use dreamvm_resources::env_store::EnvStore;
@@ -1605,6 +1622,45 @@ fn is_translatable_checks_utf8_across_blocks_of_a_shifted_binary() {
     }
 }
 
+/// `set_cwd/1` admits a name at the path limit before it reads any of it, so an
+/// oversized binary is refused without a UTF-8 scan, while an admitted name that is
+/// not UTF-8 is still `{error, no_translation}`.
+#[test]
+fn set_cwd_applies_the_path_limit_before_the_utf8_check() {
+    const MAX: usize = dreamvm_bif_io::core_file::MAX_FILE_PATH_BYTES;
+    let _vm = enter_isolated_vm();
+    dreamvm_bif_io::set_native_name_encoding(Some(dreamvm_bif_io::NativeNameEncoding::Utf8));
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(4096, 512);
+    with_core_file_registry(Arc::new(CoreFileRegistry::new()), || {
+        for (name, shift) in [(vec![b'a'; MAX + 1], 0), (vec![0xff; MAX + 1], 3)] {
+            let ret = call_file_ret(
+                &mut owner,
+                &atoms,
+                &ets,
+                RawWord::NIL,
+                ("prim_file", "set_cwd", 1),
+                |ctx| match shift {
+                    0 => vec![alloc_binary_raw(&mut ctx.heap, &name)],
+                    _ => vec![shifted_binary(ctx, &name, shift)],
+                },
+            );
+            assert_eq!(ret.into_result().unwrap_err(), BifErr::SystemLimit);
+        }
+        for name in [&b"a\xff"[..], &[0xff; 5000][..]] {
+            let reply = call_file_term(
+                &mut owner,
+                &atoms,
+                &ets,
+                ("prim_file", "set_cwd", 1),
+                |ctx| vec![alloc_binary_raw(&mut ctx.heap, name)],
+            );
+            assert_eq!(reply, "{error,no_translation}");
+        }
+    });
+}
+
 #[test]
 fn native_names_past_the_path_limit_answer_enametoolong() {
     const MAX: usize = dreamvm_bif_io::core_file::MAX_FILE_PATH_BYTES;
@@ -1614,11 +1670,7 @@ fn native_names_past_the_path_limit_answer_enametoolong() {
     let terminated = |len| [&vec![b'a'; len][..], &[0]].concat();
     with_core_file_registry(Arc::new(CoreFileRegistry::new()), || {
         // The last is refused from its length alone.
-        for name in [
-            vec![b'a'; MAX + 1],
-            terminated(MAX + 1),
-            terminated(1 << 20),
-        ] {
+        for name in [terminated(MAX + 1), terminated(1 << 20)] {
             let res = call_file(
                 &mut owner,
                 &atoms,
@@ -1886,13 +1938,17 @@ fn directory_open_and_bare_time_option_match_otp() {
         &format!(
             concat!(
                 "P = \"{p}\", ",
-                "io:format(\"~w|~w|~w|~w|~w|~w~n\", [",
+                "io:format(\"~w|~w|~w|~w|~w|~w|~w|~w|~w~n\", [",
                 "prim_file:open(P, [write, directory]), ",
                 "prim_file:open(P, [append, directory]), ",
                 "prim_file:open(P, [read, write, directory]), ",
                 "prim_file:read_file_info(P, [time]), ",
                 "prim_file:read_file_info(\"{m}\", [time]), ",
-                "prim_file:read_file_info(P, [time, {{time, posix}}])]), halt()."
+                "prim_file:read_file_info(P, [time, {{time, posix}}]), ",
+                "prim_file:read_file_info(\"{m}\", [time|tail]), ",
+                "element(1, prim_file:read_file_info(P, [{{time, posix}}|tail])), ",
+                "try prim_file:read_file_info(P, [other|tail]) ",
+                "catch error:E -> E end]), halt()."
             ),
             p = dir.path().display(),
             m = missing.display(),
@@ -1900,7 +1956,10 @@ fn directory_open_and_bare_time_option_match_otp() {
     );
     assert_eq!(
         otp_out.trim(),
-        "{error,einval}|{error,einval}|{error,einval}|{error,badarg}|{error,enoent}|{error,badarg}"
+        concat!(
+            "{error,einval}|{error,einval}|{error,einval}|{error,badarg}|{error,enoent}|",
+            "{error,badarg}|{error,enoent}|ok|function_clause"
+        )
     );
 
     let atoms = AtomTable::with_bootstrap();
@@ -1908,11 +1967,13 @@ fn directory_open_and_bare_time_option_match_otp() {
     let mut owner = RegionOwner::with_capacity(8192, 512);
     let dir_bytes = dir.path().as_os_str().as_bytes().to_vec();
     let missing_bytes = missing.as_os_str().as_bytes().to_vec();
+    // `open_nif/2` takes a native, NUL-terminated name.
+    let native_dir = [&dir_bytes[..], &[0]].concat();
     with_core_file_registry(Arc::new(CoreFileRegistry::new()), || {
         let open = |owner: &mut RegionOwner, modes: &[&str]| {
             call_file_term(owner, &atoms, &ets, ("prim_file", "open_nif", 2), |ctx| {
                 let modes = alloc_atom_list(ctx, &atoms, modes);
-                vec![alloc_binary_raw(&mut ctx.heap, &dir_bytes), modes]
+                vec![alloc_binary_raw(&mut ctx.heap, &native_dir), modes]
             })
         };
         assert_eq!(open(&mut owner, &["write", "directory"]), "{error,einval}");
@@ -1958,6 +2019,57 @@ fn directory_open_and_bare_time_option_match_otp() {
             info(&mut owner, &dir_bytes, &["time", "posix"]),
             "{error,badarg}"
         );
+
+        // The scan stops at the first `time`, so what follows it is never read.
+        let info_tail = |owner: &mut RegionOwner, path: &[u8], head: &[&str]| {
+            call_file_term(
+                owner,
+                &atoms,
+                &ets,
+                ("prim_file", "read_file_info", 2),
+                |ctx| {
+                    let items = head
+                        .iter()
+                        .map(|opt| match *opt {
+                            "posix" => {
+                                let time = RawWord::atom(atoms.intern("time"));
+                                let posix = RawWord::atom(atoms.intern("posix"));
+                                ctx.heap.alloc_tuple2(time, posix)
+                            }
+                            other => RawWord::atom(atoms.intern(other)),
+                        })
+                        .collect::<Vec<_>>();
+                    let tail = RawWord::atom(atoms.intern("tail"));
+                    let mut list = tail;
+                    for item in items.iter().rev() {
+                        list = ctx.heap.alloc_cons(*item, list);
+                    }
+                    vec![alloc_binary_raw(&mut ctx.heap, path), list]
+                },
+            )
+        };
+        assert_eq!(
+            info_tail(&mut owner, &missing_bytes, &["time"]),
+            "{error,enoent}"
+        );
+        assert!(info_tail(&mut owner, &dir_bytes, &["posix"]).starts_with("{ok,"));
+        // An improper tail reached without a match is OTP's `function_clause`.
+        let call = call_file_ret(
+            &mut owner,
+            &atoms,
+            &ets,
+            RawWord::NIL,
+            ("prim_file", "read_file_info", 2),
+            |ctx| {
+                let tail = RawWord::atom(atoms.intern("tail"));
+                let other = RawWord::atom(atoms.intern("other"));
+                vec![
+                    alloc_binary_raw(&mut ctx.heap, &dir_bytes),
+                    ctx.heap.alloc_cons(other, tail),
+                ]
+            },
+        );
+        assert_eq!(call.into_result().unwrap_err(), BifErr::BadArg);
     });
 }
 
@@ -2003,6 +2115,9 @@ fn untranslatable_names_follow_the_warning_mode_in_cwd_and_listings() {
 
     let atoms = AtomTable::with_bootstrap();
     let ets = EtsRegistry::new();
+    // Settings live on a VM entered for this test alone, so parallel tests never
+    // see each other's filename policy.
+    let _vm = enter_isolated_vm();
     set_native_name_encoding(Some(NativeNameEncoding::Utf8));
     for (flag, mode) in [
         ("+fnu", FilenameWarningMode::Warning),

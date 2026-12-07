@@ -58,10 +58,10 @@ pub struct CpuDelta {
 /// `cpu_util_diff` uses when a new CPU appears. Linux counters only ever
 /// advance; a counter that steps backwards (iowait and idle occasionally do)
 /// contributes no jiffies, so a one-step decrease is `0` as OTP's Linux
-/// `val_diff` treats it. OTP reads a larger decrease between 32-bit values as a
-/// 32-bit wrap and adds `2^32`, which would report a window of billions of
-/// jiffies for what is a counter glitch on 64-bit `/proc/stat` values; this
-/// diff keeps it at `0` instead.
+/// `val_diff` treats it. OTP's Linux helper reads wide `/proc/stat` counters but
+/// transmits 32-bit samples, so it reads a larger decrease as a 32-bit wrap and
+/// adds `2^32`. This diff keeps the full-width counters and subtracts with
+/// saturation: a wrap at 32 bits is never observed, and any decrease is `0`.
 ///
 /// A CPU whose counters did not advance at all is charged one `user` jiffy,
 /// as `cpu_util_diff` does for a caller that samples again immediately. Every
@@ -596,22 +596,25 @@ mod shapers {
     }
 
     fn integer_term(value: i64) -> EtfTerm {
+        i128_integer_term(i128::from(value))
+    }
+
+    fn i128_integer_term(value: i128) -> EtfTerm {
         if value >= 0 {
-            u128_integer_term(value as u128)
-        } else if let Ok(integer) = i32::try_from(value) {
-            EtfTerm::Integer(integer)
-        } else {
-            let magnitude = value.unsigned_abs();
-            let bytes = magnitude.to_le_bytes();
-            let used = bytes
-                .iter()
-                .rposition(|byte| *byte != 0)
-                .map_or(0, |index| index + 1);
-            EtfTerm::BigInt(erly_etf::BigInt {
-                sign: erly_etf::Sign::Negative,
-                digits: bytes[..used].to_vec(),
-            })
+            return u128_integer_term(value.unsigned_abs());
         }
+        if let Ok(integer) = i32::try_from(value) {
+            return EtfTerm::Integer(integer);
+        }
+        let bytes = value.unsigned_abs().to_le_bytes();
+        let used = bytes
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(0, |index| index + 1);
+        EtfTerm::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Negative,
+            digits: bytes[..used].to_vec(),
+        })
     }
 
     fn u128_integer_term(value: u128) -> EtfTerm {
@@ -995,7 +998,7 @@ mod shapers {
         EtfTerm::Tuple(vec![
             string_term(&u.id),
             u128_integer_term(u.total_kib),
-            u128_integer_term(u.available_kib),
+            i128_integer_term(u.available_kib),
             integer_term(u.capacity as i64),
         ])
     }
@@ -1214,7 +1217,7 @@ mod shapers {
             let disk = DiskUsage {
                 id: "/huge".to_string(),
                 total_kib: kib,
-                available_kib: u128::from(u64::MAX) + 1,
+                available_kib: i128::from(u64::MAX) + 1,
                 capacity: 50,
             };
             let info = disk_info_tuple(&disk);
@@ -1223,6 +1226,15 @@ mod shapers {
             };
             assert_eq!(integer(&fields[1]), Some(BigInt::from(disk.total_kib)));
             assert_eq!(integer(&fields[2]), Some(BigInt::from(disk.available_kib)));
+
+            let overrun =
+                disksup::usage_from_statvfs("/full".into(), 100, 10, (-5_i64) as u64, 1024);
+            let overrun_info = disk_info_tuple(&overrun);
+            let EtfTerm::Tuple(overrun_fields) = &overrun_info else {
+                panic!("disk info is a tuple");
+            };
+            assert_eq!(integer(&overrun_fields[2]), Some(BigInt::from(-5)));
+            assert_eq!(integer(&overrun_fields[3]), Some(BigInt::from(106)));
         }
     }
 }

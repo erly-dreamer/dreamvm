@@ -1795,7 +1795,9 @@ fn decode_path_arg(
 
 /// The path a native name binary holds, or the reply that refuses it. A name past
 /// [`MAX_FILE_PATH_BYTES`] answers `{error, enametoolong}`, as the host would, before
-/// any of it is copied.
+/// any of it is copied. An unterminated name, or one with a NUL before its terminator,
+/// is `{error, einval}`; OTP's check also lets `<<"a", 0, "b">>` through as `"a"`, and
+/// DREAM rejects it rather than act on a truncated name.
 fn decode_native_binary_path<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     w: RawWord,
@@ -1810,9 +1812,12 @@ fn decode_native_binary_path<'call>(
         Ok(None) => return Err(alloc_error_atom(env.ctx, env.atoms, "einval")),
         Err(_) => return Err(alloc_error_atom(env.ctx, env.atoms, "enametoolong")),
     };
-    // `prim_file:internal_name2native/1` produces NUL-terminated binaries (`<<..., 0>>`),
-    // sometimes doubly so, and `efile_marshal_path` accepts any run of trailing NULs.
-    // Raw un-terminated path binaries from direct callers are also accepted.
+    // `efile_marshal_path` requires a NUL terminator (`prim_file:internal_name2native/1`
+    // appends one, sometimes doubly) and accepts any run of trailing NULs, so a binary
+    // without one is `{error, einval}`.
+    if bytes.last() != Some(&0) {
+        return Err(alloc_error_atom(env.ctx, env.atoms, "einval"));
+    }
     while bytes.last() == Some(&0) {
         bytes.pop();
     }
@@ -2072,6 +2077,11 @@ fn preopen_open_file(
 ) -> Result<File, PosixError> {
     use rustix::fs::{Mode, OFlags, openat};
 
+    // `O_DIRECTORY` with a writable access fails as `EINVAL` on the host route, so a
+    // writable directory open never reaches the read-only open below.
+    if modes.directory && modes.write {
+        return Err(PosixError::Einval);
+    }
     let target = resolve_preopen_at(root_fd, canonical_root, path, true)?;
     if modes.directory {
         let dir_fd = match target {
@@ -2960,15 +2970,16 @@ fn alloc_file_info_record(ctx: &mut BifCtx<'_>, atoms: &AtomTable, info: &FileIn
     ctx.tuple(&elems).raw()
 }
 
-/// The time format `proplist_get_value(time, Opts, local)` selects from `prim_file.erl`: the
-/// first `{time, Format}` or bare `time` (which selects `true`, no format) wins. Only
-/// `local`, `universal` and `posix` are formats; any other selection is `badarg` once
-/// the file is found (`adjust_times/2`).
+/// The time format `proplist_get_value(time, Opts, local)` selects from `prim_file.erl`.
+/// The scan stops at the first `{time, Format}` or bare `time`, whatever follows it, and
+/// an improper tail reached without a match is `badarg` (OTP's `function_clause`).
+/// `Ok(None)` is a selection that is not a format (a bare `time` selects `true`, or
+/// `{time, Other}`); `adjust_times/2` refuses it as `badarg` once the file is found.
 fn parse_time_format_opts(
     ctx: &BifCtx<'_>,
     atoms: &AtomTable,
     opts_w: RawWord,
-) -> Result<FileTimeFormat, BifErr> {
+) -> Result<Option<FileTimeFormat>, BifErr> {
     let mut cur = opts_w;
     let mut count = 0usize;
     while cur.0 != NIL_RAW {
@@ -2979,24 +2990,24 @@ fn parse_time_format_opts(
         let (hd, tl) = ctx.as_cons(ctx.brand_raw(cur)).ok_or(BifErr::BadArg)?;
         let item = hd.raw();
         if atom_eq(atoms, item, "time") {
-            return Err(BifErr::BadArg);
+            return Ok(None);
         }
         if let Some([k, v]) = read_tuple(&ctx.heap, item)
             && atom_eq(atoms, *k, "time")
         {
-            return if atom_eq(atoms, *v, "local") {
-                Ok(FileTimeFormat::Local)
+            return Ok(if atom_eq(atoms, *v, "local") {
+                Some(FileTimeFormat::Local)
             } else if atom_eq(atoms, *v, "universal") {
-                Ok(FileTimeFormat::Universal)
+                Some(FileTimeFormat::Universal)
             } else if atom_eq(atoms, *v, "posix") {
-                Ok(FileTimeFormat::Posix)
+                Some(FileTimeFormat::Posix)
             } else {
-                Err(BifErr::BadArg)
-            };
+                None
+            });
         }
         cur = tl.raw();
     }
-    Ok(FileTimeFormat::Local)
+    Ok(Some(FileTimeFormat::Local))
 }
 
 // ---------------------------------------------------------------------------
@@ -4528,29 +4539,20 @@ fn cbif_read_file_info_common<'ctx, 'call, 'vm>(
     opts_w: RawWord,
     follow: bool,
 ) -> BifRet<'call> {
-    // Validate `Opts` list structure (`proplist_get_value/3` runs before `try` in `prim_file.erl`),
-    // while deferring unknown `{time, T}` validation until AFTER `stat`/`lstat` (`adjust_times/2`)
-    // so missing paths return `{error, enoent}` and existing paths return `{error, badarg}`.
-    let mut cur = opts_w;
-    let mut count = 0usize;
-    while cur.0 != NIL_RAW {
-        if count >= MAX_FILE_LIST_ELEMS {
-            return BifRet::err(BifErr::SystemLimit);
-        }
-        count += 1;
-        let Some((_hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        cur = tl.raw();
-    }
-    let fmt_res = parse_time_format_opts(env.ctx, env.atoms, opts_w);
+    // `proplist_get_value/3` runs first in `prim_file.erl`, stopping at the first `time`
+    // property; an unusable selection is refused after `stat`/`lstat` (`adjust_times/2`),
+    // so missing paths still return `{error, enoent}`.
+    let fmt = match parse_time_format_opts(env.ctx, env.atoms, opts_w) {
+        Ok(fmt) => fmt,
+        Err(e) => return BifRet::err(e),
+    };
     let path = match decode_path_arg(env.ctx, env.atoms, path_w) {
         Ok(DecodedPath::Path(p)) => p,
         Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
-    let probe_fmt = fmt_res.unwrap_or(FileTimeFormat::Posix);
-    let bad_time = fmt_res.is_err();
+    let probe_fmt = fmt.unwrap_or(FileTimeFormat::Posix);
+    let bad_time = fmt.is_none();
     let reg = file_registry_from_env(env);
     match read_info_without_host(&reg, &path, probe_fmt, follow) {
         Some(info) => reply_file_info(env, args, (bad_time, info)),
@@ -5611,18 +5613,32 @@ pub fn cbif_prim_file_set_cwd_1<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     // `is_path_translatable/1`: a list is always translatable, a binary only when it
-    // is valid UTF-8 under a UTF-8 name encoding.
-    if let Some(len) = read_whole_byte_len_in_heap(&env.ctx.heap, path_v.raw())
-        && crate::fs::encoding::resolve_native_name_encoding()
-            == crate::fs::NativeNameEncoding::Utf8
-        && !is_utf8_binary(&env.ctx.heap, path_v.raw(), len)
-    {
-        return alloc_error_atom(env.ctx, env.atoms, "no_translation");
-    }
-    let path = match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
-        Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
-        Err(e) => return BifRet::err(e),
+    // is valid UTF-8 under a UTF-8 name encoding. A name binary is admitted at the path
+    // limit before any of it is read, then read once for both the check and the path.
+    let capped = {
+        let read = env.ctx.heap.as_turn_read();
+        read_binary_any_offset_capped(&read, read.brand(path_v.raw()), MAX_FILE_PATH_BYTES)
+            .map(|view| view.map(BinView::into_vec))
+    };
+    let path = match capped {
+        Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
+        Ok(Some(bytes)) => {
+            if crate::fs::encoding::resolve_native_name_encoding()
+                == crate::fs::NativeNameEncoding::Utf8
+                && core::str::from_utf8(&bytes).is_err()
+            {
+                return alloc_error_atom(env.ctx, env.atoms, "no_translation");
+            }
+            match bytes_to_pathbuf(bytes) {
+                Some(p) => p,
+                None => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
+            }
+        }
+        Ok(None) => match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
+            Ok(DecodedPath::Path(p)) => p,
+            Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
+            Err(e) => return BifRet::err(e),
+        },
     };
     let reg = file_registry_from_env(env);
     match vfs_set_cwd(&reg, &path) {
@@ -6395,7 +6411,8 @@ mod tests {
         with_core_file_registry(Arc::clone(&reg), || {
             owner
                 .with_bif_ctx(|ctx| {
-                    let name = alloc_binary_raw(&mut ctx.heap, path.as_os_str().as_bytes());
+                    let native = [path.as_os_str().as_bytes(), &[0]].concat();
+                    let name = alloc_binary_raw(&mut ctx.heap, &native);
                     let read = RawWord::atom(atoms.intern("read"));
                     let modes = alloc_list_words(ctx, &[read]);
                     let args = [ctx.brand_raw(name), ctx.brand_raw(modes)];
@@ -6425,6 +6442,12 @@ mod tests {
         let atoms = AtomTable::with_bootstrap();
         let ets = EtsRegistry::new();
         let mut owner = RegionOwner::with_capacity(1024, 128);
+        // A VM entered for this test keeps the encoding out of every other test.
+        let _vm = dreamvm_resources::vm_settings::enter(
+            dreamvm_resources::vm_settings::VmContext::new(Arc::new(
+                dreamvm_resources::env_store::EnvStore::from_pairs::<_, &str, &str>([]),
+            )),
+        );
         crate::fs::encoding::set_native_name_encoding(Some(crate::fs::NativeNameEncoding::Utf8));
         owner
             .with_bif_ctx(|ctx| {
@@ -6582,8 +6605,9 @@ mod tests {
                 w
             };
 
-            let p_a = path_a.as_os_str().as_bytes().to_vec();
-            let p_b = path_b.as_os_str().as_bytes().to_vec();
+            // Native names carry the NUL terminator `prim_file.erl` appends.
+            let p_a = [path_a.as_os_str().as_bytes(), &[0]].concat();
+            let p_b = [path_b.as_os_str().as_bytes(), &[0]].concat();
 
             // open_nif(Path, [write, read, binary]) -> {ok, Handle}
             let open_res = call_file(&mut owner, "open_nif", 2, &|ctx| {
@@ -6970,6 +6994,56 @@ mod tests {
 
         vfs_del_dir(&reg, Path::new("/sub")).unwrap();
         assert!(!moved.join("sub").exists());
+    }
+
+    /// A writable `directory` open is refused on the preopened-directory route as the
+    /// host route refuses it, rather than taking a read-only shortcut.
+    #[cfg(unix)]
+    #[test]
+    fn preopen_dir_refuses_a_writable_directory_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("sub")).unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root_fd = rustix::fs::open(
+            &root,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let open = |modes: CoreOpenModes| {
+            preopen_open_file(&root_fd, &root, Path::new("/sub"), modes).map(drop)
+        };
+        let directory = CoreOpenModes {
+            directory: true,
+            ..CoreOpenModes::default()
+        };
+        assert_eq!(
+            open(CoreOpenModes {
+                read: true,
+                ..directory
+            }),
+            Ok(())
+        );
+        for writable in [
+            CoreOpenModes {
+                write: true,
+                ..directory
+            },
+            CoreOpenModes {
+                read: true,
+                write: true,
+                ..directory
+            },
+            CoreOpenModes {
+                append: true,
+                write: true,
+                ..directory
+            },
+        ] {
+            assert_eq!(open(writable), Err(PosixError::Einval), "{writable:?}");
+        }
     }
 
     #[cfg(unix)]
