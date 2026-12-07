@@ -119,10 +119,14 @@ pub fn run(args: ConfigArgs) -> ExitCode {
         },
         ConfigSubcommand::Effective { selection, json } => match resolve(selection, true) {
             Ok((_, res)) => {
-                if json {
-                    println!("{}", res.format_json());
+                let rendered = if json {
+                    format!("{}\n", res.format_json())
                 } else {
-                    print!("{}", res.format_table());
+                    res.format_table()
+                };
+                if let Err(error) = crate::write_stdout_report(rendered.as_bytes()) {
+                    eprintln!("error: cannot write the effective configuration to stdout: {error}");
+                    return ExitCode::FAILURE;
                 }
                 ExitCode::from(EXIT_SUCCESS)
             }

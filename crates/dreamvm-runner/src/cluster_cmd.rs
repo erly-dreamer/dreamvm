@@ -497,9 +497,12 @@ fn parse_simple_term(token: &str) -> Result<Term, String> {
     // A base-10 integer (allowing a leading sign). Out-of-i32-range integers
     // would need a BigInt; the simple-term contract covers atoms / ints /
     // strings, and i32 spans the values the harness needs -- reject anything
-    // wider with a clear message rather than silently truncating.
-    if let Ok(n) = token.parse::<i64>() {
-        let n = i32::try_from(n).map_err(|_| {
+    // wider with a clear message rather than silently truncating. Decimal
+    // syntax decides this, not whether the digits fit a machine integer, so a
+    // token too long for `i64` is refused as well instead of becoming an atom.
+    let digits = token.strip_prefix(['+', '-']).unwrap_or(token);
+    if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        let n = token.parse::<i32>().map_err(|_| {
             format!("integer arg {token} out of i32 range (big integers are a follow-up)")
         })?;
         return Ok(int_term(n));
@@ -2378,8 +2381,26 @@ mod tests {
     #[test]
     fn parse_simple_term_big_integer_rejected() {
         // Out-of-i32-range is a clear error (big integers are a follow-up), not
-        // a silent truncation.
-        assert!(parse_simple_term("9999999999999").is_err());
+        // a silent truncation -- and never an atom named after the digits, even
+        // when the token is too long for i64.
+        for token in [
+            "9999999999999",
+            "2147483648",
+            "-2147483649",
+            "99999999999999999999999",
+            "-99999999999999999999999",
+            "+99999999999999999999999",
+        ] {
+            let error = parse_simple_term(token).expect_err(token);
+            assert!(error.contains("out of i32 range"), "{token}: {error}");
+        }
+        assert_eq!(parse_simple_term("2147483647"), Ok(Term::Integer(i32::MAX)));
+        assert_eq!(
+            parse_simple_term("-2147483648"),
+            Ok(Term::Integer(i32::MIN))
+        );
+        // Digits mixed with letters are still just an atom.
+        assert!(matches!(parse_simple_term("12ab"), Ok(Term::Atom(_))));
     }
 
     #[tokio::test]

@@ -42,9 +42,14 @@ const MAX_LOG_MAX_SIZE: usize = 1 << 30;
 // is the idle threshold that stamps a plain marker when traffic resumes.
 const DEFAULT_LOG_ALIVE_MINUTES: u64 = 15;
 const DEFAULT_LOG_ACTIVITY_MINUTES: u64 = 5;
+/// The most minutes whose seconds fit run_erl's C `int` arithmetic
+/// (`i32::MAX / 60`).
+const MAX_LOG_ALIVE_MINUTES: u64 = 35_791_394;
 const DEFAULT_LOG_ALIVE_FORMAT: &str = "%a %b %e %T %Z %Y";
-// run_erl's ALIVE_BUFFSIZ: the largest strftime format string it accepts.
-const MAX_LOG_ALIVE_FORMAT: usize = 256;
+// run_erl's ALIVE_BUFFSIZ: the largest strftime format string it accepts, and
+// the size of the buffer a rendered timestamp has to fit with its terminator.
+const ALIVE_BUFFSIZ: usize = 256;
+const MAX_LOG_ALIVE_FORMAT: usize = ALIVE_BUFFSIZ;
 // run_erl's fallback when strftime cannot render the format (run_erl.c:605).
 const ALIVE_FORMAT_FALLBACK: &str =
     "(could not format time in 256 positions with current format string.)";
@@ -316,22 +321,13 @@ fn wait_for_supervisor(tool: &str, mut supervisor: Child) -> ExitCode {
 /// handshake and forwards terminal-size changes. Ctrl-D detaches without
 /// stopping the VM; Ctrl-C and SIGINT follow OTP's break path.
 pub(super) fn run_to_erl(args: &[String]) -> ExitCode {
-    let mut force = false;
-    let mut pipe = None;
-    for arg in args {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                eprintln!("Usage: to_erl [-h|-F] [pipe_name|pipe_dir/]");
-                return ExitCode::FAILURE;
-            }
-            "-F" if pipe.is_none() => force = true,
-            value if pipe.is_none() => pipe = Some(value),
-            _ => {
-                eprintln!("Usage: to_erl [-h|-F] [pipe_name|pipe_dir/]");
-                return ExitCode::FAILURE;
-            }
+    let (force, pipe) = match parse_to_erl_args(args) {
+        Ok(parsed) => parsed,
+        Err(refusal) => {
+            eprint!("{refusal}");
+            return ExitCode::FAILURE;
         }
-    }
+    };
 
     let requested = pipe.unwrap_or("/tmp/");
     let base = match resolve_to_erl_pipe(requested) {
@@ -348,6 +344,29 @@ pub(super) fn run_to_erl(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The usage text `to_erl -h` prints (to_erl.c `usage`).
+const TO_ERL_USAGE: &str = "Usage: to_erl [-h|-F] [pipe_name|pipe_dir/]\n\
+     \t-h\tThis help text.\n\
+     \t-F\tForce connection even though pipe is locked by other to_erl process.\n";
+
+/// to_erl.c's `main` looks at the first argument only: `-h...` prints the
+/// usage, `-F...` forces the connection, and any other leading switch is
+/// refused as an invalid option before a pipe is opened. The next argument, if
+/// any, names the pipe, whatever it looks like.
+///
+/// `Err` carries the text for standard error.
+fn parse_to_erl_args(args: &[String]) -> Result<(bool, Option<&str>), String> {
+    let Some(first) = args.first().filter(|arg| arg.starts_with('-')) else {
+        return Ok((false, args.first().map(String::as_str)));
+    };
+    let force = match first.as_bytes().get(1) {
+        Some(b'h') => return Err(TO_ERL_USAGE.to_owned()),
+        Some(b'F') => true,
+        _ => return Err(format!("Invalid option '{first}'\n")),
+    };
+    Ok((force, args.get(1).map(String::as_str)))
 }
 
 fn resolve_to_erl_pipe(requested: &str) -> Result<PathBuf, String> {
@@ -1009,6 +1028,10 @@ impl HeartbeatConfig {
 // malformed value fails loudly at the launcher boundary before the VM starts
 // instead of silently degrading (a negative atoi would give run_erl a negative
 // select timeout).
+//
+// run_erl multiplies the minutes by 60 in a C `int`, so the largest value it can
+// represent is `i32::MAX / 60`. Larger values are refused here too, which also
+// keeps the conversion to seconds from overflowing.
 fn parse_alive_minutes(name: &str, value: &str) -> Result<u64, String> {
     let parsed = value.parse::<u64>().map_err(|_| {
         format!("{name} must be a positive integer number of minutes, got {value:?}")
@@ -1016,6 +1039,11 @@ fn parse_alive_minutes(name: &str, value: &str) -> Result<u64, String> {
     if parsed < 1 {
         return Err(format!(
             "Minimum value for {name} is 1 (current value is {value})"
+        ));
+    }
+    if parsed > MAX_LOG_ALIVE_MINUTES {
+        return Err(format!(
+            "Maximum value for {name} is {MAX_LOG_ALIVE_MINUTES} (current value is {value})"
         ));
     }
     Ok(parsed)
@@ -1034,8 +1062,18 @@ fn parse_alive_minutes(name: &str, value: &str) -> Result<u64, String> {
 /// on the same host. The local branch is plain `localtime()`, which `date`
 /// already renders identically under the inherited `TZ`.
 fn format_alive_timestamp(config: &HeartbeatConfig) -> String {
-    strftime_via_date(&config.format, config.in_utc)
-        .unwrap_or_else(|| ALIVE_FORMAT_FALLBACK.to_string())
+    alive_text(strftime_via_date(&config.format, config.in_utc))
+}
+
+/// run_erl renders into an `ALIVE_BUFFSIZ`-byte buffer with `strftime`, which
+/// reports failure -- and run_erl then prints the fallback text -- when the
+/// result and its terminator do not fit, and also when the result is empty
+/// (run_erl.c:604-609).
+fn alive_text(rendered: Option<String>) -> String {
+    match rendered {
+        Some(text) if !text.is_empty() && text.len() < ALIVE_BUFFSIZ => text,
+        _ => ALIVE_FORMAT_FALLBACK.to_string(),
+    }
 }
 
 struct RotatingLog {
@@ -1959,6 +1997,68 @@ mod tests {
             format: format.to_string(),
             in_utc: false,
         }
+    }
+
+    #[test]
+    fn to_erl_classifies_a_leading_switch_before_any_pipe() {
+        let parse = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            parse_to_erl_args(&owned).map(|(force, pipe)| (force, pipe.map(str::to_owned)))
+        };
+        assert_eq!(parse(&[]), Ok((false, None)));
+        assert_eq!(parse(&["pipe"]), Ok((false, Some("pipe".to_owned()))));
+        assert_eq!(parse(&["-F"]), Ok((true, None)));
+        assert_eq!(parse(&["-F", "dir/"]), Ok((true, Some("dir/".to_owned()))));
+        // Only the first argument is a switch; the next one names the pipe.
+        assert_eq!(parse(&["-F", "-x"]), Ok((true, Some("-x".to_owned()))));
+        assert_eq!(parse(&["-h"]), Err(TO_ERL_USAGE.to_owned()));
+        assert_eq!(parse(&["-hx"]), Err(TO_ERL_USAGE.to_owned()));
+        // Anything else that starts with a dash is refused, not treated as a path.
+        for unknown in ["-x", "--help", "-", "-/tmp/pipe"] {
+            assert_eq!(
+                parse(&[unknown, "pipe"]),
+                Err(format!("Invalid option '{unknown}'\n")),
+                "{unknown}"
+            );
+        }
+    }
+
+    #[test]
+    fn heartbeat_minutes_beyond_run_erl_int_seconds_are_refused() {
+        let lookup = |value: &str| {
+            let value = value.to_owned();
+            move |name: &str| (name == "RUN_ERL_LOG_ALIVE_MINUTES").then(|| value.clone())
+        };
+        let config = HeartbeatConfig::from_lookup(lookup(&MAX_LOG_ALIVE_MINUTES.to_string()))
+            .expect("the largest representable minutes are accepted");
+        assert_eq!(
+            config.alive,
+            Duration::from_secs(MAX_LOG_ALIVE_MINUTES * 60)
+        );
+        // Within u64, but `* 60` would overflow a u64 -- and run_erl's int long before.
+        for beyond in ["35791395", "18446744073709551615", "307445734561825861"] {
+            let error = HeartbeatConfig::from_lookup(lookup(beyond)).expect_err(beyond);
+            assert!(
+                error.contains("Maximum value for RUN_ERL_LOG_ALIVE_MINUTES"),
+                "{error}"
+            );
+        }
+        let activity = |name: &str| {
+            (name == "RUN_ERL_LOG_ACTIVITY_MINUTES").then(|| "18446744073709551615".to_owned())
+        };
+        let error = HeartbeatConfig::from_lookup(activity).expect_err("activity is bounded too");
+        assert!(error.contains("RUN_ERL_LOG_ACTIVITY_MINUTES"), "{error}");
+    }
+
+    #[test]
+    fn alive_timestamp_must_fit_run_erl_buffer() {
+        // strftime(buf, 256, ...) fails when text plus terminator exceed 256 bytes.
+        assert_eq!(alive_text(Some("x".repeat(255))), "x".repeat(255));
+        assert_eq!(alive_text(Some("x".repeat(256))), ALIVE_FORMAT_FALLBACK);
+        // An empty rendering is strftime's return value 0 as well.
+        assert_eq!(alive_text(Some(String::new())), ALIVE_FORMAT_FALLBACK);
+        assert_eq!(alive_text(None), ALIVE_FORMAT_FALLBACK);
+        assert_eq!(alive_text(Some("Mon".to_owned())), "Mon");
     }
 
     #[test]

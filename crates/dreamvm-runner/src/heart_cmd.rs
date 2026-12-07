@@ -127,10 +127,14 @@ impl Settings {
         let mut index = 0;
         while index < args.len() {
             match args[index].as_str() {
-                // heart.c:287-293 accepts 11..=65535 and keeps the default
-                // for anything else, without a diagnostic.
+                // heart.c:277-293 reads the value with `sscanf("%i")` and
+                // accepts 11..=65535; anything else keeps the default, without
+                // a diagnostic.
                 "-ht" => {
-                    if let Some(value) = args.get(index + 1).and_then(|v| v.parse::<u64>().ok())
+                    if let Some(value) = args
+                        .get(index + 1)
+                        .and_then(|v| scan_c_integer(v))
+                        .and_then(|v| u64::try_from(v).ok())
                         && (11..=65535).contains(&value)
                     {
                         beat_timeout = value;
@@ -156,30 +160,102 @@ impl Settings {
     }
 }
 
+/// C `sscanf(text, "%i", &n)`: optional leading space and sign, then a decimal,
+/// `0x` hexadecimal or `0` octal integer. Text after the integer is ignored and
+/// a value too large for `i64` saturates, which every range check rejects.
+/// `None` when no integer starts the text.
+fn scan_c_integer(text: &str) -> Option<i64> {
+    let bytes = text
+        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+        .as_bytes();
+    let (negative, bytes) = match bytes.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        _ => (false, bytes),
+    };
+    let (radix, digits) = match bytes {
+        [b'0', b'x' | b'X', rest @ ..] if rest.first().is_some_and(u8::is_ascii_hexdigit) => {
+            (16, rest)
+        }
+        [b'0', ..] => (8, bytes),
+        _ => (10, bytes),
+    };
+    let mut value: Option<i64> = None;
+    for digit in digits
+        .iter()
+        .map_while(|&byte| char::from(byte).to_digit(radix))
+    {
+        value = Some(
+            value
+                .unwrap_or(0)
+                .saturating_mul(i64::from(radix))
+                .saturating_add(i64::from(digit)),
+        );
+    }
+    value.map(|value| if negative { -value } else { value })
+}
+
+/// C `atoi`: the leading decimal integer of `text`, or 0 when there is none,
+/// clamped to the `int` range.
+fn c_atoi(text: &str) -> i32 {
+    let bytes = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, digits) = match bytes.as_bytes().first() {
+        Some(b'-') => (true, &bytes[1..]),
+        Some(b'+') => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    let magnitude = digits
+        .bytes()
+        .map_while(|byte| char::from(byte).to_digit(10))
+        .fold(0_i64, |acc, digit| {
+            acc.saturating_mul(10).saturating_add(i64::from(digit))
+        });
+    let value = if negative { -magnitude } else { magnitude };
+    i32::try_from(value).unwrap_or(if negative { i32::MIN } else { i32::MAX })
+}
+
 #[cfg(unix)]
 struct State {
     settings: Settings,
     /// The `SET_CMD` override. Empty means fall back to `HEART_COMMAND`.
     command: Vec<u8>,
+    /// When the last beat arrived; `message_loop` starts it.
     last_beat: Instant,
+    /// Where the VM's messages arrive.
+    input: rustix::fd::BorrowedFd<'static>,
+    /// Where replies to the VM go.
+    output: rustix::fd::BorrowedFd<'static>,
 }
 
 #[cfg(unix)]
 impl State {
     fn new(settings: Settings) -> Self {
+        Self::with_io(settings, rustix::stdio::stdin(), rustix::stdio::stdout())
+    }
+
+    fn with_io(
+        settings: Settings,
+        input: rustix::fd::BorrowedFd<'static>,
+        output: rustix::fd::BorrowedFd<'static>,
+    ) -> Self {
         Self {
             settings,
             command: Vec::new(),
             last_beat: Instant::now(),
+            input,
+            output,
         }
     }
 
-    /// heart.c's `message_loop`. The deadline is re-checked on every pass,
+    /// heart.c's `message_loop`. The beat clock starts here, after the startup
+    /// acknowledgement (heart.c:373-375), so a slow acknowledgement does not
+    /// spend the VM's first interval. The deadline is re-checked on every pass,
     /// before any message is read, so a stream that goes quiet is noticed
     /// within one poll interval of the timeout.
     fn message_loop(&mut self) -> Reason {
+        self.last_beat = Instant::now();
         loop {
-            let readable = match wait_for_input(Some(POLL_INTERVAL)) {
+            let readable = match wait_for_input(self.input, Some(POLL_INTERVAL)) {
                 Ok(readable) => readable,
                 Err(error) => {
                     print_error(&format!("error in select. {error}"));
@@ -234,26 +310,22 @@ impl State {
                     .position(|&byte| byte == 0)
                     .unwrap_or(body.len());
                 self.command = body[..end].to_vec();
-                self.acknowledge()
+                self.reply(HEART_ACK, &[]);
+                None
             }
             CLEAR_CMD => {
                 self.command.clear();
-                self.acknowledge()
+                self.reply(HEART_ACK, &[]);
+                None
             }
             GET_CMD => {
                 let reply = self.reboot_command().unwrap_or_default();
-                if reply.len() >= MAX_FRAME {
-                    // heart.c refuses to send a command it could not have
-                    // received, and does not treat the refusal as an error.
-                    return None;
+                // heart.c refuses to send a command it could not have
+                // received, and does not treat the refusal as an error.
+                if reply.len() < MAX_FRAME {
+                    self.reply(HEART_CMD, &reply);
                 }
-                match self.write_message(HEART_CMD, &reply) {
-                    Ok(()) => None,
-                    Err(error) => {
-                        print_error(&format!("cannot send the current command: {error}"));
-                        Some(Reason::Error)
-                    }
-                }
+                None
             }
             PREPARING_CRASH => {
                 print_error("Erlang is crashing .. (waiting for crash dump file)");
@@ -264,14 +336,12 @@ impl State {
         }
     }
 
-    fn acknowledge(&mut self) -> Option<Reason> {
-        match self.write_message(HEART_ACK, &[]) {
-            Ok(()) => None,
-            Err(error) => {
-                print_error(&format!("cannot acknowledge a command: {error}"));
-                Some(Reason::Error)
-            }
-        }
+    /// Answer a request. heart.c ignores the write result (`notify_ack` and
+    /// `heart_cmd_reply` at heart.c:455-473), so a reply the VM never reads
+    /// does not end the watch: a VM that has gone away shows up as end-of-file
+    /// or a missed beat on the next pass, and the reboot path runs then.
+    fn reply(&mut self, operation: u8, body: &[u8]) {
+        let _ = self.write_message(operation, body);
     }
 
     /// The command that reboots the node: the `SET_CMD` override if one was
@@ -296,20 +366,17 @@ impl State {
         if reason == Reason::Crashing {
             // heart.c waits for the dump to finish, bounded by
             // ERL_CRASH_DUMP_SECONDS, before rebooting anyway.
-            if let Ok(value) = std::env::var("ERL_CRASH_DUMP_SECONDS")
-                && let Ok(seconds) = value.parse::<i64>()
-            {
+            // The variable only has to be set: heart.c reads it with `atoi`, so
+            // text that is not a number waits zero seconds.
+            if let Some(value) = std::env::var_os("ERL_CRASH_DUMP_SECONDS") {
+                let seconds = c_atoi(&value.to_string_lossy());
                 print_error(&format!(
                     "Waiting for dump - timeout set to {seconds} seconds."
                 ));
-                let bound = if seconds < 0 {
-                    None
-                } else {
-                    Some(Duration::from_secs(seconds.unsigned_abs()))
-                };
+                let bound = u64::try_from(seconds).ok().map(Duration::from_secs);
                 // One readiness wait, as heart.c: any activity on the port,
                 // a heartbeat included, ends it.
-                let _ = wait_for_input(bound);
+                let _ = wait_for_input(self.input, bound);
             }
         }
 
@@ -389,7 +456,7 @@ impl State {
     /// (`read_skip` there).
     fn read_message(&mut self) -> std::io::Result<Frame> {
         let mut header = [0_u8; 2];
-        if !read_exact_or_eof(&mut header)? {
+        if !read_exact_or_eof(self.input, &mut header)? {
             return Ok(Frame::Eof);
         }
         let length = usize::from(u16::from_be_bytes(header));
@@ -401,7 +468,7 @@ impl State {
             let mut remaining = length;
             while remaining > 0 {
                 let chunk = remaining.min(scratch.len());
-                if !read_exact_or_eof(&mut scratch[..chunk])? {
+                if !read_exact_or_eof(self.input, &mut scratch[..chunk])? {
                     return Ok(Frame::Eof);
                 }
                 remaining -= chunk;
@@ -409,7 +476,7 @@ impl State {
             return Ok(Frame::Ignored);
         }
         let mut payload = vec![0_u8; length];
-        if !read_exact_or_eof(&mut payload)? {
+        if !read_exact_or_eof(self.input, &mut payload)? {
             return Ok(Frame::Eof);
         }
         let body = payload.split_off(1);
@@ -429,10 +496,9 @@ impl State {
 
         // The raw descriptor, for the same reason the reads use it: no buffer
         // may sit between this program and the VM.
-        let stdout = rustix::stdio::stdout();
         let mut rest = frame.as_slice();
         while !rest.is_empty() {
-            match rustix::io::write(stdout, rest) {
+            match rustix::io::write(self.output, rest) {
                 Ok(0) => return Err(std::io::Error::other("heart reply made no progress")),
                 Ok(count) => rest = &rest[count..],
                 Err(rustix::io::Errno::INTR) => {}
@@ -443,15 +509,17 @@ impl State {
     }
 }
 
-/// Wait until standard input has something to read, or `timeout` elapses;
-/// `None` waits without a bound.
+/// Wait until `input` has something to read, or `timeout` elapses; `None`
+/// waits without a bound.
 #[cfg(unix)]
-fn wait_for_input(timeout: Option<Duration>) -> Result<bool, rustix::io::Errno> {
+fn wait_for_input(
+    input: rustix::fd::BorrowedFd<'_>,
+    timeout: Option<Duration>,
+) -> Result<bool, rustix::io::Errno> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-    let stdin = rustix::stdio::stdin();
     let mut fds = [PollFd::new(
-        &stdin,
+        &input,
         PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
     )];
     let deadline = timeout.map(|timeout| Timespec {
@@ -466,7 +534,7 @@ fn wait_for_input(timeout: Option<Duration>) -> Result<bool, rustix::io::Errno> 
     }
 }
 
-/// Fill `buffer` from standard input. `Ok(false)` means end-of-file.
+/// Fill `buffer` from `input`. `Ok(false)` means end-of-file.
 ///
 /// The read goes to the raw descriptor, never through a buffered reader. The
 /// loop's readiness check polls that same descriptor, so any byte parked in a
@@ -475,11 +543,13 @@ fn wait_for_input(timeout: Option<Duration>) -> Result<bool, rustix::io::Errno> 
 /// and `heart:get_cmd/0`, which blocks on its reply, would hang the node until
 /// this program's own beat timeout killed it.
 #[cfg(unix)]
-fn read_exact_or_eof(buffer: &mut [u8]) -> std::io::Result<bool> {
-    let stdin = rustix::stdio::stdin();
+fn read_exact_or_eof(
+    input: rustix::fd::BorrowedFd<'_>,
+    buffer: &mut [u8],
+) -> std::io::Result<bool> {
     let mut filled = 0;
     while filled < buffer.len() {
-        match rustix::io::read(stdin, &mut buffer[filled..]) {
+        match rustix::io::read(input, &mut buffer[filled..]) {
             Ok(0) => return Ok(false),
             Ok(count) => filled += count,
             Err(rustix::io::Errno::INTR) => {}
@@ -530,5 +600,107 @@ mod tests {
             Some(7),
             "an unknown option must not swallow the following option"
         );
+    }
+
+    /// heart.c scans `-ht` with `sscanf("%i")`: hexadecimal, octal, leading
+    /// space and trailing text are all accepted before the range check.
+    #[test]
+    fn heart_timeout_uses_the_c_integer_grammar() {
+        let timeout = |value: &str| {
+            Settings::parse(&["-ht".to_owned(), value.to_owned()])
+                .beat_timeout
+                .as_secs()
+        };
+        assert_eq!(timeout("0x1e"), 30);
+        assert_eq!(timeout("0X1E"), 30);
+        assert_eq!(timeout("036"), 30);
+        assert_eq!(timeout(" 40"), 40);
+        assert_eq!(timeout("30seconds"), 30);
+        assert_eq!(timeout("+30"), 30);
+        for rejected in [
+            "0x0a",
+            "012",
+            "-30",
+            "99999999999999999999",
+            "",
+            "x30",
+            "0x",
+        ] {
+            assert_eq!(
+                timeout(rejected),
+                DEFAULT_BEAT_TIMEOUT,
+                "-ht {rejected:?} must leave the default in place"
+            );
+        }
+    }
+
+    /// `ERL_CRASH_DUMP_SECONDS` is read with `atoi`: a prefix counts, and text
+    /// without digits is zero.
+    #[test]
+    fn crash_dump_seconds_follow_atoi() {
+        assert_eq!(c_atoi("30"), 30);
+        assert_eq!(c_atoi("  12abc"), 12);
+        assert_eq!(c_atoi("-1"), -1);
+        assert_eq!(c_atoi("+7"), 7);
+        assert_eq!(c_atoi("soon"), 0);
+        assert_eq!(c_atoi(""), 0);
+        assert_eq!(c_atoi("99999999999999"), i32::MAX);
+        assert_eq!(c_atoi("-99999999999999"), i32::MIN);
+    }
+
+    fn leak(fd: rustix::fd::OwnedFd) -> rustix::fd::BorrowedFd<'static> {
+        use rustix::fd::AsFd;
+        let fd: &'static rustix::fd::OwnedFd = Box::leak(Box::new(fd));
+        fd.as_fd()
+    }
+
+    /// A VM-to-heart pipe holding `frames`, as the VM would have written them.
+    fn queued_frames(frames: &[&[u8]]) -> rustix::fd::BorrowedFd<'static> {
+        let (read, write) = rustix::pipe::pipe().expect("pipe");
+        for frame in frames {
+            let length = u16::try_from(frame.len())
+                .expect("short frame")
+                .to_be_bytes();
+            rustix::io::write(&write, &length).expect("write length");
+            rustix::io::write(&write, frame).expect("write frame");
+        }
+        drop(write);
+        leak(read)
+    }
+
+    /// heart.c starts its beat clock after the startup acknowledgement, not
+    /// when the process begins: time spent before the loop is not charged to
+    /// the VM's first beat interval.
+    #[test]
+    fn beat_clock_starts_with_the_message_loop() {
+        let (_, discarded) = rustix::pipe::pipe().expect("pipe");
+        let mut state = State::with_io(
+            Settings {
+                beat_timeout: Duration::from_millis(100),
+                kill_pid: None,
+            },
+            queued_frames(&[&[SHUT_DOWN]]),
+            leak(discarded),
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(state.message_loop(), Reason::ShutDown);
+    }
+
+    /// heart.c ignores the result of every reply it writes. A VM that stopped
+    /// reading must not end the loop just because an answer could not be
+    /// delivered; the loop still sees the shutdown that follows.
+    #[test]
+    fn failed_replies_do_not_end_the_message_loop() {
+        let (closed_reader, output) = rustix::pipe::pipe().expect("pipe");
+        drop(closed_reader);
+        let mut state = State::with_io(
+            Settings {
+                beat_timeout: Duration::from_secs(30),
+                kill_pid: None,
+            },
+            queued_frames(&[&[GET_CMD], &[SET_CMD, b'x'], &[CLEAR_CMD], &[SHUT_DOWN]]),
+            leak(output),
+        );
+        assert_eq!(state.message_loop(), Reason::ShutDown);
     }
 }

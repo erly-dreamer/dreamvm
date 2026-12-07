@@ -16,7 +16,6 @@
 //! 6. `/etc/services` readable (required for `getservbyname(3)` in `inet` BIFs).
 //! 7. The checkout development toolchain, only when `--mise-toml` requests it.
 
-use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -363,21 +362,6 @@ fn format_compat_report_json(report: &dreamvm_host_runtime::compat_report::Compa
     s
 }
 
-/// Write a rendered report to stdout.
-///
-/// A closed stdout (`dreamvm doctor | head -1`) surfaces as `EPIPE`, because
-/// Rust installs `SIG_IGN` for `SIGPIPE`. A reader that stopped listening is
-/// not a doctor failure, so `BrokenPipe` counts as written.
-fn write_report_bytes(bytes: &[u8]) -> Result<(), std::io::Error> {
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    match out.write_all(bytes) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 /// Run all doctor checks, or print the `--compat` compatibility report.
 ///
 /// Exit status: for the checks, success when every check passes and failure
@@ -396,7 +380,7 @@ pub fn run(args: DoctorArgs, bundle: &dreamvm_core_code::RuntimeBundle) -> std::
         } else {
             format_compat_report_human(&report)
         };
-        if let Err(error) = write_report_bytes(rendered.as_bytes()) {
+        if let Err(error) = crate::write_stdout_report(rendered.as_bytes()) {
             eprintln!("error: cannot write doctor compat report to stdout: {error}");
             return std::process::ExitCode::FAILURE;
         }
@@ -426,7 +410,7 @@ pub fn run(args: DoctorArgs, bundle: &dreamvm_core_code::RuntimeBundle) -> std::
     } else {
         format_checks_human(&checks)
     };
-    if let Err(error) = write_report_bytes(rendered.as_bytes()) {
+    if let Err(error) = crate::write_stdout_report(rendered.as_bytes()) {
         eprintln!("error: cannot write doctor report to stdout: {error}");
         return std::process::ExitCode::FAILURE;
     }
@@ -715,9 +699,9 @@ fn check_epmd(addr_str: &str) -> Check {
 /// and is not inspected, and the verdict applies OTP's strict rules rather
 /// than the configured `cookie_mode`: a file with any group or other permission
 /// bit set is a FAIL although the default mode only warns about the mode bits
-/// and boots, and absence is a PASS because the default mode creates an
-/// owner-only cookie on first distributed boot (`fail-if-missing` refuses to
-/// start instead).
+/// and boots. Absence is a PASS only while the default mode could create the
+/// owner-only cookie on first distributed boot, which needs a writable
+/// directory to put it in (`fail-if-missing` refuses to start instead).
 ///
 /// Permission check mirrors OTP `auth:check_attributes/4`
 /// (`lib/kernel/src/auth.erl`): the file must be regular and, on Unix, satisfy
@@ -807,11 +791,26 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
+                // The daemon creates the cookie at the first candidate, `$HOME`
+                // before XDG (`ensure_default`), so that is the place to vouch for.
+                let create_at = &candidates[0];
+                if let Some(blocker) = cookie_creation_blocker(create_at) {
+                    return Check::fail(
+                        "cookie file",
+                        format!(
+                            "none found (searched: {searched}) and one cannot be created at {}: \
+                             {blocker}",
+                            create_at.display()
+                        ),
+                    );
+                }
                 return Check::pass(
                     "cookie file",
                     format!(
-                        "none found (searched: {searched}); DREAM will create an \
-                         owner-only cookie on first distributed boot"
+                        "none found (searched: {searched}); with the default cookie mode \
+                         DREAM will create an owner-only cookie at {} on first \
+                         distributed boot",
+                        create_at.display()
                     ),
                 );
             }
@@ -841,6 +840,54 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
 
     // Unreachable: the loop always returns on the last candidate.
     Check::fail("cookie file", "no cookie path could be probed")
+}
+
+/// Why a cookie file cannot be created at `path`, or `None` when it can: the
+/// nearest directory that already exists must accept new entries, since the
+/// daemon creates the missing directories below it.
+fn cookie_creation_blocker(path: &std::path::Path) -> Option<String> {
+    let mut dir = path.parent().unwrap_or(std::path::Path::new("."));
+    loop {
+        let probe = if dir.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            dir
+        };
+        match std::fs::metadata(probe) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Some(format!("{} is not a directory", probe.display()));
+            }
+            Ok(_) if !directory_accepts_new_entries(probe) => {
+                return Some(format!("{} is not writable", probe.display()));
+            }
+            Ok(_) => return None,
+            // A path below a regular file is "not a directory", not "not found";
+            // either way the question moves up to the parent.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                match dir.parent() {
+                    Some(parent) => dir = parent,
+                    None => return Some("no parent directory exists".to_owned()),
+                }
+            }
+            Err(error) => return Some(format!("cannot inspect {}: {error}", probe.display())),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn directory_accepts_new_entries(dir: &std::path::Path) -> bool {
+    use rustix::fs::{Access, access};
+    access(dir, Access::WRITE_OK | Access::EXEC_OK).is_ok()
+}
+
+#[cfg(not(unix))]
+fn directory_accepts_new_entries(dir: &std::path::Path) -> bool {
+    std::fs::metadata(dir).is_ok_and(|metadata| !metadata.permissions().readonly())
 }
 
 /// Check the source-development toolchain only when explicitly requested.
@@ -1399,6 +1446,55 @@ mod tests {
             check.reason
         );
         assert!(check.reason.contains("first distributed boot"));
+        assert!(
+            check
+                .reason
+                .contains(&home.join(".erlang.cookie").display().to_string()),
+            "the creation path is named: {:?}",
+            check.reason
+        );
+    }
+
+    /// "DREAM will create one" is only true where a cookie can be created: the
+    /// nearest existing ancestor of the creation path has to be a directory.
+    #[test]
+    fn cookie_creation_needs_an_existing_directory_ancestor() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, b"x").expect("write file");
+        let blocker = cookie_creation_blocker(&file.join("home").join(".erlang.cookie"));
+        assert!(
+            blocker
+                .as_deref()
+                .is_some_and(|b| b.contains("is not a directory")),
+            "{blocker:?}"
+        );
+        // Missing directories below a real one are fine: the daemon creates them.
+        assert_eq!(
+            cookie_creation_blocker(&tmp.path().join("a").join("b").join(".erlang.cookie")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_cookie_check_fails_when_the_home_directory_is_read_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            return; // root writes anywhere, so there is nothing to refuse.
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).expect("home");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+        let check = check_cookie_at(&cookie_search_paths(Some(&home), None));
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert!(!check.pass, "{:?}", check.reason);
+        assert!(
+            check.reason.contains("is not writable"),
+            "{:?}",
+            check.reason
+        );
     }
 
     /// A `$HOME` cookie still takes precedence over XDG (read_default order).

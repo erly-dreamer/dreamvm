@@ -243,7 +243,11 @@ fn parse(progname: &str, args: &[String]) -> Parsed {
                 if !(1..=65535).contains(&port) {
                     return Parsed::Stop(usage_error(progname, "-address"));
                 }
-                flags.hostname = host;
+                // erl_call.c:250-266 replaces the host only when this
+                // `-address` names one; `-address PORT` keeps an earlier host.
+                if host.is_some() {
+                    flags.hostname = host;
+                }
                 flags.port = Some(port as u16);
                 index += 1;
             }
@@ -483,6 +487,43 @@ fn module_name_of(source: &[u8]) -> Option<String> {
 // Connect and call
 // ---------------------------------------------------------------------------
 
+/// Who the call is for, as `erl_call.c:489-521` works it out.
+#[derive(Debug, Eq, PartialEq)]
+struct PeerTarget {
+    /// The peer's alive name; empty for `-address`, which names no node.
+    alive: String,
+    /// The host part of the peer's node name, shortened unless `-name` was used.
+    host: String,
+    /// The host as the user gave it, which is what gets resolved.
+    resolve_host: String,
+}
+
+fn peer_target(flags: &Flags, this_host: &str) -> PeerTarget {
+    let (alive, resolve_host, host) = match (&flags.port, &flags.node) {
+        (Some(_), _) => {
+            let host = flags
+                .hostname
+                .clone()
+                .unwrap_or_else(|| this_host.to_owned());
+            (String::new(), host.clone(), host)
+        }
+        (None, Some(node)) => match node.split_once('@') {
+            Some((alive, given)) => (
+                alive.to_owned(),
+                given.to_owned(),
+                shorten_host(given, flags.use_long_name),
+            ),
+            None => (node.clone(), this_host.to_owned(), this_host.to_owned()),
+        },
+        (None, None) => unreachable!("run() rejects a command line with no target"),
+    };
+    PeerTarget {
+        alive,
+        host,
+        resolve_host,
+    }
+}
+
 /// Everything after argument parsing. Returns the process exit status.
 async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) -> u8 {
     // The client node's own name: `c17@thishost` unless `-h` or `-r` says
@@ -510,25 +551,20 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
 
     // Work out the peer's name and host. With `-address` the host defaults to
     // this one; otherwise anything after `@` in the target wins (erl_call.c:489).
-    let (peer_alive, peer_host) = match (&flags.port, &flags.node) {
-        (Some(_), _) => (
-            String::new(),
-            flags.hostname.clone().unwrap_or_else(|| this_host.clone()),
-        ),
-        (None, Some(node)) => match node.split_once('@') {
-            Some((alive, host)) => (alive.to_owned(), shorten_host(host, flags.use_long_name)),
-            None => (node.clone(), this_host.clone()),
-        },
-        (None, None) => unreachable!("run() rejects a command line with no target"),
-    };
+    let PeerTarget {
+        alive: peer_alive,
+        host: peer_host,
+        resolve_host,
+    } = peer_target(flags, &this_host);
 
     // OTP resolves the target host for both forms before connecting
     // (erl_call.c:509), except this host itself: when its own name does not
     // resolve, OTP falls back to localhost and skips the check (erl_call.c:456,
     // 502). A host that does resolve passes either way, so only another host
-    // is checked.
-    if peer_host != this_host && !host_resolves(&peer_host) {
-        eprintln!("erl_call: can't ei_gethostbyname({peer_host})");
+    // is checked. The host is resolved as given; short-name formatting only
+    // shapes the node name afterwards (erl_call.c:517).
+    if resolve_host != this_host && !host_resolves(&resolve_host) {
+        eprintln!("erl_call: can't ei_gethostbyname({resolve_host})");
         return 1;
     }
 
@@ -618,8 +654,8 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
             .await
         {
             Ok(reply) => {
-                if flags.print_result_term {
-                    print!("{}", erly_etf::ei::ei_print::print_term(&reply));
+                if let Err(code) = print_result(flags, &reply) {
+                    return code;
                 }
             }
             Err(_) => {
@@ -671,8 +707,8 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
             .await
         {
             Ok(reply) => {
-                if flags.print_result_term {
-                    print!("{}", erly_etf::ei::ei_print::print_term(&reply));
+                if let Err(code) = print_result(flags, &reply) {
+                    return code;
                 }
             }
             // OTP prints nothing here and exits -1 (erl_call.c:772's FIXME).
@@ -681,6 +717,20 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
     }
 
     0
+}
+
+/// Print a reply term unless `-no_result_term` was given. `printf` in OTP
+/// ignores a failed write; here the failure is reported and fails the command,
+/// since a result that never reached the caller is not a success.
+fn print_result(flags: &Flags, reply: &Term) -> Result<(), u8> {
+    if !flags.print_result_term {
+        return Ok(());
+    }
+    let text = erly_etf::ei::ei_print::print_term(reply);
+    crate::write_stdout_report(text.as_bytes()).map_err(|error| {
+        eprintln!("erl_call: cannot write the result to stdout: {error}");
+        1
+    })
 }
 
 /// `split_apply_string` (`erl_call.c:883`): up to three whitespace-separated
@@ -1241,6 +1291,56 @@ mod tests {
         // A three-character switch is an illegal argument, not a near-miss.
         assert!(stop(&["-sn", "x"]));
         assert!(stop(&["notaflag"]));
+    }
+
+    #[test]
+    fn port_only_address_keeps_an_earlier_host() {
+        let parsed = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let Parsed::Go(flags) = parse("erl_call", &owned) else {
+                panic!("{args:?} must parse");
+            };
+            flags
+        };
+        let flags = parsed(&["-address", "first:1111", "-address", "2222"]);
+        assert_eq!(flags.hostname.as_deref(), Some("first"));
+        assert_eq!(flags.port, Some(2222));
+        // An empty host is "no host" as well: only a nonempty one replaces.
+        let flags = parsed(&["-address", "first:1111", "-address", ":3333"]);
+        assert_eq!(flags.hostname.as_deref(), Some("first"));
+        let flags = parsed(&["-address", "first:1111", "-address", "second:4444"]);
+        assert_eq!(flags.hostname.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn target_host_is_resolved_as_given_before_it_is_shortened() {
+        let flags = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let Parsed::Go(flags) = parse("erl_call", &owned) else {
+                panic!("{args:?} must parse");
+            };
+            *flags
+        };
+        let short = peer_target(&flags(&["-sname", "peer@node.example.com"]), "me");
+        assert_eq!(
+            short,
+            PeerTarget {
+                alive: "peer".to_owned(),
+                host: "node".to_owned(),
+                resolve_host: "node.example.com".to_owned(),
+            }
+        );
+        let long = peer_target(&flags(&["-name", "peer@node.example.com"]), "me");
+        assert_eq!(long.host, "node.example.com");
+        assert_eq!(long.resolve_host, "node.example.com");
+        let bare = peer_target(&flags(&["-sname", "peer"]), "me");
+        assert_eq!(
+            (bare.host.as_str(), bare.resolve_host.as_str()),
+            ("me", "me")
+        );
+        let address = peer_target(&flags(&["-address", "node.example.com:9"]), "me");
+        assert_eq!(address.host, "node.example.com");
+        assert_eq!(address.resolve_host, "node.example.com");
     }
 
     #[test]

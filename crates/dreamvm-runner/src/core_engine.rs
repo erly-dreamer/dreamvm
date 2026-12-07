@@ -29,7 +29,7 @@ use dreamvm_host_runtime::core_vm::CoreJitBackend;
 #[cfg(feature = "cli")]
 use dreamvm_host_runtime::core_vm::{ExecOutcome, IsolateBootError};
 use dreamvm_host_runtime::core_vm::{PrevalidatedBootImage, VmIsolate, VmIsolateConfig};
-use dreamvm_host_runtime::{AttachedVm, NativeChildAttachment, VmNativeChildren};
+use dreamvm_host_runtime::{AttachedVm, CoreBootError, NativeChildAttachment, VmNativeChildren};
 
 use crate::daemon_cmd;
 #[cfg(feature = "distribution")]
@@ -742,12 +742,18 @@ fn configure_vm_logging(vm: &VmIsolate, logging: &dreamvm_host_runtime::config::
 
 /// Installs distribution (when enabled) and `dreamvm_native:spawn_link/2,3` host onto `vm`,
 /// and applies `[logging]` to its log backend.
+///
+/// # Errors
+///
+/// Returns the attachment's [`CoreBootError`] when the native child host cannot
+/// start (its Tokio runtime failed to build, say). The hooks installed before
+/// that point stay owned by `vm`, which the caller drops with the failed boot.
 pub(crate) fn install_core_vm_subsystems(
     vm: &VmIsolate,
     attachment: CoreDistAttachment,
     tokio_handle: Option<tokio::runtime::Handle>,
     logging: &dreamvm_host_runtime::config::LoggingConfig,
-) -> CoreVmSubsystems {
+) -> Result<CoreVmSubsystems, CoreBootError> {
     configure_vm_logging(vm, logging);
     let (node_name, creation) = ("nonode@nohost".to_owned(), 0);
     let nodes = Arc::clone(&vm.code_server().nodes);
@@ -809,8 +815,7 @@ pub(crate) fn install_core_vm_subsystems(
             types: &dreamvm_host_runtime::core_vm::OS_MON_NATIVE_CHILD_TYPES,
             start: dreamvm_host_runtime::core_vm::os_mon_native_child,
         },
-    )
-    .expect("a CoreDreamNode name is a valid node name");
+    )?;
 
     if let Some(hooks) = DEV_MODE_HOOKS.get()
         && (hooks.is_active)()
@@ -824,11 +829,11 @@ pub(crate) fn install_core_vm_subsystems(
         vm.atoms(),
         &vm.logging_backend(),
     );
-    CoreVmSubsystems {
+    Ok(CoreVmSubsystems {
         #[cfg(feature = "distribution")]
         node,
         _native_children: native_children,
-    }
+    })
 }
 
 #[cfg(feature = "cli")]
@@ -983,12 +988,18 @@ fn run_cmd_on_core_vm_inner(
         vm.port_host().set_max_ports(port_max);
         vm.dir().set_port_limit(port_max);
     }
-    let _hooks = install_core_vm_subsystems(
+    let _hooks = match install_core_vm_subsystems(
         &vm,
         CoreDistAttachment::Unavailable,
         None,
         &vm_config.logging,
-    );
+    ) {
+        Ok(hooks) => hooks,
+        Err(err) => {
+            eprintln!("error: cannot start the native child host: {err}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    };
     vm.configure_code_path(code_path.clone());
 
     let load_res = match run_target {
@@ -1070,12 +1081,14 @@ fn run_cmd_on_core_vm_inner(
     };
     match outcome {
         Ok(ExecOutcome::Value(result)) => {
-            if let Some(rendered) =
+            let rendered =
                 crate::result_format::pretty_format_result(&mut vm, &result, bundle.otp_archive())
-            {
-                print!("{rendered}");
-            } else {
-                println!("{}", erly_syntax::dialect::Dialect::Erlang.term(&result));
+                    .unwrap_or_else(|| {
+                        format!("{}\n", erly_syntax::dialect::Dialect::Erlang.term(&result))
+                    });
+            if let Err(error) = crate::write_stdout_report(rendered.as_bytes()) {
+                eprintln!("error: cannot write the result to stdout: {error}");
+                return ExitCode::FAILURE;
             }
             ExitCode::from(EXIT_SUCCESS)
         }
@@ -1115,7 +1128,8 @@ mod tests {
             ..dreamvm_host_runtime::config::LoggingConfig::default()
         };
         let _hooks =
-            install_core_vm_subsystems(&vm, CoreDistAttachment::Unavailable, None, &logging);
+            install_core_vm_subsystems(&vm, CoreDistAttachment::Unavailable, None, &logging)
+                .expect("the native child host attaches to a fresh VM");
         let backend = vm.logging_backend();
         for message in ["one", "two", "three"] {
             backend.emit(LogEvent::new(Level::Error, message, Vec::new()));

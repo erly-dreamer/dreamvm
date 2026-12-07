@@ -54,6 +54,27 @@ pub const EXIT_LOAD_ERROR: u8 = 3;
 /// Exit 4: internal DREAM bug; structured diagnostic on stderr.
 pub const EXIT_INTERNAL: u8 = 4;
 
+/// Write a command's result to `out`.
+///
+/// A closed stdout (`dreamvm config effective | head -1`) surfaces as `EPIPE`,
+/// because Rust installs `SIG_IGN` for `SIGPIPE`. A reader that stopped
+/// listening is not a command failure, so `BrokenPipe` counts as written. Any
+/// other failure is the caller's to report with its own exit status, instead
+/// of the panic `print!` raises.
+#[cfg(any(feature = "cli", feature = "beam-std"))]
+pub(crate) fn write_report<W: std::io::Write>(out: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        outcome => outcome,
+    }
+}
+
+/// [`write_report`] to standard output.
+#[cfg(any(feature = "cli", feature = "beam-std"))]
+pub(crate) fn write_stdout_report(bytes: &[u8]) -> std::io::Result<()> {
+    write_report(&mut std::io::stdout().lock(), bytes)
+}
+
 pub use dreamvm_resources::{ApplicationBuildInfo, BuildInfo, NativeCrate};
 
 /// Verifies that the installed `#[global_allocator]` provider can be observed.
@@ -855,7 +876,11 @@ fn discover_elixir_root_on_path() -> Option<PathBuf> {
 
 #[cfg(feature = "beam-std")]
 fn ct_run_erl_flags(user_args: Vec<String>) -> Vec<String> {
-    let mut node_flag: Vec<String> = vec!["-sname".to_string(), "ct".to_string()];
+    // ct_run.c:196-261 starts in short-name mode; `-name` selects long names
+    // and `-sname` only replaces the node name, so the mode, once long,
+    // survives a later `-sname`.
+    let mut node_name = "ct".to_string();
+    let mut long_names = false;
     let mut rest: Vec<String> = Vec::new();
     let mut iter = user_args.into_iter();
     #[allow(clippy::while_let_on_iterator)]
@@ -863,7 +888,8 @@ fn ct_run_erl_flags(user_args: Vec<String>) -> Vec<String> {
         match arg.as_str() {
             "-name" | "-sname" => {
                 if let Some(value) = iter.next() {
-                    node_flag = vec![arg, value];
+                    node_name = value;
+                    long_names |= arg == "-name";
                 } else {
                     rest.push(arg);
                 }
@@ -871,6 +897,10 @@ fn ct_run_erl_flags(user_args: Vec<String>) -> Vec<String> {
             _ => rest.push(arg),
         }
     }
+    let node_flag = vec![
+        if long_names { "-name" } else { "-sname" }.to_string(),
+        node_name,
+    ];
 
     let mut translated: Vec<String> = Vec::new();
     let mut after_erl_args = false;
@@ -1150,12 +1180,14 @@ fn parse_runner_cli() -> RunnerCli {
 
 /// Default runtime bundle constructed from compiled `embedded-otp` / `embedded-elixir` features.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the compiled runtime archives fail validation against their matching profile.
+/// Returns a [`RuntimeBundleError`] when the compiled runtime archives fail
+/// validation against their matching profile. A build can admit an archive
+/// whose application layout the runtime then rejects, so this is a startup
+/// failure to report, not an invariant.
 #[cfg(feature = "beam-std")]
-#[must_use]
-pub fn default_runtime_bundle() -> RuntimeBundle {
+pub fn try_default_runtime_bundle() -> Result<RuntimeBundle, RuntimeBundleError> {
     let profile = if cfg!(feature = "embedded-elixir") {
         RuntimeProfile::Elixir
     } else if cfg!(feature = "embedded-otp") {
@@ -1164,6 +1196,17 @@ pub fn default_runtime_bundle() -> RuntimeBundle {
         RuntimeProfile::Minimal
     };
     compiled_runtime_bundle(profile, ApplicationBundle::empty())
+}
+
+/// [`try_default_runtime_bundle`] for callers with no way to report a failure.
+///
+/// # Panics
+///
+/// Panics if the compiled runtime archives fail validation against their matching profile.
+#[cfg(feature = "beam-std")]
+#[must_use]
+pub fn default_runtime_bundle() -> RuntimeBundle {
+    try_default_runtime_bundle()
         .expect("compiled runtime features must match their selected profile")
 }
 
@@ -1418,12 +1461,45 @@ pub enum RuntimeBundleProvider {
 #[cfg(feature = "beam-std")]
 impl RuntimeBundleProvider {
     /// Resolves and clones the active [`RuntimeBundle`].
-    pub fn resolve(&mut self) -> RuntimeBundle {
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`RuntimeBundleError`] that rejected the compiled default
+    /// bundle. A rejected bundle is not cached, so the next call tries again.
+    pub fn try_resolve(&mut self) -> Result<RuntimeBundle, RuntimeBundleError> {
         match self {
-            Self::Supplied(bundle) => bundle.clone(),
-            Self::LazyDefault(slot) => slot.get_or_insert_with(default_runtime_bundle).clone(),
+            Self::Supplied(bundle) => Ok(bundle.clone()),
+            Self::LazyDefault(slot) => lazy_bundle(slot, try_default_runtime_bundle),
         }
     }
+
+    /// Resolves and clones the active [`RuntimeBundle`] for a command that
+    /// cannot start without one.
+    ///
+    /// A rejected default bundle ends the process with a one-line diagnostic
+    /// and [`EXIT_INTERNAL`], the way every other startup failure does, rather
+    /// than a panic backtrace.
+    pub fn resolve(&mut self) -> RuntimeBundle {
+        self.try_resolve().unwrap_or_else(|error| {
+            eprintln!(
+                "dreamvm: the runtime bundle compiled into this executable is invalid: {error}"
+            );
+            std::process::exit(i32::from(EXIT_INTERNAL))
+        })
+    }
+}
+
+/// The bundle in `slot`, built by `build` on first use. A failed build leaves
+/// the slot empty.
+#[cfg(feature = "beam-std")]
+fn lazy_bundle(
+    slot: &mut Option<RuntimeBundle>,
+    build: impl FnOnce() -> Result<RuntimeBundle, RuntimeBundleError>,
+) -> Result<RuntimeBundle, RuntimeBundleError> {
+    if let Some(bundle) = slot {
+        return Ok(bundle.clone());
+    }
+    Ok(slot.insert(build()?).clone())
 }
 
 /// Restores terminal state on exit after running `f`.
@@ -1667,10 +1743,7 @@ fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
                     {
                         unquoted = unquote_atom(&source[1..source.len() - 1])?;
                         unquoted.as_str()
-                    } else if source
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_lowercase() || c == '_')
+                    } else if source.chars().next().is_some_and(char::is_lowercase)
                         && source
                             .chars()
                             .all(|c| c.is_alphanumeric() || c == '_' || c == '@')
@@ -2858,6 +2931,29 @@ mod unit_tests {
         assert!(!flags.iter().any(|f| f == "-sname"));
     }
 
+    /// ct_run.c starts in short-name mode, and only `-name` leaves it: a later
+    /// `-sname` replaces the node name but keeps the long-name mode.
+    #[test]
+    fn ct_run_erl_flags_name_mode_follows_ct_run_c() {
+        let node = |args: &[&str]| {
+            let flags = ct_run_erl_flags(args.iter().map(|a| (*a).to_owned()).collect());
+            (flags[0].clone(), flags[1].clone())
+        };
+        let pair = |mode: &str, name: &str| (mode.to_owned(), name.to_owned());
+        assert_eq!(node(&["-sname", "a", "-sname", "b"]), pair("-sname", "b"));
+        assert_eq!(node(&["-name", "a", "-sname", "b"]), pair("-name", "b"));
+        assert_eq!(node(&["-sname", "a", "-name", "b"]), pair("-name", "b"));
+        assert_eq!(node(&["-name", "a", "-name", "b"]), pair("-name", "b"));
+        // The name is taken from the tail after `-erl_args` too, and never forwarded.
+        let flags = ct_run_erl_flags(
+            ["-name", "a", "-erl_args", "-sname", "b"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        assert_eq!(&flags[..2], ["-name", "b"]);
+        assert_eq!(flags.iter().filter(|f| *f == "-sname").count(), 0);
+    }
+
     #[test]
     fn ct_run_erl_flags_erl_args_marker_stops_translation() {
         let flags = ct_run_erl_flags(vec![
@@ -3508,6 +3604,20 @@ mod unit_tests {
         parse_term_arg(s)
     }
 
+    /// An underscore or capital starts a variable in Erlang, so a bare word
+    /// beginning with one is not an atom (quote it to make one).
+    #[test]
+    fn parse_bare_variable_shaped_words_are_not_atoms() {
+        for word in ["_", "_ignored", "Name", "Ok"] {
+            assert!(parse_one(word).is_err(), "{word}");
+        }
+        assert!(parse_one("ok_name@host").is_ok());
+        assert_eq!(
+            parse_one("'_ignored'").unwrap(),
+            Term::Atom(erly_symbols::Atom::from_utf8(b"_ignored").unwrap())
+        );
+    }
+
     #[test]
     fn parse_integer_positive() {
         let t = parse_one("42").unwrap();
@@ -3808,5 +3918,55 @@ mod unit_tests {
         assert!(module.functions.iter().any(|function| {
             function.arity == 1 && atoms.resolve(function.fun_atom).as_deref() == Some("fact")
         }));
+    }
+
+    #[test]
+    fn report_writes_treat_a_closed_pipe_as_written_and_surface_other_failures() {
+        struct Failing(std::io::ErrorKind);
+        impl std::io::Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut written = Vec::new();
+        write_report(&mut written, b"report\n").expect("a healthy writer");
+        assert_eq!(written, b"report\n");
+        write_report(&mut Failing(std::io::ErrorKind::BrokenPipe), b"x")
+            .expect("a reader that went away is not a failure");
+        let error = write_report(&mut Failing(std::io::ErrorKind::StorageFull), b"x")
+            .expect_err("a full disk is");
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    }
+
+    #[cfg(feature = "beam-std")]
+    #[test]
+    fn a_rejected_default_bundle_is_an_error_and_is_not_cached() {
+        let rejected = || {
+            RuntimeBundle::from_archives(
+                RuntimeProfile::Otp,
+                None,
+                None,
+                ApplicationBundle::empty(),
+            )
+        };
+        let mut slot = None;
+        assert!(lazy_bundle(&mut slot, rejected).is_err());
+        assert!(slot.is_none(), "a failure must not leave a bundle behind");
+
+        let minimal = || {
+            RuntimeBundle::from_archives(
+                RuntimeProfile::Minimal,
+                None,
+                None,
+                ApplicationBundle::empty(),
+            )
+        };
+        assert!(lazy_bundle(&mut slot, minimal).is_ok());
+        assert!(slot.is_some());
+        // Once built, the bundle is reused without building again.
+        assert!(lazy_bundle(&mut slot, rejected).is_ok());
     }
 }

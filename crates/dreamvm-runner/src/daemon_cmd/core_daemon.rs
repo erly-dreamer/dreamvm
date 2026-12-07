@@ -472,6 +472,7 @@ fn run_core_node_inner(
                     Some(tokio_handle.clone()),
                     &config.logging,
                 )
+                .map_err(native_child_host_error)?
             } else {
                 install_core_vm_subsystems(
                     &vm,
@@ -479,6 +480,7 @@ fn run_core_node_inner(
                     Some(tokio_handle.clone()),
                     &config.logging,
                 )
+                .map_err(native_child_host_error)?
             }
         } else {
             install_core_vm_subsystems(
@@ -487,6 +489,7 @@ fn run_core_node_inner(
                 Some(tokio_handle.clone()),
                 &config.logging,
             )
+            .map_err(native_child_host_error)?
         }
     };
     #[cfg(not(feature = "distribution"))]
@@ -503,6 +506,7 @@ fn run_core_node_inner(
             Some(tokio_handle.clone()),
             &config.logging,
         )
+        .map_err(native_child_host_error)?
     };
 
     // OTP's `erl_epmd` finds EPMD through the `-epmd_port` init flag
@@ -766,6 +770,12 @@ fn run_core_node_inner(
     )?;
 
     Ok(exit_code)
+}
+
+/// A native child host that cannot start fails the boot with a load error,
+/// instead of a panic that names only a node-name invariant.
+fn native_child_host_error(error: dreamvm_host_runtime::CoreBootError) -> DaemonError {
+    DaemonError::load(format!("cannot start the native child host: {error}"))
 }
 
 /// The boot node's tick settings, completed from the `kernel` environment exactly as
@@ -2460,6 +2470,17 @@ pub(crate) fn halt_code_for_exit(vm: &VmIsolate, code: i32) -> u8 {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn native_child_host_failure_is_a_load_error_naming_its_cause() {
+        let error = native_child_host_error(dreamvm_host_runtime::CoreBootError::TokioRuntime(
+            std::io::Error::other("worker threads exhausted"),
+        ));
+        assert_eq!(error.code, EXIT_LOAD_ERROR);
+        let message = error.to_string();
+        assert!(message.contains("native child host"), "{message}");
+        assert!(message.contains("worker threads exhausted"), "{message}");
+    }
 
     struct DropFlag(Arc<AtomicBool>);
     impl Drop for DropFlag {

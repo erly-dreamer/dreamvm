@@ -54,7 +54,7 @@ pub(crate) fn dispatch_for(basename: &str, args: &[String]) -> Option<ExitCode> 
         return None;
     }
 
-    if basename == "erl" && matches!(args, [arg] if arg == "-version") {
+    if basename == "erl" && is_version_query(args) {
         // OTP's erl launcher writes this one successful query to stderr.
         // Preserve that contract without pretending DREAM is ERTS.
         eprint!("{}\r\n", dream_version());
@@ -72,6 +72,19 @@ pub(crate) fn dispatch_for(basename: &str, args: &[String]) -> Option<ExitCode> 
         return Some(ExitCode::from(1));
     }
     None
+}
+
+/// `erl -version`, alone or beside the launcher's own switches that take no
+/// value. erlexec.c turns `-version` into the emulator's version query
+/// (erlexec.c:855-860), which prints and exits whatever else was asked for.
+/// Anything not listed here may take a value of its own, which could be the
+/// text `-version`, so it is left to the launcher to sort out.
+fn is_version_query(args: &[String]) -> bool {
+    const VALUELESS_SWITCHES: [&str; 3] = ["-noshell", "-noinput", "-hidden"];
+    args.iter().any(|arg| arg == "-version")
+        && args
+            .iter()
+            .all(|arg| arg == "-version" || VALUELESS_SWITCHES.contains(&arg.as_str()))
 }
 
 fn wants_help(tool: CompatTool, args: &[String]) -> bool {
@@ -541,5 +554,32 @@ mod tests {
         assert!(ELIXIR_LIMITATIONS.contains("standard OTP pipe-client"));
         assert!(IEX_HELP.contains("--remsh"));
         assert!(IEX_LIMITATIONS.contains("same --pipe-to lifecycle"));
+    }
+
+    #[test]
+    fn erl_version_query_is_found_beside_valueless_switches() {
+        let args = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        for query in [
+            &["-version"][..],
+            &["-noshell", "-version"],
+            &["-version", "-noshell"],
+            &["-noinput", "-noshell", "-version"],
+        ] {
+            assert_eq!(
+                dispatch_for("erl", &args(query)),
+                Some(ExitCode::SUCCESS),
+                "{query:?} is the launcher's version query"
+            );
+        }
+        // Options with values may carry the text `-version` as that value, and
+        // without the query there is nothing to answer.
+        for other in [
+            &["-noshell"][..],
+            &["-eval", "-version"],
+            &["-sname", "-version"],
+            &["-version", "-eval", "ok"],
+        ] {
+            assert_eq!(dispatch_for("erl", &args(other)), None, "{other:?}");
+        }
     }
 }

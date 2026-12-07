@@ -183,8 +183,9 @@ survival, `config/*.exs` live diffing, and `dreamvm:code_info/0,1`.
    the code path (shorthand form), calls one exported function, and prints its
    return value using Erlang term syntax.
 
-   Arity is 0 to 255. Each `TERM` is an integer of any size, an atom (quoted
-   atoms accept the escapes `\'` and `\\`), or a list or tuple of terms;
+   Arity is 0 to 255. Each `TERM` is an integer of any size, an atom (a bare
+   atom starts with a lowercase letter, so `_ignored` and `Name` are rejected;
+   quoted atoms accept the escapes `\'` and `\\`), or a list or tuple of terms;
    empty elements such as `[1,]` are rejected. A first argument with
    directories (`ebin/foo.beam`) must be an existing file; a bare `foo` or
    `foo.beam` is looked up on the code path.
@@ -328,6 +329,18 @@ $ dreamvm check --specs --stamp --json path/to/ebin
 | `--stamp` | Stamp verified clean `.beam` files on disk with `-dreamvm_spec_verified(true)`. Each file is replaced whole, so a failed write leaves it unchanged; a symlink's target is stamped. Stamping stops at the first file it cannot write, and files stamped before it keep their stamp. |
 | `--no-compile` | In project mode, skip the BEAM compile and `cargo check` and check existing artifacts only. |
 | `--json` | Emit machine-readable JSON diagnostics. |
+
+A lint run ends with a coverage line on stderr, such as `no findings in 12
+files` or `12 files scanned, 0 skipped`. Inputs it cannot cover are listed as
+skipped, and the summary then reads `N scanned, M skipped; coverage is
+incomplete`.
+
+| Exit | Meaning |
+| ---- | ------- |
+| `0` | The scan finished. Without `--deny-lints`, findings and skipped inputs do not fail it. An empty but readable tree is not an incomplete scan. |
+| `1` | `--deny-lints` and at least one finding. This takes precedence over `3`. |
+| `2` | Usage error, including a named path that does not exist or that the selected checks cannot read. It is rejected before scanning. |
+| `3` | The scan did not cover its input: skipped inputs left no Rust file scanned, or, under `--deny-lints`, any input was skipped. |
 
 See [Native Rust lints](native-lints.md) for the full lint catalog and
 guidance on handling findings.
