@@ -6,6 +6,8 @@
 //! `snapshot`), distributed `NamedVm` / `VmCluster` (`embedded_node`), and
 //! Rust actor / `TypedGenServer` / supervision runtime (`sdk`, `core_host`).
 
+extern crate self as dreamvm_host_runtime;
+
 #[cfg(feature = "runtime-base")]
 pub mod blocking;
 #[cfg(all(feature = "runtime-base", feature = "beam-core"))]

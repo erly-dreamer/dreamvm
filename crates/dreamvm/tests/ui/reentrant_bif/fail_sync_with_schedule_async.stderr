@@ -1,0 +1,13 @@
+error: `schedule = "async"` requires an `async fn`; change `fn` to `async fn` or choose `schedule = "fiber"` / `schedule = "thread"`
+ --> tests/ui/reentrant_bif/fail_sync_with_schedule_async.rs:3:39
+  |
+3 | #[bif(module = "m", typed, schedule = "async")]
+  |                                       ^^^^^^^
+
+warning: unused import: `BifAsyncCtx`
+ --> tests/ui/reentrant_bif/fail_sync_with_schedule_async.rs:1:20
+  |
+1 | use dreamvm::bif::{BifAsyncCtx, bif};
+  |                    ^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

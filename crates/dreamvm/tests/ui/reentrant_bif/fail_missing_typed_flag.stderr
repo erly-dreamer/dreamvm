@@ -1,0 +1,13 @@
+error: reentrant #[bif] requires `typed`; add `typed` to `#[bif(..., typed)]`
+ --> tests/ui/reentrant_bif/fail_missing_typed_flag.rs:4:5
+  |
+4 | pub async fn f(cx: &mut BifAsyncCtx<'_>) -> u64 {
+  |     ^^^^^
+
+warning: unused import: `BifAsyncCtx`
+ --> tests/ui/reentrant_bif/fail_missing_typed_flag.rs:1:20
+  |
+1 | use dreamvm::bif::{BifAsyncCtx, bif};
+  |                    ^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

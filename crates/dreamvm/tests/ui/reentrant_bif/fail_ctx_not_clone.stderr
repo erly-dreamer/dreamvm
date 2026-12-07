@@ -1,0 +1,5 @@
+error[E0599]: no method named `clone` found for mutable reference `&mut BifAsyncCtx<'_>` in the current scope
+ --> tests/ui/reentrant_bif/fail_ctx_not_clone.rs:5:16
+  |
+5 |     let _ = cx.clone();
+  |                ^^^^^ method not found in `&mut BifAsyncCtx<'_>`
