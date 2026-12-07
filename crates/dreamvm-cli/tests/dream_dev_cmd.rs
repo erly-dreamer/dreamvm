@@ -12,11 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::time::Duration;
 
 use dreamvm_cli::dev_cmd::{
-    BeamBuildTool, ConfigEnvMetadata, ConfigReloadRung, ConfigSnapshot, ConfigValue,
-    DevOverlayServer, DevOverlayState, DevTopology, TerminalShortcut,
+    BeamBuildTool, ConfigEnvMetadata, ConfigReloadRung, ConfigSnapshot, ConfigValue, DepMount,
+    DevOverlayServer, DevOverlayState, DevTopology, DiscoveredDep, TerminalShortcut,
     apply_three_rung_config_plan_on_node, compute_three_rung_config_plan, detect_project_topology,
     discover_live_config_metadata, discover_new_dep_ebins, execute_terminal_shortcut,
     hot_mount_dep_ebin_on_node, parse_erlang_config_snapshot, parse_terminal_shortcut,
@@ -269,7 +270,14 @@ fn discover_new_dep_ebins_and_terminal_shortcuts_cover_all_actions() {
     known.insert(jason_ebin);
 
     let newly_mounted = discover_new_dep_ebins(tmp.path(), &known);
-    assert_eq!(newly_mounted, vec![("finch".to_owned(), finch_ebin)]);
+    assert_eq!(
+        newly_mounted,
+        vec![DiscoveredDep {
+            app: None,
+            ebin: finch_ebin
+        }],
+        "a directory without an application resource is a library, not a startup identity"
+    );
 
     assert_eq!(
         parse_terminal_shortcut('r'),
@@ -441,6 +449,54 @@ fn dev_overlay_server_retains_errors_per_subsystem_over_http() {
 
     let status = execute_terminal_shortcut(TerminalShortcut::PrintCodeInfoStatus);
     assert!(status.contains("dev_epoch="));
+}
+
+#[test]
+fn dependency_discovery_names_the_application_its_resource_declares() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lib = tmp.path().join("_build/dev/lib");
+    // The directory carries a version suffix and a name that differs from the application.
+    let versioned = lib.join("renamed-1.2.0/ebin");
+    std::fs::create_dir_all(&versioned).unwrap();
+    std::fs::write(
+        versioned.join("actual_name.app"),
+        "{application, actual_name, []}.",
+    )
+    .unwrap();
+    // Several resources: the one named like the directory wins.
+    let many = lib.join("main_app-0.1.0/ebin");
+    std::fs::create_dir_all(&many).unwrap();
+    std::fs::write(many.join("main_app.app"), "{application, main_app, []}.").unwrap();
+    std::fs::write(many.join("other.app"), "{application, other, []}.").unwrap();
+    // Several resources and none matches: nothing is guessed.
+    let ambiguous = lib.join("ambiguous/ebin");
+    std::fs::create_dir_all(&ambiguous).unwrap();
+    std::fs::write(ambiguous.join("one.app"), "{application, one, []}.").unwrap();
+    std::fs::write(ambiguous.join("two.app"), "{application, two, []}.").unwrap();
+
+    let found = discover_new_dep_ebins(tmp.path(), &BTreeSet::new());
+    let apps: Vec<_> = found
+        .iter()
+        .map(|dep| {
+            (
+                dep.ebin
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                dep.app.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        apps,
+        vec![
+            ("ambiguous".to_owned(), None),
+            ("main_app-0.1.0".to_owned(), Some("main_app".to_owned())),
+            ("renamed-1.2.0".to_owned(), Some("actual_name".to_owned())),
+        ]
+    );
 }
 
 #[test]
@@ -713,13 +769,10 @@ stop(_State) ->
     );
 
     // Verify live `deps` hot-mounting adds `hot_dep_probe/ebin` onto the live VM and calls `hot_dep_probe:greeting/0`!
-    assert!(hot_mount_dep_ebin_on_node(
-        node,
-        None,
-        None,
-        "hot_dep_probe",
-        &dep_ebin
-    ));
+    assert_eq!(
+        hot_mount_dep_ebin_on_node(node, None, None, Some("hot_dep_probe"), &dep_ebin),
+        Ok(DepMount::Started)
+    );
     let greeting: String = node
         .eval_blocking(
             "hot_dep_probe",
@@ -729,6 +782,72 @@ stop(_State) ->
         )
         .expect("call hot-mounted module");
     assert_eq!(greeting, "hot-mounted-ok");
+
+    // A failed mount reports its phase, and a module that cannot load leaves the path alone.
+    let charlist = |path: &Path| {
+        let chars: Vec<OwnedTerm> = path
+            .to_string_lossy()
+            .chars()
+            .map(|c| OwnedTerm::from_i64(i64::from(u32::from(c))))
+            .collect();
+        OwnedTerm::encode(&chars).expect("encode path")
+    };
+    let on_code_path = |ebin: &Path| -> bool {
+        // `code:del_path/1` is `true` only for a directory that was on the path.
+        node.eval_blocking::<OwnedTerm, OwnedTerm>(
+            "code",
+            "del_path",
+            &[charlist(ebin)],
+            Duration::from_secs(3),
+        )
+        .expect("code:del_path/1")
+        .decode::<bool>()
+        .expect("boolean reply")
+    };
+    let corrupt_ebin = tmp.path().join("_build/dev/lib/corrupt_dep/ebin");
+    std::fs::create_dir_all(&corrupt_ebin).unwrap();
+    std::fs::write(corrupt_ebin.join("corrupt_dep.beam"), b"not a beam").unwrap();
+    let error = hot_mount_dep_ebin_on_node(node, None, None, Some("corrupt_dep"), &corrupt_ebin)
+        .expect_err("a corrupt module must fail the mount");
+    assert!(error.contains("corrupt_dep.beam"), "{error}");
+    assert!(error.contains("code path is unchanged"), "{error}");
+    assert!(
+        !on_code_path(&corrupt_ebin),
+        "the path must not be published"
+    );
+
+    let missing_resource = tmp.path().join("_build/dev/lib/mislabeled/ebin");
+    std::fs::create_dir_all(&missing_resource).unwrap();
+    std::fs::write(
+        missing_resource.join("real_name.app"),
+        "{application, real_name, [{vsn, \"0.1.0\"}, {modules, []}]}.\n",
+    )
+    .unwrap();
+    let error =
+        hot_mount_dep_ebin_on_node(node, None, None, Some("guessed_name"), &missing_resource)
+            .expect_err("an application the resource does not define cannot load");
+    assert!(
+        error.contains("application:load/1 rejected `guessed_name`"),
+        "{error}"
+    );
+
+    let failing = tmp.path().join("_build/dev/lib/failing_app/ebin");
+    std::fs::create_dir_all(&failing).unwrap();
+    std::fs::write(
+        failing.join("failing_app.app"),
+        "{application, failing_app, [{vsn, \"0.1.0\"}, {modules, []}, {registered, []}, {applications, [kernel, stdlib]}, {mod, {missing_failing_app_cb, []}}]}.\n",
+    )
+    .unwrap();
+    let error = hot_mount_dep_ebin_on_node(node, None, None, Some("failing_app"), &failing)
+        .expect_err("an application that cannot start must fail the mount");
+    assert!(error.contains("cannot start `failing_app`"), "{error}");
+
+    let library = tmp.path().join("_build/dev/lib/plain_library/ebin");
+    std::fs::create_dir_all(&library).unwrap();
+    assert_eq!(
+        hot_mount_dep_ebin_on_node(node, None, None, None, &library),
+        Ok(DepMount::Library)
+    );
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

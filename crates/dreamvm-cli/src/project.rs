@@ -789,16 +789,38 @@ pub(crate) fn run_with_beam_shims(
     run_child(command, label)
 }
 
-/// Find `tool` on `PATH`, skipping entries that resolve to this executable.
+/// Find `tool` on `PATH`, skipping entries that resolve to this executable and files that are
+/// not launchable (like `execvp`, the search goes on past a non-executable regular file).
 pub(crate) fn find_on_path(tool: &str) -> Option<PathBuf> {
     let this = std::env::current_exe()
         .ok()
         .and_then(|p| p.canonicalize().ok());
+    find_executable_in(tool, &std::env::var_os("PATH")?, this.as_deref())
+}
+
+fn find_executable_in(
+    tool: &str,
+    search_path: &std::ffi::OsStr,
+    this: Option<&Path>,
+) -> Option<PathBuf> {
     let exe_name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&std::env::var_os("PATH")?)
+    std::env::split_paths(search_path)
         .map(|dir| dir.join(&exe_name))
-        .filter(|candidate| candidate.is_file())
-        .find(|candidate| this.is_none() || candidate.canonicalize().ok() != this)
+        .filter(|candidate| is_launchable_file(candidate))
+        .find(|candidate| this.is_none() || candidate.canonicalize().ok().as_deref() != this)
+}
+
+/// A regular file that, on Unix, carries an execute permission bit.
+#[cfg(unix)]
+fn is_launchable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_launchable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 /// The target directory Cargo itself would use from `cargo_dir`, which
@@ -967,6 +989,31 @@ pub(crate) fn preload_cdylibs_from_env() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn path_lookup_continues_past_a_file_that_cannot_launch() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let blocked = first.path().join("rebar3");
+        std::fs::write(&blocked, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let usable = second.path().join("rebar3");
+        std::fs::write(&usable, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&usable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let search = std::env::join_paths([first.path(), second.path()]).unwrap();
+
+        assert_eq!(
+            find_executable_in("rebar3", &search, None),
+            Some(usable.clone())
+        );
+        // This executable's own entry is still skipped.
+        assert_eq!(find_executable_in("rebar3", &search, Some(&usable)), None);
+        // With nothing launchable the lookup reports absence, not the blocked file.
+        let only_blocked = std::env::join_paths([first.path()]).unwrap();
+        assert_eq!(find_executable_in("rebar3", &only_blocked, None), None);
+    }
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -1926,22 +1926,70 @@ fn code_path_added(reply: &OwnedTerm) -> bool {
     reply.decode::<bool>().unwrap_or(false)
 }
 
-/// Mounts a newly compiled dependency `ebin` directory onto a running VM (`CodePath`,
-/// `CodeServer`, OTP `code:add_pathz/1`, and `application:ensure_all_started/1`).
+/// What a successful dependency mount did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepMount {
+    /// Every module loaded, the directory is on the code path, and the application resource
+    /// loaded and started (an application that was already loaded or running counts).
+    Started,
+    /// Every module loaded and the directory is on the code path. The directory has no
+    /// application resource to start, as for a plain library.
+    Library,
+}
+
+/// Whether an `application:load/1` reply is `ok` or reports the application already loaded.
+fn application_load_ok(reply: &OwnedTerm) -> bool {
+    reply.as_atom().is_some_and(|tag| tag.as_str() == "ok")
+        || reply
+            .decode::<(Atom, (Atom, Atom))>()
+            .is_ok_and(|(tag, (reason, _))| {
+                tag.as_str() == "error" && reason.as_str() == "already_loaded"
+            })
+}
+
+/// Mounts a newly compiled dependency `ebin` directory onto a running VM: loads its `.beam`
+/// files, adds it to the code path (`CodePath`, `CodeServer`, OTP `code:add_pathz/1`), and
+/// starts `app` (`application:load/1`, `application:ensure_all_started/1`) when it has one.
 ///
-/// Returns `true` once the directory is on the VM's code path and every `.beam` file in it has
-/// loaded. Starting the application is best effort: a library without an application resource
-/// still mounts.
+/// Modules load before the path changes, so a directory that cannot be read or loaded leaves the
+/// code path untouched. A later failure names the phase and what was already published; the
+/// directory stays mounted, and mounting it again is safe. `app` is the application the
+/// directory's resource file names; `None` mounts a library without starting anything.
 pub fn hot_mount_dep_ebin_on_node(
     node: &Node,
     code_path: Option<&Arc<std::sync::RwLock<CodePath>>>,
     code_view: Option<&dreamvm_core_exec::CodeServerView>,
-    app_name: &str,
+    app: Option<&str>,
     ebin: &Path,
-) -> bool {
-    let Ok(app_atom) = Atom::from_utf8(app_name.as_bytes()) else {
-        return false;
-    };
+) -> Result<DepMount, String> {
+    let app_term = app
+        .map(|name| {
+            Atom::from_utf8(name.as_bytes())
+                .map(OwnedTerm::from_atom)
+                .map_err(|err| format!("`{name}` is not a valid application name: {err}"))
+        })
+        .transpose()?;
+    let mut beam_paths: Vec<PathBuf> = std::fs::read_dir(ebin)
+        .map_err(|err| format!("cannot read {}: {err}", ebin.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("cannot read {}: {err}", ebin.display()))?
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "beam"))
+        .collect();
+    beam_paths.sort();
+    for (loaded, beam) in beam_paths.iter().enumerate() {
+        let bytes =
+            std::fs::read(beam).map_err(|err| format!("cannot read {}: {err}", beam.display()))?;
+        node.load_beam_bytes(&bytes).map_err(|err| {
+            format!(
+                "cannot load {}: {err} ({loaded} of {} modules loaded; the code path is unchanged)",
+                beam.display(),
+                beam_paths.len()
+            )
+        })?;
+    }
+
     if let Some(cp) = code_path {
         cp.write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1955,49 +2003,91 @@ pub fn hot_mount_dep_ebin_on_node(
         .chars()
         .map(|c| OwnedTerm::from_i64(i64::from(u32::from(c))))
         .collect();
-    let on_path = OwnedTerm::encode(&charlist).is_ok_and(|path_term| {
-        node.eval_blocking::<OwnedTerm, OwnedTerm>(
+    let path_term = OwnedTerm::encode(&charlist)
+        .map_err(|err| format!("cannot encode {}: {err}", ebin.display()))?;
+    let reply = node
+        .eval_blocking::<OwnedTerm, OwnedTerm>(
             "code",
             "add_pathz",
             &[path_term],
             Duration::from_secs(3),
         )
-        .is_ok_and(|reply| code_path_added(&reply))
-    });
-    let Ok(entries) = std::fs::read_dir(ebin) else {
-        return false;
-    };
-    let mut beam_paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "beam"))
-        .collect();
-    beam_paths.sort();
-    let mut loaded = true;
-    for bp in beam_paths {
-        loaded &= std::fs::read(&bp)
-            .ok()
-            .is_some_and(|bytes| node.load_beam_bytes(&bytes).is_ok());
+        .map_err(|err| {
+            format!(
+                "code:add_pathz/1 failed for {}: {err} (modules are loaded)",
+                ebin.display()
+            )
+        })?;
+    if !code_path_added(&reply) {
+        return Err(format!(
+            "code:add_pathz/1 refused {}: {reply:?} (modules are loaded)",
+            ebin.display()
+        ));
     }
-    let app_term = OwnedTerm::from_atom(app_atom);
-    let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-        "application",
-        "load",
-        std::slice::from_ref(&app_term),
-        Duration::from_secs(3),
-    );
-    let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-        "application",
-        "ensure_all_started",
-        &[app_term],
-        Duration::from_secs(5),
-    );
-    on_path && loaded
+
+    let Some(app_term) = app_term else {
+        return Ok(DepMount::Library);
+    };
+    let app = app.unwrap_or_default();
+    let reply = node
+        .eval_blocking::<OwnedTerm, OwnedTerm>(
+            "application",
+            "load",
+            std::slice::from_ref(&app_term),
+            Duration::from_secs(3),
+        )
+        .map_err(|err| {
+            format!(
+                "application:load/1 failed for `{app}`: {err} (modules and code path are in place)"
+            )
+        })?;
+    if !application_load_ok(&reply) {
+        return Err(format!(
+            "application:load/1 rejected `{app}`: {reply:?} (modules and code path are in place)"
+        ));
+    }
+    eval_ensure_all_started(node, &app_term, Duration::from_secs(5)).map_err(|err| {
+        format!("cannot start `{app}`: {err} (modules and code path are in place)")
+    })?;
+    Ok(DepMount::Started)
 }
 
 // ============================================================================
 // Live Background `deps` Hot-Mounting Discovery
 // ============================================================================
+
+/// A dependency `ebin` directory found under the build output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredDep {
+    /// The application its resource file names, or `None` for a directory without one (a plain
+    /// library), which is mounted but never started.
+    pub app: Option<String>,
+    pub ebin: PathBuf,
+}
+
+/// The application an `ebin` directory holds: the stem of its only `*.app` resource file, or,
+/// among several, the one named like the directory (ignoring a `-version` suffix). OTP loads
+/// an application by that file name, not by the directory's name.
+fn application_in_ebin(ebin: &Path) -> Option<String> {
+    let mut stems: Vec<String> = std::fs::read_dir(ebin)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let path = entry.path();
+            (path.extension()? == "app").then(|| path.file_stem()?.to_str().map(str::to_owned))?
+        })
+        .collect();
+    stems.sort();
+    if stems.len() <= 1 {
+        return stems.pop();
+    }
+    let directory = ebin.parent()?.file_name()?.to_str()?;
+    let directory = directory
+        .rsplit_once('-')
+        .map_or(directory, |(name, _)| name);
+    stems.into_iter().find(|stem| stem == directory)
+}
 
 /// Discovers newly compiled `_build/<env>/lib/*/ebin` or `build/dev/erlang/*/ebin` directories
 /// that are not yet mounted in `known_ebins`.
@@ -2005,7 +2095,7 @@ pub fn hot_mount_dep_ebin_on_node(
 pub fn discover_new_dep_ebins(
     project_root: &Path,
     known_ebins: &BTreeSet<PathBuf>,
-) -> Vec<(String, PathBuf)> {
+) -> Vec<DiscoveredDep> {
     let mut discovered = Vec::new();
     let search_bases = [
         project_root.join("_build/dev/lib"),
@@ -2019,12 +2109,14 @@ pub fn discover_new_dep_ebins(
         for entry in entries.flatten() {
             let ebin = entry.path().join("ebin");
             if ebin.is_dir() && !known_ebins.contains(&ebin) {
-                let app_name = entry.file_name().to_string_lossy().into_owned();
-                discovered.push((app_name, ebin));
+                discovered.push(DiscoveredDep {
+                    app: application_in_ebin(&ebin),
+                    ebin,
+                });
             }
         }
     }
-    discovered.sort_by(|a, b| a.0.cmp(&b.0));
+    discovered.sort_by(|a, b| a.ebin.cmp(&b.ebin));
     discovered
 }
 
@@ -2099,7 +2191,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 /// A dependency `ebin` that has to be mounted, with the stamp to record once it is.
 #[derive(Debug, PartialEq, Eq)]
 struct DepEbin {
-    app: String,
+    app: Option<String>,
     ebin: PathBuf,
     stamp: EbinStamp,
 }
@@ -2113,10 +2205,10 @@ fn refresh_dep_ebins(
     mounted: &mut BTreeMap<PathBuf, EbinStamp>,
 ) -> Vec<DepEbin> {
     let present = discover_new_dep_ebins(project_root, &BTreeSet::new());
-    mounted.retain(|ebin, _| present.iter().any(|(_, present)| present == ebin));
+    mounted.retain(|ebin, _| present.iter().any(|dep| &dep.ebin == ebin));
     present
         .into_iter()
-        .filter_map(|(app, ebin)| {
+        .filter_map(|DiscoveredDep { app, ebin }| {
             let stamp = EbinStamp::of(&ebin);
             (mounted.get(&ebin) != Some(&stamp)).then_some(DepEbin { app, ebin, stamp })
         })
@@ -2256,11 +2348,71 @@ fn html_escape(input: &str) -> String {
     out
 }
 
+/// Longest the overlay worker spends delivering one response before it gives the client up.
+const OVERLAY_RESPONSE_DEADLINE: Duration = Duration::from_secs(1);
+
+/// What the overlay's worker thread reports about itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DevOverlayWorkerStatus {
+    /// Why the listener stopped serving, or `None` while it is serving (or was stopped by its
+    /// owner). The overlay no longer answers requests once this is set.
+    pub ended: Option<String>,
+    /// The most recent response that could not be delivered in full.
+    pub last_response_error: Option<String>,
+}
+
 /// Handle to the running loopback **Polyglot Dev Error Overlay** HTTP server.
+///
+/// Dropping the handle stops the worker and waits for it, so the loopback port is released when
+/// the drop returns.
 pub struct DevOverlayServer {
     addr: SocketAddr,
     state: Arc<Mutex<DevOverlayState>>,
     stop: Arc<AtomicBool>,
+    status: Arc<Mutex<DevOverlayWorkerStatus>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Whether an `accept` error concerns one connection rather than the listener.
+fn accept_error_is_recoverable(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, TimedOut};
+    matches!(
+        kind,
+        Interrupted | ConnectionAborted | ConnectionReset | TimedOut
+    )
+}
+
+/// Writes all of `bytes` to `writer`, giving up once `deadline` passes. `writer` is expected to
+/// time out its own calls (a socket with a write timeout), so the deadline is checked between
+/// attempts rather than interrupting one.
+fn write_before(
+    writer: &mut impl Write,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        match writer.write(bytes) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(written) => bytes = &bytes[written..],
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        if !bytes.is_empty() && Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+    }
+    Ok(())
 }
 
 impl DevOverlayServer {
@@ -2275,83 +2427,32 @@ impl DevOverlayServer {
         let addr = listener.local_addr()?;
         let state = Arc::new(Mutex::new(DevOverlayState::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(DevOverlayWorkerStatus::default()));
 
         let state_bg = Arc::clone(&state);
         let stop_bg = Arc::clone(&stop);
-        std::thread::Builder::new()
+        let status_bg = Arc::clone(&status);
+        let worker = std::thread::Builder::new()
             .name("dreamvm-dev-overlay".into())
-            .spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                            let mut req_buf = [0u8; 1024];
-                            let mut total = 0usize;
-                            while total < req_buf.len() {
-                                match stream.read(&mut req_buf[total..]) {
-                                    Ok(0) => break,
-                                    Ok(n) => {
-                                        total += n;
-                                        if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                                    Err(_) => break,
-                                }
-                            }
-                            let req = String::from_utf8_lossy(&req_buf[..total]);
-                            let path = req
-                                .lines()
-                                .next()
-                                .and_then(|l| l.split_whitespace().nth(1))
-                                .unwrap_or("/");
-                            let snap = state_bg
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .clone();
-                            let (content_type, body) = if path.starts_with("/overlay.js") {
-                                (
-                                    "application/javascript; charset=utf-8",
-                                    render_overlay_client_js(addr),
-                                )
-                            } else if path.starts_with("/status.json") {
-                                let status = if snap.is_clean() { "clean" } else { "error" };
-                                let html_json = serde_json::to_string(
-                                    &render_dev_error_overlay_html(&snap),
-                                )
-                                .unwrap_or_else(|_| "\"\"".to_owned());
-                                (
-                                    "application/json; charset=utf-8",
-                                    format!(
-                                        "{{\"revision\":{},\"status\":\"{}\",\"html\":{}}}",
-                                        snap.revision, status, html_json
-                                    ),
-                                )
-                            } else {
-                                (
-                                    "text/html; charset=utf-8",
-                                    render_dev_error_overlay_html(&snap),
-                                )
-                            };
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.flush();
-                            let _ = stream.shutdown(std::net::Shutdown::Write);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(40));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })?;
+            .spawn(move || serve_overlay(&listener, addr, &state_bg, &stop_bg, &status_bg))?;
 
-        Ok(Self { addr, state, stop })
+        Ok(Self {
+            addr,
+            state,
+            stop,
+            status,
+            worker: Some(worker),
+        })
+    }
+
+    /// The worker thread's health: whether its listener has stopped, and the last response it
+    /// could not deliver.
+    #[must_use]
+    pub fn worker_status(&self) -> DevOverlayWorkerStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Bound loopback socket address (`127.0.0.1:<port>`).
@@ -2397,6 +2498,100 @@ impl DevOverlayServer {
 impl Drop for DevOverlayServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            // The worker polls the flag between requests and bounds each request by its read
+            // timeout and response deadline, so this wait is short.
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The overlay worker: serves one request at a time until `stop` is set or the listener fails.
+fn serve_overlay(
+    listener: &TcpListener,
+    addr: SocketAddr,
+    state: &Mutex<DevOverlayState>,
+    stop: &AtomicBool,
+    health: &Mutex<DevOverlayWorkerStatus>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                let mut req_buf = [0u8; 1024];
+                let mut total = 0usize;
+                while total < req_buf.len() {
+                    match stream.read(&mut req_buf[total..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total += n;
+                            if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf[..total]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let snap = state.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let (content_type, body) = if path.starts_with("/overlay.js") {
+                    (
+                        "application/javascript; charset=utf-8",
+                        render_overlay_client_js(addr),
+                    )
+                } else if path.starts_with("/status.json") {
+                    let status = if snap.is_clean() { "clean" } else { "error" };
+                    let html_json = serde_json::to_string(&render_dev_error_overlay_html(&snap))
+                        .unwrap_or_else(|_| "\"\"".to_owned());
+                    (
+                        "application/json; charset=utf-8",
+                        format!(
+                            "{{\"revision\":{},\"status\":\"{}\",\"html\":{}}}",
+                            snap.revision, status, html_json
+                        ),
+                    )
+                } else {
+                    (
+                        "text/html; charset=utf-8",
+                        render_dev_error_overlay_html(&snap),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let delivered = write_before(
+                    &mut stream,
+                    resp.as_bytes(),
+                    Instant::now() + OVERLAY_RESPONSE_DEADLINE,
+                )
+                .and_then(|()| stream.flush());
+                if let Err(err) = delivered {
+                    health
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .last_response_error = Some(format!("{path}: {err}"));
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) if accept_error_is_recoverable(e.kind()) => {}
+            Err(e) => {
+                eprintln!("[dreamvm dev] error overlay listener stopped: {e}");
+                health.lock().unwrap_or_else(PoisonError::into_inner).ended = Some(e.to_string());
+                return;
+            }
+        }
     }
 }
 
@@ -3432,9 +3627,9 @@ fn collect_pa_flags_for_ebins(root: &Path, companion_ebin: Option<&Path>) -> Vec
         flags.push("-pa".to_owned());
         flags.push(companion_ebin.to_string_lossy().into_owned());
     }
-    for (_app, ebin) in discover_new_dep_ebins(root, &BTreeSet::new()) {
+    for dep in discover_new_dep_ebins(root, &BTreeSet::new()) {
         flags.push("-pa".to_owned());
-        flags.push(ebin.to_string_lossy().into_owned());
+        flags.push(dep.ebin.to_string_lossy().into_owned());
     }
     let root_ebin = root.join("ebin");
     if root_ebin.is_dir() {
@@ -4030,25 +4225,25 @@ fn beam_outer_watch_loop(
         if dep_mounts_pending && let Some(live) = session.live_vm_handle() {
             dep_mounts_pending = false;
             for dep in refresh_dep_ebins(root, &mut mounted_ebins) {
-                if hot_mount_dep_ebin_on_node(
+                let label = dep.app.as_deref().unwrap_or("library");
+                match hot_mount_dep_ebin_on_node(
                     &live.node,
                     live.code_path.as_ref(),
                     live.code_view.as_ref(),
-                    &dep.app,
+                    dep.app.as_deref(),
                     &dep.ebin,
                 ) {
-                    eprintln!(
-                        "[dreamvm dev] hot-mounted dependency `{}` ({})",
-                        dep.app,
+                    Ok(_) => {
+                        eprintln!(
+                            "[dreamvm dev] hot-mounted dependency `{label}` ({})",
+                            dep.ebin.display()
+                        );
+                        mounted_ebins.insert(dep.ebin, dep.stamp);
+                    }
+                    Err(err) => eprintln!(
+                        "[dreamvm dev] cannot mount dependency `{label}` ({}): {err}; the next dependency change tries again",
                         dep.ebin.display()
-                    );
-                    mounted_ebins.insert(dep.ebin, dep.stamp);
-                } else {
-                    eprintln!(
-                        "[dreamvm dev] cannot mount dependency `{}` ({}); the next dependency change tries again",
-                        dep.app,
-                        dep.ebin.display()
-                    );
+                    ),
                 }
             }
         }
@@ -5614,41 +5809,13 @@ fn spawn_outer_generation(
     cmd.spawn()
 }
 
-/// `cargo build` the outer binary with the project context exported, as
-/// `run` and `build` build it.
-fn cargo_build_outer_bin(
-    root: &Path,
-    package_name: Option<&str>,
+/// Reads Cargo's `--message-format=json` stream: the executable it built for `bin_name`, and the
+/// distinct compile errors with their primary position (two errors that differ only in column
+/// stay separate).
+fn parse_outer_cargo_messages(
+    stdout: &str,
     bin_name: &str,
-    target_dir: &Path,
-    envs: &[(String, std::ffi::OsString)],
-) -> Result<PathBuf, Vec<DevCompileDiagnostic>> {
-    let mut cargo = Command::new("cargo");
-    cargo.arg("build");
-    crate::project::apply_child_env(&mut cargo, envs);
-    if let Some(package) = package_name {
-        cargo.args(["--package", package]);
-    }
-    let output = cargo
-        .arg("--bin")
-        .arg(bin_name)
-        .arg("--message-format=json")
-        .current_dir(root)
-        .env("CARGO_TARGET_DIR", target_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| {
-            vec![DevCompileDiagnostic {
-                file: root.join("Cargo.toml").display().to_string(),
-                line: 1,
-                column: 1,
-                message: format!("failed to invoke cargo: {e}"),
-                rendered: String::new(),
-            }]
-        })?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+) -> (Option<PathBuf>, Vec<DevCompileDiagnostic>) {
     let mut artifact: Option<PathBuf> = None;
     let mut diags = Vec::new();
     let mut seen = BTreeSet::new();
@@ -5711,7 +5878,7 @@ fn cargo_build_outer_bin(
                         ),
                         None => ("<unknown>".to_owned(), 1usize, 1usize),
                     };
-                    if seen.insert((file.clone(), ln, msg_text.clone())) {
+                    if seen.insert((file.clone(), ln, col, msg_text.clone())) {
                         diags.push(DevCompileDiagnostic {
                             file,
                             line: ln,
@@ -5725,6 +5892,46 @@ fn cargo_build_outer_bin(
             _ => {}
         }
     }
+
+    (artifact, diags)
+}
+
+/// `cargo build` the outer binary with the project context exported, as
+/// `run` and `build` build it.
+fn cargo_build_outer_bin(
+    root: &Path,
+    package_name: Option<&str>,
+    bin_name: &str,
+    target_dir: &Path,
+    envs: &[(String, std::ffi::OsString)],
+) -> Result<PathBuf, Vec<DevCompileDiagnostic>> {
+    let mut cargo = Command::new("cargo");
+    cargo.arg("build");
+    crate::project::apply_child_env(&mut cargo, envs);
+    if let Some(package) = package_name {
+        cargo.args(["--package", package]);
+    }
+    let output = cargo
+        .arg("--bin")
+        .arg(bin_name)
+        .arg("--message-format=json")
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            vec![DevCompileDiagnostic {
+                file: root.join("Cargo.toml").display().to_string(),
+                line: 1,
+                column: 1,
+                message: format!("failed to invoke cargo: {e}"),
+                rendered: String::new(),
+            }]
+        })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (artifact, mut diags) = parse_outer_cargo_messages(&stdout, bin_name);
 
     if output.status.success()
         && let Some(bin) = artifact
@@ -6992,6 +7199,115 @@ mod config_reload_baseline_tests {
 mod watcher_and_project_tests {
     use super::*;
 
+    /// A writer that never accepts a byte, as a client that stopped reading does.
+    struct StalledWriter;
+
+    impl Write for StalledWriter {
+        fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(2));
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A writer that takes one byte per call.
+    struct TrickleWriter(Vec<u8>);
+
+    impl Write for TrickleWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.push(bytes[0]);
+            Ok(1)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn outer_cargo_errors_at_distinct_columns_stay_separate() {
+        let message = |column: u64, text: &str| {
+            serde_json::json!({
+                "reason": "compiler-message",
+                "message": {
+                    "level": "error",
+                    "message": text,
+                    "rendered": format!("error at column {column}"),
+                    "spans": [{
+                        "is_primary": true,
+                        "file_name": "src/main.rs",
+                        "line_start": 7,
+                        "column_start": column,
+                    }],
+                },
+            })
+            .to_string()
+        };
+        let stdout = [
+            message(5, "mismatched types"),
+            message(20, "mismatched types"),
+            // The same error repeated at the same position is still one diagnostic.
+            message(20, "mismatched types"),
+        ]
+        .join("\n");
+
+        let (artifact, diagnostics) = parse_outer_cargo_messages(&stdout, "srv");
+        assert_eq!(artifact, None);
+        assert_eq!(
+            diagnostics.iter().map(|d| d.column).collect::<Vec<_>>(),
+            [5, 20]
+        );
+        assert_eq!(diagnostics[1].rendered, "error at column 20");
+    }
+
+    #[test]
+    fn an_overlay_response_to_a_stalled_client_gives_up_at_its_deadline() {
+        let started = Instant::now();
+        let error = write_before(
+            &mut StalledWriter,
+            b"response",
+            Instant::now() + Duration::from_millis(50),
+        )
+        .expect_err("a stalled client cannot take the response");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut trickle = TrickleWriter(Vec::new());
+        write_before(
+            &mut trickle,
+            b"response",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("progress completes the response");
+        assert_eq!(trickle.0, b"response");
+    }
+
+    #[test]
+    fn only_per_connection_accept_errors_keep_the_overlay_listener_serving() {
+        use std::io::ErrorKind::{
+            ConnectionAborted, ConnectionReset, Interrupted, InvalidInput, OutOfMemory,
+            PermissionDenied, TimedOut,
+        };
+        for kind in [Interrupted, ConnectionAborted, ConnectionReset, TimedOut] {
+            assert!(accept_error_is_recoverable(kind), "{kind:?}");
+        }
+        for kind in [InvalidInput, OutOfMemory, PermissionDenied] {
+            assert!(!accept_error_is_recoverable(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn dropping_the_overlay_releases_its_port_before_returning() {
+        let server = DevOverlayServer::start(0).expect("start overlay");
+        let addr = server.local_addr();
+        assert_eq!(server.worker_status(), DevOverlayWorkerStatus::default());
+        drop(server);
+        TcpListener::bind(addr).expect("the port is free as soon as the overlay is dropped");
+    }
+
     /// A lease whose load fails for one module, as a Rustler resource clash or a `false` load
     /// callback makes the real one fail.
     struct RefusingLease(&'static str);
@@ -7099,9 +7415,13 @@ mod watcher_and_project_tests {
         assert!(mount_all(&mut mounted).is_empty());
         assert!(mounted.is_empty(), "the inventory follows what is present");
         std::fs::create_dir_all(&ebin).unwrap();
+        std::fs::write(ebin.join("jason.app"), b"{application, jason, []}.\n").unwrap();
         let fresh = mount_all(&mut mounted);
         assert_eq!(fresh.len(), 1);
-        assert_eq!((fresh[0].app.as_str(), &fresh[0].ebin), ("jason", &ebin));
+        assert_eq!(
+            (fresh[0].app.as_deref(), &fresh[0].ebin),
+            (Some("jason"), &ebin)
+        );
     }
 
     #[test]
