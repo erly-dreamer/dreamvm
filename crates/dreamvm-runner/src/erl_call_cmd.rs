@@ -57,8 +57,9 @@
 //! * **Standard input is capped.** OTP's `read_stdin` grows its buffer without
 //!   limit. This entry stops at 256 MiB and exits `1` with a diagnostic.
 //!
-//! An unreadable default cookie (`~/.erlang.cookie` missing, unreadable, or not
-//! a valid cookie) ends the run with `can't create C node ...; <cause>` and
+//! The default cookie is read as `ei` reads it: `$HOME/.erlang.cookie` only
+//! (no XDG search), no file-mode check, and only the first line. An unreadable
+//! default cookie (missing, unreadable, over-long, or not UTF-8) ends the run with `can't create C node ...; <cause>` and
 //! exit `1`, as OTP's failed `ei_connect_xinit` does; the cause never repeats
 //! cookie bytes.
 
@@ -617,7 +618,9 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
 
     // `ei_connect_xinit` reads the default cookie before any target is
     // resolved, and a failure there ends the run (erl_call.c:480).
-    let cookie = match resolve_cookie(flags, erly_epmd::cookie::read_default) {
+    let cookie = match resolve_cookie(flags, || {
+        read_ei_cookie(std::env::var_os("HOME").as_deref())
+    }) {
         Ok(cookie) => cookie,
         Err(cause) => {
             eprintln!("erl_call: can't create C node {self_name}; {cause}");
@@ -961,28 +964,57 @@ fn canonical_from_ahosts(output: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The cookie for the handshake: `-c` when given, else `~/.erlang.cookie`, which
-/// is what `ei_connect_xinit`'s NULL cookie makes `ei` read.
+/// The cookie for the handshake: `-c` when given, else `$HOME/.erlang.cookie`
+/// read the way `ei_connect_xinit`'s NULL cookie makes `ei` read it.
 ///
 /// An unreadable default cookie is an error, as OTP's failed `ei_connect_xinit`
 /// is. The message names the cause but never echoes cookie bytes.
 fn resolve_cookie(
     flags: &Flags,
-    read_default: impl FnOnce() -> Result<erly_epmd::cookie::Cookie, erly_epmd::cookie::CookieError>,
+    read_default: impl FnOnce() -> Result<String, String>,
 ) -> Result<String, String> {
-    if let Some(cookie) = &flags.cookie {
-        return Ok(cookie.clone());
+    match &flags.cookie {
+        Some(cookie) => Ok(cookie.clone()),
+        None => read_default(),
     }
-    read_default()
-        .map(|cookie| cookie.as_atom().as_str().to_owned())
-        .map_err(|error| match error {
-            // `Display` for these names the offending byte or atom text.
-            erly_epmd::cookie::CookieError::BadCharacter { .. }
-            | erly_epmd::cookie::CookieError::AtomConstruction { .. } => {
-                "the cookie file contains characters a cookie cannot have".to_owned()
-            }
-            other => other.to_string(),
-        })
+}
+
+/// `ei`'s `EI_MAX_COOKIE_SIZE`: the longest cookie the C node keeps.
+const EI_MAX_COOKIE_SIZE: usize = 512;
+
+/// Read `$HOME/.erlang.cookie` as `get_cookie` does (`ei_connect.c`): `HOME`
+/// only (`.` when unset), no XDG lookup, and no mode check. The cookie is the
+/// file's text up to the first CR or LF. A file longer than
+/// [`EI_MAX_COOKIE_SIZE`] whose next byte is not whitespace is rejected.
+fn read_ei_cookie(home: Option<&std::ffi::OsStr>) -> Result<String, String> {
+    use std::io::Read as _;
+    let path =
+        std::path::Path::new(home.unwrap_or(std::ffi::OsStr::new("."))).join(".erlang.cookie");
+    let file = std::fs::File::open(&path).map_err(|error| {
+        format!(
+            "can't open cookie file {}: {}",
+            path.display(),
+            error.kind()
+        )
+    })?;
+    let mut bytes = Vec::new();
+    file.take(EI_MAX_COOKIE_SIZE as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("reading cookie file {}: {}", path.display(), error.kind()))?;
+    if bytes.len() > EI_MAX_COOKIE_SIZE {
+        if !bytes[EI_MAX_COOKIE_SIZE].is_ascii_whitespace() {
+            return Err(format!("cookie in {} is too long", path.display()));
+        }
+        bytes.truncate(EI_MAX_COOKIE_SIZE);
+    }
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == b'\r' || byte == b'\n')
+        .unwrap_or(bytes.len());
+    bytes.truncate(end);
+    // Never echo the bytes: they are the shared secret.
+    String::from_utf8(bytes)
+        .map_err(|_| format!("the cookie in {} is not valid UTF-8", path.display()))
 }
 
 /// One connected client node plus the RPC state machine driving it.
@@ -1359,17 +1391,31 @@ fn wait_for_erlang(listener: &TcpListener, magic: u32, wait: Duration) -> Result
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                // The sign-on read spends what is left of the outer wait, not a
-                // window of its own.
-                let read_window = remaining.min(Duration::from_secs(1));
+                // The sign-on read spends what is left of the outer wait,
+                // sampled after the accept, not a window of its own.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ERL_S_TIMEOUT);
+                }
                 stream
-                    .set_read_timeout(Some(read_window))
+                    .set_read_timeout(Some(remaining.min(Duration::from_secs(1))))
                     .map_err(|_| ERL_SYS_ERROR)?;
                 let mut buffer = [0u8; 16];
-                let read = std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0);
-                let seen = String::from_utf8_lossy(&buffer[..read]);
-                if seen.trim() == expected {
-                    return Ok(());
+                match std::io::Read::read(&mut stream, &mut buffer) {
+                    Ok(read) => {
+                        let seen = String::from_utf8_lossy(&buffer[..read]);
+                        if seen.trim() == expected && Instant::now() <= deadline {
+                            return Ok(());
+                        }
+                    }
+                    // A silent connection ends with the window; the loop
+                    // then reports the timeout once the deadline passes.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => return Err(ERL_SYS_ERROR),
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1380,15 +1426,32 @@ fn wait_for_erlang(listener: &TcpListener, magic: u32, wait: Duration) -> Result
     }
 }
 
+/// How long [`kill_child`] waits for the killed node to be reaped.
+const REAP_WAIT: Duration = Duration::from_secs(1);
+
 /// Stop a node that never reported back: `SIGKILL` at once via
-/// `Child::kill`, then `wait` to reap it. OTP's `erl_call` sends `SIGINT`
-/// first and escalates to `SIGKILL` (`erl_call.c:1786-1795`). The child is
-/// reaped even when the kill fails (`kill` also fails for a child that
-/// already exited), and the first error is the one reported.
+/// `Child::kill`, then poll `try_wait` for a bounded time to reap it. OTP's
+/// `erl_call` sends `SIGINT` first and escalates to `SIGKILL`, with
+/// nonblocking reap checks (`erl_call.c:1786-1795`). The reap is attempted
+/// even when the kill fails (`kill` also fails for a child that already
+/// exited), and the first error is the one reported.
 fn kill_child(mut child: std::process::Child) -> std::io::Result<()> {
     let killed = child.kill();
-    let waited = child.wait().map(|_| ());
-    killed.and(waited)
+    let deadline = Instant::now() + REAP_WAIT;
+    let reaped = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break Ok(()),
+            Ok(None) if Instant::now() >= deadline => {
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the node did not exit after SIGKILL",
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => break Err(error),
+        }
+    };
+    killed.and(reaped)
 }
 
 /// This host's first IPv4 address, for the address `erl_reply` dials back on.
@@ -1712,40 +1775,68 @@ mod tests {
         flags
     }
 
+    fn read_home_cookie(home: &std::path::Path) -> Result<String, String> {
+        read_ei_cookie(Some(home.as_os_str()))
+    }
+
+    #[test]
+    fn missing_default_cookie_is_an_error_not_an_empty_cookie() {
+        let home = tempfile::TempDir::new().unwrap();
+        let read = || read_home_cookie(home.path());
+        let error = resolve_cookie(&flags_without_cookie(), read).unwrap_err();
+        assert!(error.contains("can't open cookie file"), "{error}");
+    }
+
     #[cfg(unix)]
-    fn write_cookie(dir: &std::path::Path, body: &[u8]) {
+    #[test]
+    fn default_cookie_is_read_without_a_mode_check_and_stops_at_the_line_end() {
         use std::os::unix::fs::PermissionsExt as _;
-        let path = dir.join(".erlang.cookie");
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    #[test]
-    fn unreadable_default_cookie_is_an_error_not_an_empty_cookie() {
         let home = tempfile::TempDir::new().unwrap();
-        let read = || erly_epmd::cookie::read_default_with(Some(home.path().as_os_str()), None);
-        let error = resolve_cookie(&flags_without_cookie(), read).unwrap_err();
-        assert!(error.contains("does not exist"), "{error}");
+        let path = home.path().join(".erlang.cookie");
+        std::fs::write(&path, b"s3cret").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_home_cookie(home.path()).unwrap(), "s3cret");
+
+        std::fs::write(&path, b"s3cret\r\nmore\n").unwrap();
+        assert_eq!(read_home_cookie(home.path()).unwrap(), "s3cret");
+        std::fs::write(&path, b"abc\nignored").unwrap();
+        assert_eq!(read_home_cookie(home.path()).unwrap(), "abc");
     }
 
     #[cfg(unix)]
     #[test]
-    fn default_cookie_is_read_and_its_bytes_stay_out_of_errors() {
+    fn unreadable_or_oversized_default_cookie_fails_without_echoing_bytes() {
+        use std::os::unix::fs::PermissionsExt as _;
         let home = tempfile::TempDir::new().unwrap();
-        let read = || erly_epmd::cookie::read_default_with(Some(home.path().as_os_str()), None);
-        write_cookie(home.path(), b"s3cret");
+        let path = home.path().join(".erlang.cookie");
+
+        std::fs::write(&path, b"s3cr\xffet").unwrap();
+        let error = read_home_cookie(home.path()).unwrap_err();
+        assert!(error.contains("not valid UTF-8"), "{error}");
+        assert!(!error.contains("s3cr"), "{error}");
+
+        std::fs::write(&path, vec![b'x'; EI_MAX_COOKIE_SIZE + 1]).unwrap();
+        assert!(
+            read_home_cookie(home.path())
+                .unwrap_err()
+                .contains("too long")
+        );
+        let mut padded = vec![b'x'; EI_MAX_COOKIE_SIZE];
+        padded.push(b'\n');
+        std::fs::write(&path, padded).unwrap();
         assert_eq!(
-            resolve_cookie(&flags_without_cookie(), read).unwrap(),
-            "s3cret"
+            read_home_cookie(home.path()).unwrap().len(),
+            EI_MAX_COOKIE_SIZE
         );
 
-        write_cookie(home.path(), b"s3cr\x01et");
-        let error = resolve_cookie(&flags_without_cookie(), read).unwrap_err();
-        assert!(error.contains("characters a cookie cannot have"), "{error}");
-        assert!(
-            !error.contains("0x01") && !error.contains("s3cr"),
-            "{error}"
-        );
+        std::fs::write(&path, b"s3cret").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anything; only assert the failure when the mode applies.
+        if std::fs::File::open(&path).is_err() {
+            let error = read_home_cookie(home.path()).unwrap_err();
+            assert!(error.contains("can't open cookie file"), "{error}");
+            assert!(!error.contains("s3cret"), "{error}");
+        }
     }
 
     #[test]

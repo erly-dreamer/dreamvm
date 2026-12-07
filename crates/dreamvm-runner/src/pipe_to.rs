@@ -13,12 +13,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
@@ -212,6 +212,18 @@ fn launch_target(
             command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         }
     }
+    // A foreground launcher is the process its caller signals, and its
+    // supervisor has to hear of it. The handlers go in before the spawn so no
+    // signal can find the launcher without them.
+    let relay = match mode {
+        LaunchMode::Foreground => match SignalRelay::install() {
+            Ok(relay) => Some(relay),
+            Err(error) => {
+                return launch_error(tool, format!("cannot install signal handlers: {error}"));
+            }
+        },
+        LaunchMode::Daemon => None,
+    };
     let mut supervisor = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -219,80 +231,190 @@ fn launch_target(
         }
     };
 
+    match await_ready(&listener, &mut supervisor, relay.as_ref()) {
+        Ok(()) => match mode {
+            LaunchMode::Daemon => ExitCode::from(EXIT_SUCCESS),
+            LaunchMode::Foreground => wait_for_supervisor(tool, supervisor, relay.as_ref()),
+        },
+        Err(detail) => {
+            // The supervisor is gone, and a forced stop may have kept it from
+            // retiring the FIFOs it made.
+            for problem in retire_recorded_pipes(ready_dir.path()) {
+                eprintln!("dreamvm: {tool}: {problem}");
+            }
+            launch_error(tool, detail)
+        }
+    }
+}
+
+/// Forwards the `SIGINT`/`SIGTERM` that reach a foreground launcher to its
+/// supervisor.
+///
+/// A foreground `run_erl` is the process whose id its caller knows, so a
+/// signal sent to that id alone has to stop the supervised VM as well. The
+/// supervisor turns the signal into an orderly stop that retires its FIFO
+/// pair; a terminal's group delivery reaches it directly too, which is
+/// harmless because the stop request is a flag.
+struct SignalRelay {
+    pending: Arc<AtomicUsize>,
+}
+
+impl SignalRelay {
+    fn install() -> std::io::Result<Self> {
+        let pending = Arc::new(AtomicUsize::new(0));
+        for signal in [SIGINT, SIGTERM] {
+            signal_hook::flag::register_usize(signal, Arc::clone(&pending), signal as usize)?;
+        }
+        Ok(Self { pending })
+    }
+
+    /// Pass a signal received since the last call on to `supervisor`.
+    fn forward(&self, supervisor: &Child) {
+        let signal = match self.pending.swap(0, Ordering::AcqRel) {
+            0 => return,
+            received if received == SIGINT as usize => Signal::INT,
+            _ => Signal::TERM,
+        };
+        if let Some(pid) = i32::try_from(supervisor.id()).ok().and_then(Pid::from_raw) {
+            let _ = kill_process(pid, signal);
+        }
+    }
+}
+
+/// The most bytes of startup status the launcher reads: a diagnostic is a line
+/// or two, so a supervisor that sends more is not behaving as one.
+const MAX_READY_MESSAGE: usize = 64 * 1024;
+
+/// Wait for the supervisor's startup status. `Err` carries the diagnostic and
+/// means the supervisor has exited or been stopped.
+fn await_ready(
+    listener: &std::os::unix::net::UnixListener,
+    supervisor: &mut Child,
+    relay: Option<&SignalRelay>,
+) -> Result<(), String> {
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
+        if let Some(relay) = relay {
+            relay.forward(supervisor);
+        }
         match listener.accept() {
-            Ok((mut stream, _)) => {
-                let mut message = String::new();
-                if let Err(error) = stream.read_to_string(&mut message) {
-                    stop_supervisor(&mut supervisor);
-                    return launch_error(tool, format!("cannot read supervisor status: {error}"));
-                }
-                if message == "ok\n" {
-                    return match mode {
-                        LaunchMode::Daemon => ExitCode::from(EXIT_SUCCESS),
-                        LaunchMode::Foreground => wait_for_supervisor(tool, supervisor),
-                    };
-                }
-                let _ = supervisor.wait();
-                let detail = message
-                    .strip_prefix("error\n")
-                    .unwrap_or("detached supervisor failed without a diagnostic")
-                    .trim_end();
-                return launch_error(tool, detail.to_string());
-            }
+            Ok((stream, _)) => return read_ready_status(stream, supervisor, deadline),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => {
-                stop_supervisor(&mut supervisor);
-                return launch_error(tool, format!("cannot accept supervisor status: {error}"));
+                stop_supervisor(supervisor);
+                return Err(format!("cannot accept supervisor status: {error}"));
             }
         }
 
         match supervisor.try_wait() {
             Ok(Some(status)) => {
-                return launch_error(
-                    tool,
-                    format!("detached supervisor exited before startup completed ({status})"),
-                );
+                return Err(format!(
+                    "detached supervisor exited before startup completed ({status})"
+                ));
             }
             Ok(None) => {}
-            Err(error) => {
-                return launch_error(tool, format!("cannot inspect detached supervisor: {error}"));
-            }
+            Err(error) => return Err(format!("cannot inspect detached supervisor: {error}")),
         }
         if Instant::now() >= deadline {
-            stop_supervisor(&mut supervisor);
-            return launch_error(
-                tool,
-                "timed out waiting for detached supervisor".to_string(),
-            );
+            stop_supervisor(supervisor);
+            return Err("timed out waiting for detached supervisor".to_string());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
+/// Read the status an accepted supervisor connection carries, within what is
+/// left of the startup deadline and [`MAX_READY_MESSAGE`] bytes.
+fn read_ready_status(
+    mut stream: std::os::unix::net::UnixStream,
+    supervisor: &mut Child,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut message = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    let failure = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break Some("timed out reading supervisor status".to_string());
+        }
+        if let Err(error) = stream.set_read_timeout(Some(remaining)) {
+            break Some(format!("cannot bound the supervisor status read: {error}"));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break None,
+            Ok(count) => {
+                let room = MAX_READY_MESSAGE - message.len();
+                message.extend_from_slice(&chunk[..count.min(room)]);
+                if count >= room {
+                    break None;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break Some("timed out reading supervisor status".to_string());
+            }
+            Err(error) => break Some(format!("cannot read supervisor status: {error}")),
+        }
+    };
+    if let Some(failure) = failure {
+        stop_supervisor(supervisor);
+        return Err(failure);
+    }
+    if message == b"ok\n" {
+        return Ok(());
+    }
+    // The supervisor reported a failure and is leaving. Give it a bounded
+    // time to do so before forcing the matter.
+    if !wait_bounded(supervisor, SUPERVISOR_STOP_GRACE) {
+        stop_supervisor(supervisor);
+    }
+    let message = String::from_utf8_lossy(&message);
+    Err(message
+        .strip_prefix("error\n")
+        .unwrap_or("detached supervisor failed without a diagnostic")
+        .trim_end()
+        .to_string())
+}
+
 /// How long a supervisor that has not reported ready is given to unwind after
-/// `SIGTERM` before it is killed.
+/// `SIGTERM` before it is killed, and how long a reap may then take.
 const SUPERVISOR_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Poll for `supervisor` to exit for at most `grace`. Returns whether it has.
+fn wait_bounded(supervisor: &mut Child, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        if matches!(supervisor.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// Stop a supervisor that did not complete startup. `SIGTERM` first: the
 /// supervisor owns the FIFO pair it created, and only an orderly exit retires
 /// it. `SIGKILL` follows only when it does not exit within
-/// [`SUPERVISOR_STOP_GRACE`] (it can be stuck in a system call), and then the
-/// pair it created stays behind.
+/// [`SUPERVISOR_STOP_GRACE`] (it can be stuck in a system call). The pair it
+/// made stays behind then, and the launcher retires it from the supervisor's
+/// record ([`retire_recorded_pipes`]). The reap after `SIGKILL` is bounded
+/// too, so a process stuck in the kernel cannot hold the launcher.
 fn stop_supervisor(supervisor: &mut Child) {
     if let Some(pid) = i32::try_from(supervisor.id()).ok().and_then(Pid::from_raw) {
         let _ = kill_process(pid, Signal::TERM);
-        let deadline = Instant::now() + SUPERVISOR_STOP_GRACE;
-        while Instant::now() < deadline {
-            if matches!(supervisor.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        if wait_bounded(supervisor, SUPERVISOR_STOP_GRACE) {
+            return;
         }
     }
     let _ = supervisor.kill();
-    let _ = supervisor.wait();
+    wait_bounded(supervisor, SUPERVISOR_STOP_GRACE);
 }
 
 /// Run OTP's `run_erl [-daemon] (pipe_name|pipe_dir/) log_dir COMMAND`
@@ -353,11 +475,29 @@ fn run_erl_usage(argv0: &OsStr) -> ExitCode {
 /// Linux that arrives as `EIO` from the PTY master, which run_erl reports as
 /// `Erlang closed the connection.` and exits 1 (run_erl.c:653-666). The
 /// supervisor prints that line itself, so this only forwards the status.
-fn wait_for_supervisor(tool: &str, mut supervisor: Child) -> ExitCode {
-    match supervisor.wait() {
+fn wait_for_supervisor(tool: &str, mut supervisor: Child, relay: Option<&SignalRelay>) -> ExitCode {
+    match supervisor_exit_status(&mut supervisor, relay) {
         Ok(status) if status.success() => ExitCode::from(EXIT_SUCCESS),
         Ok(status) => ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),
         Err(error) => launch_error(tool, format!("cannot wait for supervisor: {error}")),
+    }
+}
+
+/// Wait for `supervisor` to exit, handing it any `SIGINT`/`SIGTERM` the
+/// launcher receives meanwhile.
+fn supervisor_exit_status(
+    supervisor: &mut Child,
+    relay: Option<&SignalRelay>,
+) -> std::io::Result<std::process::ExitStatus> {
+    let Some(relay) = relay else {
+        return supervisor.wait();
+    };
+    loop {
+        relay.forward(supervisor);
+        if let Some(status) = supervisor.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -503,7 +643,9 @@ fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
     write_fd_all(&input, b"\x1bl")?;
 
     (|| {
-        let mut negotiated = false;
+        // The protocol level both ends agreed on; `None` until the banner (or
+        // its absence) settles it.
+        let mut protocol: Option<u32> = None;
         let mut negotiation = OutputNegotiation::default();
         let mut buffer = [0_u8; 8192];
         let started = Instant::now();
@@ -514,7 +656,7 @@ fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
                         eprint!("[Break]\n\r");
                         write_fd_all(&input, b"\x03")?;
                     }
-                    SIGWINCH if negotiated => send_window_size(stdin, &input)?,
+                    SIGWINCH if resize_enabled(protocol) => send_window_size(stdin, &input)?,
                     SIGWINCH => {}
                     _ => unreachable!("only SIGINT and SIGWINCH are registered"),
                 }
@@ -558,7 +700,7 @@ fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
                     // Nothing has arrived and the writer may not have opened its
                     // end yet: keep waiting for the banner.
                     Ok(0)
-                        if !negotiated
+                        if protocol.is_none()
                             && negotiation.is_empty()
                             && started.elapsed() < READY_TIMEOUT => {}
                     Ok(0) => {
@@ -568,7 +710,7 @@ fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
                         eprintln!("[End]\r");
                         return Ok(());
                     }
-                    Ok(count) if !negotiated => match negotiation.push(&buffer[..count]) {
+                    Ok(count) if protocol.is_none() => match negotiation.push(&buffer[..count]) {
                         NegotiationStep::Pending => {}
                         NegotiationStep::Plain(output) => {
                             // to_erl.c:572: a run_erl without a version banner
@@ -577,7 +719,7 @@ fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
                                 "run_erl has different version, using common protocol level 0"
                             );
                             write_fd_all(stdout, &output)?;
-                            negotiated = true;
+                            protocol = Some(0);
                         }
                         NegotiationStep::Banner { high, low, rest } => {
                             let Some(common) = common_protocol_version(high, low) else {
@@ -595,11 +737,11 @@ fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
                                     "run_erl has different version, using common protocol level {common}"
                                 );
                             }
-                            if common >= 1 {
+                            if resize_enabled(Some(common)) {
                                 send_window_size(stdin, &input)?;
                             }
                             write_fd_all(stdout, &rest)?;
-                            negotiated = true;
+                            protocol = Some(common);
                         }
                     },
                     Ok(count) => write_fd_all(stdout, &buffer[..count])?,
@@ -609,6 +751,13 @@ fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
             }
         }
     })()
+}
+
+/// Window-size control frames exist from protocol level 1 (`to_erl.c` sends
+/// them only once `protocol_ver >= 1`); an older or banner-less `run_erl`
+/// would take them as terminal input.
+fn resize_enabled(protocol: Option<u32>) -> bool {
+    protocol.is_some_and(|level| level >= 1)
 }
 
 /// The protocol versions `to_erl` speaks (`run_erl.h`: `RUN_ERL_HI_VER`,
@@ -657,6 +806,11 @@ impl OutputNegotiation {
         if self.held.len() < BANNER_PREFIX.len() {
             return NegotiationStep::Pending;
         }
+        // Release the bytes as soon as one of them rules a banner out, so a
+        // prompt that merely starts like one is not held until the limit.
+        if !interval_still_possible(&self.held[BANNER_PREFIX.len()..]) {
+            return NegotiationStep::Plain(std::mem::take(&mut self.held));
+        }
         let Some(end) = self.held.windows(2).position(|pair| pair == b"]\n") else {
             return if self.held.len() > BANNER_LIMIT {
                 NegotiationStep::Plain(std::mem::take(&mut self.held))
@@ -677,6 +831,22 @@ impl OutputNegotiation {
     /// The output still held when the stream ends, as plain output.
     fn finish(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.held)
+    }
+}
+
+/// Whether `text`, the bytes after the banner prefix, can still grow into
+/// `<high>-<low>` followed by anything: digits, `-`, digits.
+fn interval_still_possible(text: &[u8]) -> bool {
+    let high = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let Some(&after_high) = text.get(high) else {
+        return true;
+    };
+    if high == 0 || after_high != b'-' {
+        return false;
+    }
+    match text.get(high + 1) {
+        None => true,
+        Some(byte) => byte.is_ascii_digit(),
     }
 }
 
@@ -1399,33 +1569,9 @@ fn open_log_generation(
     let _ = std::fs::remove_file(hole);
 
     let path = dir.join(format!("erlang.log.{generation}"));
-    // Opening without blocking keeps a FIFO at a log name from parking the
-    // supervisor before startup reports; only a regular file is a log.
-    let mut options = OpenOptions::new();
-    options
-        .create(true)
-        .write(true)
-        .mode(0o664)
-        .custom_flags(OFlags::NONBLOCK.bits() as i32);
-    if append {
-        options.append(true);
-    } else {
-        options.truncate(true);
-    }
-    let mut file = options
-        .open(&path)
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!(
-            "cannot open {}: not a regular file",
-            path.display()
-        ));
-    }
+    let (mut file, length) = open_regular_log(&path, append)?;
     let mut size = if append {
-        metadata.len().try_into().unwrap_or(usize::MAX)
+        length.try_into().unwrap_or(usize::MAX)
     } else {
         0
     };
@@ -1589,6 +1735,9 @@ impl Supervisor {
         // leave a `LOGGING STARTED` banner behind.
         let (read, write) = create_pipe_pair(&args.target)?;
         let pipes = PipePair::open(read, write)?;
+        if let Some(launcher_dir) = args.ready_path.parent() {
+            pipes.record_for_launcher(launcher_dir);
+        }
         // A stop request that arrived during startup ends it here, with the
         // pair dropped (and so retired) on the way out.
         let stopped = || {
@@ -1992,12 +2141,37 @@ impl Drop for Supervisor {
 }
 
 fn append_log(path: &Path) -> Result<File, String> {
-    OpenOptions::new()
+    open_regular_log(path, true).map(|(file, _)| file)
+}
+
+/// Open the log at `path` for appending, or truncating when `append` is false,
+/// and return it with its length. The open does not block, so a FIFO at the
+/// name cannot park the supervisor; only a regular file is a log.
+fn open_regular_log(path: &Path, append: bool) -> Result<(File, u64), String> {
+    let mut options = OpenOptions::new();
+    options
         .create(true)
-        .append(true)
+        .write(true)
         .mode(0o664)
+        .custom_flags(OFlags::NONBLOCK.bits() as i32);
+    if append {
+        options.append(true);
+    } else {
+        options.truncate(true);
+    }
+    let file = options
         .open(path)
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "cannot open {}: not a regular file",
+            path.display()
+        ));
+    }
+    Ok((file, metadata.len()))
 }
 
 /// Create the FIFO pair `to_erl` attaches to, following run_erl.c:358-388.
@@ -2145,6 +2319,9 @@ fn create_numbered_pipe_pair(pipe_dir: &Path) -> Result<(PathBuf, PathBuf), Stri
     }
 }
 
+/// The `(device, inode)` of a FIFO endpoint.
+type FifoId = (u64, u64);
+
 /// The FIFO endpoints this run created or adopted, with the reader that marks
 /// them live. Dropping the pair removes both, whether startup fails or the
 /// [`Supervisor`] that owns it retires.
@@ -2155,8 +2332,8 @@ fn create_numbered_pipe_pair(pipe_dir: &Path) -> Result<(PathBuf, PathBuf), Stri
 struct PipePair {
     read: PathBuf,
     write: PathBuf,
-    read_id: (u64, u64),
-    write_id: (u64, u64),
+    read_id: FifoId,
+    write_id: FifoId,
     /// The client-to-server FIFO opened read/write, so its read side remains
     /// pollable while no client is attached and a second named run refuses
     /// the pair (`create_named_pipe_pair`). Clients still open the normal
@@ -2165,27 +2342,37 @@ struct PipePair {
 }
 
 impl PipePair {
+    /// Take ownership of the endpoints just created at `read` and `write`.
+    ///
+    /// The identities recorded are those of FIFOs at the two names, and the
+    /// descriptor opened on `write` must turn out to be the very FIFO recorded
+    /// for it. On any failure only an endpoint that still carries its recorded
+    /// identity is removed: a name that now belongs to another entry is not
+    /// this run's to unlink.
     fn open(read: PathBuf, write: PathBuf) -> Result<Self, String> {
-        let identities = path_identity(&read).and_then(|r| path_identity(&write).map(|w| (r, w)));
-        let input = identities.as_ref().map_err(Clone::clone).and_then(|_| {
-            open(
-                &write,
-                OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|error| format!("cannot open {}: {error}", write.display()))
-        });
-        match (identities, input) {
-            (Ok((read_id, write_id)), Ok(input)) => Ok(Self {
+        let read_id = fifo_identity(&read);
+        let write_id = fifo_identity(&write);
+        let opened = match (&read_id, &write_id) {
+            (Ok(_), Ok(write_id)) => open_input(&write, *write_id),
+            (Err(message), _) | (_, Err(message)) => Err(message.clone()),
+        };
+        match (read_id, write_id, opened) {
+            (Ok(read_id), Ok(write_id), Ok(input)) => Ok(Self {
                 read,
                 write,
                 read_id,
                 write_id,
                 input,
             }),
-            (Err(message), _) | (_, Err(message)) => {
-                let _ = std::fs::remove_file(&read);
-                let _ = std::fs::remove_file(&write);
+            (read_id, write_id, opened) => {
+                let mut message = opened.err().unwrap_or_default();
+                for (path, id) in [(&read, read_id), (&write, write_id)] {
+                    if let Ok(id) = id
+                        && let Err(problem) = unlink_if_owned(path, id)
+                    {
+                        message.push_str(&format!("; {problem}"));
+                    }
+                }
                 Err(message)
             }
         }
@@ -2197,32 +2384,124 @@ impl PipePair {
     fn retire(&self) -> Vec<String> {
         let mut problems = Vec::new();
         for (path, id) in [(&self.read, self.read_id), (&self.write, self.write_id)] {
-            match path_identity(path) {
-                Ok(current) if current == id => {
-                    if let Err(error) = std::fs::remove_file(path)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        problems.push(format!("cannot remove {}: {error}", path.display()));
-                    }
-                }
-                Ok(_) => problems.push(format!(
+            match unlink_if_owned(path, id) {
+                Ok(Retired::Removed | Retired::Gone) => {}
+                Ok(Retired::Replaced) => problems.push(format!(
                     "{} was replaced by another entry; left in place",
                     path.display()
                 )),
-                Err(_) if !path.exists() => {}
                 Err(message) => problems.push(message),
             }
         }
         problems
     }
+
+    /// Write the endpoints and their identities where the launcher can find
+    /// them, so that it can retire the pair if this supervisor is killed
+    /// before it can. The record is best effort: the launcher that wants it
+    /// reads whatever is there, and a failed write only costs it the cleanup.
+    fn record_for_launcher(&self, launcher_dir: &Path) {
+        let mut record = Vec::new();
+        for (path, (device, inode)) in [(&self.read, self.read_id), (&self.write, self.write_id)] {
+            record.extend_from_slice(format!("{device} {inode} ").as_bytes());
+            record.extend_from_slice(path.as_os_str().as_bytes());
+            record.push(b'\n');
+        }
+        let _ = std::fs::write(launcher_dir.join(PIPE_RECORD), record);
+    }
 }
 
-/// The `(device, inode)` of the entry at `path`, without following links.
-fn path_identity(path: &Path) -> Result<(u64, u64), String> {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::symlink_metadata(path)
-        .map(|metadata| (metadata.dev(), metadata.ino()))
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))
+/// The file in the launcher's readiness directory that lists the supervisor's
+/// FIFO endpoints.
+const PIPE_RECORD: &str = "fifos";
+
+/// What [`unlink_if_owned`] found at an endpoint's name.
+#[derive(Debug, Eq, PartialEq)]
+enum Retired {
+    Removed,
+    /// Nothing is at the name any more.
+    Gone,
+    /// Another entry carries the name; it was not touched.
+    Replaced,
+}
+
+/// Remove the entry at `path` only if it is the FIFO identified by `id`. The
+/// identity is read immediately before the unlink; a name that is gone is not
+/// a problem, while any other failure to inspect it is.
+fn unlink_if_owned(path: &Path, id: FifoId) -> Result<Retired, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.file_type().is_fifo() && (metadata.dev(), metadata.ino()) == id =>
+        {
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(Retired::Removed),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Retired::Gone),
+                Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+            }
+        }
+        Ok(_) => Ok(Retired::Replaced),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Retired::Gone),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+    }
+}
+
+/// Retire the FIFO endpoints a supervisor recorded for its launcher, once it
+/// is gone. Endpoints it retired itself are gone already; anything that no
+/// longer carries the recorded identity is left alone. Returns the problems
+/// that kept an owned endpoint from being removed.
+fn retire_recorded_pipes(launcher_dir: &Path) -> Vec<String> {
+    let Ok(record) = std::fs::read(launcher_dir.join(PIPE_RECORD)) else {
+        return Vec::new();
+    };
+    let mut problems = Vec::new();
+    for line in record.split(|byte| *byte == b'\n') {
+        let mut fields = line.splitn(3, |byte| *byte == b' ');
+        let (Some(device), Some(inode), Some(path)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let number = |text: &[u8]| std::str::from_utf8(text).ok()?.parse::<u64>().ok();
+        let (Some(device), Some(inode)) = (number(device), number(inode)) else {
+            continue;
+        };
+        let path = Path::new(OsStr::from_bytes(path));
+        if let Err(problem) = unlink_if_owned(path, (device, inode)) {
+            problems.push(format!("cannot retire the pipe pair: {problem}"));
+        }
+    }
+    problems
+}
+
+/// The identity of the FIFO at `path`, without following links.
+fn fifo_identity(path: &Path) -> Result<FifoId, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if !metadata.file_type().is_fifo() {
+        return Err(format!("{} is not a FIFO", path.display()));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Open the client-to-server FIFO read/write and confirm that the descriptor
+/// is the FIFO whose identity was recorded for the name.
+fn open_input(path: &Path, expected: FifoId) -> Result<OwnedFd, String> {
+    let fd = open(
+        path,
+        OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let file = File::from(fd);
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if !metadata.file_type().is_fifo() || (metadata.dev(), metadata.ino()) != expected {
+        return Err(format!(
+            "{} was replaced while it was being opened",
+            path.display()
+        ));
+    }
+    Ok(file.into())
 }
 
 impl Drop for PipePair {
@@ -2656,26 +2935,206 @@ mod tests {
         assert!(leftover.is_empty(), "{leftover:?}");
     }
 
+    /// Kills and reaps a test's child shell whatever way the test ends.
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A shell that creates `ready` once its `TERM` trap is in place, and
+    /// creates `stopped` when it is terminated. The paths are passed as
+    /// arguments, never interpolated into the script.
+    fn spawn_term_trap_shell(ready: &Path, stopped: &Path) -> ChildGuard {
+        let script = r#"trap 'touch "$2"; exit 0' TERM; touch "$1"; while :; do sleep 0.05; done"#;
+        let child = Command::new("sh")
+            .args(["-c", script, "sh"])
+            .arg(ready)
+            .arg(stopped)
+            .spawn()
+            .unwrap();
+        let guard = ChildGuard(child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the shell never installed its trap"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        guard
+    }
+
     #[test]
     fn a_supervisor_that_never_reported_ready_is_asked_to_stop_before_it_is_killed() {
         let directory = tempfile::tempdir().unwrap();
-        let ready = directory.path().join("ready");
         let stopped = directory.path().join("stopped");
-        let script = format!(
-            "trap 'touch {}; exit 0' TERM; touch {}; while :; do sleep 0.05; done",
-            stopped.display(),
-            ready.display()
-        );
-        let mut supervisor = Command::new("sh").arg("-c").arg(script).spawn().unwrap();
-        // The trap is in place once the script says so.
-        while !ready.exists() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let mut supervisor =
+            spawn_term_trap_shell(&directory.path().join("ready dir's file"), &stopped);
 
-        stop_supervisor(&mut supervisor);
+        stop_supervisor(&mut supervisor.0);
 
         assert!(stopped.exists(), "the supervisor never got to unwind");
-        assert!(supervisor.try_wait().unwrap().is_some() || supervisor.wait().is_ok());
+        assert!(supervisor.0.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_signal_sent_to_the_foreground_launcher_reaches_its_supervisor() {
+        let directory = tempfile::tempdir().unwrap();
+        let stopped = directory.path().join("stopped");
+        let mut supervisor = spawn_term_trap_shell(&directory.path().join("ready"), &stopped);
+        let relay = SignalRelay::install().unwrap();
+
+        // The launcher's own pid is the only one signalled, as when a caller
+        // signals the foreground command.
+        kill_process(rustix::process::getpid(), Signal::TERM).unwrap();
+        let status = supervisor_exit_status(&mut supervisor.0, Some(&relay)).unwrap();
+
+        assert!(status.success(), "{status}");
+        assert!(stopped.exists(), "the supervisor never saw the signal");
+    }
+
+    #[test]
+    fn a_stalled_startup_status_ends_at_the_deadline() {
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut supervisor = ChildGuard(Command::new("sleep").arg("30").spawn().unwrap());
+
+        let started = Instant::now();
+        let error = read_ready_status(
+            reader,
+            &mut supervisor.0,
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(
+            supervisor.0.try_wait().unwrap().is_some(),
+            "the supervisor was stopped"
+        );
+    }
+
+    #[test]
+    fn startup_status_is_read_only_up_to_its_bound() {
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut supervisor = ChildGuard(Command::new("true").spawn().unwrap());
+        let sender = std::thread::spawn(move || {
+            let mut flood = b"error\n".to_vec();
+            flood.extend(std::iter::repeat_n(b'x', MAX_READY_MESSAGE * 2));
+            let _ = writer.write_all(&flood);
+        });
+
+        let error = read_ready_status(
+            reader,
+            &mut supervisor.0,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap_err();
+
+        assert!(
+            error.starts_with('x') && error.len() < MAX_READY_MESSAGE,
+            "{}",
+            error.len()
+        );
+        drop(supervisor);
+        let _ = sender.join();
+    }
+
+    #[test]
+    fn a_killed_supervisors_pipe_pair_is_retired_from_its_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let launcher = directory.path().join("launcher");
+        std::fs::create_dir(&launcher).unwrap();
+        let (read, write) = create_named_pipe_pair(&directory.path().join("pair")).unwrap();
+        let owner = PipePair::open(read.clone(), write.clone()).unwrap();
+        owner.record_for_launcher(&launcher);
+        // `SIGKILL` runs no destructor.
+        std::mem::forget(owner);
+        // Another entry took one name over before the launcher got to it.
+        std::fs::remove_file(&read).unwrap();
+        std::fs::write(&read, b"not ours").unwrap();
+
+        assert!(retire_recorded_pipes(&launcher).is_empty());
+
+        assert!(!write.exists(), "the owned endpoint is retired");
+        assert_eq!(std::fs::read(&read).unwrap(), b"not ours");
+        // Nothing recorded, nothing to do.
+        assert!(retire_recorded_pipes(directory.path()).is_empty());
+    }
+
+    #[test]
+    fn the_opened_input_descriptor_must_be_the_recorded_fifo() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("input");
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        let recorded = fifo_identity(&path).unwrap();
+        assert!(open_input(&path, recorded).is_ok());
+
+        // A different FIFO now carries the name.
+        std::fs::remove_file(&path).unwrap();
+        let spacer = directory.path().join("spacer");
+        mkfifoat(CWD, &spacer, Mode::RUSR | Mode::WUSR).unwrap();
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        assert_ne!(fifo_identity(&path).unwrap(), recorded);
+        let error = open_input(&path, recorded).unwrap_err();
+        assert!(error.contains("replaced while"), "{error}");
+        assert!(
+            path.exists(),
+            "an entry that is not the recorded FIFO is left in place"
+        );
+    }
+
+    #[test]
+    fn unlink_refuses_what_is_not_the_recorded_fifo_and_reports_inspection_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("endpoint");
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        let recorded = fifo_identity(&path).unwrap();
+
+        assert_eq!(
+            unlink_if_owned(&path, (recorded.0, recorded.1 + 1)),
+            Ok(Retired::Replaced)
+        );
+        assert!(path.exists());
+        assert_eq!(unlink_if_owned(&path, recorded), Ok(Retired::Removed));
+        assert_eq!(unlink_if_owned(&path, recorded), Ok(Retired::Gone));
+
+        // A regular file with a FIFO's identity numbers is still no FIFO.
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(
+            unlink_if_owned(&path, fifo_identity_of(&path)),
+            Ok(Retired::Replaced)
+        );
+        // An error other than NotFound is a problem, not a retired entry.
+        let beneath_a_file = path.join("child");
+        let error = unlink_if_owned(&beneath_a_file, recorded).unwrap_err();
+        assert!(error.contains("cannot inspect"), "{error}");
+    }
+
+    fn fifo_identity_of(path: &Path) -> FifoId {
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    #[test]
+    fn a_fifo_at_the_status_log_name_is_refused_without_blocking() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run_erl.log");
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(append_log(&path).map(|_| ()));
+        });
+
+        let outcome = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("opening a FIFO as the status log must not block");
+        assert!(outcome.is_err());
     }
 
     #[test]
@@ -2827,6 +3286,42 @@ mod tests {
         assert_eq!(negotiation.finish(), b"[run_erl v1-");
         assert!(negotiation.is_empty());
         assert!(negotiation.finish().is_empty());
+    }
+
+    #[test]
+    fn a_prompt_that_only_starts_like_a_banner_is_released_at_once() {
+        for prompt in [
+            &b"[run_erl vX"[..],
+            b"[run_erl v1x",
+            b"[run_erl v1-x",
+            b"[run_erl v-1",
+            b"[run_erl v] ",
+        ] {
+            let mut negotiation = OutputNegotiation::default();
+            assert_eq!(
+                negotiation.push(prompt),
+                NegotiationStep::Plain(prompt.to_vec()),
+                "{}",
+                String::from_utf8_lossy(prompt)
+            );
+            assert!(negotiation.is_empty());
+        }
+        // A genuine banner still waits for its end, however it is split.
+        let mut negotiation = OutputNegotiation::default();
+        assert_eq!(negotiation.push(b"[run_erl v"), NegotiationStep::Pending);
+        assert_eq!(negotiation.push(b"1"), NegotiationStep::Pending);
+        assert_eq!(negotiation.push(b"-0"), NegotiationStep::Pending);
+    }
+
+    #[test]
+    fn window_size_frames_need_a_negotiated_level_of_one_or_more() {
+        assert!(!resize_enabled(None));
+        // No banner, or a peer that only speaks level 0.
+        assert!(!resize_enabled(Some(0)));
+        assert!(resize_enabled(Some(1)));
+        assert_eq!(common_protocol_version(0, 0), Some(0));
+        assert!(!resize_enabled(common_protocol_version(0, 0)));
+        assert!(resize_enabled(common_protocol_version(1, 0)));
     }
 
     #[test]

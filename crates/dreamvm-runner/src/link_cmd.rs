@@ -16,10 +16,10 @@
 //! every time. The displaced ERTS programs are kept beside their replacements
 //! so `--revert` restores the release exactly.
 
-#[cfg(any(not(unix), test))]
 use sha2::{Digest as _, Sha256};
+use std::io::Read as _;
 #[cfg(any(not(unix), test))]
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -253,6 +253,7 @@ mod tests {
                 super::entry_path(&bin, name),
                 super::displaced_path(&bin, name),
             )),
+            sidecar_written: false,
         };
         // Planned when `erlc`'s sidecar was absent; someone then claimed it.
         let plan = [planned("erl"), planned("erlc")];
@@ -273,6 +274,73 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn interrupted_displacement_is_finished_not_mistaken_for_complete() {
+        let (_tmp, bin) = release_with_erts(&["erl"]);
+        // Interrupted after the hard link and before the source was removed.
+        std::fs::hard_link(bin.join("erl"), super::displaced_path(&bin, "erl")).unwrap();
+
+        let plan = super::plan_displacement(&bin).unwrap();
+        assert!(plan[0].displace.is_some() && plan[0].sidecar_written);
+        super::apply_displacement(&plan).unwrap();
+        assert!(!bin.join("erl").exists());
+        assert_eq!(
+            std::fs::read(super::displaced_path(&bin, "erl")).unwrap(),
+            b"erts"
+        );
+
+        // A finished displacement plans nothing further.
+        let plan = super::plan_displacement(&bin).unwrap();
+        assert!(plan[0].displace.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_displacement_is_recognised_when_the_sidecar_is_a_copy() {
+        let (_tmp, bin) = release_with_erts(&["erl"]);
+        std::fs::write(super::displaced_path(&bin, "erl"), b"erts").unwrap();
+        let plan = super::plan_displacement(&bin).unwrap();
+        assert!(plan[0].sidecar_written);
+
+        // A different program under the entry name is not that state.
+        std::fs::write(bin.join("erl"), b"other").unwrap();
+        let plan = super::plan_displacement(&bin).unwrap();
+        assert!(!plan[0].sidecar_written && plan[0].displace.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revert_after_an_interrupted_displacement_drops_the_redundant_sidecar() {
+        let (tmp, bin) = release_with_erts(&["erl"]);
+        std::fs::hard_link(bin.join("erl"), super::displaced_path(&bin, "erl")).unwrap();
+
+        let status = super::run(&overlay_args(tmp.path(), true, false));
+        assert_eq!(status, std::process::ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(bin.join("erl")).unwrap(), b"erts");
+        assert!(!super::displaced_path(&bin, "erl").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_without_replacing_falls_back_to_a_copy_and_never_clobbers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let from = tmp.path().join("from");
+        let to = tmp.path().join("to");
+        std::fs::write(&from, b"program").unwrap();
+        std::fs::write(&to, b"taken").unwrap();
+
+        let error = super::move_without_replacing(&from, &to).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).unwrap(), b"taken");
+        assert_eq!(std::fs::read(&from).unwrap(), b"program");
+
+        std::fs::remove_file(&to).unwrap();
+        super::move_without_replacing(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"program");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn displacement_moves_the_program_aside() {
         let (_tmp, bin) = release_with_erts(&["erl"]);
         let plan = [super::Planned {
@@ -281,6 +349,7 @@ mod tests {
                 super::entry_path(&bin, "erl"),
                 super::displaced_path(&bin, "erl"),
             )),
+            sidecar_written: false,
         }];
         super::apply_displacement(&plan).unwrap();
         assert!(!bin.join("erl").exists());
@@ -926,6 +995,7 @@ pub(crate) fn run(args: &LinkArgs) -> ExitCode {
             .map(|name| Planned {
                 name,
                 displace: None,
+                sidecar_written: false,
             })
             .collect()
     };
@@ -1036,12 +1106,13 @@ pub(crate) fn run(args: &LinkArgs) -> ExitCode {
 /// a no-op and says so instead of inventing a directory.
 fn bundled_erts_bin(release_root: &Path) -> Result<PathBuf, String> {
     let start_erl_data = release_root.join("releases").join("start_erl.data");
-    let contents = std::fs::read_to_string(&start_erl_data).map_err(|error| {
-        format!(
-            "cannot read {}: {error}; --release-root expects an assembled OTP release",
-            start_erl_data.display()
-        )
-    })?;
+    let contents =
+        crate::release_layout::read_start_erl_data(&start_erl_data).map_err(|error| {
+            format!(
+                "cannot read {}: {error}; --release-root expects an assembled OTP release",
+                start_erl_data.display()
+            )
+        })?;
     let erts_version = contents
         .split_whitespace()
         .next()
@@ -1094,6 +1165,10 @@ struct Planned {
     name: &'static str,
     /// `(entry, displaced sidecar)` still to be moved.
     displace: Option<(PathBuf, PathBuf)>,
+    /// An earlier run was interrupted after it created the sidecar and before
+    /// it removed the entry, so the sidecar already holds the program and
+    /// only the entry name is left to clear.
+    sidecar_written: bool,
 }
 
 /// Whether a displaced sidecar exists, judged without following links: it
@@ -1110,6 +1185,35 @@ fn sidecar_exists(displaced: &Path) -> Result<bool, String> {
     }
 }
 
+/// Whether `entry` is a regular file holding the same program as `sidecar`:
+/// what an interrupted displacement leaves behind (a hard link, or a copy on
+/// filesystems without hard links, made before the original name was removed).
+/// Either name alone is enough to recover the program.
+fn holds_same_program(entry: &Path, sidecar: &Path) -> Result<bool, String> {
+    let entry_meta = match std::fs::symlink_metadata(entry) {
+        Ok(metadata) if metadata.file_type().is_file() => metadata,
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", entry.display())),
+    };
+    let sidecar_meta = std::fs::symlink_metadata(sidecar)
+        .map_err(|error| format!("cannot inspect {}: {error}", sidecar.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if entry_meta.dev() == sidecar_meta.dev() && entry_meta.ino() == sidecar_meta.ino() {
+            return Ok(true);
+        }
+    }
+    if entry_meta.len() != sidecar_meta.len() {
+        return Ok(false);
+    }
+    let digest = |path: &Path| {
+        digest_file(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+    };
+    Ok(digest(entry)? == digest(sidecar)?)
+}
+
 /// Inspect every ERTS program DREAM can stand in for and say which must move.
 /// Nothing is changed. Already-displaced names are not planned for a move, so
 /// the overlay is idempotent and a second run never buries a DREAM entry under
@@ -1120,9 +1224,13 @@ fn plan_displacement(bin: &Path) -> Result<Vec<Planned>, String> {
         let entry = entry_path(bin, name);
         let displaced = displaced_path(bin, name);
         if sidecar_exists(&displaced)? {
+            // A regular entry equal to the sidecar is an interrupted
+            // displacement, not a finished one: finish it.
+            let interrupted = holds_same_program(&entry, &displaced)?;
             plan.push(Planned {
                 name,
-                displace: None,
+                displace: interrupted.then_some((entry, displaced)),
+                sidecar_written: interrupted,
             });
             continue;
         }
@@ -1141,6 +1249,7 @@ fn plan_displacement(bin: &Path) -> Result<Vec<Planned>, String> {
         plan.push(Planned {
             name,
             displace: Some((entry, displaced)),
+            sidecar_written: false,
         });
     }
     if plan.is_empty() {
@@ -1177,11 +1286,12 @@ fn fresh_slot_problem(directory: &Path, name: &str) -> Option<String> {
 }
 
 /// Move `from` to `to` without ever replacing something already at `to`:
-/// `to` is created as a hard link, which fails when the name is taken, and only
-/// then is `from` removed. A name that appeared since planning is refused, not
+/// `to` is created as a hard link (or, where the filesystem has none, an
+/// exclusive copy), both of which fail when the name is taken, and only then
+/// is `from` removed. A name that appeared since planning is refused, not
 /// overwritten.
 fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(from, to)?;
+    hard_link_or_copy(from, to)?;
     std::fs::remove_file(from).inspect_err(|_| {
         let _ = std::fs::remove_file(to);
     })
@@ -1197,7 +1307,12 @@ fn apply_displacement(plan: &[Planned]) -> Result<(), String> {
         let Some((entry, displaced)) = &planned.displace else {
             continue;
         };
-        if let Err(error) = move_without_replacing(entry, displaced) {
+        let moved = if planned.sidecar_written {
+            std::fs::remove_file(entry)
+        } else {
+            move_without_replacing(entry, displaced)
+        };
+        if let Err(error) = moved {
             let mut message = format!(
                 "cannot displace {} to {}: {error}",
                 entry.display(),
@@ -1241,25 +1356,38 @@ fn undo_displacement(bin: &Path, plan: &[Planned], created: &[&str]) {
                 continue;
             }
             #[cfg(not(unix))]
-            let _ = std::fs::remove_file(owner_marker_path(bin, name));
-        }
-        match std::fs::symlink_metadata(entry) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::rename(displaced, entry) {
-                    Ok(()) => eprintln!("dreamvm link: {name}: restored the displaced original"),
-                    Err(error) => eprintln!(
-                        "dreamvm link: {name}: cannot restore {} from {}: {error}",
-                        entry.display(),
-                        displaced.display()
-                    ),
-                }
+            if let Err(error) = remove_owner_marker(bin, name) {
+                eprintln!("dreamvm link: {name}: {error}");
             }
-            _ => eprintln!(
+        }
+        match move_without_replacing(displaced, entry) {
+            Ok(()) => eprintln!("dreamvm link: {name}: restored the displaced original"),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => eprintln!(
                 "dreamvm link: {name}: {} is occupied; the original stays at {}",
                 entry.display(),
                 displaced.display()
             ),
+            Err(error) => eprintln!(
+                "dreamvm link: {name}: cannot restore {} from {}: {error}",
+                entry.display(),
+                displaced.display()
+            ),
         }
+    }
+}
+
+/// Remove the ownership record of `name`, which is already gone when the
+/// command entry was never published. Any other failure is returned: a stale
+/// record would keep the name from taking a fresh entry.
+#[cfg(not(unix))]
+fn remove_owner_marker(directory: &Path, name: &str) -> Result<(), String> {
+    let marker = owner_marker_path(directory, name);
+    match std::fs::remove_file(&marker) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(
+            "cannot remove ownership record {}: {error}",
+            marker.display()
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1338,6 +1466,30 @@ fn verify_revert_entry_ownership(bin: &Path, name: &str, entry: &Path) -> Result
     }
 }
 
+/// Remove the DREAM entry a revert is about to replace. On Unix the symlink's
+/// target comes back so the entry can be restored if the original cannot take
+/// its place; a Windows entry is a copy that is not worth reconstructing.
+fn remove_dream_entry(entry: &Path) -> std::io::Result<Option<PathBuf>> {
+    #[cfg(unix)]
+    let target = std::fs::read_link(entry).ok();
+    #[cfg(not(unix))]
+    let target = None;
+    std::fs::remove_file(entry)?;
+    Ok(target)
+}
+
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn put_back_dream_entry(entry: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, entry)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
+}
+
 /// Put the displaced ERTS programs back and remove DREAM's entries.
 fn revert_overlay(bin: &Path, list: bool) -> ExitCode {
     // Judge every sidecar before touching anything.
@@ -1357,6 +1509,35 @@ fn revert_overlay(bin: &Path, list: bool) -> ExitCode {
     for name in saved {
         let displaced = displaced_path(bin, name);
         let entry = entry_path(bin, name);
+        // An interrupted overlay left the original in place beside its
+        // sidecar: nothing was displaced, so dropping the sidecar restores it.
+        match holds_same_program(&entry, &displaced) {
+            Ok(true) => {
+                if list {
+                    println!(
+                        "{name}: would drop the redundant copy {}",
+                        displaced.display()
+                    );
+                } else if let Err(error) = std::fs::remove_file(&displaced) {
+                    eprintln!(
+                        "dreamvm link: {name}: cannot remove {}: {error}",
+                        displaced.display()
+                    );
+                    had_error = true;
+                    continue;
+                } else {
+                    println!("{name}: restored (displacement had not completed)");
+                }
+                restored += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(message) => {
+                eprintln!("dreamvm link: {name}: {message}");
+                had_error = true;
+                continue;
+            }
+        }
         let entry_present = match verify_revert_entry_ownership(bin, name, &entry) {
             Ok(present) => present,
             Err(message) => {
@@ -1370,30 +1551,43 @@ fn revert_overlay(bin: &Path, list: bool) -> ExitCode {
             restored += 1;
             continue;
         }
-        #[cfg(not(unix))]
-        if entry_present && let Err(error) = std::fs::remove_file(&entry) {
-            eprintln!(
-                "dreamvm link: {name}: cannot remove the DREAM entry {}: {error}",
-                entry.display()
-            );
-            had_error = true;
-            continue;
-        }
-        #[cfg(unix)]
-        let _ = entry_present;
-        // On Unix, `rename` atomically replaces a symlink at `entry` without a
-        // window where the command is missing if the rename fails.
-        if let Err(error) = std::fs::rename(&displaced, &entry) {
+        // The program goes back only into a free name, so a command that
+        // appeared after the ownership check is never replaced. Dropping the
+        // DREAM entry first leaves the name missing for an instant.
+        let previous = if entry_present {
+            match remove_dream_entry(&entry) {
+                Ok(target) => target,
+                Err(error) => {
+                    eprintln!(
+                        "dreamvm link: {name}: cannot remove the DREAM entry {}: {error}",
+                        entry.display()
+                    );
+                    had_error = true;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(error) = move_without_replacing(&displaced, &entry) {
             eprintln!(
                 "dreamvm link: {name}: cannot restore {} from {}: {error}",
                 entry.display(),
                 displaced.display()
             );
+            if let Some(target) = previous
+                && let Err(error) = put_back_dream_entry(&entry, &target)
+            {
+                eprintln!("dreamvm link: {name}: also could not put the DREAM entry back: {error}");
+            }
             had_error = true;
             continue;
         }
         #[cfg(not(unix))]
-        let _ = std::fs::remove_file(owner_marker_path(bin, name));
+        if let Err(error) = remove_owner_marker(bin, name) {
+            eprintln!("dreamvm link: {name}: {error}");
+            had_error = true;
+        }
         println!("{name}: restored <- {}", displaced.display());
         restored += 1;
     }
@@ -1683,7 +1877,6 @@ fn create_regular_entry(
     Outcome::Replaced
 }
 
-#[cfg(any(not(unix), test))]
 fn digest_file(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -2012,14 +2205,12 @@ fn rollback_regular_replacement(
     )
 }
 
-#[cfg(any(not(unix), test))]
 fn hard_link_or_copy(source: &Path, destination: &Path) -> std::io::Result<()> {
     hard_link_or_copy_with(source, destination, |source, destination| {
         std::fs::hard_link(source, destination)
     })
 }
 
-#[cfg(any(not(unix), test))]
 fn hard_link_or_copy_with(
     source: &Path,
     destination: &Path,
@@ -2036,7 +2227,6 @@ fn hard_link_or_copy_with(
     }
 }
 
-#[cfg(any(not(unix), test))]
 fn copy_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     let mut source_file = std::fs::File::open(source)?;
     let source_permissions = source_file.metadata()?.permissions();

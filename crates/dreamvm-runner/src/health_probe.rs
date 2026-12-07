@@ -126,17 +126,22 @@ pub async fn serve(
     context: Option<AccountingContext>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
-    serve_on(listener, ready, context, MAX_CONNECTIONS).await
+    serve_on(listener, ready, context, MAX_CONNECTIONS, None).await
 }
 
 /// Serve the health probe on an already-bound listener until the task is
 /// cancelled. Split from [`serve`] so tests can drive the production accept
 /// loop on an ephemeral port they control.
+///
+/// `on_accept` receives one message for every connection the loop takes, so a
+/// test can wait for the server side of a connection instead of guessing how
+/// long it takes.
 async fn serve_on(
     listener: TcpListener,
     ready: ReadyFlag,
     context: Option<AccountingContext>,
     max_connections: usize,
+    on_accept: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 ) -> std::io::Result<()> {
     let bound = listener.local_addr()?;
     tracing::info!(
@@ -154,6 +159,9 @@ async fn serve_on(
                         handle_connection(stream, ready),
                         context.clone(),
                     ));
+                    if let Some(on_accept) = &on_accept {
+                        let _ = on_accept.send(());
+                    }
                 }
                 Err(e) => {
                     // Accept errors on a live listener (e.g. EMFILE) are logged
@@ -264,7 +272,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
 
-        tokio::spawn(serve_on(listener, ready_clone, None, MAX_CONNECTIONS));
+        tokio::spawn(serve_on(listener, ready_clone, None, MAX_CONNECTIONS, None));
 
         (addr, ready)
     }
@@ -372,24 +380,41 @@ mod tests {
         assert!(body.contains("not ready"));
     }
 
-    /// A bound listener handed to `serve_on` with a small connection cap.
-    async fn start_capped_probe(max: usize) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    /// A bound listener handed to `serve_on` with a small connection cap. The
+    /// receiver yields once for each connection the server has accepted.
+    async fn start_capped_probe(
+        max: usize,
+    ) -> (
+        SocketAddr,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
+        let (accepted, accepts) = tokio::sync::mpsc::unbounded_channel();
         let server = tokio::spawn(async move {
-            let _ = serve_on(listener, ReadyFlag::new(), None, max).await;
+            let _ = serve_on(listener, ReadyFlag::new(), None, max, Some(accepted)).await;
         });
-        (addr, server)
+        (addr, server, accepts)
+    }
+
+    /// Wait until the server has accepted one more connection.
+    async fn accepted_one(accepts: &mut tokio::sync::mpsc::UnboundedReceiver<()>) {
+        tokio::time::timeout(Duration::from_secs(5), accepts.recv())
+            .await
+            .expect("the server never accepted the connection")
+            .expect("the server ended");
     }
 
     #[tokio::test]
     async fn connections_beyond_the_cap_wait_until_a_slot_frees() {
-        let (addr, _server) = start_capped_probe(2).await;
+        let (addr, _server, mut accepts) = start_capped_probe(2).await;
         // Two idle clients hold both slots.
         let idle_a = TcpStream::connect(addr).await.expect("connect");
         let _idle_b = TcpStream::connect(addr).await.expect("connect");
-        // Let the listener accept both before the third arrives.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The third arrives only once the listener has taken both.
+        accepted_one(&mut accepts).await;
+        accepted_one(&mut accepts).await;
 
         let mut third = TcpStream::connect(addr).await.expect("connect");
         third
@@ -412,9 +437,9 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_the_listener_ends_its_open_connections() {
-        let (addr, server) = start_capped_probe(4).await;
+        let (addr, server, mut accepts) = start_capped_probe(4).await;
         let mut idle = TcpStream::connect(addr).await.expect("connect");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        accepted_one(&mut accepts).await;
 
         server.abort();
         let _ = server.await;

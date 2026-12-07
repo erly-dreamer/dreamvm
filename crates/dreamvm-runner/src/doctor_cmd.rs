@@ -13,7 +13,8 @@
 //!    `127.0.0.1:4369`, or DREAM embeds its own on boot (`--epmd-mode`).
 //! 5. The default cookie files are valid, or DREAM can create one on first
 //!    distributed boot.
-//! 6. `/etc/services` readable (required for `getservbyname(3)` in `inet` BIFs).
+//! 6. Service-name lookup configuration: `nsswitch.conf` and `/etc/services`
+//!    inspected statically (required for `getservbyname(3)` in `inet` BIFs).
 //! 7. The checkout development toolchain, only when `--mise-toml` requests it.
 
 use std::net::{SocketAddr, TcpStream};
@@ -1036,12 +1037,14 @@ fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
     }
 }
 
-/// Service-name lookups (`inet:getservbyname/2`) go through `getservbyname(3)`.
+/// Static inspection of the files that configure service-name lookups
+/// (`inet:getservbyname/2` goes through `getservbyname(3)`).
 ///
-/// On Unix that resolves through the `services` entry of `nsswitch.conf`,
-/// which names `/etc/services` (`files`) and may name other providers. A
-/// missing file therefore fails the check only when no other provider is
-/// configured. Other platforms have no such file for the lookup to read.
+/// This does not perform a lookup. On Unix it reads the `services` entry of
+/// `nsswitch.conf` (the lookup's built-in `files` order applies without one) and,
+/// when `files` is enabled there, checks that `/etc/services` is readable.
+/// Other providers are reported by name only: whether their modules load or
+/// answer is not checked. Other platforms have no such file to read.
 fn check_etc_services() -> Check {
     #[cfg(unix)]
     {
@@ -1051,66 +1054,126 @@ fn check_etc_services() -> Check {
     #[cfg(not(unix))]
     {
         Check::pass(
-            "/etc/services readable",
+            NSS_SERVICES_NAME,
             "not applicable: service names do not come from /etc/services on this platform",
         )
     }
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
-fn services_file_check(path: &std::path::Path, nsswitch: Option<&str>) -> Check {
-    const NAME: &str = "/etc/services readable";
-    match std::fs::metadata(path) {
-        Ok(_) => match std::fs::File::open(path) {
-            Ok(_) => Check::pass(NAME, format!("{} present and readable", path.display())),
-            Err(e) => Check::fail(
-                NAME,
-                format!(
-                    "{} not readable: {e} (inet:getservbyname/2 will fail)",
-                    path.display()
-                ),
-            ),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let others = nsswitch
-                .map(non_file_services_providers)
-                .unwrap_or_default();
-            if others.is_empty() {
-                Check::fail(
-                    NAME,
-                    format!(
-                        "{} not found (inet:getservbyname/2 will fail; install `netbase` on Debian/Ubuntu)",
-                        path.display()
-                    ),
-                )
-            } else {
-                Check::pass(
-                    NAME,
-                    format!(
-                        "{} not found; service names resolve through nsswitch provider(s): {}",
-                        path.display(),
-                        others.join(", ")
-                    ),
-                )
-            }
-        }
-        Err(e) => Check::fail(NAME, format!("{}: {e}", path.display())),
-    }
+const NSS_SERVICES_NAME: &str = "service lookup configuration";
+
+/// One source on the `services:` line of `nsswitch.conf`.
+#[derive(Debug, PartialEq, Eq)]
+struct NssSource<'a> {
+    name: &'a str,
+    /// A `[STATUS=action]` modifier that can end the search before later
+    /// sources are consulted (`UNAVAIL=return` or `NOTFOUND=return`).
+    returns_early: bool,
 }
 
-/// The providers on the `services:` line of `nsswitch.conf` other than the
-/// `files` source, ignoring comments and `[STATUS=action]` modifiers.
-fn non_file_services_providers(nsswitch: &str) -> Vec<&str> {
-    let Some(sources) = nsswitch.lines().find_map(|line| {
+/// The sources of the `services:` line, in order. `None` when the line is
+/// absent.
+fn nss_services_sources(nsswitch: &str) -> Option<Vec<NssSource<'_>>> {
+    let line = nsswitch.lines().find_map(|line| {
         let line = line.split('#').next().unwrap_or("").trim();
         line.strip_prefix("services:")
-    }) else {
-        return Vec::new();
+    })?;
+    let mut sources: Vec<NssSource<'_>> = Vec::new();
+    for token in line.split_whitespace() {
+        if token.starts_with('[') || token.ends_with(']') {
+            // `[A=x B=y]` may span tokens; any `=return` ends the search for
+            // the source before it. Only `UNAVAIL`/`NOTFOUND` matter here.
+            let early = token.contains("UNAVAIL=return") || token.contains("NOTFOUND=return");
+            if early && let Some(last) = sources.last_mut() {
+                last.returns_early = true;
+            }
+        } else {
+            sources.push(NssSource {
+                name: token,
+                returns_early: false,
+            });
+        }
+    }
+    Some(sources)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn services_file_check(path: &std::path::Path, nsswitch: Option<&str>) -> Check {
+    // Without a `services:` line (or a readable nsswitch.conf) the lookup uses
+    // its built-in order, whose only source this check can inspect is `files`.
+    let sources = nsswitch.and_then(nss_services_sources).unwrap_or_else(|| {
+        vec![NssSource {
+            name: "files",
+            returns_early: false,
+        }]
+    });
+    let files_at = sources.iter().position(|source| source.name == "files");
+    let others: Vec<&str> = sources
+        .iter()
+        .filter(|source| source.name != "files")
+        .map(|source| source.name)
+        .collect();
+
+    let Some(files_at) = files_at else {
+        return if others.is_empty() {
+            Check::fail(
+                NSS_SERVICES_NAME,
+                "nsswitch.conf lists no source for `services`, so \
+                 inet:getservbyname/2 has nothing to read",
+            )
+        } else {
+            Check::pass(
+                NSS_SERVICES_NAME,
+                format!(
+                    "configuration only: `services` in nsswitch.conf names {} and not \
+                     `files`, so {} is not consulted; provider availability was not checked",
+                    others.join(", "),
+                    path.display()
+                ),
+            )
+        };
     };
-    sources
-        .split_whitespace()
-        .filter(|source| !source.starts_with('[') && *source != "files")
-        .collect()
+    let shadowed = if sources[..files_at]
+        .iter()
+        .any(|source| source.returns_early)
+    {
+        "; a preceding provider is configured to return early, so `files` may not be reached"
+    } else {
+        ""
+    };
+
+    match std::fs::metadata(path).and_then(|_| std::fs::File::open(path)) {
+        Ok(_) => Check::pass(
+            NSS_SERVICES_NAME,
+            format!(
+                "configuration only: {} present and readable (no lookup performed){shadowed}",
+                path.display()
+            ),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !others.is_empty() => Check::pass(
+            NSS_SERVICES_NAME,
+            format!(
+                "configuration only: {} not found; `services` in nsswitch.conf also names {}, \
+                 whose availability was not checked{shadowed}",
+                path.display(),
+                others.join(", ")
+            ),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::fail(
+            NSS_SERVICES_NAME,
+            format!(
+                "{} not found (inet:getservbyname/2 will fail; install `netbase` on Debian/Ubuntu)",
+                path.display()
+            ),
+        ),
+        Err(e) => Check::fail(
+            NSS_SERVICES_NAME,
+            format!(
+                "{} not readable: {e} (inet:getservbyname/2 will fail)",
+                path.display()
+            ),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1395,22 +1458,64 @@ mod tests {
     }
 
     #[test]
-    fn services_check_follows_the_nsswitch_provider() {
+    fn services_check_reports_configuration_not_a_live_lookup() {
         let missing = std::path::Path::new("/nonexistent/services");
         let files_only = "# comment\nhosts: files dns\nservices: files\n";
-        let check = services_file_check(missing, Some(files_only));
-        assert!(!check.pass, "{}", check.reason);
+        assert!(!services_file_check(missing, Some(files_only)).pass);
+        // Without nsswitch.conf only `files` can be inspected.
         assert!(!services_file_check(missing, None).pass);
 
         let ldap = "services: files [NOTFOUND=return] sss # directory\n";
         let check = services_file_check(missing, Some(ldap));
         assert!(check.pass, "{}", check.reason);
         assert!(check.reason.contains("sss"), "{}", check.reason);
+        assert!(check.reason.contains("not checked"), "{}", check.reason);
 
-        assert!(non_file_services_providers("services: files").is_empty());
+        assert!(!services_file_check(missing, Some("services:\n")).pass);
+    }
+
+    #[test]
+    fn services_file_alone_does_not_pass_when_nss_excludes_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let services = dir.path().join("services");
+        std::fs::write(&services, "http 80/tcp\n").unwrap();
+
+        let check = services_file_check(&services, Some("services: files\n"));
+        assert!(check.pass, "{}", check.reason);
+        assert!(
+            check.reason.contains("no lookup performed"),
+            "{}",
+            check.reason
+        );
+
+        let check = services_file_check(&services, Some("services: sss\n"));
+        assert!(check.pass, "{}", check.reason);
+        assert!(check.reason.contains("not consulted"), "{}", check.reason);
+
+        let check = services_file_check(&services, Some("services: sss [UNAVAIL=return] files\n"));
+        assert!(
+            check.reason.contains("may not be reached"),
+            "{}",
+            check.reason
+        );
+    }
+
+    #[test]
+    fn nss_services_line_is_parsed_in_order() {
+        assert_eq!(nss_services_sources("hosts: dns\n"), None);
+        let sources = nss_services_sources("services: db [UNAVAIL=return] files # c\n").unwrap();
         assert_eq!(
-            non_file_services_providers("hosts: dns\nservices: db files\n"),
-            ["db"]
+            sources,
+            [
+                NssSource {
+                    name: "db",
+                    returns_early: true
+                },
+                NssSource {
+                    name: "files",
+                    returns_early: false
+                },
+            ]
         );
     }
 

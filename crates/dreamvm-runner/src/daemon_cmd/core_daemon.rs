@@ -937,7 +937,7 @@ fn daemon_otp_source(
     let on_path = CodePath::from_sources(&launch_path_sources(args, config, bundle)?)
         .get_path()
         .iter()
-        .find(|ebin| is_app_ebin(ebin, "kernel"))
+        .find(|ebin| is_kernel_ebin(ebin))
         .and_then(|ebin| ebin.ancestors().nth(3))
         .map(Path::to_path_buf);
     if let Some(root) = on_path {
@@ -1398,6 +1398,15 @@ pub(crate) fn is_app_ebin(path: &Path, app: &str) -> bool {
         || dir
             .strip_prefix(app)
             .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// A `kernel[-vsn]/ebin` directory that holds the application: an empty one,
+/// or one left by a failed install, is not the kernel.
+pub(crate) fn is_kernel_ebin(path: &Path) -> bool {
+    is_app_ebin(path, "kernel")
+        && ["kernel.app", "kernel.beam"]
+            .iter()
+            .any(|file| path.join(file).is_file())
 }
 
 /// `--otp-root`, else the last `-root` when it names a runtime tree.

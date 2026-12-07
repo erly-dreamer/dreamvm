@@ -875,13 +875,12 @@ pub(crate) fn run_cmd_on_core_vm(
 }
 
 /// Whether `paths` already carries OTP's `kernel` application, as a
-/// `kernel[-vsn]/ebin` entry. Anything else (a `kernel-x/priv` directory, an
-/// unrelated directory under a kernel-shaped parent) leaves OTP discovery to run.
+/// `kernel[-vsn]/ebin` entry that holds `kernel.app` or `kernel.beam`. Anything
+/// else (a `kernel-x/priv` directory, an empty `ebin`, an unrelated directory
+/// under a kernel-shaped parent) leaves OTP discovery to run.
 #[cfg(feature = "cli")]
 fn has_kernel_ebin(paths: &[std::path::PathBuf]) -> bool {
-    paths
-        .iter()
-        .any(|path| daemon_cmd::is_app_ebin(path, "kernel"))
+    paths.iter().any(|path| daemon_cmd::is_kernel_ebin(path))
 }
 
 #[cfg(feature = "cli")]
@@ -1123,19 +1122,29 @@ mod tests {
     #[cfg(feature = "cli")]
     #[test]
     fn only_a_kernel_ebin_counts_as_the_kernel_application() {
-        let has = |entries: &[&str]| {
-            has_kernel_ebin(
-                &entries
-                    .iter()
-                    .map(std::path::PathBuf::from)
-                    .collect::<Vec<_>>(),
-            )
+        let root = tempfile::tempdir().unwrap();
+        let dir = |relative: &str, files: &[&str]| {
+            let path = root.path().join(relative);
+            std::fs::create_dir_all(&path).unwrap();
+            for file in files {
+                std::fs::write(path.join(file), b"").unwrap();
+            }
+            path
         };
-        assert!(has(&["/otp/lib/kernel-10.4/ebin"]));
-        assert!(has(&["/a/b", "/otp/lib/kernel/ebin"]));
-        assert!(!has(&["/otp/lib/kernel-10.4/priv"]));
-        assert!(!has(&["/work/kernel-notes/scratch"]));
-        assert!(!has(&["/otp/lib/kernelish/ebin"]));
+        let has = |entries: &[&std::path::Path]| {
+            has_kernel_ebin(&entries.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>())
+        };
+        let versioned = dir("otp/lib/kernel-10.4/ebin", &["kernel.app"]);
+        let plain = dir("other/lib/kernel/ebin", &["kernel.beam"]);
+        let unrelated = dir("a/b", &[]);
+        assert!(has(&[&versioned]));
+        assert!(has(&[&unrelated, &plain]));
+        // An `ebin` without the application, or with only other modules.
+        assert!(!has(&[&dir("empty/lib/kernel-10.4/ebin", &[])]));
+        assert!(!has(&[&dir("odd/lib/kernel-10.4/ebin", &["other.beam"])]));
+        assert!(!has(&[&dir("otp/lib/kernel-10.4/priv", &["kernel.app"])]));
+        assert!(!has(&[&dir("work/kernel-notes/scratch", &[])]));
+        assert!(!has(&[&dir("otp/lib/kernelish/ebin", &["kernel.app"])]));
         assert!(!has(&[]));
     }
 

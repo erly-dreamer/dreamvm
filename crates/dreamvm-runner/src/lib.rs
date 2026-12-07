@@ -1295,6 +1295,23 @@ fn lossy_args(args: &[std::ffi::OsString]) -> Vec<String> {
         .collect()
 }
 
+/// The first of `args` that is not valid UTF-8. The pipe launchers carry their
+/// arguments as text, and a path or command rewritten by lossy conversion
+/// would name something else, so they refuse such an argument.
+#[cfg(feature = "beam-std")]
+fn first_non_utf8(args: &[std::ffi::OsString]) -> Option<&std::ffi::OsString> {
+    args.iter().find(|arg| arg.to_str().is_none())
+}
+
+/// The diagnostic for [`first_non_utf8`], and the exit that follows it.
+#[cfg(feature = "beam-std")]
+fn refuse_non_utf8(program: &str, arg: &std::ffi::OsStr) -> ExitCode {
+    eprintln!(
+        "dreamvm: {program}: argument {arg:?} is not valid UTF-8, which this launcher cannot pass on"
+    );
+    ExitCode::from(EXIT_USAGE)
+}
+
 #[cfg(feature = "beam-std")]
 fn dispatch_program_args(
     mut raw_args: impl Iterator<Item = std::ffi::OsString>,
@@ -1308,10 +1325,11 @@ fn dispatch_program_args(
         program,
         pipe_to::SUPERVISOR_PROGRAM | pipe_to::PTY_EXEC_PROGRAM
     ) {
-        let rest: Vec<String> = raw_args
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        return pipe_to::run_reserved_program(program, &rest);
+        let rest: Vec<std::ffi::OsString> = raw_args.collect();
+        if let Some(arg) = first_non_utf8(&rest) {
+            return Some(refuse_non_utf8(program, arg));
+        }
+        return pipe_to::run_reserved_program(program, &lossy_args(&rest));
     }
 
     if !dreamvm_host_runtime::DREAM_COMPAT_COMMANDS.contains(&program) {
@@ -1325,6 +1343,19 @@ fn dispatch_program_args(
     }
 
     initialize_runtime_support();
+    if matches!(program, "run_erl" | "to_erl")
+        && let Some(arg) = first_non_utf8(&native_args)
+    {
+        return Some(refuse_non_utf8(program, arg));
+    }
+    // `user_args` is a lossy rendering: a detached VM must not be started with
+    // directories or arguments that name something else.
+    if matches!(program, "elixir" | "elixirc" | "iex")
+        && let Some(arg) = first_non_utf8(&native_args)
+        && matches!(extract_pipe_to(&user_args), Ok(Some(_)))
+    {
+        return Some(refuse_non_utf8(program, arg));
+    }
     if matches!(program, "elixir" | "elixirc" | "iex")
         && let Some(exit) = maybe_launch_pipe_to(program, &user_args)
     {
@@ -2489,14 +2520,41 @@ mod unit_tests {
 
     #[test]
     fn elixir_root_flags_carry_the_path_as_given() {
+        let lib = Path::new("opt").join("elixir").join("lib");
+        let ebin = lib.join("elixir").join("ebin");
         assert_eq!(
-            elixir_root_flag_pair(Path::new("/opt/elixir/lib")).unwrap(),
+            elixir_root_flag_pair(&lib).unwrap(),
             [
                 "-elixir_root",
-                "/opt/elixir/lib",
+                lib.to_str().unwrap(),
                 "-pa",
-                "/opt/elixir/lib/elixir/ebin"
+                ebin.to_str().unwrap()
             ]
+        );
+    }
+
+    /// The pipe launchers refuse an argument that is not valid UTF-8 rather
+    /// than start a supervisor, or a VM, with a path rewritten to another name.
+    #[cfg(unix)]
+    #[test]
+    fn pipe_launchers_refuse_arguments_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let mut provider = RuntimeBundleProvider::LazyDefault(None);
+        let bad = std::ffi::OsString::from_vec(b"/pipes/\xff/".to_vec());
+        for program in ["run_erl", "to_erl", pipe_to::SUPERVISOR_PROGRAM] {
+            let args = [std::ffi::OsString::from(program), bad.clone()];
+            let exit = dispatch_program_args(args.into_iter(), &mut provider).unwrap();
+            assert_eq!(
+                format!("{exit:?}"),
+                format!("{:?}", ExitCode::from(EXIT_USAGE))
+            );
+        }
+        let args = ["iex", "--pipe-to"].map(std::ffi::OsString::from);
+        let args = args.into_iter().chain([bad, "/logs".into()]);
+        let exit = dispatch_program_args(args, &mut provider).unwrap();
+        assert_eq!(
+            format!("{exit:?}"),
+            format!("{:?}", ExitCode::from(EXIT_USAGE))
         );
     }
 

@@ -147,7 +147,7 @@ pub fn discover_release_layout(root: &Path) -> Option<ReleaseLayout> {
 /// bytes, so a marker this large is not one.
 const START_ERL_DATA_LIMIT: u64 = 4096;
 
-fn read_start_erl_data(path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_start_erl_data(path: &Path) -> std::io::Result<String> {
     use std::io::Read as _;
     let mut content = String::new();
     std::fs::File::open(path)?
@@ -210,18 +210,16 @@ pub fn autodetect_release_root(start: &Path) -> Option<PathBuf> {
 /// Parse the `start_erl.data` content and return the release version string.
 ///
 /// OTP format: `"<erts_vsn> <release_vsn>\n"`. We split on the first ASCII
-/// space and return the second token with trailing whitespace stripped.
-/// Returns `None` when the content does not contain a space or the second
-/// token is empty.
+/// space and return the token that follows it, which ends at the next
+/// whitespace (OTP's Windows `erlexec` stops the version there too). Returns
+/// `None` when the content does not contain a space or that token is empty.
 fn parse_start_erl_data(content: &str) -> Option<String> {
     // Find the first space -- everything after it is the release version.
     let space_pos = content.find(' ')?;
-    let release_vsn = content[space_pos + 1..].trim();
-    if release_vsn.is_empty() {
-        None
-    } else {
-        Some(release_vsn.to_owned())
-    }
+    content[space_pos + 1..]
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
 }
 
 // ---------------------------------------------------------------------------
@@ -363,6 +361,18 @@ mod tests {
     fn parse_start_erl_data_windows_crlf() {
         assert_eq!(
             parse_start_erl_data("15.0 1.2.3\r\n"),
+            Some("1.2.3".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_start_erl_data_stops_the_version_at_whitespace() {
+        assert_eq!(
+            parse_start_erl_data("15.0 1.2.3 extra\n"),
+            Some("1.2.3".to_owned())
+        );
+        assert_eq!(
+            parse_start_erl_data("15.0 1.2.3\tx\n"),
             Some("1.2.3".to_owned())
         );
     }

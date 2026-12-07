@@ -42,7 +42,7 @@ use core_daemon::{
 use core_daemon::{discover_otp_root_auto, resolve_otp_source_opt};
 #[cfg(feature = "cli")]
 pub(crate) use core_daemon::{
-    elixir_source, halt_code_for_exit, is_app_ebin, resolve_run_vm_settings, run_boot_args,
+    elixir_source, halt_code_for_exit, is_kernel_ebin, resolve_run_vm_settings, run_boot_args,
     run_code_path,
 };
 use dreamvm_host_runtime::config::vm_flag_support as compat_flag_support;
