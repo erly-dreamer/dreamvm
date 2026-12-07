@@ -1594,6 +1594,14 @@ pub enum SignalEnvelope {
     SetGroupLeader {
         leader: DetachedTerm,
     },
+    /// `erts_internal:group_leader/3`: the target sets its group leader, then answers
+    /// `{Tag, true}` to `requester`, or `{Tag, badarg}` once it has exited
+    /// (`handle_group_leader`, `erl_proc_sig_queue.c`).
+    GroupLeaderRequest {
+        leader: DetachedTerm,
+        requester: RawWord,
+        tag: DetachedTerm,
+    },
     /// Another process registered or unregistered this one's name: a `procs` tracer
     /// of this process sees `{trace, Pid, What, Name}` (`trace_proc` in
     /// `register_process`), from this process's own tracers.
@@ -1694,6 +1702,10 @@ pub enum SocketMonitorAttach {
     },
 }
 
+/// Set in a suspender's per-suspendee count (`ColdSuspendedState::suspendees`) once the
+/// suspendee has applied the hold; the remaining bits count the suspender's holds.
+pub const SUSPEND_HOLD_ACTIVE: u32 = 1 << 31;
+
 /// One step of the suspend protocol between a suspender and its suspendee.
 #[derive(Debug)]
 pub enum SuspendSignal {
@@ -1703,6 +1715,9 @@ pub enum SuspendSignal {
     Demonitor { suspender: RawWord },
     /// Sent to a suspender when its suspendee exits, so `resume_process/1` fails `badarg`.
     SuspendeeGone { suspendee: RawWord },
+    /// Sent to a suspender once its suspendee has applied the hold: from then on
+    /// `process_info(_, suspending)` lists the hold as active rather than pending.
+    Active { suspendee: RawWord },
     /// Reply `{Tag, Result}` to `requester` once every earlier signal is handled:
     /// `suspended_reply` when the target is suspended, `other_reply` otherwise
     /// (`not_suspended` for an asynchronous request and `internal_error` for a
@@ -6458,7 +6473,8 @@ impl PidSlotDirectory {
                     ..
                 }) => self.send_detached_tagged_reply(pid, requester, tag, exiting_reply),
                 // `process_display` on an exiting process answers `badarg` (`handle_rpc`).
-                SignalEnvelope::DisplayBacktrace { requester, tag } => {
+                SignalEnvelope::DisplayBacktrace { requester, tag }
+                | SignalEnvelope::GroupLeaderRequest { requester, tag, .. } => {
                     self.send_detached_tagged_reply(pid, requester, tag, ATOM_BADARG);
                 }
                 // An exiting process still answers the cleaner, which counts the
@@ -6514,7 +6530,9 @@ impl PidSlotDirectory {
                 | SignalEnvelope::PortControlComplete { .. }
                 | SignalEnvelope::DebugControl(_)
                 | SignalEnvelope::Suspend(
-                    SuspendSignal::Demonitor { .. } | SuspendSignal::SuspendeeGone { .. },
+                    SuspendSignal::Demonitor { .. }
+                    | SuspendSignal::SuspendeeGone { .. }
+                    | SuspendSignal::Active { .. },
                 )
                 | SignalEnvelope::WakeActivation { .. }
                 | SignalEnvelope::PollHome => {}
@@ -7818,12 +7836,14 @@ fn take_fiber_monitor_owner(actor: &mut Actor, monitor_ref: u64) -> Option<u64> 
 
 /// Tells fiber activation `activation_id`, running or parked under a nested
 /// call, that the process accepted the `DOWN` of its monitor `monitor_ref`.
+#[cfg_attr(not(feature = "beam"), allow(clippy::unnecessary_filter_map))]
 fn note_accepted_fiber_down(actor: &mut Actor, activation_id: u64, monitor_ref: u64) {
     let parked = actor
         .exec
         .cold_suspended
         .iter_mut()
         .flat_map(|cold| cold.caller_frames.iter_mut())
+        // Without the `beam` feature every parked activation is native.
         .filter_map(|frame| match frame {
             crate::ParkedActivation::Native(native) => Some(&mut native.native),
             #[cfg(feature = "beam")]
@@ -8516,6 +8536,21 @@ pub fn fold_signal_into_actor(
             actor.set_group_leader(&leader);
             SignalFoldResult::KeepRunning { woke: false }
         }
+        SignalEnvelope::GroupLeaderRequest {
+            leader,
+            requester,
+            tag,
+        } => {
+            actor.set_group_leader(&leader);
+            send_tagged_reply(
+                actor,
+                dir,
+                requester,
+                tag,
+                RawWord::atom(dreamvm_core_word::ATOM_TRUE),
+            );
+            SignalFoldResult::KeepRunning { woke: false }
+        }
         // The trace event was sent as the signal arrived.
         // The recipient's BEAM scheduler emits the trace event from the
         // recipient's trace state before folding; nothing is left to do here.
@@ -8860,6 +8895,10 @@ fn fold_suspend_signal(
                 return SignalFoldResult::KeepRunning { woke: false };
             }
             cold.suspended_by.push(suspender);
+            let _ = dir.send_signal(
+                suspender,
+                SignalEnvelope::Suspend(SuspendSignal::Active { suspendee: pid }),
+            );
             if cold.suspended_by.len() == 1 {
                 // `suspend_process` + `erts_pause_proc_timer` + `erts_pause_bif_timers`.
                 cold.suspend_prior_status = actor.hot.status;
@@ -8910,6 +8949,14 @@ fn fold_suspend_signal(
         SuspendSignal::SuspendeeGone { suspendee } => {
             if let Some(cold) = actor.exec.cold_suspended.as_mut() {
                 cold.suspendees.retain(|&(p, _)| p != suspendee);
+            }
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        SuspendSignal::Active { suspendee } => {
+            if let Some(cold) = actor.exec.cold_suspended.as_mut()
+                && let Some(hold) = cold.suspendees.iter_mut().find(|(p, _)| *p == suspendee)
+            {
+                hold.1 |= SUSPEND_HOLD_ACTIVE;
             }
             SignalFoldResult::KeepRunning { woke: false }
         }
@@ -9794,6 +9841,123 @@ mod kernel_tests {
         };
         assert_eq!(noproc_exits(linker), 2);
         assert_eq!(noproc_exits(other), 1);
+    }
+
+    /// The `{Tag, Result}` message a signal left in `pid`'s inbox, with its tag word.
+    #[cfg(feature = "beam")]
+    fn tagged_reply(dir: &PidSlotDirectory, pid: RawWord) -> Option<(RawWord, RawWord)> {
+        let mut inbox = Vec::new_in(OriginAlloc::new());
+        dir.slot_for_pid(pid).unwrap().drain_into(&mut inbox);
+        inbox.into_iter().find_map(|sig| match sig {
+            SignalEnvelope::Message { payload, .. } => {
+                let mut scratch = RegionOwner::with_capacity(16, 0);
+                let tuple = payload.materialize_into(&mut scratch);
+                let at = tuple.ptr_index();
+                Some((scratch.young[at + 1], scratch.young[at + 2]))
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    #[cfg(feature = "beam")]
+    fn a_group_leader_request_answers_once_the_target_applied_it() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, target, _) = dir.reserve_pid_on(0);
+        let (_, requester, _) = dir.reserve_pid_on(0);
+        let (_, leader, _) = dir.reserve_pid_on(0);
+        let mut wheel = crate::LocalTimerWheel::new(0);
+        let code = Arc::new(dreamvm_core_code::CodeModule::new(1, &[], [], &[], 0));
+        let mut actor = Actor::new_beam(target, code, 16, 0);
+        let tag = DetachedTerm::immediate(RawWord::small(7));
+        let request = || SignalEnvelope::GroupLeaderRequest {
+            leader: DetachedTerm::immediate(leader),
+            requester,
+            tag: tag.clone(),
+        };
+
+        assert!(
+            tagged_reply(&dir, requester).is_none(),
+            "nothing answered yet"
+        );
+        fold_signal_into_actor(&mut actor, request(), &dir, &mut wheel);
+        assert_eq!(actor.exec.heap.group_leader_opt(), Some(leader));
+        assert_eq!(
+            tagged_reply(&dir, requester),
+            Some((
+                RawWord::small(7),
+                RawWord::atom(dreamvm_core_word::ATOM_TRUE)
+            )),
+            "the acknowledgement follows the update"
+        );
+
+        // A target that exits first answers `badarg`, as `erts_set_group_leader` refuses
+        // an exiting process.
+        dir.answer_signals_after_exit(target, {
+            let mut residual = Vec::new_in(OriginAlloc::new());
+            residual.push(request());
+            residual
+        });
+        assert_eq!(
+            tagged_reply(&dir, requester),
+            Some((RawWord::small(7), RawWord::atom(ATOM_BADARG)))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "beam")]
+    fn a_suspend_hold_turns_active_once_the_suspendee_applied_it() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, suspender, _) = dir.reserve_pid_on(0);
+        let (_, suspendee, _) = dir.reserve_pid_on(0);
+        let mut wheel = crate::LocalTimerWheel::new(0);
+        let code = Arc::new(dreamvm_core_code::CodeModule::new(1, &[], [], &[], 0));
+        let mut holder = Actor::new_beam(suspender, Arc::clone(&code), 16, 0);
+        let mut held = Actor::new_beam(suspendee, code, 16, 0);
+        // The suspender's own bookkeeping counts the hold as pending.
+        holder
+            .exec
+            .cold_suspended
+            .get_or_insert_with(crate::ColdSuspendedState::new_empty)
+            .suspendees
+            .push((suspendee, 2));
+
+        fold_signal_into_actor(
+            &mut held,
+            SignalEnvelope::Suspend(SuspendSignal::Monitor { suspender }),
+            &dir,
+            &mut wheel,
+        );
+        let mut inbox = Vec::new_in(OriginAlloc::new());
+        dir.slot_for_pid(suspender).unwrap().drain_into(&mut inbox);
+        let reports = inbox
+            .into_iter()
+            .filter_map(|sig| match sig {
+                SignalEnvelope::Suspend(report @ SuspendSignal::Active { .. }) => Some(report),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reports.len(), 1, "the applied hold is reported back");
+
+        let holds = |actor: &Actor| actor.exec.cold_suspended.as_ref().unwrap().suspendees[0].1;
+        assert_eq!(
+            holds(&holder),
+            2,
+            "the hold is pending until it is reported"
+        );
+        for report in reports {
+            fold_signal_into_actor(
+                &mut holder,
+                SignalEnvelope::Suspend(report),
+                &dir,
+                &mut wheel,
+            );
+        }
+        assert_eq!(
+            holds(&holder),
+            2 | SUSPEND_HOLD_ACTIVE,
+            "the count survives and the hold is active"
+        );
     }
 
     #[test]

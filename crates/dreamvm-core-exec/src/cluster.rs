@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::io_port_driver::{PortCmdResult, PortControlStart};
+use dreamvm_core_actor::kernel::SUSPEND_HOLD_ACTIVE;
 use dreamvm_core_actor::port_trace::PortTraceSink;
 use dreamvm_core_actor::trace_registry::ShardControl;
 use dreamvm_core_actor::{
@@ -3021,21 +3022,17 @@ pub fn try_eval_kernel_bif<'code>(
             }
             if target_pid == env.self_pid {
                 env.heap.set_group_leader_raw(gl_pid);
-            } else if !kctx.dir.is_alive(target_pid) {
-                // A target that no longer exists is `badarg` (`group_leader_2`).
-                return Some(Err(raise_beam_error(
-                    env,
-                    pc,
-                    *reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_BADARG),
-                )));
-            } else {
-                let det = DetachedTerm::from_owner(env.heap, gl_pid);
-                // A target that left between the liveness check and the signal refuses it.
-                if !kctx
-                    .dir
-                    .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det })
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
+            // The re-run call takes the answer of the request ordered behind the update: it
+            // came after the target applied the new leader, or `undefined` when the target
+            // left first (`group_leader_reply` answers `badarg` for a refused signal).
+            if let Some(reply) = env
+                .cold_suspended
+                .as_mut()
+                .and_then(|c| c.process_info_reply.take())
+            {
+                if matches!(reply, DetachedTerm::Immediate(w) if w == RawWord::atom(ATOM_UNDEFINED))
                 {
                     return Some(Err(raise_beam_error(
                         env,
@@ -3045,8 +3042,37 @@ pub fn try_eval_kernel_bif<'code>(
                         RawWord::atom(ATOM_BADARG),
                     )));
                 }
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
             }
-            Some(Ok(RawWord::atom(ATOM_TRUE)))
+            // A target that no longer exists is `badarg` (`group_leader_2`).
+            if !kctx.dir.is_alive(target_pid) {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            // Another process answers after it applied the update, as the `/3` reply of
+            // `erlang:group_leader/2` does: a request ordered behind the update parks this
+            // call until the target has folded both.
+            let det = DetachedTerm::from_owner(env.heap, gl_pid);
+            kctx.events.push(KernelTurnEvent::TargetRequest {
+                target: target_pid,
+                signal: SignalEnvelope::SetGroupLeader { leader: det },
+                dead_reply: None,
+            });
+            let registered_name = env.atoms.map_or(0, |a| a.intern("registered_name"));
+            Some(Err(park_on_target_answer(
+                env,
+                kctx,
+                pc,
+                *reds,
+                target_pid,
+                DetachedTerm::immediate(RawWord::atom(registered_name)),
+                2,
+            )))
         }
         ("halt", 0) | ("halt", 1) | ("halt", 2) => {
             // ERTS `halt_2`: options first, then a masked non-negative status, `abort`, or a
@@ -3532,6 +3558,7 @@ fn eval_dist_nodes_bif<'code>(
                 ));
             }
             kv_pairs.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
+            let alloc_from = env.heap.young_top;
             let Some((Some(map_reloc), ov)) = env.heap.with_heap_mut(|h| {
                 let keys: Vec<RawWord> = kv_pairs.iter().map(|(k, _)| *k).collect();
                 let vals: Vec<RawWord> = kv_pairs.iter().map(|(_, v)| *v).collect();
@@ -3554,10 +3581,8 @@ fn eval_dist_nodes_bif<'code>(
                 ));
             };
             let mut map_reloc = map_reloc;
-            if ov.is_some() {
-                env.saved_words.push(map_reloc);
-                crate::interp::gc_turn_roots(env, ov.as_ref(), 4);
-                map_reloc = env.saved_words.pop().unwrap_or(map_reloc);
+            if let Some(ov) = ov {
+                settle_overflow(env, ov, alloc_from, &mut map_reloc, 4);
             }
             alloc_tuple_gc(env, &[RawWord::atom(a), map_reloc])
         } else {
@@ -4058,6 +4083,22 @@ fn is_ext_pid(heap: &RegionOwner, w: RawWord) -> bool {
     external_id_kind_of(heap, w) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
 }
 
+/// A reference this node made: a plain reference or a resource handle
+/// (`is_internal_ref`).
+fn is_internal_ref(heap: &RegionOwner, w: RawWord) -> bool {
+    w.tag() == TAG_BOXED
+        && heap
+            .with_turn_read(w, |read, _| {
+                let sub = read.space_slice(w.0).get(w.ptr_index())?.0 & HDR_SUBTAG_MASK;
+                Some(
+                    sub == dreamvm_core_word::HDR_LOCAL_REF
+                        || sub == dreamvm_core_word::HDR_COLD_HANDLE,
+                )
+            })
+            .flatten()
+            .unwrap_or(false)
+}
+
 /// `erts_literal_area_collector:release_area_switch/0` and `send_copy_request/3`
 /// (`beam_bif_load.c`), which only the VM's literal-area collector may call.
 pub fn try_eval_literal_area_collector_bif(
@@ -4273,15 +4314,10 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
             }
             if target_pid.as_pid().is_some() {
-                if !kctx.dir.is_alive(target_pid) {
-                    return Some(Ok(RawWord::atom(ATOM_BADARG)));
-                }
-                let det = DetachedTerm::from_owner(env.heap, gl_pid);
-                let admitted = kctx
-                    .dir
-                    .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
-                return Some(Ok(RawWord::atom(if admitted {
-                    ATOM_TRUE
+                // `false` is the busy answer: `erlang:group_leader/2` then asks through `/3`
+                // and waits for the target's own reply.
+                return Some(Ok(RawWord::atom(if kctx.dir.is_alive(target_pid) {
+                    ATOM_FALSE
                 } else {
                     ATOM_BADARG
                 })));
@@ -4303,8 +4339,9 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let target_pid = env.regs[1];
             let ref_w = env.regs[2];
             let gl_ok = gl_pid.as_pid().is_some() || is_ext_pid(env.heap, gl_pid);
-            // `/3` acknowledges a change of a local process only; `/2` routes the rest.
-            if !gl_ok || target_pid.as_pid().is_none() {
+            // `/3` acknowledges a change of a local process only, through a reference of
+            // this node (`erts_internal_group_leader_3`); `/2` routes the rest.
+            if !gl_ok || target_pid.as_pid().is_none() || !is_internal_ref(env.heap, ref_w) {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -4313,20 +4350,33 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             }
-            let mut status = ATOM_TRUE;
-            if target_pid == env.self_pid {
+            // The target answers once it has applied the update; a process that is gone, or
+            // that refuses the signal, is answered `badarg` here.
+            let status = if target_pid == env.self_pid {
                 env.heap.set_group_leader_raw(gl_pid);
+                ATOM_TRUE
+            } else if !kctx.dir.is_alive(target_pid) {
+                // Already dead before this call: deliver `{Ref, badarg}` immediately
+                // into the caller's ordered mailbox so a same-turn mailbox read or
+                // subsequent self-send observes it in FIFO order (OTP 29.1.2).
+                ATOM_BADARG
             } else {
-                let det = DetachedTerm::from_owner(env.heap, gl_pid);
-                // A process that is gone, or that refuses the signal, is answered `badarg`.
-                if !kctx.dir.is_alive(target_pid)
-                    || !kctx
-                        .dir
-                        .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det })
-                {
-                    status = ATOM_BADARG;
-                }
-            }
+                // Queued behind this turn's earlier `exit/2` and sends to the same target,
+                // so the request cannot overtake them; a target already gone, or one that
+                // refuses it, is answered `badarg` to the requester.
+                let leader = DetachedTerm::from_owner(env.heap, gl_pid);
+                let tag = DetachedTerm::from_owner(env.heap, ref_w);
+                kctx.events.push(KernelTurnEvent::TargetRequest {
+                    target: target_pid,
+                    signal: SignalEnvelope::GroupLeaderRequest {
+                        leader,
+                        requester: env.self_pid,
+                        tag: tag.clone(),
+                    },
+                    dead_reply: Some((tag, ATOM_BADARG)),
+                });
+                return Some(Ok(RawWord::atom(ATOM_OK)));
+            };
             let reply = alloc_tuple_gc(env, &[ref_w, RawWord::atom(status)]);
             env.mailbox.push_back(reply);
             Some(Ok(RawWord::atom(ATOM_OK)))
@@ -5073,20 +5123,174 @@ fn alloc_map_gc(
     pairs: &[(RawWord, RawWord)],
 ) -> RawWord {
     use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_with_atoms_raw;
+    let alloc_from = env.heap.young_top;
     let built = env.heap.with_heap_mut(|heap| {
         alloc_flatmap_pairs_with_atoms_raw(heap, Some(atoms), pairs).unwrap_or_else(|_| {
             dreamvm_core_heap::hamt::alloc_hamt_from_pairs(heap, Some(atoms), pairs)
         })
     });
-    let Some((map, overflow)) = built else {
+    let Some((mut map, overflow)) = built else {
         return RawWord::nil();
     };
-    let Some(overflow) = overflow else {
-        return map;
+    if let Some(overflow) = overflow {
+        settle_overflow(env, overflow, alloc_from, &mut map, 0);
+    }
+    map
+}
+
+/// The `max_heap_size` map of `setting`, settled by [`settle_overflow`] so that a target
+/// whose collections are delayed is not collected by the process answering for it.
+fn alloc_max_heap_size_map_settled(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    setting: MaxHeapSize,
+) -> RawWord {
+    let size = i64::try_from(setting.size).unwrap_or(i64::MAX);
+    let flag = |name: &str, on: bool| (RawWord::atom(atoms.intern(name)), bool_word(on));
+    alloc_map_gc(
+        env,
+        atoms,
+        &[
+            flag("error_logger", setting.error_logger),
+            flag("include_shared_binaries", setting.include_shared_binaries),
+            flag("kill", setting.kill),
+            (RawWord::atom(atoms.intern("size")), RawWord::small(size)),
+        ],
+    )
+}
+
+/// The part of a rendered exit reason that names the kind of crash: an atom reason is
+/// whole, since each atom is its own kind (`'foo bar'` and `'foo baz'` differ), and a
+/// compound reason is its leading token, so the data it carries does not split one
+/// crash into many.
+fn crash_reason_class(reason_summary: &str, atom_reason: bool) -> &str {
+    if atom_reason {
+        return reason_summary;
+    }
+    reason_summary
+        .split(['(', ',', ' '])
+        .next()
+        .unwrap_or(reason_summary)
+}
+
+/// Normalized FNV-1a 64-bit crash fingerprint over `(reason class, frame spine sans lines)`.
+/// Each component ends in `0xFF`, a byte no UTF-8 text contains, so neighbouring
+/// components cannot run together.
+fn crash_fingerprint<'a>(reason_class: &str, frames: impl Iterator<Item = &'a str>) -> u64 {
+    let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes.iter().chain(&[0xFF]) {
+            fp ^= u64::from(*b);
+            fp = fp.wrapping_mul(0x0100_0000_01b3);
+        }
     };
-    env.saved_words.push(map);
-    crate::interp::gc_turn_roots(env, Some(&overflow), 0);
-    env.saved_words.pop().unwrap_or(map)
+    mix(reason_class.as_bytes());
+    for frame in frames {
+        mix(frame.as_bytes());
+    }
+    fp
+}
+
+/// Visits the registers, saved words and live mailbox words a boot-image capture roots.
+fn visit_snapshot_roots(
+    x: &mut [RawWord],
+    x_ext: &mut [RawWord],
+    saved_words: &mut [RawWord],
+    mailbox: &mut dreamvm_core_actor::MailboxQueue,
+    msg_head: u32,
+    visit: &mut dyn FnMut(&mut RawWord),
+) {
+    x.iter_mut().for_each(&mut *visit);
+    x_ext.iter_mut().for_each(&mut *visit);
+    saved_words.iter_mut().for_each(&mut *visit);
+    mailbox.visit_live_roots_mut(msg_head, visit);
+}
+
+/// The heap word of the first match context `actor` can still reach, found without moving
+/// anything. Unreachable match contexts are garbage that a compaction drops.
+fn first_live_match_context(actor: &mut Actor) -> Option<usize> {
+    use dreamvm_core_word::SPACE_OLD;
+    let heap = &actor.exec.heap;
+    if dreamvm_core_heap::validate_no_match_ctx_in_old_slice(&heap.young[..heap.young_top]).is_ok()
+        && dreamvm_core_heap::validate_no_match_ctx_in_old_slice(&heap.old[..heap.old_top]).is_ok()
+    {
+        return None;
+    }
+    let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+        return None;
+    };
+    let mut roots = Vec::new();
+    visit_snapshot_roots(
+        &mut actor.hot.x,
+        &mut actor.exec.x_ext,
+        &mut beam.saved_words,
+        &mut actor.exec.mailbox,
+        actor.hot.msg_head,
+        &mut |word| roots.push(*word),
+    );
+    let heap = &actor.exec.heap;
+    heap.push_meta_roots(&mut roots);
+    let mut seen = HashSet::new();
+    while let Some(word) = roots.pop() {
+        if !word.is_direct_ptr() || !seen.insert(word) {
+            continue;
+        }
+        let idx = word.ptr_index();
+        let tail = match word.ptr_space() {
+            SPACE_YOUNG => &heap.young[idx..heap.young_top],
+            SPACE_OLD => &heap.old[idx..heap.old_top],
+            _ => continue,
+        };
+        if word.tag() == TAG_CONS {
+            roots.extend_from_slice(&tail[..2]);
+            continue;
+        }
+        let header = tail[0].0;
+        if header & HDR_SUBTAG_MASK == dreamvm_core_word::HDR_MATCH_CTX {
+            return Some(idx);
+        }
+        let Some(layout) = dreamvm_core_heap::decode_header_layout(header) else {
+            continue;
+        };
+        roots.extend_from_slice(&tail[layout.traced_start..layout.traced_end]);
+    }
+    None
+}
+
+/// Settles the spill of an allocation that began at young word `from` and overflowed the
+/// young heap, keeping `root` valid. A process whose collections are delayed (one whose
+/// `process_info` another process is answering) takes the spill onto its young heap
+/// instead of collecting, so the caller can still rewind what it allocated.
+fn settle_overflow(
+    env: &mut InterpTurnEnv<'_, '_>,
+    overflow: dreamvm_core_heap::OverflowScratch,
+    from: usize,
+    root: &mut RawWord,
+    min_free: usize,
+) {
+    if env.cold_suspended.as_ref().is_some_and(|c| c.gc_delayed) {
+        env.heap
+            .absorb_overflow(overflow, from, core::slice::from_mut(root));
+    } else {
+        env.saved_words.push(*root);
+        gc_turn_roots(env, Some(&overflow), min_free);
+        *root = env.saved_words.pop().unwrap_or(*root);
+    }
+}
+
+/// A binary of `bytes` on the heap, settled by [`settle_overflow`].
+fn alloc_binary_settled(env: &mut InterpTurnEnv<'_, '_>, bytes: &[u8]) -> RawWord {
+    let from = env.heap.young_top;
+    let Some((mut bin, overflow)) = env
+        .heap
+        .with_heap_mut(|h| dreamvm_core_heap::binary::alloc_binary_raw(h, bytes))
+    else {
+        return RawWord::nil();
+    };
+    if let Some(overflow) = overflow {
+        settle_overflow(env, overflow, from, &mut bin, 0);
+    }
+    bin
 }
 
 /// `is_node_name` (`dist.c:815`): `Name@Host` with a non-empty name of
@@ -6281,7 +6485,7 @@ fn gc_settings_list(
         list = alloc_cons_gc(env, t, prev);
     }
     env.saved_words.push(list);
-    let map = crate::beam_ops::alloc_max_heap_size_map(env, atoms, max_heap);
+    let map = alloc_max_heap_size_map_settled(env, atoms, max_heap);
     let t = alloc_tuple_gc(env, &[RawWord::atom(atoms.intern("max_heap_size")), map]);
     let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
     alloc_cons_gc(env, t, prev)
@@ -7814,7 +8018,7 @@ fn eval_one_process_info_item(
                     .cold_suspended
                     .as_ref()
                     .map_or(MaxHeapSize::DEFAULT, |c| c.max_heap);
-                crate::beam_ops::alloc_max_heap_size_map(env, atoms, max_heap)
+                alloc_max_heap_size_map_settled(env, atoms, max_heap)
             }
             "message_queue_data" => message_queue_data_atom(
                 atoms,
@@ -8193,9 +8397,7 @@ fn eval_one_process_info_item(
             }
             "status" => RawWord::atom(atoms.intern(self_status)),
             "initial_call" => initial_call_word(env, kctx.dir, target, atoms),
-            "backtrace" if is_sensitive(env) => {
-                crate::beam_ops::alloc_binary_gc(env, b"").unwrap_or(RawWord::nil())
-            }
+            "backtrace" if is_sensitive(env) => alloc_binary_settled(env, b""),
             "backtrace" => {
                 let top_view =
                     (!kctx.answering_for_rust_home).then_some(crate::backtrace::StackView {
@@ -8216,7 +8418,7 @@ fn eval_one_process_info_item(
                     env.heap,
                     atoms,
                 );
-                crate::beam_ops::alloc_binary_gc(env, dump.as_bytes()).unwrap_or(RawWord::nil())
+                alloc_binary_settled(env, dump.as_bytes())
             }
             "memory" => {
                 // Scratch roots (`saved_words`) belong to the query being answered, not to
@@ -8465,8 +8667,8 @@ fn publish_monitors(slot: &dreamvm_core_actor::kernel::PidSlot, actor: &Actor) {
 /// (`ERTS_PI_IX_MONITORS` in erl_bif_info.c), newest first. A remote monitor lists
 /// its remote pid or `{Name, Node}`. Socket monitors are not listed.
 /// The `suspending` item: `[{Suspendee, ActiveCount, OutstandingCount}]` for each process this
-/// one holds suspended (`erl_bif_info.c`). A hold is counted as soon as it is requested, so
-/// no request is ever outstanding here.
+/// one holds suspended (`erl_bif_info.c`). A hold is counted as soon as it is requested and
+/// is outstanding until the suspendee has applied it, which it reports back.
 fn process_info_suspending(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
     let held: Vec<(RawWord, u32)> = env
         .cold_suspended
@@ -8474,16 +8676,15 @@ fn process_info_suspending(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
         .map(|c| c.suspendees.to_vec())
         .unwrap_or_default();
     let mut list = RawWord::nil();
-    for (suspendee, count) in held.into_iter().rev() {
+    for (suspendee, hold) in held.into_iter().rev() {
+        let count = RawWord::small(i64::from(hold & !SUSPEND_HOLD_ACTIVE));
+        let (active, outstanding) = if hold & SUSPEND_HOLD_ACTIVE != 0 {
+            (count, RawWord::small(0))
+        } else {
+            (RawWord::small(0), count)
+        };
         env.saved_words.push(list);
-        let entry = alloc_tuple_gc(
-            env,
-            &[
-                suspendee,
-                RawWord::small(i64::from(count)),
-                RawWord::small(0),
-            ],
-        );
+        let entry = alloc_tuple_gc(env, &[suspendee, active, outstanding]);
         let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
         list = alloc_cons_gc(env, entry, tail);
     }
@@ -10810,17 +11011,7 @@ impl SchedulerShard {
             term_reason = Some(DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed)));
         }
         if let Some(reason) = term_reason {
-            let pid = self
-                .slots
-                .get(idx)
-                .and_then(Option::as_ref)
-                .map(|actor| actor.hot.pid);
-            self.terminate_actor(slot_idx, false, None, None, reason);
-            if let Some(pid) = pid
-                && !unfolded.is_empty()
-            {
-                self.dir.answer_signals_after_exit(pid, unfolded);
-            }
+            self.terminate_actor_answering(slot_idx, false, None, None, reason, unfolded);
         } else {
             if let Some(Some(actor)) = self.slots.get(idx) {
                 self.sync_pid_slot_telemetry(actor, slot_idx);
@@ -13307,6 +13498,28 @@ impl SchedulerShard {
         uncaught_exception: Option<(u32, DetachedTerm)>,
         reason: DetachedTerm,
     ) {
+        self.terminate_actor_answering(
+            slot_idx,
+            scheduled,
+            normal_return,
+            uncaught_exception,
+            reason,
+            Vec::new_in(OriginAlloc::new()),
+        );
+    }
+
+    /// [`Self::terminate_actor`] for a process whose `unfolded` signals, taken from its
+    /// inbox before it ended, were never folded. They are older than anything queued
+    /// since, and are answered ahead of it as one history.
+    fn terminate_actor_answering(
+        &mut self,
+        slot_idx: u32,
+        scheduled: bool,
+        normal_return: Option<DetachedTerm>,
+        uncaught_exception: Option<(u32, DetachedTerm)>,
+        reason: DetachedTerm,
+        mut unfolded: Vec<SignalEnvelope, OriginAlloc<Processes>>,
+    ) {
         let Some(mut actor) = self.slots.get_mut(slot_idx as usize).and_then(|s| s.take()) else {
             return;
         };
@@ -13620,24 +13833,13 @@ impl SchedulerShard {
                     ));
                 }
             }
-            // Normalized FNV-1a 64-bit crash fingerprint over `(frame spine sans lines, reason class)`.
-            // Each component ends in `0xFF`, a byte no UTF-8 text contains, so neighbouring
-            // components cannot run together.
-            let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
-            let mut mix = |bytes: &[u8]| {
-                for b in bytes.iter().chain(&[0xFF]) {
-                    fp ^= u64::from(*b);
-                    fp = fp.wrapping_mul(0x0100_0000_01b3);
-                }
-            };
-            let reason_class = reason_summary
-                .split(['(', ',', ' '])
-                .next()
-                .unwrap_or(&reason_summary);
-            mix(reason_class.as_bytes());
-            for s in stitched_stack.iter().filter(|s| !s.starts_with("[elided:")) {
-                mix(s.split(" (").next().unwrap_or(s).as_bytes());
-            }
+            let fp = crash_fingerprint(
+                crash_reason_class(&reason_summary, reason.as_atom().is_some()),
+                stitched_stack
+                    .iter()
+                    .filter(|s| !s.starts_with("[elided:"))
+                    .map(|s| s.split(" (").next().unwrap_or(s)),
+            );
 
             let _ = self.dir.incidents.record_incident_full(
                 exit_ns,
@@ -13827,7 +14029,10 @@ impl SchedulerShard {
             );
         }
         if let Some(queued) = queued {
-            self.dir.answer_signals_after_exit(pid, queued);
+            unfolded.extend(queued);
+        }
+        if !unfolded.is_empty() {
+            self.dir.answer_signals_after_exit(pid, unfolded);
         }
         // An exiting process removes the monitors it holds, as OTP's
         // `erts_proc_exit_handle_monitor` (`erl_monitor_link.c`) does, so targets stop
@@ -14755,11 +14960,12 @@ impl SimCluster {
         // Establish the whole roster's eligibility before any resident is compacted, so a
         // refusal leaves every actor as it was.
         let mut roster: Vec<(usize, u32, u16)> = Vec::new();
-        for (shard_idx, shard) in self.shards.iter().enumerate() {
+        for (shard_idx, shard) in self.shards.iter_mut().enumerate() {
             let mut active = shard.active_slot_indices.clone();
             active.sort_unstable();
             for slot_idx in active {
-                let Some(Some(actor)) = shard.slots.get(slot_idx as usize) else {
+                let sched_id = shard.sched_id;
+                let Some(Some(actor)) = shard.slots.get_mut(slot_idx as usize) else {
                     continue;
                 };
                 if matches!(
@@ -14772,7 +14978,7 @@ impl SimCluster {
                 let Some((p_sched, generation, p_slot)) = pid.as_pid() else {
                     return Err(SnapshotActorError::NonBeamHome { pid });
                 };
-                if p_sched != shard.sched_id || p_slot != slot_idx {
+                if p_sched != sched_id || p_slot != slot_idx {
                     return Err(SnapshotActorError::MigratedSlotUnsupported { pid });
                 }
                 // A sequential-trace token has no place in the boot image, which would
@@ -14791,6 +14997,11 @@ impl SimCluster {
                 }
                 if !matches!(actor.exec.home, ExecutionHome::Beam(_)) {
                     return Err(SnapshotActorError::NonBeamHome { pid });
+                }
+                // The compaction refuses a live match context only after it has begun
+                // moving this actor, so every resident is checked before any is touched.
+                if let Some(word_idx) = first_live_match_context(actor) {
+                    return Err(SnapshotActorError::LiveMatchContextOnHeap { pid, word_idx });
                 }
                 roster.push((shard_idx, slot_idx, generation));
             }
@@ -14814,16 +15025,7 @@ impl SimCluster {
                 let mailbox = &mut actor.exec.mailbox;
                 let msg_head = actor.hot.msg_head;
                 if let Err(word_idx) = actor.exec.heap.compact_into_old_for_snapshot(|relocate| {
-                    for r in hot_x.iter_mut() {
-                        relocate(r);
-                    }
-                    for r in x_ext.iter_mut() {
-                        relocate(r);
-                    }
-                    for r in saved_words.iter_mut() {
-                        relocate(r);
-                    }
-                    mailbox.visit_live_roots_mut(msg_head, relocate);
+                    visit_snapshot_roots(hot_x, x_ext, saved_words, mailbox, msg_head, relocate);
                 }) {
                     return Err(SnapshotActorError::LiveMatchContextOnHeap { pid, word_idx });
                 }
@@ -18894,7 +19096,7 @@ fn eval_erts_internal_suspend_process(
     let (suspend, mut res, mut sync) = match (unless_suspending, existing) {
         (false, Some(pos)) => {
             let count = &mut cold.suspendees[pos].1;
-            if *count == u32::MAX {
+            if *count & !SUSPEND_HOLD_ACTIVE == !SUSPEND_HOLD_ACTIVE {
                 return RawWord::atom(atoms.intern("system_limit"));
             }
             *count += 1;
@@ -18980,7 +19182,7 @@ fn eval_resume_process_bif(
     let entry = env.cold_suspended.as_mut().and_then(|cold| {
         let pos = cold.suspendees.iter().position(|&(p, _)| p == target)?;
         cold.suspendees[pos].1 -= 1;
-        if cold.suspendees[pos].1 == 0 {
+        if cold.suspendees[pos].1 & !SUSPEND_HOLD_ACTIVE == 0 {
             cold.suspendees.swap_remove(pos);
             Some(true)
         } else {
@@ -20628,6 +20830,25 @@ mod core_vm_hardening_tests {
             kctx.events.is_empty(),
             "invalid process_info/2 must not enqueue a cross-process request signal"
         );
+
+        // 4. An improper item list is `badarg` upfront too, whatever its leading item.
+        let improper = alloc_cons_gc(
+            &mut env,
+            RawWord::atom(atoms.intern("registered_name")),
+            RawWord::atom(atoms.intern("not_a_list")),
+        );
+        env.regs[0] = other_pid;
+        env.regs[1] = improper;
+        let mut r = 4000u32;
+        let pi_res = eval_process_info(&mut env, &mut kctx, 0, &mut r, 2);
+        assert!(
+            matches!(pi_res, Err(Err(out)) if out.kind == TurnKind::Fault),
+            "an improper process_info/2 item list must raise badarg upfront, got {pi_res:?}"
+        );
+        assert!(
+            kctx.events.is_empty(),
+            "an improper item list must not enqueue a cross-process request signal"
+        );
     }
 
     /// `notify_literal_area_collector` retains undelivered notice debt when
@@ -21871,5 +22092,374 @@ mod undistributed_send_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exec_cluster_followup_tests {
+    use super::*;
+    use dreamvm_core_actor::{AsyncActorBody, AsyncPoll, AsyncTurnCtx, ProcessLimit};
+    use dreamvm_core_code::{CodeModule, NUM_F_REGS};
+
+    struct ReadyBody;
+
+    impl AsyncActorBody for ReadyBody {
+        fn poll_turn(&mut self, _ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll {
+            AsyncPoll::Ready(RawWord::small(0))
+        }
+    }
+
+    fn directory(schedulers: usize) -> (Arc<AtomTable>, Arc<PidSlotDirectory>) {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            schedulers,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        (atoms, dir)
+    }
+
+    fn inbox_of(dir: &PidSlotDirectory, pid: RawWord) -> Vec<SignalEnvelope> {
+        let mut inbox = Vec::new_in(OriginAlloc::new());
+        dir.slot_for_pid(pid)
+            .expect("reserved slot")
+            .drain_into(&mut inbox);
+        inbox.into_iter().collect()
+    }
+
+    /// A foreign `process_info(Pid, backtrace)` that overflows the target's young heap
+    /// is answered without collecting the target, and leaves its heap and its
+    /// `gc_delayed` flag as they were.
+    #[test]
+    fn a_foreign_backtrace_inspection_that_overflows_leaves_the_target_untouched() {
+        for delayed_before in [false, true] {
+            let (atoms, dir) = directory(1);
+            let (_, target, _) = dir.reserve_pid_on(0);
+            let (_, requester, _) = dir.reserve_pid_on(0);
+            let module = Arc::new(CodeModule::new(1, &[], vec![], &[], 0));
+            let mut actor = Actor::new_beam(target, module, 16, 0);
+            // A full young heap: every allocation of the answer spills.
+            actor.exec.heap.young_top = actor.exec.heap.young.len();
+            ensure_cold_state(&mut actor.exec.cold_suspended).gc_delayed = delayed_before;
+            let top = actor.exec.heap.young_top;
+            let collections = actor.exec.heap.gc_count;
+
+            let mut xregs = XRegFile::new();
+            let mut fregs = [0.0f64; NUM_F_REGS];
+            let cs = CodeServer::new();
+            let mut wheel = LocalTimerWheel::new(0);
+            let mut outbox = Vec::new();
+            let scope = SignalScope {
+                xregs: &mut xregs,
+                fregs: &mut fregs,
+                code_server: &cs,
+                atoms: &atoms,
+                dir: &dir,
+                timer_wheel: &mut wheel,
+                outbox: &mut outbox,
+                young_cap: 16,
+                old_cap: 0,
+            };
+            let ask = ProcessInfoAsk {
+                requester,
+                items: DetachedTerm::immediate(RawWord::atom(atoms.intern("backtrace"))),
+                arity: 2,
+            };
+            answer_process_info(&mut actor, ask, scope, false);
+
+            assert_eq!(
+                actor.exec.heap.gc_count, collections,
+                "answering must not collect the target (delayed before: {delayed_before})"
+            );
+            assert_eq!(
+                actor.exec.heap.young_top, top,
+                "the answer's scratch is rewound (delayed before: {delayed_before})"
+            );
+            assert_eq!(
+                actor
+                    .exec
+                    .cold_suspended
+                    .as_ref()
+                    .map(|cold| cold.gc_delayed),
+                Some(delayed_before),
+                "the delay flag is restored"
+            );
+            let reply = inbox_of(&dir, requester)
+                .into_iter()
+                .find_map(|sig| match sig {
+                    SignalEnvelope::ProcessInfoReply { result } => Some(result),
+                    _ => None,
+                })
+                .expect("the request is answered");
+            assert_ne!(
+                reply.as_atom(),
+                Some(ATOM_BADARG),
+                "the backtrace is answered, not refused"
+            );
+        }
+    }
+
+    fn restored_input(slot_idx: u32, module: &Arc<CodeModule>) -> RestoredActorInput {
+        RestoredActorInput {
+            sched_id: 0,
+            slot_idx,
+            generation: 0,
+            initial_call: None,
+            pid: RawWord::local_pid(0, 0, slot_idx),
+            status: ActorStatus::WaitingRecv,
+            trap_exit: false,
+            gates: 0,
+            pc: 0,
+            reds: 4000,
+            total_reds: 0,
+            timer_remaining_ms: None,
+            reply_alias_token: 0,
+            msg_head: 0,
+            save_cursor: 0,
+            x: [RawWord::NIL; 6],
+            y_top: 0,
+            x_live: 0,
+            x_ext: Vec::new(),
+            old_space: dreamvm_core_heap::region::OldSpace::Owned(Vec::new_in(OriginAlloc::new())),
+            bins: Vec::new(),
+            cold_carriers: Vec::new(),
+            group_leader: RawWord::NIL,
+            process_dict: Vec::new(),
+            mailbox_entries: Vec::new(),
+            mailbox_markers: [dreamvm_core_actor::RecvMarkerSlot::default();
+                dreamvm_core_actor::RECV_MARKER_SLOTS],
+            mailbox_unread_count: 0,
+            mailbox_prio_count: 0,
+            monitors: Vec::new(),
+            links: Vec::new(),
+            module: Arc::clone(module),
+            active_mod_id: 0,
+            call_frames: Vec::new(),
+            catch_frames: Vec::new(),
+            saved_words: Vec::new(),
+            cold_meta: None,
+        }
+    }
+
+    /// A match context on a later resident's heap refuses the capture before an earlier
+    /// resident is compacted.
+    #[test]
+    fn a_late_live_match_context_refuses_the_capture_before_any_resident_moves() {
+        let mut sim = SimCluster::new(1, 0);
+        let module = Arc::new(CodeModule::new(1, &[], vec![], &[], 0));
+        sim.restore_snapshot_actors(
+            vec![restored_input(1, &module), restored_input(2, &module)],
+            &[],
+        )
+        .expect("two waiting residents restore");
+
+        // Resident 1 is valid and carries unreachable words a compaction would drop.
+        let first = sim.shards[0].slots[1].as_mut().expect("first resident");
+        let garbage = first.exec.heap.alloc_young(2);
+        first.exec.heap.young[garbage] = RawWord::small(1);
+        first.exec.heap.young[garbage + 1] = RawWord::small(2);
+        let first_top = first.exec.heap.young_top;
+        assert!(first_top > 0);
+
+        // Resident 2 holds a match context in a register.
+        let second = sim.shards[0].slots[2].as_mut().expect("second resident");
+        let ctx = second.exec.heap.alloc_young(4);
+        second.exec.heap.young[ctx] = RawWord::match_ctx_header();
+        second.exec.heap.young[ctx + 1] = RawWord::small(0);
+        second.exec.heap.young[ctx + 2] = RawWord::small(0);
+        second.exec.heap.young[ctx + 3] = RawWord::small(0);
+        second.hot.x[0] = RawWord::direct(TAG_BOXED, SPACE_YOUNG, ctx);
+        let second_pid = second.hot.pid;
+        let second_top = second.exec.heap.young_top;
+
+        let Err(err) = sim.compact_and_export_snapshot_actors() else {
+            panic!("a live match context refuses the capture");
+        };
+        assert!(
+            matches!(
+                err,
+                SnapshotActorError::LiveMatchContextOnHeap { pid, word_idx }
+                    if pid == second_pid && word_idx == ctx
+            ),
+            "{err:?}"
+        );
+        let first = sim.shards[0].slots[1].as_ref().expect("first resident");
+        assert_eq!(
+            first.exec.heap.young_top, first_top,
+            "the earlier resident is not compacted"
+        );
+        assert_eq!(first.exec.heap.old_used(), 0);
+        let second = sim.shards[0].slots[2].as_ref().expect("second resident");
+        assert_eq!(second.exec.heap.young_top, second_top);
+    }
+
+    /// Stale link requests answer as one history: an older unfolded tail first, then the
+    /// signals queued since, with one `noproc` exit per linker until it unlinks.
+    #[test]
+    fn stale_links_split_across_an_exit_answer_in_causal_order() {
+        let mut sim = SimCluster::new(1, 0);
+        let module = Arc::new(CodeModule::new(1, &[], vec![], &[], 0));
+        sim.restore_snapshot_actors(vec![restored_input(1, &module)], &[])
+            .expect("a waiting resident restores");
+        let exiting = RawWord::local_pid(0, 0, 1);
+        let (_, repeats, _) = sim.dir.reserve_pid_on(0);
+        let (_, relinks, _) = sim.dir.reserve_pid_on(0);
+        let (_, once, _) = sim.dir.reserve_pid_on(0);
+
+        // Older, never folded: `repeats` links, `relinks` links then unlinks.
+        let mut unfolded = Vec::new_in(OriginAlloc::new());
+        unfolded.push(SignalEnvelope::Link { from: repeats });
+        unfolded.push(SignalEnvelope::Link { from: relinks });
+        unfolded.push(SignalEnvelope::Link { from: once });
+        unfolded.push(SignalEnvelope::Unlink {
+            from: relinks,
+            unlink_id: 0,
+        });
+        // Newer, still queued: `repeats` links again, `relinks` links again.
+        for from in [repeats, relinks] {
+            assert!(sim.dir.send_signal(exiting, SignalEnvelope::Link { from }));
+        }
+
+        sim.shards[0].terminate_actor_answering(
+            1,
+            false,
+            None,
+            None,
+            DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)),
+            unfolded,
+        );
+
+        let noproc = sim.dir.atom_noproc;
+        let exits = |pid: RawWord| {
+            inbox_of(&sim.dir, pid)
+                .into_iter()
+                .filter(|sig| {
+                    matches!(
+                        sig,
+                        SignalEnvelope::Exit { from, reason, linked: true, .. }
+                            if *from == exiting && reason.as_atom() == Some(noproc)
+                    )
+                })
+                .count()
+        };
+        assert_eq!(exits(repeats), 1, "a repeated stale link is answered once");
+        assert_eq!(
+            exits(relinks),
+            2,
+            "a link after an unlink is answered again, in causal order"
+        );
+        assert_eq!(exits(once), 1);
+    }
+
+    /// Atom exit reasons differ as crash kinds; the data inside a compound reason does not.
+    #[test]
+    fn crash_fingerprints_tell_atom_reasons_apart() {
+        let frames = ["m:f/1", "m:g/0"];
+        let fingerprint = |summary: &str, atom: bool| {
+            crash_fingerprint(crash_reason_class(summary, atom), frames.into_iter())
+        };
+        assert_ne!(
+            fingerprint("foo bar", true),
+            fingerprint("foo baz", true),
+            "distinct atoms are distinct crashes"
+        );
+        assert_eq!(
+            fingerprint("{badmatch, 1}", false),
+            fingerprint("{badmatch, 2}", false),
+            "a compound reason is classed by its leading token"
+        );
+        assert_ne!(
+            fingerprint("foo bar", true),
+            crash_fingerprint(crash_reason_class("foo bar", true), ["m:f/1"].into_iter()),
+            "the frame spine counts"
+        );
+    }
+
+    /// Host spawns refuse at the process limit and admit again once a slot is free, in
+    /// the simulator and in the pool, for BEAM and Rust async homes alike.
+    #[test]
+    fn host_spawns_refuse_then_admit_for_every_home_and_scheduler_mode() {
+        let limit = ProcessLimit::from_request(ProcessLimit::MIN_REQUEST).unwrap();
+
+        let mut sim = SimCluster::new(1, 0);
+        sim.dir.set_process_limit(limit);
+        let held: Vec<RawWord> = (0..limit.reported())
+            .map(|_| {
+                sim.dir
+                    .try_reserve_pid_round_robin()
+                    .expect("below limit")
+                    .1
+            })
+            .collect();
+        let live = sim.dir.process_count();
+        assert_eq!(
+            sim.try_spawn_beam_mfa("erlang", "self", &[]),
+            Err(SpawnRefusal::ProcessLimit)
+        );
+        assert_eq!(
+            sim.try_spawn_rust_async(Box::new(ReadyBody)),
+            Err(SpawnRefusal::ProcessLimit)
+        );
+        assert_eq!(sim.dir.process_count(), live, "refusals create nothing");
+        sim.dir.release_pid(held[0]);
+        assert!(sim.try_spawn_rust_async(Box::new(ReadyBody)).is_ok());
+        sim.dir.release_pid(held[1]);
+        assert!(sim.try_spawn_beam_mfa("erlang", "self", &[]).is_ok());
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut pool = MultiSchedulerPool::new(1, Arc::new(CodeServer::new()), atoms, 32);
+        pool.dir.set_process_limit(limit);
+        let held: Vec<RawWord> = (0..limit.reported())
+            .map(|_| {
+                pool.dir
+                    .try_reserve_pid_round_robin()
+                    .expect("below limit")
+                    .1
+            })
+            .collect();
+        let live = pool.dir.process_count();
+        assert_eq!(
+            pool.try_spawn_beam_mfa("erlang", "self", &[]),
+            Err(SpawnRefusal::ProcessLimit)
+        );
+        assert_eq!(
+            pool.try_spawn_rust_async(Box::new(ReadyBody)),
+            Err(SpawnRefusal::ProcessLimit)
+        );
+        assert_eq!(pool.dir.process_count(), live, "refusals create nothing");
+        pool.dir.release_pid(held[0]);
+        assert!(pool.try_spawn_rust_async(Box::new(ReadyBody)).is_ok());
+        pool.dir.release_pid(held[1]);
+        assert!(pool.try_spawn_beam_mfa("erlang", "self", &[]).is_ok());
+        assert_eq!(pool.shutdown_and_join(), 0, "no scheduler thread panicked");
+    }
+
+    /// A poisoned result store still takes a terminal record and still cleans up.
+    #[test]
+    fn a_poisoned_result_store_still_publishes_and_cleans_up() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let mut pool = MultiSchedulerPool::new(1, Arc::new(CodeServer::new()), atoms, 32);
+        let results = Arc::clone(&pool.results);
+        let poisoner = std::thread::spawn(move || {
+            let _held = results.lock().unwrap();
+            panic!("poison the result store");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(pool.results.is_poisoned());
+
+        let pid = pool.spawn_rust_async(Box::new(ReadyBody));
+        assert!(pool.wait_for_target_or_halt(pid, Duration::from_secs(10)));
+        assert!(
+            pool.has_completed_record(pid),
+            "the terminal record is published through the poison"
+        );
+        pool.discard_completed_record(pid);
+        assert!(!pool.has_completed_record(pid));
+        let second = pool.spawn_rust_async(Box::new(ReadyBody));
+        assert!(pool.wait_for_target_or_halt(second, Duration::from_secs(10)));
+        pool.clear_completed_records();
+        assert!(!pool.has_completed_record(second));
+        assert_eq!(pool.shutdown_and_join(), 0, "no scheduler thread panicked");
     }
 }
