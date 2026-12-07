@@ -84,6 +84,9 @@ pub const TAG_PORT_EXT: u8 = 102;
 pub const TAG_PID_EXT: u8 = 103;
 pub const TAG_SMALL_TUPLE_EXT: u8 = 104;
 pub const TAG_LARGE_TUPLE_EXT: u8 = 105;
+
+/// The largest tuple arity: `MAX_ARITYVAL` in OTP's `erl_term.h`, `(1 << 24) - 1`.
+const MAX_TUPLE_ARITY: usize = (1 << 24) - 1;
 pub const TAG_NIL_EXT: u8 = 106;
 pub const TAG_STRING_EXT: u8 = 107;
 pub const TAG_LIST_EXT: u8 = 108;
@@ -619,6 +622,24 @@ pub fn read_bitstring<'a>(
     Some((data.bytes, data.bit_len))
 }
 
+/// The length in bits of a heap, refc, or sub binary, read from its header alone so
+/// a caller can check a budget before the content is copied or repacked.
+fn bitstring_bit_len(src: &impl RawWordSource, w: RawWord) -> Option<usize> {
+    let tail = src.read_tail(w, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN | HDR_REFC_BIN => RawWord::header_payload(hdr).checked_mul(8),
+        HDR_SUB_BIN => {
+            let sub = tail.first_chunk::<4>()?;
+            let (bit_len_rem, _) = RawWord::sub_bin_rem_bits(hdr);
+            (sub[3].0 as usize)
+                .checked_mul(8)?
+                .checked_add(bit_len_rem as usize)
+        }
+        _ => None,
+    }
+}
+
 fn read_bitstring_data<'a>(src: &'a impl RawWordSource, w: RawWord) -> Option<BitstringData<'a>> {
     let tail = src.read_tail(w, TAG_BOXED)?;
     let hdr = tail.first()?.0;
@@ -1071,6 +1092,8 @@ fn encode_term_body_with_cache(
                 if is_cons_like(w) {
                     let (len, string) = measure_list(src, w)?;
                     if let Some(str_bytes) = string {
+                        // Tag and length field, then the bytes.
+                        reserve_payload(out, str_bytes.len().saturating_add(3), max_bytes)?;
                         out.push(TAG_STRING_EXT);
                         out.extend_from_slice(&(str_bytes.len() as u16).to_be_bytes());
                         out.extend_from_slice(&str_bytes);
@@ -1129,29 +1152,27 @@ fn encode_term_body_with_cache(
                             let limb_count = RawWord::header_payload(hdr);
                             let is_neg = ((hdr >> 7) & 1) != 0;
                             let limbs = tail.get(1..1 + limb_count).ok_or(EtfEncodeErr::BadTerm)?;
-                            // Tag, length field, sign, and the magnitude's bytes.
-                            reserve_payload(out, limb_count.saturating_mul(8) + 6, max_bytes)?;
-                            encode_bigint_limbs(is_neg, limbs, out)?;
+                            encode_bigint_limbs(is_neg, limbs, out, max_bytes)?;
                         }
                         HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
+                            // The budget is checked from the header alone: a shifted
+                            // sub binary is repacked into a temporary when read.
+                            let bit_len = bitstring_bit_len(src, w).ok_or(EtfEncodeErr::BadTerm)?;
+                            let byte_len = bit_len.div_ceil(8);
+                            let len32 =
+                                u32::try_from(byte_len).map_err(|_| EtfEncodeErr::SystemLimit)?;
+                            let framing = if bit_len.is_multiple_of(8) { 5 } else { 6 };
+                            reserve_payload(out, byte_len.saturating_add(framing), max_bytes)?;
                             let bin = read_bitstring_data(src, w).ok_or(EtfEncodeErr::BadTerm)?;
                             let slice = bin.bytes.as_ref();
-                            if bin.bit_len.is_multiple_of(8) {
-                                let byte_len = bin.bit_len / 8;
-                                let len32 = u32::try_from(byte_len)
-                                    .map_err(|_| EtfEncodeErr::SystemLimit)?;
-                                reserve_payload(out, byte_len.saturating_add(5), max_bytes)?;
+                            if bit_len.is_multiple_of(8) {
                                 out.push(TAG_BINARY_EXT);
                                 out.extend_from_slice(&len32.to_be_bytes());
                                 if let Some(exact) = slice.get(..byte_len) {
                                     out.extend_from_slice(exact);
                                 }
                             } else {
-                                let byte_len = bin.bit_len.div_ceil(8);
-                                let tail_bits = (bin.bit_len % 8) as u8;
-                                let len32 = u32::try_from(byte_len)
-                                    .map_err(|_| EtfEncodeErr::SystemLimit)?;
-                                reserve_payload(out, byte_len.saturating_add(6), max_bytes)?;
+                                let tail_bits = (bit_len % 8) as u8;
                                 out.push(TAG_BIT_BINARY_EXT);
                                 out.extend_from_slice(&len32.to_be_bytes());
                                 out.push(tail_bits);
@@ -1392,6 +1413,13 @@ fn encode_term_body_with_cache(
                             let packed = tail.get(1).ok_or(EtfEncodeErr::BadTerm)?.0;
                             let m_atom = (packed >> 32) as u32;
                             let n_atom = packed as u32;
+                            // Tag, field count, export flag, and at least two bytes for
+                            // each of the module, name, and field-name atoms.
+                            reserve_payload(
+                                out,
+                                len.saturating_mul(2).saturating_add(10),
+                                max_bytes,
+                            )?;
                             let (keys, vals) =
                                 native_record_fields(src, tail).ok_or(EtfEncodeErr::BadTerm)?;
                             out.push(TAG_RECORD_EXT);
@@ -1478,6 +1506,7 @@ fn encode_bigint_limbs(
     is_neg: bool,
     limbs: &[RawWord],
     out: &mut Vec<u8>,
+    max_bytes: usize,
 ) -> Result<(), EtfEncodeErr> {
     let active = active_limb_slice(limbs);
     if active.is_empty() {
@@ -1514,10 +1543,13 @@ fn encode_bigint_limbs(
         .checked_mul(8)
         .and_then(|b| b.checked_add(top_bytes))
         .ok_or(EtfEncodeErr::SystemLimit)?;
+    // Tag, length field, sign, and exactly the magnitude's bytes.
     if let Ok(n8) = u8::try_from(total_bytes) {
+        reserve_payload(out, total_bytes.saturating_add(3), max_bytes)?;
         out.push(TAG_SMALL_BIG_EXT);
         out.push(n8);
     } else if let Ok(n32) = u32::try_from(total_bytes) {
+        reserve_payload(out, total_bytes.saturating_add(6), max_bytes)?;
         out.push(TAG_LARGE_BIG_EXT);
         out.extend_from_slice(&n32.to_be_bytes());
     } else {
@@ -3678,6 +3710,11 @@ fn decode_body_slice(
                 if arity == 0 {
                     Some(RawWord::EMPTY_TUPLE)
                 } else {
+                    // `decoded_size` refuses a `LARGE_TUPLE_EXT` arity past
+                    // `ERTS_MAX_TUPLE_SIZE` before it looks at the remaining bytes.
+                    if arity > MAX_TUPLE_ARITY {
+                        return Err(EtfDecodeErr::BadArg);
+                    }
                     if arity > r.remaining() {
                         return Err(EtfDecodeErr::Truncated);
                     }
@@ -5250,7 +5287,7 @@ mod wire_decode_tests {
         let nodes = NodeIdentityTable::new();
         let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
         let mut slab = DetachedEtfSlab::new();
-        let (bin, list) = {
+        let (bin, list, string, two_to_64, shifted, huge_shifted) = {
             let mut arena = DetachedSlabArena {
                 slab: &mut slab,
                 pending_bins: None,
@@ -5263,7 +5300,27 @@ mod wire_decode_tests {
             for n in 0..10_000 {
                 list = arena.alloc_cons(RawWord::small(1_000 + n), list);
             }
-            (bin, list)
+            let mut string = RawWord::nil();
+            for n in (1..=100).rev() {
+                string = arena.alloc_cons(RawWord::small(n), string);
+            }
+            let two_to_64 = arena.alloc_bigint(false, &[RawWord(0), RawWord(1)]);
+            // Ten bytes read three bits into the binary: reading them repacks.
+            let shifted = arena.alloc_boxed_words(&[
+                RawWord::sub_bin_header(0, 3),
+                bin,
+                RawWord(0),
+                RawWord(10),
+            ]);
+            // A window claiming 300 MiB over a 1000-byte root. Reading it fails,
+            // so only a budget checked from the header refuses it first.
+            let huge_shifted = arena.alloc_boxed_words(&[
+                RawWord::sub_bin_header(0, 3),
+                bin,
+                RawWord(0),
+                RawWord(300 << 20),
+            ]);
+            (bin, list, string, two_to_64, shifted, huge_shifted)
         };
         let encode = |root, max| {
             encode_etf_v131_bounded(
@@ -5285,6 +5342,23 @@ mod wire_decode_tests {
         assert_eq!(encode(bin, whole.len() - 1), Err(EtfEncodeErr::SystemLimit));
         assert_eq!(encode(bin, 6), Err(EtfEncodeErr::SystemLimit));
 
+        // A string, a bigint and a shifted sub binary refuse at their exact size.
+        // `2^64` is the version byte, `SMALL_BIG_EXT`, a length, a sign, and nine bytes.
+        for (term, size) in [
+            (string, 1 + 3 + 100),
+            (two_to_64, 13),
+            (shifted, 1 + 5 + 10),
+        ] {
+            let whole = encode(term, usize::MAX).expect("unbounded encode");
+            assert_eq!(whole.len(), size);
+            assert_eq!(encode(term, size).as_deref(), Ok(whole.as_slice()));
+            assert_eq!(encode(term, size - 1), Err(EtfEncodeErr::SystemLimit));
+        }
+        assert_eq!(
+            encode(huge_shifted, 1 << 20),
+            Err(EtfEncodeErr::SystemLimit)
+        );
+
         // A term made of many small parts stops growing at the ceiling too.
         let spine = encode(list, usize::MAX).expect("unbounded list encode");
         assert!(spine.len() > 40_000);
@@ -5294,6 +5368,30 @@ mod wire_decode_tests {
             encode(list, spine.len() - 1),
             Err(EtfEncodeErr::SystemLimit)
         );
+    }
+
+    #[test]
+    fn a_large_tuple_header_past_the_arity_ceiling_is_refused_before_its_storage() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+        let decode = |arity: u32| {
+            let mut wire = vec![ETF_VERSION_MAGIC, TAG_LARGE_TUPLE_EXT];
+            wire.extend_from_slice(&arity.to_be_bytes());
+            decode_etf_v131_to_detached(
+                &wire,
+                &atoms,
+                &nodes,
+                &local_id,
+                None,
+                EtfDecodeOpts::default(),
+            )
+            .err()
+        };
+        // `ERTS_MAX_TUPLE_SIZE` is `(1 << 24) - 1`: the last arity is only truncated.
+        assert_eq!(decode((1 << 24) - 1), Some(EtfDecodeErr::Truncated));
+        assert_eq!(decode(1 << 24), Some(EtfDecodeErr::BadArg));
+        assert_eq!(decode(u32::MAX), Some(EtfDecodeErr::BadArg));
     }
 
     #[test]

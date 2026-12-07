@@ -231,3 +231,57 @@ fn a_load_that_used_a_refused_value_does_not_commit() {
         vec![Err(CoreOnLoadRejection::AdmissionRefused); 2]
     );
 }
+
+#[test]
+fn sending_a_compound_message_with_a_refused_element_sends_nothing() {
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    let target = domain.register_live_pid(RawWord::pid(60, 0));
+    let mut host =
+        SimpleCoreProcessHost::new(Arc::clone(&domain), Some(RawWord::pid(50, 0)), 4_000);
+    let too_big = "a".repeat(MAX_NIF_BINARY_BYTES + 1);
+    let mut send = None;
+    let result = run_normal_with_host(&domain, Some(&mut host), |env, _| {
+        // The tuple's own word is valid; only its second element was refused.
+        send = Some(env.send(&target, ("ok", too_big.as_str())));
+        Ok(0_i64.encode(env))
+    });
+    assert!(
+        send.expect("the NIF ran").is_err(),
+        "a message with a refused element is not sent"
+    );
+    assert_system_limit(result);
+    assert!(
+        host.take_delivered().is_empty(),
+        "no nested sentinel reached the mailbox"
+    );
+}
+
+/// Two distinct Rust keys, each refused by the binary ceiling, so both encode to
+/// the refusal sentinel and look like one duplicate key.
+#[derive(PartialEq, Eq, Hash)]
+struct OversizeKey(u8);
+
+impl Encoder for OversizeKey {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        "a".repeat(MAX_NIF_BINARY_BYTES + 1).encode(env)
+    }
+}
+
+#[test]
+fn a_map_of_two_refused_keys_raises_system_limit_not_a_panic() {
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    let map: std::collections::HashMap<OversizeKey, i64> =
+        [(OversizeKey(0), 0), (OversizeKey(1), 1)].into();
+    assert_system_limit(run_normal(&domain, |env, _| Ok(map.encode(env))));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_encoding_a_binary_the_ceiling_refuses_raises_system_limit() {
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    let make = || rustler::SerdeTerm("a".repeat(MAX_NIF_BINARY_BYTES + 1));
+    let normal = make();
+    assert_system_limit(run_normal(&domain, |env, _| Ok(normal.encode(env))));
+    let dirty = make();
+    assert_system_limit(run_dirty(&domain, move |env, _| Ok(dirty.encode(env))));
+}

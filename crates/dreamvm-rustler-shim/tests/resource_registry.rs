@@ -409,38 +409,69 @@ fn a_reload_retires_only_its_own_modules_resource_types() {
     ));
 }
 
+/// OTP commits every type a load creates, and stock Rustler keeps a handle per Rust
+/// type, so two Rust types opened under one name in one load are both committed.
 #[test]
-fn of_two_types_one_load_opens_under_a_name_the_later_opening_is_committed() {
-    for (first, second) in [("ProbeA", "ProbeB"), ("ProbeB", "ProbeA")] {
+fn distinct_rust_types_opened_under_one_name_in_one_load_are_both_committed() {
+    for reversed in [false, true] {
         let domain = CoreResourceDomain::with_bootstrap_atoms();
         let mut host = new_host(&domain);
-        load(
-            &domain,
-            &mut host,
-            "Elixir.OpensTwice",
-            1,
-            |l| match first {
-                "ProbeA" => l
+        let mut owner = RegionOwner::with_capacity(512, 64);
+        load(&domain, &mut host, "Elixir.OpensTwice", 1, |l| {
+            if reversed {
+                l.with_resource_type::<ProbeB>()
                     .with_resource_type::<ProbeA>()
-                    .with_resource_type::<ProbeB>(),
-                _ => l
+            } else {
+                l.with_resource_type::<ProbeA>()
                     .with_resource_type::<ProbeB>()
-                    .with_resource_type::<ProbeA>(),
-            },
-        );
-        let (later, earlier) = match second {
-            "ProbeB" => (
-                domain.is_resource_type_registered::<ProbeB>(),
-                domain.is_resource_type_registered::<ProbeA>(),
-            ),
-            _ => (
-                domain.is_resource_type_registered::<ProbeA>(),
-                domain.is_resource_type_registered::<ProbeB>(),
-            ),
-        };
-        assert!(later, "{second}, opened last, is the committed type");
-        assert!(!earlier, "{first} was superseded within the load");
+            }
+        });
+        assert!(domain.is_resource_type_registered::<ProbeA>());
+        assert!(domain.is_resource_type_registered::<ProbeB>());
+        let from_a = make_probe_a(&domain, &mut host, &mut owner);
+        assert!(handle_is_live::<ProbeA>(
+            &domain, &mut host, &mut owner, from_a
+        ));
     }
+}
+
+/// Two modules that register one shared Rust type each keep a registration: a
+/// reload retires only the reloading module's handles.
+#[test]
+fn two_modules_sharing_a_rust_type_stay_isolated_across_a_reload() {
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    let mut host = new_host(&domain);
+    let mut owner = RegionOwner::with_capacity(512, 64);
+    load(&domain, &mut host, "Elixir.SharesA", 1, |l| {
+        l.with_resource_type::<ProbeA>()
+    });
+    let from_a = make_probe_a(&domain, &mut host, &mut owner);
+    // The second module's load does not take over the first module's registration.
+    load(&domain, &mut host, "Elixir.SharesB", 1, |l| {
+        l.with_resource_type::<ProbeA>()
+    });
+    assert!(handle_is_live::<ProbeA>(
+        &domain, &mut host, &mut owner, from_a
+    ));
+    // An allocation names only its Rust type, so it is made under the later module.
+    let from_b = make_probe_a(&domain, &mut host, &mut owner);
+    assert!(handle_is_live::<ProbeA>(
+        &domain, &mut host, &mut owner, from_b
+    ));
+
+    // The later module reloads with a changed layout: its handle is retired, the
+    // first module's is not, and the type stays registered for it.
+    load(&domain, &mut host, "Elixir.SharesB", 2, |l| {
+        l.with_resource_type::<ProbeB>()
+    });
+    assert!(!handle_is_live::<ProbeA>(
+        &domain, &mut host, &mut owner, from_b
+    ));
+    assert!(handle_is_live::<ProbeA>(
+        &domain, &mut host, &mut owner, from_a
+    ));
+    assert!(domain.is_resource_type_registered::<ProbeA>());
+    let _ = make_probe_a(&domain, &mut host, &mut owner);
 }
 
 // ----------------------------------------------------------------------------

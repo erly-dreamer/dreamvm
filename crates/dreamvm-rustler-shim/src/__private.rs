@@ -1945,7 +1945,7 @@ mod tests {
 
         // The pool cannot start its workers: the call fails as a system limit and
         // leaves no job recorded for the live caller.
-        crate::core_rustler::runtime::FAIL_NEXT_DIRTY_POOL_START.store(true, Ordering::SeqCst);
+        crate::core_rustler::runtime::FAIL_NEXT_DIRTY_POOL_START.set(true);
         assert_eq!(dirty(&mut owner), Err(BifErr::SystemLimit));
         assert!(
             vm_state

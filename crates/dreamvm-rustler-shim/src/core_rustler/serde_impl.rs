@@ -172,7 +172,15 @@ pub use self::CoreSerdeTerm as SerdeTerm;
 
 impl<T: Serialize> Encoder for SerdeTerm<T> {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        to_term(env, &self.0).expect("SerdeTerm serialization succeeded")
+        match to_term(env, &self.0) {
+            Ok(term) => term,
+            // The refusal is already recorded; the call fails as `system_limit`.
+            Err(Error::BinaryRefused) => Term {
+                env,
+                raw: RawWord::NON_VALUE,
+            },
+            Err(err) => panic!("SerdeTerm serialization succeeded: {err:?}"),
+        }
     }
 }
 

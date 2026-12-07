@@ -1580,8 +1580,12 @@ impl<'a> Env<'a> {
         }
         let term = message.encode(self);
         // A message the encoder refused is not a value: the call fails as it
-        // records, and nothing is sent.
-        if term.raw == RawWord::NON_VALUE {
+        // records, and nothing is sent. A compound message has a valid outer
+        // word around a refused element, so the recorded refusal is checked too.
+        if term.raw == RawWord::NON_VALUE
+            || self.0.system_limit_refused.get()
+            || self.0.bridge.is_badarg_marked()
+        {
             return Err(SendError);
         }
         let slab = self
@@ -4277,6 +4281,12 @@ where
         match Term::map_from_arrays(env, &keys, &values) {
             Ok(term) => term,
             Err(err @ Error::RaiseAtom("system_limit")) => env.make_refused_term(&err),
+            // Two refused keys both encode to `NON_VALUE` and look like a
+            // duplicate; the recorded refusal is the real cause.
+            Err(_) if env.0.system_limit_refused.get() => Term {
+                env,
+                raw: RawWord::NON_VALUE,
+            },
             Err(err) => panic!("called `Result::unwrap()` on an `Err` value: {err:?}"),
         }
     }

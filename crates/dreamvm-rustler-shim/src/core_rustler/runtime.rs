@@ -418,10 +418,13 @@ pub struct CoreResourceDomain {
     type_epoch: AtomicU64,
     closed: core::sync::atomic::AtomicBool,
     pending_callback_count: AtomicUsize,
-    registered_types: RwLock<HashMap<TypeId, RegisteredTypeMeta>>,
-    /// The module each committed type belongs to. A row a reload retires leaves its
-    /// owner here, so the type's own handles still resolve their module's rows.
-    type_owners: RwLock<HashMap<TypeId, &'static str>>,
+    /// One row per `(module, Rust type)`: two modules that register one shared Rust
+    /// type each keep their own row, and a reload retires only its module's.
+    registered_types: RwLock<HashMap<(&'static str, TypeId), RegisteredTypeMeta>>,
+    /// The modules each Rust type was committed under, oldest commit first. A row a
+    /// reload retires leaves its owner here, so the type's own handles still
+    /// resolve their module's rows.
+    type_owners: RwLock<HashMap<TypeId, Vec<&'static str>>>,
     activated_modules: RwLock<HashMap<String, u64>>,
     live_pids: RwLock<HashSet<RawWord>>,
     registered_names: RwLock<HashMap<String, RawWord>>,
@@ -490,7 +493,7 @@ impl CoreResourceDomain {
             .registered_types
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        reg.insert(meta.type_id, meta);
+        reg.insert((meta.module, meta.type_id), meta);
         self.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
     }
 
@@ -504,7 +507,7 @@ impl CoreResourceDomain {
             .registered_types
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let prior = reg.get(&meta.type_id).copied().or_else(|| {
+        let prior = reg.get(&(meta.module, meta.type_id)).copied().or_else(|| {
             if dylib_gen == 0 || meta.type_name.is_empty() {
                 return None;
             }
@@ -522,18 +525,39 @@ impl CoreResourceDomain {
         if dylib_gen > 0 && !meta.type_name.is_empty() {
             reg.retain(|_, m| !(m.is_named(meta.module, meta.type_name) && m.dylib_gen > 0));
         }
-        reg.insert(meta.type_id, meta);
+        reg.insert((meta.module, meta.type_id), meta);
         self.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
     }
 
-    /// The module `tid` was committed under, or the unnamed module `""`.
-    fn type_owner(&self, tid: TypeId) -> &'static str {
-        self.type_owners
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+    /// The modules `tid` was committed under, latest commit first, ending with the
+    /// unnamed module `""` that directly registered types belong to.
+    fn modules_of(&self, tid: TypeId) -> Vec<&'static str> {
+        let owners = self.type_owners.read().unwrap_or_else(|e| e.into_inner());
+        owners
             .get(&tid)
-            .copied()
-            .unwrap_or("")
+            .into_iter()
+            .flat_map(|modules| modules.iter().rev().copied())
+            .chain(core::iter::once(""))
+            .collect()
+    }
+
+    /// The module `tid` was most recently committed under. An allocation names only
+    /// its Rust type, so a type two modules share allocates under the later one.
+    fn type_owner(&self, tid: TypeId) -> &'static str {
+        self.modules_of(tid).first().copied().unwrap_or("")
+    }
+
+    /// The module whose registration `resource` was allocated under: the module of
+    /// the row of its type instance, else the type's latest owner once a reload
+    /// retired the row.
+    fn handle_module(
+        &self,
+        reg: &HashMap<(&'static str, TypeId), RegisteredTypeMeta>,
+        resource: &CoreErasedResource,
+    ) -> &'static str {
+        reg.values()
+            .find(|m| m.type_id == resource.type_id && m.instance == resource.type_instance)
+            .map_or_else(|| self.type_owner(resource.type_id), |m| m.module)
     }
 
     /// Checks whether `resource` is a stale handle from an earlier `dreamvm dev` `dylib_gen`
@@ -549,31 +573,30 @@ impl CoreResourceDomain {
         } else {
             T::TYPE_NAME
         };
+        let reg = self
+            .registered_types
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         // A resource type is named within its module: another module's type of
         // the same name is a different type.
-        let module = self.type_owner(resource.type_id);
+        let module = self.handle_module(&reg, resource);
         let same_logical_type = resource.type_id == TypeId::of::<T>()
             || (!resource.layout.type_name.is_empty()
                 && resource.layout.type_name == expected_name
-                && module == self.type_owner(TypeId::of::<T>()));
+                && self.modules_of(TypeId::of::<T>()).contains(&module));
         if !same_logical_type {
             return None;
         }
-        let reg_entry = {
-            let reg = self
-                .registered_types
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            reg.get(&TypeId::of::<T>()).copied().or_else(|| {
-                if expected_name.is_empty() {
-                    return None;
-                }
-                reg.values()
-                    .filter(|m| m.is_named(module, expected_name) && m.dylib_gen > 0)
-                    .max_by_key(|m| m.dylib_gen)
-                    .copied()
-            })
-        };
+        let reg_entry = reg.get(&(module, TypeId::of::<T>())).copied().or_else(|| {
+            if expected_name.is_empty() {
+                return None;
+            }
+            reg.values()
+                .filter(|m| m.is_named(module, expected_name) && m.dylib_gen > 0)
+                .max_by_key(|m| m.dylib_gen)
+                .copied()
+        });
+        drop(reg);
         let expected_hash = match reg_entry {
             Some(m) if m.layout_hash != 0 => m.layout_hash,
             _ => T::LAYOUT_HASH,
@@ -637,17 +660,22 @@ impl CoreResourceDomain {
             .registered_types
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let current = reg
-            .get(&resource.type_id)
-            .or_else(|| {
-                if resource.layout.dylib_gen == 0 || resource.layout.type_name.is_empty() {
-                    return None;
-                }
-                reg.values()
-                    .filter(|m| m.is_named(module, resource.layout.type_name))
-                    .max_by_key(|m| m.dylib_gen)
-            })
-            .is_some_and(|meta| meta.instance == resource.type_instance);
+        // Any module's row of the handle's Rust type may be the one it was made
+        // under; a reloaded type has no row of its own, so its name finds one.
+        let mut own_rows = reg
+            .values()
+            .filter(|m| m.type_id == resource.type_id)
+            .peekable();
+        let current = if own_rows.peek().is_some() {
+            own_rows.any(|m| m.instance == resource.type_instance)
+        } else if resource.layout.dylib_gen == 0 || resource.layout.type_name.is_empty() {
+            false
+        } else {
+            reg.values()
+                .filter(|m| m.is_named(module, resource.layout.type_name))
+                .max_by_key(|m| m.dylib_gen)
+                .is_some_and(|meta| meta.instance == resource.type_instance)
+        };
         drop(reg);
         if current {
             TYPE_INSTANCE_CACHE.with(|slots| {
@@ -713,26 +741,28 @@ impl CoreResourceDomain {
         align: usize,
         epoch_before: u64,
     ) -> Option<(u64, u32)> {
-        let module = self.type_owner(tid);
+        let modules = self.modules_of(tid);
         let reg = self
             .registered_types
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let (instance, dylib_gen) = reg
-            .get(&tid)
-            .or_else(|| {
-                if layout_hash == 0 || type_name.is_empty() {
-                    return None;
-                }
-                reg.values()
-                    .filter(|m| {
-                        m.dylib_gen > 0
-                            && m.is_named(module, type_name)
-                            && m.layout_matches(layout_hash, size, align)
-                    })
-                    .max_by_key(|m| m.dylib_gen)
-            })
-            .map(|meta| (meta.instance, meta.dylib_gen))?;
+        // The latest module that still holds a row of this type serves the allocation.
+        let (instance, dylib_gen) = modules.iter().find_map(|&module| {
+            reg.get(&(module, tid))
+                .or_else(|| {
+                    if layout_hash == 0 || type_name.is_empty() {
+                        return None;
+                    }
+                    reg.values()
+                        .filter(|m| {
+                            m.dylib_gen > 0
+                                && m.is_named(module, type_name)
+                                && m.layout_matches(layout_hash, size, align)
+                        })
+                        .max_by_key(|m| m.dylib_gen)
+                })
+                .map(|meta| (meta.instance, meta.dylib_gen))
+        })?;
         drop(reg);
         let slot_idx = (instance as usize) & (TYPE_CACHE_SLOTS - 1);
         TYPE_INSTANCE_CACHE.with(|slots| {
@@ -749,12 +779,15 @@ impl CoreResourceDomain {
 
     /// Return `true` when resource type `T` has been committed in this domain.
     pub fn is_resource_type_registered<T: Resource>(&self) -> bool {
-        let module = self.type_owner(TypeId::of::<T>());
+        let modules = self.modules_of(TypeId::of::<T>());
         let reg = self
             .registered_types
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        if reg.contains_key(&TypeId::of::<T>()) {
+        if modules
+            .iter()
+            .any(|&module| reg.contains_key(&(module, TypeId::of::<T>())))
+        {
             return true;
         }
         let type_name = if T::TYPE_NAME.is_empty() {
@@ -763,14 +796,16 @@ impl CoreResourceDomain {
             T::TYPE_NAME
         };
         !type_name.is_empty()
-            && reg.values().any(|m| {
-                m.dylib_gen > 0
-                    && m.is_named(module, type_name)
-                    && m.layout_matches(
-                        T::LAYOUT_HASH,
-                        core::mem::size_of::<T>(),
-                        core::mem::align_of::<T>(),
-                    )
+            && modules.iter().any(|&module| {
+                reg.values().any(|m| {
+                    m.dylib_gen > 0
+                        && m.is_named(module, type_name)
+                        && m.layout_matches(
+                            T::LAYOUT_HASH,
+                            core::mem::size_of::<T>(),
+                            core::mem::align_of::<T>(),
+                        )
+                })
             })
     }
 
@@ -1106,7 +1141,7 @@ impl CoreResourceDomain {
         };
         let size = core::mem::size_of::<T>();
         let align = core::mem::align_of::<T>();
-        let prior = reg.get(&tid).copied().or_else(|| {
+        let prior = reg.get(&(module, tid)).copied().or_else(|| {
             if new_dylib_gen == 0 || type_name.is_empty() {
                 return None;
             }
@@ -1129,7 +1164,7 @@ impl CoreResourceDomain {
             reg.retain(|_, m| !(m.is_named(module, type_name) && m.dylib_gen > 0));
         }
         reg.insert(
-            tid,
+            (module, tid),
             RegisteredTypeMeta {
                 type_id: tid,
                 instance: next_instance,
@@ -1580,12 +1615,12 @@ impl CoreResourceStagingTx {
     }
 
     /// Opens a type for the loading library. OTP's `enif_open_resource_type` with
-    /// `ERL_NIF_RT_CREATE` looks only among committed types, so opening the same
-    /// name again during one load succeeds and the later opening is the type the
-    /// load commits: it replaces the earlier opening of that name, whatever type
-    /// that was.
+    /// `ERL_NIF_RT_CREATE` looks only among committed types, so opening a name
+    /// again during one load succeeds and each opening is a type the load commits.
+    /// Stock Rustler likewise keeps a handle per Rust type. Only a second opening
+    /// of the same Rust type replaces its earlier one.
     fn stage(&mut self, meta: RegisteredTypeMeta) {
-        self.staged.retain(|m| m.type_name != meta.type_name);
+        self.staged.retain(|m| m.type_id != meta.type_id);
         self.staged.push(meta);
     }
 
@@ -1786,18 +1821,27 @@ impl CoreModuleNifLoader {
                 .type_owners
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            for mut meta in final_tx.staged {
-                let tid = meta.type_id;
+            // Carry-over and retirement read the registry as it stood before this
+            // load, so one load's openings never see one another's rows.
+            let staged = final_tx.staged;
+            let mut committed = Vec::with_capacity(staged.len());
+            for &(mut meta) in &staged {
                 // The transaction's final configuration owns the generation, so the
                 // order of `with_dev_reload` and the staging calls is immaterial.
                 meta.dylib_gen = self.dylib_gen;
                 meta.module = owner;
                 if self.dev_reload {
                     meta.from_cdylib = self.from_cdylib;
-                    // A module's reload carries over and retires only that module's
-                    // rows: another module may use the same logical name.
-                    let prior = reg.get(&tid).copied().or_else(|| {
-                        if meta.type_name.is_empty() {
+                    // A module's reload carries over only that module's rows:
+                    // another module may use the same logical name. A name this
+                    // load opened for two Rust types does not pick between them.
+                    let name_is_shared = staged
+                        .iter()
+                        .filter(|m| m.type_name == meta.type_name)
+                        .count()
+                        > 1;
+                    let prior = reg.get(&(owner, meta.type_id)).copied().or_else(|| {
+                        if meta.type_name.is_empty() || name_is_shared {
                             return None;
                         }
                         reg.values()
@@ -1808,7 +1852,7 @@ impl CoreModuleNifLoader {
                     if let Some(prev) = prior
                         && (!self.from_cdylib || prev.dylib_gen == meta.dylib_gen)
                         && if meta.layout_hash == 0 {
-                            tid == prev.type_id
+                            meta.type_id == prev.type_id
                                 && meta.size == prev.size
                                 && meta.align == prev.align
                         } else {
@@ -1817,12 +1861,22 @@ impl CoreModuleNifLoader {
                     {
                         meta.instance = prev.instance;
                     }
-                    if meta.dylib_gen > 0 && !meta.type_name.is_empty() {
-                        reg.retain(|_, m| !(m.is_named(owner, meta.type_name) && m.dylib_gen > 0));
-                    }
                 }
-                reg.insert(tid, meta);
-                owners.insert(tid, owner);
+                committed.push(meta);
+            }
+            if self.dev_reload && self.dylib_gen > 0 {
+                reg.retain(|_, m| {
+                    !(m.module == owner
+                        && m.dylib_gen > 0
+                        && !m.type_name.is_empty()
+                        && committed.iter().any(|c| c.type_name == m.type_name))
+                });
+            }
+            for meta in committed {
+                let modules = owners.entry(meta.type_id).or_default();
+                modules.retain(|&m| m != owner);
+                modules.push(owner);
+                reg.insert((owner, meta.type_id), meta);
             }
             domain.type_epoch.fetch_add(1, AtomicOrd::AcqRel);
         }
@@ -2070,7 +2124,13 @@ pub(crate) fn run_core_nif_on_ctx_with_host_ops<'ctx, 'call, 'vm>(
                 Ok(Err(err)) => lower_core_nif_err(env, &direct, &domain.atoms, raised_out, err),
                 Err(payload) => {
                     dispose_panic_payload(payload);
-                    lower_core_nif_panic(&domain.atoms, raised_out)
+                    // An encoder that unwrapped its own admission refusal panics
+                    // after recording it; the refusal is the reason, not the panic.
+                    if env.0.system_limit_refused.get() {
+                        BifRet::err(BifErr::SystemLimit)
+                    } else {
+                        lower_core_nif_panic(&domain.atoms, raised_out)
+                    }
                 }
             }
         })
@@ -2339,10 +2399,12 @@ static DIRTY_IO_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
 /// others find them.
 static DIRTY_POOL_START: Mutex<()> = Mutex::new(());
 
-/// Makes the next [`dirty_worker_pool`] call fail as a thread that cannot start does.
+// Makes the next `dirty_worker_pool` call on this thread fail as a thread that
+// cannot start does; thread-local, so parallel tests do not trip one another.
 #[cfg(test)]
-pub(crate) static FAIL_NEXT_DIRTY_POOL_START: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    pub(crate) static FAIL_NEXT_DIRTY_POOL_START: Cell<bool> = const { Cell::new(false) };
+}
 
 /// The pool for `flags`, started on first use.
 ///
@@ -2352,19 +2414,12 @@ pub(crate) static FAIL_NEXT_DIRTY_POOL_START: core::sync::atomic::AtomicBool =
 /// published then, and the next call tries again.
 fn dirty_worker_pool(flags: SchedulerFlags) -> std::io::Result<&'static DirtyWorkerPool> {
     #[cfg(test)]
-    if FAIL_NEXT_DIRTY_POOL_START.swap(false, AtomicOrd::SeqCst) {
+    if FAIL_NEXT_DIRTY_POOL_START.replace(false) {
         return Err(std::io::Error::other("injected dirty pool start failure"));
     }
-    let (cell, prefix, workers) = match flags {
-        SchedulerFlags::DirtyCpu => (
-            &DIRTY_CPU_POOL,
-            "dream-dirty-cpu",
-            std::thread::available_parallelism()
-                .map(core::num::NonZeroUsize::get)
-                .unwrap_or(4)
-                .clamp(1, 64),
-        ),
-        SchedulerFlags::DirtyIo => (&DIRTY_IO_POOL, "dream-dirty-io", 16),
+    let (cell, prefix) = match flags {
+        SchedulerFlags::DirtyCpu => (&DIRTY_CPU_POOL, "dream-dirty-cpu"),
+        SchedulerFlags::DirtyIo => (&DIRTY_IO_POOL, "dream-dirty-io"),
         SchedulerFlags::Normal => panic!("spawn_dirty_core_nif requires DirtyCpu or DirtyIo"),
     };
     if let Some(pool) = cell.get() {
@@ -2376,6 +2431,14 @@ fn dirty_worker_pool(flags: SchedulerFlags) -> std::io::Result<&'static DirtyWor
     if let Some(pool) = cell.get() {
         return Ok(pool);
     }
+    // Only the first call sizes the pool, so steady-state submissions never ask the OS.
+    let workers = match flags {
+        SchedulerFlags::DirtyCpu => std::thread::available_parallelism()
+            .map(core::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(1, 64),
+        _ => 16,
+    };
     let pool = DirtyWorkerPool::new(prefix, workers)?;
     Ok(cell.get_or_init(|| pool))
 }
@@ -2573,7 +2636,13 @@ where
                         }
                         Err(payload) => {
                             dispose_panic_payload(payload);
-                            StagedDirtyResult::Panicked
+                            // As on the normal path, a recorded admission refusal
+                            // outranks the panic that followed it.
+                            if env.0.system_limit_refused.get() {
+                                system_limit()
+                            } else {
+                                StagedDirtyResult::Panicked
+                            }
                         }
                     }
                 });
