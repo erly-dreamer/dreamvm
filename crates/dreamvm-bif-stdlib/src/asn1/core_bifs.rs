@@ -219,31 +219,40 @@ fn cbif_decode_ber_tlv<'call>(
         }
     };
 
+    let Some(tlv_w) = render_ber_document(env, &doc) else {
+        // Every node the document lists has content and a rendered child; none lacking
+        // one is a decoder bug, not an empty element.
+        return raise_cold_raw(
+            ExcClass::Error,
+            RawWord::atom(env.atoms.intern("internal_error")),
+        );
+    };
+    let rest_w = alloc_binary_raw(&mut env.ctx.heap, doc.rest());
+    let res = alloc_tuple(env, &[tlv_w, rest_w]);
+    BifRet::ok(BifVal::from_raw_unchecked_call(res))
+}
+
+/// The `{Tag, Value}` term of `doc`'s root, rendered from its last node to its first so a
+/// constructed node finds each child already rendered. `None` when the document lacks the
+/// content or rendered child one of its nodes names.
+fn render_ber_document(env: &mut CoreBifEnv<'_, '_, '_>, doc: &BerDocument<'_>) -> Option<RawWord> {
     let mut rendered: Vec<Option<RawWord>> = vec![None; doc.nodes().len()];
     for (id, node) in doc.nodes().rev() {
         let val_w = match node.form() {
-            BerForm::Primitive => {
-                let slice = doc.content(id).unwrap_or(&[]);
-                alloc_binary_raw(&mut env.ctx.heap, slice)
-            }
+            BerForm::Primitive => alloc_binary_raw(&mut env.ctx.heap, doc.content(id)?),
             BerForm::Constructed => {
                 let mut list = RawWord::nil();
                 for child in node.children().iter().rev() {
-                    let cw = rendered[child.index()].take().unwrap_or(RawWord::nil());
-                    list = alloc_cons(env, cw, list);
+                    let child_w = rendered.get_mut(child.index())?.take()?;
+                    list = alloc_cons(env, child_w, list);
                 }
                 list
             }
         };
         let tag_w = RawWord::small(i64::from(node.otp_tag_uint()));
-        rendered[id.index()] = Some(alloc_tuple(env, &[tag_w, val_w]));
+        *rendered.get_mut(id.index())? = Some(alloc_tuple(env, &[tag_w, val_w]));
     }
-    let tlv_w = rendered[doc.root().index()]
-        .take()
-        .unwrap_or(RawWord::nil());
-    let rest_w = alloc_binary_raw(&mut env.ctx.heap, doc.rest());
-    let res = alloc_tuple(env, &[tlv_w, rest_w]);
-    BifRet::ok(BifVal::from_raw_unchecked_call(res))
+    rendered.get_mut(doc.root().index())?.take()
 }
 
 enum PlannedBerVal<'a> {
@@ -530,6 +539,45 @@ mod tests {
         let parent = alloc_binary_raw(heap, &backing);
         sub_bitstring_slice_raw(heap, parent, usize::from(bit_off), payload.len() * 8)
             .expect("shifted whole-byte sub-binary")
+    }
+
+    /// Empty content is a value, `<<>>`, in a primitive element (OTP's
+    /// `decode_ber_tlv(<<16#30,5,4,0,2,1,5,9>>)` is `{{16,[{4,<<>>},{2,<<5>>}]},<<9>>}`).
+    #[test]
+    fn decode_ber_tlv_renders_empty_content_and_every_child() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(1024, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let input = alloc_binary_raw(&mut ctx.heap, &[0x30, 5, 0x04, 0, 0x02, 1, 5, 9]);
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                let result =
+                    cbif_decode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(input)])
+                        .into_result()
+                        .expect("decode_ber_tlv should succeed")
+                        .raw();
+                let [tlv, rest] = env.tuple_elements(result).unwrap().to_vec()[..] else {
+                    panic!("{{Tlv, Rest}}");
+                };
+                assert_eq!(env.as_aligned_bytes(rest).as_deref(), Some(&[9u8][..]));
+                let [tag, children] = env.tuple_elements(tlv).unwrap().to_vec()[..] else {
+                    panic!("{{Tag, Value}}");
+                };
+                assert_eq!(env.as_i64(tag), Some(0x10));
+                let (first, tail) = env.as_cons(children).expect("first child");
+                let (second, end) = env.as_cons(tail).expect("second child");
+                assert!(end.is_nil());
+                let (first, second) = (
+                    env.tuple_elements(first).unwrap().to_vec(),
+                    env.tuple_elements(second).unwrap().to_vec(),
+                );
+                assert_eq!(env.as_i64(first[0]), Some(4));
+                assert_eq!(env.as_aligned_bytes(first[1]).as_deref(), Some(&[][..]));
+                assert_eq!(env.as_i64(second[0]), Some(2));
+                assert_eq!(env.as_aligned_bytes(second[1]).as_deref(), Some(&[5u8][..]));
+            })
+            .expect("bif ctx");
     }
 
     #[test]
