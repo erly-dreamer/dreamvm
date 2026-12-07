@@ -5158,7 +5158,6 @@ fn run_cargo_build_in_target(
     target_dir: &Path,
     rust: &ResolvedRustBuild,
 ) -> Result<PathBuf, u8> {
-    use std::io::BufRead as _;
     use std::process::Stdio;
 
     let (program, subcommand) = cargo_driver_program_and_subcommand(rust.build_tool);
@@ -5174,16 +5173,52 @@ fn run_cargo_build_in_target(
         );
         EXIT_BUILD_FAILED
     })?;
-    let stdout = child
-        .stdout
-        .take()
-        .expect("piped cargo stdout must be available");
+    let executable = read_cargo_messages(&mut child, &format!("{program} {subcommand}"))?;
+    let status = child.wait().map_err(|error| {
+        eprintln!("dreamvm build: cannot wait for `{program} {subcommand}`: {error}");
+        EXIT_BUILD_FAILED
+    })?;
+    if !status.success() {
+        eprintln!("dreamvm build: `{program} {subcommand} --target {target}` failed with {status}");
+        return Err(EXIT_BUILD_FAILED);
+    }
+    executable.ok_or_else(|| {
+        eprintln!(
+            "dreamvm build: `{program} {subcommand}` completed without reporting the generated \
+             dreamvm executable"
+        );
+        EXIT_BUILD_FAILED
+    })
+}
+
+/// Stream Cargo's JSON messages from `child`'s piped stdout, forwarding
+/// diagnostics, and return the generated executable it reported.
+///
+/// A read error stops and reaps the child before returning, so no output
+/// termination path leaves Cargo running unowned.
+fn read_cargo_messages(
+    child: &mut std::process::Child,
+    driver: &str,
+) -> Result<Option<PathBuf>, u8> {
+    use std::io::BufRead as _;
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        eprintln!("dreamvm build: `{driver}` output pipe was not available");
+        return Err(EXIT_BUILD_FAILED);
+    };
     let mut executable = None;
     for line in std::io::BufReader::new(stdout).lines() {
-        let line = line.map_err(|error| {
-            eprintln!("dreamvm build: cannot read `{program} {subcommand}` output: {error}");
-            EXIT_BUILD_FAILED
-        })?;
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!("dreamvm build: cannot read `{driver}` output: {error}");
+                return Err(EXIT_BUILD_FAILED);
+            }
+        };
         let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
             println!("{line}");
             continue;
@@ -5207,21 +5242,7 @@ fn run_cargo_build_in_target(
             _ => {}
         }
     }
-    let status = child.wait().map_err(|error| {
-        eprintln!("dreamvm build: cannot wait for `{program} {subcommand}`: {error}");
-        EXIT_BUILD_FAILED
-    })?;
-    if !status.success() {
-        eprintln!("dreamvm build: `{program} {subcommand} --target {target}` failed with {status}");
-        return Err(EXIT_BUILD_FAILED);
-    }
-    executable.ok_or_else(|| {
-        eprintln!(
-            "dreamvm build: `{program} {subcommand}` completed without reporting the generated \
-             dreamvm executable"
-        );
-        EXIT_BUILD_FAILED
-    })
+    Ok(executable)
 }
 
 fn is_generated_binary_artifact(message: &serde_json::Value) -> bool {
@@ -5587,6 +5608,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("XDG_CACHE_HOME must be an absolute path"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_output_read_error_stops_and_reaps_the_child() {
+        use std::process::Stdio;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "printf '\\377\\n'; sleep 30"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            read_cargo_messages(&mut child, "cargo build"),
+            Err(EXIT_BUILD_FAILED)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "the child must be reaped before the read error is reported"
+        );
     }
 
     #[test]

@@ -316,9 +316,19 @@ fn run_rebar3_producer(
         &project.join("_build").join(&producer.profile).join("lib"),
         normalized_root,
         "rebar3",
-        |name| name == ".rebar3",
+        rebar3_bookkeeping,
         false,
     )
+}
+
+/// rebar3 keeps its own bookkeeping directory beside the applications in `_build/<profile>/lib`.
+fn rebar3_bookkeeping(name: &str, kind: &std::fs::FileType) -> bool {
+    name == ".rebar3" && kind.is_dir()
+}
+
+/// Gleam's exporter writes its entrypoint scripts as files beside the applications.
+fn gleam_bookkeeping(name: &str, kind: &std::fs::FileType) -> bool {
+    kind.is_file() && matches!(name, "entrypoint.sh" | "entrypoint.ps1")
 }
 
 fn run_gleam_producer(
@@ -357,7 +367,7 @@ fn run_gleam_producer(
         &project.join("build/erlang-shipment"),
         normalized_root,
         "Gleam",
-        |name| matches!(name, "entrypoint.sh" | "entrypoint.ps1"),
+        gleam_bookkeeping,
         false,
     )
 }
@@ -376,14 +386,16 @@ fn run_mix_producer(
     let workspace = MixProducerWorkspace::create_beside(normalized_root)?;
     let lock_path = project.join("mix.lock");
     let lock_before = read_lock(&lock_path, "Mix")?;
-    let has_dependencies = mix_project_has_dependencies(
+    let inspection = mix_project_has_dependencies(
         &tool,
         &project,
         &workspace,
         producer.timeout_seconds,
         producer_path,
         package_cache,
-    )?;
+    );
+    let has_dependencies =
+        ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix", inspection)?;
     if lock_before.is_none() && has_dependencies {
         let recovery = tool.invocation(&["deps.get"]);
         return Err(BuildError::BadProducer(format!(
@@ -489,12 +501,14 @@ fn read_lock(path: &Path, label: &str) -> Result<Option<Vec<u8>>, BuildError> {
     })
 }
 
-fn ensure_lock_unchanged(
+/// Pass `producer_result` through once `path` is confirmed unchanged from
+/// `before`; a moved or unreadable lock is reported alongside any producer failure.
+fn ensure_lock_unchanged<T>(
     path: &Path,
     before: Option<&[u8]>,
     label: &str,
-    producer_result: Result<(), BuildError>,
-) -> Result<(), BuildError> {
+    producer_result: Result<T, BuildError>,
+) -> Result<T, BuildError> {
     // A failed re-read is combined with the producer outcome exactly like a
     // changed lock: the captured command output stays the primary diagnostic.
     let after = match read_optional_file(path) {
@@ -506,7 +520,7 @@ fn ensure_lock_unchanged(
                 Err(producer_error) => Err(BuildError::BadProducer(format!(
                     "{producer_error}\nwhile the command above ran, {reread}"
                 ))),
-                Ok(()) => Err(reread),
+                Ok(_) => Err(reread),
             };
         }
     };
@@ -523,7 +537,7 @@ fn ensure_lock_unchanged(
         Err(producer_error) => Err(BuildError::BadProducer(format!(
             "{producer_error}\nwhile the command above ran, the {lock_changed}"
         ))),
-        Ok(()) => Err(BuildError::BadProducer(lock_changed)),
+        Ok(_) => Err(BuildError::BadProducer(lock_changed)),
     }
 }
 

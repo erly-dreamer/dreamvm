@@ -765,6 +765,78 @@ fn failed_dependency_inspection_is_not_hidden_by_partial_output() {
 
 #[cfg(unix)]
 #[test]
+fn failed_dependency_inspection_still_reports_a_changed_lock() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("mix.exs"), "# fixture\n").unwrap();
+    std::fs::write(project.path().join("mix.lock"), "%{}\n").unwrap();
+    let mix = project.path().join("mix-fixture");
+    write_executable(
+        &mix,
+        "#!/bin/sh\nprintf '%%{rewritten: true}\\n' > mix.lock\necho 'inspection witness' >&2\nexit 17\n",
+    );
+    let normalized = tempfile::tempdir().unwrap();
+
+    let error = run_mix_producer(
+        &MixProjectSection {
+            project: project.path().to_path_buf(),
+            tool: Some(mix),
+            timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
+        },
+        Path::new("/unused"),
+        normalized.path(),
+        &std::env::var_os("PATH").unwrap_or_default(),
+        &std::env::var_os("PATH").unwrap_or_default(),
+        None,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+
+    assert!(error.contains("inspection witness"), "{error}");
+    assert!(
+        error.contains("while the command above ran, the Mix changed"),
+        "{error}"
+    );
+}
+
+/// Bookkeeping names are ignored only as their expected entry kind: Gleam's
+/// entrypoint scripts as files, rebar3's `.rebar3` as a directory.
+#[test]
+fn graph_bookkeeping_exceptions_are_scoped_to_their_entry_kind() {
+    let discover = |lib: &Path, label: &str, ignore: fn(&str, &std::fs::FileType) -> bool| {
+        let normalized = tempfile::tempdir().unwrap();
+        discover_application_graph(lib, normalized.path(), label, ignore, false)
+    };
+    let shipment = tempfile::tempdir().unwrap();
+    write_compiled_application(shipment.path(), "probe");
+    let lib = shipment.path().join("_build/prod/lib");
+    std::fs::write(lib.join("entrypoint.sh"), "#!/bin/sh\n").unwrap();
+    let applications = discover(&lib, "Gleam", gleam_bookkeeping).unwrap();
+    assert_eq!(applications.len(), 1);
+
+    // The same names as the wrong kind reach the type diagnostic.
+    std::fs::remove_file(lib.join("entrypoint.sh")).unwrap();
+    std::fs::create_dir(lib.join("entrypoint.sh")).unwrap();
+    let error = discover(&lib, "Gleam", gleam_bookkeeping)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("entrypoint.sh"), "{error}");
+
+    let rebar = tempfile::tempdir().unwrap();
+    write_compiled_application(rebar.path(), "probe");
+    let lib = rebar.path().join("_build/prod/lib");
+    std::fs::create_dir(lib.join(".rebar3")).unwrap();
+    discover(&lib, "rebar3", rebar3_bookkeeping).unwrap();
+    std::fs::remove_dir(lib.join(".rebar3")).unwrap();
+    std::fs::write(lib.join(".rebar3"), "not a directory").unwrap();
+    let error = discover(&lib, "rebar3", rebar3_bookkeeping)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(".rebar3"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
 fn missing_mix_lock_names_the_resolved_recovery_command() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join("mix.exs"), "# fixture\n").unwrap();
@@ -1001,7 +1073,7 @@ fn a_changed_lock_keeps_the_producer_failure_as_the_primary_error() {
     let producer_error =
         BuildError::BadProducer("`mix compile` failed with 2\nstdout:\nboom".into());
     std::fs::write(&lock, b"%{changed: true}\n").unwrap();
-    let error = ensure_lock_unchanged(&lock, Some(&before), "Mix", Err(producer_error))
+    let error = ensure_lock_unchanged::<()>(&lock, Some(&before), "Mix", Err(producer_error))
         .unwrap_err()
         .to_string();
     assert!(error.contains("`mix compile` failed with 2"), "{error}");
@@ -1020,7 +1092,7 @@ fn a_changed_lock_keeps_the_producer_failure_as_the_primary_error() {
     let producer_error = BuildError::BadProducer(
         "`rebar3 compile` failed with 23\nstderr:\nproducer witness".into(),
     );
-    let error = ensure_lock_unchanged(&dir_lock, None, "rebar3", Err(producer_error))
+    let error = ensure_lock_unchanged::<()>(&dir_lock, None, "rebar3", Err(producer_error))
         .unwrap_err()
         .to_string();
     assert!(error.contains("failed with 23"), "{error}");
@@ -1044,7 +1116,7 @@ fn a_changed_lock_keeps_the_producer_failure_as_the_primary_error() {
     // An unchanged lock propagates the producer failure verbatim.
     std::fs::write(&lock, b"%{}\n").unwrap();
     let producer_error = BuildError::BadProducer("`mix compile` failed with 2".into());
-    let error = ensure_lock_unchanged(&lock, Some(&before), "Mix", Err(producer_error))
+    let error = ensure_lock_unchanged::<()>(&lock, Some(&before), "Mix", Err(producer_error))
         .unwrap_err()
         .to_string();
     assert_eq!(

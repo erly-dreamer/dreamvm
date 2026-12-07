@@ -57,7 +57,7 @@ pub(super) fn discover_mix_applications(
         &build_path.join("lib"),
         normalized_root,
         "Mix",
-        |_| false,
+        |_, _| false,
         true,
     )
 }
@@ -66,7 +66,7 @@ pub(super) fn discover_application_graph(
     root: &Path,
     normalized_root: &Path,
     label: &str,
-    ignore: impl Fn(&str) -> bool,
+    ignore: impl Fn(&str, &std::fs::FileType) -> bool,
     include_consolidated: bool,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let entries = std::fs::read_dir(root).map_err(|error| {
@@ -81,19 +81,22 @@ pub(super) fn discover_application_graph(
     roots.sort_by_key(std::fs::DirEntry::file_name);
     let mut applications = Vec::with_capacity(roots.len());
     for entry in roots {
-        if entry.file_name().to_str().is_some_and(&ignore) {
+        let file_type = entry.file_type().map_err(|error| {
+            BuildError::BadProducer(format!(
+                "cannot inspect {}: {error}",
+                entry.path().display()
+            ))
+        })?;
+        // Bookkeeping exceptions apply to their expected entry kind only; the
+        // same name as another kind falls through to the diagnostic below.
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| ignore(name, &file_type))
+        {
             continue;
         }
-        if !entry
-            .file_type()
-            .map_err(|error| {
-                BuildError::BadProducer(format!(
-                    "cannot inspect {}: {error}",
-                    entry.path().display()
-                ))
-            })?
-            .is_dir()
-        {
+        if !file_type.is_dir() {
             return Err(BuildError::BadProducer(format!(
                 "unexpected non-directory in {label} application graph: {}",
                 entry.path().display()

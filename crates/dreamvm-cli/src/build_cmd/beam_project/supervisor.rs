@@ -82,21 +82,16 @@ fn run_internal_producer_supervisor() -> std::process::ExitCode {
     // the producer exists, every return path must leave something able to stop
     // its group if the parent build process has gone away.
     let cancelled = Arc::new(AtomicBool::new(false));
-    let watcher_cancelled = Arc::clone(&cancelled);
-    std::thread::spawn(move || {
-        let mut stdin = std::io::stdin();
-        let mut byte = [0_u8; 1];
-        loop {
-            match stdin.read(&mut byte) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
-            }
-        }
-        watcher_cancelled.store(true, Ordering::Release);
+    if let Err(error) = start_liveness_watcher(
+        std::thread::Builder::new(),
+        producer_group,
+        Arc::clone(&cancelled),
+    ) {
+        eprintln!("dreamvm build: internal producer supervisor cannot start its watcher: {error}");
         let _ = rustix::process::kill_process_group(producer_group, rustix::process::Signal::KILL);
-    });
+        let _ = producer.wait();
+        return std::process::ExitCode::from(126);
+    }
 
     if let Err(error) = std::fs::write(&pid_path, producer.id().to_string()) {
         eprintln!(
@@ -150,4 +145,47 @@ fn run_internal_producer_supervisor() -> std::process::ExitCode {
         return std::process::ExitCode::from(126);
     }
     std::process::ExitCode::from(exit_code)
+}
+
+/// Spawn the thread that kills the producer group when stdin (the build's
+/// liveness pipe) closes, and mark `cancelled` so the supervisor can tell.
+#[cfg(unix)]
+fn start_liveness_watcher(
+    builder: std::thread::Builder,
+    producer_group: rustix::process::Pid,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
+    builder
+        .name("producer-liveness".into())
+        .spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut byte = [0_u8; 1];
+            loop {
+                match stdin.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            cancelled.store(true, Ordering::Release);
+            let _ =
+                rustix::process::kill_process_group(producer_group, rustix::process::Signal::KILL);
+        })
+        .map(drop)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A watcher that cannot be created is a recoverable error, not a panic
+    /// that unwinds past a running producer.
+    #[test]
+    fn watcher_thread_failure_is_a_recoverable_error() {
+        let group = rustix::process::Pid::from_raw(i32::MAX).expect("positive pid");
+        let builder = std::thread::Builder::new().stack_size(usize::MAX);
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(start_liveness_watcher(builder, group, cancelled).is_err());
+    }
 }

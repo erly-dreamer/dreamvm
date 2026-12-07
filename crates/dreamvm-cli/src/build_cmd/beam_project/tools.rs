@@ -224,8 +224,21 @@ pub(super) fn resolve_pinned_tool(
         )));
     };
 
-    match verify_tool_version(tool, &version, candidate, producer_path) {
-        Ok(()) => import_tool(cache_root, tool, &version, candidate, &reference),
+    let snapshot = match ToolSnapshot::read(tool, candidate) {
+        Ok(snapshot) => snapshot,
+        Err(error) if allow_download => {
+            return acquire_remote_tool(cache_root, tool, &version, &reference, producer_path)
+                .map_err(|remote_error| {
+                    BuildError::BadProducer(format!(
+                        "cannot acquire the pinned {} {version}: the build-host executable is unusable ({error}); {remote_error}. Set this [[beam_projects]] entry's `tool` to use a local executable",
+                        tool.label
+                    ))
+                });
+        }
+        Err(error) => return Err(error),
+    };
+    match verify_tool_version(tool, &version, &snapshot, producer_path) {
+        Ok(()) => import_tool(cache_root, tool, &version, &snapshot, &reference),
         Err(candidate_error) if allow_download => acquire_remote_tool(
             cache_root,
             tool,
@@ -337,24 +350,107 @@ fn acquire_remote_tool(
         ));
     }
     let executable = extract_remote_tool(tool, artifact.payload, &archive)?;
-    let temporary = tempfile::Builder::new()
-        .prefix("dreamvm-tool-")
-        .tempdir()
-        .map_err(|error| format!("cannot create a temporary tool directory: {error}"))?;
-    let mut file_name = std::ffi::OsString::from(tool.name);
-    file_name.push(std::env::consts::EXE_SUFFIX);
-    let candidate = temporary.path().join(file_name);
-    std::fs::write(&candidate, executable)
-        .map_err(|error| format!("cannot stage {}: {error}", candidate.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| format!("cannot make {} executable: {error}", candidate.display()))?;
-    }
-    verify_tool_version(tool, version, &candidate, producer_path)
+    let snapshot = ToolSnapshot::stage(
+        tool,
+        executable,
+        remote_tool_mode(),
+        PathBuf::from(&artifact.url),
+    )
+    .map_err(|error| error.to_string())?;
+    verify_tool_version(tool, version, &snapshot, producer_path)
         .map_err(|error| error.to_string())?;
-    import_tool(cache_root, tool, version, &candidate, reference).map_err(|error| error.to_string())
+    import_tool(cache_root, tool, version, &snapshot, reference).map_err(|error| error.to_string())
+}
+
+/// The permission bits a downloaded executable is cached with.
+#[cfg(unix)]
+fn remote_tool_mode() -> Option<u32> {
+    Some(0o700)
+}
+
+#[cfg(not(unix))]
+fn remote_tool_mode() -> Option<u32> {
+    None
+}
+
+/// One private copy of a tool's bytes. The version check runs the staged copy
+/// and publication stores these same bytes, so what was verified is exactly
+/// what is cached even if the source path changes in between.
+struct ToolSnapshot {
+    bytes: Vec<u8>,
+    /// The source's permission bits (Unix); the cached object keeps them.
+    mode: Option<u32>,
+    /// Where the bytes came from, for diagnostics.
+    origin: PathBuf,
+    staged: PathBuf,
+    _directory: tempfile::TempDir,
+}
+
+impl ToolSnapshot {
+    fn read(tool: &PinnedTool, source: &Path) -> Result<Self, BuildError> {
+        let unreadable = |error: &dyn std::fmt::Display| {
+            BuildError::BadProducer(format!(
+                "cannot read {} candidate {}: {error}",
+                tool.label,
+                source.display()
+            ))
+        };
+        let file = std::fs::File::open(source).map_err(|error| unreadable(&error))?;
+        let metadata = file.metadata().map_err(|error| unreadable(&error))?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt as _;
+            Some(metadata.permissions().mode())
+        };
+        #[cfg(not(unix))]
+        let mode = None;
+        let mut bytes = Vec::new();
+        file.take(MAX_REMOTE_TOOL_EXECUTABLE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| unreadable(&error))?;
+        if bytes.len() as u64 > MAX_REMOTE_TOOL_EXECUTABLE_BYTES {
+            return Err(unreadable(&format_args!(
+                "it exceeds the {MAX_REMOTE_TOOL_EXECUTABLE_BYTES} byte limit"
+            )));
+        }
+        Self::stage(tool, bytes, mode, source.to_path_buf())
+    }
+
+    fn stage(
+        tool: &PinnedTool,
+        bytes: Vec<u8>,
+        mode: Option<u32>,
+        origin: PathBuf,
+    ) -> Result<Self, BuildError> {
+        let directory = tempfile::Builder::new()
+            .prefix("dreamvm-tool-")
+            .tempdir()
+            .map_err(|error| {
+                BuildError::BadProducer(format!(
+                    "cannot create a temporary tool directory: {error}"
+                ))
+            })?;
+        let mut file_name = std::ffi::OsString::from(tool.name);
+        file_name.push(std::env::consts::EXE_SUFFIX);
+        let staged = directory.path().join(file_name);
+        let stage_error = |action: &str, error: std::io::Error| {
+            BuildError::BadProducer(format!("cannot {action} {}: {error}", staged.display()))
+        };
+        std::fs::write(&staged, &bytes).map_err(|error| stage_error("stage", error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))
+                .map_err(|error| stage_error("make executable", error))?;
+        }
+        Ok(Self {
+            bytes,
+            mode,
+            origin,
+            staged,
+            _directory: directory,
+        })
+    }
 }
 
 pub(super) fn download_remote_tool(url: &str) -> Result<Vec<u8>, String> {
@@ -528,10 +624,11 @@ fn cached_tool(
 fn verify_tool_version(
     tool: &PinnedTool,
     version: &str,
-    candidate: &Path,
+    snapshot: &ToolSnapshot,
     producer_path: &std::ffi::OsStr,
 ) -> Result<(), BuildError> {
-    let output = std::process::Command::new(candidate)
+    let candidate = &snapshot.origin;
+    let output = std::process::Command::new(&snapshot.staged)
         .args(tool.version_args)
         .env("PATH", producer_path)
         .output()
@@ -570,26 +667,19 @@ fn import_tool(
     cache_root: &Path,
     tool: &PinnedTool,
     version: &str,
-    candidate: &Path,
+    snapshot: &ToolSnapshot,
     reference: &Path,
 ) -> Result<PathBuf, BuildError> {
-    let bytes = std::fs::read(candidate).map_err(|error| {
-        BuildError::BadProducer(format!(
-            "cannot read {} candidate {}: {error}",
-            tool.label,
-            candidate.display()
-        ))
-    })?;
-    let digest = sha256_hex(&bytes);
+    let digest = sha256_hex(&snapshot.bytes);
     let object = tool_object_path(cache_root, tool.name, &digest);
-    write_cached_executable(&object, &bytes, candidate).map_err(|error| {
+    write_cached_executable(&object, &snapshot.bytes, snapshot.mode).map_err(|error| {
         BuildError::BadProducer(format!(
             "cannot cache pinned {} {version} at {}: {error}",
             tool.label,
             object.display()
         ))
     })?;
-    write_atomic(reference, format!("{digest}\n").as_bytes()).map_err(|error| {
+    write_atomic(reference, format!("{digest}\n").as_bytes(), None).map_err(|error| {
         BuildError::BadProducer(format!(
             "cannot record pinned {} {version} provenance at {}: {error}",
             tool.label,
@@ -620,31 +710,34 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex_digest(hasher.finalize()))
 }
 
-fn write_cached_executable(path: &Path, bytes: &[u8], source: &Path) -> std::io::Result<()> {
-    write_atomic(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let source_mode = std::fs::metadata(source)?.permissions().mode();
-        let mut permissions = std::fs::metadata(path)?.permissions();
-        permissions.set_mode(source_mode | 0o500);
-        std::fs::set_permissions(path, permissions)?;
-    }
-    Ok(())
+/// Publish `bytes` at `path` with the source's permission bits (plus owner
+/// read/execute), so the object is never visible without its final mode.
+fn write_cached_executable(
+    path: &Path,
+    bytes: &[u8],
+    source_mode: Option<u32>,
+) -> std::io::Result<()> {
+    write_atomic(path, bytes, source_mode.map(|mode| mode | 0o500))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write `bytes` to a sibling temporary file, give it `mode` (Unix only), and
+/// rename it over `path`.
+fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     let parent = path.parent().expect("cache entry has a parent");
     std::fs::create_dir_all(parent)?;
     let sequence = CACHE_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!(".dreamvm-write-{}-{sequence}", std::process::id()));
     std::fs::write(&temporary, bytes)?;
+    if let Err(error) = set_cache_mode(&temporary, mode) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
     match std::fs::rename(&temporary, path) {
         Ok(()) => Ok(()),
         Err(_error) if path.is_file() => {
             if std::fs::read(path)? == bytes {
                 let _ = std::fs::remove_file(&temporary);
-                Ok(())
+                set_cache_mode(path, mode)
             } else {
                 std::fs::remove_file(path)?;
                 std::fs::rename(&temporary, path)
@@ -655,6 +748,20 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Err(error)
         }
     }
+}
+
+#[cfg(unix)]
+fn set_cache_mode(path: &Path, mode: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    match mode {
+        Some(mode) => std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn set_cache_mode(_path: &Path, _mode: Option<u32>) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The `mise.toml` pin for a producer tool, captured by `dreamvm-core-code`.
@@ -735,4 +842,72 @@ fn executable_file(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn executable_file(path: &Path) -> bool {
     path.is_file()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn write_gleam(path: &Path, version: &str, mode: u32) {
+        std::fs::write(path, format!("#!/bin/sh\necho 'gleam {version}'\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The bytes that passed the version check are the bytes that get cached,
+    /// even when the source path changes between the check and publication.
+    #[test]
+    fn import_publishes_the_verified_snapshot_not_the_changed_source() {
+        let host = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let source = host.path().join("gleam");
+        write_gleam(&source, "1.19.2", 0o755);
+        let verified = std::fs::read(&source).unwrap();
+        let path = std::env::join_paths([host.path()]).unwrap();
+
+        let snapshot = ToolSnapshot::read(&GLEAM_TOOL, &source).unwrap();
+        verify_tool_version(&GLEAM_TOOL, "1.19.2", &snapshot, &path).unwrap();
+        write_gleam(&source, "9.9.9", 0o755);
+        let reference = cache.path().join("gleam.ref");
+        let object =
+            import_tool(cache.path(), &GLEAM_TOOL, "1.19.2", &snapshot, &reference).unwrap();
+
+        assert_eq!(std::fs::read(&object).unwrap(), verified);
+        assert_eq!(
+            std::fs::read_to_string(&reference).unwrap().trim(),
+            sha256_hex(&verified)
+        );
+    }
+
+    /// The cached object carries the source's mode, and no staging file is
+    /// left beside it.
+    #[test]
+    fn cached_object_has_its_final_mode_and_no_staging_leftovers() {
+        let host = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let source = host.path().join("gleam");
+        write_gleam(&source, "1.19.2", 0o640);
+        let snapshot = ToolSnapshot::read(&GLEAM_TOOL, &source).unwrap();
+        let reference = cache.path().join("gleam.ref");
+        let object =
+            import_tool(cache.path(), &GLEAM_TOOL, "1.19.2", &snapshot, &reference).unwrap();
+
+        let mode = std::fs::metadata(&object).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640 | 0o500);
+        let names = std::fs::read_dir(object.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [std::ffi::OsString::from("gleam")]);
+    }
+
+    #[test]
+    fn unreadable_candidate_is_reported_before_any_cache_write() {
+        let host = tempfile::tempdir().unwrap();
+        let error = ToolSnapshot::read(&GLEAM_TOOL, &host.path().join("missing"))
+            .err()
+            .expect("a missing candidate cannot be snapshotted")
+            .to_string();
+        assert!(error.contains("cannot read Gleam candidate"), "{error}");
+    }
 }
