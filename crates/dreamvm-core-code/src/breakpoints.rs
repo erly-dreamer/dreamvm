@@ -68,33 +68,67 @@ impl MetaTrace {
 }
 
 /// A `call_count` profile (`BpCount`).
+///
+/// One word holds the active flag and the count, so admitting a call and counting it
+/// is a single atomic step: a call is counted wholly before a pause, or wholly in the
+/// generation a restart begins, and never lands on a counter that was reset or paused
+/// after the call checked it. A restart publishes the zeroed, active word with
+/// `Release`, so a scheduler that sees the profile active sees it zeroed.
 pub struct CallCount {
-    count: AtomicU64,
-    active: AtomicBool,
+    state: AtomicU64,
 }
 
 impl CallCount {
-    fn new() -> Self {
-        Self {
-            count: AtomicU64::new(0),
-            active: AtomicBool::new(true),
-        }
-    }
+    const ACTIVE: u64 = 1 << 63;
 
     pub fn count(&self) -> u64 {
-        self.count.load(Ordering::Relaxed)
+        self.state.load(Ordering::Acquire) & !Self::ACTIVE
     }
 
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
+        self.state.load(Ordering::Acquire) & Self::ACTIVE != 0
     }
 
     /// Counts one call while active.
     pub fn hit(&self) {
-        if self.is_active() {
-            self.count.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.load(Ordering::Relaxed);
+        while state & Self::ACTIVE != 0 {
+            match self.state.compare_exchange_weak(
+                state,
+                state + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(seen) => state = seen,
+            }
         }
     }
+}
+
+impl ProfileState for CallCount {
+    fn new() -> Self {
+        Self {
+            state: AtomicU64::new(Self::ACTIVE),
+        }
+    }
+
+    fn pause(&self) {
+        self.state.fetch_and(!Self::ACTIVE, Ordering::AcqRel);
+    }
+
+    fn restart(&self) {
+        self.state.store(Self::ACTIVE, Ordering::Release);
+    }
+}
+
+/// The lifecycle `trace_pattern` drives on a profile class.
+trait ProfileState {
+    fn new() -> Self;
+    /// Stops admitting calls, keeping what was counted.
+    fn pause(&self);
+    /// Clears what was counted, then resumes admitting calls.
+    fn restart(&self);
 }
 
 /// One process's row of a `call_time` or `call_memory` profile: its calls and
@@ -113,15 +147,8 @@ pub struct CallProfile {
 }
 
 impl CallProfile {
-    fn new() -> Self {
-        Self {
-            active: AtomicBool::new(true),
-            entries: Mutex::new(Vec::new()),
-        }
-    }
-
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
+        self.active.load(Ordering::Acquire)
     }
 
     /// Adds `calls` and `total` to `pid`'s row (`bp_hash_accum`), creating it.
@@ -143,12 +170,28 @@ impl CallProfile {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
 
-    fn reset(&self) {
+impl ProfileState for CallProfile {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn pause(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    /// Clears the rows, then publishes the profile as active with `Release`, so a
+    /// scheduler that sees it active sees the rows cleared.
+    fn restart(&self) {
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.active.store(true, Ordering::Release);
     }
 }
 
@@ -266,22 +309,12 @@ pub struct BreakpointChange {
 /// accumulator is empty), `set` installs or resets the profile, and when the function already
 /// carries another function breakpoint (`has_breakpoint`), `pause` or `restart`
 /// on an absent profile class materializes it active (`beam_bp.c::set_function_break`).
-fn set_profile<T>(
-    slot: &mut Option<Arc<T>>,
-    op: BreakOp,
-    has_breakpoint: bool,
-    new: fn() -> T,
-    active: impl Fn(&T) -> &AtomicBool,
-    reset: impl Fn(&T),
-) {
+fn set_profile<T: ProfileState>(slot: &mut Option<Arc<T>>, op: BreakOp, has_breakpoint: bool) {
     match slot {
-        Some(profile) if op == BreakOp::Pause => active(profile).store(false, Ordering::Relaxed),
-        Some(profile) => {
-            reset(profile);
-            active(profile).store(true, Ordering::Relaxed);
-        }
+        Some(profile) if op == BreakOp::Pause => profile.pause(),
+        Some(profile) => profile.restart(),
         None if !has_breakpoint && matches!(op, BreakOp::Restart | BreakOp::Pause) => {}
-        None => *slot = Some(Arc::new(new())),
+        None => *slot = Some(Arc::new(T::new())),
     }
 }
 
@@ -322,36 +355,15 @@ fn apply_change(bp: &mut SessionBreakpoint, change: &BreakpointChange, exported:
         }
         if classes.call_count {
             let has = bp.has_function_breakpoint();
-            set_profile(
-                &mut bp.call_count,
-                change.op,
-                has,
-                CallCount::new,
-                |c| &c.active,
-                |c| c.count.store(0, Ordering::Relaxed),
-            );
+            set_profile(&mut bp.call_count, change.op, has);
         }
         if classes.call_time {
             let has = bp.has_function_breakpoint();
-            set_profile(
-                &mut bp.call_time,
-                change.op,
-                has,
-                CallProfile::new,
-                |p| &p.active,
-                CallProfile::reset,
-            );
+            set_profile(&mut bp.call_time, change.op, has);
         }
         if classes.call_memory {
             let has = bp.has_function_breakpoint();
-            set_profile(
-                &mut bp.call_memory,
-                change.op,
-                has,
-                CallProfile::new,
-                |p| &p.active,
-                CallProfile::reset,
-            );
+            set_profile(&mut bp.call_memory, change.op, has);
         }
     }
     if exported {
@@ -751,31 +763,64 @@ mod tests {
     }
 
     #[test]
-    fn restart_clears_a_paused_profile_before_it_admits_calls() {
-        let paused = CallCount::new();
-        paused.active.store(false, Ordering::Relaxed);
-        paused.count.store(7, Ordering::Relaxed);
-        let mut slot = Some(Arc::new(paused));
-        let resets = core::cell::Cell::new(0);
-        set_profile(
-            &mut slot,
-            BreakOp::Restart,
-            true,
-            CallCount::new,
-            |c| &c.active,
-            |c| {
-                resets.set(resets.get() + 1);
-                // A call racing the restart is still refused here; if it were
-                // admitted now, the clearing below would erase it.
-                assert!(!c.is_active());
-                c.hit();
-                c.count.store(0, Ordering::Relaxed);
-            },
-        );
-        assert_eq!(resets.get(), 1);
-        let count = slot.expect("profile kept");
-        assert!(count.is_active());
-        assert_eq!(count.count(), 0);
+    fn paused_call_count_admits_no_call_even_while_hits_race_the_pause() {
+        let count = Arc::new(CallCount::new());
+        let hitters: Vec<_> = (0..4)
+            .map(|_| {
+                let count = Arc::clone(&count);
+                std::thread::spawn(move || (0..200_000).for_each(|_| count.hit()))
+            })
+            .collect();
+        while count.count() == 0 {
+            std::hint::spin_loop();
+        }
+        count.pause();
+        let paused_at = count.count();
+        hitters.into_iter().for_each(|h| h.join().unwrap());
+        assert!(!count.is_active());
+        assert_eq!(count.count(), paused_at);
+    }
+
+    #[test]
+    fn a_scheduler_that_sees_a_restarted_counter_active_sees_it_zeroed() {
+        let count = Arc::new(CallCount::new());
+        (0..5).for_each(|_| count.hit());
+        count.pause();
+        assert_eq!(count.count(), 5);
+        let paused = Arc::new(std::sync::Barrier::new(2));
+        let scheduler = {
+            // A handle cloned before the restart, as a scheduler's dispatch holds.
+            let count = Arc::clone(&count);
+            let paused = Arc::clone(&paused);
+            std::thread::spawn(move || {
+                paused.wait();
+                while !count.is_active() {
+                    std::hint::spin_loop();
+                }
+                assert_eq!(count.count(), 0, "activation published stale counts");
+                count.hit();
+                count.count()
+            })
+        };
+        paused.wait();
+        let mut slot = Some(count);
+        set_profile(&mut slot, BreakOp::Restart, true);
+        assert_eq!(scheduler.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_restart_starts_a_fresh_counter_generation() {
+        let mut slot = Some(Arc::new(CallCount::new()));
+        let before = Arc::clone(slot.as_ref().unwrap());
+        before.hit();
+        set_profile(&mut slot, BreakOp::Pause, true);
+        before.hit();
+        assert_eq!(before.count(), 1, "a paused counter refuses the call");
+        set_profile(&mut slot, BreakOp::Restart, true);
+        assert!(before.is_active());
+        assert_eq!(before.count(), 0, "restart clears the paused count");
+        before.hit();
+        assert_eq!(slot.unwrap().count(), 1);
     }
 
     #[test]

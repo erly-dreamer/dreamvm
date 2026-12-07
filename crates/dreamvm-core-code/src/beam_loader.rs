@@ -3811,8 +3811,13 @@ impl<'a> LowerCtx<'a> {
         }
 
         // The literal form above tries its cases in order, so the first of a repeated
-        // key wins; every table form keeps exactly that case.
-        keep_first_key(&mut pairs);
+        // key wins. OTP's dense jump table is filled in order, so there the last case
+        // of a repeated key wins; the table forms keep whichever case OTP selects.
+        if otp_uses_jump_table(&pairs) {
+            keep_last_key(&mut pairs);
+        } else {
+            keep_first_key(&mut pairs);
+        }
         if pairs.len() >= 4
             && let Some(smalls) = pairs
                 .iter()
@@ -4187,6 +4192,42 @@ fn keep_first_key<K: Copy + Eq + core::hash::Hash>(pairs: &mut Vec<(K, u32)>) {
     pairs.retain(|&(key, _)| seen.insert(key));
 }
 
+/// Drops each earlier case of a repeated key, keeping the last (the order a table
+/// filled slot by slot ends up with).
+fn keep_last_key<K: Copy + Eq + core::hash::Hash>(pairs: &mut Vec<(K, u32)>) {
+    let mut seen = std::collections::HashSet::with_capacity(pairs.len());
+    let mut kept: Vec<_> = pairs
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&(key, _)| seen.insert(key))
+        .collect();
+    kept.reverse();
+    *pairs = kept;
+}
+
+/// Whether the pinned OTP builds a dense jump table for these `select_val` cases
+/// (`use_jump_tab` in `predicates.tab`, with the JIT's minimum of six cases): only
+/// small-integer keys, and a key range no wider than twice the case count. Repeated
+/// keys count as cases, as they do in OTP.
+fn otp_uses_jump_table(pairs: &[(RawWord, u32)]) -> bool {
+    const MIN_CASES: usize = 6;
+    if pairs.len() < MIN_CASES {
+        return false;
+    }
+    let Some(smalls) = pairs
+        .iter()
+        .map(|(k, _)| k.as_small())
+        .collect::<Option<Vec<i64>>>()
+    else {
+        return false;
+    };
+    let (Some(&min), Some(&max)) = (smalls.iter().min(), smalls.iter().max()) else {
+        return false;
+    };
+    i128::from(max) - i128::from(min) <= 2 * pairs.len() as i128
+}
+
 fn parse_bs_flags_bits(arg: Option<&Operand>, op: &'static str) -> Result<u8, BeamLoadError> {
     let mut bits_out: u8 = 0;
     match arg {
@@ -4554,8 +4595,9 @@ mod tests {
     }
 
     #[test]
-    fn select_val_keeps_the_first_case_of_a_repeated_key_in_every_table_form() {
-        // Dense: five keys over a small span.
+    fn select_val_repeated_keys_follow_the_pinned_otp_table_choice() {
+        // Dense: OTP fills its jump table in order, so the last case of a key wins
+        // (checked against OTP 29.1.2: keys 1, 2, 3, 1, 4, 2 select cases 4, 6, 3, 5).
         let JumpTableDesc::DenseInt {
             min_val, targets, ..
         } = select_val_table(&[(1, 1), (2, 2), (3, 3), (1, 4), (4, 5), (2, 6)])
@@ -4563,8 +4605,15 @@ mod tests {
             panic!("expected a dense table");
         };
         assert_eq!(min_val, 1);
+        assert_eq!(&*targets, &[40, 60, 30, 50]);
+        // Under OTP's six-case minimum the first case wins, though the table is dense.
+        let JumpTableDesc::DenseInt { targets, .. } =
+            select_val_table(&[(1, 1), (2, 2), (3, 3), (1, 4), (4, 5)])
+        else {
+            panic!("expected a dense table");
+        };
         assert_eq!(&*targets, &[10, 20, 30, 50]);
-        // Sparse: sorted keys, one entry per key.
+        // Sparse: sorted keys, one entry per key, first case wins.
         let JumpTableDesc::SortedWord { keys, targets, .. } =
             select_val_table(&[(1000, 1), (5, 2), (1000, 3), (70_000, 4), (5, 5)])
         else {

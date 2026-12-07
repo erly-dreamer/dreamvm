@@ -225,6 +225,27 @@ hidden(X) -> X * X.
         .expect("tiered cluster run");
     // The policy is enforced on native code: the hot loop's module was compiled for it.
     assert!(shared_jit.compiled_module_count() >= 1);
+    // The compiled module then runs natively: a fresh actor started after the queue drained
+    // enters it, whatever the first run's timing against the background worker was.
+    let entries_before = shared_jit.native_entry_count();
+    let p_native = cluster.spawn_beam_mfa(
+        "s4_jit",
+        "pure_hot_loop",
+        &[dreamvm_core_actor::DetachedTerm::Immediate(RawWord::small(
+            50,
+        ))],
+    );
+    shared_jit
+        .run_sim_cluster_tiered_until_quiescent(&mut cluster, 4_000, 128)
+        .expect("tiered cluster rerun");
+    assert!(
+        shared_jit.native_entry_count() > entries_before,
+        "the compiled hot loop must run natively under the policy"
+    );
+    assert!(matches!(
+        cluster.completed_record(p_native).expect("rerun").normal_return,
+        Some(dreamvm_core_actor::DetachedTerm::Immediate(w)) if w == RawWord::small(7)
+    ));
 
     for (label, pid, expected) in [
         ("pure_hot_loop", p_loop, RawWord::small(7)),

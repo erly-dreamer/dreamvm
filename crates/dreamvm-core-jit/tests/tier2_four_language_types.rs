@@ -715,7 +715,27 @@ compile_loop(I, Count, TotalBytes) ->
     let jit_units = shared_jit.compiled_module_count();
     assert!(
         jit_units >= 1,
-        "the self-hosted compile must run at least one module's native code"
+        "the self-hosted compile must publish at least one module's native code"
+    );
+    // Once the queue drained, a second compile starts on published code and enters it.
+    let entries_before = shared_jit.native_entry_count();
+    let rerun_pid = cluster.spawn_beam_mfa(
+        "self_compile_driver",
+        "compile_n",
+        &[DetachedTerm::immediate(RawWord::small(1))],
+    );
+    shared_jit
+        .run_sim_cluster_tiered_until_quiescent(&mut cluster, 4_000, 500_000)
+        .expect("rerun the self-hosted compile on published code");
+    assert!(
+        shared_jit.native_entry_count() > entries_before,
+        "the self-hosted compile must enter native code, not only publish it"
+    );
+    assert!(
+        cluster
+            .completed_record(rerun_pid)
+            .is_some_and(|r| r.normal_return.is_some()),
+        "the rerun compile must terminate cleanly"
     );
     assert!(
         shared_jit.live_worker_count() >= 1,

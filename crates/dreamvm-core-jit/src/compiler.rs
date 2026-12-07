@@ -17984,6 +17984,8 @@ pub struct SharedJitEngine {
     compiles: Arc<BackgroundCompiles>,
     max_general_workers: usize,
     static_aot: Arc<StaticAotArtifactMap>,
+    /// Native entries the scheduler callback has made, one per `enter_jit_module`.
+    native_entries: Arc<core::sync::atomic::AtomicU64>,
     _sender: Arc<CompileSenderGuard>,
 }
 
@@ -18084,13 +18086,21 @@ impl BackgroundCompiles {
             if st.closed {
                 return None;
             }
-            let next = st
-                .jobs
-                .iter()
-                .enumerate()
-                .min_by_key(|&(pos, j)| (size_class(j), core::cmp::Reverse(pos)))
-                .filter(|&(_, j)| !fast_lane_only || size_class(j) < 2)
-                .map(|(pos, _)| pos);
+            // Newest first, so the first job of a class is that class's newest and only a
+            // strictly smaller class replaces it; a smallest-class job ends the scan.
+            let mut next: Option<(u8, usize)> = None;
+            for (pos, job) in st.jobs.iter().enumerate().rev() {
+                let class = size_class(job);
+                if next.is_none_or(|(best, _)| class < best) {
+                    next = Some((class, pos));
+                    if class == 0 {
+                        break;
+                    }
+                }
+            }
+            let next = next
+                .filter(|&(class, _)| !fast_lane_only || class < 2)
+                .map(|(_, pos)| pos);
             if let Some(job) = next.and_then(|pos| st.jobs.remove(pos)) {
                 st.in_flight += 1;
                 return Some(job);
@@ -18293,6 +18303,7 @@ impl SharedJitEngine {
             compiles,
             max_general_workers,
             static_aot: Arc::new(HashMap::new()),
+            native_entries: Arc::default(),
             _sender: sender,
         })
     }
@@ -18344,6 +18355,16 @@ impl SharedJitEngine {
             return false;
         }
         crate::runtime::bind_static_aot_module(module, module.aot_key(), artifact).is_ok()
+    }
+
+    /// How many times the scheduler callbacks built from this engine entered native code.
+    ///
+    /// Unlike [`Self::compiled_module_count`], which only shows that a unit was published, this
+    /// shows that a turn ran it.
+    #[must_use]
+    pub fn native_entry_count(&self) -> u64 {
+        self.native_entries
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Number of OS background `dream-jit` worker threads currently alive (`0` until a tier-up
@@ -18801,6 +18822,9 @@ impl SharedJitEngine {
                                         };
                                     }
                                 };
+                                shared_c
+                                    .native_entries
+                                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                                 let preemp = shared_c.preemption_enabled();
                                 if !preemp
                                     && p.kind == RAW_KIND_MODULE_SWITCH
