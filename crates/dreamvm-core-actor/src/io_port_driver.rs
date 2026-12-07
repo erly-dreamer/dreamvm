@@ -347,10 +347,11 @@ pub trait PortDriver: Send + Sync {
         DriverControl::Ready(self.control_from(caller, command, data))
     }
 
-    /// The table has retired the port and reports its close after this: fails
-    /// the deferred `port_control/3` calls. A reply that was ready first still
-    /// goes out, traced to `tracers`, the sessions that traced the port until
-    /// now. No table lock is held.
+    /// The table has retired the port and reports its close after this: answers
+    /// the deferred `port_control/3` calls, which [`Self::flush`] or
+    /// [`Self::retire`] failed. A reply that was ready first still goes out,
+    /// traced to `tracers`, the sessions that traced the port until now. No
+    /// table lock is held.
     fn abort_pending_controls(&self, tracers: &[PortTracer]) {
         let _ = tracers;
     }
@@ -404,6 +405,12 @@ pub trait PortDriver: Send + Sync {
     fn flush(&self) -> bool {
         false
     }
+
+    /// The port ends without a [`Self::flush`] (`kill`, a driver ending its own
+    /// port, or a stopping VM). The table still shows the port as live and
+    /// holds its lock, so what the driver commits under a lock of its own
+    /// comes either before the port is retired or not at all.
+    fn retire(&self) {}
 }
 
 /// Zero-overhead simulated nonblocking TCP socket driver (`tcp_inet`) supporting configurable
@@ -662,6 +669,13 @@ impl PortDriverKind {
         match self {
             Self::Custom(d) => d.flush(),
             _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn retire(&self) {
+        if let Self::Custom(d) = self {
+            d.retire();
         }
     }
 
@@ -2605,7 +2619,14 @@ impl PortTable {
         if unlink {
             inner.links.retain(|&p| p != owner);
         }
-        let closing = flush && inner.driver.as_ref().is_some_and(|d| d.flush());
+        let closing = match &inner.driver {
+            Some(driver) if flush => driver.flush(),
+            Some(driver) => {
+                driver.retire();
+                false
+            }
+            None => false,
+        };
         inner.closing = closing;
         inner.close_start_in_progress = closing;
         inner.finish_close_pending = false;
@@ -5238,6 +5259,76 @@ mod terminal_tests {
             Err(PortError::BadArg)
         );
         assert!(!ran);
+    }
+
+    #[test]
+    fn a_port_closed_at_once_retires_its_driver_while_still_live() {
+        struct RetiringDriver {
+            table: std::sync::Weak<PortTable>,
+            port: Arc<AtomicU64>,
+            events: Arc<Mutex<Vec<(&'static str, bool)>>>,
+        }
+        impl RetiringDriver {
+            fn saw(&self, event: &'static str) {
+                let port = RawWord(self.port.load(Ordering::Relaxed));
+                let table = self.table.upgrade().unwrap();
+                let live = table.lookup_probe(port).is_alive();
+                self.events.lock().unwrap().push((event, live));
+            }
+        }
+        impl PortDriver for RetiringDriver {
+            fn driver_name(&self) -> &'static str {
+                "retiring_test"
+            }
+            fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
+                SyncWriteOutcome::Completed
+            }
+            fn control(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+                Ok(Vec::new())
+            }
+            fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+                Ok(Vec::new())
+            }
+            fn abort_pending_controls(&self, _tracers: &[PortTracer]) {
+                self.saw("abort");
+            }
+            fn flush(&self) -> bool {
+                self.saw("flush");
+                false
+            }
+            fn retire(&self) {
+                self.saw("retire");
+            }
+            fn close(&self) {
+                self.saw("close");
+            }
+        }
+
+        let host = LocalIoTrapHost::new(1);
+        let table = Arc::new(PortTable::new(1, 64, ATOM_NORMAL, 77));
+        let normal = DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL));
+        for (now, first) in [(true, "retire"), (false, "flush")] {
+            let (port, events) = (Arc::new(AtomicU64::new(0)), Arc::default());
+            let driver = RetiringDriver {
+                table: Arc::downgrade(&table),
+                port: Arc::clone(&port),
+                events: Arc::clone(&events),
+            };
+            let driver = PortDriverKind::Custom(Box::new(driver));
+            let owner = RawWord::local_pid(0, 0, 1);
+            let opened = table
+                .open_port(0, owner, driver, PortConfig::default(), &host)
+                .unwrap();
+            port.store(opened.0, Ordering::Relaxed);
+            let closed = if now {
+                table.close_port_now(opened, &normal, &host)
+            } else {
+                table.close_port_with_reason(opened, &normal, &host)
+            };
+            assert_eq!(closed, Ok(()));
+            let seen = events.lock().unwrap().clone();
+            assert_eq!(seen, [(first, true), ("abort", false), ("close", false)]);
+        }
     }
 
     #[test]

@@ -5592,6 +5592,9 @@ pub fn try_eval_port_bif<'code>(
                 return Some(port_err(env, ATOM_BADARG));
             };
             let profile = crate::trace_ops::before_port_signal(env, kctx, port_w);
+            // A deferred reply is traced from another thread, maybe before this
+            // turn ends.
+            deliver_queued_process_traces(env, kctx);
             let res = subs.port_control_start(
                 port_w,
                 env.self_pid,
@@ -8426,6 +8429,9 @@ fn format_monitors_list(
     let port_atom = RawWord::atom(ATOM_PORT);
     let mut list = RawWord::nil();
     for &m in held {
+        if unpack_socket_mon_sentinel(m.target).is_some() {
+            continue;
+        }
         let kind = if m.target.as_port().is_some() {
             port_atom
         } else {
@@ -17915,6 +17921,37 @@ pub(crate) fn deliver_queued_port_traces(
                     payload,
                     has_scheduler_id,
                 );
+            }
+            other => kctx.events.push(other),
+        }
+    }
+}
+
+/// Sends the turn's queued trace messages to process tracers now, so that a
+/// port's next ones to them need not be queued either
+/// ([`crate::trace_ops::TurnPortTraces`]). A tracer the turn also signals
+/// otherwise, or may through an alias, keeps all of it queued in order.
+fn deliver_queued_process_traces(env: &InterpTurnEnv<'_, '_>, kctx: &mut KernelTurnCtx<'_>) {
+    let to_process = |e: &KernelTurnEvent| matches!(e, KernelTurnEvent::TraceDeliver { tracer, .. } if tracer.as_pid().is_some());
+    if !kctx.events.iter().any(to_process) || kctx.events.iter().any(|e| e.target().is_none()) {
+        return;
+    }
+    let signalled: Vec<RawWord> = kctx
+        .events
+        .iter()
+        .filter(|e| !to_process(e))
+        .filter_map(KernelTurnEvent::target)
+        .collect();
+    for event in std::mem::take(kctx.events) {
+        match event {
+            KernelTurnEvent::TraceDeliver {
+                tracer, payload, ..
+            } if tracer.as_pid().is_some() && !signalled.contains(&tracer) => {
+                let message = SignalEnvelope::Message {
+                    from: env.self_pid,
+                    payload,
+                };
+                let _ = kctx.dir.send_signal(tracer, message);
             }
             other => kctx.events.push(other),
         }

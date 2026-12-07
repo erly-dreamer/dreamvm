@@ -469,7 +469,7 @@ impl InetHost {
             let cancelled = self.reactor.port(port).and_then(|port| {
                 let mut desc = port.lock();
                 let at = desc.netns_at(request_id)?;
-                Some(desc.pending_netns.swap_remove(at))
+                Some(desc.take_netns(at))
             });
             if let Some(request) = cancelled {
                 request.job.cancel();
@@ -1579,9 +1579,16 @@ impl Desc {
             .position(|p| p.request_id == request_id)
     }
 
+    /// Removes the pending request at `at`, whose job cannot start from here
+    /// on: no worker begins work for a request that is gone.
+    fn take_netns(&mut self, at: usize) -> PendingNetns {
+        self.pending_netns[at].job.revoke();
+        self.pending_netns.swap_remove(at)
+    }
+
     /// Ends the pending request at `at`.
     fn settle_netns(&mut self, at: usize, outcome: Result<Vec<u8>, u32>) {
-        let request = self.pending_netns.swap_remove(at);
+        let request = self.take_netns(at);
         self.settled_netns.push((request, outcome));
     }
 
@@ -2535,15 +2542,11 @@ impl InetPort {
     }
 
     /// Commits what a dirty worker did for `request_id`, unless the port has
-    /// given the request up or is closing. The worker's guard then publishes
-    /// it. The request stays pending until its work is committed, so a panic
-    /// on the way still gets an answer.
+    /// given the request up, as it does when the table retires it. The
+    /// worker's guard then publishes it. The request stays pending until its
+    /// work is committed, so a panic on the way still gets an answer.
     fn finish_netns(&self, request_id: u64, done: NetnsDone) {
         let ((), cx, _) = self.run(RawWord::NIL, None, |desc, _| {
-            // A kill retires the port without asking the driver to flush.
-            if desc.closing == Closing::No && !self.host.table.lookup_probe(self.port).is_alive() {
-                desc.end();
-            }
             let Some(at) = desc.netns_at(request_id) else {
                 return;
             };
@@ -2645,10 +2648,6 @@ impl InetPort {
                 desc.poll_deadline(Some(now)),
                 desc.has_deferred(),
             );
-            // A kill retires the port without asking the driver to flush.
-            if desc.closing == Closing::No && !table.lookup_probe(port).is_alive() {
-                desc.end();
-            }
             desc.on_event(cx, fired, now);
             let after = (
                 desc.selections_rev,
@@ -2735,6 +2734,10 @@ impl PortDriver for InetDriver {
         flushing
     }
 
+    fn retire(&self) {
+        self.0.lock().end();
+    }
+
     fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
         self.control_from(RawWord::NIL, command, data)
     }
@@ -2771,11 +2774,6 @@ impl PortDriver for InetDriver {
     }
 
     fn abort_pending_controls(&self, tracers: &[PortTracer]) {
-        let mut desc = self.0.lock();
-        if desc.closing == Closing::No {
-            desc.end();
-        }
-        drop(desc);
         self.0.publish_netns(Some(tracers));
     }
 
@@ -5883,6 +5881,34 @@ mod tests {
             drop(rustix::fs::open(self.fifo.as_slice(), flags, mode).expect("open the FIFO"));
         }
 
+        /// Occupies every worker, so that later jobs wait, until the caller
+        /// passes the barrier.
+        fn hold_workers(&self) -> Arc<std::sync::Barrier> {
+            let workers = dreamvm_nif::typed_bif::DIRTY_IO_WORKERS;
+            let gate = Arc::new(std::sync::Barrier::new(workers + 1));
+            let key = (self.harness.host.code)().resources.table_id();
+            for _ in 0..workers {
+                let gate = Arc::clone(&gate);
+                let hold = move || {
+                    gate.wait();
+                    gate.wait();
+                };
+                try_submit_dirty_io_host_job(key, &DirtyHostJob::default(), hold)
+                    .expect("a free place in the queue");
+            }
+            gate.wait();
+            gate
+        }
+
+        /// A job that had started would stay in `open(2)` of the FIFO.
+        fn await_no_jobs(&self) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while self.jobs.load(Ordering::Relaxed) > 0 {
+                assert!(Instant::now() < deadline, "the cancelled job started");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         fn assert_idle(&self, inet: &InetPort) {
             assert!(inet.lock().pending_netns.is_empty());
             assert!(inet.lock().settled_netns.is_empty());
@@ -6020,19 +6046,7 @@ mod tests {
         for (cancel, outcome) in cancels {
             let vm = Netns::new();
             let (port, inet) = vm.port(&vm.fifo);
-            // Every worker is held, so the request's job waits.
-            let gate = Arc::new(std::sync::Barrier::new(workers + 1));
-            let key = (vm.harness.host.code)().resources.table_id();
-            for _ in 0..workers {
-                let gate = Arc::clone(&gate);
-                let hold = move || {
-                    gate.wait();
-                    gate.wait();
-                };
-                try_submit_dirty_io_host_job(key, &DirtyHostJob::default(), hold)
-                    .expect("a free place in the queue");
-            }
-            gate.wait();
+            let gate = vm.hold_workers();
             let id = vm.park(port, req::OPEN, OPEN_TCP);
             assert_eq!(vm.jobs.load(Ordering::Relaxed), workers + 1);
             cancel(&vm, port);
@@ -6041,14 +6055,52 @@ mod tests {
             assert_eq!(vm.replies(), expected);
             vm.assert_idle(&inet);
             gate.wait();
-            // A job that had started would stay in `open(2)` of the FIFO.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while vm.jobs.load(Ordering::Relaxed) > 0 {
-                assert!(Instant::now() < deadline, "the cancelled job started");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            vm.await_no_jobs();
             assert_eq!(vm.replies(), []);
             vm.harness.host.stop();
+        }
+    }
+
+    /// The job stays queued until the replies are out, where a worker finds it.
+    #[test]
+    fn a_retired_netns_request_never_starts_before_its_reply() {
+        type Retire = fn(&Arc<InetPort>);
+        let retires: [(Retire, Result<Vec<u8>, u32>); 4] = [
+            (
+                |inet| InetDriver(Arc::clone(inet)).retire(),
+                Err(ATOM_BADARG),
+            ),
+            (
+                |inet| assert!(!InetDriver(Arc::clone(inet)).flush()),
+                Err(ATOM_BADARG),
+            ),
+            (
+                |inet| inet.lock().supersede_netns_open(req::CLOSE),
+                Ok(error("exbadseq")),
+            ),
+            // As for an exited caller, whose request goes without a reply.
+            (
+                |inet| {
+                    let mut desc = inet.lock();
+                    let request = desc.take_netns(0);
+                    desc.settled_netns.push((request, Ok(ok(b"taken"))));
+                },
+                Ok(ok(b"taken")),
+            ),
+        ];
+        for (retire, outcome) in retires {
+            let vm = Netns::new();
+            let (port, inet) = vm.port(&vm.fifo);
+            let gate = vm.hold_workers();
+            let id = vm.park(port, req::OPEN, OPEN_TCP);
+            retire(&inet);
+            assert_eq!(vm.replies(), []);
+            gate.wait();
+            vm.await_no_jobs();
+            assert_eq!(vm.replies(), [(id, outcome)]);
+            vm.assert_idle(&inet);
+            vm.harness.host.stop();
+            assert_eq!(vm.replies(), []);
         }
     }
 
@@ -6079,6 +6131,53 @@ mod tests {
         let _writer = vm.unblock();
         vm.harness.host.stop();
         assert_eq!(vm.replies(), []);
+    }
+
+    fn kill(harness: &Harness, port: RawWord) {
+        let (table, trap) = (&harness.host.table, harness.host.trap.as_ref());
+        let killed = DetachedTerm::immediate(RawWord::atom(harness.host.atom("killed")));
+        let closed = table.close_port_now(port, &killed, trap);
+        assert_eq!(closed, Ok(()));
+    }
+
+    /// `exit(Port, kill)` and a stopping VM do not flush. The table retires the
+    /// driver before its slot, so nothing is committed in between.
+    #[test]
+    fn a_netns_request_commits_nothing_to_a_killed_port() {
+        type Late = fn(&Arc<InetPort>, u64);
+        let finished: Late = |inet, id| {
+            let late = testing::socket(AddressFamily::INET, SocketType::STREAM).expect("late");
+            inet.finish_netns(id, NetnsDone::Open(Ok(late)));
+        };
+        let refused: Late = |inet, request_id| {
+            drop(NetnsCompletionGuard {
+                port: Arc::downgrade(inet),
+                request_id,
+                started: false,
+            });
+        };
+        for late in [finished, refused] {
+            let vm = Netns::new();
+            let (port, inet) = vm.port(&vm.fifo);
+            let id = vm.park(port, req::OPEN, OPEN_TCP);
+            InetDriver(Arc::clone(&inet)).retire();
+            late(&inet, id);
+            assert!(inet.lock().socket.is_none());
+            kill(&vm.harness, port);
+            assert_eq!(vm.replies(), [(id, Err(ATOM_BADARG))]);
+
+            // The same after the table has closed the port.
+            let (port, inet) = vm.port(&vm.fifo);
+            let id = vm.park(port, req::OPEN, OPEN_TCP);
+            kill(&vm.harness, port);
+            late(&inet, id);
+            assert!(inet.lock().socket.is_none());
+            assert_eq!(vm.replies(), [(id, Err(ATOM_BADARG))]);
+            vm.assert_idle(&inet);
+            let _writer = vm.unblock();
+            vm.harness.host.stop();
+            assert_eq!(vm.replies(), []);
+        }
     }
 
     #[test]

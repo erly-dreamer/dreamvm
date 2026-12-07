@@ -184,8 +184,24 @@ pub fn socket_registry_from_env(env: &CoreBifEnv<'_, '_, '_>) -> Arc<CoreSocketR
 }
 
 /// Where a registry's notifications go. Its sockets refer to it weakly, since
-/// the callback can own the table that holds them.
-type NotificationSink = RwLock<Option<CoreSocketSignalSink>>;
+/// it owns the table that holds them.
+struct NotificationSink {
+    callback: RwLock<Option<CoreSocketSignalSink>>,
+    table: SharedColdResourceTable,
+    closed_count: Arc<AtomicU64>,
+}
+
+impl NotificationSink {
+    /// A closed socket described by `info`. It stands in for one whose handles
+    /// are all gone, in the `'DOWN'` that reports this.
+    fn closed_socket(&self, info: ClosedCoreSocketInfo) -> ColdRef {
+        self.closed_count.fetch_add(1, Ordering::Relaxed);
+        self.table.alloc_resource_immediate_drop(CoreSocketSlot {
+            state: RwLock::new(CoreSocketSlotState::Closed(Box::new(info))),
+            closed_count: Arc::clone(&self.closed_count),
+        })
+    }
+}
 
 /// Sends `notes` to `sink`'s callback, which runs without the lock.
 fn emit_to(sink: &NotificationSink, notes: &[CoreSocketNotification]) {
@@ -193,6 +209,7 @@ fn emit_to(sink: &NotificationSink, notes: &[CoreSocketNotification]) {
         return;
     }
     let callback = sink
+        .callback
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
@@ -1919,6 +1936,12 @@ impl Drop for CoreSocketResource {
         let taken_sendfile = ctrl.sendfile_source.take();
         // Empty after an explicit close, which has told the observers.
         let monitors = core::mem::take(&mut ctrl.monitors);
+        let use_registry = ctrl.otp_opts.use_registry;
+        let closed_bits = ESOCK_STATE_CLOSING | ESOCK_STATE_CLOSED;
+        let states = (
+            ctrl.read_state | closed_bits,
+            ctrl.write_state | closed_bits,
+        );
         if let Some(&id) = self.id.get() {
             let mut idx = self
                 .registry_index
@@ -1950,9 +1973,13 @@ impl Drop for CoreSocketResource {
             .take();
         drop(taken);
         if !monitors.is_empty()
-            && let (Some(&id), Some(sink)) = (self.id.get(), self.sink.upgrade())
+            && let Some(sink) = self.sink.upgrade()
         {
-            let notes: Vec<_> = down_notes(monitors, id, "closed").collect();
+            // This socket's own handle is stale by now, and would not name a
+            // socket to whoever gets it in the message.
+            let info = ClosedCoreSocketInfo::of(self, use_registry, states);
+            let closed = sink.closed_socket(info);
+            let notes: Vec<_> = down_notes(monitors, closed.id(), "closed").collect();
             emit_to(&sink, &notes);
         }
     }
@@ -2359,10 +2386,17 @@ impl CoreSocketRegistry {
             custody.lock().set_nif_waker(&waker);
             waker
         };
+        let table = SharedColdResourceTable::new();
+        let closed_count = Arc::new(AtomicU64::new(0));
+        let sink = Arc::new(NotificationSink {
+            callback: RwLock::new(None),
+            table: table.clone(),
+            closed_count: Arc::clone(&closed_count),
+        });
         Self {
-            table: SharedColdResourceTable::new(),
+            table,
             open_count: Arc::new(AtomicU64::new(0)),
-            closed_count: Arc::new(AtomicU64::new(0)),
+            closed_count,
             total_opened: AtomicU64::new(0),
             default_use_registry: AtomicBool::new(true),
             debug: AtomicBool::new(false),
@@ -2370,7 +2404,7 @@ impl CoreSocketRegistry {
             net_debug: AtomicBool::new(false),
             registry_index: Arc::new(Mutex::new(SocketRegistryIndexInner::default())),
             armed: ArmedSockets::new(custody),
-            sink: Arc::default(),
+            sink,
             liveness: RwLock::new(None),
             file_descriptors: RwLock::new(None),
             net_policy: RwLock::new(CoreNetPolicy::HostUnrestricted),
@@ -2587,6 +2621,7 @@ impl CoreSocketRegistry {
     ) -> Option<CoreSocketSignalSink> {
         let mut guard = self
             .sink
+            .callback
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         core::mem::replace(&mut *guard, sink)
@@ -9024,7 +9059,7 @@ impl ImmutableSendfileYield {
         if !self.hold.socket.descriptor_is_current() {
             return Some(gone());
         }
-        // Held while sending, so that nothing is sent after a close.
+        // Held while sending, so that nothing is sent once a close is done.
         let guard = self
             .hold
             .socket
@@ -9047,6 +9082,10 @@ impl ImmutableSendfileYield {
             }
             if self.range.start == quantum_end {
                 return None;
+            }
+            // A close marks the socket before it waits for `inner`.
+            if self.hold.socket.is_closed() {
+                return Some(ImmutableSendEnd::Closed);
             }
             let chunk = &self.bytes[self.range.start..quantum_end];
             let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
@@ -15637,6 +15676,25 @@ mod tests {
         });
     }
 
+    /// A close marks the socket before it takes the descriptor away.
+    #[test]
+    fn an_immutable_sendfile_sends_nothing_once_a_close_has_begun() {
+        use std::io::Read as _;
+        with_socket_env(|env, reg| {
+            let (cold, res, mut peer) = immutable_transfer(env, reg, 4 << 20);
+            let mut work = start_immutable(env, &cold, 625, 0).expect_err("a yield");
+            let mut buf = vec![0; 1 << 16];
+            while let Ok(1..) = peer.read(&mut buf) {}
+            res.control().closed = true;
+            res.closed_flag.store(true, Ordering::Release);
+            assert!(res.inner.lock().unwrap().is_some());
+            let reply = step_immutable(env, work.as_mut()).expect("an end");
+            assert_eq!(elems(env, reply), [atom(env, "error"), atom(env, "closed")]);
+            let unread = peer.read(&mut buf).expect_err("nothing sent");
+            assert_eq!(unread.kind(), io::ErrorKind::WouldBlock);
+        });
+    }
+
     #[test]
     fn sendfile_rejects_a_bad_select_handle_before_it_sends() {
         use std::io::Read as _;
@@ -15777,15 +15835,19 @@ mod tests {
         with_socket_env(|_env, reg| {
             let notes = Arc::new(Mutex::new(Vec::new()));
             let seen = Arc::clone(&notes);
+            let table = reg.cold_table().clone();
             reg.set_notification_sink(Some(Arc::new(move |note| {
                 if let CoreSocketNotification::Down {
                     target_pid,
                     mon_ref,
+                    sock,
                     reason,
-                    ..
                 } = note
                 {
-                    seen.lock().unwrap().push((target_pid, mon_ref, reason));
+                    // What the message's socket term holds on to.
+                    let held = table.custody(sock).expect("a socket");
+                    let down = (target_pid, mon_ref, reason);
+                    seen.lock().unwrap().push((down, held));
                 }
             })));
             let watcher = RawWord::pid(78, 0);
@@ -15802,13 +15864,21 @@ mod tests {
             assert!(reg.demonitor_socket(collected.id(), 672));
             let id = collected.id();
             drop(collected);
-            assert_eq!(*notes.lock().unwrap(), [(watcher, 671, "closed")]);
+            let (down, reported) = notes.lock().unwrap().pop().expect("a 'DOWN'");
+            assert_eq!(down, (watcher, 671, "closed"));
+            assert!(notes.lock().unwrap().is_empty());
+            // The message names a closed socket, for as long as it is kept.
+            let again = reg.monitor_socket(reported.id(), watcher, 675);
+            assert_eq!(again, CoreSocketMonitor::Closed);
+            assert_eq!(reg.closed_socket_count(), 1);
+            drop(reported);
+            assert_eq!(reg.closed_socket_count(), 0);
             // Nothing tells the retired handle from that of another table.
             let gone = reg.monitor_socket(id, watcher, 674);
             assert_eq!(gone, CoreSocketMonitor::NotASocket);
             reg.retire_socket(closed.id());
             drop(closed);
-            assert_eq!(notes.lock().unwrap().len(), 2);
+            assert_eq!(notes.lock().unwrap().len(), 1);
         });
     }
 

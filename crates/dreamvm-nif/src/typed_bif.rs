@@ -1556,12 +1556,17 @@ impl DirtyHostJob {
         !self.0.swap(true, Ordering::AcqRel)
     }
 
+    /// Keeps the job from starting, unless it has. This only sets the flag, so
+    /// it may run under any lock; [`Self::cancel`] then drops a queued job.
+    pub fn revoke(&self) {
+        self.claim();
+    }
+
     /// Drops the job without running it and frees its place in the queue,
     /// unless it has started. Dropping it runs what the job does when dropped.
     pub fn cancel(&self) {
-        if self.claim() {
-            pool_for(TypedDirtySchedule::Io).remove_queued(self);
-        }
+        self.revoke();
+        pool_for(TypedDirtySchedule::Io).remove_queued(self);
     }
 }
 

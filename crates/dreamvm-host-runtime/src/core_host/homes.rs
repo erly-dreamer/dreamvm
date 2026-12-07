@@ -12660,7 +12660,36 @@ open_op() -> 16#03f1a301.
 netns_open(Path) ->
     Ms = [erlang, erts_internal],
     [ok = netns_open(Path, M) || M <- Ms],
+    [ok = trace_order(M) || M <- Ms, _ <- lists:seq(1, 20)],
     given_up(Path, Ms).
+
+%% A worker that answers at once does not overtake the trace of the request,
+%% though the caller's turn still has much to report to the tracer before it.
+trace_order(M) ->
+    Open = open_op(),
+    S = open_port({spawn_driver, "tcp_inet"}, [binary]),
+    ok = prim_inet:setopts(S, [{netns, <<"/nonexistent/ns">>}]),
+    Ns = lists:seq(1, 300),
+    Other = spawn(fun() -> receive stop -> ok end end),
+    {Child, Mon} = spawn_monitor(fun() ->
+        receive go -> ok end,
+        [Other ! N || N <- Ns],
+        M:port_control(S, Open, <<1, 1, 0>>)
+    end),
+    1 = erlang:trace(S, true, [send, 'receive']),
+    1 = erlang:trace(Child, true, [send]),
+    Child ! go,
+    receive {'DOWN', Mon, process, Child, normal} -> ok end,
+    Expected = [{trace, Child, send, N, Other} || N <- Ns] ++
+        [{trace, S, 'receive', {Child, {control, {Open, <<1, 1, 0>>}}}},
+         {trace, S, send, {S, {control, <<0, "enoent">>}}, Child}],
+    [receive T when element(1, T) =:= trace -> E = T after 5000 -> exit(no_trace) end
+     || E <- Expected],
+    Other ! stop,
+    1 = erlang:trace(S, false, [all]),
+    true = port_close(S),
+    [] = traces(0),
+    ok.
 
 netns_open(Path, M) ->
     Self = self(),
@@ -12767,10 +12796,12 @@ profile(S, Seen) ->
         {events, To} -> To ! {profile, lists:reverse(Seen)}
     end.
 
-traces() ->
+traces() -> traces(50).
+
+traces(Wait) ->
     receive
-        T when element(1, T) =:= trace -> [T | traces()]
-    after 50 -> []
+        T when element(1, T) =:= trace -> [T | traces(Wait)]
+    after Wait -> []
     end.
 
 port_monitors(_) ->
@@ -12804,6 +12835,13 @@ no_monitors(L, N) when N > 0 ->
 socket_monitors(_) ->
     {ok, S} = socket:open(inet, dgram, udp, #{use_registry => false}),
     Live = erlang:monitor(socket, S),
+    %% No process lists its socket monitors, to itself or to others.
+    Self = self(),
+    {monitors, []} = process_info(Self, monitors),
+    {Asker, Asked} = spawn_monitor(fun() -> exit(process_info(Self, monitors)) end),
+    receive {'DOWN', Asked, process, Asker, Listed} ->
+        {monitors, [{process, Asker}]} = Listed
+    end,
     Tagged = erlang:monitor(socket, S, [{tag, {my, tag}}]),
     Dropped = erlang:monitor(socket, S),
     true = erlang:demonitor(Dropped, [flush, info]),
@@ -12832,10 +12870,16 @@ socket_monitors(_) ->
     %% A socket that is collected closes.
     {Last, Unread} = unreachable(),
     true = erlang:garbage_collect(),
-    receive {'DOWN', Last, socket, {'$socket', _}, closed} -> ok
+    Collected = receive {'DOWN', Last, socket, {'$socket', _} = C, closed} -> C
     after 5000 -> exit(no_down)
     end,
     false = erlang:demonitor(Unread, [flush, info]),
+    %% The message names a closed socket.
+    Again = erlang:monitor(socket, Collected),
+    receive {'DOWN', Again, socket, Collected, noproc} -> ok
+    after 5000 -> exit(no_second_down)
+    end,
+    {error, closed} = socket:sockname(Collected),
     empty(),
     ok.
 
