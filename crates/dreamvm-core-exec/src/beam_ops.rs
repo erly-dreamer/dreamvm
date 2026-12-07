@@ -2459,68 +2459,40 @@ pub fn finish_jit_guard_yield_inline(
 /// `Err` is the handler's pc or the turn's outcome, as [`raise_bif_site_error`]
 /// returns it.
 ///
-/// `args` are the call's arguments, read from `site` before the call; they may come
-/// from any register or literal, so the x registers are left alone. `heap_start` is
-/// `young_top` from before the call.
-#[allow(clippy::too_many_arguments)]
+/// `heap_start` is `young_top` from before the call.
 pub fn finish_jit_core_bif_site_failure(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     site: &BifSiteDesc,
-    args: &mut [RawWord],
     heap_start: usize,
     mut failure: CoreBifFailure,
     overflow: Option<dreamvm_core_heap::OverflowScratch>,
 ) -> Result<RawWord, Result<usize, TurnOutcome>> {
-    settle_failed_bif_overflow(env, heap_start, overflow, args, &mut failure);
-    if matches!(failure, CoreBifFailure::Yield(_)) {
-        // The slices can collect, so the arguments stay rooted below them.
-        let base = env.saved_words.len();
-        env.saved_words.extend_from_slice(args);
-        let done = finish_yielding_inline(env, Err(failure));
-        args.copy_from_slice(&env.saved_words[base..base + args.len()]);
-        env.saved_words.truncate(base);
-        failure = match done {
-            Ok(val) => {
-                charge_bif_extra_reductions(env.reductions_left, env.cold_suspended);
-                return Ok(val);
-            }
-            Err(failure) => failure,
-        };
+    settle_failed_bif_overflow(env, heap_start, overflow, &mut [], &mut failure);
+    let done = finish_yielding_inline(env, Err(failure));
+    if done.is_ok() {
+        charge_bif_extra_reductions(env.reductions_left, env.cold_suspended);
+    } else {
+        let _ = take_bif_extra_reductions();
     }
-    let _ = take_bif_extra_reductions();
-    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
-        *env.pc = pc as u32;
-        *env.reductions_left = 0;
-        return Err(Err(TurnOutcome::YIELD));
-    }
-    // A `bif` instruction keeps the x registers and has no return address, so it
-    // cannot continue as a call.
-    if matches!(
-        failure,
-        CoreBifFailure::Trap(_) | CoreBifFailure::AwaitDirty | CoreBifFailure::Yield(_)
-    ) {
-        clear_bif_call_meta();
-        return Err(Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_INSN)));
-    }
+    let reason = match done {
+        Ok(val) => return Ok(val),
+        Err(_) if dreamvm_core_heap::quota::is_current_isolate_terminated() => {
+            *env.pc = pc as u32;
+            *env.reductions_left = 0;
+            return Err(Err(TurnOutcome::YIELD));
+        }
+        Err(CoreBifFailure::Fast(err, culprit)) => bif_err_to_reason_word(env, err, culprit),
+        Err(CoreBifFailure::Cold { reason, .. }) => reason,
+        // A `bif` instruction keeps the x registers and has no return address, so it
+        // cannot continue as a call.
+        Err(CoreBifFailure::Trap(_) | CoreBifFailure::AwaitDirty | CoreBifFailure::Yield(_)) => {
+            clear_bif_call_meta();
+            return Err(Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_INSN)));
+        }
+    };
     let reds = *env.reductions_left;
-    let arity_u = args.len();
-    Err(
-        match raise_core_bif_failure(
-            env,
-            pc,
-            reds,
-            failure,
-            site.mod_atom,
-            site.fun_atom,
-            args,
-            arity_u,
-        ) {
-            Ok(Some(handler_pc)) => Ok(handler_pc),
-            Ok(None) => Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)),
-            Err(out) => Err(out),
-        },
-    )
+    Err(raise_bif_site_error(env, pc, reds, site, reason))
 }
 
 fn resolve_public_bif_slot_ic(

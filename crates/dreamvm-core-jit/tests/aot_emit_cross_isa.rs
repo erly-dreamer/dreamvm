@@ -13,8 +13,8 @@ use std::process::Command;
 use std::str::FromStr;
 use std::time::Duration;
 
-use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::{CodeModule, CodeServer, Insn};
 use dreamvm_core_jit::aot_object_format::{
     Architecture, BinaryFormat, File, Object, ObjectSection, ObjectSymbol, SectionKind, SymbolScope,
 };
@@ -248,4 +248,17 @@ fn an_aot_object_binds_only_where_the_loader_made_the_same_nif_stub_rewrites() {
     assert_ne!(compiled.meta.aot_key, code_mod.raw_sha256);
     assert_eq!(lacking.aot_key(), lacking.raw_sha256);
     assert_ne!(lacking.aot_key(), compiled.meta.aot_key);
+}
+
+#[test]
+fn aot_rejects_big_endian_aarch64() {
+    let module = CodeModule::new(1, &[Insn::ret(0)], [], &[], 0);
+    let triple = AotTargetTriple::from_str("aarch64_be-unknown-linux-gnu").expect("valid triple");
+    let err = compile_module_aot_object(&module, FrozenAtomBase::bootstrap(), Some(triple))
+        .expect_err("rejected");
+    assert!(
+        err.to_string()
+            .contains("unsupported AOT target architecture"),
+        "{err}"
+    );
 }

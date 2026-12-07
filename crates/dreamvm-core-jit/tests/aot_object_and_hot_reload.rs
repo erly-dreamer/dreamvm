@@ -10,8 +10,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::{CodeServer, FAULT_BAD_INSN};
 use dreamvm_core_exec::beam_ops::BeamExecResult;
 use dreamvm_core_jit::aot_object_format::{
     BinaryFormat, File, Object, ObjectSection, ObjectSymbol, SymbolScope,
@@ -924,4 +924,48 @@ score_chars([H | T], S) -> score_chars(T, (S * 31 + H) band 16#1FFFFFFF).
             expected
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn aot_code_without_its_descriptor_faults_as_a_bad_instruction() {
+    let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let beam = compile_erl_to_beam(
+        scratch.path(),
+        "aot_no_map_op",
+        "-module(aot_no_map_op).\n-export([run/0, get/1]).\n\
+         run() -> get(#{k => 1}).\nget(#{k := V}) -> V;\nget(_) -> none.\n",
+    );
+    let frozen = Arc::new(FrozenAtomBase::from_beam_iff_slices([beam.as_slice()]).unwrap());
+    let load = |atoms: &AtomTable| {
+        let mut module = load_beam_module(&beam, atoms).unwrap();
+        assert!(!module.map_ops.is_empty());
+        module.map_ops.clear();
+        module
+    };
+    let offline = load(&AtomTable::with_frozen_base(Arc::clone(&frozen)));
+    let aot = compile_module_aot_object(&offline, &frozen, None).expect("AOT compile");
+    let artifact = link_and_load_aot_artifacts(
+        scratch.path(),
+        &[("aot_no_map_op", &aot.object_bytes, &aot.meta)],
+    )
+    .remove(0);
+
+    let atoms = AtomTable::with_frozen_base(frozen);
+    let mut server = CodeServer::new();
+    let name = server.register_module(load(&atoms)).name_atom;
+    let mod_id = server.active_id_of(name).unwrap();
+    let mut engine = dreamvm_core_jit::AotRuntimeEngine::new();
+    engine
+        .register_static_aot(&server, mod_id, aot.meta.aot_key, artifact)
+        .expect("bind");
+    let (result, stats) = engine
+        .execute_beam_mfa_with_stats(&server, &atoms, "aot_no_map_op", "run", &[], 64, 0)
+        .unwrap();
+    assert!(stats.native_turns > 0);
+    assert!(
+        matches!(result, Some(BeamExecResult::Fault { code, .. }) if code == FAULT_BAD_INSN),
+        "{result:?}"
+    );
 }

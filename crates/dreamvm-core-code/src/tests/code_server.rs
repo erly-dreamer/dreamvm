@@ -495,3 +495,25 @@ fn a_restored_boot_snapshot_reads_each_modules_literals_without_pinning_pool_cop
     assert!(restored_verified.literal_pool.len() <= 1);
     assert!(restored_verified.is_spec_verified_with_literals(&literals, Some(&atoms)));
 }
+
+#[test]
+fn a_module_clone_gets_its_own_instance_and_claim() {
+    let code = module(7);
+    let claim_of = |code: &CodeModule| code.whole_module_claim(Ordering::Acquire);
+    code.whole_module_claim
+        .store(WHOLE_MODULE_COMPILING, Ordering::Release);
+    let clone = code.clone_with_fresh_ics();
+    assert_ne!(clone.instance_id(), code.instance_id());
+    assert_eq!(claim_of(&clone), WHOLE_MODULE_IDLE);
+
+    assert!(code.publish_jit_rx_with_fast(1, &[2], Arc::new(())));
+    assert!(!code.publish_jit_rx_with_fast(3, &[4], Arc::new(())));
+    assert_eq!(code.rx_entry_for_pc(0), 1);
+    assert_eq!(claim_of(&code.clone_with_fresh_ics()), WHOLE_MODULE_READY);
+    let stripped = code.clone_with_fresh_ics_without_jit();
+    assert_eq!(claim_of(&stripped), WHOLE_MODULE_IDLE);
+
+    code.clear_jit_entries_and_ics();
+    assert_eq!(claim_of(&code), WHOLE_MODULE_REFUSED);
+    assert_eq!(claim_of(&code.clone_with_fresh_ics()), WHOLE_MODULE_REFUSED);
+}

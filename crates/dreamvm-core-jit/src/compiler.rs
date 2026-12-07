@@ -18249,6 +18249,10 @@ struct CompileQueueState {
     closed: bool,
 }
 
+#[cfg(all(test, feature = "jit"))]
+#[path = "tests/compile_claims.rs"]
+mod compile_claims;
+
 /// The `dream-jit` workers' small-first LIFO queue and in-flight compile counter.
 #[cfg(feature = "jit")]
 struct BackgroundCompiles {
@@ -19230,6 +19234,7 @@ mod spec_verified_tier2_tests {
             "riscv64gc-unknown-linux-gnu",
             "s390x-unknown-linux-gnu",
             "i686-unknown-linux-gnu",
+            "aarch64_be-unknown-linux-gnu",
         ] {
             let triple = Triple::from_str(unsupported).expect("valid target-lexicon triple");
             let err = JitCompiler::new_for_triple(triple, false, true)

@@ -66,6 +66,9 @@ pub use safe_aot_entry::{JitModuleEntryFn, StaticNativeArtifact};
 pub use target_lexicon::{Architecture as AotArchitecture, Triple as AotTargetTriple};
 
 #[cfg(all(test, feature = "jit"))]
+#[path = "tests/bif_settlement.rs"]
+mod bif_settlement;
+#[cfg(all(test, feature = "jit"))]
 #[path = "tests/module_admission.rs"]
 mod module_admission;
 #[cfg(all(test, feature = "jit"))]

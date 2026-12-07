@@ -1,0 +1,306 @@
+//! Compiled code belongs to one module instance and surface, and every tier-up claim
+//! ends: published, refused, or released to be claimed again.
+
+#![forbid(unsafe_code)]
+
+use core::sync::atomic::Ordering;
+
+use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::{
+    JIT_STATE_REFUSED, JIT_WARMUP_THRESHOLD, WHOLE_MODULE_COMPILING, WHOLE_MODULE_IDLE,
+    WHOLE_MODULE_READY, WHOLE_MODULE_REFUSED,
+};
+
+use super::*;
+use crate::module_admission::fixture;
+
+/// A code server with one module `small`, which compiles as a whole.
+fn small_module() -> (CodeServer, u32) {
+    let mut cs = CodeServer::new();
+    let atom = dreamvm_core_word::ATOM_OK;
+    let mut module = CodeModule::new(atom, &[Insn::ret(0)], [], &[], 0);
+    module.exports.insert((atom, 1), 0);
+    cs.register_module(module);
+    let id = cs.active_id_of(atom).expect("registered");
+    (cs, id)
+}
+
+/// A code server with the `unicode_util` module, which compiles per function, and the entry pc
+/// of a function too large for the fast lane.
+fn large_function() -> (CodeServer, u32, u32) {
+    let atoms = AtomTable::with_bootstrap();
+    let mut cs = CodeServer::new();
+    let module = load_beam_module(&fixture("unicode_util"), &atoms).expect("load");
+    let pc = (0..module.functions.len())
+        .find(|&fi| {
+            module
+                .function_pc_range(fi)
+                .is_some_and(|(s, e)| (JIT_WHOLE_MODULE_LIMIT + 1..2_000).contains(&(e - s)))
+        })
+        .map(|fi| module.functions[fi].entry_pc)
+        .expect("a large function");
+    let name = module.name_atom;
+    cs.register_module(module);
+    let id = cs.active_id_of(name).expect("registered");
+    (cs, id, pc)
+}
+
+fn warm(module: &CodeModule, pc: u32) {
+    for _ in 0..1_000 {
+        module.note_warmup_call(pc);
+    }
+}
+
+fn claim(cs: &CodeServer, id: u32, pc: u32) -> JitClaimToken {
+    let module = cs.get_arc_by_id(id).expect("module");
+    warm(module, pc);
+    module.try_claim_tierup(pc).expect("claimable")
+}
+
+fn job(cs: &CodeServer, id: u32, pc: u32) -> CompileJob {
+    let token = claim(cs, id, pc);
+    let unit_insns = match token.claim() {
+        JitTierClaim::WholeModule => token.module().insns.len(),
+        JitTierClaim::Function(fi) => {
+            let (start, end) = token.module().function_pc_range(fi).expect("range");
+            end - start
+        }
+    };
+    CompileJob {
+        mod_id: id,
+        token,
+        unit_insns,
+        literals: cs.global_literals(),
+        sandbox_surface: SandboxSurface::TrustedNode,
+    }
+}
+
+fn whole_claim(cs: &CodeServer, id: u32) -> u8 {
+    cs.get_by_id(id)
+        .expect("module")
+        .whole_module_claim(Ordering::Acquire)
+}
+
+/// Counts a worker that `spawn_worker_thread` then fails to start: no address space
+/// holds its stack.
+fn fail_to_spawn(engine: &SharedJitEngine, fast_lane_only: bool) {
+    {
+        let mut st = engine.compiles.state.lock().unwrap();
+        st.live_workers += 1;
+        if fast_lane_only {
+            st.spawned_fast = true;
+        } else {
+            st.spawned_general += 1;
+        }
+    }
+    engine.spawn_worker_thread("unstartable".to_owned(), fast_lane_only, 1 << 50);
+}
+
+#[test]
+fn copied_code_servers_do_not_share_compiled_code() {
+    let (original, id) = small_module();
+    let mut jit = JitEngine::new(false).expect("host JIT");
+    let trusted_code = jit.get_or_compile(&original, id).expect("compile");
+    // The copy replaces the published module; both share the new surface.
+    let mut copy = original.clone();
+    copy.set_sandbox_surface_mut(SandboxSurface::PureScript);
+    let instance = |cs: &CodeServer| cs.get_by_id(id).expect("module").instance_id();
+    assert_ne!(instance(&original), instance(&copy));
+
+    let copy_code = jit.get_or_compile(&copy, id).expect("compile");
+    let original_code = jit.get_or_compile(&original, id).expect("compile");
+    assert!(!Arc::ptr_eq(&copy_code, &original_code));
+    for (cs, code) in [
+        (&original, &trusted_code),
+        (&original, &original_code),
+        (&copy, &copy_code),
+    ] {
+        let key = (instance(cs), code.sandbox_surface);
+        assert!(Arc::ptr_eq(&jit.cache.compiled_by_id[&key], code));
+    }
+    assert_eq!(jit.cache.compiled_by_id.len(), 3);
+    assert_eq!(jit.compiled_module_count(), 2);
+    for (cs, code) in [(&original, &original_code), (&copy, &copy_code)] {
+        assert_eq!(code.sandbox_surface, SandboxSurface::PureScript);
+        assert!(Arc::ptr_eq(&jit.get_or_compile(cs, id).unwrap(), code));
+    }
+}
+
+#[test]
+fn the_cache_drops_code_of_dead_modules() {
+    let mut jit = JitEngine::new(false).expect("host JIT");
+    jit.cache.sweep_at = 4;
+    let (kept, id) = small_module();
+    jit.get_or_compile(&kept, id).expect("compile");
+    for _ in 0..3 {
+        let (dead, id) = small_module();
+        jit.get_or_compile(&dead, id).expect("compile");
+    }
+    // The last of the three was alive when the fourth unit made the sweep due.
+    assert_eq!(jit.cache.compiled_by_id.len(), 2);
+    let key = (
+        kept.get_by_id(id).unwrap().instance_id(),
+        SandboxSurface::TrustedNode,
+    );
+    assert!(jit.cache.compiled_by_id.contains_key(&key));
+}
+
+#[test]
+fn one_thread_claims_a_whole_module_and_a_dropped_claim_returns() {
+    let (cs, id) = small_module();
+    let module = cs.get_arc_by_id(id).unwrap();
+    warm(module, 0);
+    let tokens: Vec<_> = std::thread::scope(|scope| {
+        let claims: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| module.try_claim_tierup(0)))
+            .collect();
+        claims
+            .into_iter()
+            .filter_map(|claim| claim.join().unwrap())
+            .collect()
+    });
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(whole_claim(&cs, id), WHOLE_MODULE_COMPILING);
+    drop(tokens);
+    assert_eq!(whole_claim(&cs, id), WHOLE_MODULE_IDLE);
+    claim(&cs, id, 0).finish();
+    assert_eq!(whole_claim(&cs, id), WHOLE_MODULE_REFUSED);
+    assert!(module.try_claim_tierup(0).is_none());
+}
+
+#[test]
+fn an_invalidated_claim_neither_publishes_nor_settles_the_next_one() {
+    let (cs, id) = small_module();
+    let stale = claim(&cs, id, 0);
+    cs.get_by_id(id).unwrap().clear_jit_entries_and_ics();
+    let current = claim(&cs, id, 0);
+    assert!(!stale.begin_publish());
+    stale.finish();
+    assert_eq!(whole_claim(&cs, id), WHOLE_MODULE_COMPILING);
+    assert!(current.begin_publish());
+}
+
+#[test]
+fn a_publication_loser_keeps_the_winners_code() {
+    let (cs, id) = small_module();
+    let engine = SharedJitEngine::new(false).expect("host JIT");
+    let late = job(&cs, id, 0);
+    let module = cs.get_by_id(id).unwrap();
+    let winner = JitEngine::new(false)
+        .unwrap()
+        .get_or_compile(&cs, id)
+        .expect("compile");
+    assert_eq!(whole_claim(&cs, id), WHOLE_MODULE_READY);
+
+    let loser = Arc::new(
+        engine
+            .compiler
+            .compile_module_with_context(module, None, None)
+            .expect("compile"),
+    );
+    assert!(!loser.publish_module(module).expect("entry address"));
+    execute_background_compile_job(&engine.inner, Some(&engine.compiler), late);
+    assert_eq!(whole_claim(&cs, id), WHOLE_MODULE_READY);
+    let published = crate::runtime::published_module(module).expect("published");
+    assert!(Arc::ptr_eq(&published, &winner));
+    let other = JitEngine::new(false).unwrap().get_or_compile(&cs, id);
+    assert!(Arc::ptr_eq(&other.unwrap(), &winner));
+}
+
+#[test]
+fn a_job_without_a_compiler_for_its_surface_is_refused() {
+    let engine = SharedJitEngine::new(false).expect("host JIT");
+    let (cs, id) = small_module();
+    execute_background_compile_job(&engine.inner, None, job(&cs, id, 0));
+    assert_eq!(whole_claim(&cs, id), WHOLE_MODULE_REFUSED);
+    assert_eq!(
+        cs.get_by_id(id).unwrap().module_rx_entry(Ordering::Acquire),
+        0
+    );
+
+    let (cs, id, pc) = large_function();
+    let module = cs.get_by_id(id).unwrap();
+    let slot = module.func_slot_index_containing_pc(pc).unwrap();
+    execute_background_compile_job(&engine.inner, None, job(&cs, id, pc));
+    assert_eq!(
+        module.func_jit_slots()[slot].state(Ordering::Acquire),
+        JIT_STATE_REFUSED
+    );
+}
+
+#[test]
+fn queue_shutdown_releases_queued_claims() {
+    let (cs, id) = small_module();
+    let engine = SharedJitEngine::new(false).expect("host JIT");
+    let queued = job(&cs, id, 0);
+    engine.compiles.state.lock().unwrap().jobs.push_back(queued);
+    drop(engine);
+    assert_eq!(whole_claim(&cs, id), WHOLE_MODULE_IDLE);
+}
+
+#[test]
+fn a_worker_panic_releases_its_claim_and_the_queue_behind_it() {
+    let (running, running_id) = small_module();
+    let (queued, queued_id) = small_module();
+    let engine = SharedJitEngine::new(false).expect("host JIT");
+    {
+        let mut st = engine.compiles.state.lock().unwrap();
+        st.jobs.push_back(job(&queued, queued_id, 0));
+        st.jobs.push_back(job(&running, running_id, 0));
+        st.live_workers = 1;
+        st.spawned_general = 1;
+    }
+    let compiles = Arc::clone(&engine.compiles);
+    std::thread::spawn(move || {
+        let _worker_exit = WorkerExitGuard {
+            compiles: &compiles,
+            fast_lane_only: false,
+        };
+        let _job = compiles.pop_next(false).expect("a job");
+        let _finished = FinishOnDrop(&compiles);
+        panic!("worker");
+    })
+    .join()
+    .expect_err("panicked");
+    assert_eq!(whole_claim(&running, running_id), WHOLE_MODULE_IDLE);
+    assert_eq!(whole_claim(&queued, queued_id), WHOLE_MODULE_IDLE);
+    assert_eq!(engine.live_worker_count(), 0);
+
+    // The queue still takes work.
+    engine.compile_in_background(&queued, queued_id, claim(&queued, queued_id, 0));
+    assert_eq!(engine.compiled_module_count(), 1);
+    assert_eq!(whole_claim(&queued, queued_id), WHOLE_MODULE_READY);
+}
+
+#[test]
+fn a_failed_general_spawn_releases_the_jobs_the_fast_lane_cannot_take() {
+    let (small, small_id) = small_module();
+    let (large, large_id, pc) = large_function();
+    let engine = SharedJitEngine::new(false).expect("host JIT");
+    {
+        // A fast-lane worker that is alive but has not taken its job yet.
+        let mut st = engine.compiles.state.lock().unwrap();
+        st.live_workers = 1;
+        st.spawned_fast = true;
+        st.jobs.push_back(job(&small, small_id, 0));
+        st.jobs.push_back(job(&large, large_id, pc));
+    }
+    fail_to_spawn(&engine, false);
+    {
+        let st = engine.compiles.state.lock().unwrap();
+        assert_eq!((st.live_workers, st.spawned_general), (1, 0));
+        assert!(st.spawned_fast && !st.closed);
+        assert_eq!(st.jobs.len(), 1);
+    }
+    assert_eq!(whole_claim(&small, small_id), WHOLE_MODULE_COMPILING);
+    let module = large.get_by_id(large_id).unwrap();
+    let slot = module.func_slot_index_containing_pc(pc).unwrap();
+    let state = module.func_jit_slots()[slot].state(Ordering::Acquire);
+    assert_eq!(state, JIT_WARMUP_THRESHOLD);
+
+    // Without any worker the rest is released too, and waiters return.
+    engine.compiles.on_worker_exit(true);
+    fail_to_spawn(&engine, true);
+    assert_eq!(whole_claim(&small, small_id), WHOLE_MODULE_IDLE);
+    assert_eq!(engine.compiled_module_count(), 0);
+}

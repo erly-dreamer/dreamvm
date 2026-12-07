@@ -1764,13 +1764,7 @@ pub extern "C" fn rt_call_bif_site(
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
                     let settled = with_synced_env(actor, ctx, |env, _| {
                         dreamvm_core_exec::beam_ops::finish_jit_core_bif_site_failure(
-                            env,
-                            pc,
-                            &site,
-                            &mut args_buf[..arity_u],
-                            heap_start,
-                            fail,
-                            ov,
+                            env, pc, &site, heap_start, fail, ov,
                         )
                     });
                     return match settled {
@@ -2198,6 +2192,26 @@ pub extern "C" fn rt_exec_complex(
                     insn.reg_a16(),
                     insn.imm_u32() as usize,
                 )
+            }
+            x if x == Opcode::MapGetAtomIc as u8 => {
+                let map = env.regs[insn.b()];
+                let mut scratch_ic = 0u32;
+                let ic = env
+                    .ic_table
+                    .get_mut(insn.c_u8() as usize)
+                    .unwrap_or(&mut scratch_ic);
+                let found = env
+                    .heap
+                    .with_turn_read(map, |read, root| {
+                        dreamvm_core_heap::flatmap::map_get_atom(read, root, insn.imm_u32(), ic)
+                            .map(|val| val.raw())
+                    })
+                    .flatten();
+                let Some(val) = found else {
+                    return Err(TurnOutcome::fault(FAULT_BAD_MAP_GET));
+                };
+                env.regs[insn.a()] = val;
+                Ok(pc + 1)
             }
             x if x == Opcode::BGetMapElements as u8 => {
                 let Some(desc) = env.module.map_ops.get(insn.imm_u32() as usize) else {

@@ -104,14 +104,14 @@ fn not_admitted_display_distinguishes_rejection_reasons() {
     );
 }
 
-fn fixture(name: &str) -> Vec<u8> {
+pub(crate) fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../dreamvm-test-support/fixtures/otp")
         .join(format!("{name}.beam"));
     std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-fn compile_beam_src(tag: &str, filename: &str, src: &str) -> Vec<u8> {
+pub(crate) fn compile_beam_src(tag: &str, filename: &str, src: &str) -> Vec<u8> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("discover pinned OTP");
     otp.require_canonical_beam()
         .expect("canonical C BEAM installation");
