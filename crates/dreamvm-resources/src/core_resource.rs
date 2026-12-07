@@ -569,7 +569,6 @@ pub type PidLivenessHook = Arc<dyn Fn(RawWord) -> bool + Send + Sync>;
 pub struct CoreResourceOwnerRegistry {
     domain: CoreVmDomainId,
     stopped: AtomicBool,
-    has_custom_node: AtomicBool,
     node_identity: RwLock<(erly_symbols::Atom, u32)>,
     buckets: Mutex<OwnerBuckets>,
     leases: Mutex<OwnerLeases>,
@@ -589,7 +588,6 @@ impl CoreResourceOwnerRegistry {
         Self {
             domain: CoreVmDomainId::next(),
             stopped: AtomicBool::new(false),
-            has_custom_node: AtomicBool::new(false),
             node_identity: RwLock::new((erly_symbols::Atom::from_static("nonode@nohost"), 0)),
             buckets: Mutex::new(OwnerBuckets::default()),
             leases: Mutex::new(OwnerLeases::default()),
@@ -600,12 +598,10 @@ impl CoreResourceOwnerRegistry {
     /// Update the VM's canonical node atom and creation stamped on [`Pid`](erly_symbols::Pid)
     /// values delivered to [`CoreOnOwnerDown::on_owner_down`].
     pub fn set_node_identity(&self, node: erly_symbols::Atom, creation: u32) {
-        let is_default = node.as_str() == "nonode@nohost" && creation == 0;
         *self
             .node_identity
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = (node, creation);
-        self.has_custom_node.store(!is_default, Ordering::Release);
     }
 
     /// Update the VM's incarnation creation while preserving the configured node atom.
@@ -615,21 +611,11 @@ impl CoreResourceOwnerRegistry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.1 = creation;
-        let is_default = guard.0.as_str() == "nonode@nohost" && creation == 0;
-        self.has_custom_node.store(!is_default, Ordering::Release);
     }
 
     #[inline]
     fn resolve_erly_pid(&self, owner: CorePid) -> ErlyPid {
         let parts = owner.parts();
-        if !self.has_custom_node.load(Ordering::Acquire) {
-            return ErlyPid::new(
-                erly_symbols::Atom::from_static("nonode@nohost"),
-                parts.local_id(),
-                parts.packed_serial(),
-                0,
-            );
-        }
         let (node, creation) = self
             .node_identity
             .read()
@@ -2605,6 +2591,53 @@ mod tests {
                 .expect("canonical custom conversion");
         assert_eq!(observed_custom, canonical_custom);
         assert_eq!(observed_custom.serial(), expected_serial);
+    }
+
+    /// Concurrent identity writers never expose a mixture of their identities:
+    /// every pid owner-down could deliver names one writer's whole node and
+    /// creation, and the settled identity is the one it delivers.
+    #[test]
+    fn concurrent_identity_writers_publish_whole_identities() {
+        let pid = CorePid::from_raw(RawWord::local_pid(5, 19, 4242)).expect("valid local pid");
+        let custom = erly_symbols::Atom::from_static("node@example");
+        let default = erly_symbols::Atom::from_static("nonode@nohost");
+        let registry = Arc::new(CoreResourceOwnerRegistry::new());
+        let done = Arc::new(AtomicBool::new(false));
+
+        let observer = {
+            let (registry, done) = (Arc::clone(&registry), Arc::clone(&done));
+            let (custom, default) = (custom.clone(), default.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    let seen = registry.resolve_erly_pid(pid);
+                    let identity = (seen.node().clone(), seen.creation());
+                    assert!(
+                        identity == (custom.clone(), 9) || identity == (default.clone(), 0),
+                        "observed a mixed identity: {identity:?}"
+                    );
+                }
+            })
+        };
+        let writers: Vec<_> = [(custom.clone(), 9), (default.clone(), 0)]
+            .into_iter()
+            .map(|(node, creation)| {
+                let registry = Arc::clone(&registry);
+                std::thread::spawn(move || {
+                    for _ in 0..20_000 {
+                        registry.set_node_identity(node.clone(), creation);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("identity writer");
+        }
+        done.store(true, Ordering::Release);
+        observer.join().expect("observer saw only whole identities");
+
+        let settled = registry.node_identity.read().expect("identity").clone();
+        let resolved = registry.resolve_erly_pid(pid);
+        assert_eq!((resolved.node().clone(), resolved.creation()), settled);
     }
 
     /// Owner binding, close, and owner-down sweeps racing on one resource.

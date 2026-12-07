@@ -309,6 +309,15 @@ impl<T> FallbackTask<T> {
     }
 }
 
+impl<T> Drop for FallbackTask<T> {
+    /// An abandoned waiter releases its registered waker now; the job keeps
+    /// running and only its result is discarded.
+    fn drop(&mut self) {
+        let abandoned = self.state.lock_inner().waker.take();
+        drop(abandoned);
+    }
+}
+
 impl<T> Future for FallbackTask<T> {
     type Output = Result<T, FallbackTaskError>;
 
@@ -651,6 +660,38 @@ mod tests {
             waker.clone()
         });
         assert_eq!(polled, Poll::Ready(Ok(7)));
+    }
+
+    #[test]
+    fn dropping_the_task_releases_its_registered_waker_before_the_job_finishes() {
+        struct Idle(AtomicBool);
+        impl Wake for Idle {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let state = Arc::new(FallbackTaskState::<u32>::new());
+        let mut task = FallbackTask {
+            state: Arc::clone(&state),
+        };
+        let probe = Arc::new(Idle(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&probe));
+        assert!(matches!(
+            Pin::new(&mut task).poll(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        ));
+        drop(waker);
+        assert_eq!(Arc::strong_count(&probe), 2, "the task state holds one");
+
+        drop(task);
+
+        assert_eq!(
+            Arc::strong_count(&probe),
+            1,
+            "an unfinished job must not keep the abandoned waiter's waker"
+        );
+        state.complete(Ok(1));
     }
 
     #[test]

@@ -9,14 +9,27 @@
 //! [`OsString`] values so a Unix host snapshot and child environment keep bytes
 //! that are not valid UTF-8. The `os:*` BIF boundary is responsible for
 //! converting between native strings and BEAM charlists.
+//!
+//! Names compare as the host does: bytewise on Unix, and without regard to case
+//! on Windows (`erts_osenv_t` makes the same choice). A Windows table keeps the
+//! spelling most recently assigned to a name.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::sync::RwLock;
 
+/// One variable, remembered under its comparison identity.
+struct Entry {
+    key: OsString,
+    value: OsString,
+}
+
 /// Ordered environment variables owned by one VM.
 pub struct EnvStore {
-    values: RwLock<BTreeMap<OsString, OsString>>,
+    /// Whether names that differ only in case denote one variable.
+    case_insensitive: bool,
+    /// Entries ordered by [`Self::identity`] of their names.
+    values: RwLock<BTreeMap<OsString, Entry>>,
 }
 
 impl core::fmt::Debug for EnvStore {
@@ -50,13 +63,30 @@ impl EnvStore {
         K: Into<OsString>,
         V: Into<OsString>,
     {
-        Self {
-            values: RwLock::new(
-                pairs
-                    .into_iter()
-                    .map(|(key, value)| (key.into(), value.into()))
-                    .collect(),
-            ),
+        Self::with_name_policy(cfg!(windows), pairs)
+    }
+
+    fn with_name_policy<I, K, V>(case_insensitive: bool, pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        let store = Self {
+            case_insensitive,
+            values: RwLock::default(),
+        };
+        for (key, value) in pairs {
+            store.put(key, value);
+        }
+        store
+    }
+
+    /// The key under which `name` is ordered and compared.
+    fn identity(&self, name: &OsStr) -> OsString {
+        match name.to_str() {
+            Some(text) if self.case_insensitive => OsString::from(text.to_uppercase()),
+            _ => name.to_owned(),
         }
     }
 
@@ -65,8 +95,8 @@ impl EnvStore {
         self.values
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key.as_ref())
-            .cloned()
+            .get(&self.identity(key.as_ref()))
+            .map(|entry| entry.value.clone())
     }
 
     /// Snapshot every pair in key-sorted order.
@@ -74,8 +104,8 @@ impl EnvStore {
         self.values
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .values()
+            .map(|entry| (entry.key.clone(), entry.value.clone()))
             .collect()
     }
 
@@ -86,10 +116,18 @@ impl EnvStore {
     /// before building a store (see the SDK environment builder), and the
     /// port launcher passes a snapshot to the child environment as recorded.
     pub fn put(&self, key: impl Into<OsString>, value: impl Into<OsString>) {
+        let key = key.into();
+        let identity = self.identity(&key);
         self.values
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.into(), value.into());
+            .insert(
+                identity,
+                Entry {
+                    key,
+                    value: value.into(),
+                },
+            );
     }
 
     /// Remove `key`. Missing keys are a no-op.
@@ -97,7 +135,7 @@ impl EnvStore {
         self.values
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key.as_ref());
+            .remove(&self.identity(key.as_ref()));
     }
 }
 
@@ -198,6 +236,52 @@ mod tests {
                 (OsString::from("VISIBLE"), OsString::from("yes")),
             ]
         );
+    }
+
+    #[test]
+    fn case_insensitive_names_share_one_variable_keeping_the_last_spelling() {
+        let store = EnvStore::with_name_policy(
+            true,
+            [("Path", "first"), ("PATH", "second"), ("Other", "x")],
+        );
+
+        assert_eq!(
+            store.get("path").as_deref(),
+            Some(std::ffi::OsStr::new("second"))
+        );
+        assert_eq!(
+            store.snapshot(),
+            vec![
+                ("Other".into(), "x".into()),
+                ("PATH".into(), "second".into()),
+            ]
+        );
+
+        store.unset("pAtH");
+        assert_eq!(store.get("PATH"), None);
+        assert_eq!(store.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn case_sensitive_names_stay_distinct() {
+        let store = EnvStore::with_name_policy(false, [("Path", "a"), ("PATH", "b")]);
+
+        assert_eq!(
+            store.get("Path").as_deref(),
+            Some(std::ffi::OsStr::new("a"))
+        );
+        assert_eq!(
+            store.get("PATH").as_deref(),
+            Some(std::ffi::OsStr::new("b"))
+        );
+        assert_eq!(store.get("path"), None);
+        assert_eq!(store.snapshot().len(), 2);
+    }
+
+    #[test]
+    fn host_policy_follows_the_platform() {
+        let store = EnvStore::from_pairs([("Mixed_Case", "v")]);
+        assert_eq!(store.get("MIXED_CASE").is_some(), cfg!(windows));
     }
 
     // -- RwLock poisoning ---------------------------------------------------
