@@ -474,6 +474,57 @@ fn two_modules_sharing_a_rust_type_stay_isolated_across_a_reload() {
     let _ = make_probe_a(&domain, &mut host, &mut owner);
 }
 
+/// A module that reloads to a layout-compatible replacement type keeps its live
+/// handles, even while another module still registers the original Rust type.
+#[test]
+fn a_compatible_reload_keeps_handles_while_another_module_holds_the_original_type() {
+    let domain = CoreResourceDomain::with_bootstrap_atoms();
+    let mut host = new_host(&domain);
+    let mut owner = RegionOwner::with_capacity(512, 64);
+    load(&domain, &mut host, "Elixir.HoldsOriginal", 1, |l| {
+        l.with_resource_type::<ProbeA>()
+    });
+    load(&domain, &mut host, "Elixir.Reloads", 1, |l| {
+        l.with_resource_type::<ProbeA>()
+    });
+    // Made under the later module, `Elixir.Reloads`.
+    let from_reloading = make_probe_a(&domain, &mut host, &mut owner);
+
+    load(&domain, &mut host, "Elixir.Reloads", 2, |l| {
+        l.with_resource_type::<ProbeTwin>()
+    });
+    // Read as the type the other module still holds.
+    assert!(handle_is_live::<ProbeA>(
+        &domain,
+        &mut host,
+        &mut owner,
+        from_reloading
+    ));
+}
+
+/// Two prior rows of one name and generation: a reload carries over from the one
+/// its type is layout-compatible with, whatever order the registry holds them in.
+#[test]
+fn a_reload_carries_over_from_the_compatible_one_of_two_same_named_rows() {
+    for _ in 0..32 {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        let mut host = new_host(&domain);
+        let mut owner = RegionOwner::with_capacity(512, 64);
+        load(&domain, &mut host, "Elixir.OpensTwice", 1, |l| {
+            l.with_resource_type::<ProbeA>()
+                .with_resource_type::<ProbeB>()
+        });
+        let from_a = make_probe_a(&domain, &mut host, &mut owner);
+
+        load(&domain, &mut host, "Elixir.OpensTwice", 2, |l| {
+            l.with_resource_type::<ProbeTwin>()
+        });
+        assert!(handle_is_live::<ProbeA>(
+            &domain, &mut host, &mut owner, from_a
+        ));
+    }
+}
+
 // ----------------------------------------------------------------------------
 // One selected registration serves an allocation
 // ----------------------------------------------------------------------------

@@ -1430,6 +1430,11 @@ fn encode_term_body_with_cache(
                             for key in keys {
                                 let fa = key.as_atom().ok_or(EtfEncodeErr::BadTerm)?;
                                 encode_atom_id(fa, atoms, dist_cache.as_deref_mut(), out)?;
+                                // The reserve above counted two bytes per name; a long
+                                // name must not carry the rest of the keys past the bound.
+                                if out.len() > max_bytes {
+                                    return Err(EtfEncodeErr::SystemLimit);
+                                }
                             }
                             for &v in vals.iter().rev() {
                                 stack.push(EncodeWork::Term(v));
@@ -5470,6 +5475,49 @@ mod wire_decode_tests {
         );
         assert_eq!(result.err(), Some(EtfDecodeErr::SystemLimit));
         assert_eq!(atoms.lookup("new_field"), None);
+    }
+
+    #[test]
+    fn native_record_field_names_obey_the_encode_budget() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+        // Two fields with 200-byte names: far more than the two bytes per name the
+        // up-front reserve counts.
+        let mut wire = b"\x83\x43\0\0\0\x02\0w\x02m1w\x02r1".to_vec();
+        for tag in ['a', 'b'] {
+            wire.extend([b'w', 200]);
+            wire.extend(std::iter::repeat_n(tag as u8, 200));
+        }
+        wire.extend(*b"a\x01a\x02");
+        let (slab, _) = decode_etf_v131_to_detached(
+            &wire,
+            &atoms,
+            &nodes,
+            &local_id,
+            None,
+            EtfDecodeOpts::default(),
+        )
+        .expect("record decodes");
+        let encode = |max| {
+            encode_etf_v131_bounded(
+                &slab.as_turn_read(),
+                slab.root,
+                &atoms,
+                &nodes,
+                &local_id,
+                EtfEncodeOpts::default(),
+                None,
+                max,
+            )
+        };
+        let whole = encode(usize::MAX).expect("unbounded encode");
+        assert_eq!(whole, wire);
+        assert_eq!(encode(whole.len()).as_deref(), Ok(whole.as_slice()));
+        // Inside the first name, inside the second, and just short of the values.
+        for max in [40, 250, whole.len() - 3] {
+            assert_eq!(encode(max), Err(EtfEncodeErr::SystemLimit), "max {max}");
+        }
     }
 
     #[test]

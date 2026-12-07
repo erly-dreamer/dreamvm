@@ -655,27 +655,26 @@ impl CoreResourceDomain {
         epoch_before: u64,
         slot_idx: usize,
     ) -> bool {
-        let module = self.type_owner(resource.type_id);
+        let modules = self.modules_of(resource.type_id);
         let reg = self
             .registered_types
             .read()
             .unwrap_or_else(|e| e.into_inner());
         // Any module's row of the handle's Rust type may be the one it was made
-        // under; a reloaded type has no row of its own, so its name finds one.
-        let mut own_rows = reg
+        // under. A module that reloaded to a layout-compatible replacement type
+        // keeps its instance under the replacement's row, which only its name
+        // finds, even while another module still holds a row of the original type.
+        let current = reg
             .values()
-            .filter(|m| m.type_id == resource.type_id)
-            .peekable();
-        let current = if own_rows.peek().is_some() {
-            own_rows.any(|m| m.instance == resource.type_instance)
-        } else if resource.layout.dylib_gen == 0 || resource.layout.type_name.is_empty() {
-            false
-        } else {
-            reg.values()
-                .filter(|m| m.is_named(module, resource.layout.type_name))
-                .max_by_key(|m| m.dylib_gen)
-                .is_some_and(|meta| meta.instance == resource.type_instance)
-        };
+            .any(|m| m.type_id == resource.type_id && m.instance == resource.type_instance)
+            || (resource.layout.dylib_gen != 0
+                && !resource.layout.type_name.is_empty()
+                && modules.iter().any(|&module| {
+                    reg.values()
+                        .filter(|m| m.is_named(module, resource.layout.type_name))
+                        .max_by_key(|m| m.dylib_gen)
+                        .is_some_and(|meta| meta.instance == resource.type_instance)
+                }));
         drop(reg);
         if current {
             TYPE_INSTANCE_CACHE.with(|slots| {
@@ -1840,25 +1839,31 @@ impl CoreModuleNifLoader {
                         .filter(|m| m.type_name == meta.type_name)
                         .count()
                         > 1;
-                    let prior = reg.get(&(owner, meta.type_id)).copied().or_else(|| {
-                        if meta.type_name.is_empty() || name_is_shared {
-                            return None;
-                        }
-                        reg.values()
-                            .filter(|m| m.is_named(owner, meta.type_name))
-                            .max_by_key(|m| m.dylib_gen)
-                            .copied()
-                    });
-                    if let Some(prev) = prior
-                        && (!self.from_cdylib || prev.dylib_gen == meta.dylib_gen)
-                        && if meta.layout_hash == 0 {
-                            meta.type_id == prev.type_id
-                                && meta.size == prev.size
-                                && meta.align == prev.align
-                        } else {
-                            prev.layout_matches(meta.layout_hash, meta.size, meta.align)
-                        }
-                    {
+                    let carries = |prev: &RegisteredTypeMeta| {
+                        (!self.from_cdylib || prev.dylib_gen == meta.dylib_gen)
+                            && if meta.layout_hash == 0 {
+                                meta.type_id == prev.type_id
+                                    && meta.size == prev.size
+                                    && meta.align == prev.align
+                            } else {
+                                prev.layout_matches(meta.layout_hash, meta.size, meta.align)
+                            }
+                    };
+                    // The row of the same Rust type, else the newest same-named row
+                    // this type can take over, ordered by generation then instance
+                    // so the choice never rests on map order.
+                    let prior = reg
+                        .get(&(owner, meta.type_id))
+                        .filter(|prev| carries(prev))
+                        .or_else(|| {
+                            if meta.type_name.is_empty() || name_is_shared {
+                                return None;
+                            }
+                            reg.values()
+                                .filter(|m| m.is_named(owner, meta.type_name) && carries(m))
+                                .max_by_key(|m| (m.dylib_gen, m.instance))
+                        });
+                    if let Some(prev) = prior {
                         meta.instance = prev.instance;
                     }
                 }
