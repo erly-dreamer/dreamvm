@@ -753,25 +753,26 @@ fn elixir_erl_options_env() -> Vec<String> {
 
 #[cfg(feature = "beam-std")]
 fn elixir_root_flags(has_embedded_elixir: bool) -> Result<Vec<String>, ExitCode> {
+    let pair = |lib: &Path| {
+        elixir_root_flag_pair(lib).map_err(|message| {
+            eprintln!("error: {message}");
+            ExitCode::from(EXIT_USAGE)
+        })
+    };
     if let Some(root) = explicit_env_elixir_root()? {
-        let lib = elixir_root_lib(&root);
-        return Ok(elixir_root_flag_pair(&lib));
+        return pair(&elixir_root_lib(&root));
     }
 
     if let Some(root) = configured_manifest_elixir_root()? {
-        let lib = elixir_root_lib(&root);
-        return Ok(elixir_root_flag_pair(&lib));
+        return pair(&elixir_root_lib(&root));
     }
 
     if has_embedded_elixir {
-        return Ok(elixir_root_flag_pair(Path::new(
-            dreamvm_core_code::EMBEDDED_ELIXIR_LIB,
-        )));
+        return pair(Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_LIB));
     }
 
     if let Some(root) = discover_elixir_root_on_path() {
-        let lib = elixir_root_lib(&root);
-        return Ok(elixir_root_flag_pair(&lib));
+        return pair(&elixir_root_lib(&root));
     }
 
     eprintln!(
@@ -840,15 +841,25 @@ fn explicit_env_elixir_root() -> Result<Option<PathBuf>, ExitCode> {
 }
 
 /// The `-elixir_root <lib> -pa <lib>/elixir/ebin` pair `bin/elixir` passes to `erl`.
+///
+/// The launcher's argument vector holds UTF-8 text, so a path that is not
+/// valid UTF-8 is refused rather than rewritten into a different path.
 #[cfg(feature = "beam-std")]
-pub(crate) fn elixir_root_flag_pair(lib: &Path) -> Vec<String> {
-    let elixir_ebin = lib.join("elixir").join("ebin");
-    vec![
+pub(crate) fn elixir_root_flag_pair(lib: &Path) -> Result<Vec<String>, String> {
+    let utf8 = |path: &Path| {
+        path.to_str().map(str::to_owned).ok_or_else(|| {
+            format!(
+                "the Elixir library path {} is not valid UTF-8, which the launcher cannot pass on",
+                path.display()
+            )
+        })
+    };
+    Ok(vec![
         "-elixir_root".to_string(),
-        lib.to_string_lossy().into_owned(),
+        utf8(lib)?,
         "-pa".to_string(),
-        elixir_ebin.to_string_lossy().into_owned(),
-    ]
+        utf8(&lib.join("elixir").join("ebin"))?,
+    ])
 }
 
 #[cfg(feature = "beam-std")]
@@ -2474,6 +2485,28 @@ mod unit_tests {
             compiled_runtime_bundle(RuntimeProfile::Minimal, ApplicationBundle::empty()).unwrap();
         assert!(!minimal.has_otp());
         assert!(!minimal.has_elixir());
+    }
+
+    #[test]
+    fn elixir_root_flags_carry_the_path_as_given() {
+        assert_eq!(
+            elixir_root_flag_pair(Path::new("/opt/elixir/lib")).unwrap(),
+            [
+                "-elixir_root",
+                "/opt/elixir/lib",
+                "-pa",
+                "/opt/elixir/lib/elixir/ebin"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elixir_root_flags_refuse_a_path_they_cannot_carry() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let lib = Path::new(std::ffi::OsStr::from_bytes(b"/opt/\xffelixir/lib"));
+        let error = elixir_root_flag_pair(lib).unwrap_err();
+        assert!(error.contains("not valid UTF-8"), "{error}");
     }
 
     #[test]

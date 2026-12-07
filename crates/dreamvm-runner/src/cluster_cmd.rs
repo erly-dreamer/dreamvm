@@ -1530,6 +1530,36 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn registered_name_search_covers_every_list_segment() {
+        let atom = |name: &str| Term::Atom(Atom::from_utf8(name.as_bytes()).unwrap());
+        let segmented = Term::List {
+            elements: vec![atom("first")],
+            tail: Box::new(Term::List {
+                elements: vec![atom("second")],
+                tail: Box::new(Term::Nil),
+            }),
+        };
+        assert_eq!(
+            proper_list_contains(&segmented, &atom("second")),
+            Some(true)
+        );
+        assert_eq!(
+            proper_list_contains(&segmented, &atom("absent")),
+            Some(false)
+        );
+        assert_eq!(
+            proper_list_contains(&Term::Nil, &atom("first")),
+            Some(false)
+        );
+
+        let improper = Term::List {
+            elements: vec![atom("first")],
+            tail: Box::new(atom("tail")),
+        };
+        assert_eq!(proper_list_contains(&improper, &atom("first")), None);
+    }
+
     type RecordedRpcCalls = Arc<Mutex<Vec<(String, String, Term)>>>;
 
     #[derive(Debug, thiserror::Error)]

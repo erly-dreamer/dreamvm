@@ -245,6 +245,53 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn displacement_never_replaces_a_sidecar_that_appeared_after_planning() {
+        let (_tmp, bin) = release_with_erts(&["erl", "erlc"]);
+        let planned = |name: &'static str| super::Planned {
+            name,
+            displace: Some((
+                super::entry_path(&bin, name),
+                super::displaced_path(&bin, name),
+            )),
+        };
+        // Planned when `erlc`'s sidecar was absent; someone then claimed it.
+        let plan = [planned("erl"), planned("erlc")];
+        std::fs::write(super::displaced_path(&bin, "erlc"), b"somebody else's").unwrap();
+
+        let error = super::apply_displacement(&plan).unwrap_err();
+
+        assert!(error.contains("cannot displace"), "{error}");
+        assert_eq!(
+            std::fs::read(super::displaced_path(&bin, "erlc")).unwrap(),
+            b"somebody else's"
+        );
+        assert_eq!(std::fs::read(bin.join("erlc")).unwrap(), b"erts");
+        // The earlier move is rolled back.
+        assert_eq!(std::fs::read(bin.join("erl")).unwrap(), b"erts");
+        assert!(!super::displaced_path(&bin, "erl").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn displacement_moves_the_program_aside() {
+        let (_tmp, bin) = release_with_erts(&["erl"]);
+        let plan = [super::Planned {
+            name: "erl",
+            displace: Some((
+                super::entry_path(&bin, "erl"),
+                super::displaced_path(&bin, "erl"),
+            )),
+        }];
+        super::apply_displacement(&plan).unwrap();
+        assert!(!bin.join("erl").exists());
+        assert_eq!(
+            std::fs::read(super::displaced_path(&bin, "erl")).unwrap(),
+            b"erts"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn overlay_apply_and_revert_round_trip() {
         let (tmp, bin) = release_with_erts(&["erl"]);
 
@@ -1129,22 +1176,35 @@ fn fresh_slot_problem(directory: &Path, name: &str) -> Option<String> {
     }
 }
 
+/// Move `from` to `to` without ever replacing something already at `to`:
+/// `to` is created as a hard link, which fails when the name is taken, and only
+/// then is `from` removed. A name that appeared since planning is refused, not
+/// overwritten.
+fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
+}
+
 /// Move the planned ERTS programs aside. A failed move puts the earlier ones
-/// back, so the directory is either fully displaced or unchanged.
+/// back, so the directory is either fully displaced or unchanged. Neither a
+/// sidecar name nor a restored original name is ever taken over if another
+/// owner claimed it after planning.
 fn apply_displacement(plan: &[Planned]) -> Result<(), String> {
     let mut done: Vec<(&str, &Path, &Path)> = Vec::new();
     for planned in plan {
         let Some((entry, displaced)) = &planned.displace else {
             continue;
         };
-        if let Err(error) = std::fs::rename(entry, displaced) {
+        if let Err(error) = move_without_replacing(entry, displaced) {
             let mut message = format!(
                 "cannot displace {} to {}: {error}",
                 entry.display(),
                 displaced.display()
             );
             for (_, original, moved) in done.iter().rev() {
-                if let Err(restore) = std::fs::rename(moved, original) {
+                if let Err(restore) = move_without_replacing(moved, original) {
                     message.push_str(&format!(
                         "; also could not restore {} from {}: {restore}",
                         original.display(),

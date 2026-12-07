@@ -17,6 +17,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
@@ -117,6 +119,22 @@ enum LaunchMode {
     Foreground,
 }
 
+impl LaunchMode {
+    /// Whether the supervisor leaves its caller's session: only a daemon does
+    /// (run_erl.c:1189). A foreground run stays in its caller's process group.
+    fn detaches_session(self) -> bool {
+        self == Self::Daemon
+    }
+
+    /// The private-invocation token that reconstructs this mode.
+    fn token(self) -> &'static str {
+        match self {
+            Self::Daemon => "daemon",
+            Self::Foreground => "foreground",
+        }
+    }
+}
+
 /// Re-execute this application as a supervisor and wait until it has created
 /// the PTY, FIFO pair, log, and VM child.
 ///
@@ -178,6 +196,7 @@ fn launch_target(
         .arg(target.path())
         .arg(&log_dir)
         .arg(&ready_path)
+        .arg(mode.token())
         .arg("--")
         .args(child_args)
         .stdin(Stdio::null());
@@ -206,8 +225,7 @@ fn launch_target(
             Ok((mut stream, _)) => {
                 let mut message = String::new();
                 if let Err(error) = stream.read_to_string(&mut message) {
-                    let _ = supervisor.kill();
-                    let _ = supervisor.wait();
+                    stop_supervisor(&mut supervisor);
                     return launch_error(tool, format!("cannot read supervisor status: {error}"));
                 }
                 if message == "ok\n" {
@@ -225,8 +243,7 @@ fn launch_target(
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => {
-                let _ = supervisor.kill();
-                let _ = supervisor.wait();
+                stop_supervisor(&mut supervisor);
                 return launch_error(tool, format!("cannot accept supervisor status: {error}"));
             }
         }
@@ -244,8 +261,7 @@ fn launch_target(
             }
         }
         if Instant::now() >= deadline {
-            let _ = supervisor.kill();
-            let _ = supervisor.wait();
+            stop_supervisor(&mut supervisor);
             return launch_error(
                 tool,
                 "timed out waiting for detached supervisor".to_string(),
@@ -253,6 +269,30 @@ fn launch_target(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// How long a supervisor that has not reported ready is given to unwind after
+/// `SIGTERM` before it is killed.
+const SUPERVISOR_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Stop a supervisor that did not complete startup. `SIGTERM` first: the
+/// supervisor owns the FIFO pair it created, and only an orderly exit retires
+/// it. `SIGKILL` follows only when it does not exit within
+/// [`SUPERVISOR_STOP_GRACE`] (it can be stuck in a system call), and then the
+/// pair it created stays behind.
+fn stop_supervisor(supervisor: &mut Child) {
+    if let Some(pid) = i32::try_from(supervisor.id()).ok().and_then(Pid::from_raw) {
+        let _ = kill_process(pid, Signal::TERM);
+        let deadline = Instant::now() + SUPERVISOR_STOP_GRACE;
+        while Instant::now() < deadline {
+            if matches!(supervisor.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let _ = supervisor.kill();
+    let _ = supervisor.wait();
 }
 
 /// Run OTP's `run_erl [-daemon] (pipe_name|pipe_dir/) log_dir COMMAND`
@@ -464,7 +504,7 @@ fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
 
     (|| {
         let mut negotiated = false;
-        let mut initial = Vec::new();
+        let mut negotiation = OutputNegotiation::default();
         let mut buffer = [0_u8; 8192];
         let started = Instant::now();
         loop {
@@ -515,30 +555,53 @@ fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
 
             if output_events.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
                 match rustix::io::read(&output, &mut buffer) {
-                    Ok(0) if !negotiated && started.elapsed() < READY_TIMEOUT => {}
+                    // Nothing has arrived and the writer may not have opened its
+                    // end yet: keep waiting for the banner.
+                    Ok(0)
+                        if !negotiated
+                            && negotiation.is_empty()
+                            && started.elapsed() < READY_TIMEOUT => {}
                     Ok(0) => {
+                        // Output already read but not yet classified is still
+                        // the server's output.
+                        write_fd_all(stdout, &negotiation.finish())?;
                         eprintln!("[End]\r");
                         return Ok(());
                     }
-                    Ok(count) if !negotiated => {
-                        initial.extend_from_slice(&buffer[..count]);
-                        if let Some(end) = initial.windows(2).position(|bytes| bytes == b"]\n") {
-                            let end = end + 2;
-                            if initial[..end] == *b"[run_erl v1-0]\n" {
-                                write_fd_all(&input, b"\x1b_version=1\x1b\\")?;
-                                send_window_size(stdin, &input)?;
-                            } else {
-                                write_fd_all(stdout, &initial[..end])?;
-                            }
-                            write_fd_all(stdout, &initial[end..])?;
-                            initial.clear();
-                            negotiated = true;
-                        } else if initial.len() > 128 {
-                            write_fd_all(stdout, &initial)?;
-                            initial.clear();
+                    Ok(count) if !negotiated => match negotiation.push(&buffer[..count]) {
+                        NegotiationStep::Pending => {}
+                        NegotiationStep::Plain(output) => {
+                            // to_erl.c:572: a run_erl without a version banner
+                            // is protocol 0.
+                            eprintln!(
+                                "run_erl has different version, using common protocol level 0"
+                            );
+                            write_fd_all(stdout, &output)?;
                             negotiated = true;
                         }
-                    }
+                        NegotiationStep::Banner { high, low, rest } => {
+                            let Some(common) = common_protocol_version(high, low) else {
+                                eprintln!(
+                                    "Incompatible versions: to_erl=v{TO_ERL_HIGH_VERSION}-{TO_ERL_LOW_VERSION} run_erl=v{high}-{low}"
+                                );
+                                return Ok(());
+                            };
+                            write_fd_all(
+                                &input,
+                                format!("\x1b_version={common}\x1b\\").as_bytes(),
+                            )?;
+                            if high != TO_ERL_HIGH_VERSION {
+                                eprintln!(
+                                    "run_erl has different version, using common protocol level {common}"
+                                );
+                            }
+                            if common >= 1 {
+                                send_window_size(stdin, &input)?;
+                            }
+                            write_fd_all(stdout, &rest)?;
+                            negotiated = true;
+                        }
+                    },
                     Ok(count) => write_fd_all(stdout, &buffer[..count])?,
                     Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
                     Err(error) => return Err(format!("cannot read output pipe: {error}")),
@@ -546,6 +609,95 @@ fn attach_to_erl(base: &Path, force: bool) -> Result<(), String> {
             }
         }
     })()
+}
+
+/// The protocol versions `to_erl` speaks (`run_erl.h`: `RUN_ERL_HI_VER`,
+/// `RUN_ERL_LO_VER`).
+const TO_ERL_HIGH_VERSION: u32 = 1;
+const TO_ERL_LOW_VERSION: u32 = 0;
+
+/// The banner every `run_erl` that negotiates versions opens a session with:
+/// `[run_erl v<high>-<low>]` on a line of its own.
+const BANNER_PREFIX: &[u8] = b"[run_erl v";
+/// Output that has not formed a banner by this length is plain output.
+const BANNER_LIMIT: usize = 128;
+
+/// What the first output of a session turned out to be.
+#[derive(Debug, Eq, PartialEq)]
+enum NegotiationStep {
+    /// Too little has arrived to tell a banner from plain output.
+    Pending,
+    /// Not a banner: all of it, from the first byte, is output for the terminal.
+    Plain(Vec<u8>),
+    /// A banner naming the peer's version interval, and the output after it.
+    Banner { high: u32, low: u32, rest: Vec<u8> },
+}
+
+/// Classifies the first output of a session (`to_erl.c::version_handshake`).
+///
+/// Output that cannot be the start of a banner is released at once, so a plain
+/// prompt is never held back waiting for a banner that is not coming. Whatever
+/// is held when the stream ends is handed back by [`Self::finish`].
+#[derive(Debug, Default)]
+struct OutputNegotiation {
+    held: Vec<u8>,
+}
+
+impl OutputNegotiation {
+    fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> NegotiationStep {
+        self.held.extend_from_slice(bytes);
+        let compared = self.held.len().min(BANNER_PREFIX.len());
+        if self.held[..compared] != BANNER_PREFIX[..compared] {
+            return NegotiationStep::Plain(std::mem::take(&mut self.held));
+        }
+        if self.held.len() < BANNER_PREFIX.len() {
+            return NegotiationStep::Pending;
+        }
+        let Some(end) = self.held.windows(2).position(|pair| pair == b"]\n") else {
+            return if self.held.len() > BANNER_LIMIT {
+                NegotiationStep::Plain(std::mem::take(&mut self.held))
+            } else {
+                NegotiationStep::Pending
+            };
+        };
+        match parse_interval(&self.held[BANNER_PREFIX.len()..end]) {
+            Some((high, low)) => {
+                let rest = self.held.split_off(end + 2);
+                self.held.clear();
+                NegotiationStep::Banner { high, low, rest }
+            }
+            None => NegotiationStep::Plain(std::mem::take(&mut self.held)),
+        }
+    }
+
+    /// The output still held when the stream ends, as plain output.
+    fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// The highest protocol version both ends speak, or `None` when `run_erl`'s
+/// interval does not overlap `to_erl`'s (`to_erl.c::version_handshake`). Its
+/// highest version is never below our lowest, which is the least a `u32` holds.
+fn common_protocol_version(high: u32, low: u32) -> Option<u32> {
+    (low <= TO_ERL_HIGH_VERSION).then(|| high.min(TO_ERL_HIGH_VERSION))
+}
+
+/// `<high>-<low>` at the start of `text`, as `sscanf("%u-%u")` reads it: the
+/// two numbers matter and whatever follows them does not.
+fn parse_interval(text: &[u8]) -> Option<(u32, u32)> {
+    fn number(text: &[u8]) -> Option<(u32, &[u8])> {
+        let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let (digits, rest) = text.split_at(digits);
+        Some((std::str::from_utf8(digits).ok()?.parse().ok()?, rest))
+    }
+    let (high, rest) = number(text)?;
+    let (low, _) = number(rest.strip_prefix(b"-")?)?;
+    Some((high, low))
 }
 
 fn send_window_size(terminal: impl AsFd, input: impl AsFd) -> Result<(), String> {
@@ -718,12 +870,13 @@ struct InternalArgs {
     target: PipeTarget,
     log_dir: PathBuf,
     ready_path: PathBuf,
+    mode: LaunchMode,
     child_args: Vec<String>,
 }
 
 impl InternalArgs {
     fn parse(args: &[String]) -> Result<Self, &'static str> {
-        if args.len() < 6 || args.get(5).map(String::as_str) != Some("--") {
+        if args.len() < 7 || args.get(6).map(String::as_str) != Some("--") {
             return Err("malformed private invocation");
         }
         let tool = args[0].clone();
@@ -736,7 +889,12 @@ impl InternalArgs {
             "pipe" => PipeTarget::Named(path),
             _ => return Err("unknown pipe target mode"),
         };
-        if tool == "run_erl" && args.len() < 7 {
+        let mode = match args[5].as_str() {
+            "daemon" => LaunchMode::Daemon,
+            "foreground" => LaunchMode::Foreground,
+            _ => return Err("unknown launch mode"),
+        };
+        if tool == "run_erl" && args.len() < 8 {
             return Err("malformed run_erl command invocation");
         }
         Ok(Self {
@@ -744,15 +902,18 @@ impl InternalArgs {
             target,
             log_dir: PathBuf::from(&args[3]),
             ready_path: PathBuf::from(&args[4]),
-            child_args: args[6..].to_vec(),
+            mode,
+            child_args: args[7..].to_vec(),
         })
     }
 }
 
 fn run_supervisor(args: InternalArgs) -> ExitCode {
-    // A fresh session makes the PTY slave this supervisor's controlling
-    // terminal without retaining the launching shell's session.
-    if let Err(error) = setsid() {
+    // A foreground run stays in the caller's process group, so the terminal's
+    // job-control signals reach the supervisor as they reach `run_erl`.
+    if args.mode.detaches_session()
+        && let Err(error) = setsid()
+    {
         let _ = report_ready(
             &args.ready_path,
             Err(format!("cannot detach session: {error}")),
@@ -760,7 +921,21 @@ fn run_supervisor(args: InternalArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let mut supervisor = match Supervisor::start(&args) {
+    // From here a stop request is a flag the startup steps and the work loop
+    // consult, so a supervisor told to stop unwinds and retires what it made
+    // instead of dying with its FIFO pair in place.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    for signal in [SIGTERM, SIGINT] {
+        if let Err(error) = signal_hook::flag::register(signal, Arc::clone(&shutdown)) {
+            let _ = report_ready(
+                &args.ready_path,
+                Err(format!("cannot install signal handlers: {error}")),
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let mut supervisor = match Supervisor::start(&args, &shutdown) {
         Ok(supervisor) => supervisor,
         Err(error) => {
             let _ = report_ready(&args.ready_path, Err(error));
@@ -773,7 +948,7 @@ fn run_supervisor(args: InternalArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match supervisor.drive() {
+    match supervisor.drive(&shutdown) {
         Ok(SupervisorOutcome::PtyEof) => ExitCode::SUCCESS,
         Ok(SupervisorOutcome::VmClosed) => {
             // run_erl.c:659-665. In `-daemon` mode this stderr is /dev/null,
@@ -1386,7 +1561,7 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn start(args: &InternalArgs) -> Result<Self, String> {
+    fn start(args: &InternalArgs, shutdown: &AtomicBool) -> Result<Self, String> {
         // Validate the logging configuration before touching the filesystem or
         // acquiring a controlling terminal. A refused setting leaves no
         // directories behind, and an early PTY close cannot deliver SIGHUP
@@ -1414,7 +1589,20 @@ impl Supervisor {
         // leave a `LOGGING STARTED` banner behind.
         let (read, write) = create_pipe_pair(&args.target)?;
         let pipes = PipePair::open(read, write)?;
+        // A stop request that arrived during startup ends it here, with the
+        // pair dropped (and so retired) on the way out.
+        let stopped = || {
+            shutdown
+                .load(Ordering::Acquire)
+                .then(|| "startup was cancelled".to_owned())
+        };
+        if let Some(cancelled) = stopped() {
+            return Err(cancelled);
+        }
         let log = RotatingLog::open(&args.log_dir, log_config, heartbeat.clone())?;
+        if let Some(cancelled) = stopped() {
+            return Err(cancelled);
+        }
 
         let (master, slave, slave_name) = open_pty()?;
 
@@ -1480,28 +1668,7 @@ impl Supervisor {
         })
     }
 
-    fn drive(&mut self) -> Result<SupervisorOutcome, String> {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct SignalRegistrationGuard(Vec<signal_hook::SigId>);
-        impl Drop for SignalRegistrationGuard {
-            fn drop(&mut self) {
-                for id in self.0.drain(..) {
-                    signal_hook::low_level::unregister(id);
-                }
-            }
-        }
-
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut sig_guard = SignalRegistrationGuard(Vec::new());
-        if let Ok(id) = signal_hook::flag::register(SIGTERM, Arc::clone(&shutdown)) {
-            sig_guard.0.push(id);
-        }
-        if let Ok(id) = signal_hook::flag::register(SIGINT, Arc::clone(&shutdown)) {
-            sig_guard.0.push(id);
-        }
-
+    fn drive(&mut self, shutdown: &AtomicBool) -> Result<SupervisorOutcome, String> {
         let mut buffer = [0_u8; 8192];
         let outcome = loop {
             self.flush_output();
@@ -1816,7 +1983,11 @@ impl Drop for Supervisor {
                 let _ = self.child.wait();
             }
         }
-        // The `pipes` field drops after this body and removes both FIFOs.
+        // Retire the FIFO pair here, where a failure can reach the status log;
+        // the `pipes` field then drops after this body and finds nothing left.
+        for problem in self.pipes.retire() {
+            let _ = writeln!(self.status_log, "cannot retire the pipe pair: {problem}");
+        }
     }
 }
 
@@ -1977,9 +2148,15 @@ fn create_numbered_pipe_pair(pipe_dir: &Path) -> Result<(PathBuf, PathBuf), Stri
 /// The FIFO endpoints this run created or adopted, with the reader that marks
 /// them live. Dropping the pair removes both, whether startup fails or the
 /// [`Supervisor`] that owns it retires.
+///
+/// Each endpoint is remembered by identity (device and inode) as well as by
+/// name, so retirement removes the FIFO this run owns and never an entry that
+/// replaced it under the same name.
 struct PipePair {
     read: PathBuf,
     write: PathBuf,
+    read_id: (u64, u64),
+    write_id: (u64, u64),
     /// The client-to-server FIFO opened read/write, so its read side remains
     /// pollable while no client is attached and a second named run refuses
     /// the pair (`create_named_pipe_pair`). Clients still open the normal
@@ -1989,20 +2166,63 @@ struct PipePair {
 
 impl PipePair {
     fn open(read: PathBuf, write: PathBuf) -> Result<Self, String> {
-        match open(
-            &write,
-            OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(input) => Ok(Self { read, write, input }),
-            Err(error) => {
-                let message = format!("cannot open {}: {error}", write.display());
+        let identities = path_identity(&read).and_then(|r| path_identity(&write).map(|w| (r, w)));
+        let input = identities.as_ref().map_err(Clone::clone).and_then(|_| {
+            open(
+                &write,
+                OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| format!("cannot open {}: {error}", write.display()))
+        });
+        match (identities, input) {
+            (Ok((read_id, write_id)), Ok(input)) => Ok(Self {
+                read,
+                write,
+                read_id,
+                write_id,
+                input,
+            }),
+            (Err(message), _) | (_, Err(message)) => {
                 let _ = std::fs::remove_file(&read);
                 let _ = std::fs::remove_file(&write);
                 Err(message)
             }
         }
     }
+
+    /// Remove both endpoints this run owns and report what could not be
+    /// removed. An endpoint already gone is retired; one replaced by another
+    /// entry is left in place.
+    fn retire(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (path, id) in [(&self.read, self.read_id), (&self.write, self.write_id)] {
+            match path_identity(path) {
+                Ok(current) if current == id => {
+                    if let Err(error) = std::fs::remove_file(path)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        problems.push(format!("cannot remove {}: {error}", path.display()));
+                    }
+                }
+                Ok(_) => problems.push(format!(
+                    "{} was replaced by another entry; left in place",
+                    path.display()
+                )),
+                Err(_) if !path.exists() => {}
+                Err(message) => problems.push(message),
+            }
+        }
+        problems
+    }
+}
+
+/// The `(device, inode)` of the entry at `path`, without following links.
+fn path_identity(path: &Path) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path)
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))
 }
 
 impl Drop for PipePair {
@@ -2010,8 +2230,9 @@ impl Drop for PipePair {
     /// so no second named run can see the pair unowned and adopt names that
     /// are about to disappear.
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.read);
-        let _ = std::fs::remove_file(&self.write);
+        for problem in self.retire() {
+            eprintln!("dreamvm pipe: {problem}");
+        }
     }
 }
 
@@ -2412,6 +2633,200 @@ mod tests {
                 plain: b"hello".to_vec(),
             }
         );
+    }
+
+    #[test]
+    fn a_supervisor_stopped_during_startup_retires_its_pipe_pair() {
+        let directory = tempfile::tempdir().unwrap();
+        let pipes = directory.path().join("pipes");
+        let args = InternalArgs {
+            tool: "run_erl".to_owned(),
+            target: PipeTarget::Directory(pipes.clone()),
+            log_dir: directory.path().join("log"),
+            ready_path: directory.path().join("ready.sock"),
+            mode: LaunchMode::Foreground,
+            child_args: vec!["true".to_owned()],
+        };
+        let stop_requested = AtomicBool::new(true);
+
+        let error = Supervisor::start(&args, &stop_requested).err().unwrap();
+
+        assert!(error.contains("cancelled"), "{error}");
+        let leftover: Vec<_> = std::fs::read_dir(&pipes).unwrap().collect();
+        assert!(leftover.is_empty(), "{leftover:?}");
+    }
+
+    #[test]
+    fn a_supervisor_that_never_reported_ready_is_asked_to_stop_before_it_is_killed() {
+        let directory = tempfile::tempdir().unwrap();
+        let ready = directory.path().join("ready");
+        let stopped = directory.path().join("stopped");
+        let script = format!(
+            "trap 'touch {}; exit 0' TERM; touch {}; while :; do sleep 0.05; done",
+            stopped.display(),
+            ready.display()
+        );
+        let mut supervisor = Command::new("sh").arg("-c").arg(script).spawn().unwrap();
+        // The trap is in place once the script says so.
+        while !ready.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        stop_supervisor(&mut supervisor);
+
+        assert!(stopped.exists(), "the supervisor never got to unwind");
+        assert!(supervisor.try_wait().unwrap().is_some() || supervisor.wait().is_ok());
+    }
+
+    #[test]
+    fn retiring_a_pipe_pair_removes_what_it_owns_and_reports_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("pair");
+        let (read, write) = create_named_pipe_pair(&base).unwrap();
+        let owner = PipePair::open(read.clone(), write.clone()).unwrap();
+        assert!(owner.retire().is_empty());
+        assert!(!read.exists() && !write.exists());
+        // Retiring again, or dropping afterwards, finds nothing to do.
+        assert!(owner.retire().is_empty());
+    }
+
+    #[test]
+    fn retiring_a_pipe_pair_leaves_an_entry_that_replaced_its_endpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("pair");
+        let (read, write) = create_named_pipe_pair(&base).unwrap();
+        let owner = PipePair::open(read.clone(), write.clone()).unwrap();
+        // Another owner's entry now carries this endpoint's name.
+        std::fs::remove_file(&read).unwrap();
+        std::fs::write(&read, b"not ours").unwrap();
+
+        let problems = owner.retire();
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("replaced by another entry"),
+            "{problems:?}"
+        );
+        assert_eq!(std::fs::read(&read).unwrap(), b"not ours");
+        assert!(!write.exists(), "the endpoint it still owns is retired");
+    }
+
+    #[test]
+    fn the_private_invocation_carries_the_launch_mode() {
+        let invocation = |mode: &str| -> Vec<String> {
+            [
+                "elixir",
+                "dir",
+                "/pipes/",
+                "/logs",
+                "/ready.sock",
+                mode,
+                "--",
+                "-e",
+                "1",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        };
+        let parsed = InternalArgs::parse(&invocation("foreground")).ok().unwrap();
+        assert_eq!(parsed.mode, LaunchMode::Foreground);
+        assert_eq!(parsed.child_args, ["-e", "1"]);
+        let parsed = InternalArgs::parse(&invocation("daemon")).ok().unwrap();
+        assert_eq!(parsed.mode, LaunchMode::Daemon);
+        assert!(InternalArgs::parse(&invocation("sideways")).is_err());
+        for mode in [LaunchMode::Daemon, LaunchMode::Foreground] {
+            assert_eq!(invocation(mode.token())[5], mode.token());
+        }
+        assert!(LaunchMode::Daemon.detaches_session());
+        assert!(!LaunchMode::Foreground.detaches_session());
+    }
+
+    #[test]
+    fn banner_intervals_are_read_whatever_their_endpoints() {
+        let banner = |text: &[u8]| OutputNegotiation::default().push(text);
+        for (text, high, low) in [
+            (&b"[run_erl v1-0]\n"[..], 1, 0),
+            (b"[run_erl v2-1]\n", 2, 1),
+            (b"[run_erl v0-0]\n", 0, 0),
+            (b"[run_erl v3-2 extra]\n", 3, 2),
+        ] {
+            assert_eq!(
+                banner(text),
+                NegotiationStep::Banner {
+                    high,
+                    low,
+                    rest: Vec::new()
+                },
+                "{}",
+                String::from_utf8_lossy(text)
+            );
+        }
+        assert_eq!(
+            banner(b"[run_erl v1-0]\n1> "),
+            NegotiationStep::Banner {
+                high: 1,
+                low: 0,
+                rest: b"1> ".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn the_common_protocol_version_is_the_highest_both_ends_speak() {
+        assert_eq!(common_protocol_version(1, 0), Some(1));
+        assert_eq!(common_protocol_version(2, 1), Some(1));
+        assert_eq!(common_protocol_version(0, 0), Some(0));
+        assert_eq!(common_protocol_version(3, 2), None);
+        assert_eq!(common_protocol_version(9, 2), None);
+    }
+
+    #[test]
+    fn output_that_is_not_a_banner_is_released_at_once() {
+        for text in [
+            &b"1> "[..],
+            b"[other]\n",
+            b"[run_erl x1-0]\n",
+            b"[run_erl v1]\n",
+        ] {
+            let mut negotiation = OutputNegotiation::default();
+            assert_eq!(
+                negotiation.push(text),
+                NegotiationStep::Plain(text.to_vec()),
+                "{}",
+                String::from_utf8_lossy(text)
+            );
+            assert!(negotiation.is_empty());
+        }
+        let long = [b"[run_erl v1".as_slice(), &[b'0'; 200]].concat();
+        assert_eq!(
+            OutputNegotiation::default().push(&long),
+            NegotiationStep::Plain(long)
+        );
+    }
+
+    #[test]
+    fn a_banner_split_across_reads_still_negotiates() {
+        let mut negotiation = OutputNegotiation::default();
+        assert_eq!(negotiation.push(b"[run"), NegotiationStep::Pending);
+        assert_eq!(negotiation.push(b"_erl v1-"), NegotiationStep::Pending);
+        assert_eq!(
+            negotiation.push(b"0]\nhi"),
+            NegotiationStep::Banner {
+                high: 1,
+                low: 0,
+                rest: b"hi".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn pending_negotiation_bytes_are_handed_back_at_end_of_stream() {
+        let mut negotiation = OutputNegotiation::default();
+        assert_eq!(negotiation.push(b"[run_erl v1-"), NegotiationStep::Pending);
+        assert!(!negotiation.is_empty());
+        assert_eq!(negotiation.finish(), b"[run_erl v1-");
+        assert!(negotiation.is_empty());
+        assert!(negotiation.finish().is_empty());
     }
 
     #[test]

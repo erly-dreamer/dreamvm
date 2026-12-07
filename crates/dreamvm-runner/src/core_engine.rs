@@ -874,6 +874,16 @@ pub(crate) fn run_cmd_on_core_vm(
     })
 }
 
+/// Whether `paths` already carries OTP's `kernel` application, as a
+/// `kernel[-vsn]/ebin` entry. Anything else (a `kernel-x/priv` directory, an
+/// unrelated directory under a kernel-shaped parent) leaves OTP discovery to run.
+#[cfg(feature = "cli")]
+fn has_kernel_ebin(paths: &[std::path::PathBuf]) -> bool {
+    paths
+        .iter()
+        .any(|path| daemon_cmd::is_app_ebin(path, "kernel"))
+}
+
 #[cfg(feature = "cli")]
 #[allow(clippy::too_many_arguments)]
 fn run_cmd_on_core_vm_inner(
@@ -904,13 +914,7 @@ fn run_cmd_on_core_vm_inner(
     let config_otp_root = vm_config.toolchain_otp_root.as_deref();
     let max_memory = vm_settings.limits.max_memory;
 
-    let has_kernel_ebin = code_path.get_path().iter().any(|p| {
-        p.parent()
-            .and_then(|parent| parent.file_name())
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "kernel" || n.starts_with("kernel-"))
-    });
-    if !has_kernel_ebin {
+    if !has_kernel_ebin(code_path.get_path()) {
         let (otp_ebins, embedded_otp, _) =
             match daemon_cmd::discover_otp_ebins_for_core_vm(None, config_otp_root, bundle) {
                 Ok(inventory) => inventory,
@@ -1115,6 +1119,25 @@ fn run_cmd_on_core_vm_inner(
 mod tests {
     use super::*;
     use dreamvm_host_runtime::logging::{Level, LogEvent, Threshold};
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn only_a_kernel_ebin_counts_as_the_kernel_application() {
+        let has = |entries: &[&str]| {
+            has_kernel_ebin(
+                &entries
+                    .iter()
+                    .map(std::path::PathBuf::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(has(&["/otp/lib/kernel-10.4/ebin"]));
+        assert!(has(&["/a/b", "/otp/lib/kernel/ebin"]));
+        assert!(!has(&["/otp/lib/kernel-10.4/priv"]));
+        assert!(!has(&["/work/kernel-notes/scratch"]));
+        assert!(!has(&["/otp/lib/kernelish/ebin"]));
+        assert!(!has(&[]));
+    }
 
     /// `dreamvm run` and the daemon both attach their VM through
     /// `install_core_vm_subsystems`, which sizes the VM's log ring and sets

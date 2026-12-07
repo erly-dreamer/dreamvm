@@ -80,7 +80,7 @@ pub fn discover_release_layout(root: &Path) -> Option<ReleaseLayout> {
     let start_erl_data = releases_dir.join("start_erl.data");
 
     // Read start_erl.data.
-    let content = match std::fs::read_to_string(&start_erl_data) {
+    let content = match read_start_erl_data(&start_erl_data) {
         Ok(s) => s,
         Err(e) => {
             tracing::debug!(
@@ -140,6 +140,26 @@ pub fn discover_release_layout(root: &Path) -> Option<ReleaseLayout> {
         vm_args,
         boot,
     })
+}
+
+/// The most `start_erl.data` bytes read. The file holds one `"<erts_vsn>
+/// <release_vsn>"` line; erlexec reads it into a fixed buffer of a few hundred
+/// bytes, so a marker this large is not one.
+const START_ERL_DATA_LIMIT: u64 = 4096;
+
+fn read_start_erl_data(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut content = String::new();
+    std::fs::File::open(path)?
+        .take(START_ERL_DATA_LIMIT + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > START_ERL_DATA_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than {START_ERL_DATA_LIMIT} bytes"),
+        ));
+    }
+    Ok(content)
 }
 
 fn release_name_from_version_dir(vsn_dir: &Path, release_vsn: &str) -> Option<String> {
@@ -355,6 +375,39 @@ mod tests {
     #[test]
     fn parse_start_erl_data_no_space_returns_none() {
         assert_eq!(parse_start_erl_data("nospace"), None);
+    }
+
+    #[test]
+    fn start_erl_data_is_read_up_to_its_limit_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("start_erl.data");
+        let at_limit = format!("15.0 {}", "1".repeat(START_ERL_DATA_LIMIT as usize - 5));
+        fs::write(&marker, &at_limit).unwrap();
+        assert_eq!(read_start_erl_data(&marker).unwrap(), at_limit);
+
+        fs::write(&marker, format!("{at_limit}1")).unwrap();
+        let error = read_start_erl_data(&marker).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_endless_marker_is_cut_off_at_the_limit() {
+        // `/dev/zero` never ends: only a bounded read returns.
+        let error = read_start_erl_data(Path::new("/dev/zero")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn oversized_start_erl_data_is_not_a_release() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let marker = format!("15.0 1.2.3{}", " ".repeat(START_ERL_DATA_LIMIT as usize));
+        fs::create_dir_all(root.join("releases/1.2.3")).unwrap();
+        fs::write(root.join("releases/start_erl.data"), marker).unwrap();
+        fs::write(root.join("releases/1.2.3/sys.config"), "[].").unwrap();
+        fs::write(root.join("releases/1.2.3/vm.args"), "").unwrap();
+        assert!(discover_release_layout(root).is_none());
     }
 
     #[test]

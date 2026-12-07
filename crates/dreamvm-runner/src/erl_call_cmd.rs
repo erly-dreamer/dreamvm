@@ -54,6 +54,13 @@
 //!   host *inside the forked child*, so the parent cannot see the failure and
 //!   reports `error = -51` after waiting the full ten seconds. This entry
 //!   resolves before spawning and reports `error = -99` immediately.
+//! * **Standard input is capped.** OTP's `read_stdin` grows its buffer without
+//!   limit. This entry stops at 256 MiB and exits `1` with a diagnostic.
+//!
+//! An unreadable default cookie (`~/.erlang.cookie` missing, unreadable, or not
+//! a valid cookie) ends the run with `can't create C node ...; <cause>` and
+//! exit `1`, as OTP's failed `ei_connect_xinit` does; the cause never repeats
+//! cookie bytes.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -457,10 +464,28 @@ fn usage_arg(progname: &str, switchname: &str) -> ExitCode {
 // stdin
 // ---------------------------------------------------------------------------
 
-/// `read_stdin` (`erl_call.c:933`): everything up to EOF.
+/// The most standard input `erl_call` will hold. OTP's `read_stdin` grows its
+/// buffer without limit; a piped payload this large cannot be a module source
+/// or an `-e` expression a distribution message could carry.
+const MAX_STDIN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// `read_stdin` (`erl_call.c:933`): everything up to EOF, within
+/// [`MAX_STDIN_BYTES`].
 fn read_stdin() -> Result<Vec<u8>, ExitCode> {
+    read_bounded(std::io::stdin().lock(), MAX_STDIN_BYTES)
+}
+
+fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>, ExitCode> {
     let mut buffer = Vec::new();
-    match std::io::stdin().read_to_end(&mut buffer) {
+    // One byte past the limit tells "exactly the limit" from "more than it".
+    match reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buffer)
+    {
+        Ok(_) if buffer.len() as u64 > limit => {
+            eprintln!("erl_call: standard input is larger than {limit} bytes");
+            Err(ExitCode::FAILURE)
+        }
         Ok(_) => Ok(buffer),
         Err(e) => {
             eprint!(
@@ -590,6 +615,16 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
     };
     let self_name = format!("{alive}@{}", local.name);
 
+    // `ei_connect_xinit` reads the default cookie before any target is
+    // resolved, and a failure there ends the run (erl_call.c:480).
+    let cookie = match resolve_cookie(flags, erly_epmd::cookie::read_default) {
+        Ok(cookie) => cookie,
+        Err(cause) => {
+            eprintln!("erl_call: can't create C node {self_name}; {cause}");
+            return 1;
+        }
+    };
+
     // Work out the peer's name and host. With `-address` the host defaults to
     // this one; otherwise anything after `@` in the target wins (erl_call.c:489).
     // The target host must resolve for both forms (erl_call.c:509).
@@ -601,7 +636,6 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
         }
     };
     let nodename = format!("{}@{}", target.alive, target.host);
-    let cookie = resolve_cookie(flags);
 
     // Connect. `-s` may start the node first, but `-q` overrides `-s`
     // (erl_call.c:528).
@@ -929,13 +963,26 @@ fn canonical_from_ahosts(output: &str) -> Option<String> {
 
 /// The cookie for the handshake: `-c` when given, else `~/.erlang.cookie`, which
 /// is what `ei_connect_xinit`'s NULL cookie makes `ei` read.
-fn resolve_cookie(flags: &Flags) -> String {
+///
+/// An unreadable default cookie is an error, as OTP's failed `ei_connect_xinit`
+/// is. The message names the cause but never echoes cookie bytes.
+fn resolve_cookie(
+    flags: &Flags,
+    read_default: impl FnOnce() -> Result<erly_epmd::cookie::Cookie, erly_epmd::cookie::CookieError>,
+) -> Result<String, String> {
     if let Some(cookie) = &flags.cookie {
-        return cookie.clone();
+        return Ok(cookie.clone());
     }
-    erly_epmd::cookie::read_default()
+    read_default()
         .map(|cookie| cookie.as_atom().as_str().to_owned())
-        .unwrap_or_default()
+        .map_err(|error| match error {
+            // `Display` for these names the offending byte or atom text.
+            erly_epmd::cookie::CookieError::BadCharacter { .. }
+            | erly_epmd::cookie::CookieError::AtomConstruction { .. } => {
+                "the cookie file contains characters a cookie cannot have".to_owned()
+            }
+            other => other.to_string(),
+        })
 }
 
 /// One connected client node plus the RPC state machine driving it.
@@ -1290,22 +1337,35 @@ fn start_node(flags: &Flags, alive: &str, cookie: &str) -> Result<(), i32> {
         .spawn()
         .map_err(|_| ERL_SYS_ERROR)?;
 
-    wait_for_erlang(&listener, magic).inspect_err(|_| {
+    wait_for_erlang(&listener, magic, START_WAIT).inspect_err(|_| {
         // `wait_for_erlang` timing out makes OTP kill the child it forked.
-        let _ = kill_child(child);
+        // The startup error still wins; a child that could not be stopped is
+        // reported beside it.
+        if let Err(error) = kill_child(child) {
+            eprintln!("erl_call: cannot stop the node it started: {error}");
+        }
     })
 }
 
 /// `wait_for_erlang` (`erl_call.c:1589`): accept one connection and check that
-/// the node sent the magic number back.
-fn wait_for_erlang(listener: &TcpListener, magic: u32) -> Result<(), i32> {
-    let deadline = Instant::now() + START_WAIT;
+/// the node sent the magic number back, all within `wait`.
+fn wait_for_erlang(listener: &TcpListener, magic: u32, wait: Duration) -> Result<(), i32> {
+    let deadline = Instant::now() + wait;
     let expected = magic.to_string();
-    while Instant::now() < deadline {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ERL_S_TIMEOUT);
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // The sign-on read spends what is left of the outer wait, not a
+                // window of its own.
+                let read_window = remaining.min(Duration::from_secs(1));
+                stream
+                    .set_read_timeout(Some(read_window))
+                    .map_err(|_| ERL_SYS_ERROR)?;
                 let mut buffer = [0u8; 16];
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                 let read = std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0);
                 let seen = String::from_utf8_lossy(&buffer[..read]);
                 if seen.trim() == expected {
@@ -1313,20 +1373,22 @@ fn wait_for_erlang(listener: &TcpListener, magic: u32) -> Result<(), i32> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
             }
             Err(_) => return Err(ERL_SYS_ERROR),
         }
     }
-    Err(ERL_S_TIMEOUT)
 }
 
 /// Stop a node that never reported back: `SIGKILL` at once via
 /// `Child::kill`, then `wait` to reap it. OTP's `erl_call` sends `SIGINT`
-/// first and escalates to `SIGKILL` (`erl_call.c:1786-1795`).
+/// first and escalates to `SIGKILL` (`erl_call.c:1786-1795`). The child is
+/// reaped even when the kill fails (`kill` also fails for a child that
+/// already exited), and the first error is the one reported.
 fn kill_child(mut child: std::process::Child) -> std::io::Result<()> {
-    child.kill()?;
-    child.wait().map(|_| ())
+    let killed = child.kill();
+    let waited = child.wait().map(|_| ());
+    killed.and(waited)
 }
 
 /// This host's first IPv4 address, for the address `erl_reply` dials back on.
@@ -1641,6 +1703,110 @@ mod tests {
             panic!("-c with an empty value must parse");
         };
         assert_eq!(flags.cookie.as_deref(), Some(""));
+    }
+
+    fn flags_without_cookie() -> Box<Flags> {
+        let Parsed::Go(flags) = parse("erl_call", &os_args(&["-sname", "node"])) else {
+            panic!("a bare -sname must parse");
+        };
+        flags
+    }
+
+    #[cfg(unix)]
+    fn write_cookie(dir: &std::path::Path, body: &[u8]) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(".erlang.cookie");
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn unreadable_default_cookie_is_an_error_not_an_empty_cookie() {
+        let home = tempfile::TempDir::new().unwrap();
+        let read = || erly_epmd::cookie::read_default_with(Some(home.path().as_os_str()), None);
+        let error = resolve_cookie(&flags_without_cookie(), read).unwrap_err();
+        assert!(error.contains("does not exist"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_cookie_is_read_and_its_bytes_stay_out_of_errors() {
+        let home = tempfile::TempDir::new().unwrap();
+        let read = || erly_epmd::cookie::read_default_with(Some(home.path().as_os_str()), None);
+        write_cookie(home.path(), b"s3cret");
+        assert_eq!(
+            resolve_cookie(&flags_without_cookie(), read).unwrap(),
+            "s3cret"
+        );
+
+        write_cookie(home.path(), b"s3cr\x01et");
+        let error = resolve_cookie(&flags_without_cookie(), read).unwrap_err();
+        assert!(error.contains("characters a cookie cannot have"), "{error}");
+        assert!(
+            !error.contains("0x01") && !error.contains("s3cr"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn explicit_cookie_never_consults_the_default_reader() {
+        let Parsed::Go(flags) = parse("erl_call", &os_args(&["-sname", "node", "-c", "abc"]))
+        else {
+            panic!("-c must parse");
+        };
+        let cookie = resolve_cookie(&flags, || panic!("the default reader must not run"));
+        assert_eq!(cookie.unwrap(), "abc");
+    }
+
+    #[test]
+    fn stdin_collection_stops_at_its_bound() {
+        assert_eq!(read_bounded(&b"abcd"[..], 4).ok(), Some(b"abcd".to_vec()));
+        assert!(read_bounded(&b"abcde"[..], 4).is_err());
+        assert_eq!(read_bounded(&b""[..], 0).ok(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn startup_wait_spends_the_outer_budget_on_a_silent_connection() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Connects and then says nothing: the sign-on read must give up with
+        // the outer wait, not after a fixed second of its own.
+        let _silent = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let started = Instant::now();
+        let result = wait_for_erlang(&listener, 4242, Duration::from_millis(200));
+        assert_eq!(result, Err(ERL_S_TIMEOUT));
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn startup_wait_accepts_the_magic_number() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"4242").unwrap();
+        assert_eq!(
+            wait_for_erlang(&listener, 4242, Duration::from_secs(5)),
+            Ok(())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_node_that_never_reported_back_is_killed_and_reaped() {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        kill_child(child).unwrap();
+        // Reaped, not left a zombie: its /proc entry is gone.
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]

@@ -598,13 +598,16 @@ fn check_build_provenance(
         );
     }
 
-    let has_bundle_hash = build_info.application_bundle_sha256.is_some();
-    if has_bundle_hash == bundled_apps.is_empty() {
-        return Check::fail(
-            "build provenance",
-            "application bundle hash presence does not match the bundled applications",
-        );
-    }
+    // The bundle digest hashes the stamped application rows at build time and
+    // the runtime bundle keeps no digest of its own, so this side can only
+    // check that the stamp carries a well-formed one when applications exist.
+    let bundle_digest = match application_bundle_digest(
+        build_info.application_bundle_sha256.as_deref(),
+        bundled_apps.len(),
+    ) {
+        Ok(digest) => digest,
+        Err(reason) => return Check::fail("build provenance", reason),
+    };
 
     // The target, manifest, lockfile and native-crate fields have nothing in
     // the bundle to compare against; they are reported as the stamp records
@@ -614,7 +617,7 @@ fn check_build_provenance(
         format!(
             "assembled executable; profile, {} and {} application(s) match \
              the stamp; stamp also records target {}, manifest {}, lockfile {}, \
-             {} native crate(s)",
+             {} native crate(s){}",
             runtime_archive_summary(
                 otp_archive_sha256.as_deref(),
                 elixir_archive_sha256.as_deref()
@@ -623,9 +626,35 @@ fn check_build_provenance(
             build_info.rust_target,
             abbreviated_hash(&build_info.manifest_sha256),
             abbreviated_hash(&build_info.lockfile_sha256),
-            build_info.natives.len()
+            build_info.natives.len(),
+            bundle_digest.map_or_else(String::new, |digest| format!(
+                "; application bundle digest {} is as stamped, not re-verified",
+                abbreviated_hash(digest)
+            )),
         ),
     )
+}
+
+/// The stamp's application bundle digest when the executable bundles
+/// applications: it must be absent for none and a SHA-256 hex digest otherwise.
+fn application_bundle_digest(
+    stamped: Option<&str>,
+    applications: usize,
+) -> Result<Option<&str>, String> {
+    match (stamped, applications) {
+        (None, 0) => Ok(None),
+        (Some(_), 0) | (None, _) => Err(
+            "application bundle hash presence does not match the bundled applications".to_owned(),
+        ),
+        (Some(digest), _) => {
+            let well_formed = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+            if well_formed {
+                Ok(Some(digest))
+            } else {
+                Err("stamped application bundle digest is not a SHA-256 hex digest".to_owned())
+            }
+        }
+    }
 }
 
 fn runtime_archive_summary(otp: Option<&str>, elixir: Option<&str>) -> String {
@@ -1007,37 +1036,81 @@ fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
     }
 }
 
-/// `/etc/services` readable.
+/// Service-name lookups (`inet:getservbyname/2`) go through `getservbyname(3)`.
 ///
-/// DREAM's `inet` BIFs use `getservbyname(3)` (via the `/etc/services` file)
-/// to resolve service names like `"http"` to port numbers. If the file is
-/// unreadable, those lookups silently fail and `inet:getservbyname/2` returns
-/// `{error, einval}`.
-///
-/// OTP reference: `lib/kernel/src/inet_res.erl` + the `inet_db` server that
-/// populates from `/etc/services` at startup.
+/// On Unix that resolves through the `services` entry of `nsswitch.conf`,
+/// which names `/etc/services` (`files`) and may name other providers. A
+/// missing file therefore fails the check only when no other provider is
+/// configured. Other platforms have no such file for the lookup to read.
 fn check_etc_services() -> Check {
-    let path = std::path::Path::new("/etc/services");
+    #[cfg(unix)]
+    {
+        let nsswitch = std::fs::read_to_string("/etc/nsswitch.conf").ok();
+        services_file_check(std::path::Path::new("/etc/services"), nsswitch.as_deref())
+    }
+    #[cfg(not(unix))]
+    {
+        Check::pass(
+            "/etc/services readable",
+            "not applicable: service names do not come from /etc/services on this platform",
+        )
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn services_file_check(path: &std::path::Path, nsswitch: Option<&str>) -> Check {
+    const NAME: &str = "/etc/services readable";
     match std::fs::metadata(path) {
-        Ok(_) => {
-            // Also check readability.
-            match std::fs::File::open(path) {
-                Ok(_) => Check::pass(
-                    "/etc/services readable",
-                    "/etc/services present and readable",
+        Ok(_) => match std::fs::File::open(path) {
+            Ok(_) => Check::pass(NAME, format!("{} present and readable", path.display())),
+            Err(e) => Check::fail(
+                NAME,
+                format!(
+                    "{} not readable: {e} (inet:getservbyname/2 will fail)",
+                    path.display()
                 ),
-                Err(e) => Check::fail(
-                    "/etc/services readable",
-                    format!("/etc/services not readable: {e} (inet:getservbyname/2 will fail)"),
-                ),
+            ),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let others = nsswitch
+                .map(non_file_services_providers)
+                .unwrap_or_default();
+            if others.is_empty() {
+                Check::fail(
+                    NAME,
+                    format!(
+                        "{} not found (inet:getservbyname/2 will fail; install `netbase` on Debian/Ubuntu)",
+                        path.display()
+                    ),
+                )
+            } else {
+                Check::pass(
+                    NAME,
+                    format!(
+                        "{} not found; service names resolve through nsswitch provider(s): {}",
+                        path.display(),
+                        others.join(", ")
+                    ),
+                )
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::fail(
-            "/etc/services readable",
-            "/etc/services not found (inet:getservbyname/2 will fail; install `netbase` on Debian/Ubuntu)",
-        ),
-        Err(e) => Check::fail("/etc/services readable", format!("/etc/services: {e}")),
+        Err(e) => Check::fail(NAME, format!("{}: {e}", path.display())),
     }
+}
+
+/// The providers on the `services:` line of `nsswitch.conf` other than the
+/// `files` source, ignoring comments and `[STATUS=action]` modifiers.
+fn non_file_services_providers(nsswitch: &str) -> Vec<&str> {
+    let Some(sources) = nsswitch.lines().find_map(|line| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        line.strip_prefix("services:")
+    }) else {
+        return Vec::new();
+    };
+    sources
+        .split_whitespace()
+        .filter(|source| !source.starts_with('[') && *source != "files")
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,43 +1122,39 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Read the `erlang = "..."` version from `mise.toml`.
+/// Read the pinned `erlang` version from the `[tools]` table of `mise.toml`.
 ///
-/// Line scan of the `[tools]` table for an `erlang = "..."` entry.
+/// The file is parsed as TOML, so any spelling of the table and key works
+/// (`tools.erlang = ...`, a quoted `"erlang"` key, a trailing comment). mise
+/// accepts the tool as a version string, a list of versions (the first is the
+/// primary), or a table with a `version` field; all three are read.
 fn read_mise_erlang_version(path: &std::path::Path) -> Result<String, String> {
     let content = std::fs::read_to_string(path).map_err(|e| format!("{e}"))?;
+    let document: toml::Table = content
+        .parse()
+        .map_err(|e: toml::de::Error| format!("not valid TOML: {e}"))?;
 
-    let mut in_tools = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[tools]" {
-            in_tools = true;
-            continue;
-        }
-        // Stop at the next section header.
-        if trimmed.starts_with('[') && in_tools {
-            break;
-        }
-        if in_tools {
-            // Match `erlang = "..."` or `erlang = '...'`
-            if let Some(rest) = trimmed.strip_prefix("erlang") {
-                let rest = rest.trim_start();
-                if let Some(rest) = rest.strip_prefix('=') {
-                    let rest = rest.trim();
-                    // Strip surrounding quotes.
-                    let version = rest.trim_matches('"').trim_matches('\'').to_owned();
-                    if !version.is_empty() {
-                        return Ok(version);
-                    }
-                }
-            }
-        }
+    let missing = || {
+        format!(
+            "could not find `erlang = \"...\"` under `[tools]` in {}",
+            path.display()
+        )
+    };
+    let tool = document
+        .get("tools")
+        .and_then(toml::Value::as_table)
+        .and_then(|tools| tools.get("erlang"))
+        .ok_or_else(missing)?;
+    let version = match tool {
+        toml::Value::String(version) => Some(version.as_str()),
+        toml::Value::Array(versions) => versions.first().and_then(toml::Value::as_str),
+        toml::Value::Table(table) => table.get("version").and_then(toml::Value::as_str),
+        _ => None,
+    };
+    match version.map(str::trim) {
+        Some(version) if !version.is_empty() => Ok(version.to_owned()),
+        _ => Err(missing()),
     }
-
-    Err(format!(
-        "could not find `erlang = \"...\"` under `[tools]` in {}",
-        path.display()
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,6 +1245,24 @@ mod tests {
     }
 
     #[test]
+    fn application_bundle_digest_must_fit_the_bundled_applications() {
+        let digest = "ab".repeat(32);
+        assert_eq!(application_bundle_digest(None, 0), Ok(None));
+        assert_eq!(
+            application_bundle_digest(Some(&digest), 2),
+            Ok(Some(digest.as_str()))
+        );
+        for (stamped, apps) in [(Some(digest.as_str()), 0), (None, 2)] {
+            let reason = application_bundle_digest(stamped, apps).unwrap_err();
+            assert!(reason.contains("presence"), "{reason}");
+        }
+        for malformed in ["", "abc", &"zz".repeat(32), &"ab".repeat(33)] {
+            let reason = application_bundle_digest(Some(malformed), 1).unwrap_err();
+            assert!(reason.contains("not a SHA-256"), "{reason}");
+        }
+    }
+
+    #[test]
     #[cfg(all(feature = "embedded-otp", feature = "embedded-elixir"))]
     fn assembled_provenance_verifies_the_exact_compiled_archives() {
         let bundle = crate::compiled_runtime_bundle(
@@ -1260,6 +1347,71 @@ mod tests {
         writeln!(tmp, "elixir = \"1.17.0\"").unwrap();
         let version = read_mise_erlang_version(tmp.path()).unwrap();
         assert_eq!(version, "29.0.5");
+    }
+
+    fn mise_version(text: &str) -> Result<String, String> {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(tmp, "{text}").unwrap();
+        read_mise_erlang_version(tmp.path())
+    }
+
+    #[test]
+    fn mise_toml_parser_accepts_every_toml_spelling_of_the_tool() {
+        for text in [
+            "[tools]\nerlang = \"29.1.2\"\n",
+            "  [ tools ]  # pins\n  erlang   =   '29.1.2'\n",
+            "tools.erlang = \"29.1.2\"\n",
+            "[tools]\n\"erlang\" = \"29.1.2\"\n",
+            "[tools]\nerlang = [\"29.1.2\", \"28.0\"]\n",
+            "[tools]\nerlang = { version = \"29.1.2\", os = [\"linux\"] }\n",
+            "tools = { erlang = \"29.1.2\" }\n",
+            "[tools]\nelixir = \"1.17\"\nerlang = \"29.1.2\"\n",
+        ] {
+            assert_eq!(mise_version(text).as_deref(), Ok("29.1.2"), "{text}");
+        }
+    }
+
+    #[test]
+    fn mise_toml_version_stops_at_the_end_of_the_value() {
+        // Trailing text after the closing quote is a comment, not version.
+        assert_eq!(
+            mise_version("[tools]\nerlang = \"29.1.2\" # pinned\n").as_deref(),
+            Ok("29.1.2")
+        );
+        assert!(
+            mise_version("[tools]\nerlang = \"29.1.2\" \"extra\"\n").is_err(),
+            "text after the value is invalid TOML"
+        );
+        // A key outside `[tools]`, an unrelated table, or no usable value is absent.
+        for text in [
+            "erlang = \"29.1.2\"\n",
+            "[other]\nerlang = \"29.1.2\"\n",
+            "[tools]\nerlang = \"\"\n",
+            "[tools]\nerlang = 29\n",
+            "[tools]\nerlang = []\n",
+        ] {
+            assert!(mise_version(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn services_check_follows_the_nsswitch_provider() {
+        let missing = std::path::Path::new("/nonexistent/services");
+        let files_only = "# comment\nhosts: files dns\nservices: files\n";
+        let check = services_file_check(missing, Some(files_only));
+        assert!(!check.pass, "{}", check.reason);
+        assert!(!services_file_check(missing, None).pass);
+
+        let ldap = "services: files [NOTFOUND=return] sss # directory\n";
+        let check = services_file_check(missing, Some(ldap));
+        assert!(check.pass, "{}", check.reason);
+        assert!(check.reason.contains("sss"), "{}", check.reason);
+
+        assert!(non_file_services_providers("services: files").is_empty());
+        assert_eq!(
+            non_file_services_providers("hosts: dns\nservices: db files\n"),
+            ["db"]
+        );
     }
 
     #[test]

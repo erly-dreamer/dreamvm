@@ -1383,7 +1383,7 @@ impl OtpSource {
     }
 }
 
-pub(super) fn is_app_ebin(path: &Path, app: &str) -> bool {
+pub(crate) fn is_app_ebin(path: &Path, app: &str) -> bool {
     if path.file_name() != Some(std::ffi::OsStr::new("ebin")) {
         return false;
     }
@@ -2470,6 +2470,23 @@ pub(crate) fn halt_code_for_exit(vm: &VmIsolate, code: i32) -> u8 {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn run_settings_carry_the_configured_process_limit() {
+        use dreamvm_core_actor::ProcessLimit;
+        let mut config = VmConfig::default();
+        let default = resolve_run_vm_settings(&config).unwrap().limits.process;
+        assert_eq!(default, ProcessLimit::DEFAULT);
+
+        config.scheduler.max_processes = Some(ProcessLimit::MIN_REQUEST);
+        let configured = resolve_run_vm_settings(&config).unwrap().limits.process;
+        assert_eq!(
+            configured,
+            ProcessLimit::from_request(ProcessLimit::MIN_REQUEST).unwrap()
+        );
+        assert_ne!(configured, default);
+    }
 
     #[test]
     fn native_child_host_failure_is_a_load_error_naming_its_cause() {

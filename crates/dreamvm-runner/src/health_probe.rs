@@ -28,9 +28,12 @@
 //! matches the exact path. A connection that closes or errors before a
 //! readable first line arrives is dropped without a response; anything
 //! readable is answered (invalid UTF-8 simply fails the route match and gets
-//! a 404). Each accepted connection is handled on a
-//! dedicated `tokio::spawn` task so a slow probe (e.g. a stuck curl) does not
-//! block the listener loop.
+//! a 404). Each accepted connection is handled on its own task so a slow probe
+//! (e.g. a stuck curl) does not block the listener loop. The listener owns
+//! those tasks: at most [`MAX_CONNECTIONS`] run at once (further clients wait
+//! in the kernel backlog), a client that sends nothing is dropped after
+//! [`REQUEST_READ_TIMEOUT`], and cancelling the listener aborts every task
+//! still running.
 //!
 //! # Readiness contract
 //!
@@ -42,10 +45,12 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dreamvm_alloc::AccountingContext;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 use crate::accounted_future::AccountedFuture;
 
@@ -96,6 +101,13 @@ impl Default for ReadyFlag {
 // Probe server
 // ---------------------------------------------------------------------------
 
+/// Connections served at once. A probe target needs a handful; the cap keeps a
+/// flood of idle clients from growing the task set without bound.
+const MAX_CONNECTIONS: usize = 64;
+
+/// How long a connected client may take to send its request line.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Bind the health probe listener and serve requests until the task is
 /// cancelled (the tokio runtime shuts down).
 ///
@@ -114,7 +126,7 @@ pub async fn serve(
     context: Option<AccountingContext>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
-    serve_on(listener, ready, context).await
+    serve_on(listener, ready, context, MAX_CONNECTIONS).await
 }
 
 /// Serve the health probe on an already-bound listener until the task is
@@ -124,26 +136,33 @@ async fn serve_on(
     listener: TcpListener,
     ready: ReadyFlag,
     context: Option<AccountingContext>,
+    max_connections: usize,
 ) -> std::io::Result<()> {
     let bound = listener.local_addr()?;
     tracing::info!(
         bind = %bound,
         "health probe listening (GET /healthz, GET /readyz)"
     );
+    // Dropping the set, when this future is cancelled, aborts every handler.
+    let mut connections = JoinSet::new();
     loop {
-        match listener.accept().await {
-            Ok((stream, _peer)) => {
-                let ready = ready.clone();
-                tokio::spawn(AccountedFuture::new(
-                    handle_connection(stream, ready),
-                    context.clone(),
-                ));
-            }
-            Err(e) => {
-                // Accept errors on a live listener (e.g. EMFILE) are logged
-                // and continued; the listener stays open.
-                tracing::warn!(err = %e, "health probe: accept error");
-            }
+        tokio::select! {
+            accepted = listener.accept(), if connections.len() < max_connections => match accepted {
+                Ok((stream, _peer)) => {
+                    let ready = ready.clone();
+                    connections.spawn(AccountedFuture::new(
+                        handle_connection(stream, ready),
+                        context.clone(),
+                    ));
+                }
+                Err(e) => {
+                    // Accept errors on a live listener (e.g. EMFILE) are logged
+                    // and continued; the listener stays open.
+                    tracing::warn!(err = %e, "health probe: accept error");
+                }
+            },
+            // Reap finished handlers so their slots free up.
+            Some(_) = connections.join_next() => {}
         }
     }
 }
@@ -159,9 +178,10 @@ async fn handle_connection(mut stream: TcpStream, ready: ReadyFlag) {
     // that stops short of a newline (e.g. `GET /hea`) still parses as far as
     // it got.
     let mut buf = [0u8; 4096];
-    let n = match stream.read(&mut buf).await {
-        Ok(n) if n > 0 => n,
-        _ => return, // zero-byte read or read error: nothing to route
+    let n = match tokio::time::timeout(REQUEST_READ_TIMEOUT, stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        // Zero-byte read, read error, or a client that never sent a request.
+        _ => return,
     };
     let raw = &buf[..n];
 
@@ -244,7 +264,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
 
-        tokio::spawn(serve_on(listener, ready_clone, None));
+        tokio::spawn(serve_on(listener, ready_clone, None, MAX_CONNECTIONS));
 
         (addr, ready)
     }
@@ -350,5 +370,60 @@ mod tests {
         let (status, body) = get(addr, "/readyz").await;
         assert_eq!(status, 503, "/readyz must return 503 once cleared");
         assert!(body.contains("not ready"));
+    }
+
+    /// A bound listener handed to `serve_on` with a small connection cap.
+    async fn start_capped_probe(max: usize) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = serve_on(listener, ReadyFlag::new(), None, max).await;
+        });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn connections_beyond_the_cap_wait_until_a_slot_frees() {
+        let (addr, _server) = start_capped_probe(2).await;
+        // Two idle clients hold both slots.
+        let idle_a = TcpStream::connect(addr).await.expect("connect");
+        let _idle_b = TcpStream::connect(addr).await.expect("connect");
+        // Let the listener accept both before the third arrives.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut third = TcpStream::connect(addr).await.expect("connect");
+        third
+            .write_all(b"GET /healthz HTTP/1.1\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut reply = Vec::new();
+        let early =
+            tokio::time::timeout(Duration::from_millis(300), third.read_to_end(&mut reply)).await;
+        assert!(early.is_err(), "a request over the cap was served early");
+
+        // A slot frees when an idle client leaves.
+        drop(idle_a);
+        tokio::time::timeout(Duration::from_secs(5), third.read_to_end(&mut reply))
+            .await
+            .expect("the queued request is served once a slot frees")
+            .expect("read response");
+        assert!(reply.starts_with(b"HTTP/1.1 200 OK"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_listener_ends_its_open_connections() {
+        let (addr, server) = start_capped_probe(4).await;
+        let mut idle = TcpStream::connect(addr).await.expect("connect");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        server.abort();
+        let _ = server.await;
+
+        let mut sink = Vec::new();
+        // Well under REQUEST_READ_TIMEOUT: only the abort can have closed it.
+        let closed = tokio::time::timeout(Duration::from_secs(2), idle.read_to_end(&mut sink))
+            .await
+            .expect("the handler outlived its cancelled listener");
+        assert!(matches!(closed, Ok(0)), "{closed:?}");
     }
 }
