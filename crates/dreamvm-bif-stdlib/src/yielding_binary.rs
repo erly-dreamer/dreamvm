@@ -47,8 +47,13 @@ pub struct BinarySearch {
     end: usize,
     found: Vec<(usize, usize)>,
     searching: bool,
-    /// For a build: the parts or matches still to cons, last first.
-    pending: Vec<(usize, usize)>,
+    /// For a build: the subject's length, which ends the last split part.
+    subject_len: usize,
+    /// For a build: how many parts or matches are still to be considered, counted down from
+    /// the last, which is consed first.
+    remaining: usize,
+    /// For a `trim` split build: whether the parts passed so far are all empty trailing ones.
+    trimming: bool,
     /// A subject the aligned view cannot borrow, held as owned bytes across
     /// slices so a long search stays linear in the subject size.
     subject_bytes: Option<Vec<u8>>,
@@ -108,7 +113,9 @@ impl BinarySearch {
             end,
             found: Vec::new(),
             searching: true,
-            pending: Vec::new(),
+            subject_len: 0,
+            remaining: 0,
+            trimming: false,
             subject_bytes: None,
         };
         let mut roots = ProcWordVec::with_capacity_in(2, OriginAlloc::new());
@@ -213,26 +220,14 @@ impl BinarySearch {
         (self.cursor >= self.end, reds)
     }
 
-    /// The parts or matches to build, in subject order.
-    fn results(&self, subject_len: usize) -> Vec<(usize, usize)> {
-        let SearchKind::Split { trim, trim_all, .. } = self.kind else {
-            return self.found.clone();
-        };
-        let mut parts = Vec::with_capacity(self.found.len() + 1);
-        let mut start = 0;
-        for &(pos, len) in &self.found {
-            parts.push((start, pos - start));
-            start = pos + len;
-        }
-        parts.push((start, subject_len - start));
-        if trim_all {
-            parts.retain(|&(_, len)| len > 0);
-        } else if trim {
-            while parts.last().is_some_and(|&(_, len)| len == 0) {
-                parts.pop();
-            }
-        }
-        parts
+    /// The `(offset, length)` of split part `index`: between the end of match `index - 1` and
+    /// the start of match `index`, or the subject's end for the last part.
+    fn split_part(&self, index: usize) -> (usize, usize) {
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |prev| self.found[prev].0 + self.found[prev].1);
+        let end = self.found.get(index).map_or(self.subject_len, |m| m.0);
+        (start, end - start)
     }
 }
 
@@ -286,21 +281,36 @@ impl BinarySearch {
                 };
             }
             self.searching = false;
-            self.pending = self.results(len);
+            self.subject_len = len;
+            match self.kind {
+                SearchKind::Matches => self.remaining = self.found.len(),
+                SearchKind::Split { trim, trim_all, .. } => {
+                    self.remaining = self.found.len() + 1;
+                    self.trimming = trim && !trim_all;
+                }
+            }
             return CoreYieldStep::Yielded { reductions };
         }
         let mut acc = roots[ACC];
         let parts = (reductions_budget.max(1) as usize).saturating_mul(PARTS_PER_RED);
-        let mut built = 0;
-        while built < parts {
-            let Some((off, len)) = self.pending.pop() else {
-                break;
-            };
+        let mut considered = 0;
+        while considered < parts && self.remaining > 0 {
+            considered += 1;
+            self.remaining -= 1;
             let item = match self.kind {
-                SearchKind::Matches => ctx
-                    .heap
-                    .alloc_tuple2(RawWord::small(off as i64), RawWord::small(len as i64)),
-                SearchKind::Split { .. } => {
+                SearchKind::Matches => {
+                    let (pos, len) = self.found.pop().unwrap_or_default();
+                    ctx.heap
+                        .alloc_tuple2(RawWord::small(pos as i64), RawWord::small(len as i64))
+                }
+                SearchKind::Split { trim_all, .. } => {
+                    let (off, len) = self.split_part(self.remaining);
+                    // The match after this part is not needed again.
+                    self.found.truncate(self.remaining);
+                    if len == 0 && (trim_all || self.trimming) {
+                        continue;
+                    }
+                    self.trimming = false;
                     match extract_otp_bitstring_raw(&mut ctx.heap, subject, off * 8, len * 8) {
                         Ok(part) => part,
                         Err(_) => {
@@ -314,11 +324,14 @@ impl BinarySearch {
                 }
             };
             acc = ctx.heap.alloc_cons(item, acc);
-            built += 1;
+        }
+        // Give back the consumed matches once they are most of what the list holds.
+        if self.found.capacity() > 2 * self.found.len() + 1024 {
+            self.found.shrink_to(self.found.len());
         }
         roots[ACC] = acc;
-        let reductions = u32::try_from(built >> PARTS_PER_RED_SHIFT).unwrap_or(u32::MAX);
-        if self.pending.is_empty() {
+        let reductions = u32::try_from(considered >> PARTS_PER_RED_SHIFT).unwrap_or(u32::MAX);
+        if self.remaining == 0 {
             CoreYieldStep::Complete {
                 result: acc,
                 reductions,
@@ -327,6 +340,149 @@ impl BinarySearch {
             CoreYieldStep::BudgetExhausted {
                 reductions: reductions_budget,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary_any_offset_in_heap};
+    use dreamvm_core_word::TAG_CONS;
+
+    struct Outcome {
+        /// The byte size of each part, or `(pos, len)` packed as `pos * 1000 + len`.
+        sizes: Vec<usize>,
+        /// Words consed by the slice that finished the search.
+        built_by_search_slice: usize,
+        /// The most words one later slice consed.
+        widest_build: usize,
+    }
+
+    /// Searches `subject` for `pat`, a one-reduction budget per slice, and reads the result.
+    fn drive(subject: &[u8], pat: &[u8], kind: SearchKind) -> Outcome {
+        let mut owner = RegionOwner::with_capacity(1 << 22, 0);
+        let mut outcome = None;
+        owner
+            .with_bif_ctx(|ctx| {
+                let bin = alloc_binary_raw(&mut ctx.heap, subject);
+                let mut search = BinarySearch {
+                    pats: vec![pat.to_vec()],
+                    kind,
+                    cursor: 0,
+                    end: subject.len(),
+                    found: Vec::new(),
+                    searching: true,
+                    subject_len: 0,
+                    remaining: 0,
+                    trimming: false,
+                    subject_bytes: None,
+                };
+                let mut roots = ProcWordVec::with_capacity_in(2, OriginAlloc::new());
+                roots.push(bin);
+                roots.push(RawWord::nil());
+                let (mut built_by_search_slice, mut widest_build) = (0, 0);
+                let result = loop {
+                    let before = ctx.heap.young_top;
+                    let was_searching = search.searching;
+                    let step = search.run(ctx, &mut roots, 1);
+                    let consed = ctx.heap.young_top - before;
+                    if was_searching {
+                        if !search.searching {
+                            built_by_search_slice = consed;
+                        }
+                    } else {
+                        widest_build = widest_build.max(consed);
+                    }
+                    if let CoreYieldStep::Complete { result, .. } = step {
+                        break result;
+                    }
+                };
+                let mut sizes = Vec::new();
+                let mut list = result;
+                while let Some(&[head, tail]) = ctx
+                    .heap
+                    .object_tail(list, TAG_CONS)
+                    .and_then(|cell| cell.get(..2))
+                {
+                    sizes.push(match kind {
+                        SearchKind::Matches => {
+                            let pair = ctx.heap.object_tail(head, dreamvm_core_word::TAG_TUPLE);
+                            let pair = pair.expect("a {Pos, Len} tuple");
+                            pair[1].as_small().unwrap() as usize * 1000
+                                + pair[2].as_small().unwrap() as usize
+                        }
+                        SearchKind::Split { .. } => read_binary_any_offset_in_heap(&ctx.heap, head)
+                            .expect("a binary part")
+                            .as_slice()
+                            .len(),
+                    });
+                    list = tail;
+                }
+                outcome = Some(Outcome {
+                    sizes,
+                    built_by_search_slice,
+                    widest_build,
+                });
+            })
+            .unwrap();
+        outcome.unwrap()
+    }
+
+    fn split(global: bool, trim: bool, trim_all: bool) -> SearchKind {
+        SearchKind::Split {
+            global,
+            trim,
+            trim_all,
+        }
+    }
+
+    /// Each expectation is the part sizes of pinned OTP's `binary:split/3`.
+    #[test]
+    fn split_projection_keeps_otp_part_lists() {
+        let sizes = |subject: &[u8], kind| drive(subject, b",", kind).sizes;
+        let subject = b",a,,bb,,";
+        assert_eq!(
+            sizes(subject, split(true, false, false)),
+            [0, 1, 0, 2, 0, 0]
+        );
+        assert_eq!(sizes(subject, split(true, true, false)), [0, 1, 0, 2]);
+        assert_eq!(sizes(subject, split(true, false, true)), [1, 2]);
+        assert_eq!(sizes(subject, split(true, true, true)), [1, 2]);
+        assert_eq!(sizes(subject, split(false, false, false)), [0, 7]);
+        assert_eq!(sizes(b",,,", split(true, true, false)), [] as [usize; 0]);
+        assert_eq!(sizes(b"abc", split(true, false, false)), [3]);
+    }
+
+    #[test]
+    fn matches_projection_lists_positions_in_subject_order() {
+        assert_eq!(
+            drive(b"a.b.c", b".", SearchKind::Matches).sizes,
+            [1_001, 3_001]
+        );
+    }
+
+    /// Projecting a result of any size is paid for in slices: the slice that ends the search
+    /// builds nothing, and each later slice builds no more than its parts budget.
+    #[test]
+    fn projection_of_many_matches_is_budgeted_per_slice() {
+        let subject = vec![b'a'; 100_000];
+        for (kind, parts) in [
+            (SearchKind::Matches, 100_000),
+            (split(true, false, false), 100_001),
+        ] {
+            let outcome = drive(&subject, b"a", kind);
+            assert_eq!(outcome.sizes.len(), parts);
+            assert_eq!(outcome.built_by_search_slice, 0);
+            // A reduction builds `PARTS_PER_RED` parts: a cons (2 words) and a tuple or
+            // sub-binary (3 words) each.
+            assert!(
+                outcome.widest_build <= PARTS_PER_RED * 5,
+                "{}",
+                outcome.widest_build
+            );
         }
     }
 }
