@@ -1343,6 +1343,12 @@ struct CoreAtomicsRes {
     cells: Box<[AtomicU64]>,
 }
 
+impl CoreAtomicsRes {
+    fn memory_bytes(&self) -> usize {
+        atomics_memory_bytes(self.cells.len())
+    }
+}
+
 struct AtomicsSlot(Arc<CoreAtomicsRes>);
 
 /// Marks a freed atomics array retired so a thread cache stops serving it.
@@ -1776,7 +1782,70 @@ struct CountersTlsCache {
     atomics_entries: [Option<AtomicsTlsEntry>; 4],
 }
 
+/// The most backing storage one thread-cache entry may keep alive. A cached entry owns a
+/// strong reference, so storage whose resource was freed stays allocated until the thread
+/// replaces or sweeps that entry; arrays above this size take the resource-table path on
+/// every operation instead, so a thread retains at most `8 * TLS_CACHE_MAX_BACKING_BYTES`.
+const TLS_CACHE_MAX_BACKING_BYTES: usize = 1 << 20;
+
 impl CountersTlsCache {
+    /// Drops every cached backing whose resource has been freed.
+    fn drop_retired(&mut self) {
+        for entry in &mut self.entries {
+            if entry
+                .as_ref()
+                .is_some_and(|e| e.res.retired.load(Ordering::Relaxed))
+            {
+                *entry = None;
+            }
+        }
+        for entry in &mut self.atomics_entries {
+            if entry
+                .as_ref()
+                .is_some_and(|e| e.res.retired.load(Ordering::Relaxed))
+            {
+                *entry = None;
+            }
+        }
+    }
+
+    /// Keeps `res` for this thread's next operation on `id`, unless it is too large to keep
+    /// alive past its resource, after releasing what the thread kept of freed resources.
+    fn cache_counters(
+        &mut self,
+        table_id: usize,
+        id: dreamvm_core_heap::cold_resources::ColdHandleId,
+        res: Arc<CoreCountersRes>,
+    ) {
+        self.drop_retired();
+        if res.memory_bytes() <= TLS_CACHE_MAX_BACKING_BYTES {
+            self.entries[tls_cache_slot(id.slot_idx)] = Some(CountersTlsEntry {
+                table_id,
+                slot_idx: id.slot_idx,
+                generation: id.generation,
+                res,
+            });
+        }
+    }
+
+    /// `cache_counters` for an atomics array.
+    fn cache_atomics(
+        &mut self,
+        table_id: usize,
+        id: dreamvm_core_heap::cold_resources::ColdHandleId,
+        res: Arc<CoreAtomicsRes>,
+    ) {
+        self.drop_retired();
+        if res.memory_bytes() <= TLS_CACHE_MAX_BACKING_BYTES {
+            self.atomics_entries[tls_cache_slot(id.slot_idx)] = Some(AtomicsTlsEntry {
+                table_id,
+                slot_idx: id.slot_idx,
+                generation: id.generation,
+                res,
+            });
+        }
+    }
+
     const fn const_new() -> Self {
         Self {
             stripe: usize::MAX,
@@ -1830,6 +1899,12 @@ impl CountersTlsCache {
         }
         None
     }
+}
+
+/// The thread-cache slot a resource's table slot maps to.
+#[inline(always)]
+fn tls_cache_slot(slot_idx: u32) -> usize {
+    (slot_idx as usize ^ (slot_idx as usize >> 5)) & 3
 }
 
 thread_local! {
@@ -1897,7 +1972,7 @@ fn with_counters_raw<R>(
     }
 
     let table_id = env.resources.table_id();
-    let cache_slot = (id.slot_idx as usize ^ (id.slot_idx as usize >> 5)) & 3;
+    let cache_slot = tls_cache_slot(id.slot_idx);
 
     COUNTERS_TLS.with(|cell| {
         let mut tls = cell.borrow_mut();
@@ -1922,12 +1997,7 @@ fn with_counters_raw<R>(
             return None;
         }
         let out = f(&arc, stripe);
-        tls.entries[cache_slot] = Some(CountersTlsEntry {
-            table_id,
-            slot_idx: id.slot_idx,
-            generation: id.generation,
-            res: arc,
-        });
+        tls.cache_counters(table_id, id, arc);
         out
     })
 }
@@ -2071,7 +2141,7 @@ fn with_atomics<R>(
         return None;
     }
     let table_id = env.resources.table_id();
-    let cache_slot = (id.slot_idx as usize ^ (id.slot_idx as usize >> 5)) & 3;
+    let cache_slot = tls_cache_slot(id.slot_idx);
 
     COUNTERS_TLS.with(|cell| {
         let mut tls = cell.borrow_mut();
@@ -2094,12 +2164,7 @@ fn with_atomics<R>(
             return None;
         }
         let out = f(&arc);
-        tls.atomics_entries[cache_slot] = Some(AtomicsTlsEntry {
-            table_id,
-            slot_idx: id.slot_idx,
-            generation: id.generation,
-            res: arc,
-        });
+        tls.cache_atomics(table_id, id, arc);
         out
     })
 }
@@ -2162,7 +2227,7 @@ fn counters_add_fast(
     }
 
     let table_id = env.resources.table_id();
-    let cache_slot = (id.slot_idx as usize ^ (id.slot_idx as usize >> 5)) & 3;
+    let cache_slot = tls_cache_slot(id.slot_idx);
 
     COUNTERS_TLS.with(|cell| {
         let mut tls = cell.borrow_mut();
@@ -2193,12 +2258,7 @@ fn counters_add_fast(
                     return false;
                 }
                 let ok = arc.add(stripe, idx, incr).is_some();
-                tls.entries[cache_slot] = Some(CountersTlsEntry {
-                    table_id,
-                    slot_idx: id.slot_idx,
-                    generation: id.generation,
-                    res: arc,
-                });
+                tls.cache_counters(table_id, id, arc);
                 ok
             }
             CounterBackend::Atomics => {
@@ -2232,12 +2292,7 @@ fn counters_add_fast(
                     .get(idx)
                     .map(|c| c.fetch_add(incr as u64, Ordering::SeqCst))
                     .is_some();
-                tls.atomics_entries[cache_slot] = Some(AtomicsTlsEntry {
-                    table_id,
-                    slot_idx: id.slot_idx,
-                    generation: id.generation,
-                    res: arc,
-                });
+                tls.cache_atomics(table_id, id, arc);
                 ok
             }
         }
@@ -5408,6 +5463,57 @@ mod counters_striped_tls_tests {
             .unwrap()
             .0;
         assert_eq!(total, Some(4 * 1000 * 250));
+    }
+
+    fn handle(slot_idx: u32) -> dreamvm_core_heap::cold_resources::ColdHandleId {
+        dreamvm_core_heap::cold_resources::ColdHandleId {
+            slot_idx,
+            generation: 1,
+            kind: dreamvm_core_heap::cold_resources::ColdKind::Resource,
+        }
+    }
+
+    /// A thread that moves on to another array must not keep a freed one's storage alive.
+    #[test]
+    fn thread_cache_releases_freed_arrays_when_it_caches_another() {
+        let freed_counters = CoreCountersRes::try_new(4, 1).expect("counters");
+        let freed_atomics = Arc::new(CoreAtomicsRes {
+            signed: false,
+            retired: AtomicBool::new(false),
+            cells: Box::new([AtomicU64::new(0)]),
+        });
+        let mut cache = CountersTlsCache::const_new();
+        cache.cache_counters(7, handle(0), Arc::clone(&freed_counters));
+        cache.cache_atomics(7, handle(0), Arc::clone(&freed_atomics));
+        assert_eq!(Arc::strong_count(&freed_counters), 2);
+        assert_eq!(Arc::strong_count(&freed_atomics), 2);
+
+        // The resources are freed (their destructors set `retired`); the thread then caches
+        // arrays that land in other cache slots.
+        freed_counters.retired.store(true, Ordering::Release);
+        freed_atomics.retired.store(true, Ordering::Release);
+        cache.cache_counters(7, handle(1), CoreCountersRes::try_new(4, 1).unwrap());
+        assert_eq!(Arc::strong_count(&freed_counters), 1);
+        assert_eq!(Arc::strong_count(&freed_atomics), 1);
+    }
+
+    #[test]
+    fn thread_cache_does_not_keep_large_arrays_alive() {
+        let words = TLS_CACHE_MAX_BACKING_BYTES / core::mem::size_of::<AtomicU64>() + 1;
+        let large_atomics = Arc::new(CoreAtomicsRes {
+            signed: false,
+            retired: AtomicBool::new(false),
+            cells: (0..words).map(|_| AtomicU64::new(0)).collect(),
+        });
+        let large_counters = CoreCountersRes::try_new(words, 1).expect("counters");
+        let small_counters = CoreCountersRes::try_new(4, 1).expect("counters");
+        let mut cache = CountersTlsCache::const_new();
+        cache.cache_atomics(7, handle(0), Arc::clone(&large_atomics));
+        cache.cache_counters(7, handle(0), Arc::clone(&large_counters));
+        cache.cache_counters(7, handle(1), Arc::clone(&small_counters));
+        assert_eq!(Arc::strong_count(&large_atomics), 1);
+        assert_eq!(Arc::strong_count(&large_counters), 1);
+        assert_eq!(Arc::strong_count(&small_counters), 2);
     }
 
     #[test]
