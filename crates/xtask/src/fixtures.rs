@@ -1516,11 +1516,12 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
 
     let mut errors: Vec<String> = Vec::new();
     let mut ok_count = 0usize;
-
-    for loc in fixture_locations(&workspace_root) {
-        let current_pipeline = location_pipeline_fingerprint(&loc, &workspace_root)?;
-        check_fixture_location(&loc, &current_pipeline, &mut errors, &mut ok_count)?;
-    }
+    check_fixture_locations(
+        &fixture_locations(&workspace_root),
+        &workspace_root,
+        &mut errors,
+        &mut ok_count,
+    )?;
 
     if errors.is_empty() {
         eprintln!("check-fixture-provenance: all {ok_count} fixture(s) match provenance -- ok");
@@ -1534,6 +1535,32 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
             errors.len()
         ))
     }
+}
+
+/// Check every location, accumulating diagnostics across all of them.
+///
+/// A location whose pipeline fingerprint cannot be computed (an unreadable
+/// sources directory, a missing tool pin) is reported under its label and the
+/// remaining locations are still checked, so it cannot discard the drift
+/// already collected.
+fn check_fixture_locations(
+    locations: &[FixtureLocation],
+    workspace_root: &Path,
+    errors: &mut Vec<String>,
+    ok_count: &mut usize,
+) -> Result<(), String> {
+    for loc in locations {
+        match location_pipeline_fingerprint(loc, workspace_root) {
+            Ok(current_pipeline) => {
+                check_fixture_location(loc, &current_pipeline, errors, ok_count)?;
+            }
+            Err(error) => errors.push(format!(
+                "UNREADABLE [{}]: cannot determine the compile pipeline: {error}",
+                loc.label
+            )),
+        }
+    }
+    Ok(())
 }
 
 /// The diagnostic for a fixture input (source, recipe or committed output)
@@ -2962,6 +2989,67 @@ arith     = \"cafebabe\"\n\
             "{errors:?}"
         );
         assert!(errors[2].starts_with("STALE [test]: c.erl"), "{errors:?}");
+        assert_eq!(ok_count, 0);
+    }
+
+    /// A location whose pipeline fingerprint cannot be computed is reported
+    /// under its label; it must not discard the drift found at the locations
+    /// checked before it, nor stop the ones after it from being checked.
+    #[test]
+    fn check_fixture_locations_collects_an_unreadable_location_with_other_drift() {
+        let dir = tempfile::tempdir().expect("creating tempdir must succeed");
+        let root = dir.path();
+        let sources = root.join("sources");
+        let fixtures_dir = root.join("fixtures");
+        std::fs::create_dir(&sources).expect("creating sources dir must succeed");
+        std::fs::create_dir(&fixtures_dir).expect("creating fixtures dir must succeed");
+        std::fs::write(fixtures_dir.join("a.beam"), b"beam").expect("write beam");
+        std::fs::write(sources.join("a.erl"), b"-module(a). % edited\n").expect("write a.erl");
+        let prov = format!(
+            "otp_version = \"29.1.2\"\n\
+             compile_pipeline = \"{}\"\n\
+             generated_at = \"2026-01-01T00:00:00Z\"\n\
+             git_commit = \"abc\"\n\n\
+             [sources]\n\
+             a = \"{}\"\n",
+            compile_pipeline_fingerprint(),
+            sha256_of_bytes(b"-module(old).\n")
+        );
+        std::fs::write(fixtures_dir.join(".provenance.toml"), prov).expect("write provenance");
+
+        let locations = [
+            FixtureLocation {
+                label: "stale",
+                sources_dir: sources.clone(),
+                fixtures_dir: fixtures_dir.clone(),
+            },
+            FixtureLocation {
+                label: "unreadable",
+                sources_dir: root.join("missing-sources"),
+                fixtures_dir: root.join("missing-fixtures"),
+            },
+            FixtureLocation {
+                label: "stale-again",
+                sources_dir: sources,
+                fixtures_dir,
+            },
+        ];
+        let mut errors = Vec::new();
+        let mut ok_count = 0usize;
+        check_fixture_locations(&locations, root, &mut errors, &mut ok_count)
+            .expect("an unreadable location is a collected error, not a fatal one");
+
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].starts_with("STALE [stale]: a.erl"), "{errors:?}");
+        assert!(
+            errors[1].starts_with("UNREADABLE [unreadable]:")
+                && errors[1].contains("missing-sources"),
+            "{errors:?}"
+        );
+        assert!(
+            errors[2].starts_with("STALE [stale-again]: a.erl"),
+            "the location after the unreadable one is still checked: {errors:?}"
+        );
         assert_eq!(ok_count, 0);
     }
 
