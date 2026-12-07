@@ -455,6 +455,12 @@ pub(crate) fn impl_write_nif_2<'call>(
     env.ret_atom_str("ok")
 }
 
+/// The byte count of one read: `enif_get_uint64` admits any unsigned 64-bit
+/// count and the NIF caps it at 1024 afterwards.
+fn read_limit(env: &CoreBifEnv<'_, '_, '_>, count: RawWord) -> Option<usize> {
+    env.as_u64(count).map(|n| n.min(1024) as usize)
+}
+
 pub(crate) fn impl_read_nif_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -463,17 +469,12 @@ pub(crate) fn impl_read_nif_3<'call>(
     let Some(tty) = tty_handle(env, args.first().map(|v| v.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(limit) = args
-        .get(2)
-        .and_then(|n| env.as_isize(n.raw()))
-        .filter(|n| *n >= 0)
-    else {
+    let Some(limit) = args.get(2).and_then(|n| read_limit(env, n.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(select_ref) = args.get(1).and_then(|r| env.local_ref_parts(r.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let limit = usize::try_from(limit).unwrap_or(0).min(1024);
     let waiter = match input_waiter() {
         Ok(waiter) => waiter,
         Err(e) => return BifRet::err(e),
@@ -1028,6 +1029,41 @@ mod tests {
         // Repeated unclosed `$<1` tokens without `>` must scan in O(N) time.
         let pathological = b"$<1".repeat(200_000);
         assert_eq!(strip_padding(&pathological), pathological);
+    }
+
+    #[test]
+    fn read_count_admits_any_unsigned_64_bit_value_and_caps_it() {
+        use dreamvm_core_bif::RegionOwnerBifExt;
+        use dreamvm_core_heap::bigint::from_sign_and_limbs;
+        use dreamvm_core_heap::ets::EtsRegistry;
+        use dreamvm_core_heap::region::RegionOwner;
+        use dreamvm_core_word::AtomTable;
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(256, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                let mut big = |negative: bool, limbs: &[u64]| {
+                    from_sign_and_limbs(&mut env.ctx.heap, negative, limbs)
+                };
+                let (u64_max, i64_edge, negative, too_big) = (
+                    big(false, &[u64::MAX]),
+                    big(false, &[1 << 63]),
+                    big(true, &[1]),
+                    big(false, &[0, 1]),
+                );
+                assert_eq!(read_limit(&env, RawWord::small(0)), Some(0));
+                assert_eq!(read_limit(&env, RawWord::small(7)), Some(7));
+                assert_eq!(read_limit(&env, RawWord::small(5000)), Some(1024));
+                assert_eq!(read_limit(&env, i64_edge), Some(1024));
+                assert_eq!(read_limit(&env, u64_max), Some(1024));
+                assert_eq!(read_limit(&env, RawWord::small(-1)), None);
+                assert_eq!(read_limit(&env, negative), None);
+                assert_eq!(read_limit(&env, too_big), None);
+            })
+            .unwrap();
     }
 
     #[test]
