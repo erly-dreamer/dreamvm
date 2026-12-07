@@ -2133,7 +2133,6 @@ fn scan_term(
                     return Err(CoreEtfErr::SystemLimit);
                 }
                 if len == 0 {
-                    let _ = safe_read_u8(body, &mut pos)?;
                     return Err(CoreEtfErr::BadArg);
                 }
                 if len.saturating_add(1) > body.len().saturating_sub(pos) {
@@ -2455,25 +2454,12 @@ fn encode_atom_core_str(
     if char_count > MAX_ATOM_CHARACTERS {
         return Err(CoreEtfErr::BadArg);
     }
-    if minor_version != CoreMinorVersion::V2 {
-        let start = out.len();
+    if minor_version != CoreMinorVersion::V2 && s.chars().all(|c| u32::from(c) <= 0xFF) {
+        // `char_count <= MAX_ATOM_CHARACTERS` above, so it fits the two-byte length.
         out.push(TAG_ATOM_EXT);
-        out.extend_from_slice(&[0u8, 0u8]);
-        let mut latin1_ok = true;
-        for c in s.chars() {
-            if (c as u32) > 0xFF {
-                latin1_ok = false;
-                break;
-            }
-            out.push(c as u8);
-        }
-        if latin1_ok {
-            if let Some(len_slot) = out.get_mut(start + 1..start + 3) {
-                len_slot.copy_from_slice(&(char_count as u16).to_be_bytes());
-            }
-            return Ok(());
-        }
-        out.truncate(start);
+        out.extend_from_slice(&(char_count as u16).to_be_bytes());
+        out.extend(s.chars().map(|c| c as u8));
+        return Ok(());
     }
     let bytes = s.as_bytes();
     if let Ok(len8) = u8::try_from(bytes.len()) {
@@ -2527,13 +2513,8 @@ fn encode_bigint_v1(is_neg: bool, limbs: &[RawWord], out: &mut Vec<u8>) -> Resul
             encode_small_i64_v1(mag as i64, out);
             return Ok(());
         }
-        if is_neg && mag <= (i32::MIN as i64).unsigned_abs() {
-            let signed = if mag == (i32::MIN as i64).unsigned_abs() {
-                i64::from(i32::MIN)
-            } else {
-                -(mag as i64)
-            };
-            encode_small_i64_v1(signed, out);
+        if is_neg && mag <= i32::MIN.unsigned_abs().into() {
+            encode_small_i64_v1(-(mag as i64), out);
             return Ok(());
         }
     }
@@ -2668,9 +2649,10 @@ impl<'a> BitsView<'a> {
     }
 }
 
-/// Allocates a UTF-8 byte slice as a `HeapBin` or `RefcBin` inside `DetachedEtfSlab`.
+/// Allocates arbitrary bytes as a `HeapBin` (up to `ON_HEAP_BIN_LIMIT`) or `RefcBin` inside
+/// `DetachedEtfSlab`.
 pub fn alloc_detached_binary(slab: &mut DetachedEtfSlab, bytes: &[u8]) -> RawWord {
-    if bytes.len() <= 64 {
+    if bytes.len() <= dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT {
         let idx = slab.words.len();
         slab.words.push(RawWord::heap_bin_header(bytes.len()));
         pack_bytes_le_into_proc_vec(&mut slab.words, bytes);
@@ -3107,5 +3089,145 @@ mod tests {
                 assert_eq!(heap.young_top, top_before);
             })
             .expect("heap_mut");
+    }
+
+    #[test]
+    fn empty_bit_binary_is_badarg_with_or_without_a_tail_byte() {
+        let mut body = vec![TAG_BIT_BINARY_EXT];
+        body.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(term_extent(&body, 64, 16, None), Err(CoreEtfErr::BadArg));
+        body.push(3);
+        assert_eq!(term_extent(&body, 64, 16, None), Err(CoreEtfErr::BadArg));
+        let mut one = vec![TAG_BIT_BINARY_EXT];
+        one.extend_from_slice(&1u32.to_be_bytes());
+        one.extend_from_slice(&[3, 0b1010_0000]);
+        assert_eq!(term_extent(&one, 64, 16, None), Ok(one.len()));
+    }
+
+    fn atom_bytes(s: &str, minor_version: CoreMinorVersion) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_atom_core_str(s, minor_version, &mut out).expect("atom");
+        out
+    }
+
+    #[test]
+    fn atom_encoding_picks_latin1_only_below_minor_version_two() {
+        assert_eq!(
+            atom_bytes("ab", CoreMinorVersion::V1),
+            [TAG_ATOM_EXT, 0, 2, b'a', b'b']
+        );
+        // One character, one latin-1 byte, though two UTF-8 bytes.
+        assert_eq!(
+            atom_bytes("\u{e9}", CoreMinorVersion::V1),
+            [TAG_ATOM_EXT, 0, 1, 0xE9]
+        );
+        // Not latin-1: the partial latin-1 prefix must not leak into the UTF-8 form.
+        assert_eq!(
+            atom_bytes("a\u{3bb}", CoreMinorVersion::V1),
+            [TAG_SMALL_ATOM_UTF8_EXT, 3, b'a', 0xCE, 0xBB]
+        );
+        assert_eq!(
+            atom_bytes("ab", CoreMinorVersion::V2),
+            [TAG_SMALL_ATOM_UTF8_EXT, 2, b'a', b'b']
+        );
+        let mut out = vec![0x55];
+        let too_long = "a".repeat(MAX_ATOM_CHARACTERS + 1);
+        assert_eq!(
+            encode_atom_core_str(&too_long, CoreMinorVersion::V1, &mut out),
+            Err(CoreEtfErr::BadArg)
+        );
+        assert_eq!(out, [0x55], "a rejected atom writes nothing");
+    }
+
+    fn bigint_bytes(is_neg: bool, limbs: &[u64]) -> Vec<u8> {
+        let limbs: Vec<RawWord> = limbs.iter().map(|&l| RawWord(l)).collect();
+        let mut out = Vec::new();
+        encode_bigint_v1(is_neg, &limbs, &mut out).expect("bigint");
+        out
+    }
+
+    #[test]
+    fn bigint_encoding_switches_forms_at_the_i32_boundary() {
+        const TWO_31: u64 = 1 << 31;
+        assert_eq!(
+            bigint_bytes(true, &[TWO_31 - 1]),
+            [TAG_INTEGER_EXT, 0x80, 0, 0, 1]
+        );
+        // `-2^31` is the most negative `INTEGER_EXT`.
+        assert_eq!(
+            bigint_bytes(true, &[TWO_31]),
+            [TAG_INTEGER_EXT, 0x80, 0, 0, 0]
+        );
+        assert_eq!(
+            bigint_bytes(true, &[TWO_31 + 1]),
+            [TAG_SMALL_BIG_EXT, 4, 1, 1, 0, 0, 0x80]
+        );
+        assert_eq!(
+            bigint_bytes(false, &[TWO_31]),
+            [TAG_SMALL_BIG_EXT, 4, 0, 0, 0, 0, 0x80]
+        );
+        assert_eq!(
+            bigint_bytes(false, &[TWO_31 - 1]),
+            [TAG_INTEGER_EXT, 0x7F, 0xFF, 0xFF, 0xFF]
+        );
+    }
+
+    #[test]
+    fn detached_binaries_switch_to_refc_just_past_the_heap_bin_limit() {
+        use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
+        let mut slab = DetachedEtfSlab::default();
+        let heap_at = slab.words.len();
+        alloc_detached_binary(&mut slab, &[0xFF; ON_HEAP_BIN_LIMIT]);
+        assert_eq!(
+            slab.words[heap_at],
+            RawWord::heap_bin_header(ON_HEAP_BIN_LIMIT)
+        );
+        let refc_at = slab.words.len();
+        alloc_detached_binary(&mut slab, &[0xFF; ON_HEAP_BIN_LIMIT + 1]);
+        assert_eq!(
+            slab.words[refc_at],
+            RawWord::refc_bin_header(ON_HEAP_BIN_LIMIT + 1)
+        );
+    }
+
+    /// `{Bits}` as a sub-binary of the 2-byte heap binary `AB CD`, `bit_off` bits in.
+    fn encode_sub_bin(
+        bit_off_rem: u8,
+        byte_len: usize,
+        bit_len_rem: u8,
+    ) -> Result<Vec<u8>, CoreEtfErr> {
+        use dreamvm_core_heap::binary::{alloc_binary_raw, alloc_sub_bin_raw};
+        use dreamvm_core_heap::region::RegionOwner;
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        let local_id = VmIdentity::new(&atoms, "dream_subbin@localhost", 1);
+        let ctx = EtfContext {
+            atoms: &atoms,
+            nodes: &nodes,
+            local_id: &local_id,
+            cold_table: None,
+        };
+        let mut owner = RegionOwner::with_capacity(4096, 64);
+        let (root, overflow) = owner
+            .with_heap_mut(|heap| {
+                let orig = alloc_binary_raw(heap, &[0xAB, 0xCD]);
+                alloc_sub_bin_raw(heap, bit_len_rem, bit_off_rem, orig, 0, byte_len)
+                    .expect("sub binary")
+            })
+            .expect("heap");
+        assert!(overflow.is_none());
+        owner
+            .with_turn_read(root, |read, _| term_to_binary(read, root, ctx))
+            .expect("turn read")
+    }
+
+    #[test]
+    fn shifted_sub_binary_reads_its_window_and_rejects_one_past_the_backing() {
+        // Bits 4..16 of `AB CD`: the last window byte has no following backing byte.
+        let body = encode_sub_bin(4, 1, 4).expect("window inside the backing");
+        assert_eq!(body[..2], [ETF_VERSION_MAGIC, TAG_BIT_BINARY_EXT]);
+        assert_eq!(body[2..], [0, 0, 0, 2, 4, 0xBC, 0xD0]);
+        // Bits 4..20 would need a third backing byte; zero must not be invented for it.
+        assert_eq!(encode_sub_bin(4, 2, 0), Err(CoreEtfErr::BadArg));
     }
 }
