@@ -274,6 +274,64 @@ impl Drop for EtsBinQuotaGuard {
     }
 }
 
+thread_local! {
+    /// Resource custody of rows retired while a [`DeferredRetirement`] is live on
+    /// this thread, held until the outermost one ends.
+    static DEFERRED_RETIREMENT: core::cell::RefCell<(usize, Vec<ColdRef>)> =
+        const { core::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// Postpones the destructors of resources held by rows retired on this thread
+/// until the guard is dropped.
+///
+/// A resource destructor may call back into the table (`len`, `info`). Running
+/// it while the caller still holds the table's mutation guard could wait behind
+/// a queued exclusive operation that waits on that guard. Declare this guard so
+/// it drops after the table guard: the table guard is released first, then the
+/// postponed destructors run. Guards nest; only the outermost one releases.
+#[must_use = "retired resources are only postponed while the guard is held"]
+pub struct DeferredRetirement(());
+
+impl DeferredRetirement {
+    pub fn begin() -> Self {
+        DEFERRED_RETIREMENT.with(|d| d.borrow_mut().0 += 1);
+        Self(())
+    }
+}
+
+impl Drop for DeferredRetirement {
+    fn drop(&mut self) {
+        let retired = DEFERRED_RETIREMENT.with(|d| {
+            let mut d = d.borrow_mut();
+            d.0 -= 1;
+            if d.0 == 0 {
+                core::mem::take(&mut d.1)
+            } else {
+                Vec::new()
+            }
+        });
+        // Destructors run outside the borrow so they may retire rows themselves.
+        drop(retired);
+    }
+}
+
+impl Drop for DetachedRow {
+    #[inline]
+    fn drop(&mut self) {
+        if self.cold_refs.is_empty() {
+            return;
+        }
+        DEFERRED_RETIREMENT.with(|d| {
+            let mut d = d.borrow_mut();
+            if d.0 > 0 {
+                while let Some(cold) = self.cold_refs.pop() {
+                    d.1.push(cold);
+                }
+            }
+        });
+    }
+}
+
 /// Self-contained compact `SPACE_DETACHED` (`0b11`) row slab accounted under `OriginAlloc<Ets>`.
 ///
 /// Treat a row as immutable once admitted: `ets_bin_guard` charged the retained
@@ -7378,9 +7436,13 @@ impl EtsTable {
     pub fn export_fixed_anchors(&self) -> Vec<DetachedRow> {
         fn anchor_row(ft: &FixedTombstoneKey) -> DetachedRow {
             let mut words: EtsWordVec = Vec::new_in(OriginAlloc::new());
+            let mut shared_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+            let mut cold_refs: EtsColdVec = Vec::new_in(OriginAlloc::new());
             let base = match &ft.boxed_row {
                 Some(key_row) => {
                     words.extend_from_slice(&key_row.words);
+                    shared_bins.extend(key_row.shared_bins.iter().map(Arc::clone));
+                    cold_refs.extend(key_row.cold_refs.iter().cloned());
                     key_row.words.len()
                 }
                 None => 0,
@@ -7389,8 +7451,8 @@ impl EtsTable {
             words.push(RawWord::nil());
             DetachedRow::from_parts(
                 words,
-                Vec::new_in(OriginAlloc::new()),
-                Vec::new_in(OriginAlloc::new()),
+                shared_bins,
+                cold_refs,
                 RawWord::direct(TAG_CONS, SPACE_DETACHED, base),
             )
         }
@@ -7434,14 +7496,18 @@ impl EtsTable {
     /// Re-creates the deleted-key marker a [`Self::export_fixed_anchors`] row
     /// describes: the key is stored and deleted again as a fixed table does.
     ///
-    /// Call before the table's fixation is re-applied, and only for a hash table.
+    /// Call after the table's fixation is re-applied (a later unfixed insert
+    /// would rehash the shard and discard earlier markers), and only for a hash
+    /// table.
     ///
     /// # Errors
-    /// `HeapErr::BadArg` for a row that is not a well-formed `[Key]` anchor, or
-    /// for a table that keeps no such markers.
+    /// `HeapErr::BadArg` for a row that is not a well-formed `[Key]` anchor, for
+    /// a table that is not fixed or keeps no such markers, or when a live row
+    /// already holds the key.
     pub fn restore_fixed_anchor(&self, anchor: DetachedRow) -> Result<(), HeapErr> {
         if !matches!(self.storage, EtsStorage::Set(_) | EtsStorage::Bag { .. })
             || !Self::is_fixed_anchor_row(&anchor)
+            || !self.is_fixed()
         {
             return Err(HeapErr::BadArg);
         }
@@ -7460,52 +7526,62 @@ impl EtsTable {
             return Err(HeapErr::BadArg);
         }
         // Wrap the key in a tuple with it at `keypos`, so the ordinary insert
-        // and delete paths place the marker.
-        let mut words = anchor.words;
-        words.truncate(cell);
-        words.push(RawWord::tuple_header(self.keypos_1based));
+        // and delete paths place the marker. The row keeps the anchor's binary
+        // and resource references the boxed key points into.
+        let mut row = anchor;
+        row.words.truncate(cell);
+        row.words.push(RawWord::tuple_header(self.keypos_1based));
         for pos in 1..=self.keypos_1based {
-            words.push(if pos == self.keypos_1based {
+            row.words.push(if pos == self.keypos_1based {
                 key
             } else {
                 RawWord::nil()
             });
         }
-        let row = DetachedRow::from_parts(
-            words,
-            Vec::new_in(OriginAlloc::new()),
-            Vec::new_in(OriginAlloc::new()),
-            RawWord::direct(TAG_TUPLE, SPACE_DETACHED, cell),
-        );
+        row.root = RawWord::direct(TAG_TUPLE, SPACE_DETACHED, cell);
         let key = row
             .root_tuple_element_1based(self.keypos_1based)
             .ok_or(HeapErr::BadArg)?;
-        self.insert_detached_row(row.clone())?;
         let atoms = self.atoms.as_deref();
         let funs = atoms.and_then(AtomTable::fun_table);
         let hash = hash_term_exact(&row, key, funs);
+        let marker = row.clone();
         let removed = match &self.storage {
             EtsStorage::Set(shards) => {
-                let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
+                let mut guard = shards[(hash as usize) & self.shard_mask]
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.find_slot_index(&row, key, hash, atoms).is_some() {
+                    return Err(HeapErr::BadArg);
+                }
+                let (di, dw, retired) = guard.insert_row(hash, key, row, atoms, true);
+                self.record_deltas(di, dw);
                 let idx = guard
-                    .find_slot_index(&row, key, hash, atoms)
+                    .find_slot_index(&marker, key, hash, atoms)
                     .ok_or(HeapErr::BadArg)?;
                 let removed = guard.remove_at(idx, true).ok_or(HeapErr::BadArg)?;
                 self.record_deltas(-1, -(removed.words.len() as i64));
                 drop(guard);
-                drop(removed);
+                drop((retired, removed));
                 1
             }
-            EtsStorage::Bag { shards, .. } => {
-                let mut guard = shards[(hash as usize) & self.shard_mask].write().unwrap();
+            EtsStorage::Bag { shards, dedup_rows } => {
+                let mut guard = shards[(hash as usize) & self.shard_mask]
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.find_slot_index(&row, key, hash, atoms).is_some() {
+                    return Err(HeapErr::BadArg);
+                }
+                let (di, dw, retired) = guard.insert_row(hash, key, row, *dedup_rows, atoms, true);
+                self.record_deltas(di, dw);
                 let idx = guard
-                    .find_slot_index(&row, key, hash, atoms)
+                    .find_slot_index(&marker, key, hash, atoms)
                     .ok_or(HeapErr::BadArg)?;
                 let (rows, words) = guard.remove_bucket_at(idx, true).ok_or(HeapErr::BadArg)?;
                 let n = rows.len();
                 self.record_deltas(-(n as i64), -(words as i64));
                 drop(guard);
-                drop(rows);
+                drop((retired, rows));
                 n
             }
             EtsStorage::OrderedSet(_) | EtsStorage::OrderedCatree(_) => {

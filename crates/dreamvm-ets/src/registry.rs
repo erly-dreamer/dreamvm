@@ -21,9 +21,9 @@ use dreamvm_core_heap::cold_resources::{
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::ets::ETS_TID_REF_FLAG;
 use dreamvm_core_heap::ets_full::{
-    CounterOp, DetachedRow, EtsTable, EtsTableOptions, EtsTableType, EtsWriteConcurrency, WalkFrom,
-    cmp_partly_bound, is_ms_wildcard, ms_has_map, ms_is_fully_bound, partly_bound_can_match,
-    term_eq_exact_cross,
+    CounterOp, DeferredRetirement, DetachedRow, EtsTable, EtsTableOptions, EtsTableType,
+    EtsWriteConcurrency, WalkFrom, cmp_partly_bound, is_ms_wildcard, ms_has_map, ms_is_fully_bound,
+    partly_bound_can_match, term_eq_exact_cross,
 };
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Ets};
@@ -419,25 +419,54 @@ pub struct CoreEtsTable {
     quota_reservation: EtsTableQuotaReservation,
 }
 
+/// A table's mutation lock plus the postponed destructors of rows retired while
+/// it is held. `lock` is declared first so it is released before they run.
+struct MutationGuard<G> {
+    _lock: G,
+    _retired: DeferredRetirement,
+}
+
 impl CoreEtsTable {
     /// Shared guard for point operations and scans: allows concurrent readers
     /// and shard-level writers while serializing against multi-step exclusive
     /// operations (`select_replace`, multi-row `insert`/`insert_new`, and
     /// `delete_all_objects`).
+    ///
+    /// Destructors of resources held by rows this call retires run after the
+    /// guard is released, so they may use the table.
     #[inline(always)]
-    fn mutation_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
-        self.mutation_lock
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn mutation_read(&self) -> MutationGuard<std::sync::RwLockReadGuard<'_, ()>> {
+        let retired = DeferredRetirement::begin();
+        MutationGuard {
+            _lock: self
+                .mutation_lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            _retired: retired,
+        }
     }
 
     /// Exclusive guard for multi-step table mutations (`select_replace/2`,
     /// multi-row `insert/2`/`insert_new/2`, and `delete_all_objects/1`).
     #[inline(always)]
-    fn mutation_write(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
-        self.mutation_lock
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn mutation_write(&self) -> MutationGuard<std::sync::RwLockWriteGuard<'_, ()>> {
+        let retired = DeferredRetirement::begin();
+        MutationGuard {
+            _lock: self
+                .mutation_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            _retired: retired,
+        }
+    }
+
+    /// Runs `f` while holding the table's shared mutation guard, as a point
+    /// operation in flight does. For tests that order other operations behind a
+    /// running one.
+    #[doc(hidden)]
+    pub fn with_mutation_read_held<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _lock = self.mutation_read();
+        f()
     }
 
     /// [`Self::mutation_read`] for a call addressed through `via_name`, refusing
@@ -446,7 +475,7 @@ impl CoreEtsTable {
     fn mutation_read_via(
         &self,
         via_name: Option<u32>,
-    ) -> Result<std::sync::RwLockReadGuard<'_, ()>, HeapErr> {
+    ) -> Result<MutationGuard<std::sync::RwLockReadGuard<'_, ()>>, HeapErr> {
         let guard = self.mutation_read();
         if self.name_is_current(via_name) {
             Ok(guard)
@@ -461,7 +490,7 @@ impl CoreEtsTable {
     fn mutation_write_via(
         &self,
         via_name: Option<u32>,
-    ) -> Result<std::sync::RwLockWriteGuard<'_, ()>, HeapErr> {
+    ) -> Result<MutationGuard<std::sync::RwLockWriteGuard<'_, ()>>, HeapErr> {
         let guard = self.mutation_write();
         if self.name_is_current(via_name) {
             Ok(guard)
@@ -2400,6 +2429,12 @@ impl OrderedPage {
         let mut found = Vec::new();
         let walk = {
             let _lock = self.table.mutation_read_via(self.via_name)?;
+            // Protection can change between slices; a resumed scan re-checks
+            // read access as OTP does when the scan traps back to `select/1`.
+            if !self.table.can_read(self.caller) {
+                set_ets_cause("access");
+                return Err(HeapErr::BadArg);
+            }
             self.table.table.ordered_select_walk(
                 heap,
                 &self.ms,
@@ -2415,6 +2450,8 @@ impl OrderedPage {
         };
         roots.extend_from_slice(&found);
         let visited = u32::try_from(walk.visited).unwrap_or(u32::MAX).max(1);
+        // Completion builds the whole result list in this one step; bill it.
+        let built = u32::try_from(roots.len() - PAGE_ACC).unwrap_or(u32::MAX);
         let round_done = !walk.exhausted || (self.chunk > 0 && self.got == self.chunk);
         let fixed_end = roots[PAGE_END];
         let past_end = |heap: &HeapMut<'_>, key: RawWord| {
@@ -2434,10 +2471,11 @@ impl OrderedPage {
             }
             _ if self.chunk == 0 => {
                 let all = list_from_iter(heap, roots[PAGE_ACC..].iter().rev().copied());
-                Ok((PageStep::Done(all), visited))
+                Ok((PageStep::Done(all), visited.saturating_add(built)))
             }
             last => {
                 let page = list_from_slice(heap, &roots[PAGE_ACC..]);
+                let visited = visited.saturating_add(built);
                 let Some(last) = last.filter(|_| round_done && self.got >= self.chunk) else {
                     let result = if self.got == 0 {
                         eot
@@ -2751,10 +2789,10 @@ impl CoreEtsRegistry {
         } else {
             0
         };
-        let local_len = self.atoms.with_read_slice(<[String]>::len);
-        let local_tail: Vec<String> = self
+        // One read, so a concurrent intern cannot make the length and the tail disagree.
+        let (local_len, local_tail): (usize, Vec<String>) = self
             .atoms
-            .with_read_slice(|s| s.get(verified..).unwrap_or_default().to_vec());
+            .with_read_slice(|s| (s.len(), s.get(verified..).unwrap_or_default().to_vec()));
         let missing = external.with_read_slice(|ext| {
             let shared = ext
                 .get(verified..local_len.min(ext.len()))
@@ -4359,17 +4397,18 @@ impl CoreEtsRegistry {
             for row in rows {
                 inner_table.insert_detached_row(row)?;
             }
-            // A deleted key only exists under fixation, and is restored before
-            // the fixation count is.
-            if !anchors.is_empty() && snap.fixation.processes.is_empty() {
+            // A deleted key only exists under fixation, so the fixation count is
+            // re-applied first: an unfixed insert would rehash its shard and
+            // discard the markers already restored there.
+            let total_fixes: usize = snap.fixation.processes.iter().map(|&(_, c)| c).sum();
+            if !anchors.is_empty() && total_fixes == 0 {
                 return Err(HeapErr::BadArg);
+            }
+            for _ in 0..total_fixes {
+                inner_table.set_fixed(true);
             }
             for anchor in anchors {
                 inner_table.restore_fixed_anchor(anchor)?;
-            }
-            let total_fixes: usize = snap.fixation.processes.iter().map(|&(_, c)| c).sum();
-            for _ in 0..total_fixes {
-                inner_table.set_fixed(true);
             }
             let fixation_state = if total_fixes > 0 {
                 CoreEtsFixationState {
@@ -7113,6 +7152,9 @@ pub fn ets_bif_info_1<'call>(
         return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
     };
     let res = table.info_all_in_heap(&mut env.ctx.heap, env.atoms);
+    if !table.name_is_current(tab.as_atom()) {
+        return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
+    }
     BifRet::ok(BifVal::from_raw_unchecked_call(res))
 }
 
@@ -7138,7 +7180,11 @@ pub fn ets_bif_info_2<'call>(
     let Some(item_name) = env.atoms.resolve(item_atom) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match table.info_item_in_heap(&mut env.ctx.heap, env.atoms, &item_name) {
+    let item = table.info_item_in_heap(&mut env.ctx.heap, env.atoms, &item_name);
+    if !table.name_is_current(tab.as_atom()) {
+        return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
+    }
+    match item {
         Some(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
         None => BifRet::err(BifErr::BadArg),
     }
@@ -7163,9 +7209,10 @@ pub fn ets_bif_safe_fixtable<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     // Fixation is table-level state; the name only has to still address this table.
-    if let Err(e) = table.mutation_read_via(tab_arg.raw().as_atom()) {
-        return BifRet::err(BifErr::from_heap_err(e));
-    }
+    let _lock = match table.mutation_read_via(tab_arg.raw().as_atom()) {
+        Ok(lock) => lock,
+        Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
+    };
     table.safe_fixtable(env.self_pid, fix);
     BifRet::ok(BifVal::atom(ATOM_TRUE))
 }

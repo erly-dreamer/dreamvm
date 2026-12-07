@@ -5879,8 +5879,8 @@ fn restore_boot_snapshot_quota_audit_runs_outside_the_directory_guard() {
     assert_eq!(dest.table_count(), 1);
 }
 
-/// A row resource whose destructor parks inside the insert that retires it, so
-/// a test can queue other operations behind the table's read lock.
+/// A row resource whose destructor parks after the insert that retires it has
+/// released the table, then uses the table.
 struct ParkedDestructor {
     table: Arc<dreamvm_ets::registry::CoreEtsTable>,
     entered: Mutex<std::sync::mpsc::Sender<()>>,
@@ -5895,8 +5895,11 @@ impl Drop for ParkedDestructor {
             .lock()
             .unwrap()
             .recv_timeout(Duration::from_secs(10));
-        // A destructor may read its table's metadata, as a real resource may.
+        // A destructor may use its table, as a real resource may. It runs after
+        // the retiring call released the table's lock, so a queued exclusive
+        // operation cannot deadlock these reads.
         let _name = self.table.name_atom();
+        let _len = self.table.len();
     }
 }
 
@@ -5973,7 +5976,7 @@ fn parked_table(
 }
 
 /// Starts the insert that replaces the probe row and parks in its destructor,
-/// still holding the table's read lock.
+/// after the insert has released the table.
 fn park_replacing_insert(parked: &ParkedTable) -> thread::JoinHandle<()> {
     let table = Arc::clone(&parked.table);
     let name = parked.name;
@@ -5995,6 +5998,26 @@ fn park_replacing_insert(parked: &ParkedTable) -> thread::JoinHandle<()> {
     worker
 }
 
+/// Starts a thread that holds the table's shared mutation guard, as an
+/// operation in flight does, until the returned sender fires.
+fn park_under_read_lock(
+    parked: &ParkedTable,
+) -> (thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+    let table = Arc::clone(&parked.table);
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let worker = thread::spawn(move || {
+        table.with_mutation_read_held(|| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+    });
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the worker holds the table's read guard");
+    (worker, release)
+}
+
 fn join_within<T>(worker: thread::JoinHandle<T>, what: &str) -> T {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while !worker.is_finished() {
@@ -6008,7 +6031,7 @@ fn join_within<T>(worker: thread::JoinHandle<T>, what: &str) -> T {
 }
 
 #[test]
-fn rename_waits_for_a_resource_destructor_without_holding_the_directory_or_metadata_guards() {
+fn a_retired_resource_destructor_runs_after_the_table_lock_is_released() {
     let atoms = Arc::new(AtomTable::with_bootstrap());
     let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
     for (n, table_type) in [TableType::Set, TableType::OrderedSet]
@@ -6019,8 +6042,10 @@ fn rename_waits_for_a_resource_destructor_without_holding_the_directory_or_metad
         let new = atoms.intern(&format!("park_new_{n}"));
         let inserter = park_replacing_insert(&parked);
 
-        // Rename queues for exclusive access while the insert's destructor, which
-        // reads the table's name, is still running under the insert's read lock.
+        // The insert is parked in the destructor of the row it replaced. Had the
+        // destructor run under the insert's read guard, this rename would wait
+        // for the exclusive guard until the destructor finished, and the
+        // destructor's own `len()` would then wait behind the queued rename.
         let renamer = {
             let reg = Arc::clone(&reg);
             let handle = parked.handle;
@@ -6032,10 +6057,12 @@ fn rename_waits_for_a_resource_destructor_without_holding_the_directory_or_metad
                     .0
             })
         };
-        thread::sleep(Duration::from_millis(150));
+        assert!(
+            join_within(renamer, "rename while a destructor is parked").is_ok(),
+            "the rename commits without waiting for the destructor"
+        );
         parked.release.send(()).unwrap();
         join_within(inserter, "the replacing insert");
-        assert!(join_within(renamer, "rename").is_ok());
         assert_eq!(parked.table.name_atom(), new);
     }
 }
@@ -6099,7 +6126,7 @@ fn name_addressed_bifs_refuse_a_name_retired_between_resolution_and_the_table_lo
         let new = format!("alias_new_{n}");
         let parked = parked_table(&reg, &atoms, &old, table_type);
         let old_atom = atom(&atoms, &old);
-        let inserter = park_replacing_insert(&parked);
+        let (inserter, release) = park_under_read_lock(&parked);
 
         // Rename queues first for exclusive access; every operation then
         // resolves the old name, which is still current, and queues behind it.
@@ -6131,8 +6158,8 @@ fn name_addressed_bifs_refuse_a_name_retired_between_resolution_and_the_table_lo
             })
             .collect();
         thread::sleep(Duration::from_millis(150));
-        parked.release.send(()).unwrap();
-        join_within(inserter, "the replacing insert");
+        release.send(()).unwrap();
+        join_within(inserter, "the lock holder");
         join_within(renamer, "rename");
         for worker in workers {
             let (name, arity, res) = join_within(worker, "a name-addressed call");
@@ -6142,16 +6169,23 @@ fn name_addressed_bifs_refuse_a_name_retired_between_resolution_and_the_table_lo
             );
         }
 
-        // No refused call wrote: the table holds only the replacing insert's row.
+        // No refused call wrote: the table still holds only the probe row.
         let mut vm = TestVm::new_unlocked();
         vm.atoms = Arc::clone(&atoms);
         vm.ets = Arc::clone(&reg);
         let new_atom = atom(&atoms, &new);
-        let rows = vm
-            .call(pid(PARK_OWNER), "tab2list", 1, |_, _| vec![new_atom])
+        let size = vm
+            .call(pid(PARK_OWNER), "info", 2, |_, a| {
+                vec![new_atom, atom(a, "size")]
+            })
             .unwrap();
-        let decoded = vm.decode(rows);
-        assert_eq!(decoded, "[{1,7}]", "{table_type:?}");
+        assert_eq!(size, RawWord::small(1), "{table_type:?}");
+        let has_probe = vm
+            .call(pid(PARK_OWNER), "member", 2, |_, _| {
+                vec![new_atom, RawWord::small(1)]
+            })
+            .unwrap();
+        assert_eq!(has_probe, RawWord::atom(ATOM_TRUE), "{table_type:?}");
     }
 }
 
@@ -6163,7 +6197,7 @@ fn rename_refuses_a_name_retired_before_it_commits_and_delete_by_the_old_name_is
     let new = atoms.intern("dir_new");
     let parked = parked_table(&reg, &atoms, old, TableType::Set);
     let old_atom = atom(&atoms, old);
-    let inserter = park_replacing_insert(&parked);
+    let (inserter, release) = park_under_read_lock(&parked);
 
     // Rename queues for exclusive access first, then a second rename queues
     // behind it having resolved the name that is still current.
@@ -6191,8 +6225,8 @@ fn rename_refuses_a_name_retired_before_it_commits_and_delete_by_the_old_name_is
         })
     };
     thread::sleep(Duration::from_millis(150));
-    parked.release.send(()).unwrap();
-    join_within(inserter, "the replacing insert");
+    release.send(()).unwrap();
+    join_within(inserter, "the lock holder");
     join_within(renamer, "rename");
     let res = join_within(second, "the second rename");
     assert!(
@@ -6308,6 +6342,19 @@ fn restore_keys_write_concurrency_on_creation_time_privacy() {
 
 #[test]
 fn snapshot_keeps_the_deleted_key_anchors_of_a_fixed_hash_traversal() {
+    // Twelve small integer keys and three 128-byte (reference-counted) binary
+    // keys, so a restore has to rebuild boxed anchors and several of them share
+    // a shard while the live rows around them are rehashed.
+    fn key(h: &mut HeapMut<'_>, i: i64) -> RawWord {
+        if i <= 12 {
+            RawWord::small(i)
+        } else {
+            let byte = b'a' + u8::try_from(i).unwrap();
+            dreamvm_core_heap::binary::alloc_binary_raw(h, &[byte; 128])
+        }
+    }
+    const DELETED: [i64; 5] = [3, 7, 13, 11, 14];
+
     let mut vm = TestVm::new();
     let owner = pid(64);
     for ty in ["set", "bag", "duplicate_bag"] {
@@ -6319,9 +6366,10 @@ fn snapshot_keeps_the_deleted_key_anchors_of_a_fixed_hash_traversal() {
                 ]
             })
             .unwrap();
-        for k in 1..=12_i64 {
+        for k in 1..=15_i64 {
             vm.call(owner, "insert", 2, |h, _| {
-                vec![tab, h.alloc_tuple2(RawWord::small(k), RawWord::small(k))]
+                let key = key(h, k);
+                vec![tab, h.alloc_tuple2(key, RawWord::small(k))]
             })
             .unwrap();
         }
@@ -6330,49 +6378,162 @@ fn snapshot_keeps_the_deleted_key_anchors_of_a_fixed_hash_traversal() {
         })
         .unwrap();
 
-        // A fixed traversal that deletes the key it stands on can still step on.
-        let first = vm.call(owner, "first", 1, |_, _| vec![tab]).unwrap();
-        vm.call(owner, "delete", 2, |_, _| vec![tab, first])
-            .unwrap();
-        vm.call(owner, "next", 2, |_, _| vec![tab, first])
-            .expect("the live table resumes from the deleted key");
+        // A fixed traversal that deletes the keys it stands on can still step on.
+        let mut deleted = Vec::new();
+        for k in DELETED {
+            let w = vm.inspect(|h, _| key(h, k));
+            deleted.push(key_text(&mut vm, w));
+            vm.call(owner, "delete", 2, |h, _| vec![tab, key(h, k)])
+                .unwrap();
+            vm.call(owner, "next", 2, |h, _| vec![tab, key(h, k)])
+                .expect("the live table resumes from the deleted key");
+        }
+        let live: Vec<String> = (1..=15_i64)
+            .filter(|k| !DELETED.contains(k))
+            .map(|k| {
+                let w = vm.inspect(|h, _| key(h, k));
+                key_text(&mut vm, w)
+            })
+            .collect();
 
         let (next_id, snaps) = vm.ets.export_boot_snapshot();
         let restored = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&vm.atoms)));
         restored.restore_boot_snapshot(next_id, snaps).unwrap();
-        let live = std::mem::replace(&mut vm.ets, restored);
+        let live_registry = std::mem::replace(&mut vm.ets, restored);
 
         // The restored table rebuilds its slots, so it may order the keys after
-        // the anchor differently; the traversal must still resume from it and
-        // reach the end through live keys only, each once.
+        // an anchor differently; every traversal must still resume from every
+        // anchor and reach the end through live keys only, each once.
         let end = vm.inspect(|_, a| atom(a, "$end_of_table"));
-        let (mut key, mut seen) = (first, Vec::new());
-        loop {
-            let next = vm
-                .call(owner, "next", 2, |_, _| vec![tab, key])
-                .unwrap_or_else(|e| panic!("{ty}: the restored table lost the anchor: {e:?}"));
-            if next == end {
-                break;
+        let mut resumed_onto_live_keys = 0;
+        for (k, name) in DELETED.iter().zip(&deleted) {
+            let mut seen: Vec<String> = Vec::new();
+            let mut at = key_step(&mut vm, owner, tab, |h| key(h, *k), ty, name);
+            while at != end {
+                let text = key_text(&mut vm, at);
+                assert!(
+                    live.contains(&text) && !seen.contains(&text),
+                    "{ty}: resuming from {name} reached {text} after {seen:?}; live {live:?}"
+                );
+                seen.push(text);
+                at = key_step(&mut vm, owner, tab, |_| at, ty, name);
             }
-            assert!(next != first && !seen.contains(&next), "{ty}: {next:?}");
-            seen.push(next);
-            assert!(seen.len() <= 11, "{ty}: the traversal does not terminate");
-            key = next;
+            resumed_onto_live_keys += seen.len();
         }
-        // The anchor is the traversal's, not a row: the table still holds 11.
+        assert!(
+            resumed_onto_live_keys > 0,
+            "{ty}: no anchor resumed onto a live key"
+        );
+
+        // A traversal from the start visits exactly the live keys.
+        let mut seen: Vec<String> = Vec::new();
+        let mut at = vm.call(owner, "first", 1, |_, _| vec![tab]).unwrap();
+        while at != end {
+            seen.push(key_text(&mut vm, at));
+            assert!(seen.len() <= live.len(), "{ty}: the traversal does not end");
+            at = vm
+                .call(owner, "next", 2, |_, _| vec![tab, at])
+                .unwrap_or_else(|e| panic!("{ty}: next failed: {e:?}"));
+        }
+        seen.sort();
+        let mut expected = live.clone();
+        expected.sort();
+        assert_eq!(seen, expected, "{ty}");
+
+        // The anchors are the traversal's, not rows: the table still holds the live ones.
         let size = vm
             .call(owner, "info", 2, |_, a| vec![tab, atom(a, "size")])
             .unwrap();
-        assert_eq!(size, RawWord::small(11), "{ty}");
+        assert_eq!(size, RawWord::small(live.len() as i64), "{ty}");
 
         vm.call(owner, "safe_fixtable", 2, |_, _| {
             vec![tab, RawWord::atom(ATOM_FALSE)]
         })
         .unwrap();
         vm.call(owner, "delete", 1, |_, _| vec![tab]).unwrap();
-        vm.ets = live;
+        vm.ets = live_registry;
         vm.call(owner, "delete", 1, |_, _| vec![tab]).unwrap();
     }
+}
+
+#[test]
+fn restore_rejects_a_deleted_key_anchor_that_collides_with_a_live_row() {
+    let mut vm = TestVm::new();
+    let owner = pid(64);
+    let make = |vm: &mut TestVm, name: &str, keys: &[i64]| {
+        let tab = vm
+            .call(owner, "new", 2, |h, a| {
+                vec![
+                    atom(a, name),
+                    list(
+                        h,
+                        &[atom(a, "set"), atom(a, "public"), atom(a, "named_table")],
+                    ),
+                ]
+            })
+            .unwrap();
+        for &k in keys {
+            vm.call(owner, "insert", 2, |h, _| {
+                vec![tab, h.alloc_tuple2(RawWord::small(k), RawWord::small(k))]
+            })
+            .unwrap();
+        }
+        tab
+    };
+    let fixed = make(&mut vm, "anchored", &[1, 2, 3]);
+    vm.call(owner, "safe_fixtable", 2, |_, _| {
+        vec![fixed, RawWord::atom(ATOM_TRUE)]
+    })
+    .unwrap();
+    vm.call(owner, "delete", 2, |_, _| vec![fixed, RawWord::small(2)])
+        .unwrap();
+    make(&mut vm, "donor", &[2]);
+
+    let (next_id, mut snaps) = vm.ets.export_boot_snapshot();
+    let donor = snaps.iter().position(|s| s.rows.len() == 1).unwrap();
+    let live_two = snaps[donor].rows[0].clone();
+    let anchored = 1 - donor;
+    assert!(
+        snaps[anchored]
+            .rows
+            .iter()
+            .any(dreamvm_core_heap::ets_full::EtsTable::is_fixed_anchor_row)
+    );
+    snaps[anchored].rows.push(live_two);
+
+    let restored = CoreEtsRegistry::with_atoms(Arc::clone(&vm.atoms));
+    assert!(
+        restored.restore_boot_snapshot(next_id, snaps).is_err(),
+        "a tombstone must not overwrite a live row"
+    );
+}
+
+/// A key's identity: the integer, or the first byte of a binary key.
+fn key_text(vm: &mut TestVm, w: RawWord) -> String {
+    if let Some(n) = w.as_small() {
+        return n.to_string();
+    }
+    vm.region
+        .with_turn_read(w, |read, root| {
+            let view = dreamvm_core_heap::binary::read_binary(read, root)
+                .expect("a key is an integer or a whole-byte binary");
+            assert_eq!(view.as_slice().len(), 128);
+            format!("bin{}", view.as_slice()[0])
+        })
+        .expect("read scope over the key")
+}
+
+/// `ets:next(Tab, Key)` with the key `build` makes.
+fn key_step(
+    vm: &mut TestVm,
+    owner: RawWord,
+    tab: RawWord,
+    build: impl FnOnce(&mut HeapMut<'_>) -> RawWord,
+    ty: &str,
+    from: &str,
+) -> RawWord {
+    vm.call(owner, "next", 2, |h, _| vec![tab, build(h)])
+        .unwrap_or_else(|e| panic!("{ty}: the restored table lost the anchor {from}: {e:?}"))
 }
 
 #[test]
@@ -6463,7 +6624,8 @@ fn ordered_select_with_a_sparse_match_yields_between_rounds() {
                         );
                     }
                     CoreYieldStep::Complete { result, reductions } => {
-                        assert!((1..=1_000).contains(&reductions));
+                        // The last round's objects, plus building the one-row list.
+                        assert!((1..=1_001).contains(&reductions), "{reductions}");
                         break result;
                     }
                     _ => panic!("the scan neither failed nor declined"),
@@ -6481,4 +6643,105 @@ fn ordered_select_with_a_sparse_match_yields_between_rounds() {
         outcome.starts_with("{[{3000,hit}],{"),
         "the page holds the one match and a continuation: {outcome}"
     );
+}
+
+#[test]
+fn a_parked_ordered_scan_rechecks_read_access_on_every_slice() {
+    use dreamvm_core_bif::yielding::{BifColdOutcome, CoreYieldStep, take_pending_cold_outcome};
+    use dreamvm_core_heap::cold_resources::ColdResourceTable;
+
+    let mut vm = TestVm::new();
+    let (owner, reader) = (pid(66), pid(67));
+    let tab = vm
+        .call(owner, "new", 2, |h, a| {
+            vec![
+                atom(a, "revoked_tab"),
+                list(
+                    h,
+                    &[
+                        atom(a, "ordered_set"),
+                        atom(a, "protected"),
+                        atom(a, "named_table"),
+                    ],
+                ),
+            ]
+        })
+        .unwrap();
+    for k in 1..=3_000_i64 {
+        vm.call(owner, "insert", 2, |h, a| {
+            vec![tab, h.alloc_tuple2(RawWord::small(k), atom(a, "miss"))]
+        })
+        .unwrap();
+    }
+
+    let atoms = Arc::clone(&vm.atoms);
+    let ets = Arc::clone(&vm.ets);
+    let (outcome, overflow) = vm
+        .region
+        .with_bif_ctx(|ctx: &mut BifCtx<'_>| {
+            let head = ctx
+                .heap
+                .alloc_tuple2(atom(&atoms, "_"), atom(&atoms, "hit"));
+            let body = list(&mut ctx.heap, &[atom(&atoms, "$_")]);
+            let clause = ctx.heap.alloc_tuple(&[head, RawWord::nil(), body]);
+            let spec = list(&mut ctx.heap, &[clause]);
+            let args = [tab, spec, RawWord::small(1)].map(BifVal::from_raw_unchecked_call);
+            let mut env = CoreEtsBifEnv {
+                ctx,
+                self_pid: reader,
+                atoms: &atoms,
+                ets: &ets,
+                cold: dreamvm_core_bif::registry::fallback_resource_table(),
+                is_process_alive: None,
+                on_transfer: None,
+                on_self_message: None,
+                scheduler_count: 1,
+            };
+            // A protected table is readable by anyone: the scan starts.
+            let ret = lookup_direct_bif("select", 3)(&mut env, &args);
+            assert!(ret.is_cold_outcome(), "the first round parks the scan");
+            let Some(pending) = take_pending_cold_outcome() else {
+                panic!("a stashed yield");
+            };
+            let BifColdOutcome::Yield {
+                mut work,
+                mut roots,
+            } = *pending
+            else {
+                panic!("the ordered page yields as a cooperative BIF");
+            };
+
+            // The owner makes the table private between two slices.
+            {
+                let protection = atom(&atoms, "protection");
+                let private = atom(&atoms, "private");
+                let opt = env.ctx.heap.alloc_tuple2(protection, private);
+                let args = [tab, opt].map(BifVal::from_raw_unchecked_call);
+                let mut owner_env = CoreEtsBifEnv {
+                    ctx: &mut *env.ctx,
+                    self_pid: owner,
+                    atoms: &atoms,
+                    ets: &ets,
+                    cold: dreamvm_core_bif::registry::fallback_resource_table(),
+                    is_process_alive: None,
+                    on_transfer: None,
+                    on_self_message: None,
+                    scheduler_count: 1,
+                };
+                let ret = lookup_direct_bif("setopts", 2)(&mut owner_env, &args);
+                assert!(!ret.is_err(), "the owner may change the protection");
+            }
+
+            let mut resources = ColdResourceTable::new();
+            match work.step(env.ctx, &atoms, &mut resources, &mut roots, 4_000) {
+                CoreYieldStep::Failed { err, .. } => {
+                    assert!(matches!(err, dreamvm_core_bif::BifErr::BadArg), "{err:?}");
+                }
+                _ => panic!("the resumed slice must fail once the table is private"),
+            }
+            dreamvm_core_bif::registry::take_error_cause()
+        })
+        .expect("bif ctx");
+    assert!(overflow.is_none());
+    assert_eq!(outcome, Some("access"));
 }

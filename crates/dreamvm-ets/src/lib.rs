@@ -46,14 +46,14 @@
 //! let (inserted, overflow) = region
 //!     .with_heap_mut(|h| {
 //!         let row = h.alloc_tuple2(RawWord::small(1), RawWord::small(42));
-//!         table.insert_in_heap(h, owner, row)
+//!         table.insert_in_heap(h, owner, None, row)
 //!     })
 //!     .expect("heap mut");
 //! assert!(overflow.is_none());
 //! inserted.expect("insert");
 //!
 //! let (found, overflow) = region
-//!     .with_heap_mut(|h| table.lookup_in_heap(h, owner, RawWord::small(1)))
+//!     .with_heap_mut(|h| table.lookup_in_heap(h, owner, None, RawWord::small(1)))
 //!     .expect("heap mut");
 //! assert!(overflow.is_none());
 //! assert!(
