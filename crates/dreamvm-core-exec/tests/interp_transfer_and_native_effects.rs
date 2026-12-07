@@ -22,8 +22,8 @@ use dreamvm_core_actor::{
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{
     CALL_FRAME_BEAM_MARKER, CallFrame, CodeModule, CodeServer, ExportRedirect,
-    FAULT_BAD_CALL_FRAME, FAULT_BAD_TUPLE_ELEM, Insn, JumpTableDesc, NUM_F_REGS, Op16, Opcode,
-    Reg16, UpdateRecordDesc,
+    FAULT_BAD_CALL_FRAME, FAULT_BAD_TUPLE_ELEM, FAULT_UNCAUGHT_EXCEPTION, Insn, JumpTableDesc,
+    NUM_F_REGS, Op16, Opcode, Reg16, UpdateRecordDesc, unpack_on_load_trap_payload,
 };
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_exec::interp::{
@@ -32,7 +32,7 @@ use dreamvm_core_exec::interp::{
 };
 use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
 use dreamvm_core_heap::{Code, OriginAlloc, Processes, RegionOwner};
-use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_core_word::{ATOM_BADRECORD, AtomTable, RawWord};
 
 /// Everything an [`InterpTurnEnv`] borrows, owned by one synthetic process.
 struct Rig {
@@ -255,8 +255,9 @@ fn a_return_to_a_vanished_caller_image_faults_in_place() {
 // `BUpdateRecord` publishes only a complete update.
 // ---------------------------------------------------------------------------
 
-/// `x0 = {1, 2}`, then `x0 = x0#{offset := 9}` for one update at `offset`.
-fn update_record_module(offset: u32) -> CodeModule {
+/// `x0 = {1, 2}`, then `x0 = x0#{offset := 9}` for one update at `offset` of a record
+/// declared to have `size` fields.
+fn update_record_module(size: u32, offset: u32) -> CodeModule {
     let mut updates = Vec::with_capacity_in(1, OriginAlloc::<Code>::new());
     updates.push((offset, Op16::small_imm14(9)));
     let mut module = plain_module(&[
@@ -267,6 +268,7 @@ fn update_record_module(offset: u32) -> CodeModule {
         Insn::ret(0),
     ]);
     module.update_records.push(UpdateRecordDesc {
+        size,
         src: Op16::x_reg(0),
         updates: updates.into_boxed_slice(),
     });
@@ -275,7 +277,7 @@ fn update_record_module(offset: u32) -> CodeModule {
 
 #[test]
 fn a_record_update_inside_the_tuple_replaces_the_field() {
-    let mut rig = Rig::new(update_record_module(2));
+    let mut rig = Rig::new(update_record_module(2, 2));
     let (out, _) = rig.run_turn(None, false);
     assert_eq!(out.kind, TurnKind::Completed);
     let word = RawWord(out.payload);
@@ -295,9 +297,57 @@ fn a_record_update_inside_the_tuple_replaces_the_field() {
 
 #[test]
 fn a_record_update_past_the_tuple_faults_instead_of_dropping_the_field() {
-    let mut rig = Rig::new(update_record_module(3));
+    // The loader never admits an offset beyond the declared size; a hand-built descriptor can.
+    let mut rig = Rig::new(update_record_module(2, 3));
     let (out, _) = rig.run_turn(None, false);
     assert_eq!(out, TurnOutcome::fault(FAULT_BAD_TUPLE_ELEM));
+}
+
+#[test]
+fn the_loader_keeps_the_declared_record_size_of_an_update() {
+    // `update_record_test` updates `#point{x, y, z}`, a 4-tuple, in every function.
+    let bytes = include_bytes!("../../dreamvm-test-support/fixtures/update_record_test.beam");
+    let module = load_beam_module(bytes, &AtomTable::with_bootstrap()).unwrap();
+    assert!(!module.update_records.is_empty());
+    assert!(module.update_records.iter().all(|desc| desc.size == 4));
+}
+
+/// The fields of the `{badrecord, Src}` reason an uncaught `error` left in `x1`.
+fn badrecord_source_fields(rig: &mut Rig) -> Vec<Option<i64>> {
+    let reason = rig.xregs.regs()[1];
+    rig.heap
+        .with_turn_read(reason, |read, root| {
+            assert_eq!(
+                read.tuple_element_1based(root, 1).map(|e| e.raw()),
+                Some(RawWord::atom(ATOM_BADRECORD))
+            );
+            let src = read.tuple_element_1based(root, 2).expect("the source");
+            (1..=2)
+                .map(|i| {
+                    read.tuple_element_1based(src, i)
+                        .and_then(|e| e.raw().as_small())
+                })
+                .collect()
+        })
+        .expect("the reason is a tuple")
+}
+
+#[test]
+fn a_record_update_of_a_smaller_declared_size_is_a_badrecord() {
+    // The source is `{1, 2}` and offset 1 fits it, but the record is declared as 1 field.
+    let mut rig = Rig::new(update_record_module(1, 1));
+    let (out, _) = rig.run_turn(None, false);
+    assert_eq!(out, TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION));
+    assert_eq!(badrecord_source_fields(&mut rig), [Some(1), Some(2)]);
+}
+
+#[test]
+fn a_record_update_of_a_larger_declared_size_is_a_badrecord() {
+    // Offset 2 fits the `{1, 2}` source, but the record is declared as 3 fields.
+    let mut rig = Rig::new(update_record_module(3, 2));
+    let (out, _) = rig.run_turn(None, false);
+    assert_eq!(out, TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION));
+    assert_eq!(badrecord_source_fields(&mut rig), [Some(1), Some(2)]);
 }
 
 // ---------------------------------------------------------------------------
@@ -426,23 +476,14 @@ fn stack_growth_is_refused_before_it_allocates_past_the_quota() {
 }
 
 // ---------------------------------------------------------------------------
-// A redirected export is not cached under the requested module's epoch.
+// A redirected export is keyed to the module that answers it.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn a_redirected_export_is_not_cached_under_the_requested_modules_epoch() {
-    const REQUESTED: u32 = 40;
-    const ANSWERING: u32 = 41;
-    const FUN: u32 = 42;
+const REQUESTED: u32 = 40;
+const ANSWERING: u32 = 41;
+const FUN: u32 = 42;
 
-    let mut code_server = CodeServer::new();
-    code_server.register_module(CodeModule::new(
-        REQUESTED,
-        &[Insn::ret(0)],
-        [RawWord::nil()],
-        &[RawWord::nil()],
-        0,
-    ));
+fn answering_module() -> CodeModule {
     let mut answering = CodeModule::new(
         ANSWERING,
         &[Insn::pack(Opcode::BReturn, 0, 0, 0, 0)],
@@ -451,23 +492,43 @@ fn a_redirected_export_is_not_cached_under_the_requested_modules_epoch() {
         0,
     );
     answering.exports.insert((FUN, 0), 0);
-    code_server.register_module(answering);
+    answering
+}
+
+/// A code server where `REQUESTED:FUN/0` is answered by `ANSWERING:FUN/0`.
+fn redirecting_code_server() -> CodeServer {
+    let code_server = CodeServer::new();
     code_server.set_export_redirect(ExportRedirect {
         module: REQUESTED,
         functions: vec![(FUN, 0)],
         target_module: ANSWERING,
     });
-    let epoch = code_server.module_epoch_of(REQUESTED);
-    assert_ne!(
-        epoch, 0,
-        "the requested module is loaded, so its epoch is live"
-    );
+    code_server
+}
 
-    // A caller whose only instruction is a tail call to `REQUESTED:FUN/0`.
+/// A caller whose only instruction is a tail call to `REQUESTED:FUN/0`.
+fn requested_caller_rig() -> Rig {
     let mut caller = CodeModule::new_ext_call_trampoline(REQUESTED, FUN, 0);
     caller.name_atom = 43;
     let mut rig = Rig::new(caller);
     rig.active_mod_id = u32::MAX;
+    rig
+}
+
+#[test]
+fn a_redirected_export_is_cached_under_the_answering_modules_epoch() {
+    let mut code_server = redirecting_code_server();
+    code_server.register_module(CodeModule::new(
+        REQUESTED,
+        &[Insn::ret(0)],
+        [RawWord::nil()],
+        &[RawWord::nil()],
+        0,
+    ));
+    code_server.register_module(answering_module());
+    let (answering_id, _) = code_server.resolve_export(REQUESTED, FUN, 0).unwrap();
+
+    let mut rig = requested_caller_rig();
     let (out, _) = rig.run_turn(Some(&code_server), false);
     assert_eq!(
         out.kind,
@@ -475,9 +536,28 @@ fn a_redirected_export_is_not_cached_under_the_requested_modules_epoch() {
         "the redirect answered: {out:?}"
     );
     assert_eq!(
-        rig.module.export_ics[0].probe(epoch),
-        None,
-        "the answering module's reload would not move the requested module's epoch"
+        rig.module.export_ics[0].probe(code_server.module_epoch_of(ANSWERING)),
+        Some((answering_id, 0)),
+        "the answering module's reload moves the epoch the cache is fresh under"
+    );
+}
+
+#[test]
+fn a_call_redirected_to_a_module_with_a_pending_on_load_parks_on_that_module() {
+    let mut code_server = redirecting_code_server();
+    code_server
+        .stage_on_load(answering_module(), RawWord::local_pid(0, 0, 2))
+        .unwrap();
+    assert!(code_server.has_pending_on_load(ANSWERING));
+    assert!(!code_server.has_pending_on_load(REQUESTED));
+
+    let mut rig = requested_caller_rig();
+    let (out, _) = rig.run_turn(Some(&code_server), false);
+    assert_eq!(out.kind, TurnKind::Trap, "{out:?}");
+    assert_eq!(
+        unpack_on_load_trap_payload(out.payload),
+        Some(ANSWERING),
+        "the caller waits on the module whose on_load is pending"
     );
 }
 

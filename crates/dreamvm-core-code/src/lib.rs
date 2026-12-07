@@ -1453,6 +1453,9 @@ impl Clone for TupleBuildDesc {
 }
 
 pub struct UpdateRecordDesc {
+    /// The declared arity of the source tuple. The compiler proves it and OTP's validator
+    /// rejects code that disagrees; a source tuple of any other arity is `{badrecord, Src}`.
+    pub size: u32,
     pub src: Op16,
     pub updates: Box<[(u32, Op16)], OriginAlloc<Code>>,
 }
@@ -1460,6 +1463,7 @@ pub struct UpdateRecordDesc {
 impl Clone for UpdateRecordDesc {
     fn clone(&self) -> Self {
         Self {
+            size: self.size,
             src: self.src,
             updates: alloc_code_slice(&self.updates),
         }
@@ -7208,13 +7212,35 @@ impl CodeServer {
             .map(|(_, code)| code)
     }
 
+    /// The generation a call of a fun decoded from the wire runs: the newest loaded generation
+    /// of `module` with the fun's defining code `md5`, found as [`Self::fun_generation`]
+    /// finds one for a fun of the same code made here.
+    pub fn wire_fun_generation(&self, module: u32, md5: &[u8; 16]) -> Option<(u32, &CodeModule)> {
+        self.newest_generation_with_md5(module, md5, |id| !self.purging.contains(&id))
+    }
+
+    /// The code that names and describes a fun decoded from the wire, as
+    /// [`Self::loaded_fun_code`] does for a fun of the same code made here.
+    pub fn loaded_wire_fun_code(&self, module: u32, md5: &[u8; 16]) -> Option<&CodeModule> {
+        self.newest_generation_with_md5(module, md5, |_| true)
+            .map(|(_, code)| code)
+    }
+
     fn newest_fun_generation(
         &self,
         mod_id: u32,
         admits: impl Fn(u32) -> bool,
     ) -> Option<(u32, &CodeModule)> {
         let code = self.fun_code(mod_id)?;
-        let (module, md5) = (code.module(), code.md5());
+        self.newest_generation_with_md5(code.module(), &code.md5(), admits)
+    }
+
+    fn newest_generation_with_md5(
+        &self,
+        module: u32,
+        md5: &[u8; 16],
+        admits: impl Fn(u32) -> bool,
+    ) -> Option<(u32, &CodeModule)> {
         let slot = self.slots.get(&module)?;
         [
             slot.pending.as_ref().map(|&(id, _)| id),
@@ -7226,7 +7252,7 @@ impl CodeServer {
         .filter(|&id| admits(id))
         .filter_map(|id| {
             self.get_by_id(id)
-                .filter(|code| code.md5 == md5)
+                .filter(|code| code.md5 == *md5)
                 .map(|code| (id, code))
         })
         .max_by_key(|&(id, _)| id)
@@ -7308,8 +7334,11 @@ impl CodeServer {
         let _ = self.shared.export_redirect.set(redirect);
     }
 
+    /// The module that answers `M:F/A`: the export redirect's target for a redirected
+    /// function, otherwise `mod_atom` itself. A call site keys its export cache epoch and
+    /// its on-load pending check to this module, since its code is what the call enters.
     #[inline]
-    fn redirected_module(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> u32 {
+    pub fn effective_module(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> u32 {
         match self.shared.export_redirect.get() {
             Some(r) if r.module == mod_atom && r.functions.contains(&(fun_atom, arity)) => {
                 r.target_module
@@ -7378,7 +7407,7 @@ impl CodeServer {
 
     /// Resolves `(mod_atom, fun_atom, arity)` to `(mod_id, entry_pc)` for public `curr` callers.
     pub fn resolve_export(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> Option<(u32, u32)> {
-        let mod_atom = self.redirected_module(mod_atom, fun_atom, arity);
+        let mod_atom = self.effective_module(mod_atom, fun_atom, arity);
         let slot = self.slots.get(&mod_atom)?;
         let (mod_id, module) = slot.curr.as_ref()?;
         let entry_pc = module.find_export(fun_atom, arity)?;
@@ -7398,7 +7427,7 @@ impl CodeServer {
         fun_atom: u32,
         arity: u8,
     ) -> ExportLookup {
-        let mod_atom = self.redirected_module(mod_atom, fun_atom, arity);
+        let mod_atom = self.effective_module(mod_atom, fun_atom, arity);
         let Some(slot) = self.slots.get(&mod_atom) else {
             return ExportLookup::Undef;
         };

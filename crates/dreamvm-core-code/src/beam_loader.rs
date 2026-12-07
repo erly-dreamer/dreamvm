@@ -2311,10 +2311,9 @@ impl<'a> LowerCtx<'a> {
 
             "update_record" => {
                 // args: [hint_atom, size_u, src, dst, {list, [offset_1based, val, ...]}].
-                // `Size` is `u` per OTP's `genop.tab`. The engines read the
-                // source tuple's actual shape, so the descriptor keeps no
-                // size, but the loader validates the command grammar: every
-                // update offset must name a field of a `Size`-tuple.
+                // `Size` is `u` per OTP's `genop.tab`. The descriptor keeps it as the
+                // source tuple's exact arity, and the loader validates the command
+                // grammar: every update offset must name a field of a `Size`-tuple.
                 let size = extract_u32(args.get(1), op, "size")?;
                 let src = self.lower_src_op(args.get(2), op)?;
                 let dst = self.lower_dst_reg(args.get(3), op)?;
@@ -2338,6 +2337,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 let desc_idx = self.update_records.len() as u32;
                 self.update_records.push(UpdateRecordDesc {
+                    size,
                     src,
                     updates: alloc_code_slice(&updates),
                 });
@@ -3165,6 +3165,14 @@ impl<'a> LowerCtx<'a> {
                 let mut updates = Vec::with_capacity(items.len() / 2);
                 for [f_op, v_op] in operand_pairs(items, op)? {
                     let f_atom = self.extract_atom_id(Some(f_op), op)?;
+                    // OTP's validator requires unique keys, so creation and update
+                    // never disagree about which assignment of a field wins.
+                    if updates.iter().any(|&(field, _)| field == f_atom) {
+                        return Err(BeamLoadError::MalformedOperand {
+                            op,
+                            detail: "repeated record field",
+                        });
+                    }
                     let v = self.lower_operand_ref(v_op, op)?;
                     updates.push((f_atom, v));
                 }

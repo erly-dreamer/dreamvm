@@ -26,7 +26,7 @@ use crate::{
     into_code_box,
 };
 
-const SNAP_MOD_MAGIC: &[u8; 8] = b"DRMCMOD3";
+const SNAP_MOD_MAGIC: &[u8; 8] = b"DRMCMOD4";
 
 struct Writer {
     buf: Vec<u8>,
@@ -454,6 +454,7 @@ pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
 
     w.len(m.update_records.len());
     for ur in &m.update_records {
+        w.u32(ur.size);
         w.u16(ur.src.0);
         w.len(ur.updates.len());
         for &(pos, op) in &ur.updates {
@@ -1385,6 +1386,7 @@ pub fn decode_module_meta(
         dreamvm_core_heap::OriginAlloc::<dreamvm_core_heap::Code>::new(),
     );
     for _ in 0..ur_len {
+        let size = r.u32()?;
         let src = Op16(r.u16()?);
         let n = r.len()?;
         let mut updates = Vec::with_capacity(n);
@@ -1392,6 +1394,7 @@ pub fn decode_module_meta(
             updates.push((r.u32()?, Op16(r.u16()?)));
         }
         update_records.push(UpdateRecordDesc {
+            size,
             src,
             updates: alloc_code_slice(&updates),
         });
@@ -1911,6 +1914,28 @@ mod tests {
         assert_eq!(
             decode_module_meta(module.insns.clone(), &meta, module.literal_pool.clone()).err(),
             Some("duplicate export key (42, 0) in module snapshot".to_owned())
+        );
+    }
+
+    #[test]
+    fn snapshot_round_trips_the_declared_size_of_a_record_update() {
+        let mut module = CodeModule::new(1, &[Insn::ret(0)], Arc::from([RawWord::nil()]), &[], 0);
+        module.update_records.push(UpdateRecordDesc {
+            size: 4,
+            src: Op16::x_reg(1),
+            updates: alloc_code_slice(&[(2, Op16::x_reg(0)), (4, Op16::small_imm14(9))]),
+        });
+        let meta = encode_module_meta(&module);
+        let decoded =
+            decode_module_meta(module.insns.clone(), &meta, module.literal_pool.clone()).unwrap();
+        let [desc] = &decoded.update_records[..] else {
+            panic!("one record update");
+        };
+        assert_eq!(desc.size, 4);
+        assert_eq!(desc.src, Op16::x_reg(1));
+        assert_eq!(
+            &*desc.updates,
+            [(2, Op16::x_reg(0)), (4, Op16::small_imm14(9))]
         );
     }
 

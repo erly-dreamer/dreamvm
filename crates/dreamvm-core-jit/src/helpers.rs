@@ -40,7 +40,7 @@ use dreamvm_core_heap::bs_match::{
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
     ATOM_EXIT, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_THROW, ATOM_TRY_CLAUSE, AtomTable,
-    ERR_SENTINEL_TAG, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    ERR_SENTINEL_TAG, HDR_SUBTAG_MASK, RawWord,
 };
 
 /// 16-byte register-returned turn outcome pair (`(rax, rdx)` on x86-64 System V).
@@ -1345,7 +1345,8 @@ pub extern "C" fn rt_call_ext(
             {
                 None
             } else if let Some(cs) = env.code_server {
-                let mod_ep = cs.module_epoch_of(ext.mod_atom);
+                let callee_mod = cs.effective_module(ext.mod_atom, ext.fun_atom, ext.arity);
+                let mod_ep = cs.module_epoch_of(callee_mod);
                 let ic = &env.module.export_ics[ext.export_ic_idx as usize];
                 if let Some(hit) = ic.probe(mod_ep) {
                     // A cached entry stays until clearing the module resets the cache.
@@ -1358,7 +1359,7 @@ pub extern "C" fn rt_call_ext(
                         }
                     }
                     Some(hit)
-                } else if cs.has_pending_on_load(ext.mod_atom) {
+                } else if cs.has_pending_on_load(callee_mod) {
                     match cs.resolve_export_for_caller(
                         env.self_pid,
                         ext.mod_atom,
@@ -1371,7 +1372,7 @@ pub extern "C" fn rt_call_ext(
                             *env.reductions_left = 0;
                             return Err(TurnOutcome {
                                 kind: TurnKind::Trap,
-                                payload: pack_on_load_trap_payload(ext.mod_atom),
+                                payload: pack_on_load_trap_payload(callee_mod),
                             });
                         }
                         ExportLookup::Undef => None,
@@ -1380,16 +1381,13 @@ pub extern "C" fn rt_call_ext(
                     cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
                 {
                     let target = cs.get_by_id(target_id);
-                    // The cache is fresh while `ext.mod_atom`'s epoch holds. A redirected
-                    // export lives in another module, whose reload that epoch misses.
-                    if target.is_some_and(|m| m.name_atom == ext.mod_atom) {
-                        let rx_ptr = target.map_or(0, |m| {
-                            tagged_export_rx_for_pc(m, entry_pc, ext.arity, cs.sandbox_surface())
-                        });
-                        crate::safe_aot_entry::populate_export_ic(
-                            ic, mod_ep, target_id, entry_pc, rx_ptr,
-                        );
-                    }
+                    // The cache is fresh while the answering module's epoch holds.
+                    let rx_ptr = target.map_or(0, |m| {
+                        tagged_export_rx_for_pc(m, entry_pc, ext.arity, cs.sandbox_surface())
+                    });
+                    crate::safe_aot_entry::populate_export_ic(
+                        ic, mod_ep, target_id, entry_pc, rx_ptr,
+                    );
                     Some((target_id, entry_pc))
                 } else {
                     None
@@ -2077,22 +2075,12 @@ pub extern "C" fn rt_exec_complex(
                 let Some(desc) = env.module.update_records.get(insn.imm_u32() as usize) else {
                     return Err(TurnOutcome::fault(FAULT_BAD_INSN));
                 };
-                let src = read_op16(env.regs, env.saved_words, env.module, desc.src);
-                let orig_elems = env
-                    .heap
-                    .with_turn_read(src, |read, _| {
-                        let s = read.space_slice(src.0);
-                        let idx = src.ptr_index();
-                        let hdr = s.get(idx)?.0;
-                        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                            return None;
-                        }
-                        let arity = RawWord::header_payload(hdr);
-                        Some(s.get(idx + 1..idx + 1 + arity)?.to_vec())
-                    })
-                    .flatten();
-                let Some(mut elems) = orig_elems else {
-                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+                let mut elems = match dreamvm_core_exec::interp::copy_record_source(env, desc) {
+                    Ok(elems) => elems,
+                    Err(src) => {
+                        let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), src]);
+                        return raise_beam_error(env, pc, reds, ATOM_ERROR, reason);
+                    }
                 };
                 if !dreamvm_core_exec::interp::apply_record_updates(env, desc, &mut elems) {
                     *env.pc = pc as u32;

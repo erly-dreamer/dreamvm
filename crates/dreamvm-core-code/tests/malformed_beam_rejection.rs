@@ -250,6 +250,33 @@ fn odd_length_pair_lists_are_rejected() {
 }
 
 #[test]
+fn native_record_fields_are_assigned_once() {
+    // put_record updating x0 with `m := x0, f := x0, m := x0`: OTP's validator rejects repeated keys.
+    let put_record = |fields: &[u64]| {
+        let pairs: Vec<Vec<u8>> = fields
+            .iter()
+            .flat_map(|&f| [enc(TAG_A, f), enc(TAG_X, 0)])
+            .collect();
+        op(
+            OP_PUT_RECORD,
+            &[
+                enc(TAG_F, 0),
+                enc(TAG_A, 1),
+                enc(TAG_X, 0),
+                enc(TAG_X, 0),
+                enc(TAG_U, 1),
+                list(&pairs),
+            ],
+        )
+    };
+    assert!(load(&[put_record(&[1, 2]), ret()]).is_ok());
+    assert_eq!(
+        malformed(load(&[put_record(&[1, 2, 1]), ret()])),
+        "repeated record field"
+    );
+}
+
+#[test]
 fn creating_a_record_needs_its_local_definition() {
     // put_record with `[]` as the source creates record `m`, which no Recs defines.
     let create = op(

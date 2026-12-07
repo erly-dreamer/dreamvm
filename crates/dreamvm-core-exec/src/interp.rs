@@ -1343,11 +1343,12 @@ pub fn run_turn_with_kernel_osr_tracked(
                     if is_native_bif || sandbox_blocked || has_parked_dirty || is_patched_stub {
                         None
                     } else if let Some(cs) = env.code_server {
-                        let mod_ep = cs.module_epoch_of(ext.mod_atom);
+                        let callee_mod = cs.effective_module(ext.mod_atom, ext.fun_atom, ext.arity);
+                        let mod_ep = cs.module_epoch_of(callee_mod);
                         let ic = &env.module.export_ics[ext.export_ic_idx as usize];
                         if let Some(hit) = ic.probe(mod_ep) {
                             Some(hit)
-                        } else if cs.has_pending_on_load(ext.mod_atom) {
+                        } else if cs.has_pending_on_load(callee_mod) {
                             match cs.resolve_export_for_caller(
                                 env.self_pid,
                                 ext.mod_atom,
@@ -1363,7 +1364,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                                     return TurnOutcome {
                                         kind: dreamvm_core_actor::TurnKind::Trap,
                                         payload: dreamvm_core_code::pack_on_load_trap_payload(
-                                            ext.mod_atom,
+                                            callee_mod,
                                         ),
                                     };
                                 }
@@ -1372,14 +1373,8 @@ pub fn run_turn_with_kernel_osr_tracked(
                         } else if let Some((target_id, entry_pc)) =
                             cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
                         {
-                            // The cache is fresh while `ext.mod_atom`'s epoch holds. A redirected
-                            // export lives in another module, whose reload that epoch misses.
-                            if cs
-                                .get_by_id(target_id)
-                                .is_some_and(|m| m.name_atom == ext.mod_atom)
-                            {
-                                ic.populate(mod_ep, target_id, entry_pc);
-                            }
+                            // The cache is fresh while the answering module's epoch holds.
+                            ic.populate(mod_ep, target_id, entry_pc);
                             Some((target_id, entry_pc))
                         } else {
                             None
@@ -1885,26 +1880,16 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let Some(desc) = env.module.update_records.get(insn.imm_u32() as usize) else {
                     return TurnOutcome::fault(FAULT_BAD_INSN);
                 };
-                let src = read_op16(env.regs, env.saved_words, env.module, desc.src);
-                let orig_elems = env
-                    .heap
-                    .with_turn_read(src, |read, _| {
-                        let s = read.space_slice(src.0);
-                        let idx = src.ptr_index();
-                        let hdr = s.get(idx)?.0;
-                        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-                            return None;
+                let mut elems = match copy_record_source(env, desc) {
+                    Ok(elems) => elems,
+                    Err(src) => {
+                        let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), src]);
+                        match raise_beam_error(env, pc, reds, ATOM_ERROR, reason) {
+                            Ok(next_pc) => pc = next_pc,
+                            Err(out) => return out,
                         }
-                        let arity = RawWord::header_payload(hdr);
-                        Some(s.get(idx + 1..idx + 1 + arity)?.to_vec())
-                    })
-                    .flatten();
-                let Some(mut elems) = orig_elems else {
-                    match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG)) {
-                        Ok(next_pc) => pc = next_pc,
-                        Err(out) => return out,
+                        continue;
                     }
-                    continue;
                 };
                 if !apply_record_updates(env, desc, &mut elems) {
                     *env.pc = pc as u32;
@@ -2803,6 +2788,30 @@ fn grow_stack_words(env: &mut InterpTurnEnv<'_, '_>, stack_need: usize) {
         }
     }
     env.saved_words.reserve_exact(new_cap - len);
+}
+
+/// Copies the source tuple of a `BUpdateRecord`. The compiler proves the source is a tuple
+/// of the declared size and the validator rejects code that disagrees, so any other value
+/// is the `Err` payload for `{badrecord, Src}`.
+pub fn copy_record_source(
+    env: &InterpTurnEnv<'_, '_>,
+    desc: &UpdateRecordDesc,
+) -> Result<Vec<RawWord>, RawWord> {
+    let src = read_op16(env.regs, env.saved_words, env.module, desc.src);
+    env.heap
+        .with_turn_read(src, |read, _| {
+            let s = read.space_slice(src.0);
+            let idx = src.ptr_index();
+            let hdr = s.get(idx)?.0;
+            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE
+                || RawWord::header_payload(hdr) != desc.size as usize
+            {
+                return None;
+            }
+            Some(s.get(idx + 1..idx + 1 + desc.size as usize)?.to_vec())
+        })
+        .flatten()
+        .ok_or(src)
 }
 
 /// Applies a `BUpdateRecord`'s updates to the copied tuple `elems`. `false` when an update
