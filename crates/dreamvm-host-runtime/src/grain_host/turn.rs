@@ -1,0 +1,258 @@
+//! Turn primitives shared by the synchronous and async Rust grain lanes: state borrows,
+//! effects whose operation runs with no lock held, and what a turn's commit records.
+
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use dreamvm_core_actor::grain::{
+    DedupKey, GrainEpoch, GrainError, GrainKey, GrainOptions, GrainStorageAdapter, JournalRecord,
+    JournalReplayCursor, JournalTurnKind, LiveEffect, RequestDedupRing, RequestId,
+    SnapshotPayloadKind, SnapshotRecord, StorageError, filter_should_journal,
+};
+
+pub(super) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+std::thread_local! {
+    /// Addresses of the grain states borrowed on this thread, innermost last.
+    static ACTIVE_STATE_BORROWS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Addresses of the contexts whose effect operation is running on this thread,
+    /// innermost last.
+    static RUNNING_EFFECTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks one grain's state as borrowed on this thread until dropped.
+pub(super) struct StateBorrow(());
+
+impl Drop for StateBorrow {
+    fn drop(&mut self) {
+        ACTIVE_STATE_BORROWS.with(|borrows| {
+            borrows.borrow_mut().pop();
+        });
+    }
+}
+
+/// Lock a grain's state for a `state` or `update` closure. The guard unlocks before the
+/// borrow mark is removed.
+///
+/// # Panics
+///
+/// Panics when this thread is already inside such a closure of the same activation, which
+/// would otherwise wait on itself forever.
+pub(super) fn borrow_state<S>(state: &Arc<Mutex<S>>) -> (MutexGuard<'_, S>, StateBorrow) {
+    let addr = Arc::as_ptr(state).cast::<()>() as usize;
+    let nested = ACTIVE_STATE_BORROWS.with(|borrows| borrows.borrow().contains(&addr));
+    assert!(
+        !nested,
+        "grain state reentrancy: `ctx.state`, `ctx.update` and `ctx.persist` cannot be called \
+         from inside a `ctx.state` or `ctx.update` closure of the same grain"
+    );
+    let guard = lock(state);
+    ACTIVE_STATE_BORROWS.with(|borrows| borrows.borrow_mut().push(addr));
+    (guard, StateBorrow(()))
+}
+
+/// Marks a context's effect operation as running on this thread until dropped. An effect
+/// started inside another's operation is part of it: it runs in place and records nothing,
+/// as replay returns the outer effect's result without running its operation.
+pub(super) struct EffectScope(());
+
+impl EffectScope {
+    /// The mark of `ctx`, which stays at its address while one of its effects borrows it.
+    pub(super) fn of<C>(ctx: &C) -> usize {
+        core::ptr::from_ref(ctx).cast::<()>() as usize
+    }
+
+    pub(super) fn is_running(ctx: usize) -> bool {
+        RUNNING_EFFECTS.with(|running| running.borrow().contains(&ctx))
+    }
+
+    pub(super) fn enter(ctx: usize) -> Self {
+        RUNNING_EFFECTS.with(|running| running.borrow_mut().push(ctx));
+        Self(())
+    }
+}
+
+impl Drop for EffectScope {
+    fn drop(&mut self) {
+        RUNNING_EFFECTS.with(|running| {
+            running.borrow_mut().pop();
+        });
+    }
+}
+
+/// Whether a refused append may still have written its records. Only these two refusals
+/// promise that it did not.
+pub(super) const fn append_is_ambiguous(err: &GrainError) -> bool {
+    !matches!(
+        err,
+        GrainError::StaleEpoch(_)
+            | GrainError::Storage(
+                StorageError::StaleEpoch(_) | StorageError::RecordTooLarge { .. }
+            )
+    )
+}
+
+pub(super) const fn is_too_large(err: &GrainError) -> bool {
+    matches!(
+        err,
+        GrainError::Storage(StorageError::RecordTooLarge { .. })
+    )
+}
+
+/// Owns a live effect while no lock is held: through its operation, and inside the storage
+/// worker that writes its result.
+///
+/// Dropping it unfinished cancels the effect. Once the result's write has begun the journal
+/// may hold it, so dropping it then poisons the cursor and reports the abandoned write
+/// instead. An async turn gets the guard back from the worker only by waiting for the write,
+/// so a turn dropped mid-write leaves the guard to be dropped with the unread result.
+pub(super) struct OwnedLiveEffectGuard {
+    cursor: Arc<Mutex<JournalReplayCursor>>,
+    effect: Option<LiveEffect>,
+    maybe_stored: bool,
+    on_abandoned: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl OwnedLiveEffectGuard {
+    /// Take over `effect`, which `cursor` just started. Nesting is tracked by
+    /// [`EffectScope`], so an effect started elsewhere while this one runs is refused.
+    pub(super) fn new(
+        cursor: Arc<Mutex<JournalReplayCursor>>,
+        effect: LiveEffect,
+        on_abandoned: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
+        lock(&cursor).exit_effect_callback();
+        Self {
+            cursor,
+            effect: Some(effect),
+            maybe_stored: false,
+            on_abandoned,
+        }
+    }
+
+    pub(super) fn journaled(&self) -> bool {
+        self.effect.as_ref().is_some_and(LiveEffect::journaled)
+    }
+
+    /// Write the effect's result, if its turn is journaled.
+    pub(super) fn write(
+        &mut self,
+        store: &dyn GrainStorageAdapter,
+        key: &GrainKey,
+        epoch: GrainEpoch,
+        result_bytes: &[u8],
+    ) -> Result<(), GrainError> {
+        let Some(record) = self
+            .effect
+            .as_ref()
+            .and_then(|effect| effect.completion(result_bytes))
+        else {
+            return Ok(());
+        };
+        self.maybe_stored = true;
+        let written = store
+            .append_journal(key, epoch.as_u64(), &[record])
+            .map_err(GrainError::from);
+        self.maybe_stored = written.as_ref().err().is_none_or(append_is_ambiguous);
+        written
+    }
+
+    /// Commit the effect's ordinal once its result is written.
+    pub(super) fn finish(mut self) -> Result<(), GrainError> {
+        match self.effect.take() {
+            Some(effect) => lock(&self.cursor).finish_live_effect(effect),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for OwnedLiveEffectGuard {
+    fn drop(&mut self) {
+        let Some(effect) = self.effect.take() else {
+            return;
+        };
+        if self.maybe_stored {
+            lock(&self.cursor).poison_abandoned_write(effect);
+            if let Some(report) = self.on_abandoned.take() {
+                report();
+            }
+        } else {
+            lock(&self.cursor).cancel_live_effect(effect);
+        }
+    }
+}
+
+/// What a turn's commit journals and deduplicates it by.
+#[derive(Clone)]
+pub(super) struct TurnRecord {
+    pub(super) kind: JournalTurnKind,
+    pub(super) request_id: Option<RequestId>,
+    /// The request as the journal holds it; empty for a turn that is not journaled.
+    pub(super) payload: Vec<u8>,
+    pub(super) journaled: bool,
+}
+
+impl TurnRecord {
+    /// A typed in-process turn, which is never journaled or deduplicated.
+    pub(super) const fn local(kind: JournalTurnKind) -> Self {
+        Self {
+            kind,
+            request_id: None,
+            payload: Vec::new(),
+            journaled: false,
+        }
+    }
+
+    pub(super) fn new(
+        options: GrainOptions,
+        kind: JournalTurnKind,
+        request_id: Option<RequestId>,
+        payload: impl FnOnce() -> Result<Vec<u8>, GrainError>,
+    ) -> Result<Self, GrainError> {
+        let journaled = filter_should_journal(options.durability, options.journal_filter, kind);
+        Ok(Self {
+            kind,
+            request_id,
+            payload: if journaled { payload()? } else { Vec::new() },
+            journaled,
+        })
+    }
+
+    pub(super) fn dedup_key(&self) -> Option<DedupKey> {
+        self.request_id
+            .and_then(|id| DedupKey::for_turn(self.kind, id))
+    }
+
+    pub(super) fn start(&self, turn_seq: u64, schema: u32) -> JournalRecord {
+        JournalRecord::TurnStart {
+            turn_seq,
+            schema,
+            request_id: self.request_id,
+            kind: self.kind,
+            payload: self.payload.clone(),
+        }
+    }
+}
+
+/// The main copy's snapshot after turn `last_turn_seq`, with the receipt of the `pending`
+/// turn it covers. The snapshot prunes that turn's journal records, so it must hold the
+/// receipt before the live ring does.
+pub(super) fn snapshot_with_receipt(
+    epoch: GrainEpoch,
+    last_turn_seq: u64,
+    schema: u32,
+    (payload_kind, bytes): (SnapshotPayloadKind, Vec<u8>),
+    ring: &Mutex<RequestDedupRing>,
+    (pending, reply_bytes): (Option<DedupKey>, &[u8]),
+) -> SnapshotRecord {
+    SnapshotRecord {
+        epoch: epoch.as_u64(),
+        last_turn_seq,
+        schema,
+        payload_kind,
+        bytes,
+        dedup_entries: lock(ring).snapshot_entries_with(pending, reply_bytes),
+    }
+}

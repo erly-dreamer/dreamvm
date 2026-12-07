@@ -7,7 +7,6 @@
 //! - Zero-copy local Rust payload transport (`LocalPayload`)
 
 use std::any::Any;
-use std::sync::Arc;
 
 use dreamvm_core_actor::grain::{
     DedupKey, DurabilityMode, GrainError, GrainOptions, ReminderId, RequestDedupRing, RequestId,
@@ -64,12 +63,6 @@ pub(crate) fn reminder_dedup_key(
 #[inline]
 pub(crate) fn reminder_already_committed(ring: &mut RequestDedupRing, occ_key: DedupKey) -> bool {
     ring.lookup(occ_key).is_some()
-}
-
-/// Record a committed reminder occurrence in `ring`.
-#[inline]
-pub(crate) fn record_reminder_committed(ring: &mut RequestDedupRing, occ_key: DedupKey) {
-    ring.record(occ_key, Arc::from(&[][..]));
 }
 
 /// Returns `true` when a `DurabilityMode::Journal` grain has accumulated enough journal

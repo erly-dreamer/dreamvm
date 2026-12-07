@@ -607,16 +607,20 @@ mod async_sdk_tests {
             match req {
                 WorkflowCall::RunTwoStepOrder { cents } => {
                     // External side-effect #0: payment gateway charge (MUST execute only ONCE!).
-                    let gateway_auth: i64 = ctx.effect(|| {
-                        STEP1_SIDE_EFFECTS.fetch_add(1, Ordering::SeqCst);
-                        Ok(cents + 1_000)
-                    })?;
-                    let ts = ctx.now_ms()?;
+                    let gateway_auth: i64 = ctx
+                        .effect(|| {
+                            STEP1_SIDE_EFFECTS.fetch_add(1, Ordering::SeqCst);
+                            Ok(cents + 1_000)
+                        })
+                        .await?;
+                    let ts = ctx.now_ms().await?;
                     // External side-effect #1: receipt minting (executes live if crashed after #0!).
-                    let receipt: i64 = ctx.effect(|| {
-                        STEP2_SIDE_EFFECTS.fetch_add(1, Ordering::SeqCst);
-                        Ok(gateway_auth * 10)
-                    })?;
+                    let receipt: i64 = ctx
+                        .effect(|| {
+                            STEP2_SIDE_EFFECTS.fetch_add(1, Ordering::SeqCst);
+                            Ok(gateway_auth * 10)
+                        })
+                        .await?;
                     Ok(ctx.update(|s| {
                         s.charged_cents += cents;
                         s.receipt_code = receipt;
@@ -1123,7 +1127,7 @@ mod async_sdk_tests {
             ctx: &GrainCtx<Self>,
         ) -> Result<(), GrainError> {
             ctx.update(|s| s.push(reminder.name));
-            ctx.persist()?;
+            ctx.persist().await?;
             Ok(())
         }
 
@@ -1133,18 +1137,20 @@ mod async_sdk_tests {
                     due_ms,
                     interval_ms,
                 } => {
-                    let id = ctx.schedule_reminder(
-                        "heartbeat",
-                        ReminderSchedule::Repeating {
-                            next_due_epoch_ms: due_ms,
-                            interval_ms,
-                        },
-                        b"ping".to_vec(),
-                    )?;
+                    let id = ctx
+                        .schedule_reminder(
+                            "heartbeat",
+                            ReminderSchedule::Repeating {
+                                next_due_epoch_ms: due_ms,
+                                interval_ms,
+                            },
+                            b"ping".to_vec(),
+                        )
+                        .await?;
                     Ok(id.as_u128())
                 }
                 AlarmCall::Cancel(raw_id) => {
-                    let cancelled = ctx.cancel_reminder(ReminderId(raw_id))?;
+                    let cancelled = ctx.cancel_reminder(ReminderId(raw_id)).await?;
                     Ok(u128::from(cancelled))
                 }
                 AlarmCall::FiredCount => Ok(ctx.state(|s| s.len() as u128)),
@@ -1706,7 +1712,7 @@ mod async_sdk_tests {
                 ZombieQueueCall::SlowFencedWrite => {
                     ZOMBIE_TURN_HOLD.park().await;
                     ctx.update(|s| *s += 10);
-                    ctx.persist()?;
+                    ctx.persist().await?;
                     Ok(ctx.state(|s| *s))
                 }
                 ZombieQueueCall::QueuedRead => Ok(ctx.state(|s| *s)),
@@ -1876,12 +1882,14 @@ mod async_sdk_tests {
             // 1. Mutate state BEFORE `ctx.persist()`!
             ctx.update(|s| *s += delta);
             // 2. Call `ctx.persist()` mid-turn inside `DurabilityMode::Journal`!
-            ctx.persist()?;
+            ctx.persist().await?;
             // 3. Run external side effect logged in `EffectCompletion`!
-            let bonus: i64 = ctx.effect(|| {
-                MID_PERSIST_EFFECTS.fetch_add(1, Ordering::SeqCst);
-                Ok(25_i64)
-            })?;
+            let bonus: i64 = ctx
+                .effect(|| {
+                    MID_PERSIST_EFFECTS.fetch_add(1, Ordering::SeqCst);
+                    Ok(25_i64)
+                })
+                .await?;
             // 4. Optional simulated crash BEFORE `TurnCommit`: the commit write fails, so the
             // activation stops with the turn still open.
             if ARM_MID_PERSIST_CRASH.swap(false, Ordering::SeqCst) {
@@ -2037,7 +2045,7 @@ mod async_sdk_tests {
                     }
                     RollbackReq::PersistThenAddAndFail(persisted_delta, rolled_back_delta) => {
                         ctx.update(|s| *s += persisted_delta);
-                        ctx.persist()?;
+                        ctx.persist().await?;
                         ctx.update(|s| *s += rolled_back_delta);
                         Err(GrainError::HandoffFailed("post-persist failure".into()))
                     }
@@ -3483,7 +3491,8 @@ mod cluster_sdk_tests {
                         due_epoch_ms: due_ms,
                     },
                     vec![7],
-                )?;
+                )
+                .await?;
             }
             Ok(ctx.state(Clone::clone))
         }

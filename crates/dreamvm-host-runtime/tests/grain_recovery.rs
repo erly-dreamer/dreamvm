@@ -994,7 +994,7 @@ mod async_reconcile {
         }
 
         async fn on_passivate(ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
-            ctx.persist()
+            ctx.persist().await
         }
     }
 
@@ -2774,9 +2774,8 @@ mod uncertain_effect_write {
             }
 
             async fn handle_call(amount: u64, ctx: &GrainCtx<Self>) -> Result<u64, GrainError> {
-                if amount > 0 {
-                    let charge = || ctx.effect(|| ASYNC.charge());
-                    let _ = charge().or_else(|_| charge());
+                if amount > 0 && ctx.effect(|| ASYNC.charge()).await.is_err() {
+                    let _ = ctx.effect(|| ASYNC.charge()).await;
                 }
                 Ok(ctx.update(|paid| {
                     *paid += amount;
@@ -3162,7 +3161,7 @@ mod failed_journal_turns {
         }
 
         async fn handle_cast(delta: i64, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
-            ctx.now_ms()?;
+            ctx.now_ms().await?;
             if delta < 0 {
                 return Err(refused());
             }
@@ -3363,7 +3362,7 @@ mod async_branch_reminders {
             let schedule = ReminderSchedule::OneShot {
                 due_epoch_ms: u64::MAX,
             };
-            ctx.schedule_reminder("later", schedule, Vec::new())?;
+            ctx.schedule_reminder("later", schedule, Vec::new()).await?;
             Ok(())
         }
     }
@@ -3512,17 +3511,18 @@ mod async_outbound_outcomes {
                     let bad_key = ctx
                         .call_dynamic_grain::<String, (), ()>(&"t".repeat(256), "x", &())
                         .await;
-                    let later = ctx.effect(|| Ok(7_u64))?;
+                    let later = ctx.effect(|| Ok(7_u64)).await?;
                     let seen = format!("{bad_key:?} {later}");
                     ctx.update(|s| s.clone_from(&seen));
                     return Ok(seen);
                 }
                 _ => {}
             }
-            let failed_effect =
-                ctx.effect(|| Err::<u64, _>(GrainError::HandoffFailed("boom".into())));
+            let failed_effect = ctx
+                .effect(|| Err::<u64, _>(GrainError::HandoffFailed("boom".into())))
+                .await;
             let failed_call = ctx.call_grain::<CutOffTarget, _>("t", ()).await;
-            let later = ctx.effect(|| Ok(7_u64))?;
+            let later = ctx.effect(|| Ok(7_u64)).await?;
             let seen = format!("{failed_effect:?} {failed_call:?} {later}");
             ctx.update(|s| s.clone_from(&seen));
             Ok(seen)
@@ -3549,7 +3549,7 @@ mod async_outbound_outcomes {
         async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
             ctx.update(|n| *n += 1);
             // Even when the handler ignores it, a fenced write stops the activation.
-            let _ = ctx.persist();
+            let _ = ctx.persist().await;
             Ok(())
         }
     }
@@ -3612,7 +3612,7 @@ mod async_outbound_outcomes {
         fn initial_state(_key: &String) {}
 
         async fn handle_call(cast: bool, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
-            let _ = ctx.persist();
+            let _ = ctx.persist().await;
             if cast {
                 return ctx.cast_dynamic_grain::<String, ()>(CountingTarget::GRAIN_TYPE, "t", &());
             }
@@ -4044,6 +4044,7 @@ mod async_fenced_effects {
                 RUNS[usize::from(INTERLEAVE)].fetch_add(1, Ordering::SeqCst);
                 Ok(())
             })
+            .await
         }
     }
 
@@ -4578,7 +4579,7 @@ mod async_deferred_snapshot {
                 *n
             });
             if persist {
-                ctx.persist()?;
+                ctx.persist().await?;
             }
             Ok(n)
         }
@@ -5087,7 +5088,7 @@ macro_rules! counter_of_schema {
                     *n += delta;
                     *n
                 });
-                ctx.persist()?;
+                ctx.persist().await?;
                 Ok(n)
             }
         }

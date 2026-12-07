@@ -190,6 +190,12 @@ impl Drop for SlotActivationClaim {
     }
 }
 
+/// Exclusive hold on a cold key while its stored records are rewritten. A wake or purge of
+/// the key waits until the guard drops.
+pub(crate) struct RewriteSlotGuard {
+    _claim: SlotActivationClaim,
+}
+
 /// 64-way cache-padded sharded table unifying grain residence, reservations, stubs,
 /// migration state, branch records, and atomic per-type active counts.
 pub(crate) struct GrainSlotTable {
@@ -341,6 +347,59 @@ impl GrainSlotTable {
         )
     }
 
+    /// Hold `key` for a rewrite of its stored records if no activation here owns it. Returns
+    /// `None` for a grain that is running, starting, being purged, or moving to or living on
+    /// another node: its owner's epoch must not be fenced by a rewrite.
+    pub(crate) fn try_claim_cold_for_rewrite(
+        self: &Arc<Self>,
+        key: &GrainKey,
+    ) -> Option<RewriteSlotGuard> {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
+        let activating = GrainSlotState::Activating {
+            claim_id,
+            waiters: Vec::new(),
+        };
+        // Dropped after the shard unlocks: a stopped activation's handle may own callbacks.
+        let mut stopped = None;
+        match shard.entries.get_mut(key) {
+            None => {
+                shard.entries.insert(
+                    key.clone(),
+                    GrainSlotEntry {
+                        state: activating,
+                        branch: None,
+                    },
+                );
+            }
+            Some(entry) => {
+                match &entry.state {
+                    GrainSlotState::Cold => {}
+                    #[cfg(feature = "beam-core")]
+                    GrainSlotState::Passivating { .. } => {}
+                    GrainSlotState::Resident { handle, .. } if !handle.is_live() => {
+                        self.dec_active(&key.grain_type);
+                    }
+                    _ => return None,
+                }
+                stopped = Some(core::mem::replace(&mut entry.state, activating));
+            }
+        }
+        drop(shard);
+        drop(stopped);
+        Some(RewriteSlotGuard {
+            _claim: SlotActivationClaim {
+                table: Arc::clone(self),
+                key: key.clone(),
+                claim_id,
+                published: false,
+            },
+        })
+    }
+
     fn finish_activation_claim(
         &self,
         key: &GrainKey,
@@ -396,6 +455,7 @@ impl GrainSlotTable {
     }
 
     /// Returns `true` when `key` currently has a live local resident activation.
+    #[cfg(any(feature = "beam-core", feature = "cluster", test))]
     pub(crate) fn is_live_resident(&self, key: &GrainKey) -> bool {
         let shard = self
             .shard_for(key)
