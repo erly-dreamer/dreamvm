@@ -90,6 +90,12 @@ impl LocalClusterNodeConfig {
     }
 
     /// Override the [`TopologyPolicy`] for this member.
+    ///
+    /// The cluster dials and awaits the edges its cluster-wide topology implies,
+    /// so the override may only restate that topology's policy for this member.
+    /// Starting the cluster with a different one fails with
+    /// [`LocalClusterStartError::TopologyMismatch`] before any runtime or EPMD
+    /// starts.
     #[must_use]
     pub fn topology(mut self, topology: TopologyPolicy) -> Self {
         self.topology = Some(topology);
@@ -315,6 +321,19 @@ pub enum LocalClusterStartError {
         #[source]
         source: Box<DistNodeError>,
     },
+    /// A member's own topology policy disagrees with the one the cluster's edge
+    /// expectations are derived from, so its dials could never converge.
+    #[error(
+        "local-cluster member {node:?} is configured with {configured:?}, but the cluster expects {expected:?}"
+    )]
+    TopologyMismatch {
+        /// The member whose override conflicts.
+        node: NodeName,
+        /// The policy the cluster-wide topology gives that member.
+        expected: TopologyPolicy,
+        /// The member's own policy.
+        configured: TopologyPolicy,
+    },
     /// Physical dials completed but the peer views did not converge before the deadline.
     #[error(
         "local-cluster topology did not converge for {node:?}: expected {expected:?}, observed {observed:?}"
@@ -446,14 +465,8 @@ impl LocalCluster {
         };
 
         for mut spec in config.members {
-            if spec.config.topology.is_none()
-                && let Some((ref cores, fanout_k)) = cluster.hub_tier
-            {
-                spec.config.topology = Some(if cores.iter().any(|c| c == &spec.name) {
-                    TopologyPolicy::hub_core(cores.iter().cloned())
-                } else {
-                    TopologyPolicy::hub_worker(cores.iter().cloned(), fanout_k)
-                });
+            if spec.config.topology.is_none() {
+                spec.config.topology = Some(member_topology(&spec.name, cluster.hub_tier.as_ref()));
             }
             match boot_member(&spec.name, &spec.config, &cluster.cookie, epmd_address).await {
                 Ok(runtime) => cluster.members.push(Member {
@@ -783,24 +796,30 @@ impl LocalCluster {
                     member_node.unblock_relay_pair(&a, &b);
                 }
             }
+            // Until the edge is dialed, a failed or cancelled heal puts the
+            // blocks back, as `self.severed` still lists the pair.
+            let mut reblock = ReblockOnDrop {
+                pair: (&a, &b),
+                nodes: [node_a.clone(), node_b.clone()],
+                relays: if self.hub_tier.is_some() {
+                    self.running_nodes()
+                        .into_iter()
+                        .map(|(_, node)| node)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                armed: true,
+            };
             if should_connect_pair(&a, &b, self.hub_tier.as_ref())
                 && let (Some(na), Some(_)) = (&node_a, &node_b)
                 && let Err(source) = connect_edge(&a, na, &b).await
             {
-                // Keep live blocklists consistent with `self.severed` if this edge failed to heal.
-                na.block_peer(&b);
-                if let Some(ref nb) = node_b {
-                    nb.block_peer(&a);
-                }
-                if self.hub_tier.is_some() {
-                    for (_, member_node) in self.running_nodes() {
-                        member_node.block_relay_pair(&a, &b);
-                    }
-                }
                 return Err(LocalClusterMemberError::Heal {
                     source: Box::new(source),
                 });
             }
+            reblock.armed = false;
             self.severed.remove(&link_key(&a, &b));
         }
         let snapshot = self.running_nodes();
@@ -1172,6 +1191,16 @@ async fn await_cluster_topology(
     }
 }
 
+/// The policy the cluster-wide topology gives member `name`: full mesh, or its
+/// `Core` / `Worker` role in the configured hub tier.
+fn member_topology(name: &NodeName, hub_tier: Option<&(Vec<NodeName>, usize)>) -> TopologyPolicy {
+    match hub_tier {
+        None => TopologyPolicy::full_mesh(),
+        Some((cores, _)) if cores.contains(name) => TopologyPolicy::hub_core(cores.iter().cloned()),
+        Some((cores, fanout_k)) => TopologyPolicy::hub_worker(cores.iter().cloned(), *fanout_k),
+    }
+}
+
 fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartError> {
     if config.members.is_empty() {
         return Err(LocalClusterStartError::NoMembers);
@@ -1183,8 +1212,49 @@ fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartE
                 node: member.name.clone(),
             });
         }
+        // The harness dials and awaits the edges its cluster-wide topology
+        // implies, so a member override may only restate that policy.
+        let expected = member_topology(&member.name, config.hub_tier.as_ref());
+        if let Some(configured) = member.config.topology.as_ref()
+            && *configured != expected
+        {
+            return Err(LocalClusterStartError::TopologyMismatch {
+                node: member.name.clone(),
+                expected,
+                configured: configured.clone(),
+            });
+        }
     }
     Ok(())
+}
+
+/// Blocks the link between `pair` again when dropped while `armed`: a heal that
+/// returns an error or is cancelled before its edge connects leaves the link
+/// severed, so the live blocklists must say so.
+struct ReblockOnDrop<'a> {
+    pair: (&'a NodeName, &'a NodeName),
+    nodes: [Option<Arc<CoreDreamNode>>; 2],
+    relays: Vec<Arc<CoreDreamNode>>,
+    armed: bool,
+}
+
+impl Drop for ReblockOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (a, b) = self.pair;
+        let [node_a, node_b] = &self.nodes;
+        if let Some(node) = node_a {
+            node.block_peer(b);
+        }
+        if let Some(node) = node_b {
+            node.block_peer(a);
+        }
+        for node in &self.relays {
+            node.block_relay_pair(a, b);
+        }
+    }
 }
 
 fn release_owned_runtime(runtime: Option<tokio::runtime::Runtime>) {
@@ -1264,6 +1334,65 @@ mod tests {
             Err(LocalClusterMemberError::MemberDown { node }) if node == down)
         );
         assert!(cluster.severed_links().is_empty());
+    }
+
+    #[test]
+    fn member_topology_may_only_restate_the_cluster_topology() {
+        let core = NodeName::parse("core@localhost").unwrap();
+        let worker = NodeName::parse("worker@localhost").unwrap();
+        let hub = TopologyPolicy::hub_core([core.clone()]);
+        let mismatch = |config: LocalClusterConfig| match validate_config(&config) {
+            Err(LocalClusterStartError::TopologyMismatch {
+                node,
+                expected,
+                configured,
+            }) => Some((node, expected, configured)),
+            other => {
+                assert!(other.is_ok(), "{other:?}");
+                None
+            }
+        };
+        let member = |config: LocalClusterConfig, name: &NodeName, policy: TopologyPolicy| {
+            config.node_with(name.clone(), LocalClusterNodeConfig::new().topology(policy))
+        };
+
+        // Full mesh: only full mesh restates it.
+        assert!(
+            mismatch(member(
+                LocalClusterConfig::new("c"),
+                &worker,
+                TopologyPolicy::FullMesh
+            ))
+            .is_none()
+        );
+        let (node, expected, configured) =
+            mismatch(member(LocalClusterConfig::new("c"), &worker, hub.clone())).unwrap();
+        assert_eq!(
+            (node, expected, configured),
+            (worker.clone(), TopologyPolicy::FullMesh, hub.clone())
+        );
+
+        // Hub tier: each member restates its own role.
+        let tiered = || LocalClusterConfig::new("c").hub_tier([core.clone()], 2);
+        assert!(mismatch(member(tiered(), &core, hub.clone())).is_none());
+        assert!(
+            mismatch(member(
+                tiered(),
+                &worker,
+                TopologyPolicy::hub_worker([core.clone()], 2)
+            ))
+            .is_none()
+        );
+        assert!(
+            mismatch(member(
+                tiered(),
+                &worker,
+                TopologyPolicy::hub_worker([core.clone()], 1)
+            ))
+            .is_some()
+        );
+        assert!(mismatch(member(tiered(), &worker, TopologyPolicy::FullMesh)).is_some());
+        assert!(mismatch(member(tiered(), &worker, hub)).is_some());
     }
 
     #[test]
@@ -1370,6 +1499,164 @@ mod tests {
             "HubTier relayed message must arrive after heal()"
         );
 
+        cluster.stop().await;
+    }
+
+    async fn hub_cluster(cookie: &str) -> (LocalCluster, NodeName, NodeName) {
+        let core = NodeName::parse("core_r@localhost").unwrap();
+        let w1 = NodeName::parse("w1_r@localhost").unwrap();
+        let w2 = NodeName::parse("w2_r@localhost").unwrap();
+        let cfg = LocalClusterConfig::new(cookie)
+            .hub_tier(vec![core.clone()], 1)
+            .node(core)
+            .node(w1.clone())
+            .node(w2.clone());
+        let cluster = LocalCluster::start(cfg).await.expect("start hub cluster");
+        (cluster, w1, w2)
+    }
+
+    /// The `(node_slot, packed_id_serial)` through which `from` names `pid` of `to`.
+    fn remote_pid_of(
+        from: &CoreDreamNode,
+        to: &CoreDreamNode,
+        pid: dreamvm_core_word::RawWord,
+    ) -> (dreamvm_core_word::NodeSlot, u64) {
+        let (sched, generation, local_id) = pid.as_pid().expect("local pid");
+        let serial = ((u32::from(sched) & 0x3FF) << 14) | (u32::from(generation) & 0x3FFF);
+        (
+            from.nodes_table()
+                .intern(to.local_name().as_str(), to.creation()),
+            (u64::from(serial) << 32) | u64::from(local_id),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_routed_monitor_ends_while_its_owner_sets_up_another() {
+        use crate::core_dist::CoreMonitorTarget;
+        use dreamvm_core_actor::kernel::DetachedTerm;
+        use dreamvm_core_word::RawWord;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (cluster, w1, w2) = hub_cluster("routed-monitor-cookie").await;
+        let node_w1 = cluster.node_arc(&w1).unwrap();
+        let node_w2 = cluster.node_arc(&w2).unwrap();
+        // The owner of the monitors takes its own lock to hear one end, and holds
+        // it while it sets the next one up.
+        let owner = Arc::new(std::sync::Mutex::new(()));
+        let heard = Arc::new(AtomicBool::new(false));
+        {
+            let (owner, heard) = (Arc::clone(&owner), Arc::clone(&heard));
+            node_w1.set_monitors_retired_listener(Arc::new(move |refs| {
+                heard.store(true, Ordering::SeqCst);
+                drop(
+                    owner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                refs.to_vec()
+            }));
+        }
+        let (_, watcher, _) = node_w1.dir().reserve_pid_on(0);
+        let (_, target_pid, _) = node_w2.dir().reserve_pid_on(0);
+        let (node_slot, packed_id_serial) = remote_pid_of(&node_w1, &node_w2, target_pid);
+        let target = CoreMonitorTarget::Pid {
+            node_slot,
+            packed_id_serial,
+        };
+
+        // The runtime's timers stall while a worker waits on `owner`, so this test
+        // waits with plain thread sleeps.
+        let setting_up = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        node_w1.monitor_p(&w2, watcher, target, 1, None).unwrap();
+        let normal = DetachedTerm::immediate(RawWord::atom(node_w2.atoms().intern("normal")));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !heard.load(Ordering::SeqCst) && Instant::now() < deadline {
+            // The monitored process ends once its monitor is registered.
+            node_w2.notify_local_process_exit(target_pid, normal.clone(), None);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let heard_the_end = heard.load(Ordering::SeqCst);
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let next = Arc::clone(&node_w1);
+        let peer = w2.clone();
+        std::thread::spawn(move || {
+            done.send(next.monitor_p(&peer, watcher, target, 2, None).is_ok())
+                .ok();
+        });
+        let set_up = finished.recv_timeout(Duration::from_secs(10));
+        drop(setting_up);
+
+        assert!(heard_the_end, "the monitor's end never arrived");
+        assert_eq!(
+            set_up,
+            Ok(true),
+            "setting a routed monitor up must not wait on a routed monitor's end"
+        );
+        cluster.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routed_exit_follows_the_messages_its_process_sent() {
+        use dreamvm_core_actor::SignalEnvelope;
+        use dreamvm_core_actor::kernel::DetachedTerm;
+        use dreamvm_core_heap::origin_alloc::OriginAlloc;
+        use dreamvm_core_word::RawWord;
+
+        let (cluster, w1, w2) = hub_cluster("routed-exit-order-cookie").await;
+        let node_w1 = cluster.node_arc(&w1).unwrap();
+        let node_w2 = cluster.node_arc(&w2).unwrap();
+        let (_, sender, _) = node_w1.dir().reserve_pid_on(0);
+        let (rx_sched, receiver, rx_slot_idx) = node_w2.dir().reserve_pid_on(0);
+        let inbox = node_w1.atoms().intern("ordered_inbox");
+        assert!(
+            node_w2
+                .dir()
+                .register_name(node_w2.atoms().intern("ordered_inbox"), receiver)
+        );
+        let (to_slot, receiver_id) = remote_pid_of(&node_w1, &node_w2, receiver);
+        let slot = node_w2.dir().shards[usize::from(rx_sched)]
+            .slot_arc(rx_slot_idx)
+            .unwrap();
+
+        // The link comes first, so the first message proves it is registered.
+        node_w1.link(&w2, sender, to_slot, receiver_id).unwrap();
+        let empty = dreamvm_core_heap::etf_wire::DetachedEtfSlab::new();
+        let send = |name: &str| {
+            let payload = RawWord::atom(node_w1.atoms().intern(name));
+            node_w1
+                .reg_send(&w2, sender, inbox, &empty.as_turn_read(), payload, None)
+                .unwrap();
+        };
+        let mut seen = Vec::new();
+        let mut collect = |until: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while seen.len() < until {
+                assert!(
+                    Instant::now() < deadline,
+                    "delivery stalled at {}",
+                    seen.len()
+                );
+                let mut signals = Vec::new_in(OriginAlloc::new());
+                slot.drain_into(&mut signals);
+                seen.extend(signals.into_iter().filter_map(|signal| match signal {
+                    SignalEnvelope::Message { .. } => Some("message"),
+                    SignalEnvelope::RemoteExit { .. } => Some("exit"),
+                    _ => None, // such as the `RemoteLinked` the link itself delivers
+                }));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        send("first");
+        collect(1);
+        send("last");
+        let reason = DetachedTerm::immediate(RawWord::atom(node_w1.atoms().intern("normal")));
+        node_w1.notify_local_process_exit(sender, reason, None);
+        collect(3);
+
+        assert_eq!(seen, ["message", "message", "exit"]);
         cluster.stop().await;
     }
 }

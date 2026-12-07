@@ -1264,6 +1264,75 @@ fn dop_exit_tt_13_18_remote_down_object_fidelity_and_demonitor_gate() {
 }
 
 #[test]
+fn a_peer_reports_the_outbound_monitors_it_ends_by_down_or_nodedown() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        1,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_b = PidSlotDirectory::new(
+        1,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+    let mut peer_a = CoreDistPeer::new(
+        VmIdentity::new(&atoms_a, "ret_a@localhost", 1),
+        "ret_b@localhost",
+        1,
+        DFlags::default(),
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b = CoreDistPeer::new(
+        VmIdentity::new(&atoms_b, "ret_b@localhost", 1),
+        "ret_a@localhost",
+        1,
+        DFlags::default(),
+        &atoms_b,
+        &nodes_b,
+    );
+    let (_, watcher, _) = dir_a.reserve_pid_on(0);
+    let target = CoreMonitorTarget::RegisteredName {
+        name_atom: atoms_a.intern("nobody_home"),
+    };
+    let monitor = |peer_a: &mut CoreDistPeer, mon_ref_id| {
+        peer_a
+            .send_dop_monitor_p(watcher, target, mon_ref_id, None, &atoms_a, &nodes_a)
+            .unwrap();
+    };
+
+    // A target that is not there answers `noproc`: the monitor ends on the
+    // `DOWN` the peer sends back, which the peer reports once.
+    monitor(&mut peer_a, 501);
+    peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    peer_a
+        .feed_wire_bytes(&peer_b.drain_wire_bytes(), &atoms_a, &nodes_a, &dir_a)
+        .unwrap();
+    assert_eq!(peer_a.take_retired_monitors(), [501]);
+    assert!(peer_a.take_retired_monitors().is_empty());
+
+    // A monitor the watcher drops itself is not the peer's to report.
+    monitor(&mut peer_a, 502);
+    peer_a
+        .send_dop_demonitor_p(watcher, target, 502, &atoms_a, &nodes_a)
+        .unwrap();
+    assert!(peer_a.take_retired_monitors().is_empty());
+
+    // A monitor still outstanding when the connection goes down ends with it.
+    monitor(&mut peer_a, 503);
+    let _ = peer_a.on_nodedown(&dir_a, &atoms_a, None);
+    assert_eq!(peer_a.take_retired_monitors(), [503]);
+}
+
+#[test]
 fn guardrail_10_remote_external_pid_port_ref_survive_minor_gc_and_promotion() {
     let Some(otp) = discover_otp() else {
         return;

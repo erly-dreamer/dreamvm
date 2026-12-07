@@ -58,7 +58,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -101,6 +101,16 @@ pub struct NodeVmParts {
 
 /// The node name and creation a VM runs under, which a node started by
 /// `net_kernel:start/1,2` replaces and its stop restores.
+///
+/// # Lock ownership
+///
+/// The hooks never call a provider while holding their distribution state lock:
+/// a provider may ask the hooks for `node()`. Starting and stopping a node
+/// instead run one at a time, so the identity a start publishes and the one a
+/// stop restores cannot interleave. A provider's [`current`](Self::current) and
+/// [`adopt`](Self::adopt) must still return promptly, and must not start or stop
+/// a node. A dynamic node adopts its identity later, from the task that completes
+/// its first handshake.
 pub trait NodeVmIdentity: Send + Sync {
     /// The identity the VM runs under now.
     fn current(&self) -> VmIdentity;
@@ -298,7 +308,6 @@ pub struct NodeVmHooks {
     dist: Arc<DistSlot>,
     tokio_handle: Option<tokio::runtime::Handle>,
     nodes_table: Arc<NodeIdentityTable>,
-    remote_monitors: Arc<Mutex<HashMap<u64, (NodeName, CoreMonitorTarget)>>>,
     /// Signals to nodes whose auto-connect is in flight, in send order.
     awaiting_connection: Arc<Mutex<PendingConnections>>,
     next_unlink_id: AtomicU64,
@@ -345,25 +354,28 @@ impl NodeVmHooks {
             dir: Arc::clone(&parts.dir),
             atoms: Arc::clone(&parts.atoms),
         });
+        let remote_monitors = Arc::new(Mutex::new(HashMap::new()));
         if let Some(node) = &state.node {
             node.set_cookie_resolver(
                 Arc::clone(&net_kernel_requests) as Arc<dyn CoreCookieResolver>
             );
+            DistSlot::retire_monitors_with(node, &remote_monitors);
         }
         Self {
             dir: Arc::clone(&parts.dir),
             dist: Arc::new(DistSlot {
                 state: Mutex::new(state),
+                transition: Arc::new(Mutex::new(())),
                 bringup,
                 dir: parts.dir,
                 nodes: Arc::clone(&parts.nodes),
                 identity: parts.identity,
                 atoms: parts.atoms,
                 net_kernel_requests,
+                remote_monitors,
             }),
             tokio_handle: tokio,
             nodes_table: parts.nodes,
-            remote_monitors: Arc::new(Mutex::new(HashMap::new())),
             awaiting_connection: Arc::new(Mutex::new(PendingConnections::default())),
             next_unlink_id: AtomicU64::new(1),
         }
@@ -377,12 +389,93 @@ impl NodeVmHooks {
 /// `net_kernel` child's termination withdraws it again.
 struct DistSlot {
     state: Mutex<DistState>,
+    /// Held while a node starts or stops, around the identity provider's calls
+    /// that run outside `state`, so those transitions never interleave. Taken
+    /// before `state`, never while holding it.
+    transition: Arc<Mutex<()>>,
     bringup: Option<Arc<dyn NodeBringup>>,
     dir: Arc<PidSlotDirectory>,
     nodes: Arc<NodeIdentityTable>,
     identity: Arc<dyn NodeVmIdentity>,
     atoms: Arc<AtomTable>,
     net_kernel_requests: Arc<NetKernelRequests>,
+    /// Remote monitors by reference, from setup through the end of the monitor.
+    remote_monitors: Arc<Mutex<HashMap<u64, RemoteMonitor>>>,
+}
+
+/// The request a remote monitor sends once its connection is up.
+struct MonitorSetup<'a> {
+    peer: &'a NodeName,
+    watcher: RawWord,
+    target: CoreMonitorTarget,
+    mon_ref_id: u64,
+    tag: Option<DetachedTerm>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Arming {
+    Armed,
+    /// The monitor was demonitored (or its watcher exited) while it waited.
+    Cancelled,
+    /// There is no connection to carry the request: the watcher hears `noconnection`.
+    Failed,
+}
+
+/// Sends the monitor request of a row that waited for its connection. Arming
+/// under the row lock orders it against a demonitor: that either cancelled the
+/// row first, so nothing is sent, or finds it armed and releases the peer's monitor.
+fn arm_remote_monitor(
+    monitors: &Mutex<HashMap<u64, RemoteMonitor>>,
+    node: Option<&CoreDreamNode>,
+    setup: MonitorSetup<'_>,
+) -> Arming {
+    let mut rows = lock_any(monitors);
+    let Some(row) = rows.get_mut(&setup.mon_ref_id) else {
+        return Arming::Cancelled;
+    };
+    let armed = node.is_some_and(|n| {
+        n.monitor_p(
+            setup.peer,
+            setup.watcher,
+            setup.target,
+            setup.mon_ref_id,
+            setup.tag,
+        )
+        .is_ok()
+    });
+    if armed {
+        row.armed = true;
+        Arming::Armed
+    } else {
+        rows.remove(&setup.mon_ref_id);
+        Arming::Failed
+    }
+}
+
+/// A remote monitor the hooks track by reference. It is `armed` once the
+/// connection it waited on delivered the monitor request to the peer; a
+/// demonitor that arrives earlier cancels the setup instead. The row ends with
+/// a demonitor, the watcher's exit, or the peer ending the monitor itself.
+///
+/// A `spawn_monitor` request makes its row at once and `armed`, with no
+/// `target`: the monitored process is the one the peer spawns, and only the
+/// peer's monitor table records it.
+#[derive(Clone)]
+struct RemoteMonitor {
+    peer: NodeName,
+    target: Option<CoreMonitorTarget>,
+    watcher: RawWord,
+    armed: bool,
+}
+
+impl RemoteMonitor {
+    /// Ends this monitor at the peer, for a watcher that no longer wants it.
+    fn release(&self, node: &CoreDreamNode, watcher: RawWord, mon_ref_id: u64) {
+        let _ = match self.target {
+            Some(target) => node.demonitor_p(&self.peer, watcher, target, mon_ref_id),
+            None => node.demonitor_ref(&self.peer, watcher, mon_ref_id),
+        };
+    }
 }
 
 /// The questions native distribution asks this VM's `net_kernel` process, each a
@@ -505,6 +598,9 @@ struct DistState {
     pending: Option<PendingNode>,
     /// The identity an on-demand node replaced, restored when it stops.
     replaced_identity: Option<VmIdentity>,
+    /// Whether the installed node may still record its identity, cleared when it
+    /// stops so that a late handshake or dial cannot rename the VM it left.
+    naming: Option<Arc<AtomicBool>>,
     /// Nodes this VM has known under earlier identities and connections, which
     /// `nodes(known)` keeps after the node that knew them is gone (OTP retains a
     /// node entry while anything refers to it).
@@ -515,6 +611,21 @@ struct DistState {
 }
 
 impl DistSlot {
+    /// Has `node` drop the rows of monitors its peers end themselves.
+    fn retire_monitors_with(
+        node: &CoreDreamNode,
+        monitors: &Arc<Mutex<HashMap<u64, RemoteMonitor>>>,
+    ) {
+        let monitors = Arc::clone(monitors);
+        node.set_monitors_retired_listener(Arc::new(move |refs| {
+            let mut rows = lock_any(&monitors);
+            refs.iter()
+                .copied()
+                .filter(|mon_ref_id| rows.remove(mon_ref_id).is_some())
+                .collect()
+        }));
+    }
+
     fn node(&self) -> Option<Arc<CoreDreamNode>> {
         lock_dist(&self.state).node.clone()
     }
@@ -598,54 +709,84 @@ impl DistSlot {
         longnames: bool,
         started: Result<StartedNode, NodeStartError>,
     ) {
-        let mut state = lock_dist(&self.state);
-        if state.starting != Some((caller_pid, attempt)) {
+        let transition = lock_any(&self.transition);
+        let reservation = (caller_pid, attempt);
+        if lock_dist(&self.state).starting != Some(reservation) {
             return;
         }
-        state.starting = None;
-        let started = match started {
-            Ok(started) => started,
+        match started {
+            Ok(started) => {
+                // The reservation holds through publication, so that no second
+                // start begins while this one installs.
+                self.install(
+                    &transition,
+                    started,
+                    longnames,
+                    PeerResolution::NetKernel,
+                    Some(reservation),
+                );
+                drop(transition);
+                self.reply(caller_pid, ref_id, DistReply::Ok);
+            }
             Err(error) => {
-                drop(state);
+                self.release_start(Some(reservation));
+                drop(transition);
                 let reply = Self::start_error_reply(error);
                 self.reply(caller_pid, ref_id, reply);
-                return;
             }
-        };
-        self.install(&mut state, started, longnames, PeerResolution::NetKernel);
-        drop(state);
-        self.reply(caller_pid, ref_id, DistReply::Ok);
+        }
+    }
+
+    /// Ends `reservation`'s hold on starting a node, unless the start was
+    /// already abandoned and another one took its place.
+    fn release_start(&self, reservation: Option<(RawWord, u64)>) {
+        let mut state = lock_dist(&self.state);
+        if reservation.is_some() && state.starting == reservation {
+            state.starting = None;
+        }
     }
 
     /// Makes `started` this VM's node: `node()` and new pids name it, and its
-    /// `monitor_nodes` subscribers hear it come up.
+    /// `monitor_nodes` subscribers hear it come up. The identity provider runs
+    /// before the node is published, outside the state lock, under the
+    /// `transition` lock the caller holds. The start `reservation` ends with the
+    /// publication.
     fn install(
         &self,
-        state: &mut DistState,
+        _transition: &std::sync::MutexGuard<'_, ()>,
         started: StartedNode,
         longnames: bool,
         resolution: PeerResolution,
+        reservation: Option<(RawWord, u64)>,
     ) {
         let name = started.node.local_name().as_str().to_owned();
-        if let Some(previous) = self.atoms.resolve(self.dir.local_node_atom()) {
-            state.known_before.insert(previous);
-        } else {
-            state.known_before.insert("nonode@nohost".to_owned());
-        }
-        state.replaced_identity = Some(self.identity.current());
-        if started.node.awaits_dynamic_name() {
-            // `node()` stays as it is until the first peer names the node, as
-            // `dist_util` calls `erlang:setnode/3` once the `named:` status arrives.
+        let previous = self
+            .atoms
+            .resolve(self.dir.local_node_atom())
+            .unwrap_or_else(|| "nonode@nohost".to_owned());
+        let replaced = self.identity.current();
+        // Recording the node's identity runs under `transition`, as stopping does,
+        // so that a handshake or a dial that outlives the node cannot rename the VM
+        // that replaced it.
+        let active = Arc::new(AtomicBool::new(true));
+        {
+            let fence = (Arc::clone(&self.transition), Arc::clone(&active));
             let identity = Arc::clone(&self.identity);
             let nodes = Arc::clone(&self.nodes);
             let atoms = Arc::clone(&self.atoms);
             started
                 .node
                 .set_name_assigned_listener(Arc::new(move |name, creation| {
-                    nodes.set_local(name.as_str(), creation);
-                    identity.adopt(VmIdentity::new(&atoms, name.as_str(), creation));
+                    let _transition = lock_any(&fence.0);
+                    if fence.1.load(Ordering::Acquire) {
+                        nodes.set_local(name.as_str(), creation);
+                        identity.adopt(VmIdentity::new(&atoms, name.as_str(), creation));
+                    }
                 }));
-        } else {
+        }
+        // A dynamic node's `node()` stays as it is until the first peer names it, as
+        // `dist_util` calls `erlang:setnode/3` once the `named:` status arrives.
+        if !started.node.awaits_dynamic_name() {
             let creation = started.node.creation();
             self.nodes.set_local(&name, creation);
             self.identity
@@ -654,11 +795,15 @@ impl DistSlot {
         started.node.set_cookie_resolver(
             Arc::clone(&self.net_kernel_requests) as Arc<dyn CoreCookieResolver>
         );
+        Self::retire_monitors_with(&started.node, &self.remote_monitors);
         if resolution == PeerResolution::NetKernel {
             started.node.set_peer_resolver(
                 Arc::clone(&self.net_kernel_requests) as Arc<dyn CorePeerResolver>
             );
         }
+        let mut state = lock_dist(&self.state);
+        state.known_before.insert(previous);
+        state.replaced_identity = Some(replaced);
         let requested = state.node_monitors.len();
         state
             .node_monitors
@@ -670,6 +815,10 @@ impl DistSlot {
         state.node = Some(started.node);
         state.longnames = Some(longnames);
         state.runtime = Some(started.runtime);
+        state.naming = Some(active);
+        if reservation.is_some() && state.starting == reservation {
+            state.starting = None;
+        }
     }
 
     /// Holds `prepared` for `net_kernel` to bind and register, or reports why
@@ -1265,13 +1414,20 @@ impl CoreSubsystemHooks for NodeVmHooks {
         reason: &DetachedTerm,
         seq_token: Option<&DetachedSeqTraceToken>,
     ) {
-        {
+        let starting = |state: &DistState| state.starting.is_some_and(|(pid, _)| pid == dead_pid);
+        lock_dist(&self.dist.state)
+            .node_monitors
+            .retain(|&(pid, _)| pid != dead_pid);
+        if starting(&lock_dist(&self.dist.state)) {
+            // The `net_kernel` bringing a node up died before publishing it, as
+            // OTP's half-started distribution dies with its `net_kernel`: the
+            // listener and EPMD lease close, and a later start begins afresh.
+            // Publication validates its reservation and installs under
+            // `transition`, so ending it there keeps a start from being
+            // published after it was validated but before it was installed.
+            let _transition = lock_any(&self.dist.transition);
             let mut state = lock_dist(&self.dist.state);
-            state.node_monitors.retain(|&(pid, _)| pid != dead_pid);
-            if state.starting.is_some_and(|(pid, _)| pid == dead_pid) {
-                // The `net_kernel` bringing a node up died before publishing it, as
-                // OTP's half-started distribution dies with its `net_kernel`: the
-                // listener and EPMD lease close, and a later start begins afresh.
+            if starting(&state) {
                 state.starting = None;
                 state.pending = None;
             }
@@ -1279,7 +1435,22 @@ impl CoreSubsystemHooks for NodeVmHooks {
         lock_any(&self.awaiting_connection)
             .waiting_senders
             .remove(&dead_pid);
+        let released: Vec<(u64, RemoteMonitor)> = {
+            let mut rows = lock_any(&self.dist.remote_monitors);
+            let ended: Vec<u64> = rows
+                .iter()
+                .filter(|(_, row)| row.watcher == dead_pid)
+                .map(|(&mon_ref_id, _)| mon_ref_id)
+                .collect();
+            ended
+                .into_iter()
+                .filter_map(|mon_ref_id| rows.remove(&mon_ref_id).map(|row| (mon_ref_id, row)))
+                .collect()
+        };
         if let Some(node) = self.node() {
+            for (mon_ref_id, row) in released.into_iter().filter(|(_, row)| row.armed) {
+                row.release(&node, dead_pid, mon_ref_id);
+            }
             node.notify_local_process_exit(dead_pid, reason.clone(), seq_token.cloned());
         }
     }
@@ -1289,7 +1460,10 @@ impl CoreSubsystemHooks for NodeVmHooks {
     }
 
     fn dist_remote_monitor_target(&self, mon_ref_id: u64) -> Option<DetachedTerm> {
-        let (peer, target) = lock_any(&self.remote_monitors).get(&mon_ref_id).cloned()?;
+        let RemoteMonitor { peer, target, .. } = lock_any(&self.dist.remote_monitors)
+            .get(&mon_ref_id)
+            .cloned()?;
+        let target = target?;
         let mut slab = dreamvm_core_heap::etf_wire::DetachedEtfSlab::new();
         let root = match target {
             CoreMonitorTarget::Pid {
@@ -1448,42 +1622,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         {
             return self.dist.monitor_nodes(caller_pid, flag, parsed);
         }
-        let mut parsed = CoreMonitorNodesOpts::bare();
-        for &opt in opts {
-            if let Some(a_id) = opt.as_atom() {
-                match atoms.resolve(a_id).as_deref() {
-                    Some("nodedown_reason") => parsed.reason = true,
-                    Some("connection_id") => parsed.conn_id = true,
-                    _ => return Err(ATOM_BADARG),
-                }
-                continue;
-            }
-            let kv = heap
-                .with_turn_read(opt, |read, bw| {
-                    if read.tuple_arity(bw)? != 2 {
-                        return None;
-                    }
-                    Some((
-                        read.tuple_element_1based(bw, 1)?.as_atom()?,
-                        read.tuple_element_1based(bw, 2)?.as_atom()?,
-                    ))
-                })
-                .flatten()
-                .ok_or(ATOM_BADARG)?;
-            match (
-                atoms.resolve(kv.0).as_deref(),
-                atoms.resolve(kv.1).as_deref(),
-            ) {
-                (Some("node_type"), Some("visible")) => parsed.node_type = CoreNodeTypeOpt::Visible,
-                (Some("node_type"), Some("hidden")) => parsed.node_type = CoreNodeTypeOpt::Hidden,
-                (Some("node_type"), Some("all")) => parsed.node_type = CoreNodeTypeOpt::All,
-                (Some("connection_id"), Some("true")) => parsed.conn_id = true,
-                (Some("connection_id"), Some("false")) => parsed.conn_id = false,
-                (Some("nodedown_reason"), Some("true")) => parsed.reason = true,
-                (Some("nodedown_reason"), Some("false")) => parsed.reason = false,
-                _ => return Err(ATOM_BADARG),
-            }
-        }
+        let parsed = parse_monitor_nodes_list(heap, atoms, opts)?;
         self.dist.monitor_nodes(caller_pid, flag, parsed)
     }
 
@@ -1817,20 +1956,30 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Ok(());
         }
 
-        let monitors = Arc::clone(&self.remote_monitors);
+        let monitors = Arc::clone(&self.dist.remote_monitors);
         let peer_atom = RawWord::atom(atoms.intern(peer.as_str()));
         let to = peer.clone();
         let watch_tag = tag_for_wire;
         let bytes =
             down_bytes.saturating_add(watch_tag.as_ref().map_or(0, estimate_detached_term_bytes));
+        lock_any(&monitors).insert(
+            mon_ref_id,
+            RemoteMonitor {
+                peer: peer.clone(),
+                target: Some(mon_target),
+                watcher: caller_pid,
+                armed: false,
+            },
+        );
         self.on_connection(&peer, bytes, move |node| {
-            let armed = node.is_some_and(|n| {
-                n.monitor_p(&to, caller_pid, mon_target, mon_ref_id, watch_tag)
-                    .is_ok()
-            });
-            if armed {
-                lock_any(&monitors).insert(mon_ref_id, (to, mon_target));
-            } else {
+            let setup = MonitorSetup {
+                peer: &to,
+                watcher: caller_pid,
+                target: mon_target,
+                mon_ref_id,
+                tag: watch_tag,
+            };
+            if arm_remote_monitor(&monitors, node, setup) == Arming::Failed {
                 send_down(noconnection, peer_atom);
             }
         });
@@ -1838,13 +1987,12 @@ impl CoreSubsystemHooks for NodeVmHooks {
     }
 
     fn dist_demonitor_remote(&self, caller_pid: RawWord, mon_ref_id: u64) {
-        let entry = self
-            .remote_monitors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&mon_ref_id);
-        if let (Some(node), Some((peer, target))) = (self.node(), entry) {
-            let _ = node.demonitor_p(&peer, caller_pid, target, mon_ref_id);
+        let row = lock_any(&self.dist.remote_monitors).remove(&mon_ref_id);
+        // A row still awaiting its connection is cancelled by the removal.
+        if let (Some(node), Some(row)) = (self.node(), row)
+            && row.armed
+        {
+            row.release(&node, caller_pid, mon_ref_id);
         }
     }
 
@@ -2095,17 +2243,20 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Some(rt) = &self.tokio_handle else {
             return Err(atoms.intern("not_supported"));
         };
-        let mut state = lock_dist(&self.dist.state);
+        let transition = lock_any(&self.dist.transition);
+        let (pending, reservation) = {
+            let mut state = lock_dist(&self.dist.state);
+            (state.pending.take(), state.starting)
+        };
         let Some(PendingNode {
             prepared,
             listener: Some(listener),
             longnames,
             resolution,
-        }) = state.pending.take()
+        }) = pending
         else {
             return Err(ATOM_BADARG);
         };
-        state.starting = None;
         let _enter = rt.enter();
         let started = prepared
             .node
@@ -2125,10 +2276,11 @@ impl CoreSubsystemHooks for NodeVmHooks {
                     runtime,
                 };
                 self.dist
-                    .install(&mut state, started, longnames, resolution);
+                    .install(&transition, started, longnames, resolution, reservation);
                 Ok(())
             }
             Err(error) => {
+                self.dist.release_start(reservation);
                 tracing::warn!("net_kernel:start could not start accepting: {error}");
                 Err(atoms.intern("accept_failed"))
             }
@@ -2145,6 +2297,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         let Some(rt) = &self.tokio_handle else {
             return false;
         };
+        let transition = lock_any(&self.dist.transition);
         let (node, runtime, replaced) = {
             let mut state = lock_dist(&self.dist.state);
             let starting = state.starting.take();
@@ -2156,6 +2309,9 @@ impl CoreSubsystemHooks for NodeVmHooks {
             let Some(runtime) = state.runtime.take() else {
                 return starting.is_some();
             };
+            if let Some(naming) = state.naming.take() {
+                naming.store(false, Ordering::Release);
+            }
             state.longnames = None;
             if let Some(node) = &state.node {
                 let known = node.nodes_list(&[NodeVisibility::Known]);
@@ -2171,6 +2327,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 .set_local(&identity.node_name, identity.creation);
             self.dist.identity.adopt(identity);
         }
+        drop(transition);
         // Peers go down first; then the node itself, as OTP's `set_node_not_alive`.
         rt.spawn(async move {
             runtime.finish_shutdown().await;
@@ -2298,6 +2455,19 @@ impl CoreSubsystemHooks for NodeVmHooks {
             wire_opts_words.push(RawWord::atom(atoms.intern("monitor")));
         }
         wire_opts_words.extend(forwarded);
+        // The options a request goes out with once its watcher stopped wanting the
+        // monitor while the connection was still being made.
+        let unmonitored_opts_det = mon_opt.then(|| {
+            let mut list_w = RawWord::nil();
+            for &w in wire_opts_words.iter().rev() {
+                let is_monitor =
+                    w.as_atom().and_then(|a| atoms.resolve(a)).as_deref() == Some("monitor");
+                if !is_monitor {
+                    list_w = alloc_cons_on_owner(heap, w, list_w);
+                }
+            }
+            DetachedTerm::from_owner(heap, list_w)
+        });
 
         let req_ref_id = alloc_kernel_ref_id();
         let args_det = DetachedTerm::from_owner(heap, arg_list_word);
@@ -2417,6 +2587,20 @@ impl CoreSubsystemHooks for NodeVmHooks {
             return Ok((req_ref_id, mon_opt));
         };
         let to = peer.clone();
+        let monitors = Arc::clone(&self.dist.remote_monitors);
+        if mon_opt {
+            // The row ends with the peer's `DOWN`, a refused request, or the
+            // watcher's exit, as an explicit monitor's does.
+            lock_any(&monitors).insert(
+                req_ref_id,
+                RemoteMonitor {
+                    peer: peer.clone(),
+                    target: None,
+                    watcher: caller_pid,
+                    armed: true,
+                },
+            );
+        }
         let bytes = [&group_leader, &wire_opts_det, &args_det]
             .into_iter()
             .chain(reply_tag_det.as_ref())
@@ -2425,6 +2609,12 @@ impl CoreSubsystemHooks for NodeVmHooks {
             .map(estimate_detached_term_bytes)
             .fold(error_tag_bytes, usize::saturating_add);
         self.on_connection(&peer, bytes, move |node| {
+            // A watcher that exited or demonitored while the connection was made
+            // already ended its row, so the peer must not start a monitor for it.
+            let wire_opts_det = match unmonitored_opts_det {
+                Some(opts) if !lock_any(&monitors).contains_key(&req_ref_id) => opts,
+                _ => wire_opts_det,
+            };
             let requested = node.is_some_and(|n| {
                 n.spawn_request_with_policy(
                     &to,
@@ -2444,11 +2634,61 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 .is_ok()
             });
             if !requested {
+                lock_any(&monitors).remove(&req_ref_id);
                 send_error_reply(noconn);
             }
         });
         Ok((req_ref_id, mon_opt))
     }
+}
+
+/// The list form of `net_kernel:monitor_nodes/2` options, as the wrapper in
+/// `lib/kernel/src/net_kernel.erl` folds it: bare `nodedown_reason` and
+/// `connection_id`, and `{node_type, visible | hidden | all}`, which may repeat
+/// only with the same value. Booleans are map-form only, so a tuple such as
+/// `{connection_id, false}` is an unknown option.
+fn parse_monitor_nodes_list(
+    heap: &RegionOwner,
+    atoms: &AtomTable,
+    opts: &[RawWord],
+) -> Result<CoreMonitorNodesOpts, u32> {
+    let mut parsed = CoreMonitorNodesOpts::bare();
+    for &opt in opts {
+        if let Some(a_id) = opt.as_atom() {
+            match atoms.resolve(a_id).as_deref() {
+                Some("nodedown_reason") => parsed.reason = true,
+                Some("connection_id") => parsed.conn_id = true,
+                _ => return Err(ATOM_BADARG),
+            }
+            continue;
+        }
+        let kv = heap
+            .with_turn_read(opt, |read, bw| {
+                if read.tuple_arity(bw)? != 2 {
+                    return None;
+                }
+                Some((
+                    read.tuple_element_1based(bw, 1)?.as_atom()?,
+                    read.tuple_element_1based(bw, 2)?.as_atom()?,
+                ))
+            })
+            .flatten()
+            .ok_or(ATOM_BADARG)?;
+        let node_type = match (
+            atoms.resolve(kv.0).as_deref(),
+            atoms.resolve(kv.1).as_deref(),
+        ) {
+            (Some("node_type"), Some("visible")) => CoreNodeTypeOpt::Visible,
+            (Some("node_type"), Some("hidden")) => CoreNodeTypeOpt::Hidden,
+            (Some("node_type"), Some("all")) => CoreNodeTypeOpt::All,
+            _ => return Err(ATOM_BADARG),
+        };
+        if parsed.node_type != CoreNodeTypeOpt::None && parsed.node_type != node_type {
+            return Err(ATOM_BADARG);
+        }
+        parsed.node_type = node_type;
+    }
+    Ok(parsed)
 }
 
 /// `net_kernel:monitor_nodes/2` with an options map: the checks of `dist.c:6740-6800`,
@@ -2474,7 +2714,6 @@ fn parse_monitor_nodes_map(
     let name = |w: RawWord| w.as_atom().and_then(|a| atoms.resolve(a));
     for (k, v) in pairs {
         match (name(k).as_deref(), name(v).as_deref()) {
-            (Some("list"), Some("true")) => parsed.info_map = false,
             (Some("connection_id"), Some(b @ ("true" | "false"))) => parsed.conn_id = b == "true",
             (Some("node_type"), Some("visible")) => parsed.node_type = CoreNodeTypeOpt::Visible,
             (Some("node_type"), Some("hidden")) => parsed.node_type = CoreNodeTypeOpt::Hidden,
@@ -2567,6 +2806,7 @@ fn posix_atom(error: &std::io::Error, atoms: &AtomTable) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core_dist::CoreDistPeer;
 
     struct TestIdentity(Mutex<VmIdentity>);
 
@@ -2625,6 +2865,645 @@ mod tests {
         );
     }
 
+    fn monitor_row(watcher: RawWord, armed: bool) -> RemoteMonitor {
+        RemoteMonitor {
+            peer: NodeName::parse("peer@localhost").unwrap(),
+            target: Some(CoreMonitorTarget::RegisteredName { name_atom: 1 }),
+            watcher,
+            armed,
+        }
+    }
+
+    fn setup<'a>(peer: &'a NodeName, watcher: RawWord, mon_ref_id: u64) -> MonitorSetup<'a> {
+        MonitorSetup {
+            peer,
+            watcher,
+            target: CoreMonitorTarget::RegisteredName { name_atom: 1 },
+            mon_ref_id,
+            tag: None,
+        }
+    }
+
+    #[test]
+    fn demonitor_before_the_connection_cancels_the_pending_monitor() {
+        let hooks = hooks();
+        let pid = RawWord::pid(1, 0);
+        let peer = NodeName::parse("peer@localhost").unwrap();
+        lock_any(&hooks.dist.remote_monitors).insert(7, monitor_row(pid, false));
+        assert!(hooks.dist_remote_monitor_target(7).is_some());
+
+        hooks.dist_demonitor_remote(pid, 7);
+
+        assert!(lock_any(&hooks.dist.remote_monitors).is_empty());
+        assert_eq!(
+            arm_remote_monitor(&hooks.dist.remote_monitors, None, setup(&peer, pid, 7)),
+            Arming::Cancelled,
+            "the connection arriving later arms nothing"
+        );
+        assert!(hooks.dist_remote_monitor_target(7).is_none());
+    }
+
+    #[test]
+    fn a_pending_monitor_without_a_connection_ends_with_its_row() {
+        let hooks = hooks();
+        let pid = RawWord::pid(1, 0);
+        let peer = NodeName::parse("peer@localhost").unwrap();
+        lock_any(&hooks.dist.remote_monitors).insert(8, monitor_row(pid, false));
+        assert_eq!(
+            arm_remote_monitor(&hooks.dist.remote_monitors, None, setup(&peer, pid, 8)),
+            Arming::Failed
+        );
+        assert!(lock_any(&hooks.dist.remote_monitors).is_empty());
+    }
+
+    #[test]
+    fn a_watcher_that_exits_takes_its_monitor_rows_with_it() {
+        let hooks = hooks();
+        let (dead, alive) = (RawWord::pid(1, 0), RawWord::pid(2, 0));
+        {
+            let mut rows = lock_any(&hooks.dist.remote_monitors);
+            rows.insert(1, monitor_row(dead, false));
+            rows.insert(2, monitor_row(dead, true));
+            rows.insert(3, monitor_row(alive, true));
+        }
+        hooks.on_actor_exit(
+            dead,
+            0,
+            &DetachedTerm::immediate(RawWord::atom(hooks.dist.atoms.intern("normal"))),
+            None,
+        );
+        let rows = lock_any(&hooks.dist.remote_monitors);
+        assert_eq!(rows.keys().copied().collect::<Vec<_>>(), [3]);
+    }
+
+    fn local_node(hooks: &NodeVmHooks, name: &str) -> Arc<CoreDreamNode> {
+        Arc::new(
+            CoreDreamNode::start(
+                NodeName::parse(name).unwrap(),
+                "cookie",
+                Arc::clone(&hooks.dist.atoms),
+                Arc::clone(&hooks.nodes_table),
+                Arc::clone(&hooks.dir),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The reasons of the `{'DOWN', Ref, process, Object, Reason}` messages queued
+    /// for the process in `slot_idx` of scheduler `sched`.
+    fn down_reasons(hooks: &NodeVmHooks, (sched, slot_idx): (u16, u32)) -> Vec<String> {
+        let mut signals = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
+        hooks.dir.shards[usize::from(sched)]
+            .slot_arc(slot_idx)
+            .unwrap()
+            .drain_into(&mut signals);
+        signals
+            .iter()
+            .filter_map(|signal| match signal {
+                SignalEnvelope::Message { payload, .. } => payload.with_read(|read, root| {
+                    let head = read.tuple_element_1based(root, 1)?.raw().as_atom()?;
+                    let reason = read.tuple_element_1based(root, 5)?.raw().as_atom()?;
+                    (hooks.dist.atoms.resolve(head).as_deref() == Some("DOWN"))
+                        .then(|| hooks.dist.atoms.resolve(reason))
+                        .flatten()
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_monitor_lost_with_its_connection_ends_once_and_leaves_no_row() {
+        let hooks = hooks();
+        let node = local_node(&hooks, "local@localhost");
+        DistSlot::retire_monitors_with(&node, &hooks.dist.remote_monitors);
+        let peer = NodeName::parse("peer@localhost").unwrap();
+        let queue = node.insert_test_peer(peer.clone(), 4);
+        let (sched, watcher, slot_idx) = hooks.dir.reserve_pid_on(0);
+        lock_any(&hooks.dist.remote_monitors).insert(7, monitor_row(watcher, false));
+
+        // The request is queued, so the monitor is armed, and the connection
+        // ends before its task applies the request.
+        assert_eq!(
+            arm_remote_monitor(
+                &hooks.dist.remote_monitors,
+                Some(&node),
+                setup(&peer, watcher, 7)
+            ),
+            Arming::Armed
+        );
+        assert!(lock_any(&hooks.dist.remote_monitors)[&7].armed);
+        drop(queue);
+
+        assert!(lock_any(&hooks.dist.remote_monitors).is_empty());
+        assert_eq!(down_reasons(&hooks, (sched, slot_idx)), ["noconnection"]);
+    }
+
+    #[test]
+    fn a_demonitored_monitor_lost_with_its_connection_stays_silent() {
+        let hooks = hooks();
+        let node = local_node(&hooks, "local@localhost");
+        DistSlot::retire_monitors_with(&node, &hooks.dist.remote_monitors);
+        lock_dist(&hooks.dist.state).node = Some(Arc::clone(&node));
+        let peer = NodeName::parse("peer@localhost").unwrap();
+        let queue = node.insert_test_peer(peer.clone(), 4);
+        let (sched, watcher, slot_idx) = hooks.dir.reserve_pid_on(0);
+        lock_any(&hooks.dist.remote_monitors).insert(7, monitor_row(watcher, false));
+        arm_remote_monitor(
+            &hooks.dist.remote_monitors,
+            Some(&node),
+            setup(&peer, watcher, 7),
+        );
+
+        hooks.dist_demonitor_remote(watcher, 7);
+        drop(queue);
+
+        assert!(down_reasons(&hooks, (sched, slot_idx)).is_empty());
+    }
+
+    /// A `spawn_monitor` request to a peer, and both ends' distribution engines
+    /// for the connection, driven by hand the way its tasks drive them.
+    struct SpawnMonitorRig {
+        hooks: NodeVmHooks,
+        node: Arc<CoreDreamNode>,
+        queue: tokio::sync::mpsc::Receiver<crate::core_node::QueuedPeerCmd>,
+        local: CoreDistPeer,
+        remote: CoreDistPeer,
+        remote_atoms: Arc<AtomTable>,
+        remote_nodes: NodeIdentityTable,
+        remote_dir: Arc<PidSlotDirectory>,
+        watcher: RawWord,
+    }
+
+    impl SpawnMonitorRig {
+        fn new() -> Self {
+            Self::with_connection(false)
+        }
+
+        /// A request made while the connection to its peer is still being made,
+        /// when `connecting`; the request waits for [`Self::connected`].
+        fn with_connection(connecting: bool) -> Self {
+            let hooks = hooks();
+            let node = local_node(&hooks, "local@localhost");
+            DistSlot::retire_monitors_with(&node, &hooks.dist.remote_monitors);
+            lock_dist(&hooks.dist.state).node = Some(Arc::clone(&node));
+            let peer = NodeName::parse("peer@localhost").unwrap();
+            let queue = node.insert_test_peer(peer.clone(), 8);
+            let (_, watcher, _) = hooks.dir.reserve_pid_on(0);
+            if connecting {
+                lock_any(&hooks.awaiting_connection)
+                    .by_peer
+                    .entry(peer.clone())
+                    .or_default();
+            }
+            let atoms = Arc::clone(&hooks.dist.atoms);
+            let mut heap = RegionOwner::with_capacity(64, 8);
+            let monitor = RawWord::atom(atoms.intern("monitor"));
+            let opts = alloc_cons_on_owner(&mut heap, monitor, RawWord::NIL);
+            let (req_ref, monitored) = hooks
+                .dist_spawn_request(
+                    watcher,
+                    watcher,
+                    atoms.intern(peer.as_str()),
+                    atoms.intern("m"),
+                    atoms.intern("f"),
+                    RawWord::NIL,
+                    opts,
+                    false,
+                    None,
+                    &mut heap,
+                    &atoms,
+                )
+                .unwrap();
+            assert!(monitored);
+            {
+                let rows = lock_any(&hooks.dist.remote_monitors);
+                assert_eq!(rows.keys().copied().collect::<Vec<_>>(), [req_ref]);
+                assert!(rows[&req_ref].armed && rows[&req_ref].target.is_none());
+            }
+            assert!(hooks.dist_remote_monitor_target(req_ref).is_none());
+
+            let local = CoreDistPeer::new(
+                node.vm_identity(),
+                peer.as_str(),
+                1,
+                erly_dist::DFlags::default(),
+                &atoms,
+                &hooks.nodes_table,
+            );
+            let remote_atoms = Arc::new(AtomTable::with_bootstrap());
+            let remote_nodes = NodeIdentityTable::new();
+            let remote_dir = PidSlotDirectory::new(
+                1,
+                remote_atoms.intern("kill"),
+                remote_atoms.intern("killed"),
+                remote_atoms.intern("noproc"),
+            );
+            let remote = CoreDistPeer::new(
+                VmIdentity::new(&remote_atoms, peer.as_str(), 1),
+                "local@localhost",
+                node.vm_identity().creation,
+                erly_dist::DFlags::default(),
+                &remote_atoms,
+                &remote_nodes,
+            );
+            Self {
+                hooks,
+                node,
+                queue,
+                local,
+                remote,
+                remote_atoms,
+                remote_nodes,
+                remote_dir,
+                watcher,
+            }
+        }
+
+        /// The connection the request waited on is made, and the request goes out.
+        async fn connected(&self) {
+            let peer = NodeName::parse("peer@localhost").unwrap();
+            PendingConnections::complete(
+                &self.hooks.awaiting_connection,
+                &peer,
+                Some(&self.node),
+                &self.hooks.dir,
+            )
+            .await;
+        }
+
+        /// The watcher ends, as the VM reports it to the hooks.
+        fn watcher_exits(&self) {
+            let reason =
+                DetachedTerm::immediate(RawWord::atom(self.hooks.dist.atoms.intern("normal")));
+            self.hooks.on_actor_exit(self.watcher, 0, &reason, None);
+        }
+
+        /// The connection's task applies what is queued, and the remote engine
+        /// reads what that wrote.
+        fn carry_queue_to_remote(&mut self) -> Vec<crate::core_dist::CoreDistEvent> {
+            while let Ok(queued) = self.queue.try_recv() {
+                self.node.apply_test_cmd(&mut self.local, queued).unwrap();
+            }
+            let wire = self.local.drain_wire_bytes();
+            self.remote_reads(&wire)
+        }
+
+        fn remote_reads(&mut self, wire: &[u8]) -> Vec<crate::core_dist::CoreDistEvent> {
+            self.remote
+                .feed_wire_bytes(
+                    wire,
+                    &self.remote_atoms,
+                    &self.remote_nodes,
+                    &self.remote_dir,
+                )
+                .unwrap()
+                .events
+        }
+
+        /// The remote spawns a child that the request monitors, and answers.
+        fn remote_replies(&mut self, events: &[crate::core_dist::CoreDistEvent]) {
+            let [
+                crate::core_dist::CoreDistEvent::SpawnRequest {
+                    request_ref,
+                    from_slot,
+                    from_id_serial,
+                    ..
+                },
+            ] = events
+            else {
+                panic!("expected the spawn request, got {events:?}");
+            };
+            let (_, child, _) = self.remote_dir.reserve_pid_on(0);
+            self.remote.register_inbound_spawn_relations(
+                *request_ref,
+                *from_slot,
+                *from_id_serial,
+                2,
+                child,
+            );
+            self.remote
+                .send_dop_spawn_reply(
+                    *request_ref,
+                    *from_slot,
+                    *from_id_serial,
+                    2,
+                    Ok(child),
+                    None,
+                    &self.remote_atoms,
+                    &self.remote_nodes,
+                )
+                .unwrap();
+            let reply = self.remote.drain_wire_bytes();
+            self.local
+                .feed_wire_bytes(
+                    &reply,
+                    &self.hooks.dist.atoms,
+                    &self.hooks.nodes_table,
+                    &self.hooks.dir,
+                )
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_watcher_that_exits_before_the_spawn_reply_ends_the_monitor_it_made() {
+        let mut rig = SpawnMonitorRig::new();
+        rig.watcher_exits();
+        assert!(lock_any(&rig.hooks.dist.remote_monitors).is_empty());
+
+        // The request and the watcher's release reach the peer, which has not
+        // answered yet, so the monitor names no child to end.
+        let events = rig.carry_queue_to_remote();
+        assert!(rig.local.take_retired_monitors().is_empty());
+        rig.remote_replies(&events);
+        assert_eq!(rig.remote.active_inbound_monitor_count(), 1);
+
+        // The reply arrives to a watcher that is gone: it ends the monitor.
+        assert_eq!(rig.local.active_local_monitor_count(), 0);
+        let release = rig.local.drain_wire_bytes();
+        assert!(
+            !release.is_empty(),
+            "the reply releases the child's monitor"
+        );
+        rig.remote_reads(&release);
+        assert_eq!(rig.remote.active_inbound_monitor_count(), 0);
+        assert!(rig.local.take_retired_monitors().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_watcher_that_exits_while_the_connection_is_made_asks_for_no_monitor() {
+        let mut rig = SpawnMonitorRig::with_connection(true);
+        rig.watcher_exits();
+        rig.connected().await;
+
+        let events = rig.carry_queue_to_remote();
+        let [crate::core_dist::CoreDistEvent::SpawnRequest { opts, .. }] = events.as_slice() else {
+            panic!("expected the spawn request, got {events:?}");
+        };
+        assert!(!opts.monitor, "no watcher is left to monitor the child");
+        assert!(lock_any(&rig.hooks.dist.remote_monitors).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_watcher_that_stays_while_the_connection_is_made_keeps_its_monitor() {
+        let mut rig = SpawnMonitorRig::with_connection(true);
+        rig.connected().await;
+
+        let events = rig.carry_queue_to_remote();
+        let [crate::core_dist::CoreDistEvent::SpawnRequest { opts, .. }] = events.as_slice() else {
+            panic!("expected the spawn request, got {events:?}");
+        };
+        assert!(opts.monitor);
+        assert_eq!(lock_any(&rig.hooks.dist.remote_monitors).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_watcher_that_exits_after_the_spawn_reply_ends_the_monitor_it_made() {
+        let mut rig = SpawnMonitorRig::new();
+        let events = rig.carry_queue_to_remote();
+        rig.remote_replies(&events);
+        assert_eq!(rig.local.active_local_monitor_count(), 1);
+        assert_eq!(rig.remote.active_inbound_monitor_count(), 1);
+
+        rig.watcher_exits();
+        assert!(lock_any(&rig.hooks.dist.remote_monitors).is_empty());
+        let events = rig.carry_queue_to_remote();
+        assert!(!events.is_empty());
+        assert_eq!(rig.local.active_local_monitor_count(), 0);
+        assert_eq!(rig.remote.active_inbound_monitor_count(), 0);
+    }
+
+    /// An identity provider that asks the hooks for their node, as a VM embedding
+    /// them may.
+    struct ReentrantIdentity {
+        inner: TestIdentity,
+        hooks: std::sync::OnceLock<Arc<DistSlot>>,
+        seen_nodes: Mutex<Vec<bool>>,
+        /// Whether a node start was reserved at each call, as a second start
+        /// would find it.
+        seen_starting: Mutex<Vec<bool>>,
+    }
+
+    impl ReentrantIdentity {
+        fn observe(&self) {
+            let slot = self.hooks.get().expect("the hooks are installed");
+            lock_any(&self.seen_nodes).push(slot.node().is_some());
+            lock_any(&self.seen_starting).push(lock_dist(&slot.state).starting.is_some());
+        }
+    }
+
+    impl NodeVmIdentity for ReentrantIdentity {
+        fn current(&self) -> VmIdentity {
+            self.observe();
+            self.inner.current()
+        }
+
+        fn adopt(&self, identity: VmIdentity) {
+            self.observe();
+            self.inner.adopt(identity);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_identity_provider_may_ask_for_the_node_while_it_starts_and_stops() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let nodes = Arc::new(NodeIdentityTable::new());
+        let identity = Arc::new(ReentrantIdentity {
+            inner: TestIdentity(Mutex::new(VmIdentity::new(&atoms, "nonode@nohost", 0))),
+            hooks: std::sync::OnceLock::new(),
+            seen_nodes: Mutex::new(Vec::new()),
+            seen_starting: Mutex::new(Vec::new()),
+        });
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let hooks = NodeVmHooks::new(
+            NodeVmParts {
+                dir: Arc::clone(&dir),
+                atoms: Arc::clone(&atoms),
+                nodes: Arc::clone(&nodes),
+                identity: Arc::clone(&identity) as Arc<dyn NodeVmIdentity>,
+            },
+            None,
+            None,
+            Some(tokio::runtime::Handle::current()),
+        );
+        identity.hooks.set(Arc::clone(&hooks.dist)).ok().unwrap();
+        let (_, caller, _) = dir.reserve_pid_on(0);
+        let node = local_node(&hooks, "app@127.0.0.1");
+        let started = StartedNode {
+            runtime: CoreDistributionRuntime::outbound_only(Arc::clone(&node), None),
+            node,
+        };
+        lock_dist(&hooks.dist.state).starting = Some((caller, 1));
+
+        // A hung provider call would hang the test, so the start runs on a
+        // thread the test can give up on.
+        let slot = Arc::clone(&hooks.dist);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            slot.finish_start(caller, 1, 0, true, Ok(started));
+            done.send(()).ok();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the provider runs outside the state lock");
+        assert!(hooks.node().is_some());
+        assert!(hooks.dist_stop());
+        assert!(hooks.node().is_none());
+        // `current` and `adopt` at the start, then `adopt` of the replaced identity.
+        assert_eq!(*lock_any(&identity.seen_nodes), [false, false, false]);
+        // A second start is refused while the first installs, and not after.
+        assert_eq!(*lock_any(&identity.seen_starting), [true, true, false]);
+        assert!(lock_dist(&hooks.dist.state).starting.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_releases_its_reservation() {
+        let hooks = hooks();
+        let (_, caller, _) = hooks.dir.reserve_pid_on(0);
+        lock_dist(&hooks.dist.state).starting = Some((caller, 1));
+        hooks.dist.finish_start(
+            caller,
+            1,
+            0,
+            true,
+            Err(NodeStartError("refused".to_owned())),
+        );
+        assert!(lock_dist(&hooks.dist.state).starting.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_late_dynamic_name_cannot_rename_a_vm_whose_node_stopped() {
+        let hooks = hooks();
+        let identity = &hooks.dist.identity;
+        let (_, caller, _) = hooks.dir.reserve_pid_on(0);
+        let node = Arc::new(
+            CoreDreamNode::start(
+                NodeName::parse("undefined@127.0.0.1").unwrap(),
+                "cookie",
+                Arc::clone(&hooks.dist.atoms),
+                Arc::clone(&hooks.nodes_table),
+                Arc::clone(&hooks.dir),
+            )
+            .unwrap()
+            .with_dynamic_name(),
+        );
+        let started = StartedNode {
+            runtime: CoreDistributionRuntime::outbound_only(Arc::clone(&node), None),
+            node: Arc::clone(&node),
+        };
+        lock_dist(&hooks.dist.state).starting = Some((caller, 1));
+        hooks.dist.finish_start(caller, 1, 0, false, Ok(started));
+        // Until a peer names it, the VM keeps its identity.
+        assert_eq!(identity.current().node_name, "nonode@nohost");
+
+        assert!(hooks.dist_stop());
+        // The naming handshake outlived the node: it names the node it was
+        // dialled from, and the VM keeps the identity that stop restored.
+        let late = NodeName::parse("late@127.0.0.1").unwrap();
+        assert!(node.name_dynamic_node_for_test(late, 9));
+        assert_eq!(identity.current().node_name, "nonode@nohost");
+        assert_eq!(hooks.nodes_table.local().unwrap().0, "nonode@nohost");
+    }
+
+    #[tokio::test]
+    async fn a_dial_from_a_stopped_node_cannot_rename_the_vm() {
+        let hooks = hooks();
+        let identity = &hooks.dist.identity;
+        let (_, caller, _) = hooks.dir.reserve_pid_on(0);
+        let node = Arc::new(
+            CoreDreamNode::start(
+                NodeName::parse("stopped@127.0.0.1").unwrap(),
+                "cookie",
+                Arc::clone(&hooks.dist.atoms),
+                Arc::clone(&hooks.nodes_table),
+                Arc::clone(&hooks.dir),
+            )
+            .unwrap(),
+        );
+        let started = StartedNode {
+            runtime: CoreDistributionRuntime::outbound_only(Arc::clone(&node), None),
+            node: Arc::clone(&node),
+        };
+        lock_dist(&hooks.dist.state).starting = Some((caller, 1));
+        hooks.dist.finish_start(caller, 1, 0, false, Ok(started));
+        assert_eq!(identity.current().node_name, "stopped@127.0.0.1");
+
+        assert!(hooks.dist_stop());
+        // A dial that began on the node before it stopped syncs the node table
+        // from the node it holds, and the VM keeps the identity that stop restored.
+        let peer = NodeName::parse("peer@127.0.0.1").unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), node.connect_node(&peer))
+            .await;
+        assert_eq!(identity.current().node_name, "nonode@nohost");
+        assert_eq!(hooks.nodes_table.local().unwrap().0, "nonode@nohost");
+    }
+
+    #[test]
+    fn monitor_nodes_list_options_follow_the_otp_wrapper() {
+        let hooks = hooks();
+        let pid = RawWord::pid(1, 0);
+        let atoms = &hooks.dist.atoms;
+        let mut heap = RegionOwner::with_capacity(64, 8);
+        let atom = |name: &str| RawWord::atom(atoms.intern(name));
+        let mut pair =
+            |key: &str, value: &str| alloc_tuple_on_owner(&mut heap, &[atom(key), atom(value)]);
+        let visible = pair("node_type", "visible");
+        let also_visible = pair("node_type", "visible");
+        let hidden = pair("node_type", "hidden");
+        let connection_false = pair("connection_id", "false");
+        let reason_false = pair("nodedown_reason", "false");
+        let list_map = heap
+            .with_heap_mut(|h| {
+                dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(
+                    h,
+                    &[(atom("list"), atom("true"))],
+                )
+            })
+            .and_then(|(res, _)| res.ok())
+            .unwrap();
+        let refused = Err(ATOM_BADARG);
+
+        // Conflicting repeats, and booleans outside the map form, are refused
+        // before anything is registered.
+        for opts in [
+            &[visible, hidden][..],
+            &[connection_false],
+            &[reason_false],
+            &[list_map],
+        ] {
+            assert_eq!(
+                hooks.dist_monitor_nodes(pid, true, opts, &heap, atoms),
+                refused
+            );
+        }
+        assert!(lock_dist(&hooks.dist.state).node_monitors.is_empty());
+
+        // The same value may repeat, beside the bare options.
+        let ok = hooks.dist_monitor_nodes(
+            pid,
+            true,
+            &[
+                visible,
+                also_visible,
+                atom("connection_id"),
+                atom("nodedown_reason"),
+            ],
+            &heap,
+            atoms,
+        );
+        assert_eq!(ok, Ok(()));
+        let subs = lock_dist(&hooks.dist.state).node_monitors.clone();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].1.node_type, CoreNodeTypeOpt::Visible);
+        assert!(subs[0].1.conn_id && subs[0].1.reason && !subs[0].1.info_map);
+    }
+
     #[test]
     fn offline_monitor_admission_is_bounded_and_reports_refusal() {
         let hooks = hooks();
@@ -2661,6 +3540,35 @@ mod tests {
 
         lock_dist(&hooks.dist.state).starting = Some((pid, 3));
         assert_eq!(hooks.finish_shutdown().await, None);
+        assert!(lock_dist(&hooks.dist.state).starting.is_none());
+    }
+
+    #[test]
+    fn a_start_is_not_abandoned_while_it_publishes() {
+        let hooks = hooks();
+        let pid = RawWord::pid(1, 0);
+        lock_dist(&hooks.dist.state).starting = Some((pid, 1));
+        let reason = DetachedTerm::immediate(RawWord::atom(hooks.dist.atoms.intern("killed")));
+        let (done, exited) = std::sync::mpsc::channel();
+        let publishing = lock_any(&hooks.dist.transition);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                hooks.on_actor_exit(pid, 0, &reason, None);
+                done.send(()).unwrap();
+            });
+            // The start validated its reservation and is installing under
+            // `transition`: the exit waits for it instead of clearing it.
+            assert!(
+                exited
+                    .recv_timeout(std::time::Duration::from_millis(100))
+                    .is_err()
+            );
+            assert_eq!(lock_dist(&hooks.dist.state).starting, Some((pid, 1)));
+            drop(publishing);
+            exited
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        });
         assert!(lock_dist(&hooks.dist.state).starting.is_none());
     }
 

@@ -32,6 +32,7 @@ use dreamvm_core_word::{
     TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
 use erly_dist::{DFlag, DFlags, NodeDownReason};
+use erly_symbols::NodeName;
 
 use crate::stream_decode::{PreFilterDecision, StreamCompletedFrame, StreamFragTable};
 
@@ -338,6 +339,14 @@ pub struct CoreSpawnOpts {
     pub monitor: bool,
     /// `{scheduler, N}`; the receiver refuses `N` above its scheduler count with `badopt`.
     pub scheduler: Option<i64>,
+    /// `{priority, P}` for the child.
+    pub priority: dreamvm_core_actor::ProcessPriority,
+    /// `{message_queue_data, off_heap}` for the child.
+    pub off_heap_message_queue: bool,
+    /// `{min_bin_vheap_size, N}`; `0` takes the system floor.
+    pub min_bin_vheap_size: u64,
+    /// `{fullsweep_after, N}`, saturating at the setting's limit.
+    pub fullsweep_after: Option<u32>,
     /// Improper list tail or an option outside OTP's accepted set -> answer `badopt`
     /// (`erts_parse_spawn_opts`).
     pub badopt: bool,
@@ -829,6 +838,9 @@ struct PendingOutboundSpawnReq {
     reply_mode: OutboundSpawnReplyMode,
     reply_tag: Option<DetachedTerm>,
     monitor_tag: Option<DetachedTerm>,
+    /// The watcher ended the request's monitor before the reply named the child
+    /// it would watch, so the reply must end it at the peer instead.
+    demonitored: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -886,6 +898,9 @@ pub struct CoreDistPeer {
     pending_unlinks: HashMap<(u64, u64), u64>,
     /// Active outbound monitors created locally targeting `peer_node`: `mon_ref_id -> entry`.
     local_monitors: HashMap<u64, LocalRemoteMonitor>,
+    /// Outbound monitors the peer ended (`DOWN` or nodedown) since the owner last
+    /// took them with [`Self::take_retired_monitors`].
+    retired_monitors: Vec<u64>,
     /// Pending outbound `DOP_SPAWN_REQUEST` caller policies: `req_ref_id -> entry`.
     pending_spawn_reqs: HashMap<u64, PendingOutboundSpawnReq>,
     /// Active inbound monitors created by `peer_node` targeting local processes.
@@ -947,6 +962,7 @@ impl CoreDistPeer {
             dist_links: Vec::new(),
             pending_unlinks: HashMap::new(),
             local_monitors: HashMap::new(),
+            retired_monitors: Vec::new(),
             pending_spawn_reqs: HashMap::new(),
             dist_monitors: Vec::new(),
             next_inbound_mon_tag: 1,
@@ -975,6 +991,13 @@ impl CoreDistPeer {
     /// Returns the number of tracked outbound remote monitors.
     pub fn active_local_monitor_count(&self) -> usize {
         self.local_monitors.len()
+    }
+
+    /// Takes the outbound monitors this peer ended on its own (`DOWN`
+    /// received, or nodedown) since the last call, for whoever indexes monitors
+    /// by reference.
+    pub fn take_retired_monitors(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.retired_monitors)
     }
 
     /// Returns the number of tracked inbound remote monitors.
@@ -1657,6 +1680,55 @@ impl CoreDistPeer {
         Ok(())
     }
 
+    /// Whether a link or an inbound monitor of `local_pid` is recorded with this
+    /// peer, so that its exit has something to publish.
+    pub(crate) fn has_exit_relations(&self, local_pid: RawWord) -> bool {
+        self.dist_links.iter().any(|&(lp, _, _)| lp == local_pid.0)
+            || self.dist_monitors.iter().any(|m| m.target_pid == local_pid)
+    }
+
+    /// Holds an inbound monitor of `target_pid` whose reference cannot be encoded, so
+    /// that publishing the process's exit fails for it.
+    #[cfg(test)]
+    pub(crate) fn hold_unencodable_monitor(&mut self, target_pid: RawWord) {
+        self.dist_monitors.push(DistInboundMonitor {
+            remote_ref: RemoteWireRef {
+                node_slot: self.peer_slot,
+                ids: [1, 2, 3, 0, 0],
+                len: 9,
+            },
+            watcher_id_serial: 5,
+            watcher_slot: self.peer_slot,
+            target_pid,
+            target_name: None,
+            local_mon_tag: 1,
+        });
+    }
+
+    /// Queues `DOP_DEMONITOR_P (20)` for the outbound monitor `mon_ref_id` on
+    /// the target this peer recorded for it: a remote spawn's monitor names its
+    /// process only here. A spawn request still awaiting its reply has no target
+    /// yet, so the reply ends the monitor when it names the child. A monitor that
+    /// is not recorded (never created, or already ended) sends nothing.
+    ///
+    /// # Errors
+    /// Returns [`CoreDistErr`] if ETF encoding fails.
+    pub fn send_dop_demonitor_ref(
+        &mut self,
+        watcher_local_pid: RawWord,
+        mon_ref_id: u64,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        let Some(target) = self.local_monitors.get(&mon_ref_id).map(|m| m.target) else {
+            if let Some(pending) = self.pending_spawn_reqs.get_mut(&mon_ref_id) {
+                pending.demonitored = true;
+            }
+            return Ok(());
+        };
+        self.send_dop_demonitor_p(watcher_local_pid, target, mon_ref_id, atoms, nodes)
+    }
+
     /// Queues `DOP_MONITOR_P_EXIT (21)` (or `DOP_PAYLOAD_MONITOR_P_EXIT (28)` if negotiated),
     /// defaulting causal sender attribution to `from_proc` when `from_proc` is a local PID.
     ///
@@ -1910,6 +1982,7 @@ impl CoreDistPeer {
                 reply_mode,
                 reply_tag,
                 monitor_tag,
+                demonitored: false,
             },
         );
     }
@@ -2774,16 +2847,17 @@ impl CoreDistPeer {
             }
             summary.bytes_consumed = consumed;
         } else {
-            if self.rx_tail.len().saturating_add(bytes.len()) > max_tail {
-                self.rx_tail = Vec::new();
-                return Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit));
-            }
+            // As on the no-tail path, only the incomplete remainder left after
+            // draining is bounded, so the limit does not depend on read batching.
             self.rx_tail.extend_from_slice(bytes);
             let combined = core::mem::take(&mut self.rx_tail);
             let consumed = self.stream_wire_slice(&combined, atoms, nodes, dir, &mut summary)?;
             if let Some(rem) = combined.get(consumed..)
                 && !rem.is_empty()
             {
+                if rem.len() > max_tail {
+                    return Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit));
+                }
                 self.rx_tail.extend_from_slice(rem);
             }
             summary.bytes_consumed = bytes.len();
@@ -3013,12 +3087,14 @@ impl CoreDistPeer {
         atoms: &AtomTable,
     ) -> Result<(Vec<CompletedDistFrame>, usize, u64), CoreDistErr> {
         let prev_ticks = self.reassembler.ticks_received;
+        let max_tail = self.reassembler.max_message_bytes.saturating_add(4);
+        // Only the incomplete remainder left after draining is bounded, so the
+        // limit does not depend on how the reads batch the bytes.
         let (frames, bytes_consumed) = if self.rx_tail.is_empty() {
             let (completed, consumed) = self.feed_stream_bounded(bytes, atoms)?;
             if let Some(rem) = bytes.get(consumed..)
                 && !rem.is_empty()
             {
-                let max_tail = self.reassembler.max_message_bytes.saturating_add(4);
                 if rem.len() > max_tail {
                     return Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit));
                 }
@@ -3026,17 +3102,15 @@ impl CoreDistPeer {
             }
             (completed, consumed)
         } else {
-            let max_tail = self.reassembler.max_message_bytes.saturating_add(4);
-            if self.rx_tail.len().saturating_add(bytes.len()) > max_tail {
-                self.rx_tail = Vec::new();
-                return Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit));
-            }
             self.rx_tail.extend_from_slice(bytes);
             let combined = core::mem::take(&mut self.rx_tail);
             let (completed, consumed) = self.feed_stream_bounded(&combined, atoms)?;
             if let Some(rem) = combined.get(consumed..)
                 && !rem.is_empty()
             {
+                if rem.len() > max_tail {
+                    return Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit));
+                }
                 self.rx_tail.extend_from_slice(rem);
             }
             (completed, bytes.len())
@@ -3684,6 +3758,7 @@ impl CoreDistPeer {
                     // Already demonitored locally before the remote exit arrived on the wire.
                     return Ok(Some(CoreDistEvent::TargetNotFound { opcode }));
                 };
+                self.retired_monitors.push(mon_ref_id);
                 if entry.watcher_pid != to_pid {
                     return Err(CoreDistErr::NonLocalTarget);
                 }
@@ -3844,7 +3919,13 @@ impl CoreDistPeer {
                             },
                         );
                     }
-                    if (flags & 2) != 0 {
+                    if (flags & 2) != 0 && policy.as_ref().is_some_and(|p| p.demonitored) {
+                        let target = CoreMonitorTarget::Pid {
+                            node_slot: spawn_slot,
+                            packed_id_serial: spawn_id_serial,
+                        };
+                        self.send_dop_demonitor_p(to_pid, target, req_ref_id, atoms, nodes)?;
+                    } else if (flags & 2) != 0 {
                         self.local_monitors.insert(
                             req_ref_id,
                             LocalRemoteMonitor {
@@ -3866,6 +3947,10 @@ impl CoreDistPeer {
                         "DOP_SPAWN_REPLY result must be external pid or error atom",
                     ));
                 };
+                if policy.is_some() && !(spawned_ok && flags & 2 != 0) {
+                    // The request's monitor, if it asked for one, never came to be.
+                    self.retired_monitors.push(req_ref_id);
+                }
 
                 let should_deliver = match policy.as_ref().map(|p| p.reply_mode) {
                     None | Some(OutboundSpawnReplyMode::Yes) => true,
@@ -4209,43 +4294,40 @@ impl CoreDistPeer {
             }
         }
 
-        let link_count = linked_remotes.len();
+        // Every relation is published on its own: one that fails stays with the
+        // peer, as it was, and the rest still go out. The first failure is
+        // returned once all have been tried.
+        let mut first_err = None;
+        let mut link_count = 0usize;
         let mut serial = seq_token.map(|t| t.serial);
         for (remote_slot, remote_id_serial) in linked_remotes {
-            let mut ext_slab = DetachedEtfSlab::new();
-            let to_w = alloc_external_pid_into_slab(&mut ext_slab, remote_slot, remote_id_serial);
-            let mut tok_slab = DetachedEtfSlab::new();
-            let tok_w = match (seq_token, serial.as_mut()) {
-                (Some(token), Some(serial)) => {
-                    *serial += 1;
-                    let mut to_slab = DetachedEtfSlab::new();
-                    let to =
-                        alloc_external_pid_into_slab(&mut to_slab, remote_slot, remote_id_serial);
-                    traced.push((*serial, detached_slab_to_term(to_slab, to)));
-                    Some(seq_token_into_slab(token, *serial, &mut tok_slab)?)
-                }
-                _ => None,
-            };
-            let tok_read = tok_slab.as_turn_read();
-            self.send_dop_exit(
+            match self.publish_link_exit(
                 local_pid,
-                &ext_slab.as_turn_read(),
-                to_w,
+                (remote_slot, remote_id_serial),
+                seq_token,
+                &mut serial,
+                traced,
                 reason_src,
                 reason,
-                tok_w.map(|w| (&tok_read, w)),
                 atoms,
                 nodes,
-            )?;
+            ) {
+                Ok(()) => link_count += 1,
+                Err(err) => {
+                    self.dist_links
+                        .push((local_pid.0, remote_slot, remote_id_serial));
+                    first_err.get_or_insert(err);
+                }
+            }
         }
 
-        let mon_count = mon_entries.len();
+        let mut mon_count = 0usize;
         for m in mon_entries {
             let from_proc = match m.target_name {
                 Some(name_atom) => RawWord::atom(name_atom),
                 None => m.target_pid,
             };
-            self.send_dop_monitor_p_exit_for_sender(
+            match self.send_dop_monitor_p_exit_for_sender(
                 from_proc,
                 m.watcher_slot,
                 m.watcher_id_serial,
@@ -4255,9 +4337,61 @@ impl CoreDistPeer {
                 reason,
                 atoms,
                 nodes,
-            )?;
+            ) {
+                Ok(()) => mon_count += 1,
+                Err(err) => {
+                    self.dist_monitors.push(m);
+                    first_err.get_or_insert(err);
+                }
+            }
         }
-        Ok((link_count, mon_count))
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok((link_count, mon_count)),
+        }
+    }
+
+    /// Publishes one link's `DOP_EXIT`. A traced token advances `serial` and
+    /// records the link in `traced` only when the exit is actually queued.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_link_exit(
+        &mut self,
+        local_pid: RawWord,
+        (remote_slot, remote_id_serial): (NodeSlot, u64),
+        seq_token: Option<&DetachedSeqTraceToken>,
+        serial: &mut Option<u64>,
+        traced: &mut Vec<(u64, DetachedTerm)>,
+        reason_src: &impl RawWordSource,
+        reason: RawWord,
+        atoms: &AtomTable,
+        nodes: &NodeIdentityTable,
+    ) -> Result<(), CoreDistErr> {
+        let mut ext_slab = DetachedEtfSlab::new();
+        let to_w = alloc_external_pid_into_slab(&mut ext_slab, remote_slot, remote_id_serial);
+        let mut tok_slab = DetachedEtfSlab::new();
+        let next_serial = serial.map(|s| s.wrapping_add(1));
+        let tok_w = match (seq_token, next_serial) {
+            (Some(token), Some(next)) => Some(seq_token_into_slab(token, next, &mut tok_slab)?),
+            _ => None,
+        };
+        let tok_read = tok_slab.as_turn_read();
+        self.send_dop_exit(
+            local_pid,
+            &ext_slab.as_turn_read(),
+            to_w,
+            reason_src,
+            reason,
+            tok_w.map(|w| (&tok_read, w)),
+            atoms,
+            nodes,
+        )?;
+        if let Some(next) = next_serial {
+            *serial = Some(next);
+            let mut to_slab = DetachedEtfSlab::new();
+            let to = alloc_external_pid_into_slab(&mut to_slab, remote_slot, remote_id_serial);
+            traced.push((next, detached_slab_to_term(to_slab, to)));
+        }
+        Ok(())
     }
 
     /// Bulk `nodedown` cleanup: evicts all in-flight reassembly/TX buffers and swaps out
@@ -4273,6 +4407,7 @@ impl CoreDistPeer {
         let links = core::mem::take(&mut self.dist_links);
         self.pending_unlinks = HashMap::new();
         let local_mons = core::mem::take(&mut self.local_monitors);
+        self.retired_monitors.extend(local_mons.keys().copied());
         let inbound_mons = core::mem::take(&mut self.dist_monitors);
 
         // Evict all abandoned fragment buffers, atom caches, RX tail, and queued TX frames!
@@ -4323,93 +4458,15 @@ impl CoreDistPeer {
 
         let mut monitors_notified = 0usize;
         for (mon_ref_id, entry) in local_mons {
-            let mut down_slab = DetachedEtfSlab::new();
-            let ref_w =
-                alloc_local_ref_parts_into_slab(&mut down_slab, mon_ref_id, entry.mon_ref_id2);
-            let obj_w = match entry.target {
-                CoreMonitorTarget::Pid {
-                    node_slot,
-                    packed_id_serial,
-                } => alloc_external_pid_into_slab(&mut down_slab, node_slot, packed_id_serial),
-                CoreMonitorTarget::RegisteredName { name_atom } => {
-                    alloc_slab_tuple(&mut down_slab, &[RawWord::atom(name_atom), peer_atom])
-                }
-            };
-            let tag_w = match entry.custom_tag {
-                Some(ref det_tag) => {
-                    let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
-                    let tw = det_tag.materialize_into(&mut owner);
-                    owner
-                        .with_turn_read(tw, |read, bw| {
-                            copy_word_into_slab(read, bw.raw(), &mut down_slab).ok()
-                        })
-                        .flatten()
-                        .unwrap_or_else(|| RawWord::atom(self.atoms_id.down))
-                }
-                None => RawWord::atom(self.atoms_id.down),
-            };
-            let down_tup = alloc_slab_tuple(
-                &mut down_slab,
-                &[
-                    tag_w,
-                    ref_w,
-                    RawWord::atom(self.atoms_id.process),
-                    obj_w,
-                    RawWord::atom(noconn_atom),
-                ],
-            );
-            let payload = detached_slab_to_term(down_slab, down_tup);
-            if dir.send_signal(
-                entry.watcher_pid,
-                SignalEnvelope::Message {
-                    from: peer_atom,
-                    payload,
-                },
-            ) {
+            if deliver_noconnection_down(dir, &self.atoms_id, peer_atom, mon_ref_id, entry) {
                 monitors_notified += 1;
             }
         }
 
         let pending_spawns = core::mem::take(&mut self.pending_spawn_reqs);
         for (req_ref_id, policy) in pending_spawns {
-            if !matches!(
-                policy.reply_mode,
-                OutboundSpawnReplyMode::Yes | OutboundSpawnReplyMode::ErrorOnly
-            ) {
-                continue;
-            }
-            let mut reply_slab = DetachedEtfSlab::new();
-            let reply_tag_w = match policy.reply_tag {
-                Some(ref det_tag) => {
-                    let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
-                    let tw = det_tag.materialize_into(&mut owner);
-                    owner
-                        .with_turn_read(tw, |read, bw| {
-                            copy_word_into_slab(read, bw.raw(), &mut reply_slab).ok()
-                        })
-                        .flatten()
-                        .unwrap_or_else(|| RawWord::atom(self.atoms_id.spawn_reply))
-                }
-                None => RawWord::atom(self.atoms_id.spawn_reply),
-            };
-            let ref_w = alloc_local_ref_parts_into_slab(&mut reply_slab, req_ref_id, 0);
-            let tup = alloc_slab_tuple(
-                &mut reply_slab,
-                &[
-                    reply_tag_w,
-                    ref_w,
-                    RawWord::atom(self.atoms_id.error),
-                    RawWord::atom(noconn_atom),
-                ],
-            );
-            let payload = detached_slab_to_term(reply_slab, tup);
-            let _ = dir.send_signal(
-                policy.watcher_pid,
-                SignalEnvelope::Message {
-                    from: peer_atom,
-                    payload,
-                },
-            );
+            self.retired_monitors.push(req_ref_id);
+            deliver_noconnection_spawn_reply(dir, &self.atoms_id, peer_atom, req_ref_id, policy);
         }
 
         CoreNodeDownReport {
@@ -4424,6 +4481,160 @@ impl CoreDistPeer {
     pub fn alloc_monitor_ref_id() -> u64 {
         alloc_kernel_ref_id()
     }
+}
+
+/// Sends `{Tag, Ref, process, Object, noconnection}` for `entry`'s monitor to its
+/// watcher, as the peer it watched is unreachable. Returns whether the watcher is
+/// alive to take it.
+fn deliver_noconnection_down(
+    dir: &PidSlotDirectory,
+    ids: &CoreDistAtoms,
+    peer_atom: RawWord,
+    mon_ref_id: u64,
+    entry: LocalRemoteMonitor,
+) -> bool {
+    let mut down_slab = DetachedEtfSlab::new();
+    let ref_w = alloc_local_ref_parts_into_slab(&mut down_slab, mon_ref_id, entry.mon_ref_id2);
+    let obj_w = match entry.target {
+        CoreMonitorTarget::Pid {
+            node_slot,
+            packed_id_serial,
+        } => alloc_external_pid_into_slab(&mut down_slab, node_slot, packed_id_serial),
+        CoreMonitorTarget::RegisteredName { name_atom } => {
+            alloc_slab_tuple(&mut down_slab, &[RawWord::atom(name_atom), peer_atom])
+        }
+    };
+    let tag_w = match entry.custom_tag {
+        Some(ref det_tag) => {
+            let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
+            let tw = det_tag.materialize_into(&mut owner);
+            owner
+                .with_turn_read(tw, |read, bw| {
+                    copy_word_into_slab(read, bw.raw(), &mut down_slab).ok()
+                })
+                .flatten()
+                .unwrap_or_else(|| RawWord::atom(ids.down))
+        }
+        None => RawWord::atom(ids.down),
+    };
+    let down_tup = alloc_slab_tuple(
+        &mut down_slab,
+        &[
+            tag_w,
+            ref_w,
+            RawWord::atom(ids.process),
+            obj_w,
+            RawWord::atom(ids.noconnection),
+        ],
+    );
+    let payload = detached_slab_to_term(down_slab, down_tup);
+    dir.send_signal(
+        entry.watcher_pid,
+        SignalEnvelope::Message {
+            from: peer_atom,
+            payload,
+        },
+    )
+}
+
+/// Delivers `{ReplyTag, Ref, error, noconnection}` to the caller of a spawn
+/// request the peer never answered, when its reply mode asks for error replies.
+fn deliver_noconnection_spawn_reply(
+    dir: &PidSlotDirectory,
+    ids: &CoreDistAtoms,
+    peer_atom: RawWord,
+    req_ref_id: u64,
+    policy: PendingOutboundSpawnReq,
+) {
+    if !matches!(
+        policy.reply_mode,
+        OutboundSpawnReplyMode::Yes | OutboundSpawnReplyMode::ErrorOnly
+    ) {
+        return;
+    }
+    let mut reply_slab = DetachedEtfSlab::new();
+    let reply_tag_w = match policy.reply_tag {
+        Some(ref det_tag) => {
+            let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 16);
+            let tw = det_tag.materialize_into(&mut owner);
+            owner
+                .with_turn_read(tw, |read, bw| {
+                    copy_word_into_slab(read, bw.raw(), &mut reply_slab).ok()
+                })
+                .flatten()
+                .unwrap_or_else(|| RawWord::atom(ids.spawn_reply))
+        }
+        None => RawWord::atom(ids.spawn_reply),
+    };
+    let ref_w = alloc_local_ref_parts_into_slab(&mut reply_slab, req_ref_id, 0);
+    let tup = alloc_slab_tuple(
+        &mut reply_slab,
+        &[
+            reply_tag_w,
+            ref_w,
+            RawWord::atom(ids.error),
+            RawWord::atom(ids.noconnection),
+        ],
+    );
+    let payload = detached_slab_to_term(reply_slab, tup);
+    let _ = dir.send_signal(
+        policy.watcher_pid,
+        SignalEnvelope::Message {
+            from: peer_atom,
+            payload,
+        },
+    );
+}
+
+/// Tells the caller of spawn request `req_ref_id` on `peer` that it failed with
+/// `noconnection`, for a request the connection never carried.
+pub(crate) fn send_noconnection_spawn_reply(
+    dir: &PidSlotDirectory,
+    atoms: &AtomTable,
+    peer: &NodeName,
+    req_ref_id: u64,
+    (watcher_pid, reply_mode, reply_tag): (RawWord, OutboundSpawnReplyMode, Option<DetachedTerm>),
+) {
+    let policy = PendingOutboundSpawnReq {
+        watcher_pid,
+        reply_mode,
+        reply_tag,
+        monitor_tag: None,
+        demonitored: false,
+    };
+    let peer_atom = RawWord::atom(atoms.intern(peer.as_str()));
+    deliver_noconnection_spawn_reply(
+        dir,
+        &CoreDistAtoms::new(atoms),
+        peer_atom,
+        req_ref_id,
+        policy,
+    );
+}
+
+/// Tells `watcher` that its monitor of `target` on `peer` ended with
+/// `noconnection`, for a monitor request the connection never carried.
+pub(crate) fn send_noconnection_down(
+    dir: &PidSlotDirectory,
+    atoms: &AtomTable,
+    peer: &NodeName,
+    (watcher, target, mon_ref_id): (RawWord, CoreMonitorTarget, u64),
+    custom_tag: Option<DetachedTerm>,
+) {
+    let entry = LocalRemoteMonitor {
+        watcher_pid: watcher,
+        mon_ref_id2: 0,
+        target,
+        custom_tag,
+    };
+    let peer_atom = RawWord::atom(atoms.intern(peer.as_str()));
+    deliver_noconnection_down(
+        dir,
+        &CoreDistAtoms::new(atoms),
+        peer_atom,
+        mon_ref_id,
+        entry,
+    );
 }
 
 // ============================================================================
@@ -4662,10 +4873,12 @@ fn alloc_external_ref_into_slab(
     slab: &mut DetachedEtfSlab,
     remote_ref: RemoteWireRef,
 ) -> Result<RawWord, CoreDistErr> {
-    let ids = remote_ref
-        .ids
-        .get(..usize::from(remote_ref.len.clamp(1, 5)))
-        .unwrap_or(&remote_ref.ids);
+    // A reference carries 1..=5 ids; any other `len` is not a reference.
+    let ids = match remote_ref.len {
+        1..=5 => remote_ref.ids.get(..usize::from(remote_ref.len)),
+        _ => None,
+    }
+    .ok_or(CoreDistErr::Encode(EtfEncodeErr::SystemLimit))?;
     let encoded = dreamvm_core_word::erly_bridge::external_ref_words(remote_ref.node_slot, ids)
         .map_err(|_| CoreDistErr::Encode(EtfEncodeErr::SystemLimit))?;
     let idx = slab.words.len();
@@ -4814,14 +5027,20 @@ fn parse_spawn_opts_iter(
             continue;
         };
         let valid = match name(key).as_deref() {
-            Some("priority") => matches!(
-                name(val).as_deref(),
-                Some("low" | "normal" | "high" | "max")
-            ),
+            Some("priority") => name(val)
+                .and_then(|n| dreamvm_core_actor::ProcessPriority::from_name(&n))
+                .is_some_and(|level| {
+                    opts.priority = level;
+                    true
+                }),
             Some("async_dist") => matches!(name(val).as_deref(), Some("true" | "false")),
-            Some("message_queue_data") => {
-                matches!(name(val).as_deref(), Some("on_heap" | "off_heap"))
-            }
+            Some("message_queue_data") => match name(val).as_deref() {
+                Some(kind @ ("on_heap" | "off_heap")) => {
+                    opts.off_heap_message_queue = kind == "off_heap";
+                    true
+                }
+                _ => false,
+            },
             Some("min_heap_size") if val.as_small().is_some() => non_negative_small(val)
                 .is_some_and(|n| {
                     min_heap_size = n as u64;
@@ -4831,9 +5050,16 @@ fn parse_spawn_opts_iter(
                 max_heap_size = n;
                 true
             }),
-            Some("min_bin_vheap_size" | "fullsweep_after") if val.as_small().is_some() => {
-                non_negative_small(val).is_some()
-            }
+            Some("min_bin_vheap_size") if val.as_small().is_some() => non_negative_small(val)
+                .is_some_and(|n| {
+                    opts.min_bin_vheap_size = n as u64;
+                    true
+                }),
+            Some("fullsweep_after") if val.as_small().is_some() => non_negative_small(val)
+                .is_some_and(|n| {
+                    opts.fullsweep_after = Some(u32::try_from(n).unwrap_or(u32::MAX));
+                    true
+                }),
             Some("scheduler") if val.as_small().is_some() => {
                 opts.scheduler = val.as_small();
                 true
@@ -5235,6 +5461,218 @@ mod dop_validation_tests {
             out_ext.events.as_slice(),
             [CoreDistEvent::Delivered { opcode: 7, .. }]
         ));
+    }
+
+    fn test_peer(atoms: &AtomTable, nodes: &NodeIdentityTable) -> CoreDistPeer {
+        CoreDistPeer::new(
+            VmIdentity::new(atoms, "b@localhost", 1),
+            "a@localhost",
+            1,
+            DFlags::default(),
+            atoms,
+            nodes,
+        )
+    }
+
+    #[test]
+    fn spawn_options_keep_the_child_settings_the_parser_accepts() {
+        let atoms = AtomTable::with_bootstrap();
+        let mut slab = DetachedEtfSlab::new();
+        let atom = |name: &str| RawWord::atom(atoms.intern(name));
+        let mut options = vec![atom("link")];
+        for (key, value) in [
+            ("priority", atom("high")),
+            ("message_queue_data", atom("off_heap")),
+            ("min_bin_vheap_size", RawWord::small(99)),
+            ("fullsweep_after", RawWord::small(5)),
+            ("async_dist", atom("true")),
+        ] {
+            options.push(alloc_slab_tuple(&mut slab, &[atom(key), value]));
+        }
+        let mut list = RawWord::NIL;
+        for head in options.into_iter().rev() {
+            let idx = slab.words.len();
+            slab.words.extend([head, list]);
+            list = RawWord::direct(TAG_CONS, SPACE_DETACHED, idx);
+        }
+        assert_eq!(
+            parse_spawn_opts_iter(&slab, list, &atoms),
+            CoreSpawnOpts {
+                link: true,
+                priority: dreamvm_core_actor::ProcessPriority::High,
+                off_heap_message_queue: true,
+                min_bin_vheap_size: 99,
+                fullsweep_after: Some(5),
+                ..CoreSpawnOpts::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_tail_does_not_reject_input_that_drains_to_a_short_remainder() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        nodes.set_local("b@localhost", 1);
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let mut peer = test_peer(&atoms, &nodes);
+        peer.max_peer_frag_bytes = 16; // retained tail limit: 16 + 4 bytes
+
+        // Half a tick header stays behind as the tail ...
+        peer.feed_wire_bytes(&[0, 0], &atoms, &nodes, &dir).unwrap();
+        assert_eq!(peer.rx_tail.len(), 2);
+        // ... and 26 more bytes complete it and six more ticks: far more than
+        // the limit combined, with nothing left over.
+        let summary = peer
+            .feed_wire_bytes(&[0; 26], &atoms, &nodes, &dir)
+            .expect("only the retained remainder is bounded");
+        assert_eq!(summary.ticks_received, 7);
+        assert!(peer.rx_tail.is_empty());
+
+        // An incomplete frame that would stay behind past the limit is refused.
+        let mut oversized = 1000u32.to_be_bytes().to_vec();
+        oversized.extend_from_slice(&[0; 30]);
+        assert!(matches!(
+            peer.feed_wire_bytes(&oversized, &atoms, &nodes, &dir),
+            Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit))
+        ));
+    }
+
+    #[test]
+    fn extracting_frames_bounds_only_the_retained_tail() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        nodes.set_local("b@localhost", 1);
+        let mut peer = test_peer(&atoms, &nodes);
+        peer.reassembler.max_message_bytes = 16; // retained tail limit: 16 + 4 bytes
+
+        // Half a tick header stays behind as the tail ...
+        let (_, consumed, _) = peer.extract_wire_frames(&[0, 0], &atoms).unwrap();
+        assert_eq!((consumed, peer.rx_tail.len()), (0, 2));
+        // ... and 26 more bytes complete it and six more ticks: far more than
+        // the limit combined, with nothing left over.
+        let (_, consumed, ticks) = peer
+            .extract_wire_frames(&[0; 26], &atoms)
+            .expect("only the retained remainder is bounded");
+        assert_eq!((consumed, ticks), (26, 7));
+        assert!(peer.rx_tail.is_empty());
+
+        // An incomplete frame that would stay behind past the limit is refused.
+        let mut oversized = 1000u32.to_be_bytes().to_vec();
+        oversized.extend_from_slice(&[0; 30]);
+        assert!(matches!(
+            peer.extract_wire_frames(&oversized, &atoms),
+            Err(CoreDistErr::Decode(EtfDecodeErr::SystemLimit))
+        ));
+    }
+
+    #[test]
+    fn exit_trace_serials_wrap_instead_of_overflowing() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        nodes.set_local("b@localhost", 1);
+        let mut peer = test_peer(&atoms, &nodes);
+        let dying = RawWord::pid(1, 0);
+        peer.upsert_dist_link(dying.0, peer.peer_slot, 9);
+        let token = DetachedSeqTraceToken {
+            flags: dreamvm_core_actor::seq_trace_flags::SEQ_SEND,
+            label: DetachedTerm::immediate(RawWord::small(1)),
+            serial: u64::MAX,
+            sender: DetachedTerm::immediate(dying),
+            lastcnt: 0,
+            reset_epoch: 0,
+        };
+        let reason = DetachedEtfSlab::new();
+        let mut traced = Vec::new();
+        peer.notify_local_process_exit(
+            dying,
+            &reason.as_turn_read(),
+            RawWord::atom(atoms.intern("normal")),
+            Some(&token),
+            &mut traced,
+            &atoms,
+            &nodes,
+        )
+        .expect("the exit is published");
+        assert_eq!(traced.len(), 1);
+        assert_eq!(
+            traced[0].0, 0,
+            "the serial wraps like an ordinary traced send"
+        );
+    }
+
+    #[test]
+    fn external_refs_encode_only_one_to_five_ids() {
+        let wire_ref = |len| RemoteWireRef {
+            node_slot: NodeSlot(1),
+            ids: [1, 2, 3, 4, 5],
+            len,
+        };
+        for len in [1, 3, 5] {
+            let mut slab = DetachedEtfSlab::new();
+            assert!(alloc_external_ref_into_slab(&mut slab, wire_ref(len)).is_ok());
+        }
+        for len in [0, 6, 255] {
+            let mut slab = DetachedEtfSlab::new();
+            let before = slab.words.len();
+            assert!(
+                matches!(
+                    alloc_external_ref_into_slab(&mut slab, wire_ref(len)),
+                    Err(CoreDistErr::Encode(EtfEncodeErr::SystemLimit))
+                ),
+                "len {len}"
+            );
+            assert_eq!(slab.words.len(), before, "a refused ref writes nothing");
+        }
+    }
+
+    #[test]
+    fn one_failed_exit_does_not_strand_the_other_relations() {
+        let atoms = AtomTable::with_bootstrap();
+        let nodes = NodeIdentityTable::new();
+        nodes.set_local("b@localhost", 1);
+        let mut peer = test_peer(&atoms, &nodes);
+        let dying = RawWord::pid(1, 0);
+        let monitor = |len| DistInboundMonitor {
+            remote_ref: RemoteWireRef {
+                node_slot: peer.peer_slot,
+                ids: [1, 2, 3, 0, 0],
+                len,
+            },
+            watcher_id_serial: 5,
+            watcher_slot: peer.peer_slot,
+            target_pid: dying,
+            target_name: None,
+            local_mon_tag: 1,
+        };
+        // The unencodable reference comes first.
+        peer.dist_monitors.extend([monitor(9), monitor(3)]);
+        let reason = DetachedEtfSlab::new();
+
+        let outcome = peer.notify_local_process_exit(
+            dying,
+            &reason.as_turn_read(),
+            RawWord::atom(atoms.intern("normal")),
+            None,
+            &mut Vec::new(),
+            &atoms,
+            &nodes,
+        );
+
+        assert!(matches!(outcome, Err(CoreDistErr::Encode(_))));
+        assert!(
+            !peer.drain_wire_bytes().is_empty(),
+            "the encodable monitor's exit was still published"
+        );
+        assert_eq!(
+            peer.active_inbound_monitor_count(),
+            1,
+            "the failed one stays with the peer until the connection ends"
+        );
     }
 
     #[test]

@@ -1038,7 +1038,7 @@ impl EtfStreamDecoder {
                     let f = f_atom.ok_or(EtfDecodeErr::BadArg)?;
                     self.frames.pop();
                     self.pending_containers = self.pending_containers.saturating_sub(1);
-                    if !check_export_entry(exports, m, f, arity) {
+                    if !check_export_entry(exports, m, f, arity, self.discard_only) {
                         return Err(EtfDecodeErr::BadArg);
                     }
                     val = if self.discard_only {
@@ -1945,12 +1945,23 @@ fn lookup_or_intern_slot(
     }
 }
 
-fn check_export_entry(exports: Option<ExportEntries<'_>>, m: u32, f: u32, arity: u32) -> bool {
+/// Whether an `EXPORT_EXT` entry may decode. A safe decode's lookup is read-only,
+/// so it still judges a payload being discarded. A trusted decode's stub maker
+/// creates export entries, which no discarded payload may do.
+fn check_export_entry(
+    exports: Option<ExportEntries<'_>>,
+    m: u32,
+    f: u32,
+    arity: u32,
+    discarding: bool,
+) -> bool {
     match exports {
         None => true,
         Some(ExportEntries::Active(active)) => active(m, f, arity),
         Some(ExportEntries::MakeStub(make_stub)) => {
-            make_stub(m, f, arity);
+            if !discarding {
+                make_stub(m, f, arity);
+            }
             true
         }
     }
@@ -2573,6 +2584,44 @@ mod tests {
                         .is_some()
                 );
             }
+        });
+    }
+
+    #[test]
+    fn discarded_export_makes_no_stub_but_a_safe_lookup_still_judges_it() {
+        use std::cell::Cell;
+        const EXPORT: &[u8] = &[
+            TAG_EXPORT_EXT,
+            TAG_SMALL_ATOM_UTF8_EXT,
+            1,
+            b'm',
+            TAG_SMALL_ATOM_UTF8_EXT,
+            1,
+            b'f',
+            TAG_SMALL_INTEGER_EXT,
+            2,
+        ];
+        with_context(|ctx| {
+            let decode = |discard: bool, exports: ExportEntries<'_>| {
+                let mut decoder = EtfStreamDecoder::new(&[], EtfDecodeOpts::default()).unwrap();
+                if discard {
+                    decoder.enter_discard_mode();
+                }
+                decoder.feed_term_chunk(EXPORT, ctx, Some(exports))
+            };
+            let stubs = Cell::new(0u32);
+            let make_stub = |_: u32, _: u32, _: u32| stubs.set(stubs.get() + 1);
+
+            assert!(decode(false, ExportEntries::MakeStub(&make_stub)).is_ok());
+            assert_eq!(stubs.get(), 1, "a decoded export makes its stub");
+            assert!(decode(true, ExportEntries::MakeStub(&make_stub)).is_ok());
+            assert_eq!(stubs.get(), 1, "a discarded export makes none");
+
+            let none = |_: u32, _: u32, _: u32| false;
+            assert_eq!(
+                decode(true, ExportEntries::Active(&none)).unwrap_err(),
+                EtfDecodeErr::BadArg
+            );
         });
     }
 
