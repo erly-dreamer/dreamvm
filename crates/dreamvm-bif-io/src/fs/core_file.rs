@@ -30,6 +30,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
+use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{
     BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
 };
@@ -2972,22 +2973,26 @@ fn alloc_file_info_record(ctx: &mut BifCtx<'_>, atoms: &AtomTable, info: &FileIn
 
 /// The time format `proplist_get_value(time, Opts, local)` selects from `prim_file.erl`.
 /// The scan stops at the first `{time, Format}` or bare `time`, whatever follows it, and
-/// an improper tail reached without a match is `badarg` (OTP's `function_clause`).
+/// an improper tail reached without a match raises `error:function_clause`, as
+/// `proplist_get_value/3` does.
 /// `Ok(None)` is a selection that is not a format (a bare `time` selects `true`, or
 /// `{time, Other}`); `adjust_times/2` refuses it as `badarg` once the file is found.
-fn parse_time_format_opts(
+fn parse_time_format_opts<'call>(
     ctx: &BifCtx<'_>,
     atoms: &AtomTable,
     opts_w: RawWord,
-) -> Result<Option<FileTimeFormat>, BifErr> {
+) -> Result<Option<FileTimeFormat>, BifRet<'call>> {
     let mut cur = opts_w;
     let mut count = 0usize;
     while cur.0 != NIL_RAW {
         if count >= MAX_FILE_LIST_ELEMS {
-            return Err(BifErr::SystemLimit);
+            return Err(BifRet::err(BifErr::SystemLimit));
         }
         count += 1;
-        let (hd, tl) = ctx.as_cons(ctx.brand_raw(cur)).ok_or(BifErr::BadArg)?;
+        let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(cur)) else {
+            let reason = RawWord::atom(atoms.intern("function_clause"));
+            return Err(raise_cold_raw(ExcClass::Error, reason));
+        };
         let item = hd.raw();
         if atom_eq(atoms, item, "time") {
             return Ok(None);
@@ -4544,7 +4549,7 @@ fn cbif_read_file_info_common<'ctx, 'call, 'vm>(
     // so missing paths still return `{error, enoent}`.
     let fmt = match parse_time_format_opts(env.ctx, env.atoms, opts_w) {
         Ok(fmt) => fmt,
-        Err(e) => return BifRet::err(e),
+        Err(ret) => return ret,
     };
     let path = match decode_path_arg(env.ctx, env.atoms, path_w) {
         Ok(DecodedPath::Path(p)) => p,

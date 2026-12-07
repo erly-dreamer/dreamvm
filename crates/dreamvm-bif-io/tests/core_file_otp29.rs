@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use dreamvm_bif_io::core_file::{CoreFileBifRegistry, CoreFileRegistry, with_core_file_registry};
+use dreamvm_core_bif::yielding::{BifColdOutcome, ExcClass, take_pending_cold_outcome};
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::binary::{alloc_binary_raw, alloc_sub_bin_raw, read_binary};
 use dreamvm_core_heap::cold_resources::read_cold_handle_in_heap;
@@ -1263,7 +1264,6 @@ fn cached_regular_file_open_read_file_and_close_run_inline_with_zero_dirty_threa
 
 #[test]
 fn fast_probe_can_park_false_without_dirty_waker_declines_cleanly_instead_of_panicking() {
-    use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
     use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1904,6 +1904,25 @@ fn native_calls_admit_c_ints_and_refuse_bad_names_with_einval() {
             }
         }
 
+        // A native name must end in a NUL, and a NUL-terminated one must hold no other.
+        for (bytes, what) in [
+            (&b"a"[..], "unterminated"),
+            (b"", "empty"),
+            (b"a\0b\0", "interior NUL"),
+        ] {
+            assert_eq!(
+                call_file_term(
+                    &mut owner,
+                    &atoms,
+                    &ets,
+                    ("prim_file", "read_info_nif", 2),
+                    |ctx| vec![alloc_binary_raw(&mut ctx.heap, bytes), RawWord::small(1)]
+                ),
+                "{error,einval}",
+                "{what}"
+            );
+        }
+
         // Any run of trailing NULs ends a name, as `has_invalid_null_termination` allows.
         let doubly_terminated = call_file_term(
             &mut owner,
@@ -2069,7 +2088,16 @@ fn directory_open_and_bare_time_option_match_otp() {
                 ]
             },
         );
-        assert_eq!(call.into_result().unwrap_err(), BifErr::BadArg);
+        assert!(call.is_cold_outcome());
+        let function_clause = RawWord::atom(atoms.intern("function_clause"));
+        assert!(matches!(
+            take_pending_cold_outcome().as_deref(),
+            Some(BifColdOutcome::Exception {
+                class: ExcClass::Error,
+                reason_raw,
+                is_nif_error: false,
+            }) if *reason_raw == function_clause
+        ));
     });
 }
 

@@ -563,18 +563,30 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
     }
 
     /// Enumerate `mounts`, answering each mount point's device id from `devs`.
-    fn enumerate_with_devs(mounts: &str, devs: &[(&str, u64)]) -> Vec<String> {
+    /// The `n`th mount statted (1-based, in `/proc/mounts` order) reports `n`
+    /// blocks of 1 KiB, so a row's `total_kib` names the mount line it came from.
+    fn enumerate_usage_with_devs(mounts: &str, devs: &[(&str, u64)]) -> Vec<DiskUsage> {
+        let mut statted = 0;
         enumerate_mounts_with(&CancelToken::never(), mounts.as_bytes(), |path| {
             let name = path.to_str().expect("test paths are UTF-8");
             let dev = devs
                 .iter()
                 .find_map(|(mount, dev)| (*mount == name).then_some(*dev))
                 .expect("every test mount has a device id");
-            Ok((dev, usage_from_statvfs(name.to_owned(), 1, 0, 1, 1024)))
+            statted += 1;
+            Ok((
+                dev,
+                usage_from_statvfs(name.to_owned(), statted, 0, 1, 1024),
+            ))
         })
-        .into_iter()
-        .map(|disk| disk.id)
-        .collect()
+    }
+
+    /// The mount points [`enumerate_usage_with_devs`] reports.
+    fn enumerate_with_devs(mounts: &str, devs: &[(&str, u64)]) -> Vec<String> {
+        enumerate_usage_with_devs(mounts, devs)
+            .into_iter()
+            .map(|disk| disk.id)
+            .collect()
     }
 
     #[test]
@@ -620,11 +632,13 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
 
     #[test]
     fn an_overmounted_directory_reports_only_the_mount_on_top() {
-        let ids = enumerate_with_devs(
+        let rows = enumerate_usage_with_devs(
             "/dev/sda1 /mnt ext4 rw 0 0\n/dev/sdb1 /mnt ext4 rw 0 0\n/dev/sdc1 /home ext4 rw 0 0\n",
             &[("/mnt", 1), ("/home", 3)],
         );
-        assert_eq!(ids, ["/mnt", "/home"]);
+        // The second `/mnt` line (2 KiB), not the first (1 KiB), is the mount on top.
+        let rows: Vec<_> = rows.iter().map(|d| (d.id.as_str(), d.total_kib)).collect();
+        assert_eq!(rows, [("/mnt", 2), ("/home", 3)]);
     }
 
     #[cfg(target_os = "linux")]

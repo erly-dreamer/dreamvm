@@ -990,7 +990,7 @@ mod shapers {
         EtfTerm::Tuple(vec![
             string_term(&u.id),
             u128_integer_term(u.total_kib),
-            integer_term(u.capacity as i64),
+            u128_integer_term(u128::from(u.capacity)),
         ])
     }
 
@@ -999,7 +999,7 @@ mod shapers {
             string_term(&u.id),
             u128_integer_term(u.total_kib),
             i128_integer_term(u.available_kib),
-            integer_term(u.capacity as i64),
+            u128_integer_term(u128::from(u.capacity)),
         ])
     }
 
