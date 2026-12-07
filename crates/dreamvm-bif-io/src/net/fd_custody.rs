@@ -603,6 +603,9 @@ mod unix {
                 return Ok(());
             }
             let mut tx = self.tx();
+            if self.is_stopped() {
+                return Err(io::Error::other("the reactor was stopped"));
+            }
             if self.started.load(Ordering::Acquire) {
                 return Ok(());
             }

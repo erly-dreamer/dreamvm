@@ -890,7 +890,7 @@ const OPEN_AFTER_PROBE: u8 = 2;
 /// OTP's `check_io` knows only selected descriptors. The reactor therefore
 /// never holds an idle socket, so its lifetime does not depend on the
 /// reactor's timing.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct ArmedSockets {
     custody: Arc<FdCustodyTable>,
     /// Where a test can hold an open before it probes the descriptor.
@@ -906,6 +906,18 @@ struct ArmedSockets {
 }
 
 impl ArmedSockets {
+    fn new(custody: Arc<FdCustodyTable>) -> Self {
+        Self {
+            custody,
+            #[cfg(test)]
+            open_pause: Arc::default(),
+            #[cfg(test)]
+            hold_next_open: Arc::default(),
+            #[cfg(test)]
+            probes: Arc::default(),
+        }
+    }
+
     /// Locks the ownership state. A socket's `control` lock, when also held,
     /// is always taken first.
     fn lock(&self) -> std::sync::MutexGuard<'_, FdCustodyInner> {
@@ -2175,10 +2187,7 @@ impl CoreSocketRegistry {
             socket_debug: AtomicBool::new(false),
             net_debug: AtomicBool::new(false),
             registry_index: Arc::new(Mutex::new(SocketRegistryIndexInner::default())),
-            armed: ArmedSockets {
-                custody,
-                ..ArmedSockets::default()
-            },
+            armed: ArmedSockets::new(custody),
             sink: RwLock::new(None),
             liveness: RwLock::new(None),
             file_descriptors: RwLock::new(None),
@@ -10688,6 +10697,30 @@ mod tests {
     }
 
     #[test]
+    fn policy_and_liveness_callbacks_run_without_the_registry_locks() {
+        let reg = Arc::new(CoreSocketRegistry::new());
+        let called = Arc::new(AtomicU64::new(0));
+        let (weak, count) = (Arc::downgrade(&reg), Arc::clone(&called));
+        reg.set_net_policy(CoreNetPolicy::DenyAll {
+            audit: Some(Arc::new(move |_op, _target| {
+                assert!(weak.upgrade().unwrap().net_policy.try_write().is_ok());
+                count.fetch_add(1, Ordering::SeqCst);
+            })),
+        });
+        assert!(!reg.check_net_open(true, false));
+        assert!(!reg.check_net_bind(None));
+        assert!(!reg.check_net_egress("connect", None));
+        let (weak, count) = (Arc::downgrade(&reg), Arc::clone(&called));
+        reg.set_process_liveness(Some(Arc::new(move |_pid| {
+            assert!(weak.upgrade().unwrap().liveness.try_write().is_ok());
+            count.fetch_add(1, Ordering::SeqCst);
+            true
+        })));
+        assert!(reg.is_process_alive(RawWord::NIL));
+        assert_eq!(called.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
     fn bind_3_raises_notsup_and_listen_2_validates_range_zero_and_lock_free_audit() {
         use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
 
@@ -11629,6 +11662,39 @@ mod tests {
         sync_reactor(&reg);
         sync_reactor(&reg);
         assert_eq!(fired_selects(&notes), [(b_ref.id(), 2)]);
+    }
+
+    /// A classic port selecting the descriptor ends the handle's select. The
+    /// sample polled before that stays dead when the handle selects again.
+    #[cfg(all(target_os = "linux", feature = "ports"))]
+    #[test]
+    fn readiness_sampled_before_a_classic_port_selected_reaches_nobody() {
+        let (reg, notes) = recording_registry(|_| {});
+        let (donor, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let sock_ref = publish_nodup(&reg, donor.as_raw_fd());
+        let sock = reg.get_socket(sock_ref.id()).unwrap();
+        assert!(sock.register_select(read_select(1)));
+        sync_reactor(&reg);
+        {
+            let _dispatch = park_reactor_at(&reg.test_hooks.dispatch, || {
+                assert_eq!(peer.send(b"pkt").unwrap(), 3);
+            });
+            let mut custody = reg.armed.lock();
+            let [(key, _, _)] = custody.nif_owners()[..] else {
+                panic!("one armed descriptor");
+            };
+            custody.claim_classic(key, 1, 1, true, false);
+            assert!(custody.nif_owner(key).is_none());
+            drop(custody);
+            assert!(sock.register_select(read_select(2)));
+            assert_eq!(donor.recv(&mut [0u8; 8]).unwrap(), 3);
+        }
+        sync_reactor(&reg);
+        sync_reactor(&reg);
+        assert_eq!(fired_selects(&notes), []);
+        assert_eq!(peer.send(b"new").unwrap(), 3);
+        wait_until("the new select", || !fired_selects(&notes).is_empty());
+        assert_eq!(fired_selects(&notes), [(sock_ref.id(), 2)]);
     }
 
     #[cfg(target_os = "linux")]

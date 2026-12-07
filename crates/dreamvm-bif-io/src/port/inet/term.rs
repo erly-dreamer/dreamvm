@@ -12,7 +12,9 @@ use dreamvm_core_code::CodeServer;
 use dreamvm_core_heap::etf_wire::{DetachedEtfSlab, EtfContext};
 use dreamvm_core_heap::origin_alloc::{OriginAlloc, Processes};
 use dreamvm_core_heap::region::{BinBacking, alloc_tracked_bin_box, pack_bytes_le_into_proc_vec};
-use dreamvm_core_word::{AtomTable, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE};
+use dreamvm_core_word::{
+    AtomTable, RawWord, SMALL_MAX, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+};
 use dreamvm_etf::core_wire::{
     CoreBinaryToTermOpts, binary_to_term_to_detached_with_opts, local_hash_seed,
 };
@@ -27,6 +29,8 @@ pub(crate) enum Term {
     Atom(u32),
     /// A small integer.
     Int(i64),
+    /// An unsigned integer of any size.
+    Uint(u64),
     /// A word already laid out: an immediate such as a port or a local pid, or
     /// the decoded caller tag [`detach_with_tag`] passes in.
     Word(RawWord),
@@ -108,6 +112,15 @@ impl Slab {
         match term {
             Term::Atom(id) => RawWord::atom(*id),
             Term::Int(n) => RawWord::small(*n),
+            Term::Uint(n) => match i64::try_from(*n) {
+                Ok(n) if n <= SMALL_MAX => RawWord::small(n),
+                _ => {
+                    let idx = self.words.len();
+                    self.words.push(RawWord::big_int_header(false, 1));
+                    self.words.push(RawWord(*n));
+                    RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+                }
+            },
             Term::Word(w) => *w,
             Term::Nil => RawWord::NIL,
             Term::Bin(bytes) => {

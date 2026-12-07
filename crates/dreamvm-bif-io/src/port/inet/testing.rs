@@ -57,6 +57,7 @@ impl Harness {
             binary_io: true,
             caller: CALLER,
             sends: Vec::new(),
+            pending_accepts: Vec::new(),
             held: None,
             exit: None,
             unbusy: false,
@@ -132,6 +133,9 @@ impl Harness {
                 if words[at] == RawWord::refc_bin_header(len) {
                     return binary(&bins[words[at + 1].0 as usize]);
                 }
+                if words[at] == RawWord::big_int_header(false, 1) {
+                    return words[at + 1].0.to_string();
+                }
                 assert_eq!(words[at], RawWord::heap_bin_header(len), "a binary");
                 let bytes: Vec<u8> = (0..len)
                     .map(|i| (words[at + 1 + i / 8].0 >> (8 * (i % 8))) as u8)
@@ -154,7 +158,7 @@ pub(super) fn connected() -> (Desc, OwnedFd) {
     )
     .expect("socketpair");
     let mut desc = Desc::new(InetProto::Tcp);
-    desc.socket = Some(Arc::new(ours));
+    desc.install_socket(ours);
     desc.family = Some(Family::Local);
     desc.state = STATE_CONNECTED;
     (desc, peer)

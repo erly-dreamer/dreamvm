@@ -5,10 +5,8 @@
 use std::collections::TryReserveError;
 use std::io::IoSlice;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
 use std::time::Instant;
 
-use dreamvm_core_actor::io_port_driver::PortConfig;
 use dreamvm_core_word::RawWord;
 use erly_etf::packet::{Options, PacketType, PacketValue, parse_packet};
 use rustix::io::Errno;
@@ -16,7 +14,7 @@ use rustix::net::{RecvFlags, SendAncillaryBuffer, SendFlags, Shutdown, SocketFla
 
 use super::opts::{Opts, SetTail, pb};
 use super::{
-    AsyncOp, Caller, Ctx, Desc, F_ACC, F_BUSY, F_CON, F_MULTI_CLIENT, InetProto, SEL_READ,
+    AsyncOp, Caller, Ctx, Desc, F_ACC, F_BUSY, F_CON, F_MULTI_CLIENT, PendingAccepted, SEL_READ,
     SEL_WRITE, STATE_ACCEPTING, STATE_CLOSED, STATE_CONNECTED, STATE_CONNECTING, STATE_LISTENING,
     STATE_MULTI_ACCEPTING, STATE_OPEN, Term, addr, be32, deadline_after, errno_reply, error, ok,
     req,
@@ -316,13 +314,17 @@ impl Desc {
                 self.sock_select(SEL_WRITE, true);
                 self.state = STATE_CONNECTING;
                 let id = self.next_id();
-                self.op = Some(AsyncOp {
+                // An operation queued before `FDOPEN` keeps its seat and hears
+                // how the connect went instead.
+                self.op.get_or_insert(AsyncOp {
                     id,
                     caller: cx.caller,
                     deadline: None,
                     len: 0,
                 });
-                self.timer = deadline_after(tmo);
+                if let Some(deadline) = deadline_after(tmo) {
+                    self.timer = Some(deadline);
+                }
                 ok(&id.to_be_bytes())
             }
             Err(e) => errno_reply(e),
@@ -354,10 +356,7 @@ impl Desc {
                         deadline: None,
                         len: 0,
                     };
-                    match self.spawn_accepted(cx, conn, caller) {
-                        Some(port) => cx.async_ok(op, Term::Word(port)),
-                        None => return error("system_limit"),
-                    }
+                    self.accepted(cx, conn, op);
                     ok(&id.to_be_bytes())
                 }
                 Err(Errno::AGAIN) => {
@@ -399,19 +398,15 @@ impl Desc {
         }
     }
 
-    /// Opens the port for an accepted connection, owned by and linked to `owner`
-    /// (`tcp_inet_copy`). Accepted sockets start passive.
-    fn spawn_accepted(&self, cx: &Ctx<'_>, conn: OwnedFd, owner: RawWord) -> Option<RawWord> {
-        let mut desc = Desc::new(InetProto::Tcp);
-        desc.socket = Some(Arc::new(conn));
-        desc.family = self.family;
-        desc.state = STATE_CONNECTED;
-        desc.opts = self.opts.inherited();
-        let home = owner.as_pid().map_or(0, |(home, _, _)| home);
-        // Accepted ports are not opened with `binary` port I/O.
-        cx.host
-            .open_desc(desc, home, owner, false, PortConfig::default())
-            .ok()
+    /// Queues the opening of `conn`'s port for `op`'s caller.
+    fn accepted(&self, cx: &mut Ctx<'_>, conn: OwnedFd, op: AsyncOp) {
+        cx.pending_accepts.push(PendingAccepted {
+            at: cx.sends.len(),
+            op,
+            conn,
+            family: self.family,
+            opts: self.opts.inherited(),
+        });
     }
 
     fn recv_request(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
@@ -766,10 +761,7 @@ impl Desc {
                 }
                 cx.demonitor(op.caller);
                 match result {
-                    Ok(conn) => match self.spawn_accepted(cx, conn, op.caller) {
-                        Some(port) => cx.async_ok(op, Term::Word(port)),
-                        None => cx.async_error(op, cx.atom("system_limit")),
-                    },
+                    Ok(conn) => self.accepted(cx, conn, op),
                     Err(e) => {
                         let reason = cx.errno_atom(e);
                         cx.async_error(op, reason);
@@ -784,7 +776,9 @@ impl Desc {
         }
     }
 
-    /// `tcp_recv`: reads once if the buffer holds no complete packet, then delivers.
+    /// `tcp_recv`: reads if the buffer holds no complete packet, then delivers.
+    /// It reads once, or with `{read_ahead, false}` until a packet is whole or
+    /// the socket has no more.
     /// Returns the number of packets delivered, `None` when the read or a packet
     /// failed (OTP's `-1`).
     fn tcp_recv(&mut self, cx: &mut Ctx<'_>) -> Option<usize> {
@@ -795,28 +789,34 @@ impl Desc {
         let Some(fd) = self.socket.clone() else {
             return Some(0);
         };
-        let want = self.read_size();
-        let Ok(space) = self.input.read_space(want) else {
-            self.recv_error(cx, self.grow_error());
-            return None;
-        };
-        match rustix::net::recv(fd.as_ref(), space, RecvFlags::empty()) {
-            Ok((0, _)) => {
-                self.recv_closed(cx);
-                None
-            }
-            Ok((n, _)) => {
-                self.input.filled(n);
-                self.tcp_deliver(cx)
-            }
-            Err(Errno::AGAIN | Errno::INTR) => Some(0),
-            Err(Errno::CONNRESET) if !self.opts.show_econnreset => {
-                self.recv_closed(cx);
-                None
-            }
-            Err(e) => {
-                self.recv_error(cx, e);
-                None
+        loop {
+            let want = self.read_size();
+            let Ok(space) = self.input.read_space(want) else {
+                self.recv_error(cx, self.grow_error());
+                return None;
+            };
+            let space_len = space.len();
+            match rustix::net::recv(fd.as_ref(), space, RecvFlags::empty()) {
+                Ok((0, _)) => {
+                    self.recv_closed(cx);
+                    return None;
+                }
+                Ok((n, _)) => {
+                    self.input.filled(n);
+                    let delivered = self.tcp_deliver(cx)?;
+                    if delivered > 0 || self.opts.read_ahead || n < space_len {
+                        return Some(delivered);
+                    }
+                }
+                Err(Errno::AGAIN | Errno::INTR) => return Some(0),
+                Err(Errno::CONNRESET) if !self.opts.show_econnreset => {
+                    self.recv_closed(cx);
+                    return None;
+                }
+                Err(e) => {
+                    self.recv_error(cx, e);
+                    return None;
+                }
             }
         }
     }
@@ -849,7 +849,26 @@ impl Desc {
             };
         }
         self.input_cap = self.input_cap.max(request);
-        self.input_cap.saturating_sub(self.input.len()).max(1)
+        let have = self.input.len();
+        let want = if request > 0 {
+            request.saturating_sub(have)
+        } else if self.opts.read_ahead || self.opts.htype == pb::RAW {
+            self.input_cap.saturating_sub(have)
+        } else {
+            // `packet_header_length`: enough to learn the packet's length, then
+            // the rest of the packet. The next one stays in the kernel.
+            match frame(
+                self.input.data(),
+                &self.opts,
+                self.input_cap,
+                self.http_state,
+                0,
+            ) {
+                Framed::Partial(total) => total.saturating_sub(have),
+                _ => header_len(self.opts.htype).saturating_sub(have),
+            }
+        };
+        want.max(1)
     }
 
     /// `tcp_deliver`: delivers complete packets, one at a time while passive.
@@ -881,7 +900,13 @@ impl Desc {
                     }
                     break;
                 }
-                Framed::Unknown if self.input.len() < self.input_cap => break,
+                Framed::Unknown
+                    if self.input.len() < self.input_cap
+                        || (!self.opts.read_ahead
+                            && self.input.len() < header_len(self.opts.htype)) =>
+                {
+                    break;
+                }
                 // One packet of unknown length fills the buffer: it grows to
                 // `packet_size` once, or the packet fails.
                 Framed::Unknown if self.opts.psize as usize > self.input.len() => {
@@ -1022,7 +1047,7 @@ impl Desc {
         if self.output_len > 0 || self.sendfile.is_some() {
             self.enqueue(unsent(header, payload, 0));
             if self.output_len >= self.opts.high {
-                if self.opts.send_timeout == Some(0) {
+                if self.opts.send_timeout == 0 {
                     if let Some(caller) = self.caller.take() {
                         cx.inet_reply_error(caller, cx.atoms().timeout);
                     }
@@ -1030,7 +1055,8 @@ impl Desc {
                 }
                 self.busy = true;
                 self.state |= F_BUSY;
-                self.send_deadline = self.opts.send_timeout.and_then(deadline_after);
+                // The driver's timer takes the value as unsigned.
+                self.send_deadline = deadline_after(self.opts.send_timeout as u32);
                 return Sent::Blocked;
             }
             return Sent::Ok;
@@ -1497,6 +1523,20 @@ pub(super) fn split_reply_tag<'d>(cx: &Ctx<'_>, data: &'d [u8]) -> Option<(Calle
     ))
 }
 
+/// The fewest bytes that can tell a packet's length (`packet_header_length`);
+/// `0` for a type without a fixed header.
+fn header_len(htype: i32) -> usize {
+    match htype {
+        pb::ONE => 1,
+        pb::TWO | PB_ASN1 => 2,
+        pb::FOUR | PB_RM | PB_TPKT => 4,
+        PB_SSL_TLS => 5,
+        PB_FCGI => 8,
+        PB_CDR => 12,
+        _ => 0,
+    }
+}
+
 /// Frames the packet at the head of `input` (`tcp_remain`). `buffer` is the
 /// receive buffer's size, which OTP passes as the truncation length: it ends an
 /// over-long line, and limits an HTTP line when `packet_size` is unset. A
@@ -1604,6 +1644,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::port::inet::InetProto;
     use crate::port::inet::testing::{CALLER, Harness, command, connected};
 
     const OK_REPLY: &str = "Caller ! {inet_reply,Port,ok,7}";
@@ -2093,7 +2134,7 @@ mod tests {
         let harness = Harness::new();
         let mut cx = harness.ctx();
         let (mut desc, _peer) = queueing();
-        desc.opts.send_timeout = Some(0);
+        desc.opts.send_timeout = 0;
         desc.tcp_command(&mut cx, &command(b"1234"));
         desc.tcp_command(&mut cx, &command(b"567890"));
         assert_eq!(harness.take_messages(&mut cx), [OK_REPLY, TIMEOUT_REPLY]);
@@ -2103,7 +2144,7 @@ mod tests {
 
     /// Blocks a send behind a 50 ms `send_timeout`, then lets the timer fire.
     fn time_out(desc: &mut Desc, cx: &mut Ctx<'_>) {
-        desc.opts.send_timeout = Some(50);
+        desc.opts.send_timeout = 50;
         desc.tcp_command(cx, &command(b"1234"));
         desc.tcp_command(cx, &command(b"567890"));
         let deadline = desc.send_deadline.expect("a send timer");
@@ -2229,7 +2270,7 @@ mod tests {
         let conn = rustix::net::accept_with(&listener, SocketFlags::NONBLOCK).expect("accept");
 
         let mut desc = Desc::new(InetProto::Tcp);
-        desc.socket = Some(Arc::new(conn));
+        desc.install_socket(conn);
         desc.family = Some(Family::Local);
         desc.state = STATE_CONNECTED;
         // `inet_get_address`: no NUL ends the path, so all 108 bytes are it.
@@ -2254,7 +2295,7 @@ mod tests {
         rustix::io::ioctl_fionbio(&listener, true).expect("nonblock");
 
         let mut desc = Desc::new(InetProto::Tcp);
-        desc.socket = Some(Arc::new(listener));
+        desc.install_socket(listener);
         desc.family = Some(crate::port::inet::addr::Family::Local);
         desc.state = STATE_LISTENING;
 
@@ -2364,5 +2405,85 @@ mod tests {
         let msgs = harness.take_messages(&mut cx);
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].starts_with("owner ! {Port,{data,"));
+    }
+
+    #[test]
+    fn a_send_timeout_below_minus_one_blocks_for_weeks() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, _peer) = connected();
+        desc.ignored = true;
+        desc.opts.high = 1;
+        desc.opts.send_timeout = -2;
+        desc.tcp_command(&mut cx, &command(b"1"));
+        desc.tcp_command(&mut cx, &command(b"2"));
+        let deadline = desc.send_deadline.expect("a timer, unlike infinity");
+        assert!(deadline > Instant::now() + Duration::from_secs(49 * 24 * 3600));
+    }
+
+    /// What is left in the kernel for the next read of `desc`'s socket.
+    fn unread(desc: &Desc) -> u64 {
+        rustix::io::ioctl_fionread(desc.socket.as_ref().expect("socket")).expect("FIONREAD")
+    }
+
+    #[test]
+    fn without_read_ahead_the_next_packet_stays_in_the_kernel() {
+        let harness = Harness::new();
+        for (htype, packet, body) in [
+            (pb::FOUR, &b"\0\0\0\x03abc"[..], &b"abc"[..]),
+            (pb::ONE, b"\x03abc", b"abc"),
+            (PB_TPKT, b"\x03\0\0\x07abc", b"\x03\0\0\x07abc"),
+            (PB_LINE, b"abc\n", b"abc\n"),
+        ] {
+            let mut cx = harness.ctx();
+            let (mut desc, peer) = connected();
+            desc.opts.binary = true;
+            desc.opts.htype = htype;
+            desc.opts.read_ahead = false;
+            // A buffer shorter than the header does not fail the receive.
+            desc.opts.bufsz = if htype == PB_LINE { 100 } else { 1 };
+            rustix::io::write(&peer, &[packet, packet].concat()).expect("write");
+            // A receive that does not wait still takes header and body.
+            assert_eq!(desc.recv_request(&mut cx, &[0; 8]).len(), 3);
+            let data = crate::port::inet::testing::binary(body);
+            assert_eq!(
+                harness.take_messages(&mut cx),
+                [format!("Caller ! {{inet_async,Port,0,{{ok,{data}}}}}")]
+            );
+            assert_eq!(unread(&desc), packet.len() as u64, "packet type {htype}");
+        }
+    }
+
+    #[test]
+    fn a_connect_over_a_queued_operation_answers_that_operation() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let port = listener.local_addr().expect("addr").port();
+        let mut desc = Desc::new(InetProto::Tcp);
+        assert_eq!(desc.open(&[1, 1, 1]), ok(&[]));
+        // What an accept leaves behind when `FDOPEN` replaces its listener.
+        let queued = RawWord::pid(11, 0);
+        desc.op = Some(AsyncOp {
+            id: 40,
+            caller: queued,
+            deadline: None,
+            len: 0,
+        });
+        let timer = Some(Instant::now() + Duration::from_secs(60));
+        desc.timer = timer;
+        let [hi, lo] = port.to_be_bytes();
+        let request = [&u32::MAX.to_be_bytes()[..], &[1, hi, lo, 127, 0, 0, 1]].concat();
+        assert_eq!(desc.connect(&cx, &request).len(), 3);
+        assert_eq!(desc.state, STATE_CONNECTING);
+        // An infinite connect sets no timer, and stops none.
+        assert_eq!(desc.timer, timer);
+        listener.accept().expect("accept");
+        desc.tcp_inet_output(&mut cx);
+        assert_eq!(desc.state, STATE_CONNECTED);
+        let messages = std::mem::take(&mut cx.sends);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, Some(queued));
+        assert_eq!(harness.render(&messages[0].1), "{inet_async,Port,40,ok}");
     }
 }

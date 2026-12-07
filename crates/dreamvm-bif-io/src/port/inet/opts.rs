@@ -9,7 +9,7 @@ use std::os::fd::OwnedFd;
 
 use crate::net::{raw_getsockopt_into, raw_setsockopt};
 
-use super::{Ctx, Desc, InetProto, REP_OK, Term};
+use super::{Ctx, Desc, INET_MAX_OPT_BUFFER, InetProto, REP_OK, Term};
 
 // Option codes (`inet_int.hrl`).
 const REUSEADDR: u8 = 0;
@@ -136,8 +136,8 @@ pub(super) struct Opts {
     pub(super) low: usize,
     pub(super) msgq_high: usize,
     pub(super) msgq_low: usize,
-    /// `None` = infinity.
-    pub(super) send_timeout: Option<u32>,
+    /// As set: `-1` is infinity, and other negative values are very long.
+    pub(super) send_timeout: i32,
     pub(super) send_timeout_close: bool,
     pub(super) delay_send: bool,
     pub(super) show_econnreset: bool,
@@ -167,7 +167,7 @@ impl Opts {
             low: 4096,
             msgq_high: 8192,
             msgq_low: 4096,
-            send_timeout: None,
+            send_timeout: -1,
             send_timeout_close: false,
             delay_send: false,
             show_econnreset: false,
@@ -385,7 +385,7 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
                 let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
                 o.netns = Some(path[..end].to_vec());
             }
-            SEND_TIMEOUT if stream => o.send_timeout = u32::try_from(ival).ok(),
+            SEND_TIMEOUT if stream => o.send_timeout = ival,
             SEND_TIMEOUT_CLOSE if stream => o.send_timeout_close = ival != 0,
             DELAY_SEND if stream => o.delay_send = ival != 0,
             SEND_TIMEOUT | SEND_TIMEOUT_CLOSE | DELAY_SEND => {}
@@ -608,7 +608,14 @@ fn set_tail(desc: &mut Desc, old_active: ActiveMode, old_htype: i32) -> SetTail 
     SetTail::Nothing
 }
 
-/// Answers a GETOPTS buffer, or `None` for `einval`.
+/// `PLACE_FOR`: whether `n` more bytes fit in a GETOPTS reply. Checked before
+/// anything of that size is allocated.
+fn place_for(out: &[u8], n: usize) -> Option<()> {
+    (n <= INET_MAX_OPT_BUFFER - out.len()).then_some(())
+}
+
+/// Answers a GETOPTS buffer, or `None` for `einval`. Every option asked for
+/// needs room for its code and value, also one that is then left out.
 pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
     let stream = desc.proto == InetProto::Tcp;
     let inet6 = desc.family == Some(super::Family::Inet6);
@@ -617,6 +624,7 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![REP_OK];
     let mut r = Reader { data };
     while let Some(code) = r.u8() {
+        place_for(&out, 5)?;
         let value: i32 = match code {
             BUFFER => o.bufsz as i32,
             HEADER => o.hsz as i32,
@@ -638,6 +646,7 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
                 out.push(code);
                 out.extend_from_slice(&o.active.wire_code().to_be_bytes());
                 if let ActiveMode::Multi(count) = o.active {
+                    place_for(&out, 2)?;
                     out.extend_from_slice(&count.to_be_bytes());
                 }
                 continue;
@@ -650,13 +659,14 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
             }
             HIWTRMRK => o.high as i32,
             LOWTRMRK => o.low as i32,
-            SEND_TIMEOUT => o.send_timeout.map_or(-1, |t| t as i32),
+            SEND_TIMEOUT => o.send_timeout,
             SEND_TIMEOUT_CLOSE => i32::from(o.send_timeout_close),
             DELAY_SEND => i32::from(o.delay_send),
             MSGQ_HIWTRMRK => o.msgq_high.min(i32::MAX as usize) as i32,
             MSGQ_LOWTRMRK => o.msgq_low.min(i32::MAX as usize) as i32,
             NETNS => {
                 let Some(path) = &o.netns else { continue };
+                place_for(&out, 5 + path.len())?;
                 out.push(code);
                 out.extend_from_slice(&(path.len() as u32).to_be_bytes());
                 out.extend_from_slice(path);
@@ -675,6 +685,7 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
                 if raw_getsockopt_into(fd, libc::SOL_SOCKET, libc::SO_LINGER, &mut buf).is_err() {
                     continue;
                 }
+                place_for(&out, 5 + 4)?;
                 out.push(code);
                 for half in [&buf[..4], &buf[4..]] {
                     let v = i32::from_ne_bytes([half[0], half[1], half[2], half[3]]);
@@ -690,6 +701,7 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
                     (libc::IPPROTO_IP, libc::IP_MULTICAST_IF)
                 };
                 let mut buf = [0u8; 4];
+                place_for(&out, 5 + 4)?;
                 let Some(fd) = fd else { continue };
                 if raw_getsockopt_into(fd, level, name, &mut buf).is_err() {
                     continue;
@@ -709,11 +721,11 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
                 let level = r.i32()?;
                 let name = r.i32()?;
                 let has_data = r.u8()?;
-                let len = usize::try_from(r.i32()?).ok().filter(|&n| n <= 65536)?;
+                let len = usize::try_from(r.i32()?).ok()?;
+                let data = if has_data != 0 { r.take(len)? } else { &[] };
+                place_for(&out, 13 + len)?;
                 let mut buf = vec![0u8; len];
-                if has_data == 1 {
-                    buf.copy_from_slice(r.take(len)?);
-                }
+                buf[..data.len()].copy_from_slice(data);
                 let Some(fd) = fd else { continue };
                 let Ok(n) = raw_getsockopt_into(fd, level, name, &mut buf) else {
                     continue;
@@ -727,6 +739,7 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
             }
             BIND_TO_DEVICE => {
                 let mut buf = [0u8; 16];
+                place_for(&out, 5 + 16)?;
                 let Some(fd) = fd else { continue };
                 if raw_getsockopt_into(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, &mut buf)
                     .is_err()
@@ -758,7 +771,7 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
         out.push(code);
         out.extend_from_slice(&value.to_be_bytes());
     }
-    (out.len() <= 65536).then_some(out)
+    Some(out)
 }
 
 impl Desc {
@@ -977,9 +990,9 @@ mod tests {
         let mut cx = harness.ctx();
         let mut desc = Desc::new(InetProto::Tcp);
         set(&mut desc, &mut cx, &rec(SEND_TIMEOUT, 250));
-        assert_eq!(desc.opts.send_timeout, Some(250));
+        assert_eq!(desc.opts.send_timeout, 250);
         set(&mut desc, &mut cx, &rec(SEND_TIMEOUT, -1));
-        assert_eq!(desc.opts.send_timeout, None);
+        assert_eq!(desc.opts.send_timeout, -1);
         assert_eq!(get_all(&desc, &[SEND_TIMEOUT]), Some(rec(SEND_TIMEOUT, -1)));
     }
 
@@ -1024,5 +1037,81 @@ mod tests {
             set(&mut desc, &mut cx, &rec(ACTIVE, active::ONCE)),
             Some(SetTail::Nothing)
         );
+    }
+
+    #[test]
+    fn a_negative_send_timeout_is_kept_as_set() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Tcp);
+        for raw in [-2, i32::MIN] {
+            set(&mut desc, &mut cx, &rec(SEND_TIMEOUT, raw));
+            assert_eq!(
+                get_all(&desc, &[SEND_TIMEOUT]),
+                Some(rec(SEND_TIMEOUT, raw))
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_setopts_keeps_the_options_before_the_failure() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Tcp);
+        let data = [rec(BUFFER, 1234), rec(200, 1), rec(PACKET, pb::FOUR)].concat();
+        assert_eq!(set(&mut desc, &mut cx, &data), None);
+        assert_eq!((desc.opts.bufsz, desc.opts.htype), (1234, pb::RAW));
+    }
+
+    /// A GETOPTS `raw` record asking for `len` bytes.
+    fn raw(has_data: u8, len: i32) -> Vec<u8> {
+        let mut out = rec(RAW, libc::SOL_SOCKET);
+        out.extend_from_slice(&libc::SO_KEEPALIVE.to_be_bytes());
+        out.push(has_data);
+        out.extend_from_slice(&len.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn getopts_refuses_a_reply_over_its_limit_before_building_it() {
+        let mut desc = Desc::new(InetProto::Tcp);
+        // Without a socket the option is left out, but its size still counts.
+        assert_eq!(get_all(&desc, &raw(0, 65_522)), Some(Vec::new()));
+        for len in [65_523, 65_536, i32::MAX, -1] {
+            assert_eq!(get(&desc, &raw(0, len)), None, "{len}");
+        }
+        // What the reply already holds counts too.
+        let after = |len| get_all(&desc, &[&[MODE][..], &raw(0, len)].concat());
+        assert_eq!(after(65_517), Some(rec(MODE, MODE_LIST)));
+        assert_eq!(after(65_518), None);
+        // 13107 five-byte options fill the reply exactly.
+        assert_eq!(get(&desc, &[MODE; 13_107]).map(|r| r.len()), Some(65_536));
+        assert_eq!(get(&desc, &[MODE; 13_108]), None);
+
+        // Any nonzero flag announces input data, which must be there.
+        assert_eq!(desc.open(&[1, 1, 1]), [REP_OK]);
+        assert_eq!(get(&desc, &raw(2, 4)), None);
+        let reply = get_all(&desc, &[raw(2, 4), vec![0; 4]].concat()).expect("reply");
+        assert_eq!(reply.len(), 13 + 4);
+    }
+
+    #[test]
+    fn an_ipv6_multicast_interface_is_set_byte_swapped_as_in_otp() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let mut desc = Desc::new(InetProto::Udp);
+        if desc.open(&[2, 2, 2]) != [REP_OK] {
+            return; // No IPv6 on this host.
+        }
+        let reply = |index: u32| {
+            let gap = [&[MULTICAST_IF][..], &index.to_be_bytes()].concat();
+            [gap, 2u32.to_be_bytes().to_vec(), rec(MODE, MODE_LIST)].concat()
+        };
+        // `htonl(1)` is no interface, and the failure is ignored.
+        set(&mut desc, &mut cx, &rec(MULTICAST_IF, 1)).expect("ok");
+        assert_eq!(get_all(&desc, &[MULTICAST_IF, MODE]), Some(reply(0)));
+        // Interface 1 is the loopback. The driver's `htonl` undoes the swap.
+        set(&mut desc, &mut cx, &rec(MULTICAST_IF, 1u32.to_be() as i32)).expect("ok");
+        assert_eq!(get_all(&desc, &[MULTICAST_IF, MODE]), Some(reply(1)));
     }
 }

@@ -332,15 +332,15 @@ fn ancillary_terms(cx: &Ctx<'_>, controls: &[(i32, i32, Vec<u8>)]) -> Term {
                 _ => return None,
             };
             let value = match data.len() {
-                1 => i64::from(data[0]),
-                2 => i64::from(u16::from_ne_bytes([data[0], data[1]])),
-                4 => i64::from(u32::from_ne_bytes(data[..4].try_into().ok()?)),
-                8 => i64::try_from(u64::from_ne_bytes(data[..8].try_into().ok()?)).ok()?,
+                1 => u64::from(data[0]),
+                2 => u64::from(u16::from_ne_bytes([data[0], data[1]])),
+                4 => u64::from(u32::from_ne_bytes(data[..4].try_into().ok()?)),
+                8 => u64::from_ne_bytes(data[..8].try_into().ok()?),
                 _ => 0,
             };
             Some(Term::Tuple(vec![
                 Term::Atom(cx.atom(name)),
-                Term::Int(value),
+                Term::Uint(value),
             ]))
         })
         .collect();
@@ -430,5 +430,57 @@ mod tests {
                 [format!("owner ! {{udp,Port,{local},0,{anc}[104,105]}}")]
             );
         }
+    }
+
+    #[test]
+    fn ancillary_integers_keep_all_64_bits() {
+        let harness = Harness::new();
+        let cx = harness.ctx();
+        let values = [1u64 << 59, (1 << 60) - 1, 1 << 60, 1 << 63, u64::MAX];
+        let controls: Vec<_> = values
+            .iter()
+            .map(|v| (libc::IPPROTO_IP, libc::IP_TTL, v.to_ne_bytes().to_vec()))
+            .collect();
+        let expected: Vec<String> = values.iter().map(|v| format!("{{ttl,{v}}}")).collect();
+        let message = crate::port::inet::term::detach(&ancillary_terms(&cx, &controls));
+        assert_eq!(
+            harness.render(&message),
+            format!("[{}]", expected.join(","))
+        );
+    }
+
+    /// `packet_inet_ctl` arms the port timer even when the receive was answered
+    /// with an error, so the timer ends the next receive.
+    #[test]
+    fn the_timer_of_a_receive_answered_with_an_error_ends_the_next_one() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let target = closed.local_addr().expect("addr");
+        drop(closed);
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        sock.set_nonblocking(true).expect("nonblocking");
+        sock.connect(target).expect("connect");
+        sock.send(b"x").expect("send");
+
+        let mut desc = Desc::new(InetProto::Udp);
+        desc.install_socket(sock.into());
+        desc.state = crate::port::inet::STATE_CONNECTED;
+        let request = |tmo: u32| [tmo.to_be_bytes(), [0; 4]].concat();
+        assert_eq!(desc.udp_recv_request(&mut cx, &request(400))[0], REP_OK);
+        let timer = desc.timer.expect("armed");
+        assert_eq!(
+            desc.udp_recv_request(&mut cx, &request(INFINITY))[0],
+            REP_OK
+        );
+        assert_eq!(desc.timer, Some(timer));
+        desc.on_event(&mut cx, &[], timer);
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            [
+                "Caller ! {inet_async,Port,0,{error,econnrefused}}",
+                "Caller ! {inet_async,Port,1,{error,timeout}}",
+            ]
+        );
     }
 }

@@ -11,8 +11,9 @@
 //!
 //! Each port keeps its descriptor (`Desc`) under one lock. Work that must not run
 //! under that lock (messages, closing the port, clearing the busy state) is
-//! collected in a [`Ctx`] and applied after it is released. One `poll(2)` thread
-//! ([`reactor`]) reports readiness and timeouts to every port.
+//! collected in a [`Ctx`] and applied after it is released. One thread
+//! ([`reactor`]) reports readiness and timeouts to every port. Which port reads
+//! or writes a descriptor is kept in the [`FdCustodyTable`].
 //!
 //! `inet_drv.c` and `prim_inet.erl` of the pinned OTP are the authority for every
 //! byte and message shape here.
@@ -27,10 +28,15 @@ mod testing;
 mod udp;
 
 use std::collections::{HashMap, VecDeque};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::net::fd_custody::{
+    ClassicWatches, FdCustodyTable, FdHandle, FdIdentity, PollTargetFd, WatchId,
+};
+use crate::net::raw_sockopt::fd_inode_identity;
 use crate::net::{in_network_namespace, inet_drv_ctl, peer_name, socket_name};
 use dreamvm_core_actor::io_port_driver::{
     DirectoryIoTrapHost, DriverExit, IoTrapHost, LastWords, PortConfig, PortDriver, PortDriverKind,
@@ -236,6 +242,8 @@ pub struct InetHost {
     atom_table: Arc<AtomTable>,
     code: CodeServerSource,
     atoms: Atoms,
+    /// Who selects each descriptor.
+    custody: Arc<FdCustodyTable>,
     reactor: Arc<Reactor>,
     /// `driver_monitor_process`: active accept caller/listener watches, retired
     /// on accept completion, timeout, caller exit, or listener retirement.
@@ -246,6 +254,12 @@ pub struct InetHost {
     on_close: OnceLock<Box<dyn Fn(RawWord) + Send + Sync>>,
 }
 
+impl Drop for InetHost {
+    fn drop(&mut self) {
+        self.reactor.stop();
+    }
+}
+
 impl InetHost {
     /// Creates the host for ports in `table` that deliver through `trap`.
     #[must_use]
@@ -254,6 +268,19 @@ impl InetHost {
         trap: Arc<DirectoryIoTrapHost>,
         atom_table: Arc<AtomTable>,
         code: CodeServerSource,
+    ) -> Self {
+        Self::with_fd_custody(table, trap, atom_table, code, Arc::default())
+    }
+
+    /// [`Self::new`] with the descriptor select state the VM's `socket` NIF
+    /// also uses.
+    #[must_use]
+    pub fn with_fd_custody(
+        table: Arc<PortTable>,
+        trap: Arc<DirectoryIoTrapHost>,
+        atom_table: Arc<AtomTable>,
+        code: CodeServerSource,
+        custody: Arc<FdCustodyTable>,
     ) -> Self {
         let a = |name: &str| atom_table.intern(name);
         let atoms = Atoms {
@@ -281,10 +308,27 @@ impl InetHost {
             atom_table,
             code,
             atoms,
-            reactor: Arc::new(Reactor::default()),
+            reactor: Arc::new(Reactor::new(Arc::clone(&custody))),
+            custody,
             monitors: Mutex::new(AcceptMonitors::default()),
             sendfile_sources: std::sync::RwLock::new(None),
             on_close: OnceLock::new(),
+        }
+    }
+
+    /// Ends the readiness thread and closes every inet port. Later opens fail.
+    ///
+    /// An open port keeps this host alive, so an owner stops the host instead
+    /// of only dropping it. Call it without any port's lock held.
+    pub fn stop(&self) {
+        self.reactor.stop();
+        let normal = DetachedTerm::immediate(RawWord::atom(self.atoms.normal));
+        let trap = self.trap.as_ref();
+        for port in self.reactor.port_keys().into_iter().map(RawWord) {
+            if self.table.close_port_now(port, &normal, trap).is_err() {
+                // Already closing, behind output nobody will write now.
+                self.table.finish_close(port, trap);
+            }
         }
     }
 
@@ -381,7 +425,8 @@ impl InetHost {
     /// port's own `binary` flag, which only `{deliver, port}` output observes.
     ///
     /// # Errors
-    /// Returns the [`PortTable`] error when no port slot is free.
+    /// Returns the [`PortTable`] error when no port slot is free, and
+    /// [`PortError::SystemLimit`] when the readiness thread cannot run.
     pub fn open(
         self: &Arc<Self>,
         proto: InetProto,
@@ -390,34 +435,48 @@ impl InetHost {
         binary_io: bool,
         config: PortConfig,
     ) -> Result<RawWord, PortError> {
-        self.open_desc(Desc::new(proto), sched_home, owner, binary_io, config)
+        self.open_with(proto, sched_home, owner, binary_io, config, |_| {})
     }
 
-    fn open_desc(
+    /// Opens a port whose descriptor `init` sets up. The port is complete and
+    /// known to the reactor before the table shows it to anyone; a failure
+    /// leaves nothing behind.
+    fn open_with(
         self: &Arc<Self>,
-        desc: Desc,
+        proto: InetProto,
         sched_home: u16,
         owner: RawWord,
         binary_io: bool,
         config: PortConfig,
+        init: impl FnOnce(&mut Desc),
     ) -> Result<RawWord, PortError> {
         self.reactor.ensure_started()?;
+        let reservation = self.table.reserve_port(sched_home, owner)?;
+        let port = reservation.port();
+        let mut desc = Desc::for_port(proto, Arc::clone(&self.custody), port.0);
+        init(&mut desc);
         let inet = Arc::new(InetPort {
-            proto: desc.proto,
+            proto,
             host: Arc::clone(self),
-            port: OnceLock::new(),
+            port,
+            published: AtomicBool::new(false),
             binary_io,
             desc: Mutex::new(desc),
         });
-        let port = self.table.open_port(
-            sched_home,
-            owner,
-            PortDriverKind::Custom(Box::new(InetDriver(Arc::clone(&inet)))),
-            config,
-            self.trap.as_ref(),
-        )?;
-        let _ = inet.port.set(port);
-        self.reactor.register(port.0, &inet);
+        self.reactor.register(port.0, &inet)?;
+        let driver = PortDriverKind::Custom(Box::new(InetDriver(Arc::clone(&inet))));
+        if let Err(e) = reservation.publish(driver, config, self.trap.as_ref()) {
+            self.reactor.deregister(port.0);
+            return Err(e);
+        }
+        inet.published.store(true, Ordering::SeqCst);
+        self.reactor.wake();
+        if self.reactor.is_stopped() {
+            // `stop` may have looked before the port was there to close.
+            let normal = DetachedTerm::immediate(RawWord::atom(self.atoms.normal));
+            let _ = self.table.close_port_now(port, &normal, self.trap.as_ref());
+            return Err(PortError::SystemLimit);
+        }
         Ok(port)
     }
 }
@@ -426,7 +485,9 @@ impl InetHost {
 pub(crate) struct InetPort {
     proto: InetProto,
     host: Arc<InetHost>,
-    port: OnceLock<RawWord>,
+    port: RawWord,
+    /// The port table shows the port. Until then the reactor leaves it alone.
+    published: AtomicBool,
     binary_io: bool,
     desc: Mutex<Desc>,
 }
@@ -505,48 +566,100 @@ struct CloseFlags {
 const SEL_READ: u8 = 1;
 const SEL_WRITE: u8 = 2;
 
-/// One descriptor the poller watches for the port, keyed by the descriptor
-/// number the driver selects on (`desc->event`).
+/// `desc->event`: the descriptor the driver selects on.
+#[derive(Clone)]
+struct EventFd {
+    /// Its registration, given up before `target` can close the descriptor.
+    handle: Arc<FdHandle>,
+    /// The port's own socket, or the donor's number after `FDOPEN`, so that a
+    /// superseded donor is not kept open.
+    target: PollTargetFd,
+}
+
+/// One descriptor the port selects (`driver_select`), until dropped.
 struct Selection {
-    event: i32,
-    /// Owned socket for driver-allocated (`OPEN`) descriptors, or `None` for
-    /// `FDOPEN` donor ordinals so superseded donors do not retain extra open fds.
-    fd: Option<Arc<OwnedFd>>,
-    /// Expected `(st_dev, st_ino)` captured at `FDOPEN` admission for donor watches.
-    inode: Option<(u64, u64)>,
-    /// Monotonic socket-installation epoch (`OPEN` / `FDOPEN`) on this port.
+    fd: EventFd,
+    /// The socket installation (`OPEN` / `FDOPEN`) on this port it belongs to.
     epoch: u64,
-    mode: u8,
-    /// When a mode was last selected on. Of the ports selecting one descriptor
-    /// number, only the latest is watched: `driver_select` steals it.
-    stamp: u64,
+    /// The directions selected. Another selector may have taken one since: the
+    /// [`FdCustodyTable`] knows.
+    watches: ClassicWatches,
+}
+
+impl Selection {
+    /// The descriptor number.
+    fn event(&self) -> i32 {
+        self.fd.handle.key().fd
+    }
+
+    fn select(&mut self, port_key: u64, read: bool, write: bool) {
+        let claimed = self.fd.handle.custody().claim_classic(
+            self.fd.handle.key(),
+            port_key,
+            self.epoch,
+            read,
+            write,
+        );
+        self.watches.read = claimed.read.or(self.watches.read);
+        self.watches.write = claimed.write.or(self.watches.write);
+    }
+
+    fn deselect(&mut self, read: bool, write: bool) {
+        let gone = ClassicWatches {
+            read: self.watches.read.take_if(|_| read),
+            write: self.watches.write.take_if(|_| write),
+        };
+        if !gone.is_empty() {
+            let key = self.fd.handle.key();
+            self.fd.handle.custody().release_classic(key, gone);
+        }
+    }
+
+    /// Moves the select to the socket now installed under the same number.
+    /// Returns whether it was on another.
+    fn rebind(&mut self, fd: &EventFd, port_key: u64, epoch: u64) -> bool {
+        if self.epoch == epoch {
+            return false;
+        }
+        let (from, to) = (self.fd.handle.key(), fd.handle.key());
+        self.watches = fd
+            .handle
+            .custody()
+            .rebind_classic(from, to, port_key, epoch, self.watches);
+        self.fd = fd.clone();
+        self.epoch = epoch;
+        true
+    }
+}
+
+impl Drop for Selection {
+    fn drop(&mut self) {
+        self.deselect(true, true);
+    }
 }
 
 /// Snapshot of port activity state used to lift dormant superseded-watch mutes
 /// as soon as any control, command, selection, or role transition mutates `Desc`.
 type ActivitySig = (u64, u64, u64, u32, u8, bool, bool);
 
-/// Reactor-only spin suppression for a superseded `(event, epoch)` watch that
-/// fired without progress on the current socket. Keeps `Desc.selections` intact
-/// so OTP `driver_select` subscriptions survive `FDOPEN` role switches.
+/// Reactor-only spin suppression for a superseded watch that fired without
+/// progress on the current socket. Keeps `Desc.selections` intact so OTP
+/// `driver_select` subscriptions survive `FDOPEN` role switches.
 struct SupersededMute {
-    event: i32,
-    epoch: u64,
-    mode: u8,
+    watch: WatchId,
     until_sig: ActivitySig,
     until_time: Option<Instant>,
-}
-
-/// Orders select-ons across every inet port.
-static SELECT_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn next_stamp() -> u64 {
-    SELECT_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The driver descriptor (`inet_descriptor` + `tcp_descriptor` / `udp_descriptor`).
 struct Desc {
     proto: InetProto,
+    custody: Arc<FdCustodyTable>,
+    /// The port word, which names the port in `custody`.
+    port_key: u64,
+    /// What `socket` is selected through. Declared first: the registration ends
+    /// before the socket closes.
+    event_fd: Option<EventFd>,
     socket: Option<Arc<OwnedFd>>,
     family: Option<Family>,
     state: u32,
@@ -599,8 +712,6 @@ struct Desc {
     original_socket: Option<Arc<OwnedFd>>,
     /// The descriptor number `FDOPEN` was given, which `GETFD` reports.
     donor_fd: Option<i32>,
-    /// Expected `(st_dev, st_ino)` of `donor_fd`'s open file description at `FDOPEN`.
-    donor_inode: Option<(u64, u64)>,
     /// `IGNOREFD`: readiness is not watched and sends only queue.
     ignored: bool,
     /// The port exited and is writing out its queue before it closes.
@@ -615,6 +726,9 @@ struct Desc {
     /// A port command left the busy state while the port table held the port;
     /// the reactor tells the table.
     deferred_unbusy: bool,
+    /// A port command wrote the last of a flushing port's queue while the port
+    /// table held the port; the reactor ends the port.
+    deferred_finish_close: bool,
 }
 
 /// How the driver ends its port.
@@ -626,9 +740,18 @@ struct Exit {
 }
 
 impl Desc {
+    /// A descriptor outside any port.
+    #[cfg(test)]
     fn new(proto: InetProto) -> Self {
+        Self::for_port(proto, Arc::default(), testing::PORT.0)
+    }
+
+    fn for_port(proto: InetProto, custody: Arc<FdCustodyTable>, port_key: u64) -> Self {
         Self {
             proto,
+            custody,
+            port_key,
+            event_fd: None,
             socket: None,
             family: None,
             state: STATE_CLOSED,
@@ -659,13 +782,13 @@ impl Desc {
             fd_epoch: 0,
             original_socket: None,
             donor_fd: None,
-            donor_inode: None,
             ignored: false,
             flushing: false,
             sendfile: None,
             remote: None,
             timer: None,
             deferred_unbusy: false,
+            deferred_finish_close: false,
         }
     }
 
@@ -689,81 +812,86 @@ impl Desc {
         self.subscribers.clear();
         self.deselect();
         if self.donor_fd.is_none() {
+            self.event_fd = None;
             self.socket = None;
             self.state = STATE_CLOSED;
         }
     }
 
-    /// `desc->event`: the number the driver selects on, the donor's for `FDOPEN`.
-    fn event(&self) -> Option<i32> {
-        let fd = self.socket.as_ref()?;
-        Some(
-            self.donor_fd
-                .unwrap_or_else(|| std::os::fd::AsRawFd::as_raw_fd(fd.as_ref())),
-        )
+    /// Makes `fd`, a socket the port created or accepted, its socket.
+    fn install_socket(&mut self, fd: OwnedFd) {
+        let fd = Arc::new(fd);
+        let raw = fd.as_raw_fd();
+        self.fd_epoch = self.fd_epoch.wrapping_add(1);
+        self.donor_fd = None;
+        // A new descriptor is never refused.
+        self.event_fd =
+            FdHandle::open(&self.custody, raw, true, fd_inode_identity(raw).ok()).map(|handle| {
+                EventFd {
+                    handle: Arc::new(handle),
+                    target: PollTargetFd::Owned(Arc::clone(&fd)),
+                }
+            });
+        self.socket = Some(fd);
     }
 
     /// `sock_select`: sets or clears `mode` in the event mask and in the current
     /// socket's registration. Without a socket only the mask changes.
     fn sock_select(&mut self, mode: u8, on: bool) {
-        let apply = |m: u8| if on { m | mode } else { m & !mode };
-        self.event_mask = apply(self.event_mask);
-        let (Some(event), Some(fd)) = (self.event(), self.socket.as_ref()) else {
+        if on {
+            self.event_mask |= mode;
+        } else {
+            self.event_mask &= !mode;
+        }
+        let Some(fd) = &self.event_fd else {
             return;
         };
-        let want_fd = self.donor_fd.is_none().then(|| Arc::clone(fd));
-        let want_inode = if self.donor_fd.is_some() {
-            self.donor_inode
-        } else {
-            None
-        };
-        match self.selections.iter().position(|s| s.event == event) {
-            Some(at) => {
-                let mode = apply(self.selections[at].mode);
-                if mode == 0 {
-                    self.selections.swap_remove(at);
-                    self.selections_rev = self.selections_rev.wrapping_add(1);
-                } else {
-                    let same_fd = match (&self.selections[at].fd, &want_fd) {
-                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if !same_fd {
-                        self.selections[at].fd = want_fd;
-                        self.selections_rev = self.selections_rev.wrapping_add(1);
-                    }
-                    if self.selections[at].inode != want_inode {
-                        self.selections[at].inode = want_inode;
-                        self.selections_rev = self.selections_rev.wrapping_add(1);
-                    }
-                    if self.selections[at].epoch != self.fd_epoch {
-                        self.selections[at].epoch = self.fd_epoch;
-                        self.selections_rev = self.selections_rev.wrapping_add(1);
-                    }
-                    if self.selections[at].mode != mode {
-                        self.selections[at].mode = mode;
-                        self.selections_rev = self.selections_rev.wrapping_add(1);
-                    }
-                    if on {
-                        self.selections[at].stamp = next_stamp();
-                        self.selections_rev = self.selections_rev.wrapping_add(1);
-                    }
-                }
-            }
+        let event = fd.handle.key().fd;
+        let at = match self.selections.iter().position(|s| s.event() == event) {
+            Some(at) => at,
             None if on => {
                 self.selections.push(Selection {
-                    event,
-                    fd: want_fd,
-                    inode: want_inode,
+                    fd: fd.clone(),
                     epoch: self.fd_epoch,
-                    mode,
-                    stamp: next_stamp(),
+                    watches: ClassicWatches::default(),
                 });
-                self.selections_rev = self.selections_rev.wrapping_add(1);
+                self.selections.len() - 1
             }
-            None => {}
+            None => return,
+        };
+        let selection = &mut self.selections[at];
+        let before = selection.watches;
+        let mut changed = selection.rebind(fd, self.port_key, self.fd_epoch);
+        let (read, write) = (mode & SEL_READ != 0, mode & SEL_WRITE != 0);
+        if on {
+            selection.select(self.port_key, read, write);
+        } else {
+            selection.deselect(read, write);
         }
+        changed |= selection.watches != before;
+        if selection.watches.is_empty() {
+            self.selections.swap_remove(at);
+            changed = true;
+        }
+        if changed {
+            self.selections_rev = self.selections_rev.wrapping_add(1);
+        }
+    }
+
+    /// The selection of the current socket.
+    fn current_selection(&self) -> Option<&Selection> {
+        let event = self.event_fd.as_ref()?.handle.key().fd;
+        self.selections
+            .iter()
+            .find(|s| s.event() == event && s.epoch == self.fd_epoch)
+    }
+
+    fn clear_selections(&mut self) {
+        if !self.selections.is_empty() {
+            self.selections.clear();
+            self.selections_rev = self.selections_rev.wrapping_add(1);
+        }
+        self.superseded_mutes.clear();
     }
 
     /// `desc_close` / a prebound `erl_inet_close`: the current socket is no longer
@@ -802,9 +930,7 @@ impl Desc {
             req::GETTYPE => self.gettype(),
             req::GETFD => match &self.socket {
                 Some(fd) if self.is_open() => {
-                    let raw = self
-                        .donor_fd
-                        .unwrap_or_else(|| std::os::fd::AsRawFd::as_raw_fd(fd.as_ref()));
+                    let raw = self.donor_fd.unwrap_or_else(|| fd.as_raw_fd());
                     ok(&raw.to_be_bytes())
                 }
                 _ => error("einval"),
@@ -1082,10 +1208,7 @@ impl Desc {
         });
         match created {
             Ok(fd) => {
-                self.fd_epoch = self.fd_epoch.wrapping_add(1);
-                self.donor_fd = None;
-                self.donor_inode = None;
-                self.socket = Some(Arc::new(fd));
+                self.install_socket(fd);
                 self.family = Some(family);
                 self.state = STATE_OPEN;
                 self.select_active_datagrams();
@@ -1144,6 +1267,11 @@ impl Desc {
                 Err(e) => return io_error_reply(&e),
             }
         }
+        let identity: Option<FdIdentity> = fd_inode_identity(fd.as_raw_fd()).ok();
+        // Another holder of the number cannot be told apart from this donor.
+        let Some(handle) = FdHandle::open(&self.custody, raw, false, identity) else {
+            return errno_reply(rustix::io::Errno::BUSY);
+        };
         if let Err(e) = rustix::io::ioctl_fionbio(&fd, true) {
             return errno_reply(e);
         }
@@ -1157,8 +1285,6 @@ impl Desc {
         // `select_active_datagrams`. Retain at most the original driver-allocated
         // socket (`OPEN`) for role switches, while polling `FDOPEN` donor ordinals
         // directly without holding extra `OwnedFd` duplicates across superseded donors.
-        let donor_inode =
-            crate::net::raw_sockopt::fd_inode_identity(std::os::fd::AsRawFd::as_raw_fd(&fd)).ok();
         let new_sock = Arc::new(fd);
         self.fd_epoch = self.fd_epoch.wrapping_add(1);
         if let Some(old) = self.socket.replace(new_sock)
@@ -1169,16 +1295,19 @@ impl Desc {
         }
         self.family = Some(family);
         self.donor_fd = Some(raw);
-        self.donor_inode = donor_inode;
-        if let Some(sel) = self.selections.iter_mut().find(|s| s.event == raw) {
-            let cleared_fd = sel.fd.take().is_some();
-            let changed_inode = sel.inode != donor_inode;
-            let changed_epoch = sel.epoch != self.fd_epoch;
-            sel.inode = donor_inode;
-            sel.epoch = self.fd_epoch;
-            if cleared_fd || changed_inode || changed_epoch {
-                self.selections_rev = self.selections_rev.wrapping_add(1);
+        let fd = self.event_fd.insert(EventFd {
+            handle: Arc::new(handle),
+            target: PollTargetFd::Unowned {
+                fd: raw,
+                origin_inode: identity,
+            },
+        });
+        if let Some(at) = self.selections.iter().position(|s| s.event() == raw) {
+            self.selections[at].rebind(fd, self.port_key, self.fd_epoch);
+            if self.selections[at].watches.is_empty() {
+                self.selections.swap_remove(at);
             }
+            self.selections_rev = self.selections_rev.wrapping_add(1);
         }
         self.select_active_datagrams();
         ok(&[])
@@ -1204,7 +1333,7 @@ impl Desc {
     }
 
     fn has_deferred(&self) -> bool {
-        self.deferred_unbusy
+        self.deferred_unbusy || self.deferred_finish_close
     }
 
     /// Snapshot of all fields that alter what the reactor polls or wakes for.
@@ -1213,14 +1342,11 @@ impl Desc {
             self.selections_rev,
             self.mute_rev,
             self.earliest_deadline(),
-            self.deferred_unbusy,
+            self.has_deferred(),
             self.flushing,
         )
     }
 
-    /// Appends what the reactor should wait for into `out` and returns
-    /// `(earliest_deadline, has_deferred)`. A port writing out its queue before
-    /// it closes takes no more input.
     fn activity_sig(&self) -> ActivitySig {
         (
             self.port_rev,
@@ -1252,112 +1378,115 @@ impl Desc {
 
     fn upsert_superseded_mute(
         &mut self,
-        event: i32,
-        epoch: u64,
-        mode: u8,
+        watch: WatchId,
         until_sig: ActivitySig,
         until_time: Option<Instant>,
     ) {
-        if let Some(existing) = self
-            .superseded_mutes
-            .iter_mut()
-            .find(|m| m.event == event && m.epoch == epoch && m.mode == mode)
-        {
-            if existing.until_sig != until_sig || existing.until_time != until_time {
-                existing.until_sig = until_sig;
-                existing.until_time = until_time;
-                self.mute_rev = self.mute_rev.wrapping_add(1);
-            }
-        } else {
-            self.superseded_mutes.push(SupersededMute {
-                event,
-                epoch,
-                mode,
-                until_sig,
-                until_time,
-            });
+        let mute = SupersededMute {
+            watch,
+            until_sig,
+            until_time,
+        };
+        match self.superseded_mutes.iter_mut().find(|m| m.watch == watch) {
+            Some(m) if m.until_sig == until_sig && m.until_time == until_time => return,
+            Some(m) => *m = mute,
+            None => self.superseded_mutes.push(mute),
+        }
+        self.mute_rev = self.mute_rev.wrapping_add(1);
+    }
+
+    /// Lifts the mutes that ran out or that the port's activity since ended.
+    fn expire_mutes(&mut self, now: Instant) {
+        if self.superseded_mutes.is_empty() {
+            return;
+        }
+        let sig = self.activity_sig();
+        let before = self.superseded_mutes.len();
+        self.superseded_mutes
+            .retain(|m| m.until_sig == sig && m.until_time.is_none_or(|t| now < t));
+        if self.superseded_mutes.len() != before {
             self.mute_rev = self.mute_rev.wrapping_add(1);
         }
     }
 
-    fn fill_interest(
-        &self,
-        port_idx: usize,
-        #[cfg(target_os = "linux")] port_key: u64,
-        out: &mut Vec<WatchSlot>,
-    ) -> (Option<Instant>, bool) {
-        let has_mutes = !self.superseded_mutes.is_empty();
-        let now = has_mutes.then(Instant::now);
-        let cur = self.event().map(|ev| (ev, self.fd_epoch));
+    /// Appends what the reactor should wait for into `out` and returns
+    /// `(earliest_deadline, has_deferred)`. A port writing out its queue before
+    /// it closes takes no more input.
+    fn fill_interest(&self, port_idx: usize, out: &mut Vec<WatchSlot>) -> (Option<Instant>, bool) {
+        let now = (!self.superseded_mutes.is_empty()).then(Instant::now);
         let sig = self.activity_sig();
+        let muted = |watch: &WatchId| {
+            now.is_some_and(|now| {
+                self.superseded_mutes.iter().any(|m| {
+                    m.watch == *watch && m.until_sig == sig && m.until_time.is_none_or(|t| now < t)
+                })
+            })
+        };
         for s in &self.selections {
-            let mut eff_mode = s.mode;
-            if has_mutes && Some((s.event, s.epoch)) != cur {
-                let now_ts = now.unwrap_or_else(Instant::now);
-                for m in &self.superseded_mutes {
-                    if m.event == s.event
-                        && m.epoch == s.epoch
-                        && m.until_sig == sig
-                        && m.until_time.is_none_or(|t| now_ts < t)
-                    {
-                        eff_mode &= !m.mode;
-                    }
-                }
+            let watches = ClassicWatches {
+                read: s.watches.read.filter(|w| !self.flushing && !muted(w)),
+                write: s.watches.write.filter(|w| !muted(w)),
+            };
+            if !watches.is_empty() {
+                out.push(WatchSlot {
+                    port_idx,
+                    key: s.fd.handle.key(),
+                    watches,
+                    target: s.fd.target.clone(),
+                });
             }
-            out.push(WatchSlot {
-                port_idx,
-                #[cfg(target_os = "linux")]
-                port_key,
-                event: s.event,
-                epoch: s.epoch,
-                stamp: s.stamp,
-                fd: s.fd.clone(),
-                inode: s.inode,
-                read: eff_mode & SEL_READ != 0 && !self.flushing,
-                write: eff_mode & SEL_WRITE != 0,
-            });
         }
         (self.poll_deadline(now), self.has_deferred())
     }
 
+    /// The fired watches that still select. The reactor polled without the
+    /// descriptor: a direction deselected, taken over or superseded since then
+    /// reports nothing, as `driver_select` drops its pending events.
+    fn live_watches(&self, f: &Fired) -> ClassicWatches {
+        let Some(s) = self.selections.iter().find(|s| s.fd.handle.key() == f.key) else {
+            return ClassicWatches::default();
+        };
+        let selected = ClassicWatches {
+            read: f.watches.read.filter(|&w| s.watches.read == Some(w)),
+            write: f.watches.write.filter(|&w| s.watches.write == Some(w)),
+        };
+        if selected.is_empty() {
+            return selected;
+        }
+        s.fd.handle.custody().owned_classic(f.key, selected)
+    }
+
+    /// Drops the selects on donors that the reactor found closed or reused.
+    fn drop_invalid_donors(&mut self, fired: &[Fired]) {
+        let before = self.selections.len();
+        for f in fired.iter().filter(|f| f.nval) {
+            if !self.live_watches(f).is_empty() {
+                self.selections
+                    .retain(|s| s.fd.handle.key() != f.key || s.fd.target.is_owned());
+            }
+        }
+        if self.selections.len() == before {
+            return;
+        }
+        self.selections_rev = self.selections_rev.wrapping_add(1);
+        if self.flushing && self.selections.iter().all(|s| s.watches.write.is_none()) {
+            // Nothing will report the socket writable again: end the close.
+            self.clear_output();
+        }
+    }
+
     /// Readiness and timeouts from the reactor.
     fn on_event(&mut self, cx: &mut Ctx<'_>, fired: &[Fired], now: Instant) {
-        if !self.superseded_mutes.is_empty() {
-            let sig = self.activity_sig();
-            let before_mutes = self.superseded_mutes.len();
-            self.superseded_mutes
-                .retain(|m| m.until_sig == sig && m.until_time.is_none_or(|t| now < t));
-            if self.superseded_mutes.len() != before_mutes {
-                self.mute_rev = self.mute_rev.wrapping_add(1);
-            }
-        }
-        if fired.iter().any(|f| f.nval) {
-            let before_len = self.selections.len();
-            self.selections.retain(|s| {
-                !(s.fd.is_none()
-                    && fired
-                        .iter()
-                        .any(|f| f.nval && f.event == s.event && f.epoch == s.epoch))
-            });
-            if self.selections.len() != before_len {
-                self.selections_rev = self.selections_rev.wrapping_add(1);
-            }
-        }
-        // The reactor polled without the descriptor: a mode deselected or
-        // superseded by a new `(event, epoch)` since then reports nothing, as
-        // `driver_select` drops its pending events.
-        let selected = |event: i32, epoch: u64, mode: u8| {
-            self.selections
-                .iter()
-                .any(|s| s.event == event && s.epoch == epoch && s.mode & mode != 0)
-        };
+        self.expire_mutes(now);
+        self.drop_invalid_donors(fired);
+        let live: Vec<ClassicWatches> = fired
+            .iter()
+            .filter(|f| !f.nval)
+            .map(|f| self.live_watches(f))
+            .collect();
         let ready = Ready {
-            readable: fired
-                .iter()
-                .any(|f| f.readable && selected(f.event, f.epoch, SEL_READ)),
-            writable: fired
-                .iter()
-                .any(|f| f.writable && selected(f.event, f.epoch, SEL_WRITE)),
+            readable: !self.flushing && live.iter().any(|w| w.read.is_some()),
+            writable: live.iter().any(|w| w.write.is_some()),
         };
         let prev_state = self.state;
         let prev_recv_cnt = self.stats.recv_cnt;
@@ -1366,22 +1495,17 @@ impl Desc {
         let prev_output_len = self.output_len;
         let prev_send_oct = self.stats.send_oct;
         let prev_sendfile_active = self.sendfile.is_some();
-        let prev_sends_len = cx.sends.len();
+        // An accepted connection's message is queued once its port is open.
+        let queued = |cx: &Ctx<'_>| cx.sends.len() + cx.pending_accepts.len();
+        let prev_queued = queued(cx);
 
         match self.proto {
             InetProto::Tcp => self.tcp_event(cx, ready, now),
             InetProto::Udp => self.udp_event(cx, ready, now),
         }
 
+        self.expire_mutes(now);
         let sig_after = self.activity_sig();
-        if !self.superseded_mutes.is_empty() {
-            let before_mutes = self.superseded_mutes.len();
-            self.superseded_mutes
-                .retain(|m| m.until_sig == sig_after && m.until_time.is_none_or(|t| now < t));
-            if self.superseded_mutes.len() != before_mutes {
-                self.mute_rev = self.mute_rev.wrapping_add(1);
-            }
-        }
 
         // Suppress level-triggered reactor spin on superseded watches without
         // mutating `self.selections` (preserving OTP `driver_select` state across
@@ -1389,26 +1513,19 @@ impl Desc {
         // mutated or `cur` already watches that mode directly, mute until
         // `activity_sig` changes; if only the superseded watch drives an active
         // wait on `cur` (`active_pending_accept`), back off briefly (`2ms`).
-        if !fired.is_empty() {
-            let cur = self.event().map(|ev| (ev, self.fd_epoch));
-            let cur_sel_mode = cur
-                .and_then(|(ev, ep)| {
-                    self.selections
-                        .iter()
-                        .find(|s| s.event == ev && s.epoch == ep)
-                        .map(|s| s.mode)
-                })
-                .unwrap_or(0);
+        if !live.is_empty() {
+            let current = self.current_selection().map(|s| s.watches);
+            let current = current.unwrap_or_default();
             let read_progressed = self.stats.recv_cnt != prev_recv_cnt
                 || self.stats.recv_oct != prev_recv_oct
                 || self.input.len() != prev_input_len
-                || cx.sends.len() != prev_sends_len
+                || queued(cx) != prev_queued
                 || self.state != prev_state
                 || cx.exit.is_some();
             let write_progressed = self.output_len != prev_output_len
                 || self.stats.send_oct != prev_send_oct
                 || (self.sendfile.is_some() != prev_sendfile_active)
-                || cx.sends.len() != prev_sends_len
+                || queued(cx) != prev_queued
                 || self.state != prev_state
                 || cx.exit.is_some();
 
@@ -1420,34 +1537,39 @@ impl Desc {
                     }
                     InetProto::Udp => self.is_open() && self.wants_input(),
                 };
-            let retry_read = can_act_read && (cur_sel_mode & SEL_READ) == 0;
+            let retry_read = can_act_read && current.read.is_none();
 
             let can_act_write = !self.ignored
                 && self.proto == InetProto::Tcp
                 && (self.state == STATE_CONNECTING
                     || (self.is_connected() && (self.output_len > 0 || self.sendfile.is_some())));
-            let retry_write = can_act_write && (cur_sel_mode & SEL_WRITE) == 0;
+            let retry_write = can_act_write && current.write.is_none();
 
-            for f in fired {
-                if Some((f.event, f.epoch)) == cur {
-                    continue;
-                }
-                let Some(sel_mode) = self
-                    .selections
+            let selects = |watch: WatchId, dir: fn(&ClassicWatches) -> Option<WatchId>| {
+                self.selections
                     .iter()
-                    .find(|s| s.event == f.event && s.epoch == f.epoch)
-                    .map(|s| s.mode)
-                else {
-                    continue;
-                };
-                if f.readable && (sel_mode & SEL_READ != 0) && !read_progressed {
-                    let until_time = retry_read.then(|| now + std::time::Duration::from_millis(2));
-                    self.upsert_superseded_mute(f.event, f.epoch, SEL_READ, sig_after, until_time);
+                    .any(|s| dir(&s.watches) == Some(watch))
+            };
+            let mut mutes = Vec::new();
+            for w in &live {
+                if let Some(watch) = w.read
+                    && !read_progressed
+                    && current.read != w.read
+                    && selects(watch, |w| w.read)
+                {
+                    mutes.push((watch, retry_read));
                 }
-                if f.writable && (sel_mode & SEL_WRITE != 0) && !write_progressed {
-                    let until_time = retry_write.then(|| now + std::time::Duration::from_millis(2));
-                    self.upsert_superseded_mute(f.event, f.epoch, SEL_WRITE, sig_after, until_time);
+                if let Some(watch) = w.write
+                    && !write_progressed
+                    && current.write != w.write
+                    && selects(watch, |w| w.write)
+                {
+                    mutes.push((watch, retry_write));
                 }
+            }
+            for (watch, retry) in mutes {
+                let until_time = retry.then(|| now + Duration::from_millis(2));
+                self.upsert_superseded_mute(watch, sig_after, until_time);
             }
         }
     }
@@ -1465,25 +1587,18 @@ impl Desc {
         self.sendfile = None;
         self.clear_output();
         self.close_socket();
+        self.event_fd = None;
         let taken_socket = self.socket.take();
         let taken_original = self.original_socket.take();
         self.state = STATE_CLOSED;
-        if !self.selections.is_empty() {
-            self.selections.clear();
-            self.selections_rev = self.selections_rev.wrapping_add(1);
-        }
-        self.superseded_mutes.clear();
+        self.clear_selections();
         (taken_socket, taken_original)
     }
 
     /// The driver ended the port: it selects nothing and runs no timer from
     /// here on, while `stop` still has its socket and pending operations.
     fn exiting(&mut self) {
-        if !self.selections.is_empty() {
-            self.selections.clear();
-            self.selections_rev = self.selections_rev.wrapping_add(1);
-        }
-        self.superseded_mutes.clear();
+        self.clear_selections();
         self.event_mask = 0;
         self.timer = None;
         self.send_deadline = None;
@@ -1510,12 +1625,25 @@ struct Ctx<'a> {
     /// The process running the current control call or command.
     caller: RawWord,
     sends: Vec<(Option<RawWord>, DetachedTerm)>,
+    /// Connections accepted for waiting callers, whose ports are still to open.
+    pending_accepts: Vec<PendingAccepted>,
     /// Set while the port table holds the port (a command runs under it).
     held: Option<Held<'a>>,
     exit: Option<Exit>,
     unbusy: bool,
     /// The flushing port's queue is empty: end it.
     finish_close: bool,
+}
+
+/// A connection taken off a listener. Its port opens once the listener's locks
+/// are released, and then `op`'s caller hears of it.
+struct PendingAccepted {
+    /// How many of the context's `sends` go out before the caller's message.
+    at: usize,
+    op: AsyncOp,
+    conn: OwnedFd,
+    family: Option<Family>,
+    opts: Opts,
 }
 
 /// What a command the port table runs while it holds the port gets with it.
@@ -1656,10 +1784,6 @@ fn last_sends(words: &LastWords<'_>, sends: Vec<(Option<RawWord>, DetachedTerm)>
 }
 
 impl InetPort {
-    fn port(&self) -> RawWord {
-        self.port.get().copied().unwrap_or(RawWord::NIL)
-    }
-
     fn lock(&self) -> MutexGuard<'_, Desc> {
         self.desc
             .lock()
@@ -1715,10 +1839,11 @@ impl InetPort {
     ) -> (R, Ctx<'a>, bool) {
         let mut cx = Ctx {
             host: &self.host,
-            port: self.port(),
+            port: self.port,
             binary_io: self.binary_io,
             caller,
             sends: Vec::new(),
+            pending_accepts: Vec::new(),
             held,
             exit: None,
             unbusy: false,
@@ -1729,16 +1854,19 @@ impl InetPort {
         let result = f(&mut desc, &mut cx);
         if desc.flushing && desc.output_len == 0 {
             desc.flushing = false;
-            cx.finish_close = true;
+            desc.deferred_finish_close = true;
         }
         if cx.exit.is_some() {
             // OTP's port is `EXITING` from here: no readiness or timer reaches
             // it while the table retires it.
+            // Ending a port that flushes its close finishes the close.
             desc.exiting();
+            desc.deferred_finish_close = false;
         } else if held.is_some() {
             desc.deferred_unbusy |= core::mem::take(&mut cx.unbusy);
         } else {
             cx.unbusy |= core::mem::take(&mut desc.deferred_unbusy);
+            cx.finish_close = core::mem::take(&mut desc.deferred_finish_close);
         }
         let wake_reactor =
             desc.reactor_sig() != before_reactor || !desc.superseded_mutes.is_empty();
@@ -1755,7 +1883,7 @@ impl InetPort {
         owner: RawWord,
     ) {
         let host = &self.host;
-        let port = self.port();
+        let port = self.port;
         for (to, msg) in sends {
             let to = to.unwrap_or(owner);
             match held {
@@ -1777,7 +1905,47 @@ impl InetPort {
         }
     }
 
-    fn apply(&self, cx: Ctx<'_>) {
+    /// Opens the ports of accepted connections (`tcp_inet_copy`), each owned by
+    /// and linked to the process that accepts it, and puts that process's
+    /// `{inet_async, S, Ref, Status}` in its place among `cx`'s messages.
+    /// Accepted sockets start passive and without `binary` port I/O.
+    fn open_accepted(&self, cx: &mut Ctx<'_>) {
+        for (opened, accepted) in std::mem::take(&mut cx.pending_accepts)
+            .into_iter()
+            .enumerate()
+        {
+            let PendingAccepted {
+                at,
+                op,
+                conn,
+                family,
+                opts,
+            } = accepted;
+            let home = op.caller.as_pid().map_or(0, |(home, _, _)| home);
+            let port = self.host.open_with(
+                InetProto::Tcp,
+                home,
+                op.caller,
+                false,
+                PortConfig::default(),
+                |desc| {
+                    desc.install_socket(conn);
+                    desc.family = family;
+                    desc.state = STATE_CONNECTED;
+                    desc.opts = opts;
+                },
+            );
+            let later = cx.sends.split_off(at + opened);
+            match port {
+                Ok(port) => cx.async_ok(op, Term::Word(port)),
+                Err(_) => cx.async_error(op, cx.atom("system_limit")),
+            }
+            cx.sends.extend(later);
+        }
+    }
+
+    fn apply(&self, mut cx: Ctx<'_>) {
+        self.open_accepted(&mut cx);
         let host = &self.host;
         let port = cx.port;
         match cx.exit {
@@ -1822,12 +1990,12 @@ impl InetPort {
     /// command's port is live, so this never takes the held slot's lock.
     fn owner(&self) -> RawWord {
         let table = &self.host.table;
-        let probe = table.lookup_probe(self.port());
+        let probe = table.lookup_probe(self.port);
         if probe.is_alive() {
             RawWord(probe.connected_owner)
         } else {
             table
-                .port_info(self.port())
+                .port_info(self.port)
                 .map_or(RawWord::NIL, |info| info.connected_owner)
         }
     }
@@ -1837,18 +2005,21 @@ impl InetPort {
         port_idx: usize,
         out: &mut Vec<WatchSlot>,
     ) -> (Option<Instant>, bool) {
-        #[cfg(target_os = "linux")]
-        return self.lock().fill_interest(port_idx, self.port().0, out);
-        #[cfg(not(target_os = "linux"))]
-        return self.lock().fill_interest(port_idx, out);
+        if !self.published.load(Ordering::SeqCst) {
+            return (None, false);
+        }
+        self.lock().fill_interest(port_idx, out)
     }
 
     /// Runs the port for the readiness in `fired`, or for its timers/deferred
     /// work when nothing fired. Returns `true` if the port's watch set,
     /// flushing state, or deadlines changed and the reactor should rebuild.
     pub(crate) fn on_event(&self, fired: &[Fired], now: Instant) -> bool {
+        if !self.published.load(Ordering::SeqCst) {
+            return false;
+        }
         let scheduled = !fired.is_empty();
-        let (table, trap, port) = (&self.host.table, self.host.trap.as_ref(), self.port());
+        let (table, trap, port) = (&self.host.table, self.host.trap.as_ref(), self.port);
         if scheduled {
             table.trace_scheduled(port, true, trap);
         }
@@ -1966,12 +2137,13 @@ impl PortDriver for InetDriver {
     }
 
     fn close(&self) {
-        let port = self.0.port();
+        let port = self.0.port;
         let taken_sockets = self.0.with(RawWord::NIL, |desc, cx| {
             let taken = desc.stop(cx);
             // The port is gone: a busy state a held command left must not reach
             // the table for it, nor anything else `with` would apply.
             desc.deferred_unbusy = false;
+            desc.deferred_finish_close = false;
             desc.flushing = false;
             cx.exit = None;
             cx.unbusy = false;
@@ -2103,9 +2275,9 @@ mod tests {
             Ok(ok(&[]))
         );
         assert_eq!(desc.selections.len(), 1);
-        assert_eq!(desc.selections[0].event, first.as_raw_fd());
+        assert_eq!(desc.selections[0].event(), first.as_raw_fd());
         assert!(
-            desc.selections[0].fd.is_none(),
+            !desc.selections[0].fd.target.is_owned(),
             "FDOPEN donor watch must poll caller ordinal without holding an extra OwnedFd"
         );
         let first_dup_weak = Arc::downgrade(desc.socket.as_ref().expect("first socket installed"));
@@ -2123,9 +2295,9 @@ mod tests {
             "superseded donor duplicate must drop immediately when self.socket is replaced"
         );
         assert_eq!(desc.selections.len(), 2);
-        assert_eq!(desc.selections[1].event, second.as_raw_fd());
-        assert!(desc.selections[0].fd.is_none());
-        assert!(desc.selections[1].fd.is_none());
+        assert_eq!(desc.selections[1].event(), second.as_raw_fd());
+        assert!(!desc.selections[0].fd.target.is_owned());
+        assert!(!desc.selections[1].fd.target.is_owned());
 
         // Repeating FDOPEN with the same donor fd number also drops the superseded
         // duplicate immediately without growing `selections`.
@@ -2139,11 +2311,11 @@ mod tests {
             "superseded FDOPEN duplicate must be released rather than leaked"
         );
         assert_eq!(desc.selections.len(), 2);
-        assert!(desc.selections[1].fd.is_none());
+        assert!(!desc.selections[1].fd.target.is_owned());
 
         let prev_rev = desc.selections_rev;
         desc.sock_select(SEL_WRITE, true);
-        assert!(desc.selections[1].fd.is_none());
+        assert!(!desc.selections[1].fd.target.is_owned());
         assert_ne!(desc.selections_rev, prev_rev);
 
         // Dropping `Desc` releases DREAM's current duplicate while leaving donors open.
@@ -2235,14 +2407,7 @@ mod tests {
         let harness = Harness::new();
         let (mut desc, _peer) = connected();
         desc.ignored = true;
-        let port_arc = Arc::new(InetPort {
-            proto: InetProto::Tcp,
-            host: Arc::clone(&harness.host),
-            port: OnceLock::new(),
-            binary_io: true,
-            desc: Mutex::new(desc),
-        });
-        let _ = port_arc.port.set(testing::PORT);
+        let port_arc = bare_port(&harness, desc);
         let drv = InetDriver(Arc::clone(&port_arc));
 
         let reentered = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2378,7 +2543,7 @@ mod tests {
         connected_desc.opts.active = opts::ActiveMode::True;
         connected_desc.opts.high = 10;
         connected_desc.opts.low = 4;
-        connected_desc.opts.send_timeout = Some(50);
+        connected_desc.opts.send_timeout = 50;
         connected_desc.opts.send_timeout_close = true;
         connected_desc.opts.exit_on_close = true;
         *inet_port.lock() = connected_desc;
@@ -2473,6 +2638,30 @@ mod tests {
                 .table
                 .port_command(port, owner, Some(&testing::command(b"y")), 0, 0, trap);
         assert_eq!(again, Err(PortError::BadArg));
+    }
+
+    /// A port that is in no port table.
+    fn bare_port(harness: &Harness, desc: Desc) -> Arc<InetPort> {
+        Arc::new(InetPort {
+            proto: desc.proto,
+            host: Arc::clone(&harness.host),
+            port: testing::PORT,
+            published: AtomicBool::new(true),
+            binary_io: true,
+            desc: Mutex::new(desc),
+        })
+    }
+
+    /// The readiness the reactor would report for `desc`'s only selection.
+    fn fired(desc: &Desc) -> Fired {
+        let [selection] = desc.selections.as_slice() else {
+            panic!("{} selections", desc.selections.len());
+        };
+        Fired {
+            key: selection.fd.handle.key(),
+            watches: selection.watches,
+            nval: false,
+        }
     }
 
     /// A port opened in the harness table with `desc`, kept away from the
@@ -2608,10 +2797,8 @@ mod tests {
         desc.ignored = false;
         desc.sock_select(SEL_READ, true);
         let (port, inet_port, owner, slot) = held_port(&harness, InetProto::Tcp, desc);
-        let (event, epoch) = {
-            let desc = inet_port.lock();
-            (desc.selections[0].event, desc.selections[0].epoch)
-        };
+        let readable = fired(&inet_port.lock());
+        assert!(readable.watches.read.is_some() && readable.watches.write.is_none());
         rustix::io::write(&peer, b"late").expect("peer writes");
 
         // The driver's half of the held command, before the table retires it.
@@ -2625,13 +2812,6 @@ mod tests {
             matches!(outcome, SyncWriteOutcome::Exited(_)),
             "{outcome:?}"
         );
-        let readable = Fired {
-            event,
-            epoch,
-            readable: true,
-            writable: false,
-            nval: false,
-        };
         inet_port.on_event(&[readable], Instant::now());
         assert!(signals_of(&harness, &slot).is_empty());
         assert!(harness.host.table.port_info(port).is_some());
@@ -2718,17 +2898,8 @@ mod tests {
             harness.host.table.port_info(port).is_some(),
             "flushing its close"
         );
-        let (event, epoch) = {
-            let desc = inet_port.lock();
-            (desc.selections[0].event, desc.selections[0].epoch)
-        };
-        let writable = Fired {
-            event,
-            epoch,
-            readable: false,
-            writable: true,
-            nval: false,
-        };
+        let writable = fired(&inet_port.lock());
+        assert!(writable.watches.write.is_some() && writable.watches.read.is_none());
         inet_port.on_event(&[writable], Instant::now());
 
         let signals = signals_of(&harness, &slot);
@@ -2807,14 +2978,7 @@ mod tests {
 
         // Also verify `InetDriver::control_from` propagates `Err(ATOM_BADARG)` directly
         // for both GETSTAT and SUBSCRIBE.
-        let port_arc = Arc::new(InetPort {
-            proto: InetProto::Tcp,
-            host: Arc::clone(&harness.host),
-            port: OnceLock::new(),
-            binary_io: true,
-            desc: Mutex::new(desc),
-        });
-        let _ = port_arc.port.set(testing::PORT);
+        let port_arc = bare_port(&harness, desc);
         let drv = InetDriver(Arc::clone(&port_arc));
         assert_eq!(
             drv.control_from(CALLER, CONTROL_MAGIC + req::GETSTAT, &[99]),
@@ -2837,14 +3001,7 @@ mod tests {
     #[test]
     fn driver_close_drops_a_deferred_unbusy() {
         let harness = Harness::new();
-        let port_arc = Arc::new(InetPort {
-            proto: InetProto::Tcp,
-            host: Arc::clone(&harness.host),
-            port: OnceLock::new(),
-            binary_io: true,
-            desc: Mutex::new(Desc::new(InetProto::Tcp)),
-        });
-        let _ = port_arc.port.set(testing::PORT);
+        let port_arc = bare_port(&harness, Desc::new(InetProto::Tcp));
         port_arc.lock().deferred_unbusy = true;
         InetDriver(Arc::clone(&port_arc)).close();
         assert!(!port_arc.lock().deferred_unbusy);
@@ -2943,16 +3100,15 @@ mod tests {
         };
 
         let (_, owner_pid, _) = harness.host.trap.dir.reserve_pid_on(0);
-        let mut active_init = Desc::new(InetProto::Udp);
-        active_init.opts.active = opts::ActiveMode::True;
         let port_word = harness
             .host
-            .open_desc(
-                active_init,
+            .open_with(
+                InetProto::Udp,
                 0,
                 owner_pid,
                 true,
-                dreamvm_core_actor::io_port_driver::PortConfig::default(),
+                PortConfig::default(),
+                |desc| desc.opts.active = opts::ActiveMode::True,
             )
             .expect("open udp_inet port");
         let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
@@ -2999,12 +3155,12 @@ mod tests {
             assert!(
                 d.selections
                     .iter()
-                    .any(|s| s.event == donors[0].as_raw_fd())
+                    .any(|s| s.event() == donors[0].as_raw_fd())
             );
             assert!(
                 !d.selections
                     .iter()
-                    .any(|s| s.event == donors[31].as_raw_fd())
+                    .any(|s| s.event() == donors[31].as_raw_fd())
             );
         }
         harness.host.reactor.wake();
@@ -3062,8 +3218,8 @@ mod tests {
         {
             let mut d = inet_port.lock();
             for s in &mut d.selections {
-                if s.event != last_donor.as_raw_fd() {
-                    s.mode |= SEL_WRITE;
+                if s.event() != last_donor.as_raw_fd() {
+                    s.select(port_word.0, false, true);
                 }
             }
             d.selections_rev = d.selections_rev.wrapping_add(1);
@@ -3080,7 +3236,7 @@ mod tests {
                 1,
                 "reactor must prune closed donor ordinals when EPOLL_CTL_MOD reports ENOENT/EBADF"
             );
-            assert_eq!(d.selections[0].event, last_donor.as_raw_fd());
+            assert_eq!(d.selections[0].event(), last_donor.as_raw_fd());
         }
 
         // Confirm no busy-spin (`selections_rev` stays stable while idle) and
@@ -3235,8 +3391,8 @@ mod tests {
         // on the recycled pipe's `struct file` and prunes `donor1_raw` instead of adding it.
         {
             let mut d = inet_port.lock();
-            if let Some(sel) = d.selections.iter_mut().find(|s| s.event == donor1_raw) {
-                sel.mode |= SEL_WRITE;
+            if let Some(sel) = d.selections.iter_mut().find(|s| s.event() == donor1_raw) {
+                sel.select(port_word.0, false, true);
                 d.selections_rev = d.selections_rev.wrapping_add(1);
             }
         }
@@ -3246,7 +3402,7 @@ mod tests {
             .lock()
             .selections
             .iter()
-            .any(|s| s.event == donor1_raw)
+            .any(|s| s.event() == donor1_raw)
             && Instant::now() < prune_deadline
         {
             std::thread::sleep(Duration::from_millis(5));
@@ -3256,7 +3412,7 @@ mod tests {
                 .lock()
                 .selections
                 .iter()
-                .any(|s| s.event == donor1_raw),
+                .any(|s| s.event() == donor1_raw),
             "EPOLL_CTL_MOD ENOENT on recycled pipe fd must prune stale donor watch"
         );
         assert_eq!(inet_port.lock().stats.recv_cnt, 0);
@@ -3275,7 +3431,7 @@ mod tests {
         rustix::net::listen(&listener, 4).expect("listen");
 
         let mut desc = Desc::new(InetProto::Tcp);
-        desc.socket = Some(Arc::new(listener));
+        desc.install_socket(listener);
         desc.family = Some(Family::Local);
         desc.state = STATE_LISTENING;
 
@@ -3511,14 +3667,14 @@ mod tests {
             .lock()
             .selections
             .iter()
-            .any(|s| s.event == donor1_raw)
+            .any(|s| s.event() == donor1_raw)
             && Instant::now() < dl1
         {
             std::thread::sleep(Duration::from_millis(5));
         }
         {
             let d = inet_port.lock();
-            assert!(!d.selections.iter().any(|s| s.event == donor1_raw));
+            assert!(!d.selections.iter().any(|s| s.event() == donor1_raw));
             assert_eq!(d.stats.recv_cnt, 0);
             assert!(!d.close.close_sent);
         }
@@ -3589,14 +3745,14 @@ mod tests {
             .lock()
             .selections
             .iter()
-            .any(|s| s.event == donor2_raw)
+            .any(|s| s.event() == donor2_raw)
             && Instant::now() < dl2
         {
             std::thread::sleep(Duration::from_millis(5));
         }
         {
             let d = inet_port.lock();
-            assert!(!d.selections.iter().any(|s| s.event == donor2_raw));
+            assert!(!d.selections.iter().any(|s| s.event() == donor2_raw));
             assert_eq!(d.stats.recv_cnt, 0);
             assert!(!d.close.close_sent);
         }
@@ -3648,6 +3804,7 @@ mod tests {
         desc.opts.active = opts::ActiveMode::True;
         desc.sock_select(SEL_READ, true);
         let old_epoch = desc.fd_epoch;
+        let stale = fired(&desc);
 
         // Reinstall `donor_raw` via a second `FDOPEN`, advancing `fd_epoch`.
         assert_eq!(
@@ -3666,19 +3823,10 @@ mod tests {
             &mut cx,
             &[
                 Fired {
-                    event: donor_raw,
-                    epoch: old_epoch,
-                    readable: false,
-                    writable: false,
                     nval: true,
+                    ..stale
                 },
-                Fired {
-                    event: donor_raw,
-                    epoch: old_epoch,
-                    readable: true,
-                    writable: false,
-                    nval: false,
-                },
+                stale,
             ],
             now,
         );
@@ -3688,17 +3836,8 @@ mod tests {
         assert!(harness.take_messages(&mut cx).is_empty());
 
         // Matching `new_epoch` delivers normally.
-        desc.on_event(
-            &mut cx,
-            &[Fired {
-                event: donor_raw,
-                epoch: new_epoch,
-                readable: true,
-                writable: false,
-                nval: false,
-            }],
-            now,
-        );
+        let current = fired(&desc);
+        desc.on_event(&mut cx, &[current], now);
         assert_eq!(desc.stats.recv_cnt, 1);
     }
 
@@ -3793,7 +3932,7 @@ mod tests {
             assert!(
                 d.selections
                     .iter()
-                    .any(|s| s.event == donor1.as_raw_fd() && (s.mode & SEL_READ != 0))
+                    .any(|s| s.event() == donor1.as_raw_fd() && s.watches.read.is_some())
             );
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -3937,7 +4076,7 @@ mod tests {
         let clamp = crate::net::raw_sockopt::ScopedSoftNofileClamp::zero().expect("clamp nofile");
         {
             let mut d = inet_port.lock();
-            d.selections.retain(|s| s.event != donor_raw);
+            d.selections.retain(|s| s.event() != donor_raw);
             d.selections_rev = d.selections_rev.wrapping_add(1);
         }
         harness.host.reactor.wake();
@@ -4229,5 +4368,349 @@ mod tests {
 
         driver.close();
         drop((donor, peer));
+    }
+
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn open_tcp(harness: &Harness) -> (RawWord, Arc<InetPort>) {
+        let (_, owner, _) = harness.host.trap.dir.reserve_pid_on(0);
+        let port = harness
+            .host
+            .open(InetProto::Tcp, 0, owner, true, PortConfig::default())
+            .expect("open port");
+        (port, harness.host.reactor.port(port.0).expect("registered"))
+    }
+
+    fn fdopen_local_stream(raw: i32) -> Vec<u8> {
+        [&[5, 1][..], &raw.to_be_bytes(), &0u32.to_be_bytes()].concat()
+    }
+
+    fn stream_pair() -> (OwnedFd, OwnedFd) {
+        let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+        rustix::net::socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).expect("pair")
+    }
+
+    /// Two ports on one donor: one reads it while the other waits to write.
+    #[test]
+    fn two_ports_split_the_directions_of_one_descriptor() {
+        let harness = Harness::new();
+        let (donor, peer) = stream_pair();
+        let (_, reader) = open_tcp(&harness);
+        let (_, writer) = open_tcp(&harness);
+        for port in [&reader, &writer] {
+            let reply = InetDriver(Arc::clone(port)).control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &fdopen_local_stream(donor.as_raw_fd()),
+            );
+            assert_eq!(reply, Ok(ok(&[])));
+        }
+        {
+            let mut desc = reader.lock();
+            desc.opts.active = opts::ActiveMode::True;
+            desc.sock_select(SEL_READ, true);
+        }
+        let big = vec![7u8; 4 << 20];
+        writer.with(CALLER, |desc, cx| {
+            desc.tcp_command(cx, &testing::command(&big));
+            assert!(desc.output_len > 0 && desc.event_mask == SEL_WRITE);
+        });
+        harness.host.reactor.wake();
+
+        rustix::io::write(&peer, b"in").expect("peer writes");
+        wait_until("the reader", || reader.lock().stats.recv_oct == 2);
+        assert!(writer.lock().output_len > 0);
+        let (mut got, mut buf) = (0, vec![0u8; 1 << 16]);
+        wait_until("the writer", || writer.lock().output_len < big.len());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while got < big.len() && Instant::now() < deadline {
+            match rustix::io::read(&peer, &mut buf) {
+                Ok(n) => got += n,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert_eq!(got, big.len());
+        wait_until("the queue to drain", || writer.lock().output_len == 0);
+        assert_eq!(writer.lock().stats.recv_oct, 0);
+        harness.host.stop();
+    }
+
+    /// The `socket` NIF selecting a port's descriptor ends the port's select,
+    /// and a sample from before that stays dead when the port selects again.
+    #[test]
+    fn a_nif_select_invalidates_a_ports_earlier_readiness() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (mut desc, peer) = connected();
+        desc.opts.active = opts::ActiveMode::True;
+        desc.sock_select(SEL_READ, true);
+        rustix::io::write(&peer, b"data").expect("peer writes");
+        let sampled = fired(&desc);
+
+        let sock = dreamvm_core_heap::cold_resources::ColdHandleId {
+            kind: dreamvm_core_heap::cold_resources::ColdKind::Resource,
+            slot_idx: 1,
+            generation: 1,
+        };
+        desc.custody.lock().claim_nif(sock, sampled.key);
+        desc.on_event(&mut cx, &[sampled], Instant::now());
+        assert_eq!(desc.stats.recv_cnt, 0);
+
+        desc.sock_select(SEL_READ, true);
+        assert!(desc.custody.lock().nif_owner(sampled.key).is_none());
+        let invalid = Fired {
+            nval: true,
+            ..sampled
+        };
+        desc.on_event(&mut cx, &[sampled, invalid], Instant::now());
+        assert_eq!((desc.stats.recv_cnt, desc.selections.len()), (0, 1));
+        let current = fired(&desc);
+        desc.on_event(&mut cx, &[current], Instant::now());
+        assert_eq!(desc.stats.recv_cnt, 1);
+    }
+
+    #[test]
+    fn fdopen_refuses_a_donor_it_cannot_tell_from_the_numbers_holder() {
+        let harness = Harness::new();
+        let mut cx = harness.ctx();
+        let (donor, _peer) = stream_pair();
+        let request = fdopen_local_stream(donor.as_raw_fd());
+        let custody = Arc::new(FdCustodyTable::new());
+        custody.lock().ambiguous_identity = true;
+        let mut first = Desc::for_port(InetProto::Tcp, Arc::clone(&custody), 1);
+        let mut second = Desc::for_port(InetProto::Tcp, custody, 2);
+        assert_eq!(first.inet_ctl(&mut cx, req::FDOPEN, &request), Ok(ok(&[])));
+        assert_eq!(
+            second.inet_ctl(&mut cx, req::FDOPEN, &request),
+            Ok(error("ebusy"))
+        );
+        assert!(second.socket.is_none() && second.state == STATE_CLOSED);
+        drop(first);
+        assert_eq!(second.inet_ctl(&mut cx, req::FDOPEN, &request), Ok(ok(&[])));
+    }
+
+    #[test]
+    fn a_reactor_that_cannot_run_registers_and_opens_nothing() {
+        let harness = Harness::new();
+        let reactor = &harness.host.reactor;
+        reactor.stop();
+        let port = bare_port(&harness, Desc::new(InetProto::Tcp));
+        assert_eq!(
+            reactor.register(testing::PORT.0, &port),
+            Err(PortError::SystemLimit)
+        );
+        assert!(reactor.port_keys().is_empty());
+        let (_, owner, _) = harness.host.trap.dir.reserve_pid_on(0);
+        assert_eq!(
+            harness
+                .host
+                .open(InetProto::Tcp, 0, owner, true, PortConfig::default()),
+            Err(PortError::SystemLimit)
+        );
+        assert_eq!(harness.host.table.live_port_count(), 0);
+    }
+
+    #[test]
+    fn a_port_is_complete_before_it_is_published_and_undone_when_it_cannot_be() {
+        let harness = Harness::new();
+        let host = &harness.host;
+        let (ours, peer) = stream_pair();
+        // No such process to link to.
+        let opened = host.open_with(
+            InetProto::Tcp,
+            0,
+            CALLER,
+            true,
+            PortConfig::default(),
+            |desc| {
+                assert!(host.table.port_info(RawWord(desc.port_key)).is_none());
+                desc.install_socket(ours);
+                desc.state = STATE_CONNECTED;
+                desc.sock_select(SEL_READ, true);
+            },
+        );
+        assert_eq!(opened, Err(PortError::NoProc));
+        assert_eq!(host.table.live_port_count(), 0);
+        assert!(host.reactor.port_keys().is_empty());
+        // The reactor may have seen the port, but holds nothing of it.
+        wait_until("the socket to close", || {
+            rustix::io::read(&peer, &mut [0u8; 1]) == Ok(0)
+        });
+
+        let (mut desc, peer) = connected();
+        desc.opts.active = opts::ActiveMode::True;
+        desc.sock_select(SEL_READ, true);
+        rustix::io::write(&peer, b"early").expect("peer writes");
+        let readable = fired(&desc);
+        let port = bare_port(&harness, desc);
+        port.published.store(false, Ordering::SeqCst);
+        let mut interest = Vec::new();
+        assert_eq!(port.fill_interest(0, &mut interest), (None, false));
+        assert!(interest.is_empty());
+        assert!(!port.on_event(&[readable], Instant::now()));
+        assert_eq!(port.lock().stats.recv_cnt, 0);
+    }
+
+    #[test]
+    fn stopping_the_host_closes_its_ports_and_lets_it_go() {
+        let harness = Harness::new();
+        let (_, selecting) = open_tcp(&harness);
+        let (closing, flushing) = open_tcp(&harness);
+        open_tcp(&harness);
+        let (donor, _peer) = stream_pair();
+        for port in [&selecting, &flushing] {
+            let reply = InetDriver(Arc::clone(port)).control(
+                CONTROL_MAGIC + req::FDOPEN,
+                &fdopen_local_stream(donor.as_raw_fd()),
+            );
+            assert_eq!(reply, Ok(ok(&[])));
+        }
+        selecting.lock().sock_select(SEL_READ, true);
+        // A close waiting behind output the peer does not read.
+        flushing.with(CALLER, |desc, cx| {
+            desc.tcp_command(cx, &testing::command(&vec![0; 4 << 20]));
+        });
+        let host = &harness.host;
+        let normal = host.atoms.normal;
+        host.table
+            .close_port(closing, normal, host.trap.as_ref())
+            .expect("close");
+        assert!(host.table.port_info(closing).is_some(), "flushing");
+
+        host.stop();
+        assert_eq!(host.table.live_port_count(), 0);
+        assert!(host.table.port_info(closing).is_none());
+        assert!(host.reactor.port_keys().is_empty());
+        host.stop();
+        drop((selecting, flushing));
+        let host = Arc::downgrade(&harness.host);
+        drop(harness);
+        assert!(host.upgrade().is_none(), "a port still holds the host");
+    }
+
+    /// A port closing behind queued output on `desc`'s selected donor.
+    fn closing_port(harness: &Harness) -> (RawWord, Arc<InetPort>, OwnedFd, OwnedFd) {
+        let (donor, peer) = stream_pair();
+        let mut desc = Desc::new(InetProto::Tcp);
+        let request = fdopen_local_stream(donor.as_raw_fd());
+        assert_eq!(
+            desc.inet_ctl(&mut harness.ctx(), req::FDOPEN, &request),
+            Ok(ok(&[]))
+        );
+        desc.output.push_back(b"queued".to_vec());
+        desc.output_len = 6;
+        desc.sock_select(SEL_WRITE, true);
+        let (port, inet_port, _, _) = held_port(harness, InetProto::Tcp, desc);
+        let host = &harness.host;
+        host.table
+            .close_port(port, host.atoms.normal, host.trap.as_ref())
+            .expect("close");
+        assert!(host.table.port_info(port).is_some(), "flushing its close");
+        (port, inet_port, donor, peer)
+    }
+
+    #[test]
+    fn a_closing_port_reads_nothing_and_ends_when_its_donor_is_gone() {
+        let harness = Harness::new();
+        let (port, inet_port, _donor, peer) = closing_port(&harness);
+        let invalid = {
+            let mut desc = inet_port.lock();
+            desc.opts.active = opts::ActiveMode::True;
+            desc.sock_select(SEL_READ, true);
+            rustix::io::write(&peer, b"late").expect("peer writes");
+            let mut interest = Vec::new();
+            desc.fill_interest(0, &mut interest);
+            assert!(interest.iter().all(|w| w.watches.read.is_none()));
+            let mut readable = fired(&desc);
+            readable.watches.write = None;
+            desc.on_event(&mut harness.ctx(), &[readable], Instant::now());
+            assert_eq!(desc.stats.recv_cnt, 0);
+            Fired {
+                nval: true,
+                ..fired(&desc)
+            }
+        };
+        inet_port.on_event(&[invalid], Instant::now());
+        assert!(harness.host.table.port_info(port).is_none());
+    }
+
+    /// A command runs while the port table holds the port, so a close it
+    /// completes waits for the reactor.
+    #[test]
+    fn a_close_completed_by_a_held_command_is_finished_by_the_reactor() {
+        let harness = Harness::new();
+        let (port, inet_port, _donor, _peer) = closing_port(&harness);
+        let held = Held {
+            tracers: &[],
+            host: harness.host.trap.as_ref(),
+        };
+        inet_port.with_held(CALLER, held, |desc, _| desc.clear_output());
+        assert!(harness.host.table.port_info(port).is_some());
+        assert!(inet_port.lock().has_deferred());
+        inet_port.on_event(&[], Instant::now());
+        assert!(harness.host.table.port_info(port).is_none());
+        assert!(!inet_port.lock().has_deferred());
+    }
+
+    #[test]
+    fn accepted_ports_open_in_order_and_report_a_full_port_table() {
+        let harness = Harness::new();
+        let dir = testing::LocalDir::new("accept-order");
+        let path = dir.path("l");
+        let listener = testing::bound_local(SocketType::STREAM, &path);
+        rustix::io::ioctl_fionbio(&listener, true).expect("nonblock");
+        rustix::net::listen(&listener, 8).expect("listen");
+        let mut desc = Desc::new(InetProto::Tcp);
+        desc.install_socket(listener);
+        desc.family = Some(Family::Local);
+        desc.state = STATE_LISTENING;
+        let (_, inet_port, owner, slot) = held_port(&harness, InetProto::Tcp, desc);
+        // Leave room for two more ports.
+        for _ in 0..13 {
+            open_tcp(&harness);
+        }
+        let accept = |inet_port: &Arc<InetPort>| {
+            inet_port.with(owner, |desc, cx| {
+                desc.tcp_ctl(cx, req::ACCEPT, &INFINITY.to_be_bytes())
+            })
+        };
+        let connect = || {
+            let client = std::os::unix::net::UnixStream::connect(
+                std::str::from_utf8(&path).expect("a UTF-8 path"),
+            );
+            client.expect("connect")
+        };
+        for id in [0, 1, 2] {
+            assert_eq!(accept(&inet_port), Ok(ok(&[0, id])));
+        }
+        let _clients = [connect(), connect(), connect()];
+        let readable = fired(&inet_port.lock());
+        inet_port.on_event(&[readable], Instant::now());
+        let messages: Vec<String> = signals_of(&harness, &slot)
+            .into_iter()
+            .filter(|s| s.starts_with("{inet_async"))
+            .collect();
+        assert_eq!(messages.len(), 3, "got {messages:?}");
+        assert!(messages[0].contains(",0,{ok,"), "got {messages:?}");
+        assert!(messages[1].contains(",1,{ok,"), "got {messages:?}");
+        assert!(
+            messages[2].ends_with(",2,{error,system_limit}}"),
+            "got {messages:?}"
+        );
+
+        // An accept that finds a connection waiting answers the same way.
+        let _client = connect();
+        assert_eq!(accept(&inet_port), Ok(ok(&[0, 3])));
+        let messages = signals_of(&harness, &slot);
+        assert!(
+            messages[0].ends_with(",3,{error,system_limit}}"),
+            "got {messages:?}"
+        );
+        harness.host.stop();
     }
 }

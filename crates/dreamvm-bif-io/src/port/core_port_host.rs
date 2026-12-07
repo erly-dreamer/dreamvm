@@ -19,6 +19,7 @@ use std::os::fd::AsFd;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
+use crate::net::FdCustodyTable;
 use crate::port::inet::{CodeServerSource, InetHost, InetProto};
 use crate::port::ram_file::{RamFilePort, RamReply};
 use crate::port::trace_file::{TraceFileDriver, TraceFileStartError};
@@ -1350,12 +1351,7 @@ pub struct CorePortHost {
 
 impl Drop for CorePortHost {
     fn drop(&mut self) {
-        let drivers = std::mem::take(&mut *lock_poisoned(&self.os_drivers));
-        for weak in drivers {
-            if let Some(drv) = weak.upgrade() {
-                drv.close();
-            }
-        }
+        self.stop();
     }
 }
 
@@ -1370,6 +1366,27 @@ impl CorePortHost {
         max_ports: usize,
         max_buffer_bytes: usize,
     ) -> Self {
+        Self::with_fd_custody(
+            dir,
+            atoms,
+            code,
+            max_ports,
+            max_buffer_bytes,
+            Arc::default(),
+        )
+    }
+
+    /// [`Self::new`] with the descriptor select state the VM's `socket` NIF
+    /// also uses, so a descriptor that both select reports to the latest of
+    /// them.
+    pub fn with_fd_custody(
+        dir: Arc<PidSlotDirectory>,
+        atoms: &Arc<AtomTable>,
+        code: CodeServerSource,
+        max_ports: usize,
+        max_buffer_bytes: usize,
+        custody: Arc<FdCustodyTable>,
+    ) -> Self {
         let port_atoms = CorePortAtoms::new(atoms);
         let table = Arc::new(PortTable::new(
             max_ports,
@@ -1378,11 +1395,12 @@ impl CorePortHost {
             port_atoms.closed,
         ));
         let trap_host = Arc::new(DirectoryIoTrapHost::new(dir, port_atoms.as_port_atom_ids()));
-        let inet = Arc::new(InetHost::new(
+        let inet = Arc::new(InetHost::with_fd_custody(
             Arc::clone(&table),
             Arc::clone(&trap_host),
             Arc::clone(atoms),
             code,
+            custody,
         ));
         let metas: Arc<Mutex<HashMap<u64, PortRuntimeMeta>>> = Arc::new(Mutex::new(HashMap::new()));
         let metas_on_close = Arc::downgrade(&metas);
@@ -1407,6 +1425,17 @@ impl CorePortHost {
             policy: std::sync::RwLock::new(CorePortPolicy::AllowAll),
             os_drivers: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Closes the spawned-program, descriptor and inet ports and ends the inet
+    /// readiness thread. Dropping the host does the same. Call it without any
+    /// port's lock held.
+    pub fn stop(&self) {
+        let drivers = std::mem::take(&mut *lock_poisoned(&self.os_drivers));
+        for drv in drivers.iter().filter_map(Weak::upgrade) {
+            drv.close();
+        }
+        self.inet.stop();
     }
 
     fn register_os_driver(&self, drv: &Arc<OsSpawnPortDriver>) {
