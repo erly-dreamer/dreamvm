@@ -6192,13 +6192,16 @@ impl Drop for PurgeReservation {
     }
 }
 
-/// Wait on a synchronous slot transition pair with no timeout.
+/// Wait on a synchronous slot transition pair with no timeout. A storage job that waits here
+/// leaves its pool a thread, for the activation it waits for may be queued behind it.
 pub(crate) fn wait_sync_slot(pair: &Arc<(Mutex<bool>, Condvar)>) {
-    let (lock, cvar) = &**pair;
-    let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    while !*done {
-        done = cvar.wait(done).unwrap_or_else(PoisonError::into_inner);
-    }
+    storage_exec::blocking(|| {
+        let (lock, cvar) = &**pair;
+        let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            done = cvar.wait(done).unwrap_or_else(PoisonError::into_inner);
+        }
+    });
 }
 
 /// Wait on a synchronous slot transition pair until `deadline`; returns `true` if signalled.
@@ -8376,8 +8379,35 @@ impl GrainHost {
     /// Publish a started activation in the slot that `claim` holds, as
     /// [`Self::publish_if_current`] does. Whoever waits for the slot wakes after every lock is
     /// released. `fill` queues mail that goes ahead of all other; it runs only if the checks
-    /// pass, and must only queue.
+    /// pass, and must only queue. The claim must not be one that keeps casts.
     pub(crate) fn try_publish_activation<V>(
+        &self,
+        types: &RwLock<HashMap<Atom, V>>,
+        is_current: impl FnOnce(&V) -> bool,
+        key: &GrainKey,
+        claim: SlotActivationClaim,
+        started: (GrainEpoch, Option<GrainResidence>, ResidentHandle),
+        fill: impl FnOnce(),
+    ) -> Result<(), GrainError> {
+        let queue_casts = |casts: Vec<GrainEnvelope>| {
+            debug_assert!(casts.is_empty(), "a claim that keeps casts must queue them");
+        };
+        self.try_publish_activation_with_casts(
+            types,
+            is_current,
+            key,
+            claim,
+            started,
+            fill,
+            queue_casts,
+        )
+    }
+
+    /// [`Self::try_publish_activation`] for a claim that keeps casts: `queue_casts` takes
+    /// each batch that reached the slot, in arrival order, after the `fill` mail and until
+    /// none is left. Like `fill`, it must only queue.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_publish_activation_with_casts<V>(
         &self,
         types: &RwLock<HashMap<Atom, V>>,
         is_current: impl FnOnce(&V) -> bool,
@@ -8385,6 +8415,7 @@ impl GrainHost {
         claim: SlotActivationClaim,
         (epoch, residence, handle): (GrainEpoch, Option<GrainResidence>, ResidentHandle),
         fill: impl FnOnce(),
+        mut queue_casts: impl FnMut(Vec<GrainEnvelope>),
     ) -> Result<(), GrainError> {
         // Both drop after everything unlocks: dropping either wakes whoever waits for the slot.
         let mut claim = Some(claim);
@@ -8392,7 +8423,7 @@ impl GrainHost {
         let published = self.publish_if_current(types, is_current, key, residence, || {
             fill();
             claim.take().is_some_and(|claim| {
-                let (published, woken) = claim.publish(epoch, handle);
+                let (published, woken) = claim.publish(epoch, handle, &mut queue_casts);
                 waiters = Some(woken);
                 published
             })
@@ -13707,6 +13738,32 @@ run() ->
         GrainEnvelope::Cast {
             chain_id: None,
             payload: INC.to_vec(),
+        }
+    }
+
+    /// A call sent after a cast to a grain that is not running yet sees the cast's effect.
+    #[test]
+    fn a_call_after_a_cast_to_a_cold_grain_does_not_overtake_it() {
+        let vm = crate::grain_beam::test_vm::boot_probe("handoff_probe", PROBE);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _in_rt = rt.enter();
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        for n in 0..200 {
+            let key = GrainKey::from_static("handoff_probe", format!("cold{n}"));
+            host.dispatch_polyglot_cast(&key, None, INC.to_vec())
+                .expect("the cast is accepted");
+            let count =
+                rt.block_on(host.dispatch_polyglot_async_call(&key, None, None, GET.to_vec()));
+            assert_eq!(
+                count,
+                Ok(etf_int(1)),
+                "the call overtook the cast to cold{n}"
+            );
         }
     }
 

@@ -7,11 +7,11 @@
 //! Tokio workers and BEAM scheduler threads.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::collections::HashMap;
-#[cfg(all(feature = "cluster", feature = "tokio"))]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
+#[cfg(all(feature = "beam-core", feature = "tokio"))]
+use dreamvm_core_actor::grain::ChainId;
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 use dreamvm_core_actor::grain::GrainError;
 use dreamvm_core_actor::grain::{BranchId, BranchMeta, BranchRecord, GrainEpoch, GrainKey};
@@ -19,7 +19,6 @@ use erly_symbols::Atom;
 
 #[cfg(feature = "tokio")]
 use super::AsyncGrainHandle;
-#[cfg(any(feature = "beam-core", feature = "tokio"))]
 use super::GrainEnvelope;
 use super::SyncInstanceDriver;
 #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -181,6 +180,9 @@ pub(crate) enum GrainSlotState {
         #[cfg_attr(not(all(feature = "cluster", feature = "tokio")), allow(dead_code))]
         stays: bool,
         waiters: Vec<SlotWaiter>,
+        /// Casts accepted for the activation, ahead of every call that waits for it. Only a
+        /// claim made by a cast keeps them.
+        casts: Option<CastQueue>,
     },
     Resident {
         epoch: GrainEpoch,
@@ -211,7 +213,27 @@ pub(crate) enum GrainSlotState {
     },
 }
 
+/// Casts that reached an activating grain, in arrival order.
+pub(crate) struct CastQueue {
+    queue: VecDeque<GrainEnvelope>,
+    /// Most casts it holds, as the running grain's mailbox would.
+    #[cfg(all(feature = "beam-core", feature = "tokio"))]
+    capacity: usize,
+    /// Casts already drained into the actor during publication, still charged against `capacity`.
+    #[cfg(all(feature = "beam-core", feature = "tokio"))]
+    drained: usize,
+}
+
 impl GrainSlotState {
+    fn activating(claim_id: u64, stays: bool, waiters: Vec<SlotWaiter>) -> Self {
+        Self::Activating {
+            claim_id,
+            stays,
+            waiters,
+            casts: None,
+        }
+    }
+
     fn take_waiters(&mut self) -> Vec<SlotWaiter> {
         match self {
             Self::Activating { waiters, .. } | Self::Purging { waiters, .. } => {
@@ -219,6 +241,23 @@ impl GrainSlotState {
             }
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             Self::MigratingIn { waiters, .. } => core::mem::take(waiters),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The casts that reached an activating slot, which it no longer holds.
+    fn take_casts(&mut self) -> Vec<GrainEnvelope> {
+        match self {
+            Self::Activating {
+                casts: Some(casts), ..
+            } => {
+                let batch: Vec<GrainEnvelope> = casts.queue.drain(..).collect();
+                #[cfg(all(feature = "beam-core", feature = "tokio"))]
+                {
+                    casts.drained += batch.len();
+                }
+                batch
+            }
             _ => Vec::new(),
         }
     }
@@ -302,16 +341,34 @@ impl SlotActivationClaim {
     }
 
     /// Publish `handle` at `epoch` as the slot's `Resident` and return the waiters to wake
-    /// once the caller holds no lock. A stopped `handle`, or a claim a moved-in grain or the
-    /// host's shutdown replaced, publishes nothing and returns `false`.
+    /// once the caller holds no lock. Casts that reached the activating slot go to `queue`
+    /// first, in arrival order, and the slot opens only once none is left, so no caller
+    /// that waited gets ahead of a cast accepted before it. A stopped `handle`, or a claim a
+    /// moved-in grain or the host's shutdown replaced, publishes nothing and returns `false`.
     pub(crate) fn publish(
         mut self,
         epoch: GrainEpoch,
         handle: ResidentHandle,
+        mut queue: impl FnMut(Vec<GrainEnvelope>),
     ) -> (bool, SlotWaiters) {
         self.published = true;
-        self.table
-            .finish_activation_claim(&self.key, self.claim_id, Some((epoch, handle)))
+        let mut resident = handle.is_live().then(|| GrainSlotState::Resident {
+            epoch,
+            handle,
+            _active: self.table.count_active(&self.key.grain_type),
+        });
+        loop {
+            match self
+                .table
+                .finish_activation_claim(&self.key, self.claim_id, resident.take())
+            {
+                Finished::Done(published, waiters) => return (published, waiters),
+                Finished::Casts(casts, held) => {
+                    queue(casts);
+                    resident = Some(held);
+                }
+            }
+        }
     }
 }
 
@@ -387,11 +444,7 @@ impl MoveInClaim {
         if !state.is_move_in(self.claim_id) {
             return None;
         }
-        let activating = GrainSlotState::Activating {
-            claim_id: self.claim_id,
-            stays: true,
-            waiters: state.take_waiters(),
-        };
+        let activating = GrainSlotState::activating(self.claim_id, true, state.take_waiters());
         let GrainSlotState::MigratingIn { queue, .. } = core::mem::replace(state, activating)
         else {
             unreachable!("the state was MigratingIn");
@@ -458,6 +511,29 @@ impl Drop for MoveInClaim {
 /// the key waits until the guard drops.
 pub(crate) struct RewriteSlotGuard {
     _claim: SlotActivationClaim,
+}
+
+/// What [`GrainSlotTable::finish_activation_claim`] did.
+enum Finished {
+    /// The claim is over: whether a resident was published, and who waited for it.
+    Done(bool, SlotWaiters),
+    /// Casts reached the slot meanwhile and must go to the activation first: the resident
+    /// stays unpublished, and the slot stays claimed.
+    Casts(Vec<GrainEnvelope>, GrainSlotState),
+}
+
+/// What [`GrainSlotTable::cast_or_claim`] did.
+#[cfg(all(feature = "beam-core", feature = "tokio"))]
+pub(crate) enum CastProbe {
+    /// The cast is the first of the activation the caller now owns the claim for.
+    Claimed(SlotActivationClaim),
+    /// The cast is behind the casts of the activation that is starting.
+    Queued,
+    /// The activation that is starting holds as many casts as its grain's mailbox would.
+    Full,
+    /// The slot is neither idle nor starting for casts: the cast goes the way any caller
+    /// takes, and this is its payload.
+    Elsewhere(Vec<u8>),
 }
 
 /// 64-way cache-padded sharded table unifying grain residence, reservations, stubs,
@@ -593,11 +669,7 @@ impl GrainSlotTable {
         }
 
         let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
-        entry.state = GrainSlotState::Activating {
-            claim_id,
-            stays: false,
-            waiters: Vec::new(),
-        };
+        entry.state = GrainSlotState::activating(claim_id, false, Vec::new());
         (
             SlotProbe::Claimed(SlotActivationClaim {
                 table: Arc::clone(self),
@@ -607,6 +679,65 @@ impl GrainSlotTable {
             }),
             retired,
         )
+    }
+
+    /// Send a cast to the activation of `key` that is starting, or claim the slot for one that
+    /// starts with the cast ahead of all other mail. A claim made here keeps up to `capacity`
+    /// casts for the activation, which [`SlotActivationClaim::publish`] queues before any
+    /// caller that waits for it. A slot in any other state returns the payload.
+    #[cfg(all(feature = "beam-core", feature = "tokio"))]
+    pub(crate) fn cast_or_claim(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        chain_id: Option<ChainId>,
+        payload: Vec<u8>,
+        capacity: usize,
+    ) -> CastProbe {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let capacity = capacity.max(1);
+        match shard.entries.get_mut(key).map(|entry| &mut entry.state) {
+            Some(GrainSlotState::Activating {
+                casts: Some(casts), ..
+            }) => {
+                if casts.queue.len() + casts.drained >= casts.capacity {
+                    return CastProbe::Full;
+                }
+                casts
+                    .queue
+                    .push_back(GrainEnvelope::Cast { chain_id, payload });
+                return CastProbe::Queued;
+            }
+            None | Some(GrainSlotState::Cold | GrainSlotState::Passivating { .. }) => {}
+            Some(_) => return CastProbe::Elsewhere(payload),
+        }
+        let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
+        shard
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| GrainSlotEntry {
+                state: GrainSlotState::Cold,
+                branch: None,
+            })
+            .state = GrainSlotState::Activating {
+            claim_id,
+            stays: false,
+            waiters: Vec::new(),
+            casts: Some(CastQueue {
+                queue: VecDeque::from([GrainEnvelope::Cast { chain_id, payload }]),
+                capacity,
+                drained: 0,
+            }),
+        };
+        drop(shard);
+        CastProbe::Claimed(SlotActivationClaim {
+            table: Arc::clone(self),
+            key: key.clone(),
+            claim_id,
+            published: false,
+        })
     }
 
     /// Hold `key` for a rewrite of its stored records if no activation here owns it. Returns
@@ -621,11 +752,7 @@ impl GrainSlotTable {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
-        let activating = GrainSlotState::Activating {
-            claim_id,
-            stays: false,
-            waiters: Vec::new(),
-        };
+        let activating = GrainSlotState::activating(claim_id, false, Vec::new());
         // Dropped after the shard unlocks: a stopped activation's handle may own callbacks.
         let mut stopped = None;
         match shard.entries.get_mut(key) {
@@ -661,19 +788,14 @@ impl GrainSlotTable {
         })
     }
 
+    /// End the activation that `claim_id` holds: `resident` replaces it, or the slot goes
+    /// cold. A `resident` waits while casts that reached the slot are unqueued.
     fn finish_activation_claim(
         &self,
         key: &GrainKey,
         claim_id: u64,
-        published: Option<(GrainEpoch, ResidentHandle)>,
-    ) -> (bool, SlotWaiters) {
-        let resident = published
-            .filter(|(_, handle)| handle.is_live())
-            .map(|(epoch, handle)| GrainSlotState::Resident {
-                epoch,
-                handle,
-                _active: self.count_active(&key.grain_type),
-            });
+        resident: Option<GrainSlotState>,
+    ) -> Finished {
         let mut shard = self
             .shard_for(key)
             .lock()
@@ -686,7 +808,18 @@ impl GrainSlotTable {
         }) else {
             // Unlocked before `resident` drops: its handle may own callbacks.
             drop(shard);
-            return (false, SlotWaiters(Vec::new()));
+            return Finished::Done(false, SlotWaiters(Vec::new()));
+        };
+        let resident = match resident {
+            Some(resident) => {
+                let casts = entry.state.take_casts();
+                if !casts.is_empty() {
+                    drop(shard);
+                    return Finished::Casts(casts, resident);
+                }
+                Some(resident)
+            }
+            None => None,
         };
         let was_published = resident.is_some();
         let prev = core::mem::replace(&mut entry.state, resident.unwrap_or(GrainSlotState::Cold));
@@ -694,11 +827,13 @@ impl GrainSlotTable {
             shard.entries.remove(key);
         }
         drop(shard);
+        // A grain that did not start loses the casts it was to start with, as it loses any
+        // mail it was to start with.
         let waiters = match prev {
             GrainSlotState::Activating { waiters, .. } => waiters,
             _ => Vec::new(),
         };
-        (was_published, SlotWaiters(waiters))
+        Finished::Done(was_published, SlotWaiters(waiters))
     }
 
     /// Claim `key` for the successor of its resident if `predicate(epoch, &handle)` returns
@@ -723,11 +858,7 @@ impl GrainSlotTable {
         if !succeeds {
             return None;
         }
-        let activating = GrainSlotState::Activating {
-            claim_id,
-            stays: false,
-            waiters: Vec::new(),
-        };
+        let activating = GrainSlotState::activating(claim_id, false, Vec::new());
         let stopped = core::mem::replace(&mut entry.state, activating);
         // Unlocked before `stopped` drops: its handle may own callbacks.
         drop(shard);
@@ -1488,7 +1619,8 @@ mod tests {
             }))),
         };
 
-        let (published, waiters) = claim.publish(GrainEpoch(1), ResidentHandle::Async(handle));
+        let (published, waiters) =
+            claim.publish(GrainEpoch(1), ResidentHandle::Async(handle), |_| {});
         assert!(!published);
         drop(waiters);
 

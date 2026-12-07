@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+#[cfg(feature = "tokio")]
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, RwLock, Weak};
@@ -62,6 +64,8 @@ use sha2::{Digest as _, Sha256};
 use crate::grain_host::kernel::should_auto_compact_journal;
 #[cfg(feature = "tokio")]
 use crate::grain_host::mailbox::StartingCasts;
+#[cfg(feature = "tokio")]
+use crate::grain_host::slot_table::CastProbe;
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 use crate::grain_host::slot_table::MoveQueue;
 use crate::grain_host::slot_table::{
@@ -2617,10 +2621,11 @@ impl GrainHost {
         chain_id: Option<ChainId>,
         payload: Vec<u8>,
     ) -> Result<(), GrainError> {
-        let options = match self.beam_type_or_worker(key)? {
+        let beam_type = match self.beam_type_or_worker(key)? {
             Ok(worker) => return self.cast_to_beam_actor(&worker, chain_id, payload, false),
-            Err(beam_type) => beam_type.options,
+            Err(beam_type) => beam_type,
         };
+        let options = beam_type.options;
         let running = || match self.slots.lookup_resident(key) {
             Some((_, ResidentHandle::Beam(actor)))
                 if actor.owns_grain()
@@ -2636,6 +2641,20 @@ impl GrainHost {
         if let Some(actor) = running() {
             return self.cast_to_beam_actor(&actor, chain_id, payload, false);
         }
+        let payload =
+            match self
+                .slots
+                .cast_or_claim(key, chain_id, payload, options.max_queued_requests)
+            {
+                CastProbe::Queued => return Ok(()),
+                CastProbe::Full => return Err(GrainError::ActivationQueueFull),
+                CastProbe::Claimed(claim) => {
+                    self.start_claimed_beam_cast(key, beam_type, claim);
+                    return Ok(());
+                }
+                CastProbe::Elsewhere(payload) => payload,
+            };
+        // Another activation owns the slot, and the cast starts or finds the grain after it.
         let place = self
             .beam
             .starting_casts
@@ -2653,6 +2672,37 @@ impl GrainHost {
             drop(place);
         });
         Ok(())
+    }
+
+    /// Start the activation that `claim` holds, whose cast is its first mail, off the
+    /// caller's thread. Should the job never run or be refused, the claim is released and
+    /// whoever waits for it hears, though the job stays queued where the executor keeps it.
+    #[cfg(feature = "tokio")]
+    fn start_claimed_beam_cast(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        beam_type: BeamGrainType,
+        claim: SlotActivationClaim,
+    ) {
+        let held = Arc::new(Mutex::new(Some(claim)));
+        let host = Arc::clone(self);
+        let job_key = key.clone();
+        let job_held = Arc::clone(&held);
+        let submitted = catch_unwind(AssertUnwindSafe(|| {
+            self.spawn_blocking_io(move || {
+                let claim = lock(&job_held).take();
+                if let Some(claim) = claim {
+                    let _ =
+                        host.activate_claimed_beam(&job_key, &beam_type, claim, &mut Vec::new());
+                }
+            });
+        }));
+        if let Err(refusal) = submitted {
+            // Dropped unlocked: it wakes the waiters.
+            let claim = lock(&held).take();
+            drop(claim);
+            resume_unwind(refusal);
+        }
     }
 
     pub(crate) fn resolve_or_activate_beam(
@@ -2780,7 +2830,17 @@ impl GrainHost {
             epoch,
             schema: options.schema,
         });
-        self.try_publish_activation(
+        // Ahead of all other mail, the backlog and then the casts that reached the slot while
+        // the grain started.
+        let queue = |mail: Vec<GrainEnvelope>| {
+            let actor = &pending.actor;
+            let mut cell = lock(&actor.cell);
+            for env in mail {
+                let queued = self.insert_beam_envelope(actor, &mut cell, env);
+                cell.pre_ready_env_ids.push(queued);
+            }
+        };
+        self.try_publish_activation_with_casts(
             &self.beam.types,
             |current| current.runs_as == beam_type.runs_as,
             key,
@@ -2790,14 +2850,8 @@ impl GrainHost {
                 residence,
                 ResidentHandle::Beam(Arc::clone(&pending.actor)),
             ),
-            || {
-                let actor = &pending.actor;
-                let mut cell = lock(&actor.cell);
-                for env in backlog.drain(..) {
-                    let queued = self.insert_beam_envelope(actor, &mut cell, env);
-                    cell.pre_ready_env_ids.push(queued);
-                }
-            },
+            || queue(core::mem::take(backlog)),
+            &queue,
         )?;
         for rem in reminders {
             self.schedule_reminder_local(key.clone(), epoch, rem);
@@ -10333,6 +10387,188 @@ pub(crate) mod test_vm {
             other => panic!("{module}:run/0 returned {other:?}"),
         }
         vm
+    }
+}
+
+/// A cast that starts a cold grain, and the callers that wait for it.
+#[cfg(all(test, feature = "tokio"))]
+mod cast_start_tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{ChainId, GrainKey};
+
+    use crate::grain_host::slot_table::CastProbe;
+    use crate::grain_host::{GrainEnvelope, GrainHost, ReplyResponder, wait_sync_reply_for};
+
+    const PROBE: &str = r#"
+-module(cast_start_probe).
+-export([activate/2, handle_call/3, handle_cast/2, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+handle_call(get, _From, S) -> {reply, S, S}.
+handle_cast(inc, S) -> {noreply, S + 1}.
+
+run() ->
+    ok = dreamvm_grain:register_type(cast_start_probe, #{durability => none}),
+    ok.
+"#;
+
+    /// ETF for the atoms `get` and `inc`.
+    const GET: [u8; 6] = [131, 119, 3, b'g', b'e', b't'];
+    const INC: [u8; 6] = [131, 119, 3, b'i', b'n', b'c'];
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn host_and_key(
+        id: &str,
+    ) -> (
+        std::sync::Arc<GrainHost>,
+        GrainKey,
+        crate::core_vm::VmIsolate,
+    ) {
+        let vm = super::test_vm::boot_probe("cast_start_probe", PROBE);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        assert!(
+            host.tokio_handle_opt().is_none(),
+            "the host has no Tokio runtime, so storage jobs run on the fallback pool"
+        );
+        (host, GrainKey::from_static("cast_start_probe", id), vm)
+    }
+
+    /// Calls that wait for a starting grain take no more of the pool than leaves a thread
+    /// for the job that starts it, though the job is queued behind all of them.
+    #[test]
+    fn many_calls_waiting_for_a_cast_do_not_starve_its_start() {
+        let (host, key, _vm) = host_and_key("many");
+        let beam_type = host.beam.get_type(&key.grain_type).expect("registered");
+        // The cast holds the slot, and its start has yet to be submitted.
+        let CastProbe::Claimed(claim) = host.slots.cast_or_claim(&key, None, INC.to_vec(), 8)
+        else {
+            panic!("the cast claims the cold slot");
+        };
+        let (done, results) = mpsc::channel();
+        for _ in 0..6 {
+            let (host, key, done) = (host.clone(), key.clone(), done.clone());
+            host.clone().spawn_blocking_io(move || {
+                let _ = done.send(host.resolve_or_activate_beam(&key).map(|_| ()));
+            });
+        }
+        let starter = host.clone();
+        let started_key = key.clone();
+        host.spawn_blocking_io(move || {
+            let started =
+                starter.activate_claimed_beam(&started_key, &beam_type, claim, &mut Vec::new());
+            let _ = done.send(started.map(|_| ()));
+        });
+        for _ in 0..7 {
+            assert_eq!(
+                results.recv_timeout(WAIT),
+                Ok(Ok(())),
+                "a job waits for a start that is queued behind it"
+            );
+        }
+    }
+
+    /// A call sent after two casts to a grain that is starting runs after both, though the
+    /// start is held open until the call is on its way.
+    #[test]
+    fn a_call_after_two_casts_to_a_starting_grain_sees_both() {
+        let (host, key, _vm) = host_and_key("two");
+        let beam_type = host.beam.get_type(&key.grain_type).expect("registered");
+        let CastProbe::Claimed(claim) = host.slots.cast_or_claim(&key, None, INC.to_vec(), 8)
+        else {
+            panic!("the cast claims the cold slot");
+        };
+        assert_eq!(
+            host.dispatch_polyglot_cast(&key, None, INC.to_vec()),
+            Ok(())
+        );
+
+        let (reply, slot) = ReplyResponder::new_sync();
+        let caller = host.clone();
+        let call_key = key.clone();
+        let call = std::thread::spawn(move || {
+            let actor = caller
+                .resolve_or_activate_beam(&call_key)
+                .expect("the grain");
+            caller.route_to_beam_actor(
+                &actor,
+                GrainEnvelope::Call {
+                    chain_id: ChainId(1),
+                    request_id: None,
+                    payload: GET.to_vec(),
+                    reply,
+                },
+                false,
+            );
+        });
+        // The call is waiting for the start, or the start has finished: either way it is last.
+        std::thread::sleep(Duration::from_millis(50));
+        host.activate_claimed_beam(&key, &beam_type, claim, &mut Vec::new())
+            .expect("the start");
+        call.join().expect("the call is sent");
+        assert_eq!(wait_sync_reply_for(&slot, Some(WAIT)), Ok(vec![131, 97, 2]));
+    }
+
+    /// Casts that fill the starting grain's queue are refused, and the rest are not lost.
+    #[test]
+    fn casts_to_a_starting_grain_are_bounded_by_its_queue() {
+        let (host, key, _vm) = host_and_key("bounded");
+        let beam_type = host.beam.get_type(&key.grain_type).expect("registered");
+        let CastProbe::Claimed(claim) = host.slots.cast_or_claim(&key, None, INC.to_vec(), 2)
+        else {
+            panic!("the cast claims the cold slot");
+        };
+        assert!(matches!(
+            host.slots.cast_or_claim(&key, None, INC.to_vec(), 2),
+            CastProbe::Queued
+        ));
+        assert!(matches!(
+            host.slots.cast_or_claim(&key, None, INC.to_vec(), 2),
+            CastProbe::Full
+        ));
+        host.activate_claimed_beam(&key, &beam_type, claim, &mut Vec::new())
+            .expect("the start");
+        let (reply, slot) = ReplyResponder::new_sync();
+        let actor = host.resolve_or_activate_beam(&key).expect("the grain");
+        host.route_to_beam_actor(
+            &actor,
+            GrainEnvelope::Call {
+                chain_id: ChainId(1),
+                request_id: None,
+                payload: GET.to_vec(),
+                reply,
+            },
+            false,
+        );
+        assert_eq!(wait_sync_reply_for(&slot, Some(WAIT)), Ok(vec![131, 97, 2]));
+        assert_eq!(
+            host.dispatch_polyglot_cast(&key, None, INC.to_vec()),
+            Ok(()),
+            "a running grain takes casts again"
+        );
+    }
+
+    /// A Tokio runtime that cannot start a blocking thread panics when the start of a cast
+    /// is submitted, with the job queued. The slot goes cold, so a call is not left waiting.
+    #[test]
+    fn a_refused_start_releases_the_slot_its_cast_claimed() {
+        let (host, key, _vm) = host_and_key("refused");
+        // No thread can have this stack, so the runtime cannot start a blocking thread.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .thread_stack_size(1 << 50)
+            .build()
+            .expect("runtime");
+        let _in_runtime = runtime.enter();
+        let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            host.dispatch_polyglot_cast(&key, None, INC.to_vec())
+        }));
+        assert!(sent.is_err(), "the runtime refused the start");
+        assert!(matches!(
+            host.slots.cast_or_claim(&key, None, INC.to_vec(), 1),
+            CastProbe::Claimed(_)
+        ));
     }
 }
 
