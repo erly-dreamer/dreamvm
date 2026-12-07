@@ -68,56 +68,73 @@ pub fn disarm_gc() -> Vec<GcEvent> {
     GC_EVENTS.with(|events| core::mem::take(&mut *events.borrow_mut()))
 }
 
-/// One session's `{long_message_queue, {Off, On}}` limits on one process.
+/// One receiver's `{long_message_queue, {Off, On}}` registration for a session,
+/// as [`crate::trace_registry::TraceRegistry::long_message_queue_limits`]
+/// publishes it. `registration` identifies the receiver's monitoring:
+/// [`crate::trace_registry::SystemMonitorSpec::rebind_msgq`] gives a new
+/// receiver, or monitoring restarted after it stopped, a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsgqRegistration {
+    pub session: Option<i64>,
+    pub registration: u64,
+    pub off: u64,
+    pub on: u64,
+}
+
+/// One registration's limits on one process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MsgqLimit {
-    session: Option<i64>,
-    off: u64,
-    on: u64,
+    limits: MsgqRegistration,
     /// The queue reached `on` and has not fallen to `off` since: OTP's
     /// `ERTS_PSD_SYSMON_MSGQ_LEN_LOW` entry for the session.
     long: bool,
 }
 
-/// A session's `long_message_queue` state changed: `true` when the queue
+/// A registration's `long_message_queue` state changed: `true` when the queue
 /// reached its `On` length, `false` when it fell back to `Off`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MsgqCrossing {
     pub session: Option<i64>,
+    /// The registration that saw it, which alone may be told of it.
+    pub registration: u64,
     pub long: bool,
 }
 
-/// A process's `long_message_queue` monitoring: the limits it last read and
-/// the crossings it has not reported yet.
+/// A process's `long_message_queue` monitoring: the registrations it last read
+/// and the crossings it has not reported yet. Every crossing names its
+/// registration, so one that outlives its receiver is never credited to a
+/// replacement, a session id a later registration reuses, or monitoring that
+/// restarted.
 #[derive(Clone, Debug, Default)]
 pub struct MsgqWatch {
     /// The [`crate::trace_registry::MonitorFlags::generation`] it read its limits at.
     pub generation: u64,
-    /// The [`crate::trace_registry::MonitorFlags::msgq_epoch`] it read them in.
-    epoch: u64,
     limits: Vec<MsgqLimit>,
     crossings: Vec<MsgqCrossing>,
 }
 
 impl MsgqWatch {
-    /// Takes the sessions' current `(session, Off, On)` limits. A session that
-    /// keeps its limits keeps its state (`erts_consolidate_all_msgq_low_sessions`),
-    /// unless all queue monitoring stopped since (a new `epoch`).
-    pub fn reread(&mut self, generation: u64, epoch: u64, limits: &[(Option<i64>, u64, u64)]) {
-        let mut previous = core::mem::take(&mut self.limits);
-        if epoch != self.epoch {
-            previous.clear();
-        }
-        self.epoch = epoch;
-        self.limits = limits
+    /// Takes the current registrations. One that stays registered keeps its
+    /// state, even with new limits (`erts_consolidate_all_msgq_low_sessions`);
+    /// a pending crossing of a registration that is gone is retired.
+    pub fn reread(&mut self, generation: u64, registrations: &[MsgqRegistration]) {
+        let previous = core::mem::take(&mut self.limits);
+        self.limits = registrations
             .iter()
-            .map(|&(session, off, on)| MsgqLimit {
-                session,
-                off,
-                on,
-                long: previous.iter().any(|p| p.session == session && p.long),
+            .map(|&limits| MsgqLimit {
+                limits,
+                long: previous.iter().any(|p| {
+                    p.long
+                        && p.limits.session == limits.session
+                        && p.limits.registration == limits.registration
+                }),
             })
             .collect();
+        self.crossings.retain(|c| {
+            registrations
+                .iter()
+                .any(|r| r.session == c.session && r.registration == c.registration)
+        });
         self.generation = generation;
     }
 
@@ -125,12 +142,13 @@ impl MsgqWatch {
     #[inline]
     pub(crate) fn grew(&mut self, len: u32) {
         let len = u64::from(len);
-        for limit in self.limits.iter_mut().filter(|l| !l.long && len >= l.on) {
+        for limit in self
+            .limits
+            .iter_mut()
+            .filter(|l| !l.long && len >= l.limits.on)
+        {
             limit.long = true;
-            self.crossings.push(MsgqCrossing {
-                session: limit.session,
-                long: true,
-            });
+            self.crossings.push(limit.crossing(true));
         }
     }
 
@@ -138,12 +156,13 @@ impl MsgqWatch {
     #[inline]
     pub(crate) fn shrank(&mut self, len: u32) {
         let len = u64::from(len);
-        for limit in self.limits.iter_mut().filter(|l| l.long && len <= l.off) {
+        for limit in self
+            .limits
+            .iter_mut()
+            .filter(|l| l.long && len <= l.limits.off)
+        {
             limit.long = false;
-            self.crossings.push(MsgqCrossing {
-                session: limit.session,
-                long: false,
-            });
+            self.crossings.push(limit.crossing(false));
         }
     }
 
@@ -153,58 +172,98 @@ impl MsgqWatch {
     }
 }
 
+impl MsgqLimit {
+    fn crossing(&self, long: bool) -> MsgqCrossing {
+        MsgqCrossing {
+            session: self.limits.session,
+            registration: self.limits.registration,
+            long,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn reg(session: Option<i64>, registration: u64, off: u64, on: u64) -> MsgqRegistration {
+        MsgqRegistration {
+            session,
+            registration,
+            off,
+            on,
+        }
+    }
+
+    fn crossing(session: Option<i64>, registration: u64, long: bool) -> MsgqCrossing {
+        MsgqCrossing {
+            session,
+            registration,
+            long,
+        }
+    }
+
     #[test]
     fn a_queue_reports_reaching_on_once_and_falling_to_off_once() {
         let mut watch = MsgqWatch::default();
-        watch.reread(1, 0, &[(None, 3, 10)]);
+        watch.reread(1, &[reg(None, 1, 3, 10)]);
         for len in 1..=12 {
             watch.grew(len);
         }
         for len in (2..12).rev() {
             watch.shrank(len);
         }
-        let long = |long| MsgqCrossing {
-            session: None,
-            long,
-        };
-        assert_eq!(watch.take_crossings(), [long(true), long(false)]);
+        assert_eq!(
+            watch.take_crossings(),
+            [crossing(None, 1, true), crossing(None, 1, false)]
+        );
         watch.grew(9);
         assert!(watch.take_crossings().is_empty());
         watch.grew(10);
-        assert_eq!(watch.take_crossings(), [long(true)]);
+        assert_eq!(watch.take_crossings(), [crossing(None, 1, true)]);
     }
 
     #[test]
-    fn rereading_keeps_a_session_that_stays_monitored_long() {
+    fn rereading_keeps_a_registration_that_stays_monitored_long() {
         let mut watch = MsgqWatch::default();
-        watch.reread(1, 0, &[(None, 3, 10), (Some(7), 1, 5)]);
+        watch.reread(1, &[reg(None, 1, 3, 10), reg(Some(7), 2, 1, 5)]);
         watch.grew(6);
         assert_eq!(watch.take_crossings().len(), 1);
-        watch.reread(2, 0, &[(Some(7), 2, 5)]);
+        watch.reread(2, &[reg(Some(7), 2, 2, 5)]);
         watch.grew(20);
         assert!(watch.take_crossings().is_empty());
         watch.shrank(2);
-        assert_eq!(
-            watch.take_crossings(),
-            [MsgqCrossing {
-                session: Some(7),
-                long: false
-            }]
-        );
+        assert_eq!(watch.take_crossings(), [crossing(Some(7), 2, false)]);
     }
 
     #[test]
-    fn monitoring_that_stopped_altogether_starts_over() {
+    fn a_replacement_registration_starts_over() {
         let mut watch = MsgqWatch::default();
-        watch.reread(1, 0, &[(None, 3, 10)]);
+        watch.reread(1, &[reg(None, 1, 3, 10)]);
         watch.grew(10);
         assert_eq!(watch.take_crossings().len(), 1);
-        watch.reread(3, 1, &[(None, 3, 10)]);
+        // The legacy receiver was replaced while the queue stayed long.
+        watch.reread(2, &[reg(None, 2, 3, 10)]);
         watch.grew(11);
+        assert_eq!(watch.take_crossings(), [crossing(None, 2, true)]);
+    }
+
+    #[test]
+    fn a_pending_crossing_of_a_replaced_registration_is_retired() {
+        let mut watch = MsgqWatch::default();
+        watch.reread(1, &[reg(Some(7), 1, 3, 10), reg(None, 2, 3, 10)]);
+        watch.grew(10);
+        // Session 7's receiver is replaced; the other session is untouched.
+        watch.reread(2, &[reg(Some(7), 3, 3, 10), reg(None, 2, 3, 10)]);
+        assert_eq!(watch.take_crossings(), [crossing(None, 2, true)]);
+    }
+
+    #[test]
+    fn a_pending_crossing_survives_a_reread_of_its_registration() {
+        let mut watch = MsgqWatch::default();
+        watch.reread(1, &[reg(None, 1, 3, 10)]);
+        watch.grew(10);
+        watch.reread(2, &[reg(None, 1, 3, 10)]);
         assert_eq!(watch.take_crossings().len(), 1);
     }
 }

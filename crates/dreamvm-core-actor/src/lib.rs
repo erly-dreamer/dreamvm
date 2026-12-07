@@ -2609,6 +2609,18 @@ impl FlushedMonitorSet {
     }
 
     #[inline]
+    #[must_use]
+    pub fn contains(&self, mon_ref: u64) -> bool {
+        if mon_ref == FLUSHED_EMPTY || mon_ref == FLUSHED_TOMB {
+            return self.small.contains(&mon_ref);
+        }
+        match self.large.as_deref() {
+            Some(tbl) => tbl.contains(mon_ref),
+            None => self.small.contains(&mon_ref),
+        }
+    }
+
+    #[inline]
     pub fn take(&mut self, mon_ref: u64) -> bool {
         if mon_ref == FLUSHED_EMPTY || mon_ref == FLUSHED_TOMB {
             if let Some(pos) = self.small.iter().position(|&r| r == mon_ref) {
@@ -3677,10 +3689,14 @@ impl ProcessEffect {
             Self::Monitor {
                 target,
                 monitor_ref,
-            } => cold
-                .get_or_insert_with(ColdSuspendedState::new_empty)
-                .outbound_monitors
-                .push(OriginMonitor::by_id(monitor_ref, target)),
+            } => {
+                let cold = cold.get_or_insert_with(ColdSuspendedState::new_empty);
+                // Its `DOWN` came first and was accepted: there is nothing left to own.
+                if !cold.flushed_monitors.contains(monitor_ref) {
+                    cold.outbound_monitors
+                        .push(OriginMonitor::by_id(monitor_ref, target));
+                }
+            }
             // OTP turns a `DOWN` signal into a message only while its monitor is
             // still in the observer's table (`erts_proc_sig_handle_incoming`), so
             // one in flight when an active monitor is removed never arrives.
@@ -4769,6 +4785,16 @@ impl Actor {
             return false;
         };
         cold.flushed_monitors.take(mon_ref)
+    }
+
+    /// Whether `mon_ref` is flushed, leaving the mark in place so every later
+    /// duplicate `DOWN` still finds it.
+    #[must_use]
+    pub fn has_flushed_monitor(&self, mon_ref: u64) -> bool {
+        self.exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|cold| cold.flushed_monitors.contains(mon_ref))
     }
 
     pub fn register_alias(&mut self, alias_ref: u64) {

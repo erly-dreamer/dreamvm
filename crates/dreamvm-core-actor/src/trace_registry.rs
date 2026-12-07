@@ -14,6 +14,7 @@ use dreamvm_core_word::RawWord;
 
 use crate::kernel::DetachedTerm;
 use crate::port_trace::PortTracer;
+use crate::system_monitor::MsgqRegistration;
 
 /// `erlang:system_monitor/2` / `trace:system/3` options of one session
 /// (`struct system_monitor_session`). A limit of `0` is off.
@@ -27,6 +28,26 @@ pub struct SystemMonitorSpec {
     pub long_message_queue: Option<(u64, u64)>,
     pub busy_port: bool,
     pub busy_dist_port: bool,
+    /// Tells this receiver's `long_message_queue` registration from every
+    /// other, `0` while there is none. [`Self::rebind_msgq`] keeps it while the
+    /// same receiver keeps monitoring queues, so a queued crossing is only
+    /// ever reported to the registration that produced it.
+    pub msgq_registration: u64,
+}
+
+impl SystemMonitorSpec {
+    /// Settles [`Self::msgq_registration`] when this spec replaces `previous`:
+    /// the same receiver that keeps monitoring queues keeps its registration;
+    /// a new receiver, or monitoring that stopped in between, starts a new one.
+    pub fn rebind_msgq(&mut self, previous: &SystemMonitorSpec) {
+        self.msgq_registration = if self.receiver.is_none() || self.long_message_queue.is_none() {
+            0
+        } else if self.receiver == previous.receiver && previous.msgq_registration != 0 {
+            previous.msgq_registration
+        } else {
+            crate::kernel::alloc_kernel_ref_id()
+        };
+    }
 }
 
 /// Timestamp kind of `system_profile/2` events (`erts_system_profile_ts_type`).
@@ -206,6 +227,9 @@ pub struct TraceRegistry {
     /// The destroyed sessions the cleaner's current round clears from each
     /// process and port (`erts_trace_cleaner_do_list`).
     pub cleaner_do: Vec<i64>,
+    /// Counts the cleaner's rounds; a [`crate::kernel::SignalEnvelope::TraceClean`]
+    /// belongs to the round it was sent in.
+    pub cleaner_round: u64,
     next_weak_id: i64,
 }
 
@@ -615,6 +639,7 @@ impl TraceRegistry {
             .chain(self.sessions.iter_mut().map(|s| &mut s.monitor));
         for spec in specs.filter(|m| m.receiver == Some(exiting)) {
             spec.receiver = None;
+            spec.msgq_registration = 0;
             changed = true;
         }
         changed
@@ -668,12 +693,40 @@ impl TraceRegistry {
         }
     }
 
-    /// Each session's `{long_message_queue, {Off, On}}` with a receiver, as
-    /// `(session, Off, On)`.
-    pub fn long_message_queue_limits(&self) -> Vec<(Option<i64>, u64, u64)> {
+    /// Starts the cleaner's next round: releases the finished round's sessions
+    /// and takes the waiting ones. Returns whether the round has sessions to clear.
+    pub fn next_cleaner_round(&mut self) -> bool {
+        for session in core::mem::take(&mut self.cleaner_do) {
+            self.forget_tracees(session);
+        }
+        self.cleaner_do = core::mem::take(&mut self.cleaner_wait);
+        self.cleaner_round += 1;
+        !self.cleaner_do.is_empty()
+    }
+
+    /// The sessions round `round` clears, none once a later round has begun
+    /// (its own sessions were released then).
+    pub fn cleaner_sessions(&self, round: u64) -> &[i64] {
+        if round == self.cleaner_round {
+            &self.cleaner_do
+        } else {
+            &[]
+        }
+    }
+
+    /// Each session's `{long_message_queue, {Off, On}}` with a receiver.
+    pub fn long_message_queue_limits(&self) -> Vec<MsgqRegistration> {
         self.monitor_specs()
             .filter(|(_, m)| m.receiver.is_some())
-            .filter_map(|(session, m)| m.long_message_queue.map(|(off, on)| (session, off, on)))
+            .filter_map(|(session, m)| {
+                let (off, on) = m.long_message_queue?;
+                Some(MsgqRegistration {
+                    session,
+                    registration: m.msgq_registration,
+                    off,
+                    on,
+                })
+            })
             .collect()
     }
 }
@@ -724,10 +777,6 @@ pub struct MonitorFlags {
     /// Counts publications, so a process's `long_message_queue` watch knows
     /// when to reread the sessions' limits.
     generation: AtomicU64,
-    /// Counts the times `long_message_queue` monitoring stopped altogether,
-    /// which ends every process's long-queue state (`erts_schedule` clears
-    /// `ERTS_PSD_SYSMON_MSGQ_LEN_LOW` while nothing monitors queues).
-    msgq_epoch: AtomicU64,
     /// `erts_debug:set_internal_state(test_long_gc_sleep, Ms)`: milliseconds
     /// every monitored collection sleeps before it is timed as finished
     /// (`erts_test_long_gc_sleep`, erl_gc.c).
@@ -749,10 +798,7 @@ impl MonitorFlags {
         self.large_heap.store(limits.large_heap, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::Relaxed);
         let flags = registry.monitor_flags();
-        let before = self.flags.swap(flags, Ordering::Relaxed);
-        if before & MONITOR_LONG_MSGQ != 0 && flags & MONITOR_LONG_MSGQ == 0 {
-            self.msgq_epoch.fetch_add(1, Ordering::Relaxed);
-        }
+        self.flags.store(flags, Ordering::Relaxed);
     }
 
     pub fn limits(&self) -> SystemMonitorLimits {
@@ -765,10 +811,6 @@ impl MonitorFlags {
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
-    }
-
-    pub fn msgq_epoch(&self) -> u64 {
-        self.msgq_epoch.load(Ordering::Relaxed)
     }
 
     pub fn test_long_gc_sleep(&self) -> u64 {
@@ -829,6 +871,25 @@ mod tests {
 
     fn state(value: i64) -> DetachedTerm {
         DetachedTerm::immediate(RawWord::small(value))
+    }
+
+    #[test]
+    fn a_cleaner_signal_clears_only_the_sessions_of_its_own_round() {
+        let mut registry = TraceRegistry {
+            cleaner_wait: vec![7],
+            ..TraceRegistry::default()
+        };
+        assert!(registry.next_cleaner_round());
+        let first = registry.cleaner_round;
+        assert_eq!(registry.cleaner_sessions(first), [7]);
+
+        registry.cleaner_wait = vec![8];
+        assert!(registry.next_cleaner_round());
+        // A signal of the finished round no longer names its sessions, and does
+        // not name the next round's before the next round sends its own.
+        assert!(registry.cleaner_sessions(first).is_empty());
+        assert_eq!(registry.cleaner_sessions(registry.cleaner_round), [8]);
+        assert!(!registry.next_cleaner_round());
     }
 
     #[test]

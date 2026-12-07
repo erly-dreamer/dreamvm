@@ -349,19 +349,21 @@ fn system_monitor_set(
     Ok(reply)
 }
 
-fn store_monitor(kctx: &KernelTurnCtx<'_>, session: &MonitorSession, spec: SystemMonitorSpec) {
+fn store_monitor(kctx: &KernelTurnCtx<'_>, session: &MonitorSession, mut spec: SystemMonitorSpec) {
     let mut registry = kctx
         .dir
         .trace_registry
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    match session {
-        MonitorSession::Legacy => registry.legacy_monitor = spec,
-        MonitorSession::Dynamic { name_atom, weak_id } => {
-            if let Some(s) = registry.session_mut(*name_atom, *weak_id) {
-                s.monitor = spec;
-            }
-        }
+    let slot = match session {
+        MonitorSession::Legacy => Some(&mut registry.legacy_monitor),
+        MonitorSession::Dynamic { name_atom, weak_id } => registry
+            .session_mut(*name_atom, *weak_id)
+            .map(|s| &mut s.monitor),
+    };
+    if let Some(slot) = slot {
+        spec.rebind_msgq(slot);
+        *slot = spec;
     }
     kctx.dir.monitor_flags.publish(&registry);
 }
@@ -626,19 +628,19 @@ pub(crate) fn watch_message_queue(dir: &PidSlotDirectory, mailbox: &mut MailboxQ
     if mailbox.msgq_watch_generation() == Some(dir.monitor_flags.generation()) {
         return;
     }
-    // Settings are published under the registry lock, so the limits, the
-    // generation and the epoch read under it belong to one publication.
+    // Settings are published under the registry lock, so the registrations and
+    // the generation read under it belong to one publication.
     let registry = dir.trace_registry.lock().unwrap_or_else(|e| e.into_inner());
-    let limits = registry.long_message_queue_limits();
+    let registrations = registry.long_message_queue_limits();
     let generation = dir.monitor_flags.generation();
-    let epoch = dir.monitor_flags.msgq_epoch();
     drop(registry);
-    mailbox.msgq_watch().reread(generation, epoch, &limits);
+    mailbox.msgq_watch().reread(generation, &registrations);
 }
 
 /// Reports `pid`'s `long_message_queue` crossings to the sessions they were for,
 /// `{monitor, Pid, long_message_queue, Long}` (`monitor_generic`, erl_trace.c).
-/// A crossing for a session that has stopped monitoring is dropped.
+/// A crossing is for the registration that produced it: one whose receiver was
+/// replaced or stopped monitoring since is dropped.
 pub(crate) fn report_msgq_crossings(
     dir: &PidSlotDirectory,
     atoms: &AtomTable,
@@ -647,7 +649,9 @@ pub(crate) fn report_msgq_crossings(
 ) {
     for crossing in crossings {
         let receivers = monitor_receivers(dir, |session, m| {
-            session == crossing.session && m.long_message_queue.is_some()
+            session == crossing.session
+                && m.long_message_queue.is_some()
+                && m.msgq_registration == crossing.registration
         });
         let long = RawWord::atom(if crossing.long { ATOM_TRUE } else { ATOM_FALSE });
         let message = monitor_message(Scratch::new(), atoms, pid, "long_message_queue", long);
@@ -1013,20 +1017,13 @@ pub fn try_eval_cleaner(
     Some(match (fname, arity) {
         ("check", 0) => {
             // Release the finished round's sessions, then start the next.
-            let mut registry = kctx
+            let more = kctx
                 .dir
                 .trace_registry
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for session in core::mem::take(&mut registry.cleaner_do) {
-                registry.forget_tracees(session);
-            }
-            registry.cleaner_do = core::mem::take(&mut registry.cleaner_wait);
-            Ok(RawWord::atom(if registry.cleaner_do.is_empty() {
-                ATOM_FALSE
-            } else {
-                ATOM_TRUE
-            }))
+                .unwrap_or_else(|e| e.into_inner())
+                .next_cleaner_round();
+            Ok(RawWord::atom(if more { ATOM_TRUE } else { ATOM_FALSE }))
         }
         ("send_trace_clean_signal", 1) => send_trace_clean_signal(env, kctx, pc, reds, atoms),
         _ => return None,
@@ -1058,10 +1055,17 @@ fn send_trace_clean_signal(
     }
     if to.as_pid().is_some() {
         // The ack comes back as a message once the process has handled it.
+        let round = kctx
+            .dir
+            .trace_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cleaner_round;
         let sent = kctx.dir.send_signal(
             to,
             dreamvm_core_actor::kernel::SignalEnvelope::TraceClean {
                 cleaner: env.self_pid,
+                round,
             },
         );
         return Ok(RawWord::atom(if sent { ATOM_TRUE } else { ATOM_FALSE }));
@@ -1205,6 +1209,7 @@ mod wide_metric_tests {
             long_message_queue: Some((above_small, above_i64_max)),
             busy_port: false,
             busy_dist_port: false,
+            msgq_registration: 0,
         };
         let term = monitor_term(&mut env, &atoms, &spec);
         let opts_list = env
@@ -1331,5 +1336,178 @@ mod wide_metric_tests {
             .flatten()
             .unwrap();
         assert_eq!(read_word_u64(&decode_heap, timeout_v), u64::MAX);
+    }
+
+    /// A legacy `long_message_queue` monitor for `receiver`, installed as
+    /// `erlang:system_monitor/2` does.
+    fn monitor_queue_for(dir: &PidSlotDirectory, receiver: RawWord) {
+        let mut registry = dir.trace_registry.lock().unwrap();
+        let mut spec = SystemMonitorSpec {
+            receiver: Some(receiver),
+            long_message_queue: Some((0, 2)),
+            ..SystemMonitorSpec::default()
+        };
+        spec.rebind_msgq(&registry.legacy_monitor);
+        registry.legacy_monitor = spec;
+        dir.monitor_flags.publish(&registry);
+    }
+
+    fn queued_events(dir: &PidSlotDirectory, receiver: RawWord) -> usize {
+        let slot = dir.slot_for_pid(receiver).expect("receiver slot");
+        let mut inbox = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        slot.drain_into(&mut inbox);
+        inbox.len()
+    }
+
+    #[test]
+    fn a_queued_crossing_never_reaches_a_replacement_receiver() {
+        let atoms = AtomTable::with_bootstrap();
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let (_, subject, _) = dir.reserve_pid_local_or_round_robin(0);
+        let (_, first, _) = dir.reserve_pid_local_or_round_robin(0);
+        let (_, second, _) = dir.reserve_pid_local_or_round_robin(0);
+
+        // A drained crossing is reported after the receiver was replaced.
+        monitor_queue_for(&dir, first);
+        let mut mailbox = MailboxQueue::new();
+        watch_message_queue(&dir, &mut mailbox);
+        mailbox.push_back(RawWord::small(1));
+        mailbox.push_back(RawWord::small(2));
+        let drained = mailbox.take_msgq_crossings();
+        assert_eq!(drained.len(), 1);
+        monitor_queue_for(&dir, second);
+        report_msgq_crossings(&dir, &atoms, subject, drained);
+        assert_eq!(queued_events(&dir, first), 0);
+        assert_eq!(queued_events(&dir, second), 0);
+
+        // A crossing still pending in the mailbox when the receiver is replaced
+        // again is retired when the process rereads the monitors.
+        watch_message_queue(&dir, &mut mailbox);
+        mailbox.push_back(RawWord::small(3));
+        monitor_queue_for(&dir, first);
+        watch_message_queue(&dir, &mut mailbox);
+        report_msgq_crossings(&dir, &atoms, subject, mailbox.take_msgq_crossings());
+        assert_eq!(queued_events(&dir, first), 0);
+        assert_eq!(queued_events(&dir, second), 0);
+
+        // The replacement is told of the crossings it sees itself.
+        mailbox.push_back(RawWord::small(4));
+        report_msgq_crossings(&dir, &atoms, subject, mailbox.take_msgq_crossings());
+        assert_eq!(queued_events(&dir, first), 1);
+    }
+
+    /// The same through `erlang:system_monitor/2` as a process calls it: a
+    /// crossing the watching process queued for the old receiver does not reach
+    /// the receiver that replaced it.
+    #[test]
+    fn replacing_the_monitor_receiver_retires_the_crossings_queued_for_the_old_one() {
+        let atoms = AtomTable::with_bootstrap();
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let (_, subject, _) = dir.reserve_pid_local_or_round_robin(0);
+        let (_, first, _) = dir.reserve_pid_local_or_round_robin(0);
+        let (_, second, _) = dir.reserve_pid_local_or_round_robin(0);
+
+        let mut heap = RegionOwner::with_capacity(128, 0);
+        let module = CodeModule::new(1, &[], vec![], &[], 0);
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut call_frames = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut saved_words = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut cold_suspended = None;
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut active_mod_id = 0u32;
+        let mut young_stack_watermark = 0usize;
+        let mut gc_reductions = 0u32;
+        let mut ic_table = [];
+        let mut gates = 0u32;
+        let mut trap_exit = false;
+        let mut links = Vec::new_in(dreamvm_core_heap::OriginAlloc::new());
+        let mut events = Vec::new();
+        let mut env = InterpTurnEnv {
+            self_pid: subject,
+            raising_bif: None,
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reductions,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module: &module,
+            active_mod_id: &mut active_mod_id,
+            code_server: None,
+            atoms: Some(&atoms),
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reds,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut young_stack_watermark,
+            ic_table: &mut ic_table,
+        };
+        let mut kctx = KernelTurnCtx {
+            dir: &dir,
+            events: &mut events,
+            terminate_self: None,
+            trap_exit: &mut trap_exit,
+            links: &mut links,
+            monitored_by: &[],
+            gates: &mut gates,
+            default_young_cap: 128,
+            default_old_cap: 0,
+            total_reds_base: 0,
+            turn_budget: 4000,
+            answering_for_rust_home: false,
+        };
+
+        let limits = alloc_tuple_gc(&mut env, &[RawWord::small(0), RawWord::small(2)]);
+        let option = alloc_tuple_gc(
+            &mut env,
+            &[RawWord::atom(atoms.intern("long_message_queue")), limits],
+        );
+        let options = alloc_cons_gc(&mut env, option, RawWord::nil());
+        let legacy = RawWord::atom(atoms.intern("legacy"));
+        let mut set_receiver = |env: &mut InterpTurnEnv<'_, '_>, receiver: RawWord| {
+            env.regs[0] = legacy;
+            env.regs[1] = receiver;
+            env.regs[2] = options;
+            system_monitor_set(env, &mut kctx, 0, 4000, &atoms).expect("system_monitor/2");
+        };
+
+        // Two messages cross the limit while `first` is the receiver.
+        set_receiver(&mut env, first);
+        watch_message_queue(&dir, env.mailbox);
+        env.mailbox.push_back(RawWord::small(1));
+        env.mailbox.push_back(RawWord::small(2));
+        let crossings = env.mailbox.take_msgq_crossings();
+        assert_eq!(crossings.len(), 1);
+
+        // The call that replaces the receiver comes before the crossing is
+        // reported, and the crossing is the old receiver's.
+        set_receiver(&mut env, second);
+        report_msgq_crossings(&dir, &atoms, subject, crossings);
+        assert_eq!(queued_events(&dir, first), 0);
+        assert_eq!(queued_events(&dir, second), 0);
     }
 }

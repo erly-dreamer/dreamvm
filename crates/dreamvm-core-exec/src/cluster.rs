@@ -444,6 +444,25 @@ impl SentMessage {
             copy_reductions: 0,
         }
     }
+
+    /// A send to another node on a scheduler with no distribution installed:
+    /// the message goes nowhere, and `noconnect` reports that no connection
+    /// was set up.
+    const fn undistributed(noconnect: bool) -> Self {
+        Self::uncharged(if noconnect { "noconnect" } else { "ok" })
+    }
+}
+
+/// Whether a `noconnect` send to another node ends here: with no distribution
+/// installed there is no connection to use, so it answers `noconnect` before
+/// the send is traced, leaving the `seq_trace` clock where it was, as the
+/// pinned OTP does for a node it will not connect to.
+fn refuses_noconnect(
+    env: &InterpTurnEnv<'_, '_>,
+    kctx: &KernelTurnCtx<'_>,
+    noconnect: bool,
+) -> bool {
+    noconnect && (kctx.dir.subsystems().is_none() || env.atoms.is_none())
 }
 
 /// Words copied per reduction a sender pays (`ERTS_MSG_COPY_WORDS_PER_REDUCTION`,
@@ -952,6 +971,9 @@ pub fn emit_beam_send_with_opts(
             }
             return Ok(SentMessage::uncharged("ok"));
         }
+        if refuses_noconnect(env, kctx, noconnect) {
+            return Ok(SentMessage::undistributed(true));
+        }
         let before = SendTraceMark::take(env, kctx);
         let (seq_token, dst, msg) = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
         if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
@@ -982,11 +1004,14 @@ pub fn emit_beam_send_with_opts(
                 .unless_suspended(env, kctx, sent)
                 .map(SentMessage::uncharged);
         }
-        return Ok(SentMessage::uncharged("ok"));
+        return Ok(SentMessage::undistributed(noconnect));
     }
     if let Some(ext_kind) = external_id_kind_of(env.heap, dst) {
         let before = SendTraceMark::take(env, kctx);
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_PID {
+            if refuses_noconnect(env, kctx, noconnect) {
+                return Ok(SentMessage::undistributed(true));
+            }
             let (seq_token, dst, msg) = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                 if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0 {
@@ -1015,9 +1040,12 @@ pub fn emit_beam_send_with_opts(
                     .unless_suspended(env, kctx, sent)
                     .map(SentMessage::uncharged);
             }
-            return Ok(SentMessage::uncharged("ok"));
+            return Ok(SentMessage::undistributed(noconnect));
         }
         if ext_kind == dreamvm_core_heap::etf_wire::EXT_KIND_REF {
+            if refuses_noconnect(env, kctx, noconnect) {
+                return Ok(SentMessage::undistributed(true));
+            }
             let (seq_token, dst, msg) = crate::trace_ops::on_send(env, kctx, dst, dst, msg);
             if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                 let sent = subs.dist_send_remote_alias(
@@ -1034,7 +1062,7 @@ pub fn emit_beam_send_with_opts(
                     .unless_suspended(env, kctx, sent)
                     .map(SentMessage::uncharged);
             }
-            return Ok(SentMessage::uncharged("ok"));
+            return Ok(SentMessage::undistributed(noconnect));
         }
     }
     if crate::beam_ops::eval_type_test(env.heap, dreamvm_core_code::TypeTestKind::Reference, dst) {
@@ -21319,5 +21347,148 @@ mod sim_cluster_step_tests {
         assert_eq!(sim.virtual_ms, 10);
         assert!(!sim.step_one_cluster_turn(100));
         assert_eq!(sim.virtual_ms, 20);
+    }
+}
+
+#[cfg(test)]
+mod undistributed_send_tests {
+    use super::*;
+    use dreamvm_core_actor::MailboxQueue;
+
+    /// With no distribution installed, `erlang:send/3` to `{Name, OtherNode}`, a
+    /// remote pid or a remote alias answers `noconnect` when asked not to
+    /// connect, leaving the `seq_trace` clock where it was, and `ok` otherwise.
+    #[test]
+    fn a_remote_send_without_distribution_honors_noconnect() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        assert!(dir.subsystems().is_none());
+        let (_, self_pid, _) = dir.reserve_pid_local_or_round_robin(0);
+
+        let mut heap = RegionOwner::with_capacity(256, 0);
+        let module = CodeModule::new(1, &[], vec![], &[], 0);
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut call_frames = Vec::new_in(OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(OriginAlloc::new());
+        let mut saved_words = Vec::new_in(OriginAlloc::new());
+        let mut cold_suspended = None;
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut active_mod_id = 0u32;
+        let mut young_stack_watermark = 0usize;
+        let mut gc_reductions = 0u32;
+        let mut ic_table = [];
+        let mut gates = 0u32;
+        let mut trap_exit = false;
+        let mut links = Vec::new_in(OriginAlloc::new());
+        let mut events = Vec::new();
+        let mut env = InterpTurnEnv {
+            self_pid,
+            raising_bif: None,
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reductions,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module: &module,
+            active_mod_id: &mut active_mod_id,
+            code_server: None,
+            atoms: Some(&atoms),
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reds,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut young_stack_watermark,
+            ic_table: &mut ic_table,
+        };
+        let mut kctx = KernelTurnCtx {
+            dir: &dir,
+            events: &mut events,
+            terminate_self: None,
+            trap_exit: &mut trap_exit,
+            links: &mut links,
+            monitored_by: &[],
+            gates: &mut gates,
+            default_young_cap: 256,
+            default_old_cap: 0,
+            total_reds_base: 0,
+            turn_budget: 4000,
+            answering_for_rust_home: false,
+        };
+
+        let name = alloc_tuple_gc(
+            &mut env,
+            &[
+                RawWord::atom(atoms.intern("registered_name")),
+                RawWord::atom(atoms.intern("other@host")),
+            ],
+        );
+        let pid =
+            crate::beam_ops::alloc_external_pid_gc(&mut env, dreamvm_core_word::NodeSlot(1), 0);
+        let alias = {
+            let top = env.heap.young_top;
+            env.heap.young[top] = RawWord(
+                dreamvm_core_word::HeaderWord::new(
+                    dreamvm_core_word::HeaderSubtag::ExternalId,
+                    dreamvm_core_heap::etf_wire::EXT_KIND_REF,
+                    1,
+                )
+                .0,
+            );
+            env.heap.young[top + 1] = RawWord(0);
+            env.heap.young_top = top + 2;
+            RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+        };
+        let cold = ensure_cold_state(env.cold_suspended);
+        cold.seq_reset_epoch = dir.seq_reset_epoch();
+        cold.seq_token = Some(dreamvm_core_actor::ActorSeqToken {
+            flags: 0,
+            label: RawWord::small(0),
+            serial: 0,
+            sender: self_pid,
+            lastcnt: 0,
+        });
+        for (what, dst) in [("name", name), ("pid", pid), ("alias", alias)] {
+            for (noconnect, expected) in [(true, "noconnect"), (false, "ok")] {
+                let clock = |env: &InterpTurnEnv<'_, '_>| {
+                    env.cold_suspended.as_ref().map(|c| c.seq_trace_clock)
+                };
+                let before = clock(&env);
+                let sent = emit_beam_send_with_opts(
+                    &mut env,
+                    Some(&mut kctx),
+                    dst,
+                    RawWord::small(1),
+                    false,
+                    noconnect,
+                    false,
+                )
+                .expect("a remote send is not an error");
+                assert_eq!(sent.status, expected, "{what}");
+                if noconnect {
+                    assert_eq!(clock(&env), before, "{what}: noconnect traced the send");
+                } else {
+                    assert_ne!(clock(&env), before, "{what}: the send was not traced");
+                }
+            }
+        }
     }
 }

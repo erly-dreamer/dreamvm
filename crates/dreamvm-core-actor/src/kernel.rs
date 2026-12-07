@@ -1499,9 +1499,11 @@ pub enum SignalEnvelope {
     TraceChanged,
     /// `erts_trace_cleaner:send_trace_clean_signal/1` (`handle_trace_clean_rpc`,
     /// erl_bif_trace.c): drop this process's entries for the sessions of the
-    /// cleaner's current round, then send the cleaner this pid as the ack.
+    /// cleaner's round `round`, then send the cleaner this pid as the ack. A
+    /// signal that outlives its round only acknowledges.
     TraceClean {
         cleaner: RawWord,
+        round: u64,
     },
     InitSeqToken {
         clock: u64,
@@ -3201,7 +3203,7 @@ impl SchedulerDoorbell {
     #[inline]
     pub fn notify(&self) {
         if !self.notified.swap(true, Ordering::SeqCst) && self.parked.load(Ordering::SeqCst) {
-            let _guard = self.mtx.lock().unwrap();
+            let _guard = self.mtx.lock().unwrap_or_else(PoisonError::into_inner);
             self.cvar.notify_one();
         }
     }
@@ -3212,7 +3214,7 @@ impl SchedulerDoorbell {
         if self.notified.swap(false, Ordering::SeqCst) {
             return;
         }
-        let guard = self.mtx.lock().unwrap();
+        let guard = self.mtx.lock().unwrap_or_else(PoisonError::into_inner);
         self.parked.store(true, Ordering::SeqCst);
         if !self.notified.swap(false, Ordering::SeqCst) {
             let _ = self.cvar.wait_timeout(guard, timeout);
@@ -3713,7 +3715,10 @@ impl SchedulerShardDir {
     pub fn notify_slot_dirty(&self, slot: &PidSlot, slot_idx: u32) {
         let mark = u32::from(self.sched_id) + 1;
         if slot.dirty_queued.swap(mark, Ordering::AcqRel) != mark {
-            let mut guard = self.dirty_slots.lock().unwrap();
+            let mut guard = self
+                .dirty_slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             guard.push(slot_idx);
             self.has_dirty_signals.store(true, Ordering::Release);
         }
@@ -3731,7 +3736,10 @@ impl SchedulerShardDir {
         if !self.has_dirty_signals.load(Ordering::Acquire) {
             return;
         }
-        let mut guard = self.dirty_slots.lock().unwrap();
+        let mut guard = self
+            .dirty_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.has_dirty_signals.store(false, Ordering::Release);
         core::mem::swap(&mut *guard, out);
     }
@@ -3773,8 +3781,16 @@ impl SchedulerShardDir {
         const ENTRY: usize = core::mem::size_of::<Arc<PidSlot>>()
             + 2 * core::mem::size_of::<usize>()
             + core::mem::size_of::<PidSlot>();
-        let slots = self.slots.read().unwrap().len();
-        let vacant = self.free_slots.lock().unwrap().len();
+        let slots = self
+            .slots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        let vacant = self
+            .free_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
         (slots * ENTRY, slots.saturating_sub(vacant) * ENTRY)
     }
 
@@ -3783,14 +3799,20 @@ impl SchedulerShardDir {
         quota: Option<&Arc<IsolateQuotaAccount>>,
         new: &NewProcess,
     ) -> (RawWord, u32, Arc<PidSlot>) {
-        let popped = self.free_slots.lock().unwrap().pop();
+        let popped = self
+            .free_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
         if let Some((slot_idx, generation)) = popped {
-            let slot_arc = Arc::clone(&self.slots.read().unwrap()[slot_idx as usize]);
+            let slot_arc = Arc::clone(
+                &self.slots.read().unwrap_or_else(PoisonError::into_inner)[slot_idx as usize],
+            );
             slot_arc.activate(generation, self.sched_id, slot_idx, quota, new);
             let pid = RawWord::local_pid(self.sched_id, generation, slot_idx);
             return (pid, slot_idx, slot_arc);
         }
-        let mut guard = self.slots.write().unwrap();
+        let mut guard = self.slots.write().unwrap_or_else(PoisonError::into_inner);
         let slot_idx = guard.len() as u32;
         let generation = 1u16;
         let slot_arc = Arc::new(PidSlot::new_empty());
@@ -3808,8 +3830,11 @@ impl SchedulerShardDir {
         initial_call: Option<(u32, u32, u8)>,
         quota: Option<&Arc<IsolateQuotaAccount>>,
     ) {
-        let mut slots_guard = self.slots.write().unwrap();
-        let mut free_guard = self.free_slots.lock().unwrap();
+        let mut slots_guard = self.slots.write().unwrap_or_else(PoisonError::into_inner);
+        let mut free_guard = self
+            .free_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let need_len = (slot_idx as usize) + 1;
         while slots_guard.len() < need_len {
             let new_idx = slots_guard.len() as u32;
@@ -3831,10 +3856,15 @@ impl SchedulerShardDir {
     /// `process_flag(scheduler, N)` moved here. No pid of this scheduler names the
     /// index while it is held; [`Self::release_guest_slot`] returns it.
     pub fn reserve_guest_slot(&self) -> (u32, u16) {
-        if let Some(free) = self.free_slots.lock().unwrap().pop() {
+        if let Some(free) = self
+            .free_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+        {
             return free;
         }
-        let mut guard = self.slots.write().unwrap();
+        let mut guard = self.slots.write().unwrap_or_else(PoisonError::into_inner);
         let slot_idx = guard.len() as u32;
         guard.push(Arc::new(PidSlot::new_empty()));
         (slot_idx, 1)
@@ -3843,7 +3873,10 @@ impl SchedulerShardDir {
     /// Returns a guest index [`Self::reserve_guest_slot`] reserved, with the
     /// generation its next pid takes.
     pub fn release_guest_slot(&self, slot_idx: u32, generation: u16) {
-        self.free_slots.lock().unwrap().push((slot_idx, generation));
+        self.free_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((slot_idx, generation));
     }
 
     /// Frees `pid`'s slot and returns the signals that reached it after its owner's
@@ -6311,7 +6344,10 @@ impl PidSlotDirectory {
     /// Exports `(name_atom, pid)` pairs for boot-snapshot capture, sorted deterministically by atom ID.
     #[must_use]
     pub fn export_registered_names(&self) -> Vec<(u32, RawWord)> {
-        let reg = self.reg_names.lock().unwrap();
+        let reg = self
+            .reg_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut out: Vec<(u32, RawWord)> = reg.0.iter().map(|(&a, &p)| (a, p)).collect();
         out.sort_unstable_by_key(|&(a, _)| a);
         out
@@ -6336,7 +6372,10 @@ impl PidSlotDirectory {
             }
         }
         self.live_actors.store(restored, Ordering::Release);
-        let mut reg = self.reg_names.lock().unwrap();
+        let mut reg = self
+            .reg_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         reg.0.clear();
         reg.1.clear();
         for &(name_atom, pid) in reg_names {
@@ -6417,7 +6456,9 @@ impl PidSlotDirectory {
                 }
                 // An exiting process still answers the cleaner, which counts the
                 // acks of its round; it has no trace entries left to drop.
-                SignalEnvelope::TraceClean { cleaner } => send_trace_clean_ack(self, cleaner, pid),
+                SignalEnvelope::TraceClean { cleaner, .. } => {
+                    send_trace_clean_ack(self, cleaner, pid)
+                }
                 // A tracer waiting for this process to apply its change is not left
                 // waiting by its exit.
                 SignalEnvelope::SetTrace {
@@ -6580,7 +6621,10 @@ impl PidSlotDirectory {
 
     /// Removes any registered name bound to `port` upon port termination.
     pub fn release_port_name(&self, port: RawWord) {
-        let mut guard = self.reg_names.lock().unwrap();
+        let mut guard = self
+            .reg_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(name_atom) = guard.1.remove(&port.0) {
             guard.0.remove(&name_atom);
         }
@@ -6633,7 +6677,10 @@ impl PidSlotDirectory {
     /// OTP `erlang:whereis/1`: resolves `name_atom` to a live PID or open port.
     pub fn whereis_name(&self, name_atom: u32) -> Option<RawWord> {
         let pid = {
-            let guard = self.reg_names.lock().unwrap();
+            let guard = self
+                .reg_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             *guard.0.get(&name_atom)?
         };
         self.is_alive_or_open(pid).then_some(pid)
@@ -6655,7 +6702,10 @@ impl PidSlotDirectory {
 
     pub fn registered_name_of(&self, pid: RawWord) -> Option<u32> {
         let name = {
-            let guard = self.reg_names.lock().unwrap();
+            let guard = self
+                .reg_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             guard.1.get(&pid.0).copied()?
         };
         self.is_alive_or_open(pid).then_some(name)
@@ -6674,11 +6724,17 @@ impl PidSlotDirectory {
 
     #[inline]
     pub fn get_system_seq_tracer(&self) -> Option<RawWord> {
-        *self.system_seq_tracer.read().unwrap()
+        *self
+            .system_seq_tracer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn set_system_seq_tracer(&self, next: Option<RawWord>) -> Option<RawWord> {
-        let mut guard = self.system_seq_tracer.write().unwrap();
+        let mut guard = self
+            .system_seq_tracer
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         core::mem::replace(&mut *guard, next)
     }
 
@@ -7790,23 +7846,35 @@ fn fold_down(
     actor.deactivate_alias(monitor_ref);
     let owned = actor.remove_outbound_monitor(monitor_ref).is_some();
     let fiber_owner = take_fiber_monitor_owner(actor, monitor_ref);
-    if actor.take_flushed_monitor(monitor_ref) {
-        return SignalFoldResult::KeepRunning { woke: false };
-    }
     // OTP converts an incoming `MONITOR_DOWN` signal into a mailbox message only
     // while its origin monitor is still registered on the observer
     // (`erts_proc_sig_handle_incoming`, erl_proc_sig_queue.c). BEAM, fiber and
-    // ThreadHome processes register every outbound monitor in `outbound_monitors`, so
-    // checking ownership here drops late/duplicate DOWNs even if `flushed_monitors`
+    // thread processes register every outbound monitor in `outbound_monitors`, so
+    // an unowned DOWN there is a late or duplicate one even if `flushed_monitors`
     // evicted older keys. Every home registers a monitor whose ref is an alias.
-    let checks_ownership = match actor.hot.home_tag {
+    // An async or service home, or a thread's remote monitor, can fail before
+    // anything registers it: its first DOWN is accepted and marks the monitor
+    // consumed, so a duplicate, or the registration that follows, is dropped.
+    // That mark stays for every later duplicate, so it is only read here; a
+    // registering home's mark is a one-shot flush and is taken.
+    let registers_monitors = match actor.hot.home_tag {
         crate::HomeTag::Beam | crate::HomeTag::RustFiber => true,
-        // A thread's remote monitor can fail before its scheduler registers it.
         crate::HomeTag::RustThread => !matches!(target, DownTarget::Remote { .. }),
         _ => false,
     };
-    if !owned && (checks_ownership || (monitor_ref & ALIAS_REF_FLAG) != 0) {
+    let flushed = if registers_monitors {
+        actor.take_flushed_monitor(monitor_ref)
+    } else {
+        actor.has_flushed_monitor(monitor_ref)
+    };
+    if flushed {
         return SignalFoldResult::KeepRunning { woke: false };
+    }
+    if !owned && (registers_monitors || (monitor_ref & ALIAS_REF_FLAG) != 0) {
+        return SignalFoldResult::KeepRunning { woke: false };
+    }
+    if !registers_monitors {
+        actor.mark_monitor_flushed(monitor_ref);
     }
     if let Some(activation_id) = fiber_owner {
         note_accepted_fiber_down(actor, activation_id, monitor_ref);
@@ -8236,13 +8304,13 @@ pub fn fold_signal_into_actor(
             };
             SignalFoldResult::KeepRunning { woke }
         }
-        SignalEnvelope::TraceClean { cleaner } => {
+        SignalEnvelope::TraceClean { cleaner, round } => {
             let sessions = dir
                 .trace_registry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .cleaner_do
-                .clone();
+                .cleaner_sessions(round)
+                .to_vec();
             let pid = actor.hot.pid;
             if let Some(cold) = actor.exec.cold_suspended.as_mut() {
                 for session in sessions {
@@ -9104,6 +9172,63 @@ mod kernel_tests {
         assert_eq!(actor.exec.mailbox.unread_len(actor.hot.msg_head), 2);
     }
 
+    /// Panics while holding `lock`, as a faulting scheduler thread would.
+    fn poison_mutex<T: Send>(lock: &Mutex<T>) {
+        let _ = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _held = lock.lock();
+                    panic!("poisoning the lock on purpose");
+                })
+                .join()
+        });
+        assert!(lock.is_poisoned());
+    }
+
+    fn poison_rwlock<T: Send + Sync>(lock: &RwLock<T>) {
+        let _ = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _held = lock.write();
+                    panic!("poisoning the lock on purpose");
+                })
+                .join()
+        });
+        assert!(lock.is_poisoned());
+    }
+
+    #[test]
+    fn poisoned_directory_locks_do_not_stop_names_tracer_or_process_table() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        poison_mutex(&dir.reg_names);
+        poison_rwlock(&dir.system_seq_tracer);
+        let shard = &dir.shards[0];
+        poison_mutex(&shard.free_slots);
+        poison_rwlock(&shard.slots);
+        poison_mutex(&shard.dirty_slots);
+        poison_mutex(&shard.doorbell.mtx);
+
+        assert!(dir.register_name(40, pid));
+        assert_eq!(dir.whereis_name(40), Some(pid));
+        assert_eq!(dir.registered_name_of(pid), Some(40));
+        assert_eq!(dir.export_registered_names(), [(40, pid)]);
+        assert!(dir.unregister_name(40));
+        dir.release_port_name(pid);
+        assert_eq!(dir.set_system_seq_tracer(Some(pid)), None);
+        assert_eq!(dir.get_system_seq_tracer(), Some(pid));
+        shard.notify_slot_dirty(&dir.slot_for_pid(pid).unwrap(), 0);
+        let mut drained = Vec::new_in(OriginAlloc::new());
+        shard.drain_dirty_slots(&mut drained);
+        assert_eq!(drained.as_slice(), [0]);
+        shard.doorbell.park_timeout(Duration::from_millis(1));
+        shard.doorbell.parked.store(true, Ordering::SeqCst);
+        shard.doorbell.notify();
+        let (_, second, _) = dir.reserve_pid_on(0);
+        dir.release_pid(second);
+        assert!(shard.process_table_bytes().1 > 0);
+    }
+
     #[test]
     fn a_remote_down_needs_its_monitor_and_carries_its_tag() {
         let dir = PidSlotDirectory::new(1, 1, 2, 3);
@@ -9137,6 +9262,126 @@ mod kernel_tests {
         .expect("the DOWN tuple");
         let cold = actor.exec.cold_suspended.as_ref().unwrap();
         assert!(cold.outbound_monitors.is_empty() && cold.monitor_tags.is_empty());
+    }
+
+    /// Folds `signal` into `actor` and returns how many messages its mailbox holds.
+    fn fold_and_count(
+        actor: &mut Actor,
+        signal: SignalEnvelope,
+        dir: &PidSlotDirectory,
+        wheel: &mut LocalTimerWheel,
+    ) -> usize {
+        fold_signal_into_actor(actor, signal, dir, wheel);
+        actor.exec.mailbox.unread_len(actor.hot.msg_head)
+    }
+
+    /// A home that registers its monitors drops the `DOWN` of one it does not
+    /// hold, and every home delivers a monitor's `DOWN` once. (The homes differ
+    /// only in their tag here: `fold_down` decides on the tag and the registered
+    /// monitors.)
+    #[test]
+    fn a_duplicate_down_is_dropped_on_every_native_home() {
+        for (tag, registers) in [
+            (crate::HomeTag::RustFiber, true),
+            (crate::HomeTag::RustThread, true),
+            (crate::HomeTag::RustAsync, false),
+            (crate::HomeTag::RustService, false),
+        ] {
+            let dir = PidSlotDirectory::new(1, 1, 2, 3);
+            let (_, pid, _) = dir.reserve_pid_on(0);
+            let (_, dead, _) = dir.reserve_pid_on(0);
+            let mut actor = Actor::new_with_home(pid, tag, fiber_home(1), 64, 0);
+            let mut wheel = LocalTimerWheel::new(0);
+
+            // An unowned `DOWN` is a late one where monitors are registered.
+            let unowned = fold_and_count(&mut actor, down(70, dead), &dir, &mut wheel);
+            assert_eq!(unowned, usize::from(!registers), "{tag:?}");
+            actor.register_outbound_monitor(71, dead);
+            assert_eq!(
+                fold_and_count(&mut actor, down(71, dead), &dir, &mut wheel),
+                unowned + 1,
+                "{tag:?}"
+            );
+            // The second and every later duplicate is dropped too.
+            for _ in 0..3 {
+                for monitor_ref in [70, 71] {
+                    assert_eq!(
+                        fold_and_count(&mut actor, down(monitor_ref, dead), &dir, &mut wheel),
+                        unowned + 1,
+                        "{tag:?} accepted a duplicate DOWN of {monitor_ref}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A thread's remote monitor can fail before the scheduler registers it: that
+    /// `DOWN` is a message once, and neither a duplicate nor the registration that
+    /// follows brings another.
+    #[test]
+    fn a_thread_remote_down_ahead_of_its_registration_is_accepted_once() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let mut actor = Actor::new_with_home(pid, crate::HomeTag::RustThread, fiber_home(1), 64, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+        let remote_down = || SignalEnvelope::RemoteDown {
+            monitor_ref: 70,
+            object: DetachedTerm::immediate(RawWord::small(8)),
+            reason: DetachedTerm::immediate(RawWord::atom(3)),
+            tag: None,
+        };
+        // A duplicate ahead of the registration must keep the mark in place.
+        assert_eq!(
+            fold_and_count(&mut actor, remote_down(), &dir, &mut wheel),
+            1
+        );
+        assert_eq!(
+            fold_and_count(&mut actor, remote_down(), &dir, &mut wheel),
+            1
+        );
+        crate::ProcessEffect::Monitor {
+            target: RawWord::NIL,
+            monitor_ref: 70,
+        }
+        .record(&mut actor.exec.links, &mut actor.exec.cold_suspended);
+        assert!(actor.cold_mut().outbound_monitors.is_empty());
+        assert_eq!(
+            fold_and_count(&mut actor, remote_down(), &dir, &mut wheel),
+            1
+        );
+    }
+
+    /// A `TraceClean` that outlived its round only acknowledges; one of the
+    /// current round also drops the round's sessions from the process.
+    #[test]
+    fn a_trace_clean_of_a_finished_round_still_acknowledges() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let (_, cleaner, _) = dir.reserve_pid_on(0);
+        let mut actor = Actor::new_with_home(pid, crate::HomeTag::RustFiber, fiber_home(1), 64, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+        let acks = |dir: &PidSlotDirectory| {
+            let mut inbox = Vec::new_in(OriginAlloc::new());
+            dir.slot_for_pid(cleaner).unwrap().drain_into(&mut inbox);
+            inbox.len()
+        };
+        let stale = {
+            let mut registry = dir.trace_registry.lock().unwrap();
+            registry.cleaner_wait = vec![7];
+            registry.next_cleaner_round();
+            let stale = registry.cleaner_round;
+            registry.next_cleaner_round();
+            stale
+        };
+        for round in [stale, stale + 1] {
+            fold_signal_into_actor(
+                &mut actor,
+                SignalEnvelope::TraceClean { cleaner, round },
+                &dir,
+                &mut wheel,
+            );
+            assert_eq!(acks(&dir), 1);
+        }
     }
 
     /// A message shaped like a `'DOWN'` neither ends the fiber's monitor nor counts as its
