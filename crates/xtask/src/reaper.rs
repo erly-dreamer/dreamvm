@@ -65,7 +65,7 @@ pub(crate) struct SupervisedChild {
     /// The child's process group, which equals its pid because it was spawned
     /// with `process_group(0)`.
     pgid: i32,
-    /// Whether the group has been killed and the child reaped.
+    /// Whether the group has been killed and deregistered.
     ///
     /// Guards against signalling a pgid after the leader's pid has been freed
     /// and could name something else.
@@ -154,11 +154,16 @@ impl SupervisedChild {
     ///
     /// On a child that is still running this is cancellation: the group is
     /// killed before the child had a chance to finish.
+    ///
+    /// The group is deregistered BEFORE the leader is reaped. The interrupt
+    /// handler signals registered groups while holding the registry lock, so
+    /// once `release` returns it can no longer name this group, and until it
+    /// returns the unreaped leader keeps the pid, and with it the group id,
+    /// from being recycled for an unrelated process.
     pub(crate) fn finish(&mut self) -> std::io::Result<ExitStatus> {
         kill_group(self.pgid);
-        let status = self.child.wait();
         self.release();
-        status
+        self.child.wait()
     }
 
     /// Deregister the group and mark it dealt with.
@@ -179,8 +184,8 @@ impl Drop for SupervisedChild {
     fn drop(&mut self) {
         if !self.finished {
             kill_group(self.pgid);
-            let _ = self.child.wait();
             self.release();
+            let _ = self.child.wait();
         }
     }
 }
@@ -220,17 +225,18 @@ pub(crate) fn reap_everything() -> usize {
     // and make the rest of the walk find nothing.
     let descendants = descendants_of(std::process::id());
 
-    let groups: Vec<i32> = live_groups()
-        .lock()
-        .expect("group registry")
-        .iter()
-        .copied()
-        .collect();
-    for pgid in &groups {
-        kill_group(*pgid);
-    }
-
-    let mut signalled: BTreeSet<i32> = groups.into_iter().collect();
+    // Signalled while the registry lock is held. `SupervisedChild::finish`
+    // deregisters before it reaps the leader, so a group named here is one
+    // whose leader pid has not been released yet; a snapshot acted on after
+    // the lock was dropped could name a group that was reaped, retired and
+    // recycled in the meantime.
+    let mut signalled: BTreeSet<i32> = {
+        let groups = live_groups().lock().expect("group registry");
+        for pgid in groups.iter() {
+            kill_group(*pgid);
+        }
+        groups.clone()
+    };
     for pid in descendants {
         if signalled.insert(pid) {
             kill_pid(pid);
@@ -786,6 +792,58 @@ mod tests {
         assert!(
             !live_groups().lock().expect("registry").contains(&pgid),
             "a reaped child's group should be deregistered"
+        );
+    }
+
+    /// The interrupt handler signals registered groups under the registry lock,
+    /// so a group id must stay reserved by its unreaped leader until the group
+    /// has been deregistered. Holding the lock parks `finish` between its kill
+    /// and its release: the killed leader must still be a zombie then.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_group_is_deregistered_before_its_leader_is_reaped() {
+        use std::time::{Duration, Instant};
+
+        fn is_zombie(pid: u32) -> bool {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let after_comm = &stat[stat.rfind(')')? + 1..];
+                    Some(after_comm.trim_start().starts_with('Z'))
+                })
+                .unwrap_or(false)
+        }
+
+        let mut child = SupervisedChild::spawn(
+            Command::new("sleep")
+                .arg("30")
+                .stdout(std::process::Stdio::null()),
+        )
+        .expect("spawn sleep");
+        let pid = child.id();
+        let registry = live_groups().lock().expect("registry");
+        let finisher = std::thread::spawn(move || child.finish().expect("finish"));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !is_zombie(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "the killed leader was reaped (or never killed) while the registry lock was held"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            is_zombie(pid),
+            "the leader was reaped before its group was deregistered"
+        );
+        drop(registry);
+        finisher.join().expect("finisher thread");
+        assert!(
+            !live_groups()
+                .lock()
+                .expect("registry")
+                .contains(&(pid as i32))
         );
     }
 

@@ -188,7 +188,7 @@ pub(crate) fn materialize_repo(
     commit: &str,
     paths: &[String],
 ) -> Result<PathBuf, String> {
-    let dir = cache_dir_for(root, name, commit);
+    let dir = cache_dir_for(root, name, commit)?;
     let stamp = dir.join(".dream-corpus-complete");
     // The stamp records the commit *and* the sparse paths. Keying on the
     // commit alone would silently reuse a cache built from a different path
@@ -255,14 +255,22 @@ pub(crate) fn materialize_repo(
 /// Where a corpus is cached.
 ///
 /// Under the Cargo target directory so per-worktree build isolation and the
-/// never-on-tmpfs rule both apply with no new mechanism. Keyed by commit, so a
-/// bump lands beside the old corpus rather than corrupting it.
-fn cache_dir_for(root: &Path, name: &str, commit: &str) -> PathBuf {
-    let target = crate::target_dir(root);
-    let short = &commit[..commit.len().min(12)];
-    target
+/// never-on-tmpfs rule both apply with no new mechanism. Keyed by the complete
+/// commit, so a bump lands beside the old corpus rather than corrupting it and
+/// two revisions sharing a prefix keep separate checkouts.
+///
+/// `commit` must be a full git object id (40 hex digits, or 64 for a SHA-256
+/// repository). It names a directory, so anything else, including an
+/// abbreviation that would not identify one revision, is refused.
+fn cache_dir_for(root: &Path, name: &str, commit: &str) -> Result<PathBuf, String> {
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "corpus {name}: commit {commit:?} is not a full 40- or 64-digit hex object id"
+        ));
+    }
+    Ok(crate::target_dir(root)
         .join("upstream-corpus")
-        .join(format!("{name}-{short}"))
+        .join(format!("{name}-{commit}")))
 }
 
 #[cfg(test)]
@@ -289,6 +297,35 @@ commit = \"aaaa\"
             updated.contains("repo = \"b\"\ncommit = \"aaaa\""),
             "the sibling corpus must keep its own commit"
         );
+    }
+
+    #[test]
+    fn revisions_sharing_a_prefix_keep_separate_cache_directories() {
+        let root = Path::new("/nonexistent-root");
+        let a = "d199a49a01a2079afb6f2c5c9ae047cd4555e68d";
+        let b = "d199a49a01a2ffffffffffffffffffffffffffff";
+        assert_eq!(a[..12], b[..12]);
+        let dir_a = cache_dir_for(root, "otp", a).expect("full commit");
+        let dir_b = cache_dir_for(root, "otp", b).expect("full commit");
+        assert_ne!(dir_a, dir_b);
+        assert!(dir_a.ends_with(format!("otp-{a}")));
+        // A SHA-256 object id is accepted too.
+        assert!(cache_dir_for(root, "otp", &"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn a_commit_that_is_not_a_full_object_id_has_no_cache_directory() {
+        let root = Path::new("/nonexistent-root");
+        for bad in [
+            "",
+            "d199a49a01a2",
+            "../../escape",
+            &format!("{}/x", "a".repeat(38)),
+            &"g".repeat(40),
+            &"a".repeat(41),
+        ] {
+            assert!(cache_dir_for(root, "otp", bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -1536,12 +1536,20 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
     }
 }
 
+/// The diagnostic for a fixture input (source, recipe or committed output)
+/// that could not be read, attributed to its fixture so the sweep reports it
+/// beside the other drift rather than aborting without the aggregate.
+fn unreadable_input(label: &str, stem: &str, error: &str) -> String {
+    format!("UNREADABLE [{label}]: cannot hash the inputs of {stem}: {error}")
+}
+
 /// Check one fixture location, pushing every detected drift onto `errors` and
 /// counting each verified fixture into `ok_count`.
 ///
 /// Returns a fatal error only for IO or manifest failures that prevent the
-/// check itself; stale provenance, sources, or output bytes are reported as
-/// pushed errors so one broken location does not hide the others.
+/// check itself; stale provenance, sources, or output bytes, and fixture
+/// inputs that cannot be read, are reported as pushed errors so one broken
+/// fixture or location does not hide the others.
 fn check_fixture_location(
     loc: &FixtureLocation,
     current_pipeline: &str,
@@ -1633,7 +1641,13 @@ fn check_fixture_location(
         // and verify the committed output bytes against the `[outputs]`
         // hash recorded at the last refresh.
         if let Some(recipe_dir) = escript_stems.get(&stem) {
-            let actual = escript_recipe_hash(recipe_dir)?;
+            let actual = match escript_recipe_hash(recipe_dir) {
+                Ok(hash) => hash,
+                Err(e) => {
+                    errors.push(unreadable_input(loc.label, &stem, &e));
+                    continue;
+                }
+            };
             if actual != recorded_hash {
                 errors.push(format!(
                     "STALE [{label}]: {stem} escript-recipe hash mismatch\n  \
@@ -1647,7 +1661,13 @@ fn check_fixture_location(
             }
             match recorded_outputs.get(&stem) {
                 Some(recorded_output) => {
-                    let actual_output = sha256_of_file(beam_path)?;
+                    let actual_output = match sha256_of_file(beam_path) {
+                        Ok(hash) => hash,
+                        Err(e) => {
+                            errors.push(unreadable_input(loc.label, &stem, &e));
+                            continue;
+                        }
+                    };
                     if actual_output == *recorded_output {
                         eprintln!(
                             "check-fixture-provenance [{label}]: ok  {stem} (escript recipe)",
@@ -1694,7 +1714,13 @@ fn check_fixture_location(
         };
 
         // The source hash must match the recorded hash.
-        let actual = sha256_of_file(&source_path)?;
+        let actual = match sha256_of_file(&source_path) {
+            Ok(hash) => hash,
+            Err(e) => {
+                errors.push(unreadable_input(loc.label, &stem, &e));
+                continue;
+            }
+        };
         if actual == recorded_hash {
             eprintln!(
                 "check-fixture-provenance [{label}]: ok  {stem}",
@@ -2875,6 +2901,68 @@ arith     = \"cafebabe\"\n\
             errors[0]
         );
         assert_eq!(ok_count, 0, "a stale output must not count as verified");
+    }
+
+    /// A fixture whose source cannot be read is reported as an attributable
+    /// error beside the other drift; it must not abort the sweep and drop the
+    /// diagnostics already collected for earlier fixtures.
+    #[test]
+    fn check_fixture_provenance_collects_unreadable_source_with_other_drift() {
+        let dir = tempfile::tempdir().expect("creating tempdir must succeed");
+        let root = dir.path();
+        let sources = root.join("sources");
+        let fixtures_dir = root.join("fixtures");
+        std::fs::create_dir(&sources).expect("creating sources dir must succeed");
+        std::fs::create_dir(&fixtures_dir).expect("creating fixtures dir must succeed");
+
+        // `a` is stale (source edited after provenance). `b`'s "source" is a
+        // directory, which exists but cannot be read as a file. `c` is stale
+        // too and sorts after `b`, so it is lost if `b` aborts the sweep.
+        for stem in ["a", "b", "c"] {
+            std::fs::write(fixtures_dir.join(format!("{stem}.beam")), b"beam")
+                .expect("write beam must succeed");
+        }
+        std::fs::write(sources.join("a.erl"), b"-module(a). % edited\n").expect("write a.erl");
+        std::fs::create_dir(sources.join("b.erl")).expect("make b.erl unreadable as a file");
+        std::fs::write(sources.join("c.erl"), b"-module(c). % edited\n").expect("write c.erl");
+        let stale = sha256_of_bytes(b"-module(old).\n");
+        let prov = format!(
+            "otp_version = \"29.1.2\"\n\
+             compile_pipeline = \"{}\"\n\
+             generated_at = \"2026-01-01T00:00:00Z\"\n\
+             git_commit = \"abc\"\n\n\
+             [sources]\n\
+             a = \"{stale}\"\n\
+             b = \"{stale}\"\n\
+             c = \"{stale}\"\n",
+            compile_pipeline_fingerprint()
+        );
+        std::fs::write(fixtures_dir.join(".provenance.toml"), prov)
+            .expect("write provenance must succeed");
+
+        let loc = FixtureLocation {
+            label: "test",
+            sources_dir: sources,
+            fixtures_dir,
+        };
+        let mut errors = Vec::new();
+        let mut ok_count = 0usize;
+        check_fixture_location(
+            &loc,
+            &compile_pipeline_fingerprint(),
+            &mut errors,
+            &mut ok_count,
+        )
+        .expect("an unreadable fixture input is a collected error, not a fatal one");
+
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].starts_with("STALE [test]: a.erl"), "{errors:?}");
+        assert!(
+            errors[1].starts_with("UNREADABLE [test]:") && errors[1].contains(" b:"),
+            "{errors:?}"
+        );
+        assert!(errors[2].starts_with("STALE [test]: c.erl"), "{errors:?}");
+        assert_eq!(ok_count, 0);
     }
 
     // -----------------------------------------------------------------------
