@@ -1093,6 +1093,7 @@ fn latin1_output_failure_keeps_earlier_output_ahead_of_a_later_input_error() {
     let mut owner = RegionOwner::with_capacity(4096, 256);
     let utf8 = RawWord::atom(atoms.intern("utf8"));
     let latin1 = RawWord::atom(atoms.intern("latin1"));
+    let error = RawWord::atom(atoms.intern("error"));
     let euro: &[u8] = &[0xE2, 0x82, 0xAC];
 
     let convert = |input: RawWord, owner: &mut RegionOwner| {
@@ -1103,7 +1104,8 @@ fn latin1_output_failure_keeps_earlier_output_ahead_of_a_later_input_error() {
             "characters_to_binary",
             &[input, utf8, latin1],
         );
-        let (_, converted, rest) = read_tuple3(owner, res);
+        let (tag, converted, rest) = read_tuple3(owner, res);
+        assert_eq!(tag, error, "an output failure is an `error` result");
         (read_bin(owner, converted).expect("binary"), rest)
     };
 

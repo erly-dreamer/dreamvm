@@ -233,7 +233,7 @@ dreamvm_extended_suite() ->
     ok = prim_buffer:write(PBuf, [<<"abc">>, <<"def">>]),
     6 = prim_buffer:size(PBuf),
     {ok, 3} = prim_buffer:find_byte_index(PBuf, $d),
-    <<"abcdef">> = prim_buffer:copying_read(PBuf, 6),
+    <<"abcdef">> = prim_buffer:read(PBuf, 6),
     0 = prim_buffer:size(PBuf),
 
     MemProplist = erlang:memory(),
