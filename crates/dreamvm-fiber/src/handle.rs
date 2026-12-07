@@ -1595,8 +1595,9 @@ impl<'y> Fiber<'y> {
     /// # Errors
     ///
     /// Returns `Err` if `name` is longer than an atom may be (255 characters),
-    /// is `"undefined"`, or is already bound. An unrepresentable name is refused
-    /// here, before it reaches the host's atom table.
+    /// is `"undefined"`, or is already bound, or if it would be a new atom and
+    /// the VM's atom table is full. An unrepresentable name is refused here,
+    /// before it reaches that table.
     pub fn register(&mut self, name: &str) -> Result<(), String> {
         Atom::from_utf8(name.as_bytes()).map_err(|err| format!("invalid process name: {err}"))?;
         match self.park(FiberDesire::Register {

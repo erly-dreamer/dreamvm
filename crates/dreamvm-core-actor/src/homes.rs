@@ -1039,7 +1039,7 @@ pub fn is_sys_or_parent_exit_word(
         let tag_atom = s.get(idx + 1)?.as_atom()?;
         if tag_atom == atom_system {
             let from_bw = read.tuple_element_1based(bw, 2)?;
-            return Some(read.tuple_element_1based(from_bw, 2).is_some());
+            return Some(is_tuple_of_arity(read, from_bw.raw(), 2));
         }
         if let Some(p) = parent
             && tag_atom == atom_exit
@@ -4633,6 +4633,27 @@ mod gen_call_from_tests {
             CallDeadline::for_clock(Duration::from_millis(1), false),
             CallDeadline::At(_)
         ));
+    }
+
+    #[test]
+    fn a_system_message_names_its_caller_with_a_pair() {
+        let (system, exit) = (900, 901);
+        let mut heap = RegionOwner::with_capacity(64, 0);
+        let mut tuple = |elems: &[RawWord]| {
+            let idx = heap.alloc_young(elems.len() + 1);
+            heap.young[idx] = RawWord::tuple_header(elems.len());
+            heap.young[idx + 1..=idx + elems.len()].copy_from_slice(elems);
+            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+        };
+        let (tag, seven) = (RawWord::atom(system), RawWord::small(7));
+        let pair = tuple(&[seven, seven]);
+        let triple = tuple(&[seven, seven, seven]);
+        let cases = [(pair, true), (triple, false), (seven, false)]
+            .map(|(from, expected)| (tuple(&[tag, from, seven]), expected));
+        for (msg, expected) in cases {
+            let matched = is_sys_or_parent_exit_word(&heap, msg, None, system, exit);
+            assert_eq!(matched, expected);
+        }
     }
 
     #[test]

@@ -126,7 +126,9 @@ pub enum CallError {
     /// The destination cannot be used from this node.
     #[error("{0}")]
     Destination(#[from] NodeDestError),
-    /// The host blocking worker pool could not start or panicked while driving the call.
+    /// The call could not be made or finished on this side while the VM kept
+    /// running: the process making it was killed, the process limit was
+    /// reached, or its host worker could not start or panicked.
     #[error("call worker unavailable: {0}")]
     WorkerUnavailable(String),
 }

@@ -79,10 +79,12 @@ use crate::core_host::gen_server::{LocalNode, decode_nif_on_owner_with_arcs, enc
 use crate::core_host::homes::{
     ActiveThreadHomeGuard, ProcessDest, ProcessDestRepr, RemoteDest, SendRoute, ThreadJoinEntry,
     ThreadJoinKind, detached_term_to_slab, import_pack_to_detached_terms, lookup_atom_existing,
+    wire_pid_liveness,
 };
 #[cfg(feature = "fiber")]
 use crate::core_host::homes::{
-    exchange_pdict_slab, local_pid, raw_word_to_slab_on_owner, slab_to_detached_term,
+    exchange_pdict_slab, local_pid, materialize_apply_args, raw_word_to_slab_on_owner,
+    slab_to_detached_term,
 };
 #[cfg(all(
     unix,
@@ -94,8 +96,8 @@ use crate::dev_reload::reentrant_bridge::{
     DevLeafThreadStartArgs, PendingLeafStep, dev_leaf_decode_detached, dev_leaf_decode_reply,
     dev_leaf_decode_reply_detailed, dev_leaf_dest_foreign_pid, dev_leaf_encode_call_fun_list,
     dev_leaf_encode_cohort_list, dev_leaf_encode_dest, dev_leaf_encode_import_pack_list,
-    dev_leaf_encode_slice_list, dev_leaf_encode_value, dev_leaf_intern_mfa, dev_leaf_raised,
-    dev_leaf_send_sync, dev_leaf_wrap_import_reply, map_call_resume,
+    dev_leaf_encode_slice_list, dev_leaf_encode_value, dev_leaf_import_error, dev_leaf_intern_mfa,
+    dev_leaf_raised, dev_leaf_send_sync, dev_leaf_wrap_import_reply, map_call_resume,
 };
 #[cfg(all(
     unix,
@@ -1471,7 +1473,7 @@ impl FiberCoroutine for ReentrantFiberCoro {
                         args,
                         catch_exceptions,
                     } => {
-                        let Some(raw_args) = args.materialize_onto(raw_ctx.heap) else {
+                        let Some(raw_args) = materialize_apply_args(raw_ctx.heap, &args) else {
                             next_resume = FiberResume::ApplyResult(Err(FiberApplyError::Encode(
                                 CoreEncodeError::SystemLimit,
                             )));
@@ -1550,6 +1552,8 @@ impl ReentrantBifHost {
         vm_id: Option<u64>,
         #[cfg(feature = "tokio")] tokio: Option<tokio::runtime::Handle>,
     ) -> Arc<Self> {
+        // An isolate has no other native host to do this.
+        wire_pid_liveness(&owners, &dir);
         Arc::new(Self {
             dir,
             atoms,
@@ -3641,7 +3645,7 @@ impl AsyncProcessImportHost for BifAsyncCtx<'_> {
                     Err(ImportError::VmStopped)
                 } else {
                     dev_leaf_intern_mfa(registration.module, registration.function)
-                        .map_err(|_| ImportError::VmStopped)
+                        .map_err(dev_leaf_import_error)
                         .and_then(|(m, f)| {
                             dev_leaf_encode_import_pack_list(&args, &bridge.meta)
                                 .map(|a| AsyncCohortPrep::DevLeaf(m, f, a))
@@ -4706,7 +4710,7 @@ impl FiberProcessImportHost for BifFiberCtx<'_> {
             }
             let (mod_atom, fun_atom) =
                 dev_leaf_intern_mfa(registration.module, registration.function)
-                    .map_err(|_| ImportError::VmStopped)?;
+                    .map_err(dev_leaf_import_error)?;
             let args_list = dev_leaf_encode_import_pack_list(&args, &bridge.meta)?;
             return match bridge.park_step(PendingLeafStep::ApplyBeam {
                 mod_atom,
@@ -5406,15 +5410,12 @@ impl BlockingProcessImportHost for BifThreadCtx<'_> {
             BifThreadBackend::DevLeaf(bridge) => {
                 let (mod_atom, fun_atom) =
                     dev_leaf_intern_mfa(registration.module, registration.function)
-                        .map_err(|_| ImportError::VmStopped)?;
+                        .map_err(dev_leaf_import_error)?;
                 let args_list = dev_leaf_encode_import_pack_list(&args, &bridge.meta)?;
                 match bridge.apply_raw(mod_atom, fun_atom, args_list) {
                     Ok(Ok(det)) => dev_leaf_wrap_import_reply(&det, &bridge.meta),
                     Ok(Err(raised)) => Err(ImportError::Raised(raised.into())),
-                    Err(BifCallError::Cancelled) => Err(ImportError::VmStopped),
-                    Err(other) => Err(ImportError::Dispatch {
-                        source: Box::new(other),
-                    }),
+                    Err(err) => Err(dev_leaf_import_error(err)),
                 }
             }
         }

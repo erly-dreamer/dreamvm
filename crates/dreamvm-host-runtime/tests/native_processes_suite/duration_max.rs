@@ -137,7 +137,7 @@ fn calls_evals_receives_timers_and_waits_accept_duration_max() {
         .wait_timeout_blocking(FOREVER)
         .expect("the oversized wait resolves without overflow or timeout");
     assert!(
-        matches!(reason.as_atom(), Some(a) if a == atom("ok") || a == atom("noproc")),
+        matches!(reason.as_atom(), Some(a) if a == atom("normal") || a == atom("noproc")),
         "the wait reports the exit reason, or `noproc` when the wait installed \
          after the process already exited: {reason:?}",
     );

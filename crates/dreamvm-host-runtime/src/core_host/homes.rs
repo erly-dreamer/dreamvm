@@ -33,10 +33,10 @@ use dreamvm_bif_stdlib::prim_tty_nif::{TtySelect, TtySelectDelivery};
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, CallDeadline, DetachedTerm, FiberCoroutine,
-    FiberCtx, FiberStep, GenReplyRoute, PendingRequest, PendingSpawn, PidSlotDirectory,
-    ProcessEffect, SentTo, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
-    ThreadOutboundEffect, ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    duration_to_ms_ceil, rust_panic_exit_reason,
+    FiberCtx, FiberStep, GenReplyRoute, PendingRequest, PendingSpawn, PidReservationGuard,
+    PidSlotDirectory, ProcessEffect, SentTo, ServiceHomeObj, SpawnCustody, SpawnMemOpts,
+    SpawnTarget, ThreadBridge, ThreadCtx, ThreadOutboundEffect, ThreadTierPool,
+    alloc_kernel_ref_id, alloc_local_ref_on_owner, duration_to_ms_ceil, rust_panic_exit_reason,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam-core")]
@@ -2031,6 +2031,69 @@ impl CoreNodeInner {
         done.total_reds == 0 && done.exit_reason.as_atom() == Some(dreamvm_core_word::ATOM_UNDEF)
     }
 
+    /// Reserves a pid for a new native process. A pid used before starts with a
+    /// resource owner of its own.
+    pub(crate) fn reserve_pid(&self) -> Option<(u16, RawWord, u32)> {
+        let reserved = self.dir.try_reserve_pid_round_robin()?;
+        if let Some(pid) = CorePid::from_raw(reserved.1) {
+            self.owners.mark_owner_born(pid);
+        }
+        Some(reserved)
+    }
+
+    /// Why a call that [`CoreNode::with_process`] drove has no result. Resumes
+    /// a panic of its body.
+    fn call_scope_error(&self, err: CoreScopeError) -> CallError {
+        match err {
+            CoreScopeError::Panicked(payload) => resume_unwind(payload),
+            CoreScopeError::Spawn(CoreSpawnError::VmStopped) => CallError::VmStopped,
+            _ if self.stopped.load(Ordering::Acquire) => CallError::VmStopped,
+            other => CallError::WorkerUnavailable(other.to_string()),
+        }
+    }
+
+    /// [`Self::call_scope_error`] for a wait.
+    fn wait_scope_error(&self, err: CoreScopeError) -> WaitError {
+        match err {
+            CoreScopeError::Panicked(payload) => resume_unwind(payload),
+            CoreScopeError::Spawn(CoreSpawnError::VmStopped) => WaitError::VmStopped,
+            _ if self.stopped.load(Ordering::Acquire) => WaitError::VmStopped,
+            CoreScopeError::Closed => WaitError::ProcessClosed,
+            CoreScopeError::Spawn(CoreSpawnError::ThreadSpawnFailed { kind, message }) => {
+                WaitError::WorkerSpawn(std::io::Error::new(kind, message))
+            }
+            CoreScopeError::Spawn(limit) => WaitError::WorkerLimit(limit.to_string()),
+        }
+    }
+
+    /// Why a thread process got no answer from its scheduler: the VM stopped,
+    /// or the process itself has exited.
+    fn closed_call_error(&self) -> CallError {
+        if self.stopped.load(Ordering::Acquire) {
+            CallError::VmStopped
+        } else {
+            CallError::WorkerUnavailable(PROCESS_EXITED.to_owned())
+        }
+    }
+
+    /// [`Self::closed_call_error`] for same-pid BEAM code.
+    fn closed_eval_error(&self) -> EvalError {
+        if self.stopped.load(Ordering::Acquire) {
+            EvalError::VmStopped
+        } else {
+            EvalError::WorkerUnavailable(PROCESS_EXITED.to_owned())
+        }
+    }
+
+    /// Why a birth monitor's observer ended without a reason to report.
+    fn closed_wait_error(&self) -> WaitError {
+        if self.stopped.load(Ordering::Acquire) {
+            WaitError::VmStopped
+        } else {
+            WaitError::ProcessClosed
+        }
+    }
+
     #[cfg(feature = "beam-core")]
     fn spawn_beam_mfa(
         &self,
@@ -3363,7 +3426,7 @@ impl CoreThreadCtx<'_> {
         let prev_opt = self
             .raw_ctx
             .pdict(key_w, Some(val_det))
-            .ok_or(CallError::VmStopped)?;
+            .ok_or_else(|| self.inner.closed_call_error())?;
         match prev_opt {
             Some(old) => self
                 .inner
@@ -3540,7 +3603,7 @@ impl CoreThreadCtx<'_> {
                 Err(CallError::ServerDown(self.inner.owned_term(&reason_det)))
             }
             Some(dreamvm_core_actor::CallWaitOutcome::Timeout) => Err(CallError::Timeout),
-            None => Err(CallError::VmStopped),
+            None => Err(self.inner.closed_call_error()),
         }
     }
 
@@ -3605,7 +3668,7 @@ impl CoreThreadCtx<'_> {
                 det_args,
                 catch_exceptions,
             )
-            .ok_or(EvalError::VmStopped)?;
+            .ok_or_else(|| self.inner.closed_eval_error())?;
         match outcome {
             Ok(det) => self.inner.decode_reply(&det),
             Err(caught) => Err(self.inner.raised_with_stacktrace(
@@ -3640,7 +3703,7 @@ impl CoreThreadCtx<'_> {
         let outcome = self
             .raw_ctx
             .apply_beam(module.to_owned(), function.to_owned(), det_args, true)
-            .ok_or(EvalError::VmStopped)?;
+            .ok_or_else(|| self.inner.closed_eval_error())?;
         match outcome {
             Ok(det) => self.inner.decode_reply(&det),
             Err(caught) => Err(self.inner.raised_with_stacktrace(
@@ -3692,7 +3755,7 @@ impl CoreThreadCtx<'_> {
                 det_args,
                 true,
             )
-            .ok_or(EvalError::VmStopped)?;
+            .ok_or_else(|| self.inner.closed_eval_error())?;
         match outcome {
             Ok(det) => self.inner.decode_reply_detailed(&det),
             Err(caught) => Err(self.inner.raised_with_stacktrace(
@@ -3787,6 +3850,17 @@ impl<F: Future> Future for EnterTokio<F> {
             None => this.future.as_mut().poll(cx),
         }
     }
+}
+
+const PROCESS_EXITED: &str = "the calling process has exited";
+
+/// Has `owners` ask `dir` whether a process is alive, so a process that has
+/// exited gets no new resource owner.
+pub(crate) fn wire_pid_liveness(owners: &CoreResourceOwnerRegistry, dir: &Arc<PidSlotDirectory>) {
+    let dir = Arc::downgrade(dir);
+    owners.set_pid_liveness_hook(Some(Arc::new(move |pid| {
+        dir.upgrade().is_some_and(|dir| dir.is_alive(pid))
+    })));
 }
 
 fn match_down_msg(
@@ -3973,6 +4047,34 @@ impl<C: CoreFiberCoroutine> FiberCoroutine for CoreFiberAdapter<C> {
 // Stackful `dreamvm_fiber::PinnedCoroutine` Driver (`ProcessSpec::fiber`)
 // ============================================================================
 
+/// The BEAM process of an isolated evaluation a fiber waits for. Dropped before
+/// its result is taken, it is killed and the result discarded.
+#[cfg(all(feature = "fiber", feature = "beam-core"))]
+struct EvalRunner {
+    inner: Arc<CoreNodeInner>,
+    pid: RawWord,
+    finished: bool,
+}
+
+#[cfg(all(feature = "fiber", feature = "beam-core"))]
+impl EvalRunner {
+    fn take_result(&mut self) -> Option<dreamvm_core_exec::CompletedActorRecord> {
+        let done = self.inner.take_completed_record(self.pid);
+        self.finished = done.is_some();
+        done
+    }
+}
+
+#[cfg(all(feature = "fiber", feature = "beam-core"))]
+impl Drop for EvalRunner {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.inner.kill_raw(self.pid);
+            self.inner.discard_eval_runner(self.pid);
+        }
+    }
+}
+
 #[cfg(feature = "fiber")]
 enum StackfulWaitState {
     Initial,
@@ -3991,7 +4093,7 @@ enum StackfulWaitState {
     },
     #[cfg(feature = "beam-core")]
     WaitingEvalIsolated {
-        runner_pid: RawWord,
+        runner: EvalRunner,
         pending_target: Option<Vec<DetachedTerm>>,
         module: String,
         function: String,
@@ -4026,11 +4128,6 @@ impl Drop for StackfulFiberDriver {
     fn drop(&mut self) {
         if let (Some(pid), Some(act_id)) = (self.self_pid, self.activation_id) {
             self.inner.wake_queue.cancel(pid, act_id);
-        }
-        #[cfg(feature = "beam-core")]
-        if let StackfulWaitState::WaitingEvalIsolated { runner_pid, .. } = self.wait_state {
-            self.inner.kill_raw(runner_pid);
-            self.inner.discard_eval_runner(runner_pid);
         }
         if let Some(cb) = self.on_init.take() {
             cb(Err(ProcessExit::stop("killed")));
@@ -4102,6 +4199,21 @@ pub(crate) fn import_pack_to_detached_terms(
         .collect())
 }
 
+/// Copies a fiber's apply arguments onto its process heap, leaving the heap as
+/// it was when they do not fit.
+#[cfg(feature = "fiber")]
+pub(crate) fn materialize_apply_args(
+    heap: &mut RegionOwner,
+    args: &dreamvm_nif::imports::ImportArgPack,
+) -> Option<Vec<RawWord>> {
+    let mark = heap.young_mark();
+    let words = args.materialize_onto(heap);
+    if words.is_none() {
+        heap.rewind_young(mark);
+    }
+    words
+}
+
 /// Reads, or with `value` replaces, a process dictionary entry, returning what
 /// the key held before.
 #[cfg(feature = "fiber")]
@@ -4155,8 +4267,14 @@ impl StackfulFiberDriver {
         if Instant::now() >= deadline {
             return Err(dreamvm_fiber::FiberApplyError::Timeout);
         }
-        let Some(runner_pid) = self.inner.spawn_beam_mfa(spawn_mod, spawn_fun, spawn_args) else {
-            return Err(dreamvm_fiber::FiberApplyError::BeamUnavailable);
+        // A BEAM pool refuses only once the VM has taken it down.
+        let Some(pid) = self.inner.spawn_beam_mfa(spawn_mod, spawn_fun, spawn_args) else {
+            return Err(dreamvm_fiber::FiberApplyError::VmStopped);
+        };
+        let runner = EvalRunner {
+            inner: Arc::clone(&self.inner),
+            pid,
+            finished: false,
         };
         let next_poll = (Instant::now() + Duration::from_micros(250)).min(deadline);
         if self
@@ -4170,13 +4288,11 @@ impl StackfulFiberDriver {
             )
             .is_err()
         {
-            self.inner.kill_raw(runner_pid);
-            self.inner.discard_eval_runner(runner_pid);
             let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
             return Ok(self.emit_raise_exit_step(raw_ctx.heap, reason));
         }
         self.wait_state = StackfulWaitState::WaitingEvalIsolated {
-            runner_pid,
+            runner,
             pending_target,
             module,
             function,
@@ -4380,9 +4496,10 @@ impl StackfulFiberDriver {
     /// recorded under `nil`, as a BEAM process records one.
     fn fiber_monitor(
         &mut self,
-        me: RawWord,
+        raw_ctx: &mut FiberCtx<'_>,
         target: ErlPid,
     ) -> Result<dreamvm_fiber::ProcessMonitor, ProcessEffectError> {
+        let me = raw_ctx.self_pid;
         let resolved = effect_target(&self.inner, &target)?;
         let mon_ref = alloc_kernel_ref_id();
         let reference = local_erl_ref(&self.inner.node_atom, self.inner.creation(), mon_ref);
@@ -4394,6 +4511,7 @@ impl StackfulFiberDriver {
             }
         };
         self.monitored_targets.insert(mon_ref, target_raw);
+        raw_ctx.record_monitor(mon_ref, target_raw);
         if target_raw != RawWord::NIL
             && !self.inner.dir.send_signal(
                 target_raw,
@@ -4429,6 +4547,7 @@ impl StackfulFiberDriver {
         monitor: &dreamvm_fiber::ProcessMonitor,
     ) {
         let me = raw_ctx.self_pid;
+        let _ = raw_ctx.remove_monitor(monitor.id());
         match self.monitored_targets.remove(&monitor.id()) {
             Some(RawWord::NIL) => {
                 if let Some(hooks) = self.inner.dir.subsystems() {
@@ -4546,6 +4665,12 @@ impl FiberCoroutine for StackfulFiberDriver {
                 _account: dreamvm_alloc::NativeAccount::none(),
             };
             self.cached_owner = Some((owner, guard));
+        }
+
+        // Only the process's own signal handling reports these. A message that
+        // merely looks like a `DOWN` leaves the monitor in place.
+        for mon_ref in raw_ctx.accepted_down_refs.drain(..) {
+            self.monitored_targets.remove(&mon_ref);
         }
 
         // Resolve the current wait state into a concrete `FiberResume` (or park again).
@@ -4731,14 +4856,14 @@ impl FiberCoroutine for StackfulFiberDriver {
                 },
                 #[cfg(feature = "beam-core")]
                 StackfulWaitState::WaitingEvalIsolated {
-                    runner_pid,
+                    mut runner,
                     pending_target,
                     module,
                     function,
                     arity,
                     deadline,
                 } => {
-                    if let Some(done) = self.inner.take_completed_record(runner_pid) {
+                    if let Some(done) = runner.take_result() {
                         self.inner
                             .wake_queue
                             .cancel(raw_ctx.self_pid, raw_ctx.activation_id);
@@ -4804,8 +4929,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         self.inner
                             .wake_queue
                             .cancel(raw_ctx.self_pid, raw_ctx.activation_id);
-                        self.inner.kill_raw(runner_pid);
-                        self.inner.discard_eval_runner(runner_pid);
+                        drop(runner);
                         FiberResume::ApplyResult(Err(dreamvm_fiber::FiberApplyError::Timeout))
                     } else {
                         let next_poll = (Instant::now() + Duration::from_micros(250)).min(deadline);
@@ -4820,13 +4944,11 @@ impl FiberCoroutine for StackfulFiberDriver {
                             )
                             .is_err()
                         {
-                            self.inner.kill_raw(runner_pid);
-                            self.inner.discard_eval_runner(runner_pid);
                             let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
                             return self.emit_raise_exit_step(raw_ctx.heap, reason);
                         }
                         self.wait_state = StackfulWaitState::WaitingEvalIsolated {
-                            runner_pid,
+                            runner,
                             pending_target,
                             module,
                             function,
@@ -5013,8 +5135,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                             FiberResume::EffectResult(self.fiber_unlink(raw_ctx.self_pid, &target));
                     }
                     FiberDesire::Monitor { target } => {
-                        next_resume =
-                            FiberResume::Monitored(self.fiber_monitor(raw_ctx.self_pid, target));
+                        next_resume = FiberResume::Monitored(self.fiber_monitor(raw_ctx, target));
                     }
                     FiberDesire::Demonitor { monitor } => {
                         self.fiber_demonitor(raw_ctx, &monitor);
@@ -5028,8 +5149,8 @@ impl FiberCoroutine for StackfulFiberDriver {
                         ));
                     }
                     FiberDesire::ExitSelf { reason } => {
-                        let word = crate::sdk::copy_slab_onto_owner(raw_ctx.heap, &reason)
-                            .unwrap_or_else(|| {
+                        let word =
+                            slab_to_raw_word_on_owner(raw_ctx.heap, &reason).unwrap_or_else(|_| {
                                 RawWord::atom(self.inner.atoms.intern("system_limit"))
                             });
                         return self.emit_raise_exit_step(raw_ctx.heap, word);
@@ -5050,11 +5171,16 @@ impl FiberCoroutine for StackfulFiberDriver {
                         let res = if name == "undefined" {
                             Err("cannot register reserved atom 'undefined'".to_owned())
                         } else {
-                            let atom_id = self.inner.atoms.intern(&name);
-                            if self.inner.dir.register_name(atom_id, raw_ctx.self_pid) {
-                                Ok(())
-                            } else {
-                                Err(format!("name '{name}' is already registered"))
+                            match self.inner.atoms.try_intern(&name) {
+                                Err(full) => {
+                                    Err(format!("atom table is full ({} atoms)", full.limit))
+                                }
+                                Ok(atom_id)
+                                    if self.inner.dir.register_name(atom_id, raw_ctx.self_pid) =>
+                                {
+                                    Ok(())
+                                }
+                                Ok(_) => Err(format!("name '{name}' is already registered")),
                             }
                         };
                         next_resume = FiberResume::Registered(res);
@@ -5066,7 +5192,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         catch_exceptions,
                     } => {
                         self.notify_init_ready();
-                        let Some(raw_args) = args.materialize_onto(raw_ctx.heap) else {
+                        let Some(raw_args) = materialize_apply_args(raw_ctx.heap, &args) else {
                             next_resume = FiberResume::ApplyResult(Err(
                                 dreamvm_fiber::FiberApplyError::Encode(
                                     dreamvm_nif::core_codec::CoreEncodeError::SystemLimit,
@@ -5956,7 +6082,7 @@ fn wait_birth_monitor_blocking(
             return Err(WaitError::VmStopped);
         }
         if guard.closed || inner.stopped.load(Ordering::Acquire) {
-            return Err(WaitError::VmStopped);
+            return Err(inner.closed_wait_error());
         }
         let slice = match deadline {
             Some(dl) => {
@@ -6145,7 +6271,7 @@ impl CoreBirthMonitorReceipt {
                                 .map(|pos| g.wakers.swap_remove(pos))
                         });
                         (
-                            Poll::Ready(Err(WaitError::VmStopped)),
+                            Poll::Ready(Err(self.receipt.inner.closed_wait_error())),
                             removed.map(|(_, w)| w),
                         )
                     } else if let Some(id) = self.waiter_id {
@@ -6251,7 +6377,7 @@ impl CoreBirthMonitorReceipt {
                     return Ok(reason);
                 }
                 if g.closed || self.inner.stopped.load(Ordering::Acquire) {
-                    return Err(WaitError::VmStopped);
+                    return Err(self.inner.closed_wait_error());
                 }
                 return Err(WaitError::Timeout);
             }
@@ -6359,9 +6485,11 @@ impl CoreNode {
             return Err(CoreSpawnError::VmStopped);
         }
         let dir = &self.inner.dir;
-        let (obs_sched, obs_pid, obs_slot) = dir
-            .try_reserve_pid_round_robin()
+        let (obs_sched, obs_pid, obs_slot) = self
+            .inner
+            .reserve_pid()
             .ok_or(CoreSpawnError::ProcessLimitReached)?;
+        let custody = SpawnCustody::new(PidReservationGuard::new(dir, obs_pid));
         let mon_ref = alloc_kernel_ref_id();
         let state = Arc::new(BirthMonitorSharedState {
             state: Mutex::new(BirthMonitorOutcomeState {
@@ -6373,7 +6501,6 @@ impl CoreNode {
             cvar: std::sync::Condvar::new(),
         });
         if !self.inner.register_birth_waiter(obs_pid, &state) {
-            dir.release_pid(obs_pid);
             return Err(CoreSpawnError::VmStopped);
         }
         let state_bg = Arc::clone(&state);
@@ -6389,7 +6516,7 @@ impl CoreNode {
         }
         let home =
             make_birth_observer_home(obs_pid, mon_ref, origin_slot, account, state_bg, inner_bg);
-        dir.shards[obs_sched as usize].enqueue_spawn(PendingSpawn {
+        let spawn = PendingSpawn {
             pid: obs_pid,
             slot_idx: obs_slot,
             target: SpawnTarget::RustFuture(Box::new(home)),
@@ -6404,7 +6531,8 @@ impl CoreNode {
             trace: Vec::new(),
             seq_token: None,
             spawn_reply: None,
-        });
+        };
+        dir.shards[obs_sched as usize].enqueue_spawn_with_custody(spawn, custody);
         Ok((
             dreamvm_core_actor::MonitorEntry::pid(mon_ref, obs_pid),
             BirthMonitorWatcher {
@@ -6453,7 +6581,8 @@ impl CoreNode {
             Err(CoreSpawnError::VmStopped)
         } else {
             // OTP checks the process limit before any other spawn resource.
-            dir.try_reserve_pid_round_robin()
+            self.inner
+                .reserve_pid()
                 .ok_or(CoreSpawnError::ProcessLimitReached)
         };
         let (sched_id, raw_pid, slot_idx) = match reserved {
@@ -6465,10 +6594,8 @@ impl CoreNode {
                 return Err(error);
             }
         };
-        let mut custody = dreamvm_core_actor::SpawnCustody::with_birth_watcher(
-            dreamvm_core_actor::PidReservationGuard::new(dir, raw_pid),
-            watcher,
-        );
+        let mut custody =
+            SpawnCustody::with_birth_watcher(PidReservationGuard::new(dir, raw_pid), watcher);
         // The name exists before the body runs, as `proc_lib` registers before `init`.
         if let Some(name) = spec.registered_name {
             let registered =
@@ -6639,7 +6766,7 @@ impl CoreNode {
     /// drains idle, so a saturated pool refuses rather than queues.
     fn start_thread_home<'a>(
         &'a self,
-        custody: &mut dreamvm_core_actor::SpawnCustody<'a, BirthMonitorWatcher>,
+        custody: &mut SpawnCustody<'a, BirthMonitorWatcher>,
         pid: RawWord,
         origin_slot: u16,
         account: dreamvm_alloc::NativeAccount,
@@ -6759,10 +6886,9 @@ impl CoreNode {
 
         let (sched_id, raw_pid, slot_idx) = self
             .inner
-            .dir
-            .try_reserve_pid_round_robin()
+            .reserve_pid()
             .ok_or(CoreSpawnError::ProcessLimitReached)?;
-        let pid_guard = dreamvm_core_actor::PidReservationGuard::new(&self.inner.dir, raw_pid);
+        let pid_guard = PidReservationGuard::new(&self.inner.dir, raw_pid);
         let cohort = self.inner.atoms.intern("dreamvm_native_service");
         let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
         let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
@@ -6901,7 +7027,7 @@ impl CoreNode {
             spawn_reply: None,
         };
         self.inner.dir.shards[sched_id as usize]
-            .enqueue_spawn_with_custody(spawn, dreamvm_core_actor::SpawnCustody::new(pid_guard));
+            .enqueue_spawn_with_custody(spawn, SpawnCustody::new(pid_guard));
 
         Ok(CoreProcessHandle {
             raw_pid,
@@ -6924,9 +7050,11 @@ impl CoreNode {
             return Err(CoreScopeError::Spawn(CoreSpawnError::VmStopped));
         }
         let dir = &self.inner.dir;
-        let (sched_id, raw_pid, slot_idx) = dir
-            .try_reserve_pid_round_robin()
+        let (sched_id, raw_pid, slot_idx) = self
+            .inner
+            .reserve_pid()
             .ok_or(CoreScopeError::Spawn(CoreSpawnError::ProcessLimitReached))?;
+        let custody = SpawnCustody::new(PidReservationGuard::new(dir, raw_pid));
         let cohort = self.inner.atoms.intern("with_process");
         let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
         let (home, handle) = AsyncFutureHome::external(raw_pid, Arc::clone(dir));
@@ -6949,7 +7077,7 @@ impl CoreNode {
                 0,
             );
         }
-        dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+        let spawn = PendingSpawn {
             pid: raw_pid,
             slot_idx,
             target: SpawnTarget::RustFuture(Box::new(home)),
@@ -6964,7 +7092,8 @@ impl CoreNode {
             trace: Vec::new(),
             seq_token: None,
             spawn_reply: None,
-        });
+        };
+        dir.shards[sched_id as usize].enqueue_spawn_with_custody(spawn, custody);
         let ctx = CoreAsyncCtx {
             handle: handle.clone(),
             inner: Arc::clone(&self.inner),
@@ -7037,8 +7166,7 @@ impl CoreNode {
         let call = self.with_process(async move |ctx| ctx.call_until(target, req, deadline).await);
         match block_on_host_thread(call, Some(deadline)) {
             Ok(result) => result,
-            Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
-            Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => Err(CallError::VmStopped),
+            Err(err) => Err(self.inner.call_scope_error(err)),
         }
     }
 
@@ -7077,8 +7205,7 @@ impl CoreNode {
         });
         match block_on_host_thread(wait, deadline) {
             Ok(result) => result,
-            Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
-            Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => Err(WaitError::VmStopped),
+            Err(err) => Err(self.inner.wait_scope_error(err)),
         }
     }
 
@@ -7113,8 +7240,7 @@ impl CoreNode {
             let node = self.clone();
             self.inner.tokio.spawn(async move {
                 let fut = node.with_process(async move |ctx| {
-                    let expiry =
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+                    let expiry = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
                     ctx.call_detached_until(target_raw, req_payload, deadline, expiry)
                         .await
                 });
@@ -7123,15 +7249,21 @@ impl CoreNode {
                     out = fut => {
                         let mapped = match out {
                             Ok(res) => res,
-                            Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
-                            Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed) => Err(CallError::VmStopped),
+                            Err(err) => Err(node.inner.call_scope_error(err)),
                         };
                         let _ = tx.send(mapped);
                     }
                     () = tx.closed() => {}
                 }
             });
-            rx.await.unwrap_or(Err(CallError::VmStopped))
+            // The worker panicked, or its runtime is gone.
+            rx.await.unwrap_or_else(|_| {
+                Err(if self.inner.stopped.load(Ordering::Acquire) {
+                    CallError::VmStopped
+                } else {
+                    CallError::WorkerUnavailable("the call's worker ended early".to_owned())
+                })
+            })
         }
         #[cfg(not(feature = "tokio"))]
         {
@@ -7173,16 +7305,13 @@ impl CoreNode {
                     });
                     match block_on_host_thread_cancellable(fut, Some(deadline), &cancel) {
                         Some(Ok(res)) => res,
-                        Some(Err(CoreScopeError::Panicked(payload))) => resume_unwind(payload),
-                        Some(Err(CoreScopeError::Spawn(_) | CoreScopeError::Closed)) => {
-                            Err(CallError::VmStopped)
-                        }
+                        Some(Err(err)) => Err(node.inner.call_scope_error(err)),
                         None => Err(CallError::Timeout),
                     }
                 },
             )
             .await
-            .unwrap_or(Err(CallError::VmStopped))
+            .unwrap_or_else(|err| Err(CallError::from_spawn_blocking(err)))
         }
     }
 
@@ -8338,6 +8467,143 @@ impl HostBeamSubsystems {
     }
 }
 
+/// `port_info(Port, Item)` for a port in state `info`, or `port_info(Port)`
+/// without `item_atom`.
+#[cfg(feature = "ports")]
+#[allow(clippy::too_many_arguments)]
+fn port_info_term(
+    info: &dreamvm_core_actor::io_port_driver::PortInfo,
+    name_label: &[u8],
+    os_pid: Option<u32>,
+    registered_name: Option<u32>,
+    parallelism: bool,
+    item_atom: Option<u32>,
+    heap: &mut RegionOwner,
+    atoms: &AtomTable,
+) -> Result<RawWord, u32> {
+    let alloc_cons_on = |h: &mut RegionOwner, head: RawWord, tail: RawWord| -> RawWord {
+        h.reserve_young(2);
+        let idx = h.young_top;
+        h.young[idx] = head;
+        h.young[idx + 1] = tail;
+        h.young_top = idx + 2;
+        RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_YOUNG, idx)
+    };
+    let charlist = |h: &mut RegionOwner, s: &[u8]| -> RawWord {
+        let mut cur = RawWord::nil();
+        for &b in s.iter().rev() {
+            cur = alloc_cons_on(h, RawWord::small(i64::from(b)), cur);
+        }
+        cur
+    };
+    let tup2 = |h: &mut RegionOwner, k: &str, vw: RawWord| -> RawWord {
+        let kw = RawWord::atom(atoms.intern(k));
+        h.reserve_young(3);
+        let idx = h.young_top;
+        h.young[idx] = RawWord::tuple_header(2);
+        h.young[idx + 1] = kw;
+        h.young[idx + 2] = vw;
+        h.young_top = idx + 3;
+        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+    };
+    // A 64-bit count may need a one-limb bignum: a header and its limb.
+    let counter = |h: &mut RegionOwner, k: &str, count: u64| -> RawWord {
+        h.reserve_young(2);
+        let (word, _) = h
+            .with_heap_mut(|heap| dreamvm_core_heap::bigint::from_u64(heap, count))
+            .expect("a process heap is well formed");
+        tup2(h, k, word)
+    };
+    let build_pid_list = |h: &mut RegionOwner, pids: &[RawWord]| -> RawWord {
+        let mut cur = RawWord::nil();
+        for &p in pids.iter().rev() {
+            cur = alloc_cons_on(h, p, cur);
+        }
+        cur
+    };
+    let build_links = |h: &mut RegionOwner| build_pid_list(h, &info.links);
+    if let Some(ia) = item_atom {
+        let item_str = atoms.resolve(ia).ok_or(dreamvm_core_word::ATOM_BADARG)?;
+        return match item_str.as_str() {
+            "name" => {
+                let v = charlist(heap, name_label);
+                Ok(tup2(heap, "name", v))
+            }
+            "id" => Ok(tup2(heap, "id", RawWord::small(info.local_id as i64))),
+            "connected" => Ok(tup2(heap, "connected", info.connected_owner)),
+            "links" => {
+                let v = build_links(heap);
+                Ok(tup2(heap, "links", v))
+            }
+            "registered_name" => Ok(registered_name.map_or(RawWord::nil(), |name| {
+                tup2(heap, "registered_name", RawWord::atom(name))
+            })),
+            "input" => Ok(counter(heap, "input", info.input_bytes)),
+            "output" => Ok(counter(heap, "output", info.output_bytes)),
+            "queue_size" => Ok(counter(
+                heap,
+                "queue_size",
+                info.pending_output_bytes as u64,
+            )),
+            "os_pid" => {
+                let v = match os_pid {
+                    Some(pid) => RawWord::small(i64::from(pid)),
+                    None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
+                };
+                Ok(tup2(heap, "os_pid", v))
+            }
+            "memory" => Ok(tup2(heap, "memory", RawWord::small(64))),
+            "monitors" => {
+                let mut list = RawWord::nil();
+                for &pid in info.monitors.iter().rev() {
+                    let monitor = tup2(heap, "process", pid);
+                    list = alloc_cons_on(heap, monitor, list);
+                }
+                Ok(tup2(heap, "monitors", list))
+            }
+            "monitored_by" => {
+                let v = build_pid_list(heap, &info.monitored_by);
+                Ok(tup2(heap, "monitored_by", v))
+            }
+            "parallelism" => Ok(tup2(
+                heap,
+                "parallelism",
+                RawWord::atom(if parallelism {
+                    dreamvm_core_word::ATOM_TRUE
+                } else {
+                    dreamvm_core_word::ATOM_FALSE
+                }),
+            )),
+            "locking" => Ok(tup2(heap, "locking", RawWord::atom(ATOM_FALSE))),
+            _ => Err(dreamvm_core_word::ATOM_BADARG),
+        };
+    }
+    let n_v = charlist(heap, name_label);
+    let l_v = build_links(heap);
+    let os_v = match os_pid {
+        Some(pid) => RawWord::small(i64::from(pid)),
+        None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
+    };
+    let items = [
+        tup2(heap, "name", n_v),
+        tup2(heap, "links", l_v),
+        tup2(heap, "id", RawWord::small(info.local_id as i64)),
+        tup2(heap, "connected", info.connected_owner),
+        counter(heap, "input", info.input_bytes),
+        counter(heap, "output", info.output_bytes),
+        tup2(heap, "os_pid", os_v),
+    ];
+    let mut cur = RawWord::nil();
+    for &it in items.iter().rev() {
+        cur = alloc_cons_on(heap, it, cur);
+    }
+    if let Some(name) = registered_name {
+        let item = tup2(heap, "registered_name", RawWord::atom(name));
+        cur = alloc_cons_on(heap, item, cur);
+    }
+    Ok(cur)
+}
+
 #[cfg(feature = "beam-core")]
 impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
     fn on_scheduler_thread_start(&self, sched_id: u16) {
@@ -8573,127 +8839,20 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             .port_host
             .port_name_and_os_pid(port)
             .unwrap_or_else(|| (b"port".to_vec(), None));
-        let alloc_cons_on = |h: &mut RegionOwner, head: RawWord, tail: RawWord| -> RawWord {
-            h.reserve_young(2);
-            let idx = h.young_top;
-            h.young[idx] = head;
-            h.young[idx + 1] = tail;
-            h.young_top = idx + 2;
-            RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_YOUNG, idx)
-        };
-        let charlist = |h: &mut RegionOwner, s: &[u8]| -> RawWord {
-            let mut cur = RawWord::nil();
-            for &b in s.iter().rev() {
-                cur = alloc_cons_on(h, RawWord::small(i64::from(b)), cur);
-            }
-            cur
-        };
-        let tup2 = |h: &mut RegionOwner, k: &str, vw: RawWord| -> RawWord {
-            let kw = RawWord::atom(atoms.intern(k));
-            h.reserve_young(3);
-            let idx = h.young_top;
-            h.young[idx] = RawWord::tuple_header(2);
-            h.young[idx + 1] = kw;
-            h.young[idx + 2] = vw;
-            h.young_top = idx + 3;
-            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
-        };
-        let build_pid_list = |h: &mut RegionOwner, pids: &[RawWord]| -> RawWord {
-            let mut cur = RawWord::nil();
-            for &p in pids.iter().rev() {
-                cur = alloc_cons_on(h, p, cur);
-            }
-            cur
-        };
-        let build_links = |h: &mut RegionOwner| build_pid_list(h, &info.links);
         let registered_name = self
             .dir
             .upgrade()
             .and_then(|dir| dir.registered_name_of(port));
-        if let Some(ia) = item_atom {
-            let item_str = atoms.resolve(ia).ok_or(dreamvm_core_word::ATOM_BADARG)?;
-            return match item_str.as_str() {
-                "name" => {
-                    let v = charlist(heap, &name_label);
-                    Ok(tup2(heap, "name", v))
-                }
-                "id" => Ok(tup2(heap, "id", RawWord::small(info.local_id as i64))),
-                "connected" => Ok(tup2(heap, "connected", info.connected_owner)),
-                "links" => {
-                    let v = build_links(heap);
-                    Ok(tup2(heap, "links", v))
-                }
-                "registered_name" => Ok(registered_name.map_or(RawWord::nil(), |name| {
-                    tup2(heap, "registered_name", RawWord::atom(name))
-                })),
-                "input" => Ok(tup2(heap, "input", RawWord::small(info.input_bytes as i64))),
-                "output" => Ok(tup2(
-                    heap,
-                    "output",
-                    RawWord::small(info.output_bytes as i64),
-                )),
-                "queue_size" => Ok(tup2(
-                    heap,
-                    "queue_size",
-                    RawWord::small(info.pending_output_bytes as i64),
-                )),
-                "os_pid" => {
-                    let v = match os_pid {
-                        Some(pid) => RawWord::small(i64::from(pid)),
-                        None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
-                    };
-                    Ok(tup2(heap, "os_pid", v))
-                }
-                "memory" => Ok(tup2(heap, "memory", RawWord::small(64))),
-                "monitors" => {
-                    let mut list = RawWord::nil();
-                    for &pid in info.monitors.iter().rev() {
-                        let monitor = tup2(heap, "process", pid);
-                        list = alloc_cons_on(heap, monitor, list);
-                    }
-                    Ok(tup2(heap, "monitors", list))
-                }
-                "monitored_by" => {
-                    let v = build_pid_list(heap, &info.monitored_by);
-                    Ok(tup2(heap, "monitored_by", v))
-                }
-                "parallelism" => Ok(tup2(
-                    heap,
-                    "parallelism",
-                    RawWord::atom(if self.port_host.port_parallelism(port) {
-                        dreamvm_core_word::ATOM_TRUE
-                    } else {
-                        dreamvm_core_word::ATOM_FALSE
-                    }),
-                )),
-                "locking" => Ok(tup2(heap, "locking", RawWord::atom(ATOM_FALSE))),
-                _ => Err(dreamvm_core_word::ATOM_BADARG),
-            };
-        }
-        let n_v = charlist(heap, &name_label);
-        let l_v = build_links(heap);
-        let os_v = match os_pid {
-            Some(pid) => RawWord::small(i64::from(pid)),
-            None => RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
-        };
-        let items = [
-            tup2(heap, "name", n_v),
-            tup2(heap, "links", l_v),
-            tup2(heap, "id", RawWord::small(info.local_id as i64)),
-            tup2(heap, "connected", info.connected_owner),
-            tup2(heap, "input", RawWord::small(info.input_bytes as i64)),
-            tup2(heap, "output", RawWord::small(info.output_bytes as i64)),
-            tup2(heap, "os_pid", os_v),
-        ];
-        let mut cur = RawWord::nil();
-        for &it in items.iter().rev() {
-            cur = alloc_cons_on(heap, it, cur);
-        }
-        if let Some(name) = registered_name {
-            let item = tup2(heap, "registered_name", RawWord::atom(name));
-            cur = alloc_cons_on(heap, item, cur);
-        }
-        Ok(cur)
+        port_info_term(
+            &info,
+            &name_label,
+            os_pid,
+            registered_name,
+            self.port_host.port_parallelism(port),
+            item_atom,
+            heap,
+            atoms,
+        )
     }
 
     #[cfg(feature = "ports")]
@@ -9461,6 +9620,7 @@ impl CoreVm {
             node_atom.clone(),
             Arc::clone(&creation_cell),
         );
+        wire_pid_liveness(&owners, &dir);
         let inner = Arc::new(CoreNodeInner {
             vm_id,
             node_atom,
@@ -9588,6 +9748,7 @@ impl CoreVm {
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
         owners.set_node_identity(node_atom.clone(), config.creation);
         let pool = build_native_pool(&config, &atoms, &owners, &node_atom);
+        wire_pid_liveness(&owners, &pool.dir);
         let env_store = Arc::new(config.env_store);
         let thread_pool = ThreadTierPool::new(config.max_threads);
         #[cfg(feature = "fiber")]
@@ -9702,6 +9863,7 @@ impl CoreVm {
         );
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
         owners.set_node_identity(node_atom.clone(), vm.creation);
+        wire_pid_liveness(&owners, &vm.dir);
         let inner = Arc::new(CoreNodeInner {
             vm_id,
             node_atom,
@@ -10558,6 +10720,207 @@ mod custody_unit_tests {
         );
     }
 
+    /// Kills the process [`CoreNode::with_process`] lends to `blocked`, once it
+    /// is running, and returns what `blocked` then reports.
+    fn with_lent_process_killed<T: Send>(node: &CoreNode, blocked: impl FnOnce() -> T + Send) -> T {
+        let before = node.inner.dir.all_live_pids();
+        std::thread::scope(|scope| {
+            let caller = scope.spawn(blocked);
+            let give_up = Instant::now() + Duration::from_secs(5);
+            let lent = loop {
+                let live = node.inner.dir.all_live_pids();
+                if let Some(pid) = live.into_iter().find(|pid| !before.contains(pid)) {
+                    break pid;
+                }
+                assert!(Instant::now() < give_up, "no process was lent");
+                std::thread::yield_now();
+            };
+            node.inner.kill_raw(lent);
+            caller.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn losing_only_the_lent_process_is_not_a_stopped_vm() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = &vm.node().clone();
+        let silent = node
+            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
+                loop {
+                    let _ = ctx.recv_raw().await;
+                }
+            }))
+            .unwrap();
+        let pid = silent.raw_pid();
+        let timeout = Duration::from_secs(30);
+
+        let called = with_lent_process_killed(node, || {
+            node.call_blocking::<_, i64>(ProcessDest::raw_pid(pid), &1_i64, timeout)
+        });
+        assert!(
+            matches!(called, Err(CallError::WorkerUnavailable(_))),
+            "{called:?}"
+        );
+        let called = with_lent_process_killed(node, || {
+            let request = DetachedTerm::immediate(RawWord::small(1));
+            let deadline = dreamvm_core_actor::instant_after(timeout);
+            block_on_host_thread(
+                node.call_raw_async_until(ProcessDest::raw_pid(pid), request, deadline),
+                Some(deadline),
+            )
+            .map(drop)
+        });
+        assert!(
+            matches!(called, Err(CallError::WorkerUnavailable(_))),
+            "{called:?}"
+        );
+        let waited = with_lent_process_killed(node, || node.wait_raw_until(pid, None));
+        assert!(
+            matches!(waited, Err(WaitError::ProcessClosed)),
+            "{waited:?}"
+        );
+        let refused = CoreScopeError::Spawn(CoreSpawnError::ProcessLimitReached);
+        assert!(matches!(
+            node.inner.wait_scope_error(refused),
+            WaitError::WorkerLimit(_)
+        ));
+
+        node.inner.kill_raw(pid);
+        let _ = vm.stop();
+        assert!(matches!(
+            node.inner.wait_scope_error(CoreScopeError::Closed),
+            WaitError::VmStopped
+        ));
+        assert!(matches!(
+            node.inner.call_scope_error(CoreScopeError::Closed),
+            CallError::VmStopped
+        ));
+    }
+
+    #[test]
+    fn a_killed_thread_process_does_not_report_a_stopped_vm() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = vm.node();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let silent = node
+            .spawn_process(CoreProcessSpec::async_fn(move |ctx| async move {
+                loop {
+                    let _ = ctx.recv_raw().await;
+                    let _ = asked_tx.send(());
+                }
+            }))
+            .unwrap();
+        let server = silent.raw_pid();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = node
+            .spawn_process(CoreProcessSpec::thread(move |ctx| {
+                let timeout = Duration::from_secs(30);
+                let called = ctx.call::<_, i64>(ProcessDest::raw_pid(server), &1_i64, timeout);
+                let _ = tx.send(called);
+                Ok(())
+            }))
+            .unwrap();
+        asked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        node.inner.kill_raw(caller.raw_pid());
+        let called = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(called, Err(CallError::WorkerUnavailable(_))),
+            "{called:?}"
+        );
+        node.inner.kill_raw(server);
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn an_exited_process_gets_no_new_resource_owner() {
+        fn check(node: &CoreNode) {
+            let owns = |pid: RawWord| {
+                let owner = node.inner.owners.owner_for(CorePid::from_raw(pid).unwrap());
+                dreamvm_resources::core_resource::CoreResource::new_owned(Owned, &owner).map(drop)
+            };
+            let (_, reserved, _) = node.inner.reserve_pid().unwrap();
+            assert!(owns(reserved).is_ok(), "a reserved pid is already alive");
+            // Released without an exit sweep, so only the process table knows.
+            node.inner.dir.release_pid(reserved);
+            assert!(matches!(
+                owns(reserved),
+                Err(dreamvm_resources::core_resource::ResourceOwnerError::OwnerExited)
+            ));
+        }
+        struct Owned;
+        impl dreamvm_resources::NifResource for Owned {
+            const RESOURCE_NAME: &'static str = "liveness_owned";
+            const LAYOUT_HASH: u64 = 1;
+            fn live_count() -> &'static std::sync::atomic::AtomicUsize {
+                static LIVE: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                &LIVE
+            }
+            fn leaked_destructors() -> &'static std::sync::atomic::AtomicUsize {
+                static LEAKED: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                &LEAKED
+            }
+        }
+        impl dreamvm_resources::core_resource::CoreOnOwnerDown for Owned {
+            fn on_owner_down(&self, _: ErlPid) {}
+        }
+
+        let native = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        check(native.node());
+        let _ = native.stop();
+        let full = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        check(full.node());
+        let _ = full.stop();
+    }
+
+    #[cfg(feature = "ports")]
+    #[test]
+    fn port_info_counters_are_exact_past_the_small_integers() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = Arc::clone(&vm.node().inner);
+        let atoms = &inner.atoms;
+        let owner = RawWord::local_pid(0, 1, 0);
+        for count in [0, (1 << 60) - 1, 1 << 60, u64::MAX] {
+            let info = dreamvm_core_actor::io_port_driver::PortInfo {
+                port: RawWord::nil(),
+                sched_home: 0,
+                generation: 1,
+                local_id: 3,
+                connected_owner: owner,
+                links: vec![owner],
+                monitored_by: Vec::new(),
+                monitors: Vec::new(),
+                input_bytes: count,
+                output_bytes: count,
+                input_msgs: 0,
+                output_msgs: 0,
+                pending_output_bytes: count as usize,
+                high_watermark: 0,
+                low_watermark: 0,
+                busy: false,
+                active_mode: dreamvm_core_actor::io_port_driver::ActiveMode::Passive,
+                busy_waiter_count: 0,
+            };
+            // Too small for any of the terms, so each one has to grow it.
+            let mut heap = RegionOwner::with_capacity(1, 0);
+            for item in ["input", "output", "queue_size"] {
+                let item_atom = Some(atoms.intern(item));
+                let term =
+                    port_info_term(&info, b"p", None, None, false, item_atom, &mut heap, atoms);
+                let pair: (Atom, u64) = inner.decode_on(&heap, term.unwrap()).unwrap();
+                assert_eq!(pair, (Atom::known(item), count));
+            }
+            let term = port_info_term(&info, b"p", None, None, false, None, &mut heap, atoms);
+            let all: Vec<(Atom, OwnedTerm)> = inner.decode_on(&heap, term.unwrap()).unwrap();
+            for item in ["input", "output"] {
+                let found = all.iter().find(|(key, _)| key.as_str() == item);
+                assert_eq!(found.unwrap().1.decode::<u64>().unwrap(), count);
+            }
+        }
+        let _ = vm.stop();
+    }
+
     #[test]
     fn shutdown_deadline_saturates_a_finite_timeout_and_keeps_max_unbounded() {
         for unbounded in [None, Some(Duration::MAX)] {
@@ -11046,6 +11409,149 @@ mod custody_unit_tests {
         let _ = vm.stop();
     }
 
+    #[cfg(feature = "fiber")]
+    #[test]
+    fn only_an_accepted_down_retires_a_fiber_monitor() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let (_, target, _) = inner.reserve_pid().unwrap();
+        let target_pid = inner.raw_to_erly_pid(target);
+        let coro = PinnedCoroutine::from_body(
+            FiberBuild {
+                label: "monitors".to_owned(),
+                stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+            },
+            move |fiber| {
+                let _first = fiber.monitor(&target_pid).expect("first monitor");
+                let second = fiber.monitor(&target_pid).expect("second monitor");
+                let _ = fiber.recv::<OwnedTerm>();
+                let _ = fiber.recv::<OwnedTerm>();
+                fiber.demonitor(&second).expect("demonitor");
+                let _ = fiber.recv::<OwnedTerm>();
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mut driver = StackfulFiberDriver {
+            cached_owner: None,
+            coro,
+            inner: Arc::clone(inner),
+            self_pid: None,
+            activation_id: None,
+            on_init: None,
+            monitored_targets: HashMap::new(),
+            wait_state: StackfulWaitState::Initial,
+        };
+        let mut heap = RegionOwner::with_capacity(32, 8);
+        let mut fctx = FiberCtx {
+            self_pid: RawWord::local_pid(0, 1, 0),
+            activation_id: 4,
+            heap: &mut heap,
+            cold: &mut None,
+            mailbox: &mut dreamvm_core_actor::MailboxQueue::new(),
+            msg_head: &mut 0,
+            save_cursor: &mut 0,
+            popped_traces: &mut Vec::new(),
+            apply_outcome: None,
+            call_outcome: None,
+            accepted_down_refs: Vec::new(),
+            outbound: &mut Vec::new(),
+            traced_sends: None,
+        };
+        let held = |fctx: &FiberCtx<'_>| {
+            let cold = fctx.cold.as_ref().unwrap();
+            let monitors: Vec<u64> = cold
+                .outbound_monitors
+                .iter()
+                .map(|m| m.monitor_ref)
+                .collect();
+            let owners: Vec<(u64, u64)> = cold.fiber_monitor_owners.to_vec();
+            (monitors, owners)
+        };
+
+        assert!(matches!(driver.resume(&mut fctx), FiberStep::WaitRecv));
+        let (recorded, owners) = held(&fctx);
+        let [first, second] = recorded[..] else {
+            panic!("two monitors are recorded: {recorded:?}");
+        };
+        assert_eq!(owners, [(first, 4), (second, 4)]);
+
+        // Anyone can send a message shaped like the first monitor's `DOWN`.
+        let mon_ref = alloc_local_ref_on_owner(fctx.heap, first);
+        let idx = fctx.heap.alloc_young(6);
+        fctx.heap.young[idx..idx + 6].copy_from_slice(&[
+            RawWord::tuple_header(5),
+            RawWord::atom(ATOM_DOWN),
+            mon_ref,
+            RawWord::atom(inner.atoms.intern("process")),
+            target,
+            RawWord::atom(ATOM_NORMAL),
+        ]);
+        let spoofed = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+        fctx.mailbox.push_back(spoofed);
+        assert!(matches!(driver.resume(&mut fctx), FiberStep::WaitRecv));
+        assert_eq!(driver.monitored_targets.len(), 2);
+
+        fctx.accepted_down_refs.push(first);
+        fctx.mailbox.push_back(RawWord::small(1));
+        assert!(matches!(driver.resume(&mut fctx), FiberStep::WaitRecv));
+        assert!(
+            driver.monitored_targets.is_empty(),
+            "one down, one demonitored"
+        );
+        assert_eq!(held(&fctx), (vec![first], vec![(first, 4)]));
+        drop(driver);
+        inner.dir.release_pid(target);
+        let _ = vm.stop();
+    }
+
+    #[cfg(all(feature = "fiber", feature = "beam-core"))]
+    #[test]
+    fn dropping_a_fiber_kills_the_evaluation_it_waits_for() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = vm.node();
+        let runner = node
+            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
+                loop {
+                    let _ = ctx.recv_raw().await;
+                }
+            }))
+            .unwrap();
+        let build = FiberBuild {
+            label: "eval".to_owned(),
+            stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+        };
+        drop(StackfulFiberDriver {
+            cached_owner: None,
+            coro: PinnedCoroutine::from_body(build, |_| Ok(())).unwrap(),
+            inner: Arc::clone(&node.inner),
+            self_pid: None,
+            activation_id: None,
+            on_init: None,
+            monitored_targets: HashMap::new(),
+            wait_state: StackfulWaitState::WaitingEvalIsolated {
+                runner: EvalRunner {
+                    inner: Arc::clone(&node.inner),
+                    pid: runner.raw_pid(),
+                    finished: false,
+                },
+                pending_target: None,
+                module: "m".to_owned(),
+                function: "f".to_owned(),
+                arity: 0,
+                deadline: dreamvm_core_actor::instant_after(Duration::MAX),
+            },
+        });
+        let until = Some(Instant::now() + Duration::from_secs(5));
+        let reason = node.wait_raw_until(runner.raw_pid(), until).unwrap();
+        let reason = reason.as_atom().expect("an atom");
+        assert!(
+            ["killed", "noproc"].contains(&reason.as_str()),
+            "{reason:?}"
+        );
+        assert_eq!(vm.stop(), CoreShutdownOutcome::Drained);
+    }
+
     #[cfg(all(feature = "fiber", feature = "beam-core"))]
     #[test]
     fn a_caught_reply_must_name_an_exception_class() {
@@ -11134,8 +11640,6 @@ mod custody_unit_tests {
 
     #[test]
     fn an_unwound_spawn_never_runs_its_thread_body() {
-        use dreamvm_core_actor::{PidReservationGuard, SpawnCustody};
-
         let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
         let node = vm.node();
         let (_, pid, _) = node.inner.dir.try_reserve_pid_round_robin().unwrap();
@@ -11423,8 +11927,8 @@ mod custody_unit_tests {
         );
         let wait_res = waiter.join().unwrap();
         assert!(
-            matches!(wait_res, Err(WaitError::VmStopped)),
-            "pending blocking waiter must observe VmStopped when unpolled observer drops, got {wait_res:?}"
+            matches!(wait_res, Err(WaitError::ProcessClosed)),
+            "only the observer is gone, not the VM: {wait_res:?}"
         );
         let _ = vm.stop();
     }

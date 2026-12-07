@@ -36,7 +36,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, Weak};
 
 use dreamvm_core_actor::{
-    PendingSpawn, PidSlotDirectory, ServiceHomeObj, SignalEnvelope, SpawnMemOpts, SpawnTarget,
+    PendingSpawn, PidReservationGuard, PidSlotDirectory, ServiceHomeObj, SignalEnvelope,
+    SpawnCustody, SpawnMemOpts, SpawnTarget,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
@@ -571,9 +572,10 @@ fn start_native_child<'call>(
         .and_then(|vm_children| (vm_children.start)(&type_name, &inner.atoms, &inner.dir))
     {
         // The process limit is reported like every other native-child limit.
-        let Some((sched_id, child, slot_idx)) = inner.dir.try_reserve_pid_round_robin() else {
+        let Some((sched_id, child, slot_idx)) = inner.reserve_pid() else {
             return error_atom(env, "system_limit");
         };
+        let custody = SpawnCustody::new(PidReservationGuard::new(&inner.dir, child));
         // The prepared home cannot hold a per-process account lease, so the
         // child uses its type's VM-held account.
         inner.publish_cohort_account(child, type_atom);
@@ -582,7 +584,7 @@ fn start_native_child<'call>(
             slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 1);
         }
         if !inner.dir.register_name(name_atom, child) {
-            inner.dir.release_pid(child);
+            drop(custody);
             return match inner.dir.whereis_name(name_atom) {
                 Some(owner) => already_started(env, owner),
                 None => BifRet::err(BifErr::BadArg),
@@ -591,7 +593,7 @@ fn start_native_child<'call>(
         let _ = inner
             .dir
             .send_signal(caller, SignalEnvelope::Link { from: child });
-        inner.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+        let spawn = PendingSpawn {
             pid: child,
             slot_idx,
             target: SpawnTarget::RustService(home),
@@ -606,7 +608,8 @@ fn start_native_child<'call>(
             trace: Vec::new(),
             seq_token: None,
             spawn_reply: None,
-        });
+        };
+        inner.dir.shards[sched_id as usize].enqueue_spawn_with_custody(spawn, custody);
         let child = env.ctx.brand_raw(child);
         return ok_tuple(env, child);
     }

@@ -3465,6 +3465,17 @@ pub(crate) fn dev_leaf_intern_mfa(
     .unwrap_or(Err(BifCallError::Cancelled))
 }
 
+/// Why an import a hot-reloaded library made could not be dispatched.
+pub(crate) fn dev_leaf_import_error(err: BifCallError) -> ImportError {
+    match err {
+        BifCallError::Cancelled => ImportError::VmStopped,
+        BifCallError::Bif(BifErr::SystemLimit) => ImportError::Encode(CoreEncodeError::SystemLimit),
+        other => ImportError::Dispatch {
+            source: Box::new(other),
+        },
+    }
+}
+
 pub(crate) fn dev_leaf_encode_value<T: BeamEncode>(
     val: &T,
     meta: &DevLeafMeta,
@@ -3636,7 +3647,7 @@ pub(crate) fn dev_leaf_encode_import_pack_list(
                     .with_local_node(&meta.local_node, meta.creation);
                 OwnedTerm::decode_beam(&dec, bw)
             })
-            .ok_or(ImportError::VmStopped)?
+            .ok_or(ImportError::Encode(CoreEncodeError::SystemLimit))?
             .map_err(ImportError::Decode)?;
         owned_args.push(decoded);
     }

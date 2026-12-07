@@ -21,7 +21,10 @@ pub use crate::fiber_types::{
 #[cfg(feature = "beam-core")]
 use crate::runtime_bundle::RuntimeBundle;
 pub use dreamvm_core_actor::supervisor::{AutoShutdown, ChildType, Modules, RestartType};
-use dreamvm_core_actor::{ALIAS_REF_FLAG, DetachedTerm, SentTo, ServiceHomeObj, ServiceTurnStep};
+use dreamvm_core_actor::{
+    ALIAS_REF_FLAG, DetachedTerm, PidReservationGuard, SentTo, ServiceHomeObj, ServiceTurnStep,
+    SpawnCustody,
+};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam-core")]
 use dreamvm_core_code::{
@@ -55,7 +58,7 @@ use erly_symbols::{Atom, Mfa, NodeName, Pid, Ref};
 use crate::boot_error::BeamBootStage;
 use crate::boot_error::{BeamBootError, BootError};
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
-use crate::core_host::homes::ShutdownDeadline;
+use crate::core_host::homes::{BirthMonitorWatcher, ShutdownDeadline, detached_term_to_slab};
 use crate::core_host::{
     CoreAsyncCtx, CoreNode, CoreNodeInner, CoreProcessHandle, CoreProcessSpec, CoreScopeError,
     CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig, RemoteDest,
@@ -510,7 +513,8 @@ pub enum EvalError {
     /// Return value failed `BeamDecode`; retains the exact [`OwnedTerm`] and field/index path.
     #[error("reply decode error: {0}")]
     ResultDecode(dreamvm_nif::DecodeFailure),
-    /// The host blocking worker pool could not start or panicked while driving the evaluation.
+    /// The process that asked for the evaluation was killed while the VM kept
+    /// running, or the host worker driving it could not start or panicked.
     #[error("evaluation worker unavailable: {0}")]
     WorkerUnavailable(String),
     /// The runtime's reply envelope around the returned value is malformed.
@@ -1086,16 +1090,7 @@ impl AsyncCtx {
     {
         self.init_gate.mark_ready();
         let det = self.inner.recv_raw().await;
-        let slab = detached_to_slab(&det)?;
-        let n = &self.node.core.inner;
-        Some(classify_delivery_slab(
-            slab,
-            &n.atoms,
-            Some(&n.resources),
-            Some(&n.nodes),
-            &n.node_atom,
-            n.creation(),
-        ))
+        Some(self.node.classify(&det))
     }
 
     /// Takes the next mailbox message without waiting.
@@ -1111,7 +1106,7 @@ impl AsyncCtx {
     {
         self.init_gate.mark_ready();
         if let Some(det) = self.inner.try_recv_raw() {
-            return self.node.classify(&det).ok_or(TryRecvError::Closed);
+            return Ok(self.node.classify(&det));
         }
         if self.node.core.inner.stopped.load(Ordering::Acquire)
             || !self.node.core.is_alive_raw(self.inner.raw_pid())
@@ -1152,16 +1147,7 @@ impl AsyncCtx {
             .recv_raw_timeout(timeout)
             .await
             .ok_or(RecvTimeout)?;
-        let slab = detached_to_slab(&det).ok_or(RecvTimeout)?;
-        let n = &self.node.core.inner;
-        Ok(classify_delivery_slab(
-            slab,
-            &n.atoms,
-            Some(&n.resources),
-            Some(&n.nodes),
-            &n.node_atom,
-            n.creation(),
-        ))
+        Ok(self.node.classify(&det))
     }
 
     /// Suspends asynchronously for `duration`.
@@ -1538,16 +1524,7 @@ impl ThreadCtx<'_, '_> {
                 return None;
             }
             if let Some(det) = self.inner.recv_raw(Duration::from_millis(50)) {
-                let slab = detached_to_slab(&det)?;
-                let n = &self.node.core.inner;
-                return Some(classify_delivery_slab(
-                    slab,
-                    &n.atoms,
-                    Some(&n.resources),
-                    Some(&n.nodes),
-                    &n.node_atom,
-                    n.creation(),
-                ));
+                return Some(self.node.classify(&det));
             }
         }
     }
@@ -1564,7 +1541,7 @@ impl ThreadCtx<'_, '_> {
     {
         self.init_gate.mark_ready();
         if let Some(det) = self.inner.recv_raw(Duration::ZERO) {
-            return self.node.classify(&det).ok_or(TryRecvError::Closed);
+            return Ok(self.node.classify(&det));
         }
         if self.node.core.inner.stopped.load(Ordering::Acquire)
             || !self.node.core.is_alive_raw(self.inner.raw_pid())
@@ -1602,16 +1579,7 @@ impl ThreadCtx<'_, '_> {
     {
         self.init_gate.mark_ready();
         let det = self.inner.recv_raw(timeout).ok_or(RecvTimeout)?;
-        let slab = detached_to_slab(&det).ok_or(RecvTimeout)?;
-        let n = &self.node.core.inner;
-        Ok(classify_delivery_slab(
-            slab,
-            &n.atoms,
-            Some(&n.resources),
-            Some(&n.nodes),
-            &n.node_atom,
-            n.creation(),
-        ))
+        Ok(self.node.classify(&det))
     }
 
     /// Sends a typed fire-and-forget message to `target`. As with
@@ -2010,7 +1978,9 @@ impl Fiber<'_> {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if `name` is `"undefined"` or already bound.
+    /// Returns `Err` if `name` is longer than an atom may be (255 characters),
+    /// is `"undefined"`, or is already bound, or if it would be a new atom and
+    /// the VM's atom table is full.
     pub fn register(&mut self, name: &str) -> Result<(), String> {
         self.inner.register(name)
     }
@@ -5351,10 +5321,10 @@ where
     let parent = initial_link;
     let (group_leader, dictionary) =
         parentage.map_or((None, Vec::new()), |p| (Some(p.group_leader), p.dictionary));
-    let (sched_id, raw_pid, slot_idx) = inner
-        .dir
-        .try_reserve_pid_round_robin()
-        .ok_or(SpawnError::ProcessLimitReached)?;
+    let (sched_id, raw_pid, slot_idx) =
+        inner.reserve_pid().ok_or(SpawnError::ProcessLimitReached)?;
+    // Dropping it on any failure below releases the pid and its name.
+    let custody = SpawnCustody::new(PidReservationGuard::new(&inner.dir, raw_pid));
     let cohort_atom = native_type.unwrap_or_else(|| inner.atoms.intern(NATIVE_SERVICE_MODULE));
     let (origin_slot, account) = inner.lease_native_account(raw_pid, cohort_atom);
     if let Some(type_atom) = native_type {
@@ -5372,7 +5342,6 @@ where
     if let Some(ref name) = reg_name
         && let Err(conflict) = node.register_reserved(name, raw_pid)
     {
-        inner.dir.release_pid(raw_pid);
         return Err(conflict);
     }
     let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
@@ -5495,24 +5464,17 @@ where
         })) {
             Ok(res) => res,
             Err(incident) => {
-                inner.dir.release_pid(raw_pid);
                 return Err(SpawnError::FactoryPanicked {
                     message: panic_message(incident),
                 });
             }
         };
 
-    let (target, spawn_trap_exit) = match built {
-        Ok(parts) => parts,
-        Err(error) => {
-            inner.dir.release_pid(raw_pid);
-            return Err(error);
-        }
-    };
+    let (target, spawn_trap_exit) = built?;
 
     let initial_link = initial_link
         .and_then(|p| crate::core_host::homes::link_at_spawn(&inner.dir, p, raw_pid).then_some(p));
-    inner.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
+    let spawn = dreamvm_core_actor::PendingSpawn {
         pid: raw_pid,
         slot_idx,
         target,
@@ -5530,7 +5492,8 @@ where
         trace: Vec::new(),
         seq_token: None,
         spawn_reply: None,
-    });
+    };
+    inner.dir.shards[sched_id as usize].enqueue_spawn_with_custody(spawn, custody);
     if initial_link.is_none() {
         node.shutdown_track.record_standalone(raw_pid);
     }
@@ -5632,10 +5595,10 @@ where
     let parent = initial_link;
     let (group_leader, dictionary) =
         parentage.map_or((None, Vec::new()), |p| (Some(p.group_leader), p.dictionary));
-    let (sched_id, raw_pid, slot_idx) = inner
-        .dir
-        .try_reserve_pid_round_robin()
-        .ok_or(SpawnError::ProcessLimitReached)?;
+    let (sched_id, raw_pid, slot_idx) =
+        inner.reserve_pid().ok_or(SpawnError::ProcessLimitReached)?;
+    // Dropping it on any failure below releases the pid and its name.
+    let custody = SpawnCustody::new(PidReservationGuard::new(&inner.dir, raw_pid));
     let cohort_atom = native_type.unwrap_or_else(|| inner.atoms.intern(NATIVE_SERVICE_MODULE));
     let (origin_slot, account) = inner.lease_native_account(raw_pid, cohort_atom);
     if let Some(type_atom) = native_type {
@@ -5653,7 +5616,6 @@ where
     if let Some(ref name) = reg_name
         && let Err(conflict) = node.register_reserved(name, raw_pid)
     {
-        inner.dir.release_pid(raw_pid);
         return Err(conflict);
     }
     let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
@@ -5677,12 +5639,8 @@ where
         })
     })) {
         Ok(Ok(started)) => started,
-        Ok(Err(error)) => {
-            inner.dir.release_pid(raw_pid);
-            return Err(error);
-        }
+        Ok(Err(error)) => return Err(error),
         Err(incident) => {
-            inner.dir.release_pid(raw_pid);
             return Err(SpawnError::FactoryPanicked {
                 message: panic_message(incident),
             });
@@ -5712,7 +5670,7 @@ where
             )
         },
     );
-    inner.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
+    let spawn = dreamvm_core_actor::PendingSpawn {
         pid: raw_pid,
         slot_idx,
         target: dreamvm_core_actor::SpawnTarget::RustFuture(home),
@@ -5730,7 +5688,8 @@ where
         trace: Vec::new(),
         seq_token: None,
         spawn_reply: None,
-    });
+    };
+    inner.dir.shards[sched_id as usize].enqueue_spawn_with_custody(spawn, custody);
     // A linked service stops with its parent; VM stop retires only the rest.
     if initial_link.is_none() {
         node.shutdown_track.record_standalone(raw_pid);
@@ -6772,10 +6731,10 @@ where
     let (group_leader, dictionary) = parentage.map_or((None, Vec::new()), |parentage| {
         (Some(parentage.group_leader), parentage.dictionary)
     });
-    let (sched_id, raw_pid, slot_idx) = inner
-        .dir
-        .try_reserve_pid_round_robin()
-        .ok_or(SpawnError::ProcessLimitReached)?;
+    let (sched_id, raw_pid, slot_idx) =
+        inner.reserve_pid().ok_or(SpawnError::ProcessLimitReached)?;
+    // Dropping it on any failure below releases the pid and its name.
+    let custody = SpawnCustody::new(PidReservationGuard::new(&inner.dir, raw_pid));
     let cohort_atom = native_type.unwrap_or_else(|| inner.atoms.intern(NATIVE_SERVICE_MODULE));
     let (origin_slot, account) = inner.lease_native_account(raw_pid, cohort_atom);
     if let Some(type_atom) = native_type {
@@ -6793,7 +6752,6 @@ where
     if let Some(ref name) = reg_name
         && let Err(conflict) = node.register_reserved(name, raw_pid)
     {
-        inner.dir.release_pid(raw_pid);
         return Err(conflict);
     }
     let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
@@ -6811,13 +6769,8 @@ where
         build(seat)
     })) {
         Ok(Ok(home)) => home,
-        Ok(Err(error)) => {
-            // Releasing the pid also frees its registered name.
-            inner.dir.release_pid(raw_pid);
-            return Err(error);
-        }
+        Ok(Err(error)) => return Err(error),
         Err(incident) => {
-            inner.dir.release_pid(raw_pid);
             return Err(SpawnError::FactoryPanicked {
                 message: panic_message(incident),
             });
@@ -6827,7 +6780,7 @@ where
     let initial_link = initial_link.and_then(|parent| {
         crate::core_host::homes::link_at_spawn(&inner.dir, parent, raw_pid).then_some(parent)
     });
-    inner.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
+    let spawn = dreamvm_core_actor::PendingSpawn {
         pid: raw_pid,
         slot_idx,
         target: dreamvm_core_actor::SpawnTarget::RustService(home),
@@ -6842,7 +6795,8 @@ where
         trace: Vec::new(),
         seq_token: None,
         spawn_reply: None,
-    });
+    };
+    inner.dir.shards[sched_id as usize].enqueue_spawn_with_custody(spawn, custody);
     if initial_link.is_none() {
         node.shutdown_track.record_standalone(raw_pid);
     }
@@ -9605,20 +9559,24 @@ impl Node {
         self.memory_stats_blocking()
     }
 
-    /// Classifies a mailbox message into a [`Delivery`].
-    fn classify<T>(&self, det: &DetachedTerm) -> Option<Delivery<T>>
+    /// Classifies a mailbox message into a [`Delivery`]. One too large to copy
+    /// arrives as the foreign atom `system_limit`.
+    fn classify<T>(&self, det: &DetachedTerm) -> Delivery<T>
     where
         T: for<'a> BeamDecode<'a>,
     {
         let n = &self.core.inner;
-        Some(classify_delivery_slab(
-            detached_to_slab(det)?,
-            &n.atoms,
-            Some(&n.resources),
-            Some(&n.nodes),
-            &n.node_atom,
-            n.creation(),
-        ))
+        match detached_term_to_slab(det) {
+            Ok(slab) => classify_delivery_slab(
+                slab,
+                &n.atoms,
+                Some(&n.resources),
+                Some(&n.nodes),
+                &n.node_atom,
+                n.creation(),
+            ),
+            Err(_) => Delivery::Foreign(OwnedTerm::from_atom(Atom::known("system_limit"))),
+        }
     }
 
     /// The distribution route for a `{Name, Node}` destination whose node is
@@ -10281,21 +10239,20 @@ impl Node {
             initial_monitor: Some(entry),
             ..Placement::default()
         };
-        match spec.spawn_placed(self.clone(), placement, &mut ReadyWait::Thread) {
-            Ok(handle) => {
-                let raw_pid = handle.raw_pid();
-                Ok((
-                    handle,
-                    BirthMonitorReceipt {
-                        core: watcher.into_receipt(raw_pid),
-                    },
-                ))
-            }
-            Err(err) => {
-                dreamvm_core_actor::BirthWatcher::cancel(watcher);
-                Err(err)
+        /// Ends the watcher of a service that failed to start.
+        struct CancelUnlessStarted(Option<BirthMonitorWatcher>);
+        impl Drop for CancelUnlessStarted {
+            fn drop(&mut self) {
+                if let Some(watcher) = self.0.take() {
+                    dreamvm_core_actor::BirthWatcher::cancel(watcher);
+                }
             }
         }
+        let mut pending = CancelUnlessStarted(Some(watcher));
+        let handle = spec.spawn_placed(self.clone(), placement, &mut ReadyWait::Thread)?;
+        let watcher = pending.0.take().expect("taken only here");
+        let core = watcher.into_receipt(handle.raw_pid());
+        Ok((handle, BirthMonitorReceipt { core }))
     }
 
     /// Spawns a [`ServiceSpec`] synchronously with an atomic [`BirthMonitorReceipt`].
@@ -10852,11 +10809,7 @@ impl Node {
                     local_node: n.node_atom.clone(),
                     creation: n.creation(),
                 };
-                match decode_import_reply::<Resp>(reply) {
-                    Ok(val) => Ok(val),
-                    Err(ImportError::ResultDecode(f)) => Err(EvalError::ResultDecode(f)),
-                    Err(_) => Err(EvalError::VmStopped),
-                }
+                decode_import_reply::<Resp>(reply).map_err(eval_reply_error)
             })
         }
     }
@@ -10944,11 +10897,7 @@ impl Node {
                         local_node: n.node_atom.clone(),
                         creation: n.creation(),
                     };
-                    match decode_import_reply::<Resp>(reply) {
-                        Ok(val) => Ok(val),
-                        Err(ImportError::ResultDecode(f)) => Err(EvalError::ResultDecode(f)),
-                        Err(_) => Err(EvalError::VmStopped),
-                    }
+                    decode_import_reply::<Resp>(reply).map_err(eval_reply_error)
                 })
                 .await
                 .map_err(|err| EvalError::WorkerUnavailable(err.to_string()))?
@@ -11178,11 +11127,7 @@ impl Node {
                         local_node: n.node_atom.clone(),
                         creation: n.creation(),
                     };
-                    match decode_import_reply::<Resp>(reply) {
-                        Ok(val) => Ok(val),
-                        Err(ImportError::ResultDecode(f)) => Err(EvalError::ResultDecode(f)),
-                        Err(_) => Err(EvalError::VmStopped),
-                    }
+                    decode_import_reply::<Resp>(reply).map_err(eval_reply_error)
                 })
                 .await
                 .map_err(|err| EvalError::WorkerUnavailable(err.to_string()))?
@@ -11698,6 +11643,16 @@ fn process_import_reply(
         local_node: n.node_atom.clone(),
         creation: n.creation(),
     })
+}
+
+/// Why an evaluation's returned value did not decode.
+#[cfg(feature = "beam-core")]
+fn eval_reply_error(err: ImportError) -> EvalError {
+    match err {
+        ImportError::ResultDecode(failure) => EvalError::ResultDecode(failure),
+        ImportError::Encode(err) => EvalError::Encode(err),
+        other => EvalError::InvalidReply(other.to_string()),
+    }
 }
 
 #[cfg(feature = "beam-core")]
@@ -13648,10 +13603,7 @@ impl Drop for Vm {
 // ============================================================================
 
 pub(crate) fn detached_to_slab(det: &DetachedTerm) -> Option<DetachedTermSlab> {
-    let mut temp = RegionOwner::with_capacity(32, 8);
-    let w = det.materialize_into(&mut temp);
-    temp.with_heap_mut(|h| DetachedTermSlab::from_heap(h, w).ok())
-        .and_then(|(opt, _)| opt)
+    detached_term_to_slab(det).ok()
 }
 
 /// Allocates the tuple `elems` on `owner`'s young heap.

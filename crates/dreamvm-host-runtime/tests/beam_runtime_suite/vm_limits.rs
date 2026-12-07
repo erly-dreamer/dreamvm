@@ -91,6 +91,20 @@ fn limits_take_erl_ranges_and_rounding() {
         matches!(full, Some(AtomInternError::TableFull { .. })),
         "{full:?}"
     );
+    #[cfg(feature = "fiber")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        node.spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::fiber(move |fiber| {
+            let new_atom = fiber.register("a_name_no_atom_is_left_for");
+            let known_atom = fiber.register("limit_probe_0");
+            let _ = tx.send((new_atom, known_atom));
+            Ok(())
+        }))
+        .expect("fiber starts");
+        let (new_atom, known_atom) = rx.recv_timeout(TIMEOUT).expect("fiber reports");
+        assert!(new_atom.is_err_and(|err| err.contains("atom table is full")));
+        assert_eq!(known_atom, Ok(()));
+    }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 

@@ -94,6 +94,12 @@ stacktrace when available; `Node::eval`'s isolated evaluation path currently
 returns an empty list `[]`. Missing exports return `EvalError::Undef`, and a VM
 without BEAM execution returns `EvalError::Unavailable`.
 
+An argument or returned value too large for the VM to copy is
+`EvalError::Encode(CoreEncodeError::SystemLimit)`. A value of another type than
+you asked for is `EvalError::ResultDecode` or `EvalError::Decode`, which keep
+the returned term. `EvalError::InvalidReply` means the returned term itself was
+malformed.
+
 Typed imports report raised exceptions as `ImportError::Raised(BeamException)`
 alongside `Undef`, `Timeout`, `Unavailable`, `Domain`, and `ResultDecode`; see
 [Calling BEAM functions from Rust](imports.md). Tagged application return
@@ -110,8 +116,13 @@ typed reply:
 - a server that exits before replying returns `CallError::ServerDown` with its
   exact exit reason;
 - reaching the deadline retires the reply alias and monitor and returns
-  `CallError::Timeout` while leaving the server running; and
-- a process calling itself returns `CallError::CallingSelf`.
+  `CallError::Timeout` while leaving the server running;
+- a process calling itself returns `CallError::CallingSelf`; and
+- a call that could not run on this side returns
+  `CallError::WorkerUnavailable`: the VM is at its process limit, or the
+  process making the call was killed.
+
+`CallError::VmStopped` always means the VM itself has stopped.
 
 `global` and `via` destinations resolve through `Module:whereis_name/1` inside
 the call's deadline, reporting `CallError::Resolve(ResolveError::Eval { .. })`
@@ -204,9 +215,17 @@ Async `wait` methods run on Tokio's blocking pool, so dropping their future
 does not cancel the underlying wait before completion or timeout; prefer
 `wait_timeout` when callers may abandon the wait. `wait_blocking` and
 `wait_timeout_blocking` are the synchronous OS-thread counterparts.
-`WaitError::VmStopped` reports VM teardown before reason delivery, while
-`WaitError::WorkerSpawn` and `WaitError::WorkerPanicked` report host
-wait-worker failures.
+
+Besides `Timeout`, the wait errors say which side gave out. The last four do
+not affect the process you were waiting for:
+
+| `WaitError` | What happened |
+| --- | --- |
+| `VmStopped` | The VM stopped before the exit reason arrived |
+| `ProcessClosed` | The process doing the waiting was killed; the VM still runs |
+| `WorkerLimit` | The VM is at its process limit |
+| `WorkerSpawn` | The operating system could not start a thread for the wait |
+| `WorkerPanicked` | The waiting thread panicked |
 
 ## Returning from native code
 

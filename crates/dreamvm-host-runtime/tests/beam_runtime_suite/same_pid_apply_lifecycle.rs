@@ -239,6 +239,45 @@ fn an_apply_dropped_before_it_starts_never_runs() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+/// Each apply future owns its request: one dropped from the middle of the
+/// queue takes only its own with it, and the rest get their own results.
+#[test]
+#[cfg(feature = "tokio")]
+fn concurrent_applies_each_get_their_own_result() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let vm = boot();
+    let (tx, rx) = mpsc::channel();
+    vm.node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+            ctx.ready();
+            let mut first = Box::pin(ctx.apply::<_, i64>("erlang", "abs", &[-1_i64]));
+            let put = [atom("applied"), atom("yes")];
+            let mut dropped = Some(Box::pin(ctx.apply::<_, OwnedTerm>("erlang", "put", &put)));
+            let mut last = Box::pin(ctx.apply::<_, i64>("erlang", "abs", &[-3_i64]));
+            poll_fn(|cx| {
+                assert!(first.as_mut().poll(cx).is_pending());
+                assert!(dropped.as_mut().unwrap().as_mut().poll(cx).is_pending());
+                assert!(last.as_mut().poll(cx).is_pending());
+                dropped = None;
+                Poll::Ready(())
+            })
+            .await;
+            let (last, first) = tokio::join!(last, first);
+            let key = [atom("applied")];
+            let stored = ctx.apply::<_, Atom>("erlang", "get", &key).await;
+            let _ = tx.send((first.ok(), last.ok(), stored.ok()));
+            Ok(())
+        }))
+        .expect("process starts");
+    assert_eq!(
+        rx.recv_timeout(TIMEOUT).expect("reports"),
+        (Some(1), Some(3), Some(atom("undefined")))
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
 #[test]
 #[cfg(feature = "tokio")]
 fn a_caught_apply_does_not_catch_a_max_heap_kill() {
