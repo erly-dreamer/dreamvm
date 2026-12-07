@@ -76,7 +76,7 @@ mod untagged_enum;
 
 use proc_macro::TokenStream;
 use proc_macro2::{Group, Span, TokenStream as TokenStream2, TokenTree};
-use quote::{quote, quote_spanned};
+use quote::{format_ident, quote, quote_spanned};
 use std::collections::HashSet;
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
@@ -356,6 +356,49 @@ pub fn nif_untagged_enum(input: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Stands in for caller-written `rustler` path segments while a Core derive
+/// generates its code, so rebasing cannot touch caller paths.
+const CALLER_RUSTLER_SENTINEL: &str = "__dreamvm_caller_rustler";
+
+/// Renames every `rustler` path segment of the caller's declaration to
+/// [`CALLER_RUSTLER_SENTINEL`]. Helper attributes such as `#[rustler(...)]`
+/// are read by the generators and stay as written.
+struct ShieldCallerRustler;
+
+impl VisitMut for ShieldCallerRustler {
+    fn visit_attribute_mut(&mut self, _attribute: &mut syn::Attribute) {}
+
+    fn visit_path_segment_mut(&mut self, segment: &mut syn::PathSegment) {
+        if segment.ident == "rustler" {
+            segment.ident = Ident::new(CALLER_RUSTLER_SENTINEL, segment.ident.span());
+        }
+        visit_mut::visit_path_segment_mut(self, segment);
+    }
+}
+
+/// Expands a Core derive: the generator's `::rustler::` references are rebased
+/// onto `::rustler::core_rustler::`, while every path the caller wrote keeps
+/// its original segments.
+fn core_derive(
+    input: TokenStream,
+    generate: impl FnOnce(&syn::DeriveInput) -> syn::Result<TokenStream2>,
+) -> TokenStream {
+    let ast = parse_macro_input!(input as syn::DeriveInput);
+    expand_core_derive(ast, generate)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_core_derive(
+    mut ast: syn::DeriveInput,
+    generate: impl FnOnce(&syn::DeriveInput) -> syn::Result<TokenStream2>,
+) -> syn::Result<TokenStream2> {
+    ShieldCallerRustler.visit_derive_input_mut(&mut ast);
+    generate(&ast).map(rewrite_rustler_root_to_core_rustler)
+}
+
+/// Rebases generator-owned `::rustler` roots onto `::rustler::core_rustler` and
+/// restores the caller segments shielded by [`ShieldCallerRustler`].
 fn rewrite_rustler_root_to_core_rustler(stream: TokenStream2) -> TokenStream2 {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut out = TokenStream2::new();
@@ -383,6 +426,9 @@ fn rewrite_rustler_root_to_core_rustler(stream: TokenStream2) -> TokenStream2 {
                 replaced.set_span(group.span());
                 out.extend([TokenTree::Group(replaced)]);
             }
+            TokenTree::Ident(ident) if ident == CALLER_RUSTLER_SENTINEL => {
+                out.extend([TokenTree::Ident(Ident::new("rustler", ident.span()))]);
+            }
             token => out.extend([token.clone()]),
         }
         i += 1;
@@ -394,88 +440,56 @@ fn rewrite_rustler_root_to_core_rustler(stream: TokenStream2) -> TokenStream2 {
 #[doc(hidden)]
 #[proc_macro_derive(CoreNifMap, attributes(rustler))]
 pub fn core_nif_map(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as syn::DeriveInput);
-    map::transcoder_decorator(&ast)
-        .map(rewrite_rustler_root_to_core_rustler)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
+    core_derive(input, map::transcoder_decorator)
 }
 
 /// Derive `core_rustler`'s fixed-arity tuple codec for a struct.
 #[doc(hidden)]
 #[proc_macro_derive(CoreNifTuple, attributes(rustler))]
 pub fn core_nif_tuple(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as syn::DeriveInput);
-    tuple::transcoder_decorator(&ast)
-        .map(rewrite_rustler_root_to_core_rustler)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
+    core_derive(input, tuple::transcoder_decorator)
 }
 
 /// Derive `core_rustler`'s tagged record codec for a struct.
 #[doc(hidden)]
 #[proc_macro_derive(CoreNifRecord, attributes(tag, rustler))]
 pub fn core_nif_record(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as syn::DeriveInput);
-    record::transcoder_decorator(&ast)
-        .map(rewrite_rustler_root_to_core_rustler)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
+    core_derive(input, record::transcoder_decorator)
 }
 
 /// Derive `core_rustler`'s Elixir struct codec for a named or unit struct.
 #[doc(hidden)]
 #[proc_macro_derive(CoreNifStruct, attributes(module, rustler))]
 pub fn core_nif_struct(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as syn::DeriveInput);
-    ex_struct::transcoder_decorator(&ast, false)
-        .map(rewrite_rustler_root_to_core_rustler)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
+    core_derive(input, |ast| ex_struct::transcoder_decorator(ast, false))
 }
 
 /// Derive `core_rustler`'s Elixir exception-struct codec for a named or unit struct.
 #[doc(hidden)]
 #[proc_macro_derive(CoreNifException, attributes(module, rustler))]
 pub fn core_nif_exception(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as syn::DeriveInput);
-    ex_struct::transcoder_decorator(&ast, true)
-        .map(rewrite_rustler_root_to_core_rustler)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
+    core_derive(input, |ast| ex_struct::transcoder_decorator(ast, true))
 }
 
 /// Derive `core_rustler`'s atom-union codec for an enum containing only unit variants.
 #[doc(hidden)]
 #[proc_macro_derive(CoreNifUnitEnum, attributes(rustler))]
 pub fn core_nif_unit_enum(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as syn::DeriveInput);
-    unit_enum::transcoder_decorator(&ast)
-        .map(rewrite_rustler_root_to_core_rustler)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
+    core_derive(input, unit_enum::transcoder_decorator)
 }
 
 /// Derive `core_rustler`'s atom/tuple codec for a mixed-shape enum.
 #[doc(hidden)]
 #[proc_macro_derive(CoreNifTaggedEnum, attributes(rustler))]
 pub fn core_nif_tagged_enum(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as syn::DeriveInput);
-    tagged_enum::transcoder_decorator(&ast)
-        .map(rewrite_rustler_root_to_core_rustler)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
+    core_derive(input, tagged_enum::transcoder_decorator)
 }
 
 /// Derive `core_rustler`'s first-matching codec for a newtype-only enum.
 #[doc(hidden)]
 #[proc_macro_derive(CoreNifUntaggedEnum, attributes(rustler))]
 pub fn core_nif_untagged_enum(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as syn::DeriveInput);
-    untagged_enum::transcoder_decorator(&ast)
-        .map(rewrite_rustler_root_to_core_rustler)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
+    core_derive(input, untagged_enum::transcoder_decorator)
 }
 
 fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream2> {
@@ -592,6 +606,13 @@ fn lower_core_nif_call(
     schedule: &RustlerSchedule,
     exported_name: &str,
 ) -> syn::Result<TokenStream2> {
+    // An opaque return type is valid only on a function, so the original
+    // declaration is kept whole and called, as Rustler itself keeps it.
+    let opaque_return = matches!(
+        &user_fn.sig.output,
+        ReturnType::Type(_, ty) if contains_impl_trait(ty)
+    );
+    let original_fn = opaque_return.then(|| user_fn.clone());
     rebind_call_lifetimes(user_fn);
     let original_body = &user_fn.block;
     let output: Type = match &user_fn.sig.output {
@@ -599,6 +620,7 @@ fn lower_core_nif_call(
         ReturnType::Type(_, ty) => (**ty).clone(),
     };
     let mut decode = Vec::new();
+    let mut call_args = Vec::new();
     let mut arity = 0_usize;
     for input in &user_fn.sig.inputs {
         let FnArg::Typed(param) = input else {
@@ -608,11 +630,21 @@ fn lower_core_nif_call(
             ));
         };
         if is_rustler_env_type(&param.ty) {
+            call_args.push(quote! { __rustler_env });
             continue;
         }
-        let pattern = &param.pat;
         let ty = &param.ty;
         let index = syn::Index::from(arity);
+        // The original declaration receives each decoded value as a whole, so
+        // its own parameter pattern binds it.
+        let pattern = if opaque_return {
+            let argument = format_ident!("__rustler_arg_{arity}");
+            call_args.push(quote! { #argument });
+            quote! { #argument }
+        } else {
+            let pattern = &param.pat;
+            quote! { #pattern }
+        };
         arity += 1;
         decode.push(quote_spanned! {param.span()=>
             let #pattern: #ty = match ::rustler::Decoder::decode(__rustler_args[#index]) {
@@ -621,7 +653,23 @@ fn lower_core_nif_call(
             };
         });
     }
-    let env = env_param.map(|(pattern, _)| quote! { let #pattern = __rustler_env; });
+    let env = env_param
+        .filter(|_| !opaque_return)
+        .map(|(pattern, _)| quote! { let #pattern = __rustler_env; });
+    let invoke = match original_fn {
+        Some(mut original) => {
+            original.attrs.clear();
+            original.vis = syn::Visibility::Inherited;
+            original.sig.ident = Ident::new("__rustler_nif_body", user_fn.sig.ident.span());
+            quote! {
+                #original
+                let value = __rustler_nif_body(#(#call_args),*);
+            }
+        }
+        None => quote! {
+            let value: #output = (move || -> #output #original_body)();
+        },
+    };
     let name = &user_fn.sig.ident;
     let upper = name.to_string().to_uppercase();
     let item_module_const = Ident::new(&format!("{upper}_MODULE"), name.span());
@@ -718,12 +766,25 @@ fn lower_core_nif_call(
                 |__rustler_env, __rustler_args| {
                     #env
                     #(#decode)*
-                    let value: #output = (move || -> #output #original_body)();
+                    #invoke
                     ::rustler::__private::NifReturnable::into_returned(value, __rustler_env)
                 },
             )
         }
     })
+}
+
+/// Whether `ty` contains an `impl Trait`, which only a function return can state.
+fn contains_impl_trait(ty: &Type) -> bool {
+    struct Finder(bool);
+    impl VisitMut for Finder {
+        fn visit_type_impl_trait_mut(&mut self, _: &mut syn::TypeImplTrait) {
+            self.0 = true;
+        }
+    }
+    let mut finder = Finder(false);
+    finder.visit_type_mut(&mut ty.clone());
+    finder.0
 }
 
 /// Rebind source-declared call lifetimes to the higher-ranked Env lifetime.
@@ -1069,6 +1130,90 @@ pub fn init(input: TokenStream) -> TokenStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lowered(function: ItemFn) -> String {
+        let mut function = function;
+        let env = rustler_env_param(&function).expect("env placement");
+        lower_core_nif_call(
+            &mut function,
+            env.as_ref(),
+            &RustlerSchedule::Normal,
+            "probe",
+        )
+        .expect("lowers")
+        .to_string()
+    }
+
+    /// A return-position `impl Trait` is valid only on a function, so the
+    /// lowering calls the declaration instead of copying its return type into
+    /// closure and local annotations.
+    #[test]
+    fn opaque_return_types_stay_on_the_declared_function() {
+        let out = lowered(parse_quote! {
+            fn probe<'a>(env: Env<'a>, left: i64) -> impl ::rustler::Encoder + 'a { left }
+        });
+
+        assert!(
+            out.contains("fn __rustler_nif_body < 'a > (env : Env < 'a > , left : i64) -> impl"),
+            "the declaration keeps its signature: {out}"
+        );
+        assert!(
+            out.contains("let value = __rustler_nif_body (__rustler_env , __rustler_arg_0) ;"),
+            "the value is inferred at the call: {out}"
+        );
+        assert!(!out.contains("let value : impl"), "no opaque local: {out}");
+        assert!(!out.contains("move ||"), "no opaque closure: {out}");
+    }
+
+    #[test]
+    fn concrete_return_types_keep_the_annotated_closure() {
+        let out = lowered(parse_quote! {
+            fn probe(left: i64) -> i64 { left }
+        });
+
+        assert!(out.contains("let value : i64 = (move || -> i64"), "{out}");
+        assert!(!out.contains("__rustler_nif_body"), "{out}");
+    }
+
+    /// Core derives rebase only what they generate: a caller path with a
+    /// `rustler` segment, leading or interior, expands exactly as written.
+    #[test]
+    fn core_derive_rebases_generated_paths_and_keeps_caller_paths() {
+        let ast: syn::DeriveInput = parse_quote! {
+            enum Shape {
+                Inner(shapes::rustler::Inner),
+                Root(::rustler::Term<'static>),
+            }
+        };
+        let out = expand_core_derive(ast, untagged_enum::transcoder_decorator)
+            .expect("expands")
+            .to_string();
+
+        assert!(
+            out.contains("shapes :: rustler :: Inner"),
+            "interior segment must stay: {out}"
+        );
+        assert!(
+            !out.contains("shapes :: rustler :: core_rustler"),
+            "interior segment must not be rebased: {out}"
+        );
+        assert!(
+            out.contains("< :: rustler :: Term < 'static >"),
+            "caller's absolute path must stay: {out}"
+        );
+        assert!(
+            !out.contains("core_rustler :: Term < 'static >"),
+            "caller's absolute path must not be rebased: {out}"
+        );
+        assert!(
+            out.contains(":: rustler :: core_rustler ::"),
+            "generated references must be rebased: {out}"
+        );
+        assert!(
+            !out.contains(CALLER_RUSTLER_SENTINEL),
+            "the shield must not leak into the expansion: {out}"
+        );
+    }
 
     #[test]
     fn nif_names_accept_empty_spaced_and_punctuated_ascii_samples() {

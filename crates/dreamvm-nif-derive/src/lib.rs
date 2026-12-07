@@ -27,6 +27,15 @@
 //! }
 //! // `Ok` encodes as the atom `ok`; `Error { reason }` as `{error, #{reason => ...}}`.
 //! ```
+//!
+//! # Optional map fields
+//!
+//! A derived map omits a field for `None` and accepts its absence on decode
+//! when the field is spelled `Option<T>` (or `std::option::Option<T>`,
+//! `core::option::Option<T>`). A derive sees tokens, not resolved types, so a
+//! type alias that stands for an `Option` is an ordinary field: `None`
+//! encodes as the atom `nil` and the key is required on decode. Spell the
+//! field `Option<T>` to make it optional on the wire.
 
 mod beam_codec;
 mod inspect_derive;
@@ -34,7 +43,7 @@ mod inspect_derive;
 use heck::ToSnakeCase;
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
-use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
+use proc_macro2::{Delimiter, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::visit::Visit;
@@ -419,6 +428,8 @@ fn checked_wire_name(ident: &Ident) -> syn::Result<String> {
     Ok(name)
 }
 
+/// The `T` of a field spelled `Option<T>`. Only the spelling is recognized: an
+/// alias of `Option` is a different path to a derive and is not optional.
 fn option_inner(ty: &Type) -> Option<&Type> {
     let Type::Path(tp) = ty else { return None };
     let seg = tp.path.segments.last()?;
@@ -788,15 +799,34 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 // Compile-time `layout_hash: u64` (`ADR 0066`) + `#[resource]` / `#[derive(Resource, Service)]`
 // ===========================================================================
 
-/// Whitespace-stripped token spelling of any syntax node, so the hash sees a
-/// canonical form regardless of authored formatting.
+/// Token spelling of any syntax node, so the hash sees a canonical form
+/// regardless of authored formatting. Tokens are concatenated without the
+/// whitespace between them, while a literal keeps its exact spelling: the
+/// space inside `"a b"` is part of the value, not of the layout.
 fn canonical_token_string(tokens: impl quote::ToTokens) -> String {
-    tokens
-        .to_token_stream()
-        .to_string()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect()
+    fn push(stream: TokenStream2, out: &mut String) {
+        for token in stream {
+            match token {
+                TokenTree::Group(group) => {
+                    let (open, close) = match group.delimiter() {
+                        Delimiter::Parenthesis => ("(", ")"),
+                        Delimiter::Brace => ("{", "}"),
+                        Delimiter::Bracket => ("[", "]"),
+                        Delimiter::None => ("", ""),
+                    };
+                    out.push_str(open);
+                    push(group.stream(), out);
+                    out.push_str(close);
+                }
+                TokenTree::Ident(ident) => out.push_str(&ident.to_string()),
+                TokenTree::Punct(punct) => out.push(punct.as_char()),
+                TokenTree::Literal(literal) => out.push_str(&literal.to_string()),
+            }
+        }
+    }
+    let mut out = String::new();
+    push(tokens.to_token_stream(), &mut out);
+    out
 }
 
 /// The declared primitive integer representation of an enum
@@ -2531,9 +2561,84 @@ mod tests {
         BeamModule, ExpansionTarget, compute_layout_hash_expr, expand_beam_module,
         expand_derive_resource, expand_service, inferred_wire_name,
     };
+    use super::{canonical_token_string, option_inner};
     use proc_macro2::Span;
     use quote::quote;
     use syn::{DeriveInput, Ident, LitStr};
+
+    #[test]
+    fn canonical_token_string_ignores_formatting_but_keeps_literal_spelling() {
+        let spaced: syn::Type = syn::parse_quote!(Vec<Option<[u8; 4]>>);
+        let tight: syn::Type = syn::parse_quote!(Vec<Option<[u8; 4]>>);
+        assert_eq!(canonical_token_string(&spaced), "Vec<Option<[u8;4]>>");
+        assert_eq!(
+            canonical_token_string(&spaced),
+            canonical_token_string(&tight)
+        );
+
+        let with_space: syn::Type = syn::parse_quote!([u8; { "a b".len() }]);
+        let without: syn::Type = syn::parse_quote!([u8; { "ab".len() }]);
+        assert_ne!(
+            canonical_token_string(&with_space),
+            canonical_token_string(&without),
+            "whitespace inside a literal is part of the type"
+        );
+        assert_eq!(canonical_token_string(&with_space), "[u8;{\"a b\".len()}]");
+    }
+
+    #[test]
+    fn only_the_spelled_option_is_optional() {
+        for spelled in [
+            "Option<u8>",
+            "std::option::Option<u8>",
+            "core::option::Option<u8>",
+        ] {
+            let ty: syn::Type = syn::parse_str(spelled).expect("type");
+            assert!(option_inner(&ty).is_some(), "{spelled} is optional");
+        }
+        let alias: syn::Type = syn::parse_str("MaybeCount").expect("type");
+        assert!(
+            option_inner(&alias).is_none(),
+            "an alias is an ordinary field"
+        );
+    }
+
+    /// A header that states an arity does not prove the slots exist, so no
+    /// generated tuple decoder may assume an element read succeeds.
+    #[test]
+    fn tuple_decoders_return_a_typed_error_for_unavailable_slots() {
+        let inputs: [DeriveInput; 3] = [
+            syn::parse_quote! { #[term(tuple)] struct Pair { left: u32, right: u32 } },
+            syn::parse_quote! { enum Msg { Move(i32, i32), Named { x: u8 } } },
+            syn::parse_quote! { enum Wrapped { Payload { value: u8 } } },
+        ];
+        for input in inputs {
+            let name = input.ident.to_string();
+            let out = crate::beam_codec::expand_beam_decode(input, ExpansionTarget::Component)
+                .expect("expands")
+                .to_string();
+            assert!(!out.contains("unwrap"), "{name} must not unwrap: {out}");
+            assert!(
+                out.contains("truncated tuple"),
+                "{name} must report a missing slot: {out}"
+            );
+        }
+    }
+
+    /// Positional fields never put their label on the wire, so a label past
+    /// the atom limit is not a reason to refuse the declaration.
+    #[test]
+    fn positional_decode_labels_are_not_atom_checked() {
+        let long = Ident::new(&"a".repeat(300), Span::call_site());
+        let inputs: [DeriveInput; 2] = [
+            syn::parse_quote! { #[term(tuple)] struct Pair { #long: u32 } },
+            syn::parse_quote! { enum Msg { #[term(tuple)] Move { #long: u32 } } },
+        ];
+        for input in inputs {
+            let expanded = crate::beam_codec::expand_beam_decode(input, ExpansionTarget::Component);
+            assert!(expanded.is_ok(), "{:?}", expanded.err());
+        }
+    }
 
     fn expand_module_str(module: proc_macro2::TokenStream) -> String {
         let lit: LitStr = syn::parse_quote!("probe_target");

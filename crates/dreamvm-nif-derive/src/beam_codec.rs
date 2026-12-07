@@ -10,7 +10,7 @@ use syn::{Data, DeriveInput, Fields, Ident, Lifetime, LifetimeParam, spanned::Sp
 
 use crate::{
     ExpansionTarget, SdkComponent, TermAttrs, bound_codec_fields, checked_wire_name,
-    is_tuple_shaped, option_inner, parse_term_attrs, sdk_component_path,
+    inferred_wire_name, is_tuple_shaped, option_inner, parse_term_attrs, sdk_component_path,
     validate_term_attribute_locations, validate_unique_map_fields, validate_unique_variant_tags,
 };
 
@@ -249,7 +249,11 @@ fn beam_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
                 });
             }
             Fields::Named(named) => {
-                validate_unique_map_fields(&named.named)?;
+                // Only map keys must be valid, unique atoms; positional fields
+                // carry no key on the wire.
+                if !attrs.tuple {
+                    validate_unique_map_fields(&named.named)?;
+                }
                 // Bind fields by declaration index rather than raw source field names
                 // so user field names never shadow generated locals (__sink, __tag, etc.).
                 let mut pats = Vec::with_capacity(named.named.len());
@@ -379,6 +383,21 @@ pub(crate) fn expand_beam_decode(
     })
 }
 
+/// Expression reading element `index_1based` of the tuple in `word`. The
+/// header arity is checked separately from element extent, so a tuple whose
+/// slot is unavailable decodes to a typed shape error.
+fn tuple_element(word: &str, index_1based: usize) -> TokenStream2 {
+    let word = format_ident!("{word}");
+    quote! {
+        __dec.read().tuple_element_1based(#word, #index_1based).ok_or(
+            dreamvm_nif::__private::CoreDecodeError::WrongType {
+                expected: "tuple element",
+                actual: "truncated tuple",
+            },
+        )?
+    }
+}
+
 fn beam_decode_struct_body(
     container: &TermAttrs,
     ident: &Ident,
@@ -396,17 +415,18 @@ fn beam_decode_struct_body(
         for (idx, field) in fields.iter().enumerate() {
             let var = format_ident!("__field_{idx}");
             let pos_1based = 2 + idx;
+            let element = tuple_element("__word", pos_1based);
             let ty = &field.ty;
             let record_err = match &field.ident {
                 Some(f_id) => {
-                    let wire = checked_wire_name(f_id)?;
+                    let wire = inferred_wire_name(f_id);
                     quote!(__dec.record_field_err(#wire, __elem_w, __e))
                 }
                 None => quote!(__dec.record_index_err(#idx, __elem_w, __e)),
             };
             decodes.push(quote! {
                 let #var = {
-                    let __elem_w = __dec.read().tuple_element_1based(__word, #pos_1based).unwrap();
+                    let __elem_w = #element;
                     <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(
                         __dec,
                         __elem_w,
@@ -424,6 +444,7 @@ fn beam_decode_struct_body(
             Fields::Unnamed(_) => quote!(Self(#(#inits),*)),
             Fields::Unit => quote!(Self),
         };
+        let tag_element = tuple_element("__word", 1);
         Ok(quote! {
             if __dec.read().tuple_arity(__word) != ::core::option::Option::Some(#expected_arity) {
                 return ::core::result::Result::Err(
@@ -435,7 +456,7 @@ fn beam_decode_struct_body(
             }
             static __TAG: dreamvm_nif::__private::CachedAtomKey =
                 dreamvm_nif::__private::CachedAtomKey::new(#tag);
-            let __tag_w = __dec.read().tuple_element_1based(__word, 1).unwrap();
+            let __tag_w = #tag_element;
             let ::core::option::Option::Some(__obs_atom) = __tag_w.as_atom() else {
                 return ::core::result::Result::Err(
                     dreamvm_nif::__private::CoreDecodeError::WrongType {
@@ -588,10 +609,11 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
                 for (i, field) in unnamed.unnamed.iter().enumerate() {
                     let var = format_ident!("__v_field_{i}");
                     let pos_1based = 2 + i;
+                    let element = tuple_element("__word", pos_1based);
                     let ty = &field.ty;
                     decodes.push(quote! {
                         let #var = {
-                            let __elem_w = __dec.read().tuple_element_1based(__word, #pos_1based).unwrap();
+                            let __elem_w = #element;
                             <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(
                                 __dec,
                                 __elem_w,
@@ -623,20 +645,23 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
                 });
             }
             Fields::Named(named) => {
-                validate_unique_map_fields(&named.named)?;
+                if !attrs.tuple {
+                    validate_unique_map_fields(&named.named)?;
+                }
                 if attrs.tuple {
                     let expected_arity = 1 + named.named.len();
                     let mut decodes = Vec::with_capacity(named.named.len());
                     let mut inits = Vec::with_capacity(named.named.len());
                     for (i, field) in named.named.iter().enumerate() {
                         let f_id = field.ident.as_ref().expect("named field");
-                        let f_wire = checked_wire_name(f_id)?;
+                        let f_wire = inferred_wire_name(f_id);
                         let var = format_ident!("__v_field_{i}");
                         let pos_1based = 2 + i;
+                        let element = tuple_element("__word", pos_1based);
                         let ty = &field.ty;
                         decodes.push(quote! {
                             let #var = {
-                                let __elem_w = __dec.read().tuple_element_1based(__word, #pos_1based).unwrap();
+                                let __elem_w = #element;
                                 <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(
                                     __dec,
                                     __elem_w,
@@ -669,6 +694,7 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
                 } else {
                     let (stmts, inits) =
                         beam_decode_named_map_fields(&named.named, "__payload_map", turn_lt)?;
+                    let payload_element = tuple_element("__word", 2);
                     tuple_checks.push(quote! {
                         {
                             static #tag_static: dreamvm_nif::__private::CachedAtomKey =
@@ -684,7 +710,7 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
                                         },
                                     );
                                 }
-                                let __payload_map = __dec.read().tuple_element_1based(__word, 2).unwrap();
+                                let __payload_map = #payload_element;
                                 #stmts
                                 return ::core::result::Result::Ok(Self::#v_ident { #(#inits),* });
                             }
@@ -695,6 +721,7 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
         }
     }
 
+    let tag_element = tuple_element("__word", 1);
     Ok(quote! {
         if let ::core::option::Option::Some(__atom_id) = __word.as_atom() {
             #(#unit_checks)*
@@ -721,7 +748,7 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
                 },
             );
         }
-        let __tag_w = __dec.read().tuple_element_1based(__word, 1).unwrap();
+        let __tag_w = #tag_element;
         let ::core::option::Option::Some(__tag_atom) = __tag_w.as_atom() else {
             return ::core::result::Result::Err(
                 dreamvm_nif::__private::CoreDecodeError::WrongType {
