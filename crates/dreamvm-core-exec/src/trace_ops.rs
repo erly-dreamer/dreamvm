@@ -576,7 +576,8 @@ fn ensure_tracer_module_loaded(
         return None;
     };
     let module = module_w.as_atom()?;
-    if cs.get_active(module).is_some() {
+    // OTP preloads `erl_tracer`; here it is native and always available.
+    if module == atoms.intern("erl_tracer") || cs.get_active(module).is_some() {
         return None;
     }
     let enabled = atoms.intern("enabled");
@@ -1140,8 +1141,10 @@ fn profile_call(
     mfa: (u32, u32, u8),
     call_depth_for_return: u32,
 ) {
-    let time = bp.call_time.as_ref().filter(|p| p.is_active());
-    let memory = bp.call_memory.as_ref().filter(|p| p.is_active());
+    // Admitting a call counts it, atomically with the profile being active.
+    let pid = env.self_pid;
+    let time = bp.call_time.as_ref().filter(|p| p.admit_call(pid));
+    let memory = bp.call_memory.as_ref().filter(|p| p.admit_call(pid));
     if time.is_none() && memory.is_none() {
         return;
     }
@@ -1150,10 +1153,10 @@ fn profile_call(
     } else {
         0
     };
-    let (pid, cs) = (env.self_pid, env.code_server);
+    let cs = env.code_server;
     let cold = ensure_cold_state(env.cold_suspended);
     let mut resume = None;
-    if let Some(profile) = time {
+    if time.is_some() {
         resume = charge_and_enter(
             &mut cold.call_time_cursors,
             bp.session,
@@ -1165,9 +1168,8 @@ fn profile_call(
                 }
             },
         );
-        profile.accumulate(pid, 1, 0);
     }
-    if let Some(profile) = memory {
+    if memory.is_some() {
         resume = charge_and_enter(
             &mut cold.call_memory_cursors,
             bp.session,
@@ -1179,7 +1181,6 @@ fn profile_call(
                 }
             },
         );
-        profile.accumulate(pid, 1, 0);
     }
     // A return trace or accounting frame already on top takes this function's
     // return, as when it was tail called (`do_session_breakpoint`).
@@ -3416,9 +3417,18 @@ fn eval_erlang_trace(
                     .unwrap_or(RawWord::nil());
                 let module = v_word.as_atom();
                 if module == Some(atoms.intern("erl_tracer")) {
-                    if state.as_pid().is_some() || state.as_port().is_some() {
-                        explicit_tracer = Some(state);
+                    // A state that is neither a process nor a port names no tracer;
+                    // the two-element form rejects it the same way.
+                    if state.as_pid().is_none() && state.as_port().is_none() {
+                        return Err(raise_bif_cause(
+                            env,
+                            pc,
+                            reds,
+                            RawWord::atom(ATOM_BADARG),
+                            Some("badopt"),
+                        ));
                     }
+                    explicit_tracer = Some(state);
                 } else if let Some(module) = module.filter(|&m| {
                     let include_dev = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
                     crate::tracer_module::is_tracer_module(atoms, include_dev, m)
@@ -3812,8 +3822,10 @@ fn eval_event_pattern(
             RawWord::atom(ATOM_BADARG),
         ));
     };
+    // The entry point's own arguments: a dynamic session's handle leads them.
+    let arity = 3 + usize::from(session.is_some());
     let fail = |env: &mut InterpTurnEnv<'_, '_>, cause: &str| {
-        let args = [event, pattern, flags_w];
+        let args = env.regs[..arity].to_vec();
         Err(crate::beam_ops::raise_bif_error_with_info(
             env,
             pc,
@@ -3881,12 +3893,15 @@ fn eval_event_pattern(
             .find(|s| s.weak_id == id)
             .map(|s| &mut s.events),
     };
-    if let Some(events) = events {
-        if receive {
-            events.receive = new_pattern;
-        } else {
-            events.send = new_pattern;
-        }
+    let Some(events) = events else {
+        // Destroyed since the handle was looked up: the handle is no longer valid.
+        drop(registry);
+        return Err(raise_session_badarg(env, pc, reds, "trace_pattern", arity));
+    };
+    if receive {
+        events.receive = new_pattern;
+    } else {
+        events.send = new_pattern;
     }
     Ok(RawWord::small(1))
 }
@@ -5893,6 +5908,23 @@ pub(crate) fn scheduler_bind_type_atom(atoms: &AtomTable, order: u8) -> RawWord 
     RawWord::atom(atoms.intern(names.get(order as usize).copied().unwrap_or(names[0])))
 }
 
+/// Replaces the system `max_heap_size` default with the setting `next` derives
+/// from the value being replaced, and returns that value. Deriving and
+/// publishing are one atomic step, so the flags an integer size inherits are
+/// those of the value returned. `None` when `next` rejects the request.
+fn replace_system_max_heap(
+    cs: &dreamvm_core_code::CodeServer,
+    next: impl Fn(dreamvm_core_heap::MaxHeapSize) -> Option<dreamvm_core_heap::MaxHeapSize>,
+) -> Option<dreamvm_core_heap::MaxHeapSize> {
+    use core::sync::atomic::Ordering::{AcqRel, Acquire};
+    cs.max_heap_size
+        .try_update(AcqRel, Acquire, |packed| {
+            next(dreamvm_core_heap::MaxHeapSize::unpack(packed)).map(|m| m.pack())
+        })
+        .ok()
+        .map(dreamvm_core_heap::MaxHeapSize::unpack)
+}
+
 fn eval_system_flag(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -5988,7 +6020,9 @@ fn eval_system_flag(
         "sequential_tracer" => {
             let next = if val_w == RawWord::atom(ATOM_FALSE) {
                 None
-            } else if val_w.as_pid().is_some() || val_w.as_port().is_some() {
+            } else if kctx.dir.is_alive_or_open(val_w) {
+                // `erts_set_system_seq_tracer`: only a live local process or open
+                // port is admitted as the tracer.
                 Some(val_w)
             } else {
                 return Some(Err(raise_beam_error(
@@ -6368,14 +6402,9 @@ fn eval_system_flag(
         }
         "max_heap_size" => {
             // `system_flag_2` (`bif.c`): the flags of an integer size come from the
-            // current default, and a nonzero size below `H_MIN_SIZE` is a `badarg`.
-            let current = crate::beam_ops::system_max_heap_size(env);
-            let min_heap = crate::beam_ops::system_min_heap_size(env) as u64;
-            let (Some(new), Some(cs)) = (
-                crate::cluster::parse_max_heap_opt(env, val_w, current)
-                    .filter(|m| m.size == 0 || m.size >= min_heap),
-                env.code_server,
-            ) else {
+            // default being replaced, and a nonzero size below `H_MIN_SIZE` is a
+            // `badarg`.
+            let Some(cs) = env.code_server else {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -6384,10 +6413,19 @@ fn eval_system_flag(
                     RawWord::atom(ATOM_BADARG),
                 )));
             };
-            let prev = cs
-                .max_heap_size
-                .swap(new.pack(), core::sync::atomic::Ordering::AcqRel);
-            let prev = dreamvm_core_heap::MaxHeapSize::unpack(prev);
+            let min_heap = crate::beam_ops::system_min_heap_size(env) as u64;
+            let Some(prev) = replace_system_max_heap(cs, |current| {
+                crate::cluster::parse_max_heap_opt(env, val_w, current)
+                    .filter(|m| m.size == 0 || m.size >= min_heap)
+            }) else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
             Some(Ok(crate::beam_ops::alloc_max_heap_size_map(
                 env, atoms, prev,
             )))
@@ -7124,6 +7162,154 @@ ok_callee(N) ->
                 .and_then(|r| r.normal_return)
                 .and_then(|d| d.as_atom()),
             Some(ATOM_OK)
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_publication_tests {
+    use super::*;
+    use dreamvm_core_actor::{LocalTimerWheel, MailboxQueue, PidSlotDirectory, XRegFile};
+    use dreamvm_core_code::{CodeModule, NUM_F_REGS};
+    use dreamvm_core_heap::{MaxHeapSize, OriginAlloc};
+    use dreamvm_core_word::AtomTable;
+
+    /// Runs `check` as a BIF on a process of a fresh directory.
+    fn with_kernel_env(
+        check: impl FnOnce(&mut InterpTurnEnv<'_, '_>, &mut KernelTurnCtx<'_>, &PidSlotDirectory),
+    ) {
+        let atoms = AtomTable::with_bootstrap();
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let (_, self_pid, _) = dir.reserve_pid_local_or_round_robin(0);
+        let mut heap = RegionOwner::with_capacity(256, 0);
+        let module = CodeModule::new(1, &[], vec![], &[], 0);
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; NUM_F_REGS];
+        let mut mailbox = MailboxQueue::new();
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut call_frames = Vec::new_in(OriginAlloc::new());
+        let mut catch_frames = Vec::new_in(OriginAlloc::new());
+        let mut saved_words = Vec::new_in(OriginAlloc::new());
+        let mut cold_suspended = None;
+        let mut pc = 0u32;
+        let mut reds = 4000u32;
+        let mut msg_head = 0u32;
+        let mut save_cursor = 0u32;
+        let mut active_mod_id = 0u32;
+        let mut young_stack_watermark = 0usize;
+        let mut gc_reductions = 0u32;
+        let mut ic_table = [];
+        let mut gates = 0u32;
+        let mut trap_exit = false;
+        let mut links = Vec::new_in(OriginAlloc::new());
+        let mut events = Vec::new();
+        let mut env = InterpTurnEnv {
+            self_pid,
+            raising_bif: None,
+            regs: xregs.regs(),
+            x_window: 16,
+            fregs: &mut fregs,
+            heap: &mut heap,
+            gc_reductions: &mut gc_reductions,
+            mailbox: &mut mailbox,
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            module: &module,
+            active_mod_id: &mut active_mod_id,
+            code_server: None,
+            atoms: Some(&atoms),
+            call_frames: &mut call_frames,
+            catch_frames: &mut catch_frames,
+            saved_words: &mut saved_words,
+            cold_suspended: &mut cold_suspended,
+            pc: &mut pc,
+            reductions_left: &mut reds,
+            msg_head: &mut msg_head,
+            save_cursor: &mut save_cursor,
+            young_stack_watermark: &mut young_stack_watermark,
+            ic_table: &mut ic_table,
+        };
+        let mut kctx = KernelTurnCtx {
+            dir: &dir,
+            events: &mut events,
+            terminate_self: None,
+            trap_exit: &mut trap_exit,
+            links: &mut links,
+            monitored_by: &[],
+            gates: &mut gates,
+            default_young_cap: 256,
+            default_old_cap: 0,
+            total_reds_base: 0,
+            turn_budget: 4000,
+            answering_for_rust_home: false,
+        };
+        check(&mut env, &mut kctx, &dir);
+    }
+
+    #[test]
+    fn event_pattern_for_a_session_destroyed_since_lookup_is_rejected() {
+        with_kernel_env(|env, kctx, _| {
+            let send = RawWord::atom(env.atoms.unwrap().intern("send"));
+            let (on, no_flags) = (RawWord::atom(ATOM_TRUE), RawWord::nil());
+            env.regs[..4].copy_from_slice(&[RawWord::nil(), send, on, no_flags]);
+            // No session has this weak id: it vanished after the handle was looked up.
+            let gone = eval_event_pattern(env, kctx, 0, 4000, Some(404), send, on, no_flags);
+            assert!(gone.is_err(), "reported a change to a session that is gone");
+            // The legacy session is always there to publish to.
+            let legacy = eval_event_pattern(env, kctx, 0, 4000, None, send, on, no_flags);
+            assert_eq!(legacy.ok(), Some(RawWord::small(1)));
+        });
+    }
+
+    #[test]
+    fn max_heap_default_inherits_flags_from_the_value_it_replaces() {
+        let cs = dreamvm_core_code::CodeServer::new();
+        let first = MaxHeapSize {
+            size: 1_000,
+            kill: false,
+            ..MaxHeapSize::DEFAULT
+        };
+        cs.max_heap_size
+            .store(first.pack(), core::sync::atomic::Ordering::Release);
+        // A writer lands between the setter's derivation attempts: the integer form
+        // must inherit from what it finally replaces, and answer that same value.
+        let raced = MaxHeapSize {
+            size: 2_000,
+            kill: true,
+            ..MaxHeapSize::DEFAULT
+        };
+        let raced_once = core::cell::Cell::new(false);
+        let prev = replace_system_max_heap(&cs, |current| {
+            if !raced_once.replace(true) {
+                cs.max_heap_size
+                    .store(raced.pack(), core::sync::atomic::Ordering::Release);
+            }
+            Some(MaxHeapSize {
+                size: 3_000,
+                ..current
+            })
+        });
+        assert_eq!(prev, Some(raced), "the value answered is the one replaced");
+        let now = MaxHeapSize::unpack(cs.max_heap_size.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            now,
+            MaxHeapSize {
+                size: 3_000,
+                ..raced
+            },
+            "the new size inherits the replaced value's flags"
+        );
+        let rejected = replace_system_max_heap(&cs, |_| None);
+        assert_eq!(rejected, None);
+        assert_eq!(
+            MaxHeapSize::unpack(cs.max_heap_size.load(core::sync::atomic::Ordering::Acquire)),
+            now
         );
     }
 }

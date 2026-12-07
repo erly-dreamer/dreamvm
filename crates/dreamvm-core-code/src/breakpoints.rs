@@ -154,6 +154,23 @@ impl CallProfile {
     /// Adds `calls` and `total` to `pid`'s row (`bp_hash_accum`), creating it.
     pub fn accumulate(&self, pid: RawWord, calls: u64, total: u64) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Self::add(&mut entries, pid, calls, total);
+    }
+
+    /// Counts one call of `pid` while the profile is active. The active check and
+    /// the count are one step under the rows' lock, so a call is counted wholly
+    /// before a pause, or wholly in the generation a restart begins, and never
+    /// lands in rows a restart cleared after the call was admitted.
+    pub fn admit_call(&self, pid: RawWord) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let active = self.active.load(Ordering::Relaxed);
+        if active {
+            Self::add(&mut entries, pid, 1, 0);
+        }
+        active
+    }
+
+    fn add(entries: &mut Vec<ProfileEntry>, pid: RawWord, calls: u64, total: u64) {
         match entries.iter_mut().find(|e| e.pid == pid) {
             Some(e) => {
                 e.calls += calls;
@@ -181,16 +198,16 @@ impl ProfileState for CallProfile {
     }
 
     fn pause(&self) {
+        let _rows = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         self.active.store(false, Ordering::Release);
     }
 
-    /// Clears the rows, then publishes the profile as active with `Release`, so a
+    /// Clears the rows and publishes the profile as active in one step under the
+    /// rows' lock, so no admitted call is counted into the cleared rows and a
     /// scheduler that sees it active sees the rows cleared.
     fn restart(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.clear();
         self.active.store(true, Ordering::Release);
     }
 }

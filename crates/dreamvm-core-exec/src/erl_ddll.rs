@@ -13,7 +13,7 @@
 
 use std::sync::Mutex;
 
-use dreamvm_core_actor::TurnOutcome;
+use dreamvm_core_actor::{DetachedTerm, TurnOutcome};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, HDR_COLD_HANDLE, HDR_LOCAL_REF, HDR_SUBTAG_MASK,
@@ -24,7 +24,7 @@ use crate::beam_ops::{
     alloc_cons_gc, alloc_tuple_gc, collect_iodata_turn, decode_filename_string,
     raise_bif_error_with_frame, unpack_proper_list,
 };
-use crate::cluster::{KernelTurnCtx, alloc_local_ref_gc, emit_beam_send};
+use crate::cluster::{KernelTurnCtx, KernelTurnEvent, alloc_local_ref_gc};
 use crate::interp::InterpTurnEnv;
 
 type BifResult = Result<RawWord, Result<usize, TurnOutcome>>;
@@ -240,6 +240,10 @@ fn load_error(env: &mut InterpTurnEnv<'_, '_>, path: &str, name: &[u8]) -> RawWo
     file.push(b'/');
     file.extend_from_slice(name);
     file.extend_from_slice(b".so");
+    // The name's bytes reach the path as they are, as `erl_bif_ddll.c` copies them.
+    #[cfg(unix)]
+    let file = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(file);
+    #[cfg(not(unix))]
     let file = String::from_utf8_lossy(&file).into_owned();
     // `dlopen` names the file first; `erts_sys_ddll_open_noext` drops that prefix.
     let message = match std::fs::metadata(&file).map_err(|e| e.kind()) {
@@ -334,8 +338,11 @@ fn monitor(
     let name_term = tuple2(env.heap, env.regs[1]).map_or(RawWord::nil(), |[n, _]| n);
     let mref = *env.saved_words.last().expect("the reference was saved");
     let msg = alloc_tuple_gc(env, &[kind, mref, atom(env, "driver"), name_term, tag]);
-    let self_pid = env.self_pid;
-    let _ = emit_beam_send(env, Some(kctx), self_pid, msg);
+    // OTP queues the answer as a system message (`notify_proc`), which no send
+    // trace or sequential token sees, so it bypasses the guest send path.
+    let target = env.self_pid;
+    let payload = DetachedTerm::from_owner(env.heap, msg);
+    kctx.events.push(KernelTurnEvent::Send { target, payload });
     Ok(env.saved_words.pop().expect("the reference was saved"))
 }
 
