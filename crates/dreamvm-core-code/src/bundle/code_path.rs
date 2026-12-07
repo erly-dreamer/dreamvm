@@ -15,8 +15,8 @@
 //! 3. The bundled applications of an assembled executable.
 //! 4. The `.boot` script's `{path, [Dir]}` directories, or the `-path`
 //!    directories that replace them.
-//! 5. Configured library directories, then `ERL_LIBS` (`lib/*/ebin` of each
-//!    entry), then the OTP root's own libraries, then `.`.
+//! 5. `ERL_LIBS` (`lib/*/ebin` of each entry), then the OTP root's own
+//!    libraries, then `.`.
 //! 6. `-pz` directories.
 //!
 //! This is the path OTP's code server builds in interactive mode: DREAM hands
@@ -464,6 +464,8 @@ impl fmt::Debug for PrimaryArchive {
 pub struct CodePath {
     /// `ebin` directories in precedence order (front = highest precedence).
     dirs: Vec<PathBuf>,
+    /// Where the modules OTP builds into its emulator come from, ahead of `dirs`.
+    preloaded_dir: Option<PathBuf>,
     /// The escript primary archive, if one has been registered via
     /// `erl_prim_loader:set_primary_archive/4`.
     primary_archive: Option<PrimaryArchive>,
@@ -482,6 +484,7 @@ impl Default for CodePath {
     fn default() -> Self {
         Self {
             dirs: Vec::new(),
+            preloaded_dir: None,
             primary_archive: None,
             embedded_archives: Vec::new(),
             materializations: Arc::new(EmbeddedMaterializationStore::default()),
@@ -494,6 +497,7 @@ impl fmt::Debug for CodePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CodePath")
             .field("dirs", &self.dirs)
+            .field("preloaded_dir", &self.preloaded_dir)
             .field("primary_archive", &self.primary_archive)
             .field("embedded_archives", &self.embedded_archives)
             .finish()
@@ -505,6 +509,7 @@ impl PartialEq for CodePath {
         // Accelerator attachment deliberately does not affect code-path
         // identity: accepted and fallback loading have identical semantics.
         self.dirs == other.dirs
+            && self.preloaded_dir == other.preloaded_dir
             && self.primary_archive == other.primary_archive
             && self.embedded_archives == other.embedded_archives
     }
@@ -537,11 +542,6 @@ pub struct CodePathSources {
     pub pz: Vec<PathBuf>,
     /// The `-path` directories, which replace `boot_paths`.
     pub explicit_path: Option<Vec<PathBuf>>,
-    /// Programmatic OTP-style library directories, in order.
-    ///
-    /// Each entry contains application directories such as
-    /// `<library>/<app>/ebin`; it is not itself an `ebin` directory.
-    pub library_dirs: Vec<PathBuf>,
     /// The raw `ERL_LIBS` environment value, if set.
     ///
     /// Each entry is a *library* directory; its `<app>/ebin` children are
@@ -574,10 +574,21 @@ impl CodePath {
     pub fn from_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
             dirs: dirs.into_iter().collect(),
-            primary_archive: None,
-            embedded_archives: Vec::new(),
-            materializations: Arc::new(EmbeddedMaterializationStore::default()),
-            archives: Arc::new(ez_archive::ArchiveCache::default()),
+            ..Self::default()
+        }
+    }
+
+    /// Build a code path from OTP-style library directories alone.
+    ///
+    /// Each entry contains application directories such as
+    /// `<library>/<app>/ebin`; it is not itself an `ebin` directory. The
+    /// working directory is not searched.
+    pub fn from_library_dirs(library_dirs: &[PathBuf]) -> Self {
+        let archives = Arc::new(ez_archive::ArchiveCache::default());
+        let dirs = expand_library_dirs(library_dirs, &archives);
+        Self {
+            archives,
+            ..Self::from_dirs(dirs)
         }
     }
 
@@ -608,6 +619,20 @@ impl CodePath {
             archives,
             ..Self::from_dirs(dirs)
         }
+    }
+
+    /// Read the modules OTP builds into its emulator
+    /// ([`OTP_PRELOADED_MODULES`](crate::OTP_PRELOADED_MODULES)) from `dir`,
+    /// the runtime's `erts-<vsn>/ebin`, before searching the path. Nothing on
+    /// the path can then replace one, as in OTP.
+    pub fn set_preloaded_dir(&mut self, dir: PathBuf) {
+        self.preloaded_dir = Some(dir);
+    }
+
+    /// Whether `module` is read from the [preloaded](Self::set_preloaded_dir)
+    /// directory first.
+    pub fn is_preloaded(&self, module: &str) -> bool {
+        self.preloaded_dir.is_some() && crate::OTP_PRELOADED_MODULES.contains(&module)
     }
 
     /// Register an immutable archive under its virtual root.
@@ -1222,7 +1247,11 @@ impl CodePath {
         };
         let is_bare_module = !module_name.contains('/') && !module_name.contains('\\');
         let mut first_error = None;
-        for dir in &self.dirs {
+        let preloaded_dir = self
+            .preloaded_dir
+            .as_ref()
+            .filter(|_| self.is_preloaded(module_name));
+        for dir in preloaded_dir.into_iter().chain(&self.dirs) {
             // Case 0: embedded virtual dir (zero PathBuf allocation on bare-module misses!).
             if is_bare_module {
                 let mut dir_is_embedded = false;
@@ -1639,10 +1668,10 @@ fn interactive_mode_dirs(
     first.extend_from_slice(&sources.bundled_paths);
     let last = existing(&sources.pz);
 
-    let mut libraries = expand_library_dirs(&sources.library_dirs, archives);
-    if let Some(libs) = &sources.erl_libs {
-        libraries.extend(expand_erl_libs(libs, archives));
-    }
+    let mut libraries = match &sources.erl_libs {
+        Some(libs) => expand_erl_libs(libs, archives),
+        None => Vec::new(),
+    };
     libraries.extend_from_slice(&sources.otp_lib_paths);
     libraries.push(PathBuf::from("."));
 
@@ -1974,13 +2003,11 @@ mod tests {
             let dirs = path.get_path().iter().map(relative);
             dirs.map(|dir| dir.display().to_string()).collect()
         };
-        make("extra/app-1/ebin");
         make("users/boot-9/ebin");
         make("users/user-1/ebin");
         let sources = CodePathSources {
             pa: vec![make("pa1"), make("pa2")],
             pz: vec![make("pz")],
-            library_dirs: vec![make("extra")],
             erl_libs: Some(make("users").into()),
             otp_lib_paths: vec![make("otp/boot-1/ebin"), make("otp/ssl-1/ebin")],
             dream_toml_paths: vec![make("toml1"), make("toml2")],
@@ -2003,7 +2030,6 @@ mod tests {
         // A boot directory hides the libraries of the same application.
         let rest = [
             "otp/boot-1/ebin",
-            "extra/app-1/ebin",
             "users/user-1/ebin",
             "otp/ssl-1/ebin",
             ".",
@@ -2013,7 +2039,6 @@ mod tests {
         assert_eq!(in_mode(interactive, &sources), [&first[..], &rest].concat());
         let rest = [
             "p",
-            "extra/app-1/ebin",
             "users/boot-9/ebin",
             "users/user-1/ebin",
             "otp/boot-1/ebin",
@@ -2030,6 +2055,28 @@ mod tests {
         let rest = ["otp/boot-1/ebin", "pz"];
         assert_eq!(in_mode(embedded, &sources), [&first[..], &rest].concat());
         assert_eq!(in_mode(embedded, &explicit), ["p", "pa2", "pz", "/absent"]);
+    }
+
+    #[test]
+    fn a_preloaded_module_comes_from_the_runtime_before_the_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (user, erts) = (tmp.path().join("user"), tmp.path().join("erts-1/ebin"));
+        for dir in [&user, &erts] {
+            fs::create_dir_all(dir).expect("create dir");
+            for module in ["counters", "queue"] {
+                let path = dir.join(module).with_extension("beam");
+                fs::write(path, dir.as_os_str().as_encoded_bytes()).expect("write module");
+            }
+        }
+        let mut path = CodePath::from_dirs([user.clone()]);
+        path.set_preloaded_dir(erts.clone());
+        for (module, dir) in [("counters", &erts), ("queue", &user)] {
+            let found = path.resolve_module(&atom(module)).expect("readable");
+            let found = found.expect("on the path");
+            assert_eq!(found.bytes, dir.as_os_str().as_encoded_bytes(), "{module}");
+        }
+        fs::remove_file(erts.join("counters.beam")).expect("remove module");
+        assert!(path.resolve_module(&atom("counters")).unwrap().is_some());
     }
 
     /// OTP strips a non-existent directory during startup assembly:
@@ -2732,11 +2779,8 @@ mod tests {
         fs::create_dir_all(&new).unwrap();
         fs::create_dir_all(&other).unwrap();
 
-        let sources = CodePathSources {
-            library_dirs: vec![lib],
-            ..Default::default()
-        };
-        assert_eq!(libraries(&sources), &[other, new]);
+        let path = CodePath::from_library_dirs(&[lib]);
+        assert_eq!(path.get_path(), &[other, new]);
     }
 
     #[test]
@@ -2771,11 +2815,8 @@ mod tests {
         fs::create_dir_all(&numeric).unwrap();
         fs::create_dir_all(&tagged).unwrap();
 
-        let sources = CodePathSources {
-            library_dirs: vec![lib],
-            ..Default::default()
-        };
-        assert_eq!(libraries(&sources), &[numeric, tagged]);
+        let path = CodePath::from_library_dirs(&[lib]);
+        assert_eq!(path.get_path(), &[numeric, tagged]);
     }
 
     /// `code_server:make_path/3` falls back to `<lib>/<base>.ez/<app>/ebin`
@@ -2795,11 +2836,8 @@ mod tests {
         )
         .unwrap();
 
-        let sources = CodePathSources {
-            library_dirs: vec![lib],
-            ..Default::default()
-        };
-        assert_eq!(libraries(&sources), &[archive.join("pkg-0.1").join("ebin")]);
+        let path = CodePath::from_library_dirs(&[lib]);
+        assert_eq!(path.get_path(), &[archive.join("pkg-0.1").join("ebin")]);
     }
 
     /// The documented tie-break: "the code server first chooses the regular
@@ -2818,11 +2856,8 @@ mod tests {
         )
         .unwrap();
 
-        let sources = CodePathSources {
-            library_dirs: vec![lib],
-            ..Default::default()
-        };
-        assert_eq!(libraries(&sources), &[plain]);
+        let path = CodePath::from_library_dirs(&[lib]);
+        assert_eq!(path.get_path(), &[plain]);
     }
 
     /// `is_valid_path_entry` is `code_server:check_path/1`: it accepts every
@@ -2901,12 +2936,8 @@ mod tests {
         fs::create_dir_all(&first_ebin).unwrap();
         fs::create_dir_all(&second_ebin).unwrap();
 
-        let sources = CodePathSources {
-            library_dirs: vec![first, second],
-            ..Default::default()
-        };
-
-        assert_eq!(libraries(&sources), &[first_ebin, second_ebin]);
+        let path = CodePath::from_library_dirs(&[first, second]);
+        assert_eq!(path.get_path(), &[first_ebin, second_ebin]);
     }
 
     #[test]

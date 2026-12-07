@@ -1,8 +1,9 @@
-//! Adopting a descriptor number for `prim_file:file_desc_to_ref_nif/1`.
+//! Custody of a descriptor known only by its number.
 //!
 //! OTP's `efile_from_fd` (`erts/emulator/nifs/unix/unix_prim_file.c`) creates
 //! a file handle for a caller-named descriptor number, as
-//! `application_controller` does when reading `-configfd`.
+//! `application_controller` does when reading `-configfd`. The launcher reads
+//! the same descriptors before boot.
 //!
 //! Rather than forming a Rust `BorrowedFd` over an unvalidated integer or
 //! claiming sole close authority over a descriptor that another host owner may
@@ -18,27 +19,40 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 use rustix::io::Errno;
 
+/// Runs an `fcntl` command that takes no argument or an integer one, as zero.
+fn fcntl(fd: i32, command: i32) -> Result<i32, Errno> {
+    // SAFETY: `F_DUPFD_CLOEXEC` and `F_GETFD`, the only commands used here,
+    // operate on the raw descriptor number in the kernel and touch no memory.
+    // No Rust `BorrowedFd` is formed over an unvalidated or unowned
+    // descriptor. A failure returns `-1`, sets `errno` and opens nothing.
+    let result = unsafe { libc::fcntl(fd, command, 0) };
+    if result < 0 {
+        let raw = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EBADF);
+        return Err(Errno::from_raw_os_error(raw));
+    }
+    Ok(result)
+}
+
+/// Whether the open descriptor `fd` can have come from the parent process.
+///
+/// A close-on-exec descriptor cannot: this process opened it.
+///
+/// # Errors
+/// Returns `Errno::BADF` when `fd` is not an open descriptor.
+pub fn is_inherited_descriptor(fd: i32) -> Result<bool, Errno> {
+    Ok(fcntl(fd, libc::F_GETFD)? & libc::FD_CLOEXEC == 0)
+}
+
 /// Duplicates descriptor `fd` into an owned `File` sharing its open file
 /// description.
 ///
 /// # Errors
 /// Returns `Errno::BADF` when `fd` is negative or not an open descriptor, or
 /// the kernel `errno` returned by `fcntl(F_DUPFD_CLOEXEC)`.
-pub(crate) fn adopt_descriptor(fd: i32) -> Result<File, Errno> {
-    if fd < 0 {
-        return Err(Errno::BADF);
-    }
-    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` operates directly on the raw integer
-    // descriptor number in the kernel without creating a Rust `BorrowedFd`
-    // over an unvalidated or unowned descriptor. Any failure returns `-1` and
-    // sets `errno` without allocating a descriptor.
-    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if dup < 0 {
-        let raw = std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EBADF);
-        return Err(Errno::from_raw_os_error(raw));
-    }
+pub fn adopt_descriptor(fd: i32) -> Result<File, Errno> {
+    let dup = fcntl(fd, libc::F_DUPFD_CLOEXEC)?;
     // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` just installed `dup` in this process's
     // descriptor table with `FD_CLOEXEC`, so `dup` is open and has no other
     // owner; `OwnedFd::from_raw_fd(dup)` holds sole close authority.
@@ -63,6 +77,15 @@ mod tests {
             tmp.as_raw_fd()
         };
         assert_eq!(adopt_descriptor(closed_fd).unwrap_err(), Errno::BADF);
+        assert_eq!(is_inherited_descriptor(closed_fd), Err(Errno::BADF));
+    }
+
+    #[test]
+    fn a_close_on_exec_descriptor_is_not_inherited() {
+        let own = tempfile::tempfile().expect("tempfile");
+        assert_eq!(is_inherited_descriptor(own.as_raw_fd()), Ok(false));
+        rustix::io::fcntl_setfd(&own, rustix::io::FdFlags::empty()).expect("clear FD_CLOEXEC");
+        assert_eq!(is_inherited_descriptor(own.as_raw_fd()), Ok(true));
     }
 
     #[test]

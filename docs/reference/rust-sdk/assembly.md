@@ -257,10 +257,13 @@ or pass repeatable `--start APP` to `daemon`:
 ```
 
 Operator runtime overrides (`--config`, `DREAMVM_CONFIG`, `dreamvm.local.toml`)
-stay external to the assembled binary. Filesystem code paths (`-pa`, `-pz`,
-`ERL_LIBS`, `[project] code_paths`) precede bundled paths so `./build/my_app
-mix test` or `./build/my_app erl -pa ...` can load edited modules ahead of the
-embedded snapshot.
+stay external to the assembled binary. `-pa` and then `[project] code_paths`
+directories come before the bundled applications, so `./build/my_app erl -pa ...`
+can load edited modules ahead of the embedded ones. Bundled applications come
+before OTP and `ERL_LIBS`, and `-pz` directories come last, so those two only add
+modules the executable does not bundle. `-mode embedded` ignores `ERL_LIBS`.
+Nothing on the path replaces the modules OTP preloads, such as `erlang` and
+`counters`.
 
 Pass `--eject <DIR>` to retain the generated Cargo workspace (`.dreamvm/source`
 and `.dreamvm/runtime` archives) for inspection or offline rebuilds:

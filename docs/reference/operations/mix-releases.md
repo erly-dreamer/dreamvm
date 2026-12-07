@@ -102,8 +102,21 @@ exported before startup:
 | `RELEASE_SYS_CONFIG` | Selects another `sys.config` path, with or without `.config`. |
 | `RELEASE_BOOT_SCRIPT` | Selects another boot script in the active version directory. |
 
-You can also use `--vm-args`, repeat `--sys-config`, pass `--boot`, or repeat
-`--boot-var`. Explicit CLI values take precedence over discovered values.
+You can also pass `--vm-args` or `--boot`, which replace the discovered file, and
+repeat `--boot-var`.
+
+`--sys-config` adds to the release's `sys.config` instead of replacing it. The
+release file is read first, then each `-config` and `-configfd` of `vm.args` and
+the command line, then each `--sys-config`. The last file that sets a key wins,
+and every other key of the release stays.
+
+A release with a `config/runtime.exs` or another config provider changes this
+after `kernel` starts, on OTP as well: Mix sets every key of the release file and
+the providers again, over the added files. Change such a key in `runtime.exs`, or
+set `RELEASE_SYS_CONFIG` to replace the release file itself.
+
+A release's generated `bin/my_app` script that runs DREAM as its `erl` passes
+these files itself. DREAM then uses exactly the ones it was given.
 
 ### Custom `env.sh`
 
@@ -265,9 +278,11 @@ normal `config/runtime.exs` runs during the standard `start.boot` flow.
 
 When Mix marks `sys.config` with `RUNTIME_CONFIG=true`, its launcher expects
 the file to be writable during boot. DREAM follows the same launcher behavior:
-it copies the file to a unique path under `RELEASE_TMP`, points
-`RELEASE_SYS_CONFIG` and the VM's config argument at that copy, and removes the
-copy when the daemon exits. The release tree itself is not modified.
+it copies the file to a new directory under `RELEASE_TMP` that only the service
+account can read, points `RELEASE_SYS_CONFIG` and the VM's first config argument
+at that copy, and removes the copy when the daemon exits. The release tree itself
+is not modified. `--sys-config` files are not copied, and `dreamvm daemon --check`
+copies nothing.
 
 `RELEASE_TMP` defaults to `<release-root>/tmp`. If the release is mounted read
 only, select a writable runtime directory:

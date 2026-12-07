@@ -3541,8 +3541,9 @@ pub(crate) fn install_code_path_hooks(cs: &mut CodeServer, code_path: &Arc<RwLoc
     let cp_loader = Arc::clone(code_path);
     cs.set_autoloader(Arc::new(move |mod_name: &str, dyn_paths: &[String]| {
         let cp = cp_loader.read().unwrap_or_else(|e| e.into_inner());
-        // 1. Check runtime-added `code:add_path*` / `-pa` / `-pz` directories first.
-        for dir_str in dyn_paths {
+        // 1. Check runtime-added `code:add_path*` / `-pa` / `-pz` directories first, except
+        // for a module OTP preloads, which no search path can replace.
+        for dir_str in dyn_paths.iter().filter(|_| !cp.is_preloaded(mod_name)) {
             let dir = Path::new(dir_str);
             for archive in cp.embedded_archives() {
                 if let Some(bytes) = archive.read_module_bytes(dir, mod_name) {

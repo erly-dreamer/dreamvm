@@ -84,6 +84,7 @@ fn configuration_files_are_accepted_and_refused_as_otp_does() {
             ("custom.config", "[{kernel, [{x, 1}]}, \"inc\"]."),
             ("inc.config", "[{kernel, [{y, 2}]}]."),
             ("sample.runtime.config", "[{kernel, [{x, dotted}]}]."),
+            (".config", "[{kernel, [{x, unnamed}]}]."),
             ("unclosed.config", "[unclosed hunter2"),
             (
                 "shape.config",
@@ -98,6 +99,15 @@ fn configuration_files_are_accepted_and_refused_as_otp_does() {
         ("sample.runtime", "{{ok,dotted},undefined}"),
     ] {
         let args = [&["-config", config][..], &eval].concat();
+        assert_same(&directory, "exec \"$@\"", &args, expected);
+    }
+    // Without a name OTP reads `.config`, in its place among the others.
+    for (flags, expected) in [
+        (&["-config"][..], "{{ok,unnamed},undefined}"),
+        (&["-config", "sys", "-config"], "{{ok,unnamed},{ok,2}}"),
+        (&["-config", "-config", "sys"], "{{ok,1},{ok,2}}"),
+    ] {
+        let args = [flags, &eval].concat();
         assert_same(&directory, "exec \"$@\"", &args, expected);
     }
     // Only the level that wins has to be one.
@@ -126,6 +136,83 @@ fn configuration_files_are_accepted_and_refused_as_otp_does() {
             !shown.contains("hunter2") && !shown.contains("471100815"),
             "{refused:?}: {shown}"
         );
+    }
+}
+
+/// OTP logs a refused logger setting and repeats it in the boot error.
+#[test]
+fn a_refused_setting_never_reaches_the_output() {
+    let directory = support::tempdir("config-redaction");
+    let dream = support::dream_bin();
+    let dream = dream.to_str().expect("UTF-8 path to dreamvm");
+    let refused = |source: &str, name: &str| {
+        for launcher in [&[dream, "erl"][..], &[dream, "daemon", "--"]] {
+            let args = ["-config", name, "-noshell", "-eval", ENV];
+            let output = shell(&directory, "exec timeout 15 \"$@\"", launcher, &args);
+            let shown = text(&output);
+            let code = output.status.code();
+            assert!(code != Some(0) && code != Some(124), "{source}: {shown}");
+            assert!(!shown.contains("hunter2"), "{source}: {shown}");
+        }
+    };
+    for secret in [
+        "hunter2",
+        "\"hunter2\"",
+        "<<\"hunter2\">>",
+        "{hunter2, \"hunter2\"}",
+    ] {
+        for setting in [
+            format!("{{logger_level, {secret}}}"),
+            format!("{{logger, {secret}}}"),
+            format!("{{logger, [{{handler, default, logger_std_h, {secret}}}]}}"),
+            format!("{{logger, [{{filters, log, [{secret}]}}]}}"),
+            format!("{{logger_metadata, {secret}}}"),
+            format!("{{error_logger, {secret}}}"),
+        ] {
+            let source = format!("[{{kernel, [{setting}]}}].");
+            write(&directory, &[("setting.config", &source)]);
+            refused(&source, "setting");
+        }
+    }
+    write(
+        &directory,
+        &[
+            ("nested.config", "[\"hunter2\"]."),
+            ("twice.config", "[{hunter2, []}, {hunter2, []}]."),
+        ],
+    );
+    for source in [
+        "[\"hunter2\"].",
+        "[\"nested\"].",
+        "[\"twice\"].",
+        "[{kernel, [{hunter2, 1}, {hunter2, 2}]}].",
+    ] {
+        write(&directory, &[("sys.config", source)]);
+        refused(source, "sys");
+    }
+}
+
+#[test]
+fn the_first_source_that_fails_is_the_one_reported() {
+    let directory = support::tempdir("config-order");
+    let dream = support::dream_bin();
+    let launcher = [dream.to_str().expect("UTF-8 path to dreamvm"), "daemon"];
+    let option = ["--check", "--sys-config", "absent_option.config", "--"];
+    for (flags, first) in [
+        (&["-config", "absent_flag"][..], "absent_flag"),
+        (&["-config"], "cannot read .config"),
+        (&["-configfd", "77"], "-configfd 77"),
+        (
+            &["-configfd", "99999999999", "-config", "absent_flag"],
+            "99999999999",
+        ),
+        (&[], "absent_option"),
+    ] {
+        let args = [&option[..], flags].concat();
+        let shown = text(&shell(&directory, "exec \"$@\"", &launcher, &args));
+        assert!(shown.contains(first), "{flags:?}: {shown}");
+        let other = first != "absent_option" && shown.contains("absent_option");
+        assert!(!other, "{flags:?}: {shown}");
     }
 }
 
@@ -172,6 +259,20 @@ fn config_descriptors_are_read_once_from_their_position_in_order() {
         &stdin,
         "{{ok,large},undefined}",
     );
+    // A named pipe whose writer is gone, and nowhere to put a temporary file.
+    let written = "mkfifo -m 600 named; cat b >named & exec 3<named; wait; \
+                   TMPDIR=/nonexistent \"$@\"; status=$?; rm named; exit $status";
+    let third = [&["-configfd", "3"][..], &eval].concat();
+    assert_same(&directory, written, &third, "{{ok,b},{ok,b}}");
+    // A descriptor that cannot be read.
+    for output in both(
+        &directory,
+        "exec 3>unreadable; exec timeout 15 \"$@\"",
+        &third,
+    ) {
+        let code = output.status.code();
+        assert!(code != Some(0) && code != Some(124), "{}", text(&output));
+    }
 }
 
 /// What an application controller that starts again in the same VM does. OTP's
@@ -290,9 +391,12 @@ fn a_staged_runtime_config_keeps_every_include() {
     let before = std::fs::read(&source).expect("read sys.config");
     let eval = "ok = application:load(probe), \
                 Env = lists:sort(application:get_all_env(probe)), \
-                {ok, Configs} = init:get_argument(config), \
-                io:format(\"OUT=~w~nCONFIG=~ts~nRELEASE=~ts~n\", [Env, lists:last(Configs), \
-                os:getenv(\"RELEASE_SYS_CONFIG\", \"\")]), init:stop().";
+                {ok, [Config | _]} = init:get_argument(config), \
+                Mode = fun(File) -> {ok, Info} = file:read_file_info(File), \
+                element(8, Info) band 8#777 end, \
+                Modes = [Mode(filename:dirname(Config)), Mode([Config, \".config\"])], \
+                io:format(\"OUT=~w~nCONFIG=~ts~nRELEASE=~ts~nMODES=~.8B ~.8B~n\", \
+                [Env, Config, os:getenv(\"RELEASE_SYS_CONFIG\", \"\") | Modes]), init:stop().";
     let args = ["-pa", "rel/lib/probe-1/ebin", "-noshell", "-eval", eval];
 
     let otp = support::tool_bin(&support::otp_root().expect("pinned OTP"), "erl");
@@ -306,13 +410,14 @@ fn a_staged_runtime_config_keeps_every_include() {
     let dream = support::dream_bin();
     let launcher = [dream.to_str().expect("UTF-8 path"), "daemon"];
     let args = [&["--release-root", "rel", "--"][..], &args].concat();
-    let output = shell(&directory, "exec \"$@\"", &launcher, &args);
+    let output = shell(&directory, "umask 022; exec \"$@\"", &launcher, &args);
     assert_eq!(line(&output), expected, "{}", text(&output));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value = |name: &str| stdout.lines().find_map(|line| line.strip_prefix(name));
     let config = value("CONFIG=").expect("a -config argument");
     assert_eq!(value("RELEASE="), Some(config));
+    assert_eq!(value("MODES="), Some("700 600"), "only the owner reads it");
     let staged = release.join("tmp");
     assert!(
         Path::new(config).starts_with(&staged) && config.ends_with("/sys"),
@@ -323,28 +428,41 @@ fn a_staged_runtime_config_keeps_every_include() {
         .expect("read RELEASE_TMP")
         .count();
     assert_eq!(left, 0, "the staged directory is removed");
+
+    // A check stages nothing, so it needs nowhere to do it.
+    let check = ["--check", "--release-root", "rel"];
+    let script = "RELEASE_TMP=/dev/null/tmp exec \"$@\"";
+    let output = shell(&directory, script, &launcher, &check);
+    assert!(output.status.success(), "{}", text(&output));
+    let live = [&["--release-root", "rel", "--"][..], &["-noshell"]].concat();
+    let output = shell(&directory, script, &launcher, &live);
+    assert!(!output.status.success(), "{}", text(&output));
 }
 
 #[test]
-fn the_release_default_gives_way_to_any_other_source() {
+fn every_other_source_overrides_the_release_configuration() {
     let directory = support::tempdir("release-default");
     let release = runtime_config_release(&directory);
     write(
         &release,
-        &[(
-            "releases/1.0.0/sys.config",
-            "[{kernel, [{x, release}, {y, release}]}].",
-        )],
+        &[
+            (
+                "releases/1.0.0/sys.config",
+                "[{kernel, [{x, release}, {y, release}]}].",
+            ),
+            ("releases/1.0.0/vm.args", "-config vm\n"),
+        ],
     );
     write(
         &directory,
         &[
+            ("vm.config", "[{kernel, [{x, vm}]}]."),
             ("flag.config", "[{kernel, [{x, flag}]}]."),
             ("option.config", "[{kernel, [{x, option}]}]."),
             ("fd", "[{kernel, [{x, fd}]}]."),
             (
                 "a.config.config",
-                "%% RUNTIME_CONFIG=true\n[{kernel, [{x, staged}]}].",
+                "%% RUNTIME_CONFIG=true\n[{kernel, [{y, staged}]}].",
             ),
         ],
     );
@@ -355,26 +473,56 @@ fn the_release_default_gives_way_to_any_other_source() {
         "--release-root",
         "rel",
     ];
+    let configs = "io:format(\"OUT=~0p~n\", [{application:get_env(kernel, x), \
+                   application:get_env(kernel, y), length(element(2, \
+                   init:get_argument(config)))}]), halt().";
     let option = ["--sys-config", "option.config"];
-    for (options, flags, expected) in [
-        (&[][..], &[][..], "{{ok,release},{ok,release}}"),
-        (&[], &["-config", "flag"], "{{ok,flag},undefined}"),
-        (&[], &["-configfd", "3"], "{{ok,fd},undefined}"),
+    let same = "rel/releases/1.0.0/sys";
+    let args_file = "rel/releases/1.0.0/vm.args";
+    for (variables, options, flags, expected) in [
+        ("", &[][..], &[][..], "{{ok,vm},{ok,release},2}"),
+        ("", &[], &["-config", "flag"], "{{ok,flag},{ok,release},3}"),
+        ("", &[], &["-configfd", "3"], "{{ok,fd},{ok,release},2}"),
         (
-            &[],
-            &["-config", "flag", "-configfd", "3"],
-            "{{ok,fd},undefined}",
+            "",
+            &option,
+            &["-configfd", "3"],
+            "{{ok,option},{ok,release},3}",
         ),
-        (&option, &["-configfd", "3"], "{{ok,option},undefined}"),
+        // Files the launch passes itself are not read twice.
+        ("", &[], &["-config", same], "{{ok,release},{ok,release},2}"),
         (
-            &["--sys-config", "a.config.config"],
-            &["-config", "flag"],
-            "{{ok,staged},undefined}",
+            "",
+            &[],
+            &["-args_file", args_file],
+            "{{ok,vm},{ok,release},2}",
+        ),
+        (
+            "RELEASE_SYS_CONFIG=a.config.config",
+            &[],
+            &[],
+            "{{ok,vm},{ok,staged},2}",
         ),
     ] {
-        let args = [options, &["--"], flags, &["-noshell", "-eval", ENV]].concat();
-        let output = shell(&directory, "exec 3<fd; exec \"$@\"", &launcher, &args);
-        assert_eq!(line(&output), expected, "{options:?} {flags:?}");
+        let args = [options, &["--"], flags, &["-noshell", "-eval", configs]].concat();
+        let script = format!("exec 3<fd; {variables} exec \"$@\"");
+        let output = shell(&directory, &script, &launcher, &args);
+        assert_eq!(line(&output), expected, "{variables} {options:?} {flags:?}");
+    }
+
+    // What a generated launcher's `start` and `rpc` pass to `erl` is all it gets.
+    let launcher = [launcher[0], "erl"];
+    for (flags, expected) in [
+        (
+            &["-config", same, "-args_file", args_file][..],
+            "{{ok,vm},{ok,release}}",
+        ),
+        (&["-args_file", "/dev/null"], "{undefined,undefined}"),
+    ] {
+        let args = [flags, &["-noshell", "-eval", ENV]].concat();
+        let script = "DREAMVM_RELEASE_ROOT=rel exec \"$@\"";
+        let output = shell(&directory, script, &launcher, &args);
+        assert_eq!(line(&output), expected, "{flags:?}");
     }
 }
 
@@ -439,6 +587,76 @@ fn both_code_loading_modes_form_the_path_otp_does() {
                 "{label}"
             );
             assert!(bundled.is_sorted(), "{label}: {bundled:?}");
+        }
+    }
+}
+
+/// Which code runs when one module is in several places. Only a module OTP
+/// builds into its emulator is out of a search path's reach.
+#[test]
+fn the_module_otp_would_run_is_the_one_that_runs() {
+    let directory = support::tempdir("code-path-collision");
+    let otp_root = support::otp_root().expect("pinned OTP");
+    let compile = |place: &str, module: &str| {
+        let ebin = directory.join(place);
+        let source = format!(
+            "-module({module}).\n-export([id/0, new/2]).\nid() -> '{place}'.\n\
+             new(_, _) -> '{place}'.\n"
+        );
+        write(&directory, &[(&format!("{module}.erl"), &source)]);
+        std::fs::create_dir_all(&ebin).expect("create directory");
+        let mut command = Command::new(support::tool_bin(&otp_root, "erlc"));
+        command
+            .current_dir(&directory)
+            .arg("-o")
+            .arg(&ebin)
+            .arg(format!("{module}.erl"));
+        let output = support::output_bounded(&mut command, Duration::from_secs(20));
+        assert!(output.status.success(), "{}", text(&output));
+    };
+    for (place, modules) in [
+        ("first", &["counters", "sofs"][..]),
+        ("boot/ebin", &["counters", "sofs", "in_boot", "in_libs"]),
+        ("libs/extra-1/ebin", &["in_boot", "in_guest_libs"]),
+        ("host/extra-1/ebin", &["in_guest_libs", "in_host_libs"]),
+        ("last", &["counters", "in_boot", "in_guest_libs"]),
+    ] {
+        for module in modules {
+            compile(place, module);
+        }
+    }
+    // A boot script with a directory of its own, named through `-boot_var`.
+    let script = "{ok, B} = file:read_file(code:root_dir() ++ \"/bin/no_dot_erlang.boot\"), \
+                  {script, Id, Steps} = binary_to_term(B), \
+                  Add = fun({path, P}) -> {path, P ++ [\"$PROBE/ebin\"]}; (S) -> S end, \
+                  New = term_to_binary({script, Id, lists:map(Add, Steps)}), \
+                  ok = file:write_file(\"custom.boot\", New), io:format(\"OUT=ok~n\"), halt().";
+    let otp = support::tool_bin(&otp_root, "erl");
+    let otp = [otp.to_str().expect("UTF-8 path to erl")];
+    let made = shell(
+        &directory,
+        "exec \"$@\"",
+        &otp,
+        &["-noshell", "-eval", script],
+    );
+    assert_eq!(line(&made), "ok");
+
+    // Embedded mode loads a module outside the boot script only when asked to.
+    let run = "[code:load_file(M) || M <- [in_boot, in_guest_libs, in_host_libs]], \
+               Id = fun(M) -> try M:id() catch error:undef -> undef end end, \
+               io:format(\"OUT=~0p~n\", [[is_atom(counters:new(1, [])) | \
+               [Id(M) || M <- [sofs, in_boot, in_guest_libs, in_host_libs]]]]), halt().";
+    for (mode, libs) in [("interactive", "'libs/extra-1/ebin'"), ("embedded", "last")] {
+        for (first, sofs) in [(&["-pa", "first"][..], "first"), (&[], "undef")] {
+            let flags = [
+                &["-noshell", "-mode", mode, "-boot", "custom"][..],
+                &["-boot_var", "PROBE", "boot", "-env", "ERL_LIBS", "libs"],
+                first,
+                &["-pz", "last", "-eval", run],
+            ]
+            .concat();
+            let expected = format!("[false,{sofs},'boot/ebin',{libs},undef]");
+            assert_same(&directory, "ERL_LIBS=host exec \"$@\"", &flags, &expected);
         }
     }
 }

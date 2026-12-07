@@ -390,10 +390,9 @@ fn daemon_check_explicit_name_wins_over_release_vm_args() {
         .stdout(predicate::str::contains("release_node@127.0.0.1").not());
 }
 
-/// Explicit `--sys-config` overrides the release-discovered sys.config
-/// (discovery is skipped entirely when --sys-config is given).
+/// An explicit `--sys-config` is read after the release's own sys.config.
 #[test]
-fn daemon_check_explicit_sys_config_beats_release_default() {
+fn daemon_check_accepts_sys_config_with_a_release() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     make_release_tree(tmp.path(), "15.2", "1.0.0");
 
@@ -411,8 +410,6 @@ fn daemon_check_explicit_sys_config_beats_release_default() {
             explicit_cfg.to_str().unwrap(),
         ])
         .assert()
-        // With an explicit --sys-config the release default is skipped; the
-        // daemon must start cleanly (the explicit config is valid).
         .success();
 }
 

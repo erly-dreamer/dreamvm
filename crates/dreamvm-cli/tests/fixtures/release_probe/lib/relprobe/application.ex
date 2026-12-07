@@ -23,6 +23,12 @@ defmodule Relprobe.Application do
     ])
     :io.format(~c"RELBOOT:greeting=~p~n", [Relprobe.configured_greeting()])
     :io.format(~c"RELBOOT:server_greeting=~p~n", [Relprobe.Server.greeting()])
+    for key <- [:release_only, :overridden] do
+      :io.format(~c"RELBOOT:~p=~p~n", [key, Application.get_env(:relprobe, key)])
+    end
+    :io.format(~c"RELBOOT:kernel_source=~p~n", [:logger.get_primary_config().metadata[:source]])
+    {:ok, config_files} = :init.get_argument(:config)
+    :io.format(~c"RELBOOT:config_files=~p~n", [length(config_files)])
     :io.format(~c"RELBOOT:module_call=~p~n", [Relprobe.ping()])
     :io.format(~c"RELCONFIG:path=~ts~n", [System.fetch_env!("RELEASE_SYS_CONFIG")])
 

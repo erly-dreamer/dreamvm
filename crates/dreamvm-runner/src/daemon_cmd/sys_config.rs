@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::io::Write as _;
 
 use erly_release::config::{SysConfigEntry, otp_config_path_os, sys_config_allows_includes};
 
@@ -11,7 +12,9 @@ use super::*;
 /// sources in the order OTP merges them.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SysConfigSource {
-    /// A `-config` or `--sys-config` file, or the release's own.
+    /// The release's own file.
+    Release(PathBuf),
+    /// A `-config` or `--sys-config` file.
     File(PathBuf),
     /// A `-configfd` operand as written (`3` or `3.config`).
     ConfigFd(String),
@@ -47,137 +50,107 @@ pub(super) fn parse_config_descriptor(spelling: &str) -> Result<i32, DaemonError
     })
 }
 
-/// The release's own `sys.config`, when the launch names no configuration.
-pub(super) fn release_default_sys_config<'a>(
-    args: &DaemonArgs,
-    release_layout: Option<&'a crate::release_layout::ReleaseLayout>,
-) -> Result<Option<&'a Path>, DaemonError> {
-    let Some(layout) = release_layout.filter(|_| args.sys_config.is_empty()) else {
-        return Ok(None);
-    };
-    let named = args
-        .launch_flags()?
-        .flags
-        .flags
-        .iter()
-        .any(|flag| matches!(flag.name.as_str(), "-config" | "-configfd"));
-    Ok((!named).then_some(layout.sys_config.as_path()))
-}
-
 /// Lists every configured `sys.config` source in precedence order, lowest
 /// first:
 ///
-/// 1. The release's own `sys.config`, only when nothing below is given.
+/// 1. The release's own `sys.config`.
 /// 2. `-config PATH...` and `-configfd FD...` entries of the launch's flags, in
 ///    order.
-/// 3. `--sys-config` paths (or `RELEASE_SYS_CONFIG`), in order.
+/// 3. `--sys-config` paths, in order.
 ///
-/// The guest gets the same sources in the same order: `--sys-config` reaches it
-/// as a `-config` after the launch's own flags. OTP's application controller
-/// merges both flag types in order, and later sources override earlier ones per
-/// application key.
+/// The guest gets the same sources in the same order, as `-config` flags before
+/// and after the launch's own. OTP's application controller merges both flag
+/// types in order, and later sources override earlier ones per application key.
 pub(super) fn daemon_sys_config_sources(
     args: &DaemonArgs,
-    release_layout: Option<&crate::release_layout::ReleaseLayout>,
 ) -> Result<Vec<SysConfigSource>, DaemonError> {
+    let file = |path: &OsStr| SysConfigSource::File(otp_config_path_os(path));
     let mut sources = Vec::new();
-    if let Some(path) = release_default_sys_config(args, release_layout)? {
-        sources.push(SysConfigSource::File(path.to_owned()));
-    }
+    sources.extend(
+        args.release_sys_config
+            .clone()
+            .map(SysConfigSource::Release),
+    );
     for flag in &args.launch_flags()?.flags.flags {
+        // OTP reads a flag without operands as one empty operand: a bare
+        // `-config` names the file `.config`, and it refuses a bare `-configfd`.
+        let empty = [OsString::new()];
+        let operands = if flag.args.is_empty() {
+            &empty[..]
+        } else {
+            &flag.args
+        };
         match flag.name.as_str() {
-            "-config" => sources.extend(
-                flag.args
-                    .iter()
-                    .map(|path| SysConfigSource::File(otp_config_path_os(path))),
-            ),
-            // OTP reads a bare `-configfd` as one empty operand, and refuses it.
-            "-configfd" if flag.args.is_empty() => {
-                sources.push(SysConfigSource::ConfigFd(String::new()));
-            }
+            "-config" => sources.extend(operands.iter().map(|path| file(path))),
             "-configfd" => sources.extend(
-                flag.args
+                operands
                     .iter()
                     .map(|fd| SysConfigSource::ConfigFd(fd.to_string_lossy().into_owned())),
             ),
             _ => {}
         }
     }
-    sources.extend(
-        args.sys_config
-            .iter()
-            .map(|path| SysConfigSource::File(otp_config_path_os(path.as_os_str()))),
-    );
+    sources.extend(args.sys_config.iter().map(|path| file(path.as_os_str())));
     Ok(sources)
 }
 
 pub(super) struct PreparedSysConfigs {
     pub(super) configs: Vec<SysConfig>,
     /// What each `-configfd` descriptor held.
-    pub(super) descriptors: BTreeMap<i32, Vec<u8>>,
+    pub(super) descriptors: BTreeMap<i32, Arc<[u8]>>,
+    /// The release's own file, when Mix may rewrite it at boot.
+    pub(super) release_runtime_config: Option<Vec<u8>>,
 }
 
-/// Reads an inherited descriptor to its end, then closes it, as OTP does.
-#[cfg(unix)]
+/// Reads an inherited descriptor to its end. Like OTP it then closes it, and
+/// it does so when the read fails too.
+#[cfg(all(unix, feature = "fs"))]
 fn read_config_descriptor(descriptor: i32) -> Result<Vec<u8>, DaemonError> {
+    use rustix::io::Errno;
+
     let failed = |error: std::io::Error| {
         DaemonError::exception(format!(
             "-configfd {descriptor}: could not read from file descriptor: {error}"
         ))
     };
-    let bytes = read_to_end_with_warnings(descriptor).map_err(failed)?;
-    close_inherited_descriptor(descriptor).map_err(failed)?;
+    // A descriptor DREAM opened itself is not the operator's, so it stays open.
+    match dreamvm_bif_io::fs::is_inherited_descriptor(descriptor) {
+        Ok(true) => {}
+        Ok(false) => return Err(failed(Errno::BADF.into())),
+        Err(error) => return Err(failed(error.into())),
+    }
+    let read = dreamvm_bif_io::fs::adopt_descriptor(descriptor)
+        .map_err(std::io::Error::from)
+        .and_then(|file| read_to_end_with_warnings(descriptor, file));
+    let closed = close_inherited_descriptor(descriptor);
+    let bytes = read.map_err(failed)?;
+    closed.map_err(failed)?;
     Ok(bytes)
 }
 
-/// Opens what `descriptor` refers to, at the descriptor's own position.
-#[cfg(unix)]
-fn open_inherited_descriptor(descriptor: i32) -> std::io::Result<std::fs::File> {
-    use std::io::{Seek, SeekFrom};
-
-    // Linux gives a regular file opened through `/proc/self/fd` a position of
-    // its own, at zero.
-    #[cfg(target_os = "linux")]
-    let position = {
-        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{descriptor}"))
-            .map_err(|_| rustix::io::Errno::BADF)?;
-        let field = |name: &str| info.lines().find_map(|line| line.strip_prefix(name));
-        // A close-on-exec descriptor was not inherited: it is one of DREAM's own.
-        let flags = field("flags:").and_then(|text| u32::from_str_radix(text.trim(), 8).ok());
-        if flags.is_some_and(|flags| flags & rustix::fs::OFlags::CLOEXEC.bits() != 0) {
-            return Err(rustix::io::Errno::BADF.into());
-        }
-        field("pos:").and_then(|text| text.trim().parse::<u64>().ok())
-    };
-    #[cfg(not(target_os = "linux"))]
-    let position: Option<u64> = None;
-
-    let mut file = std::fs::File::open(format!("/proc/self/fd/{descriptor}"))
-        .or_else(|_| std::fs::File::open(format!("/dev/fd/{descriptor}")))?;
-    if let Some(position) = position
-        && file.metadata()?.is_file()
-    {
-        file.seek(SeekFrom::Start(position))?;
-    }
-    Ok(file)
-}
-
-/// Standard input becomes `/dev/null` rather than closed, so that no file
+/// A standard stream becomes `/dev/null` rather than closed, so that no file
 /// opened later takes its number and passes for it.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "fs"))]
 fn close_inherited_descriptor(descriptor: i32) -> std::io::Result<()> {
-    if descriptor == 0 {
-        rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
-    } else {
-        nix::unistd::close(descriptor)?;
+    let null = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+    };
+    match descriptor {
+        0 => rustix::stdio::dup2_stdin(null()?)?,
+        1 => rustix::stdio::dup2_stdout(null()?)?,
+        2 => rustix::stdio::dup2_stderr(null()?)?,
+        _ => nix::unistd::close(descriptor)?,
     }
     Ok(())
 }
 
-/// Opens and reads `descriptor` to its end, warning each time another interval
-/// passes without one. Opening a named pipe can wait too.
-#[cfg(unix)]
-fn read_to_end_with_warnings(descriptor: i32) -> std::io::Result<Vec<u8>> {
+/// Reads `file` to its end, warning each time another interval passes without
+/// one.
+#[cfg(all(unix, feature = "fs"))]
+fn read_to_end_with_warnings(descriptor: i32, file: std::fs::File) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -185,10 +158,9 @@ fn read_to_end_with_warnings(descriptor: i32) -> std::io::Result<Vec<u8>> {
         .name(format!("dreamvm-configfd-{descriptor}"))
         .spawn(move || {
             let mut bytes = Vec::new();
-            let read = open_inherited_descriptor(descriptor).and_then(|file| {
-                file.take(CONFIG_FD_MAX_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-            });
+            let read = file
+                .take(CONFIG_FD_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes);
             let _ = sender.send(read.map(|_| bytes));
         })?;
     let bytes = loop {
@@ -215,42 +187,11 @@ fn read_to_end_with_warnings(descriptor: i32) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(all(unix, feature = "fs")))]
 fn read_config_descriptor(descriptor: i32) -> Result<Vec<u8>, DaemonError> {
     Err(DaemonError::usage(format!(
-        "-configfd {descriptor} is not supported on this platform"
+        "-configfd {descriptor} is not supported by this build"
     )))
-}
-
-/// Writes what each `-configfd` descriptor held to an unlinked file of its own,
-/// for the guest's `application_controller` to read. All of them or none.
-#[cfg(feature = "fs")]
-pub(super) fn configfd_replay_files(
-    descriptors: BTreeMap<i32, Vec<u8>>,
-) -> Result<Vec<(i32, Arc<std::fs::File>)>, DaemonError> {
-    replay_files(descriptors, tempfile::tempfile).map_err(|error| {
-        DaemonError::load(format!(
-            "-configfd: cannot keep the configuration in a temporary file: {error}. Set \
-             TMPDIR to a writable directory"
-        ))
-    })
-}
-
-#[cfg(feature = "fs")]
-fn replay_files(
-    descriptors: BTreeMap<i32, Vec<u8>>,
-    mut create: impl FnMut() -> std::io::Result<std::fs::File>,
-) -> std::io::Result<Vec<(i32, Arc<std::fs::File>)>> {
-    use std::io::Write as _;
-
-    descriptors
-        .into_iter()
-        .map(|(descriptor, bytes)| {
-            let mut file = create()?;
-            file.write_all(&bytes)?;
-            Ok((descriptor, Arc::new(file)))
-        })
-        .collect()
 }
 
 pub(super) fn read_sys_config_include(
@@ -295,33 +236,12 @@ pub(super) fn configfd_boot_context(
     args: &DaemonArgs,
     bundle: &dreamvm_core_code::RuntimeBundle,
 ) -> Result<(PathBuf, Option<dreamvm_core_code::EmbeddedArchive>), DaemonError> {
-    // Find the file init itself reads (`init.erl` `get_boot/2`): it appends
-    // `.boot` to the operand and reads that path, then falls back to
-    // `<root>/bin/<operand>.boot`; `$ROOT/NAME` names the fallback form.
-    let operand =
-        effective_boot_operand(args, &args.launch_flags()?.flags).unwrap_or_else(|| "start".into());
-    let named = match operand
-        .to_str()
-        .and_then(|name| name.strip_prefix("$ROOT/"))
-    {
-        Some(name) => name.as_ref(),
-        None => {
-            let mut direct = operand.clone();
-            direct.push(".boot");
-            let direct = PathBuf::from(direct);
-            if direct.is_file() {
-                return Ok((
-                    direct
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .to_path_buf(),
-                    None,
-                ));
-            }
-            operand.as_os_str()
-        }
-    };
-
+    let directory = |boot: &Path| boot.parent().unwrap_or_else(|| Path::new(".")).to_owned();
+    let operand = effective_boot_operand(args, &args.launch_flags()?.flags)
+        .unwrap_or_else(|| DEFAULT_BOOT_OPERAND.into());
+    if let Some(boot) = direct_boot_file(&operand) {
+        return Ok((directory(&boot), None));
+    }
     let cfg_otp_root = super::config::load_unified_for_runtime(
         args.manifest.as_deref(),
         args.config.as_deref(),
@@ -342,30 +262,27 @@ pub(super) fn configfd_boot_context(
         })?
     });
     let otp = resolve_otp_source(args, cfg_otp_root.as_deref(), bundle)?;
-    let boot = resolve_named_boot(named, &otp).ok_or_else(|| {
+    let boot = resolve_named_boot(&operand, &otp).ok_or_else(|| {
         DaemonError::exception(format!(
             "-configfd: cannot resolve boot script {operand:?} for relative include paths"
         ))
     })?;
-    let dir = boot
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
     let embedded = match otp {
         OtpSource::Embedded(archive) => Some(archive),
         OtpSource::OnDisk(_) => None,
     };
-    Ok((dir, embedded))
+    Ok((directory(&boot), embedded))
 }
 
-/// Reads and parses one `SysConfigSource::File`.
-fn load_file_sys_config(path: &Path) -> Result<SysConfig, DaemonError> {
+/// Reads and parses one configuration file.
+fn load_file_sys_config(path: &Path) -> Result<(SysConfig, Vec<u8>), DaemonError> {
     let bytes = std::fs::read(path)
         .map_err(|error| DaemonError::usage(format!("cannot read {}: {error}", path.display())))?;
     let include_dir =
         sys_config_allows_includes(path).then(|| path.parent().unwrap_or_else(|| Path::new("")));
-    parse_loaded_sys_config(&bytes, include_dir, None)
-        .map_err(|error| DaemonError::usage(format!("{}: {error}", path.display())))
+    let config = parse_loaded_sys_config(&bytes, include_dir, None)
+        .map_err(|error| DaemonError::usage(format!("{}: {error}", path.display())))?;
+    Ok((config, bytes))
 }
 
 /// Reads and checks every source in order, so that one which fails leaves the
@@ -375,17 +292,27 @@ fn load_file_sys_config(path: &Path) -> Result<SysConfig, DaemonError> {
 /// looks its includes up again, as they are when it is reached.
 pub(super) fn load_daemon_sys_configs(
     args: &DaemonArgs,
-    release_layout: Option<&crate::release_layout::ReleaseLayout>,
     bundle: &dreamvm_core_code::RuntimeBundle,
 ) -> Result<PreparedSysConfigs, DaemonError> {
     let mut boot_context = None;
-    let mut descriptors = BTreeMap::new();
+    let mut descriptors: BTreeMap<i32, Arc<[u8]>> = BTreeMap::new();
     let mut configs = Vec::new();
+    let mut release_runtime_config = None;
 
-    for source in daemon_sys_config_sources(args, release_layout)? {
+    for source in daemon_sys_config_sources(args)? {
         let spelling = match source {
+            SysConfigSource::Release(path) => {
+                let (config, contents) = load_file_sys_config(&path)?;
+                configs.push(config);
+                const REWRITTEN: &[u8] = b"RUNTIME_CONFIG=true";
+                release_runtime_config = contents
+                    .windows(REWRITTEN.len())
+                    .any(|window| window == REWRITTEN)
+                    .then_some(contents);
+                continue;
+            }
             SysConfigSource::File(path) => {
-                configs.push(load_file_sys_config(&path)?);
+                configs.push(load_file_sys_config(&path)?.0);
                 continue;
             }
             SysConfigSource::ConfigFd(spelling) => spelling,
@@ -397,7 +324,7 @@ pub(super) fn load_daemon_sys_configs(
         let (include_dir, embedded) = boot_context.as_ref().expect("resolved above");
         let bytes = match descriptors.entry(descriptor) {
             Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(unread) => unread.insert(read_config_descriptor(descriptor)?),
+            Entry::Vacant(unread) => unread.insert(read_config_descriptor(descriptor)?.into()),
         };
         let config = parse_loaded_sys_config(bytes, Some(include_dir), embedded.as_ref());
         configs.push(config.map_err(|error| {
@@ -409,20 +336,20 @@ pub(super) fn load_daemon_sys_configs(
     Ok(PreparedSysConfigs {
         configs,
         descriptors,
+        release_runtime_config,
     })
 }
 
 /// The `sys.config` sources that are files. `-configfd` operands are checked
 /// but their descriptors are left alone.
 #[cfg(feature = "cli")]
-pub(super) fn load_disk_sys_configs(
-    args: &DaemonArgs,
-    release_layout: Option<&crate::release_layout::ReleaseLayout>,
-) -> Result<Vec<SysConfig>, DaemonError> {
+pub(super) fn load_disk_sys_configs(args: &DaemonArgs) -> Result<Vec<SysConfig>, DaemonError> {
     let mut loaded = Vec::new();
-    for source in daemon_sys_config_sources(args, release_layout)? {
+    for source in daemon_sys_config_sources(args)? {
         match source {
-            SysConfigSource::File(path) => loaded.push(load_file_sys_config(&path)?),
+            SysConfigSource::Release(path) | SysConfigSource::File(path) => {
+                loaded.push(load_file_sys_config(&path)?.0);
+            }
             SysConfigSource::ConfigFd(spelling) => {
                 parse_config_descriptor(&spelling)?;
             }
@@ -441,6 +368,7 @@ pub(super) struct StagedRuntimeConfig {
 
 /// Copies the configuration file `source` into a new directory under
 /// `staging_root`, so that the guest finds every include the original has.
+/// Only the owner can read the copy or enter the directory.
 ///
 /// The copy keeps the file's name, since OTP expands includes only in
 /// `sys.config`. An include below the original's directory is linked at the
@@ -451,8 +379,6 @@ pub(super) fn stage_runtime_config(
     contents: &[u8],
     staging_root: &Path,
 ) -> Result<StagedRuntimeConfig, DaemonError> {
-    // Refuse a broken file under its own name rather than the copy's.
-    load_file_sys_config(source)?;
     let mut parsed = erly_release::config::parse_sys_config(contents)
         .map_err(|error| DaemonError::usage(format!("{}: {error}", source.display())))?;
 
@@ -465,18 +391,22 @@ pub(super) fn stage_runtime_config(
     };
     let staging_root = std::path::absolute(staging_root).map_err(|e| failed(staging_root, e))?;
     std::fs::create_dir_all(&staging_root).map_err(|e| failed(&staging_root, e))?;
-    let directory = tempfile::Builder::new()
-        .prefix("dreamvm-")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("dreamvm-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let directory = builder
         .tempdir_in(&staging_root)
         .map_err(|e| failed(&staging_root, e))?;
     let source = std::path::absolute(source).map_err(|e| failed(source, e))?;
     let source_dir = source.parent().unwrap_or_else(|| Path::new("/"));
 
     let mut rewritten = false;
-    for entry in &mut parsed.entries {
-        let SysConfigEntry::Include { path } = entry else {
-            continue;
-        };
+    let includes = parsed.entries.iter_mut().filter_map(|entry| match entry {
+        SysConfigEntry::Include { path } => Some(path),
+        SysConfigEntry::App { .. } => None,
+    });
+    for (index, path) in includes.enumerate() {
         let include = otp_config_path_os(path.as_ref());
         if include.is_absolute() {
             continue;
@@ -491,11 +421,17 @@ pub(super) fn stage_runtime_config(
             } else {
                 &include
             };
-            *path = absolute_include(original)?;
+            *path = absolute_include(original).map_err(|problem| {
+                DaemonError::usage(format!(
+                    "{}: cannot use included file {}: {problem}",
+                    source.display(),
+                    index + 1
+                ))
+            })?;
             rewritten = true;
         } else if original.exists() {
             let link = directory.path().join(&include);
-            link_include(&original, &link).map_err(|e| failed(&link, e))?;
+            link_include(&original, &link).map_err(|e| failed(directory.path(), e))?;
         }
     }
 
@@ -512,7 +448,14 @@ pub(super) fn stage_runtime_config(
     } else {
         contents
     };
-    std::fs::write(&config, contents).map_err(|e| failed(&config, e))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&config)
+        .and_then(|mut file| file.write_all(contents))
+        .map_err(|e| failed(&config, e))?;
     Ok(StagedRuntimeConfig {
         config,
         _directory: directory,
@@ -521,23 +464,17 @@ pub(super) fn stage_runtime_config(
 
 /// `include` as an absolute path without `..`. The file's own name stays, even
 /// if it is a link, because OTP requires its `.config` suffix.
-fn absolute_include(include: &Path) -> Result<String, DaemonError> {
-    let failed = |error: &dyn std::fmt::Display| {
-        DaemonError::usage(format!(
-            "cannot use the include {}: {error}",
-            include.display()
-        ))
-    };
+fn absolute_include(include: &Path) -> Result<String, String> {
     let parent = include
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .canonicalize()
-        .map_err(|e| failed(&e))?;
+        .map_err(|error| error.to_string())?;
     parent
         .join(include.file_name().unwrap_or_default())
         .into_os_string()
         .into_string()
-        .map_err(|_| failed(&"its absolute path is not valid UTF-8"))
+        .map_err(|_| "its absolute path is not valid UTF-8".to_owned())
 }
 
 /// Makes `original` available at `link`, as a copy where links do not work.
@@ -556,28 +493,13 @@ fn link_include(original: &Path, link: &Path) -> std::io::Result<()> {
     std::fs::copy(original, link).map(drop)
 }
 
-pub(super) fn load_unprepared_file_sys_configs(
-    args: &DaemonArgs,
-    release_layout: Option<&crate::release_layout::ReleaseLayout>,
-) -> Result<Vec<SysConfig>, DaemonError> {
-    let mut loaded = Vec::new();
-    for source in daemon_sys_config_sources(args, release_layout)? {
-        let SysConfigSource::File(path) = source else {
-            return Err(DaemonError::exception(
-                "internal error: -configfd was not prepared before configuration use",
-            ));
-        };
-        loaded.push(load_file_sys_config(&path)?);
-    }
-    Ok(loaded)
-}
-
 /// Collect application-environment tuples from all configured sources.
 ///
 /// Returns `Vec<EnvTuple>` in lowest-to-highest precedence order:
 ///
 /// 1. `.app` env defaults (rung 1, from `--boot-app` files).
-/// 2. The `sys.config` sources, as `daemon_sys_config_sources` orders them.
+/// 2. `configs`, the `sys.config` sources as `daemon_sys_config_sources` orders
+///    them.
 /// 3. `-Application Key Value` entries of the launch's flags (highest).
 ///
 /// No ETS writes. The sys.config contents themselves reach the VM as
@@ -588,8 +510,7 @@ pub(super) fn load_unprepared_file_sys_configs(
 /// its file path or descriptor spelling.
 pub(super) fn collect_daemon_env_tuples(
     args: &DaemonArgs,
-    release_layout: Option<&crate::release_layout::ReleaseLayout>,
-    loaded_sys_config: Option<&[SysConfig]>,
+    configs: &[SysConfig],
 ) -> Result<Vec<EnvTuple>, DaemonError> {
     let mut tuples: Vec<EnvTuple> = Vec::new();
 
@@ -602,13 +523,6 @@ pub(super) fn collect_daemon_env_tuples(
         tuples.extend(collect_env_tuples_from_app(&app));
     }
 
-    let fallback;
-    let configs = if let Some(configs) = loaded_sys_config {
-        configs
-    } else {
-        fallback = load_unprepared_file_sys_configs(args, release_layout)?;
-        &fallback
-    };
     for loaded in configs {
         tuples.extend(collect_env_tuples_from_sys_config(loaded));
     }
@@ -691,7 +605,7 @@ mod command_env_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "fs"))]
 mod tests {
     use std::os::fd::AsRawFd;
 
@@ -713,26 +627,51 @@ mod tests {
         (descriptor, probed)
     }
 
-    /// When one descriptor's file cannot be made, those made before it close.
-    #[cfg(feature = "fs")]
+    /// Makes `file` look inherited and reads it as `-configfd` does. Returns
+    /// what that gave, and whether it closed the number.
+    fn read_inherited(file: impl Into<rustix::fd::OwnedFd>) -> (Result<Vec<u8>, String>, bool) {
+        // A high number, so that no other test's file takes it when it closes.
+        let high = rustix::io::fcntl_dupfd_cloexec(file.into(), 700).expect("fcntl_dupfd_cloexec");
+        rustix::io::fcntl_setfd(&high, rustix::io::FdFlags::empty()).expect("fcntl_setfd");
+        let descriptor = std::os::fd::IntoRawFd::into_raw_fd(high);
+        let read = read_config_descriptor(descriptor).map_err(|error| error.to_string());
+        let state = dreamvm_bif_io::fs::is_inherited_descriptor(descriptor);
+        (read, state == Err(rustix::io::Errno::BADF))
+    }
+
     #[test]
-    fn a_failed_replay_closes_the_files_already_made() {
-        use std::io::Read as _;
+    fn a_descriptor_is_closed_whether_or_not_it_could_be_read() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        (&theirs).write_all(b"[].").expect("write");
+        drop(theirs);
+        assert_eq!(read_inherited(ours), (Ok(b"[].".to_vec()), true));
 
-        let (read_end, write_end) = rustix::pipe::pipe().expect("pipe");
-        let mut files = vec![std::fs::File::from(write_end)];
-        let descriptors = BTreeMap::from([(3, b"first".to_vec()), (4, b"second".to_vec())]);
-        let error = replay_files(descriptors, || {
-            files.pop().ok_or_else(|| std::io::Error::other("full"))
-        });
-        assert_eq!(error.expect_err("no second file").to_string(), "full");
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let write_only = std::fs::File::create(tmp.path().join("f")).expect("create");
+        let directory = std::fs::File::open(tmp.path()).expect("open directory");
+        let zeros = std::fs::File::open("/dev/zero").expect("open /dev/zero");
+        for (file, problem) in [
+            (write_only, "Bad file descriptor"),
+            (directory, "Is a directory"),
+            (zeros, "maximum configuration size"),
+        ] {
+            let (read, closed) = read_inherited(file);
+            let error = read.expect_err(problem);
+            assert!(error.contains(problem), "{error}");
+            assert!(closed, "{problem}");
+        }
+    }
 
-        // The pipe ends only once nothing holds its write end.
-        let mut written = String::new();
-        std::fs::File::from(read_end)
-            .read_to_string(&mut written)
-            .expect("read the first file");
-        assert_eq!(written, "first");
+    #[test]
+    fn a_number_that_is_not_an_inherited_descriptor_is_refused() {
+        for spelling in ["", "x", "-1", "3x", "3.other", "2147483648"] {
+            parse_config_descriptor(spelling).expect_err(spelling);
+        }
+        read_config_descriptor(i32::MAX).expect_err("never open");
+        // One of DREAM's own descriptors stays open.
+        let own = tempfile::tempfile().expect("tempfile");
+        read_config_descriptor(own.as_raw_fd()).expect_err("not inherited");
+        own.metadata().expect("still open");
     }
 
     /// A repeated `-configfd FD` occurrence resolves its includes again: with
@@ -794,7 +733,7 @@ mod tests {
             dreamvm_core_code::ApplicationBundle::empty(),
         );
         let prepared = {
-            let prepared = load_daemon_sys_configs(&args, None, &bundle);
+            let prepared = load_daemon_sys_configs(&args, &bundle);
             // The loader closed the raw descriptor number; forget the guard
             // before unwrapping so a failure path cannot close a reused one.
             std::mem::forget(descriptor_guard);

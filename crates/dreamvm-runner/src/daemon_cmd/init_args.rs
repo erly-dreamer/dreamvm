@@ -40,11 +40,30 @@ pub(super) fn init_path(path: &Path) -> OsString {
     }
 }
 
-/// Resolve `<root>/bin/<base>.boot`, init's fallback for a `-boot` operand,
+/// The boot script `init` reads without a `-boot` flag.
+pub(super) const DEFAULT_BOOT_OPERAND: &str = "$ROOT/start";
+
+/// The file `<operand>.boot`, where `init:get_boot/2` looks first unless the
+/// operand starts with `$ROOT/`.
+pub(super) fn direct_boot_file(operand: &OsStr) -> Option<PathBuf> {
+    if under_root(operand).is_some() {
+        return None;
+    }
+    let mut file = operand.to_owned();
+    file.push(".boot");
+    let file = PathBuf::from(file);
+    file.is_file().then_some(file)
+}
+
+fn under_root(operand: &OsStr) -> Option<&OsStr> {
+    operand.to_str()?.strip_prefix("$ROOT/").map(OsStr::new)
+}
+
+/// Resolve `<root>/bin/<operand>.boot`, init's fallback for a `-boot` operand,
 /// for either OTP source.
-pub(super) fn resolve_named_boot(base: &OsStr, otp: &OtpSource) -> Option<PathBuf> {
+pub(super) fn resolve_named_boot(operand: &OsStr, otp: &OtpSource) -> Option<PathBuf> {
     let mut rel = OsString::from("bin/");
-    rel.push(base);
+    rel.push(under_root(operand).unwrap_or(operand));
     rel.push(".boot");
     match otp {
         OtpSource::OnDisk(root) => {

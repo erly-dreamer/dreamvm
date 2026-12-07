@@ -18,6 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::DaemonArgs;
 use super::DaemonLaunchState;
+use super::config::effective_beam_environment_value;
 use super::guest_args::{GuestArgs, escaped};
 use crate::core_engine::{
     dev_mode_hooks_active, has_static_boot_snapshot, runner_support_modules_fingerprint,
@@ -395,7 +396,7 @@ pub(super) fn select_boot_cache(
         || config.toolchain_elixir_root.is_some()
         || std::env::var_os("DREAMVM_OTP_ROOT").is_some_and(|v| !v.is_empty())
         || std::env::var_os("DREAMVM_ELIXIR_ROOT").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("ERL_LIBS").is_some_and(|v| !v.is_empty())
+        || effective_beam_environment_value(args, "ERL_LIBS").is_some()
     {
         return None;
     }

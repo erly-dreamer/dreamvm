@@ -1,6 +1,6 @@
 //! Format command results through the VM's real OTP pretty printer.
 
-use dreamvm_core_code::{CodePath, CodePathSources, EmbeddedArchive};
+use dreamvm_core_code::{CodePath, EmbeddedArchive};
 use dreamvm_host_runtime::core_vm::{ExecOutcome, VmIsolate};
 use erly_etf::Term;
 
@@ -30,7 +30,7 @@ fn pretty_format_result_via_io_lib(
 ) -> Option<String> {
     if vm.check_module_export("io_lib", "format", 2).is_err() {
         let embedded = embedded_otp?.clone();
-        let mut code_path = CodePath::from_sources(&CodePathSources::default());
+        let mut code_path = CodePath::new();
         code_path.set_path(embedded.lib_ebin_dirs());
         code_path.add_embedded_archive(embedded);
         vm.configure_code_path(code_path);

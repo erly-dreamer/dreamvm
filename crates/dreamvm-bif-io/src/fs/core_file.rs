@@ -776,8 +776,6 @@ enum CoreFileBacking {
     Host(File),
     /// Shared immutable bytes from an embedded runtime or application archive.
     Immutable(std::io::Cursor<Arc<[u8]>>),
-    /// A read-only view of a `-configfd` replay file, with its own position.
-    Replay { file: Arc<File>, cursor: u64 },
     /// Open handle referencing a stable file object inside a [`BoundedMemFs`].
     MemFs {
         fs: Arc<BoundedMemFs>,
@@ -1027,7 +1025,7 @@ pub struct CoreFileRegistry {
     virtual_fs: RwLock<CoreVirtualFsHooks>,
     vfs_state: RwLock<VfsState>,
     /// What each `-configfd` descriptor held, by descriptor number.
-    configfd_replays: RwLock<HashMap<i32, Arc<File>>>,
+    configfd_replays: OnceLock<HashMap<i32, Arc<[u8]>>>,
 }
 
 impl CoreFileRegistry {
@@ -1045,30 +1043,31 @@ impl CoreFileRegistry {
                 #[cfg(unix)]
                 preopen_root: None,
             }),
-            configfd_replays: RwLock::new(HashMap::new()),
+            configfd_replays: OnceLock::new(),
         }
     }
 
     /// Serves `prim_file:file_desc_to_ref/2` for each descriptor number from
-    /// its file instead of the process's descriptor table.
+    /// its bytes instead of the process's descriptor table.
     ///
     /// The launcher reads and closes a `-configfd` descriptor before OTP's
     /// `application_controller` asks for it, so the number may since name
-    /// another file. Every open reads the file from its start.
-    pub fn bind_configfd_replay(&self, replays: impl IntoIterator<Item = (i32, Arc<File>)>) {
+    /// another file. Every open reads the bytes from their start.
+    ///
+    /// # Panics
+    ///
+    /// When called a second time.
+    pub fn bind_configfd_replay(&self, replays: impl IntoIterator<Item = (i32, Arc<[u8]>)>) {
         self.configfd_replays
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(replays);
+            .set(replays.into_iter().collect())
+            .expect("-configfd contents are bound once per VM");
     }
 
     fn open_configfd_replay(&self, descriptor: i32) -> Option<CoreFileBacking> {
-        let replays = self
-            .configfd_replays
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let file = Arc::clone(replays.get(&descriptor)?);
-        Some(CoreFileBacking::Replay { file, cursor: 0 })
+        let bytes = self.configfd_replays.get()?.get(&descriptor)?;
+        Some(CoreFileBacking::Immutable(std::io::Cursor::new(
+            Arc::clone(bytes),
+        )))
     }
 
     /// Configures the [`CoreVfsPolicy`] enforced by this file registry.
@@ -1226,9 +1225,6 @@ impl CoreFileRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_ref()? {
             CoreFileBacking::Host(f) => f.try_clone().ok().map(std::os::fd::OwnedFd::from),
-            CoreFileBacking::Replay { file, .. } => {
-                file.try_clone().ok().map(std::os::fd::OwnedFd::from)
-            }
             CoreFileBacking::Immutable(_) | CoreFileBacking::MemFs { .. } => None,
         }
     }
@@ -1251,12 +1247,8 @@ impl CoreFileRegistry {
             CoreFileBacking::Host(f) => f.try_clone().ok().map(|dup| {
                 dreamvm_resources::SendfileSource::OsFd(std::os::fd::OwnedFd::from(dup))
             }),
-            #[cfg(unix)]
-            CoreFileBacking::Replay { file, .. } => file.try_clone().ok().map(|dup| {
-                dreamvm_resources::SendfileSource::OsFd(std::os::fd::OwnedFd::from(dup))
-            }),
             #[cfg(not(unix))]
-            CoreFileBacking::Host(_) | CoreFileBacking::Replay { .. } => None,
+            CoreFileBacking::Host(_) => None,
             CoreFileBacking::Immutable(cursor) => Some(
                 dreamvm_resources::SendfileSource::ImmutableBytes(Arc::clone(cursor.get_ref())),
             ),
@@ -3365,11 +3357,6 @@ fn do_read_handle(res: &CoreFileResource, size: usize) -> Result<Option<Vec<u8>>
                 .map_err(|e| io_error_to_posix(&e))?;
             buf
         }
-        CoreFileBacking::Replay { file, cursor } => {
-            let buf = pread_host(file, *cursor, size)?;
-            *cursor = cursor.saturating_add(buf.len() as u64);
-            buf
-        }
         CoreFileBacking::MemFs {
             fs, inode, cursor, ..
         } => {
@@ -3407,9 +3394,7 @@ fn do_write_handle(res: &CoreFileResource, data: &[u8]) -> Result<(), PosixError
             data.len()
         }
         CoreFileBacking::Host(file) => write_host(file, data)?,
-        CoreFileBacking::Immutable(_) | CoreFileBacking::Replay { .. } => {
-            return Err(PosixError::Ebadf);
-        }
+        CoreFileBacking::Immutable(_) => return Err(PosixError::Ebadf),
     };
     count_write(res, written);
     Ok(())
@@ -3440,7 +3425,6 @@ fn do_pread_handle(
     };
     let buf = match backing {
         CoreFileBacking::Host(file) => pread_host(file, offset, size)?,
-        CoreFileBacking::Replay { file, .. } => pread_host(file, offset, size)?,
         CoreFileBacking::Immutable(cursor) => in_memory(cursor.get_ref()).unwrap_or_default(),
         CoreFileBacking::MemFs { fs, inode, .. } => {
             in_memory(&fs.read_inode(inode)?).unwrap_or_default()
@@ -3467,9 +3451,7 @@ fn do_pwrite_handle(res: &CoreFileResource, offset: u64, data: &[u8]) -> Result<
             data.len()
         }
         CoreFileBacking::Host(file) => pwrite_host(file, offset, data)?,
-        CoreFileBacking::Immutable(_) | CoreFileBacking::Replay { .. } => {
-            return Err(PosixError::Ebadf);
-        }
+        CoreFileBacking::Immutable(_) => return Err(PosixError::Ebadf),
     };
     count_write(res, written);
     Ok(())
@@ -3865,29 +3847,6 @@ pub fn cbif_prim_file_pwrite_3<'ctx, 'call, 'vm>(
     }
 }
 
-/// Moves the position of a handle that keeps its own, over a file of `len` bytes.
-fn seek_cursor(
-    cursor: &mut u64,
-    mark: SeekFrom,
-    len: impl FnOnce() -> Result<u64, PosixError>,
-) -> Result<u64, PosixError> {
-    let (base, delta) = match mark {
-        SeekFrom::Start(pos) => {
-            *cursor = pos;
-            return Ok(pos);
-        }
-        SeekFrom::Current(delta) => (*cursor, delta),
-        SeekFrom::End(delta) => (len()?, delta),
-    };
-    let pos = i64::try_from(base)
-        .ok()
-        .and_then(|base| base.checked_add(delta))
-        .and_then(|pos| u64::try_from(pos).ok())
-        .ok_or(PosixError::Einval)?;
-    *cursor = pos;
-    Ok(pos)
-}
-
 fn do_seek(res: &CoreFileResource, mark: SeekFrom) -> Result<u64, PosixError> {
     let mut guard = res
         .inner
@@ -3899,16 +3858,26 @@ fn do_seek(res: &CoreFileResource, mark: SeekFrom) -> Result<u64, PosixError> {
     let r = match backing {
         CoreFileBacking::Host(file) => file.seek(mark),
         CoreFileBacking::Immutable(cursor) => cursor.seek(mark),
-        CoreFileBacking::Replay { file, cursor } => {
-            return seek_cursor(cursor, mark, || {
-                let meta = file.metadata().map_err(|e| io_error_to_posix(&e))?;
-                Ok(meta.len())
-            });
-        }
         CoreFileBacking::MemFs {
             fs, inode, cursor, ..
         } => {
-            return seek_cursor(cursor, mark, || Ok(fs.read_inode(inode)?.len() as u64));
+            let base = match mark {
+                SeekFrom::Start(pos) => {
+                    *cursor = pos;
+                    return Ok(pos);
+                }
+                SeekFrom::Current(delta) => i64::try_from(*cursor)
+                    .ok()
+                    .and_then(|c| c.checked_add(delta))
+                    .ok_or(PosixError::Einval)?,
+                SeekFrom::End(delta) => i64::try_from(fs.read_inode(inode)?.len())
+                    .ok()
+                    .and_then(|len| len.checked_add(delta))
+                    .ok_or(PosixError::Einval)?,
+            };
+            let pos = u64::try_from(base).map_err(|_| PosixError::Einval)?;
+            *cursor = pos;
+            return Ok(pos);
         }
     };
     r.map_err(|e| io_error_to_posix(&e))
@@ -3982,12 +3951,8 @@ pub fn cbif_prim_file_sync_nif_2<'ctx, 'call, 'vm>(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_ref() {
             None => return alloc_error_atom(env.ctx, env.atoms, "einval"),
-            // Read-only and in-memory backings have nothing to flush.
-            Some(
-                CoreFileBacking::Immutable(_)
-                | CoreFileBacking::Replay { .. }
-                | CoreFileBacking::MemFs { .. },
-            ) => {
+            // In-memory backings have nothing to flush.
+            Some(CoreFileBacking::Immutable(_) | CoreFileBacking::MemFs { .. }) => {
                 return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
             }
             Some(CoreFileBacking::Host(file)) => {
@@ -4236,10 +4201,8 @@ pub fn cbif_prim_file_read_handle_info_nif_1<'ctx, 'call, 'vm>(
             Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
         };
     }
-    let file = match backing {
-        CoreFileBacking::Host(file) => file,
-        CoreFileBacking::Replay { file, .. } => file.as_ref(),
-        _ => return alloc_error_atom(env.ctx, env.atoms, "enotsup"),
+    let CoreFileBacking::Host(file) = backing else {
+        return alloc_error_atom(env.ctx, env.atoms, "enotsup");
     };
     match fs_ops::read_handle_info(file, FileTimeFormat::Posix) {
         Ok(info) => {
@@ -4269,13 +4232,8 @@ pub fn cbif_prim_file_get_handle_1<'ctx, 'call, 'vm>(
     let Some(backing) = guard.as_ref() else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
-    let file = match backing {
-        CoreFileBacking::Host(file) => Some(file),
-        CoreFileBacking::Replay { file, .. } => Some(file.as_ref()),
-        CoreFileBacking::Immutable(_) | CoreFileBacking::MemFs { .. } => None,
-    };
-    match file {
-        Some(file) => {
+    match backing {
+        CoreFileBacking::Host(file) => {
             #[cfg(unix)]
             {
                 use std::os::unix::io::AsRawFd;
@@ -4291,7 +4249,7 @@ pub fn cbif_prim_file_get_handle_1<'ctx, 'call, 'vm>(
                 alloc_error_atom(env.ctx, env.atoms, "enotsup")
             }
         }
-        None => {
+        CoreFileBacking::Immutable(_) | CoreFileBacking::MemFs { .. } => {
             let bytes = dreamvm_resources::encode_immutable_sendfile_handle(id);
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             BifRet::ok(env.ctx.brand_raw(bin))
@@ -6402,18 +6360,18 @@ mod tests {
     use dreamvm_core_heap::region::RegionOwner;
     use dreamvm_core_word::HDR_REFC_BIN;
 
-    /// Every open of a `-configfd` number reads the bound file from its start,
-    /// even while the process has another file under that number.
+    /// Every open of a `-configfd` number reads the bound bytes from their
+    /// start, even while the process has another file under that number, and
+    /// gives the guest no host descriptor.
+    #[cfg(unix)]
     #[test]
     fn a_bound_descriptor_is_read_from_the_start_by_every_open() {
         use std::os::fd::AsRawFd;
 
-        let mut payload = tempfile::tempfile().unwrap();
-        payload.write_all(b"[{kernel, []}].").unwrap();
         let occupant = File::open("/dev/null").unwrap();
         let number = occupant.as_raw_fd();
         let reg = Arc::new(CoreFileRegistry::new());
-        reg.bind_configfd_replay([(number, Arc::new(payload))]);
+        reg.bind_configfd_replay([(number, Arc::from(&b"[{kernel, []}]."[..]))]);
         let atoms = AtomTable::with_bootstrap();
         let ets = EtsRegistry::new();
         let mut owner = RegionOwner::with_capacity(1024, 128);
@@ -6435,16 +6393,16 @@ mod tests {
             let replay = reg
                 .open_configfd_replay(number)
                 .expect("a bound descriptor");
-            let cold = reg.insert_backing(replay, RawWord::NIL, true, false);
-            reg.get_file(cold.id()).expect("an open handle")
+            reg.insert_backing(replay, RawWord::NIL, true, false)
         };
         let (first, second) = (open(), open());
+        assert!(reg.duplicate_descriptor(first.id()).is_none());
+        let first = reg.get_file(first.id()).expect("an open handle");
+        let second = reg.get_file(second.id()).expect("an open handle");
         assert_eq!(do_read_handle(&first, 8).unwrap().unwrap(), b"[{kernel");
         assert_eq!(do_read_handle(&second, 3).unwrap().unwrap(), b"[{k");
         assert_eq!(do_read_handle(&first, 99).unwrap().unwrap(), b", []}].");
         assert_eq!(do_read_handle(&first, 99).unwrap(), None);
-        assert_eq!(do_seek(&first, SeekFrom::End(-2)), Ok(13));
-        assert_eq!(do_read_handle(&first, 99).unwrap().unwrap(), b"].");
         assert_eq!(do_write_handle(&second, b"x"), Err(PosixError::Ebadf));
         assert!(reg.open_configfd_replay(number + 1).is_none());
     }

@@ -419,7 +419,7 @@ Common options:
 | `--beam-env-set NAME=VALUE` | Set one variable in the BEAM environment. An explicit `PATH` follows DREAM's private tool directory. Repeatable. |
 | `--release-root DIR` | Launch from an OTP release tree, including its boot script, code, config, cookie, node defaults, and release environment. |
 | `--vm-args FILE` | Read an OTP `vm.args` file. |
-| `--sys-config FILE` | Read an OTP `sys.config` file. Repeat for last-file-wins overrides. |
+| `--sys-config FILE` | Read an OTP `sys.config` file over the release's own and any `-config`. Repeat for last-file-wins overrides. |
 | `--boot FILE` | Run an OTP boot script. |
 | `--boot-var VAR VALUE` | Bind a variable used by a boot script. |
 | `--start APP` | Start an OTP application. Repeatable. |
@@ -527,7 +527,7 @@ in both runtimes and may not appear.
 | Flag or environment | Behavior on DREAM |
 | --- | --- |
 | `ERL_OTP29_FLAGS`, `ERL_AFLAGS`, CLI, `ERL_FLAGS`, `ERL_ZFLAGS` | Applied in standard OTP order; `-args_file` and `-extra` preserve source order. Unsupported options fail even when supplied via environment variables. |
-| `-config FILE`, `-configfd FD [FD ...]` | Multiple sources merge in command-line order (last value wins). On Unix, `-configfd` reads inherited descriptors to EOF, closes them, and retains parsed values across restarts. |
+| `-config FILE`, `-configfd FD [FD ...]` | Multiple sources merge in command-line order (last value wins). On Unix, `-configfd` reads each inherited descriptor to EOF and closes it. See [OTP application configuration](configuration.md#otp-application-configuration). |
 | `init:get_argument/1`, `get_arguments/0`, `get_plain_arguments/0` | Queries route through the `init` process mailbox (surviving name unregistration via PID). Embedded VMs without OTP `init` read canonical `VmConfig` arguments directly. |
 | `-epmd COMMAND`, `-start_epmd false` | On Unix, runs `COMMAND` for named nodes before boot; fails if no EPMD is listening rather than falling back to embedded EPMD. `-start_epmd false` suppresses it while keeping the argument visible to `init`. |
 | `-no_epmd -proto_dist PROTOCOL` | Starts an unnamed VM without EPMD while retaining arguments in `init`. Later `net_kernel:start` reports `nodistribution`; statically named nodes fail with an alternative-carrier diagnostic. |

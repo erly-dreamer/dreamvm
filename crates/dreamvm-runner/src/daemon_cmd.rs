@@ -25,8 +25,9 @@ use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 use config::{
     apply_release_layout_defaults, apply_resolved_release_environment, build_beam_environment,
-    erl_flags_to_vm_args, expose_self_tool_commands, prepare_release_runtime_config,
-    resolve_config, resolve_release_layout, select_vm_args, validate_beam_environment_assignments,
+    effective_beam_environment_value, erl_flags_to_vm_args, expose_self_tool_commands,
+    publish_release_runtime_config, resolve_config, resolve_release_layout, select_release_files,
+    validate_beam_environment_assignments,
 };
 use cookie::print_banner;
 #[cfg(unix)]
@@ -38,11 +39,11 @@ use core_daemon::{
     OtpSource, resolve_otp_source, resolved_async_threads, validate_preboot_vm_flags,
 };
 #[cfg(feature = "cli")]
-pub(crate) use core_daemon::{
-    append_elixir_paths, halt_code_for_exit, resolve_run_vm_settings, run_boot_args, run_code_path,
-};
-#[cfg(feature = "cli")]
 use core_daemon::{discover_otp_root_auto, resolve_otp_source_opt};
+#[cfg(feature = "cli")]
+pub(crate) use core_daemon::{
+    elixir_source, halt_code_for_exit, resolve_run_vm_settings, run_boot_args, run_code_path,
+};
 use dreamvm_host_runtime::config::vm_flag_support as compat_flag_support;
 pub(crate) use erlexec::elixir_cli_flag_arity;
 use erlexec::{
@@ -52,8 +53,8 @@ use erlexec::{
 #[cfg(feature = "cli")]
 use init_args::invoked_program_name;
 use init_args::{
-    boot_option_operand, effective_boot_operand, host_part_for_bare_name, init_path,
-    resolve_named_boot, vm_program_name,
+    DEFAULT_BOOT_OPERAND, boot_option_operand, direct_boot_file, effective_boot_operand,
+    host_part_for_bare_name, init_path, resolve_named_boot, vm_program_name,
 };
 use signals::{
     BootSigterm, UnreceivedSigterm, daemon_crash_reason, set_boot_sigterm,
@@ -62,7 +63,7 @@ use signals::{
 pub(crate) use signals::{
     route_os_signal, sd_notify_ready, sd_notify_stopping, write_crashdump_now, write_halt_crashdump,
 };
-use sys_config::{collect_daemon_env_tuples, load_daemon_sys_configs, release_default_sys_config};
+use sys_config::{collect_daemon_env_tuples, load_daemon_sys_configs};
 
 const BLOCKING_POOL_SIZE: usize = 512;
 
@@ -111,6 +112,7 @@ mod erlexec;
 mod eval_cache;
 mod guest_args;
 mod init_args;
+mod logger_env;
 mod signals;
 pub(crate) use signals::register_live_crashdump_vm;
 mod sys_config;
@@ -134,12 +136,12 @@ pub(crate) struct DaemonLaunchState {
     pub(crate) stream: Option<LaunchStream>,
     pub(crate) release_layout: Option<crate::release_layout::ReleaseLayout>,
     pub(crate) epmd_start_command: Option<String>,
-    pub(crate) loaded_sys_config: Option<Vec<SysConfig>>,
     /// What each `-configfd` descriptor held, for the guest to read again.
-    pub(crate) config_descriptors: std::collections::BTreeMap<i32, Vec<u8>>,
+    pub(crate) config_descriptors: std::collections::BTreeMap<i32, Arc<[u8]>>,
     /// Whether OTP's own sources give a log level other than the resolved one.
     pub(crate) otp_level_differs: bool,
-    pub(crate) prepared_env: Option<Vec<EnvTuple>>,
+    /// The launch's application environment.
+    pub(crate) env: Vec<EnvTuple>,
     pub(crate) erlexec_prepared: bool,
     pub(crate) elixir_cli_startup: bool,
 }
@@ -362,6 +364,10 @@ pub struct DaemonArgs {
     /// The parsed flags of the whole launch, once it is prepared.
     #[cfg_attr(feature = "cli", arg(skip))]
     pub(crate) launch_flags: Option<LaunchFlags>,
+
+    /// The release's own `sys.config`, which every other source overrides.
+    #[cfg_attr(feature = "cli", arg(skip))]
+    pub(crate) release_sys_config: Option<PathBuf>,
 }
 
 #[cfg(feature = "cli")]
@@ -415,6 +421,7 @@ impl std::fmt::Debug for DaemonArgs {
             slice_reductions,
             erl_flags,
             launch_flags,
+            release_sys_config,
         } = self;
         f.debug_struct("DaemonArgs")
             .field("manifest", manifest)
@@ -445,6 +452,7 @@ impl std::fmt::Debug for DaemonArgs {
             .field("slice_reductions", slice_reductions)
             .field("erl_flags", &redacted_tokens(erl_flags))
             .field("launch_flags", launch_flags)
+            .field("release_sys_config", release_sys_config)
             .finish()
     }
 }
@@ -774,7 +782,7 @@ fn prepare_launch(
 ) -> Result<(DaemonArgs, DaemonLaunchState), DaemonError> {
     state.release_layout = resolve_release_layout(&args);
     if let Some(layout) = &state.release_layout {
-        select_vm_args(&mut args, layout);
+        select_release_files(&mut args, layout, tool.is_some());
     }
     let command_line = std::mem::take(&mut args.erl_flags);
     let mut stream = LaunchStream::read(args.vm_args.as_deref(), command_line, |name| {
@@ -964,29 +972,25 @@ fn run_inner(
     SHELL_MODE.store(args.shell, std::sync::atomic::Ordering::Relaxed);
 
     let release_layout = launch_state.release_layout.take();
-    let _runtime_sys_config = if let Some(layout) = release_layout.as_ref() {
-        apply_release_layout_defaults(&mut args, layout);
+    if let Some(layout) = release_layout.as_ref() {
+        apply_release_layout_defaults(&mut args, layout)?;
         validate_beam_environment_assignments(&args.beam_env_set)?;
-        prepare_release_runtime_config(&mut args, layout)?
-    } else {
-        None
-    };
+    }
 
-    let prepared_sys_configs = load_daemon_sys_configs(&args, release_layout.as_ref(), &bundle)?;
-    launch_state.loaded_sys_config = Some(prepared_sys_configs.configs);
-    launch_state.config_descriptors = prepared_sys_configs.descriptors;
-
-    launch_state.prepared_env = Some(collect_daemon_env_tuples(
-        &args,
-        release_layout.as_ref(),
-        launch_state.loaded_sys_config.as_deref(),
-    )?);
+    let sys_configs = load_daemon_sys_configs(&args, &bundle)?;
+    launch_state.config_descriptors = sys_configs.descriptors;
+    launch_state.env = collect_daemon_env_tuples(&args, &sys_configs.configs)?;
 
     let config::ResolvedLaunch {
         config,
         otp_level_differs,
         ..
-    } = resolve_config(&args, release_layout.as_ref(), Some(&launch_state))?;
+    } = resolve_config(
+        &args,
+        release_layout.as_ref(),
+        launch_state.erlexec_prepared,
+        &launch_state.env,
+    )?;
     launch_state.otp_level_differs = otp_level_differs;
     if let Some(layout) = release_layout.as_ref() {
         apply_resolved_release_environment(&mut args, layout, &config);
@@ -1056,10 +1060,10 @@ fn run_inner(
                 layout.vm_args.display()
             );
         }
-        if let Some(sys_config) = release_default_sys_config(&args, Some(layout))? {
+        if args.release_sys_config.as_ref() == Some(&layout.sys_config) {
             daemon_note!(
                 "dreamvm daemon: sys.config (release default): {}",
-                sys_config.display()
+                layout.sys_config.display()
             );
         }
     }
@@ -1068,6 +1072,13 @@ fn run_inner(
         println!("dreamvm daemon: config OK (--check), not starting");
         return Ok(EXIT_SUCCESS);
     }
+
+    let _runtime_sys_config = match (&release_layout, sys_configs.release_runtime_config) {
+        (Some(layout), Some(contents)) => Some(publish_release_runtime_config(
+            &mut args, layout, &contents,
+        )?),
+        _ => None,
+    };
 
     let is_daemon = !launch_state.erlexec_prepared;
     let async_threads = resolved_async_threads(

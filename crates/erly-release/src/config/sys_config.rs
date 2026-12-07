@@ -169,10 +169,12 @@ pub enum SysConfigError {
         shape: String,
     },
     /// A repeated application in an included file, or a repeated key.
-    #[error("duplicate config entry `{name}`")]
+    #[error("duplicate {kind} (entry {position} of its list)")]
     DuplicateEntry {
-        /// The application or key.
-        name: Atom,
+        /// `application` or `key`.
+        kind: &'static str,
+        /// 1-based position of the repetition in its list.
+        position: usize,
     },
     /// The first element of a top-level 2-tuple was not an atom.
     #[error("entry's first element is not an atom (got: {kind})")]
@@ -251,20 +253,22 @@ impl SysConfig {
 /// Error returned by [`SysConfig::resolved_with`].
 ///
 /// Parameterised by `E`, the error type of the caller-supplied resolver
-/// closure.
+/// closure. An include is named by its 1-based position among the root file's
+/// includes, since a configured path can itself be a secret. `E` is shown as
+/// is, so it should not repeat the path either.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError<E> {
-    /// The caller-supplied resolver failed to produce bytes for `path`.
+    /// The caller-supplied resolver failed to produce the included file.
     Resolve {
-        /// The include path that the resolver rejected.
-        path: String,
+        /// Which include failed.
+        include: usize,
         /// The resolver's own error.
         source: E,
     },
     /// The root or included config did not parse or validate as a `sys.config`.
     Parse {
-        /// The include path or `sys.config` for the root.
-        path: String,
+        /// Which include failed, or `None` for the root file.
+        include: Option<usize>,
         /// The parse or validation error.
         source: Box<SysConfigError>,
     },
@@ -275,28 +279,30 @@ pub enum ResolveError<E> {
     /// with `function_clause`. This variant surfaces the shape as a
     /// typed error rather than recursing or silently dropping.
     NestedInclude {
-        /// The outer include path whose parsed content contained a
-        /// nested `Include` entry.
-        path: String,
+        /// Which include has one of its own.
+        include: usize,
     },
 }
 
 impl<E: std::fmt::Display> std::fmt::Display for ResolveError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ResolveError::Resolve { path, source } => {
-                write!(f, "resolver failed for include path {path:?}: {source}")
+            ResolveError::Resolve { include, source } => {
+                write!(f, "cannot read included file {include}: {source}")
             }
-            ResolveError::Parse { path, source } => {
-                write!(f, "configuration {path:?}: {source}")
-            }
-            ResolveError::NestedInclude { path } => {
-                write!(
-                    f,
-                    "included file {path:?} contains a nested include directive \
-                     (OTP does not support nested includes)"
-                )
-            }
+            ResolveError::Parse {
+                include: Some(include),
+                source,
+            } => write!(f, "included file {include}: {source}"),
+            ResolveError::Parse {
+                include: None,
+                source,
+            } => write!(f, "{source}"),
+            ResolveError::NestedInclude { include } => write!(
+                f,
+                "included file {include} contains a nested include directive \
+                 (OTP does not support nested includes)"
+            ),
         }
     }
 }
@@ -330,11 +336,12 @@ impl SysConfig {
         F: FnMut(&str) -> Result<Vec<u8>, E>,
     {
         let mut entries: Vec<SysConfigEntry> = Vec::with_capacity(self.entries.len());
+        let mut include = 0;
         for entry in self.entries {
             let path = match entry {
                 SysConfigEntry::App { ref env, .. } => {
                     validate_env(env).map_err(|source| ResolveError::Parse {
-                        path: "sys.config".to_owned(),
+                        include: None,
                         source: Box::new(source),
                     })?;
                     entries.push(entry);
@@ -342,31 +349,31 @@ impl SysConfig {
                 }
                 SysConfigEntry::Include { path } => path,
             };
-            let bytes = resolver(&path).map_err(|source| ResolveError::Resolve {
-                path: path.clone(),
-                source,
-            })?;
-            let included = parse_sys_config(&bytes).map_err(|source| ResolveError::Parse {
-                path: path.clone(),
+            include += 1;
+            let invalid = |source| ResolveError::Parse {
+                include: Some(include),
                 source: Box::new(source),
-            })?;
+            };
+            let bytes =
+                resolver(&path).map_err(|source| ResolveError::Resolve { include, source })?;
+            let included = parse_sys_config(&bytes).map_err(invalid)?;
             // OTP pairs at most one incoming row with each existing row.
             // The multiplicity of a duplicate can never decrease on a merge.
             // Validate the whole include before projecting it to root entries.
             let mut names = HashSet::new();
-            for entry in &included.entries {
+            for (index, entry) in included.entries.iter().enumerate() {
                 let SysConfigEntry::App { name, env } = entry else {
-                    return Err(ResolveError::NestedInclude { path });
+                    return Err(ResolveError::NestedInclude { include });
                 };
                 let checked = if names.insert(name) {
                     validate_env(env)
                 } else {
-                    Err(SysConfigError::DuplicateEntry { name: name.clone() })
+                    Err(SysConfigError::DuplicateEntry {
+                        kind: "application",
+                        position: index + 1,
+                    })
                 };
-                checked.map_err(|source| ResolveError::Parse {
-                    path: path.clone(),
-                    source: Box::new(source),
-                })?;
+                checked.map_err(invalid)?;
             }
             entries.extend(included.entries);
         }
@@ -376,9 +383,12 @@ impl SysConfig {
 
 fn validate_env(env: &[(Atom, Term)]) -> Result<(), SysConfigError> {
     let mut keys = HashSet::new();
-    for (key, _) in env {
+    for (index, (key, _)) in env.iter().enumerate() {
         if !keys.insert(key) {
-            return Err(SysConfigError::DuplicateEntry { name: key.clone() });
+            return Err(SysConfigError::DuplicateEntry {
+                kind: "key",
+                position: index + 1,
+            });
         }
     }
     Ok(())
@@ -708,6 +718,47 @@ mod tests {
             parse("[{a, b, c}].").unwrap_err().to_string(),
             "invalid config entry (tuple of 3)"
         );
+    }
+
+    /// Include paths, application names and keys are configured values too.
+    #[test]
+    fn include_errors_never_repeat_configured_values() {
+        let root = "[{app, []}, \"ok\", \"hunter2\"].";
+        for (root, included, message) in [
+            (root, None, "cannot read included file 2: gone"),
+            (
+                root,
+                Some("hunter2."),
+                "included file 2: top-level term is not a list (got: atom)",
+            ),
+            (
+                root,
+                Some("[\"hunter2\"]."),
+                "included file 2 contains a nested include directive (OTP does not support \
+                 nested includes)",
+            ),
+            (
+                root,
+                Some("[{hunter2, []}, {a, []}, {hunter2, []}]."),
+                "included file 2: duplicate application (entry 3 of its list)",
+            ),
+            (
+                "[{app, [{hunter2, 1}, {hunter2, 2}]}].",
+                None,
+                "duplicate key (entry 2 of its list)",
+            ),
+        ] {
+            let error = parse(root)
+                .expect("parses")
+                .resolved_with(|path| match (path, included) {
+                    ("ok", _) => Ok(b"[].".to_vec()),
+                    (_, Some(included)) => Ok(included.as_bytes().to_vec()),
+                    (_, None) => Err(std::io::Error::other("gone")),
+                })
+                .expect_err(root);
+            assert_redacted(&error, root);
+            assert_eq!(error.to_string(), message);
+        }
     }
 
     #[test]
@@ -1149,8 +1200,9 @@ mod tests {
             .resolved_with(|path| Err(FakeIoError(format!("file not found: {path}"))))
             .unwrap_err();
         match err {
-            ResolveError::Resolve { path, .. } => {
-                assert_eq!(path, "missing.config");
+            ResolveError::Resolve { include, source } => {
+                assert_eq!(include, 1);
+                assert_eq!(source.0, "file not found: missing.config");
             }
             other => panic!("expected ResolveError::Resolve, got {other:?}"),
         }
@@ -1159,15 +1211,13 @@ mod tests {
     #[test]
     fn resolved_with_parse_error_propagates() {
         // Resolver returns bytes that do not parse as a sys.config.
-        let root = parse("[\"bad.config\"].").expect("parses root");
+        let root = parse("[{app, []}, \"bad.config\"].").expect("parses root");
         let malformed: &[u8] = b"not_a_list.";
         let err = root
             .resolved_with(|_path| Ok::<_, std::convert::Infallible>(malformed.to_vec()))
             .unwrap_err();
         match err {
-            ResolveError::Parse { path, .. } => {
-                assert_eq!(path, "bad.config");
-            }
+            ResolveError::Parse { include, .. } => assert_eq!(include, Some(1)),
             other => panic!("expected ResolveError::Parse, got {other:?}"),
         }
     }
@@ -1184,9 +1234,7 @@ mod tests {
             .resolved_with(|_path| Ok::<_, std::convert::Infallible>(inner_bytes.to_vec()))
             .unwrap_err();
         match err {
-            ResolveError::NestedInclude { path } => {
-                assert_eq!(path, "outer.config");
-            }
+            ResolveError::NestedInclude { include } => assert_eq!(include, 1),
             other => panic!("expected ResolveError::NestedInclude, got {other:?}"),
         }
     }

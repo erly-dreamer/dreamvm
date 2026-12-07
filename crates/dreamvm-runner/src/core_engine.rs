@@ -923,22 +923,17 @@ fn run_cmd_on_core_vm_inner(
     }
 
     let mut boot_args = boot_args;
-    let mut elixir_entries: Vec<std::path::PathBuf> = Vec::new();
-    let elixir_from_env_or_bundle = match daemon_cmd::append_elixir_paths(
-        &mut elixir_entries,
-        vm_config.toolchain_elixir_root.as_deref(),
-        bundle,
-    ) {
-        Ok(present) => present,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(err.exit_code());
-        }
-    };
-    if !elixir_entries.is_empty() {
-        code_path.add_paths(elixir_entries);
-    }
-    let elixir_present = elixir_from_env_or_bundle
+    let elixir_ebins =
+        match daemon_cmd::elixir_source(vm_config.toolchain_elixir_root.as_deref(), bundle) {
+            Ok(ebins) => ebins,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(err.exit_code());
+            }
+        };
+    let elixir_selected = elixir_ebins.is_some();
+    code_path.add_paths(elixir_ebins.into_iter().flatten());
+    let elixir_present = elixir_selected
         || boot_args
             .as_ref()
             .is_some_and(|args| args.iter().any(|a| a.as_os_str() == "-elixir_root"))

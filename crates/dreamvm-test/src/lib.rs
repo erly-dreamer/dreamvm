@@ -147,7 +147,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(feature = "runtime")]
-use dreamvm_core_code::{CodePath, CodePathSources};
+use dreamvm_core_code::CodePath;
 
 pub mod harness;
 pub use dreamvm_test_toolchain as toolchain;
@@ -1594,10 +1594,7 @@ fn code_path(library_dirs: &[PathBuf], embedded_archives: &[EmbeddedArchive]) ->
         return cached;
     }
 
-    let mut cp = CodePath::from_sources(&CodePathSources {
-        library_dirs: library_dirs.to_vec(),
-        ..Default::default()
-    });
+    let mut cp = CodePath::from_library_dirs(library_dirs);
     for archive in embedded_archives {
         for ebin in archive.lib_ebin_dirs() {
             cp.add_pathz(ebin);
@@ -1826,6 +1823,30 @@ pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
             app: app.to_owned(),
             root,
         })
+}
+
+#[cfg(all(test, feature = "runtime"))]
+mod tests {
+    use std::path::Path;
+
+    use super::{EmbeddedArchive, code_path};
+
+    /// On-disk libraries, then embedded archives. A test VM never picks up a
+    /// module from the directory the test happens to run in.
+    #[test]
+    fn the_code_path_leaves_out_the_working_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let ebin = directory.path().join("lib/app-1.0/ebin");
+        std::fs::create_dir_all(&ebin).unwrap();
+        let root = "/dreamvm/embedded/code_path_test";
+        let archive = EmbeddedArchive::from_files(root, &[("lib/demo/ebin/demo.beam", b"demo")]);
+
+        let embedded = archive.lib_ebin_dirs();
+        assert_eq!(embedded, [Path::new(root).join("lib/demo/ebin")]);
+        let libraries = [directory.path().join("lib")];
+        let path = code_path(&libraries, &[archive]);
+        assert_eq!(path.get_path(), [vec![ebin], embedded].concat());
+    }
 }
 
 /// Compiles the Rust snippets in the Rust testing guide.

@@ -615,6 +615,62 @@ fn mix_release_embedded_boots_on_dream() {
     );
 }
 
+/// A `-config` in the release's `vm.args` overrides single keys of its
+/// `sys.config`, and `runtime.exs` still applies. Mix's config provider then
+/// puts the release's own application values back, so the override shows in
+/// what `kernel` applied at start. The generated launcher passes both files
+/// itself, on OTP and on DREAM; `--release-root` finds them.
+#[cfg(unix)]
+#[test]
+fn vm_args_config_overrides_single_keys_of_the_release() {
+    let (Some(otp_root), Some(elixir_root)) = (otp_root(), elixir_root()) else {
+        return;
+    };
+    let work = support::tempdir("mix-release-vm-args-config");
+    let rel = build_release_with_erts(&work, &otp_root, &elixir_root, false);
+    let extra = work.join("extra");
+    std::fs::write(
+        extra.with_extension("config"),
+        "[{relprobe, [{overridden, vm_args}]},
+          {kernel, [{logger_metadata, #{source => vm_args}}]}].",
+    )
+    .expect("write extra.config");
+    let vm_args = rel.vsn_dir.join("vm.args");
+    let mut flags = std::fs::read_to_string(&vm_args).expect("read vm.args");
+    flags.push_str(&format!("\n-config {}\n", extra.display()));
+    std::fs::write(&vm_args, flags).expect("extend vm.args");
+
+    let dream_path = work.join("dream-path");
+    std::fs::create_dir(&dream_path).expect("create DREAM compatibility PATH");
+    std::os::unix::fs::symlink(support::dream_bin(), dream_path.join("erl"))
+        .expect("create DREAM erl entry");
+    let launcher = |bin: &Path| {
+        let mut command = Command::new(rel.root.join("bin/relprobe"));
+        command
+            .arg("start")
+            .env("PATH", path_led_by(bin, "/usr/bin:/bin"))
+            .env("RELEASE_DISTRIBUTION", "none")
+            .env("DREAMVM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_RELEASE_ROOT", &rel.root)
+            .env("ELIXIR_ERL_OPTIONS", "+fnu")
+            .env("RUST_LOG", "off");
+        relboot_lines(&run_bounded(command, "release launcher"))
+    };
+    let otp = launcher(&otp_root.join("bin"));
+    for (key, value) in [
+        ("greeting", "runtime_hello"),
+        ("release_only", "release"),
+        ("kernel_source", "vm_args"),
+        ("overridden", "release"),
+        ("config_files", "2"),
+    ] {
+        assert_eq!(otp.get(key).map(String::as_str), Some(value), "{otp:?}");
+    }
+    assert_eq!(launcher(&dream_path), otp, "generated launcher on DREAM");
+    let native = relboot_lines(&boot_on_dream(&rel, &otp_root));
+    assert_eq!(native, otp, "dreamvm daemon --release-root");
+}
+
 #[cfg(unix)]
 #[test]
 fn mix_release_runtime_config_uses_a_writable_copy() {

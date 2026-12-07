@@ -112,10 +112,11 @@ default.
 A launch can name several `sys.config` sources. They are read in this order, and
 for each application key the last source that sets it wins:
 
-1. The release's own `releases/<vsn>/sys.config`, only when nothing below is
-   given.
-2. `-config FILE` and `-configfd FD` flags, in the order they appear.
-3. `--sys-config FILE`, or `RELEASE_SYS_CONFIG` when no `--sys-config` is given.
+1. The release's `sys.config`: the file `RELEASE_SYS_CONFIG` names, else
+   `releases/<vsn>/sys.config`.
+2. `-config FILE` and `-configfd FD` flags, in the order they appear, those in
+   `vm.args` first.
+3. `--sys-config FILE` options, in order.
 
 `-Application Key Value` flags, such as `-kernel logger_level info`, override
 all of them.
@@ -123,14 +124,19 @@ all of them.
 A name without the `.config` suffix gets it: `-config app.prod` reads
 `app.prod.config`. As in OTP, only a file named `sys.config` or a descriptor can
 include other configuration files. Startup stops at the first source that is
-missing or malformed. A syntax error is reported by its position and kind,
-without the text around it, which may hold secrets.
+missing or malformed.
 
-`-configfd` reads an inherited descriptor to its end and closes it. DREAM keeps
-the bytes in an unlinked file in `TMPDIR` for the VM, so that directory must be
-writable. `dreamvm daemon --check` reads and validates the descriptor without
-keeping it. `dreamvm config effective` never reads one, so its output leaves out
-what a descriptor would set.
+Configuration can hold secrets, so DREAM reports a mistake by its position or
+its kind, without the text. This covers syntax, includes, and the `kernel`
+settings `logger`, `logger_level`, `logger_metadata` and `error_logger`. An
+option that a logger handler or formatter module refuses itself, such as the
+`type` of `logger_std_h`, is reported by OTP, which prints the value.
+
+`-configfd` reads an inherited descriptor to its end and closes it, even when
+reading fails. The VM gets the bytes from memory, never from a temporary file.
+`dreamvm daemon --check` reads and validates the descriptor too. `dreamvm config
+effective` never reads one, so its output leaves out what a descriptor would
+set.
 
 ## Inspection commands
 
