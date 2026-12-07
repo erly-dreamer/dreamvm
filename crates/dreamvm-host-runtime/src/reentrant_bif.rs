@@ -82,7 +82,9 @@ use crate::core_host::homes::{
     lookup_atom_existing,
 };
 #[cfg(feature = "fiber")]
-use crate::core_host::homes::{local_pid, raw_word_to_slab_on_owner, slab_to_detached_term};
+use crate::core_host::homes::{
+    exchange_pdict_slab, local_pid, raw_word_to_slab_on_owner, slab_to_detached_term,
+};
 #[cfg(all(
     unix,
     any(feature = "dev-reload", feature = "dev-reload-leaf"),
@@ -1310,12 +1312,11 @@ impl FiberCoroutine for ReentrantFiberCoro {
                 ReentrantFiberWait::Ready(res) => res,
                 ReentrantFiberWait::Sleeping => FiberResume::Slept,
                 ReentrantFiberWait::WaitingCallOutcome => match raw_ctx.call_outcome.take() {
-                    Some(CallWaitOutcome::Reply(reply_det)) => {
-                        match detached_term_to_slab(&reply_det) {
-                            Some(slab) => FiberResume::CallResult(Ok(Box::new(slab))),
-                            None => FiberResume::CallResult(Err(FiberCallError::VmStopped)),
-                        }
-                    }
+                    Some(CallWaitOutcome::Reply(reply_det)) => FiberResume::CallResult(
+                        detached_term_to_slab(&reply_det)
+                            .map(Box::new)
+                            .map_err(FiberCallError::from),
+                    ),
                     Some(CallWaitOutcome::Down(reason_det)) => FiberResume::CallResult(Err(
                         FiberCallError::ServerDown(self.host.owned_term(&reason_det)),
                     )),
@@ -1328,12 +1329,11 @@ impl FiberCoroutine for ReentrantFiberCoro {
                     }
                 },
                 ReentrantFiberWait::WaitingApplyBeam => match raw_ctx.apply_outcome.take() {
-                    Some(BoundaryOutcome::Returned(w)) => {
-                        match raw_word_to_slab_on_owner(raw_ctx.heap, w) {
-                            Some(slab) => FiberResume::ApplyResult(Ok(Box::new(slab))),
-                            None => FiberResume::ApplyResult(Err(FiberApplyError::VmStopped)),
-                        }
-                    }
+                    Some(BoundaryOutcome::Returned(w)) => FiberResume::ApplyResult(
+                        raw_word_to_slab_on_owner(raw_ctx.heap, w)
+                            .map(Box::new)
+                            .map_err(FiberApplyError::from),
+                    ),
                     Some(BoundaryOutcome::Caught {
                         class,
                         reason,
@@ -1397,22 +1397,22 @@ impl FiberCoroutine for ReentrantFiberCoro {
                         let res = match self.host.send_route(&pd) {
                             Ok(SendRoute::Dropped) => Ok(()),
                             Ok(SendRoute::Local(to)) => match slab_to_detached_term(&payload) {
-                                Some(det) => {
+                                Ok(det) => {
                                     if let Some(traced) = raw_ctx.traced_sends.as_deref_mut() {
                                         traced.push((to, det.clone()));
                                     }
                                     raw_ctx.outbound.push((local_pid(to), det));
                                     Ok(())
                                 }
-                                None => Err(FiberSendError::VmStopped),
+                                Err(err) => Err(FiberSendError::Encode(err.into())),
                             },
                             Ok(SendRoute::Remote(remote)) => {
                                 match slab_to_detached_term(&payload) {
-                                    Some(det) => {
+                                    Ok(det) => {
                                         self.host.send_remote(raw_ctx.self_pid, &remote, &det);
                                         Ok(())
                                     }
-                                    None => Err(FiberSendError::VmStopped),
+                                    Err(err) => Err(FiberSendError::Encode(err.into())),
                                 }
                             }
                             Err(SendError::Destination(NodeDestError::ForeignProcessHandle {
@@ -1450,9 +1450,14 @@ impl FiberCoroutine for ReentrantFiberCoro {
                             next_resume = FiberResume::CallResult(Err(FiberCallError::CallingSelf));
                             continue;
                         }
-                        let Some(req_payload) = slab_to_detached_term(&req) else {
-                            next_resume = FiberResume::CallResult(Err(FiberCallError::VmStopped));
-                            continue;
+                        let req_payload = match slab_to_detached_term(&req) {
+                            Ok(payload) => payload,
+                            Err(err) => {
+                                next_resume = FiberResume::CallResult(Err(FiberCallError::Encode(
+                                    err.into(),
+                                )));
+                                continue;
+                            }
                         };
                         self.wait_state = ReentrantFiberWait::WaitingCallOutcome;
                         return FiberStep::StartCall {
@@ -1468,7 +1473,9 @@ impl FiberCoroutine for ReentrantFiberCoro {
                         catch_exceptions,
                     } => {
                         let Some(raw_args) = args.materialize_onto(raw_ctx.heap) else {
-                            next_resume = FiberResume::ApplyResult(Err(FiberApplyError::VmStopped));
+                            next_resume = FiberResume::ApplyResult(Err(FiberApplyError::Encode(
+                                CoreEncodeError::SystemLimit,
+                            )));
                             continue;
                         };
                         self.wait_state = ReentrantFiberWait::WaitingApplyBeam;
@@ -1480,29 +1487,29 @@ impl FiberCoroutine for ReentrantFiberCoro {
                         };
                     }
                     FiberDesire::PdictExact { key, value } => {
-                        let prev = if let Some(key_det) = slab_to_detached_term(&key) {
-                            let val_det = match value.as_deref() {
-                                Some(v) => match slab_to_detached_term(v) {
-                                    Some(d) => Some(d),
-                                    None => {
-                                        next_resume = FiberResume::PdictValue(None);
-                                        continue;
-                                    }
-                                },
-                                None => None,
-                            };
-                            dreamvm_core_actor::exchange_pdict_entry_exact(
-                                raw_ctx.heap,
-                                Some(&self.host.atoms),
-                                &key_det,
-                                val_det.as_ref(),
-                            )
-                            .and_then(|det| detached_term_to_slab(&det))
-                            .map(Box::new)
-                        } else {
-                            None
-                        };
-                        next_resume = FiberResume::PdictValue(prev);
+                        match exchange_pdict_slab(
+                            raw_ctx.heap,
+                            &self.host.atoms,
+                            &key,
+                            value.as_deref(),
+                        ) {
+                            Ok(prev) => next_resume = FiberResume::PdictValue(prev.map(Box::new)),
+                            Err(_) => {
+                                let reason = self.host.atoms.intern("system_limit");
+                                *self
+                                    .outcome_slot
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner) =
+                                    Some(AsyncFunOutcome::Raised {
+                                        class_atom: ATOM_ERROR,
+                                        reason: DetachedTerm::immediate(RawWord::atom(reason)),
+                                        stacktrace: None,
+                                        error_info_module: None,
+                                    });
+                                self.wait_state = ReentrantFiberWait::Done;
+                                return FiberStep::Done(RawWord::atom(ATOM_OK));
+                            }
+                        }
                     }
                     _ => {
                         *self
@@ -2070,7 +2077,7 @@ impl ReentrantBifHost {
     fn owned_term(&self, det: &DetachedTerm) -> OwnedTerm {
         let (local_node, creation) = self.local_identity();
         detached_term_to_slab(det).map_or_else(
-            || OwnedTerm::from_atom(Atom::known("system_limit")),
+            |_| OwnedTerm::from_atom(Atom::known("system_limit")),
             |slab| {
                 OwnedTerm::from_vm_slab(
                     slab,
@@ -2498,7 +2505,7 @@ impl ReentrantBifHost {
 
     fn wrap_import_reply(&self, det: &DetachedTerm) -> Result<ImportReply, ImportError> {
         let (local_node, creation) = self.local_identity();
-        let slab = detached_term_to_slab(det).ok_or(ImportError::VmStopped)?;
+        let slab = detached_term_to_slab(det)?;
         Ok(ImportReply {
             slab,
             atoms: Arc::clone(&self.atoms),
@@ -3620,7 +3627,7 @@ impl AsyncProcessImportHost for BifAsyncCtx<'_> {
                 } else {
                     import_pack_to_detached_terms(&args)
                         .map(AsyncCohortPrep::Host)
-                        .ok_or(ImportError::VmStopped)
+                        .map_err(|err| ImportError::Encode(err.into()))
                 }
             }
             #[cfg(all(
@@ -5372,8 +5379,8 @@ impl BlockingProcessImportHost for BifThreadCtx<'_> {
         }
         match &self.backend {
             BifThreadBackend::Host { raw_ctx, host } => {
-                let det_args =
-                    import_pack_to_detached_terms(&args).ok_or(ImportError::VmStopped)?;
+                let det_args = import_pack_to_detached_terms(&args)
+                    .map_err(|err| ImportError::Encode(err.into()))?;
                 match raw_ctx
                     .apply_beam(
                         registration.module.to_owned(),

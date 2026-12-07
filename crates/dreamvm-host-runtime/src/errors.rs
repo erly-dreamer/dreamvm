@@ -6,8 +6,82 @@
 //! with the process's exit reason (`noproc` when it never existed), a send to
 //! a dead pid is silently dropped, and a send to an unregistered name fails.
 
+use dreamvm_core_bif::nif_rustler_bridge::NifError;
 use dreamvm_nif::core_codec::{CoreDecodeError, CoreEncodeError, OwnedTerm};
+use dreamvm_nif::imports::ImportError;
 use erly_symbols::{Atom, NodeName, Pid};
+
+/// Why a term could not cross between a process heap and a detached slab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlabTransferError {
+    /// The copy exceeds a VM representation bound.
+    SystemLimit,
+    /// A word of the source names no valid term.
+    MalformedTerm,
+}
+
+impl From<NifError> for SlabTransferError {
+    fn from(err: NifError) -> Self {
+        match err {
+            NifError::RaiseAtom("system_limit") => Self::SystemLimit,
+            _ => Self::MalformedTerm,
+        }
+    }
+}
+
+/// An outgoing term. The codec reports a malformed slab as `SystemLimit` too.
+impl From<SlabTransferError> for CoreEncodeError {
+    fn from(_: SlabTransferError) -> Self {
+        Self::SystemLimit
+    }
+}
+
+const MALFORMED_REPLY: &str = "the returned term is malformed";
+
+/// A value an evaluation returned.
+impl From<SlabTransferError> for crate::sdk::EvalError {
+    fn from(err: SlabTransferError) -> Self {
+        match err {
+            SlabTransferError::SystemLimit => Self::Encode(CoreEncodeError::SystemLimit),
+            SlabTransferError::MalformedTerm => Self::InvalidReply(MALFORMED_REPLY.to_owned()),
+        }
+    }
+}
+
+/// A value an imported function returned.
+impl From<SlabTransferError> for ImportError {
+    fn from(err: SlabTransferError) -> Self {
+        match err {
+            SlabTransferError::SystemLimit => Self::Encode(CoreEncodeError::SystemLimit),
+            SlabTransferError::MalformedTerm => Self::InvalidReply,
+        }
+    }
+}
+
+/// A value BEAM code returned to a fiber.
+#[cfg(feature = "fiber")]
+impl From<SlabTransferError> for dreamvm_fiber::FiberApplyError {
+    fn from(err: SlabTransferError) -> Self {
+        match err {
+            SlabTransferError::SystemLimit => Self::Encode(CoreEncodeError::SystemLimit),
+            SlabTransferError::MalformedTerm => Self::InvalidReply(MALFORMED_REPLY.to_owned()),
+        }
+    }
+}
+
+/// A server's reply to a fiber.
+#[cfg(feature = "fiber")]
+impl From<SlabTransferError> for dreamvm_fiber::FiberCallError {
+    fn from(err: SlabTransferError) -> Self {
+        match err {
+            SlabTransferError::SystemLimit => Self::Encode(CoreEncodeError::SystemLimit),
+            SlabTransferError::MalformedTerm => Self::Decode(CoreDecodeError::WrongType {
+                expected: "reply term",
+                actual: "malformed term",
+            }),
+        }
+    }
+}
 
 /// Why a `gen_server:call`-style request failed.
 #[derive(Debug, thiserror::Error)]
@@ -110,7 +184,13 @@ pub enum WaitError {
     /// The process was still running at the deadline; it keeps running.
     #[error("wait timed out")]
     Timeout,
-    /// The host could not start a blocking wait worker thread.
+    /// The process that was waiting exited first; the VM is still running.
+    #[error("waiting process exited before the exit reason arrived")]
+    ProcessClosed,
+    /// A process or worker pool limit refused the wait.
+    #[error("wait worker unavailable: {0}")]
+    WorkerLimit(String),
+    /// The operating system could not start a blocking wait worker thread.
     #[error("wait worker thread failed to start: {0}")]
     WorkerSpawn(#[source] std::io::Error),
     /// The blocking wait worker terminated unexpectedly before publishing a result.

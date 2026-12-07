@@ -589,8 +589,8 @@ pub enum FiberCallError {
     /// Call deadline expired before a reply arrived.
     #[error("call timed out")]
     Timeout,
-    /// Request failed `BeamEncode`.
-    #[error("request encode error: {0}")]
+    /// Request failed `BeamEncode`, or the reply exceeds a system limit.
+    #[error("encode error: {0}")]
     Encode(CoreEncodeError),
     /// Reply failed `BeamDecode`.
     #[error("reply decode error: {0}")]
@@ -732,8 +732,8 @@ pub enum FiberApplyError {
         /// Symbolic BEAM stacktrace (`[]` when none).
         stacktrace: OwnedTerm,
     },
-    /// Argument failed `BeamEncode`.
-    #[error("argument encode error: {0}")]
+    /// Argument failed `BeamEncode`, or the returned value exceeds a system limit.
+    #[error("encode error: {0}")]
     Encode(CoreEncodeError),
     /// Return value failed `BeamDecode`.
     #[error("return decode error: {0}")]
@@ -741,6 +741,9 @@ pub enum FiberApplyError {
     /// Return value failed `BeamDecode`; retains the exact [`OwnedTerm`] and field path.
     #[error("return decode error: {0}")]
     ResultDecode(DecodeFailure),
+    /// The runtime's reply envelope around the returned value is malformed.
+    #[error("invalid reply: {0}")]
+    InvalidReply(String),
 }
 
 impl FiberApplyError {
@@ -782,6 +785,7 @@ impl std::fmt::Debug for FiberApplyError {
                 .field("got", got)
                 .finish(),
             Self::Timeout => f.write_str("Timeout"),
+            Self::InvalidReply(msg) => f.debug_tuple("InvalidReply").field(msg).finish(),
             Self::InvalidModuleName { name, source } => f
                 .debug_struct("InvalidModuleName")
                 .field("name", name)
@@ -2066,6 +2070,7 @@ impl<'y> Fiber<'y> {
             FiberApplyError::Encode(e) => ImportError::Encode(e),
             FiberApplyError::Decode(e) => ImportError::Decode(e),
             FiberApplyError::ResultDecode(f) => ImportError::ResultDecode(f),
+            FiberApplyError::InvalidReply(_) => ImportError::InvalidReply,
         }
     }
 

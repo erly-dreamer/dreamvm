@@ -307,7 +307,7 @@ pub(crate) fn arm_timer<H: EffectHost, M: BeamEncode>(
     let det = inner
         .encode_detached(msg)
         .map_err(ProcessEffectError::Encode)?;
-    let slab = detached_term_to_slab(&det).ok_or(ProcessEffectError::VmStopped)?;
+    let slab = detached_term_to_slab(&det).map_err(|err| ProcessEffectError::Encode(err.into()))?;
     inner
         .timers
         .arm_for_host(dest, delay, slab, wrap_timeout_tuple)

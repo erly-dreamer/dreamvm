@@ -494,8 +494,8 @@ pub enum EvalError {
         /// Symbolic BEAM stacktrace (`[]` when none).
         stacktrace: OwnedTerm,
     },
-    /// Argument failed `BeamEncode`.
-    #[error("argument encode error: {0}")]
+    /// Argument failed `BeamEncode`, or the returned value exceeds a system limit.
+    #[error("encode error: {0}")]
     Encode(CoreEncodeError),
     /// Return value failed `BeamDecode`; the returned term is kept.
     #[error("reply decode error: {error}")]
@@ -512,6 +512,9 @@ pub enum EvalError {
     /// The host blocking worker pool could not start or panicked while driving the evaluation.
     #[error("evaluation worker unavailable: {0}")]
     WorkerUnavailable(String),
+    /// The runtime's reply envelope around the returned value is malformed.
+    #[error("invalid reply: {0}")]
+    InvalidReply(String),
 }
 
 impl EvalError {
@@ -11678,6 +11681,7 @@ fn map_eval_to_import_error(
         EvalError::Decode { error, .. } => ImportError::Decode(error),
         EvalError::ResultDecode(f) => ImportError::ResultDecode(f),
         EvalError::WorkerUnavailable(msg) => ImportError::WorkerUnavailable(msg),
+        EvalError::InvalidReply(_) => ImportError::InvalidReply,
     }
 }
 

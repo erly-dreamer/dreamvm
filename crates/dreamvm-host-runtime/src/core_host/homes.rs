@@ -84,7 +84,7 @@ use crate::core_host::gen_server::{
     encode_nif_on_owner,
 };
 use crate::core_host::native_pool::NativeActorPool;
-use crate::errors::{CallError, NodeDestError, SendError, WaitError};
+use crate::errors::{CallError, NodeDestError, SendError, SlabTransferError, WaitError};
 use crate::sdk::EvalError;
 
 /// Encodes any `dreamvm_nif::core_codec::BeamEncode` value into an actor-transferable
@@ -1091,7 +1091,7 @@ impl HostTimerService {
             return;
         };
         let mut temp = RegionOwner::with_capacity(32, 8);
-        let Some(msg_w) = slab_to_raw_word_on_owner(&mut temp, &entry.payload) else {
+        let Ok(msg_w) = slab_to_raw_word_on_owner(&mut temp, &entry.payload) else {
             return;
         };
         let final_w = if entry.wrap_timeout_tuple {
@@ -2516,7 +2516,7 @@ impl CoreNodeInner {
     /// `term` as an [`OwnedTerm`] bound to this VM's tables.
     pub(crate) fn owned_term(&self, term: &DetachedTerm) -> OwnedTerm {
         detached_term_to_slab(term).map_or_else(
-            || OwnedTerm::from_atom(Atom::known("system_limit")),
+            |_| OwnedTerm::from_atom(Atom::known("system_limit")),
             |slab| {
                 OwnedTerm::from_vm_slab(
                     slab,
@@ -3202,7 +3202,8 @@ impl CoreAsyncCtx {
             let _ = (function, args);
             return Err(EvalError::Unavailable);
         }
-        let det_args = import_pack_to_detached_terms(args).ok_or(EvalError::VmStopped)?;
+        let det_args =
+            import_pack_to_detached_terms(args).map_err(|err| EvalError::Encode(err.into()))?;
         match self
             .handle
             .apply_beam_caught(module, function, det_args)
@@ -3592,7 +3593,8 @@ impl CoreThreadCtx<'_> {
             let _ = (module, function, args);
             return Err(EvalError::Unavailable);
         }
-        let det_args = import_pack_to_detached_terms(args).ok_or(EvalError::VmStopped)?;
+        let det_args =
+            import_pack_to_detached_terms(args).map_err(|err| EvalError::Encode(err.into()))?;
         let outcome = self
             .raw_ctx
             .apply_beam(module.to_owned(), function.to_owned(), det_args, true)
@@ -3997,36 +3999,43 @@ impl Drop for StackfulFiberDriver {
 pub(crate) fn raw_word_to_slab_on_owner(
     owner: &mut RegionOwner,
     raw: RawWord,
-) -> Option<DetachedTermSlab> {
-    owner
-        .with_heap_mut(|h| DetachedTermSlab::from_heap(h, raw).ok())
-        .and_then(|(opt, _)| opt)
+) -> Result<DetachedTermSlab, SlabTransferError> {
+    let (slab, _) = owner
+        .with_heap_mut(|h| DetachedTermSlab::from_heap(h, raw))
+        .ok_or(SlabTransferError::MalformedTerm)?;
+    Ok(slab?)
 }
 
 #[cfg_attr(not(any(feature = "fiber", feature = "beam-core")), allow(dead_code))]
-fn slab_to_raw_word_on_owner(owner: &mut RegionOwner, slab: &DetachedTermSlab) -> Option<RawWord> {
+fn slab_to_raw_word_on_owner(
+    owner: &mut RegionOwner,
+    slab: &DetachedTermSlab,
+) -> Result<RawWord, SlabTransferError> {
     loop {
         let mark = owner.young_mark();
-        let out = owner.with_heap_mut(|h| slab.copy_into_heap(h).ok())?;
-        match out {
-            (Some(w), None) => return Some(w),
-            (_, Some(ov)) => {
-                owner.rewind_young(mark);
-                owner.grow_young(ov.words.len() + 64);
-            }
-            (None, None) => return None,
-        }
+        let (copied, overflow) = owner
+            .with_heap_mut(|h| slab.copy_into_heap(h))
+            .ok_or(SlabTransferError::MalformedTerm)?;
+        let Some(overflow) = overflow else {
+            return Ok(copied?);
+        };
+        owner.rewind_young(mark);
+        owner.grow_young(overflow.words.len() + 64);
     }
 }
 
 #[cfg_attr(not(any(feature = "fiber", feature = "beam-core")), allow(dead_code))]
-pub(crate) fn slab_to_detached_term(slab: &DetachedTermSlab) -> Option<DetachedTerm> {
+pub(crate) fn slab_to_detached_term(
+    slab: &DetachedTermSlab,
+) -> Result<DetachedTerm, SlabTransferError> {
     let mut temp = RegionOwner::with_capacity(32, 8);
     let w = slab_to_raw_word_on_owner(&mut temp, slab)?;
-    Some(DetachedTerm::from_owner(&mut temp, w))
+    Ok(DetachedTerm::from_owner(&mut temp, w))
 }
 
-pub(crate) fn detached_term_to_slab(det: &DetachedTerm) -> Option<DetachedTermSlab> {
+pub(crate) fn detached_term_to_slab(
+    det: &DetachedTerm,
+) -> Result<DetachedTermSlab, SlabTransferError> {
     let mut temp = RegionOwner::with_capacity(32, 8);
     let w = det.materialize_into(&mut temp);
     raw_word_to_slab_on_owner(&mut temp, w)
@@ -4034,21 +4043,37 @@ pub(crate) fn detached_term_to_slab(det: &DetachedTerm) -> Option<DetachedTermSl
 
 pub(crate) fn import_pack_to_detached_terms(
     pack: &dreamvm_nif::imports::ImportArgPack,
-) -> Option<Vec<DetachedTerm>> {
+) -> Result<Vec<DetachedTerm>, SlabTransferError> {
     if pack.is_empty() {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
     if let Some(imms) = pack.inline_immediates() {
-        return Some(imms.iter().copied().map(DetachedTerm::immediate).collect());
+        return Ok(imms.iter().copied().map(DetachedTerm::immediate).collect());
     }
     let mut temp = RegionOwner::with_capacity(64, 16);
-    let words = pack.materialize_onto(&mut temp)?;
-    Some(
-        words
-            .into_iter()
-            .map(|w| DetachedTerm::from_owner(&mut temp, w))
-            .collect(),
-    )
+    let words = pack
+        .materialize_onto(&mut temp)
+        .ok_or(SlabTransferError::SystemLimit)?;
+    Ok(words
+        .into_iter()
+        .map(|w| DetachedTerm::from_owner(&mut temp, w))
+        .collect())
+}
+
+/// Reads, or with `value` replaces, a process dictionary entry, returning what
+/// the key held before.
+#[cfg(feature = "fiber")]
+pub(crate) fn exchange_pdict_slab(
+    heap: &mut RegionOwner,
+    atoms: &AtomTable,
+    key: &DetachedTermSlab,
+    value: Option<&DetachedTermSlab>,
+) -> Result<Option<DetachedTermSlab>, SlabTransferError> {
+    let key = slab_to_detached_term(key)?;
+    let value = value.map(slab_to_detached_term).transpose()?;
+    dreamvm_core_actor::exchange_pdict_entry_exact(heap, Some(atoms), &key, value.as_ref())
+        .map(|prev| detached_term_to_slab(&prev))
+        .transpose()
 }
 
 #[cfg(feature = "fiber")]
@@ -4387,7 +4412,8 @@ impl StackfulFiberDriver {
         reason: &DetachedTermSlab,
     ) -> Result<(), ProcessEffectError> {
         let resolved = effect_target(&self.inner, &target)?;
-        let reason = slab_to_detached_term(reason).ok_or(ProcessEffectError::VmStopped)?;
+        let reason =
+            slab_to_detached_term(reason).map_err(|err| ProcessEffectError::Encode(err.into()))?;
         match resolved {
             EffectTarget::Remote(hooks) => exit_remote(&self.inner, &*hooks, me, &target, &reason),
             EffectTarget::Local(target_raw) => {
@@ -4491,8 +4517,8 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 .cancel(raw_ctx.self_pid, raw_ctx.activation_id);
                         }
                         match raw_word_to_slab_on_owner(raw_ctx.heap, msg_w) {
-                            Some(slab) => FiberResume::Message(Box::new(slab)),
-                            None => {
+                            Ok(slab) => FiberResume::Message(Box::new(slab)),
+                            Err(_) => {
                                 let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
                                 return self.emit_raise_exit_step(raw_ctx.heap, reason);
                             }
@@ -4529,10 +4555,11 @@ impl FiberCoroutine for StackfulFiberDriver {
                 StackfulWaitState::Sleeping => FiberResume::Slept,
                 StackfulWaitState::WaitingCallOutcome => match raw_ctx.call_outcome.take() {
                     Some(dreamvm_core_actor::CallWaitOutcome::Reply(reply_det)) => {
-                        match detached_term_to_slab(&reply_det) {
-                            Some(slab) => FiberResume::CallResult(Ok(Box::new(slab))),
-                            None => FiberResume::CallResult(Err(FiberCallError::VmStopped)),
-                        }
+                        FiberResume::CallResult(
+                            detached_term_to_slab(&reply_det)
+                                .map(Box::new)
+                                .map_err(FiberCallError::from),
+                        )
                     }
                     Some(dreamvm_core_actor::CallWaitOutcome::Down(reason_det)) => {
                         FiberResume::CallResult(Err(FiberCallError::ServerDown(
@@ -4581,14 +4608,11 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 })
                                 .flatten();
                             match parsed {
-                                Some(WrappedOutcome::Ok(val)) => {
-                                    match raw_word_to_slab_on_owner(raw_ctx.heap, val) {
-                                        Some(slab) => FiberResume::ApplyResult(Ok(Box::new(slab))),
-                                        None => FiberResume::ApplyResult(Err(
-                                            dreamvm_fiber::FiberApplyError::VmStopped,
-                                        )),
-                                    }
-                                }
+                                Some(WrappedOutcome::Ok(val)) => FiberResume::ApplyResult(
+                                    raw_word_to_slab_on_owner(raw_ctx.heap, val)
+                                        .map(Box::new)
+                                        .map_err(dreamvm_fiber::FiberApplyError::from),
+                                ),
                                 Some(WrappedOutcome::UndefTarget) => FiberResume::ApplyResult(Err(
                                     dreamvm_fiber::FiberApplyError::Undef {
                                         module,
@@ -4611,16 +4635,18 @@ impl FiberCoroutine for StackfulFiberDriver {
                                     ))
                                 }
                                 None => FiberResume::ApplyResult(Err(
-                                    dreamvm_fiber::FiberApplyError::VmStopped,
+                                    dreamvm_fiber::FiberApplyError::InvalidReply(
+                                        "__dreamvm_host:apply_caught/3 returned an unknown shape"
+                                            .to_owned(),
+                                    ),
                                 )),
                             }
                         } else {
-                            match raw_word_to_slab_on_owner(raw_ctx.heap, w) {
-                                Some(slab) => FiberResume::ApplyResult(Ok(Box::new(slab))),
-                                None => FiberResume::ApplyResult(Err(
-                                    dreamvm_fiber::FiberApplyError::VmStopped,
-                                )),
-                            }
+                            FiberResume::ApplyResult(
+                                raw_word_to_slab_on_owner(raw_ctx.heap, w)
+                                    .map(Box::new)
+                                    .map_err(dreamvm_fiber::FiberApplyError::from),
+                            )
                         }
                     }
                     Some(dreamvm_core_actor::BoundaryOutcome::Caught {
@@ -4693,12 +4719,11 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 }
                             }
                         } else if let Some(ret_det) = done.normal_return {
-                            match detached_term_to_slab(&ret_det) {
-                                Some(slab) => FiberResume::ApplyResult(Ok(Box::new(slab))),
-                                None => FiberResume::ApplyResult(Err(
-                                    dreamvm_fiber::FiberApplyError::VmStopped,
-                                )),
-                            }
+                            FiberResume::ApplyResult(
+                                detached_term_to_slab(&ret_det)
+                                    .map(Box::new)
+                                    .map_err(dreamvm_fiber::FiberApplyError::from),
+                            )
                         } else if CoreNodeInner::is_spawn_refused_undef(&done) {
                             FiberResume::ApplyResult(Err(dreamvm_fiber::FiberApplyError::Undef {
                                 module,
@@ -4769,18 +4794,24 @@ impl FiberCoroutine for StackfulFiberDriver {
                 FiberStepOutcome::Yielded(desire_box) => match *desire_box {
                     FiberDesire::TryRecv => {
                         self.notify_init_ready();
-                        let opt = raw_ctx
+                        let popped = raw_ctx
                             .try_pop_message()
-                            .and_then(|w| raw_word_to_slab_on_owner(raw_ctx.heap, w))
-                            .map(Box::new);
-                        next_resume = FiberResume::MaybeMessage(opt);
+                            .map(|w| raw_word_to_slab_on_owner(raw_ctx.heap, w))
+                            .transpose();
+                        match popped {
+                            Ok(slab) => next_resume = FiberResume::MaybeMessage(slab.map(Box::new)),
+                            Err(_) => {
+                                let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
+                                return self.emit_raise_exit_step(raw_ctx.heap, reason);
+                            }
+                        }
                     }
                     FiberDesire::Recv { deadline } => {
                         self.notify_init_ready();
                         if let Some(msg_w) = raw_ctx.try_pop_message() {
                             match raw_word_to_slab_on_owner(raw_ctx.heap, msg_w) {
-                                Some(slab) => next_resume = FiberResume::Message(Box::new(slab)),
-                                None => {
+                                Ok(slab) => next_resume = FiberResume::Message(Box::new(slab)),
+                                Err(_) => {
                                     let reason =
                                         RawWord::atom(self.inner.atoms.intern("system_limit"));
                                     return self.emit_raise_exit_step(raw_ctx.heap, reason);
@@ -4819,7 +4850,10 @@ impl FiberCoroutine for StackfulFiberDriver {
                         return FiberStep::WaitSleep { delay_ms };
                     }
                     FiberDesire::Send { dest, payload } => {
-                        let encode = || slab_to_detached_term(&payload).ok_or(SendError::VmStopped);
+                        let encode = || {
+                            slab_to_detached_term(&payload)
+                                .map_err(|err| SendError::Encode(err.into()))
+                        };
                         let res = self.fiber_send(raw_ctx, dest, encode);
                         next_resume = FiberResume::SendResult(res);
                     }
@@ -4827,7 +4861,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                         let encode = || {
                             let mut temp = RegionOwner::with_capacity(32, 8);
                             let msg_w = slab_to_raw_word_on_owner(&mut temp, &payload)
-                                .ok_or(SendError::VmStopped)?;
+                                .map_err(|err| SendError::Encode(err.into()))?;
                             let cast_atom = self.inner.atoms.intern("$gen_cast");
                             temp.reserve_young(3);
                             let idx = temp.young_top;
@@ -4844,8 +4878,8 @@ impl FiberCoroutine for StackfulFiberDriver {
                     FiberDesire::Reply { to, payload } => {
                         let mut temp = RegionOwner::with_capacity(32, 8);
                         let res = match slab_to_raw_word_on_owner(&mut temp, &payload) {
-                            None => Err(FiberSendError::VmStopped),
-                            Some(reply) => {
+                            Err(err) => Err(FiberSendError::Encode(err.into())),
+                            Ok(reply) => {
                                 let message = CoreNodeInner::reply_message(&mut temp, &to, reply);
                                 self.fiber_reply(raw_ctx, &to, message)
                             }
@@ -4882,9 +4916,14 @@ impl FiberCoroutine for StackfulFiberDriver {
                             next_resume = FiberResume::CallResult(Err(FiberCallError::CallingSelf));
                             continue;
                         }
-                        let Some(req_payload) = slab_to_detached_term(&req) else {
-                            next_resume = FiberResume::CallResult(Err(FiberCallError::VmStopped));
-                            continue;
+                        let req_payload = match slab_to_detached_term(&req) {
+                            Ok(payload) => payload,
+                            Err(err) => {
+                                next_resume = FiberResume::CallResult(Err(FiberCallError::Encode(
+                                    err.into(),
+                                )));
+                                continue;
+                            }
                         };
                         let timeout_ms = deadline.map(|dl| {
                             duration_to_ms_ceil(dl.saturating_duration_since(Instant::now()))
@@ -4922,9 +4961,14 @@ impl FiberCoroutine for StackfulFiberDriver {
                             next_resume = FiberResume::CallResult(Err(FiberCallError::CallingSelf));
                             continue;
                         }
-                        let Some(req_payload) = slab_to_detached_term(&req) else {
-                            next_resume = FiberResume::CallResult(Err(FiberCallError::VmStopped));
-                            continue;
+                        let req_payload = match slab_to_detached_term(&req) {
+                            Ok(payload) => payload,
+                            Err(err) => {
+                                next_resume = FiberResume::CallResult(Err(FiberCallError::Encode(
+                                    err.into(),
+                                )));
+                                continue;
+                            }
                         };
                         self.wait_state = StackfulWaitState::WaitingCallOutcome;
                         return FiberStep::StartCall {
@@ -4934,24 +4978,18 @@ impl FiberCoroutine for StackfulFiberDriver {
                         };
                     }
                     FiberDesire::PdictExact { key, value } => {
-                        let prev = if let Some(key_det) = slab_to_detached_term(&key) {
-                            let val_det = value.as_deref().and_then(slab_to_detached_term);
-                            if value.is_some() && val_det.is_none() {
-                                None
-                            } else {
-                                dreamvm_core_actor::exchange_pdict_entry_exact(
-                                    raw_ctx.heap,
-                                    Some(&self.inner.atoms),
-                                    &key_det,
-                                    val_det.as_ref(),
-                                )
-                                .and_then(|det| detached_term_to_slab(&det))
-                                .map(Box::new)
+                        match exchange_pdict_slab(
+                            raw_ctx.heap,
+                            &self.inner.atoms,
+                            &key,
+                            value.as_deref(),
+                        ) {
+                            Ok(prev) => next_resume = FiberResume::PdictValue(prev.map(Box::new)),
+                            Err(_) => {
+                                let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
+                                return self.emit_raise_exit_step(raw_ctx.heap, reason);
                             }
-                        } else {
-                            None
-                        };
-                        next_resume = FiberResume::PdictValue(prev);
+                        }
                     }
                     FiberDesire::Link { target } => {
                         next_resume =
@@ -5017,7 +5055,9 @@ impl FiberCoroutine for StackfulFiberDriver {
                         self.notify_init_ready();
                         let Some(raw_args) = args.materialize_onto(raw_ctx.heap) else {
                             next_resume = FiberResume::ApplyResult(Err(
-                                dreamvm_fiber::FiberApplyError::VmStopped,
+                                dreamvm_fiber::FiberApplyError::Encode(
+                                    dreamvm_nif::core_codec::CoreEncodeError::SystemLimit,
+                                ),
                             ));
                             continue 'step_loop;
                         };
@@ -5076,13 +5116,14 @@ impl FiberCoroutine for StackfulFiberDriver {
                         }
                         #[cfg(feature = "beam-core")]
                         {
-                            let Some(det_args) = import_pack_to_detached_terms(&args) else {
-                                next_resume = FiberResume::ApplyResult(Err(
-                                    dreamvm_fiber::FiberApplyError::Encode(
-                                        dreamvm_nif::core_codec::CoreEncodeError::SystemLimit,
-                                    ),
-                                ));
-                                continue;
+                            let det_args = match import_pack_to_detached_terms(&args) {
+                                Ok(args) => args,
+                                Err(err) => {
+                                    next_resume = FiberResume::ApplyResult(Err(
+                                        dreamvm_fiber::FiberApplyError::Encode(err.into()),
+                                    ));
+                                    continue;
+                                }
                             };
                             let arity = det_args.len() as u32;
                             let deadline = dreamvm_core_actor::instant_after(timeout);
@@ -7165,7 +7206,8 @@ impl CoreNode {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(EvalError::VmStopped);
         }
-        let det_args = import_pack_to_detached_terms(args).ok_or(EvalError::VmStopped)?;
+        let det_args =
+            import_pack_to_detached_terms(args).map_err(|err| EvalError::Encode(err.into()))?;
         self.eval_detached_args_blocking(module, function, &det_args, timeout)
     }
 
@@ -7183,7 +7225,7 @@ impl CoreNode {
         }
         let mut det_args = Vec::with_capacity(args.len());
         for slab in args {
-            let det = slab_to_detached_term(slab).ok_or(EvalError::VmStopped)?;
+            let det = slab_to_detached_term(slab).map_err(|err| EvalError::Encode(err.into()))?;
             det_args.push(det);
         }
         self.eval_detached_args_blocking(module, function, &det_args, timeout)
@@ -7264,7 +7306,7 @@ impl CoreNode {
         loop {
             if let Some(done) = self.inner.take_completed_record(runner_pid) {
                 if let Some(ret_det) = done.normal_return {
-                    return detached_term_to_slab(&ret_det).ok_or(EvalError::VmStopped);
+                    return detached_term_to_slab(&ret_det).map_err(EvalError::from);
                 }
                 if CoreNodeInner::is_spawn_refused_undef(&done) {
                     return Err(EvalError::Undef {
@@ -7332,8 +7374,7 @@ impl CoreNode {
         }
         let mut det_args = Vec::with_capacity(args.len());
         for slab in args {
-            let det =
-                slab_to_detached_term(slab).ok_or(BoundedEvalError::Eval(EvalError::VmStopped))?;
+            let det = slab_to_detached_term(slab).map_err(|err| EvalError::Encode(err.into()))?;
             det_args.push(det);
         }
         let dir = &self.inner.dir;
@@ -7447,8 +7488,7 @@ impl CoreNode {
         };
         let done = run_under_budget(runner_pid, target_turns)?;
         if let Some(ret_det) = done.normal_return {
-            return detached_term_to_slab(&ret_det)
-                .ok_or(BoundedEvalError::Eval(EvalError::VmStopped));
+            return Ok(detached_term_to_slab(&ret_det).map_err(EvalError::from)?);
         }
         if CoreNodeInner::is_spawn_refused_undef(&done) {
             return Err(BoundedEvalError::Eval(EvalError::Undef {
@@ -7478,7 +7518,7 @@ impl CoreNode {
             det_args.push(self.inner.encode_detached(a).map_err(EvalError::Encode)?);
         }
         let reply = self.eval_detached_args_blocking(module, function, &det_args, timeout)?;
-        let reply = slab_to_detached_term(&reply).ok_or(EvalError::VmStopped)?;
+        let reply = slab_to_detached_term(&reply)?;
         self.inner.decode_reply(&reply)
     }
 }
@@ -9253,7 +9293,7 @@ impl CoreVm {
                         dir_whereis.whereis_name(id)
                     }),
                     send_slab: Arc::new(move |target, slab| {
-                        let Some(det) = slab_to_detached_term(&slab) else {
+                        let Ok(det) = slab_to_detached_term(&slab) else {
                             return false;
                         };
                         dir_send.send_signal(
@@ -10200,6 +10240,31 @@ mod custody_unit_tests {
     };
     use dreamvm_core_actor::GenCallFrom;
     use dreamvm_nif::core_codec::encode_to_detached_slab;
+
+    #[test]
+    fn slab_transfer_failures_are_never_reported_as_a_stopped_vm() {
+        let mut owner = RegionOwner::with_capacity(16, 16);
+        let dangling = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 9);
+        let malformed = raw_word_to_slab_on_owner(&mut owner, dangling)
+            .map(drop)
+            .unwrap_err();
+        assert_eq!(malformed, SlabTransferError::MalformedTerm);
+        assert!(matches!(
+            EvalError::from(malformed),
+            EvalError::InvalidReply(_)
+        ));
+        assert!(matches!(
+            dreamvm_nif::imports::ImportError::from(malformed),
+            dreamvm_nif::imports::ImportError::InvalidReply
+        ));
+        let limit = SlabTransferError::from(
+            dreamvm_core_bif::nif_rustler_bridge::NifError::RaiseAtom("system_limit"),
+        );
+        assert!(matches!(
+            EvalError::from(limit),
+            EvalError::Encode(dreamvm_nif::core_codec::CoreEncodeError::SystemLimit)
+        ));
+    }
 
     #[test]
     fn host_timer_read_and_cancel_require_canonical_ref_equality() {

@@ -2539,8 +2539,8 @@ fn detach_start_args<'call>(
         } else {
             let slab = DetachedTermSlab::from_heap(&env.ctx.heap, raw)
                 .map_err(|_| ReentrantStartErr::Fast(BifErr::SystemLimit))?;
-            let det =
-                slab_to_detached_term(&slab).ok_or(ReentrantStartErr::Fast(BifErr::SystemLimit))?;
+            let det = slab_to_detached_term(&slab)
+                .map_err(|_| ReentrantStartErr::Fast(BifErr::SystemLimit))?;
             let pinned = PinnedDevSlab::try_from_detached(det, vm_table_id, false)
                 .map_err(|_| ReentrantStartErr::Fast(BifErr::SystemLimit))?;
             slabs.push(pinned);
@@ -3619,7 +3619,7 @@ pub(crate) fn dev_leaf_encode_import_pack_list(
     let mut src_owner = RegionOwner::with_capacity(64, 16);
     let src_words = pack
         .materialize_onto(&mut src_owner)
-        .ok_or(ImportError::VmStopped)?;
+        .ok_or(ImportError::Encode(CoreEncodeError::SystemLimit))?;
     let import_atoms = meta.import_atoms_arc().as_ref();
     let mut owned_args = Vec::with_capacity(src_words.len());
     for w in src_words {
