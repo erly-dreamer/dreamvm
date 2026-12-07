@@ -506,13 +506,27 @@ pub(crate) fn impl_read_nif_3<'call>(
         Err(None) => return env.ret_error_atom("closed"),
         Err(Some(errno)) => return errno_error(env, "read", errno),
     };
-    waiter.arm(TtySelect {
-        target_pid,
-        tty,
-        select_ref,
-    });
-    match env.alloc_bytes(&buf[..n]) {
-        Ok(bin) => env.ret_ok_tuple(bin),
+    publish_read(env, &buf[..n], || {
+        waiter.arm(TtySelect {
+            target_pid,
+            tty,
+            select_ref,
+        });
+    })
+}
+
+/// Hands `bytes` to the reader as `{ok, Bytes}` and then asks for the next readiness message.
+/// A reader that gets `system_limit` instead has no use for that message, so it is not asked.
+fn publish_read<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    bytes: &[u8],
+    arm_next_read: impl FnOnce(),
+) -> BifRet<'call> {
+    match env.alloc_bytes(bytes) {
+        Ok(bin) => {
+            arm_next_read();
+            env.ret_ok_tuple(bin)
+        }
         Err(e) => BifRet::err(e),
     }
 }
@@ -1036,6 +1050,45 @@ mod tests {
         // Repeated unclosed `$<1` tokens without `>` must scan in O(N) time.
         let pathological = b"$<1".repeat(200_000);
         assert_eq!(strip_padding(&pathological), pathological);
+    }
+
+    /// A read whose result cannot be allocated leaves no readiness request behind.
+    #[test]
+    fn read_arms_the_next_readiness_request_only_once_its_result_exists() {
+        use dreamvm_core_bif::RegionOwnerBifExt;
+        use dreamvm_core_heap::ets::EtsRegistry;
+        use dreamvm_core_heap::quota::{
+            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+        use dreamvm_core_heap::region::RegionOwner;
+        use dreamvm_core_word::AtomTable;
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(256, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                let bytes = [b'x'; 1024];
+                let mut armed = 0;
+                let tight = Arc::new(IsolateQuotaAccount::new(IsolateMemoryQuota {
+                    max_binary_bytes: 100,
+                    max_total_bytes: 8192,
+                    ..IsolateMemoryQuota::default()
+                }));
+                let refused = with_isolate_quota(Some(&tight), || {
+                    publish_read(&mut env, &bytes, || armed += 1).into_result()
+                });
+                assert_eq!(refused.map(|_| ()), Err(BifErr::SystemLimit));
+                assert_eq!(armed, 0);
+                assert!(
+                    publish_read(&mut env, &bytes, || armed += 1)
+                        .into_result()
+                        .is_ok()
+                );
+                assert_eq!(armed, 1);
+            })
+            .unwrap();
     }
 
     #[test]
