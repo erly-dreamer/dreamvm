@@ -1991,9 +1991,11 @@ pub fn try_eval_kernel_bif<'code>(
             let scheduler = flag == RawWord::atom(env.atoms?.intern("scheduler"));
             let result = eval_process_flag(env, kctx, pc, *reds);
             // Setting `sensitive` spends the slice, so the process is scheduled
-            // out before it runs on (`BIF_RET2(old_value, CONTEXT_REDS)`, bif.c).
+            // out before it runs on (`BIF_RET2(old_value, CONTEXT_REDS)`, bif.c). A turn
+            // budget above the default slice is spent whole, so the yield still happens.
             if sensitive && result.is_ok() {
-                crate::beam_ops::charge_reductions(env, reds, CONTEXT_REDS as u64);
+                let slice = u64::from(kctx.turn_budget).max(CONTEXT_REDS as u64);
+                crate::beam_ops::charge_reductions(env, reds, slice);
             }
             // A binding to another scheduler yields, and the process runs on from
             // the call on that scheduler (`ERTS_BIF_YIELD_RETURN_X`, bif.c): the
@@ -2983,17 +2985,13 @@ pub fn try_eval_kernel_bif<'code>(
             None
         }
         ("group_leader", 0) => {
-            let gl = env
-                .heap
-                .group_leader_opt()
-                .or_else(|| {
-                    let atoms = env.atoms?;
-                    kctx.dir
-                        .whereis_name(atoms.intern("user"))
-                        .or_else(|| kctx.dir.whereis_name(atoms.intern("init")))
-                })
-                .unwrap_or(env.self_pid);
-            Some(Ok(gl))
+            let explicit = env.heap.group_leader_opt();
+            Some(Ok(effective_group_leader(
+                explicit,
+                kctx.dir,
+                env.atoms,
+                env.self_pid,
+            )))
         }
         ("group_leader", 2) => {
             let gl_pid = env.regs[0];
@@ -3034,9 +3032,19 @@ pub fn try_eval_kernel_bif<'code>(
                 )));
             } else {
                 let det = DetachedTerm::from_owner(env.heap, gl_pid);
-                let _ = kctx
+                // A target that left between the liveness check and the signal refuses it.
+                if !kctx
                     .dir
-                    .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
+                    .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det })
+                {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                }
             }
             Some(Ok(RawWord::atom(ATOM_TRUE)))
         }
@@ -3497,11 +3505,15 @@ fn eval_dist_nodes_bif<'code>(
             let mut kv_pairs: Vec<(RawWord, RawWord)> = Vec::with_capacity(2);
             let connected = a != local_node_a && (visible.contains(&a) || hidden.contains(&a));
             if want_conn_id {
-                let cid_val = connected
+                // The connection id is an unsigned 64-bit sequence: values past the
+                // immediate range become bignums rather than `undefined`.
+                let cid = connected
                     .then(|| subs.as_ref().and_then(|s| s.dist_connection_id(a, atoms)))
-                    .flatten()
-                    .and_then(|id| i64::try_from(id).ok())
-                    .map_or(RawWord::atom(ATOM_UNDEFINED), RawWord::small);
+                    .flatten();
+                let cid_val = match cid {
+                    Some(id) => crate::beam_ops::alloc_u64_gc(env, id),
+                    None => RawWord::atom(ATOM_UNDEFINED),
+                };
                 kv_pairs.push((RawWord::atom(atoms.intern("connection_id")), cid_val));
             }
             if want_node_type {
@@ -3520,8 +3532,7 @@ fn eval_dist_nodes_bif<'code>(
                 ));
             }
             kv_pairs.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
-            let mut map_reloc = RawWord::atom(ATOM_UNDEFINED);
-            if let Some((Some(mw), ov)) = env.heap.with_heap_mut(|h| {
+            let Some((Some(map_reloc), ov)) = env.heap.with_heap_mut(|h| {
                 let keys: Vec<RawWord> = kv_pairs.iter().map(|(k, _)| *k).collect();
                 let vals: Vec<RawWord> = kv_pairs.iter().map(|(_, v)| *v).collect();
                 let flags = dreamvm_core_heap::region::compute_flatmap_flags(&keys);
@@ -3532,13 +3543,21 @@ fn eval_dist_nodes_bif<'code>(
                 };
                 dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw(h, flags, kt, &vals)
                     .ok()
-            }) {
-                map_reloc = mw;
-                if ov.is_some() {
-                    env.saved_words.push(map_reloc);
-                    crate::interp::gc_turn_roots(env, ov.as_ref(), 4);
-                    map_reloc = env.saved_words.pop().unwrap_or(map_reloc);
-                }
+            }) else {
+                env.saved_words.pop();
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(atoms.intern("system_limit")),
+                ));
+            };
+            let mut map_reloc = map_reloc;
+            if ov.is_some() {
+                env.saved_words.push(map_reloc);
+                crate::interp::gc_turn_roots(env, ov.as_ref(), 4);
+                map_reloc = env.saved_words.pop().unwrap_or(map_reloc);
             }
             alloc_tuple_gc(env, &[RawWord::atom(a), map_reloc])
         } else {
@@ -4018,6 +4037,23 @@ fn send_remote_group_leader(
     })
 }
 
+/// The group leader a process reports and logs under: its own, else the registered `user`
+/// or `init`, else itself.
+fn effective_group_leader(
+    explicit: Option<RawWord>,
+    dir: &PidSlotDirectory,
+    atoms: Option<&AtomTable>,
+    self_pid: RawWord,
+) -> RawWord {
+    explicit
+        .or_else(|| {
+            let atoms = atoms?;
+            dir.whereis_name(atoms.intern("user"))
+                .or_else(|| dir.whereis_name(atoms.intern("init")))
+        })
+        .unwrap_or(self_pid)
+}
+
 fn is_ext_pid(heap: &RegionOwner, w: RawWord) -> bool {
     external_id_kind_of(heap, w) == Some(dreamvm_core_heap::etf_wire::EXT_KIND_PID)
 }
@@ -4241,10 +4277,14 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     return Some(Ok(RawWord::atom(ATOM_BADARG)));
                 }
                 let det = DetachedTerm::from_owner(env.heap, gl_pid);
-                let _ = kctx
+                let admitted = kctx
                     .dir
                     .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
-                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+                return Some(Ok(RawWord::atom(if admitted {
+                    ATOM_TRUE
+                } else {
+                    ATOM_BADARG
+                })));
             }
             if send_remote_group_leader(env, kctx, gl_pid, target_pid) {
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
@@ -4263,8 +4303,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let target_pid = env.regs[1];
             let ref_w = env.regs[2];
             let gl_ok = gl_pid.as_pid().is_some() || is_ext_pid(env.heap, gl_pid);
-            let target_ok = target_pid.as_pid().is_some() || is_ext_pid(env.heap, target_pid);
-            if !gl_ok || !target_ok {
+            // `/3` acknowledges a change of a local process only; `/2` routes the rest.
+            if !gl_ok || target_pid.as_pid().is_none() {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -4276,14 +4316,14 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             let mut status = ATOM_TRUE;
             if target_pid == env.self_pid {
                 env.heap.set_group_leader_raw(gl_pid);
-            } else if target_pid.as_pid().is_some() {
-                if kctx.dir.is_alive(target_pid) {
-                    let det = DetachedTerm::from_owner(env.heap, gl_pid);
-                    let _ = kctx
+            } else {
+                let det = DetachedTerm::from_owner(env.heap, gl_pid);
+                // A process that is gone, or that refuses the signal, is answered `badarg`.
+                if !kctx.dir.is_alive(target_pid)
+                    || !kctx
                         .dir
-                        .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
-                } else {
-                    // The reply to a group leader change of a process that is gone.
+                        .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det })
+                {
                     status = ATOM_BADARG;
                 }
             }
@@ -4400,13 +4440,12 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                             RawWord::atom(ATOM_BADARG),
                         )));
                     };
-                    if target == env.self_pid {
-                        true
-                    } else if !kctx.dir.is_alive(target) {
+                    if !kctx.dir.is_alive(target) {
                         false
                     } else {
-                        // The target collects on its own scheduler and answers; one
-                        // that is gone answers `false` (`noproc_res`, erl_process.c).
+                        // The target collects on its own scheduler and answers, itself
+                        // included, once its earlier signals have run; one that is gone
+                        // answers `false` (`noproc_res`, erl_process.c).
                         env.saved_words.push(req_id);
                         let reply_true = alloc_tuple_gc(
                             env,
@@ -5216,6 +5255,79 @@ fn port_control_reply(
     Ok(list)
 }
 
+/// The identity tables an external-format conversion needs.
+fn etf_identity(
+    env: &InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+) -> (
+    Arc<dreamvm_core_word::NodeIdentityTable>,
+    dreamvm_core_heap::etf_wire::VmIdentity,
+) {
+    match env.code_server {
+        Some(cs) => {
+            let mut id = cs.local_vm_identity();
+            if id.node_atom_id == 0 {
+                id.node_atom_id = atoms.intern(&id.node_name);
+            }
+            (Arc::clone(&cs.nodes), id)
+        }
+        None => (
+            Arc::new(dreamvm_core_word::NodeIdentityTable::new()),
+            dreamvm_core_heap::etf_wire::VmIdentity::new(atoms, "nonode@nohost", 0),
+        ),
+    }
+}
+
+/// Encodes a `port_call/3` argument term in external format.
+fn port_call_encode(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    term: RawWord,
+) -> Option<Vec<u8>> {
+    let (nodes, local_id) = etf_identity(env, atoms);
+    env.heap
+        .with_turn_read(term, |read, _| {
+            dreamvm_core_heap::etf_wire::encode_etf_v131(
+                read,
+                term,
+                atoms,
+                &nodes,
+                &local_id,
+                dreamvm_core_heap::etf_wire::EtfEncodeOpts::default(),
+            )
+            .ok()
+        })
+        .flatten()
+}
+
+/// Decodes a `port_call/3` driver reply into a term on the caller's heap.
+fn port_call_decode(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    bytes: &[u8],
+) -> Option<RawWord> {
+    let (nodes, local_id) = etf_identity(env, atoms);
+    let mut scratch = RegionOwner::with_capacity(64, 8);
+    let (decoded, overflow) = scratch.with_heap_mut(|h| {
+        dreamvm_core_heap::etf_wire::decode_etf_v131_to_heap(
+            bytes,
+            h,
+            atoms,
+            &nodes,
+            &local_id,
+            None,
+            dreamvm_core_heap::etf_wire::EtfDecodeOpts::default(),
+        )
+    })?;
+    let mut root = decoded.ok()?.root;
+    if let Some(ov) = overflow {
+        let mut roots = [root];
+        scratch.collect_minor(&mut roots, Some(&ov));
+        root = roots[0];
+    }
+    Some(DetachedTerm::from_owner(&mut scratch, root).materialize_into(env.heap))
+}
+
 pub fn try_eval_port_bif<'code>(
     env: &mut InterpTurnEnv<'_, 'code>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -5231,10 +5343,12 @@ pub fn try_eval_port_bif<'code>(
         } else {
             // `erts_internal` answers `badopt` for an invalid option list; the public
             // wrapper raises it as `badarg` (`badarg_with_cause/2` in `erlang.erl`).
+            let mut cause = None;
             if let Some(atoms) = env.atoms
                 && err_atom == atoms.intern("badopt")
             {
                 err_atom = ATOM_BADARG;
+                cause = Some("badopt");
             }
             // An `erlang:` port BIF fails with its own frame and `erl_erts_errors`
             // `error_info`, which `erl_erts_errors:format_error/2` turns into the
@@ -5252,7 +5366,7 @@ pub fn try_eval_port_bif<'code>(
                     RawWord::atom(err_atom),
                 ));
             };
-            Err(raise_bif_error_with_frame(
+            Err(raise_bif_error_with_info(
                 env,
                 pc,
                 reds,
@@ -5261,6 +5375,7 @@ pub fn try_eval_port_bif<'code>(
                 fun_atom,
                 &args,
                 Some("erl_erts_errors"),
+                cause,
             ))
         }
     };
@@ -5518,7 +5633,7 @@ pub fn try_eval_port_bif<'code>(
             }
         }
         ("port_call", 3) => {
-            let Some(subs) = kctx.dir.subsystems() else {
+            let (Some(subs), Some(atoms_for_call)) = (kctx.dir.subsystems(), env.atoms) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
             let port_w = match env.regs[0].as_atom() {
@@ -5534,8 +5649,11 @@ pub fn try_eval_port_bif<'code>(
             let Ok(cmd) = u32::try_from(cmd_i) else {
                 return Some(port_err(env, ATOM_BADARG));
             };
-            let bytes =
-                crate::beam_ops::collect_iodata_turn(env.heap, env.regs[2]).unwrap_or_default();
+            // `erts_internal:port_call/3` hands the driver the term in external format and
+            // decodes its reply the same way (`io.c`), so any term is a valid argument.
+            let Some(bytes) = port_call_encode(env, atoms_for_call, env.regs[2]) else {
+                return Some(port_err(env, ATOM_BADARG));
+            };
             let profile = crate::trace_ops::before_port_signal(env, kctx, port_w);
             let res = subs.port_call(port_w, cmd, &bytes);
             if let Some(profile) = profile {
@@ -5543,10 +5661,20 @@ pub fn try_eval_port_bif<'code>(
             }
             drain_quiescent_in_turn_messages(env, kctx);
             match res {
-                Ok(out_bytes) => match crate::beam_ops::alloc_binary_gc(env, &out_bytes) {
-                    Ok(bin_w) => Some(Ok(bin_w)),
-                    Err(out) => Some(Err(Err(out))),
-                },
+                Ok(out_bytes) => {
+                    let Some(term) = port_call_decode(env, atoms_for_call, &out_bytes) else {
+                        return Some(port_err(env, ATOM_BADARG));
+                    };
+                    if is_erts_internal {
+                        // The internal BIF answers `{ok, Term}`; the public wrapper unwraps it.
+                        env.saved_words.push(term);
+                        let ok = alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), term]);
+                        env.saved_words.pop();
+                        Some(Ok(ok))
+                    } else {
+                        Some(Ok(term))
+                    }
+                }
                 Err(err_a) => Some(port_err(env, err_a)),
             }
         }
@@ -6640,18 +6768,26 @@ fn read_dhandle(heap: &RegionOwner, handle: RawWord) -> Option<(u32, u64)> {
 ///
 /// The `0` is the local node's channel number; no other channel is known. OTP
 /// accepts a number up to `ERTS_MAX_INTERNAL_PORT_NUMBER`; a port word holds 46
-/// bits of it, so a number above `2^46` raises `badarg` here.
+/// bits of it, so a number of `2^46` or more raises `badarg` here.
 fn parse_port_text(heap: &RegionOwner, text: RawWord) -> Option<u64> {
-    // OTP copies at most 38 bytes into its parse buffer.
+    // OTP copies at most 38 bytes into its parse buffer (`intlist_to_buf`), so a longer
+    // list is refused without walking the rest of it.
     const MAX_BYTES: usize = 38;
-    let items = unpack_proper_list(heap, text)?;
-    if items.len() > MAX_BYTES {
-        return None;
-    }
-    let bytes: Vec<u8> = items
-        .iter()
-        .map(|item| item.as_small().and_then(|n| u8::try_from(n).ok()))
-        .collect::<Option<_>>()?;
+    let bytes: Vec<u8> = heap
+        .with_turn_read(text, |read, _| {
+            let mut out = Vec::new();
+            let mut cur = text;
+            while cur.tag() == TAG_CONS {
+                if out.len() == MAX_BYTES {
+                    return None;
+                }
+                let (h, t) = read.as_cons(BrandWord::from_raw_unchecked_brand(cur))?;
+                out.push(h.raw().as_small().and_then(|n| u8::try_from(n).ok())?);
+                cur = t.raw();
+            }
+            cur.is_nil().then_some(out)
+        })
+        .flatten()?;
     // `list_to_port_1` reads a C string, so a NUL ends the text; the node number
     // accumulates in a wrapping 32-bit word and the port number in a 64-bit one.
     let text = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
@@ -6841,9 +6977,7 @@ fn eval_process_flag(
                 ));
             };
             let cold = ensure_cold_state(env.cold_suspended);
-            let prev = core::mem::replace(&mut cold.save_calls, depth);
-            // Each call starts an empty buffer (`process_flag_aux` allocates a new one).
-            cold.last_calls.clear();
+            let prev = set_save_calls_depth(cold, depth);
             update_jit_exclude_gate(kctx.gates, Some(cold));
             Ok(RawWord::small(i64::from(prev)))
         }
@@ -7040,6 +7174,14 @@ pub(crate) const SET_SAVE_CALLS_ASK: u8 = u8::MAX - 3;
 /// `dreamvm:context_info(Pid)` on a foreign live process.
 pub(crate) const CAUSAL_CONTEXT_INSPECT_ASK: u8 = u8::MAX - 4;
 
+/// Sets the `save_calls` depth and returns the previous one. Each call starts a fresh
+/// buffer (`process_flag_aux` allocates a new one), so a disabled or shrunk history
+/// releases its storage.
+fn set_save_calls_depth(cold: &mut dreamvm_core_actor::ColdSuspendedState, depth: u16) -> u16 {
+    cold.last_calls = std::collections::VecDeque::new();
+    core::mem::replace(&mut cold.save_calls, depth)
+}
+
 pub(crate) fn update_jit_exclude_gate(
     gates: &mut u32,
     cold: Option<&dreamvm_core_actor::ColdSuspendedState>,
@@ -7122,8 +7264,7 @@ fn eval_process_flag_3(
     };
     if target == env.self_pid {
         let cold = ensure_cold_state(env.cold_suspended);
-        let prev = core::mem::replace(&mut cold.save_calls, depth);
-        cold.last_calls.clear();
+        let prev = set_save_calls_depth(cold, depth);
         update_jit_exclude_gate(kctx.gates, Some(cold));
         return Ok(RawWord::small(i64::from(prev)));
     }
@@ -8027,7 +8168,7 @@ fn eval_one_process_info_item(
                 }
                 list
             }
-            "suspending" => RawWord::nil(),
+            "suspending" => process_info_suspending(env),
             "garbage_collection_info" => {
                 let stack_words = env.stack_words();
                 let values = crate::emulator_log::gc_info_values(env.heap, stack_words);
@@ -8078,7 +8219,9 @@ fn eval_one_process_info_item(
                 crate::beam_ops::alloc_binary_gc(env, dump.as_bytes()).unwrap_or(RawWord::nil())
             }
             "memory" => {
-                let words = env.heap.young.len() + env.heap.old.len() + env.saved_words.len();
+                // Scratch roots (`saved_words`) belong to the query being answered, not to
+                // the process, so they are not part of its memory.
+                let words = env.heap.young.len() + env.heap.old.len();
                 let rust_bytes = kctx
                     .dir
                     .slot_for_pid(target)
@@ -8321,6 +8464,32 @@ fn publish_monitors(slot: &dreamvm_core_actor::kernel::PidSlot, actor: &Actor) {
 /// holds, or `{process | port, {Name, Node}}` for one created by registered name
 /// (`ERTS_PI_IX_MONITORS` in erl_bif_info.c), newest first. A remote monitor lists
 /// its remote pid or `{Name, Node}`. Socket monitors are not listed.
+/// The `suspending` item: `[{Suspendee, ActiveCount, OutstandingCount}]` for each process this
+/// one holds suspended (`erl_bif_info.c`). A hold is counted as soon as it is requested, so
+/// no request is ever outstanding here.
+fn process_info_suspending(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
+    let held: Vec<(RawWord, u32)> = env
+        .cold_suspended
+        .as_ref()
+        .map(|c| c.suspendees.to_vec())
+        .unwrap_or_default();
+    let mut list = RawWord::nil();
+    for (suspendee, count) in held.into_iter().rev() {
+        env.saved_words.push(list);
+        let entry = alloc_tuple_gc(
+            env,
+            &[
+                suspendee,
+                RawWord::small(i64::from(count)),
+                RawWord::small(0),
+            ],
+        );
+        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, entry, tail);
+    }
+    list
+}
+
 fn process_info_monitors(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'_>) -> RawWord {
     let held: Vec<OriginMonitor> = env
         .cold_suspended
@@ -13025,9 +13194,13 @@ impl SchedulerShard {
     /// of its heap: a remote group leader is a boxed pid on that heap, which a report
     /// built on its own scratch heap cannot point at. `None` when it names no term.
     fn detached_group_leader(&mut self, slot_idx: u32) -> Option<DetachedTerm> {
-        let user = self.dir.whereis_name(self.atoms.intern("user"));
         let actor = self.slots.get_mut(slot_idx as usize)?.as_mut()?;
-        let word = actor.exec.group_leader().or(user).unwrap_or(actor.hot.pid);
+        let word = effective_group_leader(
+            actor.exec.group_leader(),
+            &self.dir,
+            Some(&self.atoms),
+            actor.hot.pid,
+        );
         DetachedTerm::try_from_owner(&mut actor.exec.heap, word).ok()
     }
 
@@ -13418,21 +13591,22 @@ impl SchedulerShard {
                 }
             }
             // Normalized FNV-1a 64-bit crash fingerprint over `(frame spine sans lines, reason class)`.
+            // Each component ends in `0xFF`, a byte no UTF-8 text contains, so neighbouring
+            // components cannot run together.
             let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut mix = |bytes: &[u8]| {
+                for b in bytes.iter().chain(&[0xFF]) {
+                    fp ^= u64::from(*b);
+                    fp = fp.wrapping_mul(0x0100_0000_01b3);
+                }
+            };
             let reason_class = reason_summary
                 .split(['(', ',', ' '])
                 .next()
                 .unwrap_or(&reason_summary);
-            for b in reason_class.as_bytes() {
-                fp ^= u64::from(*b);
-                fp = fp.wrapping_mul(0x0100_0000_01b3);
-            }
+            mix(reason_class.as_bytes());
             for s in stitched_stack.iter().filter(|s| !s.starts_with("[elided:")) {
-                let spine = s.split(" (").next().unwrap_or(s);
-                for b in spine.as_bytes() {
-                    fp ^= u64::from(*b);
-                    fp = fp.wrapping_mul(0x0100_0000_01b3);
-                }
+                mix(s.split(" (").next().unwrap_or(s).as_bytes());
             }
 
             let _ = self.dir.incidents.record_incident_full(
@@ -15145,7 +15319,11 @@ impl SimCluster {
 
     /// The exit record of a host-spawned process, once it has exited.
     pub fn completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
-        self.results.lock().unwrap().get(pid).cloned()
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pid)
+            .cloned()
     }
 
     /// Whether a host-spawned process has exited and left its record.
@@ -15170,21 +15348,28 @@ impl SimCluster {
 
     /// Removes and returns the exit record of a host-spawned process.
     pub fn take_completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
-        self.results.lock().unwrap().take(pid)
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(pid)
     }
 
     /// Stops watching `pid` and discards any recorded exit record. The record is
     /// dropped after the lock is released: dropping its terms can run a resource
     /// destructor that reads these records.
     pub fn discard_completed_record(&self, pid: RawWord) {
-        let removed = self.results.lock().unwrap().discard(pid);
+        let removed = self
+            .results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .discard(pid);
         drop(removed);
     }
 
     /// Returns `(watched_count, completed_count)` in this cluster's host result table.
     #[must_use]
     pub fn result_watch_and_completed_counts(&self) -> (usize, usize) {
-        let guard = self.results.lock().unwrap();
+        let guard = self.results.lock().unwrap_or_else(|e| e.into_inner());
         (guard.watched.len(), guard.done.len())
     }
 
@@ -15210,7 +15395,10 @@ impl SimCluster {
     }
 
     fn watch_result(&self, pid: RawWord) {
-        self.results.lock().unwrap().watch(pid);
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watch(pid);
     }
 
     pub(crate) fn watch_fn(&self) -> Arc<dyn Fn(RawWord) + Send + Sync> {
@@ -15222,7 +15410,11 @@ impl SimCluster {
 
     /// Drops every recorded exit record, after releasing the lock.
     pub fn clear_completed_records(&self) {
-        let removed = self.results.lock().unwrap().clear();
+        let removed = self
+            .results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         drop(removed);
     }
 
@@ -17183,7 +17375,11 @@ impl MultiSchedulerPool {
 
     /// The exit record of a host-spawned process, once it has exited.
     pub fn completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
-        self.results.lock().unwrap().get(pid).cloned()
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pid)
+            .cloned()
     }
 
     /// Whether a host-spawned process has exited and left its record.
@@ -17208,24 +17404,38 @@ impl MultiSchedulerPool {
 
     /// Removes and returns the exit record of a host-spawned process.
     pub fn take_completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
-        self.results.lock().unwrap().take(pid)
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(pid)
     }
 
     /// Stops watching `pid` and discards any recorded exit record. The record is
     /// dropped after the lock is released: dropping its terms can run a resource
     /// destructor that reads these records.
     pub fn discard_completed_record(&self, pid: RawWord) {
-        let removed = self.results.lock().unwrap().discard(pid);
+        let removed = self
+            .results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .discard(pid);
         drop(removed);
     }
 
     fn watch_result(&self, pid: RawWord) {
-        self.results.lock().unwrap().watch(pid);
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watch(pid);
     }
 
     /// Drops every recorded exit record, after releasing the lock.
     pub fn clear_completed_records(&self) {
-        let removed = self.results.lock().unwrap().clear();
+        let removed = self
+            .results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         drop(removed);
     }
 
@@ -18863,8 +19073,11 @@ fn write_trace_to_port(
     };
     if let Some(bytes) = crate::beam_ops::encode_trace_message(code_server, atoms, payload, tracee)
     {
+        // Trace delivery is best effort and never parks the tracee: a busy or refusing
+        // tracer port drops the message, as OTP's trace NIF drops one its port refuses.
         // A tracer port's own trace events would trace the tracing itself.
-        let _ = subs.port_command(port, tracee, Some(&bytes), 0, &mut Vec::new());
+        let flags = dreamvm_core_actor::io_port_driver::PORT_CMD_FLAG_NOSUSPEND;
+        let _ = subs.port_command(port, tracee, Some(&bytes), flags, &mut Vec::new());
     }
 }
 
@@ -18933,8 +19146,15 @@ fn trace_link_signal(
 fn queue_receive_trace(actor: &mut Actor, sig: &SignalEnvelope) {
     let (sender, payload) = match sig {
         SignalEnvelope::Message { from, payload }
-        | SignalEnvelope::TracedMessage { from, payload, .. } => (*from, payload),
+        | SignalEnvelope::TracedMessage { from, payload, .. }
+        | SignalEnvelope::CausalMessage { from, payload, .. } => (*from, payload),
         SignalEnvelope::AliasReply {
+            from,
+            alias_ref,
+            payload,
+            ..
+        }
+        | SignalEnvelope::CausalAliasReply {
             from,
             alias_ref,
             payload,
@@ -19210,8 +19430,7 @@ fn answer_process_info(
                 .filter(|&n| n <= 10_000)
                 .map(|depth| {
                     let cold = ensure_cold_state(env.cold_suspended);
-                    let prev = core::mem::replace(&mut cold.save_calls, depth);
-                    cold.last_calls.clear();
+                    let prev = set_save_calls_depth(cold, depth);
                     update_jit_exclude_gate(kctx.gates, Some(cold));
                     RawWord::small(i64::from(prev))
                 })
