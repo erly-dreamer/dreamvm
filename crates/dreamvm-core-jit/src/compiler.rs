@@ -206,6 +206,18 @@ const OFF_CF_SAVED_BASE: i32 = offset_of!(CallFrame, saved_base) as i32;
 const OFF_CF_RET_DST: i32 = offset_of!(CallFrame, ret_dst) as i32;
 const OFF_CF_SAVED_COUNT: i32 = offset_of!(CallFrame, saved_count) as i32;
 
+// The inline root-node CHAMP lookup reads a header laid out by `dreamvm_core_heap::hamt::champ_header`:
+// the data bitmap in the high half, the payload length from bit 9, and the head, collision and
+// node-kind bits in the low nine. The `champ_header_layout_matches_the_inline_lookup` test pins
+// these to that encoder.
+const CHAMP_DATAMAP_SHIFT: i64 = 32;
+const CHAMP_PAYLOAD_LEN_SHIFT: i64 = 9;
+const CHAMP_PAYLOAD_LEN_MASK: i64 = 0x7F_FFFF;
+const CHAMP_HEADER_LOW9_MASK: i64 = 0x1FF;
+const CHAMP_HEAD_LOW9: i64 = (dreamvm_core_word::HAMT_HEAD_BIT
+    | dreamvm_core_word::HAMT_COLLISION_BIT
+    | HDR_HAMT_NODE) as i64;
+
 const SIZE_CATCH_FRAME: i64 = core::mem::size_of::<CatchFrame>() as i64;
 const OFF_KF_KIND: i32 = offset_of!(CatchFrame, kind) as i32;
 const OFF_KF_MOD_ID: i32 = offset_of!(CatchFrame, mod_id) as i32;
@@ -1478,8 +1490,11 @@ pub(crate) fn is_whole_mod_module_info_or_dead(
     is_whole_mod: bool,
     bcall_targets: &HashSet<u32>,
 ) -> bool {
-    // Compiler-synthesized `module_info/0,1` wrappers end in `erlang:get_module_info/1,2`
-    // and are never hot recursive targets; skip generating duplicate `fast_F_k` bodies for them.
+    // Compiler-synthesized `module_info/0,1` wrappers are `func_info`, a move, and a tail call to
+    // `erlang:get_module_info/1,2`, and are never hot recursive targets. This recognizes that
+    // shape (arity 0 or 1, at most six instructions, only those opcodes) without resolving the
+    // call's target: a hand-written function of the same shape is skipped too, which only costs
+    // it a duplicate `fast_F_k` body.
     if (fd.arity == 0 || fd.arity == 1) && fe.saturating_sub(fs) <= 6 {
         let mut has_func_info = false;
         let mut only_move_and_ext_only = true;
@@ -1677,8 +1692,8 @@ pub(crate) enum ClosedBinOp {
 #[cfg_attr(not(feature = "aot-emit"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClosedPureLeaf {
-    /// Returns either `X[arg_idx]` (`Ok(arg_idx)`) or an immediate constant `RawWord` (`Err(raw)`).
-    ConstOrArg(Result<u8, u64>),
+    /// Returns its operand: an argument register or an immediate constant.
+    ConstOrArg(LeafOperand),
     /// Guards `X[arg_idx]` as a tuple (with `arity >= min_arity`, optional exact arity, and
     /// optional element-1 tag atom) and returns `element(elem_idx_0 + 1, X[arg_idx])`.
     TupleElem {
@@ -1693,9 +1708,19 @@ pub(crate) enum ClosedPureLeaf {
     /// Evaluates a guarded `TAG_SMALL` binary operation (`X[idx]` or `TAG_SMALL` raw literal).
     SmallBinOp {
         op: ClosedBinOp,
-        lhs: Result<u8, i64>,
-        rhs: Result<u8, i64>,
+        lhs: LeafOperand,
+        rhs: LeafOperand,
     },
+}
+
+/// A closed leaf's operand.
+#[cfg_attr(not(feature = "aot-emit"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeafOperand {
+    /// `X[idx]` of the caller's argument registers.
+    Arg(u8),
+    /// An immediate `RawWord`.
+    Const(u64),
 }
 
 /// Closed-world callee metadata resolved across a whole-program `.beam` set.
@@ -1756,7 +1781,7 @@ pub(crate) fn detect_closed_pure_leaf(
     let body = &module.insns[ep..f_end];
     // 1. Direct `BReturn` (`id(X, ...) -> X`) or `[Move/Load -> X0, BReturn]`.
     if body.len() == 1 && body[0].op_byte() == Opcode::BReturn as u8 && fd.arity >= 1 {
-        return Some(ClosedPureLeaf::ConstOrArg(Ok(0)));
+        return Some(ClosedPureLeaf::ConstOrArg(LeafOperand::Arg(0)));
     }
     if body.len() == 2 && body[1].op_byte() == Opcode::BReturn as u8 {
         let i0 = body[0];
@@ -1765,27 +1790,27 @@ pub(crate) fn detect_closed_pure_leaf(
             let dst = i0.reg_a16();
             if !dst.is_y() && dst.index() == 0 {
                 if let Some(arg_idx) = x_arg_of_op16(i0.op_b16()) {
-                    return Some(ClosedPureLeaf::ConstOrArg(Ok(arg_idx)));
+                    return Some(ClosedPureLeaf::ConstOrArg(LeafOperand::Arg(arg_idx)));
                 }
                 if let Some(cw) = const_word_of_op16(module, i0.op_b16(), frozen_atom_limit) {
-                    return Some(ClosedPureLeaf::ConstOrArg(Err(cw.0)));
+                    return Some(ClosedPureLeaf::ConstOrArg(LeafOperand::Const(cw.0)));
                 }
             }
         } else if op0 == Opcode::LoadSmall as u8 && i0.a() == 0 {
             let cw = RawWord::small(i0.imm_i32() as i64);
-            return Some(ClosedPureLeaf::ConstOrArg(Err(cw.0)));
+            return Some(ClosedPureLeaf::ConstOrArg(LeafOperand::Const(cw.0)));
         } else if op0 == Opcode::LoadAtom as u8 && i0.a() == 0 {
             let aid = i0.imm_u32();
             let cw = RawWord::atom(aid);
             if is_inlinable_lit(cw, frozen_atom_limit) {
-                return Some(ClosedPureLeaf::ConstOrArg(Err(cw.0)));
+                return Some(ClosedPureLeaf::ConstOrArg(LeafOperand::Const(cw.0)));
             }
         } else if op0 == Opcode::LoadLiteral as u8
             && i0.a() == 0
             && let Some(&cw) = module.root_literals.get(i0.imm_u32() as usize)
             && is_inlinable_lit(cw, frozen_atom_limit)
         {
-            return Some(ClosedPureLeaf::ConstOrArg(Err(cw.0)));
+            return Some(ClosedPureLeaf::ConstOrArg(LeafOperand::Const(cw.0)));
         }
     }
 
@@ -2094,12 +2119,12 @@ pub(crate) fn detect_closed_pure_leaf(
                 _ => None,
             };
             let dst = bi.reg_a16();
-            let parse_op = |o: Op16| -> Option<Result<u8, i64>> {
+            let parse_op = |o: Op16| -> Option<LeafOperand> {
                 if let Some(a) = x_arg_of_op16(o) {
-                    return Some(Ok(a));
+                    return Some(LeafOperand::Arg(a));
                 }
                 let cw = const_word_of_op16(module, o, frozen_atom_limit)?;
-                cw.as_small().map(|_| Err(cw.0 as i64))
+                cw.as_small().map(|_| LeafOperand::Const(cw.0))
             };
             // `beam_loader` emits `pack_rrr` `BAdd..BBxor` exclusively when `fail_pc == NO_FAIL_PC`.
             if let Some(op) = bin_op
@@ -2109,11 +2134,10 @@ pub(crate) fn detect_closed_pure_leaf(
                 && let Some(rhs) = parse_op(bi.op_c16())
             {
                 let mut used_arg_mask: u8 = 0;
-                if let Ok(a) = lhs {
-                    used_arg_mask |= 1u8 << a;
-                }
-                if let Ok(a) = rhs {
-                    used_arg_mask |= 1u8 << a;
+                for operand in [lhs, rhs] {
+                    if let LeafOperand::Arg(a) = operand {
+                        used_arg_mask |= 1u8 << a;
+                    }
                 }
                 if (guarded_int_mask & !used_arg_mask) == 0 {
                     return Some(ClosedPureLeaf::SmallBinOp { op, lhs, rhs });
@@ -7174,6 +7198,7 @@ impl<'m> LowerState<'m> {
             helpers_ptr,
             OFF_H_PHASH2_FAST,
         );
+        self.helper_callouts_emitted += 1;
         let call = bx.ins().call_indirect(
             self.sig_helper,
             fn_ptr,
@@ -7308,28 +7333,25 @@ impl<'m> LowerState<'m> {
         definite_miss_blk: Block,
         fallback_blk: Block,
     ) {
-        const CHAMP_HEAD_LOW9: i64 = (dreamvm_core_word::HAMT_HEAD_BIT
-            | dreamvm_core_word::HAMT_COLLISION_BIT
-            | HDR_HAMT_NODE) as i64;
         debug_assert_eq!(expected_kw.0 & 0b110, 0);
         let hash = dreamvm_core_heap::hamt::splitmix64(expected_kw.0);
         let bit: u32 = 1u32 << (hash & 0x1F);
         let mask: u32 = bit.wrapping_sub(1);
 
-        let low9 = bx.ins().band_imm(hdr, 0x1FF);
+        let low9 = bx.ins().band_imm(hdr, CHAMP_HEADER_LOW9_MASK);
         let is_champ = bx.ins().icmp_imm(IntCC::Equal, low9, CHAMP_HEAD_LOW9);
         let champ_probe_blk = bx.create_block();
         bx.ins()
             .brif(is_champ, champ_probe_blk, &[], fallback_blk, &[]);
 
         bx.switch_to_block(champ_probe_blk);
-        let datamap64 = bx.ins().ushr_imm(hdr, 32);
+        let datamap64 = bx.ins().ushr_imm(hdr, CHAMP_DATAMAP_SHIFT);
         let datamap32 = bx.ins().ireduce(types::I32, datamap64);
         let pop_all32 = bx.ins().popcnt(datamap32);
         let pop_all64 = bx.ins().uextend(types::I64, pop_all32);
         let kv_words = bx.ins().ishl_imm(pop_all64, 1);
-        let payload_shr = bx.ins().ushr_imm(hdr, 9);
-        let payload_len = bx.ins().band_imm(payload_shr, 0x7F_FFFF);
+        let payload_shr = bx.ins().ushr_imm(hdr, CHAMP_PAYLOAD_LEN_SHIFT);
+        let payload_len = bx.ins().band_imm(payload_shr, CHAMP_PAYLOAD_LEN_MASK);
         let has_meta_b = bx.ins().icmp(IntCC::NotEqual, payload_len, kv_words);
         let has_meta = bx.ins().uextend(types::I64, has_meta_b);
 
@@ -7374,6 +7396,24 @@ impl<'m> LowerState<'m> {
             .brif(in_subnode, fallback_blk, &[], definite_miss_blk, &[]);
     }
 
+    /// The value of a [`ClosedPureLeaf::SmallBinOp`] operand and, for a register, the check that
+    /// it holds a `TAG_SMALL`.
+    fn read_small_leaf_operand(
+        &self,
+        bx: &mut FunctionBuilder<'_>,
+        operand: LeafOperand,
+    ) -> (Value, Option<Value>) {
+        match operand {
+            LeafOperand::Arg(a) => {
+                let v = self.read_x(bx, a as usize);
+                let tag = bx.ins().band_imm(v, TAG_MASK as i64);
+                let is_small = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
+                (v, Some(is_small))
+            }
+            LeafOperand::Const(raw) => (bx.ins().iconst(types::I64, raw as i64), None),
+        }
+    }
+
     /// Emits an inline `--codegen aot-closed` cross-module pure leaf callee body, jumping to
     /// `ok_blk(result_val)` on guard match and `slow_blk` (`rt_call_ext`) on any guard/type miss.
     fn emit_closed_pure_leaf(
@@ -7384,11 +7424,11 @@ impl<'m> LowerState<'m> {
         slow_blk: Block,
     ) {
         match leaf {
-            ClosedPureLeaf::ConstOrArg(Ok(arg_idx)) => {
+            ClosedPureLeaf::ConstOrArg(LeafOperand::Arg(arg_idx)) => {
                 let v = self.read_x(bx, arg_idx as usize);
                 bx.ins().jump(ok_blk, &[BlockArg::Value(v)]);
             }
-            ClosedPureLeaf::ConstOrArg(Err(raw_c)) => {
+            ClosedPureLeaf::ConstOrArg(LeafOperand::Const(raw_c)) => {
                 let v = bx.ins().iconst(types::I64, raw_c as i64);
                 bx.ins().jump(ok_blk, &[BlockArg::Value(v)]);
             }
@@ -7529,30 +7569,14 @@ impl<'m> LowerState<'m> {
                 self.emit_champ_const_imm_lookup(bx, obj_ptr, hdr, kw, ok_blk, slow_blk, slow_blk);
             }
             ClosedPureLeaf::SmallBinOp { op, lhs, rhs } => {
-                let mut guards: Vec<Value> = Vec::new();
-                let lv = match lhs {
-                    Ok(a) => {
-                        let v = self.read_x(bx, a as usize);
-                        let tg = bx.ins().band_imm(v, TAG_MASK as i64);
-                        guards.push(bx.ins().icmp_imm(IntCC::Equal, tg, TAG_SMALL as i64));
-                        v
-                    }
-                    Err(c) => bx.ins().iconst(types::I64, c),
+                // Each register operand carries its own `TAG_SMALL` guard; constants carry none.
+                let (lv, lhs_guard) = self.read_small_leaf_operand(bx, lhs);
+                let (rv, rhs_guard) = self.read_small_leaf_operand(bx, rhs);
+                let all_small = match (lhs_guard, rhs_guard) {
+                    (Some(l), Some(r)) => Some(bx.ins().band(l, r)),
+                    (guard, None) | (None, guard) => guard,
                 };
-                let rv = match rhs {
-                    Ok(a) => {
-                        let v = self.read_x(bx, a as usize);
-                        let tg = bx.ins().band_imm(v, TAG_MASK as i64);
-                        guards.push(bx.ins().icmp_imm(IntCC::Equal, tg, TAG_SMALL as i64));
-                        v
-                    }
-                    Err(c) => bx.ins().iconst(types::I64, c),
-                };
-                if !guards.is_empty() {
-                    let mut all = guards[0];
-                    for &g in &guards[1..] {
-                        all = bx.ins().band(all, g);
-                    }
+                if let Some(all) = all_small {
                     let math_blk = bx.create_block();
                     bx.ins().brif(all, math_blk, &[], slow_blk, &[]);
                     bx.switch_to_block(math_blk);
@@ -7786,7 +7810,7 @@ impl<'m> LowerState<'m> {
     fn read_x(&self, bx: &mut FunctionBuilder<'_>, idx: usize) -> Value {
         if idx < self.pinned_x_count {
             bx.use_var(self.var_x[idx])
-        } else if idx < 6 {
+        } else if idx < INLINE_X_REGS {
             bx.ins().load(
                 types::I64,
                 MemFlags::trusted(),
@@ -7800,7 +7824,7 @@ impl<'m> LowerState<'m> {
                 self.val_ctx,
                 OFF_CTX_X_EXT_PTR,
             );
-            let off = ((idx - 6) * 8) as i32;
+            let off = ((idx - INLINE_X_REGS) * 8) as i32;
             bx.ins().load(types::I64, MemFlags::trusted(), x_ext, off)
         } else {
             bx.ins().iconst(types::I64, NIL_RAW as i64)
@@ -7815,7 +7839,7 @@ impl<'m> LowerState<'m> {
         if idx < self.pinned_x_count {
             self.x_unboxed_fr[idx] = None;
             bx.def_var(self.var_x[idx], val);
-        } else if idx < 6 {
+        } else if idx < INLINE_X_REGS {
             self.x_unboxed_fr[idx] = None;
             bx.ins().store(
                 MemFlags::trusted(),
@@ -7830,7 +7854,7 @@ impl<'m> LowerState<'m> {
                 self.val_ctx,
                 OFF_CTX_X_EXT_PTR,
             );
-            let off = ((idx - 6) * 8) as i32;
+            let off = ((idx - INLINE_X_REGS) * 8) as i32;
             bx.ins().store(MemFlags::trusted(), val, x_ext, off);
         }
     }
@@ -8250,7 +8274,7 @@ impl<'m> LowerState<'m> {
         self.emit_binary_search_tree(bx, val, &pairs[mid + 1..], cur_pc, fail_pc);
     }
 
-    /// Emits immediate 32/16-bit `CallFrame` stores (`16 B`, zero constant-pool memory loads)
+    /// Emits immediate 32/16-bit `CallFrame` stores (zero constant-pool memory loads)
     /// at `ctx.call_frames_ptr[prev_depth]` and increments `ctx.call_depth = prev_depth + 1`.
     fn emit_store_packed_call_frame(
         &self,
@@ -8266,7 +8290,7 @@ impl<'m> LowerState<'m> {
             OFF_CTX_CALL_FRAMES_PTR,
         );
         let d64 = bx.ins().uextend(types::I64, prev_depth);
-        let cf_off = bx.ins().ishl_imm(d64, 4);
+        let cf_off = bx.ins().imul_imm(d64, SIZE_CALL_FRAME);
         let cf_ptr = bx.ins().iadd(cf_base, cf_off);
         let y_top32 = bx.use_var(self.var_y_top);
         let ret_pc32 = bx.ins().iconst(types::I32, ret_pc as i64);
@@ -8280,28 +8304,12 @@ impl<'m> LowerState<'m> {
             .store(MemFlags::trusted(), ret_pc32, cf_ptr, OFF_CF_RET_PC);
         bx.ins()
             .store(MemFlags::trusted(), y_top32, cf_ptr, OFF_CF_SAVED_BASE);
-        #[cfg(target_endian = "little")]
-        if OFF_CF_RET_DST == 12 && OFF_CF_SAVED_COUNT == 13 {
-            let marker16 = bx.ins().iconst(types::I16, CALL_FRAME_BEAM_MARKER as i64);
-            bx.ins()
-                .store(MemFlags::trusted(), marker16, cf_ptr, OFF_CF_RET_DST);
-        } else {
-            let marker8 = bx.ins().iconst(types::I8, CALL_FRAME_BEAM_MARKER as i64);
-            let zero8 = bx.ins().iconst(types::I8, 0);
-            bx.ins()
-                .store(MemFlags::trusted(), marker8, cf_ptr, OFF_CF_RET_DST);
-            bx.ins()
-                .store(MemFlags::trusted(), zero8, cf_ptr, OFF_CF_SAVED_COUNT);
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            let marker8 = bx.ins().iconst(types::I8, CALL_FRAME_BEAM_MARKER as i64);
-            let zero8 = bx.ins().iconst(types::I8, 0);
-            bx.ins()
-                .store(MemFlags::trusted(), marker8, cf_ptr, OFF_CF_RET_DST);
-            bx.ins()
-                .store(MemFlags::trusted(), zero8, cf_ptr, OFF_CF_SAVED_COUNT);
-        }
+        // `ret_dst` and `saved_count` are adjacent bytes: one little-endian 16-bit store writes
+        // the marker and a zero count. Every supported target is little-endian.
+        const { assert!(OFF_CF_SAVED_COUNT == OFF_CF_RET_DST + 1) };
+        let marker_and_zero = bx.ins().iconst(types::I16, CALL_FRAME_BEAM_MARKER as i64);
+        bx.ins()
+            .store(MemFlags::trusted(), marker_and_zero, cf_ptr, OFF_CF_RET_DST);
         let nd = bx.ins().iadd_imm(prev_depth, 1);
         bx.ins()
             .store(MemFlags::trusted(), nd, self.val_ctx, OFF_CTX_CALL_DEPTH);
@@ -8623,12 +8631,11 @@ impl<'m> LowerState<'m> {
             .brif(has_fast_slots, load_fast_blk, &[], probe_sysv_blk, &[]);
 
         bx.switch_to_block(load_fast_blk);
-        let fast_rx = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            fast_slots,
-            (callee_idx * 8) as i32,
-        );
+        // The code server publishes slots with release stores; this is the acquire side.
+        let fast_slot_addr = bx.ins().iadd_imm(fast_slots, (callee_idx * 8) as i64);
+        let fast_rx = bx
+            .ins()
+            .atomic_load(types::I64, MemFlags::trusted(), fast_slot_addr);
         let fast_nz = bx.ins().icmp_imm(IntCC::NotEqual, fast_rx, 0);
         let fast_hit_blk = bx.create_block();
         bx.ins()
@@ -8742,48 +8749,15 @@ impl<'m> LowerState<'m> {
         bx.switch_to_block(probe_blk);
         let slot_off = (callee_idx as i64) * SIZE_FUNC_JIT_SLOT + (OFF_FJS_RX_PTR as i64);
         let slot_addr = bx.ins().iadd_imm(slots_base, slot_off);
-        let rx_ptr = bx.ins().load(types::I64, MemFlags::trusted(), slot_addr, 0);
+        let rx_ptr = bx
+            .ins()
+            .atomic_load(types::I64, MemFlags::trusted(), slot_addr);
         let rx_nz = bx.ins().icmp_imm(IntCC::NotEqual, rx_ptr, 0);
         let hit_blk = bx.create_block();
         bx.ins().brif(rx_nz, hit_blk, &[], slow_blk, &[]);
 
         bx.switch_to_block(hit_blk);
-        let prev_mod32 = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_ACTIVE_MOD_ID,
-        );
-        let prev_root_lits = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_ROOT_LITS_PTR,
-        );
-        let prev_export_ics = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_EXPORT_ICS_PTR,
-        );
-        let prev_func_slots = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_FUNC_JIT_SLOTS_PTR,
-        );
-        let prev_fast_slots = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_FAST_FUNC_SLOTS_PTR,
-        );
-        let prev_fun_entry32 = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_FUN_ENTRY_ID,
-        );
+        let saved_view = SavedModuleView::load(bx, self.val_ctx);
         let prev_floor32 = bx.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -8797,7 +8771,7 @@ impl<'m> LowerState<'m> {
             OFF_CTX_NATIVE_CALL_DEPTH,
         );
         let callee_depth32 = if !is_tail {
-            self.emit_store_packed_call_frame(bx, prev_depth, prev_mod32, (pc + 1) as u32)
+            self.emit_store_packed_call_frame(bx, prev_depth, saved_view.mod_id, (pc + 1) as u32)
         } else {
             prev_depth
         };
@@ -8849,42 +8823,7 @@ impl<'m> LowerState<'m> {
             .brif(is_done, ret_done_blk, &[], ret_other_blk, &[]);
 
         bx.switch_to_block(ret_done_blk);
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_mod32,
-            self.val_ctx,
-            OFF_CTX_ACTIVE_MOD_ID,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_root_lits,
-            self.val_ctx,
-            OFF_CTX_ROOT_LITS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_export_ics,
-            self.val_ctx,
-            OFF_CTX_EXPORT_ICS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_func_slots,
-            self.val_ctx,
-            OFF_CTX_FUNC_JIT_SLOTS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_fast_slots,
-            self.val_ctx,
-            OFF_CTX_FAST_FUNC_SLOTS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_fun_entry32,
-            self.val_ctx,
-            OFF_CTX_FUN_ENTRY_ID,
-        );
+        saved_view.restore(bx, self.val_ctx);
         let nytop = bx.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -8996,7 +8935,7 @@ impl<'m> LowerState<'m> {
                 rel_pc,
                 (self.range_end - self.range_start) as i64,
             );
-            let same_mod = bx.ins().icmp(IntCC::Equal, now_mod, prev_mod32);
+            let same_mod = bx.ins().icmp(IntCC::Equal, now_mod, saved_view.mod_id);
             let ge_floor =
                 bx.ins()
                     .icmp(IntCC::UnsignedGreaterThanOrEqual, now_depth, prev_floor32);
@@ -9012,42 +8951,7 @@ impl<'m> LowerState<'m> {
             bx.ins().brif(land_here, land_blk, &[], bubble_blk, &[]);
 
             bx.switch_to_block(land_blk);
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_mod32,
-                self.val_ctx,
-                OFF_CTX_ACTIVE_MOD_ID,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_root_lits,
-                self.val_ctx,
-                OFF_CTX_ROOT_LITS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_export_ics,
-                self.val_ctx,
-                OFF_CTX_EXPORT_ICS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_func_slots,
-                self.val_ctx,
-                OFF_CTX_FUNC_JIT_SLOTS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_fast_slots,
-                self.val_ctx,
-                OFF_CTX_FAST_FUNC_SLOTS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_fun_entry32,
-                self.val_ctx,
-                OFF_CTX_FUN_ENTRY_ID,
-            );
+            saved_view.restore(bx, self.val_ctx);
             self.emit_reload_from_actor(bx);
             bx.def_var(self.var_disp_pc, target_pc32);
             bx.ins().jump(self.dispatch_blk, &[]);
@@ -9268,7 +9172,7 @@ impl<'m> LowerState<'m> {
             // Both `[H] ++ Rhs` (`ErlangListAppend2`) and `lists:reverse([H], Rhs)` (`ListsReverse2`)
             // produce `[H | Rhs]`! When `ErlangListAppend2` also sees `Rhs == []`, reuse `x0` with 0 allocs!
             bx.switch_to_block(single_cell_blk);
-            let alloc_chk_blk = if ext_inline == ExtCallInlineKind::ErlangListAppend2 {
+            if ext_inline == ExtCallInlineKind::ErlangListAppend2 {
                 let x1_is_nil = bx.ins().icmp_imm(IntCC::Equal, x1, NIL_RAW as i64);
                 let need_alloc_blk = bx.create_block();
                 bx.ins().brif(
@@ -9279,11 +9183,7 @@ impl<'m> LowerState<'m> {
                     &[],
                 );
                 bx.switch_to_block(need_alloc_blk);
-                need_alloc_blk
-            } else {
-                single_cell_blk
-            };
-            let _ = alloc_chk_blk;
+            }
             let cur_yt = bx.use_var(self.var_young_top);
             let next_yt = bx.ins().iadd_imm(cur_yt, 2);
             let lim = bx.ins().load(
@@ -9671,42 +9571,7 @@ impl<'m> LowerState<'m> {
         bx.ins().brif(is_sysv_abi, hit_blk, &[], slow_blk, &[]);
 
         bx.switch_to_block(hit_blk);
-        let prev_mod32 = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_ACTIVE_MOD_ID,
-        );
-        let prev_root_lits = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_ROOT_LITS_PTR,
-        );
-        let prev_export_ics = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_EXPORT_ICS_PTR,
-        );
-        let prev_func_slots = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_FUNC_JIT_SLOTS_PTR,
-        );
-        let prev_fast_slots = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_FAST_FUNC_SLOTS_PTR,
-        );
-        let prev_fun_entry32 = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_FUN_ENTRY_ID,
-        );
+        let saved_view = SavedModuleView::load(bx, self.val_ctx);
         let prev_floor32 = bx.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -9721,7 +9586,7 @@ impl<'m> LowerState<'m> {
         );
 
         let callee_depth32 = if !is_tail {
-            self.emit_store_packed_call_frame(bx, prev_depth, prev_mod32, (pc + 1) as u32)
+            self.emit_store_packed_call_frame(bx, prev_depth, saved_view.mod_id, (pc + 1) as u32)
         } else {
             prev_depth
         };
@@ -9871,42 +9736,7 @@ impl<'m> LowerState<'m> {
             .brif(is_done, ret_done_blk, &[], ret_other_blk, &[]);
 
         bx.switch_to_block(ret_done_blk);
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_mod32,
-            self.val_ctx,
-            OFF_CTX_ACTIVE_MOD_ID,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_root_lits,
-            self.val_ctx,
-            OFF_CTX_ROOT_LITS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_export_ics,
-            self.val_ctx,
-            OFF_CTX_EXPORT_ICS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_func_slots,
-            self.val_ctx,
-            OFF_CTX_FUNC_JIT_SLOTS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_fast_slots,
-            self.val_ctx,
-            OFF_CTX_FAST_FUNC_SLOTS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            prev_fun_entry32,
-            self.val_ctx,
-            OFF_CTX_FUN_ENTRY_ID,
-        );
+        saved_view.restore(bx, self.val_ctx);
         let nytop = bx.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -10011,7 +9841,7 @@ impl<'m> LowerState<'m> {
                 self.val_actor,
                 OFF_ACTOR_REDS,
             );
-            let same_mod = bx.ins().icmp(IntCC::Equal, now_mod, prev_mod32);
+            let same_mod = bx.ins().icmp(IntCC::Equal, now_mod, saved_view.mod_id);
             let ge_floor =
                 bx.ins()
                     .icmp(IntCC::UnsignedGreaterThanOrEqual, now_depth, prev_floor32);
@@ -10026,36 +9856,7 @@ impl<'m> LowerState<'m> {
             bx.ins().brif(land_here, land_blk, &[], bubble_blk, &[]);
 
             bx.switch_to_block(land_blk);
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_root_lits,
-                self.val_ctx,
-                OFF_CTX_ROOT_LITS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_export_ics,
-                self.val_ctx,
-                OFF_CTX_EXPORT_ICS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_func_slots,
-                self.val_ctx,
-                OFF_CTX_FUNC_JIT_SLOTS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_fast_slots,
-                self.val_ctx,
-                OFF_CTX_FAST_FUNC_SLOTS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                prev_fun_entry32,
-                self.val_ctx,
-                OFF_CTX_FUN_ENTRY_ID,
-            );
+            saved_view.restore_tables(bx, self.val_ctx);
             self.emit_reload_from_actor(bx);
             let target_pc32 = bx.ins().ireduce(types::I32, ret_payload);
             self.emit_dispatch_synced_local_pc(bx, target_pc32, ret_payload);
@@ -10095,42 +9896,7 @@ impl<'m> LowerState<'m> {
         prev_depth: Value,
         callee: FastExtCallee,
     ) {
-        let f_prev_mod32 = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_ACTIVE_MOD_ID,
-        );
-        let f_prev_root_lits = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_ROOT_LITS_PTR,
-        );
-        let f_prev_export_ics = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_EXPORT_ICS_PTR,
-        );
-        let f_prev_func_slots = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_FUNC_JIT_SLOTS_PTR,
-        );
-        let f_prev_fast_slots = bx.ins().load(
-            types::I64,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_FAST_FUNC_SLOTS_PTR,
-        );
-        let f_prev_fun_entry32 = bx.ins().load(
-            types::I32,
-            MemFlags::trusted(),
-            self.val_ctx,
-            OFF_CTX_FUN_ENTRY_ID,
-        );
+        let f_saved_view = SavedModuleView::load(bx, self.val_ctx);
         let f_prev_floor32 = bx.ins().load(
             types::I32,
             MemFlags::trusted(),
@@ -10138,8 +9904,12 @@ impl<'m> LowerState<'m> {
             OFF_CTX_NATIVE_FLOOR_DEPTH,
         );
         if cont_blk.is_some() {
-            let _ =
-                self.emit_store_packed_call_frame(bx, prev_depth, f_prev_mod32, (pc + 1) as u32);
+            let _ = self.emit_store_packed_call_frame(
+                bx,
+                prev_depth,
+                f_saved_view.mod_id,
+                (pc + 1) as u32,
+            );
         }
         let f_target_mod32 = bx.ins().ireduce(types::I32, target_mod64);
         let f_views_base = bx.ins().load(
@@ -10263,42 +10033,7 @@ impl<'m> LowerState<'m> {
         bx.ins().brif(f_is_sent, f_sent_blk, &[], f_ok_blk, &[]);
 
         bx.switch_to_block(f_ok_blk);
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_mod32,
-            self.val_ctx,
-            OFF_CTX_ACTIVE_MOD_ID,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_root_lits,
-            self.val_ctx,
-            OFF_CTX_ROOT_LITS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_export_ics,
-            self.val_ctx,
-            OFF_CTX_EXPORT_ICS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_func_slots,
-            self.val_ctx,
-            OFF_CTX_FUNC_JIT_SLOTS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_fast_slots,
-            self.val_ctx,
-            OFF_CTX_FAST_FUNC_SLOTS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_fun_entry32,
-            self.val_ctx,
-            OFF_CTX_FUN_ENTRY_ID,
-        );
+        f_saved_view.restore(bx, self.val_ctx);
         bx.def_var(self.var_young_top, f_ret_ytop);
         bx.def_var(self.var_y_top, f_ret_ystack);
         bx.def_var(self.var_reds, f_ret_reds);
@@ -10377,7 +10112,7 @@ impl<'m> LowerState<'m> {
         );
         let j_pc64 = bx.ins().ushr_imm(f_ret_x0, 32);
         let j_pc32 = bx.ins().ireduce(types::I32, j_pc64);
-        let j_same_mod = bx.ins().icmp(IntCC::Equal, j_now_mod, f_prev_mod32);
+        let j_same_mod = bx.ins().icmp(IntCC::Equal, j_now_mod, f_saved_view.mod_id);
         let j_ge_prev = bx
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, j_now_depth, prev_depth);
@@ -10409,36 +10144,7 @@ impl<'m> LowerState<'m> {
         bx.ins().brif(j_ok, j_same_blk, &[], j_diff_blk, &[]);
 
         bx.switch_to_block(j_same_blk);
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_root_lits,
-            self.val_ctx,
-            OFF_CTX_ROOT_LITS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_export_ics,
-            self.val_ctx,
-            OFF_CTX_EXPORT_ICS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_func_slots,
-            self.val_ctx,
-            OFF_CTX_FUNC_JIT_SLOTS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_fast_slots,
-            self.val_ctx,
-            OFF_CTX_FAST_FUNC_SLOTS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_fun_entry32,
-            self.val_ctx,
-            OFF_CTX_FUN_ENTRY_ID,
-        );
+        f_saved_view.restore_tables(bx, self.val_ctx);
         if self.is_fast_func() {
             let z32 = bx.ins().iconst(types::I32, 0);
             bx.ins().return_(&[f_ret_x0, z32, z32, z32]);
@@ -10472,42 +10178,7 @@ impl<'m> LowerState<'m> {
         );
 
         bx.switch_to_block(f_restore_done_blk);
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_mod32,
-            self.val_ctx,
-            OFF_CTX_ACTIVE_MOD_ID,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_root_lits,
-            self.val_ctx,
-            OFF_CTX_ROOT_LITS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_export_ics,
-            self.val_ctx,
-            OFF_CTX_EXPORT_ICS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_func_slots,
-            self.val_ctx,
-            OFF_CTX_FUNC_JIT_SLOTS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_fast_slots,
-            self.val_ctx,
-            OFF_CTX_FAST_FUNC_SLOTS_PTR,
-        );
-        bx.ins().store(
-            MemFlags::trusted(),
-            f_prev_fun_entry32,
-            self.val_ctx,
-            OFF_CTX_FUN_ENTRY_ID,
-        );
+        f_saved_view.restore(bx, self.val_ctx);
         bx.ins().jump(f_after_done_chk_blk, &[]);
 
         bx.switch_to_block(f_after_done_chk_blk);
@@ -10547,7 +10218,7 @@ impl<'m> LowerState<'m> {
                 self.val_actor,
                 OFF_ACTOR_REDS,
             );
-            let s_same = bx.ins().icmp(IntCC::Equal, s_mod, f_prev_mod32);
+            let s_same = bx.ins().icmp(IntCC::Equal, s_mod, f_saved_view.mod_id);
             let s_ge = bx
                 .ins()
                 .icmp(IntCC::UnsignedGreaterThanOrEqual, s_depth, f_prev_floor32);
@@ -10562,36 +10233,7 @@ impl<'m> LowerState<'m> {
             bx.ins().brif(s_land, f_land_blk, &[], f_bub, &[]);
 
             bx.switch_to_block(f_land_blk);
-            bx.ins().store(
-                MemFlags::trusted(),
-                f_prev_root_lits,
-                self.val_ctx,
-                OFF_CTX_ROOT_LITS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                f_prev_export_ics,
-                self.val_ctx,
-                OFF_CTX_EXPORT_ICS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                f_prev_func_slots,
-                self.val_ctx,
-                OFF_CTX_FUNC_JIT_SLOTS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                f_prev_fast_slots,
-                self.val_ctx,
-                OFF_CTX_FAST_FUNC_SLOTS_PTR,
-            );
-            bx.ins().store(
-                MemFlags::trusted(),
-                f_prev_fun_entry32,
-                self.val_ctx,
-                OFF_CTX_FUN_ENTRY_ID,
-            );
+            f_saved_view.restore_tables(bx, self.val_ctx);
             self.emit_reload_from_actor(bx);
             let s_tpc32 = bx.ins().ireduce(types::I32, f_ep);
             self.emit_dispatch_synced_local_pc(bx, s_tpc32, f_ep);
@@ -16840,30 +16482,24 @@ impl<'m> LowerState<'m> {
 
     fn emit_load_lit_shape_kt(&self, bx: &mut FunctionBuilder<'_>, shape_idx: usize) -> Value {
         let lits_base = self.load_cur_root_lits_ptr(bx);
-        match self.lit_shapes[shape_idx].source {
-            LitFlatMapKeySource::TupleRoot(root_idx) => {
-                let byte_off = root_idx.saturating_mul(8);
-                if let Ok(off32) = i32::try_from(byte_off) {
-                    bx.ins()
-                        .load(types::I64, MemFlags::trusted(), lits_base, off32)
-                } else {
-                    let addr = bx.ins().iadd_imm(lits_base, byte_off as i64);
-                    bx.ins().load(types::I64, MemFlags::trusted(), addr, 0)
-                }
-            }
-            LitFlatMapKeySource::FlatMapRoot(root_idx) => {
-                let byte_off = root_idx.saturating_mul(8);
-                let map_w = if let Ok(off32) = i32::try_from(byte_off) {
-                    bx.ins()
-                        .load(types::I64, MemFlags::trusted(), lits_base, off32)
-                } else {
-                    let addr = bx.ins().iadd_imm(lits_base, byte_off as i64);
-                    bx.ins().load(types::I64, MemFlags::trusted(), addr, 0)
-                };
-                let map_ptr = self.resolve_direct_ptr(bx, map_w);
-                bx.ins().load(types::I64, MemFlags::trusted(), map_ptr, 8)
-            }
+        let (root_idx, via_flatmap) = match self.lit_shapes[shape_idx].source {
+            LitFlatMapKeySource::TupleRoot(root_idx) => (root_idx, false),
+            LitFlatMapKeySource::FlatMapRoot(root_idx) => (root_idx, true),
+        };
+        let byte_off = root_idx.saturating_mul(8);
+        let root = if let Ok(off32) = i32::try_from(byte_off) {
+            bx.ins()
+                .load(types::I64, MemFlags::trusted(), lits_base, off32)
+        } else {
+            let addr = bx.ins().iadd_imm(lits_base, byte_off as i64);
+            bx.ins().load(types::I64, MemFlags::trusted(), addr, 0)
+        };
+        if !via_flatmap {
+            return root;
         }
+        // The root is the literal flat map itself; its key tuple is the map's first field.
+        let map_ptr = self.resolve_direct_ptr(bx, root);
+        bx.ins().load(types::I64, MemFlags::trusted(), map_ptr, 8)
     }
 
     fn emit_fconv_into_freg(
@@ -16982,13 +16618,62 @@ impl<'m> LowerState<'m> {
     }
 }
 
+/// The active-module view fields of the call context, loaded before a native call into
+/// another function and written back when execution returns to or lands in the caller.
+#[derive(Clone, Copy)]
+struct SavedModuleView {
+    mod_id: Value,
+    root_lits: Value,
+    export_ics: Value,
+    func_slots: Value,
+    fast_slots: Value,
+    fun_entry: Value,
+}
+
+impl SavedModuleView {
+    fn load(bx: &mut FunctionBuilder<'_>, ctx: Value) -> Self {
+        let mut load = |ty, off| bx.ins().load(ty, MemFlags::trusted(), ctx, off);
+        Self {
+            mod_id: load(types::I32, OFF_CTX_ACTIVE_MOD_ID),
+            root_lits: load(types::I64, OFF_CTX_ROOT_LITS_PTR),
+            export_ics: load(types::I64, OFF_CTX_EXPORT_ICS_PTR),
+            func_slots: load(types::I64, OFF_CTX_FUNC_JIT_SLOTS_PTR),
+            fast_slots: load(types::I64, OFF_CTX_FAST_FUNC_SLOTS_PTR),
+            fun_entry: load(types::I32, OFF_CTX_FUN_ENTRY_ID),
+        }
+    }
+
+    /// Restores everything but the module id, for a callee that stayed in the same module.
+    fn restore_tables(&self, bx: &mut FunctionBuilder<'_>, ctx: Value) {
+        let mut store = |val, off| {
+            bx.ins().store(MemFlags::trusted(), val, ctx, off);
+        };
+        store(self.root_lits, OFF_CTX_ROOT_LITS_PTR);
+        store(self.export_ics, OFF_CTX_EXPORT_ICS_PTR);
+        store(self.func_slots, OFF_CTX_FUNC_JIT_SLOTS_PTR);
+        store(self.fast_slots, OFF_CTX_FAST_FUNC_SLOTS_PTR);
+        store(self.fun_entry, OFF_CTX_FUN_ENTRY_ID);
+    }
+
+    fn restore(&self, bx: &mut FunctionBuilder<'_>, ctx: Value) {
+        bx.ins()
+            .store(MemFlags::trusted(), self.mod_id, ctx, OFF_CTX_ACTIVE_MOD_ID);
+        self.restore_tables(bx, ctx);
+    }
+}
+
+/// One lazily-built compiler per sandbox surface, indexed by the surface's discriminant.
+/// `TrustedNode` is the highest surface.
+#[cfg(feature = "jit")]
+const SANDBOX_SURFACE_COUNT: usize = dreamvm_core_code::SandboxSurface::TrustedNode as usize + 1;
+
 /// Multi-module native JIT execution engine caching compiled `SealedNativeArtifact`s per
 /// [`CodeModule`] instance and [`SandboxSurface`] (whole-module for `<= 512` insns, per function
 /// for larger modules), publishing module and function entries with their compiled owner.
 #[cfg(feature = "jit")]
 pub struct JitEngine {
     compiler: Arc<JitCompiler>,
-    sandbox_compilers: [Option<Arc<JitCompiler>>; 5],
+    sandbox_compilers: [Option<Arc<JitCompiler>>; SANDBOX_SURFACE_COUNT],
     cache: CompiledCache,
 }
 
@@ -17085,7 +16770,7 @@ impl JitEngine {
                 JitCompiler::new_host_with_preemption(want_disasm, preemption_enabled)?
                     .with_sandbox_surface(sandbox_surface),
             ),
-            sandbox_compilers: [None, None, None, None, None],
+            sandbox_compilers: std::array::from_fn(|_| None),
             cache: CompiledCache::new(),
         })
     }
@@ -17151,7 +16836,7 @@ impl JitEngine {
     ) -> Result<Self, JitCompileError> {
         Ok(Self {
             compiler: Arc::new(JitCompiler::new_host(want_disasm)?.with_perf_profiler(profiler)),
-            sandbox_compilers: [None, None, None, None, None],
+            sandbox_compilers: std::array::from_fn(|_| None),
             cache: CompiledCache::new(),
         })
     }
@@ -17492,9 +17177,15 @@ impl JitEngine {
         self.cache.compiled_funcs.len()
     }
 
-    /// Executes `mod_name:fun_name(args...)` 100% through Cranelift-compiled native RX machine code
+    /// Executes `mod_name:fun_name(args...)` through Cranelift-compiled native RX machine code
     /// across preemptive reduction slices (`reds = 128` per turn), multi-module `ExportIC` switches,
     /// and tight `Young` heap capacities. Arguments must be immediate BEAM words.
+    ///
+    /// A turn runs in the interpreter instead when a BIF call parked in the previous turn, when
+    /// the code at the current pc is not admitted to native compilation, or when native code
+    /// hands the turn back. The result is `Ok(None)` when `mod_name:fun_name/N` is not exported
+    /// by a loaded module, and [`JitCompileError::MfaTurnLimit`] when the call outlives the
+    /// driver's `100_000`-turn limit. [`Self::execute_tiered_mfa`] answers the same way.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_beam_mfa(
         &mut self,
@@ -17621,7 +17312,7 @@ impl JitEngine {
         let mut fregs = [0.0f64; NUM_F_REGS];
 
         let preemp = self.preemption_enabled();
-        for _ in 0..100_000 {
+        for _ in 0..MFA_DRIVER_MAX_TURNS {
             actor.hot.reds = if preemp { 128 } else { u32::MAX };
             let mut interpret_here = false;
             let outcome = loop {
@@ -17901,11 +17592,16 @@ impl JitEngine {
                 }
             }
         }
-        Ok((None, stats))
+        Err(JitCompileError::MfaTurnLimit {
+            turns: MFA_DRIVER_MAX_TURNS,
+        })
     }
 
-    /// Runs a multi-actor `SimCluster` until quiescence executing every `BeamHome` turn
-    /// through Cranelift-compiled native RX machine code (`SealedNativeArtifact`).
+    /// Runs a multi-actor `SimCluster` until quiescence, compiling each `BeamHome` module on
+    /// first use and running its turns in Cranelift-compiled native RX machine code
+    /// (`SealedNativeArtifact`). A turn runs in the interpreter instead when the code at its pc
+    /// is not admitted to native compilation, when a BIF call parked in the previous turn
+    /// resumes, or when native code hands the turn back.
     pub fn run_sim_cluster_until_quiescent(
         &mut self,
         cluster: &mut SimCluster,
@@ -18315,12 +18011,46 @@ struct CompileQueueState {
 #[path = "tests/compile_claims.rs"]
 mod compile_claims;
 
+#[cfg(all(test, feature = "jit"))]
+#[path = "tests/native_slot_probes.rs"]
+mod native_slot_probes;
+
+#[cfg(test)]
+#[path = "tests/closed_leaf_detection.rs"]
+mod closed_leaf_detection;
+
+#[cfg(test)]
+#[path = "tests/champ_probe_layout.rs"]
+mod champ_probe_layout;
+
 /// The `dream-jit` workers' small-first LIFO queue and in-flight compile counter.
 #[cfg(feature = "jit")]
 struct BackgroundCompiles {
     state: Mutex<CompileQueueState>,
     work_ready: std::sync::Condvar,
     settled: std::sync::Condvar,
+}
+
+/// Scheduler turns the host MFA driver runs before it gives up on a call.
+#[cfg(feature = "jit")]
+const MFA_DRIVER_MAX_TURNS: usize = 100_000;
+
+/// The reductions a turn with a live `budget` may run when the scheduler seeded `seeded` of its
+/// `slice`: the budget less what the scheduler already billed out of the slice.
+#[cfg(feature = "jit")]
+fn dynamic_turn_limit(budget: u32, slice: u32, seeded: u32) -> u32 {
+    budget.saturating_sub(slice.saturating_sub(seeded))
+}
+
+/// The reductions to leave the scheduler, and the overdraft past them, after a turn that ran
+/// `used` reductions of a balance seeded at `seeded`. A budget raised above the slice can run
+/// past the seed.
+#[cfg(feature = "jit")]
+fn settle_dynamic_turn(seeded: u32, used: u32) -> (u32, u64) {
+    (
+        seeded.saturating_sub(used),
+        u64::from(used.saturating_sub(seeded)),
+    )
 }
 
 #[cfg(feature = "jit")]
@@ -18339,29 +18069,29 @@ impl Drop for CompileSenderGuard {
 
 #[cfg(feature = "jit")]
 impl BackgroundCompiles {
+    /// Takes the newest job of the smallest size class: up to `256` instructions, then up to
+    /// [`JIT_WHOLE_MODULE_LIMIT`], then larger units, which `fast_lane_only` workers leave
+    /// alone. Small hot loops and modules therefore never wait behind multi-thousand-instruction
+    /// library compiles. Blocks until a job is available or the queue closes.
     fn pop_next(&self, fast_lane_only: bool) -> Option<CompileJob> {
+        let size_class = |j: &CompileJob| match j.unit_insns {
+            0..=256 => 0u8,
+            n if n <= JIT_WHOLE_MODULE_LIMIT => 1,
+            _ => 2,
+        };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if st.closed {
                 return None;
             }
-            // Prioritize small hot loops/modules (`<= 256`, then `<= 512` insns) in LIFO order so
-            // sub-millisecond tier-ups never wait behind multi-thousand-instruction library compiles.
-            if let Some(pos) = st.jobs.iter().rposition(|j| j.unit_insns <= 256) {
-                let job = st.jobs.remove(pos);
-                st.in_flight += 1;
-                return job;
-            }
-            if let Some(pos) = st
+            let next = st
                 .jobs
                 .iter()
-                .rposition(|j| j.unit_insns <= JIT_WHOLE_MODULE_LIMIT)
-            {
-                let job = st.jobs.remove(pos);
-                st.in_flight += 1;
-                return job;
-            }
-            if !fast_lane_only && let Some(job) = st.jobs.pop_back() {
+                .enumerate()
+                .min_by_key(|&(pos, j)| (size_class(j), core::cmp::Reverse(pos)))
+                .filter(|&(_, j)| !fast_lane_only || size_class(j) < 2)
+                .map(|(pos, _)| pos);
+            if let Some(job) = next.and_then(|pos| st.jobs.remove(pos)) {
                 st.in_flight += 1;
                 return Some(job);
             }
@@ -18617,7 +18347,8 @@ impl SharedJitEngine {
     }
 
     /// Number of OS background `dream-jit` worker threads currently alive (`0` until a tier-up
-    /// claim is queued).
+    /// claim is queued). A worker counts from the moment the queue reserves it, before its
+    /// thread has started running.
     #[must_use]
     pub fn live_worker_count(&self) -> usize {
         self.compiles
@@ -18728,6 +18459,10 @@ impl SharedJitEngine {
     }
 
     /// The number of compiled modules once every queued compile has finished.
+    ///
+    /// The wait covers the jobs queued or running at the time of the call. The count is then read
+    /// from the engine's inventory without the queue's lock, so a unit claimed afterwards may or
+    /// may not be in it.
     pub fn compiled_module_count(&self) -> usize {
         let st = self
             .compiles
@@ -18768,8 +18503,8 @@ impl SharedJitEngine {
         budget: &SliceBudgetHandle,
         max_turns: usize,
     ) -> Result<usize, JitCompileError> {
-        let mut runner = (self.custom_beam_factory_with_handle(budget.clone()))();
         let outer_budget = budget.load_turn_budget();
+        let mut runner = self.build_custom_beam_factory(Some(budget.clone()), outer_budget)();
         Ok(cluster.run_until_quiescent_with(
             outer_budget,
             max_turns,
@@ -18798,8 +18533,8 @@ impl SharedJitEngine {
         budget: &SliceBudgetHandle,
         stop_flag: &core::sync::atomic::AtomicBool,
     ) -> Option<i32> {
-        let mut runner = (self.custom_beam_factory_with_handle(budget.clone()))();
         let outer_budget = budget.load_turn_budget();
+        let mut runner = self.build_custom_beam_factory(Some(budget.clone()), outer_budget)();
         cluster.park_until_halt_or_stop(
             outer_budget,
             stop_flag,
@@ -18817,6 +18552,16 @@ impl SharedJitEngine {
     /// Builds a scheduler `CustomBeamFactory` whose turns read `budget.load_turn_budget()`
     /// (`Ordering::Relaxed`, `0` inner-loop cost), supporting live `SliceBudgetHandle::set_reductions`
     /// updates and fixed `Cooperative` (`u32::MAX`) execution.
+    ///
+    /// The scheduler running these turns must use `budget`'s current value as its slice. It bills
+    /// the work it handled between turns out of that slice before each turn, and a turn runs for
+    /// the live budget less that bill.
+    ///
+    /// The scheduler decides whether a turn enters the callback at all: the process's active
+    /// module must be loaded, it must not be excluded from the JIT, and no every-process
+    /// breakpoint or causal ingress rule may be active. Inside the callback, a parked BIF call resumes in the interpreter, as does a pc without
+    /// compiled code, and a module switch or interpreter handback loops back until the turn
+    /// yields or ends.
     pub fn custom_beam_factory_with_handle(
         &self,
         budget: SliceBudgetHandle,
@@ -18825,10 +18570,12 @@ impl SharedJitEngine {
         self.build_custom_beam_factory(Some(budget), init)
     }
 
+    /// `slice_budget` is the slice the scheduler seeds each turn from, and the fixed turn
+    /// budget when there is no `budget_handle`.
     fn build_custom_beam_factory(
         &self,
         budget_handle: Option<SliceBudgetHandle>,
-        fallback_budget: u32,
+        slice_budget: u32,
     ) -> dreamvm_core_exec::cluster::CustomBeamFactory {
         let shared = self.clone();
         Arc::new(move || {
@@ -18852,11 +18599,12 @@ impl SharedJitEngine {
                     let reduction_budget = match &handle_c {
                         Some(h) => {
                             let dyn_b = h.load_turn_budget();
-                            actor.hot.reds = dyn_b;
+                            actor.hot.reds = dynamic_turn_limit(dyn_b, slice_budget, seeded_reds);
                             dyn_b
                         }
-                        None => fallback_budget,
+                        None => slice_budget,
                     };
+                    let turn_limit = actor.hot.reds;
                     let mut interpret_here = false;
                     let outcome = loop {
                         let active_mod_id = match &actor.exec.home {
@@ -19042,6 +18790,9 @@ impl SharedJitEngine {
                                     .enter_jit_module(&mut actor.hot, &mut ctx)
                                 {
                                     Ok(p) => p,
+                                    // Only an artifact whose signature or entry bounds are
+                                    // wrong fails to enter; the process faults as a bad pc. No
+                                    // scheduler consumer takes a typed error from this callback.
                                     Err(_) => {
                                         ctx.sync_native_depths_into_exec(&actor.hot);
                                         break crate::helpers::RawOutcomePair {
@@ -19136,16 +18887,14 @@ impl SharedJitEngine {
                             .unwrap_or(TurnOutcome::fault(FAULT_BAD_PC));
                     };
 
-                    if handle_c.is_some() && reduction_budget != seeded_reds {
-                        let used = reduction_budget.saturating_sub(actor.hot.reds);
-                        if used <= seeded_reds {
-                            actor.hot.reds = seeded_reds - used;
-                        } else {
-                            actor.hot.reds = 0;
-                            let extra = u64::from(used - seeded_reds);
+                    if handle_c.is_some() {
+                        let used = turn_limit.saturating_sub(actor.hot.reds);
+                        let (left, overdraft) = settle_dynamic_turn(seeded_reds, used);
+                        actor.hot.reds = left;
+                        if overdraft != 0 {
                             let cold = actor.cold_mut();
                             cold.reductions_overdraft =
-                                cold.reductions_overdraft.saturating_add(extra);
+                                cold.reductions_overdraft.saturating_add(overdraft);
                         }
                     }
                     outcome
@@ -19297,6 +19046,7 @@ mod spec_verified_tier2_tests {
         ));
     }
 
+    #[cfg(feature = "jit")]
     #[test]
     fn jit_compiler_new_for_triple_rejects_unsupported_architectures() {
         use core::str::FromStr as _;

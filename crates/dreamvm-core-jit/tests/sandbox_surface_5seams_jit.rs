@@ -223,6 +223,8 @@ hidden(X) -> X * X.
     shared_jit
         .run_sim_cluster_tiered_until_quiescent(&mut cluster, 4_000, 128)
         .expect("tiered cluster run");
+    // The policy is enforced on native code: the hot loop's module was compiled for it.
+    assert!(shared_jit.compiled_module_count() >= 1);
 
     for (label, pid, expected) in [
         ("pure_hot_loop", p_loop, RawWord::small(7)),

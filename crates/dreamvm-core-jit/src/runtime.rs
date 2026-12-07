@@ -109,6 +109,11 @@ pub enum JitCompileError {
     NonImmediateMfaArgument {
         index: usize,
     },
+    /// The host MFA driver ran `turns` scheduler turns without the call finishing, which is
+    /// not the same as the function being missing: that answers `Ok(None)`.
+    MfaTurnLimit {
+        turns: usize,
+    },
     /// Offline AOT compilation encountered an immediate atom ID above `FrozenAtomBase::len()`.
     UnfrozenAtom {
         atom_id: u32,
@@ -162,6 +167,10 @@ impl core::fmt::Display for JitCompileError {
                     "host MFA argument {index} must be an immediate BEAM word"
                 )
             }
+            Self::MfaTurnLimit { turns } => write!(
+                f,
+                "host MFA call did not finish within {turns} scheduler turns"
+            ),
             Self::UnfrozenAtom {
                 atom_id,
                 frozen_len,

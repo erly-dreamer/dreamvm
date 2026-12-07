@@ -250,6 +250,38 @@ fn an_aot_object_binds_only_where_the_loader_made_the_same_nif_stub_rewrites() {
     assert_ne!(lacking.aot_key(), compiled.meta.aot_key);
 }
 
+/// Every emitted call into the runtime counts as a helper callout, the scalar `phash2` calls
+/// included.
+#[test]
+fn each_inline_phash2_call_counts_as_a_helper_callout() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let helper_callouts = |name: &str, body: &str| -> usize {
+        let beam = compile_erl_to_beam(
+            tmp.path(),
+            name,
+            &format!("-module({name}).\n-export([f/1]).\nf(X) -> {body}.\n"),
+        );
+        let frozen = std::sync::Arc::new(
+            FrozenAtomBase::from_beam_iff_slices([beam.as_slice()]).expect("frozen atoms"),
+        );
+        let atoms = AtomTable::with_frozen_base(std::sync::Arc::clone(&frozen));
+        let mut server = CodeServer::new();
+        let loaded = load_beam_module(&beam, &atoms).expect("load .beam");
+        let mod_atom = loaded.name_atom;
+        let _ = server.register_module(loaded);
+        let _ = server.global_literals();
+        let code_mod = server
+            .get_by_id(server.active_id_of(mod_atom).expect("active mod_id"))
+            .expect("registered CodeModule");
+        compile_module_aot_object(code_mod, &frozen, None)
+            .expect("AOT emit")
+            .helper_callouts_emitted
+    };
+    let without = helper_callouts("phash2_absent", "X");
+    let with = helper_callouts("phash2_present", "erlang:phash2(X)");
+    assert_eq!(with, without + 1);
+}
+
 #[test]
 fn aot_rejects_big_endian_aarch64() {
     let module = CodeModule::new(1, &[Insn::ret(0)], [], &[], 0);

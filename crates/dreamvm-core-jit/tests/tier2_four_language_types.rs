@@ -714,6 +714,10 @@ compile_loop(I, Count, TotalBytes) ->
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1_000.0;
     let jit_units = shared_jit.compiled_module_count();
     assert!(
+        jit_units >= 1,
+        "the self-hosted compile must run at least one module's native code"
+    );
+    assert!(
         shared_jit.live_worker_count() >= 1,
         "SharedJitEngine must lazily spawn background worker(s) once hot units claim tier-up"
     );

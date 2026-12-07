@@ -166,4 +166,6 @@ required-features = ["jit"]
 name = "exec_semantics_otp29"
 required-features = ["jit"]
 
-
+[[test]]
+name = "jit_bif_and_refresh_regressions"
+required-features = ["jit"]

@@ -393,6 +393,48 @@ fn queue_shutdown_releases_queued_claims() {
 }
 
 #[test]
+fn the_queue_hands_out_the_newest_job_of_the_smallest_size_class() {
+    let engine = SharedJitEngine::new(false).expect("host JIT");
+    // Queue order, oldest first, with the size each job claims.
+    let sizes = [
+        JIT_WHOLE_MODULE_LIMIT + 1,
+        256,
+        JIT_WHOLE_MODULE_LIMIT,
+        1,
+        JIT_WHOLE_MODULE_LIMIT + 2,
+        257,
+    ];
+    // Each claim needs its own module.
+    let modules: Vec<_> = sizes.iter().map(|_| small_module()).collect();
+    {
+        let mut st = engine.compiles.state.lock().unwrap();
+        for (&unit_insns, (cs, id)) in sizes.iter().zip(&modules) {
+            let mut queued = job(cs, *id, 0);
+            queued.unit_insns = unit_insns;
+            st.jobs.push_back(queued);
+        }
+    }
+    let drained = |fast_lane_only: bool, count: usize| -> Vec<usize> {
+        (0..count)
+            .map(|_| {
+                let job = engine.compiles.pop_next(fast_lane_only).expect("a job");
+                let insns = job.unit_insns;
+                drop(job);
+                engine.compiles.finish(1);
+                insns
+            })
+            .collect()
+    };
+    // The fast lane takes the small classes newest first and then leaves the large units.
+    assert_eq!(drained(true, 4), [1, 256, 257, JIT_WHOLE_MODULE_LIMIT]);
+    // The general lane then takes the large units, newest first.
+    assert_eq!(
+        drained(false, 2),
+        [JIT_WHOLE_MODULE_LIMIT + 2, JIT_WHOLE_MODULE_LIMIT + 1]
+    );
+}
+
+#[test]
 fn a_worker_panic_releases_its_claim_and_the_queue_behind_it() {
     let (running, running_id) = small_module();
     let (queued, queued_id) = small_module();
@@ -477,5 +519,59 @@ fn cancelled_claims_are_released_before_the_queue_settles() {
             assert_eq!(engine.compiled_module_count(), 0); // Waits for the queue.
             assert_eq!(whole_claim(&cs, id), WHOLE_MODULE_IDLE);
         });
+    }
+}
+
+#[test]
+fn a_dynamic_budget_turn_runs_the_slice_less_what_the_scheduler_billed() {
+    // Unbilled: the live budget is the limit, whatever the scheduler seeded.
+    assert_eq!(dynamic_turn_limit(1_000, 1_000, 1_000), 1_000);
+    assert_eq!(dynamic_turn_limit(4_000, 1_000, 1_000), 4_000);
+    // 400 of a 1000 slice went to collections between turns.
+    assert_eq!(dynamic_turn_limit(1_000, 1_000, 600), 600);
+    // A raised budget keeps the bill, and a lowered one still charges it.
+    assert_eq!(dynamic_turn_limit(2_000, 1_000, 600), 1_600);
+    assert_eq!(dynamic_turn_limit(500, 1_000, 600), 100);
+    assert_eq!(dynamic_turn_limit(300, 1_000, 600), 0);
+}
+
+#[test]
+fn a_dynamic_budget_turn_leaves_the_scheduler_one_balance_and_the_overdraft() {
+    assert_eq!(settle_dynamic_turn(600, 250), (350, 0));
+    assert_eq!(settle_dynamic_turn(600, 600), (0, 0));
+    // Only a budget raised above the slice runs past the seed.
+    assert_eq!(settle_dynamic_turn(600, 1_600), (0, 1_000));
+    assert_eq!(settle_dynamic_turn(0, 0), (0, 0));
+}
+
+/// A call that never finishes is not a missing export: only the latter is `Ok(None)`.
+#[test]
+fn the_mfa_driver_tells_a_call_that_never_finishes_from_a_missing_export() {
+    let mut cs = CodeServer::new();
+    let atom = dreamvm_core_word::ATOM_OK;
+    let mut module = CodeModule::new(atom, &[Insn::jump(0)], [], &[], 0);
+    module.exports.insert((atom, 0), 0);
+    cs.register_module(module);
+    let atoms = AtomTable::with_bootstrap();
+    let mut jit = JitEngine::new(false).expect("host JIT");
+
+    let missing = jit.execute_beam_mfa(&cs, &atoms, "ok", "absent", &[], 128, 0);
+    assert!(matches!(missing, Ok(None)));
+    for tiered in [false, true] {
+        let outcome = if tiered {
+            jit.execute_tiered_mfa(&cs, &atoms, "ok", "ok", &[], 128, 0)
+                .map(|(result, _)| result)
+        } else {
+            jit.execute_beam_mfa(&cs, &atoms, "ok", "ok", &[], 128, 0)
+        };
+        assert!(
+            matches!(
+                outcome,
+                Err(JitCompileError::MfaTurnLimit {
+                    turns: MFA_DRIVER_MAX_TURNS
+                })
+            ),
+            "tiered={tiered}: {outcome:?}"
+        );
     }
 }
