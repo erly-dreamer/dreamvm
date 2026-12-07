@@ -2428,18 +2428,14 @@ impl InetPort {
         data: &[u8],
     ) -> Option<DriverControl> {
         static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
-        if self.lock().opts.netns.is_none() {
-            return None;
-        }
+        self.lock().opts.netns.as_ref()?;
         let resources_key = (self.host.code)().resources.table_id();
         if !has_registered_vm(resources_key) {
             return None;
         }
         let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         let (deferred, cx, _) = self.run(caller, None, |desc, cx| {
-            if desc.opts.netns.is_none() {
-                return None;
-            }
+            desc.opts.netns.as_ref()?;
             desc.port_rev = desc.port_rev.wrapping_add(1);
             if desc.closing != Closing::No {
                 return Some(Err(Err(ATOM_BADARG)));
@@ -2793,6 +2789,7 @@ mod tests {
     use super::testing::{CALLER, Harness, connected};
     use super::*;
     use crate::net::fd_custody::ReactorWaker;
+    use dreamvm_core_actor::io_port_driver::PortControlStart;
     use rustix::net::{AddressFamily, SocketType};
 
     #[test]
@@ -5667,5 +5664,281 @@ mod tests {
         assert!(host.reactor.port_keys().is_empty());
         assert!(open().is_ok());
         host.stop();
+    }
+
+    /// A VM that can park callers, with a `netns` path that is a FIFO: a dirty
+    /// worker opening it waits until [`Self::release`].
+    struct Netns {
+        harness: Harness,
+        _realtime: dreamvm_nif::typed_bif::DirtyBifWakerGuard,
+        _dir: testing::LocalDir,
+        fifo: Vec<u8>,
+        caller: RawWord,
+        slot: Arc<dreamvm_core_actor::PidSlot>,
+    }
+
+    impl Netns {
+        fn new() -> Self {
+            let harness = Harness::new();
+            let realtime = dreamvm_nif::typed_bif::register_dirty_bif_waker(
+                (harness.host.code)().resources.table_id(),
+                Arc::new(AtomTable::with_bootstrap()),
+                Arc::default(),
+                Arc::new(|_| true),
+                Arc::default(),
+            );
+            let dir = testing::LocalDir::new("netns");
+            let fifo = dir.path("ns");
+            let (kind, mode) = (
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            );
+            rustix::fs::mknodat(rustix::fs::CWD, fifo.as_slice(), kind, mode, 0).expect("mkfifo");
+            let (_, caller, idx) = harness.host.trap.dir.reserve_pid_on(0);
+            let slot = harness.host.trap.dir.shards[0].slot_arc(idx);
+            Self {
+                harness,
+                _realtime: realtime,
+                _dir: dir,
+                fifo,
+                caller,
+                slot: slot.expect("caller slot"),
+            }
+        }
+
+        /// An unopened TCP port with `netns` as its option.
+        fn port(&self, netns: &[u8]) -> (RawWord, Arc<InetPort>) {
+            let (port, inet) = open_tcp(&self.harness);
+            inet.lock().opts.netns = Some(netns.to_vec());
+            (port, inet)
+        }
+
+        fn start(&self, port: RawWord, cmd: u32, data: &[u8]) -> PortControlStart {
+            let (table, trap) = (&self.harness.host.table, self.harness.host.trap.as_ref());
+            table
+                .port_control_start(port, self.caller, CONTROL_MAGIC + cmd, data, trap)
+                .expect("an open port")
+        }
+
+        fn park(&self, port: RawWord, cmd: u32, data: &[u8]) -> u64 {
+            match self.start(port, cmd, data) {
+                PortControlStart::Parked(ticket) => {
+                    assert_eq!((ticket.port, ticket.return_binary), (port, false));
+                    ticket.request_id
+                }
+                ready => panic!("did not park: {ready:?}"),
+            }
+        }
+
+        /// The replies that reached the caller since the last call.
+        fn replies(&self) -> Vec<(u64, Result<Vec<u8>, u32>)> {
+            let mut drained = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
+            self.slot.drain_into(&mut drained);
+            drained
+                .into_iter()
+                .filter_map(|sig| match sig {
+                    SignalEnvelope::PortControlComplete {
+                        request_id,
+                        outcome,
+                    } => Some((request_id, outcome)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The next reply, from a worker.
+        fn await_reply(&self) -> (u64, Result<Vec<u8>, u32>) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(reply) = self.replies().pop() {
+                    return reply;
+                }
+                assert!(Instant::now() < deadline, "no reply from the worker");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Lets a worker's `open(2)` return. `setns(2)` then refuses the FIFO.
+        fn release(&self) {
+            let flags = rustix::fs::OFlags::WRONLY;
+            let mode = rustix::fs::Mode::empty();
+            drop(rustix::fs::open(self.fifo.as_slice(), flags, mode).expect("open the FIFO"));
+        }
+
+        fn assert_idle(&self, inet: &InetPort) {
+            assert!(inet.lock().pending_netns.is_empty());
+            assert!(self.harness.host.netns_waiters().is_empty());
+        }
+    }
+
+    const OPEN_TCP: &[u8] = &[1, 1, 0];
+
+    #[test]
+    fn a_netns_open_runs_on_a_dirty_worker() {
+        let vm = Netns::new();
+        let (port, inet) = vm.port(&vm.fifo);
+        let id = vm.park(port, req::OPEN, OPEN_TCP);
+        // The port answers others meanwhile, and the wait is not a monitor.
+        let second = vm.start(port, req::OPEN, OPEN_TCP);
+        assert!(
+            matches!(&second, PortControlStart::Ready { reply, .. } if *reply == error("ealready")),
+            "got {second:?}"
+        );
+        let info = vm.harness.host.table.port_info(port).expect("open");
+        assert_eq!(info.monitors, []);
+        assert_eq!(vm.replies(), []);
+        vm.release();
+        assert_eq!(vm.await_reply(), (id, Ok(error("einval"))));
+        vm.assert_idle(&inet);
+        vm.harness.host.stop();
+        assert_eq!(vm.replies(), []);
+    }
+
+    /// `setns(2)` needs `CAP_SYS_ADMIN` even for the namespace the thread is
+    /// in, so without it both ways to open fail alike.
+    #[test]
+    fn a_netns_open_answers_as_the_inline_one_does() {
+        let vm = Netns::new();
+        let own = b"/proc/self/ns/net";
+        let (_, inline) = vm.port(own);
+        let expected = InetDriver(Arc::clone(&inline)).control(CONTROL_MAGIC + req::OPEN, OPEN_TCP);
+        let (port, inet) = vm.port(own);
+        let id = vm.park(port, req::OPEN, OPEN_TCP);
+        assert_eq!(vm.await_reply(), (id, expected.clone()));
+        assert_eq!(inet.lock().state, inline.lock().state);
+        assert_eq!(inet.lock().socket.is_some(), expected == Ok(ok(&[])));
+        vm.assert_idle(&inet);
+        vm.harness.host.stop();
+    }
+
+    #[test]
+    fn closing_a_port_fails_its_netns_request_at_once() {
+        let vm = Netns::new();
+        let (port, inet) = vm.port(&vm.fifo);
+        let id = vm.park(port, req::OPEN, OPEN_TCP);
+        close(&vm.harness, port);
+        assert_eq!(vm.replies(), [(id, Err(ATOM_BADARG))]);
+        vm.assert_idle(&inet);
+        vm.release();
+        vm.harness.host.stop();
+        assert_eq!(vm.replies(), []);
+    }
+
+    #[test]
+    fn a_flushing_close_fails_a_netns_request_at_once() {
+        let vm = Netns::new();
+        let (port, inet, _donor, _peer) = queued_port(&vm.harness);
+        inet.lock().opts.netns = Some(vm.fifo.clone());
+        let id = vm.park(port, req::GETIFADDRS, &[]);
+        close(&vm.harness, port);
+        assert_eq!(inet.lock().closing, Closing::Flushing);
+        assert_eq!(vm.replies(), [(id, Err(ATOM_BADARG))]);
+        vm.assert_idle(&inet);
+        // A request that reaches the closing driver does not start.
+        let late = InetDriver(Arc::clone(&inet)).control_or_defer(
+            vm.caller,
+            CONTROL_MAGIC + req::GETIFADDRS,
+            &[],
+        );
+        assert!(matches!(late, DriverControl::Ready(Err(ATOM_BADARG))));
+        vm.release();
+    }
+
+    #[test]
+    fn fdopen_supersedes_a_netns_open() {
+        let vm = Netns::new();
+        let (port, inet) = vm.port(&vm.fifo);
+        let id = vm.park(port, req::OPEN, OPEN_TCP);
+        let donor = testing::socket(AddressFamily::INET, SocketType::STREAM).expect("donor");
+        let mut request = vec![1, 1];
+        request.extend_from_slice(&donor.as_raw_fd().to_be_bytes());
+        request.extend_from_slice(&0u32.to_be_bytes());
+        let fdopen = vm.start(port, req::FDOPEN, &request);
+        assert!(
+            matches!(&fdopen, PortControlStart::Ready { reply, .. } if *reply == ok(&[])),
+            "got {fdopen:?}"
+        );
+        assert_eq!(vm.replies(), [(id, Ok(error("exbadseq")))]);
+        vm.assert_idle(&inet);
+        // What the worker still brings is dropped.
+        let late = testing::socket(AddressFamily::INET, SocketType::STREAM).expect("late");
+        inet.finish_netns(id, NetnsDone::Open(Ok(late)));
+        assert_eq!(inet.lock().donor_fd, Some(donor.as_raw_fd()));
+        assert_eq!(vm.replies(), []);
+        vm.release();
+        vm.harness.host.stop();
+    }
+
+    #[test]
+    fn an_exited_caller_cancels_only_its_own_netns_requests() {
+        let vm = Netns::new();
+        let (port, inet) = vm.port(&vm.fifo);
+        let (_, other, _) = vm.harness.host.trap.dir.reserve_pid_on(0);
+        let id = vm.park(port, req::OPEN, OPEN_TCP);
+        vm.harness.host.on_process_exit(other);
+        assert!(inet.lock().pending_netns.iter().any(|p| p.request_id == id));
+        vm.harness.host.on_process_exit(vm.caller);
+        vm.assert_idle(&inet);
+        vm.release();
+        vm.harness.host.stop();
+        assert_eq!(vm.replies(), []);
+    }
+
+    #[test]
+    fn a_netns_job_that_never_ran_or_panicked_still_answers() {
+        let vm = Netns::new();
+        let (port, inet) = vm.port(&vm.fifo);
+        for (started, outcome) in [(false, Ok(error("system_limit"))), (true, Err(ATOM_BADARG))] {
+            let id = vm.park(port, req::OPEN, OPEN_TCP);
+            drop(NetnsCompletionGuard {
+                port: Arc::downgrade(&inet),
+                request_id: id,
+                started,
+            });
+            assert_eq!(vm.replies(), [(id, outcome)]);
+            vm.assert_idle(&inet);
+            vm.release();
+        }
+        vm.harness.host.stop();
+    }
+
+    /// Without a waker for parked callers the request is answered in place.
+    #[test]
+    fn a_stepped_vm_answers_a_netns_open_in_place() {
+        let harness = Harness::new();
+        let (_, inet) = open_tcp(&harness);
+        inet.lock().opts.netns = Some(b"/nonexistent/ns".to_vec());
+        let control =
+            InetDriver(inet).control_or_defer(CALLER, CONTROL_MAGIC + req::OPEN, OPEN_TCP);
+        assert!(
+            matches!(&control, DriverControl::Ready(Ok(reply)) if *reply == error("enoent")),
+            "got {control:?}"
+        );
+        harness.host.stop();
+    }
+
+    #[test]
+    fn port_info_lists_one_monitor_for_each_waiting_accept() {
+        let harness = Harness::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let mut desc = Desc::new(InetProto::Tcp);
+        desc.install_socket(listener.into());
+        desc.family = Some(Family::Inet);
+        desc.state = STATE_LISTENING;
+        let (port, inet, owner, _slot) = held_port(&harness, InetProto::Tcp, desc);
+        rustix::io::ioctl_fionbio(inet.lock().socket.as_ref().expect("socket"), true)
+            .expect("nonblock");
+        let monitors = || harness.host.table.port_info(port).map(|info| info.monitors);
+        assert_eq!(monitors(), Some(vec![]));
+        let driver = InetDriver(inet);
+        for _ in 0..2 {
+            let accept = CONTROL_MAGIC + req::ACCEPT;
+            let reply = driver.control_from(owner, accept, &INFINITY.to_be_bytes());
+            assert_eq!(reply.map(|r| r[0]), Ok(REP_OK));
+        }
+        assert_eq!(monitors(), Some(vec![owner, owner]));
+        harness.host.on_process_exit(owner);
+        assert_eq!(monitors(), Some(vec![]));
+        harness.host.stop();
     }
 }

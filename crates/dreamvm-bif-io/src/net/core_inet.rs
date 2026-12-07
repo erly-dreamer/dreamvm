@@ -24,7 +24,9 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
-use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
+use dreamvm_core_bif::yielding::{
+    CoreYieldStep, CoreYieldingBif, ExcClass, raise_cold_raw, yield_core_bif,
+};
 use dreamvm_core_bif::{
     BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
     RegionOwnerBifExt,
@@ -35,12 +37,13 @@ use dreamvm_core_heap::binary::{
     read_binary_range_any_offset_in_heap, read_whole_byte_len_in_heap,
 };
 use dreamvm_core_heap::cold_resources::{
-    ColdHandleId, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
     alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::region::{HeapMut, RegionOwner, TurnRead};
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
+use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{
     ATOM_DOWN, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, HDR_BIG_INT, HDR_FLATMAP, HDR_HAMT_NODE,
     HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, NIL_RAW, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG,
@@ -1476,11 +1479,20 @@ impl CoreSocketResource {
         change: impl FnOnce(&mut CoreRequestQueues) -> requests::CoreRequestChange<R>,
         unlinked_candidates: impl FnOnce(&R) -> Vec<RawWord>,
     ) -> (R, bool, Option<CorePendingSelect>) {
-        let mut ctrl = self.control();
+        self.update_requests_locked(&mut self.control(), change, unlinked_candidates)
+    }
+
+    /// [`Self::update_requests`] for a caller that holds the `control` lock.
+    fn update_requests_locked<R>(
+        &self,
+        ctrl: &mut SocketControlState,
+        change: impl FnOnce(&mut CoreRequestQueues) -> requests::CoreRequestChange<R>,
+        unlinked_candidates: impl FnOnce(&R) -> Vec<RawWord>,
+    ) -> (R, bool, Option<CorePendingSelect>) {
         let (result, activated) = change(&mut ctrl.requests);
         let out = match activated {
             Some(next) => {
-                if self.push_select_locked(&mut ctrl, next, None) {
+                if self.push_select_locked(ctrl, next, None) {
                     (result, true, None)
                 } else if !ctrl.closed {
                     (result, false, Some(next))
@@ -1491,7 +1503,7 @@ impl CoreSocketResource {
             None => (result, false, None),
         };
         for pid in unlinked_candidates(&out.0) {
-            self.unlink_if_unreferenced(&ctrl, pid);
+            self.unlink_if_unreferenced(ctrl, pid);
         }
         out
     }
@@ -8608,8 +8620,12 @@ pub fn cbif_prim_socket_nif_sendfile_5<'ctx, 'call, 'vm>(
     let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(1)) else {
         return BifRet::err(BifErr::BadArity);
     };
+    // Without a handle the call could not wait for the socket (`nif_sendfile`).
+    let Some(select_ref) = parse_select_ref_id(&env.ctx.heap, ref_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
     queued_request_parking(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
-        cbif_prim_socket_nif_sendfile_5_now(env, args)
+        cbif_prim_socket_nif_sendfile_5_now(env, args, select_ref)
     })
 }
 
@@ -8617,6 +8633,7 @@ pub fn cbif_prim_socket_nif_sendfile_5<'ctx, 'call, 'vm>(
 fn cbif_prim_socket_nif_sendfile_5_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
+    select_ref: u64,
 ) -> RequestBody<'call> {
     let [sock_v, _ref_v, offset_v, count_v, file_v] = args else {
         return RequestBody::Finished(BifRet::err(BifErr::BadArity));
@@ -8664,7 +8681,7 @@ fn cbif_prim_socket_nif_sendfile_5_now<'call>(
         ctrl.sendfile_source = Some(source);
     }
     res.counters.sendfile().started();
-    send_file_now(env, args, id, &res, offset, count)
+    send_file_now(env, args, id, &res, select_ref, offset, count)
 }
 
 /// `prim_socket:nif_sendfile/4` (`(SRef, SendRef, Offset, Count)`): continue
@@ -8676,8 +8693,12 @@ pub fn cbif_prim_socket_nif_sendfile_4<'ctx, 'call, 'vm>(
     let (Some(sock_v), Some(ref_v)) = (args.first(), args.get(1)) else {
         return BifRet::err(BifErr::BadArity);
     };
+    // Without a handle the call could not wait for the socket (`nif_sendfile`).
+    let Some(select_ref) = parse_select_ref_id(&env.ctx.heap, ref_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
     queued_request_parking(env, CoreRequestKind::Writer, *sock_v, *ref_v, |env| {
-        cbif_prim_socket_nif_sendfile_4_now(env, args)
+        cbif_prim_socket_nif_sendfile_4_now(env, args, select_ref)
     })
 }
 
@@ -8685,6 +8706,7 @@ pub fn cbif_prim_socket_nif_sendfile_4<'ctx, 'call, 'vm>(
 fn cbif_prim_socket_nif_sendfile_4_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
+    select_ref: u64,
 ) -> RequestBody<'call> {
     let [sock_v, _ref_v, offset_v, count_v] = args else {
         return RequestBody::Finished(BifRet::err(BifErr::BadArity));
@@ -8711,7 +8733,7 @@ fn cbif_prim_socket_nif_sendfile_4_now<'call>(
             alloc_tuple2_raw(env.ctx, inv, state),
         ));
     }
-    send_file_now(env, args, id, &res, offset, count)
+    send_file_now(env, args, id, &res, select_ref, offset, count)
 }
 
 /// `prim_socket:nif_sendfile/1`: close the duplicated file after an
@@ -8758,8 +8780,8 @@ fn alloc_error_invalid<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, what: &str) -
 }
 
 /// The transfer calls of one `nif_sendfile` call and how it ended:
-/// `Ok` when the transfer completed, `WouldBlock` when the socket filled (or
-/// an immutable source used up its quantum), or the failing call's error.
+/// `Ok` when the transfer completed, `WouldBlock` when the socket filled, or
+/// the failing call's error.
 struct SendfileRun {
     /// The bytes each transfer call moved, in order.
     calls: Vec<usize>,
@@ -8808,58 +8830,136 @@ fn sendfile_loop(
     SendfileRun { calls, end }
 }
 
-/// Sends immutable archive bytes from `offset`, at most a 64 KiB quantum in
-/// at most four calls per slot, so a large source yields between selects.
-fn send_immutable(
-    sock: &CoreSocketBacking,
-    bytes: &[u8],
-    mut offset: u64,
-    remaining: usize,
-) -> SendfileRun {
-    const IMMUTABLE_QUANTUM: usize = 64 * 1024;
-    const IMMUTABLE_ATTEMPTS: usize = 4;
-    let available = usize::try_from(offset)
-        .ok()
-        .and_then(|start| bytes.len().checked_sub(start))
-        .unwrap_or(0);
-    let target_total = if remaining == 0 {
-        available
-    } else {
-        remaining.min(available)
-    };
-    let mut calls = Vec::new();
-    let mut sent = 0usize;
-    let mut attempts = 0usize;
-    let end = loop {
-        if sent >= target_total {
-            break Ok(());
-        }
-        if sent >= IMMUTABLE_QUANTUM || attempts >= IMMUTABLE_ATTEMPTS {
-            break Err(io::Error::from(io::ErrorKind::WouldBlock));
-        }
-        let step = (target_total - sent).min(IMMUTABLE_QUANTUM - sent);
-        let start = offset as usize;
-        let result = sock.send_with_flags(&bytes[start..start + step], libc::MSG_NOSIGNAL);
-        let n = *result.as_ref().unwrap_or(&0);
-        calls.push(n);
-        sent += n;
-        match result {
-            Ok(0) => break Ok(()),
-            Ok(n) => {
-                attempts += 1;
-                offset += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => break Err(e),
-        }
-    };
-    SendfileRun { calls, end }
+/// How an immutable transfer stopped.
+enum ImmutableSendEnd {
+    Done,
+    /// The socket is full.
+    Blocked,
+    Failed(io::Error),
+    Closed,
 }
 
-/// The writer turn and selected source a sendfile running on the dirty I/O
-/// pool holds. Its finisher lets go of it; dropped without one (the caller
-/// exited, or the pool refused the job) it clears the source and passes the
-/// turn on once the transfer has stopped.
+/// A sendfile from immutable archive bytes, sent in quanta with the caller's
+/// turns between them. It keeps the writer turn and the selected source
+/// throughout, and its [`SendfileHold`] lets go of both if the caller exits.
+struct ImmutableSendfileYield {
+    hold: SendfileHold,
+    select_ref: u64,
+    bytes: Arc<[u8]>,
+    /// What is left to send.
+    range: std::ops::Range<usize>,
+    sent: usize,
+}
+
+impl ImmutableSendfileYield {
+    const QUANTUM: usize = 64 * 1024;
+    const ATTEMPTS: usize = 4;
+    const QUANTUM_REDUCTIONS: u32 = 1_000;
+
+    /// Sends `remaining` bytes from `offset`, or all from there if it is 0.
+    fn new(
+        hold: SendfileHold,
+        select_ref: u64,
+        bytes: Arc<[u8]>,
+        offset: u64,
+        remaining: usize,
+    ) -> Self {
+        let start = usize::try_from(offset).map_or(bytes.len(), |at| at.min(bytes.len()));
+        let end = match remaining {
+            0 => bytes.len(),
+            n => start.saturating_add(n).min(bytes.len()),
+        };
+        Self {
+            hold,
+            select_ref,
+            bytes,
+            range: start..end,
+            sent: 0,
+        }
+    }
+
+    /// Sends up to a quantum. `None` means that there is more to send and the
+    /// socket may take it.
+    fn send_quantum(&mut self) -> Option<ImmutableSendEnd> {
+        let guard = self
+            .hold
+            .socket
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sock) = guard.as_ref() else {
+            return Some(ImmutableSendEnd::Closed);
+        };
+        let counters = self.hold.socket.counters.sendfile();
+        let quantum_end = self.range.end.min(self.range.start + Self::QUANTUM);
+        for _ in 0..Self::ATTEMPTS {
+            if self.range.is_empty() {
+                return Some(ImmutableSendEnd::Done);
+            }
+            if self.range.start == quantum_end {
+                return None;
+            }
+            let chunk = &self.bytes[self.range.start..quantum_end];
+            let result = sock.send_with_flags(chunk, libc::MSG_NOSIGNAL);
+            let n = *result.as_ref().unwrap_or(&0);
+            self.range.start += n;
+            self.sent += n;
+            counters.called(n, self.sent);
+            match result {
+                Ok(0) => return Some(ImmutableSendEnd::Done),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Some(ImmutableSendEnd::Blocked);
+                }
+                Err(e) => return Some(ImmutableSendEnd::Failed(e)),
+            }
+        }
+        self.range.is_empty().then_some(ImmutableSendEnd::Done)
+    }
+
+    /// Ends the call: `{ok, Sent}`, `{select, Sent}` or `{error, Reason}`.
+    fn finish(
+        &mut self,
+        ctx: &mut BifCtx<'_>,
+        atoms: &AtomTable,
+        end: ImmutableSendEnd,
+    ) -> RawWord {
+        let socket = Arc::clone(&self.hold.socket);
+        let tag = match socket.finish_immutable_sendfile_step(&mut self.hold, self.select_ref, end)
+        {
+            Ok(tag) => RawWord::atom(atoms.intern(tag)),
+            Err(reason) => return alloc_error_word(ctx, atoms, reason),
+        };
+        let sent = alloc_u64_word(&mut ctx.heap, self.sent as u64);
+        alloc_tuple2_raw(ctx, tag, sent)
+    }
+}
+
+impl CoreYieldingBif for ImmutableSendfileYield {
+    fn step(
+        &mut self,
+        ctx: &mut BifCtx<'_>,
+        atoms: &AtomTable,
+        _resources: &mut ColdResourceTable,
+        _roots: &mut ProcWordVec,
+        _reductions_budget: u32,
+    ) -> CoreYieldStep {
+        let reductions = Self::QUANTUM_REDUCTIONS;
+        match self.send_quantum() {
+            None => CoreYieldStep::Yielded { reductions },
+            Some(end) => CoreYieldStep::Complete {
+                result: self.finish(ctx, atoms, end),
+                reductions,
+            },
+        }
+    }
+}
+
+/// The writer turn and selected source of a sendfile that runs on the dirty
+/// I/O pool or across its caller's turns. Its finisher lets go of it; dropped
+/// without one (the caller exited, or the pool refused the job) it clears the
+/// source and passes the turn on once the transfer has stopped.
 struct SendfileHold {
     registry: Arc<CoreSocketRegistry>,
     socket: Arc<CoreSocketResource>,
@@ -8890,35 +8990,10 @@ impl SendfileHold {
     fn finished(mut self) {
         self.abandoned = false;
     }
-}
 
-impl Drop for SendfileHold {
-    fn drop(&mut self) {
-        if !self.abandoned {
-            return;
-        }
-        let (taken_source, activated, invalid_waiter) = {
-            let mut ctrl = self.socket.control();
-            let taken_source = ctrl.sendfile_source.take();
-            let ((), next) = ctrl
-                .requests
-                .release_held(CoreRequestKind::Writer, self.pid);
-            let (activated, invalid_waiter) = match next {
-                Some(waiter) => {
-                    if self.socket.push_select_locked(&mut ctrl, waiter, None) {
-                        (true, None)
-                    } else if !ctrl.closed {
-                        (false, Some(waiter))
-                    } else {
-                        (false, None)
-                    }
-                }
-                None => (false, None),
-            };
-            self.socket.unlink_if_unreferenced(&ctrl, self.pid);
-            (taken_source, activated, invalid_waiter)
-        };
-        drop(taken_source);
+    /// Tells the reactor, or the next writer itself, that the turn passed on
+    /// ([`CoreSocketResource::update_requests`]).
+    fn announce_next_writer(&self, activated: bool, invalid_waiter: Option<CorePendingSelect>) {
         if activated {
             self.registry.wake_reactor();
         }
@@ -8933,18 +9008,117 @@ impl Drop for SendfileHold {
     }
 }
 
+impl Drop for SendfileHold {
+    fn drop(&mut self) {
+        if !self.abandoned {
+            return;
+        }
+        let mut ctrl = self.socket.control();
+        let source = ctrl.sendfile_source.take();
+        let ((), activated, invalid_waiter) = self.socket.update_requests_locked(
+            &mut ctrl,
+            |requests| requests.release_held(CoreRequestKind::Writer, self.pid),
+            |()| vec![self.pid],
+        );
+        drop(ctrl);
+        drop(source);
+        self.announce_next_writer(activated, invalid_waiter);
+    }
+}
+
+impl CoreSocketResource {
+    /// Ends the sendfile `select_ref` of `hold`: a full socket arms its select
+    /// and keeps the source and the writer turn, anything else gives both up.
+    /// All of it happens under the socket's lock, so a close or cancel comes
+    /// either before or after it. Returns the tag of the caller's reply, `ok`
+    /// or `select`, or the reason it failed.
+    fn finish_immutable_sendfile_step(
+        &self,
+        hold: &mut SendfileHold,
+        select_ref: u64,
+        end: ImmutableSendEnd,
+    ) -> Result<&'static str, &'static str> {
+        hold.abandoned = false;
+        let mut ctrl = self.control();
+        let failure = match end {
+            _ if ctrl.closed => Some("closed"),
+            ImmutableSendEnd::Closed => Some("closed"),
+            ImmutableSendEnd::Done => None,
+            ImmutableSendEnd::Failed(e) => Some(io_reason(&e)),
+            ImmutableSendEnd::Blocked => {
+                let waiter = CorePendingSelect {
+                    caller_pid: hold.pid,
+                    interest: CoreIoInterest::Write,
+                    select_ref,
+                };
+                if self.push_select_locked(&mut ctrl, waiter, Some(CoreIoOp::SendFile)) {
+                    ctrl.requests.mark_armed(select_ref);
+                    drop(ctrl);
+                    self.counters.waited(CoreIoOp::SendFile);
+                    hold.registry.wake_reactor();
+                    return Ok("select");
+                }
+                Some("ebadf")
+            }
+        };
+        let source = ctrl.sendfile_source.take();
+        // As for any writer, an `einval` leaves the waiting ones queued.
+        let abort = failure.filter(|&reason| reason != "einval");
+        let (aborted, activated, invalid_waiter) = self.update_requests_locked(
+            &mut ctrl,
+            |requests| {
+                let kind = CoreRequestKind::Writer;
+                requests.finish(kind, hold.pid, Some(select_ref), abort.is_some())
+            },
+            |aborted| {
+                let aborted = aborted.iter().map(|w| w.caller_pid);
+                std::iter::once(hold.pid).chain(aborted).collect()
+            },
+        );
+        drop(ctrl);
+        drop(source);
+        hold.announce_next_writer(activated, invalid_waiter);
+        if let Some(reason) = abort {
+            let notes: Vec<CoreSocketNotification> = aborted
+                .into_iter()
+                .map(|w| CoreSocketNotification::Abort {
+                    target_pid: w.caller_pid,
+                    sock: hold.id,
+                    select_ref: w.select_ref,
+                    reason,
+                })
+                .collect();
+            hold.registry.emit_notifications(&notes);
+        }
+        match failure {
+            None => {
+                // As in OTP's `essio_sendfile_ok` ([`sendfile_reply`]).
+                self.counters.write_pkg_partial.store(0, Ordering::Relaxed);
+                Ok("ok")
+            }
+            Some(reason) => {
+                if reason != "closed" {
+                    self.counters.sendfile_failed();
+                }
+                Err(reason)
+            }
+        }
+    }
+}
+
 /// Transfers from the selected source. A transfer from an OS descriptor can
 /// wait on the file's filesystem, so it runs on the dirty I/O pool over
 /// duplicates of the socket and file descriptors, holding the caller's
 /// writer turn until it stops. If duplicating either descriptor fails (e.g.
 /// `EMFILE`), the I/O error is returned immediately rather than running
 /// blocking `sendfile(2)` synchronously on a scheduler thread. Immutable bytes
-/// are sent inline in bounded quanta.
+/// are sent on the scheduler, yielding between quanta.
 fn send_file_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
     id: ColdHandleId,
     res: &Arc<CoreSocketResource>,
+    select_ref: u64,
     offset: i64,
     remaining: usize,
 ) -> RequestBody<'call> {
@@ -9024,17 +9198,16 @@ fn send_file_now<'call>(
             ))
         }
         PreparedSource::ImmutableBytes(bytes) => {
-            let run = {
-                let guard = res
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(sock) = guard.as_ref() else {
-                    return RequestBody::Finished(alloc_error_atom(env.ctx, env.atoms, "closed"));
-                };
-                send_immutable(sock, &bytes, offset, remaining)
-            };
-            RequestBody::Finished(sendfile_reply(env, res, args[1], run))
+            let hold = SendfileHold::new(socket_registry_from_env(env), res, id, env.self_pid);
+            let mut send = ImmutableSendfileYield::new(hold, select_ref, bytes, offset, remaining);
+            // The transfer ends the writer turn itself, now or in a later slice.
+            RequestBody::Parked(match send.send_quantum() {
+                Some(end) => {
+                    let reply = send.finish(env.ctx, env.atoms, end);
+                    BifRet::ok(env.ctx.brand_raw(reply))
+                }
+                None => yield_core_bif(Box::new(send), ProcWordVec::new_in(OriginAlloc::new())),
+            })
         }
     }
 }
@@ -15132,6 +15305,216 @@ mod tests {
                     Ok(atom(env, "select"))
                 );
             }
+        });
+    }
+
+    /// A connected Unix socket in `reg` that is to send `len` immutable bytes.
+    fn immutable_transfer(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        reg: &Arc<CoreSocketRegistry>,
+        len: usize,
+    ) -> (
+        ColdRef,
+        Arc<CoreSocketResource>,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (a, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let cold = reg.insert_socket(
+            Socket::from(a),
+            libc::AF_UNIX,
+            libc::SOCK_STREAM,
+            0,
+            env.self_pid,
+        );
+        let res = reg.get_socket(cold.id()).unwrap();
+        res.control().sendfile_source = Some(dreamvm_resources::SendfileSource::ImmutableBytes(
+            vec![b'i'; len].into(),
+        ));
+        (cold, res, peer)
+    }
+
+    /// Starts `nif_sendfile/4` from `offset` to the end with handle `ref_id`.
+    /// `Err` is a transfer that yielded.
+    fn start_immutable(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        cold: &ColdRef,
+        ref_id: u64,
+        offset: usize,
+    ) -> Result<RawWord, Box<dyn CoreYieldingBif>> {
+        use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
+        let s = alloc_socket_handle_word(env.ctx, cold);
+        let r = env.ctx.heap.alloc_local_ref(ref_id);
+        let offset = RawWord::small(offset as i64);
+        let reply = nif!(
+            env,
+            cbif_prim_socket_nif_sendfile_4,
+            [s, r, offset, RawWord::small(0)]
+        );
+        match take_pending_cold_outcome().map(|outcome| *outcome) {
+            Some(BifColdOutcome::Yield { work, .. }) => Err(work),
+            Some(_) => panic!("an unexpected outcome"),
+            None => Ok(reply.expect("a reply")),
+        }
+    }
+
+    fn step_immutable(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        work: &mut dyn CoreYieldingBif,
+    ) -> Option<RawWord> {
+        let mut roots = ProcWordVec::new_in(OriginAlloc::new());
+        let mut table = ColdResourceTable::default();
+        match work.step(env.ctx, env.atoms, &mut table, &mut roots, 4_000) {
+            CoreYieldStep::Yielded { .. } => None,
+            CoreYieldStep::Complete { result, .. } => Some(result),
+            _ => panic!("an unexpected step"),
+        }
+    }
+
+    /// `{Tag, Sent}` of a finished transfer.
+    fn run_immutable(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        cold: &ColdRef,
+        ref_id: u64,
+        offset: usize,
+    ) -> (RawWord, usize) {
+        let reply = start_immutable(env, cold, ref_id, offset).unwrap_or_else(|mut work| {
+            loop {
+                if let Some(reply) = step_immutable(env, work.as_mut()) {
+                    break reply;
+                }
+            }
+        });
+        let [tag, sent] = elems(env, reply)[..] else {
+            panic!("a pair");
+        };
+        (tag, sent.as_small().expect("a count") as usize)
+    }
+
+    fn writer_is_held(res: &CoreSocketResource) -> bool {
+        let other = RawWord::pid(901, 0);
+        let mut ctrl = res.control();
+        ctrl.requests.held_by_other(CoreRequestKind::Writer, other)
+    }
+
+    #[test]
+    fn immutable_sendfile_selects_only_when_the_socket_is_full() {
+        use std::io::Read as _;
+        with_socket_env(|env, reg| {
+            let len = 4 << 20;
+            let (cold, res, mut peer) = immutable_transfer(env, reg, len);
+            let select = atom(env, "select");
+            let (tag, mut offset) = run_immutable(env, &cold, 601, 0);
+            assert_eq!(tag, select);
+            assert!(
+                offset > ImmutableSendfileYield::QUANTUM,
+                "quanta go on until the socket is full, sent {offset}"
+            );
+            assert!(writer_is_held(&res));
+            assert_eq!(res.control().selects.len(), 1);
+            // Still full: nothing sent, and the source stays for the next call.
+            assert_eq!(run_immutable(env, &cold, 602, offset), (select, 0));
+            assert!(res.control().sendfile_source.is_some());
+
+            let mut received = 0;
+            let mut buf = vec![0; 1 << 16];
+            let mut drain = |peer: &mut std::os::unix::net::UnixStream| {
+                while let Ok(n @ 1..) = peer.read(&mut buf) {
+                    received += n;
+                }
+                received
+            };
+            for ref_id in 603.. {
+                drain(&mut peer);
+                let (tag, sent) = run_immutable(env, &cold, ref_id, offset);
+                offset += sent;
+                if tag == RawWord::atom(ATOM_OK) {
+                    break;
+                }
+                assert_eq!(tag, select);
+            }
+            assert_eq!((offset, drain(&mut peer)), (len, len));
+            assert!(!writer_is_held(&res));
+            assert!(res.control().sendfile_source.is_none());
+        });
+    }
+
+    #[test]
+    fn a_dropped_immutable_sendfile_passes_the_writer_turn_on() {
+        with_socket_env(|env, reg| {
+            let (cold, res, _peer) = immutable_transfer(env, reg, 4 << 20);
+            let work = start_immutable(env, &cold, 611, 0).err().expect("a yield");
+            let next = RawWord::pid(77, 0);
+            let entry = res.enter_request(CoreRequestKind::Writer, next, 612);
+            assert!(matches!(entry, requests::CoreRequestEntry::Queued));
+            // The caller exits between its turns: first its requests are
+            // dropped, then its parked call.
+            assert!(res.control().requests.drop_pid(env.self_pid).is_empty());
+            drop(work);
+            let mut ctrl = res.control();
+            assert!(ctrl.sendfile_source.is_none());
+            assert!(!ctrl.requests.held_by_other(CoreRequestKind::Writer, next));
+            assert!(ctrl.selects.iter().any(|w| w.select_ref == 612));
+        });
+    }
+
+    #[test]
+    fn a_socket_closed_between_quanta_ends_its_immutable_sendfile() {
+        with_socket_env(|env, reg| {
+            let (cold, res, _peer) = immutable_transfer(env, reg, 4 << 20);
+            let mut work = start_immutable(env, &cold, 621, 0).err().expect("a yield");
+            reg.retire_socket(cold.id());
+            let reply = step_immutable(env, work.as_mut()).expect("an end");
+            assert_eq!(elems(env, reply), [atom(env, "error"), atom(env, "closed")]);
+            assert!(res.control().sendfile_source.is_none());
+            assert!(!writer_is_held(&res));
+        });
+    }
+
+    #[test]
+    fn sendfile_rejects_a_bad_select_handle_before_it_sends() {
+        use std::io::Read as _;
+        with_socket_env(|env, reg| {
+            let (cold, res, mut peer) = immutable_transfer(env, reg, 16);
+            let s = alloc_socket_handle_word(env.ctx, &cold);
+            let (bad, zero) = (atom(env, "nowait"), RawWord::small(0));
+            let four = nif!(env, cbif_prim_socket_nif_sendfile_4, [s, bad, zero, zero]);
+            assert_eq!(four, Err(BifErr::BadArg));
+            let five = nif!(
+                env,
+                cbif_prim_socket_nif_sendfile_5,
+                [s, bad, zero, zero, zero]
+            );
+            assert_eq!(five, Err(BifErr::BadArg));
+            assert!(!writer_is_held(&res));
+            assert!(res.control().sendfile_source.is_some());
+            let sent = peer.read(&mut [0; 16]);
+            assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        });
+    }
+
+    #[test]
+    fn a_monitor_on_a_closed_socket_is_refused_without_a_message() {
+        with_socket_env(|env, reg| {
+            let (cold, _res, _peer) = immutable_transfer(env, reg, 1);
+            let notes = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&notes);
+            reg.set_notification_sink(Some(Arc::new(move |note| seen.lock().unwrap().push(note))));
+            let watcher = RawWord::pid(78, 0);
+            assert!(reg.monitor_socket(cold.id(), watcher, 631));
+            reg.retire_socket(cold.id());
+            assert!(!reg.monitor_socket(cold.id(), watcher, 632));
+            let downs: Vec<u64> = notes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|note| match note {
+                    CoreSocketNotification::Down { mon_ref, .. } => Some(*mon_ref),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(downs, [631]);
         });
     }
 }

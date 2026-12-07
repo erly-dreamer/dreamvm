@@ -1501,4 +1501,18 @@ mod tests {
             libc::SOCK_DGRAM
         );
     }
+
+    /// Entering a namespace needs `CAP_SYS_ADMIN`, even the thread's own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thread_that_is_no_dirty_worker_never_enters_a_namespace_itself() {
+        let own = std::fs::read_link("/proc/thread-self/ns/net").expect("own namespace");
+        let name = || Ok(std::thread::current().name().map(str::to_owned));
+        match in_network_namespace(b"/proc/self/ns/net", name) {
+            Ok(name) => assert_eq!(name.as_deref(), Some("dream-netns")),
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EPERM)),
+        }
+        let after = std::fs::read_link("/proc/thread-self/ns/net").expect("own namespace");
+        assert_eq!(after, own);
+    }
 }
