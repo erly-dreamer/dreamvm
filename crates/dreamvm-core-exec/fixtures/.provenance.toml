@@ -12,10 +12,15 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-12-07T18:49:59Z"
-git_commit       = "770113396baa765ba8c0e96d99ca3352929bb5cc"
+generated_at     = "2026-12-07T20:58:43Z"
+git_commit       = "64794a33bc13b04db9a82acf253ed8d8f1b5c51f"
 
 [sources]
 coop_outbox_gc_custody = "c6f384089caf6e0b54728210d1e4c702f51da2c82443395f975962ea2b08b66c"
 dreamvm_user_io = "30ccaa718be43c641e5ba446d6f16e58656b2c6b7c901287c5ab37e87cdf1340"
 w1_apply_probe = "095388d1506699f7f69228c31b9846f533b975a3220e671664558e77afbede58"
+w1a_exec_probe = "30496a8181b447fa7ab41c50a06beb5a3ffeb2eb3bf4ba25f30e92435460d497"
+w1b_exec_probe = "3a0a7a05d2e170a865e84b2aafb2dbe8aa3f460c70897e1cd83a6730059a1be3"
+w1b_fun_mod = "bc7ff193c2ff7b6a90a8728d1c4da0377d192dd662b6d017753b3914b2a4e109"
+w1b_fun_mod_v2 = "4a2a8500284fc8ef015839788b229afa7e20b3b1ebf995d449137f6a8631b3b9"
+w1t_trace_probe = "3c3480d07a0761c698e5425f683b6f7acc9efd6c6ba6ced119ad91d3a4bd9c66"

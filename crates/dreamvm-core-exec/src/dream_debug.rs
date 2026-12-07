@@ -8,7 +8,7 @@ use dreamvm_core_actor::{
     SHADOW_HEAD_CAP, SHADOW_TAIL_CAP, ShadowRing, SignalEnvelope, SuspendSignal, TurnOutcome,
     gate_bits,
 };
-use dreamvm_core_word::{ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord};
+use dreamvm_core_word::{ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord, SMALL_MAX};
 
 use crate::beam_ops::{
     alloc_cons_gc, alloc_flatmap_gc, alloc_tuple_gc, alloc_u64_gc, alloc_utf8_charlist_gc,
@@ -22,11 +22,12 @@ type BifResult = Result<RawWord, Result<usize, TurnOutcome>>;
 /// Suspender token for `FreezeLease` `lease_id` inside
 /// `ColdSuspendedState.suspended_by`. It is a negative small integer, so it is never a
 /// pid: a process's own `suspend_process/1` holds are pids, and
-/// [`is_lease_suspender`] tells the two apart.
+/// [`is_lease_suspender`] tells the two apart. Lease ids count up from one, so the
+/// 60 bits a small integer keeps for the id distinguish every lease a node can mint.
 #[inline]
 #[must_use]
 pub fn lease_suspender_word(lease_id: u64) -> RawWord {
-    RawWord::small(-1 - (lease_id & 0xFFFF_FFFF) as i64)
+    RawWord::small(-1 - (lease_id & SMALL_MAX as u64) as i64)
 }
 
 /// Whether `suspender` is a lease token minted by [`lease_suspender_word`].
@@ -181,10 +182,7 @@ pub(crate) fn build_shadow_stack_map(env: &mut InterpTurnEnv<'_, '_>, armed_gate
 
     for entry in ordered_newest_first {
         let term = match entry {
-            Err(gap) => {
-                let tag = RawWord::atom(atoms.intern("dreamvm_elided_gap"));
-                alloc_tuple_gc(env, &[tag, RawWord::small(gap as i64)])
-            }
+            Err(gap) => crate::beam_ops::alloc_elided_gap_gc(env, gap),
             Ok(sf) => {
                 let loc = resolve_shadow_frame_loc(env, sf);
                 let mut info = RawWord::nil();
@@ -254,6 +252,9 @@ pub(crate) fn build_shadow_stack_map(env: &mut InterpTurnEnv<'_, '_>, armed_gate
     }
     env.saved_words.truncate(base);
 
+    env.saved_words.push(frames_list);
+    let dropped = alloc_u64_gc(env, dropped);
+    let frames_list = env.saved_words.pop().unwrap_or(RawWord::nil());
     alloc_flatmap_gc(
         env,
         &[
@@ -261,10 +262,7 @@ pub(crate) fn build_shadow_stack_map(env: &mut InterpTurnEnv<'_, '_>, armed_gate
                 RawWord::atom(atoms.intern("armed")),
                 RawWord::atom(if armed { ATOM_TRUE } else { ATOM_FALSE }),
             ),
-            (
-                RawWord::atom(atoms.intern("dropped")),
-                RawWord::small(dropped as i64),
-            ),
+            (RawWord::atom(atoms.intern("dropped")), dropped),
             (RawWord::atom(atoms.intern("frames")), frames_list),
         ],
     )
@@ -538,7 +536,9 @@ fn get_cow_breakpoints(env: &mut InterpTurnEnv<'_, '_>, pc: usize, reds: u32) ->
         ));
     }
     let lines = cs.cow_breakpoints_of_module(mod_atom);
-    let inst = cs.has_cow_instrumented(mod_atom);
+    // A module whose last line was cleared can keep its woven twin dormant; only a
+    // module with armed lines runs instrumented code.
+    let inst = !lines.is_empty() && cs.has_cow_instrumented(mod_atom);
     let mut list = RawWord::nil();
     for l in lines.into_iter().rev() {
         list = alloc_cons_gc(env, RawWord::small(i64::from(l)), list);
@@ -1491,6 +1491,21 @@ mod tests {
             ic_table: &mut ic_table,
         };
         check(&mut env);
+    }
+
+    #[test]
+    fn lease_suspender_words_stay_distinct_beyond_32_bits() {
+        let ids = [1, 2, 1 + (1 << 32), 2 + (1 << 32), 1 << 40, (1 << 60) - 1];
+        let words: Vec<_> = ids.iter().map(|&id| lease_suspender_word(id)).collect();
+        for (i, word) in words.iter().enumerate() {
+            assert!(is_lease_suspender(*word), "lease {} is not a pid", ids[i]);
+            assert_eq!(
+                words.iter().filter(|w| *w == word).count(),
+                1,
+                "lease {} shares its suspender token",
+                ids[i]
+            );
+        }
     }
 
     #[test]
