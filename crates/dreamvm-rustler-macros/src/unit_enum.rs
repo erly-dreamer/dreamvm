@@ -6,8 +6,11 @@ use syn::{Fields, Ident, Variant, spanned::Spanned};
 
 use crate::context::Context;
 
-pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
-    let ctx = Context::from_ast(ast)?;
+pub(crate) fn transcoder_decorator(
+    ast: &syn::DeriveInput,
+    root: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let ctx = Context::from_ast(ast, root)?;
     let Some(variants) = ctx.variants.as_deref() else {
         return Err(syn::Error::new_spanned(
             ast,
@@ -47,7 +50,7 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
         .collect();
     let atoms_module_name = ctx.atoms_module_name(Span::call_site());
     let atoms_module =
-        crate::encode_decode_templates::atoms_module_decl(&atoms_module_name, &atoms);
+        crate::encode_decode_templates::atoms_module_decl(&ctx.root, &atoms_module_name, &atoms);
     let decoder = if ctx.decode() {
         gen_decoder(&ctx, variants, &atoms_module_name, atoms_module.clone())
     } else {
@@ -73,6 +76,7 @@ fn gen_decoder(
     atoms_module_name: &Ident,
     atoms_module: TokenStream,
 ) -> TokenStream {
+    let root = &ctx.root;
     let enum_name = ctx.ident;
     let variant_decoders = variants.iter().map(|variant| {
         let variant_ident = &variant.ident;
@@ -88,9 +92,9 @@ fn gen_decoder(
         ctx,
         atoms_module,
         quote! {
-            let value = ::rustler::types::atom::Atom::from_term(term)?;
+            let value = #root::types::atom::Atom::from_term(term)?;
             #(#variant_decoders)*
-            Err(::rustler::Error::RaiseAtom("invalid_variant"))
+            Err(#root::Error::RaiseAtom("invalid_variant"))
         },
     )
 }
@@ -101,12 +105,13 @@ fn gen_encoder(
     atoms_module_name: &Ident,
     atoms_module: TokenStream,
 ) -> TokenStream {
+    let root = &ctx.root;
     let enum_name = ctx.ident;
     let variant_encoders = variants.iter().map(|variant| {
         let variant_ident = &variant.ident;
         let atom_fun = Context::ident_to_atom_fun(variant_ident);
         quote_spanned! { variant.span() =>
-            #enum_name::#variant_ident => ::rustler::Encoder::encode(&#atoms_module_name::#atom_fun(), env),
+            #enum_name::#variant_ident => #root::Encoder::encode(&#atoms_module_name::#atom_fun(), env),
         }
     });
 

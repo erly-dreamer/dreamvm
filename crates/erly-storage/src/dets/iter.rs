@@ -236,8 +236,18 @@ impl<'a> Iterator for ObjectIter<'a> {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if ptr == 0 {
-                continue;
+            // Only `(0, 0)` is an empty slot (OTP's `ipread` maps exactly
+            // `{0, 0, eof}` to no bucket); a lone zero word is damage.
+            match (slot_size, ptr) {
+                (0, 0) => continue,
+                (0, _) | (_, 0) => {
+                    return Some(Err(DetsError::SlotHalfEmpty {
+                        size: slot_size,
+                        pointer: ptr,
+                        offset: slot_off,
+                    }));
+                }
+                _ => {}
             }
             if let Err(e) = self.decode_collection(slot_size, ptr) {
                 return Some(Err(e));

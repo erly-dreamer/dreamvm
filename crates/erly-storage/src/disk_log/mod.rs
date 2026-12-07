@@ -16,7 +16,7 @@
 //! // Frame one ETF-encoded term as a cleanly-closed halt-log, then
 //! // parse it back.
 //! let payload = erly_etf::encode_with_prefix(&Term::SmallInteger(42));
-//! let bytes = encode_halt_log([payload.as_slice()]);
+//! let bytes = encode_halt_log([payload.as_slice()]).unwrap();
 //!
 //! let segment = parse_segment(&bytes).unwrap();
 //! let entries: Vec<_> = segment.entries().collect::<Result<_, _>>().unwrap();
@@ -52,7 +52,10 @@
 //! - [`DiskLogSegment::entries`] - lazy iterator yielding one
 //!   [`DiskLogEntry`] per logged term, with on-disk byte offsets.
 //!   Errors (bad magic, MD5 mismatch, ETF decode failure) surface as
-//!   `Err` items without halting, matching OTP's `read_only` chunker.
+//!   `Err` items without halting, matching OTP's `read_only` chunker. A
+//!   recognized frame cut short by the end of the file yields one
+//!   `EntrySizeOverflow` and ends the scan, as OTP keeps that frame's
+//!   boundary instead of reading inside it.
 //! - [`parse_index`] - parse a wrap-log `.idx` sidecar (current
 //!   segment plus per-segment counters).
 //! - [`parse_size`] - parse a wrap-log `.siz` sidecar (max segment
@@ -64,6 +67,8 @@
 //! - [`encode_halt_log`] - frame a sequence of already-encoded item
 //!   payloads into a cleanly-closed internal-format halt-log (sans-io:
 //!   bytes in, bytes out). Output round-trips through [`parse_segment`].
+//!   Fails with [`DiskLogError::ItemTooLarge`] when an item exceeds the
+//!   32-bit size word.
 //! - [`write_halt_log`] - the same encoder plus a whole-file
 //!   `std::fs::write`.
 //!
@@ -84,7 +89,7 @@
 //!
 //! Sans-io: no sockets, no runtime, no threads, no logging. The
 //! parsers take a byte slice and return typed values; the writer
-//! takes bytes and returns bytes (with [`write_halt_log`] as a thin
+//! takes bytes and returns bytes or a size error (with [`write_halt_log`] as a thin
 //! `std::fs::write` wrapper).
 //!
 //! Wrap-log multi-segment orchestration (which segment is oldest,

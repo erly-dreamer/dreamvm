@@ -128,7 +128,10 @@ undefined = dreamvm_native:resource_info(unregistered_type).
 
 Counts are host-process-wide across all in-process `Vm` instances and remain
 non-zero until the last typed or erased handle drops; non-atom arguments to `/1`
-raise `badarg`.
+raise `badarg`. `live` includes dev-reloaded resource types. `leaked_destructors`
+counts only statically linked types: a label used solely by dev-reloaded types
+reports `0`, and a label shared with statically linked types reports the static
+subtotal.
 
 ### `dreamvm:blocking_pool_info/0` (`DreamVM.blocking_pool_info/0`)
 

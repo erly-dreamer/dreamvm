@@ -4,8 +4,11 @@ use syn::{Data, Field, Ident, spanned::Spanned};
 
 use crate::context::Context;
 
-pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
-    let ctx = Context::from_ast(ast)?;
+pub(crate) fn transcoder_decorator(
+    ast: &syn::DeriveInput,
+    root: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let ctx = Context::from_ast(ast, root)?;
     let (Data::Struct(data), Some(fields)) = (&ast.data, ctx.struct_fields.as_deref()) else {
         return Err(syn::Error::new_spanned(
             ast,
@@ -26,7 +29,11 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
     let atoms_module = if fields.is_empty() {
         TokenStream::new()
     } else {
-        crate::encode_decode_templates::atoms_module_decl(&atoms_module_name, &field_atoms)
+        crate::encode_decode_templates::atoms_module_decl(
+            &ctx.root,
+            &atoms_module_name,
+            &field_atoms,
+        )
     };
     let decoder = if ctx.decode() {
         gen_decoder(&ctx, fields, &atoms_module_name, atoms_module.clone())?
@@ -53,6 +60,7 @@ fn gen_decoder(
     atoms_module_name: &Ident,
     atoms_module: TokenStream,
 ) -> syn::Result<TokenStream> {
+    let root = &ctx.root;
     let struct_name = ctx.ident;
     if fields.is_empty() {
         // Fieldless NifMap decoding accepts any term and references no
@@ -87,14 +95,14 @@ fn gen_decoder(
         atoms_module,
         quote! {
             fn try_decode_field<'a, T>(
-                term: ::rustler::Term<'a>,
-                field: ::rustler::Atom,
-            ) -> ::rustler::NifResult<T>
+                term: #root::Term<'a>,
+                field: #root::Atom,
+            ) -> #root::NifResult<T>
             where
-                T: ::rustler::Decoder<'a>,
+                T: #root::Decoder<'a>,
             {
-                match ::rustler::Decoder::decode(term.map_get(&field)?) {
-                    Err(_) => Err(::rustler::Error::RaiseTerm(Box::new(format!(
+                match #root::Decoder::decode(term.map_get(&field)?) {
+                    Err(_) => Err(#root::Error::RaiseTerm(Box::new(format!(
                         "Could not decode field :{:?} on %{{}}",
                         field
                     )))),
@@ -114,6 +122,7 @@ fn gen_encoder(
     atoms_module_name: &Ident,
     atoms_module: TokenStream,
 ) -> syn::Result<TokenStream> {
+    let root = &ctx.root;
     let mut keys = Vec::with_capacity(fields.len());
     let mut values = Vec::with_capacity(fields.len());
     for (index, field) in fields.iter().enumerate() {
@@ -122,15 +131,15 @@ fn gen_encoder(
             .as_ref()
             .ok_or_else(|| syn::Error::new_spanned(field, "NifMap requires named struct fields"))?;
         let atom_fun = Context::field_atom_fun(index);
-        keys.push(quote! { ::rustler::Encoder::encode(&#atoms_module_name::#atom_fun(), env) });
-        values.push(quote! { ::rustler::Encoder::encode(&self.#ident, env) });
+        keys.push(quote! { #root::Encoder::encode(&#atoms_module_name::#atom_fun(), env) });
+        values.push(quote! { #root::Encoder::encode(&self.#ident, env) });
     }
 
     Ok(crate::encode_decode_templates::encoder(
         ctx,
         atoms_module,
         quote! {
-            ::rustler::Term::map_from_term_arrays(
+            #root::Term::map_from_term_arrays(
                 env,
                 &[#(#keys),*],
                 &[#(#values),*],

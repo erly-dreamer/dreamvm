@@ -118,15 +118,14 @@ fn entry_with_bad_magic_is_skipped_byte_by_byte() {
 }
 
 #[test]
-fn entry_size_overflow_surfaces_then_iteration_continues() {
-    // Closed-segment header, a single entry frame declaring 100
-    // bytes when only the 10 bytes of the following frame are
-    // present, and that trailing valid entry (a small {nil}
-    // encoding) proving iteration continues past the broken frame.
+fn incomplete_small_frame_ends_the_scan() {
+    // Closed-segment header, a small frame declaring 100 bytes when only a
+    // complete nil frame follows. OTP's read-only chunker keeps the frame
+    // boundary of an incomplete frame, so the bytes inside it are never
+    // scanned for frames.
     let mut bytes = segment_header([99, 88, 77, 11]);
     bytes.extend_from_slice(&100u32.to_be_bytes());
     bytes.extend_from_slice(&1_649_888_321u32.to_be_bytes()); // BIGMAGIC
-    let trailing_offset = bytes.len() as u64;
     let nil_etf: &[u8] = &[131, 106];
     bytes.extend_from_slice(&(nil_etf.len() as u32).to_be_bytes());
     bytes.extend_from_slice(&1_649_888_321u32.to_be_bytes());
@@ -135,13 +134,10 @@ fn entry_size_overflow_surfaces_then_iteration_continues() {
     let seg = parse_segment(&bytes).expect("parses");
     let results: Vec<_> = seg.entries().collect();
 
-    // Exactly: the overflow error, the one-byte-advance walk (7
-    // bad-magic items across the broken frame), then the recovered
-    // trailing entry.
     assert_eq!(
         results.len(),
-        9,
-        "expected [overflow, 7x bad magic, nil], got: {results:?}"
+        1,
+        "scan must end at the overflow: {results:?}"
     );
     assert!(
         matches!(
@@ -149,24 +145,40 @@ fn entry_size_overflow_surfaces_then_iteration_continues() {
             Err(DiskLogError::EntrySizeOverflow { offset, declared, remaining })
                 if *offset == 8 && *declared == 100 && *remaining == 10
         ),
-        "first item must be EntrySizeOverflow at the broken frame, got: {:?}",
+        "item must be EntrySizeOverflow at the broken frame, got: {:?}",
         results[0]
     );
-    assert!(
-        results[1..8]
-            .iter()
-            .all(|r| matches!(r, Err(DiskLogError::EntryBadMagic { .. }))),
-        "the one-byte-advance walk must yield only bad-magic items, got: {:?}",
-        &results[1..8]
-    );
-    let recovered = results[8]
-        .as_ref()
-        .expect("trailing entry must be recovered");
+}
+
+/// The legacy magic frames like a small entry and ends the scan the same
+/// way when its payload is incomplete.
+#[test]
+fn incomplete_legacy_frame_ends_the_scan() {
+    let mut bytes = segment_header([99, 88, 77, 11]);
+    bytes.extend_from_slice(&100u32.to_be_bytes());
+    bytes.extend_from_slice(&LEGACY_MAGIC_U32.to_be_bytes());
+    let nil_etf: &[u8] = &[131, 106];
+    bytes.extend_from_slice(&(nil_etf.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&1_649_888_321u32.to_be_bytes());
+    bytes.extend_from_slice(nil_etf);
+
+    let seg = parse_segment(&bytes).expect("parses");
+    let results: Vec<_> = seg.entries().collect();
+
     assert_eq!(
-        recovered.offset, trailing_offset,
-        "the trailing valid entry must be recovered at its own offset"
+        results.len(),
+        1,
+        "scan must end at the overflow: {results:?}"
     );
-    assert_eq!(recovered.term, Term::Nil);
+    assert!(
+        matches!(
+            &results[0],
+            Err(DiskLogError::EntrySizeOverflow { offset, declared, .. })
+                if *offset == 8 && *declared == 100
+        ),
+        "item must be EntrySizeOverflow at the legacy frame, got: {:?}",
+        results[0]
+    );
 }
 
 /// OTP's `handle_chunk_ro` large-entry clause (`disk_log_1.erl:276-290`)
@@ -754,14 +766,12 @@ fn large_entry_truncated_payload_after_valid_md5_surfaces_size_overflow() {
 /// OTP's `handle_chunk_ro` (`disk_log_1.erl:286-290`) advances 25 bytes on
 /// a wrong MD5 only when at least one byte follows the MD5
 /// (`<<_BadMD5:16/binary, _:1/unit:8, Tail2/binary>>`). When nothing
-/// follows the MD5 the entry is a truncated tail; erly's catch-all
-/// advances one byte instead (matching the bad-magic posture). The first
-/// emitted item is `EntryBadMd5` at the entry offset, and no `Ok` entry
-/// is ever produced from the corrupt frame: the size word is
-/// untrustworthy, so the scanner must NOT consume `size` bytes of fake
-/// payload.
+/// follows the MD5 the catch-all clause keeps the frame boundary: the
+/// entry is a truncated tail and the scan ends. The only item is
+/// `EntryBadMd5` at the entry offset; the untrustworthy size word is never
+/// used to consume payload.
 #[test]
-fn large_entry_wrong_md5_at_tail_advances_one_byte() {
+fn large_entry_wrong_md5_at_tail_ends_the_scan() {
     let size = MIN_MD5_TERM_U32;
     let mut wrong_md5 = correct_md5_for_size(size);
     wrong_md5[0] ^= 0xff;
@@ -777,26 +787,20 @@ fn large_entry_wrong_md5_at_tail_advances_one_byte() {
     let seg = parse_segment(&file).expect("valid segment");
     let results: Vec<_> = seg.entries().collect();
 
-    // First item must be EntryBadMd5 at the entry offset.
+    assert_eq!(
+        results.len(),
+        1,
+        "scan must end at the bad MD5: {results:?}"
+    );
     assert!(
         matches!(
             &results[0],
             Err(DiskLogError::EntryBadMd5 { offset, declared })
                 if *offset == entry_offset && *declared == size
         ),
-        "first item must be EntryBadMd5 at entry_offset, got: {:?}",
+        "item must be EntryBadMd5 at entry_offset, got: {:?}",
         results[0]
     );
-    // Subsequent items (from the 1-byte advance) must all be EntryBadMagic.
-    // Critically: no Ok entry, no EntrySizeOverflow, no Etf -- the size word
-    // is untrusted so the scanner must NOT consume `size` bytes of fake
-    // payload.
-    for r in &results[1..] {
-        assert!(
-            matches!(r, Err(DiskLogError::EntryBadMagic { .. })),
-            "post-BadMd5 items must be EntryBadMagic only, got: {r:?}"
-        );
-    }
 }
 
 /// `segment.rs:132-135` documents that legacy-magic frames are parsed
@@ -929,6 +933,34 @@ fn incomplete_verified_large_payload_ends_the_scan() {
     file.extend_from_slice(&(nil_etf.len() as u32).to_be_bytes());
     file.extend_from_slice(&BIGMAGIC_WORD.to_be_bytes());
     file.extend_from_slice(nil_etf);
+
+    let seg = parse_segment(&file).expect("parses");
+    let items: Vec<_> = seg.entries().collect();
+
+    assert_eq!(items.len(), 1, "scan must end at the overflow: {items:?}");
+    assert!(matches!(
+        &items[0],
+        Err(DiskLogError::EntrySizeOverflow { offset, declared, .. })
+            if *offset == entry_offset && *declared == size
+    ));
+}
+
+/// A large frame whose 16-byte digest is only partly present is a truncated
+/// tail. A complete small frame inside the partial digest bytes is not
+/// scanned.
+#[test]
+fn incomplete_large_digest_ends_the_scan() {
+    let size = MIN_MD5_TERM_U32;
+    let mut file: Vec<u8> = segment_header([6, 7, 8, 9]);
+    let entry_offset = file.len() as u64;
+    file.extend_from_slice(&size.to_be_bytes());
+    file.extend_from_slice(&BIGMAGIC_WORD.to_be_bytes());
+    // Fewer than 16 digest bytes, shaped like a complete nil frame.
+    let nil_etf: &[u8] = &[131, 106];
+    file.extend_from_slice(&(nil_etf.len() as u32).to_be_bytes());
+    file.extend_from_slice(&BIGMAGIC_WORD.to_be_bytes());
+    file.extend_from_slice(nil_etf);
+    assert!(file.len() < entry_offset as usize + 8 + 16);
 
     let seg = parse_segment(&file).expect("parses");
     let items: Vec<_> = seg.entries().collect();

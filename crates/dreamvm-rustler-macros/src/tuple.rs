@@ -4,8 +4,11 @@ use syn::{Field, Index, spanned::Spanned};
 
 use crate::context::Context;
 
-pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
-    let ctx = Context::from_ast(ast)?;
+pub(crate) fn transcoder_decorator(
+    ast: &syn::DeriveInput,
+    root: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let ctx = Context::from_ast(ast, root)?;
     let Some(fields) = ctx.struct_fields.as_deref() else {
         return Err(syn::Error::new_spanned(
             ast,
@@ -30,6 +33,7 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
 }
 
 fn gen_decoder(ctx: &Context<'_>, fields: &[&Field]) -> TokenStream {
+    let root = &ctx.root;
     let struct_name = ctx.ident;
     let struct_name_string = struct_name.to_string();
     let mut assignments = Vec::with_capacity(fields.len());
@@ -65,21 +69,21 @@ fn gen_decoder(ctx: &Context<'_>, fields: &[&Field]) -> TokenStream {
         ctx,
         TokenStream::new(),
         quote! {
-            let terms = ::rustler::types::tuple::get_tuple(term)?;
+            let terms = #root::types::tuple::get_tuple(term)?;
             if terms.len() != #field_count {
-                return Err(::rustler::Error::BadArg);
+                return Err(#root::Error::BadArg);
             }
 
             fn try_decode_index<'a, T>(
-                terms: &[::rustler::Term<'a>],
+                terms: &[#root::Term<'a>],
                 position: &str,
                 index: usize,
-            ) -> ::rustler::NifResult<T>
+            ) -> #root::NifResult<T>
             where
-                T: ::rustler::Decoder<'a>,
+                T: #root::Decoder<'a>,
             {
-                match ::rustler::Decoder::decode(terms[index]) {
-                    Err(_) => Err(::rustler::Error::RaiseTerm(Box::new(format!(
+                match #root::Decoder::decode(terms[index]) {
+                    Err(_) => Err(#root::Error::RaiseTerm(Box::new(format!(
                         "Could not decode field {} on {}",
                         position,
                         #struct_name_string
@@ -94,13 +98,14 @@ fn gen_decoder(ctx: &Context<'_>, fields: &[&Field]) -> TokenStream {
 }
 
 fn gen_encoder(ctx: &Context<'_>, fields: &[&Field]) -> TokenStream {
+    let root = &ctx.root;
     let field_encoders = fields.iter().enumerate().map(|(index, field)| {
         let index = Index::from(index);
         let source = match field.ident.as_ref() {
             Some(ident) => quote! { self.#ident },
             None => quote! { self.#index },
         };
-        quote_spanned! { field.span() => ::rustler::Encoder::encode(&#source, env) }
+        quote_spanned! { field.span() => #root::Encoder::encode(&#source, env) }
     });
 
     crate::encode_decode_templates::encoder(
@@ -108,7 +113,7 @@ fn gen_encoder(ctx: &Context<'_>, fields: &[&Field]) -> TokenStream {
         TokenStream::new(),
         quote! {
             let fields = [#(#field_encoders),*];
-            ::rustler::types::tuple::make_tuple(env, &fields)
+            #root::types::tuple::make_tuple(env, &fields)
         },
     )
 }

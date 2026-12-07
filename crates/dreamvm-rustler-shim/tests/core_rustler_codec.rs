@@ -1030,6 +1030,92 @@ fn a_registration_after_reload_does_not_own_the_earlier_types_resources() {
 // Derive macro binding hygiene & edge shapes
 // ============================================================================
 
+/// Core derives interpolate their runtime root only where they emit runtime
+/// references: a field named like the old caller-token placeholder, and a
+/// type a macro spells with an interior `rustler` segment, expand as written.
+#[test]
+fn core_derives_leave_caller_tokens_alone() {
+    #[allow(non_snake_case)]
+    mod fixtures {
+        use rustler::core_rustler::{NifMap, NifTaggedEnum, NifUntaggedEnum};
+
+        pub mod shapes {
+            pub mod rustler {
+                use rustler::core_rustler::NifMap;
+
+                #[derive(Debug, PartialEq, Eq, NifMap)]
+                pub struct Inner {
+                    pub value: i64,
+                }
+            }
+        }
+
+        macro_rules! field_type {
+            ($ty:ty) => {
+                $ty
+            };
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifMap)]
+        pub struct Sentinel {
+            pub __dreamvm_caller_rustler: i64,
+            pub nested: field_type!(shapes::rustler::Inner),
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifTaggedEnum)]
+        pub enum SentinelEnum {
+            Named {
+                __dreamvm_caller_rustler: i64,
+                nested: field_type!(shapes::rustler::Inner),
+            },
+            Positional(field_type!(shapes::rustler::Inner)),
+        }
+
+        #[derive(Debug, PartialEq, Eq, NifUntaggedEnum)]
+        pub enum SentinelUntagged {
+            Nested(field_type!(shapes::rustler::Inner)),
+            Plain(i64),
+        }
+    }
+    use fixtures::shapes::rustler::Inner;
+
+    with_env(|env| {
+        let sentinel = fixtures::Sentinel {
+            __dreamvm_caller_rustler: 5,
+            nested: Inner { value: 6 },
+        };
+        let encoded = sentinel.encode(env);
+        assert_eq!(
+            ok(
+                ok(encoded.map_get(ok(Atom::from_str(env, "__dreamvm_caller_rustler"))))
+                    .decode::<i64>()
+            ),
+            5
+        );
+        assert_eq!(ok(encoded.decode::<fixtures::Sentinel>()), sentinel);
+
+        let named = fixtures::SentinelEnum::Named {
+            __dreamvm_caller_rustler: 7,
+            nested: Inner { value: 8 },
+        };
+        assert_eq!(
+            ok(named.encode(env).decode::<fixtures::SentinelEnum>()),
+            named
+        );
+        let positional = fixtures::SentinelEnum::Positional(Inner { value: 9 });
+        assert_eq!(
+            ok(positional.encode(env).decode::<fixtures::SentinelEnum>()),
+            positional
+        );
+
+        let untagged = fixtures::SentinelUntagged::Nested(Inner { value: 10 });
+        assert_eq!(
+            ok(untagged.encode(env).decode::<fixtures::SentinelUntagged>()),
+            untagged
+        );
+    });
+}
+
 #[test]
 fn derives_isolate_helper_modules_accessors_lifetimes_and_bindings() {
     #[allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]

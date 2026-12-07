@@ -2568,22 +2568,31 @@ mod tests {
 
     #[test]
     fn canonical_token_string_ignores_formatting_but_keeps_literal_spelling() {
-        let spaced: syn::Type = syn::parse_quote!(Vec<Option<[u8; 4]>>);
-        let tight: syn::Type = syn::parse_quote!(Vec<Option<[u8; 4]>>);
-        assert_eq!(canonical_token_string(&spaced), "Vec<Option<[u8;4]>>");
+        // Differently formatted spellings of one type canonicalize equally.
+        let spaced: syn::Type = syn::parse_str("Option < & 'a str >").expect("type");
+        let tight: syn::Type = syn::parse_str("Option<&'a str>").expect("type");
         assert_eq!(
             canonical_token_string(&spaced),
             canonical_token_string(&tight)
         );
+        let loose: syn::Type = syn::parse_str("Vec<  Option< [u8 ;   4] > >").expect("type");
+        let compact: syn::Type = syn::parse_str("Vec<Option<[u8;4]>>").expect("type");
+        assert_eq!(canonical_token_string(&loose), "Vec<Option<[u8;4]>>");
+        assert_eq!(
+            canonical_token_string(&loose),
+            canonical_token_string(&compact)
+        );
 
-        let with_space: syn::Type = syn::parse_quote!([u8; { "a b".len() }]);
-        let without: syn::Type = syn::parse_quote!([u8; { "ab".len() }]);
+        // Whitespace inside a literal is part of the type.
+        let with_space: syn::Type = syn::parse_str("[u8; { \"a b\".len() }]").expect("type");
+        let two_spaces: syn::Type = syn::parse_str("[u8;{\"a  b\".len()}]").expect("type");
         assert_ne!(
             canonical_token_string(&with_space),
-            canonical_token_string(&without),
+            canonical_token_string(&two_spaces),
             "whitespace inside a literal is part of the type"
         );
         assert_eq!(canonical_token_string(&with_space), "[u8;{\"a b\".len()}]");
+        assert_eq!(canonical_token_string(&two_spaces), "[u8;{\"a  b\".len()}]");
     }
 
     #[test]

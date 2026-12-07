@@ -512,7 +512,8 @@ pub fn resource_info_one(name: &str) -> Option<usize> {
 /// Live counts include dev-reloaded labels. Leaked-destructor counts come only
 /// from statically registered [`ResourceLeakedInfo`] readers: dev-reloaded
 /// types register a live-count callback but no leak reader, so a label owned
-/// only by them reports `0` leaked.
+/// only by them reports `0` leaked and a label shared with statically
+/// registered types reports only the static subtotal.
 #[must_use]
 pub fn resource_detailed_info_all() -> Vec<(&'static str, usize, usize)> {
     let mut map: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
@@ -535,8 +536,10 @@ pub fn resource_detailed_info_all() -> Vec<(&'static str, usize, usize)> {
 
 /// Read `(live_count, leaked_destructors)` for a single registered label, or `None` if unregistered.
 ///
-/// Leaked counts follow [`resource_detailed_info_all`]: dev-reloaded labels
-/// have no leak reader and report `0`.
+/// Leaked counts follow [`resource_detailed_info_all`]: dev-reloaded types
+/// have no leak reader, so a label owned only by them reports `0` leaked, and
+/// a label shared with statically registered types reports only the static
+/// subtotal.
 #[must_use]
 pub fn resource_detailed_info_one(name: &str) -> Option<(usize, usize)> {
     let mut found = false;

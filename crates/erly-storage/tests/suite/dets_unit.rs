@@ -387,6 +387,49 @@ fn slot_size_must_match_the_collection_header() {
 }
 
 #[test]
+fn only_a_fully_zero_slot_is_empty() {
+    let mut bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
+    let baseline = objects_of(&bytes).len();
+    let (slot, collection) = first_active_slot(&bytes);
+    let declared = be_u32(&bytes, collection);
+    let pointer = be_u32(&bytes, slot + 4);
+
+    // (0, 0) is an empty slot: its objects are simply absent.
+    bytes[slot..slot + 8].fill(0);
+    let emptied = objects_of(&bytes);
+    assert!(
+        emptied.iter().all(Result::is_ok),
+        "(0, 0) is empty: {emptied:?}"
+    );
+    assert!(emptied.len() < baseline, "the emptied slot yields nothing");
+
+    // (size, 0): a damaged bucket, not an empty one.
+    bytes[slot..slot + 4].copy_from_slice(&declared.to_be_bytes());
+    let results = objects_of(&bytes);
+    assert!(
+        results.iter().any(|r| matches!(
+            r,
+            Err(DetsError::SlotHalfEmpty { size, pointer: 0, offset })
+                if *size == declared && *offset as usize == slot
+        )),
+        "a nonzero size with a zero pointer must be refused: {results:?}"
+    );
+
+    // (0, pointer): likewise.
+    bytes[slot..slot + 4].fill(0);
+    bytes[slot + 4..slot + 8].copy_from_slice(&pointer.to_be_bytes());
+    let results = objects_of(&bytes);
+    assert!(
+        results.iter().any(|r| matches!(
+            r,
+            Err(DetsError::SlotHalfEmpty { size: 0, pointer: p, offset })
+                if *p == pointer && *offset as usize == slot
+        )),
+        "a zero size with a nonzero pointer must be refused: {results:?}"
+    );
+}
+
+#[test]
 fn unrecognized_collection_status_is_corruption_but_free_is_skipped() {
     let mut bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
     let all = objects_of(&bytes).len();

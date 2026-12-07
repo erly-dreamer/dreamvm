@@ -10,9 +10,12 @@
 //! that are not valid UTF-8. The `os:*` BIF boundary is responsible for
 //! converting between native strings and BEAM charlists.
 //!
-//! Names compare as the host does: bytewise on Unix, and without regard to case
-//! on Windows (`erts_osenv_t` makes the same choice). A Windows table keeps the
-//! spelling most recently assigned to a name.
+//! Names compare as the host does: bytewise on Unix, and on Windows per UTF-16
+//! code unit without regard to case, with the shorter name ordered first when
+//! one is a prefix of the other (`erts_osenv_t` compares with `_wcsnicmp` and
+//! breaks ties by length). Each code unit folds on its own, so `Straße` and
+//! `STRASSE` stay distinct and an unpaired surrogate keeps its identity. A
+//! Windows table keeps the spelling most recently assigned to a name.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -29,7 +32,7 @@ pub struct EnvStore {
     /// Whether names that differ only in case denote one variable.
     case_insensitive: bool,
     /// Entries ordered by [`Self::identity`] of their names.
-    values: RwLock<BTreeMap<OsString, Entry>>,
+    values: RwLock<BTreeMap<Vec<u8>, Entry>>,
 }
 
 impl core::fmt::Debug for EnvStore {
@@ -83,11 +86,15 @@ impl EnvStore {
     }
 
     /// The key under which `name` is ordered and compared.
-    fn identity(&self, name: &OsStr) -> OsString {
-        match name.to_str() {
-            Some(text) if self.case_insensitive => OsString::from(text.to_uppercase()),
-            _ => name.to_owned(),
+    ///
+    /// A case-sensitive name is its native bytes. A case-insensitive name is
+    /// its folded UTF-16 code units, each big-endian so that bytewise order is
+    /// code-unit order and a proper prefix sorts first.
+    fn identity(&self, name: &OsStr) -> Vec<u8> {
+        if !self.case_insensitive {
+            return name.as_encoded_bytes().to_vec();
         }
+        fold_code_units(wide_units(name))
     }
 
     /// Look up `key`, returning its owned value if present.
@@ -136,6 +143,46 @@ impl EnvStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.identity(key.as_ref()));
+    }
+}
+
+/// The UTF-16 code units of a native name, unpaired surrogates included.
+#[cfg(windows)]
+fn wide_units(name: &OsStr) -> impl Iterator<Item = u16> + '_ {
+    use std::os::windows::ffi::OsStrExt;
+    name.encode_wide()
+}
+
+/// The UTF-16 code units of a name on a host whose names are not UTF-16.
+///
+/// Only a test table selects case-insensitive names off Windows, so a name
+/// that is not valid Unicode is compared through its lossy form.
+#[cfg(not(windows))]
+fn wide_units(name: &OsStr) -> impl Iterator<Item = u16> {
+    name.to_string_lossy()
+        .encode_utf16()
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// Fold each code unit on its own, as `_wcsnicmp` does, and serialize the
+/// result big-endian.
+fn fold_code_units(units: impl Iterator<Item = u16>) -> Vec<u8> {
+    units
+        .flat_map(|unit| fold_code_unit(unit).to_be_bytes())
+        .collect()
+}
+
+/// A code unit's single-unit lowercase form; a surrogate, or a character whose
+/// lowercase is not one BMP unit (`İ`), is its own fold.
+fn fold_code_unit(unit: u16) -> u16 {
+    let Some(ch) = char::from_u32(u32::from(unit)) else {
+        return unit;
+    };
+    let mut lower = ch.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(only), None) => u16::try_from(u32::from(only)).unwrap_or(unit),
+        _ => unit,
     }
 }
 
@@ -260,6 +307,66 @@ mod tests {
         store.unset("pAtH");
         assert_eq!(store.get("PATH"), None);
         assert_eq!(store.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn case_folding_is_per_code_unit_not_per_string() {
+        // Full-string uppercasing would merge these (`ß` -> `SS`).
+        let store =
+            EnvStore::with_name_policy(true, [("Stra\u{00DF}e", "sharp"), ("STRASSE", "ss")]);
+
+        assert_eq!(
+            store.get("STRA\u{00DF}E").as_deref(),
+            Some(std::ffi::OsStr::new("sharp"))
+        );
+        assert_eq!(
+            store.get("strasse").as_deref(),
+            Some(std::ffi::OsStr::new("ss"))
+        );
+        assert_eq!(store.snapshot().len(), 2);
+    }
+
+    #[test]
+    fn folded_identity_orders_by_code_unit_then_length() {
+        let fold = |units: &[u16]| super::fold_code_units(units.iter().copied());
+
+        assert_eq!(fold(&[0x41, 0x62]), fold(&[0x61, 0x42]), "ASCII aliases");
+        assert_ne!(fold(&[0x41]), fold(&[0x41, 0x41]), "length breaks a tie");
+        assert!(fold(&[0x41]) < fold(&[0x41, 0x41]), "a prefix sorts first");
+        assert!(
+            fold(&[0x41, 0x7a]) < fold(&[0x42]),
+            "code unit before length"
+        );
+    }
+
+    #[test]
+    fn unpaired_surrogates_keep_their_identity() {
+        let fold = |units: &[u16]| super::fold_code_units(units.iter().copied());
+
+        assert_eq!(fold(&[0xd800, 0x61]), fold(&[0xd800, 0x41]));
+        assert_ne!(fold(&[0xd800]), fold(&[0xd801]));
+        assert_ne!(fold(&[0xd800]), fold(&[0xfffd]), "not replaced with U+FFFD");
+        assert_ne!(fold(&[0xdc00]), fold(&[0xd800]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_names_with_unpaired_surrogates_stay_distinct() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let lone_high = OsString::from_wide(&[0x56, 0xd800]);
+        let lone_low = OsString::from_wide(&[0x56, 0xdc00]);
+        let store = EnvStore::from_pairs([(lone_high.clone(), "high"), (lone_low.clone(), "low")]);
+
+        assert_eq!(
+            store.get(&lone_high).as_deref(),
+            Some(std::ffi::OsStr::new("high"))
+        );
+        assert_eq!(
+            store.get(&lone_low).as_deref(),
+            Some(std::ffi::OsStr::new("low"))
+        );
+        assert_eq!(store.snapshot().len(), 2);
     }
 
     #[test]

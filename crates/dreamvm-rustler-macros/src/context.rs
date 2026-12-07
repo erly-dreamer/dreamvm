@@ -19,6 +19,10 @@ pub(crate) struct Context<'a> {
     pub variants: Option<Vec<&'a Variant>>,
     pub struct_fields: Option<Vec<&'a Field>>,
     pub is_tuple_struct: bool,
+    /// Path of the runtime crate the generated code names, such as
+    /// `::rustler`. Generators interpolate it wherever they emit a runtime
+    /// reference and never rewrite tokens that came from the caller.
+    pub root: TokenStream,
 }
 
 fn collect_idents_and_lifetimes(
@@ -51,7 +55,7 @@ fn collect_idents_and_lifetimes(
 }
 
 impl<'a> Context<'a> {
-    pub fn from_ast(ast: &'a syn::DeriveInput) -> syn::Result<Self> {
+    pub fn from_ast(ast: &'a syn::DeriveInput, root: &TokenStream) -> syn::Result<Self> {
         let mut attrs = Vec::new();
         for attr in &ast.attrs {
             if attr.path().is_ident("rustler") {
@@ -114,6 +118,7 @@ impl<'a> Context<'a> {
             variants,
             struct_fields,
             is_tuple_struct,
+            root: root.clone(),
         })
     }
 

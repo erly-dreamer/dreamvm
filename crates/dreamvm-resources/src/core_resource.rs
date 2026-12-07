@@ -2593,51 +2593,66 @@ mod tests {
         assert_eq!(observed_custom.serial(), expected_serial);
     }
 
-    /// Concurrent identity writers never expose a mixture of their identities:
-    /// every pid owner-down could deliver names one writer's whole node and
-    /// creation, and the settled identity is the one it delivers.
+    /// Racing identity writers settle on the identity the table holds, and no
+    /// pid owner-down could deliver ever names a node of one writer with the
+    /// creation of another.
+    ///
+    /// Each round starts both writers together and, once they finish, checks
+    /// that the delivered identity is the last one the table recorded. A
+    /// delivery path that tracked the identity in a second, separately
+    /// updated place would disagree with the table in some round; checking
+    /// every round makes that disagreement near-certain instead of leaving it
+    /// to one final interleaving. Meanwhile an observer checks every
+    /// delivery against the identities writers publish.
     #[test]
-    fn concurrent_identity_writers_publish_whole_identities() {
+    fn racing_identity_writers_settle_on_the_recorded_identity() {
+        use std::sync::Barrier;
+
         let pid = CorePid::from_raw(RawWord::local_pid(5, 19, 4242)).expect("valid local pid");
-        let custom = erly_symbols::Atom::from_static("node@example");
-        let default = erly_symbols::Atom::from_static("nonode@nohost");
+        let identities = [
+            (erly_symbols::Atom::from_static("node@example"), 9_u32),
+            (erly_symbols::Atom::from_static("nonode@nohost"), 0),
+        ];
         let registry = Arc::new(CoreResourceOwnerRegistry::new());
         let done = Arc::new(AtomicBool::new(false));
 
         let observer = {
             let (registry, done) = (Arc::clone(&registry), Arc::clone(&done));
-            let (custom, default) = (custom.clone(), default.clone());
+            let identities = identities.clone();
             std::thread::spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     let seen = registry.resolve_erly_pid(pid);
                     let identity = (seen.node().clone(), seen.creation());
                     assert!(
-                        identity == (custom.clone(), 9) || identity == (default.clone(), 0),
+                        identities.contains(&identity),
                         "observed a mixed identity: {identity:?}"
                     );
                 }
             })
         };
-        let writers: Vec<_> = [(custom.clone(), 9), (default.clone(), 0)]
-            .into_iter()
-            .map(|(node, creation)| {
-                let registry = Arc::clone(&registry);
-                std::thread::spawn(move || {
-                    for _ in 0..20_000 {
-                        registry.set_node_identity(node.clone(), creation);
-                    }
-                })
-            })
-            .collect();
-        for writer in writers {
-            writer.join().expect("identity writer");
+
+        for round in 0..2_000 {
+            let start = Barrier::new(identities.len());
+            std::thread::scope(|scope| {
+                for (node, creation) in &identities {
+                    let (registry, start) = (&registry, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        registry.set_node_identity(node.clone(), *creation);
+                    });
+                }
+            });
+
+            let recorded = registry.node_identity.read().expect("identity").clone();
+            let delivered = registry.resolve_erly_pid(pid);
+            assert_eq!(
+                (delivered.node().clone(), delivered.creation()),
+                recorded,
+                "round {round}: delivery must follow the recorded identity"
+            );
         }
         done.store(true, Ordering::Release);
         observer.join().expect("observer saw only whole identities");
-
-        let settled = registry.node_identity.read().expect("identity").clone();
-        let resolved = registry.resolve_erly_pid(pid);
-        assert_eq!((resolved.node().clone(), resolved.creation()), settled);
     }
 
     /// Owner binding, close, and owner-down sweeps racing on one resource.

@@ -4,8 +4,11 @@ use syn::{Fields, Variant, spanned::Spanned};
 
 use crate::context::Context;
 
-pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
-    let ctx = Context::from_ast(ast)?;
+pub(crate) fn transcoder_decorator(
+    ast: &syn::DeriveInput,
+    root: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let ctx = Context::from_ast(ast, root)?;
     let Some(variants) = ctx.variants.as_deref() else {
         return Err(syn::Error::new_spanned(
             ast,
@@ -40,12 +43,13 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
 }
 
 fn gen_decoder(ctx: &Context<'_>, variants: &[&Variant]) -> TokenStream {
+    let root = &ctx.root;
     let enum_name = ctx.ident;
     let variant_decoders = variants.iter().map(|variant| {
         let variant_name = &variant.ident;
         let field_type = &variant.fields.iter().next().expect("validated newtype").ty;
         quote_spanned! { variant.span() =>
-            if let Ok(inner) = <#field_type as ::rustler::Decoder>::decode(term) {
+            if let Ok(inner) = <#field_type as #root::Decoder>::decode(term) {
                 return Ok(#enum_name::#variant_name(inner));
             }
         }
@@ -56,17 +60,18 @@ fn gen_decoder(ctx: &Context<'_>, variants: &[&Variant]) -> TokenStream {
         TokenStream::new(),
         quote! {
             #(#variant_decoders)*
-            Err(::rustler::Error::RaiseAtom("invalid_variant"))
+            Err(#root::Error::RaiseAtom("invalid_variant"))
         },
     )
 }
 
 fn gen_encoder(ctx: &Context<'_>, variants: &[&Variant]) -> TokenStream {
+    let root = &ctx.root;
     let enum_name = ctx.ident;
     let variant_encoders = variants.iter().map(|variant| {
         let variant_name = &variant.ident;
         quote_spanned! { variant.span() =>
-            #enum_name::#variant_name(ref inner) => ::rustler::Encoder::encode(inner, env),
+            #enum_name::#variant_name(ref inner) => #root::Encoder::encode(inner, env),
         }
     });
 

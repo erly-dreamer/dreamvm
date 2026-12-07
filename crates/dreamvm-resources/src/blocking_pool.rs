@@ -595,25 +595,39 @@ mod tests {
         accounting
     }
 
-    /// A waker that completes its job when woken; its final clone acquires
-    /// the task-state lock while it drops. A repoll that displaces it must
-    /// release that lock first: dropping the waker under the poll mutex
-    /// deadlocks this same-thread relock.
-    struct DropTakesTaskStateLock(Arc<FallbackTaskState<u32>>);
+    /// A waker that, when its last clone drops, probes the task-state lock and
+    /// records whether it was free. A waker dropped under the lock reports
+    /// held (the probe never blocks), so a regression fails instead of
+    /// deadlocking or passing silently.
+    struct LockProbe {
+        state: Arc<FallbackTaskState<u32>>,
+        free_at_drop: Arc<Mutex<Vec<bool>>>,
+    }
 
-    impl Wake for DropTakesTaskStateLock {
-        fn wake(self: Arc<Self>) {
-            self.0.complete(Ok(0));
+    impl LockProbe {
+        fn waker(state: &Arc<FallbackTaskState<u32>>) -> (Waker, Arc<Mutex<Vec<bool>>>) {
+            let free_at_drop = Arc::new(Mutex::new(Vec::new()));
+            let probe = Arc::new(Self {
+                state: Arc::clone(state),
+                free_at_drop: Arc::clone(&free_at_drop),
+            });
+            (Waker::from(probe), free_at_drop)
         }
     }
 
-    impl Drop for DropTakesTaskStateLock {
+    impl Wake for LockProbe {
+        fn wake(self: Arc<Self>) {
+            self.state.complete(Ok(0));
+        }
+    }
+
+    impl Drop for LockProbe {
         fn drop(&mut self) {
-            let _guard = self
-                .0
-                .inner
-                .lock()
-                .expect("task-state lock free at waker drop");
+            let free = !matches!(
+                self.state.inner.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            self.free_at_drop.lock().expect("verdicts").push(free);
         }
     }
 
@@ -626,15 +640,19 @@ mod tests {
             state: Arc::clone(&state),
         };
 
-        // Register the self-locking waker, then drop the test's clone so the
+        // Register the probing waker, then drop the test's clone so the
         // registered waker holds the last one.
-        let registered = Waker::from(Arc::new(DropTakesTaskStateLock(Arc::clone(&state))));
+        let (registered, verdicts) = LockProbe::waker(&state);
         let mut context = Context::from_waker(&registered);
         assert!(matches!(
             Pin::new(&mut task).poll(&mut context),
             Poll::Pending
         ));
         drop(registered);
+        assert!(
+            verdicts.lock().expect("verdicts").is_empty(),
+            "still registered"
+        );
 
         // A repoll from a different task displaces the registered waker; the
         // displaced waker's final clone must drop after the lock releases.
@@ -643,6 +661,11 @@ mod tests {
             Pin::new(&mut task).poll(&mut context),
             Poll::Pending
         ));
+        assert_eq!(
+            *verdicts.lock().expect("verdicts"),
+            [true],
+            "the displaced waker dropped once, with the lock free"
+        );
     }
 
     /// A waker's clone runs executor code, so `poll` clones with the task-state
@@ -692,6 +715,28 @@ mod tests {
             "an unfinished job must not keep the abandoned waiter's waker"
         );
         state.complete(Ok(1));
+    }
+
+    /// An abandoned waiter's registered waker drops after the task-state lock
+    /// releases: waker destructors run executor code that may re-enter it.
+    #[test]
+    fn dropping_the_task_drops_its_waker_outside_the_task_state_lock() {
+        use std::future::Future;
+
+        let state = Arc::new(FallbackTaskState::<u32>::new());
+        let mut task = FallbackTask {
+            state: Arc::clone(&state),
+        };
+        let (waker, verdicts) = LockProbe::waker(&state);
+        assert!(matches!(
+            Pin::new(&mut task).poll(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        ));
+        drop(waker);
+
+        drop(task);
+
+        assert_eq!(*verdicts.lock().expect("verdicts"), [true]);
     }
 
     #[test]

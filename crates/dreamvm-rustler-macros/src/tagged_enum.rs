@@ -6,8 +6,11 @@ use syn::{Fields, FieldsNamed, FieldsUnnamed, Ident, Variant, spanned::Spanned};
 
 use crate::context::Context;
 
-pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
-    let ctx = Context::from_ast(ast)?;
+pub(crate) fn transcoder_decorator(
+    ast: &syn::DeriveInput,
+    root: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let ctx = Context::from_ast(ast, root)?;
     let Some(variants) = ctx.variants.as_deref() else {
         return Err(syn::Error::new_spanned(
             ast,
@@ -66,7 +69,7 @@ pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenS
 
     let atoms_module_name = ctx.atoms_module_name(Span::call_site());
     let atoms_module =
-        crate::encode_decode_templates::atoms_module_decl(&atoms_module_name, &atoms);
+        crate::encode_decode_templates::atoms_module_decl(&ctx.root, &atoms_module_name, &atoms);
     let decoder = if ctx.decode() {
         gen_decoder(&ctx, variants, &atoms_module_name, atoms_module.clone())?
     } else {
@@ -92,6 +95,7 @@ fn gen_decoder(
     atoms_module_name: &Ident,
     atoms_module: TokenStream,
 ) -> syn::Result<TokenStream> {
+    let root = &ctx.root;
     let enum_name = ctx.ident;
     let unit_decoders = variants
         .iter()
@@ -113,7 +117,7 @@ fn gen_decoder(
         match &variant.fields {
             Fields::Unit => {}
             Fields::Unnamed(fields) => payload_decoders.push(gen_unnamed_decoder(
-                enum_name,
+                ctx,
                 fields,
                 variant_ident,
                 atoms_module_name,
@@ -133,17 +137,17 @@ fn gen_decoder(
         ctx,
         atoms_module,
         quote! {
-            if let Ok(unit) = ::rustler::types::atom::Atom::from_term(term) {
+            if let Ok(unit) = #root::types::atom::Atom::from_term(term) {
                 #(#unit_decoders)*
-            } else if let Ok(tuple) = ::rustler::types::tuple::get_tuple(term) {
+            } else if let Ok(tuple) = #root::types::tuple::get_tuple(term) {
                 let name = tuple
                     .first()
-                    .and_then(|&first| ::rustler::types::atom::Atom::from_term(first).ok())
-                    .ok_or(::rustler::Error::RaiseAtom("invalid_variant"))?;
+                    .and_then(|&first| #root::types::atom::Atom::from_term(first).ok())
+                    .ok_or(#root::Error::RaiseAtom("invalid_variant"))?;
                 #(#payload_decoders)*
             }
 
-            Err(::rustler::Error::RaiseAtom("invalid_variant"))
+            Err(#root::Error::RaiseAtom("invalid_variant"))
         },
     ))
 }
@@ -154,6 +158,7 @@ fn gen_encoder(
     atoms_module_name: &Ident,
     atoms_module: TokenStream,
 ) -> syn::Result<TokenStream> {
+    let root = &ctx.root;
     let enum_name = ctx.ident;
     let mut variant_encoders = Vec::with_capacity(variants.len());
     let mut pattern_bindings = Vec::new();
@@ -162,7 +167,7 @@ fn gen_encoder(
         let atom_fun = Context::ident_to_atom_fun(variant_ident);
         variant_encoders.push(match &variant.fields {
             Fields::Unit => quote_spanned! { variant.span() =>
-                #enum_name::#variant_ident => ::rustler::Encoder::encode(&#atoms_module_name::#atom_fun(), env),
+                #enum_name::#variant_ident => #root::Encoder::encode(&#atoms_module_name::#atom_fun(), env),
             },
             Fields::Unnamed(fields) => {
                 gen_unnamed_encoder(
@@ -216,20 +221,22 @@ fn gen_encoder(
 }
 
 fn gen_unnamed_decoder(
-    enum_name: &Ident,
+    ctx: &Context<'_>,
     fields: &FieldsUnnamed,
     variant_ident: &Ident,
     atoms_module_name: &Ident,
     atom_fun: Ident,
 ) -> TokenStream {
+    let root = &ctx.root;
+    let enum_name = ctx.ident;
     let decoded_fields = fields.unnamed.iter().enumerate().map(|(index, field)| {
         let tuple_index = index + 1;
         // The variant constructor below supplies the field type, so the body
         // never re-splices it: a type macro expanding into a caller module
         // named like the atom helper must resolve outside this scope.
         quote_spanned! { field.span() =>
-            ::rustler::Decoder::decode(tuple[#tuple_index]).map_err(|_| {
-                ::rustler::Error::RaiseTerm(Box::new(format!(
+            #root::Decoder::decode(tuple[#tuple_index]).map_err(|_| {
+                #root::Error::RaiseTerm(Box::new(format!(
                     "Could not decode field on position {}",
                     #tuple_index
                 )))
@@ -241,7 +248,7 @@ fn gen_unnamed_decoder(
     quote! {
         if name == #atoms_module_name::#atom_fun() {
             if tuple.len() - 1 != #payload_len {
-                return Err(::rustler::Error::RaiseTerm(Box::new(format!(
+                return Err(#root::Error::RaiseTerm(Box::new(format!(
                     "The tuple must have {} elements, but it has {}",
                     #payload_len + 1,
                     tuple.len()
@@ -259,6 +266,7 @@ fn gen_named_decoder(
     atoms_module_name: &Ident,
     atom_fun: Ident,
 ) -> syn::Result<TokenStream> {
+    let root = &ctx.root;
     let enum_name = ctx.ident;
     let enum_name_string = enum_name.to_string();
     let mut field_defs = Vec::with_capacity(fields.named.len());
@@ -275,9 +283,9 @@ fn gen_named_decoder(
         field_defs.push(quote_spanned! { field.span() =>
             #ident: tuple[1]
                 .map_get(#atoms_module_name::#field_atom())
-                .and_then(::rustler::Decoder::decode)
+                .and_then(#root::Decoder::decode)
                 .map_err(|_| {
-                ::rustler::Error::RaiseTerm(Box::new(format!(
+                #root::Error::RaiseTerm(Box::new(format!(
                     "Could not decode field '{}' on Enum '{}'",
                     #field_name,
                     #enum_name_string
@@ -289,7 +297,7 @@ fn gen_named_decoder(
     Ok(quote! {
         if tuple.len() == 2 && name == #atoms_module_name::#atom_fun() {
             let _map_size = tuple[1].map_size().map_err(|_| {
-                ::rustler::Error::RaiseTerm(Box::new(
+                #root::Error::RaiseTerm(Box::new(
                     "The second element of the tuple must be a map"
                 ))
             })?;
@@ -306,6 +314,7 @@ fn gen_unnamed_encoder(
     atom_fun: Ident,
     pattern_bindings: &mut Vec<Ident>,
 ) -> TokenStream {
+    let root = &ctx.root;
     let enum_name = ctx.ident;
     let inners = (0..fields.unnamed.len())
         .map(|index| {
@@ -319,7 +328,7 @@ fn gen_unnamed_encoder(
         .collect::<Vec<_>>();
     quote! {
         #enum_name::#variant_ident(#(#inners),*) => {
-            ::rustler::Encoder::encode(&(#atoms_module_name::#atom_fun(), #(#inners),*), env)
+            #root::Encoder::encode(&(#atoms_module_name::#atom_fun(), #(#inners),*), env)
         }
     }
 }
@@ -332,6 +341,7 @@ fn gen_named_encoder(
     atom_fun: Ident,
     pattern_bindings: &mut Vec<Ident>,
 ) -> syn::Result<TokenStream> {
+    let root = &ctx.root;
     let enum_name = ctx.ident;
     let mut field_patterns = Vec::with_capacity(fields.named.len());
     let mut bindings = Vec::with_capacity(fields.named.len());
@@ -353,14 +363,14 @@ fn gen_named_encoder(
 
     Ok(quote! {
         #enum_name::#variant_ident { #(#field_patterns),* } => {
-            ::rustler::types::tuple::make_tuple(
+            #root::types::tuple::make_tuple(
                 env,
                 &[
-                    ::rustler::Encoder::encode(&#atoms_module_name::#atom_fun(), env),
-                    ::rustler::Term::map_from_term_arrays(
+                    #root::Encoder::encode(&#atoms_module_name::#atom_fun(), env),
+                    #root::Term::map_from_term_arrays(
                         env,
-                        &[#(::rustler::Encoder::encode(&#atoms_module_name::#keys(), env)),*],
-                        &[#(::rustler::Encoder::encode(&#bindings, env)),*],
+                        &[#(#root::Encoder::encode(&#atoms_module_name::#keys(), env)),*],
+                        &[#(#root::Encoder::encode(&#bindings, env)),*],
                     )
                     .expect("Failed to create map"),
                 ],

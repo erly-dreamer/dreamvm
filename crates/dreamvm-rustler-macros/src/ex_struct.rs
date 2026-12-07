@@ -7,9 +7,10 @@ use crate::context::Context;
 
 pub(crate) fn transcoder_decorator(
     ast: &syn::DeriveInput,
+    root: &TokenStream,
     add_exception: bool,
 ) -> syn::Result<TokenStream> {
-    let ctx = Context::from_ast(ast)?;
+    let ctx = Context::from_ast(ast, root)?;
     let derive_name = if add_exception {
         "NifException"
     } else {
@@ -72,8 +73,11 @@ pub(crate) fn transcoder_decorator(
         atom_defs.push(quote! { atom_meta_exception = "__exception__", });
     }
     atom_defs.extend(field_atoms);
-    let atoms_module =
-        crate::encode_decode_templates::atoms_module_decl(&atoms_module_name, &atom_defs);
+    let atoms_module = crate::encode_decode_templates::atoms_module_decl(
+        &ctx.root,
+        &atoms_module_name,
+        &atom_defs,
+    );
     let decoder = if ctx.decode() {
         gen_decoder(&ctx, fields, &atoms_module_name, atoms_module.clone())?
     } else {
@@ -105,6 +109,7 @@ fn gen_decoder(
     atoms_module_name: &Ident,
     atoms_module: TokenStream,
 ) -> syn::Result<TokenStream> {
+    let root = &ctx.root;
     let struct_name = ctx.ident;
     let struct_name_string = struct_name.to_string();
     let mut assignments = Vec::with_capacity(fields.len());
@@ -126,14 +131,14 @@ fn gen_decoder(
         atoms_module,
         quote! {
             fn try_decode_field<'a, T>(
-                term: ::rustler::Term<'a>,
-                field: ::rustler::Atom,
-            ) -> ::rustler::NifResult<T>
+                term: #root::Term<'a>,
+                field: #root::Atom,
+            ) -> #root::NifResult<T>
             where
-                T: ::rustler::Decoder<'a>,
+                T: #root::Decoder<'a>,
             {
-                match ::rustler::Decoder::decode(term.map_get(&field)?) {
-                    Err(_) => Err(::rustler::Error::RaiseTerm(Box::new(format!(
+                match #root::Decoder::decode(term.map_get(&field)?) {
+                    Err(_) => Err(#root::Error::RaiseTerm(Box::new(format!(
                         "Could not decode field :{:?} on %{}{{}}",
                         field,
                         #struct_name_string
@@ -142,10 +147,10 @@ fn gen_decoder(
                 }
             }
 
-            let module: ::rustler::types::atom::Atom =
+            let module: #root::types::atom::Atom =
                 term.map_get(#atoms_module_name::atom_meta_struct())?.decode()?;
             if module != #atoms_module_name::atom_meta_module() {
-                return Err(::rustler::Error::RaiseAtom("invalid_struct"));
+                return Err(#root::Error::RaiseAtom("invalid_struct"));
             }
 
             #(#assignments)*
@@ -161,30 +166,31 @@ fn gen_encoder(
     atoms_module: TokenStream,
     add_exception: bool,
 ) -> syn::Result<TokenStream> {
+    let root = &ctx.root;
     let mut keys =
-        vec![quote! { ::rustler::Encoder::encode(&#atoms_module_name::atom_meta_struct(), env) }];
+        vec![quote! { #root::Encoder::encode(&#atoms_module_name::atom_meta_struct(), env) }];
     let mut values =
-        vec![quote! { ::rustler::Encoder::encode(&#atoms_module_name::atom_meta_module(), env) }];
+        vec![quote! { #root::Encoder::encode(&#atoms_module_name::atom_meta_module(), env) }];
     if add_exception {
         keys.push(
-            quote! { ::rustler::Encoder::encode(&#atoms_module_name::atom_meta_exception(), env) },
+            quote! { #root::Encoder::encode(&#atoms_module_name::atom_meta_exception(), env) },
         );
-        values.push(quote! { ::rustler::Encoder::encode(&true, env) });
+        values.push(quote! { #root::Encoder::encode(&true, env) });
     }
     for (index, field) in fields.iter().enumerate() {
         let ident = field.ident.as_ref().ok_or_else(|| {
             syn::Error::new_spanned(field, "Elixir struct derives require named fields")
         })?;
         let atom_fun = Context::field_atom_fun(index);
-        keys.push(quote! { ::rustler::Encoder::encode(&#atoms_module_name::#atom_fun(), env) });
-        values.push(quote! { ::rustler::Encoder::encode(&self.#ident, env) });
+        keys.push(quote! { #root::Encoder::encode(&#atoms_module_name::#atom_fun(), env) });
+        values.push(quote! { #root::Encoder::encode(&self.#ident, env) });
     }
 
     Ok(crate::encode_decode_templates::encoder(
         ctx,
         atoms_module,
         quote! {
-            ::rustler::Term::map_from_term_arrays(
+            #root::Term::map_from_term_arrays(
                 env,
                 &[#(#keys),*],
                 &[#(#values),*],

@@ -203,11 +203,12 @@ impl EntryIter<'_> {
             Some(v) if v <= total => v,
             _ => {
                 let remaining = total.saturating_sub(payload_start);
-                // Advance one byte so subsequent calls can recover
-                // any valid frames following the broken one --
-                // matching the bad-magic arm's posture rather than
-                // silently terminating iteration.
-                self.cursor = entry_offset + 1;
+                // A recognized frame whose payload is not fully present is a
+                // truncated tail: OTP's read-only chunker keeps the frame
+                // boundary and re-reads, never scanning inside it. End the
+                // scan so bytes of the partial payload are not parsed as
+                // frames.
+                self.cursor = total;
                 return Err(DiskLogError::EntrySizeOverflow {
                     offset: entry_offset,
                     declared: size,
@@ -258,11 +259,12 @@ impl EntryIter<'_> {
         let payload_start = md5_start + MD5_LEN as u64;
 
         // The 16-byte MD5 must be fully present to verify it. If it is not,
-        // the entry is a truncated tail; report the size overflow against the
-        // bytes that would have followed.
+        // the entry is a truncated tail (the scan ends there, as for any
+        // incomplete frame); report the size overflow against the bytes that
+        // would have followed.
         if payload_start > total {
             let remaining = total.saturating_sub(md5_start);
-            self.cursor = entry_offset + 1;
+            self.cursor = total;
             return Err(DiskLogError::EntrySizeOverflow {
                 offset: entry_offset,
                 declared: size,
@@ -280,12 +282,12 @@ impl EntryIter<'_> {
             // OTP advances 8 + 16 + 1 = 25 bytes from the entry start on a
             // wrong MD5 (the `_:1/unit:8` after `_BadMD5:16`). It only does so
             // when at least one byte follows the MD5; with nothing after the
-            // MD5 the entry is a truncated tail (OTP's catch-all re-reads).
-            if payload_start < total {
-                self.cursor = entry_offset + (FRAME_HEADER_LEN + MD5_LEN + 1) as u64;
+            // MD5 the entry is a truncated tail and the scan ends.
+            self.cursor = if payload_start < total {
+                entry_offset + (FRAME_HEADER_LEN + MD5_LEN + 1) as u64
             } else {
-                self.cursor = entry_offset + 1;
-            }
+                total
+            };
             return Err(DiskLogError::EntryBadMd5 {
                 offset: entry_offset,
                 declared: size,

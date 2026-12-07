@@ -17,7 +17,9 @@ enums, and request protocols, start with
   - `#[term(default)]` substitutes `Default::default()` when a map key is
     absent.
   - `Option<T>` fields decode `None` when absent and omit `None` keys on
-    encode. Elixir callers reading optional map fields should use
+    encode. The derive matches the field's spelling, so only a field written
+    `Option<T>` gets this handling; a type alias for an `Option` uses the
+    ordinary field codec. Elixir callers reading optional map fields should use
     `Map.get(map, :field)` or `map[:field]` (dot syntax `map.field` raises
     `KeyError` on omitted keys unless a custom `Encode` or explicit atom/enum
     field emits `:nil`).

@@ -1,6 +1,6 @@
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
-use syn::{GenericArgument, Ident, PathSegment, TraitBound};
+use syn::Ident;
 
 use crate::context::Context;
 
@@ -17,11 +17,15 @@ fn fresh_lifetime(ctx: &Context<'_>, base: &str) -> syn::Lifetime {
 /// The generated atom helper module, declared inside each generated `encode`
 /// or `decode` body so that impl headers and `where` clauses resolve in the
 /// caller's scope and a caller item named like the helper is never shadowed.
-pub(crate) fn atoms_module_decl(name: &Ident, atom_defs: &[TokenStream]) -> TokenStream {
+pub(crate) fn atoms_module_decl(
+    root: &TokenStream,
+    name: &Ident,
+    atom_defs: &[TokenStream],
+) -> TokenStream {
     quote! {
         #[allow(non_snake_case)]
         mod #name {
-            ::rustler::atoms! {
+            #root::atoms! {
                 #(#atom_defs)*
             }
         }
@@ -33,6 +37,7 @@ pub(crate) fn decoder(
     atoms_module: TokenStream,
     inner: TokenStream,
 ) -> TokenStream {
+    let root = &ctx.root;
     let ident = ctx.ident;
     let (_, ty_generics, _) = ctx.generics.split_for_impl();
 
@@ -72,36 +77,7 @@ pub(crate) fn decoder(
     for type_parameter in &ctx.type_parameters {
         let mut bounds = syn::punctuated::Punctuated::new();
         bounds.push(decode_lifetime.clone().into());
-        bounds.push(syn::TypeParamBound::Trait(TraitBound {
-            paren_token: None,
-            modifier: syn::TraitBoundModifier::None,
-            lifetimes: None,
-            path: syn::Path {
-                leading_colon: Some(Default::default()),
-                segments: [
-                    PathSegment {
-                        ident: syn::Ident::new("rustler", Span::call_site()),
-                        arguments: syn::PathArguments::None,
-                    },
-                    PathSegment {
-                        ident: syn::Ident::new("Decoder", Span::call_site()),
-                        arguments: syn::PathArguments::AngleBracketed(
-                            syn::AngleBracketedGenericArguments {
-                                colon2_token: None,
-                                lt_token: Default::default(),
-                                args: std::iter::once(GenericArgument::Lifetime(
-                                    decode_lifetime.clone(),
-                                ))
-                                .collect(),
-                                gt_token: Default::default(),
-                            },
-                        ),
-                    },
-                ]
-                .into_iter()
-                .collect(),
-            },
-        }));
+        bounds.push(syn::parse_quote!(#root::Decoder<#decode_lifetime>));
         where_clause.predicates.push(
             syn::PredicateType {
                 lifetimes: None,
@@ -118,13 +94,13 @@ pub(crate) fn decoder(
 
     let (impl_generics, _, where_clause) = impl_generics.split_for_impl();
     quote! {
-        impl #impl_generics ::rustler::Decoder<#decode_lifetime>
+        impl #impl_generics #root::Decoder<#decode_lifetime>
             for #ident #ty_generics #where_clause
         {
             #[allow(clippy::needless_borrow)]
             fn decode(
-                term: ::rustler::Term<#decode_lifetime>,
-            ) -> ::rustler::NifResult<Self> {
+                term: #root::Term<#decode_lifetime>,
+            ) -> #root::NifResult<Self> {
                 // The atom helper module is declared inside the method body so
                 // impl headers and where clauses above resolve in the caller's
                 // scope and never see the generated module's name.
@@ -140,32 +116,14 @@ pub(crate) fn encoder(
     atoms_module: TokenStream,
     inner: TokenStream,
 ) -> TokenStream {
+    let root = &ctx.root;
     let ident = ctx.ident;
     let mut generics = ctx.generics.clone();
     let where_clause = generics.make_where_clause();
 
     for type_parameter in &ctx.type_parameters {
         let mut bounds = syn::punctuated::Punctuated::new();
-        bounds.push(syn::TypeParamBound::Trait(TraitBound {
-            paren_token: None,
-            modifier: syn::TraitBoundModifier::None,
-            lifetimes: None,
-            path: syn::Path {
-                leading_colon: Some(Default::default()),
-                segments: [
-                    PathSegment {
-                        ident: syn::Ident::new("rustler", Span::call_site()),
-                        arguments: syn::PathArguments::None,
-                    },
-                    PathSegment {
-                        ident: syn::Ident::new("Encoder", Span::call_site()),
-                        arguments: syn::PathArguments::None,
-                    },
-                ]
-                .into_iter()
-                .collect(),
-            },
-        }));
+        bounds.push(syn::parse_quote!(#root::Encoder));
         where_clause.predicates.push(
             syn::PredicateType {
                 lifetimes: None,
@@ -183,12 +141,12 @@ pub(crate) fn encoder(
     let encode_lifetime = fresh_lifetime(ctx, "__rustler_encode_lifetime");
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     quote! {
-        impl #impl_generics ::rustler::Encoder for #ident #ty_generics #where_clause {
+        impl #impl_generics #root::Encoder for #ident #ty_generics #where_clause {
             #[allow(clippy::needless_borrow)]
             fn encode<#encode_lifetime>(
                 &self,
-                env: ::rustler::Env<#encode_lifetime>,
-            ) -> ::rustler::Term<#encode_lifetime> {
+                env: #root::Env<#encode_lifetime>,
+            ) -> #root::Term<#encode_lifetime> {
                 // The atom helper module is declared inside the method body so
                 // impl headers and where clauses above resolve in the caller's
                 // scope and never see the generated module's name.

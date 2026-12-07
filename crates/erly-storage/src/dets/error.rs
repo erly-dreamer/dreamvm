@@ -90,6 +90,19 @@ pub enum DetsError {
         /// The input length.
         len: usize,
     },
+    /// A slot has exactly one of its size and pointer words zero. OTP
+    /// treats only `(0, 0)` as an empty slot; any other pair names a
+    /// collection, so a half-empty slot is a damaged bucket and is not
+    /// skipped.
+    #[error("DETS slot at 0x{offset:08x} is half-empty (size {size}, pointer 0x{pointer:08x})")]
+    SlotHalfEmpty {
+        /// Size word of the slot.
+        size: u32,
+        /// Pointer word of the slot.
+        pointer: u32,
+        /// The slot's offset.
+        offset: u32,
+    },
     /// An object-collection's declared size exceeded its container.
     #[error("DETS collection size {declared} at 0x{offset:08x} exceeds container")]
     CollectionOverflow {
