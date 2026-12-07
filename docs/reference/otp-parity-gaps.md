@@ -102,6 +102,20 @@ Every known live deviation follows, grouped by classification.
   Closing the gap means an OTP-shaped pid number and serial that do not encode
   the owning scheduler, which DREAM's current scheduler-indexed routing relies on.
 
+- **`list_to_pid/1` refuses a connected peer's pids.** OTP accepts the text of an
+  external pid, `<N.Number.Serial>` with a nonzero channel number `N`, when `N`
+  names a node it is connected to, so `list_to_pid(pid_to_list(Pid))` round-trips
+  a connected external pid. DREAM answers `badarg` for every nonzero channel.
+  Closing the gap means resolving the channel and the peer's current creation
+  through the distribution entry table and building the pid with the external
+  pid allocator.
+
+- **`list_to_pid/1` serials stop at 24 bits.** OTP accepts any 32-bit serial, so
+  `list_to_pid("<0.1.16777216>")` answers a pid there. A DREAM local pid word
+  holds a serial below 2^24 beside its scheduler home and generation, so the
+  same text is `badarg`. Closing the gap is a change to the local pid layout in
+  `dreamvm-core-word` and to the routing that reads it, not to the parser.
+
 - **`process_info(Pid, parent)` is always `undefined`.** OTP reports the pid of
   the process that spawned `Pid` (`init` for the processes boot starts); only
   `init` has no parent. DREAM records no spawner. Closing the gap means keeping

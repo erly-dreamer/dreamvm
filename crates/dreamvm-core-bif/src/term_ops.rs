@@ -231,6 +231,8 @@ pub enum ListItem {
     ImproperTail(RawWord),
 }
 
+/// Builds a tuple of `elems`. The arity is not checked: the caller must keep it within
+/// [`MAX_TUPLE_ARITY`], as [`CoreBifEnv::alloc_tuple`] does before it calls this.
 #[inline]
 pub fn alloc_tuple_in_heap(heap: &mut HeapMut<'_>, elems: &[RawWord]) -> RawWord {
     if elems.is_empty() {
@@ -276,12 +278,17 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             .with_read_slice(|slice| slice.get(id as usize).is_some_and(|s| s == expected))
     }
 
+    /// Interns a caller-supplied `name`, refusing one over OTP's character limit or a
+    /// new one the atom table has no room to admit, as `SystemLimit`.
     #[inline]
     pub fn intern_atom(&self, name: &str) -> Result<RawWord, BifErr> {
         if exceeds_atom_char_limit(name) {
             return Err(BifErr::SystemLimit);
         }
-        Ok(RawWord::atom(self.atoms.intern(name)))
+        self.atoms
+            .try_intern(name)
+            .map(RawWord::atom)
+            .map_err(|_| BifErr::SystemLimit)
     }
 
     #[inline(always)]
@@ -1110,6 +1117,27 @@ mod tests {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
                 let too_many = vec![RawWord::nil(); MAX_TUPLE_ARITY + 1];
                 assert_eq!(env.alloc_tuple(&too_many), Err(BifErr::SystemLimit));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_full_atom_table_refuses_new_names_but_finds_existing_ones() {
+        let atoms = AtomTable::with_limit(dreamvm_core_word::AtomLimit::from_exact_cap(
+            dreamvm_core_word::BOOTSTRAP_ATOMS.len() as u32 + 4,
+        ));
+        let known = atoms.intern("already_there");
+        let mut filler = 0;
+        while atoms.try_intern(&format!("filler_{filler}")).is_ok() {
+            filler += 1;
+        }
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(64, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                assert_eq!(env.intern_atom("one_too_many"), Err(BifErr::SystemLimit));
+                assert_eq!(env.intern_atom("already_there"), Ok(RawWord::atom(known)));
             })
             .unwrap();
     }

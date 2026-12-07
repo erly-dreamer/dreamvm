@@ -704,6 +704,9 @@ impl OverflowScratch {
         RawWord::overflow_ref(TAG_TUPLE, idx)
     }
 
+    /// Boxes `elems` as a tuple in this scratch. The arity is not checked: the caller
+    /// must keep it within OTP's `MAX_ARITYVAL`, `(1 << 24) - 1`, as guest-facing
+    /// builders do (`dreamvm_core_bif::term_ops::MAX_TUPLE_ARITY`).
     #[inline(never)]
     #[cold]
     pub fn alloc_tuple(&mut self, elems: &[RawWord]) -> RawWord {
@@ -1351,6 +1354,18 @@ pub fn for_each_cold_carrier(
     }
 }
 
+/// Where a [`HeapMut`] stood at [`HeapMut::checkpoint`]: its allocation cursors, overflow
+/// length, binary pressure, `needs_gc`, and the off-heap binary and cold-custody tables.
+#[derive(Clone, Copy, Debug)]
+pub struct HeapCheckpoint {
+    young_top: usize,
+    overflow_words: Option<usize>,
+    bin_vheap_young: usize,
+    needs_gc: bool,
+    bins_mark: (u32, usize),
+    cold_len: usize,
+}
+
 /// Mutable allocation and inspection context over an actor's generational heap
 /// (`Young` bump arena + `split_at_mut(young_top)` + read-only `Old` slice + cold `OverflowScratch`).
 pub struct HeapMut<'a> {
@@ -1446,6 +1461,41 @@ impl<'a> HeapMut<'a> {
             lit_upgrade: &mut self.lit_upgrade,
         };
         f(&mut guard.view)
+    }
+
+    /// Captures the allocation state a failed multi-step build returns to with
+    /// [`Self::rewind`].
+    ///
+    /// Synchronous scopes only: no collection or table sweep may run between the
+    /// checkpoint and its rewind (a `HeapMut` scope cannot collect, so any scope that
+    /// only allocates through this view qualifies). Checkpoints rewind innermost first.
+    #[must_use]
+    pub fn checkpoint(&self) -> HeapCheckpoint {
+        HeapCheckpoint {
+            young_top: self.young_top,
+            overflow_words: self.overflow.as_ref().map(|ov| ov.words.len()),
+            bin_vheap_young: self.bin_vheap_young,
+            needs_gc: self.needs_gc,
+            bins_mark: self.bins.rewind_mark(),
+            cold_len: self.cold.len(),
+        }
+    }
+
+    /// Discards everything allocated since `checkpoint`: young and overflow words, the
+    /// off-heap binary slots and cold-custody entries it acquired, and its binary
+    /// pressure charge and `needs_gc` request. Nothing the heap held before survives
+    /// changed, so a failed build leaves no custody behind for a later collection.
+    pub fn rewind(&mut self, checkpoint: HeapCheckpoint) {
+        self.young_top = checkpoint.young_top;
+        match (checkpoint.overflow_words, self.overflow.as_mut()) {
+            (Some(len), Some(ov)) => ov.words.truncate(len),
+            (None, _) => self.overflow = None,
+            (Some(_), None) => {}
+        }
+        self.bin_vheap_young = checkpoint.bin_vheap_young;
+        self.needs_gc = checkpoint.needs_gc;
+        self.bins.rewind_to(checkpoint.bins_mark);
+        self.cold.rewind_to(checkpoint.cold_len);
     }
 
     /// Reads word `idx` from `SPACE_OLD`, observing any pending intra-scope `old_writes`.
@@ -1641,6 +1691,10 @@ impl<'a> HeapMut<'a> {
         self.overflow_mut().alloc_tuple2(a, b)
     }
 
+    /// Boxes `elems` as a tuple. The arity is not checked: the caller must keep it
+    /// within OTP's `MAX_ARITYVAL`, `(1 << 24) - 1`, as guest-facing builders do
+    /// (`dreamvm_core_bif::term_ops::MAX_TUPLE_ARITY`). A larger arity overflows the header's
+    /// 24-bit element index that tuple-element instructions rebuild.
     pub fn alloc_tuple(&mut self, elems: &[RawWord]) -> RawWord {
         if elems.is_empty() {
             return RawWord::EMPTY_TUPLE;
@@ -5265,6 +5319,57 @@ mod tests {
             .unwrap();
         assert_eq!(owner.bins.slots.len(), slots_len_before);
         assert_eq!(owner.offheap_bin_count(), 3);
+    }
+
+    #[test]
+    fn heap_checkpoint_rewind_restores_a_populated_heap_exactly() {
+        let mut owner = RegionOwner::with_capacity(256, 64);
+        let cold_table = crate::cold_resources::SharedColdResourceTable::new();
+        let kept_handle = cold_table.alloc_resource(1u32);
+        let temp_handle = cold_table.alloc_resource(2u32);
+
+        // A populated destination: one binary, one cold handle, and some pressure.
+        let (kept_bin, _) = owner
+            .with_heap_mut(|heap| {
+                heap.cold.insert_clone(&kept_handle);
+                crate::binary::alloc_binary_raw(heap, &[1u8; 100])
+            })
+            .unwrap();
+        let slots = owner.bins.slots.len();
+        let bins = owner.offheap_bin_count();
+        let pressure = owner.bin_vheap_young;
+        let top = owner.young_top;
+        assert_eq!((owner.cold.len(), bins), (1, 1));
+
+        let (_, overflow) = owner
+            .with_heap_mut(|heap| {
+                let checkpoint = heap.checkpoint();
+                let _ = crate::binary::alloc_binary_raw(heap, &[2u8; 100]);
+                heap.cold.insert_clone(&temp_handle);
+                let _ = heap.overflow_mut().alloc_float(1.5);
+                heap.note_refc_bin_young(heap.bin_vheap_limit.saturating_mul(16) + 1024);
+                assert!(heap.needs_gc);
+                heap.rewind(checkpoint);
+                assert!(!heap.needs_gc);
+                assert_eq!(heap.bin_vheap_young, pressure);
+                assert_eq!(heap.young_top, top);
+                assert!(!heap.has_overflow());
+            })
+            .unwrap();
+        assert!(overflow.is_none());
+        assert_eq!(owner.bins.slots.len(), slots);
+        assert_eq!(owner.offheap_bin_count(), bins);
+        assert_eq!(owner.cold.len(), 1);
+        drop(temp_handle);
+        assert_eq!(cold_table.live_count(), 1);
+        owner
+            .with_turn_read(kept_bin, |read, bw| {
+                assert_eq!(
+                    crate::binary::read_binary(read, bw).unwrap().as_slice(),
+                    &[1u8; 100]
+                );
+            })
+            .unwrap();
     }
 
     #[test]

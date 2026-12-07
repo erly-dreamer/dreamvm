@@ -36,6 +36,10 @@ pub struct TurnScope(PhantomData<*const ()>);
 impl TurnScope {
     /// Opens the turn.
     ///
+    /// A turn does not nest: stepping another process or shard from inside a running
+    /// turn on the same thread is unsupported. A runner that steps one must finish
+    /// and drop the outer scope first, or step it on another thread.
+    ///
     /// # Panics
     ///
     /// When a turn is already open on this thread: its drop would close the outer
@@ -124,14 +128,21 @@ mod tests {
 
     #[test]
     fn the_scope_is_bound_to_its_thread() {
-        // A `Send` scope would make this ambiguous (two applicable impls) and fail to
-        // compile, so it compiles only while `TurnScope` is `!Send`.
+        // A `Send` (or `Sync`) scope would make these ambiguous (two applicable impls)
+        // and fail to compile, so each compiles only while `TurnScope` lacks the trait.
         trait AmbiguousIfSend<A> {
             fn check() {}
         }
         impl<T: ?Sized> AmbiguousIfSend<()> for T {}
         impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
         <TurnScope as AmbiguousIfSend<_>>::check();
+
+        trait AmbiguousIfSync<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+        <TurnScope as AmbiguousIfSync<_>>::check();
     }
 
     #[test]

@@ -51,8 +51,8 @@ use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, dream_map_hash64, map_put_r
 use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
-    BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeapErr, HeapMut, OffHeapBinTable, OverflowScratch,
-    ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, alloc_tracked_bin_box,
+    BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeapCheckpoint, HeapErr, HeapMut, OffHeapBinTable,
+    OverflowScratch, ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, alloc_tracked_bin_box,
     compute_flatmap_flags, decode_header_layout, for_each_cold_carrier,
 };
 use dreamvm_core_word::{
@@ -60,10 +60,10 @@ use dreamvm_core_word::{
     BOOTSTRAP_ATOMS, BrandWord, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_HAS_MOD_ID,
     CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE,
     HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
-    IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG,
-    RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
-    TAG_OVERFLOW, TAG_SMALL, TAG_TUPLE,
+    HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG,
+    IMM_PORT_TAG, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_SMALL, TAG_TUPLE,
 };
 use erly_symbols::term_hash::{
     BigInteger, BitString as HashBitString, HashError, RecordField, RecordValueOrder, TermSource,
@@ -1127,6 +1127,8 @@ impl<'a> NifTerm<'a> {
         Ok(out)
     }
 
+    /// Builds a tuple of `terms`. The arity is not checked: the caller must keep it
+    /// within OTP's `MAX_ARITYVAL`, `(1 << 24) - 1` ([`crate::term_ops::MAX_TUPLE_ARITY`]).
     pub fn make_tuple(env: Env<'a>, terms: &[NifTerm<'a>]) -> NifTerm<'a> {
         if terms.is_empty() {
             return NifTerm {
@@ -1224,24 +1226,13 @@ impl<'a> NifTerm<'a> {
         }
         let mut st = env.0.state.borrow_mut();
         let funs = st.atoms.fun_table();
-        let mut seen: HashMap<u64, usize> = HashMap::with_capacity(n);
-        let mut collisions: Vec<(u64, usize)> = Vec::new();
-        for (idx, &(k, _)) in pairs.iter().enumerate() {
-            let h = dream_map_hash64(&st.heap, k, funs);
-            if let Some(&first_idx) = seen.get(&h) {
-                if beam_eq_exact_in_heap(&st.heap, Some(st.atoms), pairs[first_idx].0, k) {
-                    return Err(NifError::BadArg);
-                }
-                for &(ch, cidx) in &collisions {
-                    if ch == h && beam_eq_exact_in_heap(&st.heap, Some(st.atoms), pairs[cidx].0, k)
-                    {
-                        return Err(NifError::BadArg);
-                    }
-                }
-                collisions.push((h, idx));
-            } else {
-                seen.insert(h, idx);
-            }
+        let mut hashed: Vec<(u64, usize)> = pairs
+            .iter()
+            .enumerate()
+            .map(|(idx, &(k, _))| (dream_map_hash64(&st.heap, k, funs), idx))
+            .collect();
+        if has_duplicate_key(&st.heap, st.atoms, &pairs, &mut hashed) {
+            return Err(NifError::BadArg);
         }
         let atoms = st.atoms;
         let raw = alloc_hamt_from_pairs(&mut st.heap, Some(atoms), &pairs);
@@ -1913,6 +1904,8 @@ impl<'a> NifBinary<'a> {
     /// buffer into refcounted backing without another byte copy.
     pub fn from_iolist(term: NifTerm<'a>) -> NifResult<Self> {
         if term.is_binary() {
+            // A shifted binary is copied, so even a lone binary meets the output cap.
+            admit_iolist_fragment(&term.env.0.state.borrow().heap, term.raw, 0)?;
             return Self::from_term(term);
         }
         let env = term.env;
@@ -2750,6 +2743,20 @@ impl CopySrc<'_, '_> {
         }
     }
 
+    /// The cursor word of the `SPACE_OLD` match context `raw`, which sees an advance
+    /// still queued in the source scope's `old_writes`. The object's own words hold the
+    /// cursor from before it.
+    fn queued_match_cursor(&self, raw: RawWord) -> Option<RawWord> {
+        match self {
+            Self::State(heap, _)
+                if (raw.0 & TAG_MASK) == TAG_BOXED && raw.ptr_space() == SPACE_OLD =>
+            {
+                heap.read_old_word(raw.ptr_index() + 2)
+            }
+            _ => None,
+        }
+    }
+
     fn clone_shared_bin(&self, bin_id: u32, byte_len: usize) -> Option<Arc<TrackedBinBox>> {
         let bins = match self {
             Self::State(heap, _) => &*heap.bins,
@@ -2841,12 +2848,6 @@ enum CopyDst<'a, 'b> {
     Slab(&'a mut DetachedTermSlab),
 }
 
-/// Where a heap destination stood before a copy: its allocation cursors.
-struct CopyMark {
-    young_top: usize,
-    overflow_words: Option<usize>,
-}
-
 impl<'a, 'b> CopyDst<'a, 'b> {
     fn heap(heap: &'a mut HeapMut<'b>, kept: &'a mut Option<KeptHandleMap>) -> Self {
         Self::Heap {
@@ -2856,23 +2857,19 @@ impl<'a, 'b> CopyDst<'a, 'b> {
         }
     }
 
-    fn mark(&self) -> Option<CopyMark> {
+    /// Where a heap destination stands before a copy.
+    fn mark(&self) -> Option<HeapCheckpoint> {
         match self {
-            Self::Heap { heap, .. } => Some(CopyMark {
-                young_top: heap.young_top,
-                overflow_words: heap.overflow.as_ref().map(|ov| ov.words.len()),
-            }),
+            Self::Heap { heap, .. } => Some(heap.checkpoint()),
             // A slab is the copy's own product; a failed copy drops it.
             Self::Slab(_) => None,
         }
     }
 
-    /// Returns a heap destination to `mark` after a failed copy: the words the copy
-    /// allocated are unreachable, so they and the keep-refs it added are released now.
-    /// The off-heap binary slots and cold custody it took are unreferenced and are
-    /// reclaimed with the destination's next collection (or its `clear`), which no
-    /// custody table can undo one entry at a time.
-    fn rollback(&mut self, mark: &CopyMark) {
+    /// Returns a heap destination to `mark` after a failed copy: the words, off-heap
+    /// binary slots, cold custody, binary pressure and keep-refs the copy took are
+    /// released now, so a destination that never collects leaks nothing.
+    fn rollback(&mut self, mark: HeapCheckpoint) {
         let Self::Heap {
             heap,
             kept,
@@ -2881,12 +2878,7 @@ impl<'a, 'b> CopyDst<'a, 'b> {
         else {
             return;
         };
-        heap.young_top = mark.young_top;
-        match (mark.overflow_words, heap.overflow.as_mut()) {
-            (Some(len), Some(ov)) => ov.words.truncate(len),
-            (None, _) => heap.overflow = None,
-            (Some(_), None) => {}
-        }
+        heap.rewind(mark);
         if let Some(map) = kept.as_mut() {
             for key in kept_added.drain(..) {
                 map.remove(&key);
@@ -2993,6 +2985,27 @@ impl<'a, 'b> CopyDst<'a, 'b> {
     }
 }
 
+/// Whether two of `pairs`' keys are exactly equal, given each key's `(hash, index)`.
+/// Equal keys hash alike, so a duplicate is only searched for within a run of equal
+/// hashes: each run is ordered by exact term order and checked beside its neighbours,
+/// which stays `O(n log n)` however many distinct keys collide.
+fn has_duplicate_key(
+    heap: &HeapMut<'_>,
+    atoms: &AtomTable,
+    pairs: &[(RawWord, RawWord)],
+    hashed: &mut [(u64, usize)],
+) -> bool {
+    hashed.sort_unstable();
+    hashed.chunk_by_mut(|a, b| a.0 == b.0).any(|run| {
+        if run.len() < 2 {
+            return false;
+        }
+        run.sort_by(|a, b| beam_cmp_in_heap(heap, Some(atoms), pairs[a.1].0, pairs[b.1].0, true));
+        run.array_windows::<2>()
+            .any(|[a, b]| beam_eq_exact_in_heap(heap, Some(atoms), pairs[a.1].0, pairs[b.1].0))
+    })
+}
+
 #[inline(always)]
 fn src_node_key(w: RawWord) -> (u8, usize) {
     if let Some((orig, idx)) = w.as_overflow_ref() {
@@ -3078,7 +3091,7 @@ fn remap_packed_header_words(
 }
 
 /// Copies `root` from `src` into `dst`. A failure leaves a heap destination at the
-/// allocation cursors it had (see [`CopyDst::rollback`]).
+/// allocation state it had (see [`CopyDst::rollback`]).
 fn copy_dag_iterative(
     src: CopySrc<'_, '_>,
     root: RawWord,
@@ -3090,7 +3103,7 @@ fn copy_dag_iterative(
     if copied.is_err()
         && let Some(mark) = mark
     {
-        dst.rollback(&mark);
+        dst.rollback(mark);
     }
     copied
 }
@@ -3188,6 +3201,12 @@ fn copy_dag_walk(
                     results.push(out);
                 } else {
                     let mut words_vec = obj_words.to_vec();
+                    if subtag == HDR_MATCH_CTX
+                        && let Some(cursor) = src.queued_match_cursor(w)
+                        && let Some(slot) = words_vec.get_mut(2)
+                    {
+                        *slot = cursor;
+                    }
                     if let Some((src_atoms, dst_atoms)) = atom_remap {
                         remap_packed_header_words(hdr, &mut words_vec, src_atoms, dst_atoms)?;
                     }
@@ -4488,9 +4507,8 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
         index: usize,
     ) -> Option<RecordField<'a, Self::Node>> {
         let record = self.heap.object_tail(node, TAG_BOXED)?;
-        let keys = self.heap.object_tail(*record.get(2)?, TAG_TUPLE)?;
         let value = *record.get(3 + index)?;
-        let atom_id = keys.get(1 + index)?.as_atom()?;
+        let atom_id = self.tuple_element(*record.get(2)?, index)?.as_atom()?;
         Some(RecordField {
             name: self.atom_bytes(atom_id).ok()?,
             atom_table_index: Some(atom_id),
@@ -4632,27 +4650,42 @@ mod tests {
 
     /// An iolist whose fragment alone would overrun the output cap is refused before
     /// the fragment is inspected: here an unaligned window whose claimed length
-    /// (`MAX_NIF_BINARY_BYTES`) is past its backing, so inspecting it would fail
-    /// `BadArg` and realigning it would allocate the full window first.
+    /// is over `MAX_NIF_BINARY_BYTES` and past its backing, so inspecting it would fail
+    /// `BadArg` and realigning it would allocate the full window first. Every site
+    /// refuses it: as the whole argument, as the first fragment, after a byte, and
+    /// after a valid fragment, including one that only reaches the cap in total.
     #[test]
     fn an_iolist_fragment_past_the_output_cap_is_refused_before_it_is_read() {
         let mut arena = DetachedArena::new();
         arena.run(|env| {
-            let list = {
+            let lists = {
                 let mut st = env.0.state.borrow_mut();
-                let backing = alloc_binary_raw(&mut st.heap, &[0xA5; 16]);
+                let heap = &mut st.heap;
+                let backing = alloc_binary_raw(heap, &[0xA5; 16]);
                 let window =
-                    alloc_sub_bin_raw(&mut st.heap, 0, 3, backing, 0, MAX_NIF_BINARY_BYTES)
-                        .unwrap();
-                let tail = st.heap.alloc_cons(window, RawWord::nil());
-                st.heap.alloc_cons(RawWord::small(1), tail)
+                    alloc_sub_bin_raw(heap, 0, 3, backing, 0, MAX_NIF_BINARY_BYTES + 1).unwrap();
+                // Within the cap alone, over it after the 16 valid bytes before it.
+                let at_cap =
+                    alloc_sub_bin_raw(heap, 0, 3, backing, 0, MAX_NIF_BINARY_BYTES).unwrap();
+                let valid = alloc_binary_raw(heap, &[1; 16]);
+                let window_tail = heap.alloc_cons(window, RawWord::nil());
+                let at_cap_tail = heap.alloc_cons(at_cap, RawWord::nil());
+                [
+                    window,
+                    window_tail,
+                    heap.alloc_cons(RawWord::small(1), window_tail),
+                    heap.alloc_cons(valid, window_tail),
+                    heap.alloc_cons(valid, at_cap_tail),
+                ]
             };
-            let flat = NifBinary::from_iolist(NifTerm { env, raw: list });
-            assert!(
-                matches!(flat, Err(NifError::RaiseAtom("system_limit"))),
-                "{:?}",
-                flat.map(|b| b.len())
-            );
+            for list in lists {
+                let flat = NifBinary::from_iolist(NifTerm { env, raw: list });
+                assert!(
+                    matches!(flat, Err(NifError::RaiseAtom("system_limit"))),
+                    "{:?}",
+                    flat.map(|b| b.len())
+                );
+            }
         });
     }
 
@@ -4661,12 +4694,15 @@ mod tests {
     #[test]
     fn a_native_record_hashes_through_the_bridge_like_the_vm_hash() {
         let atoms = AtomTable::with_bootstrap();
-        let (module, name, f1, f2) = (
+        // The fields are defined in the reverse of their atom-table order, so a hash
+        // that read both in one order would differ from the VM's.
+        let (module, name, f2, f1) = (
             atoms.intern("rec_mod"),
             atoms.intern("rec_name"),
-            atoms.intern("first"),
-            atoms.intern("second"),
+            atoms.intern("alpha"),
+            atoms.intern("zeta"),
         );
+        assert!(f2 < f1);
         let mut owner = RegionOwner::with_capacity(256, 0);
         let (records, _) = owner
             .with_heap_mut(|heap| {
@@ -4701,9 +4737,46 @@ mod tests {
         assert_ne!(vm[0], vm[1]);
     }
 
+    /// A match context in `SPACE_OLD` whose cursor advance is still queued in the
+    /// source scope's `old_writes` copies with the advanced cursor, not the stale one in
+    /// its own words.
+    #[test]
+    fn a_detached_slab_copies_the_queued_old_space_match_cursor() {
+        use crate::RegionOwnerBifExt;
+        use dreamvm_core_heap::bs_match::{bs_get_u8_raw, bs_start_match_raw};
+
+        let wire: Vec<u8> = (0..16).collect();
+        let mut owner = RegionOwner::with_capacity(256, 512);
+        let (mut mctx, overflow) = owner
+            .with_heap_mut(|heap| {
+                let bin = alloc_binary_raw(heap, &wire);
+                bs_start_match_raw(heap, bin).unwrap()
+            })
+            .unwrap();
+        owner.collect_minor(core::slice::from_mut(&mut mctx), overflow.as_ref());
+        owner.collect_minor(core::slice::from_mut(&mut mctx), None);
+        assert_eq!(mctx.ptr_space(), SPACE_OLD);
+
+        owner
+            .with_bif_ctx(|ctx| {
+                assert_eq!(
+                    bs_get_u8_raw(&mut ctx.heap, mctx).unwrap().as_small(),
+                    Some(0)
+                );
+                assert!(ctx.heap.old_writes.is_some());
+                let slab = DetachedTermSlab::from_heap(&ctx.heap, mctx).unwrap();
+                assert_eq!(slab.root.ptr_space(), SPACE_DETACHED);
+                let copied = &slab.words[slab.root.ptr_index()..][..4];
+                assert_eq!(copied[0], RawWord::match_ctx_header());
+                assert_eq!(copied[2].0, 8, "the copy holds the advanced bit cursor");
+            })
+            .unwrap();
+    }
+
     /// A copy that fails partway leaves the destination arena where it found it: the
-    /// words it allocated and the resource keep-refs it took are released, so a retry
-    /// or later save does not build on an abandoned half.
+    /// words, off-heap binary slots, cold custody, binary pressure and resource
+    /// keep-refs it took are released, so a destination that never collects leaks
+    /// nothing and a retry does not build on an abandoned half.
     #[test]
     fn a_failed_detached_save_restores_the_destination_allocation_state() {
         let src_atoms = Arc::new(AtomTable::with_bootstrap());
@@ -4721,7 +4794,25 @@ mod tests {
         }
         let mut dst = DetachedArena::with_atoms_and_resources(dst_atoms, resources);
         dst.ensure_initial_capacity(64);
+
+        // The destination already holds a saved resource and refc binary.
+        src.run(|env| {
+            let resource = env.alloc_resource(1_u32).unwrap().encode(env).raw;
+            let mut st = env.0.state.borrow_mut();
+            let big = alloc_binary_raw(&mut st.heap, &[1; 200]);
+            let list = st.heap.alloc_cons(big, RawWord::nil());
+            let list = st.heap.alloc_cons(resource, list);
+            drop(st);
+            dst.save(NifTerm { env, raw: list }).unwrap();
+        });
         let young_top = dst.young_top;
+        let slots = dst.bins.slots.len();
+        let live_bins = dst.bins.active_count();
+        let cold_len = dst.cold.len();
+        let pressure = dst.bin_vheap_young;
+        let kept_len = dst.kept_handles.as_ref().map_or(0, HashMap::len);
+        assert_eq!((live_bins, cold_len, kept_len), (1, 1, 1));
+        assert!(pressure > 0);
 
         let failed = src.run(|env| {
             // `[Resource, <<200 bytes>>, only_in_src]`: the resource and the refc
@@ -4745,7 +4836,47 @@ mod tests {
         );
         assert_eq!(dst.young_top, young_top);
         assert!(dst.overflow.is_none());
-        assert!(dst.kept_handles.as_ref().is_none_or(HashMap::is_empty));
+        assert_eq!(dst.bins.slots.len(), slots);
+        assert_eq!(dst.bins.active_count(), live_bins);
+        assert_eq!(dst.cold.len(), cold_len);
+        assert_eq!(dst.bin_vheap_young, pressure);
+        assert!(!dst.needs_gc);
+        assert_eq!(dst.kept_handles.as_ref().map_or(0, HashMap::len), kept_len);
+    }
+
+    /// Keys that share a hash are told apart by exact term order, whatever else
+    /// collides: distinct keys all pass and a duplicate inside a run is found.
+    #[test]
+    fn duplicate_detection_handles_runs_of_colliding_hashes() {
+        let mut arena = DetachedArena::new();
+        arena.run(|env| {
+            let float_one = env.0.state.borrow_mut().heap.alloc_float(1.0);
+            let ints: Vec<i64> = (0..40).chain([1, 2]).collect();
+            let pairs: Vec<(RawWord, RawWord)> = ints
+                .iter()
+                .map(|k| (k.encode(env).raw, RawWord::nil()))
+                .collect();
+            let st = env.0.state.borrow();
+            let check = |pairs: &[(RawWord, RawWord)], hash_of: &dyn Fn(usize) -> u64| {
+                let mut hashed: Vec<(u64, usize)> =
+                    (0..pairs.len()).map(|i| (hash_of(i), i)).collect();
+                has_duplicate_key(&st.heap, st.atoms, pairs, &mut hashed)
+            };
+            let one_run = |_: usize| 7;
+            let two_runs = |i: usize| (ints[i] % 2) as u64;
+            // Forty distinct keys collide in one run, then in two.
+            assert!(!check(&pairs[..40], &one_run));
+            assert!(!check(&pairs[..40], &two_runs));
+            // A repeated key collides with its first occurrence, whatever lies between.
+            assert!(check(&pairs[..41], &one_run));
+            assert!(check(&pairs, &two_runs));
+            // `1.0` is not `=:=` to `1`, though they order together: a run holding one of
+            // each has no duplicate until `1` repeats.
+            let one = pairs[1];
+            let mixed = [one, (float_one, RawWord::nil())];
+            assert!(!check(&mixed, &one_run));
+            assert!(check(&[mixed[0], mixed[1], one], &one_run));
+        });
     }
 
     /// Keys are told apart by their hash with an exact comparison only on a hash

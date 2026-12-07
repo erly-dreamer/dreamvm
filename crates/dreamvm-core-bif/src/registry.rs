@@ -2703,9 +2703,9 @@ fn cbif_lists_member<'call>(
 
 /// `lists:keyfind/3` and friends take the position only as an integer from one up to
 /// OTP's largest small integer, `2^59 - 1`; any larger number is `badarg` like zero
-/// and negative ones (`erl_bif_lists.c`, `keyfind`). DREAM's own small integers reach
-/// `2^60 - 1`, so the upper bound is part of this operation's argument contract and
-/// no tuple is that long anyway.
+/// and negative ones (`erl_bif_lists.c`, `keyfind`). That bound is pinned OTP 29.1.2
+/// behavior (`is_small(Pos)` on its 60-bit small integers), not a DREAM limit: DREAM's
+/// own small integers reach `2^60 - 1`, and no tuple is that long anyway.
 fn parse_key_pos(w: RawWord) -> Option<usize> {
     const OTP_MAX_SMALL: i64 = (1 << 59) - 1;
     w.as_small()
@@ -2713,11 +2713,22 @@ fn parse_key_pos(w: RawWord) -> Option<usize> {
         .map(|pos| pos as usize)
 }
 
+/// The key as OTP's `keyfind` fast path compares it with float elements: cast to
+/// `f64`, for exactly the integers OTP stores as small (`-2^59..2^59`). A larger key
+/// is a bignum there and compares with `==`.
+fn otp_small_key_as_float(key: RawWord) -> Option<f64> {
+    const OTP_SMALL_RANGE: core::ops::Range<i64> = -(1 << 59)..(1 << 59);
+    key.as_small()
+        .filter(|small| OTP_SMALL_RANGE.contains(small))
+        .map(|small| small as f64)
+}
+
 /// Shared by `lists:keyfind/3`, `keymember/3` and `keysearch/3`. Walks `list_w` for the first tuple whose element `pos_w` matches `key`, as OTP's
-/// `keyfind`. A small-integer key takes OTP's fast path, which compares each float
-/// element with the key cast to `f64`: it finds `{9007199254740992.0, _}` for the key
-/// `9007199254740993` although `==` between those numbers is false. Any other key
-/// compares with `==`, without that cast.
+/// `keyfind`. A key in OTP's small-integer range takes OTP's fast path, which compares
+/// each float element with the key cast to `f64`: it finds `{9007199254740992.0, _}`
+/// for the key `9007199254740993` although `==` between those numbers is false. Any
+/// other key, including a wider integer that OTP holds as a bignum, compares with `==`
+/// without that cast.
 pub fn lists_key_search(
     env: &CoreBifEnv<'_, '_, '_>,
     key: RawWord,
@@ -2727,7 +2738,7 @@ pub fn lists_key_search(
     let Some(pos_1based) = parse_key_pos(pos_w) else {
         return Err(BifErr::BadArg);
     };
-    let lossy_key = key.as_small().map(|small| small as f64);
+    let lossy_key = otp_small_key_as_float(key);
     let read = env.turn_read();
     let mut cur = list_w;
     while cur.tag() == TAG_CONS {
@@ -4913,6 +4924,30 @@ mod otp_argument_contract_tests {
             assert_eq!(search(env, (1 << 60) - 1), Err(BifErr::BadArg));
             assert_eq!(search(env, 0), Err(BifErr::BadArg));
             assert_eq!(search(env, -1), Err(BifErr::BadArg));
+        });
+    }
+
+    /// OTP 29.1.2 casts a small-integer key (`-2^59..2^59`) to `f64` before comparing
+    /// it with a float element, so `2^53 + 1` finds `{float(2^53)}`; a wider key is a
+    /// bignum there and compares exactly, so `2^59 + 1` does not find `{float(2^59)}`.
+    #[test]
+    fn key_search_casts_only_otp_small_keys_to_float() {
+        with_env(|env, _| {
+            let mut find = |key: i64, float: f64| {
+                let elem = env.ctx.heap.alloc_float(float);
+                let tuple = env.ctx.heap.alloc_tuple(&[elem]);
+                let list = env.ctx.heap.alloc_cons(tuple, RawWord::nil());
+                let found = lists_key_search(env, RawWord::small(key), RawWord::small(1), list);
+                found.unwrap().is_some()
+            };
+            // The lossy cast reaches every OTP small integer.
+            assert!(find((1 << 53) + 1, (1u64 << 53) as f64));
+            assert!(find((1 << 59) - 1, (1u64 << 59) as f64));
+            assert!(find(-(1 << 59), -((1u64 << 59) as f64)));
+            // Past it the comparison is exact.
+            assert!(find(1 << 59, (1u64 << 59) as f64));
+            assert!(!find((1 << 59) + 1, (1u64 << 59) as f64));
+            assert!(!find(-(1 << 59) - 1, -((1u64 << 59) as f64)));
         });
     }
 }
