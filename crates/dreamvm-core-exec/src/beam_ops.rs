@@ -4173,8 +4173,7 @@ fn has_stitched_trace_extras(env: &InterpTurnEnv<'_, '_>) -> bool {
 /// `[{M, F, A, Location}]` list is built only when something asks for it
 /// ([`build_stacktrace`]).
 fn build_raw_trace_tuple(env: &mut InterpTurnEnv<'_, '_>, pc: usize, class_atom: u32) -> RawWord {
-    let depth = backtrace_depth(env);
-    let max_frames = depth.max(1);
+    let max_frames = backtrace_depth(env).max(1);
     let frames = gather_trace_frames(env, Some(pc), max_frames);
     // Code the code server does not hold cannot be found again later, and a
     // frame packs its module version into the bits above its instruction.
@@ -4185,12 +4184,8 @@ fn build_raw_trace_tuple(env: &mut InterpTurnEnv<'_, '_>, pc: usize, class_atom:
             .iter()
             .all(|&(mod_id, _)| mod_id.is_some_and(|id| id < RAW_TRACE_MOD_LIMIT))
     {
-        let symbolic = if depth == 0 {
-            Vec::new()
-        } else {
-            resolve_trace_frames(env, &frames)
-        };
-        let list = alloc_symbolic_frames_capped(env, symbolic, depth);
+        let symbolic = resolve_trace_frames(env, &frames);
+        let list = alloc_symbolic_frames_capped(env, symbolic, max_frames);
         return alloc_tuple_gc(env, &[RawWord::CATCH_VAL, RawWord::atom(class_atom), list]);
     }
     let raw = halloc_tuple(env, &raw_trace_elements(&frames));
@@ -4373,7 +4368,7 @@ fn is_apply_entry(env: &InterpTurnEnv<'_, '_>, fun_atom: u32) -> bool {
 /// (`erts_build_mfa_item`, beam_common.c), interleaved with `ShadowRing` elided
 /// tail-call frames and `caller_frames` cross-language transitions when armed.
 fn alloc_symbolic_frames(env: &mut InterpTurnEnv<'_, '_>, mfas: Vec<FrameDesc>) -> RawWord {
-    let max_frames = backtrace_depth(env);
+    let max_frames = backtrace_depth(env).max(1);
     alloc_symbolic_frames_capped(env, mfas, max_frames)
 }
 
@@ -6170,7 +6165,8 @@ pub(crate) fn apply_native_outcome_to_beam(
                         if is_tail {
                             let base = env.saved_words.len();
                             env.saved_words.push(reason_w);
-                            let trace = build_symbolic_trace(env, None, backtrace_depth(env));
+                            let trace =
+                                build_symbolic_trace(env, None, backtrace_depth(env).max(1));
                             let r_reloc = env.saved_words.pop().unwrap_or(reason_w);
                             debug_assert_eq!(env.saved_words.len(), base);
                             raise_or_unwind_with_kctx(

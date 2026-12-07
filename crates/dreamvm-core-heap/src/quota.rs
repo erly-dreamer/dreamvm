@@ -933,7 +933,7 @@ impl IsolateQuotaAccount {
     /// `total_live + reserved_total + bytes <= max_total_bytes`, without touching
     /// thread-local `THREAD_PENDING_RES` pending credit.
     ///
-    /// Serializes against concurrent [`Self::reserve_total_atomic`] callers by
+    /// Serializes against concurrent `reserve_total_atomic` callers by
     /// claiming `bytes` in `reserved_total` first, transferring to `total_live`
     /// before releasing `reserved_total` (`AcqRel`/`Acquire` release-acquire edge).
     /// If the soft-watermark audit hook unwinds, the charge is refunded automatically.

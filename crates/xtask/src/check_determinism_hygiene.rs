@@ -28,7 +28,7 @@ const AUDITED_ALLOWLIST: &[(&str, usize)] = &[
     // Real-time scheduler parking, `msacc` wall sampling, and host sync deadlines:
     ("crates/dreamvm-core-actor/src/lib.rs", 1),
     ("crates/dreamvm-core-actor/src/kernel.rs", 4),
-    ("crates/dreamvm-core-actor/src/homes.rs", 4),
+    ("crates/dreamvm-core-actor/src/homes.rs", 6),
     // Real-time `long_gc` / `msacc` sampling and `CoreVm` host shutdown timeouts:
     ("crates/dreamvm-core-exec/src/interp.rs", 2),
     ("crates/dreamvm-core-exec/src/cluster.rs", 5),

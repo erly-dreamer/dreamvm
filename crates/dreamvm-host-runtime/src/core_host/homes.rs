@@ -156,11 +156,23 @@ pub(crate) fn duration_to_ms_ceil(dur: Duration) -> u64 {
     u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
-/// Join handle paired with an exit signal set by the worker's outermost `Drop` guard
-/// (after releasing `ThreadPermit`), enabling bounded single-deadline shutdown joins.
+/// Origin of a worker thread tracked in `thread_joins`.
+pub(crate) enum ThreadJoinKind {
+    /// A `CoreProcessSpec::thread` process whose shutdown may be unblocked by
+    /// `on_vm_stop` hooks; always joined before shutdown completes.
+    ThreadHome,
+    /// A reentrant `#[bif(typed, home = "thread")]` worker bounded by the
+    /// single shutdown deadline so wedged native code cannot hang `stop()`.
+    /// Carries the exit signal set by the worker's outermost `Drop` guard
+    /// after releasing its `ThreadPermit`.
+    #[cfg(feature = "beam-core")]
+    ReentrantBif(Arc<(Mutex<bool>, Condvar)>),
+}
+
+/// Join handle paired with its shutdown join policy.
 pub(crate) struct ThreadJoinEntry {
     pub(crate) handle: JoinHandle<()>,
-    pub(crate) done: Arc<(Mutex<bool>, Condvar)>,
+    pub(crate) kind: ThreadJoinKind,
 }
 
 /// Monotonic deadline shared across every phase of a VM or isolate shutdown.
@@ -193,68 +205,57 @@ impl ShutdownDeadline {
     }
 }
 
-struct SignalDoneOnDrop(Arc<(Mutex<bool>, Condvar)>);
-
-impl Drop for SignalDoneOnDrop {
-    fn drop(&mut self) {
-        let mut finished = self
-            .0
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *finished = true;
-        drop(finished);
-        self.0.1.notify_all();
-    }
-}
-
 /// Joins worker threads in `joins` (skipping `me`) against a single monotonic `deadline`.
 ///
-/// Under `ShutdownDeadline::At(dl)`, waits on each entry's `done` condvar up to `dl` and
-/// drops (detaches) `entry.handle` without calling blocking `JoinHandle::join`, so slow
-/// OS-thread TLS destructors or wedged C FFI cannot overrun `dl`. Once `*done` flips to
-/// `true`, the worker's outermost guard has already released its `ThreadPermit` and
-/// finished all VM-side work, so it counts as joined. Under `Unbounded` / `Saturated`,
-/// calls `JoinHandle::join` directly. Returns `true` iff every non-self worker finished
-/// within `deadline`.
+/// `ThreadHome` workers are always joined directly because `on_vm_stop` hooks may
+/// unblock them after scheduler drain. `ReentrantBif` workers under
+/// `ShutdownDeadline::At(dl)` wait on their `done` condvar up to `dl` and detach
+/// without blocking `JoinHandle::join`, so slow TLS destructors or wedged C FFI
+/// cannot overrun `dl`. Returns `true` iff every non-self worker finished within
+/// `deadline`.
 pub(crate) fn join_threads_with_deadline(
     joins: Vec<ThreadJoinEntry>,
     me: std::thread::ThreadId,
-    deadline: ShutdownDeadline,
+    #[cfg_attr(not(feature = "beam-core"), allow(unused_variables))] deadline: ShutdownDeadline,
 ) -> bool {
+    #[cfg_attr(not(feature = "beam-core"), allow(unused_mut))]
     let mut all_joined = true;
     for entry in joins {
         if entry.handle.thread().id() == me {
             continue;
         }
-        match deadline {
-            ShutdownDeadline::Unbounded | ShutdownDeadline::Saturated => {
+        match entry.kind {
+            ThreadJoinKind::ThreadHome => {
                 let _ = entry.handle.join();
             }
-            ShutdownDeadline::At(dl) => {
-                let mut finished = entry
-                    .done
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while !*finished {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    let (guard, _) = entry
-                        .done
-                        .1
-                        .wait_timeout(finished, rem)
+            #[cfg(feature = "beam-core")]
+            ThreadJoinKind::ReentrantBif(done) => match deadline {
+                ShutdownDeadline::Unbounded | ShutdownDeadline::Saturated => {
+                    let _ = entry.handle.join();
+                }
+                ShutdownDeadline::At(dl) => {
+                    let mut finished = done
+                        .0
+                        .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    finished = guard;
+                    while !*finished {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (guard, _) = done
+                            .1
+                            .wait_timeout(finished, rem)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        finished = guard;
+                    }
+                    if !*finished {
+                        all_joined = false;
+                    }
+                    drop(finished);
+                    drop(entry.handle);
                 }
-                if !*finished {
-                    all_joined = false;
-                }
-                drop(finished);
-                drop(entry.handle);
-            }
+            },
         }
     }
     all_joined
@@ -6581,12 +6582,9 @@ impl CoreNode {
         });
         let inner = Arc::clone(&self.inner);
         let thread_bridge = Arc::clone(&bridge);
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_done = Arc::clone(&done);
         let join = std::thread::Builder::new()
             .name(format!("dream-thread-home-{}", pid.0))
             .spawn(move || {
-                let _signal_done = SignalDoneOnDrop(worker_done);
                 let _thread_home_guard = ActiveThreadHomeGuard::enter(inner.vm_id);
                 dreamvm_alloc::use_thread_caches();
                 #[cfg(feature = "tokio")]
@@ -6659,7 +6657,10 @@ impl CoreNode {
                     idx += 1;
                 }
             }
-            joins.push(ThreadJoinEntry { handle: join, done });
+            joins.push(ThreadJoinEntry {
+                handle: join,
+                kind: ThreadJoinKind::ThreadHome,
+            });
         }
         for done in finished {
             let _ = done.handle.join();

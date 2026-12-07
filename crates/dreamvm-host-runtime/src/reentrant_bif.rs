@@ -78,7 +78,7 @@ use erly_symbols::{Atom, Mfa, Pid};
 use crate::core_host::gen_server::{LocalNode, decode_nif_on_owner_with_arcs, encode_nif_on_owner};
 use crate::core_host::homes::{
     ActiveThreadHomeGuard, ProcessDest, ProcessDestRepr, RemoteDest, SendRoute, ThreadJoinEntry,
-    detached_term_to_slab, duration_to_ms_ceil, import_pack_to_detached_terms,
+    ThreadJoinKind, detached_term_to_slab, duration_to_ms_ceil, import_pack_to_detached_terms,
     lookup_atom_existing,
 };
 #[cfg(feature = "fiber")]
@@ -400,6 +400,11 @@ pub(crate) fn try_reserve_encode_bytes(
     }
 }
 
+#[cfg(all(
+    unix,
+    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+    any(debug_assertions, feature = "force-dev-reload")
+))]
 #[inline]
 pub(crate) fn try_reserve_binary_bytes(
     extra_bytes: usize,
@@ -1944,7 +1949,10 @@ impl ReentrantBifHost {
                     }
                 };
 
-                let entry = ThreadJoinEntry { handle, done };
+                let entry = ThreadJoinEntry {
+                    handle,
+                    kind: ThreadJoinKind::ReentrantBif(done),
+                };
                 if !push_and_reap_thread_join_if_open(&self.thread_joins, &self.stopped, entry) {
                     start_gate.abort();
                     bridge.notify_actor_terminated();
@@ -2532,7 +2540,12 @@ fn push_and_reap_thread_join_if_open(
         }
         let mut idx = 0;
         while idx < g.len() {
-            let done = *g[idx].done.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let done = match &g[idx].kind {
+                ThreadJoinKind::ReentrantBif(done) => {
+                    *done.0.lock().unwrap_or_else(PoisonError::into_inner)
+                }
+                ThreadJoinKind::ThreadHome => g[idx].handle.is_finished(),
+            };
             if done {
                 finished.push(g.swap_remove(idx));
             } else {
