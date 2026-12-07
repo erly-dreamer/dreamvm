@@ -286,10 +286,13 @@ one waits on an outbound call:
 - `ctx.persist().await`: writes an immediate fenced snapshot (`DurabilityMode::Snapshot`),
   or compacts the journal into a fresh snapshot when the current turn commits
   (`DurabilityMode::Journal`). The journaled turn is durable once it commits, so
-  a failed compaction does not fail it: the call keeps its reply and the next
-  turn to finish writes the snapshot. The same holds when the turn is replayed
-  as the grain wakes: the activation still starts. A turn that fails drops its
-  request.
+  a transient compaction error, such as a full disk, does not fail it: the call
+  keeps its reply and the next turn to finish writes the snapshot. The same holds
+  when the turn is replayed as the grain wakes: the activation still starts. A
+  compaction that finds the grain fenced is different: another activation has
+  taken over, so this one stops and the call gets `GrainError::StaleEpoch`, even
+  though its turn committed. Retry with the same request ID to get the committed
+  reply without running the turn again. A turn that fails drops its request.
 - `ctx.schedule_reminder(name, schedule, payload).await` and
   `ctx.cancel_reminder(reminder_id).await`: manage durable `OneShot` and `Repeating`
   timers. Journal replay passes the original reminder metadata and firing time,
@@ -300,7 +303,10 @@ one waits on an outbound call:
   whatever the grain's durability. With `DurabilityMode::None` or `Snapshot`,
   each one is acknowledged as soon as its handler succeeds, so a crash right
   after that keeps the acknowledgement and loses the handler's unsaved state
-  changes.
+  changes. Await both methods to the end: a write that has started happens even
+  if a timeout or `select!` drops it. The turn then fails, and a
+  `DurabilityMode::Journal` activation stops so that the next one resumes the
+  turn.
 - `ctx.deactivate_on_idle()`: requests clean passivation once the current turn
   ends, whether it commits or fails, and no further messages are queued.
 - `upcast(from_schema, raw_bytes)` and `upcast_entry(from_schema, entry_bytes)`:
@@ -498,9 +504,11 @@ handle_cast(passivate_now, Count) ->
 - `persist()` and `persist(NewState)`: write a fenced snapshot mid-turn with
   `durability => snapshot`. If that write fails, they return `{error, Reason}`
   and `state()` is unchanged. With `durability => journal` they compact the
-  journal into a snapshot when the turn commits; as in Rust, a failed
-  compaction leaves the turn's reply standing and the next turn to finish
-  writes the snapshot.
+  journal into a snapshot when the turn commits. As in Rust, a transient
+  compaction error leaves the turn's reply standing and the next turn to finish
+  writes the snapshot, while a compaction that finds the grain fenced stops the
+  activation and the call returns `{error, {stale_epoch, _, _}}`. Retry with the
+  same `request_id` to get the committed reply.
 - `effect(Label, Fun)`: run `Fun`, journal its return value, and replay the
   recorded result during `journal` crash recovery (pass a deterministic
   idempotency key for external side effects in case a crash occurs before the
@@ -539,7 +547,8 @@ handle_cast(passivate_now, Count) ->
   no snapshot, so `activate/2` is not called. A grain being rewritten starts
   only once its rewrite is done, so `upcast/2` and `upcast_entry/2` must not call
   grains of the type being rewritten. A stored schema newer than the code fails
-  with `{error, {newer_schema, Stored, Code}}`. On `{error, Reason}`, keys
+  with `{error, {newer_schema, Stored, Code}}`, and registering the type again
+  during a rewrite fails the rewrite. On `{error, Reason}`, keys
   rewritten before the error
   stay rewritten and a rerun skips them, so retry once the cause is fixed.
 - `info()` and `info(GrainType)`: inspect active counts, activation rates,
@@ -624,8 +633,9 @@ async fn call_beam_from_grain<G: GrainSpec>(ctx: &GrainCtx<G>) -> Result<i64, Gr
   VM share an adapter automatically when their `storage_dir` resolves to the
   same directory).
 - Custom `GrainStorageAdapter`: implement `fence_bump_and_load`, `put_snapshot`,
-  `append_journal`, `replace_snapshot_and_journal`, the conditional fences
-  `fence_bump_and_load_if_rewrite_needed` and `fence_bump_and_snapshot_if_epoch`,
+  `append_journal`, `replace_snapshot_and_journal`, `current_epoch`, the
+  conditional fences `claim_fence`, `fence_bump_and_load_if_rewrite_needed` and
+  `fence_bump_and_snapshot_if_epoch`,
   reminder persistence, and branch persistence against SQLite, PostgreSQL, or
   FoundationDB while
   preserving DREAM's epoch-fencing contract. `merge_branches` must be one

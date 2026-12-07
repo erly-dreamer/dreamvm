@@ -715,6 +715,20 @@ impl GrainStorageAdapter for FsWalGrainStore {
         Ok(shard.records.get(key).map_or(0, |r| r.max_epoch))
     }
 
+    fn claim_fence(&self, key: &GrainKey, epoch: u64) -> Result<(), StorageError> {
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = shard.records.get(key).map_or(0, |r| r.max_epoch);
+        if GrainRecordState::check_fence_claim(current, epoch)? {
+            self.append_wal_frame(&mut shard, &encode_wal_fence_bump(key, epoch))?;
+            shard.records.entry(key.clone()).or_default().max_epoch = epoch;
+        }
+        Ok(())
+    }
+
     fn fence_bump_and_load(
         &self,
         key: &GrainKey,

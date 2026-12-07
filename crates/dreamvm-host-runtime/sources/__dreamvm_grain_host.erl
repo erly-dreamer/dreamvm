@@ -260,37 +260,25 @@ replay_committed_turns(
             Err;
         {ok, Payload} ->
             {ok, CurState} = '__dreamvm_host':'__actor_begin_replay_turn__'(InitToken, TurnSeq),
-            Finished =
+            {Tag, NewState, Reply} =
                 case replay_turn_callback(Module, KindAtom, Payload, CurState) of
-                    {reply_with_state, Rep, NewState} ->
-                        '__dreamvm_host':'__actor_finish_replay_turn__'(
-                            InitToken, with_state, NewState, {reply, Rep}
-                        );
-                    {noreply_with_state, NewState} ->
-                        '__dreamvm_host':'__actor_finish_replay_turn__'(
-                            InitToken, with_state, NewState, noreply
-                        );
-                    {reply_keep_state, Rep} ->
-                        '__dreamvm_host':'__actor_finish_replay_turn__'(
-                            InitToken, keep_state, none, {reply, Rep}
-                        );
-                    noreply_keep_state ->
-                        '__dreamvm_host':'__actor_finish_replay_turn__'(
-                            InitToken, keep_state, none, noreply
-                        );
-                    {turn_error, Reason} ->
-                        %% An interrupted turn that fails now aborts; a committed one cannot.
-                        case
-                            '__dreamvm_host':'__actor_finish_replay_turn__'(
-                                InitToken, turn_error, none, Reason
-                            )
-                        of
-                            failed -> {error, Reason};
-                            Aborted -> Aborted
-                        end
+                    {reply_with_state, Rep, S1} -> {with_state, S1, {reply, Rep}};
+                    {noreply_with_state, S1} -> {with_state, S1, noreply};
+                    {reply_keep_state, Rep} -> {keep_state, none, {reply, Rep}};
+                    noreply_keep_state -> {keep_state, none, noreply};
+                    {turn_error, Reason} -> {turn_error, none, Reason}
                 end,
-            case Finished of
+            case
+                await_io(
+                    '__dreamvm_host':'__actor_finish_replay_turn__'(
+                        InitToken, Tag, NewState, Reply
+                    )
+                )
+            of
                 ok -> replay_committed_turns(InitToken, Module, TargetSchema, Rest);
+                %% An interrupted turn that fails now aborts; a committed one cannot.
+                failed -> {error, Reply};
+                {zombie_killed, {error, _} = Killed} -> Killed;
                 {error, _} = E -> E
             end
     end.

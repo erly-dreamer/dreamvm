@@ -136,6 +136,22 @@ impl OwnedLiveEffectGuard {
         self.effect.as_ref().is_some_and(LiveEffect::journaled)
     }
 
+    /// The effect's position, when it is journaled.
+    #[cfg(feature = "tokio")]
+    pub(super) fn journaled_position(&self) -> Option<(u64, u32)> {
+        self.effect
+            .as_ref()
+            .filter(|effect| effect.journaled())
+            .map(LiveEffect::position)
+    }
+
+    /// The effect's operation writes to storage from here on, so dropping the effect before
+    /// its result is written leaves that write without a record.
+    #[cfg(feature = "tokio")]
+    pub(super) fn begin_storage_operation(&mut self) {
+        self.maybe_stored = true;
+    }
+
     /// Write the effect's result, if its turn is journaled.
     pub(super) fn write(
         &mut self,

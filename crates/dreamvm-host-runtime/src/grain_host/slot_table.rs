@@ -856,6 +856,22 @@ impl GrainSlotTable {
         branch_id
     }
 
+    /// Whether `branch_id` is `key`'s branch of partition `partition_gen`.
+    pub(crate) fn is_current_branch(
+        &self,
+        key: &GrainKey,
+        partition_gen: u64,
+        branch_id: BranchId,
+    ) -> bool {
+        self.shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .get(key)
+            .and_then(|entry| entry.branch.as_ref())
+            .is_some_and(|b| b.partition_gen == partition_gen && b.record.branch_id == branch_id)
+    }
+
     /// Return the per-key branch write serialization lock and cloned cached record if
     /// `branch_id` is still `key`'s active branch.
     pub(crate) fn get_branch_write_context(

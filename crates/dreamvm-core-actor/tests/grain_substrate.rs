@@ -3677,6 +3677,14 @@ impl GrainStorageAdapter for LostReplyStore {
     fn store_id(&self) -> StoreId {
         self.inner.store_id()
     }
+    fn current_epoch(&self, key: &GrainKey) -> Result<u64, StorageError> {
+        GrainStorageAdapter::current_epoch(&self.inner, key)
+    }
+
+    fn claim_fence(&self, key: &GrainKey, epoch: u64) -> Result<(), StorageError> {
+        self.inner.claim_fence(key, epoch)
+    }
+
     fn fence_bump_and_load(
         &self,
         key: &GrainKey,
@@ -4058,4 +4066,61 @@ fn same_key_followers_take_no_activation_permit() {
         });
         assert_eq!(arbiter.semaphore().in_flight(), 0);
     }
+}
+
+/// A fence claim raises the fence to its epoch, never past it, and a lower epoch is refused.
+#[test]
+fn a_fence_claim_never_passes_a_newer_fence() {
+    let key = GrainKey::from_static("claims", b"k");
+    let check = |store: &dyn GrainStorageAdapter| {
+        store.claim_fence(&key, 5).expect("first claim");
+        store.claim_fence(&key, 5).expect("the same claim again");
+        for stale in [0, 4] {
+            let refused = store.claim_fence(&key, stale);
+            assert!(
+                matches!(refused, Err(StorageError::StaleEpoch(e)) if e.current_epoch == 5),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(store.current_epoch(&key), Ok(5));
+    };
+    check(&InMemoryGrainStore::new());
+
+    let dir = TempDirGuard::new("fence_claim");
+    check(&FsWalGrainStore::open(&dir.0).expect("open"));
+    let reopened = FsWalGrainStore::open(&dir.0).expect("reopen");
+    assert_eq!(reopened.current_epoch(&key), Ok(5));
+    assert!(reopened.claim_fence(&key, 4).is_err());
+}
+
+/// An activation without durability writes nothing, unless an earlier one left a fence its
+/// own epoch would not pass, as before a restart.
+#[test]
+fn a_volatile_activation_passes_the_stored_fence() {
+    let key = GrainKey::from_static("volatile", b"k");
+    let store = InMemoryGrainStore::new();
+    let activate = || {
+        let arbiter = ArbiterShard::new(
+            1,
+            Arc::new(GrainDirectory::new()),
+            Arc::new(QuorumLease::single_node(0)),
+            Arc::new(ActivationSemaphore::new(1)),
+        );
+        let options = GrainOptions::single().durability(DurabilityMode::None);
+        arbiter
+            .locate_or_activate(&key, options, &store, 0, |_| {
+                (RawWord::local_pid(0, 1, 1), 0, 1)
+            })
+            .expect("activate")
+            .residence
+            .epoch
+            .as_u64()
+    };
+    let first = activate();
+    assert_eq!(store.current_epoch(&key), 0, "nothing written");
+    store.claim_fence(&key, first).expect("reminder write");
+    let second = activate();
+    assert!(second > first);
+    assert!(store.claim_fence(&key, first).is_err(), "superseded");
+    store.claim_fence(&key, second).expect("current");
 }

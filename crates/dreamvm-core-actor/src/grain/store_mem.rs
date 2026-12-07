@@ -24,6 +24,7 @@ pub(crate) struct CachePadded<T>(pub T);
 pub enum FaultOp {
     /// Either fence-and-load operation, conditional or not.
     FenceBumpAndLoad,
+    ClaimFence,
     FenceAndSnapshot,
     PutSnapshot,
     ReplaceSnapshotAndJournal,
@@ -192,6 +193,22 @@ impl GrainStorageAdapter for InMemoryGrainStore {
 
     fn current_epoch(&self, key: &GrainKey) -> Result<u64, StorageError> {
         Ok(Self::current_epoch(self, key))
+    }
+
+    fn claim_fence(&self, key: &GrainKey, epoch: u64) -> Result<(), StorageError> {
+        if self.apply_fault(FaultOp::ClaimFence, key)? {
+            return Ok(());
+        }
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = shard.records.get(key).map_or(0, |rec| rec.max_epoch);
+        if GrainRecordState::check_fence_claim(current, epoch)? {
+            shard.records.entry(key.clone()).or_default().max_epoch = epoch;
+        }
+        Ok(())
     }
 
     fn fence_bump_and_load(

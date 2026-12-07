@@ -2380,6 +2380,14 @@ mod reconcile_commit {
             self.inner.store_id()
         }
 
+        fn current_epoch(&self, key: &GrainKey) -> Result<u64, StorageError> {
+            GrainStorageAdapter::current_epoch(&self.inner, key)
+        }
+
+        fn claim_fence(&self, key: &GrainKey, epoch: u64) -> Result<(), StorageError> {
+            self.inner.claim_fence(key, epoch)
+        }
+
         fn fence_bump_and_load(
             &self,
             key: &GrainKey,

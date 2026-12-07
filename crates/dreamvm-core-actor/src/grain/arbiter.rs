@@ -440,7 +440,7 @@ impl<R> ArbiterShard<R> {
         };
         let min_epoch = self.mint_min_epoch()?;
         let (epoch, loaded) = match options.durability {
-            DurabilityMode::None => (min_epoch, None),
+            DurabilityMode::None => (volatile_epoch(store, key, min_epoch), None),
             DurabilityMode::Snapshot | DurabilityMode::Journal => {
                 let rec = store.fence_bump_and_load(key, min_epoch.as_u64())?;
                 (GrainEpoch(rec.epoch), Some(rec))
@@ -464,6 +464,24 @@ impl<R> ArbiterShard<R> {
             loaded,
             was_existing: false,
         })
+    }
+}
+
+/// The epoch of an activation without durability: `min_epoch`, with nothing written, unless
+/// `store` already fenced `key` there or above, as before a restart. The activation then
+/// takes the next fence, so an older activation that wrote there cannot write again. The
+/// grain also starts while its store is down; if it then runs below the fence, its first
+/// reminder write stops it.
+fn volatile_epoch(
+    store: &dyn GrainStorageAdapter,
+    key: &GrainKey,
+    min_epoch: GrainEpoch,
+) -> GrainEpoch {
+    match store.current_epoch(key) {
+        Ok(fence) if fence >= min_epoch.as_u64() => store
+            .fence_bump_and_load(key, min_epoch.as_u64())
+            .map_or(min_epoch, |fenced| GrainEpoch(fenced.epoch)),
+        _ => min_epoch,
     }
 }
 

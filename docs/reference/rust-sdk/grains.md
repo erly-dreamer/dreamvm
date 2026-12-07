@@ -206,9 +206,12 @@ Available when `features = ["grains", "tokio"]` are active.
   double-application if a crash occurs mid-turn after `persist()`). In a branch
   turn it writes the state to the branch instead.
 - `schedule_reminder(&self, name: impl Into<String>, schedule: ReminderSchedule, payload: Vec<u8>) -> Result<ReminderId, GrainError>` (`async`):
-  persists and arms a durable reminder via `self.effect(...)`.
+  persists and arms a durable reminder as one journaled effect.
 - `cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError>` (`async`): cancels
-  a scheduled reminder via `self.effect(...)`. Reminders belong to the main
+  a scheduled reminder as one journaled effect. Dropping either future after its
+  write has started fails the turn and, in `DurabilityMode::Journal`, stops the
+  activation; a resumed turn schedules the same `ReminderId` again, so it leaves
+  one reminder. Reminders belong to the main
   copy, so in a branch turn both return `GrainError::MinorityPartition`, and a
   reminder due on a cut-off node is delivered once it is back in the majority.
   Storage I/O of every method here runs off the Tokio worker that polls the grain
@@ -410,7 +413,10 @@ configurations without Tokio:
    storage and execution resumes live at step `k + 1`. If the commit or abort
    record cannot be written, the activation stops, and the next activation
    resumes the turn. A compaction snapshot is written after the commit record and
-   carries the turn's dedup entry, and a reminder is acknowledged last. Reentrant
+   carries the turn's dedup entry, and a reminder is acknowledged last. If that
+   snapshot finds a newer fence, the activation stops and the caller gets
+   `StaleEpoch` although the turn committed; a retry with the same `RequestId`
+   gets the committed reply. Reentrant
    turns that overlap are each written as one batch when they commit; recovery
    replays them in commit order, and a snapshot is written once none is running.
 3. **Wake and schema upcast order:** on wake, `GrainHost` compares stored
@@ -443,6 +449,14 @@ Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'sta
   for one process) do so, so nodes share them only by sharing one store
   value.
 
+- `current_epoch(&self, key: &GrainKey) -> Result<u64, StorageError>`: reads the
+  key's fence, `0` if it has none, without changing it.
+- `claim_fence(&self, key: &GrainKey, epoch: u64) -> Result<(), StorageError>`:
+  in one atomic step, raises the fence to `epoch`, or changes nothing when it is
+  already there. It writes nothing and returns `StaleEpoch` when the fence is
+  higher. A `DurabilityMode::None` grain activates without writing a fence and
+  claims its epoch before it changes a reminder, so a replaced activation
+  cannot change one.
 - `fence_bump_and_load(&self, key: &GrainKey, min_next_epoch: u64) -> Result<LoadedGrainRecord, StorageError>`:
   atomically sets `max_epoch = max(max_epoch + 1, min_next_epoch)` and returns
   `(epoch, snapshot, journal, reminders)`.

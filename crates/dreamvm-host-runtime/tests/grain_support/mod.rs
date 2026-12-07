@@ -38,10 +38,11 @@ type Hook = Arc<dyn Fn(&StoreCall<'_>) -> Result<(), StorageError> + Send + Sync
 pub struct HookedStore<S> {
     pub inner: S,
     hook: Mutex<Option<Hook>>,
+    epoch_read_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// The error of a write the store refuses because another activation owns the grain.
-fn stale_epoch() -> StorageError {
+pub fn stale_epoch() -> StorageError {
     StorageError::StaleEpoch(StaleEpoch {
         attempted_epoch: 1,
         current_epoch: 2,
@@ -53,7 +54,14 @@ impl<S: GrainStorageAdapter> HookedStore<S> {
         Arc::new(Self {
             inner,
             hook: Mutex::new(None),
+            epoch_read_hook: Mutex::new(None),
         })
+    }
+
+    /// Run `hook` before each read of a grain's fence, which is not a write.
+    #[allow(dead_code)] // One of the two test binaries reads it.
+    pub fn hook_epoch_reads(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.epoch_read_hook.lock().unwrap() = Some(Arc::new(hook));
     }
 
     pub fn hook(
@@ -92,7 +100,15 @@ impl<S: GrainStorageAdapter> GrainStorageAdapter for HookedStore<S> {
     }
 
     fn current_epoch(&self, key: &GrainKey) -> Result<u64, StorageError> {
+        let hook = self.epoch_read_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.inner.current_epoch(key)
+    }
+
+    fn claim_fence(&self, key: &GrainKey, epoch: u64) -> Result<(), StorageError> {
+        self.around(FaultOp::ClaimFence, &[], |s| s.claim_fence(key, epoch))
     }
 
     fn fence_bump_and_load(

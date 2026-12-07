@@ -263,10 +263,19 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     }
 
     /// Inspect the latest persisted `max_epoch` for `key` (`0` if never stored), without
-    /// advancing the fence. Used to seed [`BranchRecord::origin_epoch`] for purge fencing.
-    fn current_epoch(&self, _key: &GrainKey) -> Result<u64, StorageError> {
-        Ok(0)
-    }
+    /// advancing the fence. It seeds [`BranchRecord::origin_epoch`] for purge fencing, and
+    /// tells an activation without durability which epochs earlier ones wrote under.
+    fn current_epoch(&self, key: &GrainKey) -> Result<u64, StorageError>;
+
+    /// Atomically raise `max_epoch` to `epoch` unless it is there already, creating the
+    /// record if `key` has none. A grain without durability activates without writing a
+    /// fence, so it claims its epoch before it changes a reminder.
+    ///
+    /// # Errors
+    ///
+    /// Writes nothing and returns `StaleEpoch` when the fence is above `epoch`: a newer
+    /// activation owns the grain.
+    fn claim_fence(&self, key: &GrainKey, epoch: u64) -> Result<(), StorageError>;
 
     /// Atomically bump `max_epoch = max(max_epoch + 1, min_next_epoch)` and load the
     /// latest snapshot, trailing journal entries, and active reminders.
@@ -516,6 +525,17 @@ impl GrainRecordState {
             }));
         }
         Ok(())
+    }
+
+    /// Whether [`GrainStorageAdapter::claim_fence`] has to move the fence from `current`.
+    pub(super) fn check_fence_claim(current: u64, epoch: u64) -> Result<bool, StorageError> {
+        if epoch == 0 || epoch < current {
+            return Err(StorageError::StaleEpoch(StaleEpoch {
+                attempted_epoch: epoch,
+                current_epoch: current,
+            }));
+        }
+        Ok(epoch > current)
     }
 
     pub(super) fn next_epoch(current: u64, minimum: u64) -> Result<u64, StorageError> {
