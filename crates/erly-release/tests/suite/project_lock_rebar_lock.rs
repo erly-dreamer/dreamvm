@@ -292,6 +292,26 @@ fn a_malformed_first_hash_tag_shadows_a_later_valid_one() {
 }
 
 #[test]
+fn hash_keys_match_by_term_identity_not_decoded_text() {
+    // `proplists:get_value/3` compares keys with `=:=`: the charlist `"p"` is
+    // not the binary `<<"p">>`, so it neither shadows nor supplies the hash.
+    let input = br#"{"1.2.0",
+[{<<"p">>,{pkg,<<"p">>,<<"1.0.0">>},0}]}.
+[{pkg_hash,[{"p",ignored,ignored},{"p",<<"WRONG">>},{<<"p">>,<<"GOOD">>}]},
+ {pkg_hash_ext,[{"p",<<"WRONG">>},{<<"p">>,<<"OUTER">>}]}]."#;
+    let lf = parse_rebar_lock(input).expect("should parse");
+    assert_eq!(lf.packages[0].checksum_inner.as_deref(), Some("GOOD"));
+    assert_eq!(lf.packages[0].checksum_outer.as_deref(), Some("OUTER"));
+
+    // A charlist dependency name is served only by a charlist key.
+    let input = br#"{"1.2.0",
+[{"p",{pkg,<<"p">>,<<"1.0.0">>},0}]}.
+[{pkg_hash,[{<<"p">>,<<"WRONG">>},{"p",<<"GOOD">>}]}]."#;
+    let lf = parse_rebar_lock(input).expect("should parse");
+    assert_eq!(lf.packages[0].checksum_inner.as_deref(), Some("GOOD"));
+}
+
+#[test]
 fn malformed_second_term_is_tolerated() {
     // Second term is an atom, not a list -- parse must not fail; checksums
     // must be None (best-effort enrichment).

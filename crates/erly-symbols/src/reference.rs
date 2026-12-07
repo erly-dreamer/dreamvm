@@ -305,6 +305,10 @@ impl core::error::Error for RefParseError {
 /// The node is parsed as an Erlang source-form atom. Quoting therefore makes
 /// dotted node names unambiguous: `#Ref<'node@127.0.0.1'.42>` preserves the
 /// complete node atom rather than treating address octets as id words.
+///
+/// Like [`Mfa`](crate::Mfa), this reader accepts every [`Atom`] in the display
+/// domain, including node names containing U+FFFE or U+FFFF, so it parses
+/// everything the `Display` form emits.
 impl FromStr for Ref {
     type Err = RefParseError;
 

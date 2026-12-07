@@ -188,9 +188,15 @@ impl SupervisedChild {
     /// once `release` returns it can no longer name this group, and until it
     /// returns the unreaped leader keeps the pid, and with it the group id,
     /// from being recycled for an unrelated process.
+    ///
+    /// A repeated call only collects the already-reaped status: once the group
+    /// is released its id may belong to an unrelated process, so it is never
+    /// signalled again.
     pub(crate) fn finish(&mut self) -> std::io::Result<ExitStatus> {
-        kill_group(self.pgid);
-        self.release();
+        if !self.finished {
+            kill_group(self.pgid);
+            self.release();
+        }
         self.child.wait()
     }
 
@@ -230,16 +236,20 @@ fn kill_group(pgid: i32) {
     let _ = pgid;
 }
 
-/// `SIGKILL` one process, ignoring a pid that is already gone.
-fn kill_pid(pid: i32) {
+/// `SIGKILL` one process, ignoring a pid that is already gone. Returns whether
+/// the signal was delivered.
+fn kill_pid(pid: i32) -> bool {
     #[cfg(unix)]
     {
-        if let Some(pid) = rustix::process::Pid::from_raw(pid) {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-        }
+        rustix::process::Pid::from_raw(pid).is_some_and(|pid| {
+            rustix::process::kill_process(pid, rustix::process::Signal::KILL).is_ok()
+        })
     }
     #[cfg(not(unix))]
-    let _ = pid;
+    {
+        let _ = pid;
+        false
+    }
 }
 
 /// `SIGKILL` the process that was `(pid, start_ticks)` when it was observed.
@@ -249,30 +259,48 @@ fn kill_pid(pid: i32) {
 /// time re-read afterwards: a pid recycled before the open yields a different
 /// start time and is skipped, and one recycled after it is irrelevant because
 /// the pidfd stays bound to the original process.
-fn kill_identified(pid: i32, start_ticks: u64) {
+///
+/// Returns whether the signal was delivered. A process that is already gone
+/// (`ESRCH`) or whose pid was recycled is skipped quietly; any other failure
+/// leaves a process running, so it is reported and counts as not signalled.
+fn kill_identified(pid: i32, start_ticks: u64) -> bool {
     #[cfg(target_os = "linux")]
     {
+        use rustix::io::Errno;
         use rustix::process::{PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
         let Some(raw) = rustix::process::Pid::from_raw(pid) else {
-            return;
+            return false;
         };
-        let Ok(pidfd) = pidfd_open(raw, PidfdFlags::empty()) else {
-            return;
+        let pidfd = match pidfd_open(raw, PidfdFlags::empty()) {
+            Ok(pidfd) => pidfd,
+            Err(Errno::SRCH) => return false,
+            Err(error) => {
+                eprintln!("xtask: could not open a pidfd for pid {pid} ({error}); it may survive");
+                return false;
+            }
         };
-        if proc_stat(pid).is_some_and(|stat| stat.start_ticks == start_ticks) {
-            let _ = pidfd_send_signal(&pidfd, Signal::KILL);
+        if proc_stat(pid).is_none_or(|stat| stat.start_ticks != start_ticks) {
+            return false;
+        }
+        match pidfd_send_signal(&pidfd, Signal::KILL) {
+            Ok(()) => true,
+            Err(Errno::SRCH) => false,
+            Err(error) => {
+                eprintln!("xtask: could not signal pid {pid} ({error}); it may survive");
+                false
+            }
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = start_ticks;
-        kill_pid(pid);
+        kill_pid(pid)
     }
 }
 
 /// Reap every supervised group and every `/proc` descendant of this process.
 ///
-/// Returns how many processes were signalled, which is what the interrupt
+/// Returns how many processes were actually signalled, which is what the interrupt
 /// notice reports: a number is the difference between "it stopped" and "it
 /// stopped and took its emulators with it".
 pub(crate) fn reap_everything() -> usize {
@@ -294,8 +322,8 @@ pub(crate) fn reap_everything() -> usize {
         groups.clone()
     };
     for (pid, start_ticks) in descendants {
-        if signalled.insert(pid) {
-            kill_identified(pid, start_ticks);
+        if !signalled.contains(&pid) && kill_identified(pid, start_ticks) {
+            signalled.insert(pid);
         }
     }
     signalled.len()
@@ -403,7 +431,15 @@ fn descendants_of(root: u32) -> Vec<i32> {
 /// As [`descendants_of`], each paired with the start time read in the same
 /// `/proc` access as its parent link, so a later signal can verify it still
 /// names the process the tree walk saw ([`kill_identified`]).
+///
+/// A child that started before its parent cannot be that parent's child: the
+/// parent pid was recycled after the child was reparented away from the
+/// original, so the link is rejected along with everything beneath it.
 fn descendant_identities(root: u32) -> Vec<(i32, u64)> {
+    let root = i32::try_from(root).unwrap_or(0);
+    let Some(root_stat) = proc_stat(root) else {
+        return Vec::new();
+    };
     let mut by_parent: std::collections::BTreeMap<i32, Vec<(i32, u64)>> =
         std::collections::BTreeMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -422,11 +458,13 @@ fn descendant_identities(root: u32) -> Vec<(i32, u64)> {
     }
 
     let mut found = Vec::new();
-    let mut frontier = vec![i32::try_from(root).unwrap_or(0)];
-    while let Some(pid) = frontier.pop() {
+    let mut frontier = vec![(root, root_stat.start_ticks)];
+    while let Some((pid, parent_start)) = frontier.pop() {
         for &(child, start_ticks) in by_parent.get(&pid).into_iter().flatten() {
-            found.push((child, start_ticks));
-            frontier.push(child);
+            if start_ticks >= parent_start {
+                found.push((child, start_ticks));
+                frontier.push((child, start_ticks));
+            }
         }
     }
     found
@@ -938,19 +976,45 @@ mod tests {
         let pid = i32::try_from(child.id()).expect("pid fits");
         let start = proc_stat(pid).expect("stat").start_ticks;
 
-        kill_identified(pid, start + 1);
+        assert!(!kill_identified(pid, start + 1));
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(
             child.try_wait().expect("poll").is_none(),
             "a mismatched identity must not be killed"
         );
 
-        kill_identified(pid, start);
+        assert!(kill_identified(pid, start));
         let status = child.wait().expect("reap");
         assert!(
             !status.success(),
             "matching identity should be killed: {status:?}"
         );
+    }
+
+    /// A second `finish` after the group was released only collects the status:
+    /// the group id may by then belong to an unrelated process.
+    #[test]
+    #[cfg(unix)]
+    fn finishing_twice_never_signals_a_released_group() {
+        use std::os::unix::process::CommandExt;
+        let mut child =
+            SupervisedChild::spawn(Command::new("true").stdout(std::process::Stdio::null()))
+                .expect("spawn true");
+        child.finish().expect("first finish");
+
+        // Stand in for a recycled group id with a live group of our own.
+        let mut bystander = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep");
+        child.pgid = i32::try_from(bystander.id()).expect("pid fits");
+        child.finish().expect("second finish");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let alive = bystander.try_wait().expect("poll").is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(alive, "a repeated finish signalled a released group");
     }
 
     /// `wait` lets the child run to its own exit and returns that exit, rather

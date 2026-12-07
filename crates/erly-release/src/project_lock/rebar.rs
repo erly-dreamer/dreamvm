@@ -63,7 +63,7 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
     // Second term (optional): `[{pkg_hash, [...]}, {pkg_hash_ext, [...]}]`.
     // Parse it first so hash lookup is available when building LockedPackage
     // entries. Silently discard any shape we don't recognise.
-    let mut hash_map: HashMap<String, HashPair> =
+    let mut hash_map: HashMap<HashKey, HashPair> =
         terms.get(1).and_then(parse_hash_term).unwrap_or_default();
 
     // First term: one of three shapes rebar3 writes.
@@ -129,6 +129,17 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 /// Per-package checksum pair: (outer / archive hash, inner / contents hash).
 type HashPair = (Option<String>, Option<String>);
 
+/// A package name as a hash proplist key: whether the term was a binary, and
+/// its text. `proplists:get_value/3` compares keys with `=:=`, so the binary
+/// `<<"p">>` and the charlist `"p"` are different keys even though both decode
+/// to `p`.
+type HashKey = (bool, String);
+
+/// The [`HashKey`] for a package-name term, if it decodes as a string.
+fn hash_key(term: &Term) -> Option<HashKey> {
+    Some((matches!(term, Term::Binary(_)), parse_string(term)?))
+}
+
 /// Parse the optional second top-level term of a rebar.lock file.
 ///
 /// The expected shape is:
@@ -137,12 +148,12 @@ type HashPair = (Option<String>, Option<String>);
 ///  {pkg_hash_ext,[{<<"name">>, <<"HEX">>}, ...]}]
 /// ```
 ///
-/// Returns a map of package name -> (outer_hash, inner_hash), where the
+/// Returns a map of package name key -> (outer_hash, inner_hash), where the
 /// `pkg_hash` proplist supplies the INNER hash and `pkg_hash_ext` the OUTER
 /// one. Any element
 /// that does not match the expected shape is silently skipped; the function
 /// itself returns `None` only when the top-level shape is not a proper list.
-fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
+fn parse_hash_term(term: &Term) -> Option<HashMap<HashKey, HashPair>> {
     let entries = as_proper_list(term)?;
 
     // Collect pkg_hash and pkg_hash_ext proplists from the top-level list.
@@ -177,7 +188,7 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
 
     // Fold both proplists straight into the result map: each name is hashed
     // once, into the map that is actually returned.
-    let mut result: HashMap<String, HashPair> = HashMap::new();
+    let mut result: HashMap<HashKey, HashPair> = HashMap::new();
     absorb_hashes(outer.flatten(), &mut result, |pair| &mut pair.0);
     absorb_hashes(inner.flatten(), &mut result, |pair| &mut pair.1);
 
@@ -204,13 +215,15 @@ fn proplist_entry(entry: &Term) -> Option<(&str, Option<&Term>)> {
 /// Fold one `{Name, Hash}` proplist into `result`, writing each hash through
 /// `slot`.
 ///
-/// Elements that are not tuples keyed by a decodable name are skipped -- the second top-level term is best-effort enrichment and never
-/// fails the parse. A hash that is not a string, or a keyed tuple that is not
+/// Elements that are not tuples keyed by a decodable name are skipped -- the
+/// second top-level term is best-effort enrichment and never fails the parse.
+/// Names match by term identity, so a binary key never serves a charlist
+/// dependency name or the reverse. A hash that is not a string, or a keyed tuple that is not
 /// a `{Name, Hash}` pair, reads as `None`. A repeated name keeps its first
 /// entry, even when that entry's hash is `None`.
 fn absorb_hashes(
     pairs: Option<&[Term]>,
-    result: &mut HashMap<String, HashPair>,
+    result: &mut HashMap<HashKey, HashPair>,
     slot: impl Fn(&mut HashPair) -> &mut Option<String>,
 ) {
     // Walk the list backwards so the first entry for a name is written
@@ -219,7 +232,7 @@ fn absorb_hashes(
         let Some(t) = as_tuple(pair) else {
             continue;
         };
-        let Some(name) = t.first().and_then(parse_string) else {
+        let Some(name) = t.first().and_then(hash_key) else {
             continue;
         };
         // Any tuple keyed by the name ends the lookup; only a `{Name, Hash}`
@@ -237,7 +250,7 @@ fn absorb_hashes(
 
 fn parse_dep_entry(
     dep: &Term,
-    hashes: &mut HashMap<String, HashPair>,
+    hashes: &mut HashMap<HashKey, HashPair>,
 ) -> Result<LockedPackage, LockfileError> {
     let tuple = as_tuple(dep).ok_or_else(|| LockfileError::BadDepEntry {
         detail: format!(
@@ -277,7 +290,9 @@ fn parse_dep_entry(
     // dep name, so a hash pair belongs to exactly one package: take it rather
     // than cloning both checksum strings.
     let (checksum_outer, checksum_inner) = match source {
-        PackageSource::Hex { .. } => hashes.remove(&name).unwrap_or_default(),
+        PackageSource::Hex { .. } => hash_key(&tuple[0])
+            .and_then(|key| hashes.remove(&key))
+            .unwrap_or_default(),
         _ => (None, None),
     };
 

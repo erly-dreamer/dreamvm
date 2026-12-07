@@ -116,10 +116,11 @@ fn parse_warning_roundtrip() {
     assert_eq!(w, back);
 }
 
-/// JSON written before `current_process_stack_trace` existed has no such key
-/// and must still deserialize, with an empty trace.
+/// JSON written before `current_process_stack_trace` and
+/// `current_process_internal_state` existed has neither key and must still
+/// deserialize, with an empty trace and no internal state.
 #[test]
-fn scheduler_json_without_a_stack_trace_still_deserializes() {
+fn scheduler_json_without_the_later_current_process_keys_still_deserializes() {
     let dump = b"=erl_crash_dump:0.5\nJan 1\nSlogan: test\nSystem version: Erlang/OTP 29\n\
         Atoms: 0\nCalling Thread: scheduler:1\n\
         =scheduler:1\nCurrent Process: <0.10.0>\n\
@@ -127,24 +128,25 @@ fn scheduler_json_without_a_stack_trace_still_deserializes() {
     let parsed = from_bytes(dump).unwrap();
 
     let mut regular = serde_json::to_value(&parsed.schedulers[0]).unwrap();
-    assert!(
-        regular
-            .as_object_mut()
-            .unwrap()
-            .remove("current_process_stack_trace")
-            .is_some()
-    );
+    drop_keys(&mut regular);
     let regular: erly_crashdump::SchedulerInfo = serde_json::from_value(regular).unwrap();
     assert!(regular.current_process_stack_trace.is_empty());
+    assert_eq!(regular.current_process_internal_state, None);
 
     let mut dirty = serde_json::to_value(&parsed.dirty_schedulers[0]).unwrap();
-    assert!(
-        dirty
-            .as_object_mut()
-            .unwrap()
-            .remove("current_process_stack_trace")
-            .is_some()
-    );
+    drop_keys(&mut dirty);
     let dirty: erly_crashdump::DirtySchedulerInfo = serde_json::from_value(dirty).unwrap();
     assert!(dirty.current_process_stack_trace.is_empty());
+    assert_eq!(dirty.current_process_internal_state, None);
+}
+
+/// Remove both later-added keys, asserting each was serialized.
+fn drop_keys(value: &mut serde_json::Value) {
+    let object = value.as_object_mut().unwrap();
+    for key in [
+        "current_process_stack_trace",
+        "current_process_internal_state",
+    ] {
+        assert!(object.remove(key).is_some(), "{key} was not serialized");
+    }
 }
