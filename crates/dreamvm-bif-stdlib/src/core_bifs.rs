@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write as _;
+use std::ops::Range;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1085,7 +1086,12 @@ fn impl_erlang_iolist_to_iovec_1<'call>(
     if root.is_nil() {
         return env.ret_raw(RawWord::nil());
     }
-    if env.as_aligned_bytes(root).is_some() {
+    // A non-empty aligned binary is its own single-element iovec; an empty one
+    // flattens to `[]` like any other empty iodata.
+    if env
+        .as_aligned_bytes(root)
+        .is_some_and(|bytes| !bytes.as_slice().is_empty())
+    {
         return match env.alloc_proper_list(&[root]) {
             Ok(list) => env.ret_raw(list),
             Err(e) => BifRet::err(e),
@@ -2512,16 +2518,20 @@ fn impl_zlib_close_nif_1<'call>(
             if matches!(&*st, CoreZlibMode::Closed) {
                 return Err(ZlibErr::ErrorName("not_initialized"));
             }
-            *st = CoreZlibMode::Closed;
-            r.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            *r.stash.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            Ok(())
+            let mode = std::mem::replace(&mut *st, CoreZlibMode::Closed);
+            let queued = std::mem::take(&mut *r.queue.lock().unwrap_or_else(|e| e.into_inner()));
+            let stash = r.stash.lock().unwrap_or_else(|e| e.into_inner()).take();
+            Ok((mode, queued, stash))
         })
     }) else {
         return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(()) => env.ret_atom_str("ok"),
+        // The retired stream state is released outside the resource lookup and its locks.
+        Ok(retired) => {
+            drop(retired);
+            env.ret_atom_str("ok")
+        }
         Err(e) => e.into_ret(env),
     }
 }
@@ -2531,7 +2541,12 @@ fn impl_zlib_set_controller_nif_2<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let caller = zlib_self_pid(env);
-    let Some(new_pid) = args.get(1).map(|v| v.raw()).filter(|&w| env.is_pid(w)) else {
+    // `enif_get_local_pid`: only a pid of this node can control the stream.
+    let Some(new_pid) = args
+        .get(1)
+        .map(|v| v.raw())
+        .filter(|w| w.as_pid().is_some())
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(res) = args.first().and_then(|v| {
@@ -2606,18 +2621,18 @@ fn impl_zlib_clear_stash_nif_1<'call>(
         env.with_resource::<CoreZlibRes, _>(v.raw(), |r| {
             check_zlib_owner(r, caller)?;
             // `zlib_clearStash` raises `error` when nothing is stashed.
-            r.stash
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .map(drop)
-                .ok_or(ZlibErr::ErrorName("error"))
+            let stash = r.stash.lock().unwrap_or_else(|e| e.into_inner()).take();
+            stash.ok_or(ZlibErr::ErrorName("error"))
         })
     }) else {
         return BifRet::err(BifErr::BadArg);
     };
     match res {
-        Ok(()) => env.ret_atom_str("ok"),
+        // The detached term is released outside the resource lookup and the stash lock.
+        Ok(retired) => {
+            drop(retired);
+            env.ret_atom_str("ok")
+        }
         Err(e) => e.into_ret(env),
     }
 }
@@ -3330,6 +3345,42 @@ fn impl_zlib_deflate_params_nif_3<'call>(
 // 7. BEAM File Introspection & Preloaded Module Identity (`erts_internal`, `erlang`)
 // ============================================================================
 
+/// `iff_init` + `iff_read_chunk` over a raw `FOR1`/`BEAM` form: the byte range
+/// of the *last* chunk named `wanted`. Truncation anywhere in the form, even
+/// after a match, makes the whole lookup fail. The form is neither
+/// decompressed nor checked for the chunks an executable module needs.
+fn beam_form_chunk(data: &[u8], wanted: [u8; 4]) -> Option<Range<usize>> {
+    fn be_len(buf: &[u8], at: usize) -> Option<usize> {
+        let word: [u8; 4] = buf.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        usize::try_from(i32::from_be_bytes(word)).ok()
+    }
+    const FORM_START: usize = 8;
+    if data.get(..4)? != b"FOR1" {
+        return None;
+    }
+    let form_end = FORM_START.checked_add(be_len(data, 4)?)?;
+    let form = data.get(..form_end)?;
+    if form.get(FORM_START..FORM_START + 4)? != b"BEAM" {
+        return None;
+    }
+    let mut pos = FORM_START + 4;
+    let mut found = None;
+    while pos < form.len() {
+        let size = be_len(form, pos + 4)?;
+        let start = pos + 8;
+        // Chunk storage is padded to a 32-bit boundary; the padding must be present.
+        let next = start.checked_add(size.checked_add(3)? & !3)?;
+        if next > form.len() {
+            return None;
+        }
+        if form[pos..pos + 4] == wanted {
+            found = Some(start..start + size);
+        }
+        pos = next;
+    }
+    found.filter(|range| !range.is_empty())
+}
+
 fn impl_erts_beamfile_chunk_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3338,53 +3389,33 @@ fn impl_erts_beamfile_chunk_2<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let beam_raw = beam_v.raw();
+    // `read_iff_list`: exactly four bytes.
+    let mut id = [0u8; 4];
+    let mut rest = id_v.raw();
+    for byte in &mut id {
+        let Some((head, tail)) = env.as_cons(rest) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let Some(value) = head.as_small().and_then(|v| u8::try_from(v).ok()) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        *byte = value;
+        rest = tail;
+    }
+    if !rest.is_nil() {
+        return BifRet::err(BifErr::BadArg);
+    }
     let chunk_range = {
         let Some(bytes) = env.as_aligned_bytes(beam_raw) else {
             return BifRet::err(BifErr::BadArg);
         };
-        let Some(id_elems) = env
-            .try_fold_list(id_v.raw(), Vec::with_capacity(4), |mut acc, item| {
-                if acc.len() >= 4 {
-                    return Err(());
-                }
-                let b = env
-                    .as_i64(item)
-                    .and_then(|v| u8::try_from(v).ok())
-                    .ok_or(())?;
-                acc.push(b);
-                Ok(acc)
-            })
-            .ok()
-            .flatten()
-            .filter(|v| v.len() == 4)
-        else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        let chunk_id: [u8; 4] = [id_elems[0], id_elems[1], id_elems[2], id_elems[3]];
-        let Ok(beam) = erly_beam::ParsedBeam::parse(&bytes) else {
+        let Some(range) = beam_form_chunk(bytes.as_slice(), id) else {
             drop(bytes);
             return env.ret_atom_str("undefined");
         };
-        match beam.chunk(&chunk_id) {
-            Some(raw) if !raw.data.is_empty() => {
-                let Some(range) = bytes.subslice_range(raw.data) else {
-                    let copied = raw.data.to_vec();
-                    drop(bytes);
-                    return env.ret_bytes(&copied);
-                };
-                range
-            }
-            _ => {
-                drop(bytes);
-                return env.ret_atom_str("undefined");
-            }
-        }
+        range
     };
-    match env.alloc_extract_otp_sub_binary(
-        beam_raw,
-        chunk_range.start,
-        chunk_range.end.saturating_sub(chunk_range.start),
-    ) {
+    match env.alloc_extract_otp_sub_binary(beam_raw, chunk_range.start, chunk_range.len()) {
         Ok(w) => env.ret_raw(w),
         Err(e) => BifRet::err(e),
     }
@@ -4461,13 +4492,15 @@ register_erl_cbif!(
     1,
     true,
 );
+// `peek_head/1` and `copying_read/2` are `-nifs` stubs `prim_buffer.erl` does not
+// export: only `prim_buffer`'s own calls reach them.
 register_erl_cbif!(
     cbif_pbuf_peek_1,
     impl_prim_buffer_peek_head_1,
     "prim_buffer",
     "peek_head",
     1,
-    true,
+    false,
 );
 register_erl_cbif!(
     cbif_pbuf_read_2,
@@ -4475,7 +4508,7 @@ register_erl_cbif!(
     "prim_buffer",
     "copying_read",
     2,
-    true,
+    false,
 );
 register_erl_cbif!(
     cbif_pbuf_write_2,
@@ -6117,5 +6150,227 @@ mod boot_cold_restore_tests {
                 }
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod otp_adapter_tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_heap::binary::alloc_binary_raw;
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use dreamvm_core_heap::region::RegionOwner;
+    use dreamvm_core_word::{AtomTable, HeaderSubtag, HeaderWord, SPACE_YOUNG, TAG_BOXED};
+
+    fn with_env<R>(test: impl FnOnce(&mut CoreBifEnv<'_, '_, '_>) -> R) -> R {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(4096, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                test(&mut env)
+            })
+            .expect("bif ctx")
+            .0
+    }
+
+    fn call<'call>(
+        f: for<'a> fn(&mut CoreBifEnv<'_, 'a, '_>, &[BifVal<'a>]) -> BifRet<'a>,
+        env: &mut CoreBifEnv<'_, 'call, '_>,
+        args: &[RawWord],
+    ) -> BifRet<'call> {
+        let args: Vec<BifVal<'call>> = args
+            .iter()
+            .map(|&w| BifVal::from_raw_unchecked_call(w))
+            .collect();
+        f(env, &args)
+    }
+
+    #[test]
+    fn iolist_to_iovec_of_an_empty_binary_is_the_empty_list() {
+        with_env(|env| {
+            let empty = alloc_binary_raw(&mut env.ctx.heap, b"");
+            assert_eq!(
+                call(impl_erlang_iolist_to_iovec_1, env, &[empty]),
+                BifRet::ok(BifVal::nil())
+            );
+            let bin = alloc_binary_raw(&mut env.ctx.heap, b"ab");
+            let list = call(impl_erlang_iolist_to_iovec_1, env, &[bin])
+                .into_result()
+                .unwrap()
+                .raw();
+            assert_eq!(env.as_cons(list), Some((bin, RawWord::nil())));
+        });
+    }
+
+    /// A `FOR1`/`BEAM` form of `(id, data)` chunks, each padded to 32 bits.
+    fn form(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = b"BEAM".to_vec();
+        for (id, data) in chunks {
+            body.extend_from_slice(*id);
+            body.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+            body.extend_from_slice(data);
+            body.resize(body.len().next_multiple_of(4), 0);
+        }
+        let mut out = b"FOR1".to_vec();
+        out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    /// Each expectation is what the pinned OTP's `erts_internal:beamfile_chunk/2` returns.
+    #[test]
+    fn beamfile_chunk_reads_the_raw_form_and_keeps_the_last_match() {
+        let chunk =
+            |bytes: &[u8], id: &[u8; 4]| beam_form_chunk(bytes, *id).map(|r| bytes[r].to_vec());
+        let plain = form(&[(b"AtU8", b"x"), (b"Code", b"abc")]);
+        assert_eq!(chunk(&plain, b"Code"), Some(b"abc".to_vec()));
+        assert_eq!(chunk(&plain, b"Nope"), None);
+        // A module needs no atom table or code to be searched.
+        let bare = form(&[(b"Code", b"abc")]);
+        assert_eq!(chunk(&bare, b"Code"), Some(b"abc".to_vec()));
+        // The last chunk with an id wins; an empty chunk is absent.
+        let repeated = form(&[(b"Attr", b"1"), (b"Code", b"abc"), (b"Attr", b"22")]);
+        assert_eq!(chunk(&repeated, b"Attr"), Some(b"22".to_vec()));
+        assert_eq!(chunk(&repeated, b"Code"), Some(b"abc".to_vec()));
+        let empty = form(&[(b"Code", b""), (b"Attr", b"x")]);
+        assert_eq!(chunk(&empty, b"Code"), None);
+        assert_eq!(chunk(&empty, b"Attr"), Some(b"x".to_vec()));
+        // Damage anywhere in the form voids the lookup, even after the match.
+        let full = form(&[(b"Code", b"abc"), (b"Attr", b"xy")]);
+        assert_eq!(chunk(&full[..full.len() - 2], b"Code"), None);
+        let mut oversized = plain.clone();
+        oversized[4..8].copy_from_slice(&1000u32.to_be_bytes());
+        assert_eq!(chunk(&oversized, b"Code"), None);
+        let mut stray = bare.clone();
+        let declared = u32::from_be_bytes(stray[4..8].try_into().unwrap()) + 4;
+        stray[4..8].copy_from_slice(&declared.to_be_bytes());
+        stray.extend_from_slice(b"Zzzz");
+        assert_eq!(chunk(&stray, b"Code"), None);
+        // Not a BEAM form, and a compressed one is not read through.
+        let mut other = plain.clone();
+        other[8..12].copy_from_slice(b"XXXX");
+        assert_eq!(chunk(&other, b"Code"), None);
+        assert_eq!(chunk(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0], b"Code"), None);
+        assert_eq!(chunk(b"", b"Code"), None);
+    }
+
+    #[test]
+    fn beamfile_chunk_takes_exactly_four_id_bytes() {
+        with_env(|env| {
+            let beam = form(&[(b"Code", b"abc")]);
+            let beam = alloc_binary_raw(&mut env.ctx.heap, &beam);
+            let id = |env: &mut CoreBifEnv<'_, '_, '_>, text: &[u8]| {
+                let chars: Vec<RawWord> =
+                    text.iter().map(|&c| RawWord::small(i64::from(c))).collect();
+                env.alloc_proper_list(&chars).unwrap()
+            };
+            for text in [&b"Cod"[..], b"Code!"] {
+                let list = id(env, text);
+                assert_eq!(
+                    call(impl_erts_beamfile_chunk_2, env, &[beam, list]),
+                    BifRet::err(BifErr::BadArg),
+                    "{}",
+                    String::from_utf8_lossy(text)
+                );
+            }
+            let list = id(env, b"Code");
+            let found = call(impl_erts_beamfile_chunk_2, env, &[beam, list])
+                .into_result()
+                .unwrap()
+                .raw();
+            assert_eq!(copy_binary_bytes_for_test(env, found), b"abc");
+            let list = id(env, b"Nope");
+            let missing = call(impl_erts_beamfile_chunk_2, env, &[beam, list]);
+            assert_eq!(missing, env.ret_atom_str("undefined"));
+        });
+    }
+
+    fn copy_binary_bytes_for_test(env: &mut CoreBifEnv<'_, '_, '_>, word: RawWord) -> Vec<u8> {
+        env.as_aligned_bytes(word).expect("binary").into_vec()
+    }
+
+    #[test]
+    fn zlib_controller_must_be_a_local_process() {
+        with_env(|env| {
+            let stream = call(impl_zlib_open_nif_0, env, &[])
+                .into_result()
+                .unwrap()
+                .raw();
+            // A pid of another node is a boxed external id, not a local pid.
+            let top = env.ctx.heap.young_top;
+            env.ctx.heap.young[top] = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, 0, 1).0);
+            env.ctx.heap.young[top + 1] = RawWord(7);
+            env.ctx.heap.young_top = top + 2;
+            let external = RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+            assert!(env.is_pid(external));
+            assert_eq!(
+                call(impl_zlib_set_controller_nif_2, env, &[stream, external]),
+                BifRet::err(BifErr::BadArg)
+            );
+            assert_eq!(
+                call(
+                    impl_zlib_set_controller_nif_2,
+                    env,
+                    &[stream, RawWord::pid(1, 0)]
+                ),
+                env.ret_atom_str("ok")
+            );
+        });
+    }
+
+    #[test]
+    fn zlib_stash_is_handed_back_on_clear_and_close() {
+        with_env(|env| {
+            let stream = call(impl_zlib_open_nif_0, env, &[])
+                .into_result()
+                .unwrap()
+                .raw();
+            let term = RawWord::small(5);
+            assert_eq!(
+                call(impl_zlib_set_stash_nif_2, env, &[stream, term]),
+                env.ret_atom_str("ok")
+            );
+            assert_eq!(
+                call(impl_zlib_clear_stash_nif_1, env, &[stream]),
+                env.ret_atom_str("ok")
+            );
+            // Nothing is stashed any more: clearing again raises `error`.
+            assert!(
+                call(impl_zlib_clear_stash_nif_1, env, &[stream])
+                    .into_result()
+                    .is_err()
+            );
+            assert_eq!(
+                call(impl_zlib_set_stash_nif_2, env, &[stream, term]),
+                env.ret_atom_str("ok")
+            );
+            assert_eq!(
+                call(impl_zlib_close_nif_1, env, &[stream]),
+                env.ret_atom_str("ok")
+            );
+            assert!(
+                call(impl_zlib_clear_stash_nif_1, env, &[stream])
+                    .into_result()
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn prim_buffer_nif_leaves_are_not_public_exports() {
+        let public = |function: &str, arity: u32| {
+            inventory::iter::<CoreBifRegistration>
+                .into_iter()
+                .find(|r| r.module == "prim_buffer" && r.function == function && r.arity == arity)
+                .map(|r| r.is_public)
+        };
+        // `prim_buffer.erl` exports these; `peek_head/1` and `copying_read/2` are `-nifs` only.
+        for (function, arity) in [("new", 0), ("size", 1), ("write", 2), ("skip", 2)] {
+            assert_eq!(public(function, arity), Some(true), "{function}/{arity}");
+        }
+        assert_eq!(public("peek_head", 1), Some(false));
+        assert_eq!(public("copying_read", 2), Some(false));
     }
 }
