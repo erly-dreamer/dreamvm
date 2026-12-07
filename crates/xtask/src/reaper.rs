@@ -54,6 +54,12 @@ fn live_groups() -> &'static Mutex<BTreeSet<i32>> {
     GROUPS.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
+/// Whether `pid`'s group is still registered for the interrupt handler.
+#[cfg(test)]
+pub(crate) fn group_is_registered(pid: u32) -> bool {
+    i32::try_from(pid).is_ok_and(|pgid| live_groups().lock().expect("registry").contains(&pgid))
+}
+
 /// A child whose descendants die when it does.
 ///
 /// Spawned into its own process group, registered for the signal handler, and
@@ -103,9 +109,30 @@ impl SupervisedChild {
         self.child.id()
     }
 
-    /// As [`Child::try_wait`].
-    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+    /// Whether the child has exited, WITHOUT reaping it.
+    ///
+    /// `Child::try_wait` reaps an exited leader, which frees its pid while the
+    /// registry still holds the group id and [`finish`](Self::finish) is about
+    /// to signal it: a recycled pid would then name an unrelated group.
+    /// `waitid(WNOWAIT)` observes the exit and leaves the zombie, so the pid
+    /// and the group id stay ours until `finish` has signalled and deregistered
+    /// the group.
+    pub(crate) fn exited(&mut self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        if let Some(pid) = rustix::process::Pid::from_raw(self.pgid) {
+            use rustix::process::{WaitId, WaitIdOptions, waitid};
+            loop {
+                match waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                ) {
+                    Ok(status) => return Ok(status.is_some()),
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(self.child.try_wait()?.is_some())
     }
 
     /// Kill the child's whole process group.
@@ -149,8 +176,9 @@ impl SupervisedChild {
     /// The kill comes FIRST even when the child has already exited. A group
     /// member outliving its leader is a leak by definition. Called while the
     /// leader is still a zombie (as [`wait`](Self::wait) does), its pid, and
-    /// with it the group id, cannot have been reused by an unrelated process. After a reaping [`try_wait`](Self::try_wait) the id stays
-    /// reserved only while some group member is still alive.
+    /// with it the group id, cannot have been reused by an unrelated process.
+    /// [`exited`](Self::exited) observes the exit without reaping for the same
+    /// reason.
     ///
     /// On a child that is still running this is cancellation: the group is
     /// killed before the child had a chance to finish.
@@ -214,6 +242,34 @@ fn kill_pid(pid: i32) {
     let _ = pid;
 }
 
+/// `SIGKILL` the process that was `(pid, start_ticks)` when it was observed.
+///
+/// A bare pid from an earlier `/proc` snapshot may name a different process by
+/// the time it is signalled. On Linux a pidfd is opened first and the start
+/// time re-read afterwards: a pid recycled before the open yields a different
+/// start time and is skipped, and one recycled after it is irrelevant because
+/// the pidfd stays bound to the original process.
+fn kill_identified(pid: i32, start_ticks: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+        let Some(raw) = rustix::process::Pid::from_raw(pid) else {
+            return;
+        };
+        let Ok(pidfd) = pidfd_open(raw, PidfdFlags::empty()) else {
+            return;
+        };
+        if proc_stat(pid).is_some_and(|stat| stat.start_ticks == start_ticks) {
+            let _ = pidfd_send_signal(&pidfd, Signal::KILL);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = start_ticks;
+        kill_pid(pid);
+    }
+}
+
 /// Reap every supervised group and every `/proc` descendant of this process.
 ///
 /// Returns how many processes were signalled, which is what the interrupt
@@ -223,7 +279,7 @@ pub(crate) fn reap_everything() -> usize {
     // Collected BEFORE anything is killed, while the parent links still
     // describe the tree. Killing first would reparent the survivors to init
     // and make the rest of the walk find nothing.
-    let descendants = descendants_of(std::process::id());
+    let descendants = descendant_identities(std::process::id());
 
     // Signalled while the registry lock is held. `SupervisedChild::finish`
     // deregisters before it reaps the leader, so a group named here is one
@@ -237,9 +293,9 @@ pub(crate) fn reap_everything() -> usize {
         }
         groups.clone()
     };
-    for pid in descendants {
+    for (pid, start_ticks) in descendants {
         if signalled.insert(pid) {
-            kill_pid(pid);
+            kill_identified(pid, start_ticks);
         }
     }
     signalled.len()
@@ -338,7 +394,17 @@ fn watch_for_a_dead_parent() {
 /// reparented to init and cannot be found this way, which is what
 /// [`orphans_under_any`] is for.
 fn descendants_of(root: u32) -> Vec<i32> {
-    let mut by_parent: std::collections::BTreeMap<i32, Vec<i32>> =
+    descendant_identities(root)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// As [`descendants_of`], each paired with the start time read in the same
+/// `/proc` access as its parent link, so a later signal can verify it still
+/// names the process the tree walk saw ([`kill_identified`]).
+fn descendant_identities(root: u32) -> Vec<(i32, u64)> {
+    let mut by_parent: std::collections::BTreeMap<i32, Vec<(i32, u64)>> =
         std::collections::BTreeMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -347,17 +413,20 @@ fn descendants_of(root: u32) -> Vec<i32> {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
             continue;
         };
-        if let Some(ppid) = parent_of(pid) {
-            by_parent.entry(ppid).or_default().push(pid);
+        if let Some(stat) = proc_stat(pid) {
+            by_parent
+                .entry(stat.ppid)
+                .or_default()
+                .push((pid, stat.start_ticks));
         }
     }
 
     let mut found = Vec::new();
     let mut frontier = vec![i32::try_from(root).unwrap_or(0)];
     while let Some(pid) = frontier.pop() {
-        for child in by_parent.get(&pid).into_iter().flatten() {
-            found.push(*child);
-            frontier.push(*child);
+        for &(child, start_ticks) in by_parent.get(&pid).into_iter().flatten() {
+            found.push((child, start_ticks));
+            frontier.push(child);
         }
     }
     found
@@ -381,16 +450,32 @@ fn own_process_tree() -> BTreeSet<i32> {
     tree
 }
 
-/// The parent pid recorded in `/proc/<pid>/stat`.
+/// The fields of `/proc/<pid>/stat` this module reads.
+struct ProcStat {
+    ppid: i32,
+    /// Field 22, in `USER_HZ` ticks since boot.
+    start_ticks: u64,
+}
+
+/// Parse `/proc/<pid>/stat`.
 ///
 /// The comm field is parenthesised and may itself contain spaces and
 /// parentheses, so the fields are counted from the LAST `)` rather than by
-/// splitting the whole line.
-fn parent_of(pid: i32) -> Option<i32> {
+/// splitting the whole line. After it: state, ppid, pgrp, session, tty_nr,
+/// tpgid, flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime,
+/// cstime, priority, nice, num_threads, itrealvalue, starttime.
+fn proc_stat(pid: i32) -> Option<ProcStat> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_comm = &stat[stat.rfind(')')? + 1..];
-    // After `)` the fields are: state, ppid, ...
-    after_comm.split_whitespace().nth(1)?.parse().ok()
+    let mut fields = after_comm.split_whitespace();
+    let ppid = fields.nth(1)?.parse().ok()?;
+    let start_ticks = fields.nth(17)?.parse().ok()?;
+    Some(ProcStat { ppid, start_ticks })
+}
+
+/// The parent pid recorded in `/proc/<pid>/stat`.
+fn parent_of(pid: i32) -> Option<i32> {
+    proc_stat(pid).map(|stat| stat.ppid)
 }
 
 /// A process still running against a directory nothing owns any more.
@@ -655,15 +740,9 @@ fn process_age(pid: i32) -> std::time::Duration {
     std::time::Duration::from_secs_f64((uptime - started / USER_HZ).max(0.0))
 }
 
-/// Field 22 of `/proc/<pid>/stat`, counted from the last `)` for the same
-/// reason [`parent_of`] counts from there.
+/// Start time of `pid` in `USER_HZ` ticks.
 fn process_start_ticks(pid: i32) -> Option<f64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = &stat[stat.rfind(')')? + 1..];
-    // After `)`: state, ppid, pgrp, session, tty_nr, tpgid, flags, minflt,
-    // cminflt, majflt, cmajflt, utime, stime, cutime, cstime, priority, nice,
-    // num_threads, itrealvalue, starttime.
-    after_comm.split_whitespace().nth(19)?.parse().ok()
+    proc_stat(pid).map(|stat| stat.start_ticks as f64)
 }
 
 /// Report and kill everything [`orphans_under_any`] finds, loudly.
@@ -844,6 +923,33 @@ mod tests {
                 .lock()
                 .expect("registry")
                 .contains(&(pid as i32))
+        );
+    }
+
+    /// A recorded identity whose start time no longer matches names a recycled
+    /// pid: it must not be signalled. The matching identity is.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_identified_kill_skips_a_pid_whose_start_time_differs() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        let start = proc_stat(pid).expect("stat").start_ticks;
+
+        kill_identified(pid, start + 1);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            child.try_wait().expect("poll").is_none(),
+            "a mismatched identity must not be killed"
+        );
+
+        kill_identified(pid, start);
+        let status = child.wait().expect("reap");
+        assert!(
+            !status.success(),
+            "matching identity should be killed: {status:?}"
         );
     }
 

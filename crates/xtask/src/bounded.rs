@@ -120,6 +120,65 @@ fn collect_bounded_output(mut file: std::fs::File) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// How [`poll_until_stopped`] ended.
+#[derive(Default)]
+struct PollOutcome {
+    timed_out: bool,
+    peak_kib: u64,
+    out_of_memory: bool,
+    poll_error: Option<std::io::Error>,
+}
+
+/// Watch `child` until it exits, crosses a ceiling, or the deadline passes.
+///
+/// Never reaps: the exited leader stays a zombie, so its pid and the group id
+/// stay ours until `SupervisedChild::finish` has signalled and deregistered
+/// the group. Whatever ended the wait, the group has either exited or been
+/// killed by the time this returns.
+fn poll_until_stopped(
+    child: &mut crate::reaper::SupervisedChild,
+    timeout: std::time::Duration,
+) -> PollOutcome {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut outcome = PollOutcome::default();
+    loop {
+        match child.exited() {
+            Ok(true) => break,
+            Ok(false) => {
+                // Sampled on the same 10 ms tick as the deadline check. A
+                // runaway allocation takes seconds to reach the ceiling, so
+                // sampling cannot miss it, and reading one small proc file per
+                // tick costs nothing next to running a BEAM suite.
+                if let Some(kib) = resident_kib(child.id()) {
+                    outcome.peak_kib = outcome.peak_kib.max(kib);
+                    if kib > RSS_CEILING_KIB {
+                        outcome.out_of_memory = true;
+                        child.kill_group();
+                        break;
+                    }
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    outcome.timed_out = true;
+                    child.kill_group();
+                    break;
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(std::time::Duration::from_millis(10)),
+                );
+            }
+            Err(source) => {
+                outcome.poll_error = Some(source);
+                child.kill_group();
+                break;
+            }
+        }
+    }
+    outcome
+}
+
 pub(crate) fn run_command_bounded(
     command: &mut Command,
     timeout: std::time::Duration,
@@ -145,46 +204,12 @@ pub(crate) fn run_command_bounded(
             .stderr(std::process::Stdio::from(stderr_file.try_clone()?)),
     )?;
 
-    let deadline = std::time::Instant::now() + timeout;
-    let mut timed_out = false;
-    let mut peak_kib = 0u64;
-    let mut out_of_memory = false;
-    let mut poll_error = None;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => break,
-            Ok(None) => {
-                // Sampled on the same 10 ms tick as the deadline check. A
-                // runaway allocation takes seconds to reach the ceiling, so
-                // sampling cannot miss it, and reading one small proc file per
-                // tick costs nothing next to running a BEAM suite.
-                if let Some(kib) = resident_kib(child.id()) {
-                    peak_kib = peak_kib.max(kib);
-                    if kib > RSS_CEILING_KIB {
-                        out_of_memory = true;
-                        child.kill_group();
-                        break;
-                    }
-                }
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    timed_out = true;
-                    child.kill_group();
-                    break;
-                }
-                std::thread::sleep(
-                    deadline
-                        .saturating_duration_since(now)
-                        .min(std::time::Duration::from_millis(10)),
-                );
-            }
-            Err(source) => {
-                poll_error = Some(source);
-                child.kill_group();
-                break;
-            }
-        }
-    }
+    let PollOutcome {
+        timed_out,
+        peak_kib,
+        out_of_memory,
+        poll_error,
+    } = poll_until_stopped(&mut child, timeout);
 
     // Kills whatever is left in the group before reaping, so a child that
     // exited cleanly while its own children did not still cannot leak them.
@@ -220,6 +245,32 @@ pub(crate) fn run_command_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The polling loop must observe an exit without reaping it: the leader's
+    /// pid is the group id the registry still holds, and a reaped pid can be
+    /// recycled before `finish` signals the group.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn polling_an_exited_child_leaves_it_unreaped_and_registered() {
+        let mut child = crate::reaper::SupervisedChild::spawn(
+            Command::new("true").stdout(std::process::Stdio::null()),
+        )
+        .expect("spawn true");
+        let pid = child.id();
+
+        let outcome = poll_until_stopped(&mut child, std::time::Duration::from_secs(10));
+        assert!(!outcome.timed_out && outcome.poll_error.is_none());
+
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .expect("the exited leader must still be a zombie, not reaped");
+        let after_comm = &stat[stat.rfind(')').expect("comm") + 1..];
+        assert!(after_comm.trim_start().starts_with('Z'), "{stat}");
+        assert!(crate::reaper::group_is_registered(pid));
+
+        child.finish().expect("reap");
+        assert!(!crate::reaper::group_is_registered(pid));
+        assert!(std::fs::metadata(format!("/proc/{pid}")).is_err());
+    }
 
     #[cfg(unix)]
     #[test]
