@@ -2,6 +2,7 @@
 //! streaming JSON directly between `BifCtx` (`FlatMap` / `HAMT` / `Cons` / `Tuple` / `HeapBin` /
 //! `Small` / `BigInt` / `Float` / `Atom`) and UTF-8 bytes without constructing intermediate AST trees.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -812,7 +813,7 @@ fn decode_impl<'call>(
     // document; its Erlang `finish_decode/1` then converts each one and raises
     // `{range, Text}`. A syntax error anywhere therefore wins, and a value
     // `dedupe_keys` dropped never raises. Each placeholder is a distinct tuple.
-    let mut out_of_range: Vec<(RawWord, Vec<u8>)> = Vec::new();
+    let mut out_of_range: HashMap<RawWord, Vec<u8>> = HashMap::new();
 
     loop {
         match parser.step_arena(bytes, &mut arena) {
@@ -836,7 +837,7 @@ fn decode_impl<'call>(
                         }
                         ArenaScalar::OutOfRange(sl) => {
                             let placeholder = alloc_tuple(env, &[RawWord::nil()]);
-                            out_of_range.push((placeholder, sl.as_bytes(&arena).to_vec()));
+                            out_of_range.insert(placeholder, sl.as_bytes(&arena).to_vec());
                             placeholder
                         }
                     };
@@ -970,7 +971,7 @@ fn decode_impl<'call>(
 fn first_out_of_range(
     env: &CoreBifEnv<'_, '_, '_>,
     root: RawWord,
-    placeholders: &[(RawWord, Vec<u8>)],
+    placeholders: &HashMap<RawWord, Vec<u8>>,
 ) -> Option<Vec<u8>> {
     use dreamvm_core_heap::ets_full::TermSource as _;
     // The heap view also reads terms this decode spilled to the overflow region.
@@ -981,7 +982,7 @@ fn first_out_of_range(
     };
     let mut stack = vec![root];
     while let Some(term) = stack.pop() {
-        if let Some((_, text)) = placeholders.iter().find(|(word, _)| *word == term) {
+        if let Some(text) = placeholders.get(&term) {
             return Some(text.clone());
         }
         let mut children = Vec::new();
@@ -1141,6 +1142,43 @@ mod tests {
                 assert!(cell.as_overflow_ref().is_some(), "cons stayed in young");
                 let plain = alloc_tuple(&mut env, &[RawWord::small(1)]);
                 assert!(plain.as_overflow_ref().is_none());
+            })
+            .expect("bif ctx");
+    }
+
+    /// Looking a visited term up among the placeholders costs the same however many there are:
+    /// a document of `N` plain values and `N` placeholders is a walk, not `N * N` comparisons.
+    #[test]
+    fn range_check_does_not_scan_every_placeholder_for_each_visited_term() {
+        const N: usize = 100_000;
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(1 << 21, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                let heap = &mut env.ctx.heap;
+                let mut placeholders = HashMap::new();
+                let mut items = Vec::new();
+                // The plain values come first, so each of them misses every placeholder.
+                items.extend((0..N as i64).map(RawWord::small));
+                for i in 0..N {
+                    let tuple = heap.alloc_tuple(&[RawWord::nil()]);
+                    placeholders.insert(tuple, i.to_string().into_bytes());
+                    items.push(tuple);
+                }
+                let root = items
+                    .iter()
+                    .rev()
+                    .fold(RawWord::nil(), |tail, &item| heap.alloc_cons(item, tail));
+                let started = std::time::Instant::now();
+                let first = first_out_of_range(&env, root, &placeholders);
+                assert_eq!(first.as_deref(), Some(&b"0"[..]));
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(2),
+                    "{:?}",
+                    started.elapsed()
+                );
             })
             .expect("bif ctx");
     }
