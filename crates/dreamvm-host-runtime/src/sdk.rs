@@ -9775,7 +9775,6 @@ mod host_load_tests {
     }
 }
 
-/// `error:Reason`, as a BEAM function raises it.
 #[cfg(feature = "beam-core")]
 pub(crate) fn pin_atom_map_schema(
     atoms: &dreamvm_core_word::AtomTable,
@@ -9790,6 +9789,8 @@ pub(crate) fn pin_atom_map_schema(
     })
 }
 
+/// `error:Reason`, as a BEAM function raises it.
+#[cfg(feature = "beam-core")]
 fn raised_error(reason: &'static str) -> EvalError {
     EvalError::Raised {
         class: ExceptionClass::Error,

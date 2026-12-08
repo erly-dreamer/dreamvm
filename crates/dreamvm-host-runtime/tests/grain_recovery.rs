@@ -1215,10 +1215,13 @@ fn shutdown_drops_extensions_outside_the_lock() {
         let vm = VmIsolate::new();
         let host = vm.grain_host();
         host.insert_extension(Arc::new(OtherExtension));
-        host.insert_extension(Arc::new(ReadsExtensionOnDrop {
-            host: Arc::downgrade(&host),
-            dropped: dropped_tx,
-        }));
+        host.vm_extensions()
+            .insert(ReadsExtensionOnDrop {
+                host: Arc::downgrade(&host),
+                dropped: dropped_tx,
+            })
+            .unwrap();
+        assert!(vm.extension::<ReadsExtensionOnDrop>().is_some());
         drop(vm);
     });
     dropped_rx

@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::extensions::{ExtensionInitCtx, ExtensionInitError, InitialExtensions, VmExtensions};
+use crate::extensions::{ExtensionInitCtx, ExtensionInitError, InitialExtensions};
 use crate::fiber_types::FiberDest;
 #[cfg(feature = "fiber")]
 use crate::fiber_types::FiberTimerProvider;
@@ -39,6 +39,7 @@ use dreamvm_core_actor::{
     SpawnTarget, ThreadBridge, ThreadCtx, ThreadOutboundEffect, ThreadTierPool,
     alloc_kernel_ref_id, alloc_local_ref_on_owner, duration_to_ms_ceil, rust_panic_exit_reason,
 };
+use dreamvm_core_bif::VmExtensions;
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam-core")]
 use dreamvm_core_bif::nif_rustler_bridge::{
@@ -9723,7 +9724,7 @@ impl CoreVm {
 
         #[cfg(not(feature = "beam-core"))]
         let extensions = {
-            let extensions = Arc::new(VmExtensions::owned(Arc::default()));
+            let extensions = Arc::default();
             config.extensions.install(&extensions, &atoms, None)?;
             extensions
         };
@@ -9744,7 +9745,7 @@ impl CoreVm {
             // BEAM code and distribution name remote nodes through one table, so an
             // external pid that crosses between them keeps its node.
             let mut cs = CodeServer::with_node_table(Arc::clone(&nodes));
-            let extensions = Arc::new(VmExtensions::owned(Arc::clone(&cs.extensions)));
+            let extensions = Arc::clone(&cs.extensions);
             config
                 .extensions
                 .install(&extensions, &atoms, Some(&cs.literals))?;
@@ -10372,7 +10373,7 @@ impl CoreVm {
             node_atom.clone(),
             Arc::clone(&creation_cell),
         );
-        let extensions = Arc::new(VmExtensions::owned(Arc::default()));
+        let extensions = Arc::default();
         config.extensions.install(&extensions, &atoms, None)?;
         let inner = Arc::new(CoreNodeInner {
             vm_id,
@@ -10470,7 +10471,6 @@ impl CoreVm {
             .as_ref()
             .map(|view| Arc::clone(&view.current().extensions))
             .unwrap_or_default();
-        let extensions = Arc::new(VmExtensions::attached(extensions));
         let inner = Arc::new(CoreNodeInner {
             vm_id,
             node_atom,

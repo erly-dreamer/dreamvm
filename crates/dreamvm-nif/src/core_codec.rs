@@ -1065,10 +1065,10 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
         &self,
         word: BrandWord<'turn>,
         module: &CachedAtomKey,
+        ic: &FlatMapFieldCache,
     ) -> Result<(), CoreDecodeError> {
         static STRUCT_KEY: CachedAtomKey = CachedAtomKey::new("__struct__");
-        static CACHE: FlatMapFieldCache = FlatMapFieldCache::new();
-        let tag = self.get_cached_map_field(word, &STRUCT_KEY, &CACHE)?;
+        let tag = self.get_cached_map_field(word, &STRUCT_KEY, ic)?;
         if let Some(id) = tag.and_then(BrandWord::as_atom)
             && module.lookup_existing(self.atoms, self.vm_atom_domain) == Some(id)
         {

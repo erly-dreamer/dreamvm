@@ -528,7 +528,9 @@ fn beam_decode_struct_body(
             quote! {
                 static __MODULE: dreamvm_nif::__private::CachedAtomKey =
                     dreamvm_nif::__private::CachedAtomKey::new(#module);
-                __dec.ensure_elixir_struct(__word, &__MODULE)?;
+                static __STRUCT_IC: dreamvm_nif::__private::FlatMapFieldCache =
+                    dreamvm_nif::__private::FlatMapFieldCache::new();
+                __dec.ensure_elixir_struct(__word, &__MODULE, &__STRUCT_IC)?;
             }
         });
         let (stmts, field_inits) = beam_decode_named_map_fields(

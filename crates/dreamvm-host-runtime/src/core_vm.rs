@@ -16,11 +16,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::extensions::{ExtensionInitError, InitialExtensions, VmExtensions};
+use crate::extensions::{ExtensionInitError, InitialExtensions};
 use dreamvm_core_actor::DetachedTerm;
 #[cfg(feature = "ports")]
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
-use dreamvm_core_bif::ExtensionError;
+use dreamvm_core_bif::{ExtensionError, VmExtensions};
 use dreamvm_core_code::beam_loader::load_beam_module_with;
 use dreamvm_core_code::{CodeServer, EmbeddedFileType, HostWriteFn};
 use dreamvm_core_exec::{MultiSchedulerPool, SimCluster};
@@ -1125,7 +1125,6 @@ pub struct VmIsolate {
     dir: Arc<dreamvm_core_actor::PidSlotDirectory>,
     atoms: Arc<AtomTable>,
     shared_cs: Arc<CodeServer>,
-    extensions: Arc<VmExtensions>,
     code_path: Arc<RwLock<CodePath>>,
     #[cfg(feature = "ets")]
     ets_registry: Arc<dreamvm_ets::registry::CoreEtsRegistry>,
@@ -1410,7 +1409,6 @@ impl VmIsolate {
 
         let cs = Arc::new(cs);
         let shared_cs = Arc::clone(&cs);
-        let extensions = Arc::new(VmExtensions::owned(Arc::clone(&shared_cs.extensions)));
         let shared_lits = cs.global_literals();
         #[cfg(feature = "ets")]
         let ets_registry = Arc::new(dreamvm_ets::registry::CoreEtsRegistry::with_atoms(
@@ -1478,7 +1476,7 @@ impl VmIsolate {
             &dir,
             code_view.clone(),
             &shared_cs.nodes,
-            &extensions,
+            &shared_cs.extensions,
         );
         #[cfg(feature = "ports")]
         let port_host = {
@@ -1596,7 +1594,6 @@ impl VmIsolate {
             dir,
             atoms,
             shared_cs,
-            extensions,
             code_path,
             #[cfg(feature = "ets")]
             ets_registry,
@@ -1638,7 +1635,6 @@ impl VmIsolate {
         isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
         vm_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
     ) -> Self {
-        let extensions = Arc::new(VmExtensions::owned(Arc::clone(&shared_cs.extensions)));
         let shared_resources = shared_cs.resources.clone();
         let res_key = shared_resources.table_id();
         let shared_lits = shared_cs.global_literals();
@@ -1669,7 +1665,7 @@ impl VmIsolate {
             &dir,
             code_view.clone(),
             &shared_cs.nodes,
-            &extensions,
+            &shared_cs.extensions,
         );
         #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
@@ -1809,7 +1805,6 @@ impl VmIsolate {
             dir,
             atoms,
             shared_cs,
-            extensions,
             code_path,
             #[cfg(feature = "ets")]
             ets_registry,
@@ -1911,7 +1906,7 @@ impl VmIsolate {
     pub fn grain_host(&self) -> Arc<crate::grain_host::GrainHost> {
         crate::grain_host::GrainHost::get_or_init_for_isolate(
             &self.atoms,
-            Arc::clone(&self.extensions),
+            Arc::clone(&self.shared_cs.extensions),
         )
     }
 
@@ -2655,7 +2650,7 @@ impl VmIsolate {
     }
 
     pub(crate) fn extensions(&self) -> &VmExtensions {
-        &self.extensions
+        &self.shared_cs.extensions
     }
 
     pub(crate) fn install_initial_extensions(

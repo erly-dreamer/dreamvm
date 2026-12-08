@@ -43,6 +43,7 @@ use dreamvm_core_bif::yielding::trap_to;
 use dreamvm_core_bif::{
     BIF_RAW, BifErr, BifRet, BifVal, CoreBifContinuation, CoreBifParksCaller, CoreBifRegistration,
     ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr, ReentrantStartOutcome,
+    VmExtensions,
 };
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_exec::CodeServerView;
@@ -111,7 +112,7 @@ pub(crate) struct BeamVmAttachment {
     pub dir: Weak<PidSlotDirectory>,
     pub code_view: CodeServerView,
     pub nodes: Weak<NodeIdentityTable>,
-    pub extensions: Weak<crate::extensions::VmExtensions>,
+    pub extensions: Weak<VmExtensions>,
     pub exit_watch: Arc<GrainExitWatch>,
     pub grain_host_load_mu: Arc<Mutex<Option<Weak<CodeServer>>>>,
 }
@@ -189,7 +190,7 @@ pub(crate) fn register_beam_vm_attachment(
     dir: &Arc<PidSlotDirectory>,
     code_view: CodeServerView,
     nodes: &Arc<NodeIdentityTable>,
-    extensions: &Arc<crate::extensions::VmExtensions>,
+    extensions: &Arc<VmExtensions>,
 ) -> Arc<GrainExitWatch> {
     let exit_watch = Arc::new(GrainExitWatch::default());
     let key = core::ptr::from_ref(atoms.as_ref()) as usize;
@@ -227,7 +228,7 @@ pub(crate) fn unregister_beam_vm_attachment(atoms: &AtomTable) {
 
 pub(crate) fn isolate_grain_attachment(
     atoms: &AtomTable,
-) -> Option<(Arc<AtomTable>, Arc<crate::extensions::VmExtensions>)> {
+) -> Option<(Arc<AtomTable>, Arc<VmExtensions>)> {
     let key = core::ptr::from_ref(atoms) as usize;
     let attachments = read_lock(&BEAM_VM_ATTACHMENTS);
     let entry = attachments.get(&key)?;

@@ -151,7 +151,7 @@ dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
 dreamvm-fiber = { path = "../dreamvm-fiber", version = "0.1.0-dev", optional = true }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0-dev", default-features = false }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0-dev", default-features = false, features = ["runtime-base"] }
 dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0-dev" }
 dreamvm-nif-derive = { path = "../dreamvm-nif-derive", version = "0.1.0-dev" }
 dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }

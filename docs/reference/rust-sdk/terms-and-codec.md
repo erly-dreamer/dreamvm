@@ -167,6 +167,9 @@ atom `nil`, and whole-byte binaries and bitstrings. `as_bytes_cow` and
 or bit-shifted bytes. Use `from_etf` and `to_etf` to exchange external term
 values.
 
+`TermView::Big(big)` yields a borrowed `dreamvm::codec::BigIntView`. Call
+`big.to_bigint()` to keep the integer after the callback returns.
+
 ## Binary data (`Bytes` vs `Vec<u8>`)
 
 `Vec<u8>` follows generic proper-list semantics. Use `Bytes` for BEAM binaries:

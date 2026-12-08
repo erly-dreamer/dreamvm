@@ -28,7 +28,7 @@ pub mod term_view;
 pub mod turn_signals;
 pub mod yielding;
 pub use declaration::BifDeclaration;
-pub use extensions::{ExtensionError, InitialExtensions, VmExtensions};
+pub use extensions::{ExtensionError, VmExtensions};
 pub use registry::{
     AdaptiveBifStats, CORE_BIF_TABLE, CoreBifContinuation, CoreBifEntry, CoreBifEnv, CoreBifFn,
     CoreBifMeta, CoreBifParksCaller, CoreBifRegistration, CoreBifRegistry, CoreBifRowSnapshot,

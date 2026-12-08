@@ -37,25 +37,6 @@ impl core::fmt::Display for ExtensionError {
 
 impl core::error::Error for ExtensionError {}
 
-/// The extensions a VM starts with, at most one of each type.
-#[derive(Clone, Default)]
-pub struct InitialExtensions(Slots);
-
-impl InitialExtensions {
-    /// Adds `value`, replacing an earlier one of the same type.
-    pub fn insert<T: Any + Send + Sync>(&mut self, value: Arc<T>) {
-        self.0.insert(TypeId::of::<T>(), value);
-    }
-}
-
-impl core::fmt::Debug for InitialExtensions {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("InitialExtensions")
-            .field("len", &self.0.len())
-            .finish()
-    }
-}
-
 /// Rust values shared by everything that runs in one VM, at most one of each type.
 ///
 /// Use it for what native functions and processes of one VM share, such as a connection
@@ -75,6 +56,7 @@ pub struct VmExtensions {
 struct ExtensionsInner {
     closed: bool,
     slots: Slots,
+    order: Vec<TypeId>,
 }
 
 impl VmExtensions {
@@ -113,25 +95,15 @@ impl VmExtensions {
             drop(inner);
             return Err(ExtensionError::VmStopped);
         }
-        let replaced = inner.slots.insert(TypeId::of::<T>(), value);
+        let key = TypeId::of::<T>();
+        let replaced = inner.slots.insert(key, value);
+        if replaced.is_some() {
+            inner.order.retain(|entry| *entry != key);
+        }
+        inner.order.push(key);
         drop(inner);
         drop(replaced);
         Ok(())
-    }
-
-    /// Adds what the VM was configured with, before any of its code runs.
-    #[doc(hidden)]
-    pub fn insert_initial(&self, initial: InitialExtensions) {
-        for (key, value) in initial.0 {
-            let mut inner = self.write();
-            let unused = if inner.closed {
-                Some(value)
-            } else {
-                inner.slots.insert(key, value)
-            };
-            drop(inner);
-            drop(unused);
-        }
     }
 
     /// The value of type `T`, or `None` when there is none or the VM has stopped.
@@ -177,25 +149,31 @@ impl VmExtensions {
             drop(inner);
             return Err(ExtensionError::VmStopped);
         }
-        let first = inner.slots.get(&TypeId::of::<T>()).cloned();
-        if let Some(first) = first.and_then(downcast) {
+        let key = TypeId::of::<T>();
+        if let Some(first) = inner.slots.get(&key).cloned() {
             drop(inner);
-            return Ok(first);
+            return Ok(downcast(first).expect("extension matches its TypeId"));
         }
-        inner
-            .slots
-            .insert(TypeId::of::<T>(), Arc::<T>::clone(&value));
+        inner.slots.insert(key, Arc::<T>::clone(&value));
+        inner.order.push(key);
         Ok(value)
     }
 
     /// Takes the value of type `T` out of the store.
     pub fn remove<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        let value = self.write().slots.remove(&TypeId::of::<T>());
+        let mut inner = self.write();
+        let key = TypeId::of::<T>();
+        let value = inner.slots.remove(&key);
+        if value.is_some() {
+            inner.order.retain(|entry| *entry != key);
+        }
+        drop(inner);
         value.and_then(downcast)
     }
 
-    /// Drops the store's references and refuses new values from now on. The VM calls this
-    /// when it has stopped; calling it again does nothing.
+    /// Drops the store's references in reverse registration order and refuses new values.
+    /// Replacing a type puts the new value last in registration order. The VM calls this
+    /// when it has stopped. Calling it again does nothing.
     ///
     /// # Panics
     ///
@@ -204,26 +182,40 @@ impl VmExtensions {
     pub fn close(&self) {
         let mut inner = self.write();
         inner.closed = true;
-        let slots = core::mem::take(&mut inner.slots);
+        let mut slots = core::mem::take(&mut inner.slots);
+        let order = core::mem::take(&mut inner.order);
         drop(inner);
         let mut first_panic = None;
-        for value in slots.into_values() {
+        for key in order.into_iter().rev() {
+            let value = slots.remove(&key).expect("registered extension exists");
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
                 if first_panic.is_none() {
                     first_panic = Some(payload);
                 } else {
-                    // The payload's own destructor can panic too.
-                    let _ = catch_unwind(AssertUnwindSafe(|| drop(payload)));
+                    discard_panic(payload);
                 }
             }
         }
         if let Some(payload) = first_panic {
             if std::thread::panicking() {
-                let _ = catch_unwind(AssertUnwindSafe(|| drop(payload)));
+                discard_panic(payload);
             } else {
                 resume_unwind(payload);
             }
         }
+    }
+}
+
+fn discard_panic(payload: Box<dyn Any + Send>) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        // A panic payload can itself panic on drop.
+        core::mem::forget(payload);
+    }
+}
+
+impl Drop for VmExtensions {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -284,8 +276,8 @@ impl crate::CoreBifMeta<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Weak;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, Weak};
 
     use dreamvm_core_heap::RegionOwner;
     use dreamvm_core_heap::ets::EtsRegistry;
@@ -340,19 +332,29 @@ mod tests {
     }
 
     #[test]
-    fn closing_extensions_drops_every_value_and_then_reports_a_panicking_destructor() {
-        struct Panics;
-        impl Drop for Panics {
+    fn closing_extensions_releases_values_in_lifo_order_even_when_one_panics() {
+        struct Report<const ID: u8>(Arc<Mutex<Vec<u8>>>, u8);
+        impl<const ID: u8> Drop for Report<ID> {
             fn drop(&mut self) {
-                panic!("destructor");
+                self.0.lock().unwrap().push(self.1);
+                assert_ne!(ID, 2, "panicking extension destructor");
             }
         }
         let store = VmExtensions::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::new(5_u64);
-        store.insert(Panics).unwrap();
         store.insert_arc(Arc::clone(&kept)).unwrap();
-        store.insert(String::from("other")).unwrap();
+        store.insert(Report::<1>(Arc::clone(&seen), 10)).unwrap();
+        store
+            .get_or_insert_with(|| Report::<2>(Arc::clone(&seen), 2))
+            .unwrap();
+        store.insert(Report::<3>(Arc::clone(&seen), 3)).unwrap();
+        drop(store.remove::<Report<3>>().unwrap());
+        store.insert(Report::<1>(Arc::clone(&seen), 1)).unwrap();
+        store.insert(Report::<4>(Arc::clone(&seen), 4)).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [3, 10]);
         assert!(catch_unwind(AssertUnwindSafe(|| store.close())).is_err());
+        assert_eq!(*seen.lock().unwrap(), [3, 10, 4, 1, 2]);
         assert_eq!(Arc::strong_count(&kept), 1);
         store.close();
         assert_eq!(store.get::<u64>(), None);

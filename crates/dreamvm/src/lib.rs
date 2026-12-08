@@ -149,6 +149,8 @@
 //!
 //! Canonical identity types such as [`Port`](crate::process::Port) remain
 //! available across all profiles for shared protocol types.
+//! With defaults disabled and no features selected, the SDK still runs native
+//! Rust processes. Enable `actors` to add Tokio or `beam-core` to run BEAM code.
 //!
 //! ## Guides
 //!
@@ -172,9 +174,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-
-#[cfg(not(any(feature = "actors", feature = "beam-core", feature = "dev-reload")))]
-compile_error!("enable at least one profile feature such as `actors`, `beam-core`, or `full`");
 
 extern crate self as dreamvm;
 
@@ -381,7 +380,7 @@ pub mod codec {
         AtomView, BytesView, TermCursor, TermKind, TermView, TupleView,
     };
     pub use dreamvm_nif::{
-        BeamException, BigInt, ByteList, Bytes, EvalArgs, ExceptionClass, OwnedTerm,
+        BeamException, BigInt, BigIntView, ByteList, Bytes, EvalArgs, ExceptionClass, OwnedTerm,
     };
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
 

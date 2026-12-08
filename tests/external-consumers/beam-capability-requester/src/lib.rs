@@ -28,6 +28,6 @@ pub fn sandbox_and_dest_types_are_nameable(
     )>;
     let vm = VmIsolate::new(IsolateConfig::new(id))?;
     let got_id = vm.isolate_id();
-    let shutdown = vm.shutdown(Duration::from_secs(1));
+    let shutdown = vm.stop_with_timeout(Duration::from_secs(1));
     Ok((got_id, shutdown))
 }

@@ -2,19 +2,19 @@
 
 //! VM extension registration and the capability available during startup.
 
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
-use dreamvm_core_bif::{AtomMapSchema, ExtensionError, VmExtensions as CoreExtensions};
+use dreamvm_core_bif::{AtomMapSchema, VmExtensions};
 use dreamvm_core_heap::literal_pool::LiteralPool;
 use dreamvm_core_word::AtomTable;
 use erly_symbols::Atom;
 
-use crate::sdk::{EvalError, drop_panic_payload, pin_atom_map_schema};
+use crate::sdk::EvalError;
+#[cfg(feature = "beam-core")]
+use crate::sdk::pin_atom_map_schema;
 
-type Value = Arc<dyn Any + Send + Sync>;
 type Initializer = dyn Fn(&ExtensionInitCtx<'_>) -> Result<(), ExtensionInitError> + Send + Sync;
 
 #[derive(Clone, Default)]
@@ -112,170 +112,25 @@ impl ExtensionInitCtx<'_> {
     /// capacity, or a VM without BEAM execution.
     pub fn pin_atom_map_schema(&self, keys: &[Atom]) -> Result<AtomMapSchema, EvalError> {
         let literals = self.literals.ok_or(EvalError::Unavailable)?;
-        pin_atom_map_schema(self.atoms, literals, keys)
-    }
-}
-
-struct Registration {
-    key: TypeId,
-    take: fn(&CoreExtensions) -> Option<Value>,
-}
-
-impl Registration {
-    fn of<T: Any + Send + Sync>() -> Self {
-        Self {
-            key: TypeId::of::<T>(),
-            take: |store| store.remove::<T>().map(|value| value as Value),
+        #[cfg(feature = "beam-core")]
+        {
+            pin_atom_map_schema(self.atoms, literals, keys)
         }
-    }
-}
-
-struct Order(Mutex<Option<Vec<Registration>>>);
-
-impl Default for Order {
-    fn default() -> Self {
-        Self(Mutex::new(Some(Vec::new())))
-    }
-}
-
-/// Records the release order for the same typed store that BIFs read.
-pub(crate) struct VmExtensions {
-    core: Arc<CoreExtensions>,
-    order: Arc<Order>,
-    owns_store: bool,
-}
-
-impl VmExtensions {
-    pub(crate) fn owned(core: Arc<CoreExtensions>) -> Self {
-        Self::new(core, true)
-    }
-
-    #[cfg(feature = "beam-core")]
-    pub(crate) fn attached(core: Arc<CoreExtensions>) -> Self {
-        Self::new(core, false)
-    }
-
-    fn new(core: Arc<CoreExtensions>, owns_store: bool) -> Self {
-        let order = core.get_or_insert_with(Order::default).unwrap_or_default();
-        Self {
-            core,
-            order,
-            owns_store,
+        #[cfg(not(feature = "beam-core"))]
+        {
+            let _ = (self.atoms, literals, keys);
+            Err(EvalError::Unavailable)
         }
-    }
-
-    #[cfg(feature = "grains")]
-    pub(crate) fn core(&self) -> &Arc<CoreExtensions> {
-        &self.core
-    }
-
-    pub(crate) fn insert<T: Any + Send + Sync>(&self, value: T) -> Result<(), ExtensionError> {
-        self.insert_arc(Arc::new(value))
-    }
-
-    pub(crate) fn insert_arc<T: Any + Send + Sync>(
-        &self,
-        value: Arc<T>,
-    ) -> Result<(), ExtensionError> {
-        let mut order = self.order.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let registrations = order.as_mut().ok_or(ExtensionError::VmStopped)?;
-        let replaced = self.core.get::<T>();
-        let result = self.core.insert_arc(Arc::clone(&value));
-        if result.is_ok() {
-            forget::<T>(registrations);
-            registrations.push(Registration::of::<T>());
-        }
-        drop(order);
-        drop(replaced);
-        result
-    }
-
-    pub(crate) fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        self.core.get()
-    }
-
-    pub(crate) fn try_get<T: Any + Send + Sync>(&self) -> Result<Option<Arc<T>>, ExtensionError> {
-        self.core.try_get()
-    }
-
-    pub(crate) fn remove<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        let mut order = self.order.0.lock().unwrap_or_else(PoisonError::into_inner);
-        forget::<T>(order.as_mut()?);
-        self.core.remove()
-    }
-
-    pub(crate) fn get_or_insert_with<T: Any + Send + Sync>(
-        &self,
-        init: impl FnOnce() -> T,
-    ) -> Result<Arc<T>, ExtensionError> {
-        if let Some(value) = self.try_get()? {
-            return Ok(value);
-        }
-        let value = Arc::new(init());
-        let mut order = self.order.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let registrations = order.as_mut().ok_or(ExtensionError::VmStopped)?;
-        if let Some(first) = self.core.try_get()? {
-            return Ok(first);
-        }
-        self.core.insert_arc(Arc::clone(&value))?;
-        registrations.push(Registration::of::<T>());
-        Ok(value)
-    }
-
-    pub(crate) fn close(&self) {
-        let registrations = self
-            .order
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let Some(registrations) = registrations else {
-            return;
-        };
-        let values = registrations
-            .into_iter()
-            .rev()
-            .filter_map(|entry| (entry.take)(&self.core))
-            .collect::<Vec<_>>();
-        let mut first_panic = catch_unwind(AssertUnwindSafe(|| self.core.close())).err();
-        for value in values {
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
-                if first_panic.is_none() {
-                    first_panic = Some(payload);
-                } else {
-                    drop_panic_payload(payload);
-                }
-            }
-        }
-        if let Some(payload) = first_panic {
-            if std::thread::panicking() {
-                drop_panic_payload(payload);
-            } else {
-                resume_unwind(payload);
-            }
-        }
-    }
-}
-
-impl Drop for VmExtensions {
-    fn drop(&mut self) {
-        if self.owns_store {
-            self.close();
-        }
-    }
-}
-
-fn forget<T: Any>(registrations: &mut Vec<Registration>) {
-    if let Some(index) = registrations
-        .iter()
-        .position(|entry| entry.key == TypeId::of::<T>())
-    {
-        registrations.remove(index);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Mutex;
+
+    use dreamvm_core_bif::ExtensionError;
+
     use super::*;
     use crate::{BootError, Vm, VmConfig};
 
@@ -294,7 +149,7 @@ mod tests {
         let mut initial = InitialExtensions::default();
         initial.insert(Arc::new(ReportDrop::<1>(Arc::clone(&seen))));
         initial.insert(Arc::new(ReportDrop::<2>(Arc::clone(&seen))));
-        let store = VmExtensions::owned(Arc::default());
+        let store = VmExtensions::default();
         initial
             .install(&store, &AtomTable::with_bootstrap(), None)
             .unwrap();

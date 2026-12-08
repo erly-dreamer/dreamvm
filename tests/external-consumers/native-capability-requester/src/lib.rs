@@ -93,6 +93,8 @@ pub enum BootFailureKind {
     OsSignals,
     /// A BEAM-capable startup fails.
     Beam,
+    /// A configured VM extension fails to initialize.
+    ExtensionInit,
 }
 
 /// Pin `BootError`'s matchable shape as this fixture's workspace compiles it,
@@ -106,6 +108,7 @@ pub fn classify_boot_error(error: &BootError) -> BootFailureKind {
         BootError::Runtime { .. } => BootFailureKind::Runtime,
         BootError::OsSignals(_) => BootFailureKind::OsSignals,
         BootError::Beam(_) => BootFailureKind::Beam,
+        BootError::ExtensionInit(_) => BootFailureKind::ExtensionInit,
     }
 }
 
