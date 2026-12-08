@@ -371,7 +371,7 @@ acceptance-fixtures:
 #
 # After install, add ~/.local/share/dream/<vsn>/bin to PATH to use `erl` as
 # the DREAM binary.  Mix release boot scripts resolve $ROOTDIR from the
-# installed tree. See `docs/guides/install.md` "OTP-style release tree".
+# installed tree. See `docs/guides/start/01-install.md` for the installation options.
 install: _guard-cargo-target
     cargo build --release -p dreamvm-cli
     cargo xtask install

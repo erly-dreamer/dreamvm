@@ -79,7 +79,7 @@ Put these methods in your adapter implementation. A claim accepts the same
 positive epoch again, while a bump gives each new activation a strictly
 higher epoch. Hold the lock from the comparison through the load.
 
-```rust
+```rust,ignore
 fn claim_fence(&self, key: &GrainKey, epoch: u64) -> Result<(), StorageError> {
     let mut rows = self.lock()?;
     let current = rows.get(key).map_or(0, |row| row.epoch);
@@ -102,7 +102,7 @@ fn fence_bump_and_load(
 Keep the load beside the increment so the same operation can serve a schema
 rewrite. Use checked addition even when the caller supplied a minimum epoch.
 
-```rust
+```rust,ignore
 impl Row {
     fn bump(&mut self, minimum: u64) -> Result<LoadedGrainRecord, StorageError> {
         let next = self.epoch
@@ -131,7 +131,7 @@ During a rolling deploy, inspect the snapshot **and every retained turn
 start** before claiming a key for rewrite. A newer record anywhere in that
 history takes precedence over an older one.
 
-```rust
+```rust,ignore
 fn fence_bump_and_load_if_rewrite_needed(
     &self, key: &GrainKey, target_schema: u32, min_next_epoch: u64,
 ) -> Result<RewriteLoadOutcome, StorageError> {
@@ -164,7 +164,7 @@ When the host supplies the rewritten records, check the fence again. Validate
 the entire replacement before changing either field. Passing `None` keeps
 the existing snapshot and still replaces the entire journal.
 
-```rust
+```rust,ignore
 fn replace_snapshot_and_journal(
     &self, key: &GrainKey, epoch: u64, snapshot: Option<&SnapshotRecord>,
     journal: &[JournalRecord],
@@ -219,7 +219,7 @@ Start enumeration at zero and pass each returned cursor back to the same
 adapter. This sorted map includes fence-only and branch-only rows. A zero
 limit or an offset beyond the last key returns an empty final page.
 
-```rust
+```rust,ignore
 fn list_keys_by_type(
     &self, grain_type: &Atom, cursor: u64, limit: usize,
 ) -> Result<ListKeysPage, StorageError> {
@@ -242,7 +242,7 @@ fn list_keys_by_type(
 Pause key creation for a complete traversal with offset cursors. Inserting a
 key earlier in sort order between pages can cause a repeat or a missed key.
 
-```rust
+```rust,ignore
 fn purge_grain(&self, key: &GrainKey) -> Result<bool, StorageError> {
     let mut rows = self.lock()?;
     let Some(row) = rows.get_mut(key) else { return Ok(false) };
@@ -302,7 +302,7 @@ Run this test against a fresh instance of your adapter. Enable Tokio's
 owned `Store` through `IntoGrainStore`. Here the test passes an `Arc<Store>`
 so it can inspect the same records after the worker stops.
 
-```rust
+```rust,ignore
 use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
 use std::{sync::Arc, time::Duration};
 

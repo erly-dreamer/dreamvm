@@ -1,6 +1,6 @@
 %% purge_live_frame: soft_purge / check_process_code live-frame correctness
 %% oracle (ADR 0016 and the live-frame code-purge introspection contract
-%% in docs/guides/observability.md).
+%% in docs/reference/rust-sdk/lifecycle.md).
 %%
 %% This covers the live-frame rule used by rolling code reload. After a hot
 %% reload demotes the current generation to `old`, a process still parked with a

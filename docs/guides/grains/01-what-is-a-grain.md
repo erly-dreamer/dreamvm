@@ -58,14 +58,23 @@ dreamvm = { version = "0.1", default-features = false, features = ["actors", "gr
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Replace `src/main.rs` with the counter definition below. We'll add `main`
-just after it.
+Replace `src/main.rs` with the counter program below.
+
+A call means "one hiker passed." Since the address already tells us which
+trail, the message has nothing else to carry. Rust spells that empty value
+`()`. We use a call because the sensor wants the new total back. A *cast* is
+a message you can send when you don't need a reply.
+
+Inside `ctx.update`, assigning to `*count` updates this trail's count in
+place. The final `*count` returns the new total. With the default one-at-a-time
+handling, the second hiker's call sees the count the first one left behind.
+After five idle minutes, the worker is eligible for passivation.
 
 ```rust
-use std::time::Duration;
-
-use dreamvm::grain::{DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec};
+use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
+use dreamvm::grain::{DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec, InMemoryGrainStore};
 use dreamvm::process::NoMessage;
+use std::time::Duration;
 
 struct TrailCounter;
 
@@ -92,28 +101,6 @@ impl GrainSpec for TrailCounter {
         }))
     }
 }
-```
-
-A call means "one hiker passed." Since the address already tells us which
-trail, the message has nothing else to carry. Rust spells that empty value
-`()`. We use a call because the sensor wants the new total back. A *cast* is
-a message you can send when you don't need a reply.
-
-Inside `ctx.update`, assigning to `*count` updates this trail's count in
-place. The final `*count` returns the new total. With the default one-at-a-time
-handling, the second hiker's call sees the count the first one left behind.
-After five idle minutes, the worker is eligible for passivation.
-
-## Put it to sleep and call it again
-
-Append this import and `main` to `src/main.rs`. Registering `TrailCounter`
-gives the node a handler and an in-memory store for its snapshots. You can
-ask for the ridge reference while the trail is still quiet. It's the first
-`ridge.call((), wait)` that wakes the worker.
-
-```rust
-use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
-use dreamvm::grain::InMemoryGrainStore;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -135,6 +122,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Put it to sleep and call it again
+
+Registering `TrailCounter` gives the node a handler and an in-memory store
+for its snapshots. You can ask for the ridge reference while the trail is
+still quiet. The first `ridge.call((), wait)` wakes the worker.
 
 Each external call gives the worker up to five seconds to reply.
 `ridge.passivate(wait).await?` asks the current worker to save and stop,

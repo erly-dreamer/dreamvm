@@ -36,8 +36,9 @@ A Rust process body returns `Ok(())` for normal completion. Use
 `Err(ProcessExit::shutdown())` for an orderly stop, or attach a detail when
 the observer needs to distinguish retirement from another planned shutdown.
 Using the dependencies from [Start from Rust](../start/02-start-from-rust.md),
-put this worker and the observer below in `src/main.rs`. The worker waits
-for a retirement notice.
+put this worker and observer in `src/main.rs`. The worker waits for a
+retirement notice, and the observer installs its monitor before asking the
+worker to retire.
 
 ```rust
 use dreamvm::prelude::*;
@@ -56,12 +57,7 @@ fn shift_worker() -> Child {
     })
     .restart(RestartType::Transient)
 }
-```
 
-The observer installs its monitor before asking the worker to retire. Run
-`cargo run` to check the reference and the full exit reason.
-
-```rust
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = Vm::start(VmConfig::new()).await?;
@@ -84,6 +80,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+Run `cargo run` to check the reference and the full exit reason.
 
 Try the same exit in an Erlang shell. This time the observer sends the
 reason to the worker using `exit/2` (the `/2` means it takes two arguments).
@@ -142,7 +140,7 @@ specification. The `shift_worker()` factory above gives the supervisor
 what it needs to start a fresh process. To allow three restarts in a
 60-second window, start the tree from your async host code.
 
-```rust
+```rust,ignore
 use std::time::Duration;
 
 let tree = SupervisorSpec::new()

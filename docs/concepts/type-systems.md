@@ -89,6 +89,6 @@ its reply still decodes.
 
 ## Related
 
-- [Messages and terms](../guides/messages-and-terms.md) walks through the codec.
-- [Messaging](../guides/messaging.md) shows how to handle each delivery in a receive loop.
-- [Calling BEAM from Rust](../guides/calling-beam-from-rust.md) uses the same codec for function arguments and results.
+- [Messages and terms](../guides/actors/02-messages-terms-and-codecs.md) walks through the codec.
+- [Messaging](../guides/actors/01-why-processes-and-first-actor.md) shows how to handle each delivery in a receive loop.
+- [Calling BEAM from Rust](../guides/polyglot/03-calling-beam-from-rust.md) uses the same codec for function arguments and results.

@@ -5,7 +5,7 @@ its Rust source and BEAM `@on_load` wrapper unchanged, or when one crate is
 shared across standard Erlang/OTP and DREAM. For new DREAM-native functions,
 see [Write Rust functions that BEAM code can call](native-functions.md). For
 migration steps and OTP differential verification, see
-[Migrating NIFs](../../guides/migrating-nifs.md) and the
+[Migrating NIFs](../../guides/polyglot/07-migrating-rustler-nifs.md) and the
 [Rust BIFs and Rustler NIFs example](../../../examples/07-rust-bifs-and-rustler-nifs/).
 
 Point `[rust] manifest` in `dreamvm.toml` at the Cargo crate:

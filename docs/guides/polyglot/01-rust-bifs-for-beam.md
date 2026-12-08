@@ -59,6 +59,7 @@ gives these functions the alias `MyApp.Native` in Elixir. Erlang uses its
 full module atom, quoted as `'Elixir.MyApp.Native'`.
 
 ```rust
+# use dreamvm::bif::bif;
 use dreamvm::bif::BifErr;
 use dreamvm::codec::{ByteList, Bytes};
 
@@ -100,6 +101,7 @@ owned bytes, moved or copied out of the caller's heap, and returns a
 `usize`, Rust's unsigned type for lengths and indexes.
 
 ```rust
+# use dreamvm::{bif::bif, codec::Bytes};
 #[bif(module = "parcel_math", schedule = "dirty_cpu")]
 pub fn line_breaks(batch: Bytes) -> usize {
     batch.as_slice().iter().filter(|&&b| b == b'\n').count()
@@ -125,6 +127,7 @@ map's size without decoding its keys or values. If a caller passes anything
 else, the exception names the exact value it received.
 
 ```rust
+# use dreamvm::bif::bif;
 use dreamvm::bif::{BifEnv, BifFailure, BifVal, TermView};
 
 #[bif(module = "fast", raw, arity = 1)]
@@ -154,7 +157,7 @@ invocation, and `?` returns early on error. To check the exception's value,
 put this test beside the BIF. The Rust type hint `::<i64>` tells the
 harness to decode a signed 64-bit integer.
 
-```rust
+```rust,ignore
 #[test]
 fn bad_map_keeps_the_input() {
     use dreamvm::bif::{BifErr, BifTestHarness};

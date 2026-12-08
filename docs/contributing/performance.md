@@ -3,7 +3,7 @@
 DREAM aims for C BEAM parity or better on representative workloads. Where the
 best safe-Rust implementation remains slower, record the gap and its measured
 cause rather than redefining success around it. ADR 0023 owns that standing
-direction; see [Performance and scheduling](../guides/performance.md) and
+direction; see [Performance and scheduling](../guides/observability-and-debugging/02-profiling-and-tuning.md) and
 [Rust SDK performance](../reference/rust-sdk/performance.md) for user-facing
 guidance.
 

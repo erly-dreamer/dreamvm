@@ -10,7 +10,7 @@ monotonic `GrainEpoch` storage fencing, `RequestId` deduplication, deterministic
 and multi-node cluster arbitration.
 
 For task-oriented walkthroughs in Rust, Elixir, and Erlang, read the
-[durable grains guide](../../guides/durable-grains.md). For architectural
+[durable grains guide](../../guides/grains/README.md). For architectural
 rationale and workload selection, see
 [Virtual actors (grains)](../../concepts/virtual-actors.md).
 
@@ -318,8 +318,8 @@ per-message replies.
   The move runs to its outcome even if the returned future is dropped. If the
   target stops answering before it says whether it has the grain, the source
   does not resume it: waiting calls get the error, and waiting casts are not
-  sent again. The [durable grains guide](../../guides/durable-grains.md#multi-node-clusters-and-live-migration)
-  describes what other failed moves leave behind.
+  sent again. See the [durable grains guide](../../guides/grains/README.md#run-grains-across-nodes)
+  for a walkthrough.
 
 ## Synchronous SDK (`SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`)
 

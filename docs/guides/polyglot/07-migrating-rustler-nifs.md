@@ -75,7 +75,9 @@ functions for this version of the module.
 **Elixir.** The module atom includes the `Elixir.` prefix.
 
 ```rust
+# extern crate dreamvm_rustler_shim as rustler;
 rustler::init!("Elixir.WebhookHmac.LegacyNif");
+# fn main() {}
 ```
 
 ```elixir
@@ -97,7 +99,9 @@ end
 use its literal module name in Rust.
 
 ```rust
+# extern crate dreamvm_rustler_shim as rustler;
 rustler::init!("webhook_nif");
+# fn main() {}
 ```
 
 ```erlang

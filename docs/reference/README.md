@@ -72,5 +72,5 @@ Generated records describing the current public crate API surface:
 
 - [Rust SDK contract pages](rust-sdk/README.md): the detailed behavior of each
   part of the Rust API.
-- [Installing DREAM](../guides/install.md): build requirements and the
+- [Installing DREAM](../guides/start/01-install.md): build requirements and the
   supported path.

@@ -92,7 +92,7 @@ Elixir, and the grain host. `DreamVM.Grain` ships with that runtime, so
 ## Run and Test
 
 You need the `dreamvm` command on your `PATH`; see
-[Installing DREAM](../../docs/guides/install.md). It includes Erlang/OTP and
+[Installing DREAM](../../docs/guides/start/01-install.md). It includes Erlang/OTP and
 Elixir, so no separate Elixir installation is needed.
 
 ```bash

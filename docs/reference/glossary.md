@@ -28,7 +28,7 @@ can use the same call and cast APIs with a DREAM typed service.
 
 **Application** is OTP's unit of packaging. It groups named modules, their
 dependencies, and configuration. An application can be a library or start a
-supervision tree. The [assembly guide](../guides/assembly.md) shows how to
+supervision tree. The [assembly guide](../guides/build-and-ops/01-single-binary-and-snapshots.md) shows how to
 include one in an executable.
 
 **Hot code loading** replaces a module while the VM runs. A process can
@@ -84,7 +84,7 @@ storage. Rust actors can decode incoming terms into Rust types.
 continue without confirmation that the server handled it. An *info* message
 is an ordinary message outside either protocol. A Rust typed service
 accepts the same call and cast envelopes as an Erlang `gen_server` or Elixir
-`GenServer`. See [Messaging](../guides/messaging.md).
+`GenServer`. See [Messaging](../guides/actors/01-why-processes-and-first-actor.md).
 
 **Registered name** is an atom bound to a process. A caller can use the
 same name after a restart once the replacement registers it.
@@ -105,7 +105,7 @@ mailbox messages. A supervisor can inspect a child's exit reason this way.
 **Let it crash**: the practice of not defensively handling errors a process
 cannot meaningfully recover from, and letting a supervisor restart it with
 clean state instead. See
-[Errors and process lifecycle](../guides/errors-and-lifecycle.md).
+[Errors and process lifecycle](../guides/actors/03-supervision-and-failure.md).
 
 ## Supervision
 
@@ -154,10 +154,10 @@ equivalent, `:erlang.term_to_binary/1`, can be decoded in Rust.
 **ETS** (Erlang Term Storage) holds terms in process-owned, in-memory tables.
 The table's access mode determines who can read or write it. Erlang's
 `ets` module, Elixir's `:ets`, and Rust callers using typed imports can
-access the same table inside a VM. See [Shared state](../guides/shared-state.md).
+access the same table inside a VM. See [Shared state](../guides/actors/05-shared-state.md).
 
 **Codec**: in DREAM, the `Encode` and `Decode` derives that convert Rust types
-to and from terms. See [Messages and terms](../guides/messages-and-terms.md).
+to and from terms. See [Messages and terms](../guides/actors/02-messages-terms-and-codecs.md).
 
 ## Scheduling
 
@@ -189,7 +189,7 @@ other process.
 home, a VM scheduler polls a Rust future. The thread home gives the process
 a dedicated OS thread for blocking work. The fiber home lets sequential Rust
 code suspend and resume on a VM scheduler. BEAM callers can address all
-three by pid. See [Process homes](../guides/process-homes.md).
+three by pid. See [Process homes](../guides/actors/04-process-homes.md).
 
 **Fiber** is a Rust coroutine with its own stack. A call such as
 `Fiber::recv` can park that coroutine while the scheduler runs other
@@ -204,7 +204,7 @@ ordinary `gen_server`.
 a counter for a particular trail. Callers keep using that address as its
 worker starts, stops, or moves. Rust defines grains with `GrainSpec` or
 `SyncGrainSpec`, Elixir with `DreamVM.Grain`, and Erlang with `dreamvm_grain`.
-The [durable grains guide](../guides/durable-grains.md) explains the storage
+The [durable grains guide](../guides/grains/README.md) explains the storage
 choices.
 
 **Activation** is one running instance of a grain, with its own pid. When an
@@ -222,7 +222,7 @@ Erlang's `self()` is a BIF. In DREAM, Rust can expose a function with
 **NIF** (Native Implemented Function) is a function in a native library that
 a BEAM module calls. Standard Erlang/OTP loads libraries built to its C NIF
 ABI, including libraries written in Rust with Rustler. To use one in DREAM,
-check the [NIF migration guide](../guides/migrating-nifs.md) for supported
+check the [NIF migration guide](../guides/polyglot/07-migrating-rustler-nifs.md) for supported
 ways to rebuild it from source.
 
 **Resource**: an opaque, reference-counted handle to Rust state that BEAM code
@@ -230,16 +230,16 @@ can hold and pass back. Node-local: it cannot cross distribution.
 
 **Typed import**: a Rust signature standing for a BEAM function, declared with
 `#[beam_module]` and `#[import]` so Rust can call it with checked types. See
-[Calling BEAM from Rust](../guides/calling-beam-from-rust.md).
+[Calling BEAM from Rust](../guides/polyglot/03-calling-beam-from-rust.md).
 
 **Rustler**: the established library for writing Erlang NIFs in Rust. DREAM
 ships a compatibility *shim* that builds an unmodified Rustler 0.37.4 crate
-against DREAM. See [Migrating NIFs](../guides/migrating-nifs.md).
+against DREAM. See [Migrating NIFs](../guides/polyglot/07-migrating-rustler-nifs.md).
 
 **ScriptSandbox**: DREAM's synchronous, capability-gated BEAM evaluator for
 running untrusted tenant rules or expressions on the calling Rust thread with
 strict reduction fuel, binary memory caps, and allowlisted BIF surfaces. See
-[Script sandbox](../guides/script-sandbox.md).
+[Script sandbox](../guides/sandboxing.md).
 
 **VmIsolate**: DREAM's isolated VM instance (`VmIsolate`,
 `IsolateConfig`) for bounding per-tenant memory quotas, atom-table growth,
@@ -254,12 +254,12 @@ automatically on a qualifying crash or restart, so crashes inside
 tail-recursive loops keep caller history. `FlightRing` is a per-scheduler ring
 buffer of recent scheduling, message, and incident events included in CBOR
 crashdumps. See
-[Debugging](../guides/debugging.md) and
-[Observability](../guides/observability.md).
+[Debugging](../guides/observability-and-debugging/03-time-travel-and-forensics.md) and
+[Observability](../guides/observability-and-debugging/01-metrics-logging-and-top.md).
 
 **SimCluster** is the Rust test harness (`dreamvm_test::SimCluster`) for
 running several simulated nodes together. BEAM projects can run scenarios
-with `dreamvm test --sim`. The [simulation guide](../guides/deterministic-simulation.md)
+with `dreamvm test --sim`. The [simulation guide](../guides/testing-and-sim/02-deterministic-simulation.md)
 covers fault injection and replay.
 
 **Virtual time** is the simulation's clock. When every simulated process is
@@ -268,11 +268,11 @@ can exercise a minute-long timeout without waiting a minute on the host.
 
 **Embedding**: running DREAM inside a Rust application that owns `main()`,
 rather than launching the VM as the top-level program. See
-[Embedding DREAM](../guides/embedding.md).
+[Start from Rust](../guides/start/02-start-from-rust.md).
 
 **Assembly**: building a mixed-language application into one standalone
 executable (`build/<name>`), configured by `dreamvm.toml`. See
-[Application assembly](../guides/assembly.md).
+[Application assembly](../guides/build-and-ops/01-single-binary-and-snapshots.md).
 
 **Runtime profile**: which standard libraries an assembled executable bundles:
 `none`, `minimal`, `otp`, or `elixir`.
@@ -292,7 +292,7 @@ that a compatibility claim is true rather than assumed.
 
 **Acceptance test**: a test that builds a real executable, starts it as an OS
 process, and drives it from outside. See
-[Testing from BEAM](../guides/testing-from-beam.md).
+[Testing from BEAM](../guides/testing-and-sim/01-testing-rust-and-beam.md).
 
 **Oracle**: the reference implementation a differential test compares against,
 normally the pinned OTP release.
@@ -336,7 +336,7 @@ local CI sweep.
 ## Where to go next
 
 - [Guides](../guides/README.md): the learning path.
-- [Coming from Rust](../guides/coming-from-rust.md): BEAM ideas explained in Rust
+- [Coming from Rust](../guides/start/02-start-from-rust.md): BEAM ideas explained in Rust
   terms.
-- [Coming from Erlang or Elixir](../guides/coming-from-beam.md): Rust ideas
+- [Coming from Erlang or Elixir](../guides/start/03-start-from-beam.md): Rust ideas
   explained in BEAM terms.

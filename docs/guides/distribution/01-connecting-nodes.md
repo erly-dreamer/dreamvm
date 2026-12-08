@@ -201,7 +201,7 @@ With the original `arc-demo` daemon running, put this in `src/main.rs`
 and run `cargo run`. The process starts its own node, connects to the
 worker, then closes the connection when it stops.
 
-```rust
+```rust,no_run
 use dreamvm::distribution::{NamedNodeConfig, NamedVm};
 use dreamvm::prelude::{NodeName, VmConfig};
 
@@ -227,7 +227,7 @@ To watch the worker disconnect, insert this before `vm.stop()` and run the
 client again. `with_process` gives the monitor a local mailbox. Stop the
 worker in its terminal when the client prints the prompt.
 
-```rust
+```rust,ignore
 use dreamvm::prelude::{Delivery, atom};
 use std::time::Duration;
 

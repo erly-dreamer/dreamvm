@@ -3,7 +3,7 @@
 Exercise a Rust service and its BEAM callers in the same Cargo test. A test
 can send an Erlang request, inspect the reply as a Rust value, and keep the
 service running for the next assertion. If your tests already live in ExUnit
-or Common Test, the [BEAM testing guide](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/testing-from-beam.md)
+or Common Test, the [BEAM testing guide](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/testing-and-sim/01-testing-rust-and-beam.md)
 starts on that side of the mailbox.
 
 ## Run a test on a live VM
@@ -64,6 +64,6 @@ If a failure depends on which process runs first, replay the same seed with
 `&mut SimVm`. You can advance timers to a particular millisecond inside the
 test instead of waiting for wall-clock time.
 
-Follow the [Rust testing guide](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/testing-from-rust.md)
+Follow the [Rust testing guide](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/testing-and-sim/01-testing-rust-and-beam.md)
 to exercise a service through its mailbox, or look up a harness in the
 [API reference](https://docs.rs/dreamvm-test/0.1).

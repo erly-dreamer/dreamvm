@@ -15,7 +15,7 @@ the handle gives each handler the same destination, much like sharing a PID
 (process ID) in Erlang or Elixir. Use `dreamvm = "0.1"`, `axum = "0.8"` and
 Tokio 1 with the `macros`, `rt-multi-thread`, `net`, `signal` and `sync` features.
 
-```rust
+```rust,ignore
 use axum::{Router, extract::State, routing::get};
 use dreamvm::prelude::*;
 
@@ -39,6 +39,7 @@ For a price service, this is the request and its receiver. Start it with
 returned handle as `App::prices`. Keep the owning `Vm` in the server startup code.
 
 ```rust
+# use dreamvm::prelude::*;
 #[derive(Encode, Decode, Request)]
 #[term(tuple)]
 #[reply(u64)]
@@ -72,7 +73,7 @@ Rust server that declares which messages it handles. `Calls` expect a reply,
 Give an HTTP client a 504 when its upstream actor misses the reply deadline.
 Use 503 when the actor or VM is unavailable, and keep unexpected errors visible as 500s.
 
-```rust
+```rust,ignore
 use axum::http::StatusCode;
 use std::time::Duration;
 
@@ -102,7 +103,7 @@ Use a shared permit pool when a burst of connections could leave too many
 handlers waiting for replies. Attach it to the quote route and keep each
 permit alive across the call.
 
-```rust
+```rust,ignore
 use axum::{Extension, routing::post};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -137,7 +138,7 @@ Use Axum's `with_graceful_shutdown` hook when the HTTP server owns the VM.
 On Ctrl-C, request the whole permit pool. Calls already holding a permit
 can finish against the live VM while new quote requests receive a 503.
 
-```rust
+```rust,ignore
 use tokio::net::TcpListener;
 
 async fn serve(
@@ -175,7 +176,7 @@ To run the price endpoint, put the Rust snippets in `src/main.rs` with this
 entry point. Start it with `cargo run`, then send
 `curl -d 3 http://127.0.0.1:3000/quote` for a 42-cent quote.
 
-```rust
+```rust,ignore
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:3000").await?;

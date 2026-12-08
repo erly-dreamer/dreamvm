@@ -161,7 +161,7 @@ mismatch is intentional for the executable being inspected.
 
 - [Rustler shim compatibility ledger](rustler-shim-ledger.md) is the
   item-by-item Rustler 0.37.4 surface coverage and permanent-boundary authority.
-- [Migrating NIFs](../guides/migrating-nifs.md) explains the safety, runtime,
+- [Migrating NIFs](../guides/polyglot/07-migrating-rustler-nifs.md) explains the safety, runtime,
   and migration tradeoffs between Rustler and DREAM-native functions.
 - [Native functions](rust-sdk/native-functions.md) shows both authoring paths.
 - [Assembling an application](rust-sdk/assembly.md) documents native crate

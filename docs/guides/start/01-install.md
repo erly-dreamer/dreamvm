@@ -42,6 +42,9 @@ mise exec -- cargo install --locked --path crates/dreamvm-cli
 If the shell can't find `dreamvm` after `cargo install`, add Cargo's binary
 directory (usually `$HOME/.cargo/bin`) to `PATH`.
 
+To select DREAM's BEAM launchers with mise, follow the
+[local mise plugin workflow](../../../mise-dream/README.md).
+
 ### Run a calculation
 
 Try either command with the installed CLI.
@@ -90,3 +93,7 @@ like the CLI to generate the Rust project and its `dreamvm.toml` together,
 run `dreamvm new --native parcel_counter`. Use `--erlang`, `--elixir`, or
 `--gleam` in place of `--native` for a project in that language with a typed
 Rust service. To keep an existing project, follow [Start from BEAM](03-start-from-beam.md).
+
+Mixed-language starters use Cargo patches to build against the SDK bundled
+with the CLI. For an existing mixed project, [`dreamvm init`](../../reference/cli/project-and-dev.md#initialize-and-inspect-configuration-dreamvm-init-dreamvm-config)
+sets up those patches.

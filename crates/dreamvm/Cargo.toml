@@ -164,9 +164,10 @@ dreamvm-runner = { path = "../dreamvm-runner", version = "0.1.0-dev", default-fe
 
 [dev-dependencies]
 criterion = { workspace = true }
+dreamvm-build = { path = "../dreamvm-build" }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["dev-reload-builder"] }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
+dreamvm-test = { path = "../dreamvm-test" }
 dreamvm-test-support = { path = "../dreamvm-test-support" }
 rustix = { workspace = true }
 stats_alloc = "0.1"

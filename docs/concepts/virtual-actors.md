@@ -10,7 +10,7 @@ protects against stale writers with monotonic epochs and replays recorded side
 effects from a write-ahead log on recovery.
 
 To build one right away, walk through the
-[durable grains guide](../guides/durable-grains.md) or run
+[durable grains guide](../guides/grains/README.md) or run
 [`examples/04-rust-durable-grains/`](../../examples/04-rust-durable-grains/).
 
 ## Address-identified processes vs. identity-addressed grains
@@ -125,12 +125,12 @@ Choose a simpler primitive in three cases:
 3. **Connection-bound or supervisor-coupled ephemeral workers:** a socket
    reader, HTTP request handler, or helper process whose lifetime should end
    permanently when its supervisor or TCP connection closes belongs in a
-   standard [`TypedGenServer`](../guides/getting-started.md),
-   [`ProcessSpec`](../guides/process-homes.md), or OTP `gen_server`.
+   standard [`TypedGenServer`](../guides/start/02-start-from-rust.md),
+   [`ProcessSpec`](../guides/actors/04-process-homes.md), or OTP `gen_server`.
 
 ## Next steps
 
-- Follow the [durable grains guide](../guides/durable-grains.md) to write Rust
+- Follow the [durable grains guide](../guides/grains/README.md) to write Rust
   `GrainSpec`, synchronous `SyncGrainSpec`, Elixir `DreamVM.Grain`, and Erlang
   `dreamvm_grain` modules.
 - Consult the [grains Rust SDK contract](../reference/rust-sdk/grains.md) for

@@ -124,8 +124,7 @@ values in messages when restarting a process needs to clear its state.
 
 ## Related
 
-- [Errors and process lifecycle](../guides/errors-and-lifecycle.md) and
-  [Supervision](../guides/supervision.md) put this to work.
+- [Supervision and failure](../guides/actors/03-supervision-and-failure.md) puts this to work.
 - [Ownership and lifetime](ownership-and-lifetime.md) covers who owns the VM
   these processes run in.
 - [Scheduling and fairness](scheduling.md) explains how thousands of processes

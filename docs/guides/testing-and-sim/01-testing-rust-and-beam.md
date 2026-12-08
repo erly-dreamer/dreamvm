@@ -60,7 +60,7 @@ call Elixir's standard library. In Erlang, `!` sends a message and
 `dreamvm_test_sink` names the mailbox the harness registers for assertions.
 The tag `receipt` is an atom (a named constant), written `:receipt` in Elixir.
 
-```rust
+```rust,test_harness
 use dreamvm_test::{Atom, LiveVm, TestVmError};
 
 #[dreamvm_test::test(otp)]
@@ -95,8 +95,12 @@ the `Elixir.` prefix to the BEAM module name, so Rust loads and calls
 the two calls below and rerun `cargo test --test receipt`.
 
 ```rust
+# use dreamvm_test::{LiveVm, TestVmError};
+# fn deliver(vm: &mut LiveVm) -> Result<(), TestVmError> {
 vm.load("Elixir.Receipt.beam")?;
 vm.call("Elixir.Receipt", "deliver", &[])?;
+# Ok(())
+# }
 ```
 
 The same Rust assertion reads the tag and number from either sender.
@@ -107,7 +111,7 @@ uses wall-clock time. Its `node()` handle lets you exercise a Rust
 `GrainSpec` (a virtual actor addressed by key) alongside live BEAM
 processes. For a service called through Erlang's `gen_server:call/2`
 or Elixir's `GenServer.call/2`, follow the
-[Rust service example](../testing-from-rust.md#test-a-rust-service-against-real-beam-code).
+[Rust and Elixir services example](../../../examples/06-rust-and-elixir-services/README.md#run-and-test).
 
 ## Check a result against Erlang/OTP
 
@@ -142,7 +146,7 @@ Save this as `tests/price.rs`. Use `price.beam` for Erlang or
 from the file and gives both runtimes the same bytecode. For `MathCheck`,
 the name it reads is the Elixir atom `:"Elixir.MathCheck"`.
 
-```rust
+```rust,test_harness,no_run
 use dreamvm_test::{OwnedTerm, TestVmError, Vm};
 
 #[dreamvm_test::test]
@@ -198,12 +202,16 @@ in one process. Read the peer list from node A's point of view before
 stopping B.
 
 ```rust
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
 use dreamvm_test::TestCluster;
 
 let mut cluster = TestCluster::start(["a", "b"]).await?;
 let peers = cluster.on("a", |a| async move { a.peers() }).await?;
 assert_eq!(peers[0].as_str(), "b@127.0.0.1");
 cluster.kill("b").await?;
+# Ok(())
+# }
 ```
 
 Allow a bounded wall-clock wait for A to observe B leaving. Then use

@@ -192,7 +192,7 @@
 //!   prior `cargo build --release -p dreamvm-cli`. Options: `--prefix <DIR>`
 //!   (default `~/.local/share/dream`) and `--vsn <VERSION>` (default from
 //!   workspace `Cargo.toml`). See `scripts/epmd_shim.sh` and
-//!   `docs/guides/install.md` for the OTP-style release-tree workflow.
+//!   `docs/guides/start/01-install.md` for the installation options.
 
 use std::process::{self, Command};
 use std::time::Instant;

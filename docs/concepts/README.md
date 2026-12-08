@@ -23,8 +23,8 @@ happens when one waits, fails, or stops.
 
 ## Coming from one side or the other
 
-Start with [Coming from Rust](../guides/coming-from-rust.md) if processes and
-supervision are new to you, or [Coming from BEAM](../guides/coming-from-beam.md)
+Choose [Start from Rust](../guides/start/02-start-from-rust.md) if processes and
+supervision are new to you, or [Start from BEAM](../guides/start/03-start-from-beam.md)
 if you're bringing an Erlang, Elixir, or Gleam application. You can look up
 terms from either ecosystem in the [glossary](../reference/glossary.md).
 

@@ -7,7 +7,7 @@ changes startup time and file size.
 
 Choose Mix for Elixir or rebar3 for Erlang. On the build machine you'll
 need Erlang/OTP, your chosen project tool, the Rust toolchain, and the
-distribution CLI from the [DREAM installation guide](../install.md).
+distribution CLI from the [DREAM installation guide](../start/01-install.md).
 Cargo links the native executable even when all your code runs on the BEAM. A
 compatible target host can run it without installing those tools.
 

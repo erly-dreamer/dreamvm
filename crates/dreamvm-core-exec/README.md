@@ -15,6 +15,6 @@ the order in which those turns ran.
 - The [DREAM repository][repo] contains the source and the [Apache-2.0 license][license].
 
 [sdk]: https://github.com/erly-dreamer/dreamvm/tree/main/crates/dreamvm
-[guide]: https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/deterministic-simulation.md
+[guide]: https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/testing-and-sim/02-deterministic-simulation.md
 [repo]: https://github.com/erly-dreamer/dreamvm
 [license]: https://github.com/erly-dreamer/dreamvm/blob/main/LICENSE

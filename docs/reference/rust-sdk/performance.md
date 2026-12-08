@@ -6,7 +6,7 @@ targets. An inline BIF avoids a mailbox hop; a process provides isolation,
 state serialization, backpressure, and supervision.
 
 For practical tuning workflows, read the
-[performance guide](../../guides/performance.md) and
+[performance guide](../../guides/observability-and-debugging/02-profiling-and-tuning.md) and
 [Profiling](../operations/profiling.md).
 
 ## Boundary cost model

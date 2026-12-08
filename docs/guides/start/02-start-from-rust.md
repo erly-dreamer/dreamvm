@@ -33,10 +33,14 @@ dreamvm = { version = "0.1", default-features = false, features = ["actors"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Replace `src/main.rs` with the following two blocks, in order. The request
+Replace `src/main.rs` with the program below. The request
 declares its reply type, so the caller gets a `u32` when the worker answers.
 `RestartType::Transient` tells the supervisor to restart the counter only
 after an abnormal exit.
+
+The `Node` passed to the body of `Vm::run` lets the host start the tree and
+address the worker by name. Each call has a deadline, so the host can report
+a failed request even if a worker never replies.
 
 ```rust
 use dreamvm::prelude::*;
@@ -66,20 +70,7 @@ fn counter() -> Child {
     })
     .restart(RestartType::Transient)
 }
-```
 
-The supervisor knows its child as `counter`, while callers use the registered
-name `parcel_counter`. The total belongs to one worker, so it needs no lock.
-If the total overflows, the worker exits with a reason and the supervisor
-runs the factory again, starting the replacement at zero.
-
-## Call it twice and drain the VM
-
-Append the entry point. The `Node` passed to the body of `Vm::run` lets the
-host start the tree and address the worker by name. Each call has a deadline,
-so the host can report a failed request even if a worker never replies.
-
-```rust
 type Error = Box<dyn std::error::Error>;
 
 async fn count(node: Node) -> Result<(u32, u32), Error> {
@@ -105,6 +96,13 @@ async fn main() -> Result<(), Error> {
     Ok(())
 }
 ```
+
+The supervisor knows its child as `counter`, while callers use the registered
+name `parcel_counter`. The total belongs to one worker, so it needs no lock.
+If the total overflows, the worker exits with a reason and the supervisor
+runs the factory again, starting the replacement at zero.
+
+## Call it twice and drain the VM
 
 ```console
 $ cargo run --quiet

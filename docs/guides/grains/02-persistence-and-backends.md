@@ -18,7 +18,7 @@ Registration accepts an owned store through `IntoGrainStore`. If another
 node in the same process needs to share it, you can also pass an `Arc<S>`
 directly, where `S` is your store type.
 
-```rust
+```rust,ignore
 use dreamvm::grain::FsWalGrainStore;
 
 let store = FsWalGrainStore::open("trail-data")?;
@@ -29,7 +29,12 @@ Just after the third hiker's `println!`, before `vm.stop()`, add a second
 clean passivation so you know exactly which count was saved.
 
 ```rust
+# use dreamvm::grain::{GrainError, GrainRef, GrainSpec};
+# use std::time::Duration;
+# async fn save<G: GrainSpec>(ridge: &GrainRef<G>, wait: Duration) -> Result<(), GrainError> {
 ridge.passivate(wait).await?;
+# Ok(())
+# }
 ```
 
 Starting with a new `trail-data` directory, run `cargo run --quiet` twice
@@ -64,12 +69,15 @@ For a **write-through snapshot**, keep `Snapshot` and replace the body of
 new count has reached the store.
 
 ```rust
+# use dreamvm::grain::{GrainCtx, GrainError, GrainSpec};
+# async fn count<G: GrainSpec<State = u64>>(ctx: &GrainCtx<G>) -> Result<u64, GrainError> {
 let total = ctx.update(|count| {
     *count = count.saturating_add(1);
     *count
 });
 ctx.persist().await?;
 Ok(total)
+# }
 ```
 
 This writes the full state on each crossing. Make persistence the last step
@@ -110,6 +118,8 @@ records it covers. To try a shorter replay window, use the original Chapter 1
 handler and replace its `OPTIONS` declaration with this one.
 
 ```rust
+# use dreamvm::grain::{DurabilityMode, GrainOptions};
+# use std::time::Duration;
 const OPTIONS: GrainOptions = GrainOptions::single()
     .durability(DurabilityMode::Journal)
     .max_journal_entries_before_snapshot(64)

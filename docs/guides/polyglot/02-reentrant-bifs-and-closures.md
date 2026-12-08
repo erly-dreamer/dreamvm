@@ -66,6 +66,7 @@ thread can make the same calls without `.await`. Both examples ask BEAM to
 identify the process executing the call.
 
 ```rust
+# use dreamvm::{bif::{BifCallError, bif}, process::Pid};
 use dreamvm::bif::{BifFiberCtx, BifThreadCtx};
 
 #[bif(module = "parcel_callback", schedule = "fiber")]
@@ -103,6 +104,8 @@ If a separate server owns the scale reading, bound the wait for its reply
 with `ctx.call`.
 
 ```rust
+# use dreamvm::bif::{BifAsyncCtx, BifCallError, bif};
+# use dreamvm::prelude::*;
 use std::time::Duration;
 
 #[derive(Encode, Decode, Request)]

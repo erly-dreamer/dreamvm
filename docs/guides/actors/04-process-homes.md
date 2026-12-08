@@ -31,7 +31,7 @@ Inside the [fetcher](../../../examples/03-rust-process-homes/src/async_fetcher.r
 `Delivery<FetchDocument>`. The call carries both the request and its return
 address. In the fetcher's loop, `downloads` counts attempts per document.
 
-```rust
+```rust,ignore
 while let Some(delivery) = ctx.recv::<FetchDocument>().await {
     if let Delivery::Call { msg, from } = delivery {
         let attempt = downloads.entry(msg.doc_id.clone()).or_default();
@@ -58,6 +58,7 @@ use dreamvm::prelude::*;
 
 let config = VmConfig::new().thread_ceiling(1);
 let vm = Vm::start_blocking(config)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 Use `*_blocking` on ordinary threads. Inside `#[tokio::main]` or
@@ -84,6 +85,7 @@ identity. With `beam-core` enabled, compare the pid Rust sees with the one
 returned by Erlang's `self()` or Elixir's `self()`.
 
 ```rust
+# use dreamvm::prelude::*;
 async fn check_identity(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
     node.with_process(async |ctx| -> Result<(), EvalError> {
         let me = ctx.pid();

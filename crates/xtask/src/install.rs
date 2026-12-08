@@ -52,7 +52,7 @@
 //! The versioned prefix (`~/.local/share/dream/<vsn>/`) aligns with the
 //! `mise` per-user versioned install convention so a forthcoming
 //! `mise install dream@<vsn>` plugin can point at this tree directly.
-//! See `docs/guides/install.md` "OTP-style release tree" for the supported workflow.
+//! See `docs/guides/start/01-install.md` for the installation options.
 //!
 //! # Usage
 //!

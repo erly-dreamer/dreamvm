@@ -5,8 +5,8 @@ the application executable. Each call runs inside the calling BEAM process and
 returns a term or raises an exception there.
 
 For a task-oriented introduction and the function-versus-process decision, read
-[Call Rust from BEAM code](../../guides/calling-rust-from-beam.md). If you are
-porting an existing NIF crate, see [Migrating NIFs](../../guides/migrating-nifs.md)
+[Call Rust from BEAM code](../../guides/polyglot/01-rust-bifs-for-beam.md). If you are
+porting an existing NIF crate, see [Migrating NIFs](../../guides/polyglot/07-migrating-rustler-nifs.md)
 and the [Rust BIFs and Rustler NIFs example](../../../examples/07-rust-bifs-and-rustler-nifs/).
 
 | Approach | Choose it when | Rust dependency |
@@ -554,7 +554,7 @@ Its declarations, load rules, codecs, resources, and limits are specified in:
 - [Use Serde values in a Rustler-compatible NIF](rustler-serde.md)
 
 For differential verification of linked NIFs and full-stack applications against
-OTP, see [Testing from BEAM](../../guides/testing-from-beam.md).
+OTP, see [Testing from BEAM](../../guides/testing-and-sim/01-testing-rust-and-beam.md).
 
 ## Module discovery and adaptive reduction billing
 

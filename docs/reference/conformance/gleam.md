@@ -8,7 +8,7 @@ are generated from per-case corpus baselines, Gleam ecosystem packages
 `ecosystem-matrix.toml` rather than the `baselined` per-case diff tier.
 
 For a hands-on guide to calling Rust services from Gleam, see
-[Gleam with Rust](../../guides/gleam-with-rust.md) and
+[Gleam with Rust](../../guides/polyglot/05-erlang-and-gleam-with-rust.md) and
 [`examples/09-gleam-and-rust-workers`](../../../examples/09-gleam-and-rust-workers/).
 
 ## Toolchain and artifact contract

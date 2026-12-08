@@ -16,7 +16,7 @@ involved before you change application code.
 Tokio's default test runtime uses one thread. Use the async SDK methods in
 the test so Tokio can run other tasks while the VM starts and stops.
 
-```rust
+```rust,test_harness
 use dreamvm::prelude::*;
 
 #[tokio::test]

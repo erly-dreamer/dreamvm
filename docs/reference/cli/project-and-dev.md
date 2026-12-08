@@ -56,7 +56,7 @@ The executable calls its embedded entry and exits when the call returns.
 The generated manifest converts hyphens in the project name to underscores
 for the executable name. For interactive changes, run `dreamvm dev` in the
 project root. Inside `native/service`, Cargo uses the starter's
-[SDK patches](../../guides/install.md#use-the-rust-sdk-crates) for Rust checks and tests.
+[SDK patches](../../guides/start/01-install.md#start-a-project) for Rust checks and tests.
 
 ## Initialize and inspect configuration (`dreamvm init`, `dreamvm config`)
 
@@ -140,7 +140,7 @@ which holds the scheduler running it until the build finishes.
 
 Arguments after `--` go to the outer runner. For example, in a Phoenix
 project use `dreamvm dev -- phx.server` to start the web server. See
-[Interactive development and hot reload](../../guides/dev-workflow-and-hot-reload.md)
+[Interactive development and hot reload](../../guides/polyglot/06-dev-reload-lints-and-specs.md)
 and the [dev reload contract](../rust-sdk/dev-reload.md) for layout-hash state
 survival, `config/*.exs` live diffing, and `dreamvm:code_info/0,1`.
 
@@ -457,6 +457,6 @@ DREAM stages fixtures from the native crate and its resolved Rust
 runtime dependencies in `.dreamvm/companions/ebin` for BEAM compilation.
 A packaged BEAM application carries them in `dreamvm_companions`.
 
-Follow the [assembly walkthrough](../../guides/assembly.md) to try a copied
+Follow the [assembly walkthrough](../../guides/build-and-ops/01-single-binary-and-snapshots.md) to try a copied
 executable, or look up a manifest field in the
 [configuration reference](../configuration.md).

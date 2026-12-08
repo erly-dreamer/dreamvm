@@ -1876,13 +1876,13 @@ mod tests {
     }
 }
 
-/// Compiles the Rust snippets in the Rust testing guide.
+/// Compiles the Rust snippets in the Rust and BEAM testing guide.
 ///
 /// The page becomes one item whose documentation is the page, so rustdoc runs
 /// every `rust` block as a doctest. Filter it with
 /// `cargo test -p dreamvm-test --doc doc_pages`.
 #[cfg(all(doctest, feature = "runtime"))]
 mod doc_pages {
-    #[doc = include_str!("../../../docs/guides/testing-from-rust.md")]
-    pub struct GuideTestingFromRust;
+    #[doc = include_str!("../../../docs/guides/testing-and-sim/01-testing-rust-and-beam.md")]
+    pub struct GuideTestingRustAndBeam;
 }

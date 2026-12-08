@@ -13,11 +13,11 @@ program. Many of them can share one OS process.
 - **Rust and BEAM together.** Use `dreamvm = "0.1"` for the default `full`
   runtime. Rust services can share a node with compiled Erlang, Elixir, and
   Gleam modules. If you already have a BEAM application, start with the
-  [guide to calling Rust from BEAM](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/calling-rust-from-beam.md).
+  [guide to calling Rust from BEAM](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/polyglot/01-rust-bifs-for-beam.md).
 - **Durable grains.** The `grains` feature, included in `full`, lets you
   address a worker by a key such as a trail name. With a durable store,
   the ridge counter can go idle, release its worker, and
-  recover its count on the next call. The [grains guide](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/durable-grains.md)
+  recover its count on the next call. The [grains guide](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/grains/README.md)
   shows how to define one in Rust, Elixir, or Erlang.
 
 ## Quick start
@@ -96,7 +96,7 @@ will still issue one ticket at a time.
 | `embedded-otp`, `embedded-elixir` | Package the corresponding language libraries into your executable. |
 
 `VmConfig::new()` starts with an empty module search path. To make application
-modules available, follow the [embedding guide](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/embedding.md).
+modules available, follow the [embedding guide](https://github.com/erly-dreamer/dreamvm/blob/main/docs/reference/rust-sdk/embedding.md#vmconfig-code-path-and-profile-builders).
 For the complete API and feature list, see [dreamvm on docs.rs](https://docs.rs/dreamvm/0.1).
 
 DREAM is licensed under [Apache-2.0](https://github.com/erly-dreamer/dreamvm/blob/main/LICENSE).

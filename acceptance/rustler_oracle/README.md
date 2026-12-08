@@ -8,7 +8,7 @@ It exercises 140+ normal-scheduler, dirty-CPU, dirty-I/O, Serde, custom-tracer,
 and resource-lifecycle probes on both engines and compares their exact binary
 and process-lifecycle outputs. For a developer walkthrough on migrating an
 application's Rustler NIFs to DREAM, read
-[Migrating Rustler NIFs](../../docs/guides/migrating-nifs.md).
+[Migrating Rustler NIFs](../../docs/guides/polyglot/07-migrating-rustler-nifs.md).
 
 ## Layout
 
@@ -45,5 +45,5 @@ without loading a dynamic `.so` at runtime.
 DREAM's Rustler shim targets the high-level Rustler 0.37.4 source API rather
 than the raw C NIF ABI; see the
 [Rustler shim ledger](../../docs/reference/rustler-shim-ledger.md) and
-[Migrating Rustler NIFs](../../docs/guides/migrating-nifs.md) for the exact
+[Migrating Rustler NIFs](../../docs/guides/polyglot/07-migrating-rustler-nifs.md) for the exact
 compatibility contract.

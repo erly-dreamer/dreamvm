@@ -114,7 +114,7 @@ call Elixir's standard library. For Erlang alone, use
 `#[dreamvm_test::test(otp)]`, omit the `include_bytes!` line, and keep only
 `"lease_gate"` in the loop's module list.
 
-```rust
+```rust,ignore
 use dreamvm_test::{Atom, OtpOracle, OwnedTerm, TestVmError, Vm};
 
 #[dreamvm_test::test(elixir)]

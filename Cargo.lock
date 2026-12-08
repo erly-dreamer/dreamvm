@@ -1179,6 +1179,7 @@ version = "0.1.0-dev"
 dependencies = [
  "criterion 0.8.2",
  "dreamvm-bif-macro",
+ "dreamvm-build",
  "dreamvm-cluster",
  "dreamvm-core-bif",
  "dreamvm-core-code",

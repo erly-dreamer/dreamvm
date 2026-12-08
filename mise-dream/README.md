@@ -36,5 +36,5 @@ path, for example `"$(mise where dream@0.1.0-dev)/bin/erl" -version`.
 
 The installation also contains an OTP-style release tree. The file
 `releases/0.1.0-dev/OTP_VERSION` records the build's OTP pin, `29.1.2`.
-See the [installation guide](../docs/guides/install.md#mix-release-trees-and-distributed-nodes)
+See [Production daemons and releases](../docs/guides/build-and-ops/03-production-daemons-and-releases.md)
 and [BEAM compatibility](../docs/concepts/beam-compatibility.md) for details.

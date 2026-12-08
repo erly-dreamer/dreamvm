@@ -42,11 +42,31 @@ dreamvm = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Put the next three Rust blocks in `src/main.rs`. A `TypedGenServer` is a
+Put the program below in `src/main.rs`. A `TypedGenServer` is a
 server whose Rust types describe the messages it accepts. On a Rust tuple
 struct, `Encode` turns the type name into a snake_case atom and appends the
 fields in order. That's why `Quote(3)` reaches Erlang as `{quote, 3}` and
 Elixir as `{:quote, 3}`.
+
+Each handler borrows the desk's state for one turn. `Calls` describes
+requests that expect a reply, `Cast` describes fire-and-forget updates,
+and `Info` describes unwrapped messages such as a monitor notification
+when a watched process exits.
+This desk uses `NoMessage` for `Info` because it only handles prices.
+
+If clients need several kinds of reply, list the request types in `calls!`
+and implement `HandleCall` for each one. A plain named-field map struct with
+`#[derive(Request)]` rejects undeclared keys. A request for
+`quantity` won't consume one that also carries `currency`. To accept extra
+keys, opt in with `#[term(open_map)]` and put that request after more
+specific ones because the first matching decoder handles the call. For an
+Elixir struct, the module tag selects the request and extra keys are allowed.
+
+Give `ServiceSpec::builder` a factory so each start gets a fresh desk. The
+builder exposes the fields selected by `Inspect` to diagnostic tools,
+sets a deadline for initialization, and registers the name callers use.
+A process identifier (pid) addresses one particular desk even if a
+replacement later takes its name.
 
 ```rust
 use dreamvm::prelude::*;
@@ -63,23 +83,7 @@ struct SetPrice(u32);
 struct PriceDesk {
     cents: u32,
 }
-```
 
-Each handler borrows the desk's state for one turn. `Calls` describes
-requests that expect a reply, `Cast` describes fire-and-forget updates,
-and `Info` describes unwrapped messages such as a monitor notification
-when a watched process exits.
-This desk uses `NoMessage` for `Info` because it only handles prices.
-
-If clients need several kinds of reply, list the request types in `calls!`
-and implement `HandleCall` for each one. A plain named-field map struct with
-`#[derive(Request)]` rejects undeclared keys. A request for
-`quantity` won't consume one that also carries `currency`. To accept extra
-keys, opt in with `#[term(open_map)]` and put that request after more
-specific ones because the first matching decoder handles the call. For an
-Elixir struct, the module tag selects the request and extra keys are allowed.
-
-```rust
 impl TypedGenServer for PriceDesk {
     type Calls = Quote;
     type Cast = SetPrice;
@@ -104,15 +108,7 @@ impl HandleCall<Quote> for PriceDesk {
         TypedCallReply::Reply(u64::from(self.cents) * u64::from(qty.0))
     }
 }
-```
 
-Give `ServiceSpec::builder` a factory so each start gets a fresh desk. The
-builder exposes the fields selected by `Inspect` to diagnostic tools,
-sets a deadline for initialization, and registers the name callers use.
-A process identifier (pid) addresses one particular desk even if a
-replacement later takes its name.
-
-```rust
 type Error = Box<dyn std::error::Error>;
 
 async fn quote_books(node: Node) -> Result<u64, Error> {
@@ -146,7 +142,7 @@ and standard libraries) and pass `VmConfig::with_otp()?` to `Vm::run`.
 Replace the final `Ok(...)` in `quote_books` with these lines to call the
 standard library's `gen_server:call/2` (two arguments).
 
-```rust
+```rust,ignore
 let args = (atom("book_prices"), Quote(3));
 Ok(node.eval("gen_server", "call", args, Duration::from_secs(2)).await?)
 ```
@@ -163,7 +159,7 @@ the caller can supply the opening price. `register_service!` decodes the
 BEAM argument into an owned Rust value, here a `u32`. The constructor moves
 that price into the factory so a later start can use it again.
 
-```rust
+```rust,ignore
 fn open_desk(cents: u32) -> ServiceSpec {
     ServiceSpec::builder(move || PriceDesk { cents })
         .inspectable()
@@ -212,6 +208,7 @@ your application's Tokio runtime, replace the original desk definition
 with one that holds a handle to that runtime.
 
 ```rust
+# use dreamvm::prelude::Inspect;
 #[derive(Inspect)]
 struct PriceDesk {
     cents: u32,
@@ -223,7 +220,7 @@ struct PriceDesk {
 Inside `quote_books`, replace the `let desk = ...;` statement with these
 lines so that each new desk gets a handle.
 
-```rust
+```rust,ignore
 let tasks = tokio::runtime::Handle::current();
 let desk = ServiceSpec::builder(move || PriceDesk {
     cents: 100,
@@ -238,7 +235,7 @@ Replace the original `impl HandleCall<Quote> for PriceDesk` with this block
 and its helper. The task yields once in place of waiting on a real supplier,
 so you can run it with the same dependencies.
 
-```rust
+```rust,ignore
 impl HandleCall<Quote> for PriceDesk {
     fn handle_call(
         &mut self,

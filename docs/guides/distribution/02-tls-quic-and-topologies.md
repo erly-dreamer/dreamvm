@@ -86,11 +86,15 @@ peers with the QUIC builder. The QUIC configuration owns its TLS settings,
 so choose one transport when building the node.
 
 ```rust
+# #[cfg(feature = "quic")]
+# mod quic {
 use dreamvm::distribution::{NamedNodeConfig, NodeQuicConfig, NodeTlsConfig};
 
 fn with_cluster_quic(node: NamedNodeConfig, tls: NodeTlsConfig) -> NamedNodeConfig {
     node.quic(NodeQuicConfig::new(tls))
 }
+# }
+# fn main() {}
 ```
 
 To give an embedded node a fixed port, pass its bind address to

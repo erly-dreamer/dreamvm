@@ -15,6 +15,6 @@ still available.
 - The [DREAM repository][repo] contains the source and the [Apache-2.0 license][license].
 
 [sdk]: https://github.com/erly-dreamer/dreamvm/tree/main/crates/dreamvm
-[guide]: https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/process-homes.md
+[guide]: https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/actors/04-process-homes.md
 [repo]: https://github.com/erly-dreamer/dreamvm
 [license]: https://github.com/erly-dreamer/dreamvm/blob/main/LICENSE

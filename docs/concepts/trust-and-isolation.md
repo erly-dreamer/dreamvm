@@ -114,6 +114,6 @@ host-wide resource limits, or prevent hardware side channels. Check the
 
 ## Related
 
-- [Distributed clusters](../guides/distributed-clusters.md) covers cookies and cluster setup.
+- [Distributed clusters](../guides/distribution/01-connecting-nodes.md) covers cookies and cluster setup.
 - [Ownership and lifetime](ownership-and-lifetime.md) explains how a Rust host stops one VM.
-- [Run untrusted BEAM scripts in `ScriptSandbox`](../guides/script-sandbox.md) walks through setting capability and resource limits.
+- [Run tenant rules inside a Rust host](../guides/sandboxing.md) walks through setting capability and resource limits.

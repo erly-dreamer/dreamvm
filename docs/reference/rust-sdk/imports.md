@@ -6,7 +6,7 @@ exports from Rust: `#[beam_module]`, `#[import]`, `#[import(process)]`,
 handling.
 
 For a task-oriented walkthrough, start with
-[Call BEAM code from Rust](../../guides/calling-beam-from-rust.md). For the term
+[Call BEAM code from Rust](../../guides/polyglot/03-calling-beam-from-rust.md). For the term
 representation of arguments and results, see
 [Terms and the Rust codec](terms-and-codec.md). Every call form requires the
 `beam-core` (or default `full`) Cargo feature and BEAM code on the VM's code

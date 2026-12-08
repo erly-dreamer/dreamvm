@@ -68,6 +68,7 @@ read and write that shape. For a fixed protocol atom such as a success tag,
 Rust's `atom("ok")` is a `const fn` and accepts a static string.
 
 ```rust
+# use dreamvm::prelude::*;
 #[derive(Encode, Decode)]
 #[term(keys = "binary")]
 struct CatalogRow {
@@ -160,7 +161,10 @@ dependency and enable the interpreter alongside `actors` in `Cargo.toml`.
 dreamvm = { version = "0.1", default-features = false, features = ["actors", "beam-core"] }
 ```
 
-Replace `src/main.rs` with this helper and the entry point below.
+Replace `src/main.rs` with the helper and entry point below. To exercise the
+older shape on a running node with BEAM support, use Erlang's
+`binary_to_list(<<"hi">>)` or Elixir's `:erlang.binary_to_list("hi")` as the
+producer. This built-in function needs no additional module files.
 
 ```rust
 use dreamvm::prelude::*;
@@ -176,13 +180,7 @@ fn label_bytes(reply: Result<Bytes, EvalError>) -> Result<Bytes, Box<dyn std::er
         Err(error) => Err(error.into()),
     }
 }
-```
 
-To exercise the older shape on a running node with BEAM support, use
-Erlang's `binary_to_list(<<"hi">>)` or Elixir's `:erlang.binary_to_list("hi")`
-as the producer. This built-in function needs no additional module files.
-
-```rust
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = Vm::start(VmConfig::new()).await?;

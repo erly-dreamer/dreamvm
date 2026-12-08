@@ -62,6 +62,6 @@ only needed at build time. Editing `beam/trail.erl` tells Cargo to rebuild it.
 | An Elixir Mix project | `MixApp::new(name, version).project_dir(dir)` builds from `mix.exs`. |
 | A compiled OTP application | `pack_application(name, version, root)` returns archive bytes from `ebin/` and optional `priv/` data. |
 
-Use the [application assembly guide](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/assembly.md)
+Use the [application assembly guide](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/build-and-ops/01-single-binary-and-snapshots.md)
 to run packaged modules with DREAM. The [build API reference](https://docs.rs/dreamvm-build/0.1)
 covers compiler discovery, archive validation, and build errors.

@@ -68,7 +68,7 @@ available. Load any application modules your rule calls as well.
 In `eval::<Result<u64, Atom>>`, the `::<Type>` syntax (the *turbofish*)
 selects the reply type. An atom is a symbolic name such as `unknown_size`.
 
-```rust
+```rust,no_run
 use dreamvm::prelude::*;
 use std::time::Duration;
 
@@ -122,6 +122,9 @@ After loading the pricing module, add this call to `caller/0` inside
 `main`, before stopping the VM.
 
 ```rust
+# use dreamvm::prelude::*;
+# use std::time::Duration;
+# async fn bound(node: &Node, module: Atom) -> Result<(), Box<dyn std::error::Error>> {
 use dreamvm::process::EntryBudget;
 
 let budget = EntryBudget {
@@ -130,6 +133,8 @@ let budget = EntryBudget {
 };
 let pid = node.eval_bounded::<Pid>(module.as_str(), "caller", (), budget).await?;
 println!("Pricing ran on {pid:?}");
+# Ok(())
+# }
 ```
 
 The returned PID identifies the helper that ran the function. Reductions
@@ -143,6 +148,7 @@ Put the shared reply type at module scope in `src/main.rs`.
 to recognize the application's error atom.
 
 ```rust
+# use dreamvm::codec::Decode;
 use dreamvm::imports::beam_module;
 
 #[derive(Debug, Decode, PartialEq)]
@@ -157,6 +163,8 @@ Below it, add the binding that matches the module you compiled. For Erlang,
 each Rust name matches an export in `parcel_rates`.
 
 ```rust
+# use dreamvm::{imports::beam_module, process::{Atom, Pid}};
+# type Quote = Result<u64, Atom>;
 #[beam_module("parcel_rates")]
 mod rates {
     #[import]
@@ -168,6 +176,7 @@ mod rates {
     #[import(process)]
     pub fn caller() -> Pid;
 }
+# fn main() {}
 ```
 
 For Elixir, the macro supplies the `Elixir.` module prefix. The `name`
@@ -175,6 +184,8 @@ attribute preserves the question mark on `valid?` while Rust calls it
 `valid`.
 
 ```rust
+# use dreamvm::{imports::beam_module, process::{Atom, Pid}};
+# type Quote = Result<u64, Atom>;
 #[beam_module(elixir = "Parcel.Rates")]
 mod rates {
     #[import(name = "valid?")]
@@ -186,12 +197,13 @@ mod rates {
     #[import(process)]
     pub fn caller() -> Pid;
 }
+# fn main() {}
 ```
 
 After `load_beam_bytes` and before `vm.stop()`, try both a valid parcel and
 an unknown size.
 
-```rust
+```rust,ignore
 use dreamvm::imports::ImportError;
 
 node.verify_beam_module_exports()?;
@@ -218,7 +230,7 @@ you used for the price lookup. The `#[import(process)]` on `caller` instead
 takes a process context. In [a Rust actor](../actors/01-why-processes-and-first-actor.md)
 with an async receive loop, pass its `AsyncCtx` to the binding.
 
-```rust
+```rust,ignore
 use dreamvm::imports::ImportError;
 use dreamvm::prelude::*;
 

@@ -51,7 +51,7 @@ both `erl` and `dreamvm erl` in that directory. Both return `{second,first}`.
 The first receive skipped the older message to find the one it wanted. The
 second receive found that older message still waiting in the same mailbox.
 
-You can use the same technique with [your BEAM test suite](../guides/testing-from-beam.md)
+You can use the same technique with [your BEAM test suite](../guides/testing-and-sim/01-testing-rust-and-beam.md)
 or compare an export from Rust with `dreamvm_test::Vm::assert_matches_otp`.
 The [OTP conformance report](../reference/conformance/otp.md) records how
 DREAM fares on OTP's own suites.
@@ -83,5 +83,5 @@ is new, that comparison makes a reproducible DREAM bug report.
 ## Related
 
 - [Known limitations](../reference/known-limitations.md) lists unsupported capabilities.
-- [Testing from BEAM](../guides/testing-from-beam.md) shows how to run your suite on DREAM.
+- [Testing from BEAM](../guides/testing-and-sim/01-testing-rust-and-beam.md) shows how to run your suite on DREAM.
 - [OTP implementation differences](../reference/otp-implementation-differences.md) describes the runtime choices a comparison should allow for.

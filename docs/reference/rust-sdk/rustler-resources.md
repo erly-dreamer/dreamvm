@@ -7,7 +7,7 @@ resource-backed binaries (`make_binary`), and run `destructor` and process
 `down` callbacks.
 
 For migration steps and stock-OTP differential verification, see
-[Migrating NIFs](../../guides/migrating-nifs.md) and the
+[Migrating NIFs](../../guides/polyglot/07-migrating-rustler-nifs.md) and the
 [Rust BIFs and Rustler NIFs example](../../../examples/07-rust-bifs-and-rustler-nifs/).
 
 ## Basic `ResourceArc<T>` declaration and usage

@@ -15,6 +15,6 @@ linked into an application executable at build time.
 - The [DREAM repository][repo] contains the source and the [Apache-2.0 license][license].
 
 [sdk]: https://github.com/erly-dreamer/dreamvm/tree/main/crates/dreamvm
-[guide]: https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/assembly.md
+[guide]: https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/build-and-ops/02-codegen-shaking-and-cross-builds.md#choose-when-functions-become-native-code
 [repo]: https://github.com/erly-dreamer/dreamvm
 [license]: https://github.com/erly-dreamer/dreamvm/blob/main/LICENSE

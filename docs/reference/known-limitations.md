@@ -21,7 +21,7 @@ The [feature overview](../features.md) covers supported workloads.
 3. **Rust callbacks that re-enter BEAM need owned arguments.** A callback
    that runs on the caller's pid can call back into BEAM or sleep, while BEAM
    retains control of that process's mailbox. Use a
-   [native process](../guides/process-homes.md) when Rust needs to receive messages itself.
+   [native process](../guides/actors/04-process-homes.md) when Rust needs to receive messages itself.
 4. **Choose the SDK features your code needs.** With default features off,
    `actors` runs Rust processes and `cluster` adds distribution. Running a
    compiled Erlang or Elixir module requires the BEAM engine. Check the
@@ -33,7 +33,7 @@ The [feature overview](../features.md) covers supported workloads.
 ## Availability
 
 Install the CLI from GitHub Releases or build it from source. The
-[installation guide](../guides/install.md) also shows how to add the public
+[installation guide](../guides/start/01-install.md) also shows how to add the public
 `dreamvm` crate to a Rust application. On the deployment host, `dreamvm doctor`
 can check the copied executable without a source checkout or BEAM toolchain.
 
@@ -109,13 +109,13 @@ shared library compiled against Erlang's C NIF ABI cannot be loaded with
 `erlang:load_nif/2`. For a dependency that uses one, check the
 [Rustler compatibility report](rustler-compatibility-report.md) and
 [shim API coverage](rustler-shim-ledger.md) before following the
-[NIF migration guide](../guides/migrating-nifs.md).
+[NIF migration guide](../guides/polyglot/07-migrating-rustler-nifs.md).
 
 DREAM provides native implementations for common operations including crypto,
 password hashing, JSON, regular expressions, zlib, and zstd. For your own Rust
 code, a synchronous `#[bif]` can borrow its arguments for the duration of the
 call. Use a reentrant `#[bif]` when you need to call BEAM on the same
-pid, as shown in [Calling Rust from BEAM](../guides/calling-rust-from-beam.md).
+pid, as shown in [Call back on the same BEAM process](../guides/polyglot/02-reentrant-bifs-and-closures.md).
 
 Reentrant callbacks (`async fn`, `schedule = "fiber"`, or
 `schedule = "thread"`) have the following constraints.
@@ -215,7 +215,7 @@ changing permissions still run on the calling scheduler. In an isolate
 confined to a host directory (`VfsProvider::PreopenDir`), opens, whole-file
 reads, path information, and listings also run there. Deterministic
 simulation runs file I/O inline to keep the schedule reproducible. To measure
-the effect on your application, see [Performance and scheduling](../guides/performance.md)
+the effect on your application, see [Performance and scheduling](../guides/observability-and-debugging/02-profiling-and-tuning.md)
 and [Profiling](operations/profiling.md).
 
 ## Not currently supported
@@ -237,4 +237,4 @@ the smallest reproducer and compare both engines. A compatibility issue should
 land with a differential test whenever possible. Start with the
 [compatibility matrix](beam-compat-matrix.md),
 [BEAM compatibility](../concepts/beam-compatibility.md), and
-[Testing from BEAM](../guides/testing-from-beam.md).
+[Testing from BEAM](../guides/testing-and-sim/01-testing-rust-and-beam.md).

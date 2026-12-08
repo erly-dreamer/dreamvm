@@ -56,9 +56,16 @@ dreamvm = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Put the following blocks in `src/main.rs`. Each `#[beam_module]` names an
+Put the program below in `src/main.rs`. Each `#[beam_module]` names an
 Erlang module and each `#[import]` describes an exported function. An
 `Atom` is a symbolic name, such as the table name `book_prices`.
+
+Pass a handle to the node where the owner created the table. The generated
+functions take a deadline and return a Rust error if the BEAM call fails.
+
+A Rust host can create the catalog itself. `with_process` gives the owner a
+pid for the duration of its body. Use `ctx.apply` to create and seed the
+table under that pid, then call `book_price` while the owner is still alive.
 
 ```rust
 use dreamvm::imports::{ImportError, beam_module};
@@ -76,12 +83,7 @@ mod persistent_term {
     #[import]
     pub fn get(key: Atom) -> String;
 }
-```
 
-Pass a handle to the node where the owner created the table. The generated
-functions take a deadline and return a Rust error if the BEAM call fails.
-
-```rust
 async fn book_price(node: &Node) -> Result<Option<(u64, String)>, ImportError> {
     let timeout = Duration::from_secs(2);
     let rows = ets::lookup(node, atom("book_prices"), "book".into(), timeout).await?;
@@ -91,13 +93,7 @@ async fn book_price(node: &Node) -> Result<Option<(u64, String)>, ImportError> {
     let currency = persistent_term::get(node, atom("book_currency"), timeout).await?;
     Ok(Some((cents, currency)))
 }
-```
 
-A Rust host can create the catalog itself. `with_process` gives the owner a
-pid for the duration of its body. Use `ctx.apply` to create and seed the
-table under that pid, then call `book_price` while the owner is still alive.
-
-```rust
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = Vm::start(VmConfig::new()).await?;
@@ -148,6 +144,8 @@ read-only index. If a service hands out a lease that must expire on owner
 exit, give the resource an owner-down hook and bind it explicitly.
 
 ```rust
+# use dreamvm::prelude::ServiceContext;
+# use dreamvm::resources::{Resource, resource};
 use dreamvm::resources::ResourceOwnerError;
 use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -14,3 +14,8 @@ the counter in Rust, or build a journaled account ledger in Erlang or Elixir.
   parties and test a new release against crossings recorded by the old one.
 - [5. Elixir and Erlang grains](05-elixir-and-erlang-grains.md) Put an
   account on disk, issue a receipt, and recover its balance in either language.
+
+## Run grains across nodes
+
+Follow [Clustered grains and migration](../distribution/03-clustered-grains-and-migration.md#move-a-resident-wallet-before-maintenance)
+to move a resident wallet and retry a request at the same grain address.

@@ -13,7 +13,7 @@ in-process BEAM isolation surfaces:
   `IsolateBridge` value channels, and `IsolateSchedulerPool` scheduling.
 
 For a hands-on walkthrough, see the
-[script sandbox guide](../../guides/script-sandbox.md) and the
+[script sandbox guide](../../guides/sandboxing.md) and the
 [sandboxed tenant rules example](../../../examples/05-sandboxed-tenant-rules/).
 For the threat model and OS-process boundary rules, see
 [Trust and isolation boundaries](../../concepts/trust-and-isolation.md).

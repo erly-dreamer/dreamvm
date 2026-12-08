@@ -15,6 +15,6 @@ generation while that callback runs.
 - The [DREAM repository][repo] contains the source and the [Apache-2.0 license][license].
 
 [sdk]: https://github.com/erly-dreamer/dreamvm/tree/main/crates/dreamvm
-[guide]: https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/dev-workflow-and-hot-reload.md
+[guide]: https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/polyglot/06-dev-reload-lints-and-specs.md
 [repo]: https://github.com/erly-dreamer/dreamvm
 [license]: https://github.com/erly-dreamer/dreamvm/blob/main/LICENSE

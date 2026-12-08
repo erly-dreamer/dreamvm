@@ -80,7 +80,7 @@ services that BEAM code starts and calls.
 ## Run and Test
 
 You need the `dreamvm` command on your `PATH`
-([Installing DREAM](../../docs/guides/install.md)), Gleam 1.19.2 for the
+([Installing DREAM](../../docs/guides/start/01-install.md)), Gleam 1.19.2 for the
 Gleam package, and the Rust toolchain with Cargo for the scorer crate.
 
 ```bash

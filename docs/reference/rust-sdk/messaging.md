@@ -7,7 +7,7 @@ wire. This page specifies `Delivery<T>`, `ReplyTo`, `IntoNodeDest`,
 
 For task-oriented walkthroughs and mailbox patterns (including phase-transition
 stashing, `try_recv` draining, and deferred `ReplyTo` workflows), read the
-[messaging guide](../../guides/messaging.md). For the term shapes `Encode` and
+[messaging guide](../../guides/actors/01-why-processes-and-first-actor.md). For the term shapes `Encode` and
 `Decode` produce, see [Terms and the Rust codec](terms-and-codec.md).
 
 ## `Delivery<T>` and mailbox receives

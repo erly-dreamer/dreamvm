@@ -36,7 +36,7 @@ is a node whose heartbeat counts toward the majority needed to serve
 consistent grains. Give every member the same voter list, including its
 own name in this three-voter cluster.
 
-```rust
+```rust,ignore
 let store = Arc::new(InMemoryGrainStore::new());
 for member in cluster.members() {
     member.node().register_grain::<QuotaWallet>(Arc::clone(&store))?;
@@ -61,7 +61,7 @@ Use `migrate_to` on **the node running the wallet**. In the example's
 `run` function, `wallet_from_alpha` is the client's original reference
 and `SPEND_REQUEST` identifies the spend that already succeeded.
 
-```rust
+```rust,ignore
 let residence = beta.node().grain::<QuotaWallet>(&tenant)
     .migrate_to(&nodes.gamma).await?;
 assert_eq!(residence.node, nodes.gamma);
@@ -104,7 +104,7 @@ into live main copies. A cold main copy folds in its branches on its next
 activation. To request reconciliation explicitly, use the same counter key
 from any connected member after `cluster.heal()` and lease renewal.
 
-```rust
+```rust,ignore
 let hits = alpha.node().grain::<ApiHitCounter>(&counter);
 let merged = alpha.node().grain_host().reconcile_branches(hits.key()).await?;
 let totals = hits.call(CounterCall::Totals, Duration::from_secs(5)).await?;
@@ -126,7 +126,7 @@ three-voter cluster and a wallet running on beta, as in the example
 immediately after the first spend, **before migration**. On a multithreaded
 Tokio runtime, use `block_in_place` for the blocking test hook.
 
-```rust
+```rust,ignore
 let wait = Duration::from_secs(5);
 let wallet = beta.node().grain::<QuotaWallet>(&tenant);
 let departed = tokio::task::block_in_place(|| {

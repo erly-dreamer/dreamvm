@@ -48,7 +48,7 @@ policy caps fuel for module load hooks as well as calls, and `eval_call` takes
 the budget for this particular quote. Rust's `Result` carries a value on
 success or a typed error on failure.
 
-```rust
+```rust,no_run
 use dreamvm::sandbox::{IsolateMemoryQuota, SandboxPolicy, ScriptEvalError, ScriptSandbox};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

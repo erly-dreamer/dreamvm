@@ -158,7 +158,7 @@ total(Items) -> 2 * Items.
 In `build.rs`, name the OTP application and tell Cargo which source to
 compile. `OUT_DIR` is Cargo's private output directory for this build.
 
-```rust
+```rust,no_run
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     dreamvm_build::ErlangApp::new("parcel_rules", "0.1.0")
         .source("fee.erl")
@@ -175,9 +175,12 @@ If it's a fresh project, create its asset directory with
 Point `RebarApp` at the directory containing `rebar.config`.
 
 ```rust
+# fn pack() -> Result<(), Box<dyn std::error::Error>> {
 dreamvm_build::RebarApp::new("beam/parcel_rules")
     .name("parcel_rules")
     .pack_to_out_dir("parcel_rules.zip")?;
+# Ok(())
+# }
 ```
 
 For a Mix application named `:parcel_rules` at version `0.1.0`, save the
@@ -193,16 +196,19 @@ Point `MixApp` at the directory containing `mix.exs`. Both builders write
 the same archive filename, so the Rust embedding step works for either one.
 
 ```rust
+# fn pack() -> Result<(), Box<dyn std::error::Error>> {
 dreamvm_build::MixApp::new("parcel_rules", "0.1.0")
     .project_dir("beam/parcel_rules")
     .pack_to_out_dir("parcel_rules.zip")?;
+# Ok(())
+# }
 ```
 
 Let `src/main.rs` embed the archive and call the rule in a script sandbox.
 Use `"fee"` for the Erlang module or `"Elixir.Fee"` for the compiled Elixir
 module. The one-element Rust tuple supplies the single argument.
 
-```rust
+```rust,ignore
 use dreamvm::sandbox::ScriptSandbox;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -6,7 +6,7 @@ lockfile rules, pre-warmed `.rodata` boot snapshots, archive limits, native
 crate linking, and build provenance.
 
 For a hands-on walkthrough, start with the
-[assembly guide](../../guides/assembly.md). For the full `dreamvm.toml` schema
+[assembly guide](../../guides/build-and-ops/01-single-binary-and-snapshots.md). For the full `dreamvm.toml` schema
 and precedence rules, see the [configuration reference](../configuration.md).
 For production deployment of assembled binaries (`build/<name>`), see
 [Deployment](../operations/deployment.md) and the

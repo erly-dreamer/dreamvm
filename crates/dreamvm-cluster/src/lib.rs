@@ -4,7 +4,7 @@
 //!
 //! `dreamvm-cluster` sits strictly below `dreamvm-host-runtime` so pure-Rust
 //! distributed actor applications (`dreamvm` with `default-features = false,
-//! features = ["actors", "cluster"]`, as in `docs/guides/distributed-clusters.md`)
+//! features = ["actors", "cluster"]`, as in `docs/guides/distribution/01-connecting-nodes.md`)
 //! compile zero `.beam` loader, bytecode interpreter, or Cranelift JIT crates,
 //! and plaintext TCP clustering requires zero C toolchain dependencies.
 //!

@@ -3,7 +3,7 @@
 `dreamvm` converts Rust values directly to and from BEAM terms without an
 intermediate serialization tree. For step-by-step examples of deriving structs,
 enums, and request protocols, start with
-[Messages and terms](../../guides/messages-and-terms.md). Most code imports
+[Messages and terms](../../guides/actors/02-messages-terms-and-codecs.md). Most code imports
 `dreamvm::prelude::*`, with specialized traits and error types under
 `dreamvm::codec`.
 

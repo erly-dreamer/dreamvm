@@ -7,13 +7,13 @@ This page specifies the exact contracts for `VmConfig::enable_dev_reload`,
 `dreamvm::dev`, compile-time `LAYOUT_HASH` survival,
 `stale_dev_resource` errors, and `dreamvm:code_info/0,1` (`DreamVM.code_info/0,1`
 in Elixir). For a step-by-step walkthrough, read
-[Interactive development and hot reload](../../guides/dev-workflow-and-hot-reload.md)
+[Interactive development and hot reload](../../guides/polyglot/06-dev-reload-lints-and-specs.md)
 first.
 
 ## Split between development and production
 
 On Unix, the workstation CLI supports native library reloads during
-`dreamvm dev`. Install it using the [DREAM installation guide](../../guides/install.md).
+`dreamvm dev`. Install it using the [DREAM installation guide](../../guides/start/01-install.md).
 
 - `dreamvm build` links native crates statically into one self-contained
   executable without dynamic library loading.

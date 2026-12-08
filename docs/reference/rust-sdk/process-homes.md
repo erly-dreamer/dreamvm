@@ -10,7 +10,7 @@ to that thread while the process waits.
 - [Work inside a BEAM call](#native-functions-bif-and-call-scoped-values) or [suspend and resume on the caller's pid](#same-pid-reentrant-bif-homes-bifasyncctx-biffiberctx-bifthreadctx).
 - [Handle exit, shutdown, and supervision](#shared-lifecycle-scheduler-safety-and-supervision).
 
-Follow the [process homes guide](../../guides/process-homes.md) to choose a
+Follow the [process homes guide](../../guides/actors/04-process-homes.md) to choose a
 home for your service, or compare the implementations in the
 [Rust process homes example](../../../examples/03-rust-process-homes/).
 
@@ -38,7 +38,7 @@ Implement `TypedGenServer` with `type Calls = calls![...]` and one
 `HandleCall<Req>` per synchronous request type, then pass a factory to
 `ServiceSpec::typed` (so supervised restarts construct fresh state) or pass a
 single-run instance to `Node::spawn_service_once`. For a complete walkthrough,
-see [Getting started](../../guides/getting-started.md).
+see [Getting started](../../guides/start/02-start-from-rust.md).
 
 Callback return types map directly onto OTP `gen_server` shapes:
 
@@ -479,5 +479,5 @@ Any process home can be supervised under `SupervisorSpec` (`Child::service`,
 `Child::process`, `Child::supervisor`). For exact supervisor startup, restart
 intensity, shutdown policies, and error contracts, see
 [Failures, exits, and cancellation](lifecycle.md#links-monitors-and-supervisors)
-and the [supervision guide](../../guides/supervision.md). For mailbox recipes,
-see the [messaging guide](../../guides/messaging.md).
+and the [supervision guide](../../guides/actors/03-supervision-and-failure.md). For mailbox recipes,
+see the [messaging guide](../../guides/actors/01-why-processes-and-first-actor.md).

@@ -154,7 +154,7 @@
 //!
 //! ## Guides
 //!
-//! - [Coming from Rust](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/coming-from-rust.md)
+//! - [Start from Rust](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/start/02-start-from-rust.md)
 //!   introduces services, process homes, ownership, and testing.
 //! - [Embedding DREAM](https://github.com/erly-dreamer/dreamvm/blob/main/docs/reference/rust-sdk/embedding.md) covers runtime
 //!   bundles, multiple VMs, and shutdown.
@@ -1155,41 +1155,158 @@ mod doc_pages {
         RefTermsAndCodec,
         "docs/reference/rust-sdk/terms-and-codec.md"
     );
-    page!(
-        GuideCallingBeamFromRust,
-        "docs/guides/calling-beam-from-rust.md"
-    );
-    page!(
-        GuideCallingRustFromBeam,
-        "docs/guides/calling-rust-from-beam.md"
-    );
-    page!(GuideComingFromRust, "docs/guides/coming-from-rust.md");
-    page!(
-        GuideDevWorkflow,
-        "docs/guides/dev-workflow-and-hot-reload.md"
-    );
-    #[cfg(feature = "cluster")]
-    page!(
-        GuideDistributedClusters,
-        "docs/guides/distributed-clusters.md"
-    );
-    #[cfg(feature = "grains")]
-    page!(GuideDurableGrains, "docs/guides/durable-grains.md");
-    page!(GuideEmbedding, "docs/guides/embedding.md");
-    page!(
-        GuideErrorsAndLifecycle,
-        "docs/guides/errors-and-lifecycle.md"
-    );
-    page!(GuideGettingStarted, "docs/guides/getting-started.md");
-    page!(GuideMessagesAndTerms, "docs/guides/messages-and-terms.md");
-    page!(GuideMessaging, "docs/guides/messaging.md");
-    page!(GuideObservability, "docs/guides/observability.md");
-    page!(GuidePerformance, "docs/guides/performance.md");
-    page!(GuideProcessHomes, "docs/guides/process-homes.md");
-    page!(GuideScriptSandbox, "docs/guides/script-sandbox.md");
-    page!(GuideSharedState, "docs/guides/shared-state.md");
-    page!(GuideSupervision, "docs/guides/supervision.md");
-    page!(GuideTroubleshooting, "docs/guides/troubleshooting.md");
+    #[cfg(feature = "full")]
+    mod guides {
+        page!(GuideInstall, "docs/guides/start/01-install.md");
+        page!(
+            GuideStartFromRust,
+            "docs/guides/start/02-start-from-rust.md"
+        );
+        page!(
+            GuideStartFromBeam,
+            "docs/guides/start/03-start-from-beam.md"
+        );
+        page!(
+            GuideTroubleshooting,
+            "docs/guides/start/04-troubleshooting.md"
+        );
+
+        page!(
+            GuideWhyProcessesAndFirstActor,
+            "docs/guides/actors/01-why-processes-and-first-actor.md"
+        );
+        page!(
+            GuideMessagesTermsAndCodecs,
+            "docs/guides/actors/02-messages-terms-and-codecs.md"
+        );
+        page!(
+            GuideSupervisionAndFailure,
+            "docs/guides/actors/03-supervision-and-failure.md"
+        );
+        page!(GuideProcessHomes, "docs/guides/actors/04-process-homes.md");
+        page!(GuideSharedState, "docs/guides/actors/05-shared-state.md");
+
+        page!(
+            GuideRustBifsForBeam,
+            "docs/guides/polyglot/01-rust-bifs-for-beam.md"
+        );
+        page!(
+            GuideReentrantBifsAndClosures,
+            "docs/guides/polyglot/02-reentrant-bifs-and-closures.md"
+        );
+        page!(
+            GuideCallingBeamFromRust,
+            "docs/guides/polyglot/03-calling-beam-from-rust.md"
+        );
+        page!(
+            GuideElixirWithRust,
+            "docs/guides/polyglot/04-elixir-with-rust.md"
+        );
+        page!(
+            GuideErlangAndGleamWithRust,
+            "docs/guides/polyglot/05-erlang-and-gleam-with-rust.md"
+        );
+        page!(
+            GuideDevReloadLintsAndSpecs,
+            "docs/guides/polyglot/06-dev-reload-lints-and-specs.md"
+        );
+        page!(
+            GuideMigratingRustlerNifs,
+            "docs/guides/polyglot/07-migrating-rustler-nifs.md"
+        );
+
+        page!(
+            GuideWhatIsAGrain,
+            "docs/guides/grains/01-what-is-a-grain.md"
+        );
+        page!(
+            GuidePersistenceAndBackends,
+            "docs/guides/grains/02-persistence-and-backends.md"
+        );
+        page!(
+            GuidePassivationEffectsAndReminders,
+            "docs/guides/grains/03-passivation-effects-and-reminders.md"
+        );
+        page!(
+            GuideSchemaEvolution,
+            "docs/guides/grains/04-schema-evolution.md"
+        );
+        page!(
+            GuideElixirAndErlangGrains,
+            "docs/guides/grains/05-elixir-and-erlang-grains.md"
+        );
+
+        page!(
+            GuideConnectingNodes,
+            "docs/guides/distribution/01-connecting-nodes.md"
+        );
+        page!(
+            GuideTlsQuicAndTopologies,
+            "docs/guides/distribution/02-tls-quic-and-topologies.md"
+        );
+        page!(
+            GuideClusteredGrainsAndMigration,
+            "docs/guides/distribution/03-clustered-grains-and-migration.md"
+        );
+
+        page!(
+            GuideTestingRustAndBeam,
+            "docs/guides/testing-and-sim/01-testing-rust-and-beam.md"
+        );
+        page!(
+            GuideDeterministicSimulation,
+            "docs/guides/testing-and-sim/02-deterministic-simulation.md"
+        );
+        page!(
+            GuideChaosAndShrinking,
+            "docs/guides/testing-and-sim/03-chaos-and-shrinking.md"
+        );
+
+        page!(
+            GuideMetricsLoggingAndTop,
+            "docs/guides/observability-and-debugging/01-metrics-logging-and-top.md"
+        );
+        page!(
+            GuideProfilingAndTuning,
+            "docs/guides/observability-and-debugging/02-profiling-and-tuning.md"
+        );
+        page!(
+            GuideTimeTravelAndForensics,
+            "docs/guides/observability-and-debugging/03-time-travel-and-forensics.md"
+        );
+
+        page!(
+            GuideSingleBinaryAndSnapshots,
+            "docs/guides/build-and-ops/01-single-binary-and-snapshots.md"
+        );
+        page!(
+            GuideCodegenShakingAndCrossBuilds,
+            "docs/guides/build-and-ops/02-codegen-shaking-and-cross-builds.md"
+        );
+        page!(
+            GuideProductionDaemonsAndReleases,
+            "docs/guides/build-and-ops/03-production-daemons-and-releases.md"
+        );
+
+        page!(GuideSandboxing, "docs/guides/sandboxing.md");
+
+        page!(
+            GuideAxumTokioEmbedding,
+            "docs/guides/cookbook/axum-tokio-embedding.md"
+        );
+        page!(
+            GuideBackpressureAndBoundedWork,
+            "docs/guides/cookbook/backpressure-and-bounded-work.md"
+        );
+        page!(
+            GuideCiDifferentialTesting,
+            "docs/guides/cookbook/ci-differential-testing.md"
+        );
+        page!(
+            GuideCustomGrainStorage,
+            "docs/guides/cookbook/custom-grain-storage.md"
+        );
+    }
 }
 
 /// The application prelude: `use dreamvm::prelude::*;`.

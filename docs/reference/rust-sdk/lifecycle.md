@@ -6,8 +6,7 @@ errors to Rust callers, and exit a process when its supervisor should decide
 how to recover.
 
 For task-oriented walkthroughs, read
-[Errors and lifecycle](../../guides/errors-and-lifecycle.md) and
-[Supervision](../../guides/supervision.md). For process-home selection, see
+[Supervision and failure](../../guides/actors/03-supervision-and-failure.md). For process-home selection, see
 [Choose where native Rust runs](process-homes.md).
 
 ## What crosses each boundary

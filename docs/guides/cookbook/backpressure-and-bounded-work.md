@@ -53,7 +53,7 @@ refused increment distinct from one whose result is unknown. After registration,
 get a handle for one key with `let counter = node.grain::<Counter>("ridge");`
 and pass `&counter` to `increment`.
 
-```rust
+```rust,ignore
 use dreamvm::grain::GrainRef;
 use std::time::Duration;
 

@@ -172,7 +172,7 @@ version, load `Elixir.NapTimer.beam` wherever you see `nap_timer.beam`.
 Also load `Elixir.Process.beam` with the same method before calling
 `wait` or `close_month`.
 
-```rust
+```rust,test_harness,no_run
 use dreamvm_test::{Atom, SimVm, TestVmError, assert_deterministic_across_seeds};
 
 #[dreamvm_test::test(sim, schedulers = 2, seeds = 4)]
@@ -214,7 +214,7 @@ and read the elapsed virtual time back from Rust. In the constructor,
 `2` sets the number of schedulers per node, `42` is the seed, and the bare
 name `"b"` becomes the node name `b@sim`.
 
-```rust
+```rust,test_harness,no_run
 use dreamvm_test::{Atom, SimCluster, TestVmError};
 
 #[test]

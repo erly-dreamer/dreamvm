@@ -9,8 +9,8 @@ build provenance, and compatibility reports.
 
 For interactive workflows (`FlightRing`, `dreamvm top`, `dreamvm inspect
 crashdump`, `#[derive(Inspect)]`, and stitched debugging), read the
-[observability guide](../../guides/observability.md) and the
-[debugging guide](../../guides/debugging.md).
+[observability guide](../../guides/observability-and-debugging/01-metrics-logging-and-top.md) and the
+[debugging guide](../../guides/observability-and-debugging/03-time-travel-and-forensics.md).
 
 ## Standard BEAM `process_info/2` on native processes
 
@@ -266,7 +266,7 @@ routing the payload.
 Message tracing observes mailbox boundaries rather than wall-clock time inside
 Rust callbacks. For stitched BEAM and native stack frames on crashes, tail-call
 `ShadowRing` history, and interactive inspection, see the
-[debugging guide](../../guides/debugging.md).
+[debugging guide](../../guides/observability-and-debugging/03-time-travel-and-forensics.md).
 
 ## Typed Rust introspection (`ProcessSummary` and `MemoryStats`)
 

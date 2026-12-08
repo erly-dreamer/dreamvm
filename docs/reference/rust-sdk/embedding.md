@@ -10,7 +10,7 @@ load, which host facilities to share, and when to shut down.
 - [Lend a Tokio runtime](#lending-a-tokio-runtime-and-running-multiple-local-vms) or [join a distributed cluster](#run-as-a-distributed-node).
 - [Set resource limits and OS signals](#resource-ceilings-slice-budgets-arguments-and-os-signals), [share Rust values](#share-rust-values-inside-one-vm), or [stop the VM](#explicit-shutdown-vmstop-and-shutdownerror).
 
-For a working host, follow the [embedding guide](../../guides/embedding.md) or
+For a working host, follow the [embedding guide](../../guides/start/02-start-from-rust.md) or
 try the [examples](../../../examples/README.md). The
 [ownership and lifetime concept](../../concepts/ownership-and-lifetime.md)
 explains which handles can outlive a process.
@@ -204,7 +204,7 @@ async fn install_rules(node: &Node) -> Result<(), CompileError> {
 ```
 
 For test-focused OTP and Elixir VM builders, see
-[Testing from Rust](../../guides/testing-from-rust.md).
+[Testing from Rust](../../guides/testing-and-sim/01-testing-rust-and-beam.md).
 
 Every embedded VM with the BEAM engine (`beam-core` or `full`) loads DREAM's
 own BEAM modules at boot: the Erlang modules `dreamvm`, `dreamvm_native`,

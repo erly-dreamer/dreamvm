@@ -18,6 +18,8 @@ journal and becomes eligible after five minutes. Use `idle_timeout(None)`
 to exclude this type from idle sweeps.
 
 ```rust
+# use dreamvm::grain::{DurabilityMode, GrainOptions};
+# use std::time::Duration;
 const OPTIONS: GrainOptions = GrainOptions::single()
     .durability(DurabilityMode::Journal)
     .idle_timeout(Some(Duration::from_secs(300)));
@@ -28,11 +30,16 @@ Replace the passivation call in Chapter 1's `main` with this
 block, between the second and third crossings. Run it with `cargo run`.
 
 ```rust
+# use dreamvm::grain::{GrainError, GrainRef, GrainSpec};
+# use std::time::Duration;
+# async fn passivate<G: GrainSpec>(ridge: &GrainRef<G>, wait: Duration) -> Result<(), GrainError> {
 use dreamvm::grain::PassivationOutcome;
 
 let stopped = ridge.passivate(wait).await?;
 assert!(matches!(stopped, PassivationOutcome::Passivated { .. }));
 assert_eq!(ridge.await_passivation(wait).await?, PassivationOutcome::AlreadyCold);
+# Ok(())
+# }
 ```
 
 The first call asked the ridge worker to finish its turn, save its count,
@@ -66,12 +73,16 @@ and shares one deadline across the batch. A crossing that just arrived
 keeps the ridge out of the batch until its quiet period has elapsed.
 
 ```rust
+# use dreamvm::process::Node;
+# use std::time::Duration;
+# async fn sweep(node: &Node, wait: Duration) {
 let sweep = node.sweep_idle_grains_now_async(wait).await;
 println!("{} saved, {} already gone, {} timed out",
     sweep.passivated, sweep.already_cold, sweep.timed_out);
 for (key, error) in sweep.failed {
     eprintln!("{key:?}: {error}");
 }
+# }
 ```
 
 With a five-minute idle timeout, this sweep finds no candidates. To see
@@ -89,7 +100,7 @@ Bob's account checks whether the sender qualifies for a fee waiver before it
 reports the incoming transfer. Inside the handler, the reference you get
 from `ctx.grain` carries the transfer's call chain and remaining deadline.
 
-```rust
+```rust,ignore
 let waiver = ctx.grain::<LedgerGrain>(&sender).call(LedgerCall::FeeWaiver).await?;
 ```
 
@@ -101,7 +112,7 @@ on the same scoped reference. It can't extend the caller's deadline.
 Bob's `receive_transfer` handler then asks the audit service for a receipt.
 The example uses an in-memory service that counts how often it's called.
 
-```rust
+```rust,ignore
 let receipt = ctx
     .effect(|| Ok(audit_gateway::report_transfer(&transfer_id, cents)))
     .await?;
@@ -123,10 +134,14 @@ The ledger schedules a one-shot reminder in the same handler. Its deadline
 is in Unix epoch milliseconds, and the receipt travels with it as bytes.
 
 ```rust
+# use dreamvm::grain::{GrainCtx, GrainError, GrainSpec, ReminderSchedule};
+# async fn schedule<G: GrainSpec>(ctx: &GrainCtx<G>, settle_at_ms: u64, receipt: String) -> Result<(), GrainError> {
 let schedule = ReminderSchedule::OneShot { due_epoch_ms: settle_at_ms };
 let reminder_id = ctx
     .schedule_reminder("settlement", schedule, receipt.clone().into_bytes())
     .await?;
+# Ok(())
+# }
 ```
 
 Keep the returned ID if the transfer can be cancelled. Within a later
@@ -134,7 +149,7 @@ turn, `ctx.cancel_reminder(reminder_id).await?` tells you whether a
 reminder was removed. When settlement comes due, DREAM wakes the account
 and delivers the saved bytes to its `GrainSpec` callback.
 
-```rust
+```rust,ignore
 async fn on_reminder(reminder: ReminderDelivery, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
     let receipt = String::from_utf8_lossy(&reminder.payload);
     ctx.update(|s| s.settlement_notices.push(format!("settled {receipt}")));

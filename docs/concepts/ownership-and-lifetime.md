@@ -92,6 +92,6 @@ if called from a DREAM scheduler, a fiber, or a current-thread Tokio runtime.
 
 ## Related
 
-- [Embedding DREAM](../guides/embedding.md) walks through a host that owns its VM.
-- [Errors and process lifecycle](../guides/errors-and-lifecycle.md) explains exit reasons and shutdown outcomes.
+- [Embedding DREAM](../guides/start/02-start-from-rust.md) walks through a host that owns its VM.
+- [Errors and process lifecycle](../guides/actors/03-supervision-and-failure.md) explains exit reasons and shutdown outcomes.
 - [The process model](process-model.md) shows how a supervisor takes responsibility for a worker.

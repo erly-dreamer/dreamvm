@@ -66,6 +66,6 @@ spells out which operations can park each kind of caller.
 
 ## Related
 
-- [Process homes](../guides/process-homes.md) walks through choosing a home for a Rust worker.
-- [Performance and scheduling](../guides/performance.md) covers measuring scheduler and message costs.
+- [Process homes](../guides/actors/04-process-homes.md) walks through choosing a home for a Rust worker.
+- [Performance and scheduling](../guides/observability-and-debugging/02-profiling-and-tuning.md) covers measuring scheduler and message costs.
 - The [BEAM compatibility matrix](../reference/beam-compat-matrix.md) covers explicit process suspension and receive timeouts.
