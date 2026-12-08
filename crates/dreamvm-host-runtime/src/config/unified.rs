@@ -668,7 +668,7 @@ pub struct ProjectTable {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RustTable {
-    /// Path to `Cargo.toml` (auto-discovered at `./Cargo.toml` or `./native/Cargo.toml` when unset).
+    /// Path to `Cargo.toml`. When unset, discover manifests in the root, in `native/`, and in immediate children of `native/` and `crates/`.
     #[serde(default)]
     pub manifest: Option<PathBuf>,
     /// Optional Cargo binary target name when a workspace defines multiple binaries.
@@ -5364,10 +5364,8 @@ pub struct DetectedProjectLayout {
     pub runtime: ProjectRuntime,
     /// Discovered BEAM build tool (`mix` / `gleam` / `rebar3`), when present.
     pub beam_kind: Option<BeamProjectKind>,
-    /// Discovered `native/Cargo.toml` companion crate directory in a BEAM-first project.
-    pub has_native_cargo: bool,
-    /// Discovered root `Cargo.toml` in a Rust-first project.
-    pub has_root_cargo: bool,
+    /// Discovered Cargo manifest paths relative to the project root.
+    pub cargo_manifests: Vec<PathBuf>,
 }
 
 fn extract_mix_app_name(src: &str) -> Option<String> {
@@ -5389,8 +5387,37 @@ fn extract_toml_package_name(src: &str, section: Option<&str>) -> Option<String>
     }
 }
 
+/// Discover Cargo manifests in the conventional native, workspace, and root layouts.
+#[must_use]
+pub fn discover_cargo_manifests(project_root: &Path) -> Vec<PathBuf> {
+    let mut manifests: Vec<_> = ["native/Cargo.toml", "native/service/Cargo.toml"]
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|manifest| project_root.join(manifest).is_file())
+        .collect();
+    for dir in ["native", "crates"] {
+        if dir == "crates" && project_root.join("Cargo.toml").is_file() {
+            manifests.push(PathBuf::from("Cargo.toml"));
+        }
+        let start = manifests.len();
+        manifests.extend(
+            std::fs::read_dir(project_root.join(dir))
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|entry| Path::new(dir).join(entry.file_name()).join("Cargo.toml"))
+                .filter(|manifest| {
+                    manifest != Path::new("native/service/Cargo.toml")
+                        && project_root.join(manifest).is_file()
+                }),
+        );
+        manifests[start..].sort();
+    }
+    manifests
+}
+
 /// Auto-detect Mix (`mix.exs`), Gleam (`gleam.toml`), rebar3 (`rebar.config`), and Cargo
-/// (`./Cargo.toml`, `./native/Cargo.toml`) manifests in `project_root`.
+/// manifests in `project_root` and its conventional Cargo directories.
 ///
 /// When several BEAM manifests are present, the first match in `mix.exs` >
 /// `gleam.toml` > `rebar.config` order wins; the root `Cargo.toml` is only
@@ -5408,10 +5435,7 @@ pub fn detect_project_layout(project_root: &Path) -> DetectedProjectLayout {
     let gleam_path = project_root.join("gleam.toml");
     let rebar_path = project_root.join("rebar.config");
     let root_cargo = project_root.join("Cargo.toml");
-    let native_cargo = project_root.join("native").join("Cargo.toml");
-
-    let has_native_cargo = native_cargo.is_file();
-    let has_root_cargo = root_cargo.is_file();
+    let cargo_manifests = discover_cargo_manifests(project_root);
 
     if mix_path.is_file() {
         let name = std::fs::read_to_string(&mix_path)
@@ -5422,8 +5446,7 @@ pub fn detect_project_layout(project_root: &Path) -> DetectedProjectLayout {
             name,
             runtime: ProjectRuntime::Elixir,
             beam_kind: Some(BeamProjectKind::Mix),
-            has_native_cargo,
-            has_root_cargo,
+            cargo_manifests,
         };
     }
 
@@ -5436,8 +5459,7 @@ pub fn detect_project_layout(project_root: &Path) -> DetectedProjectLayout {
             name,
             runtime: ProjectRuntime::Otp,
             beam_kind: Some(BeamProjectKind::Gleam),
-            has_native_cargo,
-            has_root_cargo,
+            cargo_manifests,
         };
     }
 
@@ -5446,12 +5468,11 @@ pub fn detect_project_layout(project_root: &Path) -> DetectedProjectLayout {
             name: fallback_name,
             runtime: ProjectRuntime::Otp,
             beam_kind: Some(BeamProjectKind::Rebar3),
-            has_native_cargo,
-            has_root_cargo,
+            cargo_manifests,
         };
     }
 
-    let name = if has_root_cargo {
+    let name = if root_cargo.is_file() {
         std::fs::read_to_string(&root_cargo)
             .ok()
             .and_then(|s| extract_toml_package_name(&s, Some("package")))
@@ -5464,8 +5485,7 @@ pub fn detect_project_layout(project_root: &Path) -> DetectedProjectLayout {
         name,
         runtime: ProjectRuntime::None,
         beam_kind: None,
-        has_native_cargo,
-        has_root_cargo,
+        cargo_manifests,
     }
 }
 
@@ -5500,12 +5520,18 @@ pub fn render_starter_dream_toml(layout: &DetectedProjectLayout) -> String {
     let _ = writeln!(out, "\n[rust]");
     let _ = writeln!(
         out,
-        "# Auto-discovers ./Cargo.toml (Rust-first) or ./native/Cargo.toml and ./native/service/Cargo.toml (BEAM-first) via `cargo metadata`."
+        "# Auto-discovers Cargo.toml, native/Cargo.toml, native/*/Cargo.toml, and crates/*/Cargo.toml."
     );
-    if layout.has_native_cargo {
-        let _ = writeln!(out, "manifest = \"native/Cargo.toml\"");
-    } else {
-        let _ = writeln!(out, "# manifest = \"Cargo.toml\"");
+    match layout.cargo_manifests.as_slice() {
+        [manifest] if manifest != Path::new("Cargo.toml") => {
+            let path = manifest
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let _ = writeln!(out, "manifest = {}", toml_str(&path));
+        }
+        _ => {
+            let _ = writeln!(out, "# manifest = \"Cargo.toml\"");
+        }
     }
     let _ = writeln!(out, "# features = []");
     let _ = writeln!(
@@ -7727,6 +7753,21 @@ mod tests {
         // The environment wins per variable.
         assert_eq!(config.release.vsn.as_deref(), Some("2.0".as_ref()));
         assert_eq!(config.release.root.as_deref(), Some("/rel".as_ref()));
+    }
+
+    #[test]
+    fn mix_starter_names_the_discovered_native_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("mix.exs"), "def project, do: [app: :store]").unwrap();
+        let cargo = Path::new("native/my_nif/Cargo.toml");
+        std::fs::create_dir_all(root.join(cargo).parent().unwrap()).unwrap();
+        std::fs::write(root.join(cargo), "[package]\nname = \"my_nif\"\n").unwrap();
+
+        let starter = generate_starter_dream_toml(root);
+        let config = UnifiedDreamToml::parse(&starter).expect(&starter);
+        assert_eq!(config.project.name.as_deref(), Some("store"));
+        assert_eq!(config.rust.manifest.as_deref(), Some(cargo));
     }
 
     #[test]

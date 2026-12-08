@@ -2,7 +2,7 @@
 //! rebar3, or Cargo project directory, and ignore `/dreamvm.local.toml`, `/.dreamvm/`, and
 //! `/build/` in `.gitignore`.
 //!
-//! When the directory holds a Cargo project (`native/Cargo.toml` or a root `Cargo.toml`) and this
+//! When the directory holds a Cargo project and this
 //! `dreamvm` carries its bundled source (the default `embedded-source` feature), init also extracts
 //! that source to `.dreamvm/source` and adds `.cargo/config.toml` `[patch.crates-io]` entries so
 //! `rust-analyzer` and `cargo check` work immediately. Without the bundled source it says so and
@@ -18,7 +18,7 @@ use std::process::ExitCode;
 
 use clap::Args;
 use dreamvm_host_runtime::config::unified::{
-    DetectedProjectLayout, UnifiedConfigError, detect_project_layout, init_dreamvm_toml_in_dir,
+    UnifiedConfigError, UnifiedDreamToml, detect_project_layout, init_dreamvm_toml_in_dir,
 };
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
@@ -33,6 +33,11 @@ pub struct InitArgs {
     /// Overwrite an existing `dreamvm.toml`.
     #[arg(long)]
     pub force: bool,
+
+    /// Materialize `.dreamvm/source` and `.cargo/config.toml` for all discovered
+    /// leaf Rust crates without overwriting an existing `dreamvm.toml`.
+    #[arg(long = "sync-sdk")]
+    pub sync_sdk: bool,
 }
 
 fn refuse_overwrite(path: &Path) -> ExitCode {
@@ -51,15 +56,38 @@ pub fn run(args: InitArgs) -> ExitCode {
         return ExitCode::from(EXIT_USAGE);
     }
 
+    let layout = detect_project_layout(&root);
     let dream_toml_path = root.join("dreamvm.toml");
+    if args.sync_sdk {
+        let mut manifests = layout.cargo_manifests;
+        let result = (|| {
+            if let Some(manifest) = configured_cargo_manifest(&dream_toml_path)? {
+                manifests.retain(|candidate| root.join(candidate) != root.join(&manifest));
+                manifests.insert(0, manifest);
+            }
+            if manifests.is_empty() || !crate::build_cmd::has_embedded_source() {
+                return Err("no Cargo project found or no bundled DREAM source".to_owned());
+            }
+            materialize_sdk_patches_for_existing_cargo(&root, &manifests)
+        })();
+        if let Err(error) = result {
+            eprintln!("dreamvm init --sync-sdk: {error}");
+            return ExitCode::FAILURE;
+        }
+        println!("SDK patches synchronized for all discovered Rust crates.");
+        return ExitCode::from(EXIT_SUCCESS);
+    }
+
+    let has_cargo = !layout.cargo_manifests.is_empty();
+    let sdk_prepared = has_cargo && crate::build_cmd::has_embedded_source();
     if dream_toml_path.exists() && !args.force {
         return refuse_overwrite(&dream_toml_path);
     }
 
-    let layout = detect_project_layout(&root);
-    let has_cargo = layout.has_native_cargo || layout.has_root_cargo;
-    let sdk_prepared = has_cargo && crate::build_cmd::has_embedded_source();
-    if sdk_prepared && let Err(error) = materialize_sdk_patches_for_existing_cargo(&root, &layout) {
+    if sdk_prepared
+        && let Err(error) =
+            materialize_sdk_patches_for_existing_cargo(&root, &layout.cargo_manifests)
+    {
         eprintln!("dreamvm init: {error}");
         return ExitCode::FAILURE;
     }
@@ -87,44 +115,72 @@ pub fn run(args: InitArgs) -> ExitCode {
     println!();
     println!("Next:");
     println!("  dreamvm check    validate dreamvm.toml and the project sources");
+    println!("  dreamvm dev      start the dev server with hot reload");
     println!("  dreamvm run      run the project");
     println!("  dreamvm test     run the project's tests");
     println!("  dreamvm build    write a self-contained executable to build/");
     ExitCode::from(EXIT_SUCCESS)
 }
 
+fn configured_cargo_manifest(path: &Path) -> Result<Option<PathBuf>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => UnifiedDreamToml::parse(&raw)
+            .map(|config| config.rust.manifest)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+    }
+}
+
 /// Materialize `<project_root>/.dreamvm/source` and write `.cargo/config.toml` `[patch.crates-io]`
-/// entries for `<cargo_dir>` (`native/` or project root) so `rust-analyzer`, `cargo check`,
+/// entries for the Cargo directories so `rust-analyzer`, `cargo check`,
 /// `cargo clippy`, and `cargo test` work out of the box without running `dreamvm build` first.
 ///
 /// Cargo is asked about every manifest first, so one it cannot read fails the command before
 /// anything is written.
 pub(crate) fn materialize_sdk_patches_for_existing_cargo(
     project_root: &Path,
-    layout: &DetectedProjectLayout,
+    manifests: &[PathBuf],
 ) -> Result<(), String> {
     let mut plans = Vec::new();
-    for (present, cargo_dir, depth) in [
-        (layout.has_native_cargo, project_root.join("native"), 1),
-        (layout.has_root_cargo, project_root.to_path_buf(), 0),
-    ] {
-        if present {
+    let project_root = project_root
+        .canonicalize()
+        .map_err(|error| format!("cannot open {}: {error}", project_root.display()))?;
+    let mut seen = BTreeSet::new();
+    for manifest in manifests {
+        let manifest = project_root.join(manifest);
+        if !manifest.is_file() {
+            return Err(format!(
+                "Cargo manifest {} does not exist",
+                manifest.display()
+            ));
+        }
+        let cargo_dir = manifest
+            .parent()
+            .expect("an absolute manifest path has a parent")
+            .canonicalize()
+            .map_err(|error| format!("cannot open {}: {error}", manifest.display()))?;
+        if seen.insert(cargo_dir.clone()) {
+            let source_root = cargo_dir.strip_prefix(&project_root).map_or_else(
+                |_| project_root.join(bundled_source_root(0)),
+                |relative| bundled_source_root(relative.components().count()),
+            );
             plans.push((
                 cargo_workspace_root(&cargo_dir)?,
                 sdk_patches_needed(&cargo_dir)?,
                 cargo_dir,
-                depth,
+                source_root,
             ));
         }
     }
 
-    crate::build_cmd::materialize_runtime_source(project_root)?;
-    ensure_gitignore_line(project_root, "/.dreamvm/")?;
-    for (lock_dir, wanted, cargo_dir, depth) in plans {
+    crate::build_cmd::materialize_runtime_source(&project_root)?;
+    ensure_gitignore_line(&project_root, "/.dreamvm/")?;
+    for (lock_dir, wanted, cargo_dir, source_root) in plans {
         ensure_cargo_sdk_patch_config(
             &cargo_dir,
             &lock_dir,
-            &bundled_source_root(depth),
+            &source_root,
             &project_root.join(".dreamvm/source/dreamvm/Cargo.lock"),
             &wanted,
         )?;
@@ -903,20 +959,56 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "embedded-source")]
+    fn sync_sdk_patches_explicit_and_conventional_manifests_without_rewriting_dream_toml() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = "[rust]\nmanifest = \"custom/callback/Cargo.toml\"\n# keep this comment\n";
+        std::fs::write(root.path().join("dreamvm.toml"), manifest).unwrap();
+        for (dir, name) in [
+            ("custom/callback", "callback"),
+            ("native/my_nif", "my-nif"),
+            ("crates/service", "service"),
+        ] {
+            let cargo_dir = root.path().join(dir);
+            std::fs::create_dir_all(cargo_dir.join("src")).unwrap();
+            std::fs::write(cargo_dir.join("src/lib.rs"), "").unwrap();
+            std::fs::write(
+                cargo_dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+        }
+
+        for _ in 0..2 {
+            assert_eq!(
+                run(InitArgs {
+                    path: Some(root.path().to_path_buf()),
+                    force: true,
+                    sync_sdk: true,
+                }),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("dreamvm.toml")).unwrap(),
+                manifest
+            );
+            for dir in ["custom/callback", "native/my_nif", "crates/service"] {
+                assert_eq!(
+                    patches(&root.path().join(dir))["dreamvm"]["path"].as_str(),
+                    Some("../../.dreamvm/source/dreamvm/crates/dreamvm")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn an_unreadable_workspace_fails_init_before_anything_is_written() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("native/src")).unwrap();
         std::fs::write(dir.path().join("native/src/lib.rs"), "").unwrap();
         std::fs::write(dir.path().join("native/Cargo.toml"), "[package\n").unwrap();
-        let layout = DetectedProjectLayout {
-            name: "unreadable".to_owned(),
-            runtime: dreamvm_host_runtime::config::unified::ProjectRuntime::Minimal,
-            beam_kind: None,
-            has_native_cargo: true,
-            has_root_cargo: false,
-        };
-
-        let error = materialize_sdk_patches_for_existing_cargo(dir.path(), &layout).unwrap_err();
+        let manifests = [PathBuf::from("native/Cargo.toml")];
+        let error = materialize_sdk_patches_for_existing_cargo(dir.path(), &manifests).unwrap_err();
         assert!(error.contains("native"), "{error}");
         let mut entries: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()

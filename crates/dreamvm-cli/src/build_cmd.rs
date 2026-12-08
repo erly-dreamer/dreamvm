@@ -106,7 +106,7 @@ pub(crate) struct ResolvedRustBuild {
     pub build_tool: RustBuildTool,
     pub rustflags: Vec<String>,
     pub lockfile_path: Option<PathBuf>,
-    pub companion_modules: Vec<String>,
+    pub companion_modules: Option<Vec<String>>,
 }
 
 impl Default for ResolvedRustBuild {
@@ -121,7 +121,7 @@ impl Default for ResolvedRustBuild {
             build_tool: RustBuildTool::Cargo,
             rustflags: Vec::new(),
             lockfile_path: None,
-            companion_modules: Vec::new(),
+            companion_modules: None,
         }
     }
 }
@@ -642,7 +642,7 @@ impl BuildManifest {
                 build_tool: eff.rust_build_tool,
                 rustflags: eff.rust_rustflags.clone(),
                 lockfile_path: None,
-                companion_modules: eff.rust_companion_modules.clone().unwrap_or_default(),
+                companion_modules: eff.rust_companion_modules.clone(),
             },
             build: ResolvedBuildPolicy {
                 profile: resolved.active_profile.clone(),
@@ -680,38 +680,34 @@ fn embedded_entry(entry: Option<&str>) -> Result<Option<String>, BuildError> {
     }
 }
 
-/// Auto-discover Cargo workspace/package manifests from `manifest.rust` (or `./native/Cargo.toml`,
-/// `./native/service/Cargo.toml`, `./Cargo.toml`) and populate `manifest.native.crates` and
-/// `manifest.rust.lockfile_path`.
+/// Populate the native libraries and primary lockfile from an explicit Cargo
+/// manifest or the project's conventional Cargo layouts.
 pub(crate) fn discover_rust_crates(
     manifest: &mut BuildManifest,
     manifest_dir: &Path,
 ) -> Result<(), BuildError> {
-    let (cargo_toml_path, explicit_manifest) = if let Some(rel) = &manifest.rust.manifest {
-        if rel.as_os_str().is_empty() {
+    let explicit_manifest = manifest.rust.manifest.is_some();
+    let manifests = if let Some(path) = &manifest.rust.manifest {
+        if path.as_os_str().is_empty() {
             return Err(BuildError::BadEntry(
                 "rust.manifest must not be empty".to_owned(),
             ));
         }
-        let path = if rel.is_absolute() {
-            rel.clone()
-        } else {
-            manifest_dir.join(rel)
-        };
+        let path = manifest_dir.join(path);
         if !path.is_file() {
             return Err(BuildError::BadEntry(format!(
                 "rust.manifest {} does not exist",
                 path.display()
             )));
         }
-        (path, true)
-    } else if manifest_dir.join("native/Cargo.toml").is_file() {
-        (manifest_dir.join("native/Cargo.toml"), false)
-    } else if manifest_dir.join("native/service/Cargo.toml").is_file() {
-        (manifest_dir.join("native/service/Cargo.toml"), false)
-    } else if manifest_dir.join("Cargo.toml").is_file() {
-        (manifest_dir.join("Cargo.toml"), false)
+        vec![path]
     } else {
+        dreamvm_host_runtime::config::unified::discover_cargo_manifests(manifest_dir)
+            .into_iter()
+            .map(|path| manifest_dir.join(path))
+            .collect()
+    };
+    let Some(primary) = manifests.first() else {
         if !manifest.rust.packages.is_empty() {
             return Err(BuildError::BadEntry(
                 "rust.packages was specified, but no Cargo.toml was found".to_owned(),
@@ -720,124 +716,146 @@ pub(crate) fn discover_rust_crates(
         return Ok(());
     };
 
-    let root_raw = std::fs::read_to_string(&cargo_toml_path).map_err(|e| {
-        BuildError::BadEntry(format!("cannot read {}: {e}", cargo_toml_path.display()))
-    })?;
-    let root_doc: toml::Table = toml::from_str(&root_raw).map_err(|e| {
-        BuildError::BadEntry(format!("cannot parse {}: {e}", cargo_toml_path.display()))
-    })?;
-    let manifest_parent = cargo_toml_path.parent().unwrap_or(manifest_dir);
-    let workspace = cargo_workspace(&cargo_toml_path).map_err(BuildError::BadEntry)?;
-    let workspace_root = workspace.root;
-    let ws_deps = workspace.dependencies;
-    manifest.rust.lockfile_path = Some(workspace_root.join("Cargo.lock"));
-
-    let mut member_manifests: Vec<(PathBuf, toml::Table)> = Vec::new();
-    if root_doc.contains_key("package") {
-        member_manifests.push((cargo_toml_path.clone(), root_doc.clone()));
-    }
-    if root_doc.contains_key("workspace") {
-        for member_toml in cargo_workspace_members(&cargo_toml_path, manifest_parent)? {
-            if member_toml == cargo_toml_path {
-                continue;
-            }
-            let raw = std::fs::read_to_string(&member_toml).map_err(|e| {
-                BuildError::BadEntry(format!("cannot read {}: {e}", member_toml.display()))
-            })?;
-            let doc: toml::Table = toml::from_str(&raw).map_err(|e| {
-                BuildError::BadEntry(format!("cannot parse {}: {e}", member_toml.display()))
-            })?;
-            member_manifests.push((member_toml, doc));
-        }
-    }
-
-    let single_package_manifest = member_manifests.len() == 1
-        && !root_doc.contains_key("workspace")
-        || (member_manifests.len() == 1 && root_doc.contains_key("package"));
     let mut found_requested = BTreeSet::new();
     let mut discovered = Vec::new();
-
-    for (pkg_toml, pkg_doc) in &member_manifests {
-        let Some(pkg_name) = pkg_doc
-            .get("package")
-            .and_then(|p| p.get("name"))
-            .and_then(toml::Value::as_str)
-        else {
+    let mut seen = BTreeSet::new();
+    let mut workspace_dirs = BTreeSet::new();
+    for cargo_toml_path in &manifests {
+        let root_raw = std::fs::read_to_string(cargo_toml_path).map_err(|e| {
+            BuildError::BadEntry(format!("cannot read {}: {e}", cargo_toml_path.display()))
+        })?;
+        let root_doc: toml::Table = toml::from_str(&root_raw).map_err(|e| {
+            BuildError::BadEntry(format!("cannot parse {}: {e}", cargo_toml_path.display()))
+        })?;
+        let manifest_parent = cargo_toml_path.parent().unwrap_or(manifest_dir);
+        let is_workspace = root_doc.contains_key("workspace");
+        // Let Cargo select the members of a discovered workspace. A nested
+        // workspace with its own declaration remains independently discoverable.
+        if !is_workspace
+            && workspace_dirs
+                .iter()
+                .any(|dir| manifest_parent.starts_with(dir))
+        {
             continue;
-        };
-        let pkg_dir = pkg_toml.parent().unwrap_or(manifest_parent);
-        let is_lib = pkg_doc.contains_key("lib") || pkg_dir.join("src/lib.rs").is_file();
-        let dep_usage = sdk_dependencies(pkg_doc, pkg_dir, &ws_deps, &workspace_root);
+        }
+        let workspace = cargo_workspace(cargo_toml_path).map_err(BuildError::BadEntry)?;
+        let workspace_root = workspace.root;
+        let ws_deps = workspace.dependencies;
+        if cargo_toml_path == primary {
+            manifest.rust.lockfile_path = Some(workspace_root.join("Cargo.lock"));
+        }
+        if is_workspace {
+            workspace_dirs.insert(manifest_parent.to_path_buf());
+        }
 
-        let selected = if !manifest.rust.packages.is_empty() {
-            let wanted = manifest.rust.packages.iter().any(|p| p == pkg_name);
-            if wanted {
-                if !is_lib {
+        let mut member_manifests: Vec<(PathBuf, toml::Table)> = Vec::new();
+        if root_doc.contains_key("package") {
+            member_manifests.push((cargo_toml_path.clone(), root_doc.clone()));
+        }
+        if is_workspace {
+            for member_toml in cargo_workspace_members(cargo_toml_path, manifest_parent)? {
+                if &member_toml == cargo_toml_path {
+                    continue;
+                }
+                let raw = std::fs::read_to_string(&member_toml).map_err(|e| {
+                    BuildError::BadEntry(format!("cannot read {}: {e}", member_toml.display()))
+                })?;
+                let doc: toml::Table = toml::from_str(&raw).map_err(|e| {
+                    BuildError::BadEntry(format!("cannot parse {}: {e}", member_toml.display()))
+                })?;
+                member_manifests.push((member_toml, doc));
+            }
+        }
+
+        let single_package_manifest =
+            member_manifests.len() == 1 && root_doc.contains_key("package");
+        for (pkg_toml, pkg_doc) in &member_manifests {
+            if !seen.insert(pkg_toml.canonicalize().map_err(|error| {
+                BuildError::BadEntry(format!("cannot open {}: {error}", pkg_toml.display()))
+            })?) {
+                continue;
+            }
+            let Some(pkg_name) = pkg_doc
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(toml::Value::as_str)
+            else {
+                continue;
+            };
+            let pkg_dir = pkg_toml.parent().unwrap_or(manifest_parent);
+            let is_lib = pkg_doc.contains_key("lib") || pkg_dir.join("src/lib.rs").is_file();
+            let dep_usage = sdk_dependencies(pkg_doc, pkg_dir, &ws_deps, &workspace_root);
+
+            let selected = if !manifest.rust.packages.is_empty() {
+                let wanted = manifest.rust.packages.iter().any(|p| p == pkg_name);
+                if wanted {
+                    if !is_lib {
+                        return Err(BuildError::BadEntry(format!(
+                            "package {pkg_name:?} in {} has no library target (`[lib]` or `src/lib.rs`)",
+                            pkg_toml.display()
+                        )));
+                    }
+                    found_requested.insert(pkg_name.to_owned());
+                }
+                wanted
+            } else {
+                is_lib
+                    && (dep_usage.rustler
+                        || dep_usage.sdk
+                        || (explicit_manifest && single_package_manifest))
+            };
+
+            if selected {
+                if let Some(line) = std::fs::read_to_string(pkg_toml)
+                    .ok()
+                    .and_then(|text| missing_rlib_crate_type(&text))
+                {
                     return Err(BuildError::BadEntry(format!(
-                        "package {pkg_name:?} in {} has no library target (`[lib]` or `src/lib.rs`)",
+                        "{}:{line}: `{pkg_name}` builds no Rust library for DREAM to link into the \
+                     executable; add \"rlib\" to its [lib] crate-type, for example \
+                     `crate-type = [\"cdylib\", \"rlib\"]`",
                         pkg_toml.display()
                     )));
                 }
-                found_requested.insert(pkg_name.to_owned());
+                let rel_path = pkg_dir
+                    .strip_prefix(manifest_dir)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| pkg_dir.to_path_buf());
+                let crate_name = pkg_doc
+                    .get("lib")
+                    .and_then(|lib| lib.get("name"))
+                    .and_then(toml::Value::as_str)
+                    .map_or_else(|| pkg_name.replace('-', "_"), str::to_owned);
+                discovered.push(CrateEntry {
+                    name: pkg_name.to_owned(),
+                    crate_name,
+                    version: None,
+                    git: None,
+                    path: Some(rel_path),
+                    rev: None,
+                    features: manifest.rust.features.clone(),
+                    default_features: manifest.rust.default_features,
+                    rustler_shim: dep_usage.rustler,
+                    uses_dreamvm_liveview: dep_usage.dreamvm_liveview,
+                    has_liveview_dep: dep_usage.has_liveview_dep,
+                    uses_dreamvm: dep_usage.dreamvm,
+                    uses_dreamvm_nif: pkg_uses_versioned_dep(pkg_doc, &ws_deps, "dreamvm-nif"),
+                    uses_dreamvm_core_bif: pkg_uses_versioned_dep(
+                        pkg_doc,
+                        &ws_deps,
+                        "dreamvm-core-bif",
+                    ),
+                    sdk_path_deps: dep_usage.sdk_path_deps,
+                });
             }
-            wanted
-        } else {
-            is_lib
-                && (dep_usage.rustler
-                    || dep_usage.sdk
-                    || (explicit_manifest && single_package_manifest))
-        };
-
-        if selected {
-            if let Some(line) = std::fs::read_to_string(pkg_toml)
-                .ok()
-                .and_then(|text| missing_rlib_crate_type(&text))
-            {
-                return Err(BuildError::BadEntry(format!(
-                    "{}:{line}: `{pkg_name}` builds no Rust library for DREAM to link into the \
-                     executable; add \"rlib\" to its [lib] crate-type, for example \
-                     `crate-type = [\"cdylib\", \"rlib\"]`",
-                    pkg_toml.display()
-                )));
-            }
-            let rel_path = pkg_dir
-                .strip_prefix(manifest_dir)
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|_| pkg_dir.to_path_buf());
-            let crate_name = pkg_doc
-                .get("lib")
-                .and_then(|lib| lib.get("name"))
-                .and_then(toml::Value::as_str)
-                .map_or_else(|| pkg_name.replace('-', "_"), str::to_owned);
-            discovered.push(CrateEntry {
-                name: pkg_name.to_owned(),
-                crate_name,
-                version: None,
-                git: None,
-                path: Some(rel_path),
-                rev: None,
-                features: manifest.rust.features.clone(),
-                default_features: manifest.rust.default_features,
-                rustler_shim: dep_usage.rustler,
-                uses_dreamvm_liveview: dep_usage.dreamvm_liveview,
-                has_liveview_dep: dep_usage.has_liveview_dep,
-                uses_dreamvm: dep_usage.dreamvm,
-                uses_dreamvm_nif: pkg_uses_versioned_dep(pkg_doc, &ws_deps, "dreamvm-nif"),
-                uses_dreamvm_core_bif: pkg_uses_versioned_dep(
-                    pkg_doc,
-                    &ws_deps,
-                    "dreamvm-core-bif",
-                ),
-                sdk_path_deps: dep_usage.sdk_path_deps,
-            });
         }
     }
 
     for req in &manifest.rust.packages {
         if !found_requested.contains(req.as_str()) {
             return Err(BuildError::BadEntry(format!(
-                "rust.packages entry {req:?} was not found in {}",
-                cargo_toml_path.display()
+                "rust.packages entry {req:?} was not found in the Cargo manifests under {}",
+                manifest_dir.display()
             )));
         }
     }
@@ -2516,6 +2534,11 @@ fn generate_and_build(
             .join(manifest_dir)
     };
 
+    let mut effective_manifest = manifest.clone();
+    discover_rust_crates(&mut effective_manifest, &manifest_dir).map_err(|error| {
+        eprintln!("dreamvm build: {error}");
+        EXIT_USAGE
+    })?;
     let output = resolve_output_path(options.output, manifest, &manifest_dir, &target);
     if options.eject.is_none()
         && let Some(binary) = rust_outer_binary(manifest, &manifest_dir)
@@ -2528,16 +2551,23 @@ fn generate_and_build(
             eprintln!("dreamvm build: {error}");
             EXIT_BUILD_FAILED
         })?;
-        let companions =
-            resolve_companion_modules_for_manifest(manifest, &manifest_dir).map_err(|error| {
-                eprintln!("dreamvm build: {error}");
-                EXIT_BUILD_FAILED
-            })?;
-        let companion_ebin = stage_companion_ebin(manifest, &companions, workspace.path())
+        // A binary-only package can register BIFs without a linkable library.
+        effective_manifest
+            .rust
+            .manifest
+            .get_or_insert_with(|| binary.manifest.clone());
+        let companions = resolve_companion_modules_for_manifest(&effective_manifest, &manifest_dir)
             .map_err(|error| {
                 eprintln!("dreamvm build: {error}");
                 EXIT_BUILD_FAILED
             })?;
+        let companion_ebin =
+            stage_companion_ebin(&effective_manifest, &companions, workspace.path()).map_err(
+                |error| {
+                    eprintln!("dreamvm build: {error}");
+                    EXIT_BUILD_FAILED
+                },
+            )?;
         let produced = beam_project::produce(
             &manifest.beam_projects,
             &manifest_dir,
@@ -2566,7 +2596,6 @@ fn generate_and_build(
         return Ok(());
     }
 
-    let mut effective_manifest = manifest.clone();
     match options.snapshot {
         Some(true) if effective_manifest.runtime.profile != ManifestRuntimeProfile::None => {
             effective_manifest.runtime.snapshot = true;
@@ -2579,10 +2608,6 @@ fn generate_and_build(
         _ => {}
     }
 
-    discover_rust_crates(&mut effective_manifest, &manifest_dir).map_err(|error| {
-        eprintln!("dreamvm build: {error}");
-        EXIT_USAGE
-    })?;
     note_unlinked_mix_crates(&effective_manifest, &manifest_dir);
 
     let user_lock_bytes = match &effective_manifest.rust.lockfile_path {
@@ -3808,15 +3833,23 @@ fn resolve_companion_modules_for_manifest(
     manifest: &BuildManifest,
     manifest_dir: &Path,
 ) -> Result<Vec<dreamvm_build::companion_stubs::CompanionModuleInput>, BuildError> {
-    if manifest.rust.companion_modules.is_empty() {
+    match &manifest.rust.companion_modules {
+        Some(explicit) if explicit.is_empty() => return Ok(Vec::new()),
+        Some(explicit) => {
+            let crate_roots = manifest_rust_crate_roots(manifest, manifest_dir);
+            return crate::companion_discovery::discover_companion_modules(explicit, &crate_roots)
+                .map_err(BuildError::BadApplication);
+        }
+        None => {}
+    }
+    let discovered = discover_user_bif_modules_for_manifest(manifest, manifest_dir);
+    if discovered.is_empty() {
         return Ok(Vec::new());
     }
+    let names: Vec<String> = discovered.into_iter().collect();
     let crate_roots = manifest_rust_crate_roots(manifest, manifest_dir);
-    crate::companion_discovery::discover_companion_modules(
-        &manifest.rust.companion_modules,
-        &crate_roots,
-    )
-    .map_err(BuildError::BadApplication)
+    crate::companion_discovery::discover_companion_modules(&names, &crate_roots)
+        .map_err(BuildError::BadApplication)
 }
 
 /// Write the companion stubs, and the LiveView adapter when a native crate
@@ -9500,6 +9533,67 @@ mod tests {
             minimal_actors.contains("build.runtime_features") && !minimal_actors.contains("[rust]"),
             "the runtime_features refusal must name its owning table: {minimal_actors}"
         );
+    }
+
+    #[test]
+    fn build_discovers_sibling_native_and_crates_libraries_and_their_companions() {
+        let scratch = cargo_test_tempdir().unwrap();
+        let root = scratch.path();
+        for (path, name, module) in [
+            ("native/fast-price", "fast-price", "fast_price"),
+            ("native/tax", "tax", "tax"),
+            ("crates/currency", "currency", "currency"),
+        ] {
+            let dir = root.join(path);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\
+                     [dependencies]\ndreamvm = \"=0.1.0-dev\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("src/lib.rs"),
+                format!("#[bif(module = \"{module}\", arity = 0)]\nfn probe() {{}}\n"),
+            )
+            .unwrap();
+        }
+
+        let mut manifest = BuildManifest::parse("[project]\nruntime = \"minimal\"\n").unwrap();
+        discover_rust_crates(&mut manifest, root).unwrap();
+        let linked: Vec<_> = manifest
+            .native
+            .crates
+            .iter()
+            .map(|entry| entry.source_label())
+            .collect();
+        assert_eq!(
+            linked,
+            [
+                "path:native/fast-price",
+                "path:native/tax",
+                "path:crates/currency"
+            ]
+        );
+        let companions = resolve_companion_modules_for_manifest(&manifest, root).unwrap();
+        let ebin = stage_companion_ebin(&manifest, &companions, root)
+            .unwrap()
+            .unwrap();
+        for module in ["fast_price", "tax", "currency"] {
+            assert!(ebin.join(format!("{module}.beam")).is_file());
+        }
+
+        manifest.rust.companion_modules = Some(Vec::new());
+        let companions = resolve_companion_modules_for_manifest(&manifest, root).unwrap();
+        assert!(companions.is_empty());
+        assert!(
+            stage_companion_ebin(&manifest, &companions, root)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!ebin.exists());
     }
 
     #[test]

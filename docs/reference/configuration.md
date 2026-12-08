@@ -172,7 +172,7 @@ error; `Cargo.toml` and `Cargo.lock` own the Rust dependency graph.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `manifest` | path | auto-discovered | Path to `Cargo.toml` (auto-discovers `native/Cargo.toml`, `native/service/Cargo.toml`, or `Cargo.toml`). |
+| `manifest` | path | auto-discovered | Path to `Cargo.toml`. Build discovers `native/Cargo.toml`, `native/*/Cargo.toml`, root `Cargo.toml`, and `crates/*/Cargo.toml`, using Cargo membership for workspaces. |
 | `bin` | string | unset | Cargo binary target name when a Rust workspace defines multiple binaries. |
 | `packages` | array of strings | `[]` | Optional filter selecting specific Cargo workspace member libraries. |
 | `features` | array of strings | `[]` | Passed to Cargo `--features`. |
@@ -187,12 +187,14 @@ tools find a module whose functions are written in Rust.
 
 | `companion_modules` | `dreamvm mix`, `run`, `test`, and `dev` | `dreamvm build` |
 | --- | --- | --- |
-| unset | A stub for every public `#[bif]` module the compiled crates register | No stubs |
+| unset | A stub for every public `#[bif]` module the compiled crates register | A stub for each public `#[bif]` module discovered in the Rust sources |
 | `[]` | No stubs | No stubs |
 | `["shop_native"]` | Only the listed modules; one that no compiled crate registers is an error | Only the listed modules, read from the Rust sources |
 
-The Rust functions work without stubs. List the modules when an assembled
-executable relies on `code:which/1` or `code:ensure_loaded/1`. Rustler
+Build scans the Rust sources before compiling them, so a BIF behind an
+inactive Cargo feature can appear in a stub. Set an explicit module list to
+control which modules get stubs, or use `companion_modules = []` to opt out.
+The Rust functions work without stubs. Rustler
 modules already have an Elixir or Erlang module, so they get no stub unless
 you list them. A stub never replaces a real module: a name that belongs to
 Erlang/OTP or Elixir, or that the project or a Mix dependency defines, is an

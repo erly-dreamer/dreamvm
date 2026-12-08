@@ -54,12 +54,17 @@ project. It writes `dreamvm.toml` and adds `/dreamvm.local.toml`,
 `/.dreamvm/`, and `/build/` to `.gitignore`. To replace a manifest that's
 already there, pass `--force`.
 
-If the root directory or `native/` contains a Cargo manifest, the default CLI
+When it finds a `Cargo.toml` in the root, in `native/`, or in a direct child
+of `native/` or `crates/`, the default CLI
 also extracts its SDK into `.dreamvm/source`. It uses `cargo metadata` to
 find version dependencies and writes patches for them in `.cargo/config.toml`,
 so put Cargo on your `PATH`. It preserves existing patch entries and comments,
 warns if Cargo would prefer a legacy `.cargo/config`, and seeds a missing
 `Cargo.lock`. It writes `dreamvm.toml` last so you can retry a failed setup.
+
+Use `dreamvm init --sync-sdk` to refresh the SDK patches while preserving
+an existing `dreamvm.toml`. This also patches the crate named by an explicit
+`[rust] manifest`, including crates outside the conventional directories.
 
 ```console
 $ dreamvm init
