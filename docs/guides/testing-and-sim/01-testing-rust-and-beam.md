@@ -1,8 +1,12 @@
 # Test from Rust and BEAM
 
-From a project with a `dreamvm.toml`, you can run the tests on both sides of
-a call with one command. For instance, try the job lease project from the
-DREAM checkout with DREAM, rebar3, Erlang/OTP, and Cargo on your path.
+Use `dreamvm test` to catch a change on either side of a Rust/BEAM call
+with your project's existing suites. You'll also write a Rust test that
+receives a message from an Erlang or Elixir process and one that checks a
+ticket price against stock Erlang/OTP.
+
+Try the job lease project from the DREAM checkout with DREAM, rebar3,
+Erlang/OTP, and Cargo on your path.
 
 ```sh
 cd examples/12-deterministic-sim-and-chaos
@@ -11,7 +15,9 @@ dreamvm test
 
 EUnit checks what happens to the lease when renewals stop. Cargo, the Rust
 build and test tool, then runs tests that call those same Erlang functions.
-A change to the lease reaches both suites in one run.
+A change to the lease reaches both suites in one run. For an Elixir
+example, run the same command from `examples/06-rust-and-elixir-services`,
+where ExUnit checks that placing an order reserves stock in Rust.
 
 ## Run the suite you already have
 
@@ -67,12 +73,35 @@ the spawned process's ID, but the assertion reads the tuple that process
 sent to the harness's registered mailbox. Both processes are on the same
 live node, so a message sent before Rust starts waiting is still there.
 
+To send the same receipt from Elixir, save this as `receipt.ex` in the
+crate root. Elixir's `send/2` delivers the tuple to the same named mailbox.
+
+```elixir
+defmodule Receipt do
+  def deliver do
+    spawn(fn -> send(:dreamvm_test_sink, {:receipt, 42}) end)
+  end
+end
+```
+
+Run `elixirc receipt.ex`, replace the `vm.eval_erl` line in the Rust test
+with the two calls below, and rerun `cargo test --test receipt`.
+
+```rust
+vm.load("Elixir.Receipt.beam")?;
+vm.call("Elixir.Receipt", "deliver", &[])?;
+```
+
+The compiler gives the module its full BEAM name, `Elixir.Receipt`.
+The same Rust assertion reads the tag and number from either sender.
+
 A `LiveVm` keeps processes, names, and mailboxes alive across calls and
 uses wall-clock time. Its `node()` handle lets you exercise a Rust
 `TypedGenServer` (a server with typed requests and replies) or a
 `GrainSpec` (a virtual actor addressed by key) alongside live BEAM
-processes. For a service called through Erlang's ordinary `gen_server:call`,
-follow the [Rust service example](../testing-from-rust.md#test-a-rust-service-against-real-beam-code).
+processes. For a service called through Erlang's `gen_server:call/2`
+or Elixir's `GenServer.call/2`, follow the
+[Rust service example](../testing-from-rust.md#test-a-rust-service-against-real-beam-code).
 
 ## Check a result against Erlang/OTP
 
@@ -82,21 +111,38 @@ implementation using `OtpOracle`, which runs stock Erlang/OTP workers.
 Install the [pinned OTP release](../../../otp-matrix.toml) and put its
 `erl` on your path, or point `DREAMVM_OTP_ROOT` at that installation.
 
-Save this as `tests/price.rs`. The oracle compiles the little Erlang module
-once, so both runtimes get the same bytecode. The export `total/2` means
-that callers can invoke `total` with two arguments.
+Choose either implementation and compile it in the Rust crate root. In
+Erlang, save `price.erl` and run `erlc price.erl`. The export `total/2`
+means callers can invoke `total` with two arguments.
+
+```erlang
+-module(price).
+-export([total/2]).
+
+total(Count, Each) -> Count * Each.
+```
+
+In Elixir, save `math_check.ex` and run `elixirc math_check.ex`.
+
+```elixir
+defmodule MathCheck do
+  def total(count, each), do: count * each
+end
+```
+
+Save this as `tests/price.rs`. Use `price.beam` for Erlang or
+`Elixir.MathCheck.beam` for Elixir. The harness reads the module name
+from the file and gives both runtimes the same bytecode. For `MathCheck`,
+the name it reads is the Elixir atom `:"Elixir.MathCheck"`.
 
 ```rust
-use dreamvm_test::{OtpOracle, OwnedTerm, TestVmError, Vm};
+use dreamvm_test::{OwnedTerm, TestVmError, Vm};
 
 #[dreamvm_test::test]
 fn three_tickets_cost_42(vm: &mut Vm) -> Result<(), TestVmError> {
-    let price = OtpOracle::compile_erl_fixture(
-        "-module(price).\n-export([total/2]).\ntotal(Count, Each) -> Count * Each.\n",
-    )?;
-    vm.load_beam(&price.bytes)?;
+    let module = vm.load("Elixir.MathCheck.beam")?;
     let args = [OwnedTerm::from_i64(3), OwnedTerm::from_i64(14)];
-    let total = vm.assert_matches_otp("price", "total", &args)?;
+    let total = vm.assert_matches_otp(module.as_str(), "total", &args)?;
     assert_eq!(total.decode::<i64>()?, 42);
     Ok(())
 }
@@ -106,6 +152,35 @@ Run `cargo test --test price`. A pass tells you both that the runtimes agree
 and that three tickets cost what you expected. To test a rejected input,
 `vm.compare_with_otp` gives you both outcomes, including the exception
 class and reason, so you can assert on the error your caller sees.
+If you keep a small Erlang fixture as a string in the test,
+`OtpOracle::compile_erl_fixture` can compile it for `vm.load_beam`.
+
+You can keep that price check in your BEAM suite too. In a rebar3
+application with `src/price.erl`, save the assertion below as
+`test/price_tests.erl` and run `rebar3 eunit`.
+
+```erlang
+-module(price_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+three_tickets_test() -> ?assertEqual(42, price:total(3, 14)).
+```
+
+In a Mix project with `lib/math_check.ex`, save the ExUnit test below as
+`test/math_check_test.exs` and run `mix test test/math_check_test.exs`.
+
+```elixir
+defmodule MathCheckTest do
+  use ExUnit.Case, async: true
+
+  test "three tickets cost 42" do
+    assert MathCheck.total(3, 14) == 42
+  end
+end
+```
+
+Both suites check the price a caller gets. The Rust test also tells you
+whether DREAM and stock OTP agree on that result.
 
 ## Check what a live peer observes
 

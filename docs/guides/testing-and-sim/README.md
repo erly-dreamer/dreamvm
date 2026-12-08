@@ -1,12 +1,12 @@
 # Testing and simulation
 
-If a service returns the wrong reply, you can often catch it with the tests
-you already have. When the result depends on a deadline or on which worker
-can reach a peer, choose a test that gives you control over that part of
-the run.
+Check messages sent from Erlang or Elixir to Rust and reproduce bugs that
+depend on a timeout or a broken connection. You'll run a live receipt test,
+let a month pass on a simulated clock, and replay a double write against
+the fix.
 
 - **Check a reply or a protocol.** Use [Test from Rust and BEAM](01-testing-rust-and-beam.md)
-  to run your project's usual suites, receive a message from a live Erlang
+  to run your project's usual suites, receive a message from an Erlang or Elixir
   process in Rust, or compare a function with stock Erlang/OTP.
 - **Wait for a deadline.** Follow [Run on virtual time](02-deterministic-simulation.md)
   to let a process wait a month while your test runs on a single thread.

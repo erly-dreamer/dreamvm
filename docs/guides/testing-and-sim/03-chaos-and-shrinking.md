@@ -1,10 +1,10 @@
 # Catch two writers and shrink the failing run
 
-Two workers committed the same daily report. Each had been granted the lease,
-and each could show the coordinator its grant number. The question is what
-happened to the first worker's permission when the second worker took over.
+Reproduce a double write by cutting the connection between a worker and its
+lease coordinator. You'll run the [job lease example](../../../examples/12-deterministic-sim-and-chaos/README.md)
+on three simulated nodes, shrink the failing run, and replay it to check
+that a stale grant can no longer commit the report.
 
-You can reproduce both writes in the [job lease example](../../../examples/12-deterministic-sim-and-chaos/README.md).
 Start in a working copy of the DREAM checkout with DREAM, Erlang/OTP, and
 rebar3 on your path. The scenarios are Erlang functions, so you can run
 them from the CLI even if you've never written a Rust test.
@@ -29,21 +29,40 @@ the worker there as `sim_peer`. A Rust reader can think of that name as the
 address at which the test can reach the worker.
 
 1. Worker B gets grant 1. Its lease lasts 60 seconds and its renewal timer
-   fires after 20 seconds. The scenario calls
-   `dreamvm_sim:partition([B], [node()], #{asymmetric => true})` on A.
+   fires after 20 seconds. The scenario cuts the link from B to A.
    Messages can still travel from A to B, but B's renewals can't reach A.
 2. With B already holding the lease, the scenario advances virtual time by
    65 seconds and yields. From A's point of view the lease has expired,
    so it gives worker C grant 2.
 3. Before C commits, the scenario injects `enospc` (disk full) on A for
    the path prefix `/sim/data/reports`. The [coordinator](../../../examples/12-deterministic-sim-and-chaos/src/lease_cluster.erl)
-   explicitly calls `dreamvm_sim:check_fs_fault(<<"/sim/data/reports/daily">>)`
-   on its write path. C sees `{error, enospc}` and the commit list is still
-   empty. Once the scenario clears the simulated filesystem fault, C retries
+   checks the path before accepting the write. C sees a disk-full error
+   and the commit list stays empty. Once the scenario clears the fault, C retries
    with grant 2 and its report is accepted.
 4. The network heals. B can finally reach A again and submits its own report
    with grant 1. An unfenced coordinator appends it. Its commit list now
    contains `[{'node_c@sim',2},{'node_b@sim',1}]`.
+
+These are the fault calls from steps 1 and 3, in the order they run on A.
+The partition names the sending side first. The disk fault takes the node,
+the path prefix, and the error to return. The coordinator checks the full
+filename on its write path.
+
+```erlang
+ok = dreamvm_sim:partition(['node_b@sim'], [node()], #{asymmetric => true}),
+ok = dreamvm_sim:inject_fs_fault(node(), <<"/sim/data/reports">>, enospc),
+{error, enospc} = dreamvm_sim:check_fs_fault(<<"/sim/data/reports/daily">>).
+```
+
+In an Elixir scenario, load the [simulation wrapper](02-deterministic-simulation.md#move-a-deadline-on-a-cluster)
+and use the same node and paths. An Elixir string already holds the
+binary path the coordinator checks.
+
+```elixir
+:ok = DreamVM.Sim.partition([:"node_b@sim"], [node()], %{asymmetric: true})
+:ok = DreamVM.Sim.inject_fs_fault(node(), "/sim/data/reports", :enospc)
+{:error, :enospc} = DreamVM.Sim.check_fs_fault("/sim/data/reports/daily")
+```
 
 ## Find a failing seed
 
@@ -136,10 +155,24 @@ commit(_Worker, Stale, #{epoch := Current} = Lease) ->
     {{error, {stale_epoch, Stale, Current}}, Lease}.
 ```
 
-The repeated `Epoch` matches only if the submitted grant equals the current
-grant. B now gets `{error,{stale_epoch,1,2}}` and the coordinator keeps C's
-report. Leave the entry name as `run_buggy_cluster` so the saved case still
-calls the function that originally failed.
+In an Elixir lease module, the same two clauses match the current grant and
+return the lease alongside the reply.
+
+```elixir
+def commit(worker, epoch, %{epoch: epoch, commits: commits} = lease) do
+  {:ok, %{lease | commits: commits ++ [{worker, epoch}]}}
+end
+
+def commit(_worker, stale, %{epoch: current} = lease) do
+  {{:error, {:stale_epoch, stale, current}}, lease}
+end
+```
+
+The repeated grant number in the first clause requires the two values to
+match. When B submits grant 1 against grant 2, the second clause returns
+the stale-grant error and leaves C's report in place. In the example,
+leave the entry name as `run_buggy_cluster` so the saved case still calls
+the function that originally failed.
 
 ```sh
 dreamvm test --sim --replay split_brain.sim.cbor --json
