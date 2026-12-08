@@ -1,0 +1,92 @@
+DREAM (Daniel's Rusty Erlang Abstract Machine)
+Copyright 2025-2026 Daniel Hedlund and the DREAM contributors.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Erlang/OTP
+----------
+
+When built with the default `embedded-otp` feature, the `dreamvm` binary
+embeds and redistributes Erlang/OTP standard library `.beam` object files
+and boot scripts so it can boot with no separate OTP install on disk. DREAM
+also includes mechanically extracted OTP stdlib specs (`erly-types-stdlib`),
+OTP test fixtures, and compatibility ports of OTP interfaces.
+
+Erlang/OTP is Copyright Ericsson AB and contributors and is licensed under the
+Apache License, Version 2.0. The upstream license text and attribution travel
+with this repository in `licenses/otp/` (`LICENSE.txt` and `NOTICE`) and are
+embedded alongside the OTP artifacts in the binary blob.
+
+Source: https://github.com/erlang/otp (pinned version per `mise.toml`).
+
+To build without bundling OTP, compile `dreamvm-cli` with
+`--no-default-features`. To boot the daemon with that build, set `DREAMVM_OTP_ROOT`
+or pass `--otp-root` with the path to an installed OTP. Use `--otp-root auto`
+to discover OTP through an installed `erl` on `PATH`.
+
+Elixir
+------
+
+When built with the default `embedded-elixir` feature, the `dreamvm` binary
+embeds and redistributes Elixir `.beam` object files and application resources
+so Elixir applications can run without a separate Elixir install on disk.
+
+Elixir is Copyright Plataformatec, Dashbit, and the Elixir Team and is licensed
+under the Apache License, Version 2.0. The upstream license text travels with
+this repository in `licenses/elixir/LICENSE` and is embedded alongside the
+Elixir artifacts in the binary blob.
+
+Source: https://github.com/elixir-lang/elixir (pinned version per `mise.toml`).
+
+Gleam
+-----
+
+DREAM integrates with Gleam's `.cache` metadata format and build tooling for
+mixed Rust and Gleam applications (`erly-syntax` and `dreamvm-build`).
+
+Gleam is Copyright Louis Pilfold and contributors and is licensed under the
+Apache License, Version 2.0. The upstream license text travels with this
+repository in `licenses/gleam/LICENSE`.
+
+Source: https://github.com/gleam-lang/gleam
+
+jiffy
+-----
+
+The JSON decoder in `crates/dreamvm-bif-stdlib/src/json/parser.rs`
+incorporates compatibility behavior derived from Paul J. Davis's `jiffy` JSON
+library (`c_src/decoder.c`).
+
+`jiffy` is Copyright (c) 2011-2023 Paul J. Davis and is licensed under the MIT
+License. The full MIT license text travels with this repository in
+`licenses/jiffy/LICENSE`.
+
+Source: https://github.com/davisp/jiffy
+
+rustler and serde_rustler
+-------------------------
+
+`dreamvm-rustler-shim` and `dreamvm-rustler-macros` provide source-level
+compatibility with `rustler` and `serde_rustler` (`crates/dreamvm-rustler-shim`
+and `crates/dreamvm-rustler-macros`).
+
+`rustler` and `serde_rustler` are Copyright the Rustler Contributors and are
+dual-licensed under the MIT License or Apache License, Version 2.0 (`MIT OR
+Apache-2.0`). Both upstream license texts travel with this repository in
+`licenses/rustler/LICENSE-APACHE` and `licenses/rustler/LICENSE-MIT`.
+
+Source: https://github.com/rusterlium/rustler
+
+Unicode Character Database
+--------------------------
+
+`erly-pcre2` embeds generated Unicode 16.0.0 property, script, grapheme
+break, bidi class, and case-folding lookup tables in
+`crates/erly-pcre2/src/ucd/tables.rs`, derived from the Unicode Character
+Database (UCD) 16.0.0 data files.
+
+The Unicode Character Database is Copyright (c) 1991-2024 Unicode, Inc. and
+is licensed under the Unicode License V3 (`Unicode-3.0`). The full license
+text travels with this repository in `licenses/unicode/LICENSE`.
+
+Source: https://www.unicode.org/Public/16.0.0/ucd/

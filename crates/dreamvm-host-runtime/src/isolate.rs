@@ -2477,7 +2477,11 @@ impl VmIsolate {
     #[cfg(feature = "logging")]
     #[must_use]
     pub fn capture_crashdump(&self, slogan: &str) -> CrashDump {
-        let mut dump = CrashDump::new(slogan, "1970-01-01T00:00:00Z", "DREAM 0.1.0-dev [64-bit]");
+        let mut dump = CrashDump::new(
+            slogan,
+            "1970-01-01T00:00:00Z",
+            concat!("DREAM ", env!("CARGO_PKG_VERSION"), " [64-bit]"),
+        );
         let atoms = self.atoms();
         dump.atom_count = Some(atoms.len() as u64);
         let mut all_atom_names = Vec::with_capacity(atoms.len());

@@ -51,7 +51,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use erly_beam::{ParsedBeam, encode_chunks};
+use erly_beam::{Chunk, ParsedBeam, encode_chunks};
 use erly_etf::Term;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -91,6 +91,28 @@ const KNOWN_FIXTURES: &[(&str, &str)] = &[
         "crates/dreamvm-host-runtime/sources/dreamvm_elixir.ex",
     ),
 ];
+
+pub(crate) fn otp_init_chunks_with_relative_paths(bytes: &[u8]) -> Result<Vec<Chunk>, String> {
+    let beam = ParsedBeam::parse(bytes).map_err(|error| error.to_string())?;
+    let mut chunks = beam.to_chunks();
+    for chunk in &mut chunks {
+        if matches!(&chunk.id, b"CInf" | b"Dbgi" | b"Docs") {
+            let mut term = erly_etf::decode_with_prefix(&chunk.data)
+                .map_err(|error| format!("decode init metadata: {error}"))?;
+            for path in [
+                "erts/preloaded/src/init.erl",
+                "erts/preloaded/src",
+                "bootstrap/lib/kernel/include/file.hrl",
+                "lib/kernel/src",
+                "lib/kernel/include",
+            ] {
+                rewrite_paths(&mut term, path.as_bytes());
+            }
+            chunk.data = erly_etf::encode_with_prefix(&term);
+        }
+    }
+    Ok(chunks)
+}
 
 pub fn cmd_normalize_fixture_paths(args: &[String]) -> Result<(), String> {
     let root = workspace_root()?;

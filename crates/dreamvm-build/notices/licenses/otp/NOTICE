@@ -1,0 +1,16 @@
+Erlang/OTP
+Copyright Ericsson AB 2010-2025. All Rights Reserved.
+
+This product (the DREAM binary, when built with the default `embedded-otp`
+feature) redistributes the Erlang/OTP standard library `.beam` object files and
+boot scripts. Erlang/OTP is licensed under the Apache License, Version 2.0; the
+full license text as shipped by upstream is in `LICENSE.txt` in this directory.
+
+Source: https://github.com/erlang/otp (pinned version per the repository's
+`mise.toml`).
+
+Some individual OTP components carry additional or alternative licenses (BSD,
+MIT, and several reference-document licenses) for specific files; those are
+documented in the upstream `LICENSES/` directory of the Erlang/OTP source tree
+and travel with the corresponding source. DREAM redistributes only the compiled
+`.beam` artifacts and boot scripts, under the Apache-2.0 terms above.

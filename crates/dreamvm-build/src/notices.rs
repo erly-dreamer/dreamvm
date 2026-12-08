@@ -10,28 +10,30 @@ pub const NOTICE_FILENAME: &str = "NOTICE";
 pub const THIRD_PARTY_NOTICES_FILENAME: &str = "THIRD-PARTY-NOTICES";
 
 /// Repository root `NOTICE` text.
-pub const ROOT_NOTICE: &str = include_str!("../../../NOTICE");
+pub const ROOT_NOTICE: &str = include_str!("../notices/NOTICE");
 
 /// Bundled Erlang/OTP Apache-2.0 license text.
-pub const OTP_LICENSE: &str = include_str!("../../../licenses/otp/LICENSE.txt");
+pub const OTP_LICENSE: &str = include_str!("../notices/licenses/otp/LICENSE.txt");
 
 /// Bundled Erlang/OTP notice text.
-pub const OTP_NOTICE: &str = include_str!("../../../licenses/otp/NOTICE");
+pub const OTP_NOTICE: &str = include_str!("../notices/licenses/otp/NOTICE");
 
 /// Bundled Elixir Apache-2.0 license text.
-pub const ELIXIR_LICENSE: &str = include_str!("../../../licenses/elixir/LICENSE");
+pub const ELIXIR_LICENSE: &str = include_str!("../notices/licenses/elixir/LICENSE");
 
 /// Bundled Gleam Apache-2.0 license text.
-pub const GLEAM_LICENSE: &str = include_str!("../../../licenses/gleam/LICENSE");
+pub const GLEAM_LICENSE: &str = include_str!("../notices/licenses/gleam/LICENSE");
 
 /// Bundled `jiffy` MIT license text.
-pub const JIFFY_LICENSE: &str = include_str!("../../../licenses/jiffy/LICENSE");
+pub const JIFFY_LICENSE: &str = include_str!("../notices/licenses/jiffy/LICENSE");
 
 /// Bundled `rustler` / `serde_rustler` Apache-2.0 license text.
-pub const RUSTLER_LICENSE_APACHE: &str = include_str!("../../../licenses/rustler/LICENSE-APACHE");
+pub const RUSTLER_LICENSE_APACHE: &str = include_str!("../notices/licenses/rustler/LICENSE-APACHE");
 
 /// Bundled `rustler` / `serde_rustler` MIT license text.
-pub const RUSTLER_LICENSE_MIT: &str = include_str!("../../../licenses/rustler/LICENSE-MIT");
+pub const RUSTLER_LICENSE_MIT: &str = include_str!("../notices/licenses/rustler/LICENSE-MIT");
+
+const UNICODE_LICENSE: &str = include_str!("../notices/licenses/unicode/LICENSE");
 
 /// Paths to the notice files written by [`write_third_party_notices`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,7 @@ pub fn third_party_notices_text() -> String {
             + JIFFY_LICENSE.len()
             + RUSTLER_LICENSE_APACHE.len()
             + RUSTLER_LICENSE_MIT.len()
+            + UNICODE_LICENSE.len()
             + 1024,
     );
     out.push_str(ROOT_NOTICE.trim_end());
@@ -73,6 +76,7 @@ pub fn third_party_notices_text() -> String {
         "rustler / serde_rustler LICENSE-MIT (MIT)",
         RUSTLER_LICENSE_MIT,
     );
+    append_section(&mut out, "Unicode LICENSE (Unicode-3.0)", UNICODE_LICENSE);
     out
 }
 
@@ -109,4 +113,38 @@ pub fn write_third_party_notices(output_dir: impl AsRef<Path>) -> std::io::Resul
         notice_path,
         third_party_notices_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn third_party_notices_include_the_unicode_license() {
+        assert!(third_party_notices_text().contains(UNICODE_LICENSE.trim_end()));
+    }
+
+    #[test]
+    fn bundled_notices_match_workspace_copies() {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if !crate_dir.ends_with("crates/dreamvm-build") {
+            return;
+        }
+        let workspace = crate_dir.join("../..");
+        for (path, bundled) in [
+            ("NOTICE", ROOT_NOTICE),
+            ("licenses/otp/LICENSE.txt", OTP_LICENSE),
+            ("licenses/otp/NOTICE", OTP_NOTICE),
+            ("licenses/elixir/LICENSE", ELIXIR_LICENSE),
+            ("licenses/gleam/LICENSE", GLEAM_LICENSE),
+            ("licenses/jiffy/LICENSE", JIFFY_LICENSE),
+            ("licenses/rustler/LICENSE-APACHE", RUSTLER_LICENSE_APACHE),
+            ("licenses/rustler/LICENSE-MIT", RUSTLER_LICENSE_MIT),
+            ("licenses/unicode/LICENSE", UNICODE_LICENSE),
+        ] {
+            let original = std::fs::read(workspace.join(path))
+                .unwrap_or_else(|error| panic!("read workspace {path}: {error}"));
+            assert_eq!(bundled.as_bytes(), original, "bundled {path} drifted");
+        }
+    }
 }

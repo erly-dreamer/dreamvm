@@ -123,7 +123,7 @@
 //!   pinned pipeline and byte-compare them with the committed `.beam` files.
 //!   Read-only and intentionally opt-in because a full run starts hundreds of
 //!   compiler processes.
-//! - `verify-otp-fixtures`: byte-compare each committed `otp/<mod>.beam`
+//! - `verify-otp-fixtures`: compare each committed `otp/<mod>.beam`
 //!   against the pinned OTP install's copy (OTP-pin drift check).
 //! - `check-fixture-provenance`: for every `.beam` in the fixture directories,
 //!   assert a provenance entry exists and the `.erl` source SHA-256 matches the

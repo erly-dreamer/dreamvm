@@ -763,7 +763,7 @@ fn wrapper_manifest(
 
     let package = toml::Table::from_iter([
         ("name".to_owned(), wrapper_pkg.into()),
-        ("version".to_owned(), "0.1.0-dev".into()),
+        ("version".to_owned(), env!("CARGO_PKG_VERSION").into()),
         ("edition".to_owned(), "2024".into()),
         ("publish".to_owned(), false.into()),
     ]);

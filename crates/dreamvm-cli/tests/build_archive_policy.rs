@@ -14,7 +14,7 @@ fn write(path: &Path, bytes: &[u8]) {
 }
 
 #[test]
-fn source_bundle_excludes_text_and_cbor_crash_dumps() {
+fn source_bundle_excludes_crash_dumps_with_any_suffix() {
     let temp = tempfile::tempdir().unwrap();
     let dream = temp.path().join("dreamvm");
     write(&dream.join("Cargo.toml"), b"[workspace]\n");
@@ -23,13 +23,16 @@ fn source_bundle_excludes_text_and_cbor_crash_dumps() {
         &dream.join("crates/example/src/lib.rs"),
         b"pub fn run() {}\n",
     );
-    write(&dream.join("crates/example/erl_crash.dump"), b"text dump");
+    let dump_names = [
+        "erl_crash.dump",
+        "erl_crash.dump.cbor",
+        "erl_crash.dump.1234",
+    ];
+    for name in dump_names {
+        write(&dream.join("crates/example/src").join(name), b"crash dump");
+    }
     write(
-        &dream.join("crates/example/erl_crash.dump.cbor"),
-        b"cbor dump",
-    );
-    write(
-        &dream.join("crates/example/src/erl_crash.dump.cbor.txt"),
+        &dream.join("crates/example/src/erl_crash.dump_notes.txt"),
         b"source input",
     );
     let bytes = build_support::pack_source_workspace(&dream).unwrap();
@@ -38,13 +41,13 @@ fn source_bundle_excludes_text_and_cbor_crash_dumps() {
     assert!(archive.by_name("dreamvm/crates/example/src/lib.rs").is_ok());
     assert!(
         archive
-            .by_name("dreamvm/crates/example/src/erl_crash.dump.cbor.txt")
+            .by_name("dreamvm/crates/example/src/erl_crash.dump_notes.txt")
             .is_ok()
     );
-    for name in ["erl_crash.dump", "erl_crash.dump.cbor"] {
+    for name in dump_names {
         assert!(
             archive
-                .by_name(&format!("dreamvm/crates/example/{name}"))
+                .by_name(&format!("dreamvm/crates/example/src/{name}"))
                 .is_err()
         );
     }

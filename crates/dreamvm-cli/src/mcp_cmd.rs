@@ -767,7 +767,7 @@ impl McpSession {
                         },
                         "serverInfo": {
                             "name": "dreamvm-mcp",
-                            "version": "0.1.0-dev"
+                            "version": env!("CARGO_PKG_VERSION")
                         }
                     }
                 }))

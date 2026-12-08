@@ -39,7 +39,9 @@ use std::time::{Duration, Instant};
 use digest::Digest;
 use sha2::Sha256;
 
-use crate::normalize_fixture_paths::cmd_normalize_fixture_paths;
+use crate::normalize_fixture_paths::{
+    cmd_normalize_fixture_paths, otp_init_chunks_with_relative_paths,
+};
 use crate::oracle::{
     mise_available, mise_in_workspace, read_pinned_tool_version, verify_resolved_otp_version,
 };
@@ -717,15 +719,14 @@ fn fixture_byte_mismatch(committed: &[u8], generated: &[u8]) -> Option<(String, 
     (committed != generated).then(|| (sha256_of_bytes(committed), sha256_of_bytes(generated)))
 }
 
-/// Verify each committed `fixtures/otp/<mod>.beam` against the byte-for-byte
-/// copy in the `mise.toml`-pinned OTP installation.
+/// Verify each committed `fixtures/otp/<mod>.beam` against the copy in the
+/// `mise.toml`-pinned OTP installation.
 ///
 /// ## Purpose
 ///
-/// The OTP behaviour modules (gen_server, supervisor, lists, ...) are copied
-/// verbatim from the pinned OTP install. Unlike the user-written `.erl`
-/// fixtures, there is no source in `sources/` to hash, so `check-fixture-provenance`
-/// cannot detect drift in them. If `mise.toml` is bumped to a new OTP version
+/// The OTP modules are copied from the pinned OTP install. Unlike user-written
+/// fixtures, they have no source in `sources/` for `check-fixture-provenance`
+/// to hash. If `mise.toml` is bumped to a new OTP version
 /// without re-copying these `.beam` files, DREAM would be testing against the
 /// wrong reference -- a silent OTP-version drift, exactly what
 /// ecosystem-citizenship.md forbids.
@@ -733,8 +734,9 @@ fn fixture_byte_mismatch(committed: &[u8], generated: &[u8]) -> Option<(String, 
 /// ## What it checks
 ///
 /// Resolve every `otp/<mod>` fixture through one pinned `erl -noshell`
-/// invocation, then read and compare both copies. Any mismatch (or a module
-/// the pinned OTP cannot locate) is an error.
+/// invocation, then read and compare both copies. For `init.beam`, compare
+/// the same chunks after normalizing build paths in the metadata. Any other
+/// mismatch or a module the pinned OTP cannot locate is an error.
 ///
 /// Requires the pinned OTP toolchain (mise); errors with a clear message if
 /// mise is unavailable.
@@ -809,7 +811,11 @@ pub fn cmd_verify_otp_fixtures() -> Result<(), String> {
         let committed_bytes = std::fs::read(&committed_path)
             .map_err(|e| format!("reading committed {}: {e}", committed_path.display()))?;
 
-        if pinned_bytes == committed_bytes {
+        if pinned_bytes == committed_bytes
+            || (module == "init"
+                && otp_init_chunks_with_relative_paths(&pinned_bytes)?
+                    == otp_init_chunks_with_relative_paths(&committed_bytes)?)
+        {
             eprintln!("verify-otp-fixtures: ok  otp/{module}.beam");
             ok_count += 1;
         } else {
@@ -1503,9 +1509,7 @@ fn chrono_free_timestamp() -> String {
 /// partially regenerated recipe `.beam` is caught even though its recipe
 /// inputs are unchanged.
 ///
-/// OTP `.beam` files under `fixtures/otp/` are skipped: they are copied
-/// verbatim from the pinned OTP install; their drift is caught by
-/// `verify-otp-fixtures`, which byte-compares against the live OTP install.
+/// `verify-otp-fixtures` checks `fixtures/otp/*.beam` against the pinned OTP install.
 ///
 /// ## When to run
 ///
@@ -2190,9 +2194,8 @@ fn escript_recipe_hash(recipe_dir: &Path) -> Result<String, String> {
 
 /// Collect all `.beam` files in `fixtures_dir`, skipping the `otp/` subdirectory.
 ///
-/// The `otp/` directory holds verbatim copies of OTP modules; their freshness
-/// is checked by `verify-otp-fixtures` (byte-compares against the pinned OTP
-/// install), not by provenance hash-matching.
+/// `verify-otp-fixtures` checks the freshness of the OTP modules against the
+/// pinned OTP install.
 fn collect_beam_files(fixtures_dir: &Path) -> Vec<PathBuf> {
     let otp_dir = fixtures_dir.join("otp");
     let mut beams = Vec::new();

@@ -129,10 +129,10 @@ fn collect_source_tree(
             }
             collect_source_tree(root, archive_root, &entry, emit_rerun, out)?;
         } else if entry.is_file()
-            && !matches!(
-                entry.file_name().and_then(|name| name.to_str()),
-                Some("erl_crash.dump" | "erl_crash.dump.cbor")
-            )
+            && !entry.file_name().is_some_and(|name| {
+                let name = name.as_encoded_bytes();
+                name == b"erl_crash.dump" || name.starts_with(b"erl_crash.dump.")
+            })
         {
             record_source_file(root, archive_root, &entry, emit_rerun, out);
         }
@@ -390,6 +390,20 @@ mod tests {
     fn write_fixture(path: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(path.parent().expect("fixture parent")).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_tree_skips_crash_dump_with_non_utf8_suffix() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let name = std::ffi::OsStr::from_bytes(b"erl_crash.dump.\xff");
+        write_fixture(&root.join(name), b"dump");
+        let mut files = Vec::new();
+        collect_source_tree(root, "dreamvm", root, false, &mut files).unwrap();
+        assert!(files.is_empty());
     }
 
     #[test]
