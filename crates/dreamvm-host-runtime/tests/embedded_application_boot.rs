@@ -206,3 +206,207 @@ fn beam_bytes_boots_are_isolated_per_vm() {
     assert_eq!(vm_a.stop_blocking(), ShutdownOutcome::Drained);
     assert_eq!(vm_b.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn code_server_loads_from_disk_embedded_primary_and_cold_ez_paths() {
+    use std::process::Command;
+
+    use dreamvm_core_code::CodePath;
+    use dreamvm_host_runtime::core_vm::{ExecOutcome, InitArg, VmIsolate};
+    use erly_etf::Term;
+
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    otp.require_canonical_beam().expect("canonical OTP");
+    let scratch = tempfile::tempdir().expect("test directory");
+    let source = scratch.path().join("archive_code_probe.erl");
+    std::fs::write(
+        &source,
+        r#"
+-module(archive_code_probe).
+-export([await_boot/0, check/1]).
+await_boot() ->
+    case init:notify_when_started(self()) of
+        started -> ok;
+        ok -> init:wait_until_started()
+    end.
+check(Dir) ->
+    false = erlang:module_loaded(bundle_calc),
+    false = code:is_loaded(bundle_calc),
+    {ok, Files} = erl_prim_loader:list_dir(Dir),
+    true = lists:member("bundle_calc.beam", Files),
+    BeamPath = filename:join(Dir, "bundle_calc.beam"),
+    {ok, Bin} = erl_prim_loader:read_file(BeamPath),
+    {ok, Info} = erl_prim_loader:read_file_info(BeamPath),
+    regular = element(3, Info),
+    true = byte_size(Bin) > 0,
+    AppPath = filename:join(Dir, "bundle_app.app"),
+    AppPath = code:where_is_file("bundle_app.app"),
+    ok = application:load(bundle_app),
+    42 = bundle_calc:triple(14),
+    {file, BeamPath} = code:is_loaded(bundle_calc),
+    ok = application:unload(bundle_app),
+    true = code:delete(bundle_calc),
+    true = code:soft_purge(bundle_calc),
+    ok.
+"#,
+    )
+    .expect("write code probe");
+    let compiled = dreamvm_test_toolchain::output_bounded(
+        Command::new(otp.executable("erlc").expect("erlc"))
+            .arg("-o")
+            .arg(scratch.path())
+            .arg(source),
+        Duration::from_secs(5),
+    );
+    assert!(compiled.status.success(), "OTP compile: {:?}", compiled);
+
+    let beam = dreamvm_test_support::fixtures::fixture_bytes("bundle_calc");
+    let app = br#"{application, bundle_app, [{vsn, "0.1.0"}, {modules, [bundle_calc]},
+                  {applications, [kernel, stdlib]}]}."#;
+    let disk = scratch.path().join("disk/ebin");
+    std::fs::create_dir_all(&disk).unwrap();
+    std::fs::write(disk.join("bundle_calc.beam"), beam).unwrap();
+    std::fs::write(disk.join("bundle_app.app"), app).unwrap();
+
+    let embedded = EmbeddedApplication::from_zip_bytes(
+        "bundle_app",
+        "0.1.0",
+        build_app_archive(
+            "bundle_app",
+            "0.1.0",
+            &[
+                ("ebin/bundle_calc.beam", beam),
+                ("ebin/bundle_app.app", app),
+            ],
+        ),
+    )
+    .expect("embedded app");
+    let embedded_path = embedded.ebin_dir();
+    let bundle = ApplicationBundle::new(vec![embedded]).expect("app bundle");
+
+    let zip = build_zip_archive(&[
+        ("bundle_app-0.1.0/ebin/bundle_calc.beam", beam),
+        ("bundle_app-0.1.0/ebin/bundle_app.app", app),
+    ]);
+    let primary = scratch.path().join("virtual.escript");
+    let cold = scratch.path().join("bundle_app-0.1.0.ez");
+    std::fs::write(&cold, &zip).unwrap();
+    let primary_path = primary.join("bundle_app-0.1.0/ebin");
+    let cold_path = cold.join("bundle_app-0.1.0/ebin");
+
+    let base =
+        CodePath::from_dirs(["erts", "kernel", "stdlib"].map(|app| otp.app_ebin(app).unwrap()));
+    let mut vm = VmIsolate::new();
+    vm.configure_code_path(base.clone());
+    vm.load_file(scratch.path().join("archive_code_probe.beam"))
+        .unwrap();
+    let root = otp.root().to_string_lossy();
+    let bindir = otp.root().join(format!(
+        "erts-{}/bin",
+        dreamvm_host_runtime::config_pins::PINNED_ERTS_VERSION,
+    ));
+    let boot = otp.root().join("bin/no_dot_erlang");
+    let args = [
+        "-root",
+        &root,
+        "-bindir",
+        bindir.to_str().unwrap(),
+        "-progname",
+        "erl",
+        "-boot",
+        boot.to_str().unwrap(),
+        "-noshell",
+    ]
+    .map(InitArg::from);
+    vm.set_init_args(
+        vec![("root".to_owned(), vec![vec![root.into_owned()]])],
+        Vec::new(),
+    );
+    let boot_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let output = boot_log.clone();
+    vm.set_host_writer(std::sync::Arc::new(move |_, bytes| {
+        output.lock().unwrap().extend_from_slice(bytes);
+        Ok(())
+    }));
+    vm.boot_through_init(&args).unwrap();
+    let ok = ExecOutcome::Value(Term::Atom(atom("ok")));
+    assert_eq!(
+        vm.run_scheduled_etf("archive_code_probe", "await_boot", &[])
+            .unwrap(),
+        ok,
+        "{}",
+        String::from_utf8_lossy(&boot_log.lock().unwrap()),
+    );
+    assert!(vm.code_server().code_server_started());
+
+    let as_path_term = |path: &std::path::Path| Term::List {
+        elements: path
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| Term::from_u64(u64::from(c)))
+            .collect(),
+        tail: Box::new(Term::Nil),
+    };
+    let guest = scratch.path().join("guest");
+    std::fs::create_dir(&guest).unwrap();
+    assert_eq!(
+        vm.run_scheduled_etf("code", "add_patha", &[as_path_term(&guest)])
+            .unwrap(),
+        ExecOutcome::Value(Term::Atom(atom("true"))),
+    );
+    let mut embedded = base.clone();
+    bundle.install(&mut embedded);
+    let mut primary_code = base.clone();
+    primary_code.set_primary_archive(primary, zip);
+    primary_code.add_pathz(&primary_path);
+    for (dir, path) in [
+        (disk.clone(), {
+            let mut path = base.clone();
+            path.add_pathz(disk);
+            path
+        }),
+        (embedded_path, embedded),
+        (primary_path, primary_code),
+        (cold_path.clone(), {
+            let mut path = base.clone();
+            path.add_pathz(cold_path);
+            path
+        }),
+    ] {
+        vm.configure_code_path(path);
+        assert_eq!(
+            vm.run_scheduled_etf("archive_code_probe", "check", &[as_path_term(&dir)])
+                .unwrap(),
+            ok,
+            "archive probe for {}",
+            dir.display(),
+        );
+    }
+
+    let guest_path = vm.run_scheduled_etf("code", "get_path", &[]).unwrap();
+    assert!(matches!(&guest_path, ExecOutcome::Value(path)
+        if erly_etf::expect_list_ref(path).unwrap().first() == Some(&as_path_term(&guest))));
+    let loader_path = vm
+        .run_scheduled_etf("erl_prim_loader", "get_path", &[])
+        .unwrap();
+    let mut rejected = base;
+    rejected.add_pathz(scratch.path().join("missing/ebin"));
+    vm.configure_code_path(rejected);
+    assert_eq!(
+        vm.run_scheduled_etf("code", "get_path", &[]).unwrap(),
+        guest_path
+    );
+    assert_eq!(
+        vm.run_scheduled_etf("erl_prim_loader", "get_path", &[])
+            .unwrap(),
+        loader_path
+    );
+    assert!(
+        vm.code_path_handle()
+            .read()
+            .unwrap()
+            .get_path()
+            .contains(&cold.join("bundle_app-0.1.0/ebin"))
+    );
+}

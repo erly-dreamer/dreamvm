@@ -435,3 +435,143 @@ fn init_shutdown_deadline_holds_under_continuous_requests() {
     );
     let _ = vm.stop_blocking();
 }
+
+#[test]
+fn init_fetch_loaded_does_not_disable_headless_autoload() {
+    let vm = boot(VmConfig::new());
+    let modules: Vec<OwnedTerm> = init(&vm, "fetch_loaded", &[]);
+    assert!(modules.is_empty());
+    let loaded: (Atom, Atom) = vm
+        .node()
+        .eval_blocking("code", "ensure_loaded", &[atom("ordsets")], TIMEOUT)
+        .expect("headless VM still loads code");
+    assert_eq!(loaded, (atom("module"), atom("ordsets")));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn code_get_mode_is_interactive_without_otp_code_server() {
+    let vm = boot(
+        VmConfig::new()
+            .schedulers(2)
+            .argument(atom("mode"), ["embedded"]),
+    );
+    let mode: Atom = vm
+        .node()
+        .eval_blocking("code", "get_mode", (), TIMEOUT)
+        .expect("code:get_mode/0 answers");
+    assert_eq!(mode, atom("interactive"));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn code_server_preloaded_delete_purge_and_reload_matches_otp() {
+    use std::process::Command;
+
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    otp.require_canonical_beam().expect("canonical OTP");
+    let scratch = tempfile::tempdir().expect("test directory");
+    let source = scratch.path().join("preloaded_code_probe.erl");
+    std::fs::write(
+        &source,
+        r#"
+-module(preloaded_code_probe).
+-export([run/0]).
+run() ->
+    M = prim_zip,
+    [] = init:fetch_loaded(),
+    {true, true, {file, preloaded}} = status(M),
+    true = code:unstick_mod(M),
+    true = code:delete(M),
+    {false, true, false} = status(M),
+    true = code:soft_purge(M),
+    {false, false, false} = status(M),
+    {'EXIT', {badarg, _}} = (catch erlang:get_module_info(M, module)),
+    {'EXIT', {badarg, _}} = (catch code:get_debug_info(M)),
+    {'EXIT', {badarg, _}} = (catch code:get_coverage_mode(M)),
+    true = lists:member(M, erlang:pre_loaded()),
+    Path = code:which(M),
+    "prim_zip.beam" = filename:basename(Path),
+    {ok, Beam} = file:read_file(Path),
+    {module, M} = code:load_binary(M, "/custom/prim_zip.beam", Beam),
+    {true, true, {file, "/custom/prim_zip.beam"}} = status(M),
+    ok.
+status(M) ->
+    {erlang:module_loaded(M), lists:member(M, erlang:loaded()), code:is_loaded(M)}.
+"#,
+    )
+    .expect("write code probe");
+    let compiled = dreamvm_test_toolchain::output_bounded(
+        Command::new(otp.executable("erlc").expect("erlc"))
+            .arg("-o")
+            .arg(scratch.path())
+            .arg(source),
+        Duration::from_secs(5),
+    );
+    assert!(compiled.status.success(), "OTP compile: {:?}", compiled);
+    let oracle = dreamvm_test_toolchain::output_bounded(
+        Command::new(otp.executable("erl").expect("erl"))
+            .args(["+S", "2:2", "-noshell", "-pa"])
+            .arg(scratch.path())
+            .args(["-eval", "ok = preloaded_code_probe:run(), halt()."]),
+        Duration::from_secs(5),
+    );
+    assert!(oracle.status.success(), "OTP oracle: {:?}", oracle);
+
+    let beam = std::fs::read(scratch.path().join("preloaded_code_probe.beam")).expect("probe");
+    let vm = boot(
+        VmConfig::new()
+            .schedulers(2)
+            .with_beam_bytes(beam)
+            .start_application("kernel"),
+    );
+    let code_loc: (Atom, Vec<i64>) = vm
+        .node()
+        .eval_blocking(
+            "code",
+            "is_loaded",
+            &[atom("preloaded_code_probe")],
+            TIMEOUT,
+        )
+        .expect("pre-boot installation appears in code_server");
+    assert_eq!(code_loc.0, atom("file"));
+    let result: Atom = vm
+        .node()
+        .eval_blocking("preloaded_code_probe", "run", (), TIMEOUT)
+        .expect("DREAM code server probe");
+    assert_eq!(result, atom("ok"));
+
+    let node = vm.node();
+    let beam = dreamvm_test_support::fixtures::fixture_bytes("bundle_calc");
+    assert_eq!(
+        node.load_beam_bytes_blocking(beam).expect("install image"),
+        atom("bundle_calc")
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let async_beam = dreamvm_test_support::fixtures::fixture_bytes("iso_probe_a");
+    assert_eq!(
+        runtime
+            .block_on(node.load_beam_bytes(async_beam))
+            .expect("install image"),
+        atom("iso_probe")
+    );
+    for name in [atom("bundle_calc"), atom("iso_probe")] {
+        let vm_loaded: bool = node
+            .eval_blocking(
+                "erlang",
+                "module_loaded",
+                std::slice::from_ref(&name),
+                TIMEOUT,
+            )
+            .unwrap();
+        let otp_loaded: bool = node
+            .eval_blocking("code", "is_loaded", &[name], TIMEOUT)
+            .unwrap();
+        assert!(vm_loaded);
+        assert!(!otp_loaded);
+    }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

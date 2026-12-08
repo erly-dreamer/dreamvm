@@ -11449,7 +11449,12 @@ impl Node {
         .map_err(|err| SpecError::WorkerUnavailable(err.to_string()))?
     }
 
-    /// Loads raw `.beam` module bytes into the running VM (`feature = "beam-core"`).
+    /// Installs a `.beam` image in the running VM (`feature = "beam-core"`).
+    ///
+    /// Like `erlang:load_module/2`, this installs executable code. After
+    /// OTP's code server starts, it leaves `code:is_loaded/1` and
+    /// `code:all_loaded/0` unchanged. Call `code:load_binary/3` from BEAM
+    /// to register an image and its filename with OTP's code server.
     ///
     /// The module is current when this returns `Ok`, after its `on_load`
     /// function, if it has one, returned `ok`. It blocks the calling thread;
@@ -13539,35 +13544,115 @@ fn boot_applications(
         Ok(EtfTerm::Tuple(vec![atom("apply")?, mfa(m, f, args)?]))
     };
 
+    let failed = |source: crate::boot_error::BootExecError| {
+        beam_error(BeamBootError::application_boot(source))
+    };
+    let invalid = |detail| {
+        failed(crate::boot_error::BootExecError::Script(Box::new(
+            std::io::Error::other(detail),
+        )))
+    };
+    let eval_error = |error| failed(crate::boot_error::BootExecError::Script(Box::new(error)));
+    let timeout = Duration::from_secs(5);
+    type InitArgument = (Atom, Vec<Vec<Vec<u32>>>);
+    let read_argument = |name| -> Result<Option<InitArgument>, BootError> {
+        let term: OwnedTerm = node
+            .eval_blocking("init", "get_argument", &[Atom::known(name)], timeout)
+            .map_err(eval_error)?;
+        Ok(term.decode().ok())
+    };
+    let root = read_argument("root")?
+        .filter(|(tag, _)| tag.as_str() == "ok")
+        .and_then(|(_, groups)| {
+            let [group] = groups.as_slice() else {
+                return None;
+            };
+            let [path] = group.as_slice() else {
+                return None;
+            };
+            path.iter()
+                .copied()
+                .map(char::from_u32)
+                .collect::<Option<String>>()
+        })
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| invalid("kernel requires one nonempty init root directory".to_owned()))?;
+    let embedded = read_argument("mode")?.is_some_and(|(_, groups)| {
+        groups.first().is_some_and(|group| {
+            matches!(group.as_slice(), [mode]
+            if mode.iter().copied().eq("embedded".chars().map(u32::from)))
+        })
+    });
+    let lib = Path::new(&root).join("lib");
+    if !embedded
+        && !code_path.loader_virtual_list_dir(&lib).map_or_else(
+            || std::fs::read_dir(&lib).is_ok(),
+            |entries| entries.is_some(),
+        )
+    {
+        return Err(invalid(format!("kernel cannot list {}", lib.display())));
+    }
+    for dir in code_path.get_path() {
+        if !code_path.is_valid_path_entry(dir) {
+            return Err(invalid(format!(
+                "invalid code path directory {}",
+                dir.display()
+            )));
+        }
+    }
+
+    let ok: Atom = node
+        .eval_blocking("dreamvm_user_io", "ensure_preloaded_processes", (), timeout)
+        .map_err(eval_error)?;
+    if ok.as_str() != "ok" {
+        return Err(invalid(format!(
+            "could not start OTP loader services: {ok}"
+        )));
+    }
+    let dirs: Vec<Vec<u32>> = code_path
+        .get_path()
+        .iter()
+        .map(|dir| dir.to_string_lossy().chars().map(u32::from).collect())
+        .collect();
+    let ok: Atom = node
+        .eval_blocking("erl_prim_loader", "set_path", &[dirs], timeout)
+        .map_err(eval_error)?;
+    if ok.as_str() != "ok" {
+        return Err(invalid(format!("erl_prim_loader:set_path/1 returned {ok}")));
+    }
+
     let keys = dreamvm_core_code::kernel_app_keys_from_code_path(code_path)
         .map_err(|e| beam_error(BeamBootError::kernel_application(e)))?;
     let kernel = dreamvm_core_code::pack_app_descriptor_etf("kernel", &keys)
         .map_err(|e| beam_error(BeamBootError::kernel_application(e)))?;
-    let dirs = list(
-        code_path
-            .get_path()
-            .iter()
-            .map(|dir| {
-                list(
-                    dir.to_string_lossy()
-                        .chars()
-                        .map(|c| EtfTerm::Integer(u32::from(c).cast_signed()))
-                        .collect(),
-                )
-            })
-            .collect(),
-    );
-    // OTP's loader and code purger precede kernel, whose code server calls them. As
-    // init's start_prim_loader/3 does, the loader searches this VM's code path.
-    let mut script = vec![
-        apply("dreamvm_user_io", "ensure_preloaded_processes", vec![])?,
-        apply("erl_prim_loader", "set_path", vec![dirs.clone()])?,
-        EtfTerm::Tuple(vec![
-            atom("kernel_process")?,
-            atom("application_controller")?,
-            mfa("application_controller", "start", vec![kernel])?,
-        ]),
-    ];
+    // code:start_link/0 loads its helpers before the code server takes ownership.
+    // Warm their actual exports while the VM can still autoload missing images.
+    let mut script = Vec::new();
+    for module in [
+        "code",
+        "code_server",
+        "error_handler",
+        "beam_lib",
+        "binary",
+        "ets",
+        "filename",
+        "gb_sets",
+        "gb_trees",
+        "lists",
+        "os",
+        "unicode",
+        "erl_features",
+        "persistent_term",
+        "maps",
+        "file",
+    ] {
+        script.push(apply(module, "module_info", vec![atom("module")?])?);
+    }
+    script.push(EtfTerm::Tuple(vec![
+        atom("kernel_process")?,
+        atom("application_controller")?,
+        mfa("application_controller", "start", vec![kernel])?,
+    ]));
     #[cfg(feature = "logging")]
     for instruction in crate::logging::make_logger_preamble(true) {
         match instruction {
@@ -13610,8 +13695,6 @@ fn boot_applications(
             vec![atom(application)?],
         )?);
         if application == "kernel" {
-            // kernel starts the code server; give it this VM's code path.
-            script.push(apply("code", "add_pathsz", vec![dirs.clone()])?);
             // kernel starts the logger; set the selected level before the
             // remaining applications log anything.
             if let Some(level) = logger_level {
@@ -13624,10 +13707,11 @@ fn boot_applications(
         }
     }
 
-    let failed = |source: crate::boot_error::BootExecError| {
-        beam_error(BeamBootError::application_boot(source))
-    };
     let inner = &node.core.inner;
+    let code = node
+        .core
+        .current_code_server_view()
+        .ok_or_else(|| invalid("kernel boot requires BEAM execution".to_owned()))?;
     let script = crate::raw_gen_server::term_to_slab(inner, &list(script))
         .map_err(|e| failed(crate::boot_error::BootExecError::Script(Box::new(e))))?;
     let script = OwnedTerm::from_vm_slab(
@@ -13638,6 +13722,7 @@ fn boot_applications(
         inner.node_atom.clone(),
         inner.creation(),
     );
+    code.current().arm_boot_handoff();
     // init runs the script, so the kernel processes it starts are init's.
     let result: OwnedTerm = node
         .eval_blocking(
@@ -13647,10 +13732,32 @@ fn boot_applications(
             Duration::from_secs(60),
         )
         .map_err(|e| failed(crate::boot_error::BootExecError::Script(Box::new(e))))?;
-    match result.decode::<(Atom, OwnedTerm)>() {
-        Ok((tag, reason)) if tag.as_str() == "error" => Err(failed(boot_failure(reason))),
-        _ => Ok(()),
+    if let Ok((tag, reason)) = result.decode::<(Atom, OwnedTerm)>()
+        && tag.as_str() == "error"
+    {
+        return Err(failed(boot_failure(reason)));
     }
+    if !code.current().code_server_started() {
+        return Err(invalid(
+            "OTP code server did not take over code loading".to_owned(),
+        ));
+    }
+    let guest_path: Vec<Vec<u32>> = node
+        .eval_blocking("code", "get_path", (), timeout)
+        .map_err(eval_error)?;
+    let guest_path: Vec<String> = guest_path
+        .into_iter()
+        .filter_map(|dir| dir.into_iter().map(char::from_u32).collect())
+        .collect();
+    for dir in code_path.get_path() {
+        if !guest_path.iter().any(|entry| Path::new(entry) == dir) {
+            return Err(invalid(format!(
+                "OTP code server rejected path {}",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Reads the `Reason` of `dreamvm_boot_driver`'s `{boot_failed, Reason}`.

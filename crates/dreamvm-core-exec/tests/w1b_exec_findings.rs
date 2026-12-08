@@ -69,8 +69,8 @@ fn code_load_binary_records_the_filename_it_loaded_from() {
     let sim = run_true("load_with_file", &[binary_arg(LOADEE_BEAM)]);
     let module = sim.atoms.intern("w1_apply_probe");
     assert_eq!(
-        sim.code_server.autoload_path(module).as_deref(),
-        Some("/origin/w1_apply_probe.beam")
+        sim.code_server.load_origin(module),
+        Some(LoadOrigin::File("/origin/w1_apply_probe.beam".into()))
     );
 }
 
@@ -84,7 +84,6 @@ fn code_load_binary_refuses_a_filename_that_is_not_a_string_or_atom() {
         Some(LoadOrigin::Marker(cover_compiled)),
         "only the atom load, the last of them, recorded an origin"
     );
-    assert_eq!(sim.code_server.autoload_path(module), None);
 }
 
 #[test]
@@ -111,7 +110,6 @@ fn code_load_binary_keeps_a_list_of_integers_that_is_no_string_as_the_filename()
             )),
             "case {case}: the origin is a list of integers, not a file"
         );
-        assert_eq!(sim.code_server.autoload_path(module), None);
     }
 }
 

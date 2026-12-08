@@ -2088,6 +2088,8 @@ pub struct BootSlotEntry {
     pub epoch: u64,
     pub curr_mod_id: Option<u32>,
     pub old_mod_id: Option<u32>,
+    pub origin: Option<crate::LoadOrigin>,
+    pub was_loaded: bool,
 }
 
 /// Portable boot tables for [`crate::CodeServer`] at `before_listen`.
@@ -2109,9 +2111,6 @@ pub struct CodeServerBootSnapshot {
     pub persistent_terms: Vec<PersistentSnapshotEntry>,
     pub app_env: Vec<(u64, DetachedRow, DetachedRow)>,
     pub started_apps: Vec<u32>,
-    pub autoload_paths: Vec<(u32, String)>,
-    pub autoload_handed_off: bool,
-    pub autoload_kept: bool,
     pub code_server_started: bool,
     pub boot_started: bool,
     pub export_redirect: Option<ExportRedirect>,
@@ -2138,9 +2137,6 @@ pub struct CodeServerRestoreInput<'a> {
     pub persistent_terms: &'a [PersistentSnapshotEntry],
     pub app_env: Vec<(u64, DetachedRow, DetachedRow)>,
     pub started_apps: &'a [u32],
-    pub autoload_paths: &'a [(u32, String)],
-    pub autoload_handed_off: bool,
-    pub autoload_kept: bool,
     pub code_server_started: bool,
     pub boot_started: bool,
     pub export_redirect: Option<ExportRedirect>,

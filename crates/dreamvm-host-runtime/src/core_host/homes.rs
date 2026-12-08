@@ -9720,8 +9720,6 @@ impl CoreVm {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
             install_host_code_path_hooks(&mut cs, &cp);
-            // The `init` surrogate boots no OTP `init`, so this VM stays the code loader.
-            cs.keep_autoload();
             seed_host_persistent_terms(&cs, &atoms);
             for d in initial_dirs {
                 cs.add_dynamic_code_path(d, false);
@@ -9757,10 +9755,13 @@ impl CoreVm {
                 if cs.active_id_of(mod_atom).is_some() {
                     continue;
                 }
-                if let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, name) {
+                if let Some((bytes, _)) = cs.read_autoload(name) {
                     let code_mod = load_beam_module_with(&bytes, &atoms, load_opts)
                         .map_err(CoreBootError::BeamLoad)?;
-                    let _ = cs.register_module(code_mod);
+                    let origin = dreamvm_core_code::LoadOrigin::Marker(atoms.intern("preloaded"));
+                    let _ = cs
+                        .try_register_module_with_origin(code_mod, Some(origin))
+                        .expect("preloaded module is new to this code server");
                 }
             }
             for beam_bytes in &config.beam_modules {

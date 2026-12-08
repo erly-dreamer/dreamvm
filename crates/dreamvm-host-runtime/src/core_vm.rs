@@ -1022,7 +1022,7 @@ pub(crate) fn verify_beam_imports<'a>(
             if let Some(code_mod) = cs.get_active(mod_atom) {
                 module_exists = true;
                 available_arities.extend(exports_of(&code_mod.exports_table));
-            } else if let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, module) {
+            } else if let Some((bytes, origin)) = cs.read_autoload(module) {
                 let parsed = load_beam_module_with(&bytes, atoms, cs.load_options())
                     .map_err(|e| format!("{e:?}"));
                 let detail = match parsed {
@@ -1046,7 +1046,10 @@ pub(crate) fn verify_beam_imports<'a>(
                         module: module.to_owned(),
                         function: function.to_owned(),
                         arity,
-                        path: cs.autoload_path(mod_atom).unwrap_or_default(),
+                        path: match origin {
+                            dreamvm_core_code::LoadOrigin::File(path) => path,
+                            _ => String::new(),
+                        },
                         detail,
                     });
                     continue;
@@ -2192,8 +2195,15 @@ impl VmIsolate {
     /// Replaces the [`CodePath`] used for lazy `.beam` autoloading and virtual archive reads.
     ///
     /// The directories of an earlier call leave the guest-visible code path;
-    /// directories guest code added stay.
+    /// directories guest code added stay. If OTP's code server rejects an
+    /// update, the previous path stays in effect and the VM logs the refusal.
     pub fn configure_code_path(&mut self, path: CodePath) {
+        if self.shared_cs.code_server_started() {
+            if let Err(reason) = self.replace_booted_code_path(path) {
+                tracing::warn!(%reason, "code path update failed");
+            }
+            return;
+        }
         let dirs = path
             .get_path()
             .iter()
@@ -2202,6 +2212,79 @@ impl VmIsolate {
         let mut current = self.code_path.write().unwrap_or_else(|e| e.into_inner());
         self.shared_cs.replace_host_code_paths(dirs);
         *current = path;
+    }
+
+    fn replace_booted_code_path(&mut self, path: CodePath) -> Result<(), String> {
+        let loader_path = match self.run_scheduled_etf("erl_prim_loader", "get_path", &[]) {
+            Ok(ExecOutcome::Value(EtfTerm::Tuple(ref mut fields)))
+                if fields.len() == 2 && fields[0] == EtfTerm::Atom(Atom::known("ok")) =>
+            {
+                fields.pop().expect("checked tuple arity")
+            }
+            other => return Err(format!("erl_prim_loader:get_path/0 returned {other:?}")),
+        };
+        let guest_path = match self.run_scheduled_etf("code", "get_path", &[]) {
+            Ok(ExecOutcome::Value(path)) => erly_etf::into_list(path)
+                .map_err(|shape| format!("invalid code:get_path/0 result: {shape:?}"))?,
+            other => return Err(format!("code:get_path/0 returned {other:?}")),
+        };
+
+        let mut current = self.code_path.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = Vec::new();
+        let host_dirs = path.get_path().iter().map(|dir| EtfTerm::List {
+            elements: dir
+                .to_string_lossy()
+                .chars()
+                .map(|c| EtfTerm::from_u64(u64::from(c)))
+                .collect(),
+            tail: Box::new(EtfTerm::Nil),
+        });
+        let mut host_dirs = Some(host_dirs);
+        for dir in guest_path {
+            let text = erly_etf::decode_string(&dir)
+                .map_err(|shape| format!("invalid code path entry: {shape:?}"))?;
+            if current.get_path().iter().any(|old| old == Path::new(&text)) {
+                if let Some(dirs) = host_dirs.take() {
+                    next.extend(dirs);
+                }
+            } else {
+                next.push(dir);
+            }
+        }
+        if let Some(dirs) = host_dirs {
+            next.extend(dirs);
+        }
+        let next = EtfTerm::List {
+            elements: next,
+            tail: Box::new(EtfTerm::Nil),
+        };
+        // OTP validates the new path through the VFS, so the candidate's
+        // archives must be visible while code:set_path/1 runs.
+        let previous = std::mem::replace(&mut *current, path);
+        drop(current);
+        let update = self.set_prim_loader_path(&next).and_then(|()| {
+            match self.run_scheduled_etf("code", "set_path", &[next]) {
+                Ok(ExecOutcome::Value(EtfTerm::Atom(ref tag))) if tag.as_str() == "true" => Ok(()),
+                other => Err(format!("code:set_path/1 returned {other:?}")),
+            }
+        });
+        if let Err(reason) = update {
+            *self.code_path.write().unwrap_or_else(|e| e.into_inner()) = previous;
+            if let Err(rollback) = self.set_prim_loader_path(&loader_path) {
+                return Err(format!(
+                    "{reason}. Restoring the loader path failed: {rollback}"
+                ));
+            }
+            return Err(reason);
+        }
+        Ok(())
+    }
+
+    fn set_prim_loader_path(&mut self, path: &EtfTerm) -> Result<(), String> {
+        match self.run_scheduled_etf("erl_prim_loader", "set_path", std::slice::from_ref(path)) {
+            Ok(ExecOutcome::Value(EtfTerm::Atom(ref tag))) if tag.as_str() == "ok" => Ok(()),
+            other => Err(format!("erl_prim_loader:set_path/1 returned {other:?}")),
+        }
     }
 
     /// Captures live and peak `OriginAlloc` counters for the process-wide
@@ -2281,7 +2364,9 @@ impl VmIsolate {
             path: p.display().to_string(),
             source,
         })?;
-        self.load_bytes(&bytes, &p.display().to_string())
+        let filename = p.display().to_string();
+        let origin = dreamvm_core_code::LoadOrigin::File(filename.clone());
+        self.load_bytes_with_origin(&bytes, &filename, Some(origin))
     }
 
     /// Parses and registers raw `.beam` bytes, executing any `-on_load` hook before returning.
@@ -2290,6 +2375,15 @@ impl VmIsolate {
     ///
     /// Returns [`IsolateBootError`] if bytecode validation or `-on_load` execution fails.
     pub fn load_bytes(&mut self, bytes: &[u8], label: &str) -> Result<String, IsolateBootError> {
+        self.load_bytes_with_origin(bytes, label, None)
+    }
+
+    fn load_bytes_with_origin(
+        &mut self,
+        bytes: &[u8],
+        label: &str,
+        origin: Option<dreamvm_core_code::LoadOrigin>,
+    ) -> Result<String, IsolateBootError> {
         let options = self.code_server().load_options();
         let atoms = Arc::clone(&self.atoms);
         let code_mod = self
@@ -2317,7 +2411,7 @@ impl VmIsolate {
             CoreClusterBackend::Single(sim) => {
                 let run_load = || {
                     subs.enter_turn_scopes(|| {
-                        sim.load_beam_module(code_mod, budget, max_turns)
+                        sim.load_beam_module_with_origin(code_mod, budget, max_turns, origin)
                             .map_err(|e| IsolateBootError::BeamLoad {
                                 label: mod_name.clone(),
                                 detail: format!("{e:?}"),
@@ -2333,11 +2427,15 @@ impl VmIsolate {
             CoreClusterBackend::Multi(pool) => {
                 let quota = subs.memory_quota.clone();
                 let run_multi_load = || {
-                    pool.load_beam_module(code_mod, std::time::Duration::from_secs(30))
-                        .map_err(|e| IsolateBootError::BeamLoad {
-                            label: mod_name.clone(),
-                            detail: format!("{e:?}"),
-                        })
+                    pool.load_beam_module_with_origin(
+                        code_mod,
+                        std::time::Duration::from_secs(30),
+                        origin,
+                    )
+                    .map_err(|e| IsolateBootError::BeamLoad {
+                        label: mod_name.clone(),
+                        detail: format!("{e:?}"),
+                    })
                 };
                 if quota.is_some() && !dreamvm_core_heap::quota::has_active_isolate_quota() {
                     dreamvm_core_heap::quota::with_isolate_quota(quota.as_ref(), run_multi_load)?;
@@ -2674,10 +2772,11 @@ impl VmIsolate {
             if cs.active_id_of(mod_atom).is_some() {
                 continue;
             }
-            let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, name) else {
+            let Some((bytes, _)) = cs.read_autoload(name) else {
                 continue;
             };
-            self.load_bytes(&bytes, &format!("{name}.beam"))?;
+            let origin = dreamvm_core_code::LoadOrigin::Marker(self.atoms.intern("preloaded"));
+            self.load_bytes_with_origin(&bytes, &format!("{name}.beam"), Some(origin))?;
         }
         Ok(())
     }
@@ -2691,6 +2790,7 @@ impl VmIsolate {
         use dreamvm_core_actor::ProcessPriority::{High, Normal};
 
         self.preload_boot_support_modules()?;
+        self.shared_cs.arm_boot_handoff();
         if boot_args_invoke_dreamvm_boot_start(boot_args) {
             self.shared_cs.set_boot_in_progress();
         }
@@ -6759,6 +6859,25 @@ mod tests {
     }
 
     #[cfg(feature = "jit")]
+    #[test]
+    fn code_get_mode_reports_embedded_after_otp_boot() {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP required");
+        let mut vm = VmIsolate::new();
+        vm.configure_code_path(otp_code_path());
+        let halted = boot_erl_until_halt(
+            &mut vm,
+            otp.root(),
+            &[
+                "-mode".to_owned(),
+                "embedded".to_owned(),
+                "-eval".to_owned(),
+                "halt(case code:get_mode() of embedded -> 0; interactive -> 1 end).".to_owned(),
+            ],
+        );
+        assert_eq!(halted, Some(0));
+    }
+
+    #[cfg(feature = "jit")]
     /// `erl -s elixir start_cli -extra -e Code`, as the `elixir` script runs it.
     fn elixir_cli_args(
         elixir: &dreamvm_test_toolchain::ElixirInstallation,
@@ -6939,6 +7058,137 @@ mod tests {
             reduction_budget: u32,
         ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
             Some(self.engine.custom_beam_factory(reduction_budget))
+        }
+    }
+
+    #[cfg(all(feature = "jit", feature = "fs"))]
+    #[test]
+    fn warm_code_intercepts_follow_generation_and_sandbox_changes() {
+        use dreamvm_core_code::{AllowedModules, SandboxPolicy};
+        use dreamvm_core_exec::beam_ops::BeamExecResult;
+        use dreamvm_core_jit::JitEngine;
+        use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
+
+        let otp = OtpInstallation::discover().expect("pinned OTP");
+        otp.require_canonical_beam().expect("canonical OTP");
+        let scratch = tempfile::tempdir().unwrap();
+        let erlc = otp.executable("erlc").unwrap();
+        let compile = |name, source| {
+            let path = scratch.path().join(format!("{name}.erl"));
+            std::fs::write(&path, source).unwrap();
+            let out = output_bounded(
+                std::process::Command::new(&erlc)
+                    .arg("-o")
+                    .arg(scratch.path())
+                    .arg(path),
+                std::time::Duration::from_secs(3),
+            );
+            assert!(out.status.success(), "{out:?}");
+        };
+        compile(
+            "file",
+            "-module(file). -export([get_cwd/0]). get_cwd() -> beam.",
+        );
+        compile(
+            "prim_file",
+            "-module(prim_file). -export([open/2]). open(_, _) -> beam.",
+        );
+        compile(
+            "code",
+            "-module(code). -export([all_loaded/0]). all_loaded() -> [{prim_file, beam}].",
+        );
+        compile(
+            "warm_code_probe",
+            r#"
+-module(warm_code_probe).
+-export([io/0, visible/0]).
+io() ->
+    case {file:get_cwd(), prim_file:open("", [read])} of
+        {beam, beam} -> beam;
+        {{ok, _}, {error, enoent}} -> host
+    end.
+visible() -> lists:keymember(prim_file, 1, code:all_loaded()).
+"#,
+        );
+
+        let atom = |name| EtfTerm::Atom(Atom::known(name));
+        let yes = atom("true");
+        for use_jit in [false, true] {
+            let mut vm = VmIsolate::new();
+            for name in ["file", "prim_file", "code", "warm_code_probe"] {
+                vm.load_file(scratch.path().join(format!("{name}.beam")))
+                    .unwrap();
+            }
+            let cs = vm.code_server();
+            cs.arm_boot_handoff();
+            assert!(cs.hand_off_autoload());
+            let mut jit = use_jit.then(|| JitEngine::new(false).unwrap());
+            let mut probe = |vm: &mut VmIsolate, fun, result: &'static str| {
+                if let Some(jit) = &mut jit {
+                    let (out, stats) = jit
+                        .execute_beam_mfa_with_stats(
+                            &vm.code_server(),
+                            vm.atoms(),
+                            "warm_code_probe",
+                            fun,
+                            &[],
+                            128,
+                            0,
+                        )
+                        .unwrap();
+                    assert!(
+                        stats.native_turns > 0,
+                        "{fun} returned {result} in the interpreter"
+                    );
+                    assert!(
+                        matches!(out, Some(BeamExecResult::Ok { value, .. })
+                        if value == RawWord::atom(vm.atoms().intern(result))),
+                        "{fun}: {out:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        vm.run_scheduled_etf("warm_code_probe", fun, &[]).unwrap(),
+                        ExecOutcome::Value(atom(result))
+                    );
+                }
+            };
+            probe(&mut vm, "io", "beam");
+            probe(&mut vm, "visible", "true");
+            for name in ["file", "prim_file"] {
+                assert_eq!(
+                    vm.run_scheduled_etf("erlang", "delete_module", &[atom(name)])
+                        .unwrap(),
+                    ExecOutcome::Value(yes.clone())
+                );
+            }
+            probe(&mut vm, "io", "host");
+            for name in ["file", "prim_file"] {
+                assert!(vm.sim_cluster_mut().unwrap().soft_purge(name));
+                vm.load_file(scratch.path().join(format!("{name}.beam")))
+                    .unwrap();
+            }
+            probe(&mut vm, "io", "beam");
+            let policy = SandboxPolicy {
+                allowed_modules: AllowedModules::DenyList(
+                    ["prim_file".to_owned()].into_iter().collect(),
+                ),
+                ..SandboxPolicy::trusted_node()
+            };
+            let cs = vm.code_server();
+            let caller = cs.get_active(vm.atoms().intern("warm_code_probe")).unwrap();
+            let ext = caller
+                .ext_calls
+                .iter()
+                .find(|ext| ext.fun_atom == vm.atoms().intern("all_loaded"))
+                .unwrap();
+            assert_eq!(
+                caller.bif_ics[ext.bif_ic_idx as usize].raw_state(),
+                dreamvm_core_code::BIF_IC_NOT_FOUND
+            );
+            vm.sim_cluster_mut().unwrap().mutate_code_server(|cs| {
+                cs.set_sandbox_policy_mut(policy);
+            });
+            probe(&mut vm, "visible", "false");
         }
     }
 

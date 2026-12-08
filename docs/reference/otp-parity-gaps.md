@@ -138,6 +138,14 @@ the differential test that compares it with pinned OTP.
   the module itself and answers `{error, not_purged}` when a process still uses
   its old code. OTP's `code_server` kills such a process and loads the module.
 
+- **Installing a BEAM image from Rust.** Both `Node::load_beam_bytes` and
+  `Node::load_beam_bytes_blocking` make the module executable after any
+  `on_load` function succeeds. Once OTP's `code_server` starts, code installed
+  through these methods is visible to `erlang:module_loaded/1`. Its filename
+  and membership in `code:all_loaded/0` come from OTP's code server. Call
+  `code:load_binary(Module, Filename, Bytes)` from BEAM to register the file
+  and apply OTP's sticky-module and purge rules.
+
 - **Alias and priority options of a remote `spawn_request/5` monitor.** DREAM
   accepts `{monitor, [{alias, Mode}]}` and `{monitor, [priority]}` for a spawn on
   another node, but the request reference is not an alias and the `'DOWN'`

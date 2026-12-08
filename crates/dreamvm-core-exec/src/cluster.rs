@@ -32,8 +32,8 @@ use dreamvm_core_code::beam_loader::{LoadOptions, load_beam_module_with};
 use dreamvm_core_code::{
     CLOSURE_FLAG_HAS_MOD_ID, CodeEvent, CodeEventKind, CodeGen, CodeLoadError, CodeModule,
     CodeOpKind, CodeOpOutcome, CodeOpReceiptKey, CodeOpResult, CodeServer, FAULT_MAX_HEAP_KILLED,
-    FAULT_UNCAUGHT_EXCEPTION, ImageSource, MAX_ARG, NUM_F_REGS, PreparedCode, PurgeStep,
-    SettledCodeOpWatch, StagedBinaryLoad, StagedCodeOp, StagedImage,
+    FAULT_UNCAUGHT_EXCEPTION, ImageSource, LoadOrigin, MAX_ARG, NUM_F_REGS, PreparedCode,
+    PurgeStep, SettledCodeOpWatch, StagedBinaryLoad, StagedCodeOp, StagedImage,
 };
 use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
 use dreamvm_core_heap::literal_release::CLA_SCAN_WORDS_PER_RED;
@@ -15819,6 +15819,7 @@ impl SimCluster {
                 StagedBinaryLoad::Image {
                     module,
                     image,
+                    origin,
                     receipt,
                 } => {
                     let options = self.code_server.load_options();
@@ -15832,7 +15833,7 @@ impl SimCluster {
                         }
                     };
                     let staged = match decoded {
-                        Ok(image) => self.install_staged(image, receipt),
+                        Ok(image) => self.install_staged(image, origin, receipt),
                         Err(_) => Some(Err(CodeOpOutcome::Refused)),
                     };
                     (module, receipt, staged)
@@ -15924,8 +15925,8 @@ impl SimCluster {
             }
             let mut moved_to_on_load = false;
             let fetched = AutoloadFetch::new(&self.code_server, &self.atoms, mod_atom);
-            if let Some(module) = fetched.accept(&self.code_server, mod_atom) {
-                match self.stage_beam_on_load(module) {
+            if let Some((module, origin)) = fetched.accept(&self.code_server, mod_atom) {
+                match self.stage_beam_on_load_with_origin(module, Some(origin)) {
                     Ok(Some(owner_pid)) => {
                         self.track_on_load(mod_atom, owner_pid, OnLoadRequester::Autoload);
                         moved_to_on_load = true;
@@ -16281,7 +16282,7 @@ impl SimCluster {
             return Ok((name_atom, None));
         };
 
-        let owner_pid = self.stage_on_load_owner(mod_in, epc)?;
+        let owner_pid = self.stage_on_load_owner(mod_in, epc, None)?;
         Ok((name_atom, Some(owner_pid)))
     }
 
@@ -16290,9 +16291,11 @@ impl SimCluster {
         &mut self,
         mod_in: CodeModule,
         epc: u32,
+        origin: Option<LoadOrigin>,
     ) -> Result<RawWord, CodeLoadError> {
         let (sched_id, owner_pid, slot_idx) = self.dir.reserve_pid_round_robin();
-        let staged = self.mutate_code_server(|cs| cs.stage_on_load(mod_in, owner_pid));
+        let staged =
+            self.mutate_code_server(|cs| cs.stage_on_load_with_origin(mod_in, owner_pid, origin));
         let (pend_id, pend_arc) = match staged {
             Ok(pair) => pair,
             Err(e) => {
@@ -16379,18 +16382,26 @@ impl SimCluster {
         &mut self,
         mod_in: CodeModule,
     ) -> Result<Option<RawWord>, CodeLoadError> {
+        self.stage_beam_on_load_with_origin(mod_in, None)
+    }
+
+    fn stage_beam_on_load_with_origin(
+        &mut self,
+        mod_in: CodeModule,
+        origin: Option<LoadOrigin>,
+    ) -> Result<Option<RawWord>, CodeLoadError> {
         for shard in &mut self.shards {
             shard.drain_spawns_and_signals();
         }
         let name_atom = mod_in.name_atom;
         let Some(epc) = mod_in.on_load_entry_pc else {
-            self.mutate_code_server(|cs| cs.load_together(vec![mod_in]))?;
+            self.mutate_code_server(|cs| cs.load_with_origin(mod_in, origin))?;
             for shard in &mut self.shards {
                 shard.wake_on_load_waiters(name_atom);
             }
             return Ok(None);
         };
-        self.stage_on_load_owner(mod_in, epc).map(Some)
+        self.stage_on_load_owner(mod_in, epc, origin).map(Some)
     }
 
     /// Commits or rolls back a staged `on_load` transaction based on `owner_pid`'s completion
@@ -16430,9 +16441,20 @@ impl SimCluster {
         reduction_budget: u32,
         max_turns: usize,
     ) -> Result<Arc<CodeModule>, CodeOnLoadFailure> {
+        self.load_beam_module_with_origin(mod_in, reduction_budget, max_turns, None)
+    }
+
+    /// Loads an image with the origin to publish alongside it.
+    pub fn load_beam_module_with_origin(
+        &mut self,
+        mod_in: CodeModule,
+        reduction_budget: u32,
+        max_turns: usize,
+        origin: Option<LoadOrigin>,
+    ) -> Result<Arc<CodeModule>, CodeOnLoadFailure> {
         let mod_atom = mod_in.name_atom;
         let maybe_owner = self
-            .stage_beam_on_load(mod_in)
+            .stage_beam_on_load_with_origin(mod_in, origin)
             .map_err(CodeOnLoadFailure::Load)?;
         let Some(owner_pid) = maybe_owner else {
             return Ok(Arc::clone(
@@ -16510,13 +16532,14 @@ impl SimCluster {
     fn install_staged(
         &mut self,
         module: CodeModule,
+        origin: Option<LoadOrigin>,
         receipt: Option<CodeOpReceiptKey>,
     ) -> Option<Result<LoadedGeneration, CodeOpOutcome>> {
         let name = module.name_atom;
         if self.code_server.load_purges(name, receipt) {
             let _ = self.soft_purge_atom(name);
         }
-        match self.stage_beam_on_load(module) {
+        match self.stage_beam_on_load_with_origin(module, origin) {
             Ok(Some(owner)) => {
                 self.track_on_load(name, owner, OnLoadRequester::Load(receipt));
                 None
@@ -16754,6 +16777,7 @@ impl PoolWorkerSpawner {
                     coord: Arc::clone(&coord_c),
                     seen: 0,
                 });
+                let _ = CODE_COORDINATOR.with(|active| active.set(Arc::downgrade(&coord_c)));
                 dreamvm_core_actor::kernel::scheduler_thread::enter(i as u32 + 1);
                 let mut local_factory_ver = 0u64;
                 let mut local_subs_epoch = 0u64;
@@ -17291,6 +17315,16 @@ impl MultiSchedulerPool {
         mod_in: CodeModule,
         timeout: Duration,
     ) -> Result<Arc<CodeModule>, CodeOnLoadFailure> {
+        self.load_beam_module_with_origin(mod_in, timeout, None)
+    }
+
+    /// Loads an image with the origin to publish alongside it.
+    pub fn load_beam_module_with_origin(
+        &self,
+        mod_in: CodeModule,
+        timeout: Duration,
+        origin: Option<LoadOrigin>,
+    ) -> Result<Arc<CodeModule>, CodeOnLoadFailure> {
         let mod_atom = mod_in.name_atom;
         if self.code.latest().needs_purge(mod_atom) {
             self.soft_purge(mod_atom, timeout)?;
@@ -17301,10 +17335,10 @@ impl MultiSchedulerPool {
         let Some(epc) = mod_in.on_load_entry_pc else {
             let loaded = pass
                 .working_mut()
-                .load_together(vec![mod_in])
+                .load_with_origin(mod_in, origin)
                 .map_err(CodeOnLoadFailure::Load)?;
             pass.events
-                .push(on_load_event(mod_atom, Some(loaded[0].1), None));
+                .push(on_load_event(mod_atom, Some(loaded), None));
             let current = pass.working.get_active(mod_atom).map(Arc::clone);
             pass.publish(&self.code, &state);
             return current.ok_or(CodeOnLoadFailure::Load(CodeLoadError::NoPendingOnLoad));
@@ -17313,7 +17347,7 @@ impl MultiSchedulerPool {
             return Err(CodeOnLoadFailure::TimedOut);
         }
         let (mod_id, owner) = pass
-            .stage_owner(&self.code, 0, mod_in, epc)
+            .stage_owner(&self.code, 0, mod_in, epc, origin)
             .map_err(CodeOnLoadFailure::Load)?;
         state.on_loads.push(ActiveOnLoad {
             module: mod_atom,
@@ -18245,6 +18279,7 @@ struct DecodedLoad {
     requested: u32,
     module: CodeModule,
     source: ImageSource,
+    origin: Option<LoadOrigin>,
     receipt: Option<CodeOpReceiptKey>,
 }
 
@@ -18257,6 +18292,43 @@ struct CoordinatorState {
     decoding: bool,
     /// The modules workers are fetching from the code path.
     autoloading: Vec<u32>,
+}
+
+thread_local! {
+    static CODE_COORDINATOR: std::cell::OnceCell<std::sync::Weak<CodeCoordinator>> =
+        const { std::cell::OnceCell::new() };
+}
+
+/// Hands the registered code server a view containing every autoload published before
+/// the handoff. A fetch still outside the coordinator's lock checks ownership on return.
+pub(crate) fn hand_off_boot_autoload(
+    view: &CodeServer,
+    dir: &PidSlotDirectory,
+    name: u32,
+    caller: RawWord,
+) -> Option<Vec<(u32, Option<LoadOrigin>)>> {
+    let transfer = |code: &CodeServer| {
+        if dir.whereis_name(name) != Some(caller) || !code.hand_off_autoload() {
+            return None;
+        }
+        Some(
+            code.loaded_module_atoms()
+                .into_iter()
+                .map(|module| (module, code.load_origin(module)))
+                .collect(),
+        )
+    };
+    CODE_COORDINATOR.with(|active| {
+        if let Some(coord) = active.get().and_then(std::sync::Weak::upgrade)
+            && std::ptr::eq(dir, coord.dir.as_ref())
+        {
+            let _guard = coord.lock();
+            transfer(&coord.latest())
+        } else {
+            // Simulated schedulers publish code synchronously between turns.
+            transfer(view)
+        }
+    })
 }
 
 /// The worker pool's code coordinator, which decides every change to its code. Whichever
@@ -18514,10 +18586,13 @@ impl CodePass {
         sched_hint: u16,
         module: CodeModule,
         epc: u32,
+        origin: Option<LoadOrigin>,
     ) -> Result<(u32, RawWord), CodeLoadError> {
         let mod_atom = module.name_atom;
         let (sched_id, owner, slot_idx) = coord.dir.reserve_pid_local_or_round_robin(sched_hint);
-        let mod_id = match Arc::make_mut(&mut self.working).stage_on_load(module, owner) {
+        let mod_id = match Arc::make_mut(&mut self.working)
+            .stage_on_load_with_origin(module, owner, origin)
+        {
             Ok((mod_id, _)) => mod_id,
             Err(error) => {
                 coord.dir.release_pid(owner);
@@ -18620,23 +18695,34 @@ impl CodePass {
             requested,
             module,
             source,
+            origin,
             receipt,
         } = *load;
         if source.options != self.working.load_options() {
             self.working.restage_binary_load(StagedBinaryLoad::Image {
                 module: requested,
                 image: StagedImage::Bytes(source.bytes),
+                origin,
                 receipt,
             });
             return;
         }
         let name = module.name_atom;
         let Some(epc) = module.on_load_entry_pc else {
-            let loaded = self.working_mut().load_together(vec![module]);
-            self.answer_installed(requested, receipt, loaded, CodeOpOutcome::Loaded);
+            let loaded = self.working_mut().load_with_origin(module, origin);
+            if let Ok(id) = loaded {
+                self.events.push(on_load_event(name, Some(id), None));
+            }
+            self.answer_load(
+                requested,
+                receipt,
+                loaded
+                    .map(|id| (id, CodeOpOutcome::Loaded))
+                    .map_err(refused_load_outcome),
+            );
             return;
         };
-        match self.stage_owner(coord, sched_id, module, epc) {
+        match self.stage_owner(coord, sched_id, module, epc, origin) {
             Ok((mod_id, owner)) => {
                 state.on_loads.push(ActiveOnLoad {
                     module: name,
@@ -18840,30 +18926,27 @@ struct AutoloadFetch {
     /// [`CodeServer::autoload_source_version`] before the read.
     source: u64,
     options: LoadOptions,
-    path: Option<String>,
-    module: Option<CodeModule>,
+    image: Option<(CodeModule, LoadOrigin)>,
 }
 
 impl AutoloadFetch {
     fn new(code: &CodeServer, atoms: &AtomTable, mod_atom: u32) -> Self {
         let source = code.autoload_source_version();
         let options = code.load_options();
-        let (bytes, path) = atoms
+        let image = atoms
             .resolve(mod_atom)
             .and_then(|name| code.read_autoload(&name))
-            .unzip();
-        let module = bytes
-            .and_then(|bytes| {
-                code.take_prelowered_for_bytes(&bytes, options)
-                    .or_else(|| load_beam_module_with(&bytes, atoms, options).ok())
-            })
-            // Bytes that name another module load under neither name.
-            .filter(|module| module.name_atom == mod_atom);
+            .and_then(|(bytes, origin)| {
+                let module = code
+                    .take_prelowered_for_bytes(&bytes, options)
+                    .or_else(|| load_beam_module_with(&bytes, atoms, options).ok())?;
+                // Bytes that name another module load under neither name.
+                (module.name_atom == mod_atom).then_some((module, origin))
+            });
         Self {
             source,
             options,
-            path,
-            module,
+            image,
         }
     }
 
@@ -18872,15 +18955,12 @@ impl AutoloadFetch {
         self.source == code.autoload_source_version() && self.options == code.load_options()
     }
 
-    /// Records the module's path, or that its autoload failed, and returns the module.
-    fn accept(self, code: &CodeServer, mod_atom: u32) -> Option<CodeModule> {
-        if let Some(path) = self.path {
-            code.set_autoload_path(mod_atom, path);
-        }
-        if self.module.is_none() {
+    /// Records a fetch failure or returns the decoded image with its origin.
+    fn accept(self, code: &CodeServer, mod_atom: u32) -> Option<(CodeModule, LoadOrigin)> {
+        if self.image.is_none() {
             code.mark_autoload_failed_from(mod_atom, self.source);
         }
-        self.module
+        self.image
     }
 }
 
@@ -18909,12 +18989,13 @@ fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) -> Vec<Set
         && !state.decoding
         && let Some(load) = pass.working.pop_staged_binary_load()
     {
-        let (requested, image, receipt) = match load {
+        let (requested, image, origin, receipt) = match load {
             StagedBinaryLoad::Image {
                 module,
                 image,
+                origin,
                 receipt,
-            } => (module, image, receipt),
+            } => (module, image, origin, receipt),
             StagedBinaryLoad::Prepared { code, receipt } => {
                 let Some(first) = code.first() else {
                     continue;
@@ -18953,6 +19034,7 @@ fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) -> Vec<Set
                     pass.working.restage_binary_load(StagedBinaryLoad::Image {
                         module: requested,
                         image: StagedImage::Bytes(bytes),
+                        origin,
                         receipt,
                     });
                     return all_settled;
@@ -18966,6 +19048,7 @@ fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) -> Vec<Set
                     requested,
                     module,
                     source,
+                    origin,
                     receipt,
                 });
                 pass.begin_load(coord, &mut state, shard.sched_id, load);
@@ -19044,9 +19127,9 @@ fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) -> Vec<Set
         state.autoloading.retain(|&m| m != mod_atom);
 
         let mut owner_pid = None;
-        if let Some(module) = fetched {
+        if let Some((module, origin)) = fetched {
             let installed = if let Some(epc) = module.on_load_entry_pc {
-                pass.stage_owner(coord, shard.sched_id, module, epc)
+                pass.stage_owner(coord, shard.sched_id, module, epc, Some(origin))
                     .map(|(mod_id, owner)| {
                         state.on_loads.push(ActiveOnLoad {
                             module: mod_atom,
@@ -19057,7 +19140,9 @@ fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) -> Vec<Set
                         owner_pid = Some(owner);
                     })
             } else {
-                pass.working_mut().load_together(vec![module]).map(drop)
+                pass.working_mut()
+                    .load_with_origin(module, Some(origin))
+                    .map(drop)
             };
             if installed.is_err() {
                 pass.working.mark_autoload_failed(mod_atom);
@@ -21995,7 +22080,7 @@ mod code_coordinator_tests {
             };
             let module = Box::new(module.expect("decodes"));
             let image = StagedImage::DecodedFrom(module, source);
-            code.enqueue_binary_load_for(name, image, Some(receipt));
+            code.enqueue_binary_load_for(name, image, None, Some(receipt));
             receipt
         };
         let queued = queue(code.alloc_code_op_id());
@@ -22021,46 +22106,34 @@ mod code_coordinator_tests {
         assert!(!has_coverage(&pool.coord));
     }
 
-    /// Once `set_autoloader` returns, no module from the source before it becomes current.
     #[test]
-    fn the_autoload_source_stays_until_an_accepted_module_is_published() {
+    fn an_in_flight_autoload_cannot_publish_after_code_server_handoff() {
         let (mut pool, _) = HandPool::with_old_code_in_use();
         let name = pool.coord.atoms.intern("arith");
         let coord = Arc::clone(&pool.coord);
         let code = coord.latest();
+        code.arm_boot_handoff();
         let (fetching_tx, fetching) = std::sync::mpsc::channel();
         let (resume, resume_rx) = std::sync::mpsc::channel::<()>();
         let resume_rx = Mutex::new(resume_rx);
         code.set_autoloader(Arc::new(move |_: &str, _: &[String]| {
             fetching_tx.send(()).expect("test waits");
-            let resumed = resume_rx.lock().expect("one fetch").recv();
-            resumed.expect("test resumes the fetch");
+            resume_rx.lock().expect("one fetch").recv().expect("resume");
             Some((ARITH_BEAM.to_vec(), "first.beam".to_owned()))
         }));
         pool.shards[0].autoload_waiters.push((name, 0));
         std::thread::scope(|scope| {
             let service = scope.spawn(|| pool.service());
             fetching.recv().expect("fetch starts");
-            // Stops the coordinator between accepting the module and publishing it.
-            let unpublished = coord.latest.read().expect("not poisoned");
-            resume.send(()).expect("fetch waits");
-            while code.autoload_path(name).is_none() {
-                std::thread::yield_now();
+            {
+                let _guard = coord.lock();
+                assert!(coord.latest().hand_off_autoload());
             }
-            let (replaced_tx, replaced) = std::sync::mpsc::channel();
-            let code = &code;
-            scope.spawn(move || {
-                code.set_autoloader(Arc::new(|_: &str, _: &[String]| None));
-                let _ = replaced_tx.send(());
-            });
-            let early = replaced.recv_timeout(Duration::from_millis(50));
-            let was_current = unpublished.get_active(name).is_some();
-            drop(unpublished);
-            assert!(early.is_err() && !was_current);
-            replaced.recv().expect("source replaced");
-            assert!(coord.latest().get_active(name).is_some());
+            resume.send(()).expect("fetch waits");
             service.join().expect("service returns");
         });
+        assert!(coord.latest().get_active(name).is_none());
+        assert_eq!(coord.latest().load_origin(name), None);
     }
 }
 

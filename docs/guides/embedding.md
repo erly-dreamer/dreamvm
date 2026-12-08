@@ -101,7 +101,9 @@ let config = VmConfig::new()
 ```
 
 `init:get_argument(mode)` returns `{ok, [["embedded"]]}` and
-`init:get_plain_arguments()` returns `["input.csv"]`. Pure-Rust actor hosts
+`init:get_plain_arguments()` returns `["input.csv"]`. Once OTP's code server
+starts, `code:get_mode()` reports the loading mode selected at boot. A BEAM
+host without the OTP code server reports `interactive`. Pure-Rust actor hosts
 skip BEAM code paths altogether.
 
 ## Run Mix and the other tools from your binary

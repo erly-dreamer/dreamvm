@@ -27,7 +27,7 @@ use dreamvm_core_code::snapshot_codec::{
 };
 use dreamvm_core_code::{
     BifIC, CallFrame, CatchFrame, CodeModule, CodeServer, CodeSlice, ExportIC, ExportRedirect,
-    ExtCallDesc, ExtCallInlineKind, Insn, NifStubEntry, Opcode,
+    ExtCallDesc, ExtCallInlineKind, Insn, LoadOrigin, NifStubEntry, Opcode,
 };
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_exec::cluster::{ActorColdSnapshotMeta, RestoredActorInput, SnapshotActorError};
@@ -55,7 +55,10 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 13;
+///
+/// Version 14 stores the origin and load history of each module slot. Rebuild
+/// boot images captured with an earlier version before using them here.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 14;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -490,9 +493,6 @@ pub struct PrevalidatedBootImage {
     persistent_terms: Vec<PersistentSnapshotEntry>,
     app_env: Vec<(u64, DetachedRowRecord, DetachedRowRecord)>,
     started_apps: Vec<u32>,
-    autoload_paths: Vec<(u32, String)>,
-    autoload_handed_off: bool,
-    autoload_kept: bool,
     code_server_started: bool,
     boot_started: bool,
     export_redirect: Option<ExportRedirect>,
@@ -1134,6 +1134,25 @@ impl PrevalidatedBootImage {
             write_u64(out, s.epoch);
             write_opt_u32(out, s.curr_mod_id);
             write_opt_u32(out, s.old_mod_id);
+            write_bool(out, s.was_loaded);
+            match &s.origin {
+                None => out.push(0),
+                Some(LoadOrigin::File(path)) => {
+                    out.push(1);
+                    write_str(out, path);
+                }
+                Some(LoadOrigin::Marker(atom)) => {
+                    out.push(2);
+                    write_u32(out, *atom);
+                }
+                Some(LoadOrigin::IntList(ints)) => {
+                    out.push(3);
+                    write_u32(out, ints.len() as u32);
+                    for int in ints {
+                        write_bytes(out, &int.to_signed_bytes_le());
+                    }
+                }
+            }
         }
 
         let mut stubs: Vec<(u32, u32, u8)> = self.active_export_stubs.iter().copied().collect();
@@ -1211,14 +1230,6 @@ impl PrevalidatedBootImage {
             write_u32(out, a);
         }
 
-        write_u32(out, self.autoload_paths.len() as u32);
-        for (a, p) in &self.autoload_paths {
-            write_u32(out, *a);
-            write_str(out, p);
-        }
-
-        write_bool(out, self.autoload_handed_off);
-        write_bool(out, self.autoload_kept);
         write_bool(out, self.code_server_started);
         write_bool(out, self.boot_started);
 
@@ -1347,15 +1358,46 @@ impl PrevalidatedBootImage {
             module_atoms_by_id.push(cur.read_u32()?);
         }
 
-        let slot_len = cur.read_len(14)?;
+        let slot_len = cur.read_len(16)?;
         let mut slots = Vec::with_capacity(slot_len);
         for _ in 0..slot_len {
-            slots.push(BootSlotEntry {
+            let slot = BootSlotEntry {
                 mod_atom: cur.read_u32()?,
                 epoch: cur.read_u64()?,
                 curr_mod_id: cur.read_opt_u32()?,
                 old_mod_id: cur.read_opt_u32()?,
-            });
+                was_loaded: cur.read_bool()?,
+                origin: match cur.read_u8()? {
+                    0 => None,
+                    1 => Some(LoadOrigin::File(cur.read_str()?)),
+                    2 => Some(LoadOrigin::Marker(cur.read_u32()?)),
+                    3 => {
+                        let len = cur.read_len(4)?;
+                        let ints = (0..len)
+                            .map(|_| {
+                                cur.read_bytes().map(|bytes| {
+                                    dreamvm_core_heap::bigint::BigInt::from_signed_bytes_le(&bytes)
+                                })
+                            })
+                            .collect::<Result<_, _>>()?;
+                        Some(LoadOrigin::IntList(ints))
+                    }
+                    tag => {
+                        return Err(SnapshotDecodeError::CorruptPayload(format!(
+                            "unknown module origin tag {tag}"
+                        )));
+                    }
+                },
+            };
+            if (slot.curr_mod_id.is_some() && !slot.was_loaded)
+                || (slot.curr_mod_id.is_none() && slot.origin.is_some())
+            {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "invalid module slot for atom {}: current code disagrees with load history or origin",
+                    slot.mod_atom
+                )));
+            }
+            slots.push(slot);
         }
 
         let stub_len = cur.read_len(9)?;
@@ -1499,14 +1541,6 @@ impl PrevalidatedBootImage {
             started_apps.push(cur.read_u32()?);
         }
 
-        let ap_len = cur.read_len(8)?;
-        let mut autoload_paths = Vec::with_capacity(ap_len);
-        for _ in 0..ap_len {
-            autoload_paths.push((cur.read_u32()?, cur.read_str()?));
-        }
-
-        let autoload_handed_off = cur.read_bool()?;
-        let autoload_kept = cur.read_bool()?;
         let code_server_started = cur.read_bool()?;
         let boot_started = cur.read_bool()?;
 
@@ -1656,9 +1690,6 @@ impl PrevalidatedBootImage {
             persistent_terms,
             app_env,
             started_apps,
-            autoload_paths,
-            autoload_handed_off,
-            autoload_kept,
             code_server_started,
             boot_started,
             export_redirect,
@@ -1981,9 +2012,6 @@ impl VmIsolate {
             persistent_terms: cs_snap.persistent_terms,
             app_env,
             started_apps: cs_snap.started_apps,
-            autoload_paths: cs_snap.autoload_paths,
-            autoload_handed_off: cs_snap.autoload_handed_off,
-            autoload_kept: cs_snap.autoload_kept,
             code_server_started: cs_snap.code_server_started,
             boot_started: cs_snap.boot_started,
             export_redirect: cs_snap.export_redirect,
@@ -2286,9 +2314,6 @@ impl VmIsolate {
                 persistent_terms: &image.persistent_terms,
                 app_env,
                 started_apps: &image.started_apps,
-                autoload_paths: &image.autoload_paths,
-                autoload_handed_off: image.autoload_handed_off,
-                autoload_kept: image.autoload_kept,
                 code_server_started: image.code_server_started,
                 boot_started: image.boot_started,
                 export_redirect: image.export_redirect.clone(),
@@ -3771,8 +3796,97 @@ mod tests {
         write_u32(&mut envelope, 0); // Lambdas
         // Empty remaining collections, unset flags and options, the default
         // `system_logger`, and zero ETS next ID.
-        envelope.extend_from_slice(&[0; 6 * 4 + 7 + 8 + 3 * 4 + 8 + 3 * 4]);
+        envelope.extend_from_slice(&[0; 5 * 4 + 5 + 8 + 3 * 4 + 8 + 3 * 4]);
         envelope.finish().unwrap()
+    }
+
+    #[test]
+    fn snapshot_roundtrips_current_origins_and_deleted_slots() {
+        use crate::core_vm::ExecOutcome;
+
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            ..VmIsolateConfig::default()
+        });
+        let atom = |name| erly_etf::Term::Atom(erly_symbols::Atom::known(name));
+        let list = |elements| erly_etf::Term::List {
+            elements,
+            tail: Box::new(erly_etf::Term::Nil),
+        };
+        let large = dreamvm_core_heap::bigint::BigInt::from(-1) << 80usize;
+        let entries = [
+            (
+                "bundle_calc",
+                "bundle_calc",
+                list(vec![erly_etf::Term::SmallInteger(b'a')]),
+            ),
+            ("iso_probe", "iso_probe_a", atom("cover_compiled")),
+            (
+                "arith",
+                "arith",
+                list(vec![erly_etf::Term::BigInt(erly_etf::BigInt {
+                    sign: erly_etf::Sign::Negative,
+                    digits: large.to_bytes_le().1,
+                })]),
+            ),
+        ];
+        for (module, fixture, name) in entries {
+            let beam = dreamvm_test_support::fixtures::fixture_bytes(fixture);
+            assert_eq!(
+                vm.run_scheduled_etf(
+                    "code",
+                    "load_binary",
+                    &[atom(module), name, erly_etf::Term::Binary(beam.to_vec())],
+                )
+                .unwrap(),
+                ExecOutcome::Value(erly_etf::Term::Tuple(vec![atom("module"), atom(module)])),
+            );
+        }
+        let deleted = "dreamvm_user_io";
+        vm.load_bytes(
+            dreamvm_core_exec::DREAMVM_USER_IO_BEAM,
+            "dreamvm_user_io.beam",
+        )
+        .unwrap();
+        assert_eq!(
+            vm.run_scheduled_etf("erlang", "delete_module", &[atom(deleted)])
+                .unwrap(),
+            ExecOutcome::Value(atom("true")),
+        );
+
+        let image = vm.capture_snapshot_before_listen().unwrap();
+        let mut bytes = image.to_bytes();
+        let decoded = PrevalidatedBootImage::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.slots, image.slots);
+        let restored = VmIsolate::from_snapshot(&decoded).unwrap();
+        let cs = restored.code_server();
+        let atom_id = |name| restored.atoms().intern(name);
+        assert_eq!(
+            cs.load_origin(atom_id("bundle_calc")),
+            Some(LoadOrigin::File("a".into()))
+        );
+        assert_eq!(
+            cs.load_origin(atom_id("iso_probe")),
+            Some(LoadOrigin::Marker(atom_id("cover_compiled")))
+        );
+        assert_eq!(
+            cs.load_origin(atom_id("arith")),
+            Some(LoadOrigin::IntList(vec![large]))
+        );
+        let deleted = atom_id(deleted);
+        assert!(cs.was_loaded(deleted));
+        assert!(cs.get_active(deleted).is_none());
+        assert_eq!(cs.load_origin(deleted), None);
+
+        bytes[12..16].copy_from_slice(&13_u32.to_le_bytes());
+        assert!(matches!(
+            PrevalidatedBootImage::from_bytes(&bytes),
+            Err(SnapshotDecodeError::UnsupportedVersion {
+                found: 13,
+                expected: 14
+            })
+        ));
     }
 
     #[test]
@@ -3873,6 +3987,32 @@ mod tests {
         )
         .unwrap();
         vm.capture_snapshot_before_listen().unwrap()
+    }
+
+    #[test]
+    fn snapshot_decode_rejects_inconsistent_module_slots() {
+        let mut image = small_capture();
+        let index = image
+            .slots
+            .iter()
+            .position(|slot| slot.curr_mod_id.is_some())
+            .expect("captured a loaded module");
+        let current = image.slots[index].curr_mod_id;
+        for (curr_mod_id, was_loaded, origin) in [
+            (current, false, None),
+            (None, true, Some(LoadOrigin::File("stale.beam".into()))),
+        ] {
+            let slot = &mut image.slots[index];
+            slot.curr_mod_id = curr_mod_id;
+            slot.was_loaded = was_loaded;
+            slot.origin = origin;
+            let result = PrevalidatedBootImage::from_bytes(&image.to_bytes());
+            assert!(
+                matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                    if reason.contains("invalid module slot")),
+                "{result:?}",
+            );
+        }
     }
 
     #[test]

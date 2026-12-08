@@ -249,47 +249,38 @@ fn resolve_special_bif_slot(
     )
 }
 
-#[inline]
-fn classify_host_intercept(
-    atoms: &AtomTable,
-    mod_atom: u32,
-    fun_atom: u32,
-    arity: u8,
-) -> Option<bool> {
-    if is_erlang_atom(atoms, mod_atom) {
-        return Some(true);
+#[derive(Clone, Copy)]
+enum InterceptPolicy {
+    FixedNative,
+    FixedPureBeam,
+    Dynamic,
+}
+
+fn classify_host_intercept(mname: &str, fname: &str, arity: u8) -> InterceptPolicy {
+    use InterceptPolicy::*;
+    let boot = is_host_boot_bif_name(mname, fname, arity);
+    if boot
+        && (matches!(mname, "application" | "file" | "prim_file")
+            || (mname == "code"
+                && (is_code_api_without_code_server(fname, arity)
+                    || (fname, arity) == ("all_loaded", 0))))
+    {
+        return Dynamic;
     }
-    atoms
-        .with_pair_str(mod_atom, fun_atom, |mname, fname| match mname {
-            "erlang" | "erts_internal" | "records" | "dreamvm_user_io" | "dreamvm_internal" => {
-                Some(true)
-            }
-            "application" => None,
-            // Decided per call (`runtime_host_intercept`): only a VM without a running
-            // `code_server` answers `code:ensure_loaded/1` itself, and non-trusted VMs
-            // filter `code:all_loaded/0` to `AllowedModules`.
-            "code"
-                if is_code_api_without_code_server(fname, arity)
-                    || (fname == "all_loaded" && arity == 0) =>
-            {
-                None
-            }
-            "code" => Some(
-                matches!((fname, arity), ("is_module_native", 1))
-                    || is_host_boot_bif_name("code", fname, arity),
-            ),
-            "init" => Some(is_host_boot_bif_name("init", fname, arity)),
-            "io" => Some(arity == 0 && fname == "printable_range"),
-            "erl_tracer" => Some(matches!((fname, arity), ("enabled", 3) | ("trace", 5))),
-            "erts_literal_area_collector" => Some(matches!(
+    let native = boot
+        || match mname {
+            "erlang" | "erts_internal" | "records" | "dreamvm_user_io" | "dreamvm_internal" => true,
+            "code" => (fname, arity) == ("is_module_native", 1),
+            "erl_tracer" => matches!((fname, arity), ("enabled", 3) | ("trace", 5)),
+            "erts_literal_area_collector" => matches!(
                 (fname, arity),
                 ("release_area_switch", 0) | ("send_copy_request", 3)
-            )),
-            "erts_trace_cleaner" => Some(matches!(
+            ),
+            "erts_trace_cleaner" => matches!(
                 (fname, arity),
                 ("check", 0) | ("send_trace_clean_signal", 1)
-            )),
-            "erl_ddll" => Some(matches!(
+            ),
+            "erl_ddll" => matches!(
                 (fname, arity),
                 ("loaded_drivers", 0)
                     | ("info", 2)
@@ -298,8 +289,8 @@ fn classify_host_intercept(
                     | ("monitor", 2)
                     | ("demonitor", 1)
                     | ("format_error_int", 1)
-            )),
-            "erl_debugger" => Some(matches!(
+            ),
+            "erl_debugger" => matches!(
                 (fname, arity),
                 ("supported", 0)
                     | ("instrumentations", 0)
@@ -313,8 +304,8 @@ fn classify_host_intercept(
                     | ("peek_xreg", 3)
                     | ("stack_frames", 2)
                     | ("peek_stack_frame_slot", 4)
-            )),
-            "dreamvm_debug" => Some(matches!(
+            ),
+            "dreamvm_debug" => matches!(
                 (fname, arity),
                 ("shadow_stack", 1 | 2)
                     | ("arm_break", 2)
@@ -326,12 +317,12 @@ fn classify_host_intercept(
                     | ("arm_lineage", 2)
                     | ("lineage", 1)
                     | ("arm_context", 2)
-            )),
-            "dreamvm" => Some(matches!(
+            ),
+            "dreamvm" => matches!(
                 (fname, arity),
                 ("context", 1) | ("context_info", 1) | ("incident_info", 1)
-            )),
-            "dreamvm_sim" => Some(matches!(
+            ),
+            "dreamvm_sim" => matches!(
                 (fname, arity),
                 ("is_active", 0)
                     | ("node_names", 0)
@@ -343,18 +334,55 @@ fn classify_host_intercept(
                     | ("inject_fs_fault", 3)
                     | ("check_fs_fault", 1)
                     | ("clear_fs_faults", 0)
-            )),
-            "net_kernel" => Some(matches!(
+            ),
+            "net_kernel" => matches!(
                 (fname, arity),
                 ("dflag_unicode_io", 1)
                     | ("monitor_nodes", 1 | 2)
                     | ("longnames", 0)
                     | ("get_net_ticktime", 0)
                     | ("set_net_ticktime", 1 | 2)
-            )),
-            _ => Some(false),
-        })
-        .unwrap_or(Some(false))
+            ),
+            _ => false,
+        };
+    if native { FixedNative } else { FixedPureBeam }
+}
+
+/// The IC can remember fixed decisions. A dynamic decline is permanent only for
+/// APIs whose ownership transfers once at boot.
+fn resolve_host_intercept(
+    cs: Option<&CodeServer>,
+    mod_atom: u32,
+    mname: &str,
+    fname: &str,
+    arity: u8,
+) -> (bool, u64) {
+    use InterceptPolicy::*;
+    match classify_host_intercept(mname, fname, arity) {
+        FixedNative => (true, BIF_IC_HOST_INTERCEPT),
+        FixedPureBeam => (false, BIF_IC_PURE_BEAM),
+        Dynamic => {
+            let Some(cs) = cs else {
+                return (true, BIF_IC_NOT_FOUND);
+            };
+            let started = cs.code_server_started();
+            let native = match mname {
+                "code" if (fname, arity) == ("all_loaded", 0) => {
+                    !started || !cs.is_sandbox_trusted()
+                }
+                "code" if started => return (false, BIF_IC_PURE_BEAM),
+                "code" => true,
+                "application" => !cs.has_real_application_controller(),
+                "file" | "prim_file" => {
+                    CoreBifRegistry::resolve_by_names(mname, fname, arity).is_none()
+                        && cs.get_active(mod_atom).is_none()
+                        && (started || !cs.may_have_code(mod_atom))
+                }
+                _ => unreachable!("all dynamic intercepts are classified above"),
+            };
+            (native, BIF_IC_NOT_FOUND)
+        }
+    }
 }
 
 #[inline]
@@ -371,117 +399,53 @@ pub fn is_ext_call_native_bif(
     {
         return false;
     }
-    if let Some(bic) = module.bif_ics.get(ext.bif_ic_idx as usize) {
-        match bic.raw_state() {
-            s if s < BIF_IC_PURE_BEAM => {
-                let slot = s as usize;
-                if is_registry_bif_slot(slot) && CoreBifRegistry::is_dynamic_dev_slot(slot) {
-                    let include_dev = code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
-                    if !CoreBifRegistry::snapshot_slot(slot, include_dev)
-                        .is_some_and(|r| r.is_public)
-                    {
-                        return false;
-                    }
-                }
-                return cached_slot_allowed(code_server, slot);
-            }
-            BIF_IC_HOST_INTERCEPT => return true,
-            BIF_IC_PURE_BEAM => {
-                if CoreBifRegistry::has_dev_overrides()
-                    && code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
-                    && let Some(a) = atoms
-                    && let Some(slot) = resolve_special_bif_slot(
-                        code_server,
-                        a,
-                        ext.mod_atom,
-                        ext.fun_atom,
-                        ext.arity,
-                    )
-                {
-                    bic.store_raw_state(slot as u64);
-                    return true;
-                }
+    let bic = module.bif_ics.get(ext.bif_ic_idx as usize);
+    let state = bic.map_or(BIF_IC_UNRESOLVED, |bic| bic.raw_state());
+    if state < BIF_IC_PURE_BEAM {
+        let slot = state as usize;
+        if is_registry_bif_slot(slot) && CoreBifRegistry::is_dynamic_dev_slot(slot) {
+            let include_dev = code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
+            if !CoreBifRegistry::snapshot_slot(slot, include_dev).is_some_and(|r| r.is_public) {
                 return false;
             }
-            BIF_IC_NOT_FOUND => {
-                let Some(a) = atoms else {
-                    return false;
-                };
-                if CoreBifRegistry::has_dev_overrides()
-                    && code_server.is_some_and(|cs| cs.is_dev_reload_enabled())
-                    && let Some(slot) = resolve_special_bif_slot(
-                        code_server,
-                        a,
-                        ext.mod_atom,
-                        ext.fun_atom,
-                        ext.arity,
-                    )
-                {
-                    bic.store_raw_state(slot as u64);
-                    return true;
-                }
-                return match classify_host_intercept(a, ext.mod_atom, ext.fun_atom, ext.arity) {
-                    Some(true) => {
-                        bic.store_raw_state(BIF_IC_HOST_INTERCEPT);
-                        true
-                    }
-                    Some(false) => {
-                        bic.store_raw_state(BIF_IC_PURE_BEAM);
-                        false
-                    }
-                    None => runtime_host_intercept(
-                        code_server,
-                        a,
-                        ext.mod_atom,
-                        ext.fun_atom,
-                        ext.arity,
-                    ),
-                };
-            }
-            _ => {
-                let _ = BIF_IC_UNRESOLVED;
-                let Some(a) = atoms else {
-                    return false;
-                };
-                if let Some(slot) =
-                    resolve_special_bif_slot(code_server, a, ext.mod_atom, ext.fun_atom, ext.arity)
-                {
-                    bic.store_raw_state(slot as u64);
-                    return true;
-                }
-                return match classify_host_intercept(a, ext.mod_atom, ext.fun_atom, ext.arity) {
-                    Some(true) => {
-                        bic.store_raw_state(BIF_IC_HOST_INTERCEPT);
-                        true
-                    }
-                    Some(false) => {
-                        bic.store_raw_state(BIF_IC_PURE_BEAM);
-                        false
-                    }
-                    None => {
-                        bic.store_raw_state(BIF_IC_NOT_FOUND);
-                        runtime_host_intercept(
-                            code_server,
-                            a,
-                            ext.mod_atom,
-                            ext.fun_atom,
-                            ext.arity,
-                        )
-                    }
-                };
-            }
         }
+        return cached_slot_allowed(code_server, slot);
     }
-    let Some(a) = atoms else {
-        return false;
-    };
-    if resolve_special_bif_slot(code_server, a, ext.mod_atom, ext.fun_atom, ext.arity).is_some() {
+    if state == BIF_IC_HOST_INTERCEPT {
         return true;
     }
-    match classify_host_intercept(a, ext.mod_atom, ext.fun_atom, ext.arity) {
-        Some(flag) => flag,
-        None => runtime_host_intercept(code_server, a, ext.mod_atom, ext.fun_atom, ext.arity),
+    let Some(atoms) = atoms else {
+        return false;
+    };
+    if (state == BIF_IC_UNRESOLVED
+        || (CoreBifRegistry::has_dev_overrides()
+            && code_server.is_some_and(|cs| cs.is_dev_reload_enabled())))
+        && let Some(slot) =
+            resolve_special_bif_slot(code_server, atoms, ext.mod_atom, ext.fun_atom, ext.arity)
+    {
+        if let Some(bic) = bic {
+            bic.store_raw_state(slot as u64);
+        }
+        return true;
     }
+    if state == BIF_IC_PURE_BEAM {
+        return false;
+    }
+    let (native, next_state) = if is_erlang_atom(atoms, ext.mod_atom) {
+        (true, BIF_IC_HOST_INTERCEPT)
+    } else {
+        atoms
+            .with_pair_str(ext.mod_atom, ext.fun_atom, |mname, fname| {
+                resolve_host_intercept(code_server, ext.mod_atom, mname, fname, ext.arity)
+            })
+            .unwrap_or((false, BIF_IC_PURE_BEAM))
+    };
+    if let Some(bic) = bic
+        && next_state != state
+    {
+        bic.store_raw_state(next_state);
+    }
+    native
 }
 
 /// The `code` calls an embedded VM without OTP's `code_server` answers itself: what its boot
@@ -490,34 +454,12 @@ fn is_code_api_without_code_server(fname: &str, arity: u8) -> bool {
     matches!(
         (fname, arity),
         ("ensure_loaded", 1)
+            | ("get_mode", 0)
             | ("load_binary", 3)
             | ("priv_dir", 1)
             | ("lib_dir", 0 | 1)
             | ("root_dir", 0)
     )
-}
-
-/// The per-call intercepts: `application` without OTP's `application_controller`,
-/// [`is_code_api_without_code_server`] calls without OTP's `code_server`, and
-/// `code:all_loaded/0` when sandboxed or module-filtered.
-fn runtime_host_intercept(
-    code_server: Option<&CodeServer>,
-    atoms: &AtomTable,
-    mod_atom: u32,
-    fun_atom: u32,
-    arity: u8,
-) -> bool {
-    let Some(cs) = code_server else {
-        return true;
-    };
-    if atoms.eq_str(mod_atom, "code") {
-        if arity == 0 && atoms.eq_str(fun_atom, "all_loaded") {
-            return !cs.is_sandbox_trusted();
-        }
-        !cs.code_server_started()
-    } else {
-        !cs.has_real_application_controller()
-    }
 }
 
 /// Arities [`ArgRegs`] keeps inline; wider calls copy their arguments to the heap.
@@ -9238,17 +9180,21 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             };
         }
         if is_host_boot_bif_name(mname.as_str(), fname.as_str(), arity)
-            && env.code_server.is_some_and(|cs| {
-                !host_boot_bif_declined(cs, mod_atom, mname.as_str(), fname.as_str(), arity)
-            })
+            && resolve_host_intercept(
+                env.code_server,
+                mod_atom,
+                mname.as_str(),
+                fname.as_str(),
+                arity,
+            )
+            .0
             && let Some(boot_res) = try_eval_host_boot_bif(
                 env,
                 pc,
                 reds,
-                mname.as_str(),
-                fname.as_str(),
-                arity,
+                (mname.as_str(), fname.as_str(), arity),
                 is_tail,
+                kctx.as_deref(),
             )
         {
             return match boot_res {
@@ -9584,7 +9530,7 @@ fn call_undefined_function(
             .filter(|&eh| atoms.resolve(eh).as_deref() != Some("error_handler"));
         custom.or_else(|| {
             env.code_server
-                .is_some_and(|cs| cs.autoload_handed_off())
+                .is_some_and(|cs| cs.code_server_started())
                 .then(|| atoms.intern("error_handler"))
         })
     });
@@ -13388,7 +13334,7 @@ fn is_erlang_runtime_builtin_export(fname: &str, arity: u8) -> bool {
 
 fn is_pure_native_bif_module(cs: Option<&CodeServer>, m_atom: u32, m_name: &str) -> bool {
     let include_dev = cs.is_some_and(|c| c.is_dev_reload_enabled());
-    !cs.is_some_and(|c| c.get_active(m_atom).is_some() || c.may_have_code(m_atom))
+    !cs.is_some_and(|c| c.was_loaded(m_atom) || c.may_have_code(m_atom))
         && !CoreBifRegistry::public_exports_for_module_checked(m_name, include_dev).is_empty()
 }
 
@@ -13403,12 +13349,10 @@ fn eval_module_loaded(env: &InterpTurnEnv<'_, '_>, mod_w: RawWord) -> Result<Raw
     {
         return Ok(bool_word(false));
     }
-    let loaded = m_atom == env.module.name_atom
-        || env
-            .code_server
-            .is_some_and(|cs| cs.get_active(m_atom).is_some())
-        || env.atoms.and_then(|a| a.resolve(m_atom)).is_some_and(|s| {
-            is_preloaded_module_name(&s) || is_pure_native_bif_module(env.code_server, m_atom, &s)
+    let loaded = env
+        .code_server
+        .map_or(m_atom == env.module.name_atom, |cs| {
+            cs.get_active(m_atom).is_some()
         });
     Ok(bool_word(loaded))
 }
@@ -13479,12 +13423,6 @@ fn eval_erlang_loaded(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
     let mut mod_atoms: Vec<u32> = env
         .code_server
         .map_or_else(|| vec![env.module.name_atom], |cs| cs.modules_with_code());
-    for &pre in dreamvm_core_code::OTP_PRELOADED_MODULES {
-        let a = atoms.intern(pre);
-        if !mod_atoms.contains(&a) {
-            mod_atoms.push(a);
-        }
-    }
     if let Some(cs) = env.code_server
         && !cs.is_sandbox_trusted()
     {
@@ -13574,7 +13512,10 @@ fn eval_get_module_info(
             Some("erl_erts_errors"),
         ));
     }
-    let is_preloaded = is_preloaded_module_name(&target_m_str)
+    let is_preloaded = (is_preloaded_module_name(&target_m_str)
+        && !env
+            .code_server
+            .is_some_and(|cs| cs.was_loaded(target_m_atom)))
         || is_pure_native_bif_module(env.code_server, target_m_atom, &target_m_str);
     let loaded_mod_opt = if target_m_atom == env.module.name_atom {
         Some((
@@ -15472,41 +15413,6 @@ fn is_host_boot_bif_name(mname: &str, fname: &str, arity: u8) -> bool {
     )
 }
 
-/// Whether the host boot driver steps aside for a boot-named call because the real OTP
-/// implementation is available: one decision for dispatch and its classification.
-fn host_boot_bif_declined(
-    cs: &CodeServer,
-    mod_atom: u32,
-    mname: &str,
-    fname: &str,
-    arity: u8,
-) -> bool {
-    match mname {
-        "application" => cs.has_real_application_controller(),
-        "code" => {
-            (is_code_api_without_code_server(fname, arity) && cs.code_server_started())
-                || (fname == "all_loaded" && arity == 0 && cs.is_sandbox_trusted())
-        }
-        "file" | "prim_file" => {
-            CoreBifRegistry::resolve_by_names(mname, fname, arity).is_some()
-                || cs.get_active(mod_atom).is_some()
-                || cs.may_have_code(mod_atom)
-        }
-        _ => false,
-    }
-}
-
-fn is_host_boot_bif_effective(
-    code_server: Option<&CodeServer>,
-    mod_atom: u32,
-    mname: &str,
-    fname: &str,
-    arity: u8,
-) -> bool {
-    is_host_boot_bif_name(mname, fname, arity)
-        && !code_server.is_some_and(|cs| host_boot_bif_declined(cs, mod_atom, mname, fname, arity))
-}
-
 pub fn is_native_bif_mfa(
     atoms: Option<&AtomTable>,
     mod_atom: u32,
@@ -15569,7 +15475,8 @@ pub fn is_native_bif_mfa_with_cs(
             code_server.is_some_and(|cs| cs.is_dev_reload_enabled()),
         )
         .is_some()
-        || is_host_boot_bif_effective(code_server, mod_atom, &m, &f, arity)
+        || (is_host_boot_bif_name(&m, &f, arity)
+            && resolve_host_intercept(code_server, mod_atom, &m, &f, arity).0)
         || (m == "erts_internal"
             && matches!(
                 (f.as_str(), arity),
@@ -15944,10 +15851,6 @@ fn eval_load_binary_bif(
     }
     // The coordinator installs the module decoded here, unless the load options change first.
     let receipt = stage_code_op(env, cs, CodeOpKind::LoadBinary, mod_atom, None);
-    if let Some(origin) = origin {
-        // Published with the generation, by the coordinator, not by this call on resuming.
-        cs.expect_load_origin(receipt, mod_atom, origin);
-    }
     let source = dreamvm_core_code::ImageSource {
         bytes,
         options: load_opts,
@@ -15955,6 +15858,7 @@ fn eval_load_binary_bif(
     cs.enqueue_binary_load_for(
         mod_atom,
         dreamvm_core_code::StagedImage::DecodedFrom(Box::new(loaded), source),
+        origin,
         Some(receipt),
     );
     *reds = 0;
@@ -16540,16 +16444,34 @@ pub(crate) fn report_emulator_log(
     );
 }
 
+fn alloc_loaded_entries(
+    env: &mut InterpTurnEnv<'_, '_>,
+    entries: impl Iterator<Item = (u32, LoadOrigin)>,
+) -> RawWord {
+    let mut list = RawWord::nil();
+    for (module, origin) in entries {
+        env.saved_words.push(list);
+        let location = match origin {
+            LoadOrigin::File(path) => alloc_charlist_gc(env, &path),
+            LoadOrigin::Marker(marker) => RawWord::atom(marker),
+            LoadOrigin::IntList(ints) => alloc_int_list_gc(env, &ints),
+        };
+        let tuple = alloc_tuple_gc(env, &[RawWord::atom(module), location]);
+        let tail = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, tuple, tail);
+    }
+    list
+}
+
 /// Serves the boot-time BIFs `is_host_boot_bif_name` names, once the caller has checked
 /// that this runtime does not decline them.
 fn try_eval_host_boot_bif(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: &mut u32,
-    mname: &str,
-    fname: &str,
-    arity: u8,
+    (mname, fname, arity): (&str, &str, u8),
     is_tail: bool,
+    kctx: Option<&KernelTurnCtx<'_>>,
 ) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
     let atoms = env.atoms?;
     let cs = env.code_server?;
@@ -16601,53 +16523,34 @@ fn try_eval_host_boot_bif(
         // from then on loads code itself, reached through `error_handler`. A module this VM
         // autoloaded reports the file it came from; others resolve on the code path.
         ("init", "fetch_loaded", 0) => {
-            cs.hand_off_autoload();
-            let loaded_atoms = cs.loaded_module_atoms();
-            let paths = cs.dynamic_code_paths();
-            let mut entries: Vec<(u32, LoadOrigin)> = Vec::new();
-            for ma in loaded_atoms {
-                let Some(name) = atoms.resolve(ma) else {
-                    continue;
-                };
-                if is_preloaded_module_name(&name) {
-                    continue;
+            let entries = kctx.and_then(|ctx| {
+                crate::cluster::hand_off_boot_autoload(
+                    cs,
+                    ctx.dir,
+                    atoms.intern("code_server"),
+                    env.self_pid,
+                )
+            });
+            let Some(entries) = entries else {
+                return Some(Ok(RawWord::nil()));
+            };
+
+            // OTP inserts its preloaded markers itself and normalizes every filename
+            // from init with filename:join/1 (code_server:init/3).
+            let preloaded = atoms.intern("preloaded");
+            let entries = entries.into_iter().filter_map(|(module, origin)| {
+                let name = atoms.resolve(module)?;
+                if origin == Some(LoadOrigin::Marker(preloaded)) && is_preloaded_module_name(&name)
+                {
+                    return None;
                 }
-                if let Some(origin) = cs.load_origin(ma) {
-                    entries.push((ma, origin));
-                    continue;
-                }
-                let beam_rel = format!("{name}.beam");
-                let resolved_path = paths
-                    .iter()
-                    .find_map(|dir| {
-                        let cand = if dir.is_empty() || dir == "." {
-                            beam_rel.clone()
-                        } else {
-                            format!("{}/{beam_rel}", dir.trim_end_matches('/'))
-                        };
-                        if cs.stat_virtual_file(&cand).is_some()
-                            || std::path::Path::new(&cand).is_file()
-                        {
-                            Some(cand)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(beam_rel);
-                entries.push((ma, LoadOrigin::File(resolved_path)));
-            }
-            let mut list = RawWord::nil();
-            for (ma, origin) in entries.into_iter().rev() {
-                env.saved_words.push(list);
-                let path_w = match origin {
-                    LoadOrigin::File(path) => alloc_charlist_gc(env, &path),
-                    LoadOrigin::Marker(marker) => RawWord::atom(marker),
-                    LoadOrigin::IntList(ints) => alloc_int_list_gc(env, &ints),
+                let path = match origin {
+                    Some(LoadOrigin::File(path)) => path,
+                    _ => format!("{name}.beam"),
                 };
-                let tup = alloc_tuple_gc(env, &[RawWord::atom(ma), path_w]);
-                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                list = alloc_cons_gc(env, tup, prev);
-            }
+                Some((module, LoadOrigin::File(path)))
+            });
+            let list = alloc_loaded_entries(env, entries);
             Some(Ok(list))
         }
         ("net_kernel", "dflag_unicode_io", 1) => {
@@ -16694,7 +16597,8 @@ fn try_eval_host_boot_bif(
                 })));
             }
             if atoms.resolve(m_atom).is_some_and(|s| {
-                is_preloaded_module_name(&s) || is_pure_native_bif_module(Some(cs), m_atom, &s)
+                (!cs.was_loaded(m_atom) && is_preloaded_module_name(&s))
+                    || is_pure_native_bif_module(Some(cs), m_atom, &s)
             }) {
                 let mod_tag = RawWord::atom(atoms.intern("module"));
                 return Some(Ok(alloc_tuple_gc(env, &[mod_tag, RawWord::atom(m_atom)])));
@@ -16790,7 +16694,7 @@ fn try_eval_host_boot_bif(
                     atoms
                         .resolve(m_atom)
                         .is_some_and(|s| {
-                            is_preloaded_module_name(&s)
+                            (is_preloaded_module_name(&s) && !cs.was_loaded(m_atom))
                                 || is_pure_native_bif_module(Some(cs), m_atom, &s)
                         })
                         .then_some(None)
@@ -16860,7 +16764,7 @@ fn try_eval_host_boot_bif(
                     atoms
                         .resolve(m_atom)
                         .is_some_and(|s| {
-                            is_preloaded_module_name(&s)
+                            (is_preloaded_module_name(&s) && !cs.was_loaded(m_atom))
                                 || is_pure_native_bif_module(Some(cs), m_atom, &s)
                         })
                         .then_some(None)
@@ -17038,33 +16942,16 @@ fn try_eval_host_boot_bif(
         }
         ("code", "get_mode", 0) => Some(Ok(RawWord::atom(atoms.intern("interactive")))),
         ("code", "all_loaded", 0) => {
-            let mut mod_atoms = cs.modules_with_code();
-            for &pre in dreamvm_core_code::OTP_PRELOADED_MODULES {
-                let a = atoms.intern(pre);
-                if !mod_atoms.contains(&a) {
-                    mod_atoms.push(a);
+            let entries = cs.loaded_module_atoms().into_iter().filter_map(|ma| {
+                if !cs.is_module_allowed_for_introspection(atoms, ma) {
+                    return None;
                 }
-            }
-            if !cs.is_sandbox_trusted() {
-                mod_atoms.retain(|&ma| cs.is_module_allowed_for_introspection(atoms, ma));
-            }
-            let preloaded_atom = RawWord::atom(atoms.intern("preloaded"));
-            let mut list = RawWord::nil();
-            for ma in mod_atoms.into_iter().rev() {
-                let name = atoms.resolve(ma).unwrap_or_default();
-                let loc = if is_preloaded_module_name(&name) {
-                    preloaded_atom
-                } else {
-                    env.saved_words.push(list);
-                    let path_w = alloc_charlist_gc(env, &format!("{name}.beam"));
-                    list = env.saved_words.pop().unwrap_or(RawWord::nil());
-                    path_w
-                };
-                env.saved_words.push(list);
-                let tup = alloc_tuple_gc(env, &[RawWord::atom(ma), loc]);
-                let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-                list = alloc_cons_gc(env, tup, prev);
-            }
+                let origin = cs.load_origin(ma).unwrap_or_else(|| {
+                    LoadOrigin::File(format!("{}.beam", atoms.resolve(ma).unwrap_or_default()))
+                });
+                Some((ma, origin))
+            });
+            let list = alloc_loaded_entries(env, entries);
             Some(Ok(list))
         }
         // Without OTP's `application_controller` an application is only ever recorded as
@@ -18082,6 +17969,8 @@ mod tests {
         let atoms = AtomTable::with_bootstrap();
         let cs = CodeServer::new();
         let (code, all_loaded) = (atoms.intern("code"), atoms.intern("all_loaded"));
+        cs.arm_boot_handoff();
+        assert!(cs.hand_off_autoload());
         assert!(
             !is_native_bif_mfa_with_cs(Some(&atoms), Some(&cs), code, all_loaded, 0),
             "the boot handler declines a trusted VM, so the call is ordinary BEAM"
@@ -18107,7 +17996,8 @@ mod tests {
             Some(&atoms),
             Some(&cs)
         ));
-        cs.hand_off_autoload();
+        cs.arm_boot_handoff();
+        assert!(cs.hand_off_autoload());
         assert!(
             !is_ext_call_native_bif(&module, &ext, Some(&atoms), Some(&cs)),
             "a running code_server owns code:ensure_loaded/1"

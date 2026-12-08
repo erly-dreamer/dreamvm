@@ -2506,6 +2506,7 @@ pub enum StagedBinaryLoad {
     Image {
         module: u32,
         image: StagedImage,
+        origin: Option<LoadOrigin>,
         /// The receipt the caller waits for, when one does.
         receipt: Option<CodeOpReceiptKey>,
     },
@@ -4419,10 +4420,11 @@ pub struct ModuleGenerationSlot {
     /// Where the module's code came from, when a load said so. It is published with the
     /// generation it names: [`CodeServer::commit_on_load`] makes the `pending` generation's
     /// origin this one inside the view it publishes, so a reader of an older view still
-    /// sees the origin of the generation that view holds. Not part of a boot snapshot.
+    /// sees the origin of the generation that view holds.
     origin: Option<Arc<LoadOrigin>>,
-    /// The origin of the `pending` generation, claimed when it was staged.
+    /// The origin of the `pending` generation.
     pending_origin: Option<Arc<LoadOrigin>>,
+    was_loaded: bool,
 }
 
 impl ModuleGenerationSlot {
@@ -4436,6 +4438,7 @@ impl ModuleGenerationSlot {
             on_load_owner_pid: None,
             origin: None,
             pending_origin: None,
+            was_loaded: false,
         }
     }
 }
@@ -4570,23 +4573,8 @@ pub struct CodeServerShared {
     /// `erl_debugger` support flags and the registered debugger.
     pub debugger: debugger::DebuggerSupport,
     autoloader: std::sync::RwLock<Option<BeamAutoloadFn>>,
-    /// The last successful byte lookup path for each module, for `init:fetch_loaded/0`.
-    /// A module whose current generation has its own origin reports that instead.
-    autoload_paths: std::sync::RwLock<HashMap<u32, String>>,
-    /// Where each queued `code:load_binary/3` says its module came from, until the
-    /// coordinator pops the load.
-    pending_origins: std::sync::Mutex<HashMap<CodeOpReceiptKey, (u32, LoadOrigin)>>,
-    /// The origin of the load the coordinator is installing for a module, which staging claims
-    /// for the generation it stages. The receipt names the load it belongs to; a path an
-    /// autoload read has none.
-    installing_origins: std::sync::Mutex<HashMap<u32, (Option<CodeOpReceiptKey>, LoadOrigin)>>,
-    /// Set once OTP's `code_server` has fetched init's loaded modules: from then on it,
-    /// reached through `error_handler`, loads code, as in ERTS.
-    autoload_handed_off: core::sync::atomic::AtomicBool,
-    /// Set by [`CodeServer::keep_autoload`].
-    autoload_kept: core::sync::atomic::AtomicBool,
-    /// Set once OTP's `code_server` has fetched init's loaded modules.
-    code_server_started: core::sync::atomic::AtomicBool,
+    /// One-way ownership transition. Only an armed boot can hand loading to OTP.
+    loader_phase: core::sync::atomic::AtomicU8,
     /// Lambda tables of purged generations, by module id. They grow with each purge of a
     /// module that defines funs; see the crate scope doc.
     retired_lambdas: std::sync::RwLock<HashMap<u32, Arc<RetiredLambdas>>>,
@@ -4808,17 +4796,11 @@ fn retire_generation(
     }
 }
 
-impl CodeServerShared {
-    /// Takes the origin the load now being staged for `module` brought, if it brought one.
-    fn claim_installing_origin(&self, module: u32) -> Option<Arc<LoadOrigin>> {
-        let (_, origin) = self
-            .installing_origins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&module)?;
-        Some(Arc::new(origin))
-    }
+const VM_AUTOLOAD: u8 = 0;
+const BOOT_HANDOFF_ARMED: u8 = 1;
+const OTP_CODE_SERVER: u8 = 2;
 
+impl CodeServerShared {
     /// Forgets an operation whose caller stopped waiting, with any answer it already has.
     ///
     /// A load still queued keeps its origin: it installs whether or not its caller waits.
@@ -4923,12 +4905,7 @@ impl CodeServer {
                 cow_by_gen: std::sync::OnceLock::new(),
                 debugger: debugger::DebuggerSupport::default(),
                 autoloader: std::sync::RwLock::new(None),
-                autoload_paths: std::sync::RwLock::new(HashMap::new()),
-                pending_origins: std::sync::Mutex::new(HashMap::new()),
-                installing_origins: std::sync::Mutex::new(HashMap::new()),
-                autoload_handed_off: core::sync::atomic::AtomicBool::new(false),
-                autoload_kept: core::sync::atomic::AtomicBool::new(false),
-                code_server_started: core::sync::atomic::AtomicBool::new(false),
+                loader_phase: core::sync::atomic::AtomicU8::new(VM_AUTOLOAD),
                 retired_lambdas: std::sync::RwLock::new(HashMap::new()),
                 fun_entries: std::sync::RwLock::new(HashMap::new()),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
@@ -5086,6 +5063,8 @@ impl CodeServer {
                 epoch: slot.epoch.get(),
                 curr_mod_id: slot.curr.as_ref().map(|&(id, _)| id),
                 old_mod_id: slot.old.as_ref().map(|&(id, _)| id),
+                origin: slot.origin.as_deref().cloned(),
+                was_loaded: slot.was_loaded,
             })
             .collect();
         slots.sort_unstable_by_key(|s| s.mod_atom);
@@ -5136,16 +5115,6 @@ impl CodeServer {
             .collect();
         started_apps.sort_unstable();
 
-        let mut autoload_paths: Vec<(u32, String)> = self
-            .shared
-            .autoload_paths
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-        autoload_paths.sort_unstable_by_key(|(k, _)| *k);
-
         snapshot_codec::CodeServerBootSnapshot {
             epoch: self.epoch,
             modules_by_id: self.modules_by_id.clone(),
@@ -5160,12 +5129,6 @@ impl CodeServer {
             persistent_terms,
             app_env,
             started_apps,
-            autoload_paths,
-            autoload_handed_off: self.autoload_handed_off(),
-            autoload_kept: self
-                .shared
-                .autoload_kept
-                .load(core::sync::atomic::Ordering::Acquire),
             code_server_started: self.code_server_started(),
             boot_started: self.boot_started(),
             export_redirect: self.shared.export_redirect.get().cloned(),
@@ -5294,8 +5257,9 @@ impl CodeServer {
                 pending: None,
                 on_load_owner_pid: None,
                 instrumented: None,
-                origin: None,
+                origin: s.origin.clone().map(Arc::new),
                 pending_origin: None,
+                was_loaded: s.was_loaded,
             };
             Self::sync_slot_gen_epochs(&slot, &mod_gen_epochs);
             slots.insert(s.mod_atom, slot);
@@ -5395,14 +5359,11 @@ impl CodeServer {
                 cow_by_gen: std::sync::OnceLock::new(),
                 debugger: debugger::DebuggerSupport::default(),
                 autoloader: std::sync::RwLock::new(None),
-                autoload_paths: std::sync::RwLock::new(
-                    input.autoload_paths.iter().cloned().collect(),
-                ),
-                pending_origins: std::sync::Mutex::new(HashMap::new()),
-                installing_origins: std::sync::Mutex::new(HashMap::new()),
-                autoload_handed_off: core::sync::atomic::AtomicBool::new(input.autoload_handed_off),
-                autoload_kept: core::sync::atomic::AtomicBool::new(input.autoload_kept),
-                code_server_started: core::sync::atomic::AtomicBool::new(input.code_server_started),
+                loader_phase: core::sync::atomic::AtomicU8::new(if input.code_server_started {
+                    OTP_CODE_SERVER
+                } else {
+                    VM_AUTOLOAD
+                }),
                 retired_lambdas: std::sync::RwLock::new(retired_lambdas),
                 fun_entries: std::sync::RwLock::new(fun_entries),
                 failed_autoloads: std::sync::RwLock::new(std::collections::HashSet::new()),
@@ -5525,7 +5486,7 @@ impl CodeServer {
     /// over loading, for a module that may have code (see [`Self::may_have_code`]).
     #[inline]
     pub fn has_autoload_candidate(&self, mod_atom: u32) -> bool {
-        !self.autoload_handed_off() && self.may_have_code(mod_atom)
+        !self.code_server_started() && self.may_have_code(mod_atom)
     }
 
     /// Whether `mod_atom` has no current code but may find some on the code path: no load
@@ -5550,121 +5511,49 @@ impl CodeServer {
                 .contains(&mod_atom)
     }
 
-    /// Reads `mod_name`'s image and its path from the autoload source.
-    pub fn read_autoload(&self, mod_name: &str) -> Option<(Vec<u8>, String)> {
+    /// Reads an image and its origin without publishing either.
+    pub fn read_autoload(&self, mod_name: &str) -> Option<(Arc<[u8]>, LoadOrigin)> {
         let loader = self
             .autoloader
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
-        loader(mod_name, &self.dynamic_code_paths())
+        let (bytes, path) = loader(mod_name, &self.dynamic_code_paths())?;
+        Some((bytes.into(), LoadOrigin::File(path)))
     }
 
-    /// Reads a module's image from the autoload source, and records its path or the miss.
-    pub fn fetch_autoload_bytes(&self, mod_atom: u32, mod_name: &str) -> Option<Vec<u8>> {
-        let source = self.autoload_source_version();
-        let Some((bytes, path)) = self.read_autoload(mod_name) else {
-            self.mark_autoload_failed_from(mod_atom, source);
-            return None;
-        };
-        self.set_autoload_path(mod_atom, path);
-        Some(bytes)
-    }
-
-    /// Records where the autoload source found this module. The generation the coordinator
-    /// installs for those bytes takes the path as its origin, replacing any other.
-    pub fn set_autoload_path(&self, mod_atom: u32, path: String) {
-        self.shared
-            .autoload_paths
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(mod_atom, path.clone());
-        self.shared
-            .installing_origins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(mod_atom, (None, LoadOrigin::File(path)));
-    }
-
-    /// Where a module's code came from, as this view has it: the origin its latest load
-    /// gave, such as the file `code:load_binary/3` was told or an atom it was given instead
-    /// of one, else the last path the autoload source read it from.
+    /// The origin of the current generation in this code view.
     pub fn load_origin(&self, mod_atom: u32) -> Option<LoadOrigin> {
-        if let Some(origin) = self
-            .slots
-            .get(&mod_atom)
-            .and_then(|slot| slot.origin.as_ref())
-        {
-            return Some(LoadOrigin::clone(origin));
-        }
+        self.slots.get(&mod_atom)?.origin.as_deref().cloned()
+    }
+
+    /// Arms the one-time transfer of VM-loaded code to OTP during boot.
+    pub fn arm_boot_handoff(&self) {
+        let _ = self.shared.loader_phase.compare_exchange(
+            VM_AUTOLOAD,
+            BOOT_HANDOFF_ARMED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Transfers loading to OTP's code server once. The caller verifies the registered
+    /// code server's identity and serializes this with autoload publication.
+    pub fn hand_off_autoload(&self) -> bool {
         self.shared
-            .autoload_paths
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&mod_atom)
-            .cloned()
-            .map(LoadOrigin::File)
+            .loader_phase
+            .compare_exchange(
+                BOOT_HANDOFF_ARMED,
+                OTP_CODE_SERVER,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
-    /// Says where the load queued under `receipt` got its module from. The origin becomes the
-    /// module's with the generation the coordinator installs for that load, even when its
-    /// caller has gone, so a caller that resumes late cannot replace the origin of a newer
-    /// generation.
-    pub fn expect_load_origin(&self, receipt: CodeOpReceiptKey, module: u32, origin: LoadOrigin) {
-        self.shared
-            .pending_origins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(receipt, (module, origin));
-    }
-
-    /// The file this module's code came from, when its origin is one.
-    pub fn autoload_path(&self, mod_atom: u32) -> Option<String> {
-        match self.load_origin(mod_atom)? {
-            LoadOrigin::File(path) => Some(path),
-            LoadOrigin::Marker(_) | LoadOrigin::IntList(_) => None,
-        }
-    }
-
-    /// Hands code loading to OTP's `code_server`, as `init:fetch_loaded/0` does in ERTS,
-    /// unless [`Self::keep_autoload`] kept it with this VM.
-    pub fn hand_off_autoload(&self) {
-        self.shared
-            .code_server_started
-            .store(true, core::sync::atomic::Ordering::Release);
-        if !self
-            .shared
-            .autoload_kept
-            .load(core::sync::atomic::Ordering::Acquire)
-        {
-            self.shared
-                .autoload_handed_off
-                .store(true, core::sync::atomic::Ordering::Release);
-        }
-    }
-
-    /// Keeps code loading with this VM after `code_server` starts: for an embedder whose
-    /// `init` surrogate does not boot OTP's `init`, which is what loads code before then.
-    /// Set this before [`Self::hand_off_autoload`]: the hand-off reads the
-    /// preference once, and this does not undo a hand-off that already ran.
-    pub fn keep_autoload(&self) {
-        self.shared
-            .autoload_kept
-            .store(true, core::sync::atomic::Ordering::Release);
-    }
-
-    /// Whether OTP's `code_server` has started (fetched init's loaded modules).
+    /// Whether OTP's `code_server` owns lazy code loading.
     pub fn code_server_started(&self) -> bool {
-        self.shared
-            .code_server_started
-            .load(core::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Whether OTP's `code_server` loads code (see [`Self::hand_off_autoload`]).
-    pub fn autoload_handed_off(&self) -> bool {
-        self.shared
-            .autoload_handed_off
-            .load(core::sync::atomic::Ordering::Acquire)
+        self.shared.loader_phase.load(Ordering::Acquire) == OTP_CODE_SERVER
     }
 
     /// Records that `mod_atom`'s autoloaded image failed its `on_load`, so callers
@@ -5755,7 +5644,7 @@ impl CodeServer {
     }
 
     pub fn enqueue_binary_load(&self, mod_atom: u32, bytes: Vec<u8>) {
-        self.enqueue_binary_load_for(mod_atom, StagedImage::Bytes(bytes), None);
+        self.enqueue_binary_load_for(mod_atom, StagedImage::Bytes(bytes), None, None);
     }
 
     /// Queues an image whose installation the holder of `receipt` waits for: the coordinator
@@ -5764,11 +5653,13 @@ impl CodeServer {
         &self,
         mod_atom: u32,
         image: StagedImage,
+        origin: Option<LoadOrigin>,
         receipt: Option<CodeOpReceiptKey>,
     ) {
         self.enqueue_staged_load(StagedBinaryLoad::Image {
             module: mod_atom,
             image,
+            origin,
             receipt,
         });
     }
@@ -5786,7 +5677,7 @@ impl CodeServer {
         watch: CodeOpWatch,
     ) {
         if self.code_op_receipts.watch(receipt, watch) {
-            self.enqueue_binary_load_for(mod_atom, image, Some(receipt));
+            self.enqueue_binary_load_for(mod_atom, image, None, Some(receipt));
         }
     }
 
@@ -5889,17 +5780,6 @@ impl CodeServer {
         key: CodeOpReceiptKey,
         result: CodeOpResult,
     ) -> Option<SettledCodeOpWatch> {
-        // A load that did not install leaves its module's origin as it was.
-        self.shared
-            .pending_origins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
-        self.shared
-            .installing_origins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, (receipt, _)| *receipt != Some(key));
         self.code_op_receipts.record(key, result)
     }
 
@@ -5949,24 +5829,6 @@ impl CodeServer {
         let item = guard.pop_front();
         if guard.is_empty() {
             self.has_staged_loads.store(false, Ordering::Release);
-        }
-        drop(guard);
-        if let Some(StagedBinaryLoad::Image {
-            receipt: Some(receipt),
-            ..
-        }) = &item
-            && let Some((module, origin)) = self
-                .shared
-                .pending_origins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(receipt)
-        {
-            self.shared
-                .installing_origins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(module, (Some(*receipt), origin));
         }
         item
     }
@@ -7241,6 +7103,13 @@ impl CodeServer {
             .and_then(|s| s.curr.as_ref().map(|(_, m)| m))
     }
 
+    /// Whether this module has ever had a current generation.
+    pub fn was_loaded(&self, name_atom: u32) -> bool {
+        self.slots
+            .get(&name_atom)
+            .is_some_and(|slot| slot.was_loaded)
+    }
+
     /// Returns all currently active (`curr`) module atoms in deterministic sorted order.
     pub fn loaded_module_atoms(&self) -> Vec<u32> {
         let mut out: Vec<u32> = self
@@ -7623,8 +7492,18 @@ impl CodeServer {
         module: CodeModule,
         owner_pid: RawWord,
     ) -> Result<(u32, Arc<CodeModule>), CodeLoadError> {
+        self.stage_on_load_with_origin(module, owner_pid, None)
+    }
+
+    /// Stages code together with the origin that should become visible on commit.
+    pub fn stage_on_load_with_origin(
+        &mut self,
+        module: CodeModule,
+        owner_pid: RawWord,
+        origin: Option<LoadOrigin>,
+    ) -> Result<(u32, Arc<CodeModule>), CodeLoadError> {
         let mismatches = self.admit(&module, false)?;
-        Ok(self.stage_admitted(module, owner_pid, mismatches))
+        Ok(self.stage_admitted(module, owner_pid, origin, mismatches))
     }
 
     /// Whether `module` can be staged now, before anything changes for it. Returns the
@@ -7666,6 +7545,7 @@ impl CodeServer {
         &mut self,
         mut module: CodeModule,
         owner_pid: RawWord,
+        origin: Option<LoadOrigin>,
         mismatches: Vec<type_table::IncompatibleSignatureError>,
     ) -> (u32, Arc<CodeModule>) {
         let name_atom = module.name_atom;
@@ -7827,7 +7707,7 @@ impl CodeServer {
         }
         slot.pending = Some((mod_id, Arc::clone(&arc_mod)));
         slot.on_load_owner_pid = Some(owner_pid);
-        slot.pending_origin = self.shared.claim_installing_origin(name_atom);
+        slot.pending_origin = origin.map(Arc::new);
         self.pending_on_load_count += 1;
         Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         (mod_id, arc_mod)
@@ -7861,9 +7741,8 @@ impl CodeServer {
         }
         slot.curr = Some((pend_id, Arc::clone(&pend_arc)));
         // The origin goes current with the generation, in the view the coordinator publishes.
-        if let Some(origin) = slot.pending_origin.take() {
-            slot.origin = Some(origin);
-        }
+        slot.origin = slot.pending_origin.take();
+        slot.was_loaded = true;
         // Remap per-actor CoW line marks, then update the shared instrumented image
         // before the coordinator publishes the new code view. The shared marks
         // and image are updated separately.
@@ -7982,6 +7861,18 @@ impl CodeServer {
         self.load_admitted(modules, admitted)
     }
 
+    /// Publishes a single admitted image with its origin and returns its generation id.
+    pub fn load_with_origin(
+        &mut self,
+        module: CodeModule,
+        origin: Option<LoadOrigin>,
+    ) -> Result<u32, CodeLoadError> {
+        let name = module.name_atom;
+        let (id, _) = self.stage_on_load_with_origin(module, RawWord::nil(), origin)?;
+        self.commit_on_load(name)?;
+        Ok(id)
+    }
+
     fn admit_together(
         &self,
         modules: &[CodeModule],
@@ -8006,7 +7897,7 @@ impl CodeServer {
         let mut staged = Vec::with_capacity(modules.len());
         for (module, mismatches) in modules.into_iter().zip(admitted) {
             let name = module.name_atom;
-            let (mod_id, _) = self.stage_admitted(module, RawWord::nil(), mismatches);
+            let (mod_id, _) = self.stage_admitted(module, RawWord::nil(), None, mismatches);
             staged.push((name, mod_id));
         }
         for &(name, _) in &staged {
@@ -8061,7 +7952,8 @@ impl CodeServer {
                     let name = module.name_atom;
                     (
                         name,
-                        self.stage_admitted(module, RawWord::nil(), mismatches).0,
+                        self.stage_admitted(module, RawWord::nil(), None, mismatches)
+                            .0,
                     )
                 })
                 .collect());
@@ -8108,9 +8000,19 @@ impl CodeServer {
         &mut self,
         module: CodeModule,
     ) -> Result<Arc<CodeModule>, CodeLoadError> {
+        self.try_register_module_with_origin(module, None)
+    }
+
+    /// Registers code with its origin under the same liveness contract as
+    /// [`Self::try_register_module`].
+    pub fn try_register_module_with_origin(
+        &mut self,
+        module: CodeModule,
+        origin: Option<LoadOrigin>,
+    ) -> Result<Arc<CodeModule>, CodeLoadError> {
         let name_atom = module.name_atom;
         let mismatches = self.admit(&module, true)?;
-        self.stage_admitted(module, RawWord::nil(), mismatches);
+        self.stage_admitted(module, RawWord::nil(), origin, mismatches);
         self.commit_on_load(name_atom)
     }
 
@@ -8599,7 +8501,7 @@ impl CodeServer {
         let mismatches = self
             .admit(&module, true)
             .expect("load_with_on_load rejected by CodeLoadError");
-        let (_, arc_mod) = self.stage_admitted(module, RawWord::nil(), mismatches);
+        let (_, arc_mod) = self.stage_admitted(module, RawWord::nil(), None, mismatches);
 
         let guard = DropGuard::new(self, move |srv| {
             let _ = srv.abort_on_load(name_atom);
@@ -8659,7 +8561,8 @@ impl CodeServer {
         match self.slots.get(&name_atom) {
             None => CodeOpOutcome::NotLoaded,
             Some(slot) if slot.old.is_some() => CodeOpOutcome::NotPurged,
-            Some(_) => CodeOpOutcome::Deleted,
+            Some(slot) if slot.was_loaded => CodeOpOutcome::Deleted,
+            Some(_) => CodeOpOutcome::NotLoaded,
         }
     }
 
@@ -8681,8 +8584,9 @@ impl CodeServer {
         }
         let Some((prev_id, prev_arc)) = slot.curr.take() else {
             slot.instrumented = None;
-            return Ok(true);
+            return Ok(slot.was_loaded);
         };
+        slot.origin = None;
         slot.instrumented = None;
         self.shared.cow_line_breakpoints.forget(name_atom);
         self.shared
@@ -9311,9 +9215,6 @@ mod tests {
                 persistent_terms: &snapshot.persistent_terms,
                 app_env: snapshot.app_env,
                 started_apps: &snapshot.started_apps,
-                autoload_paths: &snapshot.autoload_paths,
-                autoload_handed_off: snapshot.autoload_handed_off,
-                autoload_kept: snapshot.autoload_kept,
                 code_server_started: snapshot.code_server_started,
                 boot_started: snapshot.boot_started,
                 export_redirect: snapshot.export_redirect,
@@ -9437,9 +9338,6 @@ mod tests {
                 persistent_terms: &snapshot.persistent_terms,
                 app_env: snapshot.app_env,
                 started_apps: &snapshot.started_apps,
-                autoload_paths: &snapshot.autoload_paths,
-                autoload_handed_off: snapshot.autoload_handed_off,
-                autoload_kept: snapshot.autoload_kept,
                 code_server_started: snapshot.code_server_started,
                 boot_started: snapshot.boot_started,
                 export_redirect: snapshot.export_redirect,

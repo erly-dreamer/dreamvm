@@ -44,12 +44,12 @@ load_with_bad_files(Bin) ->
     {module, w1_apply_probe} = code:load_binary(w1_apply_probe, cover_compiled, Bin),
     true.
 
-%% Any proper list of integers is a `Filename`, whether or not it spells a string, and
-%% `init:fetch_loaded/0` reports it as given.
+%% The standalone code loader preserves a proper integer list as the filename
+%% in code:all_loaded/0.
 load_with_integer_list_origin(Bin, Which) ->
     Origin = id(origin_case(Which)),
     {module, w1_apply_probe} = code:load_binary(w1_apply_probe, Origin, Bin),
-    {w1_apply_probe, Origin} = lists:keyfind(w1_apply_probe, 1, init:fetch_loaded()),
+    {w1_apply_probe, Origin} = lists:keyfind(w1_apply_probe, 1, code:all_loaded()),
     true.
 
 origin_case(1) -> [-1];
