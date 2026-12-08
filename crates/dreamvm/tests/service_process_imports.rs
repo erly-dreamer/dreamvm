@@ -169,7 +169,7 @@ fn an_uncaught_exception_from_a_thread_apply_ends_the_process() {
             ctx.ready();
             let _ = ctx.recv::<OwnedTerm>();
             let ended = ctx.apply::<_, OwnedTerm>("erlang", "error", &[atom("boom")]);
-            let _ = released_tx.send(matches!(ended, Err(EvalError::VmStopped)));
+            let _ = released_tx.send(matches!(ended, Err(EvalError::WorkerUnavailable(_))));
             Ok(())
         }))
         .expect("applier starts");
