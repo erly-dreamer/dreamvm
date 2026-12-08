@@ -5137,6 +5137,10 @@ pub fn write_back_parked_activation_roots(
             b.beam
                 .saved_words
                 .copy_from_slice(&roots[*cursor..*cursor + ns]);
+            // A GC relocating parked stack words (especially a Full GC evacuating
+            // `SPACE_OLD -> SPACE_YOUNG`) may place young pointers below the prior
+            // watermark, so reset to `0`; the next minor GC after resume re-advances it.
+            b.beam.young_stack_watermark = 0;
             *cursor += ns;
             let na = b.call_site.orig_args.len();
             b.call_site
@@ -5172,6 +5176,9 @@ pub fn write_back_home_roots(home: &mut ExecutionHome, roots: &[RawWord], cursor
             let n = beam.saved_words.len();
             beam.saved_words
                 .copy_from_slice(&roots[*cursor..*cursor + n]);
+            // `with_all_roots` may run a Full GC (`SPACE_OLD -> SPACE_YOUNG`),
+            // so reset `young_stack_watermark` to `0`.
+            beam.young_stack_watermark = 0;
             *cursor += n;
         }
         ExecutionHome::RustAsync(body) => {
@@ -7049,6 +7056,102 @@ mod tests {
                 .active_aliases
                 .as_slice(),
             &[0xABCD_EF01]
+        );
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn full_gc_resets_young_stack_watermark_for_active_and_parked_beam_frames() {
+        let m = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let pid = RawWord::local_pid(0, 1, 77);
+        let mut actor = Actor::new_beam(pid, Arc::clone(&m), 128, 64);
+
+        // Allocate a 2-tuple on young and promote it to `SPACE_OLD` via two minor GCs
+        // so it represents a genuinely tenured Y-register below `young_stack_watermark`.
+        actor.exec.heap.reserve_young(3);
+        let y_idx = actor.exec.heap.young_top;
+        actor.exec.heap.young[y_idx] = RawWord::tuple_header(2);
+        actor.exec.heap.young[y_idx + 1] = RawWord::small(111);
+        actor.exec.heap.young[y_idx + 2] = RawWord::small(222);
+        actor.exec.heap.young_top = y_idx + 3;
+        let tup = RawWord::direct(
+            dreamvm_core_word::TAG_TUPLE,
+            dreamvm_core_word::SPACE_YOUNG,
+            y_idx,
+        );
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.saved_words.push(tup);
+        }
+        actor.collect_minor_all(None);
+        actor.collect_minor_all(None);
+        let old_tup = match &actor.exec.home {
+            ExecutionHome::Beam(beam) => beam.saved_words[0],
+            _ => panic!("expected Beam home"),
+        };
+        assert_eq!(old_tup.ptr_space(), dreamvm_core_word::SPACE_OLD);
+
+        let mut parked_saved = Vec::new_in(OriginAlloc::new());
+        parked_saved.push(RawWord::small(1));
+        parked_saved.push(RawWord::small(2));
+        parked_saved.push(old_tup);
+        let parked_beam = BeamHome {
+            module: Arc::clone(&m),
+            active_mod_id: 0,
+            initial_slack_compacted: false,
+            ic_table: Vec::new_in(OriginAlloc::new()),
+            call_frames: Vec::new_in(OriginAlloc::new()),
+            catch_frames: Vec::new_in(OriginAlloc::new()),
+            saved_words: parked_saved,
+            young_stack_watermark: 3,
+        };
+
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.young_stack_watermark = 1;
+        }
+        actor.cold_mut().caller_frames.push(ParkedActivation::Beam(
+            crate::homes::ParkedBeamActivation {
+                beam: parked_beam,
+                return_trace_frames: Vec::new_in(OriginAlloc::new()),
+                saved_profile_currents: Vec::new_in(OriginAlloc::new()),
+                call_site: crate::homes::CommittedCallSite {
+                    callee_mfa: (0, 0, 0),
+                    caller_mod_id: 0,
+                    call_pc: 0,
+                    completion: crate::homes::CallSiteCompletion::TailReturn,
+                    site_kind: crate::homes::NativeCallSiteKind::ExportBif {
+                        error_info_module: None,
+                    },
+                    orig_args: Vec::new_in(OriginAlloc::new()),
+                },
+                outcome_slot: None,
+            },
+        ));
+
+        // Full GC evacuates `SPACE_OLD -> SPACE_YOUNG`, so both the active `BeamHome`
+        // and the parked `BeamHome` must reset `young_stack_watermark` to `0`.
+        actor.collect_full_all(None, false);
+
+        if let ExecutionHome::Beam(beam) = &actor.exec.home {
+            assert_eq!(beam.young_stack_watermark, 0);
+            assert_eq!(
+                beam.saved_words[0].ptr_space(),
+                dreamvm_core_word::SPACE_YOUNG
+            );
+        } else {
+            panic!("expected Beam home");
+        }
+        let Some(ParkedActivation::Beam(parked)) = actor
+            .exec
+            .cold_suspended
+            .as_ref()
+            .and_then(|c| c.caller_frames.first())
+        else {
+            panic!("expected parked Beam activation");
+        };
+        assert_eq!(parked.beam.young_stack_watermark, 0);
+        assert_eq!(
+            parked.beam.saved_words[2].ptr_space(),
+            dreamvm_core_word::SPACE_YOUNG
         );
     }
 
