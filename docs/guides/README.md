@@ -112,6 +112,8 @@ For a quick tour of every capability with runnable excerpts, start at the
   boot snapshots, and tree-shaking.
 - [Distributed clusters](distributed-clusters.md): node names, cookies, EPMD,
   `NamedVm`, `VmCluster`, `pg`, `global`, and Mnesia.
+- [Distribution](distribution/README.md): connect DREAM and stock OTP nodes,
+  configure mTLS and QUIC transports, and choose EPMD and container topologies.
 - [Testing and simulation](testing-and-sim/README.md): run Rust and BEAM tests,
   advance virtual time, and replay a failing distributed scenario.
 - [Observability and debugging](observability-and-debugging/README.md):
