@@ -12,18 +12,16 @@ first.
 
 ## Split between development and production
 
-The workstation `dreamvm` CLI (`cargo install --path crates/dreamvm-cli`) keeps
-`dreamvm dev` and dynamic native library reloading (`dlopen`) enabled out of the
-box, while assembled production executables built by `dreamvm build` compile
-dynamic `dlopen` reload out:
+On Unix, the workstation CLI supports native library reloads during
+`dreamvm dev`. Install it using the [DREAM installation guide](../../guides/install.md).
 
 - `dreamvm build` links native crates statically into one self-contained
   executable without dynamic library loading.
 - If `dreamvm-cli` is compiled manually without its default `force-dev-reload`
   feature in `--release` mode, invoking `dreamvm dev` exits with usage status
   `2`.
-- `VmConfig::enable_dev_reload()` sets per-VM generational reload state on
-  `CodeServer`. Outside `dreamvm dev`, `VmConfig::new()` leaves dev reload off
+- `VmConfig::enable_dev_reload()` turns on reload tracking for that VM.
+  Outside `dreamvm dev`, `VmConfig::new()` leaves dev reload off
   so `@on_load` NIF upgrade behavior matches standard Erlang/OTP. Dynamic
   `dlopen` loading is strictly development-only on Unix with the `dev-reload`
   feature enabled, and is compiled in only on `debug_assertions` builds (unless
@@ -48,8 +46,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### `VmConfig::enable_dev_reload`
 
-- Enables `CodeServer::is_dev_reload_enabled()` on the booted `Vm` (also
-  enabled when `DREAMVM_DEV=1` is present in the host environment).
+- Enables development reloads on the booted VM. Setting `DREAMVM_DEV=1` in
+  the host environment also enables them.
 - Lets the VM call `#[bif]` functions and LiveViews from dynamically loaded
   crates. Other VMs in the same process do not see them.
 - Permits idempotent `.beam` reloads of NIF wrapper modules whose native crate
@@ -142,9 +140,8 @@ to return to: such a function keeps its last native code until `dreamvm dev`
 restarts, and the reload banner names it. `dreamvm:code_info/0` lists only the
 modules and `#[beam_module]` imports of each crate's current generation.
 
-Each resource slot in `ColdResourceTable` stores `ResourceLayoutMeta { type_name,
-layout_hash, dylib_gen }` alongside, and strictly separate from, the table's
-slot-recycling `ColdHandleId.generation`.
+When a reload leaves a resource handle stale, use the type name and the old
+and new generation numbers in the error to identify the affected resource.
 
 ### Reentrant `#[bif(typed)]` functions across generations
 
@@ -186,15 +183,10 @@ reload across `dylib_gen` generations under the same development-only rules:
 
 ## Pinned shared-library safety invariants
 
-1. **64-byte `.dreamvm_abi_stamp` check before execution:** Every leaf dev
-   `cdylib` exports a `64`-byte `AbiStamp` (`magic = "DRMDEV01"`,
-   `format_version = 4` and `vtable_version = 5`, `rustc -vV` BLAKE3 digest, a
-   build digest covering the target, profile, `dreamvm` SDK version, and the
-   runtime's layout-relevant Cargo features, and a word/ABI layout BLAKE3
-   digest covering core word types, the reentrant BIF ABI layout, and the
-   layout revision of the per-VM state that Rustler NIFs share with the host).
-   Any single-byte mismatch is rejected before loading or running
-   `__dreamvm_dev_register`.
+1. Before loading a native library, `dreamvm dev` checks that its compiler,
+   target, profile, SDK version, runtime features, and binary layouts match
+   the host. A mismatch stops the reload before the library registers any
+   functions.
 2. **Leaves match the host feature set:** `dreamvm dev` builds each leaf
    against exactly the host executable's runtime features. A leaf that enables
    fewer features is built with the host's set; a leaf that needs a feature the
@@ -209,11 +201,8 @@ reload across `dylib_gen` generations under the same development-only rules:
    dev build's `generations` directory, so a rebuild or a second `dreamvm dev`
    on the same project never rewrites a file a running VM has mapped.
    `dreamvm dev` removes the copies of processes that have exited when it starts.
-4. **Unified host allocator and vtable:** Leaf dev `cdylib`s route heap
-   allocations, deallocations, and generation registration through the host's
-   `DreamDevHostVtable` (version `5`), while reentrant BIF invocations receive
-   a separate call-scoped host callback table across the boundary, preventing
-   cross-allocator `free` mismatches when values cross threads or generations.
+4. The host allocates and frees memory for each loaded library. Values that
+   cross threads or survive a reload therefore keep the same allocator.
 
 ## `dreamvm:code_info/0,1` (`DreamVM.code_info/0,1`) contract
 

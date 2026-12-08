@@ -15,11 +15,10 @@ suspends it when the budget runs out. Nothing in the process asked to yield;
 the VM took the thread back. Latency therefore stays bounded by the budget
 rather than by the worst-behaved piece of code in the system.
 
-BEAM code can read the per-process budget with
-`erlang:system_info(context_reductions)`. DREAM reports 4,000, matching the
-pinned OTP release and the budget used by its production scheduler. Libraries
-use this value to size work to one scheduler slot; it is a read-only runtime
-contract rather than a tuning option.
+`erlang:system_info(context_reductions)` reports the VM's current budget
+for one scheduler turn. The default is 4,000 reductions. If you set
+`vm.slice_reductions` to 800, BEAM code reads back 800. Changing the budget
+on a running VM with `Node::set_slice_reductions` also updates that query.
 
 Isolation stops a failure from spreading, and preemption stops a *slow* process
 from starving its neighbours. For exact `erlang:suspend_process/1` and
@@ -61,7 +60,7 @@ matching process home while keeping one uniform `Pid` and mailbox model:
 | --- | --- | --- | --- |
 | **Async** (`ProcessSpec::async_task`) | `.await` futures | Polled on a DREAM scheduler; Tokio's context (owned or borrowed runtime) supplies timers and I/O | Network I/O, HTTP, database clients, timers |
 | **Thread** (`ProcessSpec::thread`) | Blocking syscalls or FFI | Admission-bounded OS thread pool (`thread_ceiling`) | Blocking C libraries, synchronous disk or CPU work |
-| **Fiber** (`ProcessSpec::fiber`, `fiber` feature) | Sequential mailbox `recv` | VM scheduler coroutine stack (4,000-reduction slices) | Sequential protocols and direct BEAM calls |
+| **Fiber** (`ProcessSpec::fiber`, `fiber` feature) | Sequential mailbox `recv` | VM scheduler coroutine stack | Sequential protocols and direct BEAM calls |
 
 ```rust,ignore
 // All three homes expose the same ProcessHandle, Pid, links, and monitors:

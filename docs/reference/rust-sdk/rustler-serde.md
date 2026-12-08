@@ -63,8 +63,8 @@ same values by raising `badarg`. DREAM preserves this `f32`/`f64` split because
 existing Rustler callers can observe it. Prefer fallible `to_term` when
 application code needs a uniform error policy.
 
-The complete source-compatible table, including newtype and tuple variants,
-is documented in `dreamvm_rustler_shim::serde` rustdoc.
+For the full shape table, including newtype and tuple variants, see the
+`rustler::serde` module documentation with the `serde` feature enabled.
 
 Decoding keeps two Rustler naming rules that can surprise a new type. The
 atoms `ok` and `error` decode as the Rust names `Ok` and `Err` wherever a

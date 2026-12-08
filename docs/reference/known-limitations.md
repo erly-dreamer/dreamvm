@@ -185,15 +185,16 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
 - the default `full` profile links the BEAM engine. Pure-Rust applications
   may disable default features and enable `actors` (local supervised actors) or
   `actors` + `cluster` (TCP Erlang distribution) to omit bytecode execution,
-  BIF implementations, ETS, ports, code loading, and `corosensei` fibers, while
+  BIF implementations, ETS, ports, and code loading, while
   `beam-core` enables a synchronous embedded BEAM interpreter. See
   [Rust SDK reference](rust-sdk/README.md) and
   [Composable Cargo features and presets](configuration.md#composable-cargo-features-and-presets)
   for the exact dependency and runtime contract;
 - pure-Rust `actors` VMs do not expose a BEAM scheduler-topology builder;
-- named embedded VMs can configure distribution and EPMD, and `LocalCluster`
-  can establish an in-process full mesh. The facade does not provide sparse or
-  dynamic membership, production discovery, or an automatic reconnect loop;
+- `VmCluster` connects named embedded VMs in one process. Its default topology
+  is a full mesh. Use `VmClusterConfig::hub_tier` for a mesh of core nodes
+  with worker connections to those cores. Membership is configured at startup.
+  Production discovery and automatic reconnect are outside this helper's scope;
 - multiple embedded VMs share one OS process, allocator, native code, and
   process-wide host facilities. Configuring a VM with `VmIsolate`
   enforces per-isolate memory quotas, atom-delta caps, reduction fuel, and

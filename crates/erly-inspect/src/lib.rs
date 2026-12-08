@@ -1,17 +1,45 @@
-//! Read-only live BEAM node and cluster inspection codecs, remote
-//! trace/profiler sessions, and nanny-lease anchors.
+//! Build a Rust client that asks a running Erlang node about its processes,
+//! loaded code, and applications. The client can work with an ordinary OTP
+//! node without embedding a BEAM VM of its own.
 //!
-//! All pure sans-I/O codecs and the [`rpc_call::RpcCall`] trait are available
-//! with default features (`default = []`). Opt into runtime transports and
-//! session workflows via additive features:
+//! A remote procedure call names an Erlang module, function, and list of
+//! arguments. With the default features you can build the request and decode
+//! its reply without connecting. For example, ask how the peer loads code.
 //!
-//! - `blocking` - synchronous clients and trace/profiler sessions over
-//!   `erly-dist`.
-//! - `tokio` - async Tokio clients and trace/profiler sessions over
-//!   `erly-dist`.
-//! - `anchor` - peer-side cleanup-on-disconnect nanny leases.
-//! - `cluster` - multi-node cluster introspection and fleet fan-out.
-//! - `cover` - remote BEAM coverage sessions (implies `anchor`, `cluster`, `blocking`).
+//! ```rust
+//! use erly_inspect::RpcCall;
+//! use erly_inspect::code::{Atom, CodeMode, Term, calls::GetMode};
+//!
+//! let call = GetMode.encode();
+//! assert_eq!(call.module.as_str(), "code");
+//! assert_eq!(call.function.as_str(), "get_mode");
+//! assert!(call.args.is_empty());
+//!
+//! let reply = Term::Atom(Atom::known("interactive"));
+//! assert_eq!(GetMode::decode(reply).unwrap(), CodeMode::Interactive);
+//! ```
+//!
+//! The request names `code:get_mode/0`, where `/0` means it takes no arguments.
+//! An interactive node loads modules on demand, and the reply decoder gives
+//! the caller a Rust enum for that mode.
+//!
+//! ## Choose a query or a live session
+//!
+//! - [`RpcCall`] describes a request and its reply type. [`code`] queries and
+//!   manages loaded modules, while [`code_server_model`] models load and purge
+//!   operations locally.
+//! - Follow a running application with [`app_runtime`], [`supervisor`],
+//!   [`process_info`], and [`sys`]. Inspect the host with [`system_info`] and
+//!   [`port_info`], or access files and shared terms with [`mod@file`] and
+//!   [`persistent_term`].
+//! - For connected nodes, [`net_kernel`] covers distribution, [`global`]
+//!   covers registered names and locks, and [`pg`] covers process groups.
+//!   [`tracer_client`] reads a stream from a trace port.
+//! - The `blocking` and `tokio` features add live clients and `trace`, `cprof`,
+//!   `eprof`, `fprof`, `msacc`, and `instrument` sessions.
+//! - Enable `cluster` for multi-node queries or `anchor` for peer-side cleanup
+//!   on disconnect. The `cover` feature includes both and a blocking client for
+//!   collecting coverage.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

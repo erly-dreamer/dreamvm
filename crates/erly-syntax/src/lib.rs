@@ -1,28 +1,47 @@
-//! Pure-Rust, sans-I/O BEAM ASTs, Core Erlang, specs, EDoc, behaviours,
-//! dialects, Elixir `Dbgi` / `@spec`, Gleam `.cache`, and structural `.beam`
-//! diffing.
+//! Read compiler metadata as syntax trees and type declarations in Rust.
 //!
-//! `erly-syntax` consolidates Erlang and Core Erlang syntax trees, `-spec`/`@spec`
-//! views, OTP behaviours, Elixir `Dbgi` metadata, Gleam `.cache` module
-//! interfaces, and structural `.beam` diffing in a pure-Rust, sans-I/O crate.
+//! Erlang can save its abstract syntax tree (AST) in a compiled module's
+//! debug information. A top-level declaration, called a *form*, arrives as
+//! an Erlang term. The default `erlang` feature lets a tool read that term
+//! and print a declaration without loading the module into a VM.
 //!
-//! ## Modules and feature flags
+//! ```rust
+//! # #[cfg(feature = "erlang")] {
+//! use erly_syntax::erl_ast::{Atom, Term};
+//! use erly_syntax::{parse_form, print_form};
 //!
-//! - [`dialect`] *(always available)*: cross-dialect rendering (`Erlang`,
-//!   `Elixir`, `Gleam`) of BEAM atoms, modules, functions, MFAs, PIDs, ports,
-//!   references, and ETF terms. Optional `serde` derives on [`Dialect`] are
-//!   gated on `feature = "serde"`.
-//! - `erl_ast`, `core_erlang`, `erl_rewrite`, `spec`, `edoc`, `childspec`,
-//!   `behaviours` *(enabled by default via `feature = "erlang"`)*: Erlang
-//!   abstract-form AST, Core Erlang IR, AST rewrite passes, `-spec`/`-type`
-//!   views, legacy EDoc scanner, supervisor childspec extractor, and OTP
-//!   behaviour validation.
-//! - `beam_diff` *(opt-in via `feature = "beam-diff"`)*: structural diff over
-//!   two compiled `.beam` modules.
-//! - `elixir_dbgi`, `elixir_spec` *(opt-in via `feature = "elixir"`)*: Elixir
-//!   `Dbgi` `:elixir_v1` metadata and `@spec`/`@type`/`@callback` views.
-//! - `gleam_cache` *(opt-in via `feature = "gleam"`)*: Gleam 1.19+ `bitcode`
-//!   `.cache` module interface reader/writer.
+//! let form = Term::Tuple(vec![
+//!     Term::Atom(Atom::known("attribute")),
+//!     Term::SmallInteger(1),
+//!     Term::Atom(Atom::known("module")),
+//!     Term::Atom(Atom::known("inventory")),
+//! ]);
+//! let declaration = parse_form(form).unwrap();
+//! assert_eq!(print_form(&declaration).trim_end(), "-module(inventory).");
+//! # }
+//! ```
+//!
+//! Here the source line and the module name came from the compiler tuple.
+//! For a whole module, pass the bare list of forms from the debug information
+//! to `parse_forms`, then use `print_module` to render it.
+//!
+//! ## Compiler inputs and language features
+//!
+//! - `erl_ast` models abstract forms and `erl_rewrite` transforms them.
+//!   `core_erlang` models the compiler's lower-level Core Erlang representation.
+//!   The default `erlang` feature also includes `spec` for type declarations,
+//!   `behaviours` for callback contracts, `childspec` for supervisor child
+//!   specifications, and `edoc` for documentation comments.
+//! - Enable `elixir` for `elixir_dbgi`, which reads Elixir's `:elixir_v1`
+//!   debug metadata from the `Dbgi` chunk, and `elixir_spec` for typespecs.
+//! - Enable `gleam` for `gleam_cache`, which reads and writes the module
+//!   interfaces stored in Gleam's bitcode-format `.cache` files.
+//! - Enable `beam-diff` for `beam_diff` to compare compiled modules.
+//!   [`dialect`] is always available to render terms and names for Erlang,
+//!   Elixir, and Gleam readers.
+//!
+//! All parsers work on data supplied by the caller. For an editable concrete
+//! syntax tree built from source text, see the companion erly-source crate.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

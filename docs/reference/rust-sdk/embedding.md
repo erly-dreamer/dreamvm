@@ -68,8 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `VmConfig::with_embedded_otp() -> Result<VmConfig, ConfigError>`
   (`embedded-otp` feature) and
   `VmConfig::with_embedded_elixir() -> Result<VmConfig, ConfigError>`
-  (`embedded-elixir` feature): attach compiled-in `dreamvm-embedded-bundles`
-  archives for self-contained binaries.
+  (`embedded-elixir` feature) use archives compiled into the executable.
+  The first bundles OTP, and the second bundles both OTP and Elixir.
 - `VmConfig::library_dir(path)`, `runtime_bundle(bundle)`,
   `start_application(name)`, and `start_applications(names)`: configure explicit
   OTP library trees, immutable `RuntimeBundle` archives, and ordered OTP
@@ -452,10 +452,10 @@ assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
   ceiling across `1_024..=134_217_727` (rounded up to a power of two, default
   `1_048_576`, matching `erl +P`). Returns `SpawnError::ProcessLimitReached` to
   Rust and raises `error:system_limit` in BEAM.
-- **`VmConfig::atom_limit(AtomLimit::new(n)?)`:** VM atom-table ceiling across
-  `8_192..=2_147_483_647` (rounded up to a multiple of `1,024`, default
-  `1_048_576`, matching `erl +t`). Raises `error:system_limit` or
-  `AtomInternError::TableFull` without crashing the VM.
+- `VmConfig::atom_limit(AtomLimit::new(n)?)` caps the VM's atom table at
+  exactly `n` atoms. The accepted range is `8_192..=2_147_483_647` and the
+  default is `1_048_576`. Interning a new atom when the table is full raises
+  `error:system_limit` in BEAM or returns `AtomInternError::TableFull` in Rust.
 - **`VmConfig::argument(flag, values)` / `plain_arguments(args)`:** populate
   `init:get_argument/1` and `init:get_plain_arguments/0` (`init:stop/0,1` and
   `halt/0,1` stop the VM with `ShutdownOutcome::Halted { status }`):

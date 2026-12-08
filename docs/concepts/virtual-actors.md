@@ -78,9 +78,11 @@ flowchart LR
 - **Epoch fencing and partition policy:** Every durable wake bumps the grain's
   epoch before loading state; any late write from an evicted incarnation fails
   with `StaleEpoch` and terminates the zombie immediately. Multi-node clusters
-  default to `PartitionPolicy::Consistency` (majority-quorum leases) and offer
-  opt-in `PartitionPolicy::Availability` with a required `MERGE` / `merge/3`
-  reconciliation function.
+  default to `PartitionPolicy::Consistency` (majority-quorum leases).
+  Experimental `PartitionPolicy::Availability` lets an isolated minority
+  accept updates and requires a merge function (`MERGE` in Rust, `merge/3`
+  on the BEAM). Even with a merge function, an update can be lost or counted
+  twice during [partition recovery](../reference/known-limitations.md#durable-grains).
 - **Cycle-safe reentrancy and replay:** Under `ReentrancyPolicy::CallChain`, a
   grain awaiting an outbound `call_grain` admits reentrant calls carrying the
   same chain ID while keeping unrelated callers queued FIFO. Rust enforces safe
@@ -99,7 +101,7 @@ flowchart LR
 | **Multiplayer rooms and live presence** | `Single` | `Snapshot` or `None` | `Interleave` or `None` | `Consistency` |
 | **IoT device twins** (pair with a separate `StatelessWorker` grain for stateless telemetry rollups) | `Single` | `Snapshot` or filtered `Journal` | `None` | `Consistency` |
 | **Financial ledgers, wallets, and escrows** | `Single` | `Journal` | `CallChain` | `Consistency` (`lease_ttl`) |
-| **Rate limiting, fraud scoring, and windows** | `Single` | `None` or `Snapshot` | `None` | `Availability` (`MERGE`) or `Consistency` |
+| **Rate limiting, fraud scoring, and windows** | `Single` | `None` or `Snapshot` | `None` | `Consistency` for exact counts. Experimental `Availability` only for approximate counts. |
 | **Stream sessionization and watermarks** | `Single` | `Snapshot` | `None` | `Consistency` |
 | **Per-workspace compilers and tenant daemons** | `Single` | `Snapshot` | `None` | `Consistency` |
 
