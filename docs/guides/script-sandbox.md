@@ -136,6 +136,31 @@ security logging. For a complete runnable project, see
   module bundle loaded once and shared across many sandboxes) while keeping
   each sandbox's heap, atom delta, and quotas isolated.
 
+## Load modules into a running sandbox
+
+`load_beam` adds or replaces a module after `build()`, for rules your own
+program supplies:
+
+```rust
+use dreamvm::sandbox::ScriptSandbox;
+
+let path = "priv/beam/factorial.beam";
+# let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+#     .join("../dreamvm-test-support/fixtures/factorial.beam");
+let mut sandbox = ScriptSandbox::builder().build()?;
+let module = sandbox.load_beam(&std::fs::read(path)?)?;
+let result: i64 = sandbox.eval_call(module.as_str(), "fact", (5_i64,), 50_000)?;
+assert_eq!(result, 120);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`load_beam` trusts the bytes to be the module you meant. For modules that reach
+you over a network or from a plugin store, configure the keys you trust with
+`with_signed_code_verifier(SignedCodeVerifier::new(keys))` (`crypto` feature) and
+call `load_signed_beam`. It checks the Ed25519 signature before it reads the
+module, and without a verifier it refuses everything. Either way, the module's
+code runs under the sandbox's policy and quotas.
+
 ## Grant selective capabilities
 
 `SandboxSurface::PureScript` blocks process creation (`spawn`), messaging (`!`),

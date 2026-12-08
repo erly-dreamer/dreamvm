@@ -3,6 +3,8 @@
 //! that only collides with a `#[cfg]`-disabled sibling compiles and runs while
 //! that sibling stays off.
 
+#![cfg(feature = "fiber")]
+
 use std::sync::mpsc;
 use std::time::Duration;
 

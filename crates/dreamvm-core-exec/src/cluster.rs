@@ -16486,7 +16486,8 @@ impl SimCluster {
         self.soft_purge_atom(mod_atom)
     }
 
-    fn soft_purge_atom(&mut self, mod_atom: u32) -> bool {
+    /// [`Self::soft_purge`] by atom id.
+    pub fn soft_purge_atom(&mut self, mod_atom: u32) -> bool {
         for shard in &mut self.shards {
             shard.drain_spawns_and_signals();
         }

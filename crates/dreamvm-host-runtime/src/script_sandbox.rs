@@ -12,6 +12,8 @@ pub use dreamvm_core_bif::{
     AllowedModules, BifVisibilityMask, CoreBifRegistry, SandboxPolicy, SandboxPolicyError,
     SandboxSurface, required_surface_for_mfa,
 };
+use dreamvm_core_bif::{ExtensionError, InitialExtensions};
+use dreamvm_core_code::beam_loader::load_beam_module_with;
 use dreamvm_core_code::{
     ApplicationBundle, ApplicationBundleError, CodePath, EmbeddedApplication, EmbeddedArchive,
 };
@@ -19,6 +21,7 @@ use dreamvm_core_exec::cluster::{ClusterFuelStep, SimCluster};
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::quota::IsolateQuotaKind;
 use dreamvm_core_heap::region::RegionOwner;
+use dreamvm_core_word::erly_bridge::resolve_erly_atom;
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_EXIT, AtomLimit, AtomTable, FrozenAtomBase, NodeIdentityTable, RawWord,
 };
@@ -26,14 +29,15 @@ use dreamvm_nif::core_codec::{
     BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, HeapMutSink, OwnedTerm,
     TurnByteScratch, TurnDecoder,
 };
+use erly_symbols::Atom;
 
 #[cfg(feature = "jit")]
 use crate::core_vm::CoreJitBackend;
 use crate::core_vm::{IsolateBootError, VmIsolate, VmIsolateConfig, retain_core_bif_registrations};
 use crate::isolate::{
-    AuditEvent, AuditRecord, AuditSink, ClockEntropyProvider, ExhaustionPolicy, IsolateConfig,
-    IsolateId, IsolateMemoryQuota, IsolateMemorySnapshot, VirtualIoRealm,
-    build_isolate_atoms_and_state,
+    AuditEvent, AuditRecord, AuditSink, ClockEntropyProvider, CodeLoadPolicy, ExhaustionPolicy,
+    IsolateConfig, IsolateId, IsolateMemoryQuota, IsolateMemorySnapshot, SignedCodeVerifier,
+    VirtualIoRealm, build_isolate_atoms_and_state,
 };
 use crate::snapshot::{PrevalidatedBootImage, SnapshotDecodeError, fresh_os_csprng_u64};
 
@@ -45,6 +49,9 @@ pub const DEFAULT_SCRIPT_ATOM_DELTA_LIMIT: u32 = 4_096;
 
 /// Default coarsened clock quantum (`100 us`) for [`SandboxSurface::PureScript`] sandboxes.
 pub const DEFAULT_SCRIPT_CLOCK_RESOLUTION_NS: u64 = 100_000;
+
+/// Reductions an `on_load` function may use when [`SandboxPolicy::max_fuel`] sets no limit.
+const DEFAULT_ON_LOAD_FUEL: u64 = 1_000_000_000;
 
 static NEXT_SANDBOX_ID: AtomicU64 = AtomicU64::new(1);
 static BASE_FROZEN_ATOMS: OnceLock<Result<Arc<FrozenAtomBase>, String>> = OnceLock::new();
@@ -94,7 +101,7 @@ fn has_queued_spawns(sim: &SimCluster) -> bool {
         .any(|shard| shard.has_pending_spawns())
 }
 
-/// Errors returned when building a [`ScriptSandbox`].
+/// Errors returned when building a [`ScriptSandbox`] or loading a module into one.
 #[derive(Debug, thiserror::Error)]
 pub enum ScriptSandboxError {
     /// The configured [`SandboxPolicy`] is incompatible with finite-fuel execution.
@@ -110,12 +117,17 @@ pub enum ScriptSandboxError {
     #[error("failed to restore boot image: {0}")]
     Snapshot(#[from] SnapshotDecodeError),
     /// Loading `.beam` bytecode or creating the underlying isolate failed.
-    #[error("failed to initialize sandbox VM: {0}")]
+    #[error("sandbox VM error: {0}")]
     Vm(#[from] IsolateBootError),
+    /// [`ScriptSandbox::load_beam`] or [`ScriptSandbox::load_signed_beam`] ran into one of
+    /// the sandbox's limits: its memory or atom quota, or the fuel of the module's
+    /// `on_load` function. The module is not loaded.
+    #[error("module load stopped: {0}")]
+    LoadStopped(#[source] ScriptEvalError),
     /// Cranelift JIT execution was requested without the `jit` Cargo feature enabled.
     #[error("Cranelift JIT execution requires the `jit` feature on `dreamvm`")]
     JitUnavailable,
-    /// Cranelift JIT compilation failed during sandbox initialization.
+    /// Cranelift JIT compilation of a loaded module failed.
     #[error("JIT compilation error: {0}")]
     JitCompile(String),
 }
@@ -275,6 +287,8 @@ pub struct ScriptSandboxBuilder {
     app_zips: Vec<Vec<u8>>,
     embedded_apps: Vec<EmbeddedApplication>,
     audit_sink: Option<Arc<dyn AuditSink>>,
+    code_load: CodeLoadPolicy,
+    extensions: InitialExtensions,
 }
 
 impl Default for ScriptSandboxBuilder {
@@ -319,6 +333,8 @@ impl ScriptSandboxBuilder {
             app_zips: Vec::new(),
             embedded_apps: Vec::new(),
             audit_sink: None,
+            code_load: CodeLoadPolicy::default(),
+            extensions: InitialExtensions::default(),
         }
     }
 
@@ -472,6 +488,32 @@ impl ScriptSandboxBuilder {
         self
     }
 
+    /// Sets which modules may be loaded once the sandbox is built, by
+    /// [`ScriptSandbox::load_signed_beam`] or by a script that can reach
+    /// `code:load_binary/3`. The default, [`CodeLoadPolicy::FrozenBootOnly`], refuses all
+    /// of them. [`ScriptSandbox::load_beam`] is not affected.
+    #[must_use]
+    pub fn with_code_load_policy(mut self, policy: CodeLoadPolicy) -> Self {
+        self.code_load = policy;
+        self
+    }
+
+    /// Admits modules that `verifier` finds signed by a trusted key
+    /// ([`CodeLoadPolicy::Ed25519Signed`]). Verifying needs the `crypto` Cargo feature;
+    /// without it every signature is refused.
+    #[must_use]
+    pub fn with_signed_code_verifier(self, verifier: Arc<SignedCodeVerifier>) -> Self {
+        self.with_code_load_policy(CodeLoadPolicy::Ed25519Signed { verifier })
+    }
+
+    /// Gives the sandbox's native functions `value`, replacing an earlier one of the same
+    /// type. They read it with `env.extension::<T>()`; scripts cannot reach it.
+    #[must_use]
+    pub fn with_extension<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
+        self.extensions.insert(value);
+        self
+    }
+
     /// Validates configuration, loads configured BEAM modules, enforces [`SandboxPolicy`], and
     /// returns a ready synchronous [`ScriptSandbox`].
     ///
@@ -496,6 +538,7 @@ impl ScriptSandboxBuilder {
 
         let io_realm = VirtualIoRealm {
             clock_entropy: self.clock_entropy,
+            code_load: self.code_load,
             ..VirtualIoRealm::strict_pure()
         };
         let isolate_id = IsolateId(NEXT_SANDBOX_ID.fetch_add(1, Ordering::Relaxed));
@@ -545,6 +588,7 @@ impl ScriptSandboxBuilder {
         // Synchronous `ScriptSandbox` runs on `SimCluster`'s virtual clock, so
         // `schedule = "thread"` reentrant BIFs are always rejected with `error:notsup`.
         vm.disable_reentrant_thread_workers();
+        vm.extensions().insert_initial(self.extensions);
 
         let mut pending_loads: Vec<(String, Vec<u8>)> = Vec::new();
         let mut code_path = CodePath::new();
@@ -607,42 +651,10 @@ impl ScriptSandboxBuilder {
         #[cfg(feature = "jit")]
         if self.use_jit {
             let surface = self.policy.surface;
-            {
-                let mut compiler =
-                    dreamvm_core_jit::JitEngine::new_with_sandbox(false, true, surface)
-                        .map_err(|e| ScriptSandboxError::JitCompile(e.to_string()))?;
-                let cs = vm.code_server();
-                let atoms = Arc::clone(vm.atoms());
-                for mod_name in &loaded_mod_names {
-                    let Some(mod_atom) = atoms.lookup(mod_name) else {
-                        continue;
-                    };
-                    let Some(mod_id) = cs.active_id_of(mod_atom) else {
-                        continue;
-                    };
-                    let Some(code_mod) = cs.get_by_id(mod_id) else {
-                        continue;
-                    };
-                    if code_mod.uses_whole_module_jit() {
-                        if let Err(err) =
-                            compiler.get_or_compile_with_atoms(&cs, mod_id, Some(&atoms))
-                            && !err.leaves_interpreted()
-                        {
-                            return Err(ScriptSandboxError::JitCompile(err.to_string()));
-                        }
-                    } else {
-                        for fi in 0..code_mod.func_jit_slots().len() {
-                            if let Err(err) = compiler.get_or_compile_function_with_atoms(
-                                &cs,
-                                mod_id,
-                                fi,
-                                Some(&atoms),
-                            ) && !err.leaves_interpreted()
-                            {
-                                return Err(ScriptSandboxError::JitCompile(err.to_string()));
-                            }
-                        }
-                    }
+            let mut compiler = new_jit_compiler(surface)?;
+            for mod_name in &loaded_mod_names {
+                if let Some(mod_atom) = vm.atoms().lookup(mod_name) {
+                    compile_current_module(&mut compiler, &vm, mod_atom)?;
                 }
             }
             let backend =
@@ -650,7 +662,59 @@ impl ScriptSandboxBuilder {
             vm.set_jit_backend(Some(Box::new(backend)));
         }
 
-        Ok(ScriptSandbox { vm, counters })
+        Ok(ScriptSandbox {
+            vm,
+            use_jit: self.use_jit,
+            counters,
+        })
+    }
+}
+
+#[cfg(feature = "jit")]
+fn new_jit_compiler(
+    surface: SandboxSurface,
+) -> Result<dreamvm_core_jit::JitEngine, ScriptSandboxError> {
+    dreamvm_core_jit::JitEngine::new_with_sandbox(false, true, surface)
+        .map_err(|e| ScriptSandboxError::JitCompile(e.to_string()))
+}
+
+/// Compiles the current generation of `mod_atom`, except for what only the interpreter runs.
+#[cfg(feature = "jit")]
+fn compile_current_module(
+    compiler: &mut dreamvm_core_jit::JitEngine,
+    vm: &VmIsolate,
+    mod_atom: u32,
+) -> Result<(), ScriptSandboxError> {
+    let cs = vm.code_server();
+    let atoms = Some(&**vm.atoms());
+    let Some(mod_id) = cs.active_id_of(mod_atom) else {
+        return Ok(());
+    };
+    let Some(code_mod) = cs.get_by_id(mod_id) else {
+        return Ok(());
+    };
+    if code_mod.uses_whole_module_jit() {
+        if let Err(err) = compiler.get_or_compile_with_atoms(&cs, mod_id, atoms)
+            && !err.leaves_interpreted()
+        {
+            return Err(ScriptSandboxError::JitCompile(err.to_string()));
+        }
+        return Ok(());
+    }
+    for fi in 0..code_mod.func_jit_slots().len() {
+        if let Err(err) = compiler.get_or_compile_function_with_atoms(&cs, mod_id, fi, atoms)
+            && !err.leaves_interpreted()
+        {
+            return Err(ScriptSandboxError::JitCompile(err.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn load_failure(label: &str, err: &impl std::fmt::Debug) -> IsolateBootError {
+    IsolateBootError::BeamLoad {
+        label: label.to_owned(),
+        detail: format!("{err:?}"),
     }
 }
 
@@ -852,6 +916,8 @@ impl_script_call_args_tuple!(8 => (0, T0), (1, T1), (2, T2), (3, T3), (4, T4), (
 /// requiring zero Tokio runtime and spawning zero background VM threads.
 pub struct ScriptSandbox {
     vm: VmIsolate,
+    /// Whether [`Self::load_beam`] compiles what it loads.
+    use_jit: bool,
     counters: Arc<SandboxAuditCounters>,
 }
 
@@ -883,6 +949,163 @@ impl ScriptSandbox {
     #[must_use]
     pub fn policy(&self) -> SandboxPolicy {
         self.vm.code_server().sandbox_policy()
+    }
+
+    /// Stores `value` for the sandbox's native functions, replacing an earlier one of the
+    /// same type.
+    ///
+    /// # Errors
+    ///
+    /// None while the sandbox exists: its extensions close when it is dropped.
+    pub fn insert_extension<T: std::any::Any + Send + Sync>(
+        &self,
+        value: T,
+    ) -> Result<(), ExtensionError> {
+        self.vm.insert_extension(value)
+    }
+
+    /// The `T` the sandbox's native functions read, if there is one.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.vm.extension()
+    }
+
+    /// Loads a `.beam` module the host trusts, and returns its name.
+    ///
+    /// The bytes need no signature, and the module replaces a loaded one of the same name.
+    /// Its code still runs under the [`SandboxPolicy`], and counts against the sandbox's
+    /// memory and atom quotas. An `on_load` function may use [`SandboxPolicy::max_fuel`]
+    /// reductions. With [`ScriptSandboxBuilder::with_jit`], the module is compiled to
+    /// native code before this returns.
+    ///
+    /// For modules from elsewhere, use [`Self::load_signed_beam`].
+    ///
+    /// # Errors
+    ///
+    /// - [`ScriptSandboxError::Vm`] for invalid bytes, an `on_load` function that did not
+    ///   return `ok`, or a module whose previous version a process still runs after a
+    ///   second replacement ([`Self::reset_heap`] ends such processes).
+    /// - [`ScriptSandboxError::LoadStopped`] when the load reaches a limit of the sandbox.
+    /// - [`ScriptSandboxError::JitCompile`] if compiling fails. The module stays loaded.
+    pub fn load_beam(&mut self, beam_bytes: &[u8]) -> Result<Atom, ScriptSandboxError> {
+        self.load_module(beam_bytes, "script_module.beam")
+    }
+
+    /// Loads a signed `.beam` module if the sandbox's [`CodeLoadPolicy`] admits it, and
+    /// returns its name.
+    ///
+    /// `envelope` is either the output of
+    /// [`attach_signed_beam_envelope`](crate::attach_signed_beam_envelope), or plain `.beam`
+    /// bytes whose signature was registered with
+    /// [`SignedCodeVerifier::register_detached_signature`]. A refused module is never
+    /// decoded, so it uses none of the sandbox's atoms. A module the VM itself started with
+    /// cannot be replaced. Otherwise this behaves like [`Self::load_beam`].
+    ///
+    /// # Errors
+    ///
+    /// [`ScriptSandboxError::Vm`] when the policy refuses the module, as it always does
+    /// without [`ScriptSandboxBuilder::with_signed_code_verifier`], and as
+    /// [`Self::load_beam`].
+    pub fn load_signed_beam(&mut self, envelope: &[u8]) -> Result<Atom, ScriptSandboxError> {
+        let (name, beam_bytes) = self.vm.verify_signed_beam_envelope(envelope)?;
+        self.load_module(beam_bytes, &name)
+    }
+
+    fn load_module(&mut self, beam_bytes: &[u8], label: &str) -> Result<Atom, ScriptSandboxError> {
+        if let Some(err) = self.terminated_error() {
+            return Err(ScriptSandboxError::LoadStopped(err));
+        }
+        let memory_refusals = self.counters.memory_refusals.load(Ordering::Relaxed);
+        let atom_exhaustions = self.counters.atom_exhaustions.load(Ordering::Relaxed);
+        let mod_atom = self.install_module(beam_bytes, label).map_err(|err| {
+            let stopped = if let Some(stopped) = self.terminated_error() {
+                stopped
+            } else if self.counters.atom_exhaustions.load(Ordering::Relaxed) > atom_exhaustions {
+                ScriptEvalError::AtomLimitExceeded
+            } else if self.counters.memory_refusals.load(Ordering::Relaxed) > memory_refusals {
+                ScriptEvalError::MemoryQuotaExceeded
+            } else {
+                return err;
+            };
+            ScriptSandboxError::LoadStopped(stopped)
+        })?;
+        if self.use_jit {
+            self.compile_module_for_jit(mod_atom)?;
+        }
+        resolve_erly_atom(self.vm.atoms(), RawWord::atom(mod_atom))
+            .map_err(|err| load_failure(label, &err).into())
+    }
+
+    /// Makes the module current, after its `on_load` function if it has one.
+    fn install_module(
+        &mut self,
+        beam_bytes: &[u8],
+        label: &str,
+    ) -> Result<u32, ScriptSandboxError> {
+        let cs = self.vm.code_server();
+        let module = load_beam_module_with(beam_bytes, self.vm.atoms(), cs.load_options())
+            .map_err(|err| load_failure(label, &err))?;
+        let mod_atom = module.name_atom;
+        let owner = self
+            .with_sim_in_scope(|sim| {
+                sim.clear_halt_status();
+                if cs.needs_purge(mod_atom) {
+                    sim.soft_purge_atom(mod_atom);
+                }
+                sim.stage_beam_on_load(module)
+            })
+            .map_err(|err| load_failure(label, &err))?;
+        let Some(owner) = owner else {
+            return Ok(mod_atom);
+        };
+
+        let budget_reds = self.policy().max_fuel.unwrap_or(DEFAULT_ON_LOAD_FUEL);
+        self.with_sim_in_scope(|sim| sim.set_target_actor(Some(owner)));
+        let step = self.vm.drive_cluster_with_fuel(budget_reds);
+        // This also ends an `on_load` function that is still running.
+        let loaded = self.with_sim_in_scope(|sim| {
+            sim.set_target_actor(None);
+            let loaded = sim.finish_staged_on_load(mod_atom, owner);
+            sim.clear_halt_status();
+            loaded.map(drop).map_err(|err| load_failure(label, &err))
+        });
+        self.vm.drain_resource_finalizers();
+        match (loaded, step?) {
+            (Ok(()), _) => Ok(mod_atom),
+            (Err(_), ClusterFuelStep::FuelExhausted { .. }) => Err(
+                ScriptSandboxError::LoadStopped(ScriptEvalError::FuelExhausted { budget_reds }),
+            ),
+            (Err(err), _) => Err(err.into()),
+        }
+    }
+
+    /// Runs `f` on the sandbox's scheduler, charged to its quotas.
+    fn with_sim_in_scope<R>(&mut self, f: impl FnOnce(&mut SimCluster) -> R) -> R {
+        let st = self.vm.isolate_state().cloned();
+        let sim = self
+            .vm
+            .sim_cluster_mut()
+            .expect("ScriptSandbox always runs in single-scheduler mode");
+        match st {
+            Some(st) => st.enter_scope(|| f(sim)),
+            None => f(sim),
+        }
+    }
+
+    /// Compiles the module's current generation to native code. Functions the compiler does
+    /// not support stay interpreted.
+    #[cfg_attr(not(feature = "jit"), allow(clippy::unused_self))]
+    fn compile_module_for_jit(&mut self, mod_atom: u32) -> Result<(), ScriptSandboxError> {
+        #[cfg(feature = "jit")]
+        {
+            let mut compiler = new_jit_compiler(self.policy().surface)?;
+            compile_current_module(&mut compiler, &self.vm, mod_atom)
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = mod_atom;
+            Err(ScriptSandboxError::JitUnavailable)
+        }
     }
 
     /// Returns a point-in-time [`IsolateMemorySnapshot`] of live and peak isolate allocations.
@@ -1717,5 +1940,211 @@ atom_bomb(N, Pad) ->
         let sim = sb.vm.sim_cluster_mut().expect("single-scheduler sandbox");
         assert!(!has_queued_spawns(sim));
         assert_eq!(sim.dir.live_actors.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn load_beam_adds_and_replaces_modules() {
+        let version = |n: u32| {
+            compile_erl(
+                "sb_load_version",
+                &format!("-module(sb_load_version).\n-export([v/0]).\nv() -> {n}.\n"),
+            )
+        };
+        let mut sb = ScriptSandbox::builder().build().unwrap();
+        for n in 1..=4 {
+            let module = sb.load_beam(&version(n)).unwrap();
+            assert_eq!(module.as_str(), "sb_load_version");
+            let v: u32 = sb
+                .eval_call("sb_load_version", "v", (), 10_000)
+                .expect("the new version runs");
+            assert_eq!(v, n);
+        }
+        assert!(matches!(
+            sb.load_beam(b"no beam"),
+            Err(ScriptSandboxError::Vm(_))
+        ));
+    }
+
+    #[test]
+    fn load_beam_runs_on_load_under_the_policy_and_its_fuel() {
+        let on_load = |name: &str, body: &str| {
+            compile_erl(
+                name,
+                &format!(
+                    "-module({name}).\n-on_load(init/0).\n-export([v/0]).\nv() -> 1.\n{body}\n"
+                ),
+            )
+        };
+        let mut sb = ScriptSandbox::builder()
+            .with_policy(SandboxPolicy::pure_script().with_max_fuel(Some(50_000)))
+            .build()
+            .unwrap();
+
+        let good = on_load(
+            "sb_on_load_ok",
+            "init() -> 10 = length(lists:seq(1, 10)), ok.",
+        );
+        sb.load_beam(&good).expect("on_load returns ok");
+        let spins = on_load("sb_on_load_spins", "init() -> init().");
+        assert!(matches!(
+            sb.load_beam(&spins),
+            Err(ScriptSandboxError::LoadStopped(
+                ScriptEvalError::FuelExhausted {
+                    budget_reds: 50_000
+                }
+            ))
+        ));
+        let escapes = on_load("sb_on_load_escapes", "init() -> os:cmd(\"true\"), ok.");
+        assert!(matches!(
+            sb.load_beam(&escapes),
+            Err(ScriptSandboxError::Vm(_))
+        ));
+
+        for refused in ["sb_on_load_spins", "sb_on_load_escapes"] {
+            assert!(matches!(
+                sb.eval_call::<_, u32>(refused, "v", (), 10_000),
+                Err(ScriptEvalError::Undef { .. })
+            ));
+        }
+        assert_eq!(
+            sb.eval_call::<_, u32>("sb_on_load_ok", "v", (), 10_000),
+            Ok(1)
+        );
+        assert_eq!(live_actor_pids(sb.vm.sim_cluster_mut().unwrap()), []);
+    }
+
+    #[test]
+    fn load_beam_stops_at_the_atom_and_memory_quotas() {
+        let atoms: Vec<String> = (0..64).map(|i| format!("sb_quota_atom_{i}")).collect();
+        let many_atoms = compile_erl(
+            "sb_quota_atoms",
+            &format!(
+                "-module(sb_quota_atoms).\n-export([v/0]).\nv() -> [{}].\n",
+                atoms.join(",")
+            ),
+        );
+        let mut sb = ScriptSandbox::builder()
+            .with_atom_delta_limit(16)
+            .build()
+            .unwrap();
+        let refused = sb.load_beam(&many_atoms);
+        assert!(
+            matches!(
+                refused,
+                Err(ScriptSandboxError::LoadStopped(
+                    ScriptEvalError::AtomLimitExceeded
+                ))
+            ),
+            "{refused:?}"
+        );
+
+        let hungry = compile_erl(
+            "sb_quota_memory",
+            "-module(sb_quota_memory).\n-on_load(init/0).\n\
+             init() -> grow([]).\ngrow(L) -> grow([L, L, L, L | L]).\n",
+        );
+        for on_exhaustion in [
+            ExhaustionPolicy::RaiseSystemLimit,
+            ExhaustionPolicy::TerminateIsolate,
+        ] {
+            let mut sb = ScriptSandbox::builder()
+                .with_memory_quota(IsolateMemoryQuota {
+                    max_total_bytes: 4 * 1024 * 1024,
+                    on_exhaustion,
+                    ..IsolateMemoryQuota::default()
+                })
+                .build()
+                .unwrap();
+            let refused = sb.load_beam(&hungry);
+            assert!(
+                matches!(
+                    refused,
+                    Err(ScriptSandboxError::LoadStopped(
+                        ScriptEvalError::MemoryQuotaExceeded
+                    ))
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn load_signed_beam_refuses_untrusted_modules_before_interning_atoms() {
+        use crate::{attach_signed_beam_envelope, sign_beam_ed25519};
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+        let key = || {
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+            Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+        };
+        let (trusted, stranger) = (key(), key());
+        let name = "sb_signed_plugin";
+        let beam = compile_erl(
+            name,
+            "-module(sb_signed_plugin).\n-export([v/0]).\nv() -> sb_signed_answer.\n",
+        );
+        let signed = |key| attach_signed_beam_envelope(&beam, &sign_beam_ed25519(key, name, &beam));
+
+        let verifier =
+            SignedCodeVerifier::new(vec![trusted.public_key().as_ref().try_into().unwrap()]);
+        let mut sb = ScriptSandbox::builder()
+            .with_signed_code_verifier(Arc::clone(&verifier))
+            .build()
+            .unwrap();
+        let mut closed = ScriptSandbox::builder().build().unwrap();
+        let free = sb.remaining_atom_delta();
+        let closed_free = closed.remaining_atom_delta();
+        for envelope in [beam.clone(), signed(&stranger)] {
+            assert!(matches!(
+                sb.load_signed_beam(&envelope),
+                Err(ScriptSandboxError::Vm(_))
+            ));
+        }
+        // Without a verifier even the trusted signature is refused.
+        assert!(matches!(
+            closed.load_signed_beam(&signed(&trusted)),
+            Err(ScriptSandboxError::Vm(_))
+        ));
+        assert_eq!(sb.remaining_atom_delta(), free);
+        assert_eq!(closed.remaining_atom_delta(), closed_free);
+        assert_eq!(sb.vm.atoms().lookup(name), None);
+
+        assert_eq!(
+            sb.load_signed_beam(&signed(&trusted)).unwrap().as_str(),
+            name
+        );
+        verifier.register_detached_signature(name, &beam, sign_beam_ed25519(&trusted, name, &beam));
+        assert_eq!(sb.load_signed_beam(&beam).unwrap().as_str(), name);
+        let answer: Atom = sb.eval_call(name, "v", (), 10_000).unwrap();
+        assert_eq!(answer.as_str(), "sb_signed_answer");
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn load_beam_compiles_the_new_generation_with_jit() {
+        let beam = compile_erl(
+            "sb_load_jit",
+            "-module(sb_load_jit).\n-export([add/2]).\nadd(A, B) -> A + B.\n",
+        );
+        for use_jit in [false, true] {
+            let mut sb = ScriptSandbox::builder().with_jit(use_jit).build().unwrap();
+            for _generation in 0..2 {
+                let module = sb.load_beam(&beam).unwrap();
+                let cs = sb.vm.code_server();
+                let mod_atom = sb.vm.atoms().lookup(module.as_str()).unwrap();
+                let compiled = cs
+                    .get_active(mod_atom)
+                    .unwrap()
+                    .func_jit_slots()
+                    .iter()
+                    .any(|slot| {
+                        slot.state(Ordering::Acquire) == dreamvm_core_code::JIT_STATE_READY
+                    });
+                assert_eq!(compiled, use_jit);
+                let sum: i64 = sb.eval_call("sb_load_jit", "add", (2, 3), 10_000).unwrap();
+                assert_eq!(sum, 5);
+            }
+        }
     }
 }

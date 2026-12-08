@@ -1912,6 +1912,16 @@ impl VmIsolate {
         &mut self,
         envelope: &[u8],
     ) -> Result<String, IsolateBootError> {
+        let (mod_name, raw_beam) = self.verify_signed_beam_envelope(envelope)?;
+        self.load_bytes(raw_beam, &mod_name)
+    }
+
+    /// The module name and `.beam` bytes in `envelope`, if this isolate's [`CodeLoadPolicy`]
+    /// admits them. Interns no atoms.
+    pub(crate) fn verify_signed_beam_envelope<'a>(
+        &self,
+        envelope: &'a [u8],
+    ) -> Result<(String, &'a [u8]), IsolateBootError> {
         let raw_beam = if envelope.len() > 72
             && &envelope[envelope.len() - 72..envelope.len() - 64] == ED25519_BEAM_TRAILER_MAGIC
         {
@@ -1934,7 +1944,7 @@ impl VmIsolate {
                 detail: reason.to_owned(),
             });
         }
-        self.load_bytes(raw_beam, &mod_name)
+        Ok((mod_name, raw_beam))
     }
 
     /// Spawns `module:function(args...)` using typed `ScriptCallArgs` and decodes the return value

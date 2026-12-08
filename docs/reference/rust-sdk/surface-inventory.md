@@ -167,7 +167,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (351 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (355 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -366,7 +366,7 @@ The named modules below remain the complete facade.
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-core-code` |
 
-### `dreamvm::embed` (tier `experimental`, 39 items)
+### `dreamvm::embed` (tier `experimental`, 40 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -388,6 +388,7 @@ The named modules below remain the complete facade.
 | `EmbeddedApplication` | `dreamvm-host-runtime` |
 | `EmbeddedArchive` | `dreamvm-host-runtime` |
 | `EmbeddedFileType` | `dreamvm-host-runtime` |
+| `ExtensionError` | `dreamvm-core-bif` |
 | `LimitError` | `dreamvm-host-runtime` |
 | `MAX_SCHEDULERS` | `dreamvm-host-runtime` |
 | `MixBuild` | `dreamvm-host-runtime` |
@@ -644,12 +645,15 @@ The named modules below remain the complete facade.
 | `ServiceReloadAction` | `dreamvm-host-runtime` |
 | `take_or_bind_listener` | `dreamvm-host-runtime` |
 
-### `dreamvm::time` (tier `experimental`, 2 items)
+### `dreamvm::time` (tier `experimental`, 5 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `DEFAULT_DEBUG_TIMEOUT_SCALE` | `dreamvm-host-runtime` |
+| `elapsed_monotonic_ns` | `dreamvm-host-runtime` |
+| `monotonic_ns` | `dreamvm-host-runtime` |
 | `scaled_deadline` | `dreamvm-host-runtime` |
+| `system_time_ns` | `dreamvm-host-runtime` |
 
 ### `dreamvm::introspection` (tier `experimental`, 5 items)
 

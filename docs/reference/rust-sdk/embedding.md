@@ -494,6 +494,52 @@ let trap = vm.node().trap_signal(OsSignal::Term, |_| {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+## Share Rust values inside one VM
+
+A VM's extensions are Rust values that its native functions and processes
+share, at most one of each type. They suit a connection pool, a cache, or
+metrics. Unlike a `static`, they belong to one VM, so several VMs in one program
+stay separate:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use dreamvm::embed::ExtensionError;
+use dreamvm::prelude::*;
+
+#[derive(Default)]
+struct Requests(AtomicU64);
+
+let vm = Vm::start_blocking(
+    VmConfig::new().with_extension(Arc::new(Requests::default())),
+)?;
+let node = vm.node().clone();
+node.extension::<Requests>()
+    .expect("set above")
+    .0
+    .fetch_add(1, Ordering::Relaxed);
+
+vm.stop_blocking();
+assert!(node.extension::<Requests>().is_none());
+assert_eq!(node.insert_extension(1_u8), Err(ExtensionError::VmStopped));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+| `Node` method | Behavior |
+| --- | --- |
+| `extension::<T>()` | Returns `Option<Arc<T>>` |
+| `insert_extension(value)` / `insert_extension_arc(arc)` | Stores a value, replacing an earlier one of the same type |
+| `get_or_insert_extension_with(init)` | Returns the stored value, or stores what `init` returns. Threads that race here can each run `init`, and all get the value stored first |
+| `remove_extension::<T>()` | Takes the value out |
+
+`VmIsolateBuilder` and `ScriptSandboxBuilder` have `with_extension` too. Native
+functions read extensions with `env.extension::<T>()`; see
+[Use a value the VM holds](native-functions.md#use-a-value-the-vm-holds).
+
+The VM drops its extensions as the last step of stopping, after its processes,
+threads, stop hooks, and resource destructors are done with them. A value lives
+on while other code holds an `Arc` to it.
+
 ## Explicit shutdown (`Vm::stop` and `ShutdownError`)
 
 `VmConfig::drain_timeout(duration)` sets the cooperative shutdown budget

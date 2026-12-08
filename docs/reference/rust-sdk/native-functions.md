@@ -163,8 +163,8 @@ demand remains owned by BEAM, and unread messages plus the caller's active
 
 Methods below return a `Future + Send + '_` (requiring `.await`) on
 `BifAsyncCtx` and execute synchronously on `BifFiberCtx` and `BifThreadCtx`,
-except `pid`, `is_cancelled`, `resource_owner`, and `send`, which are
-synchronous on all three contexts. Codec bounds follow standard SDK traits:
+except `pid`, `is_cancelled`, `extension`, `resource_owner`, and `send`, which
+are synchronous on all three contexts. Codec bounds follow standard SDK traits:
 encoded inputs (`A`, `F`, `M`, `K`, `V`) implement `Encode`, decoded outputs
 (`Resp`, `V`, `Prev`) implement `for<'de> Decode<'de>`, `$gen_call` requests
 implement `Req: Request`, and heterogeneous argument tuples (`Args` on
@@ -186,6 +186,7 @@ from `()` through 16 elements (`BeamCohortEncode`):
 | `sleep(&mut self, duration: Duration) -> Result<(), BifCallError>` | Suspends on the scheduler shard's timer wheel (`BifAsyncCtx` / `BifFiberCtx`, virtual-clock deterministic under `ScriptSandbox`) or on a cancellable worker condvar (`BifThreadCtx`, returning `Err(BifCallError::Cancelled)` promptly on exit or stop) |
 | `pdict_get<K, V>(&mut self, key: K) -> Result<Option<V>, BifCallError>` | Reads the caller's process dictionary (`K: Encode`, `V: for<'de> Decode<'de>`) with BEAM exact equality (`=:=`), distinguishing an absent key (`Ok(None)`) from an explicitly stored `undefined` atom (`Ok(Some(...))`); requires `SandboxSurface::SupervisedActors` (otherwise `Eval(EvalError::Undef)` for `erlang:get/1`) |
 | `pdict_put<K, V, Prev>(&mut self, key: K, val: V) -> Result<Option<Prev>, BifCallError>` | Writes `key => val` (`K: Encode`, `V: Encode`, `Prev: for<'de> Decode<'de>`) into the caller's process dictionary with exact equality (`=:=`), returning `Ok(None)` if absent; requires `SandboxSurface::SupervisedActors` (otherwise `Eval(EvalError::Undef)` for `erlang:put/2`) |
+| `extension::<T>(&self) -> Option<Arc<T>>` | Returns the VM's `T`, see [Use a value the VM holds](#use-a-value-the-vm-holds). `try_extension` also says why extensions are out of reach |
 | `resource_owner(&self) -> &ResourceOwner` | Borrows the calling `Pid`'s `ResourceOwner` for `Resource::new_owned`; `on_owner_down` hooks fire when the calling `Pid` terminates (or on forced VM teardown), never when the reentrant BIF returns |
 
 #### Error types, 3-tier return lowering, and OTP exception mapping
@@ -418,6 +419,61 @@ fn swap<'call>(
 - The VM keeps the keys until it stops, and keeps at most 512 KiB of them.
   Register schemas for key sets your program knows in advance, never for keys
   taken from input.
+- `Node::pin_atom_map_schema` registers the keys from outside a native function,
+  for example right after the VM starts.
+
+#### Use a value the VM holds
+
+A function that takes a `BifEnv` can read the VM's
+[extensions](embedding.md#share-rust-values-inside-one-vm), such as a connection
+pool, or the schema from the previous section:
+
+```rust
+use dreamvm::bif::{AtomMapSchema, BifEnv, BifErr, BifRet, BifVal, bif};
+use dreamvm::prelude::*;
+
+struct Point(AtomMapSchema);
+
+/// `points:origin()` returns `#{x => 0, y => 0}`.
+#[bif(module = "points", arity = 0)]
+fn origin<'ctx, 'call, 'vm>(
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(point) = env.extension::<Point>() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let zero = BifVal::small(0);
+    match env.alloc_map_with_schema_input_order(&point.0, &[zero, zero]) {
+        Ok(map) => BifRet::ok(map),
+        Err(err) => BifRet::err(err),
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vm = Vm::start_blocking(VmConfig::new())?;
+    let node = vm.node();
+    let schema = node.pin_atom_map_schema(&[atom("x"), atom("y")])?;
+    node.insert_extension(Point(schema))?;
+    // BEAM code can now call `points:origin()`.
+    vm.stop_blocking();
+    Ok(())
+}
+```
+
+Functions that `dreamvm dev` reloaded cannot read extensions, because an edited
+type can have another layout than the one the running program stored.
+`extension` returns `None` there, and `try_extension` returns
+`Err(ExtensionError::UnsupportedInDevReload)`.
+
+#### Read the clock
+
+`BifCtx` has `monotonic_ns`, `elapsed_monotonic_ns`, and `system_time_ns`, also
+reached as `env.ctx.monotonic_ns()`. They agree with `erlang:monotonic_time/1`
+and `erlang:system_time/1` in the same process, also in a simulation or a
+sandbox with its own clock. `std::time::Instant` always reads the host clock.
+`dreamvm::time` has the same three functions for Rust code without a context. On
+a thread the VM does not run, they read the host clock.
 
 When keeping an unchanged NIF wrapper module, pass the generated `*_BIF`
 constants to `register_nif_interception`; the VM validates the exact function

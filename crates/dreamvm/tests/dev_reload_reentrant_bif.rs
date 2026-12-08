@@ -272,6 +272,7 @@ use std::time::Duration;
 
 use dreamvm::bif::{{BifAsyncCtx, BifCallError, BifErr, BifFiberCtx, BifThreadCtx, bif}};
 use dreamvm::codec::{{Decode, DecodeError, Encode, OwnedTerm}};
+use dreamvm::embed::ExtensionError;
 use dreamvm::messaging::Request;
 use dreamvm::process::{{Atom, Pid, atom}};
 use dreamvm::resources::{{OnOwnerDown, Resource, ResourceError, resource}};
@@ -335,6 +336,9 @@ pub async fn async_echo(
     cx: &mut BifAsyncCtx<'_>,
     x: i64,
 ) -> Result<(i64, i64, Resource<GenRes>), BifCallError> {{
+    if cx.try_extension::<u64>() != Err(ExtensionError::UnsupportedInDevReload) {{
+        return Err(BifErr::BadArg.into());
+    }}
     let doubled: i64 = cx.apply("dev_reent_mod", "beam_double", &[x]).await?;
     let _prev: Option<i64> = cx.pdict_put(atom("reent_key"), doubled).await?;
     let got: Option<i64> = cx.pdict_get(atom("reent_key")).await?;
@@ -352,6 +356,9 @@ pub async fn async_echo(
 
 #[bif(module = "dev_reent_mod", typed, schedule = "fiber")]
 pub fn fiber_step(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<(i64, i64), BifCallError> {{
+    if cx.try_extension::<u64>() != Err(ExtensionError::UnsupportedInDevReload) {{
+        return Err(BifErr::BadArg.into());
+    }}
     let result: i64 = cx.apply("dev_reent_mod", "beam_double", &[x])?;
     cx.sleep(Duration::from_millis(5))?;
     Ok(({gen_tag}, result))
@@ -359,6 +366,9 @@ pub fn fiber_step(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<(i64, i64), BifCal
 
 #[bif(module = "dev_reent_mod", typed, schedule = "thread")]
 pub fn thread_step(cx: &mut BifThreadCtx<'_>, x: i64) -> Result<(i64, i64), BifCallError> {{
+    if cx.try_extension::<u64>() != Err(ExtensionError::UnsupportedInDevReload) {{
+        return Err(BifErr::BadArg.into());
+    }}
     let result: i64 = cx.apply("dev_reent_mod", "beam_double", &[x])?;
     cx.sleep(Duration::from_millis(5))?;
     Ok(({gen_tag}, result))

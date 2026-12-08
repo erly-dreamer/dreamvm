@@ -610,6 +610,27 @@ pub mod embed {
     //!
     //! With the `cluster` feature, the `distribution` module runs a VM as a named
     //! node that other Erlang nodes connect to.
+    //!
+    //! # Share Rust values inside one VM
+    //!
+    //! A VM's extensions are Rust values, at most one of each type, that its
+    //! native functions and processes share. Use them instead of a `static` for
+    //! a connection pool or a cache, so two VMs in one program stay separate:
+    //!
+    //! ```
+    //! use std::sync::Arc;
+    //!
+    //! use dreamvm::prelude::*;
+    //!
+    //! struct Greeting(&'static str);
+    //!
+    //! let vm = Vm::start_blocking(VmConfig::new().with_extension(Arc::new(Greeting("hi"))))?;
+    //! let greeting = vm.node().extension::<Greeting>().expect("set above");
+    //! assert_eq!(greeting.0, "hi");
+    //! vm.stop_blocking();
+    //! # Ok::<(), Box<dyn std::error::Error>>(())
+    //! ```
+    pub use dreamvm_core_bif::ExtensionError;
     /// Why the `kernel` application's keys could not be loaded, from
     /// [`BeamBootError::as_kernel_application_source`].
     #[cfg(feature = "beam-core")]
@@ -1089,10 +1110,23 @@ pub mod dev {
 }
 
 pub mod time {
-    //! Deadline scaling helpers for debug-vs-release execution.
+    //! The VM clocks, and deadline scaling for debug builds and busy hosts.
     //!
     //! **Stability: experimental.**
-    pub use dreamvm_host_runtime::time::{DEFAULT_DEBUG_TIMEOUT_SCALE, scaled_deadline};
+    //!
+    //! [`monotonic_ns`], [`elapsed_monotonic_ns`] and [`system_time_ns`] read the same
+    //! clocks as Erlang's `erlang:monotonic_time/1` and `erlang:system_time/1`. Inside a
+    //! simulation or a sandbox, that is the simulated or coarsened clock:
+    //!
+    //! ```
+    //! let started = dreamvm::time::monotonic_ns();
+    //! let elapsed = dreamvm::time::monotonic_ns() - started;
+    //! assert!(elapsed >= 0);
+    //! ```
+    pub use dreamvm_host_runtime::time::{
+        DEFAULT_DEBUG_TIMEOUT_SCALE, elapsed_monotonic_ns, monotonic_ns, scaled_deadline,
+        system_time_ns,
+    };
 }
 
 pub mod introspection {

@@ -1,5 +1,7 @@
 //! External-shaped proof for Rust-authored supervision through the public SDK.
 
+#![cfg(feature = "fiber")]
+
 use std::sync::mpsc;
 use std::sync::{
     Arc,

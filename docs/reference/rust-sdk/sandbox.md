@@ -82,6 +82,11 @@ assert_eq!(fact_5, 120);
   memory bounds, atom delta ceiling, and clock/RNG realm.
 - `with_jit`: request Cranelift JIT execution (returns
   `ScriptSandboxError::JitUnavailable` unless the `jit` Cargo feature is active).
+- `with_signed_code_verifier` / `with_code_load_policy`: choose which signed
+  modules `load_signed_beam` and guest `code:load_binary/3` calls may load. The
+  default, `CodeLoadPolicy::FrozenBootOnly`, refuses all of them.
+- `with_extension`: share a Rust value with the sandbox's native functions, see
+  [Share Rust values inside one VM](embedding.md#share-rust-values-inside-one-vm).
 - `with_audit_sink`: attach a downstream `AuditSink` (such as
   `CborVecAuditSink`) receiving structured capability and quota audit events.
   Each `AuditRecord` holds the `isolate_id` and the `event`, with no sequence
@@ -96,6 +101,15 @@ assert_eq!(fact_5, 120);
   into `Out`.
 - `eval_call_raw(module, function, args, max_fuel_reds)`: slice-based sibling
   accepting `&[OwnedTerm]` and returning `OwnedTerm`.
+- `load_beam(bytes)`: load a module the host trusts and return its name. It
+  replaces a loaded module of the same name. An `-on_load` function runs under
+  the `SandboxPolicy` with at most `policy.max_fuel` reductions (one billion when
+  unset). With `with_jit(true)`, the module is compiled before this returns.
+- `load_signed_beam(envelope)`: the same, for a module the `CodeLoadPolicy`
+  admits. A refused module is never decoded, so it uses none of the sandbox's
+  atoms.
+- `extension::<T>()` / `insert_extension(value)`: read or store a value the
+  sandbox's native functions share.
 - `memory_snapshot()`: inspect live and peak `IsolateMemorySnapshot` counters.
 - `remaining_atom_delta()`: query remaining dynamic atom capacity before hitting
   `ScriptEvalError::AtomLimitExceeded`.
@@ -107,6 +121,13 @@ assert_eq!(fact_5, 120);
   error that terminated it, `MemoryQuotaExceeded` or `AtomLimitExceeded`,
   before any other check and without starting a process.
 - `policy()` / `has_jit()`: inspect the active `SandboxPolicy` and JIT status.
+
+### Load errors
+
+A module that cannot load returns `ScriptSandboxError::Vm`, with the reason in
+its message. A load that reaches a limit of the sandbox returns
+`ScriptSandboxError::LoadStopped` with the matching `ScriptEvalError`:
+`FuelExhausted`, `MemoryQuotaExceeded`, or `AtomLimitExceeded`.
 
 ### `ScriptEvalError`
 

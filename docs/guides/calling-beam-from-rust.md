@@ -97,6 +97,20 @@ assert_eq!(module.as_str(), "greet");
 # Ok(()) }
 ```
 
+`Node::load_beam_bytes` blocks its thread until the module is ready to call. In
+async code, await `Node::load_beam_bytes_async` instead. Both wait at most five
+seconds, and both run the module's `-on_load` function if it has one. A refused
+load is `EvalError::Raised` with one of these reasons:
+
+| Reason | Meaning |
+| --- | --- |
+| `badfile` | The bytes are not a module this VM accepts |
+| `on_load_failure` | The module's `-on_load` function did not return `ok` |
+| `pending_on_load` | An earlier load of the module is still running `-on_load` |
+| `not_purged` | The VM keeps two versions of a module, and a process still runs the older one |
+
+Giving up on a load, by timeout or by dropping the future, does not undo it.
+
 ## Declare typed imports for functions you call often
 
 Passing module and function names as strings works well for one-off calls or

@@ -170,6 +170,7 @@ trybuild = { workspace = true }
 [[bench]]
 name = "native_boundary"
 harness = false
+required-features = ["fiber"]
 
 [lints]
 workspace = true
