@@ -28,7 +28,8 @@ pub use homes::{
     CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode, CoreProcessHandle, CoreProcessSpec,
     CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreShutdownOutcome, CoreSpawnError,
     CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, DEFAULT_SLICE_REDUCTIONS, ProcessDest,
-    SliceBudgetHandle, SlicePolicy, SlicePolicyError, decode_from_detached, encode_to_detached,
+    SliceBudgetHandle, SlicePolicy, SlicePolicyError, decode_from_detached,
+    decode_from_detached_for_node, encode_to_detached, encode_to_detached_for_node,
 };
 pub(crate) use homes::{CoreNodeInner, ProcessDestRepr, RemoteDest, ReplyRoute, SendRoute};
 pub use native_pool::{NativeActorPool, NativeCompletedRecord};

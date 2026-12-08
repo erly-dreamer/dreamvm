@@ -141,7 +141,7 @@ pub use core_host::{
     CoreSpawnError, CoreThreadCtx, CoreTypedService, CoreVm, CoreVmBuilder, CoreVmConfig,
     DEFAULT_SLICE_REDUCTIONS, GenCallFrom, NativeActorPool, NativeCompletedRecord,
     core_host_decode_gen_reply_probe, core_host_encode_gen_call_probe, decode_from_detached,
-    encode_to_detached,
+    decode_from_detached_for_node, encode_to_detached, encode_to_detached_for_node,
 };
 #[cfg(feature = "beam-core")]
 pub use core_vm::{

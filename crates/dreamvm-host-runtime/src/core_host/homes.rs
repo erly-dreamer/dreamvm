@@ -100,6 +100,29 @@ pub fn encode_to_detached<T: NifBeamEncode>(
     Ok(DetachedTerm::from_owner(&mut temp, root))
 }
 
+/// [`encode_to_detached`] with the code server's local node identity so that
+/// PIDs, ports, and references encode with the correct node and creation.
+pub fn encode_to_detached_for_node<T: NifBeamEncode>(
+    val: &T,
+    atoms: &AtomTable,
+    resources: Option<&SharedColdResourceTable>,
+    code_server: &CodeServer,
+) -> Result<DetachedTerm, CoreEncodeError> {
+    let vm_id = code_server.local_vm_identity();
+    let node_atom: Atom = vm_id
+        .node_name
+        .parse()
+        .unwrap_or_else(|_| Atom::from_static("nonode@nohost"));
+    let local = LocalNode {
+        nodes: &code_server.nodes,
+        name: &node_atom,
+        creation: vm_id.creation,
+    };
+    let mut temp = RegionOwner::with_capacity(16, 8);
+    let root = encode_nif_on_owner(val, &mut temp, atoms, resources, Some(local))?;
+    Ok(DetachedTerm::from_owner(&mut temp, root))
+}
+
 /// Decodes `T` from a [`DetachedTerm`] using `atoms` and optional `resources`.
 pub fn decode_from_detached<T>(
     det: &DetachedTerm,
@@ -130,6 +153,32 @@ pub(crate) fn encode_exit_reason(
         Err(_) => encode_to_detached(&(tag, detail), atoms, None),
     };
     encoded.unwrap_or_else(|_| DetachedTerm::immediate(RawWord::atom(atoms.intern("system_limit"))))
+}
+
+/// [`decode_from_detached`] with the code server's local node identity so that
+/// PIDs, ports, and references decode as local when they belong to this node.
+pub fn decode_from_detached_for_node<T>(
+    det: &DetachedTerm,
+    atoms: &AtomTable,
+    resources: Option<&SharedColdResourceTable>,
+    code_server: &CodeServer,
+) -> Result<T, CoreDecodeError>
+where
+    T: for<'turn> NifBeamDecode<'turn>,
+{
+    let vm_id = code_server.local_vm_identity();
+    let node_atom: Atom = vm_id
+        .node_name
+        .parse()
+        .unwrap_or_else(|_| Atom::from_static("nonode@nohost"));
+    let local = LocalNode {
+        nodes: &code_server.nodes,
+        name: &node_atom,
+        creation: vm_id.creation,
+    };
+    let mut temp = RegionOwner::with_capacity(16, 8);
+    let root = det.materialize_into(&mut temp);
+    decode_nif_on_owner(&temp, root, atoms, resources, Some(local))
 }
 
 #[inline]
@@ -10819,11 +10868,16 @@ pub enum SimBeamLoadError {
 #[cfg(feature = "beam-core")]
 impl CoreSimVm {
     /// Creates a deterministic `CoreSimVm` with `num_schedulers` shards and `seed`.
+    ///
+    /// Sets the local VM identity to `nonode@nohost` with creation `1` so that
+    /// PIDs, ports, and references carry correct provenance through the codec.
     #[must_use]
     pub fn new(num_schedulers: usize, seed: u64) -> Self {
-        Self {
-            cluster: SimCluster::new(num_schedulers.max(1), seed),
-        }
+        let cluster = SimCluster::new(num_schedulers.max(1), seed);
+        let vm_id =
+            dreamvm_core_heap::etf_wire::VmIdentity::new(&cluster.atoms, "nonode@nohost", 1);
+        cluster.code_server.set_local_vm_identity(vm_id);
+        Self { cluster }
     }
 
     /// Parses and loads `.beam` bytes (including `-on_load` hooks) into `SimCluster`.

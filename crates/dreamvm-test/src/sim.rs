@@ -4,11 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use dreamvm_core_actor::DetachedTerm;
+use dreamvm_core_code::CodeServer;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_word::AtomTable;
 use dreamvm_host_runtime::{
-    CoreSimVm, DEFAULT_SLICE_REDUCTIONS, MultiNodeSimCluster, decode_from_detached,
-    encode_to_detached,
+    CoreSimVm, DEFAULT_SLICE_REDUCTIONS, MultiNodeSimCluster, decode_from_detached_for_node,
+    encode_to_detached_for_node,
 };
 use dreamvm_nif::{Decode, Encode, EncodeError, NifResource};
 use dreamvm_resources::core_resource::load_count;
@@ -20,6 +21,7 @@ use crate::{CallArgEncoder, CallArgs, TestVmError};
 struct DetachedCallArgEncoder<'a> {
     atoms: &'a AtomTable,
     resources: &'a SharedColdResourceTable,
+    code_server: &'a CodeServer,
 }
 
 impl CallArgEncoder for DetachedCallArgEncoder<'_> {
@@ -27,7 +29,7 @@ impl CallArgEncoder for DetachedCallArgEncoder<'_> {
 
     #[inline]
     fn encode_arg<T: Encode>(&mut self, value: &T) -> Result<Self::Item, EncodeError> {
-        encode_to_detached(value, self.atoms, Some(self.resources))
+        encode_to_detached_for_node(value, self.atoms, Some(self.resources), self.code_server)
     }
 }
 
@@ -239,6 +241,7 @@ impl SimCluster {
             let mut encoder = DetachedCallArgEncoder {
                 atoms: &sim_node.atoms,
                 resources: &self.resources,
+                code_server: &sim_node.code_server,
             };
             args.encode_with(&mut encoder)?
         };
@@ -256,10 +259,11 @@ impl SimCluster {
         };
         let sim_node = &self.inner.nodes[idx];
         if let Some(value) = done.normal_return {
-            return Ok(decode_from_detached(
+            return Ok(decode_from_detached_for_node(
                 &value,
                 &sim_node.atoms,
                 Some(&self.resources),
+                &sim_node.code_server,
             )?);
         }
         let (class, reason) = match done.uncaught_exception {
@@ -272,9 +276,14 @@ impl SimCluster {
                 .as_atom()
                 .and_then(|id| sim_node.atoms.resolve(id))
                 .unwrap_or_else(|| {
-                    decode_from_detached::<EtfTerm>(&reason, &sim_node.atoms, Some(&self.resources))
-                        .map(|term| format!("{term:?}"))
-                        .unwrap_or_else(|_| format!("{reason:?}"))
+                    decode_from_detached_for_node::<EtfTerm>(
+                        &reason,
+                        &sim_node.atoms,
+                        Some(&self.resources),
+                        &sim_node.code_server,
+                    )
+                    .map(|term| format!("{term:?}"))
+                    .unwrap_or_else(|_| format!("{reason:?}"))
                 }),
         })
     }
@@ -418,6 +427,7 @@ impl SimVm {
             let mut encoder = DetachedCallArgEncoder {
                 atoms: &cluster.atoms,
                 resources: &self.resources,
+                code_server: &cluster.code_server,
             };
             args.encode_with(&mut encoder)?
         };
@@ -433,10 +443,11 @@ impl SimVm {
         };
         let cluster = &self.sim.cluster;
         if let Some(value) = done.normal_return {
-            return Ok(decode_from_detached(
+            return Ok(decode_from_detached_for_node(
                 &value,
                 &cluster.atoms,
                 Some(&self.resources),
+                &cluster.code_server,
             )?);
         }
         let (class, reason) = match done.uncaught_exception {
@@ -449,13 +460,14 @@ impl SimVm {
                 .as_atom()
                 .and_then(|id| cluster.atoms.resolve(id))
                 .unwrap_or_else(|| {
-                    // An immediate atom renders by name; a compound reason
-                    // projects through the ETF term so the diagnostic carries
-                    // the reason's structure and values instead of detached
-                    // storage metadata.
-                    decode_from_detached::<EtfTerm>(&reason, &cluster.atoms, Some(&self.resources))
-                        .map(|term| format!("{term:?}"))
-                        .unwrap_or_else(|_| format!("{reason:?}"))
+                    decode_from_detached_for_node::<EtfTerm>(
+                        &reason,
+                        &cluster.atoms,
+                        Some(&self.resources),
+                        &cluster.code_server,
+                    )
+                    .map(|term| format!("{term:?}"))
+                    .unwrap_or_else(|_| format!("{reason:?}"))
                 }),
         })
     }
