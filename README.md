@@ -131,38 +131,50 @@ same way in [Call BEAM from Rust](docs/guides/polyglot/03-calling-beam-from-rust
 
 ## Call Rust from BEAM
 
-A built-in function (BIF) lets you expose Rust directly as a BEAM module
-function. The shipping module bills by the kilogram, rounding any fraction up.
+A built-in function (BIF) lets you expose Rust directly under an Elixir module
+alias or an Erlang module atom. Here one function rounds parcel weight up to
+whole kilograms for Elixir callers, while the second prices a shipping zone
+under an Erlang module name.
 
 ```rust
 use dreamvm::bif::bif;
 
-#[bif(module = "shipping")]
+#[bif(elixir = "Parcel.Shipping")]
 pub fn billable_kg(grams: u64) -> u64 {
     grams.div_ceil(1000)
+}
+
+#[bif(module = "shipping")]
+pub fn zone_rate(kg: u64) -> u64 {
+    kg * 4
 }
 ```
 
 **Elixir**
 
 ```elixir
-2 = :shipping.billable_kg(1_250) # matches 2
+2 = Parcel.Shipping.billable_kg(1_250) # matches 2
+8 = :shipping.zone_rate(2)
 ```
 
 **Erlang**
 
 ```erlang
-2 = shipping:billable_kg(1250). % matches 2
+8 = shipping:zone_rate(2). % matches 8
+2 = 'Elixir.Parcel.Shipping':billable_kg(1250).
 ```
 
-DREAM decodes the weight as a Rust `u64` and returns an ordinary BEAM
-integer on the calling process. Your shipping quote needs no C ABI glue,
-manual term decoding, or separate worker.
+`elixir = "Parcel.Shipping"` registers an idiomatic Elixir alias (backed by
+the BEAM atom `'Elixir.Parcel.Shipping'`), while `module = "shipping"`
+registers a plain Erlang module atom (`:shipping` in Elixir), and either
+language can call both. DREAM decodes each `u64` and returns an ordinary BEAM
+integer on the calling process, with no C ABI glue, manual term decoding, or
+separate worker.
 
 With the [CLI and build tools](docs/guides/start/01-install.md) installed,
 run `dreamvm new --elixir parcel` and `cd parcel`. Choose `--erlang` or
-`--gleam` for those layouts. Append the annotated `billable_kg` function
-below the existing `use dreamvm::bif::bif;` import in `native/service/src/lib.rs`.
+`--gleam` for those layouts. Append both annotated functions below the
+existing `use dreamvm::bif::bif;` import in `native/service/src/lib.rs`.
 Cargo compiles the Rust crate on your build machine.
 
 ```sh
@@ -171,7 +183,7 @@ dreamvm dev
 ```
 
 `dreamvm dev` opens an interactive Elixir or Erlang shell with hot reload.
-Enter the shipping expression above to price your parcel. For a stateful Rust
+Enter the shipping expressions above to price your parcel. For a stateful Rust
 worker under an Elixir or Erlang supervision tree, follow
 [Rust and BEAM together](docs/guides/polyglot/README.md).
 
