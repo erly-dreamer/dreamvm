@@ -462,8 +462,13 @@ impl LiveVm {
     ///
     /// Panics when a message arrives before `window` elapses.
     pub fn assert_no_message(&self, window: Duration) {
-        if self.sink_rx.recv_timeout(window).is_ok() {
-            panic!("a sink message arrived during the {window:?} quiet window");
+        if let Ok(message) = self.sink_rx.recv_timeout(window) {
+            let term =
+                dreamvm_host_runtime::internal_seams::detached_to_owned(&self.node, &message);
+            panic!(
+                "a sink message arrived during the {window:?} quiet window: {}",
+                term.display_limited(200),
+            );
         }
     }
 
@@ -814,11 +819,14 @@ impl LiveVm {
         T: for<'a> Decode<'a>,
     {
         let core = dreamvm_host_runtime::internal_seams::node_core(&self.node);
-        Ok(decode_from_detached(
-            message,
-            core.atoms(),
-            Some(core.resource_table()),
-        )?)
+        match decode_from_detached(message, core.atoms(), Some(core.resource_table())) {
+            Ok(value) => Ok(value),
+            Err(source) => {
+                let term =
+                    dreamvm_host_runtime::internal_seams::detached_to_owned(&self.node, message);
+                Err(TestVmError::ReceiveMismatch { term, source })
+            }
+        }
     }
 }
 

@@ -289,6 +289,18 @@ pub enum TestVmError {
     #[error("decode error: {0}")]
     Decode(#[from] DecodeError),
 
+    /// A received sink message did not decode as the requested type.
+    ///
+    /// The original term is preserved so the caller can inspect what arrived.
+    #[error("received term did not match requested type: {source}")]
+    ReceiveMismatch {
+        /// The term that was received.
+        term: OwnedTerm,
+        /// The decode error.
+        #[source]
+        source: DecodeError,
+    },
+
     /// A name is not a valid BEAM atom.
     #[error("invalid atom name: {0}")]
     InvalidAtomName(#[from] erly_symbols::AtomError),

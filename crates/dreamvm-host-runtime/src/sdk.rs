@@ -14436,6 +14436,14 @@ pub mod internal_seams {
     pub fn vm_core(vm: &super::Vm) -> &crate::core_host::CoreVm {
         vm.core()
     }
+
+    #[must_use]
+    pub fn detached_to_owned(
+        node: &super::Node,
+        term: &dreamvm_core_actor::DetachedTerm,
+    ) -> dreamvm_nif::OwnedTerm {
+        node.core().inner.owned_term(term)
+    }
 }
 
 #[cfg(all(test, feature = "beam-core"))]
