@@ -16,7 +16,7 @@ the WebSocket, the socket state, and the browser diffs) and writes only the
 dashboard itself in Rust. The dashboard also reads its numbers from a Rust
 service running in the same VM.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **A LiveView written in Rust (`LiveView`, `#[derive(Assigns)]`, `heex!`):**
   In Phoenix, a LiveView is a module with `mount`, `handle_event`, and

@@ -16,7 +16,7 @@ then inspects it with one set of tools that sees Elixir processes, grains,
 and Rust services together. Inspecting the vault's state shows its counters
 but not its key.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **One executable (`dreamvm build` -> `build/ops_demo`):** The build packs the
   Elixir runtime, the compiled Mix application, and the Rust crate into a

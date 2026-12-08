@@ -11,20 +11,16 @@ you do not activate `mise` globally, prefix each command with `mise exec --`.
 
 ## How Every Example Is Organized
 
-Every example `README.md` follows the same five sections:
+Every example `README.md` includes at least two required sections:
 
-1. **The Everyday Problem:** The concrete backend problem the project solves and
-   the trade-offs of standard locks, channels, dynamic NIFs, or sleep-based
-   tests.
-2. **New Concepts in Plain English:** Short definitions of the 2 to 4 new
-   concepts introduced in that example, bridging Rust and BEAM terminology.
-3. **Step-by-Step Walkthrough:** Numbered `Step 1`, `Step 2`, ... matching the
-   `// Step 1`, `# Step 1`, or `%% Step 1` comments in the example's code.
-4. **File Map:** Files in recommended reading order, separating **DREAM domain
-   code** from commented **host, web, cluster, and build support** files.
-5. **Run and Test:** Zero-argument `dreamvm run` and `dreamvm test` commands,
-   plus an optional `### Try It Live` section with interactive commands such as
-   `dreamvm dev`, `dreamvm test --sim`, `dreamvm build`, and `dreamvm top`.
+- **File Map:** Files in recommended reading order, separating **DREAM domain
+  code** from commented **host, web, cluster, and build support** files.
+- **Run and Test:** Zero-argument `dreamvm run` and `dreamvm test` commands,
+  plus an optional `### Try It Live` section with interactive commands such as
+  `dreamvm dev`, `dreamvm test --sim`, `dreamvm build`, and `dreamvm top`.
+
+Most examples also include introductory prose, new concepts, and a
+step-by-step walkthrough.
 
 ## Where Should You Start?
 

@@ -15,7 +15,7 @@ work budget and the sandbox has a memory quota. Blocked calls and exhausted
 budgets come back as typed errors. A refused memory allocation also writes a
 record to an audit log; blocked shell and process calls do not.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **`ScriptSandbox`.** A small BEAM interpreter that runs inside your Rust
   program and executes one function call at a time on the calling thread.

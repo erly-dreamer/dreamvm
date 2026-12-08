@@ -17,7 +17,7 @@ as an ordinary supervised process inside the same DREAM VM. Gleam calls it
 with typed values, and the OTP supervisor starts and stops it like any other
 worker.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **Tuple wire contract (`#[term(tuple)]`):** A Gleam custom type compiles to a
   tagged Erlang tuple, so `Document(id, text)` travels as

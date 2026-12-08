@@ -181,8 +181,8 @@ BEAM code -> erly-beam -> dreamvm-core-code -> dreamvm-core-{exec,jit} -> dreamv
 ```
 
 Key architectural and engineering rules (see
-[docs/stewardship/README.md](docs/stewardship/README.md) for the full project
-stewardship pages):
+[docs/contributing/README.md](docs/contributing/README.md) for the full project
+contributing pages):
 
 - **Layer and profile enforcement:** `cargo xtask check-layers` enforces no
   upward edges or same-layer cycles. `cargo xtask check-profiles` enforces

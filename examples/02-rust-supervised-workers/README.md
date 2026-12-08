@@ -15,7 +15,7 @@ This example puts the worker under a supervisor. Callers reach it by a
 registered name, the supervisor replaces it after a crash, and a restart budget
 stops the tree when failures keep coming.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **Registered name (`webhook_worker`):** A process can be registered under a
   name. Callers send to the name, and DREAM looks up the current process on

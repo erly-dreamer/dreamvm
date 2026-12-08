@@ -4,8 +4,9 @@
 # HEX_OFFLINE=1 in the test suite, so this script is the one setup step that
 # needs network access.
 #
-# Every committed mix.lock below `crates/dreamvm-cli/tests/fixtures` and
-# `acceptance` is discovered automatically. Preflight reads the same set of
+# Every committed mix.lock below `crates/dreamvm-cli/tests/fixtures`,
+# `acceptance`, and `examples` is discovered automatically. Preflight reads
+# the same set of
 # locks and reports all missing packages before it starts compiling the
 # workspace.
 #
@@ -34,7 +35,7 @@ while IFS= read -r -d '' lock; do
     (cd "$copy" && mix deps.get)
     seeded=$((seeded + 1))
 done < <(
-    find "$repo_root/crates/dreamvm-cli/tests/fixtures" "$repo_root/acceptance" \
+    find "$repo_root/crates/dreamvm-cli/tests/fixtures" "$repo_root/acceptance" "$repo_root/examples" \
         -type d \( -name deps -o -name _build -o -name target -o -name build \) -prune -o \
         -type f -name mix.lock -print0 \
         | sort -z

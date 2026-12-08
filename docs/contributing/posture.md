@@ -94,7 +94,7 @@ LiveView, or interactive reload) is complete only when all three layers ship
 together:
 
 1. an ergonomic public facade on `dreamvm` (or its dedicated public SDK crate);
-2. plain-English concept, guide, and reference documentation; and
+2. concept, guide, and reference documentation; and
 3. a concise, checked teaching example indexed in `examples/README.md`.
 
 Keep low-level VM plumbing (`RawWord`, low-level `BifEnv` and `BifVal`

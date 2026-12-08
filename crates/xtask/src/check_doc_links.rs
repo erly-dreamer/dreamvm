@@ -4,7 +4,9 @@
 //! 2. Validates outgoing Markdown link destinations, `#anchor` fragments,
 //!    workspace-root containment, and machine-local / `file:` URI bans across
 //!    `README.md`, `CONTRIBUTING.md`, `docs/**.md`, and `examples/**.md`.
-//! 3. Validates reachability from `docs/README.md` to every `docs/**.md` page.
+//! 3. Validates disjoint reachability: public docs from `docs/README.md` and
+//!    contributor docs from `CONTRIBUTING.md` (neither walk crosses into the
+//!    other partition).
 //!
 //! Using `git ls-files` with `--cached --others --exclude-standard` discovers
 //! tracked and unstaged files while respecting `.gitignore`. Checking `is_file()`
@@ -976,9 +978,14 @@ pub fn check_markdown_docs(
         .collect();
 
     let docs_set: BTreeSet<PathBuf> = docs_list.iter().cloned().collect();
+    let contributing_md = PathBuf::from("CONTRIBUTING.md");
+    let mut graph_nodes: BTreeSet<PathBuf> = docs_set.clone();
+    if norm_root.join(&contributing_md).is_file() {
+        graph_nodes.insert(contributing_md.clone());
+    }
     let mut doc_graph: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
-    for doc in &docs_list {
-        doc_graph.insert(doc.clone(), BTreeSet::new());
+    for node in &graph_nodes {
+        doc_graph.insert(node.clone(), BTreeSet::new());
     }
 
     let mut scanned = 0usize;
@@ -1068,7 +1075,7 @@ pub fn check_markdown_docs(
                     continue;
                 }
 
-                if docs_set.contains(rel_doc)
+                if graph_nodes.contains(rel_doc)
                     && let Ok(rel_target) = target_path.strip_prefix(&norm_root)
                 {
                     let candidate = if target_path.is_dir() {
@@ -1076,7 +1083,7 @@ pub fn check_markdown_docs(
                     } else {
                         rel_target.to_path_buf()
                     };
-                    if docs_set.contains(&candidate)
+                    if graph_nodes.contains(&candidate)
                         && let Some(edges) = doc_graph.get_mut(rel_doc)
                     {
                         edges.insert(candidate);
@@ -1119,30 +1126,59 @@ pub fn check_markdown_docs(
         }
     }
 
-    // Reachability BFS starting from docs/README.md for `docs/**.md`
+    // Disjoint BFS partitions: public docs reachable from docs/README.md
+    // (never traversing into CONTRIBUTING.md or docs/contributing/**), and
+    // contributor docs reachable from CONTRIBUTING.md (only traversing into
+    // docs/contributing/**).
     let readme_rel = PathBuf::from("docs/README.md");
-    if !norm_root.join(&readme_rel).is_file() {
-        errors.push("docs/README.md does not exist".to_string());
-    } else {
-        let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut queue: VecDeque<PathBuf> = VecDeque::new();
-        visited.insert(readme_rel.clone());
-        queue.push_back(readme_rel);
+    let contributing_prefix = Path::new("docs/contributing/");
 
+    let bfs = |seed: &PathBuf, filter: &dyn Fn(&PathBuf) -> bool| -> BTreeSet<PathBuf> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(seed.clone());
+        queue.push_back(seed.clone());
         while let Some(curr) = queue.pop_front() {
             if let Some(neighbors) = doc_graph.get(&curr) {
                 for neighbor in neighbors {
-                    if visited.insert(neighbor.clone()) {
+                    if filter(neighbor) && visited.insert(neighbor.clone()) {
                         queue.push_back(neighbor.clone());
                     }
                 }
             }
         }
+        visited
+    };
 
+    if !norm_root.join(&readme_rel).is_file() {
+        errors.push("docs/README.md does not exist".to_string());
+    } else {
+        let is_public = |p: &PathBuf| *p != contributing_md && !p.starts_with(contributing_prefix);
+        let visited = bfs(&readme_rel, &is_public);
         for doc in &docs_list {
+            if doc.starts_with(contributing_prefix) {
+                continue;
+            }
             if !visited.contains(doc) {
                 errors.push(format!(
                     "{}: document unreachable from docs/README.md",
+                    doc.display()
+                ));
+            }
+        }
+    }
+
+    if norm_root.join(&contributing_md).is_file() {
+        let is_contributor =
+            |p: &PathBuf| *p == contributing_md || p.starts_with(contributing_prefix);
+        let visited = bfs(&contributing_md, &is_contributor);
+        for doc in &docs_list {
+            if !doc.starts_with(contributing_prefix) {
+                continue;
+            }
+            if !visited.contains(doc) {
+                errors.push(format!(
+                    "{}: document unreachable from CONTRIBUTING.md",
                     doc.display()
                 ));
             }
@@ -1618,6 +1654,133 @@ Pass `id="not-a-real-anchor"` and ``name='also-fake'`` in prose.
                 .iter()
                 .any(|e| e.contains("escape-link.md") && e.contains("escapes workspace root")),
             "expected symlink escape error in {errors:?}"
+        );
+    }
+
+    #[test]
+    fn disjoint_partitions_catch_orphaned_user_and_contributing_docs() {
+        // Path fragments are built with concat! to avoid tripping the
+        // dangling-docs-path source scanner.
+        let guide = concat!("docs/guides/", "guide.md");
+        let guide_orphan = concat!("docs/guides/", "orphan.md");
+        let contrib_readme = concat!("docs/contributing/", "README.md");
+        let contrib_rules = concat!("docs/contributing/", "rules.md");
+        let contrib_orphan = concat!("docs/contributing/", "orphan.md");
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("dreamvm-doc-links-partitions-{stamp}"));
+        std::fs::create_dir_all(tmp.join("docs/contributing")).unwrap();
+        std::fs::create_dir_all(tmp.join("docs/guides")).unwrap();
+
+        std::fs::write(
+            tmp.join("docs/README.md"),
+            "# Docs\n\nSee [guide](guides/guide.md).\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join(guide), "# Guide\n").unwrap();
+        std::fs::write(tmp.join(guide_orphan), "# Orphan\n").unwrap();
+
+        std::fs::write(
+            tmp.join("CONTRIBUTING.md"),
+            format!("# Contributing\n\nSee [docs]({contrib_rules}).\n"),
+        )
+        .unwrap();
+        std::fs::write(tmp.join(contrib_readme), "# Contributing Docs\n").unwrap();
+        std::fs::write(tmp.join(contrib_rules), "# Rules\n").unwrap();
+        std::fs::write(tmp.join(contrib_orphan), "# Orphan\n").unwrap();
+
+        let md_files = vec![
+            "CONTRIBUTING.md".to_string(),
+            "docs/README.md".to_string(),
+            guide.to_string(),
+            guide_orphan.to_string(),
+            contrib_readme.to_string(),
+            contrib_rules.to_string(),
+            contrib_orphan.to_string(),
+        ];
+        let mut errors = Vec::new();
+        check_markdown_docs(&tmp, &md_files, &mut errors).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("guides/orphan.md")
+                    && e.contains("unreachable from docs/README.md")),
+            "user orphan not caught: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("contributing/orphan.md")
+                && e.contains("unreachable from CONTRIBUTING.md")),
+            "contributing orphan not caught: {errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("contributing/rules.md") && e.contains("unreachable")),
+            "linked contributing doc wrongly flagged: {errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("guides/guide.md") && e.contains("unreachable")),
+            "linked user doc wrongly flagged: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn cross_partition_links_do_not_grant_reachability() {
+        let contrib_cross = concat!("docs/contributing/", "cross.md");
+        let public_cross = concat!("docs/guides/", "cross.md");
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("dreamvm-doc-links-cross-{stamp}"));
+        std::fs::create_dir_all(tmp.join("docs/contributing")).unwrap();
+        std::fs::create_dir_all(tmp.join("docs/guides")).unwrap();
+
+        // Public doc links a contributing doc.
+        std::fs::write(
+            tmp.join("docs/README.md"),
+            "# Docs\n\nSee [contrib](contributing/cross.md).\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join(contrib_cross), "# Cross\n").unwrap();
+
+        // CONTRIBUTING.md links a public doc.
+        std::fs::write(
+            tmp.join("CONTRIBUTING.md"),
+            format!("# Contributing\n\nSee [guide]({public_cross}).\n"),
+        )
+        .unwrap();
+        std::fs::write(tmp.join(public_cross), "# Cross\n").unwrap();
+
+        let md_files = vec![
+            "CONTRIBUTING.md".to_string(),
+            "docs/README.md".to_string(),
+            contrib_cross.to_string(),
+            public_cross.to_string(),
+        ];
+        let mut errors = Vec::new();
+        check_markdown_docs(&tmp, &md_files, &mut errors).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(
+            errors.iter().any(|e| e.contains("contributing/cross.md")
+                && e.contains("unreachable from CONTRIBUTING.md")),
+            "contributing doc linked only from public should be orphaned: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("guides/cross.md")
+                    && e.contains("unreachable from docs/README.md")),
+            "public doc linked only from CONTRIBUTING.md should be orphaned: {errors:?}"
         );
     }
 }

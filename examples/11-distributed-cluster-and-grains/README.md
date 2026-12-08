@@ -16,7 +16,7 @@ becomes a queue: every request holds a row lock and a connection-pool slot
 across a network round trip. This example keeps each wallet in memory on one
 owner node and lets DREAM route requests to it, move it, and fence it.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **Cluster (`VmCluster`, `NamedVm`):** Several DREAM nodes, each with a name
   such as `alpha@127.0.0.1`, connected over the Erlang distribution protocol

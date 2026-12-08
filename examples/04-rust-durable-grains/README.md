@@ -16,7 +16,7 @@ recorded calls to outside services, firing timers for accounts that are not in m
 reading records written by an older version of your code. This example shows
 DREAM doing those jobs for a small ledger.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **Grain.** An actor you address by name, such as `"acct-alice"`, instead of
   by process id. DREAM starts it on the first call, runs its calls one at a

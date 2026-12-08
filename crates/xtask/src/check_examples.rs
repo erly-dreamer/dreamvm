@@ -7,32 +7,23 @@
 //! - each one has a tracked `dreamvm.toml` that parses as TOML;
 //! - `examples/README.md` links each one, and the root `README.md` links
 //!   `examples/README.md`;
-//! - each `README.md` has exactly the five `## ` sections in [`SECTIONS`] order
-//!   (headings inside fenced code blocks do not count);
+//! - each `README.md` has the [`REQUIRED_SECTIONS`] (headings inside fenced
+//!   code blocks do not count);
 //! - every path in the first column of the `## File Map` table is a tracked
-//!   file or directory of that example (glob summaries are skipped);
-//! - the `Step N` markers in `## Step-by-Step Walkthrough` run `1..=K` and are
-//!   the same set as the `Step N:` comments (`//`, `#`, `%`) in the
-//!   example's code.
+//!   file or directory of that example (glob summaries are skipped).
 //!
 //! Running the examples is left to `dreamvm run` and `dreamvm test`, and prose
 //! style to `check-doc-style`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
 use crate::check_doc_links::extract_links_from_markdown;
 use crate::workspace::workspace_root;
 
-/// The five top-level sections of every example `README.md`, in order.
-const SECTIONS: [&str; 5] = [
-    "The Everyday Problem",
-    "New Concepts in Plain English",
-    "Step-by-Step Walkthrough",
-    "File Map",
-    "Run and Test",
-];
+/// Required sections in every example `README.md` (order-independent).
+const REQUIRED_SECTIONS: &[&str] = &["File Map", "Run and Test"];
 
 pub(crate) fn cmd_check_examples() -> Result<(), String> {
     let root = workspace_root()?;
@@ -147,10 +138,12 @@ fn check_example(
 
     let sections = h2_sections(&readme);
     let headings: Vec<&str> = sections.iter().map(|(heading, _)| *heading).collect();
-    if headings != SECTIONS {
-        errors.push(format!(
-            "{readme_path}: `## ` sections are {headings:?}; use exactly {SECTIONS:?} in that order"
-        ));
+    for &required in REQUIRED_SECTIONS {
+        if !headings.contains(&required) {
+            errors.push(format!(
+                "{readme_path}: missing required `## {required}` section"
+            ));
+        }
     }
     let section = |name: &str| {
         sections
@@ -160,7 +153,7 @@ fn check_example(
     };
 
     let map_paths = file_map_paths(section("File Map"));
-    if map_paths.is_empty() {
+    if map_paths.is_empty() && headings.contains(&"File Map") {
         errors.push(format!("{readme_path}: the File Map table lists no files"));
     }
     for path in map_paths {
@@ -175,26 +168,6 @@ fn check_example(
                  of {base}"
             ));
         }
-    }
-
-    let readme_steps = step_mentions(section("Step-by-Step Walkthrough"));
-    let expected: BTreeSet<u32> = (1..=readme_steps.len() as u32).collect();
-    if readme_steps.is_empty() || readme_steps != expected {
-        errors.push(format!(
-            "{readme_path}: the walkthrough should number its steps 1..=K; found {readme_steps:?}"
-        ));
-    }
-    let code_steps: BTreeSet<u32> = files
-        .iter()
-        .filter(|file| !file.ends_with(".md"))
-        .filter_map(|file| read(&format!("{base}/{file}")).ok())
-        .flat_map(|text| step_comments(&text))
-        .collect();
-    if code_steps != readme_steps {
-        errors.push(format!(
-            "{base}: README walkthrough steps {readme_steps:?} differ from the `Step N:` code \
-             comments {code_steps:?}"
-        ));
     }
     errors
 }
@@ -276,46 +249,13 @@ fn file_map_paths(section: &str) -> Vec<String> {
     paths
 }
 
-/// Every `Step N` mentioned in walkthrough prose.
-fn step_mentions(text: &str) -> BTreeSet<u32> {
-    text.match_indices("Step ")
-        .filter_map(|(at, marker)| leading_number(&text[at + marker.len()..]))
-        .collect()
-}
-
-/// The `N` of every comment line that starts with `Step N:`.
-fn step_comments(text: &str) -> BTreeSet<u32> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim_start();
-            let comment = ["//", "%", "#"]
-                .iter()
-                .find_map(|leader| line.strip_prefix(leader))?;
-            let rest = comment
-                .trim_start_matches(['/', '%', '#', '!'])
-                .trim_start()
-                .strip_prefix("Step ")?;
-            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-            rest[digits..]
-                .starts_with(':')
-                .then(|| leading_number(rest))
-                .flatten()
-        })
-        .collect()
-}
-
-fn leading_number(text: &str) -> Option<u32> {
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    text[..digits].parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const README: &str = "# Example\n\n\
         ## The Everyday Problem\n\nText.\n\n```bash\n## not a heading\n```\n\n\
-        ## New Concepts in Plain English\n\n- Term.\n\n\
+        ## New Concepts\n\n- Term.\n\n\
         ## Step-by-Step Walkthrough\n\n1. **Step 1 - Start:** go.\n2. **Step 2 - Stop:** done.\n\n\
         ## File Map\n\n| File | Role | What It Does |\n| :--- | :--- | :--- |\n\
         | `src/main.rs` | **Entrypoint** | Runs Steps 1-2 |\n\
@@ -362,8 +302,7 @@ mod tests {
 
     #[test]
     fn a_conforming_example_passes() {
-        let main =
-            "fn main() {\n    // Step 1: Start.\n    #[allow(unused)]\n    // Step 2: Stop.\n}\n";
+        let main = "fn main() {\n    println!(\"hello\");\n}\n";
         let read = reader(&[
             ("README.md", README),
             ("dreamvm.toml", "[project]\nname = \"demo\"\n"),
@@ -383,27 +322,28 @@ mod tests {
     }
 
     #[test]
-    fn missing_step_comment_and_file_are_reported() {
+    fn missing_file_map_path_is_reported() {
         let read = reader(&[
             ("README.md", README),
             ("dreamvm.toml", ""),
-            ("src/main.rs", "// Step 1: Start.\n// see Step 2 later\n"),
+            ("src/main.rs", "fn main() {}\n"),
         ]);
         let errors = check_example(
             "01-demo",
             &["README.md", "dreamvm.toml", "src/main.rs"],
             &read,
         );
-        assert_eq!(errors.len(), 3, "{errors:#?}");
+        assert_eq!(errors.len(), 2, "{errors:#?}");
         assert!(errors[0].contains("`Cargo.toml`"), "{errors:#?}");
         assert!(errors[1].contains("`lib/`"), "{errors:#?}");
-        assert!(errors[2].contains("differ"), "{errors:#?}");
     }
 
     #[test]
     fn headings_in_fences_do_not_count() {
         let headings: Vec<&str> = h2_sections(README).into_iter().map(|(h, _)| h).collect();
-        assert_eq!(headings, SECTIONS);
+        assert!(!headings.contains(&"not a heading"));
+        assert!(headings.contains(&"File Map"));
+        assert!(headings.contains(&"Run and Test"));
     }
 
     #[test]
@@ -416,9 +356,12 @@ mod tests {
     }
 
     #[test]
-    fn step_comments_need_a_leading_marker() {
-        let text = "% Step 2: Single-percent Erlang.\n%% Step 3: Erlang.\n  # Step 4: Elixir.\n/// Step 5: doc.\nlet x = 1; // Step 6: trailing\n// Step 7 without colon\n";
-        assert_eq!(step_comments(text), BTreeSet::from([2, 3, 4, 5]));
+    fn missing_required_section_is_reported() {
+        let no_run = "# Example\n\n## File Map\n\n| File | Role |\n| :--- | :--- |\n| `src/main.rs` | entry |\n";
+        let sections = h2_sections(no_run);
+        let headings: Vec<&str> = sections.iter().map(|(h, _)| *h).collect();
+        assert!(headings.contains(&"File Map"));
+        assert!(!headings.contains(&"Run and Test"));
     }
 
     #[test]
@@ -432,7 +375,7 @@ mod tests {
             } else if path.ends_with("README.md") {
                 Ok(README.to_string())
             } else {
-                Ok("// Step 1: Start.\n// Step 2: Stop.\n".to_string())
+                Ok("fn main() {}\n".to_string())
             }
         };
         let files = [

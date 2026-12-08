@@ -15,7 +15,7 @@ write the native code on DREAM, side by side: DREAM's own typed native
 functions, and an existing Rustler crate that DREAM compiles and links without
 changes to its Rust source or its Elixir wrapper.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **Typed native functions (`#[bif(module = "...", typed)]`):** A plain Rust
   function becomes a function of a BEAM module. `verify_signature` in

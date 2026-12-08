@@ -18,7 +18,7 @@ This example writes each card as a DREAM grain in plain Elixir. DREAM starts a
 card on its first call, runs that card's calls one at a time, journals every
 committed call to disk, and puts empty cards to sleep.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **Grain (`use DreamVM.Grain`, `storage_dir`):** A grain is a process you
   address by name and id, such as `{GiftCards.CardGrain, "card-alice"}`,

@@ -9,8 +9,8 @@
 //!    (`| -- |`), HTML comments, and Markdown link targets, never as a prose
 //!    clause separator or em-dash substitute.
 //! 2. **Pure 7-bit ASCII outside fenced code blocks:** rejects bytes `>= 0x80`
-//!    across prose, headings, tables, inline code spans, and indented text on
-//!    the documentation ladder (including `CHANGELOG.md`; fenced code blocks
+//!    across prose, headings, tables, and indented text on the documentation
+//!    ladder (including `CHANGELOG.md`; fenced code blocks, inline code spans,
 //!    and generated conformance reports are exempt).
 //! 3. **No machine-local paths or `file:` URIs:** rejects `/home/`, `/Users/`,
 //!    `C:\Users\`, `C:/Users/`, and `file:` URIs (`file:/...` and `file://...`)
@@ -61,7 +61,7 @@ const BANNED_PROSE_JARGON: &[&str] = &[
 const BANNED_PROSE_IDENTS: &[&str] = &["CoreVm"];
 
 /// Retired public SDK identifiers banned across prose, inline code spans, and
-/// code blocks (excluding the stewardship documentation anti-pattern list).
+/// code blocks (excluding the contributing documentation anti-pattern list).
 const BANNED_RETIRED_PUBLIC_IDENTS: &[&str] = &[
     "CoreVm",
     "CoreBifEnv",
@@ -237,18 +237,15 @@ fn read_baseline(root: &Path) -> Result<BTreeMap<String, String>, String> {
 }
 
 fn is_generated_conformance(rel: &str) -> bool {
-    let otp = concat!("docs/reference/conformance/", "otp.md");
-    let elixir = concat!("docs/reference/conformance/", "elixir.md");
-    let phoenix = concat!("docs/reference/conformance/", "phoenix.md");
-    rel == otp || rel == elixir || rel == phoenix
+    rel.starts_with("docs/reference/conformance/") && rel.ends_with(".md")
 }
 
-fn is_stewardship_doc_guide(rel: &str) -> bool {
-    rel == concat!("docs/stewardship/", "documentation.md")
+fn is_contributing_doc_guide(rel: &str) -> bool {
+    rel == concat!("docs/contributing/", "documentation.md")
 }
 
 fn is_anti_pattern_governance_doc(rel: &str) -> bool {
-    rel == "CLAUDE.md" || rel == "AGENTS.md" || is_stewardship_doc_guide(rel)
+    rel == "CLAUDE.md" || rel == "AGENTS.md" || is_contributing_doc_guide(rel)
 }
 
 fn is_narrative_doc(rel: &str) -> bool {
@@ -257,6 +254,22 @@ fn is_narrative_doc(rel: &str) -> bool {
         || rel.starts_with("docs/concepts/")
         || rel.starts_with("docs/guides/")
         || rel.starts_with("examples/")
+}
+
+fn is_strict_narrative_doc(rel: &str) -> bool {
+    rel == "README.md"
+        || rel == concat!("docs/", "features.md")
+        || rel.starts_with("docs/concepts/")
+}
+
+fn is_public_user_doc(rel: &str) -> bool {
+    rel == "README.md"
+        || (rel.starts_with("docs/") && !rel.starts_with("docs/contributing/"))
+        || rel.starts_with("examples/")
+}
+
+fn is_narrative_user_doc(rel: &str) -> bool {
+    is_public_user_doc(rel) && !rel.starts_with("docs/reference/")
 }
 
 use crate::markdown_mask::{mask_lines, strip_blockquote_prefixes};
@@ -425,18 +438,23 @@ pub fn scan_bytes_for_file(rel: &str, bytes: &[u8]) -> Vec<Violation> {
         return out;
     }
 
-    for (idx, raw_line) in bytes.split(|&b| b == b'\n').enumerate() {
+    for (idx, row) in chars.iter().enumerate() {
         if masks.fenced_line.get(idx).copied().unwrap_or(false) {
             continue;
         }
-        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if let Some(&bad) = raw_line.iter().find(|&&b| b >= 0x80) {
+        if let Some(bad_char) = row
+            .iter()
+            .zip(&masks.prose_masked[idx])
+            .find(|(ch, masked)| !**masked && !ch.is_ascii())
+            .map(|(ch, _)| *ch)
+        {
+            let first_byte = bad_char as u32;
             out.push(Violation {
                 line: idx + 1,
                 reason: format!(
-                    "non-ASCII byte 0x{bad:02x} outside fenced code block (prose must be pure 7-bit ASCII)"
+                    "non-ASCII U+{first_byte:04X} outside fenced code block and inline code span"
                 ),
-                text: String::from_utf8_lossy(raw_line).into_owned(),
+                text: lines[idx].to_string(),
             });
         }
     }
@@ -455,7 +473,13 @@ pub fn scan_bytes_for_file(rel: &str, bytes: &[u8]) -> Vec<Violation> {
     }
     scan_legacy_config_env_and_retired_idents(rel, &lines, &chars, &masks.comment_masked, &mut out);
     if is_narrative_doc(rel) {
-        scan_narrative_tone(&lines, &chars, &masks, &mut out);
+        scan_narrative_tone(rel, &lines, &chars, &masks, &mut out);
+    }
+    if is_public_user_doc(rel) {
+        scan_slop_phrases(&lines, &chars, &masks, &mut out);
+    }
+    if is_narrative_user_doc(rel) {
+        scan_internal_crate_leaks(&lines, &chars, &masks, &mut out);
     }
 
     out.sort_by_key(|v| v.line);
@@ -709,11 +733,13 @@ fn scan_legacy_config_env_and_retired_idents(
 }
 
 fn scan_narrative_tone(
+    rel: &str,
     lines: &[&str],
     chars: &[Vec<char>],
     masks: &DocumentMasks,
     out: &mut Vec<Violation>,
 ) {
+    let check_bangs = is_strict_narrative_doc(rel);
     for (i, row) in chars.iter().enumerate() {
         if is_table_header_row(i, chars, masks) {
             continue;
@@ -725,16 +751,18 @@ fn scan_narrative_tone(
             continue;
         }
 
-        let vis_bytes = vis.as_bytes();
-        let has_bang = vis_bytes
-            .windows(2)
-            .any(|w| w[0].is_ascii_alphabetic() && w[1] == b'!');
-        if has_bang {
-            out.push(Violation {
-                line: i + 1,
-                reason: "exclamation mark in narrative prose (use a period or wrap macro names in backticks)".to_string(),
-                text: lines[i].to_string(),
-            });
+        if check_bangs {
+            let vis_bytes = vis.as_bytes();
+            let has_bang = vis_bytes
+                .windows(2)
+                .any(|w| w[0].is_ascii_alphabetic() && w[1] == b'!');
+            if has_bang {
+                out.push(Violation {
+                    line: i + 1,
+                    reason: "exclamation mark in narrative prose (use a period or wrap macro names in backticks)".to_string(),
+                    text: lines[i].to_string(),
+                });
+            }
         }
 
         for &cap in BANNED_NARRATIVE_CAPS {
@@ -743,6 +771,80 @@ fn scan_narrative_tone(
                     line: i + 1,
                     reason: format!(
                         "ALL-CAPS emphasis `{cap}` in narrative prose (state requirements calmly in lowercase)"
+                    ),
+                    text: lines[i].to_string(),
+                });
+            }
+        }
+    }
+}
+
+const SLOP_PHRASES: &[&str] = &[
+    "in plain english",
+    "in simple english",
+    "plain english",
+    "plain-english",
+];
+
+fn scan_slop_phrases(
+    lines: &[&str],
+    chars: &[Vec<char>],
+    masks: &DocumentMasks,
+    out: &mut Vec<Violation>,
+) {
+    for (i, row) in chars.iter().enumerate() {
+        if masks.fenced_line[i] || masks.indented_line[i] {
+            continue;
+        }
+        let vis = visible_string(row, &masks.prose_masked[i], ' ');
+        let lower = vis.to_ascii_lowercase();
+        for &phrase in SLOP_PHRASES {
+            if lower.contains(phrase) {
+                out.push(Violation {
+                    line: i + 1,
+                    reason: format!("self-referential slop phrase `{phrase}` in public docs"),
+                    text: lines[i].to_string(),
+                });
+            }
+        }
+    }
+}
+
+const INTERNAL_CRATES: &[&str] = &[
+    "dreamvm-host-runtime",
+    "dreamvm-core-word",
+    "dreamvm-core-heap",
+    "dreamvm-core-actor",
+    "dreamvm-core-exec",
+    "dreamvm-core-jit",
+    "dreamvm-core-bif",
+    "dreamvm-core-code",
+    "dreamvm-embedded-bundles",
+    "dreamvm-runner",
+    "dreamvm-alloc",
+];
+
+fn scan_internal_crate_leaks(
+    lines: &[&str],
+    chars: &[Vec<char>],
+    masks: &DocumentMasks,
+    out: &mut Vec<Violation>,
+) {
+    for (i, row) in chars.iter().enumerate() {
+        if masks.fenced_line[i] || masks.indented_line[i] {
+            continue;
+        }
+        let vis = visible_string(row, &masks.comment_masked[i], ' ');
+        if vis.trim().is_empty() {
+            continue;
+        }
+        for &crate_name in INTERNAL_CRATES {
+            if contains_ident_bounded(&vis, crate_name) {
+                out.push(Violation {
+                    line: i + 1,
+                    reason: format!(
+                        "internal workspace crate `{crate_name}` leaked into public docs \
+                         (use the `dreamvm` facade or feature name)"
                     ),
                     text: lines[i].to_string(),
                 });
@@ -1192,10 +1294,10 @@ mod tests {
             "Use `CoreBifEnv`, `FiberExit`, `SnapshotVm`, `ServiceStart`, or `DreamVm.Grain`.\n";
         assert_eq!(hits(code_retired), [1, 1, 1, 1, 1]);
 
-        let stewardship_doc = concat!("docs/stewardship/", "documentation.md");
+        let contributing_doc = concat!("docs/contributing/", "documentation.md");
         let anti_pattern =
             "Avoid `\"selected runtime\"`, `\"Door A\"`, `CoreVm`, and `CoreBifEnv`.\n";
-        assert!(scan_bytes_for_file(stewardship_doc, anti_pattern.as_bytes()).is_empty());
+        assert!(scan_bytes_for_file(contributing_doc, anti_pattern.as_bytes()).is_empty());
     }
 
     #[test]
@@ -1216,7 +1318,9 @@ mod tests {
     fn narrative_docs_reject_prose_bang_and_all_caps_but_allow_alerts_and_backticks() {
         let bad = "This is fast! You must NEVER block the scheduler.\n";
         let v: Vec<usize> = scan_narrative(bad).into_iter().map(|h| h.line).collect();
-        assert_eq!(v, vec![1, 1]);
+        // docs/guides/ is not a strict narrative doc, so only ALL-CAPS fires;
+        // `!` is checked only in README.md, features.md, and docs/concepts/.
+        assert_eq!(v, vec![1]);
 
         let good = "> [!NOTE]\n> Call `mfa!(\"erlang\", \"abs\", 1)` on `HONORED` flags.\n";
         assert!(scan_narrative(good).is_empty());
@@ -1322,5 +1426,50 @@ mod tests {
         std::fs::write(&ledger, "a.md # one\na.md # again\n").unwrap();
         let error = read_baseline(dir.path()).unwrap_err();
         assert!(error.contains(":2:") && error.contains("a.md"), "{error}");
+    }
+
+    #[test]
+    fn inline_code_utf8_is_exempt_from_non_ascii_check() {
+        let doc = "Use `\u{2192}` for arrow and `\u{2500}` for box draw.\n";
+        assert!(scan(doc).is_empty());
+    }
+
+    #[test]
+    fn slop_phrases_catch_plain_english_standalone() {
+        let doc = "Written in Plain English for clarity.\n";
+        let v = scan_narrative(doc);
+        assert!(
+            v.iter().any(|h| h.reason.contains("plain english")),
+            "expected slop phrase hit for `plain english`: {v:?}"
+        );
+    }
+
+    #[test]
+    fn backticked_internal_crates_are_caught_by_scan_internal_crate_leaks() {
+        let doc = "The `dreamvm-host-runtime` crate handles assembly.\n";
+        let narrative_rel = concat!("docs/guides/", "sample.md");
+        let v = scan_bytes_for_file(narrative_rel, doc.as_bytes());
+        assert!(
+            v.iter().any(|h| h.reason.contains("dreamvm-host-runtime")),
+            "backticked internal crate should be caught: {v:?}"
+        );
+
+        let allowed = "The `dreamvm-build` tool assembles releases.\n";
+        let v2 = scan_bytes_for_file(narrative_rel, allowed.as_bytes());
+        assert!(
+            !v2.iter().any(|h| h.reason.contains("dreamvm-build")),
+            "`dreamvm-build` is not an internal crate and should be allowed: {v2:?}"
+        );
+    }
+
+    #[test]
+    fn concepts_docs_reject_prose_exclamation_marks() {
+        let concept_rel = concat!("docs/concepts/", "sample.md");
+        let doc = "This is fast! Try it now.\n";
+        let v = scan_bytes_for_file(concept_rel, doc.as_bytes());
+        assert!(
+            v.iter().any(|h| h.reason.contains("exclamation")),
+            "expected `!` violation in concepts doc: {v:?}"
+        );
     }
 }

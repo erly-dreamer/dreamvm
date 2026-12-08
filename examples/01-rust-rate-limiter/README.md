@@ -14,7 +14,7 @@ workspace its own small process that owns its bucket, so checks for different
 workspaces never wait on each other, and it runs inside the application's
 existing Tokio runtime.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **Typed service (`TypedGenServer`, `ServiceSpec::typed`):** A long-lived
   piece of state with its own process id (`Pid`) and mailbox. Messages are

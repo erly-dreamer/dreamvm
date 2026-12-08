@@ -13,13 +13,12 @@ where your question lives:
 | **Guides** | "How do I get this done?" | [guides/README.md](guides/README.md) |
 | **Concepts** | "How does DREAM think about this?" | [concepts/README.md](concepts/README.md) |
 | **Reference** | "What is the exact contract?" | [reference/README.md](reference/README.md) |
-| **Stewardship** | "What is DREAM aiming for and how is it built?" | [stewardship/README.md](stewardship/README.md) |
 
 ## Pick your starting point
 
-- **Explore features:** [Features overview](features.md) gives a plain-English
-  tour of everything DREAM ships today, with small code excerpts and the best
-  starting links for each capability.
+- **Explore features:** [Features overview](features.md) gives a guided tour of
+  everything DREAM ships today, with small code excerpts and the best starting
+  links for each capability.
 - **New to DREAM:** [Install DREAM](guides/install.md), then walk through
   [Getting started](guides/getting-started.md).
 - **Coming from Rust:** [Coming from Rust](guides/coming-from-rust.md)
@@ -58,11 +57,9 @@ where your question lives:
 - **[Reference](reference/README.md):** exact contracts for the `dreamvm` CLI,
   `dreamvm.toml` configuration, the Rust SDK, native lints, operations,
   conformance suites (OTP, Elixir, Phoenix, Gleam), and the glossary.
-- **[Stewardship](stewardship/README.md):** project posture, goals and
-  non-goals, compatibility and safety principles, performance and test
-  discipline, and documentation standards.
 - **[Examples](../examples/README.md):** 14 progressive Rust, Erlang, Elixir,
   Gleam, and LiveView projects that pair with the guides.
 
-For contributor setup and repository checks, see
-[CONTRIBUTING.md](../CONTRIBUTING.md).
+For contributor setup, repository checks, and project stewardship, see
+[CONTRIBUTING.md](../CONTRIBUTING.md) and
+[docs/contributing/](contributing/README.md).

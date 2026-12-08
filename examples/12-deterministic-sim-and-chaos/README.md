@@ -17,7 +17,7 @@ cannot replay the exact run that failed in CI. This example writes the lease
 in Erlang, shows the bug and its fix, and then tests the lease on simulated
 nodes where the network and the clock are under the test's control.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **Fencing with an epoch:** Each lease grant carries a number that goes up by
   one per grant. Storage accepts a result only with the current number, so a

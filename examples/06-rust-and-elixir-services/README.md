@@ -13,7 +13,7 @@ deployment to keep running. This example runs both halves in one program: a
 Rust binary boots DREAM, the Elixir application supervises the Rust cache like
 any other child process, and each side calls the other directly.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **Booting from the project file (`VmConfig::from_project`):** `main` reads
   `dreamvm.toml` to learn that the program needs Elixir, where the compiled

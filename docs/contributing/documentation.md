@@ -24,7 +24,7 @@ DREAM serves three public audiences:
    internals.
 
 Maintainers and contributors are a separate audience. They read
-`CONTRIBUTING.md`, `AGENTS.md`, crate-level rustdoc, and `docs/stewardship/`.
+`CONTRIBUTING.md`, `AGENTS.md`, crate-level rustdoc, and `docs/contributing/`.
 
 Pick one primary audience for a page or crate and lead with that reader's goal.
 Bridge the other audience's missing vocabulary where it first matters. The
@@ -126,7 +126,7 @@ surfaces:
 - `docs/concepts/` for cross-cutting mental models;
 - `docs/reference/` for exact CLI, configuration, SDK, and compatibility
   contracts; and
-- `docs/stewardship/` for durable project principles and engineering rules.
+- `docs/contributing/` for durable project principles and engineering rules.
 
 Contributor setup and repository checks live in `CONTRIBUTING.md` and
 `AGENTS.md`, while crate-level `//!` rustdoc owns per-crate orientation.
@@ -215,11 +215,9 @@ unindexed scratch pad or a conformance suite. Structure each example so a
 first-time reader can separate what DREAM asks them to write from ordinary host
 and build scaffolding:
 
-- **Use the consistent five-section `README.md` layout:** Every example README
-  uses five sections in order (`## The Everyday Problem`,
-  `## New Concepts in Plain English`, `## Step-by-Step Walkthrough`,
-  `## File Map`, and `## Run and Test`), with matching `Step 1..N` comments in
-  the walkthrough code.
+- **Include `## File Map` and `## Run and Test` sections:** Every example README
+  must have at least these two sections. Additional sections (problem
+  statement, concepts, walkthrough) are encouraged but not enforced.
 - **Label every file in `## File Map`:** List files in recommended reading
   order and label each as **DREAM / Domain** versus **Host Support**,
   **Build Support**, or **Test Support** so a reader evaluating DREAM can see

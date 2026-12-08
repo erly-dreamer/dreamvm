@@ -14,7 +14,7 @@ This example gives each kind of work the kind of process that suits it, and
 all three speak the same vocabulary: pids, mailboxes, calls, links, and
 supervision.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **Process homes (`Async`, `Thread`, `Fiber`):** Where a process's code runs.
   `ProcessSpec::async_task` runs it as an async Rust future, for work that

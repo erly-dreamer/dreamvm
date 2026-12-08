@@ -26,7 +26,11 @@ const REQUIRED_TOOLS: &[(&str, &[&str])] = &[
     ("github:nextest-rs/nextest", &["cargo-nextest"]),
 ];
 
-const HEX_LOCK_ROOTS: &[&str] = &["crates/dreamvm-cli/tests/fixtures", "acceptance"];
+const HEX_LOCK_ROOTS: &[&str] = &[
+    "crates/dreamvm-cli/tests/fixtures",
+    "acceptance",
+    "examples",
+];
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct HexPackage {

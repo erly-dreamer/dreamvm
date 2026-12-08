@@ -451,8 +451,8 @@ failures. DREAM organizes observability and debugging into three workflows:
   `dreamvm inspect` reads `.beam` files, crash dumps, and the linked Rustler
   inventory offline. Every scheduler
   records recent context switches, sends, receives, and Rust boundary crossings
-  in a lock-free `2 MiB` per-scheduler event ring, `dreamvm-alloc` attributes
-  Rust heap bytes to each actor (`DreamVM.Native.info/0,1`), and
+  in a lock-free `2 MiB` per-scheduler event ring, the allocation tracker
+  attributes Rust heap bytes to each actor (`DreamVM.Native.info/0,1`), and
   `#[derive(Inspect)]` with `#[inspect(redact)]` renders structured Rust
   service fields with automatic secret redaction
   (`DreamVM.Native.inspect_state/1,2`). A tail-call history buffer, armed on

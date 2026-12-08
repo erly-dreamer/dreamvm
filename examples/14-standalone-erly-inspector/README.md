@@ -14,7 +14,7 @@ work on their own. This example reads a compiled module and an External Term
 Format payload using only `erly-beam`, `erly-etf`, and `erly-symbols`, with no
 virtual machine and no Erlang installation needed at run time.
 
-## New Concepts in Plain English
+## New Concepts
 
 - **`.beam` files and `erly-beam`.** A `.beam` file is the compiled form of
   one Erlang, Elixir, or Gleam module, much like a `.class` file for the JVM.
