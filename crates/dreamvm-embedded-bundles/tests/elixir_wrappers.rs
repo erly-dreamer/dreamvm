@@ -303,7 +303,7 @@ IO.puts("ELIXIR_WRAPPERS_OK")
 
 #[test]
 fn elixir_wrappers_validate_arguments_on_dreamvm() {
-    use dreamvm_core_word::{ATOM_OK, RawWord};
+    use dreamvm_core_word::ATOM_OK;
     use dreamvm_host_runtime::{
         DREAMVM_SIM_MODULE_BEAM, MultiNodeSimCluster, ShutdownOutcome, Vm, VmConfig, atom,
     };
