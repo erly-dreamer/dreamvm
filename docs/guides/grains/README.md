@@ -10,10 +10,11 @@ next crossing even if the worker that counted the last one has stopped.
   the worker stop, then call the same trail again.
 - [2. Persistence and backends](02-persistence-and-backends.md) Put the count
   on disk and decide what a successful reply should promise the sensor.
+- [3. Passivation, effects, and reminders](../durable-grains.md#key-grainctx-operations)
+  uses the shared durable-grains walkthrough to show how a worker sleeps,
+  repeats work safely, and wakes on a timer.
 - [4. Schema evolution](04-schema-evolution.md) Teach the counter about hiking
   parties and test a new release against crossings recorded by the old one.
 
 If you write Elixir or Erlang, you can implement the counter with
 [`DreamVM.Grain` or `dreamvm_grain`](../durable-grains.md#write-grains-in-elixir-and-erlang).
-For a worker that needs to sleep, repeat an external action safely, or wake on a
-timer, follow the [passivation, effects, and reminders walkthrough](../durable-grains.md#key-grainctx-operations).

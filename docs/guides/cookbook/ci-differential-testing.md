@@ -1,7 +1,9 @@
 # Test against OTP and replay CI failures
 
-Use an OTP differential test when you need to check a return value against stock Erlang.
-Use a seeded simulation when the failure depends on timing or faults and you need to replay it locally.
+Use the Rust `OtpOracle` job to check a return value against stock Erlang.
+For timing or fault failures, the [seed sweep](#sweep-fault-schedules-and-upload-the-first-failure)
+and [replay](#replay-a-counterexample-before-and-after-a-fix) jobs run BEAM
+code directly with Erlang/Elixir and the DREAM CLI. You can use them without Rust or Cargo.
 
 - [Pin the CI toolchain](#pin-the-ci-toolchain)
 - [Compare Erlang and Elixir functions with OTP](#compare-erlang-and-elixir-functions-with-otp)
@@ -10,16 +12,19 @@ Use a seeded simulation when the failure depends on timing or faults and you nee
 
 ## Pin the CI toolchain
 
-Start a GitHub Actions job with the same OTP compiler, Elixir, Gleam and
-Rust on every run. This example assumes a Rust crate at the repository root,
-test modules in `fixtures/`, and an Ubuntu runner with Rustup and the
-[matching DREAM CLI](../install.md) on its path.
+Keep test modules in `fixtures/` and use a Linux runner with the
+[matching DREAM CLI](../install.md) on its path. Only the oracle job also
+needs Rustup and a Rust crate at the repository root.
+
+- OTP is Erlang's runtime and libraries. `erlc` and `elixirc` compile Erlang and Elixir into bytecode.
+- An `ebin` directory holds compiled modules. Pass it to the simulator with `--pa` to load them.
+- In `run/0`, `/0` means zero arguments. Elixir's `:ok` is Erlang's atom `ok`, and Erlang's `<<"text">>` is a binary like Elixir's `"text"`.
 
 ```yaml
 name: BEAM checks
 on: [push, workflow_dispatch]
 jobs:
-  check:
+  oracle:
     runs-on: [self-hosted, linux, dreamvm-0.1]
     permissions:
       contents: read
@@ -31,18 +36,17 @@ jobs:
         with:
           otp-version: "29.1.2"
           elixir-version: "1.20.5"
-          gleam-version: "1.19.2"
           version-type: strict
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Build BEAM fixtures
         run: |
           mkdir -p fixtures/ebin
-          erlc -o fixtures/ebin fixtures/*.erl
-          elixirc -o fixtures/ebin fixtures/*.ex
+          erlc -o fixtures/ebin fixtures/lease_gate.erl
+          elixirc -o fixtures/ebin fixtures/lease_gate.ex
       - run: cargo test --locked --test lease_oracle
 ```
 
-Save the workflow in `.github/workflows/beam.yml`. Add
+Save the workflow in `.github/workflows/beam.yml`. For the oracle job, add
 `dreamvm-test = "0.1"` under `[dev-dependencies]` and commit `Cargo.lock`.
 The oracle needs stock OTP's `erl` on the test process's path.
 
@@ -138,7 +142,13 @@ last assertion will catch a stale writer that changed the value to 99.
 Give the simulator a zero-argument entry that checks what happens when two
 clients retry with the same grant. First, the writer consults a filesystem
 fault hook and reports a full disk. After the fault clears, either client
-can win, but exactly one write must succeed.
+can win, but exactly one write must succeed. The probes use the
+`LeaseGate` and `lease_gate` fixtures above.
+
+The Elixir probe calls `:dreamvm_sim` directly because the simulator
+supplies those functions at runtime. Stock `elixirc` cannot see them at
+compile time, so `@compile` silences undefined-function warnings for that
+module alone. To use `DreamVM.Sim` instead, [load its wrapper bytecode](../testing-and-sim/02-deterministic-simulation.md#advance-virtual-time-from-inside-a-scenario).
 
 <table>
 <tr><th>Erlang: <code>fixtures/write_probe.erl</code></th><th>Elixir: <code>fixtures/write_probe.ex</code></th></tr>
@@ -191,25 +201,36 @@ serve(Path, State) ->
 ```elixir
 defmodule WriteProbe do
   @compile {:no_warn_undefined, :dreamvm_sim}
+  @report "/reports/daily"
+
   def run do
-    path = "/reports/daily"
     state = LeaseGate.take(LeaseGate.new(14))
-    writer = spawn(fn -> serve(path, state) end)
-    :ok = :dreamvm_sim.inject_fs_fault(node(), path, :enospc)
+    writer = spawn(fn -> serve(@report, state) end)
+    :ok = :dreamvm_sim.inject_fs_fault(node(), @report, :enospc)
     send(writer, {self(), 42})
-    receive do: ({:error, :enospc} -> :ok)
+
+    receive do
+      {:error, :enospc} -> :ok
+    end
+
     :ok = :dreamvm_sim.clear_fs_faults()
     caller = self()
     spawn(fn -> send(writer, {caller, 42}) end)
     spawn(fn -> send(writer, {caller, 99}) end)
-    a = receive do: (reply -> reply)
-    b = receive do: (reply -> reply)
+    a = take_reply()
+    b = take_reply()
     send(writer, :stop)
 
     case {a, b} do
       {:ok, :stale} -> :ok
       {:stale, :ok} -> :ok
       other -> {:error, {:expected_one_commit, other}}
+    end
+  end
+
+  defp take_reply do
+    receive do
+      reply -> reply
     end
   end
 
@@ -238,10 +259,29 @@ end
 </td></tr>
 </table>
 
-Append these steps to the same job. The loop gives each entry 100 consecutive
-seeds. A failing entry stops the step and leaves its shrunk case for upload.
+Add `sweep` under the workflow's `jobs` key. For BEAM-only CI you can omit
+the entire `oracle` job. This loop tries 100 consecutive seeds per entry
+and uploads the first failing schedule.
 
 ```yaml
+  sweep:
+    runs-on: [self-hosted, linux, dreamvm-0.1]
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.save.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.1.2"
+          elixir-version: "1.20.5"
+          version-type: strict
+      - name: Compile the scenarios and their fixtures
+        run: |
+          mkdir -p fixtures/ebin
+          erlc -o fixtures/ebin fixtures/*.erl
+          elixirc -o fixtures/ebin fixtures/*.ex
       - name: Sweep simulated writes
         id: sweep
         run: |
@@ -254,6 +294,7 @@ seeds. A failing entry stops the step and leaves its shrunk case for upload.
               --out-reproducer "failures/$entry.sim.cbor" || exit 1
           done
       - name: Save failing schedule
+        id: save
         if: failure() && steps.sweep.outcome == 'failure' && hashFiles('failures/*.sim.cbor') != ''
         uses: actions/upload-artifact@v4
         with:
@@ -262,9 +303,10 @@ seeds. A failing entry stops the step and leaves its shrunk case for upload.
 ```
 
 A toolchain or setup error can fail the job before it produces an artifact.
-Pass `--chaos net,vfs` on multi-node (`--nodes 2` or higher) sweeps when you
-also want random network partitions and `/sim/data` disk faults injected; for a
-scenario where a network partition changes who can write, use the
+On a multi-node sweep, `--chaos net,vfs` adds seeded network faults and
+virtual filesystem faults under the simulated path prefix `/sim/data`.
+The probe above explicitly faults `/reports/daily`. For a scenario where
+a generated network partition can change who writes, use the
 [three-node job lease example](../../../examples/12-deterministic-sim-and-chaos/README.md).
 
 ## Replay a counterexample before and after a fix
@@ -275,7 +317,7 @@ entry point, schedule, faults, and trace digest, while your checkout supplies
 the compiled bytecode.
 
 Save this as `verify-replay.sh`. With Bash and `jq` installed, run
-`bash verify-replay.sh reproduced write_probe.sim.cbor` from the crate root,
+`bash verify-replay.sh reproduced write_probe.sim.cbor` from the repository root,
 using the actual extracted filename.
 
 ```bash
@@ -299,6 +341,31 @@ case "$expected" in
     jq -e '.outcome == "resolved"' <<<"$result" ;;
   *) exit 2 ;;
 esac
+```
+
+To verify the uploaded case in CI, commit the script and add this job
+under `jobs`. It runs when the sweep fails and uploads a schedule.
+Use a runner with Bash and `jq` on its path.
+
+```yaml
+  replay:
+    needs: sweep
+    if: failure() && needs.sweep.outputs.artifact != ''
+    runs-on: [self-hosted, linux, dreamvm-0.1]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.1.2"
+          elixir-version: "1.20.5"
+          version-type: strict
+      - uses: actions/download-artifact@v4
+        with:
+          name: schedule-${{ github.sha }}
+          path: failures
+      - run: bash verify-replay.sh reproduced failures/*.sim.cbor
 ```
 
 A matching digest confirms that both replay runs followed the recorded trace.

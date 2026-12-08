@@ -1,6 +1,6 @@
 # Implement a custom grain store
 
-Use these recipes when a grain must keep its state in a backend you own.
+Use this Rust host recipe to store Rust, Erlang, or Elixir grains in a backend you own.
 Fence out old writers, replace history atomically, and test that a fresh worker restores the same key.
 
 - [Map the adapter methods to storage operations](#map-the-adapter-methods-to-storage-operations)
@@ -22,9 +22,16 @@ worker, the *activation*, can be written in Rust, Erlang, or Elixir.
 | Reminders | `put_reminder`, `ack_or_advance_reminder`, `cancel_reminder`, `list_shard_reminders` | Acknowledge only the expected due time. When cancellation includes a journal receipt, commit it with the removal. |
 | Key management | `store_id`, `is_blocking_io`, `has_state`, `list_keys_by_type`, `purge_grain` | Identify the backing records, page through keys of one type, and retain the fence after deleting state. |
 
-Here is the row layout for the method excerpts below. A mutex serializes
-changes in this process-local example. In a shared database, use one
-transaction per operation and serialize competing claims even on a missing key.
+`Store` illustrates the key transaction patterns. A complete adapter must
+implement the contract in the table, including the methods omitted from the
+excerpts. In each row, `branches` holds separate histories written during a
+network split, and `sealed` remembers consumed IDs so late writes cannot
+reopen them. Reminders are durable timers that deliver a message to the grain.
+An `Atom` is a BEAM symbolic name, used here to identify a grain type.
+
+A mutex serializes changes in this process-local example. In a shared
+database, use one transaction per operation and serialize competing claims
+even on a missing key.
 
 ```rust
 use dreamvm::grain::{GrainKey, ReminderId, StorageError};
@@ -200,6 +207,8 @@ fn replace_snapshot_and_journal(
 }
 ```
 
+Each effect sorts at `effect_idx + 1`, so the check rejects the two highest
+indices to keep the final ordinal, `u32::MAX`, reserved for commit or abort.
 In a database, commit those last two assignments in the same transaction.
 If the process crashes midway through a rewrite, the next reader must see
 one complete version of the history.

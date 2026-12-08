@@ -121,7 +121,7 @@ The first returns bytes a v2 reader would understand. DREAM passes those to
 the second and decodes the final result as `TrailState`. A trail already at
 v2 needs only the second step. `Encode` and `Decode` derive the conversion
 between the Rust fields and BEAM terms, and the byte helpers use Erlang's
-External Term Format for storage.
+External Term Format, the binary encoding of BEAM values, for storage.
 
 ## Give yesterday's messages today's meaning
 
@@ -134,8 +134,10 @@ first step writes the number one. The second can keep those bytes because
 v2 and v3 agree on what a number means.
 
 This counter only receives calls. If your grain also has casts or reminders,
-account for their payloads in the same `upcast_entry` callback. For a reminder
-it receives the application payload. Recorded effect results and cached replies
+account for their payloads in the same `upcast_entry` callback. A reminder
+is a durable timer, and the callback receives its application payload.
+Recorded effect results let recovery reuse the outcome of an earlier action
+without running it again. These results and cached replies
 keep their original bytes, so keep those decodable and preserve the order of
 effects in handlers that may replay. Here all three releases reply with a
 `u64`.

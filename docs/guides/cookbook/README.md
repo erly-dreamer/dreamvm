@@ -1,7 +1,8 @@
 # DREAM cookbook
 
-Use these recipes when you need to connect an HTTP handler to an actor, bound work, persist a grain, or reproduce a CI failure.
-Pick the problem you have and jump to the operation you need.
+The HTTP, backpressure, and storage recipes are for Rust hosts. For Elixir or Phoenix,
+start with [BEAM grains](../durable-grains.md#write-grains-in-elixir-and-erlang) or
+[run a CI simulation](ci-differential-testing.md#sweep-fault-schedules-and-upload-the-first-failure).
 
 - [I want to call an actor from HTTP](#i-want-to-call-an-actor-from-http)
 - [I want to keep a busy process responsive](#i-want-to-keep-a-busy-process-responsive)
@@ -32,7 +33,7 @@ Pick the problem you have and jump to the operation you need.
 
 ## I want to check OTP parity or replay a CI failure
 
-- [Pin OTP, Elixir, Gleam and Rust in GitHub Actions](ci-differential-testing.md#pin-the-ci-toolchain)
+- [Pin the toolchain for each GitHub Actions job](ci-differential-testing.md#pin-the-ci-toolchain)
 - [Compare an Erlang or Elixir module with stock OTP](ci-differential-testing.md#compare-erlang-and-elixir-functions-with-otp)
 - [Run a multi-seed fault sweep and upload the failing schedule](ci-differential-testing.md#sweep-fault-schedules-and-upload-the-first-failure)
 - [Verify a saved counterexample locally before and after a fix](ci-differential-testing.md#replay-a-counterexample-before-and-after-a-fix)

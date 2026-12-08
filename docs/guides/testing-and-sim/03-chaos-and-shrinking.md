@@ -5,9 +5,9 @@ lease coordinator. You'll run the [job lease example](../../../examples/12-deter
 on three simulated nodes, shrink the failing run, and replay it to check
 that a stale grant can no longer commit the report.
 
-Start in a working copy of the DREAM checkout with DREAM, Erlang/OTP, and
-rebar3 on your path. The scenarios are Erlang functions, so you can run
-them from the CLI even if you've never written a Rust test.
+Start in a DREAM checkout with DREAM, Erlang/OTP, and rebar3 on your path.
+The example uses rebar3 to build its Erlang modules. Run the scenarios
+directly from the CLI.
 
 ```sh
 cd examples/12-deterministic-sim-and-chaos
@@ -41,7 +41,8 @@ address at which the test can reach the worker.
    with grant 2 and its report is accepted.
 4. The network heals. B can finally reach A again and submits its own report
    with grant 1. An unfenced coordinator appends it. Its commit list now
-   contains `[{'node_c@sim',2},{'node_b@sim',1}]`.
+   contains `[{'node_c@sim',2},{'node_b@sim',1}]` in Erlang, or
+   `[{:"node_c@sim", 2}, {:"node_b@sim", 1}]` in Elixir.
 
 These are the fault calls from steps 1 and 3, in the order they run on A.
 The partition names the sending side first. The disk fault takes the node,
@@ -54,7 +55,7 @@ ok = dreamvm_sim:inject_fs_fault(node(), <<"/sim/data/reports">>, enospc),
 {error, enospc} = dreamvm_sim:check_fs_fault(<<"/sim/data/reports/daily">>).
 ```
 
-In an Elixir scenario, load the [simulation wrapper](02-deterministic-simulation.md#move-a-deadline-on-a-cluster)
+In an Elixir scenario, load the [simulation wrapper](02-deterministic-simulation.md#advance-virtual-time-from-inside-a-scenario)
 and use the same node and paths. An Elixir string already holds the
 binary path the coordinator checks.
 
@@ -68,7 +69,9 @@ binary path the coordinator checks.
 
 The example's `dreamvm.toml` includes this entry for the fenced lease.
 Each `[[test.sim]]` table selects a zero-argument entry function and the
-cluster on which to exercise it.
+cluster on which to exercise it. For an Elixir module named `LeaseSimSuite`,
+use its full BEAM name, `Elixir.LeaseSimSuite`, both in this table and
+when passing `--module` on the command line.
 
 ```toml
 [[test.sim]]
@@ -128,7 +131,8 @@ reason, and both trace digests matched the saved one. A reproduced bug
 still exits with status 1.
 
 For a closer look, give the interactive debugger the same artifact and
-the example's compiled module directory.
+the example's compiled module directory. The `--pa` option adds bytecode
+to load, and `ebin` is the directory where rebar3 puts compiled modules.
 
 ```sh
 dreamvm debug replay split_brain.sim.cbor \

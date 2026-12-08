@@ -1,6 +1,6 @@
 # Call a DREAM actor from Axum
 
-Use these recipes when a Tokio HTTP server needs a reply from a DREAM actor.
+This Rust host recipe connects an Axum HTTP handler to a DREAM actor on Tokio.
 Share one actor across handlers, give requests a deadline, and finish admitted calls during shutdown.
 
 - [Share a node and actor in Axum state](#share-a-node-and-actor-in-axum-state)
@@ -60,6 +60,12 @@ impl HandleCall<Quote> for Prices {
     }
 }
 ```
+
+`#[term(tuple)]` encodes `Quote` as a tagged BEAM tuple, such as
+`{:quote, 3}` in Elixir. A `TypedGenServer` is a Rust server that declares
+which messages it handles. `Calls` expect a reply, `Cast` is for one-way
+requests, and `Info` is for ordinary mailbox messages. `NoMessage` marks
+a category this server does not handle.
 
 ## Map actor call failures to HTTP responses
 

@@ -38,6 +38,8 @@ loop(Reserved) ->
 
 For Elixir, save `checkout.ex`. The two sends come from one process, so the
 worker receives the reservation before the confirmation in either version.
+`:erlang.error/1` raises the tuple itself, so the crashdump records the
+same Erlang reason, `{short_reservation, 1, 2}`, for both workers.
 
 ```elixir
 defmodule Checkout do
@@ -86,6 +88,9 @@ dreamvm erl -noshell -pa . -eval "
 ```
 
 For Elixir, the compiled module name includes the `Elixir.` prefix.
+Use `dreamvm elixirc` here so the compiler can see `DreamVM.Debug` and
+`DreamVM`. Stock `elixirc` works for ordinary Elixir modules and needs
+those modules on its code path to check the calls in this example.
 
 ```sh
 dreamvm elixirc checkout.ex
@@ -199,6 +204,9 @@ dreamvm debug bisect --scenario checkout.sim.cbor --good "$GOOD" --bad "$BAD" \
     dreamvm test --sim --replay "$DREAMVM_BISECT_SCENARIO" --pa Elixir.Checkout.beam' --json
 ```
 
+If compilation fails, `|| exit 125` tells bisect to skip that revision.
+DREAM sets `$DREAMVM_BISECT_SCENARIO` to the absolute path of the saved
+scenario so each temporary worktree replays the same file.
 A skipped revision can leave more than one possible culprit. In that
 case the result distinguishes the first testable bad revision from a
 proven first bad commit. Use the
@@ -218,14 +226,13 @@ dreamvm debug lineage checkout_worker
 dreamvm debug arm-context --match checkout:submit/0 --route checkout
 ```
 
-Evaluate the printed calls in the target node's Erlang shell. In IEx, use
-the corresponding calls below. For an ingress implemented in Elixir, use
-`Checkout` as the module in the rule instead of `:checkout`.
+Evaluate the printed calls in the target node's Erlang shell. For the
+Elixir implementation, match the `Checkout` module in IEx.
 
 ```elixir
 DreamVM.Debug.shadow_stack(:checkout_worker, head: 16, tail: 48)
 DreamVM.Debug.arm_lineage(:checkout_worker, true)
-DreamVM.Debug.arm_context({:checkout, :submit, 0}, %{route: "checkout", ttl_ms: 300_000})
+DreamVM.Debug.arm_context({Checkout, :submit, 0}, %{route: "checkout", ttl_ms: 300_000})
 ```
 
 The ingress rule tags matching calls for five minutes. Read the recorded

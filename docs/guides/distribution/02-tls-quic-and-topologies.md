@@ -62,14 +62,19 @@ fn with_cluster_tls(node: NamedNodeConfig) -> NamedNodeConfig {
 `NodeTlsConfig::server_auth` selects `TlsVerifyMode::ServerAuth` when only
 the accepting node needs to present a certificate. In either mode the
 initiator verifies the server. When connecting to stock OTP over TLS,
-configure the OTP peer with matching certificate and trust settings. Select
-TLS distribution with `-proto_dist inet_tls` on `erl` or
-`--erl "-proto_dist inet_tls"` on `iex`.
+put the OTP peer's client and server certificate and trust settings in an
+SSL distribution options file. On `erl`, pass
+`-proto_dist inet_tls -ssl_dist_optfile /run/secrets/ssl_dist.conf`.
+On `iex`, pass both flags through
+`--erl "-proto_dist inet_tls -ssl_dist_optfile /run/secrets/ssl_dist.conf"`.
 
 ### Carry distribution over QUIC
 
 Between QUIC-capable DREAM peers, you can carry distribution over UDP with
-TLS 1.3. Enable the extra transport in the Rust program's `Cargo.toml`.
+TLS 1.3. Configure both endpoints in Rust. The `dreamvm.toml` parser
+accepts `transport = "quic"` under `[node]`, but the daemon starts a TCP
+listener (with TLS when credentials are configured). To start a QUIC
+listener, enable the transport in the Rust program's `Cargo.toml`.
 
 ```toml
 [dependencies]
@@ -212,14 +217,21 @@ in IEx. A daemon can set it at startup with the trailing Erlang arguments
 
 For an observer that shouldn't appear in the normal mesh, use
 `node.hidden(true)` on a `NamedNodeConfig` in Rust or the trailing Erlang argument
-`-hidden` after the daemon's option delimiter. A connected peer can see the
-observer with `nodes(hidden)` in Erlang or `Node.list(:hidden)` in IEx.
+`-hidden` after the daemon's option delimiter. Start a local observer
+in its own terminal.
+
+```sh
+dreamvm daemon --name observer@127.0.0.1 --cookie arc-demo --otp-root auto --start kernel -- -hidden
+```
+
+A connected peer can see the observer with `nodes(hidden)` in Erlang or
+`Node.list(:hidden)` in IEx.
 Use `nodes()` or `Node.list()` for visible peers. A hidden connection still
 needs the same transport and authentication.
 
 ## Trace a failed connection
 
-For the local plaintext, EPMD-based worker from Chapter 1, try a probe
+For the local plaintext, EPMD-based worker from [Connect two nodes](01-connecting-nodes.md), try a probe
 from a new terminal.
 
 ```console

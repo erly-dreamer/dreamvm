@@ -98,7 +98,8 @@ transaction. Checking that epoch and writing a snapshot together with its
 journal prune also belong in one transaction. Otherwise a delayed writer
 can pass the check, lose ownership, then overwrite the new count.
 The [custom grain storage recipe](../cookbook/custom-grain-storage.md)
-implements the contract in memory and tests two writers racing for one key.
+shows how to fence writes by epoch, check stored schemas before a rewrite,
+and verify that a fresh worker restores the count after passivation.
 
 ## Bound the work on the next wake
 

@@ -5,19 +5,20 @@ with your project's existing suites. You'll also write a Rust test that
 receives a message from an Erlang or Elixir process and one that checks a
 ticket price against stock Erlang/OTP.
 
-Try the job lease project from the DREAM checkout with DREAM, rebar3,
-Erlang/OTP, and Cargo on your path.
+Try the job lease project from the DREAM checkout with DREAM, Erlang/OTP,
+rebar3 (Erlang's build tool), and Cargo (Rust's build tool) on your path.
 
 ```sh
 cd examples/12-deterministic-sim-and-chaos
 dreamvm test
 ```
 
-EUnit checks what happens to the lease when renewals stop. Cargo, the Rust
-build and test tool, then runs tests that call those same Erlang functions.
+EUnit, Erlang's unit test framework, checks what happens to the lease when
+renewals stop. Cargo then runs tests that call those same Erlang functions.
 A change to the lease reaches both suites in one run. For an Elixir
 example, run the same command from `examples/06-rust-and-elixir-services`,
-where ExUnit checks that placing an order reserves stock in Rust.
+where Mix (Elixir's build tool) runs ExUnit (its test framework) to check
+that placing an order reserves stock in Rust.
 
 ## Run the suite you already have
 
@@ -38,8 +39,9 @@ side of the call, such as a message from an Erlang process arriving in Rust.
 
 ## Receive a message from a live process
 
-In a Rust application that uses DREAM, add the test harness to the
-development dependencies in your `Cargo.toml`. If you're starting with an
+In a Rust application that uses DREAM, open `Cargo.toml`, the package
+manifest. Add the test harness under `[dev-dependencies]`, the table for
+packages used during development and testing. If you're starting with an
 empty directory, run `cargo init --lib` there and add the entries below to
 the corresponding tables.
 
@@ -53,8 +55,10 @@ dreamvm-test = "0.1"
 
 Create `tests/receipt.rs`. The test attribute supplies a fresh `LiveVm`,
 and `otp` makes the Erlang library modules available for evaluating the
-expression. In Erlang, `!` sends a message and a lowercase name such as
-`receipt` is an atom, a named constant.
+expression. Use `#[dreamvm_test::test(elixir)]` when you load modules that
+call Elixir's standard library. In Erlang, `!` sends a message and
+`dreamvm_test_sink` names the mailbox the harness registers for assertions.
+The tag `receipt` is an atom (a named constant), written `:receipt` in Elixir.
 
 ```rust
 use dreamvm_test::{Atom, LiveVm, TestVmError};
@@ -75,6 +79,7 @@ live node, so a message sent before Rust starts waiting is still there.
 
 To send the same receipt from Elixir, save this as `receipt.ex` in the
 crate root. Elixir's `send/2` delivers the tuple to the same named mailbox.
+The `/2` gives the function's arity, the number of arguments it takes.
 
 ```elixir
 defmodule Receipt do
@@ -84,15 +89,16 @@ defmodule Receipt do
 end
 ```
 
-Run `elixirc receipt.ex`, replace the `vm.eval_erl` line in the Rust test
-with the two calls below, and rerun `cargo test --test receipt`.
+Compile the module with `elixirc receipt.ex`. The Elixir compiler adds
+the `Elixir.` prefix to the BEAM module name, so Rust loads and calls
+`Elixir.Receipt`. Replace the `vm.eval_erl` line in the Rust test with
+the two calls below and rerun `cargo test --test receipt`.
 
 ```rust
 vm.load("Elixir.Receipt.beam")?;
 vm.call("Elixir.Receipt", "deliver", &[])?;
 ```
 
-The compiler gives the module its full BEAM name, `Elixir.Receipt`.
 The same Rust assertion reads the tag and number from either sender.
 
 A `LiveVm` keeps processes, names, and mailboxes alive across calls and
@@ -109,11 +115,12 @@ For a pure function, `Vm` keeps the loaded modules and starts a fresh
 runtime for each call. You can compare the result with an independent
 implementation using `OtpOracle`, which runs stock Erlang/OTP workers.
 Install the [pinned OTP release](../../../otp-matrix.toml) and put its
-`erl` on your path, or point `DREAMVM_OTP_ROOT` at that installation.
+`erl` (the Erlang VM launcher) on your path, or point `DREAMVM_OTP_ROOT`
+at that installation.
 
 Choose either implementation and compile it in the Rust crate root. In
-Erlang, save `price.erl` and run `erlc price.erl`. The export `total/2`
-means callers can invoke `total` with two arguments.
+Erlang, save `price.erl` and run the Erlang compiler with `erlc price.erl`.
+The export `total/2` means callers can invoke `total` with two arguments.
 
 ```erlang
 -module(price).
@@ -184,13 +191,23 @@ whether DREAM and stock OTP agree on that result.
 
 ## Check what a live peer observes
 
-When your question is about real connections, `TestCluster` starts
-distribution endpoints in one Rust process using loopback TCP. In an async
-Rust test, `TestCluster::start(["a", "b"]).await` brings up a connected
-pair. Kill `b` with `cluster.kill("b").await`, observe the surviving peer's
-membership through `cluster.on`, then use `cluster.restart("b").await` to
-bring the same name back. Allow a bounded wall-clock wait for the survivor
-to observe the change.
+If you work entirely in Elixir, skip the Rust harness and
+[observe a live peer from IEx](../distribution/02-tls-quic-and-topologies.md#see-a-connection-go-down).
+In an async Rust test, `TestCluster` connects two nodes over loopback TCP
+in one process. Read the peer list from node A's point of view before
+stopping B.
+
+```rust
+use dreamvm_test::TestCluster;
+
+let mut cluster = TestCluster::start(["a", "b"]).await?;
+let peers = cluster.on("a", |a| async move { a.peers() }).await?;
+assert_eq!(peers[0].as_str(), "b@127.0.0.1");
+cluster.kill("b").await?;
+```
+
+Allow a bounded wall-clock wait for A to observe B leaving. Then use
+`cluster.restart("b").await?` to bring the same name back.
 
 If the test spends most of its time waiting for a lease to expire, take
 that deadline into [deterministic simulation](02-deterministic-simulation.md).

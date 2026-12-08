@@ -53,6 +53,8 @@ can still see the vault's VM and Rust memory side by side.
 The vault exposes the parts of its state an operator needs. In Rust, the
 `Inspect` derive describes how to render a struct as a BEAM map. The vault
 marks its signing key for redaction where it declares the field.
+If you operate the vault from Elixir, skip the Rust definition and
+[inspect its state in IEx](#inspect-the-vault-in-iex).
 
 ```rust
 use dreamvm::prelude::*;
@@ -82,7 +84,10 @@ Pid = whereis(token_vault).
     dreamvm_native:inspect_state(Pid).
 ```
 
-In IEx, match those fields in the returned map.
+### Inspect the vault in IEx
+
+Use `DreamVM.Native.inspect_state` to read the counter and check the
+redaction marker in one pattern.
 
 ```elixir
 pid = Process.whereis(:token_vault)
@@ -152,9 +157,11 @@ DREAMVM_LOG_LEVEL=debug DREAMVM_LOG='info,dreamvm::fairness=debug' \
 ```
 
 The startup level lets debug events through the VM's primary filter.
-`DREAMVM_LOG` then selects what the host subscriber shows, taking precedence
-over `RUST_LOG`. You can correlate an overrun with the request that was slow
-without turning on debug output for every target.
+`RUST_LOG` is the environment variable Rust's tracing subscriber reads
+for its output filter. `DREAMVM_LOG` overrides it. A tracing target names
+the source of an event, so `dreamvm::fairness=debug` shows debug events
+for scheduler fairness while `info` sets the level elsewhere.
+Match the overrun's timestamp to the slow request.
 
 Try the same burst twice. If the vault's counter advances but latency keeps
 climbing, take its pid and the slow input into [Profiling and tuning](02-profiling-and-tuning.md).

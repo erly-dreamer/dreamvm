@@ -1,6 +1,6 @@
 # Bound queued work and caller wait time
 
-Use these recipes when a hot grain, a slow reply, or a blocking job holds up other callers.
+Use these Rust host recipes when a hot grain, a slow reply, or a blocking job holds up other callers.
 Choose where to refuse work, how long to wait, and which thread will run it.
 
 - [Reject excess grain calls](#reject-excess-grain-calls)
@@ -12,7 +12,8 @@ Choose where to refuse work, how long to wait, and which thread will run it.
 
 Set `max_queued_requests` when one key can attract more work than a single
 grain can finish. With `dreamvm = "0.1"`, this Rust counter admits at most
-eight requests per active key, including the turn currently running.
+eight requests per active key. That includes the running *turn*, the
+work the grain does to handle one message.
 
 ```rust
 use dreamvm::grain::{GrainCtx, GrainError, GrainOptions, GrainSpec};
@@ -41,13 +42,15 @@ impl GrainSpec for Counter {
 
 Register it with `node.register_grain_in_memory::<Counter>()?`. A full
 activation returns `GrainError::ActivationQueueFull` before accepting the
-extra request. For Erlang and Elixir grains the limit counts waiting
-requests and excludes the running turn.
+extra request. For [Erlang and Elixir grains](../durable-grains.md#write-grains-in-elixir-and-erlang),
+the limit counts waiting requests and excludes the running turn.
 
 ## Give a grain call a deadline
 
 Use `call_with_timeout` when the caller has a latency budget. Keep a
-refused increment distinct from one whose result is unknown.
+refused increment distinct from one whose result is unknown. After registration,
+get a handle for one key with `let counter = node.grain::<Counter>("ridge");`
+and pass `&counter` to `increment`.
 
 ```rust
 use dreamvm::grain::GrainRef;
@@ -78,7 +81,8 @@ increment could still take effect. For a retriable write, carry the same
 When a job hashes a buffer or calls a blocking library, spawn a
 `ProcessSpec::thread` worker once at startup. Its receive loop and the
 work it performs run on a dedicated OS thread, leaving BEAM schedulers
-and Tokio workers free.
+and Tokio workers free. Calling `ctx.ready()` tells the caller waiting on
+`spawn_process` that initialization is complete.
 
 ```rust
 use dreamvm::prelude::*;
@@ -100,8 +104,10 @@ async fn start_checksum_worker(node: &Node) -> Result<ProcessHandle, SpawnError>
 ```
 
 Send a job with `worker.send(vec![1_u8, 2, 3]).await?` to print
-`checksum 6`. One thread handles one buffer at a time. Moving the work
-off a scheduler still leaves you responsible for how many jobs can wait.
+`checksum 6`. A plain `worker.send(bytes)` puts the buffer in the mailbox,
+so `recv` delivers it as `Delivery::Info(bytes)`. One thread handles one
+buffer at a time. Moving the work off a scheduler still leaves you
+responsible for how many jobs can wait.
 
 ## Shed optional messages by mailbox depth
 

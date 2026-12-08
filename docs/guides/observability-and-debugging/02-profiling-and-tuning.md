@@ -60,7 +60,7 @@ tell you how many of those threads are already spoken for.
 The first count measures thread permits held by `ProcessSpec::thread`
 workers. If it stays at the pool's numeric limit, check how long those workers
 keep their permits before changing the thread ceiling. A thread blocked on
-I/O still holds its permit. An `unknown` size means there's no host runtime
+I/O still holds its permit. A size of `unknown` (`:unknown` in Elixir) means there's no host runtime
 serving that pool.
 
 ## Count the work before timing it
@@ -134,7 +134,7 @@ fprof:analyse([{callers, true}]).
 Find the set constructor in the call graph. Its `OWN` time covers the function's
 own execution, while `ACC` includes the functions it called. A large
 difference sends you one level deeper into the graph. If you prefer a Mix
-task, you can get the Elixir call graph directly from a terminal.
+task, run this command from the Mix project directory containing `mix.exs`.
 
 ```sh
 dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --callers

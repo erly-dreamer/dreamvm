@@ -18,6 +18,12 @@ peer. Use this example value only for the local exercise.
 dreamvm daemon --name worker@127.0.0.1 --cookie arc-demo --otp-root auto --start kernel
 ```
 
+In this bare directory there is no release boot script. `--otp-root auto`
+finds the OTP libraries through `erl` on your path. `--start kernel` starts
+OTP's core services, including the `global` name registry used below.
+The remote call to `:erlang.node/0` works with just that setup because
+the VM implements the function directly. It needs no Elixir application.
+
 The part before `@` names this VM. The part after it tells a peer where to
 dial. Here both VMs will run on your machine, so loopback works. Use
 `--name` for a long name such as `worker@beam.example.org` or the IP address
@@ -178,6 +184,9 @@ join it with `pg:join(workers, self())` or `:pg.join(:workers, self())`.
 
 ## Join from Rust
 
+If both your nodes run Erlang or Elixir, continue with
+[TLS and cluster topologies](02-tls-quic-and-topologies.md).
+
 In a Rust binary project, add these dependencies to `Cargo.toml`. Tokio
 drives the asynchronous entry point. The `cluster` feature exposes the
 node types in `dreamvm::distribution`.
@@ -213,6 +222,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 When you see `client@127.0.0.1 reached worker@127.0.0.1`, the worker has
 accepted a connection from a Rust program. To the other nodes, the client's
 identity has exactly the same shape as the one you gave your Erlang shell.
+
+To watch the worker disconnect, insert this before `vm.stop()` and run the
+client again. `with_process` gives the monitor a local mailbox. Stop the
+worker in its terminal when the client prints the prompt.
+
+```rust
+use dreamvm::prelude::{Delivery, atom};
+use std::time::Duration;
+
+vm.node().with_process(async |ctx| -> Result<(), Box<dyn std::error::Error>> {
+    let args = [peer.as_atom().clone(), atom("true")];
+    let _: bool = ctx.apply("erlang", "monitor_node", &args).await?;
+    println!("Stop {peer} now");
+    match ctx.recv_timeout::<()>(Duration::from_secs(90)).await? {
+        Delivery::NodeDown { node, .. } if node == peer => println!("{node} disconnected"),
+        _ => return Err("expected the worker to disconnect".into()),
+    }
+    Ok(())
+}).await??;
+```
 
 If you need both ends in a test, `VmCluster` starts the nodes and gives them
 a private loopback EPMD. Replace `src/main.rs` with this version and run it

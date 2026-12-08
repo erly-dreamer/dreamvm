@@ -1,9 +1,9 @@
 # Run on virtual time
 
-Test a 30-day deadline in Erlang or Elixir without waiting a month for the
-result. You'll run a month-end worker on DREAM's virtual clock, then use Rust
-to check how much time passed and whether two workers' replies add up to 42
-across different schedules.
+Test a 30-day deadline without waiting a month for the result. DREAM's
+simulator runs compiled Erlang, Elixir, and Gleam bytecode on a virtual
+clock. For native Rust processes such as a `TypedGenServer` or `GrainSpec`, use a
+[live test](01-testing-rust-and-beam.md#receive-a-message-from-a-live-process).
 
 ## Let a timer expire
 
@@ -34,8 +34,9 @@ total() ->
 ```
 
 Compile it with Erlang/OTP's `erlc`. The resulting `.beam` file is the
-program DREAM loads. The CLI starts the exported `close_month/0` function
-(the `/0` means it takes no arguments).
+program DREAM loads. Pass a compiled file or directory with `--pa` to
+load its bytecode on each simulated node. The CLI starts the exported
+`close_month/0` function (the `/0` means it takes no arguments).
 
 ```sh
 erlc nap_timer.erl
@@ -75,7 +76,8 @@ end
 ```
 
 Compile the worker and copy the `Process` module from your Elixir
-installation. Each `--pa` gives the simulator a compiled module to load.
+installation. The compiler prefixes Elixir module names with `Elixir.`,
+so the CLI knows `NapTimer` as `Elixir.NapTimer`.
 
 ```sh
 elixirc nap_timer.ex
@@ -83,6 +85,13 @@ cp "$(elixir -e 'IO.write(:code.which(Process))')" .
 dreamvm test --sim --nodes 1 --pa Elixir.NapTimer.beam --pa Elixir.Process.beam \
   --module Elixir.NapTimer --function close_month
 ```
+
+In a Mix project, run `MIX_ENV=test mix compile` and pass
+`--pa _build/test/lib/<app>/ebin` with your app's name, adding
+`--pa "$(elixir -e 'IO.write(:code.lib_dir(:elixir, :ebin))')"` for
+standard library modules such as `Process`. Use stock `elixirc` for
+ordinary Elixir code or `dreamvm elixirc` when compilation needs DREAM's
+bundled modules.
 
 By the time either command reports success, the worker has waited 65 seconds
 and then another 30 days on its own clock. Each time it parked, the node
@@ -111,6 +120,39 @@ With the same bytecode, starting state, configuration, seed, and controlled
 inputs, you can repeat a schedule. Changing the seed lets you ask a different
 question. If either worker can send the first amount, does the total still
 come out to 42?
+
+## Advance virtual time from inside a scenario
+
+From Erlang or Elixir, run the scenario with `dreamvm test --sim` and skip
+the Cargo examples below. Once a worker holds a lease, its coordinator can
+move the clock forward by 65 seconds with `dreamvm_sim:advance_time/1` in
+Erlang or `DreamVM.Sim.advance_time/1` in Elixir.
+
+```erlang
+ok = dreamvm_sim:advance_time(65000),
+receive after 1 -> ok end.
+```
+
+```elixir
+:ok = DreamVM.Sim.advance_time(65_000)
+Process.sleep(1)
+```
+
+The first call requests a relative jump. Waiting in the second expression
+gives the scheduler a turn boundary at which to apply it and wake due timers.
+A relative timeout starts when the worker arms it, so let it set its timer
+before requesting the jump.
+
+The CLI loads `dreamvm_sim` for you. To use the Elixir wrapper, copy it
+from DREAM's Elixir runtime and add `--pa Elixir.DreamVM.Sim.beam` to the
+command that runs your scenario.
+
+```sh
+dreamvm elixir -e '
+  {DreamVM.Sim, beam, _} = :code.get_object_code(DreamVM.Sim)
+  File.write!("Elixir.DreamVM.Sim.beam", beam)
+'
+```
 
 ## Try the same property from Cargo
 
@@ -163,7 +205,9 @@ even when the messages took different paths.
 
 With `SimCluster`, the clock belongs to the whole cluster. In a separate
 file, `tests/report_cluster.rs`, run the month-end worker on the second node
-and read the elapsed virtual time back from Rust.
+and read the elapsed virtual time back from Rust. In the constructor,
+`2` sets the number of schedulers per node, `42` is the seed, and the bare
+name `"b"` becomes the node name `b@sim`.
 
 ```rust
 use dreamvm_test::{Atom, SimCluster, TestVmError};
@@ -182,43 +226,8 @@ fn closing_on_b_advances_cluster_time() -> Result<(), TestVmError> {
 
 Run `cargo test --test report_cluster`. Both nodes have the module, but only
 `b@sim` runs the worker. Its deadlines advance the shared clock far enough
-for a whole month to pass. Rust drives the test while the simulated nodes
-execute compiled BEAM code. Use a [live test](01-testing-rust-and-beam.md)
-when the process under test runs native Rust.
-
-Sometimes the test itself knows when time should move. In the lease scenario,
-a worker has already acquired its lease when the coordinating process runs
-one of these pairs of expressions inside the simulation.
-
-```erlang
-ok = dreamvm_sim:advance_time(65000),
-receive after 1 -> ok end.
-```
-
-In Elixir the coordinator can request the same jump and yield with a timer.
-
-```elixir
-:ok = DreamVM.Sim.advance_time(65_000)
-Process.sleep(1)
-```
-
-The first call requests a relative jump. Waiting in the second expression
-gives the scheduler a turn boundary at which to apply it and wake due timers.
-From Rust, `advance_timers_to` takes an **absolute** virtual millisecond.
-A relative timeout starts when the process arms it, so moving the clock
-before starting that process simply gives it a later starting time.
-
-The CLI loads `dreamvm_sim` for you. For an Elixir scenario that calls
-`DreamVM.Sim`, copy the wrapper from DREAM's Elixir runtime into your
-working directory. Add `--pa Elixir.DreamVM.Sim.beam` to the Elixir timer
-command when you run that scenario.
-
-```sh
-dreamvm elixir -e '
-  {DreamVM.Sim, beam, _} = :code.get_object_code(DreamVM.Sim)
-  File.write!("Elixir.DreamVM.Sim.beam", beam)
-'
-```
+for a whole month to pass. To move the clock from Rust yourself,
+`advance_timers_to` takes an **absolute** virtual millisecond.
 
 Now give the two workers something they can't both have. In
 [Chaos and shrinking](03-chaos-and-shrinking.md), only the holder of the
