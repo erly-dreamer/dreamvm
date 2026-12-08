@@ -7,11 +7,13 @@ counter will accept whole hiking parties and remember the largest party
 alongside the total number of hikers.
 
 A **schema** describes the shape of the saved data. When a grain wakes,
-DREAM passes the stored schema version and bytes to your code so it can
-**upcast** older data one version at a time. Rust grains define these
-conversions on `GrainSpec`, while Elixir and Erlang grains use the
-[corresponding BEAM callbacks](../durable-grains.md#write-grains-in-elixir-and-erlang)
-for saved terms, the values those languages pass in messages.
+DREAM passes the stored schema version to your code so it can **upcast**
+older data one version at a time. Rust grains convert bytes on `GrainSpec`.
+In an [Erlang or Elixir grain](../durable-grains.md#write-grains-in-elixir-and-erlang),
+`upcast/2` converts the saved state term and `upcast_entry/2` converts a
+journal entry's payload before replay. To upgrade stored data for passivated
+grains ahead of their next call, pass the grain type to Erlang's
+`dreamvm_grain:rewrite/1` or Elixir's `DreamVM.Grain.rewrite/1`.
 
 ## Keep the address and change what it remembers
 

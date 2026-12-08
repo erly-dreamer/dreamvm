@@ -14,7 +14,8 @@ code directly with Erlang/Elixir and the DREAM CLI. You can use them without Rus
 
 Keep test modules in `fixtures/` and use a Linux runner with the
 [matching DREAM CLI](../install.md) on its path. Only the oracle job also
-needs Rustup and a Rust crate at the repository root.
+needs Rustup and a Rust crate at the repository root. For Erlang-only CI,
+keep the `.erl` fixtures and omit `elixir-version` in each setup step.
 
 - OTP is Erlang's runtime and libraries. `erlc` and `elixirc` compile Erlang and Elixir into bytecode.
 - An `ebin` directory holds compiled modules. Pass it to the simulator with `--pa` to load them.
@@ -42,7 +43,9 @@ jobs:
         run: |
           mkdir -p fixtures/ebin
           erlc -o fixtures/ebin fixtures/lease_gate.erl
-          elixirc -o fixtures/ebin fixtures/lease_gate.ex
+          if [ -f fixtures/lease_gate.ex ]; then
+            elixirc -o fixtures/ebin fixtures/lease_gate.ex
+          fi
       - run: cargo test --locked --test lease_oracle
 ```
 
@@ -107,8 +110,9 @@ Build the fixtures with the workflow commands, then put this test in
 whereas Elixir modules are loaded from the `.beam` bytes that `elixirc` wrote
 (keeping the `Elixir.` prefix in the module name). Use
 `#[dreamvm_test::test(elixir)]` whenever your test loads Elixir modules that
-call Elixir's standard library, or `#[dreamvm_test::test(otp)]` for
-Erlang-only suites.
+call Elixir's standard library. For Erlang alone, use
+`#[dreamvm_test::test(otp)]`, omit the `include_bytes!` line, and keep only
+`"lease_gate"` in the loop's module list.
 
 ```rust
 use dreamvm_test::{Atom, OtpOracle, OwnedTerm, TestVmError, Vm};
@@ -278,15 +282,23 @@ and uploads the first failing schedule.
           elixir-version: "1.20.5"
           version-type: strict
       - name: Compile the scenarios and their fixtures
+        shell: bash
         run: |
           mkdir -p fixtures/ebin
           erlc -o fixtures/ebin fixtures/*.erl
-          elixirc -o fixtures/ebin fixtures/*.ex
+          if compgen -G 'fixtures/*.ex' >/dev/null; then
+            elixirc -o fixtures/ebin fixtures/*.ex
+          fi
       - name: Sweep simulated writes
         id: sweep
+        shell: bash
         run: |
           mkdir -p failures
-          for entry in write_probe Elixir.WriteProbe; do
+          entries=(write_probe)
+          if [[ -f fixtures/write_probe.ex ]]; then
+            entries+=(Elixir.WriteProbe)
+          fi
+          for entry in "${entries[@]}"; do
             dreamvm test --sim --pa fixtures/ebin \
               --module "$entry" --function run \
               --nodes 1 --schedulers 2 \
@@ -327,7 +339,9 @@ artifact=${2:?supply the extracted .sim.cbor path}
 
 mkdir -p fixtures/ebin
 erlc -o fixtures/ebin fixtures/*.erl
-elixirc -o fixtures/ebin fixtures/*.ex
+if compgen -G 'fixtures/*.ex' >/dev/null; then
+  elixirc -o fixtures/ebin fixtures/*.ex
+fi
 status=0
 result=$(dreamvm test --sim --pa fixtures/ebin --replay "$artifact" --json) || status=$?
 printf '%s\n' "$result"

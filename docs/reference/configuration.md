@@ -48,6 +48,10 @@ seeds = 50
 nodes = 3
 ```
 
+For a rebar3 application, set `runtime = "otp"` and
+`beam = { kind = "rebar3" }` under `[project]`. This bundles the Erlang/OTP
+libraries and uses rebar3 to compile your application.
+
 Declare Rust dependencies in `Cargo.toml` and BEAM dependencies in `mix.exs`,
 `gleam.toml`, or `rebar.config`. Use `config/*.exs` or `sys.config` for the
 settings your OTP applications read once the VM starts.
@@ -307,7 +311,7 @@ topology, and TLS/mTLS transport.
 | `node.cookie_mode` | `"auto-mint" \| "warn-if-missing" \| "fail-if-missing"` | `"auto-mint"` | Policy when no cookie is configured and the cookie file is absent (see table below; snake_case aliases are also accepted). Overridden by `DREAMVM_COOKIE_MODE`. |
 | `node.epmd_mode` | `"auto" \| "embedded" \| "external" \| "private" \| "none"` | `"auto"` | EPMD discovery mode (see table below). Overridden by `--epmd-mode` or `DREAMVM_EPMD_MODE`. |
 | `node.epmd` | `"ip:port"` string | `"127.0.0.1:4369"` | Explicit EPMD socket address, parsed as a numeric `SocketAddr` (no DNS lookup; a bare host without port is rejected). Overridden by `--epmd-address`, `DREAMVM_EPMD_ADDRESS`, `DREAMVM_EPMD_PORT`, or `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT`. `ERL_EPMD_ADDRESS` is a comma-separated list: DREAM uses its first IPv4 or IPv6 address and rejects a list without one. |
-| `node.transport` | `"tcp" \| "tls" \| "quic"` | `"tcp"` | Distribution wire transport (`inet_tcp_dist`, `inet_tls_dist`, or `inet_quic_dist`). |
+| `node.transport` | `"tcp" \| "tls" \| "quic"` | `"tcp"` | `dreamvm daemon` listens on TCP, with TLS when credentials are configured. The manifest accepts `"quic"`. To open a QUIC listener, configure it through the [Rust `NamedVm` API](../guides/distribution/02-tls-quic-and-topologies.md#carry-distribution-over-quic). |
 | `node.topology` | `"full-mesh" \| "hub-tier"` | `"full-mesh"` | Cluster connection topology (`hub-tier` keeps `O(N)` worker sockets; snake_case aliases are also accepted). |
 | `node.seed_nodes` | array of `"name@host"` strings | `[]` | Peer nodes dialed on boot and reconnected on drop. The node's own name is ignored; order is preserved. |
 | `node.net_ticktime` | duration | `"60s"` | Distribution net tick interval. |
@@ -436,7 +440,7 @@ target family aliases are `ios`, `tvos`, `macos`, `linux-musl`, `linux`,
 Invalid configuration fails fast at parse/validation time (`dreamvm config check`,
 `dreamvm check --only-config`, and `dreamvm daemon --check` exit with status `2`):
 
-- Unknown keys in any table are rejected (`deny_unknown_fields`).
+- An unrecognized configuration key is an error.
 - A `[project]` table (including a profile's or target's) cannot set both `beam`
   and `beam_projects`, even `beam_projects = []`.
 - `[node]` `port_range` requires `min <= max`; `[node] epmd` must be a valid
@@ -470,8 +474,11 @@ executable, choose runtime features with `[build] runtime_features`.
 
 ## Recognized environment variables
 
-Every DREAM-owned variable uses the `DREAMVM_*` prefix. Standard upstream OTP,
-Elixir, and Rust variables keep their upstream names verbatim.
+Most DREAM settings use the `DREAMVM_*` prefix. DREAM also accepts
+`ERL_COOKIE` as a [cookie source](#cookie-precedence) and `ERL_DIST_PORT`
+to select a fixed distribution port and bypass EPMD. Both are DREAM
+extensions. In stock OTP, the corresponding fixed-port flag is
+`-erl_epmd_port PORT`.
 
 | Category | Variables |
 | --- | --- |
@@ -481,7 +488,8 @@ Elixir, and Rust variables keep their upstream names verbatim.
 | Logging and observability | `DREAMVM_LOG`, `DREAMVM_LOG_LEVEL`, `DREAMVM_LOG_FORMAT`, `DREAMVM_LOG_FILE`, `DREAMVM_HEALTH_BIND`, `DREAMVM_CRASHDUMP_FORMAT`, `DREAMVM_COMPAT_REPORT` |
 | Runtime roots and caches | `DREAMVM_RELEASE_ROOT`, `DREAMVM_OTP_ROOT`, `DREAMVM_ELIXIR_ROOT`, `DREAMVM_BEAM_LIB_DIRS`, `DREAMVM_BOOT_CACHE_DIR`, `DREAMVM_NO_BOOT_CACHE`, `DREAMVM_NO_EVAL_CACHE` |
 | Build, dev, and profiling | `DREAMVM_BIN`, `DREAMVM_BUILD_SCRATCH_DIR`, `DREAMVM_BUILD_PACKAGE_CACHE`, `DREAMVM_BUILD_TOOL_CACHE`, `DREAMVM_BUILD_VERBOSE`, `DREAMVM_EMBED_OTP_ARCHIVE`, `DREAMVM_EMBED_OTP_ROOT`, `DREAMVM_EMBED_OTP_ZIP_POLICY`, `DREAMVM_EMBED_ELIXIR_ARCHIVE`, `DREAMVM_EMBED_ELIXIR_ROOT`, `DREAMVM_EMBED_ELIXIR_ZIP_POLICY`, `DREAMVM_DEV`, `DREAMVM_DEV_CRATES_DIR`, `DREAMVM_DEV_GENERATION`, `DREAMVM_JITDUMP`, `DREAMVM_PERF_MAP`, `DREAMVM_BISECT_SCENARIO`, `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`, `DREAMVM_BISECT_WORKTREE` |
-| Upstream OTP / Elixir / Rust (preserved verbatim) | `ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS`, `ERL_OTP29_FLAGS`, `ERL_EPMD_ADDRESS`, `ERL_EPMD_PORT`, `ERL_DIST_PORT`, `ERL_LIBS`, `ERL_COOKIE`, `ERL_CRASH_DUMP`, `ERL_CRASH_DUMP_SECONDS`, `ERL_CRASH_DUMP_BYTES`, `ERL_INET_ETC_DIR`, `ERL_ROOTDIR`, `ROOTDIR`, `ERL_THREAD_POOL_SIZE`, `ELIXIR_ERL_OPTIONS`, `RELEASE_ROOT`, `RELEASE_VSN`, `RELEASE_NODE`, `RELEASE_COOKIE`, `RELEASE_DISTRIBUTION`, `RELEASE_SYS_CONFIG`, `RELEASE_VM_ARGS`, `RELEASE_BOOT_SCRIPT`, `RELEASE_TMP`, `RELEASE_PROG`, `MIX_ENV`, `HEX_HOME`, `HEART_COMMAND`, `HEART_NO_KILL`, `HEART_KILL_SIGNAL`, `RUN_ERL_DISABLE_FLOWCNTRL`, `RUN_ERL_LOG_GENERATIONS`, `RUN_ERL_LOG_MAXSIZE`, `RUST_LOG`, `RUST_MIN_STACK`, `CARGO_*` |
+| DREAM distribution extensions | `ERL_DIST_PORT`, `ERL_COOKIE` |
+| Upstream OTP / Elixir / Rust | `ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS`, `ERL_OTP29_FLAGS`, `ERL_EPMD_ADDRESS`, `ERL_EPMD_PORT`, `ERL_LIBS`, `ERL_CRASH_DUMP`, `ERL_CRASH_DUMP_SECONDS`, `ERL_CRASH_DUMP_BYTES`, `ERL_INET_ETC_DIR`, `ERL_ROOTDIR`, `ROOTDIR`, `ERL_THREAD_POOL_SIZE`, `ERL_MAX_PORTS`, `ELIXIR_ERL_OPTIONS`, `RELEASE_ROOT`, `RELEASE_VSN`, `RELEASE_NODE`, `RELEASE_COOKIE`, `RELEASE_DISTRIBUTION`, `RELEASE_SYS_CONFIG`, `RELEASE_VM_ARGS`, `RELEASE_BOOT_SCRIPT`, `RELEASE_TMP`, `RELEASE_PROG`, `MIX_ENV`, `HEX_HOME`, `HEART_COMMAND`, `HEART_NO_KILL`, `HEART_KILL_SIGNAL`, `RUN_ERL_DISABLE_FLOWCNTRL`, `RUN_ERL_LOG_GENERATIONS`, `RUN_ERL_LOG_MAXSIZE`, `RUST_LOG`, `RUST_MIN_STACK`, `CARGO_*` |
 
 `dreamvm build` reads only the variables that shape the executable it
 assembles: `DREAMVM_MANIFEST`, `DREAMVM_CONFIG`, `DREAMVM_PROFILE`,
@@ -501,6 +509,10 @@ order: `vm.args`, `ERL_OTP29_FLAGS`, `ERL_AFLAGS`, the command line,
 arguments, and ignores the flag variables.
 
 ## Full example
+
+This Mix application supplies its compiled `ebin` directories directly. For
+a rebar3 application, use the [rebar3 settings](#quick-start) in `[project]`
+and omit the Mix code paths.
 
 ```toml
 [project]
@@ -555,6 +567,5 @@ health_bind = "0.0.0.0:9090"
 
 [observability.crashdump]
 enabled = true
-path = "/var/log/dream/n1.dump"
 format = "both"
 ```

@@ -9,18 +9,18 @@ what happens next.
 
 ## Isolation is what makes it work
 
-Lightweight concurrency is common. Go has goroutines, Rust has Tokio tasks, and
-both are cheap enough to spawn in large numbers.
+Lightweight concurrency is common. Go has goroutines, and Tokio, a runtime
+for asynchronous Rust code, can schedule many tasks on a few threads.
 
 What the BEAM adds is that a process cannot corrupt another one. It has no
 pointer into a neighbour's memory, so when it fails, the failure is confined to
 state nobody else can observe. That is what makes restarting a *complete*
 repair rather than a hopeful one.
 
-Compare the usual alternative. A Tokio task that panics while holding a `Mutex`
-poisons it; tasks sharing an `Arc` can leave the shared value in a half-updated
-state that outlives the panic. Restarting the task does not restore the
-invariant, because the damage is not in the task.
+Rust tasks can share ownership of a value through an `Arc`, a reference-counted
+pointer. A `Mutex` is a lock that gives one task at a time access to that value.
+If a task panics halfway through an update, the next task can find the data
+partly changed. Restarting the failed task leaves that shared value in place.
 
 ## Which is why "let it crash" works
 
@@ -32,7 +32,8 @@ instead.
 The reasoning goes:
 
 1. Some errors are part of the protocol: a bad password, a missing record. The
-   caller has a real response, so return a `Result`.
+   caller can act on the response. In Rust, return a `Result`, which carries
+   either a successful value or an error.
 2. Some errors mean an assumption broke: a state machine in an impossible
    state, a dependency failing in a way retrying will not fix. The local code
    has no better response than starting over.
@@ -71,7 +72,7 @@ restarts your process cleanly.
 Restart budgets keep supervision bounded. A supervisor that exceeds its
 intensity gives up and terminates, escalating to *its* supervisor. Restarting
 clears transient bad state; a process that keeps dying has a persistent fault,
-and looping forever would hide it.
+and repeated restarts would hide it.
 
 ## Messages are copied
 
@@ -117,10 +118,9 @@ The extension is additive. Pure BEAM code observes BEAM semantics unchanged;
 what DREAM adds is available to code that asks for it.
 
 Isolation is a property of the *model*, and Rust still lets you opt out. Two
-native processes can capture the same `Arc<Mutex<_>>`, and then a panic in one
-leaves the other holding poisoned shared state. The recovery guarantees above
-stop applying to any state you share directly. Prefer passing values in
-messages, and share memory only where you accept the same risk between threads.
+native processes can capture the same `Arc<Mutex<_>>`. If one panics during
+an update, the other still holds a reference to that state. Prefer passing
+values in messages when restarting a process needs to clear its state.
 
 ## Related
 

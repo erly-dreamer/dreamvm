@@ -62,10 +62,10 @@ impl HandleCall<Quote> for Prices {
 ```
 
 `#[term(tuple)]` encodes `Quote` as a tagged BEAM tuple, such as
-`{:quote, 3}` in Elixir. A `TypedGenServer` is a Rust server that declares
-which messages it handles. `Calls` expect a reply, `Cast` is for one-way
-requests, and `Info` is for ordinary mailbox messages. `NoMessage` marks
-a category this server does not handle.
+`{quote, 3}` in Erlang or `{:quote, 3}` in Elixir. A `TypedGenServer` is a
+Rust server that declares which messages it handles. `Calls` expect a reply,
+`Cast` is for one-way requests, and `Info` is for ordinary mailbox messages.
+`NoMessage` marks a category this server does not handle.
 
 ## Map actor call failures to HTTP responses
 

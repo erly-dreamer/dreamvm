@@ -20,7 +20,10 @@ you start the process, hold its `Pid` or `ProcessHandle`, and handle lookup,
 concurrent startup races, and retries yourself if it dies.
 
 Grains invert that contract. A grain is **identity-addressed** by
-`{GrainType, GrainId}` (for example, `{"ledger_grain", "acct-alice"}`):
+`{GrainType, GrainId}`. The type is an atom. For an account with a binary ID,
+the key is `{ledger_grain, <<"acct-alice">>}` in Erlang or
+`{:ledger_grain, "acct-alice"}` in Elixir. The Rust caller supplies the
+grain type as a type parameter.
 
 ```rust,ignore
 // No spawn step precedes the call: DREAM wakes "acct-alice" on first use
@@ -40,12 +43,13 @@ let balance = alice
 
 For Rust developers, grains act like sharded single-writer state machines
 backed by fenced persistence instead of shared lock tables. For Erlang and
-Elixir developers, grains act like `GenServer` processes whose placement,
-passivation, split-brain fencing, and workflow replay are handled by the VM.
+Elixir developers, a grain handles requests like an Erlang `gen_server` or
+Elixir `GenServer`. The VM handles placement, passivation, split-brain fencing,
+and workflow replay.
 
 ## How VM-native grains avoid common failure modes
 
-Userland OTP registries (`Horde`, `Swarm`, `syn`, `:global`) run above ERTS, so
+Registries such as OTP's `global`, `Horde`, `Swarm`, and `syn` run above ERTS, so
 registry gossip, process creation, message dispatch, and persistence happen in
 separate steps. Putting grain placement and fencing inside DREAM closes five
 recurring failure modes:

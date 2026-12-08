@@ -44,6 +44,11 @@ dreamvm test --sim --nodes 1 --pa nap_timer.beam \
   --module nap_timer --function close_month
 ```
 
+In a rebar3 project, put `nap_timer.erl` in the application's `src/`
+directory and run `rebar3 as test compile`. In the simulation command above,
+replace `--pa nap_timer.beam` with `--pa _build/test/lib/<app>/ebin`,
+substituting your OTP application's name for `<app>`.
+
 In Elixir, save `nap_timer.ex`. Use `Process.sleep/1` for the deadline and
 capture the parent's address before spawning the two senders.
 

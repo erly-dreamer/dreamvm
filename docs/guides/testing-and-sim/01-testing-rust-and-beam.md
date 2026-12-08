@@ -191,8 +191,8 @@ whether DREAM and stock OTP agree on that result.
 
 ## Check what a live peer observes
 
-If you work entirely in Elixir, skip the Rust harness and
-[observe a live peer from IEx](../distribution/02-tls-quic-and-topologies.md#see-a-connection-go-down).
+From the Erlang shell (`erl`) or Elixir's IEx (`iex`), you can
+[watch a live peer disconnect](../distribution/02-tls-quic-and-topologies.md#see-a-connection-go-down).
 In an async Rust test, `TestCluster` connects two nodes over loopback TCP
 in one process. Read the peer list from node A's point of view before
 stopping B.

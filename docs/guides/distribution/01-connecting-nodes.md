@@ -21,7 +21,7 @@ dreamvm daemon --name worker@127.0.0.1 --cookie arc-demo --otp-root auto --start
 In this bare directory there is no release boot script. `--otp-root auto`
 finds the OTP libraries through `erl` on your path. `--start kernel` starts
 OTP's core services, including the `global` name registry used below.
-The remote call to `:erlang.node/0` works with just that setup because
+The remote call to `erlang:node/0` (Elixir's `:erlang.node/0`) works because
 the VM implements the function directly. It needs no Elixir application.
 
 The part before `@` names this VM. The part after it tells a peer where to

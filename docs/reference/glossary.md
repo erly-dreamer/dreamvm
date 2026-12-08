@@ -121,8 +121,8 @@ start it, its restart type, and how long it gets to shut down.
 abnormal exit), or `temporary` (never restart).
 
 **Restart intensity**: the budget, such as "at most 3 restarts in 60 seconds".
-Exceeding it makes the supervisor give up and terminate, escalating the failure
-rather than looping forever.
+A supervisor that exceeds this budget terminates, so its own supervisor
+can decide what to restart.
 
 **Supervision tree**: the nested structure of supervisors and workers that
 makes up an application.
@@ -160,6 +160,9 @@ access the same table inside a VM. See [Shared state](../guides/shared-state.md)
 to and from terms. See [Messages and terms](../guides/messages-and-terms.md).
 
 ## Scheduling
+
+**Tokio** is a runtime for asynchronous Rust code. Its worker threads can
+run other tasks while one waits for a socket or timer.
 
 **Scheduler**: a thread that runs processes. The BEAM runs many processes on a
 small number of scheduler threads.
@@ -307,6 +310,13 @@ distribution connection. A node that successfully connects is a full peer.
 Use TLS when the connection also needs encryption.
 
 ## Building DREAM
+
+**Cargo** is Rust's build tool and package manager. It reads `Cargo.toml`,
+resolves dependencies, and builds and tests the package.
+
+**Crate** is a unit the Rust compiler builds, such as a library or an
+executable. One Cargo package can contain both a library crate and a binary
+crate that uses it.
 
 **ebin** is an OTP application's directory of compiled `.beam` modules and
 its `.app` application descriptor. Add the `ebin` directory to the VM's
