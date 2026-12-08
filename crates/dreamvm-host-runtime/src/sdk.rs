@@ -1076,8 +1076,8 @@ impl AsyncCtx {
 
     /// Canonical `erly_symbols::Pid` of this process.
     #[must_use]
-    pub fn self_pid(&self) -> Pid {
-        self.inner.self_pid()
+    pub fn pid(&self) -> Pid {
+        self.inner.pid()
     }
 
     /// Owning [`Node`] handle.
@@ -1511,8 +1511,8 @@ impl ThreadCtx<'_, '_> {
 
     /// Canonical `erly_symbols::Pid` of this OS-thread process.
     #[must_use]
-    pub fn self_pid(&self) -> Pid {
-        self.inner.self_pid()
+    pub fn pid(&self) -> Pid {
+        self.inner.pid()
     }
 
     /// Process-bound `CoreResourceOwner` capability.
@@ -1823,8 +1823,8 @@ impl Fiber<'_> {
 
     /// Returns this fiber's canonical [`Pid`].
     #[must_use]
-    pub fn self_pid(&self) -> Pid {
-        self.inner.self_pid()
+    pub fn pid(&self) -> Pid {
+        self.inner.pid()
     }
 
     /// Borrows this fiber's [`CoreResourceOwner`] capability.
@@ -2501,7 +2501,7 @@ impl ServiceInitContext<'_> {
     /// Canonical PID assigned to the initializing service.
     #[inline]
     #[must_use]
-    pub fn self_pid(&self) -> Pid {
+    pub fn pid(&self) -> Pid {
         self.node.core.inner.raw_to_erly_pid(self.raw_pid)
     }
 
@@ -2536,7 +2536,7 @@ impl ServiceContext<'_> {
     /// Canonical PID of this service.
     #[inline]
     #[must_use]
-    pub fn self_pid(&self) -> Pid {
+    pub fn pid(&self) -> Pid {
         self.node.core.inner.raw_to_erly_pid(self.raw_pid)
     }
 
@@ -2968,8 +2968,8 @@ impl SerializedServiceContext<'_> {
     /// Canonical PID of this service.
     #[inline]
     #[must_use]
-    pub fn self_pid(&self) -> Pid {
-        self.async_ctx.self_pid()
+    pub fn pid(&self) -> Pid {
+        self.async_ctx.pid()
     }
 
     /// The VM-internal word for this service's pid.
@@ -5910,7 +5910,7 @@ async fn query_self_is_sensitive(
             .apply_typed_caught::<((Atom, Atom), Atom), _>(
                 &dreamvm_nif::mfa!("erlang", "process_info", 2),
                 (
-                    core_ctx.self_pid(),
+                    core_ctx.pid(),
                     (Atom::known("dictionary"), Atom::known(PROBE_KEY)),
                 ),
             )
@@ -10173,17 +10173,6 @@ impl Node {
                 },
             ),
         }
-    }
-
-    /// Synchronous host-thread sibling of [`Self::reply`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError`] if the reply cannot be encoded or the VM stopped.
-    /// As with `gen_server:reply/2`, a reply to a caller that has exited is
-    /// dropped.
-    pub fn reply_blocking<R: BeamEncode>(&self, to: ReplyTo, reply: R) -> Result<(), SendError> {
-        crate::blocking::run(|| self.reply(to, reply))
     }
 
     /// `gen_server:call(To, Req, Timeout)`. One deadline covers resolving

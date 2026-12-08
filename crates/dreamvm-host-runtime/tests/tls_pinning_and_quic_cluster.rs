@@ -163,7 +163,7 @@ async fn named_vm_mutual_tls_enforces_x509_cn_san_node_name_pinning() {
     let reply: String = alpha
         .node()
         .with_process(async move |ctx: &mut AsyncCtx| {
-            let self_pid = ctx.self_pid();
+            let self_pid = ctx.pid();
             alpha_node
                 .send(target, (self_pid, "pinned".to_owned()))
                 .await
@@ -342,7 +342,7 @@ async fn live_two_node_multistream_quic_causal_lanes_bulk_offload_and_monitor_do
     let (echoed_sum, echoed_len) = vm1
         .node()
         .with_process(async move |ctx: &mut AsyncCtx| {
-            let self_pid = ctx.self_pid();
+            let self_pid = ctx.pid();
             for seq in 0..16u64 {
                 for target_pid in &pids_for_client {
                     ctx.send(target_pid.clone(), (self_pid.clone(), seq))

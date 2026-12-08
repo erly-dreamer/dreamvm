@@ -135,7 +135,7 @@ fn table_specs_resolve_remote_nodes_and_reject_unknown_slots() {
     }
 
     impl Host for NodeHost {
-        fn self_pid(&self) -> RawWord {
+        fn pid(&self) -> RawWord {
             RawWord::NIL
         }
 

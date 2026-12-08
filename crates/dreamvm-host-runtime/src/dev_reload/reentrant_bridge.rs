@@ -1837,7 +1837,7 @@ impl HostOpsCtx<'_> {
         match &self.mode {
             HostOpsMode::Start { .. } => false,
             HostOpsMode::Async { handle, host, .. } => {
-                host.stopped.load(Ordering::Acquire) || !host.dir.is_alive(handle.self_pid())
+                host.stopped.load(Ordering::Acquire) || !host.dir.is_alive(handle.pid())
             }
             #[cfg(feature = "fiber")]
             HostOpsMode::Fiber { self_pid, host, .. } => {
@@ -1846,7 +1846,7 @@ impl HostOpsCtx<'_> {
             HostOpsMode::Thread { raw_ctx, host, .. } => {
                 raw_ctx.is_cancelled()
                     || host.stopped.load(Ordering::Acquire)
-                    || !host.dir.is_alive(raw_ctx.self_pid())
+                    || !host.dir.is_alive(raw_ctx.pid())
             }
         }
     }
@@ -2040,7 +2040,7 @@ extern "C" fn host_send_sync_cb(tok: *mut c_void, dest: DevOwnedSlab, msg: DevOw
                     HostOpsMode::Async { handle, .. } => match route {
                         SendRoute::Local(to) => handle.send(to, payload),
                         SendRoute::Remote(remote) => {
-                            host.send_remote(handle.self_pid(), &remote, &payload);
+                            host.send_remote(handle.pid(), &remote, &payload);
                         }
                         SendRoute::Dropped => {}
                     },
@@ -2067,7 +2067,7 @@ extern "C" fn host_send_sync_cb(tok: *mut c_void, dest: DevOwnedSlab, msg: DevOw
                         match route {
                             SendRoute::Local(to) => raw_ctx.send(to, payload),
                             SendRoute::Remote(remote) => {
-                                host.send_remote(raw_ctx.self_pid(), &remote, &payload);
+                                host.send_remote(raw_ctx.pid(), &remote, &payload);
                             }
                             SendRoute::Dropped => {}
                         }
@@ -2198,7 +2198,7 @@ extern "C" fn host_thread_call_gen_cb(
                         Err(e) => thread_err_step(e),
                     };
                 };
-                if target_raw == raw_ctx.self_pid() {
+                if target_raw == raw_ctx.pid() {
                     return thread_err_step(DevStatus::InvalidState);
                 }
                 let req_det = match take_host_owned_slab(&mut req_g.0, &host.resources) {
@@ -2920,7 +2920,7 @@ fn build_host_async_task(state: DevOwnedState) -> PreparedReentrantBox {
         Box::pin(async move {
             let state = state;
             let (handle, host, owner) = start_args.into_parts();
-            let self_pid = handle.self_pid();
+            let self_pid = handle.pid();
             let signal = LeafWakeSignal::new(Waker::noop().clone());
             let mut active_op: Option<ActiveHostFuture> = None;
             let mut pending_input: Option<HostResumeInput> = Some(HostResumeInput::Poll);
@@ -3282,7 +3282,7 @@ fn build_host_thread_task(state: DevOwnedState) -> PreparedReentrantBox {
         // when this worker physically returns from `resume_fn` (even after detached shutdown).
         let state = state;
         let (raw_ctx, host, owner) = start_args.into_parts();
-        let self_pid = raw_ctx.self_pid();
+        let self_pid = raw_ctx.pid();
         let mut ops_ctx = HostOpsCtx {
             dylib_gen: state.record.dylib_gen,
             caller_pid: self_pid.0,

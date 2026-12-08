@@ -128,14 +128,14 @@ impl TypedGenServer for Heartbeat {
     type Info = Tick;
 
     fn handle_cast(&mut self, _: Start, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
-        let me = context.self_pid();
+        let me = context.pid();
         let _ = context.send_after(me, Tick, Duration::from_secs(1));
         TypedAction::Continue
     }
 
     fn handle_info(&mut self, _: Tick, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
         self.beats += 1;
-        let me = context.self_pid();
+        let me = context.pid();
         let _ = context.send_after(me, Tick, Duration::from_secs(1));
         TypedAction::Continue
     }
@@ -304,7 +304,7 @@ fn price_checker() -> FiberProcessSpec {
 # let _ = price_checker;
 ```
 
-- `Fiber` exposes `recv`, `recv_timeout`, `try_recv`, `sleep`, `self_pid`,
+- `Fiber` exposes `recv`, `recv_timeout`, `try_recv`, `sleep`, `pid`,
   `register`, `send` (`FiberSendError`), `cast`, `call` (`FiberCallError`),
   `reply`, links, exits, monitors, and timers (`ProcessEffectError`), plus
   same-pid `apply` / `apply_caught` and isolated `eval` / `eval_mfa`
@@ -335,7 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })).await?;
     let reply = vm.node()
         .with_process(async |ctx| -> Result<String, Box<dyn std::error::Error>> {
-            let me = ctx.self_pid();
+            let me = ctx.pid();
             ctx.send(&echo, (me, "ping".to_owned()))?;
             let Delivery::Info(text) = ctx.recv_timeout::<String>(Duration::from_secs(1)).await?
             else {

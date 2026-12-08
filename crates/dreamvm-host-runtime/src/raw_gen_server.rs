@@ -504,7 +504,7 @@ pub struct Context<'a> {
 impl Context<'_> {
     /// This service's pid.
     #[must_use]
-    pub fn self_pid(&self) -> Pid {
+    pub fn pid(&self) -> Pid {
         self.node.core.inner.raw_to_erly_pid(self.raw_pid)
     }
 
@@ -2392,7 +2392,7 @@ mod timeout_timer_tests {
                 EtfTerm::Atom(a) if a.as_str() == "nap" => call.reply_hibernate(ok, state),
                 EtfTerm::Atom(a) if a.as_str() == "forge" => {
                     // Everything another process could send that looks like a tick.
-                    let me = EtfTerm::Pid(context.self_pid());
+                    let me = EtfTerm::Pid(context.pid());
                     context
                         .start_timer(&me, &atom(TIMEOUT_TICK), 0)
                         .expect("timer");
@@ -2578,7 +2578,7 @@ mod send_tests {
                 EtfTerm::Atom(a) if a.as_str() == "to_unregistered_name" => {
                     EtfTerm::Atom(Atom::known("nobody_is_registered_as_this"))
                 }
-                _ => EtfTerm::Pid(context.self_pid()),
+                _ => EtfTerm::Pid(context.pid()),
             };
             let outcome = match context.send(&destination, &EtfTerm::Nil) {
                 Ok(()) => "ok",

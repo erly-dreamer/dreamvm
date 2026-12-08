@@ -330,7 +330,7 @@ mod tests {
     #[::tokio::test]
     async fn inbound_auto_reply_burst_drains_past_batch_boundary() {
         let rpc = Rpc::new(test_local_caller(), false);
-        let target = rpc.self_pid().clone();
+        let target = rpc.pid().clone();
         let from = Pid::new(Atom::known("peer@host"), 100, 0, 1);
         let events = (0..=MAX_OUTBOUND_PER_BATCH)
             .map(|id| {

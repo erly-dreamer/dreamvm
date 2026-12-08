@@ -168,7 +168,7 @@ fn a_dropped_receive_leaves_its_message_for_the_next_one() {
     let node = vm.node().clone();
     let sender = node.clone();
     let received = caller().block_on(node.with_process(async |ctx| {
-        let me = ctx.self_pid();
+        let me = ctx.pid();
         {
             // The receive waits on an empty mailbox, the message arrives
             // while it is pending, and the receive is dropped unpolled.
@@ -357,7 +357,7 @@ fn a_monitor_from_a_dropped_body_does_not_outlive_it() {
     // The body checks synchronously, so the drop cannot cut that check short.
     drop_body_after(&node, Duration::from_millis(100), async |ctx| {
         ctx.monitor(&watched).expect("monitor");
-        let me = ctx.self_pid();
+        let me = ctx.pid();
         // The target holds the monitor before the body is dropped. The query
         // blocks, so it runs off this caller's runtime.
         std::thread::scope(|scope| {
@@ -400,7 +400,7 @@ fn installed_monitors_hear_of_an_exit_before_queued_ones() {
             let queued = ctx.monitor(&target_pid).expect("second monitor");
             // The monitor goes out with this process's next send: once a marker
             // sent to itself arrives, the request waits in the target's inbox.
-            ctx.send(ctx.self_pid(), atom("sent"))
+            ctx.send(ctx.pid(), atom("sent"))
                 .expect("send the marker");
             loop {
                 match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {

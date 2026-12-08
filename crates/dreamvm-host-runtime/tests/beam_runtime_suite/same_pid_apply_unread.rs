@@ -98,7 +98,7 @@ fn an_async_apply_receives_mail_the_home_set_aside() {
     let (tx, rx) = mpsc::channel();
     vm.node()
         .spawn_process_blocking(ProcessSpec::async_task(move |ctx| async move {
-            let me = ctx.self_pid();
+            let me = ctx.pid();
             ctx.send(me, (atom("pre"), 1_i64)).expect("self-send");
             let pong = ctx.call(atom("ponger"), Ping, TIMEOUT).await;
             assert_eq!(pong.expect("ponger answers"), atom("pong"));
@@ -124,7 +124,7 @@ fn a_thread_apply_receives_mail_the_home_set_aside() {
     let (tx, rx) = mpsc::channel();
     vm.node()
         .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
-            let me = ctx.self_pid();
+            let me = ctx.pid();
             ctx.send(me, (atom("pre"), 1_i64)).expect("self-send");
             let pong = ctx.call(atom("ponger"), Ping, TIMEOUT);
             assert_eq!(pong.expect("ponger answers"), atom("pong"));
@@ -147,7 +147,7 @@ fn a_fiber_apply_receives_mail_the_home_set_aside() {
     let (tx, rx) = mpsc::channel();
     vm.node()
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-            let me = fiber.self_pid();
+            let me = fiber.pid();
             fiber.send(me, (atom("pre"), 1_i64)).expect("self-send");
             let pong = fiber.call(atom("ponger"), Ping, TIMEOUT);
             assert_eq!(pong.expect("ponger answers"), atom("pong"));

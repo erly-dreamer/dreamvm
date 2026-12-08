@@ -1173,7 +1173,7 @@ fn install_reply_wins_over_coincident_deadline() {
     let anchor_pid = make_pid();
     let mut rpc = mock_rpc();
     let mut adapter = InstallDeadlineRaceStub {
-        self_pid: rpc.self_pid().clone(),
+        self_pid: rpc.pid().clone(),
         pending_reply: None,
         install_alias: None,
         install_reply: ok_reply(Term::Pid(anchor_pid.clone())),

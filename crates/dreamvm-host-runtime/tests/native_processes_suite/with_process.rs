@@ -58,7 +58,7 @@ fn dropping_the_body_kills_the_process() {
         node.clone()
             .with_process(async |watcher| {
                 let mut inner = Box::pin(node.with_process(async |ctx| {
-                    *pid.borrow_mut() = Some(ctx.self_pid());
+                    *pid.borrow_mut() = Some(ctx.pid());
                     let _ = ctx.recv::<i64>().await;
                     received.set(true);
                     let _ = ctx.recv::<i64>().await;
@@ -87,7 +87,7 @@ fn an_exit_signal_closes_the_body() {
         node.clone()
             .with_process(async |watcher| {
                 let mut inner = Box::pin(node.with_process(async |ctx| {
-                    *pid.borrow_mut() = Some(ctx.self_pid());
+                    *pid.borrow_mut() = Some(ctx.pid());
                     let _ = ctx.recv::<i64>().await;
                 }));
                 drive_until(&mut inner, || pid.borrow().is_some()).await;
@@ -113,7 +113,7 @@ fn a_returning_body_exits_normal_and_a_panicking_one_is_killed() {
             node.clone()
                 .with_process(async |watcher| {
                     let mut inner = Box::pin(node.with_process(async |ctx| {
-                        *pid.borrow_mut() = Some(ctx.self_pid());
+                        *pid.borrow_mut() = Some(ctx.pid());
                         let _ = ctx.recv::<i64>().await;
                         ctx.pdict_put::<_, OwnedTerm>("answer", &42_i64)
                             .await

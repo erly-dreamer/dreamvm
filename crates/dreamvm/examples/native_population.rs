@@ -120,7 +120,7 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
         handles.push(
             vm.node()
                 .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
-                    let original = ctx.self_pid();
+                    let original = ctx.pid();
                     #[cfg(feature = "beam-core")]
                     if mixed && index % 2 == 0 {
                         let returned: Pid = ctx
@@ -147,7 +147,7 @@ fn run_population(count: usize, mixed: bool, interactive: bool) -> Report {
                         .await
                     };
                     assert!(matches!(received, Some(Delivery::Info(Quit))));
-                    assert_eq!(ctx.self_pid(), original);
+                    assert_eq!(ctx.pid(), original);
                     drop(capture);
                     Ok(())
                 }))

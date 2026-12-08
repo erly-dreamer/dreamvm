@@ -1518,7 +1518,7 @@ impl Drop for CoreResourceDomain {
 /// Process-bound runtime operations exposed to `Env<'a>` during normal, dirty, or load calls.
 pub trait CoreProcessHost {
     /// Return the calling process's immediate `RawWord` pid, if any.
-    fn self_pid(&self) -> Option<RawWord>;
+    fn pid(&self) -> Option<RawWord>;
     /// Return `true` when `pid` is currently alive in this VM.
     fn is_process_alive(&self, pid: RawWord) -> bool;
     /// Resolve a registered process name to its `RawWord` pid.
@@ -1602,7 +1602,7 @@ impl SimpleCoreProcessHost {
 
 impl CoreProcessHost for SimpleCoreProcessHost {
     #[inline]
-    fn self_pid(&self) -> Option<RawWord> {
+    fn pid(&self) -> Option<RawWord> {
         self.caller_pid
     }
 
@@ -1780,7 +1780,7 @@ impl CoreModuleNifLoader {
             tx.stage(meta);
         }
 
-        let caller_pid = host.self_pid();
+        let caller_pid = host.pid();
         let host_adapter = HostRefAdapter(RefCell::new(host));
         let host_ops: &dyn CoreHostOps = &host_adapter;
         let mut arena = DetachedArena::with_atoms_and_resources(
@@ -2022,7 +2022,7 @@ pub fn run_core_nif_on_ctx_with_exception<'ctx, 'call, 'vm>(
     nif_fn: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>>,
 ) -> BifRet<'call> {
     if call_ctx.caller_pid.is_none() {
-        call_ctx.caller_pid = host.as_ref().and_then(|h| h.self_pid());
+        call_ctx.caller_pid = host.as_ref().and_then(|h| h.pid());
     }
     let host_adapter = host.map(|h| HostRefAdapter(RefCell::new(h)));
     let host_ops: Option<&dyn CoreHostOps> = host_adapter
@@ -2054,7 +2054,7 @@ pub fn run_core_nif_with_exception<'call>(
     raised_out: &mut Option<RawWord>,
     nif_fn: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>>,
 ) -> BifRet<'call> {
-    let caller_pid = host.as_ref().and_then(|h| h.self_pid());
+    let caller_pid = host.as_ref().and_then(|h| h.pid());
     let host_adapter = host.map(|h| HostRefAdapter(RefCell::new(h)));
     let host_ops: Option<&dyn CoreHostOps> = host_adapter
         .as_ref()

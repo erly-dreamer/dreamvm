@@ -325,7 +325,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
 
     let recv_order: (i64, Vec<(Atom, i64)>) = node
         .with_process(async |proc| {
-            let self_pid = proc.self_pid();
+            let self_pid = proc.pid();
             let node_cl = proc.node().clone();
             let fun_term = node_cl.encode_term(&async_fun).unwrap();
             let worker = tokio::spawn(async move {
@@ -414,7 +414,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
     let leg_a = legacy_srv.clone();
     let _async_caller = node
         .spawn_process(ProcessSpec::async_task(move |mut ctx| async move {
-            ctx.send(ProcessDest::from(ctx.self_pid()), 777_i64)
+            ctx.send(ProcessDest::from(ctx.pid()), 777_i64)
                 .unwrap();
             let r1 = ctx
                 .call(
@@ -449,7 +449,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
     let leg_f = legacy_srv.clone();
     let _fiber_caller = node
         .spawn_process(ProcessSpec::fiber(move |fiber| {
-            fiber.send(fiber.self_pid(), 888_i64).unwrap();
+            fiber.send(fiber.pid(), 888_i64).unwrap();
             let r1 = fiber
                 .call(otp_f, Calc { n: 15 }, Duration::from_secs(2))
                 .expect("fiber alias reply");
@@ -473,7 +473,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
     let leg_t = legacy_srv.clone();
     let _thread_caller = node
         .spawn_process(ProcessSpec::thread(move |mut ctx| {
-            ctx.send(ProcessDest::from(ctx.self_pid()), 999_i64)
+            ctx.send(ProcessDest::from(ctx.pid()), 999_i64)
                 .unwrap();
             let r1 = ctx
                 .call(
@@ -550,7 +550,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
     // 5a. `hibernate/0` preserves `caller_frames`:
     let hib0_res: i64 = node
         .with_process(async |proc| {
-            let obs_pid = proc.self_pid();
+            let obs_pid = proc.pid();
             let (res_tx, res_rx) = tokio::sync::oneshot::channel::<i64>();
             let _worker = proc
                 .node()
@@ -583,7 +583,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
     // 5b. `hibernate/3` discards `caller_frames` and wakes directly into `hib_wake_target/2`:
     let hib3_woke: i64 = node
         .with_process(async |proc| {
-            let obs_pid = proc.self_pid();
+            let obs_pid = proc.pid();
             let worker = proc
                 .node()
                 .spawn_process(ProcessSpec::async_task(move |ctx| async move {
@@ -645,7 +645,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
                     "erlang",
                     "trace",
                     &[
-                        proc.node().encode_term(&proc.self_pid()).unwrap(),
+                        proc.node().encode_term(&proc.pid()).unwrap(),
                         proc.node().encode_term(&true).unwrap(),
                         proc.node().encode_term(&vec![atom("call")]).unwrap(),
                     ],
@@ -668,7 +668,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
                     "erlang",
                     "trace",
                     &[
-                        proc.node().encode_term(&proc.self_pid()).unwrap(),
+                        proc.node().encode_term(&proc.pid()).unwrap(),
                         proc.node().encode_term(&false).unwrap(),
                         proc.node().encode_term(&vec![atom("call")]).unwrap(),
                     ],
@@ -767,7 +767,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
                     Ok::<_, CallbackError>(res.1)
                 })
                 .unwrap();
-            let obs_pid = proc.self_pid();
+            let obs_pid = proc.pid();
             let node_cl = proc.node().clone();
             let spawned = tokio::spawn(async move {
                 node_cl
@@ -944,7 +944,7 @@ async fn review_regressions_stacktrace_process_info_purge_drop_and_external_recv
                     }
                 })
                 .unwrap();
-            let obs_pid = proc.self_pid();
+            let obs_pid = proc.pid();
             let node_cl = proc.node().clone();
             let wait_fun_cl = wait_fun.clone();
             let bg = tokio::spawn(async move {
@@ -1064,7 +1064,7 @@ async fn review_regressions_stacktrace_process_info_purge_drop_and_external_recv
                 })
                 .unwrap();
             let node_cl2 = proc.node().clone();
-            let obs2 = proc.self_pid();
+            let obs2 = proc.pid();
             let bg_tail = tokio::spawn(async move {
                 node_cl2
                     .eval::<_, OwnedTerm>(
@@ -1227,7 +1227,7 @@ async fn review_regressions_startup_pdict_contained_drop_and_external_recv() {
             // destroys `Actor` + `caller_frames` / `AsyncFutureHome` inside `terminate_actor`'s `drop_contained`!
             let (k_tx, k_rx) = tokio::sync::oneshot::channel::<()>();
             let k_rx_slot = Arc::new(std::sync::Mutex::new(Some(k_rx)));
-            let me = proc.self_pid();
+            let me = proc.pid();
             let f_kill = proc
                 .node()
                 .fun_async(move |cx: CallbackCtx, (obs,): (Pid,)| {
@@ -1297,7 +1297,7 @@ async fn review_regressions_startup_pdict_contained_drop_and_external_recv() {
     // External `with_process` `select!` dropping `recv()` preserves mail & `try_recv()` returns `None` when `Suspended`:
     let ext_preserved: i64 = node
         .with_process(async |proc| {
-            let me = proc.self_pid();
+            let me = proc.pid();
             // Suspend ourselves transiently from a helper task and verify `try_recv` returns `None` without deadlocking!
             let node_cl = proc.node().clone();
             let (sus_tx, sus_rx) = tokio::sync::oneshot::channel();

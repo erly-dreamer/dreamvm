@@ -419,7 +419,7 @@ mod same_pid_apply {
         let handle = match home {
             Home::AsyncTask => node
                 .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
-                    let pid = ctx.self_pid();
+                    let pid = ctx.pid();
                     if case == ApplyCase::FirstMfa {
                         assert!(ctx.recv_timeout::<()>(Duration::ZERO).await.is_err());
                     } else {
@@ -477,7 +477,7 @@ mod same_pid_apply {
             Home::Fiber => node
                 .spawn_process_blocking(
                     ProcessSpec::fiber(move |ctx| {
-                        let pid = ctx.self_pid();
+                        let pid = ctx.pid();
                         let thread = std::thread::current().id();
                         assert!(
                             ctx.try_recv::<()>().is_none(),

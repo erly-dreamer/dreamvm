@@ -1181,7 +1181,7 @@ pub struct AsyncHandle {
 }
 
 impl AsyncHandle {
-    pub fn self_pid(&self) -> RawWord {
+    pub fn pid(&self) -> RawWord {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -3599,7 +3599,7 @@ impl ThreadCtx {
     }
 
     #[inline(always)]
-    pub fn self_pid(&self) -> RawWord {
+    pub fn pid(&self) -> RawWord {
         self.pid
     }
 

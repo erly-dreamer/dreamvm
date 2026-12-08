@@ -138,7 +138,7 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
             .spawn_process(CoreProcessSpec::async_fn(
                 move |ctx: CoreAsyncCtx| async move {
                     ctx.register("async_caller_reg").expect("register self");
-                    assert_eq!(ctx.whereis("async_caller_reg"), Some(ctx.self_pid()));
+                    assert_eq!(ctx.whereis("async_caller_reg"), Some(ctx.pid()));
 
                     // Self-call must reject immediately with `CallingSelf`.
                     let self_err: Result<i64, CallError> = ctx

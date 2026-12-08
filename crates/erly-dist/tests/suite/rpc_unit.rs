@@ -110,7 +110,7 @@ fn local_caller_accepts_nonzero_creation() {
 #[test]
 fn new_synthesises_self_pid_with_local_creation() {
     let r = rpc();
-    let pid = r.self_pid();
+    let pid = r.pid();
     assert_eq!(pid.creation(), 7);
     assert_eq!(pid.node().as_str(), "erly@host");
 }
@@ -124,8 +124,8 @@ fn distinct_rpcs_get_distinct_self_pids() {
     let a = rpc();
     let b = rpc();
     assert_ne!(
-        (a.self_pid().id(), a.self_pid().serial()),
-        (b.self_pid().id(), b.self_pid().serial()),
+        (a.pid().id(), a.pid().serial()),
+        (b.pid().id(), b.pid().serial()),
         "two Rpcs on the same node must not share a pid"
     );
 }
@@ -136,7 +136,7 @@ fn distinct_rpcs_get_distinct_self_pids() {
 fn with_self_pid_binds_the_supplied_pid() {
     let supplied = Pid::new(Atom::from_utf8(b"erly@host").expect("atom"), 42, 3, 7);
     let r = Rpc::with_self_pid(local_caller(), false, supplied.clone());
-    assert_eq!(r.self_pid(), &supplied);
+    assert_eq!(r.pid(), &supplied);
 }
 
 /// Even with the same injected `self_pid`, two `Rpc`s draw independent
@@ -209,7 +209,7 @@ fn call_emits_reg_send_to_rex_with_self_pid_from() {
     let DistMessage::RegSend { from, to_name, .. } = msg else {
         panic!("call should emit DistMessage::RegSend, got {msg:?}");
     };
-    assert_eq!(&from, r.self_pid());
+    assert_eq!(&from, r.pid());
     assert_eq!(to_name.as_str(), "rex");
 }
 
@@ -247,7 +247,7 @@ fn call_envelope_second_element_is_from_with_alias_tag() {
     let Term::Pid(from) = &from_with_alias[0] else {
         panic!("from must be a Pid");
     };
-    assert_eq!(from, r.self_pid());
+    assert_eq!(from, r.pid());
     // Walks the [alias | Mref] improper list; assertions inside.
     let _ = alias_ref(&from_with_alias[1]);
 }
@@ -282,7 +282,7 @@ fn call_envelope_third_element_carries_module_function_args_gleader() {
     let Term::Pid(gleader) = &request[4] else {
         panic!("Gleader slot must be a Pid");
     };
-    assert_eq!(gleader, r.self_pid());
+    assert_eq!(gleader, r.pid());
 }
 
 #[test]
@@ -309,7 +309,7 @@ fn call_with_default_gleader_set_uses_it_in_request_tuple_4() {
         panic!("Gleader slot must be a Pid");
     };
     assert_eq!(gleader, &real_gleader);
-    assert_ne!(gleader, r.self_pid());
+    assert_ne!(gleader, r.pid());
 }
 
 #[test]
@@ -331,7 +331,7 @@ fn call_with_default_gleader_cleared_falls_back_to_self_pid() {
     let Term::Pid(gleader) = &request[4] else {
         panic!("Gleader slot must be a Pid");
     };
-    assert_eq!(gleader, r.self_pid());
+    assert_eq!(gleader, r.pid());
 }
 
 #[test]
@@ -412,7 +412,7 @@ fn cast_emits_reg_send_to_rex_with_two_tuple_envelope() {
     else {
         panic!("cast should emit DistMessage::RegSend");
     };
-    assert_eq!(&from, r.self_pid());
+    assert_eq!(&from, r.pid());
     assert_eq!(to_name.as_str(), "rex");
 
     let Term::Tuple(top) = &message else {
@@ -452,7 +452,7 @@ fn cast_request_inner_tuple_is_cast_module_function_args_gleader() {
     let Term::Pid(gleader) = &request[4] else {
         panic!("Gleader slot must be a Pid");
     };
-    assert_eq!(gleader, r.self_pid());
+    assert_eq!(gleader, r.pid());
 }
 
 #[test]
@@ -656,7 +656,7 @@ fn on_event_matches_pending_alias_and_returns_the_pending_id() {
     let mut r = rpc();
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     let event = reply_event(&pid, &alias, Term::Atom(Atom::known("erly@host")));
     let matched = r.on_event(event);
     assert_eq!(matched, Some(id));
@@ -667,7 +667,7 @@ fn on_event_transitions_pending_to_ready_with_reply_term() {
     let mut r = rpc();
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     let reply = Term::Atom(Atom::known("erly@host"));
     r.on_event(reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
@@ -690,7 +690,7 @@ fn on_event_ignores_send_to_a_different_pid() {
 fn on_event_ignores_send_with_proper_list_first_element() {
     let mut r = rpc();
     let (_id, _msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     // Build a Send whose message is `{[alias], Reply}` -- proper list,
     // not the improper `[alias | Mref]` shape.
     let proper_list = Term::List {
@@ -709,7 +709,7 @@ fn on_event_ignores_send_with_proper_list_first_element() {
 fn on_event_ignores_send_with_unknown_alias() {
     let mut r = rpc();
     let (_id, _msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     let stranger = Ref::new(Atom::known("erly@host"), 7, &[999, 0, 1]).unwrap();
     let event = reply_event(&pid, &stranger, Term::Nil);
     assert_eq!(r.on_event(event), None);
@@ -733,7 +733,7 @@ fn on_event_silently_drops_a_duplicate_reply_for_the_same_alias() {
     let mut r = rpc();
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     let first = r.on_event(reply_event(&pid, &alias, Term::Atom(Atom::known("first"))));
     assert_eq!(first, Some(id));
     let second = r.on_event(reply_event(&pid, &alias, Term::Atom(Atom::known("second"))));
@@ -749,7 +749,7 @@ fn on_event_ignores_message_whose_first_alias_atom_is_wrong() {
     let mut r = rpc();
     let (_id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     // Improper list `[bogus | Mref]` instead of `[alias | Mref]`.
     let bad_tag = Term::List {
         elements: vec![Term::Atom(Atom::known("bogus"))],
@@ -779,7 +779,7 @@ fn poll_returns_ready_then_unknown_after_one_read() {
     let mut r = rpc();
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     r.on_event(reply_event(
         &pid,
         &alias,
@@ -801,7 +801,7 @@ fn poll_returns_unknown_for_never_issued_id() {
     // is the never-issued case.
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     r.on_event(reply_event(&pid, &alias, Term::Nil));
     assert!(matches!(r.poll(id), Status::Ready(_)));
     assert_eq!(r.poll(id), Status::Unknown);
@@ -818,7 +818,7 @@ fn two_concurrent_calls_match_independently_in_either_order() {
     let (id_b, msg_b) = r.call(Atom::known("erlang"), Atom::known("nodes"), Term::Nil);
     let alias_a = extract_alias(&msg_a).clone();
     let alias_b = extract_alias(&msg_b).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
 
     // Reply to b first.
     r.on_event(reply_event(&pid, &alias_b, Term::Nil));
@@ -865,7 +865,7 @@ fn block_call_emits_reg_send_to_rex_with_block_call_tag() {
     else {
         panic!("block_call should emit DistMessage::RegSend, got {msg:?}");
     };
-    assert_eq!(&from, r.self_pid());
+    assert_eq!(&from, r.pid());
     assert_eq!(to_name.as_str(), "rex");
 
     // Outer envelope: {'$gen_call', {Pid, [alias|Ref]}, {block_call, M, F, A, Pid}}
@@ -892,7 +892,7 @@ fn block_call_emits_reg_send_to_rex_with_block_call_tag() {
     let Term::Pid(gleader) = &request[4] else {
         panic!("Gleader slot must be a Pid");
     };
-    assert_eq!(gleader, r.self_pid());
+    assert_eq!(gleader, r.pid());
 }
 
 #[test]
@@ -903,7 +903,7 @@ fn block_call_registers_pending_state_and_polls_correctly() {
 
     // Deliver a reply using the alias from the block_call message.
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     let reply = Term::Atom(Atom::known("reply_value"));
     r.on_event(reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
@@ -945,7 +945,7 @@ fn call_with_gleader_places_supplied_pid_in_gleader_slot() {
     };
     // Gleader is the supplied pid, not self_pid.
     assert_eq!(gleader_in_msg, &gleader);
-    assert_ne!(gleader_in_msg, r.self_pid());
+    assert_ne!(gleader_in_msg, r.pid());
 }
 
 #[test]
@@ -961,7 +961,7 @@ fn call_with_gleader_registers_pending_and_polls_correctly() {
     assert_eq!(r.poll(id), Status::Pending);
 
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     let reply = Term::Atom(Atom::known("ok"));
     r.on_event(reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
@@ -1003,7 +1003,7 @@ fn block_call_with_gleader_places_supplied_pid_in_gleader_slot() {
     };
     // Gleader is the supplied pid, not self_pid.
     assert_eq!(gleader_in_msg, &gleader);
-    assert_ne!(gleader_in_msg, r.self_pid());
+    assert_ne!(gleader_in_msg, r.pid());
 }
 
 #[test]
@@ -1019,7 +1019,7 @@ fn block_call_with_gleader_registers_pending_and_polls_correctly() {
     assert_eq!(r.poll(id), Status::Pending);
 
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     let reply = Term::Atom(Atom::known("ok"));
     r.on_event(reply_event(&pid, &alias, reply.clone()));
     match r.poll(id) {
@@ -1182,7 +1182,7 @@ fn on_disconnect_drains_awaiting_but_preserves_ready_replies() {
     // Deliver a reply for id_ready so it transitions to Ready before the
     // disconnect, WITHOUT polling it (polling would consume it).
     let alias = extract_alias(&msg_ready).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     r.on_event(reply_event(&pid, &alias, Term::Nil));
     // Now: id_awaiting is Awaiting, id_ready is Ready (reply already arrived).
 
@@ -1306,7 +1306,7 @@ fn server_call_emits_reg_send_with_two_tuple_message() {
     else {
         panic!("server_call must emit RegSend, got {dist_msg:?}");
     };
-    assert_eq!(&from, r.self_pid(), "from is self_pid");
+    assert_eq!(&from, r.pid(), "from is self_pid");
     assert_eq!(to_name.as_str(), "my_server", "to_name is server_name");
 
     let Term::Tuple(elems) = &message else {
@@ -1315,7 +1315,7 @@ fn server_call_emits_reg_send_with_two_tuple_message() {
     assert_eq!(elems.len(), 2, "message is a 2-tuple {{self_pid, msg}}");
     assert_eq!(
         &elems[0],
-        &Term::Pid(r.self_pid().clone()),
+        &Term::Pid(r.pid().clone()),
         "message[0] is self_pid"
     );
     assert_eq!(
@@ -1335,7 +1335,7 @@ fn server_call_reply_matched_by_reply_wrapper_in_three_tuple() {
     // Deliver the reply: {reply_wrapper, node, pong}
     let node = Term::Atom(Atom::known("fake_node@host"));
     let pong = Term::Atom(Atom::known("pong"));
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     let reply_event = DistEvent::Message(Box::new(DistMessage::Send {
         to: pid,
         message: Term::Tuple(vec![reply_wrapper, node, pong.clone()]),
@@ -1359,7 +1359,7 @@ fn server_call_ignores_reply_with_wrong_wrapper() {
     let reply_wrapper = Term::Atom(Atom::known("my_tag"));
     let (id, _) = r.server_call(Atom::known("my_server"), reply_wrapper, Term::Nil);
 
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     let wrong_wrapper = Term::Atom(Atom::known("wrong_tag"));
     let event = DistEvent::Message(Box::new(DistMessage::Send {
         to: pid,
@@ -1392,7 +1392,7 @@ fn gen_server_call_named_emits_reg_send_with_gen_call_envelope() {
     else {
         panic!("gen_server_call Named must emit RegSend, got {msg:?}");
     };
-    assert_eq!(&from, r.self_pid());
+    assert_eq!(&from, r.pid());
     assert_eq!(to_name.as_str(), "my_gs");
 
     let Term::Tuple(top) = &message else {
@@ -1449,7 +1449,7 @@ fn gen_server_call_reply_matched_via_alias_mref() {
     };
     let gen_alias = alias_ref(&from_with_alias[1]).clone();
 
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     let reply = Term::Atom(Atom::known("ok"));
     r.on_event(reply_event(&pid, &gen_alias, reply.clone()));
     match r.poll(id) {
@@ -1492,8 +1492,8 @@ fn erpc_call_emits_spawn_request_to_erpc_execute_call() {
     else {
         panic!("erpc_call must emit SpawnRequest, got {msg:?}");
     };
-    assert_eq!(from, r.self_pid(), "from is self_pid");
-    assert_eq!(group_leader, r.self_pid(), "gl is self_pid");
+    assert_eq!(from, r.pid(), "from is self_pid");
+    assert_eq!(group_leader, r.pid(), "gl is self_pid");
     assert_eq!(module.as_str(), "erpc");
     assert_eq!(function.as_str(), "execute_call");
     assert_eq!(*arity, 4u32);
@@ -1789,7 +1789,7 @@ fn erpc_call_monitor_p_exit_with_return_resolves_to_ready() {
     ]);
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         ref_: request_id.clone(),
         reason: reason.clone(),
     }));
@@ -1823,7 +1823,7 @@ fn erpc_call_spawn_reply_error_resolves_to_ready() {
     use erly_dist::SpawnReplyFlags;
     let event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
         request_id: request_id.clone(),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         flags: SpawnReplyFlags::from_raw(0),
         result: SpawnResult::Error(Atom::known("badarg")),
         trace_token: None,
@@ -1853,7 +1853,7 @@ fn erpc_call_spawn_reply_spawned_advances_to_awaiting_execute() {
     use erly_dist::SpawnReplyFlags;
     let event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
         request_id: request_id.clone(),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         flags: SpawnReplyFlags::from_raw(0),
         result: SpawnResult::Spawned(worker_pid),
         trace_token: None,
@@ -1894,7 +1894,7 @@ fn erpc_call_duplicate_spawned_does_not_destroy_pending() {
         panic!("expected SpawnRequest");
     };
     let request_id = request_id.clone();
-    let self_pid = r.self_pid().clone();
+    let self_pid = r.pid().clone();
 
     use erly_dist::SpawnReplyFlags;
     let worker_pid = Pid::new(Atom::known("fake_node@host"), 99, 0, 1);
@@ -1950,7 +1950,7 @@ fn erpc_call_payload_monitor_p_exit_resolves_like_monitor_p_exit() {
     ]);
     let event = DistEvent::Message(Box::new(DistMessage::PayloadMonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         ref_: request_id.clone(),
         reason,
     }));
@@ -2058,7 +2058,7 @@ fn cancel_ready_returns_ready_and_entry_is_gone() {
     let mut r = rpc();
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
     r.on_event(reply_event(&pid, &alias, Term::Atom(Atom::known("reply"))));
     // Reply arrived but not yet polled.
     let status = r.cancel(id);
@@ -2089,7 +2089,7 @@ fn double_cancel_legacy_then_late_reply_is_dropped_not_resurrected() {
     let mut r = rpc();
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
 
     // Cancel twice. Both calls succeed; the second returns Unknown (no entry).
     r.cancel(id);
@@ -2137,7 +2137,7 @@ fn double_cancel_erpc_then_late_monitor_exit_is_dropped_not_resurrected() {
     ]);
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         ref_: request_id.clone(),
         reason,
     }));
@@ -2187,7 +2187,7 @@ fn monitor_p_exit_with_mismatched_result_ref_is_dropped_and_pending_intact() {
     let worker_pid = Pid::new(Atom::known("fake_node@host"), 1, 0, 1);
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid.clone()),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         ref_: request_id.clone(),
         reason,
     }));
@@ -2207,7 +2207,7 @@ fn monitor_p_exit_with_mismatched_result_ref_is_dropped_and_pending_intact() {
     ]);
     let good_event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         ref_: request_id.clone(),
         reason: good_reason,
     }));
@@ -2239,7 +2239,7 @@ fn cancel_cleans_alias_index_so_inbound_reply_is_silently_dropped() {
     let mut r = rpc();
     let (id, msg) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let pid = r.self_pid().clone();
+    let pid = r.pid().clone();
 
     // Cancel before reply arrives.
     r.cancel(id);
@@ -2285,7 +2285,7 @@ fn cancel_erpc_pending_is_silently_dropped_on_monitor_p_exit() {
     ]);
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         ref_: request_id.clone(),
         reason,
     }));
@@ -2330,7 +2330,7 @@ fn cancelled_erpc_spawned_and_monitor_exit_are_both_dropped() {
     let worker_pid = Pid::new(Atom::known("fake_node@host"), 99, 0, 1);
     let spawned_event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
         request_id: request_id.clone(),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         flags: SpawnReplyFlags::from_raw(0),
         result: SpawnResult::Spawned(worker_pid.clone()),
         trace_token: None,
@@ -2350,7 +2350,7 @@ fn cancelled_erpc_spawned_and_monitor_exit_are_both_dropped() {
     ]);
     let monitor_event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         ref_: request_id.clone(),
         reason,
     }));
@@ -2555,7 +2555,7 @@ fn monitor_p_targeting_self_pid_enqueues_monitor_p_exit_noproc() {
 
     let event = DistEvent::Message(Box::new(DistMessage::MonitorP {
         from: monitorer.clone(),
-        to: MonitorTarget::Pid(r.self_pid().clone()),
+        to: MonitorTarget::Pid(r.pid().clone()),
         ref_: mref.clone(),
     }));
 
@@ -2575,7 +2575,7 @@ fn monitor_p_targeting_self_pid_enqueues_monitor_p_exit_noproc() {
         } => {
             assert_eq!(
                 from,
-                MonitorTarget::Pid(r.self_pid().clone()),
+                MonitorTarget::Pid(r.pid().clone()),
                 "MONITOR_P_EXIT.from must be the watched (self_pid) per dist.h"
             );
             assert_eq!(
@@ -2646,7 +2646,7 @@ fn on_disconnect_drains_pending_outbound_auto_replies() {
 
     let event = DistEvent::Message(Box::new(DistMessage::MonitorP {
         from: monitorer,
-        to: MonitorTarget::Pid(r.self_pid().clone()),
+        to: MonitorTarget::Pid(r.pid().clone()),
         ref_: mref,
     }));
     let _ = r.on_event(event);
@@ -2664,7 +2664,7 @@ fn on_disconnect_drains_pending_outbound_auto_replies() {
     let mref2 = fresh_ref_for("peer@host");
     let second = DistEvent::Message(Box::new(DistMessage::MonitorP {
         from: monitorer2,
-        to: MonitorTarget::Pid(r.self_pid().clone()),
+        to: MonitorTarget::Pid(r.pid().clone()),
         ref_: mref2,
     }));
     let _ = r.on_event(second);
@@ -2691,7 +2691,7 @@ fn on_disconnect_drains_pending_outbound_auto_replies() {
 fn monitor_p_against_bound_pid_does_not_auto_reply_noproc() {
     let bound = Pid::new(Atom::known("erly@host"), 77, 0, 7);
     let mut r = Rpc::with_self_pid(local_caller(), false, bound.clone());
-    assert_eq!(r.self_pid(), &bound);
+    assert_eq!(r.pid(), &bound);
 
     let monitorer = peer_pid("peer@host", 500, 0);
     let mref = fresh_ref_for("peer@host");
@@ -2743,7 +2743,7 @@ fn typed_erpc_result_without_a_reference_first_element_is_dropped() {
     ]);
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         ref_: request_id.clone(),
         reason,
     }));
@@ -2778,7 +2778,7 @@ fn send_sender_pid_reply_resolves_server_call() {
     ]);
     let event = DistEvent::Message(Box::new(DistMessage::SendSender {
         from: peer_pid("peer@host", 9, 0),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         message: reply,
         trace_token: None,
     }));
@@ -2816,7 +2816,7 @@ fn altact_pid_reply_resolves_legacy_alias_call() {
     let reply = Term::Tuple(vec![tag, Term::Atom(Atom::known("pong"))]);
     let event = DistEvent::Message(Box::new(DistMessage::AltactSigSend {
         from: peer_pid("peer@host", 10, 0),
-        to: AltactTarget::Pid(r.self_pid().clone()),
+        to: AltactTarget::Pid(r.pid().clone()),
         is_exit: false,
         prio: false,
         payload: reply,
@@ -2915,7 +2915,7 @@ fn monitor_p_exit_from_wrong_worker_after_spawn_is_ignored() {
     use erly_dist::SpawnReplyFlags;
     let spawned = DistEvent::Message(Box::new(DistMessage::SpawnReply {
         request_id: request_id.clone(),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         flags: SpawnReplyFlags::from_raw(0),
         result: SpawnResult::Spawned(worker_pid.clone()),
         trace_token: None,
@@ -2931,7 +2931,7 @@ fn monitor_p_exit_from_wrong_worker_after_spawn_is_ignored() {
     let reason = Term::Atom(Atom::known("killed"));
     let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(impostor),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         ref_: request_id.clone(),
         reason,
     }));
@@ -2946,7 +2946,7 @@ fn monitor_p_exit_from_wrong_worker_after_spawn_is_ignored() {
     // The real worker's exit still resolves the call.
     let completion = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
         from: MonitorTarget::Pid(worker_pid),
-        to: r.self_pid().clone(),
+        to: r.pid().clone(),
         ref_: request_id.clone(),
         reason: Term::Atom(Atom::known("normal")),
     }));

@@ -147,7 +147,7 @@ fn fiber_and_thread_homes_read_the_adopted_creation_live() {
     let fiber = node
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             let _ = fiber.recv::<OwnedTerm>();
-            let me = fiber.self_pid();
+            let me = fiber.pid();
             fiber.send("echo", (me.clone(), me.clone())).expect("send");
             let echoed = match fiber.recv::<Pid>() {
                 Delivery::Info(pid) => Some(pid),
@@ -162,7 +162,7 @@ fn fiber_and_thread_homes_read_the_adopted_creation_live() {
     fiber.send_blocking(atom("go")).expect("wake the fiber");
     node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
         ctx.ready();
-        let me = ctx.self_pid();
+        let me = ctx.pid();
         ctx.send("echo", (me.clone(), me.clone())).expect("send");
         let echoed = match ctx.recv::<Pid>() {
             Some(Delivery::Info(pid)) => Some(pid),

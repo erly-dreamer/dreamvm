@@ -76,7 +76,7 @@ messages or borrow local `!Send` data without spawning a separate actor, pass an
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start(VmConfig::new()).await?;
 # let node = vm.node();
-let scoped_pid = node.with_process(async |ctx| ctx.self_pid()).await?;
+let scoped_pid = node.with_process(async |ctx| ctx.pid()).await?;
 # let _ = scoped_pid;
 # assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
 # Ok(()) }
@@ -180,7 +180,7 @@ live local sends join the current turn's outgoing buffer (remote or dead
 destinations route or drop directly), timers hand off to the timer owner, and
 monitors submit their signal; none of them waits for another actor to act:
 
-- `self_pid()` and `node()`: inspect this actor's `Pid` or clone the `Node`
+- `pid()` and `node()`: inspect this actor's `Pid` or clone the `Node`
   handle.
 - `send(...)` and `send_self(...)`: send a message to another destination or
   this actor's own mailbox.

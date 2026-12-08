@@ -405,7 +405,7 @@ proptest! {
         prop_assert_eq!(elems.len(), 2);
         prop_assert_eq!(
             &elems[0],
-            &Term::Pid(rpc.self_pid().clone()),
+            &Term::Pid(rpc.pid().clone()),
             "envelope slot 0 must be the caller's self_pid"
         );
         prop_assert_eq!(&elems[1], &msg, "envelope slot 1 must be the request body");
@@ -422,7 +422,7 @@ proptest! {
             rpc.server_call(server_name, other_wrapper.clone(), msg.clone());
         prop_assert_ne!(id, other_id);
 
-        let self_pid = rpc.self_pid().clone();
+        let self_pid = rpc.pid().clone();
         let node_atom = Term::Atom(Atom::from_utf8(b"peer@host").expect("atom"));
         let other_reply = Term::Tuple(vec![
             other_wrapper,
@@ -439,7 +439,7 @@ proptest! {
         prop_assert_eq!(rpc.poll(id), Status::Pending);
 
         let reply_event = DistEvent::Message(Box::new(DistMessage::Send {
-            to: rpc.self_pid().clone(),
+            to: rpc.pid().clone(),
             message: Term::Tuple(vec![wrapper, node_atom, reply.clone()]),
             trace_token: None,
         }));
@@ -672,7 +672,7 @@ proptest! {
 
         // OTP sends SpawnReply::Error when spawn fails (e.g. system_limit).
         // `to` is our self_pid; `flags` are zero (no link/monitor setup on error).
-        let self_pid = rpc.self_pid().clone();
+        let self_pid = rpc.pid().clone();
         let spawn_reply_event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
             request_id: request_id.clone(),
             to: self_pid,

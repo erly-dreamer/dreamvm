@@ -22,7 +22,7 @@ fn each_home_is_registered_before_its_body_reports() {
     let thread_tx = tx.clone();
     node.spawn_process_blocking(
         ProcessSpec::thread(move |mut ctx| {
-            let _ = thread_tx.send(ctx.self_pid());
+            let _ = thread_tx.send(ctx.pid());
             ctx.ready();
             while ctx.recv::<OwnedTerm>().is_some() {}
             Ok(())
@@ -36,7 +36,7 @@ fn each_home_is_registered_before_its_body_reports() {
     let async_tx = tx.clone();
     node.spawn_process_blocking(
         ProcessSpec::async_task(move |mut ctx| async move {
-            let _ = async_tx.send(ctx.self_pid());
+            let _ = async_tx.send(ctx.pid());
             ctx.ready();
             while ctx.recv::<OwnedTerm>().await.is_some() {}
             Ok(())
@@ -57,7 +57,7 @@ fn a_restarted_registered_child_is_reachable_by_name_when_it_reports() {
     let child = Child::process(atom("worker"), move || {
         let tx = tx.clone();
         ProcessSpec::thread(move |mut ctx| {
-            let _ = tx.send(ctx.self_pid());
+            let _ = tx.send(ctx.pid());
             ctx.ready();
             match ctx.recv::<OwnedTerm>() {
                 Some(dreamvm_host_runtime::Delivery::Info(msg))

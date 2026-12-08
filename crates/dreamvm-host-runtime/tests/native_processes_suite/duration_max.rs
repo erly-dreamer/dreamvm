@@ -102,7 +102,7 @@ fn calls_evals_receives_timers_and_waits_accept_duration_max() {
     #[cfg(feature = "fiber")]
     {
         node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-            let me = fiber.self_pid();
+            let me = fiber.pid();
             let timer = fiber
                 .send_after(me.clone(), atom("never"), FOREVER)
                 .expect("send_after");

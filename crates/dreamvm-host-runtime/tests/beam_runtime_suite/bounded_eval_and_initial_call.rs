@@ -401,7 +401,7 @@ fn every_host_process_home_and_eval_runner_answers_descriptive_initial_call() {
         .expect("tokio runtime");
     let with_proc_ic = rt
         .block_on(node.with_process(async |ctx| {
-            let self_pid = ctx.self_pid();
+            let self_pid = ctx.pid();
             node.eval::<_, (Atom, (Atom, Atom, u64))>(
                 "sdk_bounded_ic_probe",
                 "ic_of",

@@ -86,7 +86,7 @@ fn pending_with_reply(reply: Term) -> (Rpc, PendingId, DistEvent) {
     let mut r = rpc();
     let (id, outbound) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
     let alias = extract_alias(&outbound);
-    let event = reply_event(&r.self_pid().clone(), &alias, reply);
+    let event = reply_event(&r.pid().clone(), &alias, reply);
     (r, id, event)
 }
 

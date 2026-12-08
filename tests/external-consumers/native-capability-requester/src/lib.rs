@@ -273,7 +273,7 @@ mod tests {
         vm.node()
             .spawn_process_blocking(
                 ProcessSpec::fiber(move |fiber| {
-                    let own = fiber.self_pid();
+                    let own = fiber.pid();
                     let bare = fiber
                         .send_after(own.clone(), 17_i64, Duration::from_secs(60))
                         .expect("the local bare timer arms");
@@ -443,12 +443,12 @@ mod tests {
                         assert!(beam, "native-only raw preparation must refuse BEAM");
                         CallReply::import(state, prepared, move |state, result, context| {
                             assert_generated_length(result, true);
-                            call.reply(EtfTerm::Pid(context.self_pid()), state)
+                            call.reply(EtfTerm::Pid(context.pid()), state)
                         })
                     }
                     Err(error) => {
                         assert_generated_length(Err(error), beam);
-                        call.reply(EtfTerm::Pid(context.self_pid()), state)
+                        call.reply(EtfTerm::Pid(context.pid()), state)
                     }
                 };
             }
@@ -961,12 +961,12 @@ mod tests {
             .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
                 let values = vec![1_u64, 2, 3];
                 assert_generated_length(process_imports::length(&mut context, values).await, beam);
-                context.send(context.self_pid(), 17_u64).unwrap();
+                context.send(context.pid(), 17_u64).unwrap();
                 assert!(matches!(
                     context.recv::<u64>().await,
                     Some(Delivery::Info(17))
                 ));
-                asynchronous_done.send(context.self_pid()).unwrap();
+                asynchronous_done.send(context.pid()).unwrap();
                 Ok(())
             }))
             .unwrap();
@@ -979,10 +979,10 @@ mod tests {
                     process_imports::length_blocking(&mut context, vec![1, 2, 3]),
                     beam,
                 );
-                context.send(context.self_pid(), 23_u64).unwrap();
+                context.send(context.pid(), 23_u64).unwrap();
                 assert!(matches!(context.recv::<u64>(), Some(Delivery::Info(23))));
                 assert_eq!(std::thread::current().id(), thread);
-                thread_done.send(context.self_pid()).unwrap();
+                thread_done.send(context.pid()).unwrap();
                 Ok(())
             }))
             .unwrap();
@@ -991,7 +991,7 @@ mod tests {
             .node()
             .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
                 let thread = std::thread::current().id();
-                let original = fiber.self_pid();
+                let original = fiber.pid();
                 assert_generated_length(process_imports::length_fiber(fiber, vec![1, 2, 3]), beam);
                 fiber.send(original.clone(), 29_u64).unwrap();
                 assert!(matches!(fiber.recv::<u64>(), Delivery::Info(29)));
@@ -1110,12 +1110,12 @@ mod tests {
                     assert!(request.beam, "native-only preparation must refuse BEAM");
                     TypedCallReply::<_, Self>::import(prepared, |_, result, context| {
                         assert_generated_length(result, true);
-                        TypedCallReply::Reply(context.self_pid().clone())
+                        TypedCallReply::Reply(context.pid().clone())
                     })
                 }
                 Err(error) => {
                     assert_generated_length(Err(error), request.beam);
-                    TypedCallReply::Reply(context.self_pid().clone())
+                    TypedCallReply::Reply(context.pid().clone())
                 }
             }
         }

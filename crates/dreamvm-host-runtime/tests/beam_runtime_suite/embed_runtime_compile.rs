@@ -152,7 +152,7 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
         let parent = obs_parent.clone();
         ProcessSpec::thread(move |mut ctx| {
             ctx.ready();
-            let _ = tx.send(ctx.self_pid());
+            let _ = tx.send(ctx.pid());
             if let Some(Delivery::Info(cmd)) = ctx.recv::<String>()
                 && cmd == "crash"
             {

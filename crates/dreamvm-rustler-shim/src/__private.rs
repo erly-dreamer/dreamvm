@@ -683,7 +683,7 @@ impl<'a> VmProcessHost<'a> {
 
 impl CoreProcessHost for VmProcessHost<'_> {
     #[inline]
-    fn self_pid(&self) -> Option<RawWord> {
+    fn pid(&self) -> Option<RawWord> {
         self.caller_pid
     }
 

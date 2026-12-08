@@ -664,7 +664,7 @@ fn callback_output_is_flushed_before_the_next_idle_poll() {
             Ref::new(Atom::known("peer@host"), 1, &[42, 0, 1]).expect("ids slice has length 3");
         rpc.on_event(DistEvent::Message(Box::new(DistMessage::MonitorP {
             from: monitorer,
-            to: erly_dist::MonitorTarget::Pid(rpc.self_pid().clone()),
+            to: erly_dist::MonitorTarget::Pid(rpc.pid().clone()),
             ref_: mref,
         })));
         // Deliberately leave the auto-reply queued in `rpc`.

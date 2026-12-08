@@ -568,7 +568,7 @@ dreamvm = {{ path = {:?} }}
         let (done_tx, done_rx) = mpsc::channel::<(i64, OwnedTerm)>();
         let _observer = node
             .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
-                let _ = obs_ready_tx.send(ctx.self_pid());
+                let _ = obs_ready_tx.send(ctx.pid());
                 loop {
                     match ctx.recv_timeout::<OwnedTerm>(Duration::from_secs(20)).await {
                         Ok(Delivery::Info(term)) => {

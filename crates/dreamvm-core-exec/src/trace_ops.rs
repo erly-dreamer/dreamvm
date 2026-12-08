@@ -2166,7 +2166,7 @@ impl EventTraceHost<'_> {
 }
 
 impl Host for EventTraceHost<'_> {
-    fn self_pid(&self) -> RawWord {
+    fn pid(&self) -> RawWord {
         self.process.self_pid
     }
 
@@ -2292,7 +2292,7 @@ pub fn eval_event_ms_on_heap(
         process_dump: Option<&'a [u8]>,
     }
     impl Host for BetweenTurnsHost<'_> {
-        fn self_pid(&self) -> RawWord {
+        fn pid(&self) -> RawWord {
             self.process.self_pid
         }
         fn node(&self) -> u32 {

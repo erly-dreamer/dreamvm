@@ -234,7 +234,7 @@ async fn drive_inner_drains_monitor_p_exit_auto_reply() {
     // the client (self_pid comes from a process-global counter, so a separate
     // mock_rpc would not match the one the client drives).
     let rpc = mock_rpc();
-    let self_pid = rpc.self_pid().clone();
+    let self_pid = rpc.pid().clone();
 
     let monitorer = Pid::new(
         erly_symbols::Atom::from_utf8(b"peer@host").expect("atom"),
@@ -587,7 +587,7 @@ fn session_bad_rpc_retains_call() {
 #[tokio::test]
 async fn close_drains_outbound_before_dropping_adapter() {
     let mut rpc = mock_rpc();
-    let self_pid = rpc.self_pid().clone();
+    let self_pid = rpc.pid().clone();
 
     let monitorer = Pid::new(Atom::from_utf8(b"peer@host").expect("atom"), 200, 0, 1);
     let mref = Ref::new(Atom::from_utf8(b"peer@host").expect("atom"), 2, &[99, 0, 1])

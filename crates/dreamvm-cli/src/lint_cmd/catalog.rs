@@ -214,13 +214,13 @@ cannot select the async twin automatically because the same facade handles are\n
 also valid on ordinary OS threads.\n\
 \n\
 Flagged: `call_blocking`, `compile_and_load_blocking`, `eval_blocking`,\n\
-`send_blocking`, `cast_blocking`, `reply_blocking`, `multi_call_blocking`,\n\
+`send_blocking`, `cast_blocking`, `multi_call_blocking`,\n\
 and typed introspection's `_blocking` twins called inside an `async fn` or a `#[bif]` fn.\n\
 \n\
 Blessed: use the async twin (`call`, `compile_and_load`, `eval`, `send`,\n\
 `cast`) from an async process or a `#[bif(..., reentrant)]` callback\n\
-that can suspend. A plain synchronous BIF cannot await. `reply_blocking` has no\n\
-async twin: call `reply`, which is already synchronous and safe here. Use `spawn_blocking` when async\n\
+that can suspend. A plain synchronous BIF cannot await. `reply` is already\n\
+synchronous and safe in async contexts. Use `spawn_blocking` when async\n\
 code must compose a synchronous API. The runtime boundary is the backstop; this\n\
 lint catches the common shapes before they ship.",
     },
@@ -559,7 +559,7 @@ mod tests {
     #[test]
     fn explanations_state_the_real_replacements_and_heuristics() {
         let l020 = render_explain(find("DVM-L020").unwrap());
-        assert!(l020.contains("call `reply`"), "reply_blocking advice");
+        assert!(l020.contains("`reply` is already"), "reply sync advice");
         let l030 = render_explain(find("DVM-L030").unwrap());
         assert!(l030.contains("string heuristic"));
         let l032 = render_explain(find("DVM-L032").unwrap());

@@ -96,7 +96,7 @@ fn start(node: &Node, home: Home) -> ProcessHandle {
     match home {
         Home::AsyncTask => node
             .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
-                let pid = ctx.self_pid();
+                let pid = ctx.pid();
                 let mut state = State::default();
                 while let Some(delivery) = ctx.recv::<Request>().await {
                     if let Delivery::Call { msg, from } = delivery {
@@ -106,7 +106,7 @@ fn start(node: &Node, home: Home) -> ProcessHandle {
                         let (function, args) = target(msg.mode, msg.sequence);
                         let stop = msg.mode == 2;
                         let value: OwnedTerm = ctx.apply(MODULE, function, &args).await.unwrap();
-                        assert_eq!(ctx.self_pid(), pid);
+                        assert_eq!(ctx.pid(), pid);
                         ctx.reply(from, checked(&mut state, pid.clone(), msg, value))
                             .unwrap();
                         if stop {
@@ -120,7 +120,7 @@ fn start(node: &Node, home: Home) -> ProcessHandle {
         Home::Fiber => node
             .spawn_process_blocking(
                 ProcessSpec::fiber(|ctx| {
-                    let pid = ctx.self_pid();
+                    let pid = ctx.pid();
                     let thread = std::thread::current().id();
                     let mut state = State::default();
                     loop {
@@ -131,7 +131,7 @@ fn start(node: &Node, home: Home) -> ProcessHandle {
                             let (function, args) = target(msg.mode, msg.sequence);
                             let stop = msg.mode == 2;
                             let value: OwnedTerm = ctx.apply(MODULE, function, &args).unwrap();
-                            assert_eq!(ctx.self_pid(), pid);
+                            assert_eq!(ctx.pid(), pid);
                             assert_eq!(std::thread::current().id(), thread);
                             ctx.reply(from, checked(&mut state, pid.clone(), msg, value))
                                 .unwrap();

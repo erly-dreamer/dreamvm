@@ -182,7 +182,7 @@ pub enum MsIrBody {
 /// Process context and trace actions for a match spec.
 pub trait Host {
     /// `self()`.
-    fn self_pid(&self) -> RawWord;
+    fn pid(&self) -> RawWord;
     /// Atom of this node's name, as `node()` answers.
     fn node(&self) -> u32;
     /// Atom of the name of the node in `slot` of the node table, for `node/1`
@@ -276,7 +276,7 @@ pub struct LocalProcess {
 }
 
 impl Host for LocalProcess {
-    fn self_pid(&self) -> RawWord {
+    fn pid(&self) -> RawWord {
         self.self_pid
     }
 

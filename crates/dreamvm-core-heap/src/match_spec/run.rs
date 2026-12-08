@@ -570,7 +570,7 @@ impl State<'_, '_> {
     fn form(&mut self, form: Form, args: &[Expr]) -> Eval {
         let live = self.run.mode == Mode::Live;
         match form {
-            Form::SelfPid => Ok(self.run.host.self_pid()),
+            Form::SelfPid => Ok(self.run.host.pid()),
             Form::Message => {
                 let v = self.eval(&args[0])?;
                 self.ret = v;

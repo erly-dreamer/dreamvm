@@ -22,7 +22,7 @@ pub struct ProcessView<'a> {
 }
 
 impl Host for ProcessView<'_> {
-    fn self_pid(&self) -> RawWord {
+    fn pid(&self) -> RawWord {
         self.self_pid
     }
 

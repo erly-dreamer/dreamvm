@@ -676,7 +676,7 @@ impl CallbackCtx {
     /// Invoking actor's canonical [`Pid`].
     #[must_use]
     pub fn pid(&self) -> Pid {
-        self.core.self_pid()
+        self.core.pid()
     }
 
     /// Owning [`Node`] handle.

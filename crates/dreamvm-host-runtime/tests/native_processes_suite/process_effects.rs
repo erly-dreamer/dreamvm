@@ -107,7 +107,7 @@ fn thread_context_links_monitors_exits_and_times() {
             }
 
             // start_timer delivers {timeout, Ref, Msg}; cancel_timer stops a pending one.
-            let me = ctx.self_pid();
+            let me = ctx.pid();
             let pending = ctx
                 .send_after(me.clone(), atom("late"), Duration::from_secs(60))
                 .map_err(|e| e.to_string())?;
@@ -332,7 +332,7 @@ fn try_recv_reports_an_empty_mailbox_without_waiting() {
     node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
         ctx.ready();
         let empty = ctx.try_recv::<OwnedTerm>().err();
-        let me = ctx.self_pid();
+        let me = ctx.pid();
         ctx.send(me, atom("ping")).expect("self send");
         let deadline = std::time::Instant::now() + TIMEOUT;
         let got = loop {

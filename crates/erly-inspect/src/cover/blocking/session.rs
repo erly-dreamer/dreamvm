@@ -500,7 +500,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         // atom. The self_pid node atom is set at Rpc::new time from the
         // LocalCaller's node name; NodeName::parse round-trips cleanly.
         let local_node: NodeName = {
-            let node_atom = rpc.self_pid().node();
+            let node_atom = rpc.pid().node();
             NodeName::parse(node_atom.as_str()).unwrap_or_else(|_| {
                 NodeName::parse("erly@127.0.0.1").expect("fallback node name is valid")
             })

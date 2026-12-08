@@ -1399,7 +1399,7 @@ impl Rpc {
     /// Exposed so callers (and tests) can confirm the pid the state
     /// machine is using; not generally needed for normal call/cast/poll
     /// flow.
-    pub fn self_pid(&self) -> &Pid {
+    pub fn pid(&self) -> &Pid {
         &self.self_pid
     }
 

@@ -3241,7 +3241,7 @@ impl CoreAsyncCtx {
             .map_or(0, |s| s.native_origin_slot());
         let home = AsyncFutureHome::new(raw_pid, dir, move |handle| {
             let _init_acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-            let cpid = CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
+            let cpid = CorePid::from_raw(handle.pid()).unwrap_or_else(|| CorePid::new(0, 1));
             let owner = inner.owners.owner_for(cpid);
             let poll_owner = owner.clone();
             #[cfg(feature = "tokio")]
@@ -3270,13 +3270,13 @@ impl CoreAsyncCtx {
     #[inline]
     #[must_use]
     pub fn raw_pid(&self) -> RawWord {
-        self.handle.self_pid()
+        self.handle.pid()
     }
 
     /// Returns this actor's canonical `erly_symbols::Pid`.
     #[must_use]
-    pub fn self_pid(&self) -> ErlPid {
-        self.inner.raw_to_erly_pid(self.handle.self_pid())
+    pub fn pid(&self) -> ErlPid {
+        self.inner.raw_to_erly_pid(self.handle.pid())
     }
 
     /// Borrows this actor's `CoreResourceOwner` capability.
@@ -3325,7 +3325,7 @@ impl CoreAsyncCtx {
         if name == "undefined" {
             return Err(CoreRegisterError::InvalidName);
         }
-        self.inner.register_name_for(name, self.handle.self_pid())
+        self.inner.register_name_for(name, self.handle.pid())
     }
 
     /// Looks up a locally registered process name.
@@ -3543,7 +3543,7 @@ impl CoreAsyncCtx {
             .inner
             .resolve_dest(target)
             .ok_or_else(CallError::noproc)?;
-        if target == self.handle.self_pid() {
+        if target == self.handle.pid() {
             return Err(CallError::CallingSelf);
         }
         let request = self.inner.encode_detached(req).map_err(CallError::Encode)?;
@@ -3562,7 +3562,7 @@ impl CoreAsyncCtx {
         deadline: Instant,
         expiry: impl Future<Output = ()>,
     ) -> Result<DetachedTerm, CallError> {
-        if target == self.handle.self_pid() {
+        if target == self.handle.pid() {
             return Err(CallError::CallingSelf);
         }
         if Instant::now() >= deadline {
@@ -3765,13 +3765,13 @@ impl CoreThreadCtx<'_> {
     #[inline(always)]
     #[must_use]
     pub fn raw_pid(&self) -> RawWord {
-        self.raw_ctx.self_pid()
+        self.raw_ctx.pid()
     }
 
     /// Returns this actor's canonical `erly_symbols::Pid`.
     #[must_use]
-    pub fn self_pid(&self) -> ErlPid {
-        self.inner.raw_to_erly_pid(self.raw_ctx.self_pid())
+    pub fn pid(&self) -> ErlPid {
+        self.inner.raw_to_erly_pid(self.raw_ctx.pid())
     }
 
     /// Borrows this actor's `CoreResourceOwner` capability.
@@ -3826,7 +3826,7 @@ impl CoreThreadCtx<'_> {
         if name == "undefined" {
             return Err(CoreRegisterError::InvalidName);
         }
-        self.inner.register_name_for(name, self.raw_ctx.self_pid())
+        self.inner.register_name_for(name, self.raw_ctx.pid())
     }
 
     #[cfg(test)]
@@ -3848,7 +3848,7 @@ impl CoreThreadCtx<'_> {
         let route = self.inner.send_route(&target.into())?;
         let raw_ctx = &*self.raw_ctx;
         self.inner.deliver(
-            raw_ctx.self_pid(),
+            raw_ctx.pid(),
             route,
             || self.inner.encode_detached(msg).map_err(SendError::Encode),
             |to, payload| {
@@ -3880,11 +3880,11 @@ impl CoreThreadCtx<'_> {
             }
             Some(ReplyRoute::ExternalAlias) => {
                 self.inner
-                    .send_external_alias_reply(raw_ctx.self_pid(), &message);
+                    .send_external_alias_reply(raw_ctx.pid(), &message);
                 Ok(())
             }
             Some(ReplyRoute::Process(route)) => self.inner.deliver(
-                raw_ctx.self_pid(),
+                raw_ctx.pid(),
                 route,
                 || Ok(message),
                 |to, message| {
@@ -3953,7 +3953,7 @@ impl CoreThreadCtx<'_> {
         let Some(target_raw) = self.inner.resolve_dest(&dst) else {
             return Err(CallError::noproc());
         };
-        if target_raw == self.raw_ctx.self_pid() {
+        if target_raw == self.raw_ctx.pid() {
             return Err(CallError::CallingSelf);
         }
         let req_det = self.inner.encode_detached(req).map_err(CallError::Encode)?;
@@ -5794,7 +5794,7 @@ impl Drop for ExternalScopeGuard {
             self.handle.finish();
         } else if !self.handle.is_closed() {
             self.handle.effect(ProcessEffect::Exit {
-                target: self.handle.self_pid(),
+                target: self.handle.pid(),
                 reason: DetachedTerm::immediate(self.kill),
             });
         }
@@ -6831,7 +6831,7 @@ fn make_birth_observer_home(
     let dir = Arc::clone(&inner_bg.dir);
     AsyncFutureHome::new(obs_pid, dir, move |handle| {
         let _init_acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-        let cpid = CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
+        let cpid = CorePid::from_raw(handle.pid()).unwrap_or_else(|| CorePid::new(0, 1));
         let drop_guard = OwnerDownOnDrop {
             owners: Arc::clone(&inner_bg.owners),
             pid: cpid,
@@ -7000,7 +7000,7 @@ impl CoreNode {
                 let home = AsyncFutureHome::new(raw_pid, Arc::clone(dir), move |handle| {
                     let _init_acct = dreamvm_alloc::enter_origin_slot(origin_slot);
                     let cpid =
-                        CorePid::from_raw(handle.self_pid()).unwrap_or_else(|| CorePid::new(0, 1));
+                        CorePid::from_raw(handle.pid()).unwrap_or_else(|| CorePid::new(0, 1));
                     let owner = inner.owners.owner_for(cpid);
                     let poll_owner = owner.clone();
                     let drop_guard = OwnerDownOnDrop {

@@ -2699,7 +2699,7 @@ impl<'inv> BifAsyncCtx<'inv> {
     #[must_use]
     pub fn pid(&self) -> Pid {
         match &self.backend {
-            BifAsyncBackend::Host { handle, host } => host.raw_to_erly_pid(handle.self_pid()),
+            BifAsyncBackend::Host { handle, host } => host.raw_to_erly_pid(handle.pid()),
             #[cfg(all(
                 unix,
                 any(feature = "dev-reload", feature = "dev-reload-leaf"),
@@ -2750,7 +2750,7 @@ impl<'inv> BifAsyncCtx<'inv> {
     pub fn is_cancelled(&self) -> bool {
         match &self.backend {
             BifAsyncBackend::Host { handle, host } => {
-                host.stopped.load(Ordering::Acquire) || !host.dir.is_alive(handle.self_pid())
+                host.stopped.load(Ordering::Acquire) || !host.dir.is_alive(handle.pid())
             }
             #[cfg(all(
                 unix,
@@ -3274,7 +3274,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                 } else if let Err(err) = host.check_dest_owner(&dst) {
                     Err(BifCallError::from(CallError::Destination(err)))
                 } else if let Some(target_raw) = host.resolve_dest(&dst) {
-                    if target_raw == handle.self_pid() {
+                    if target_raw == handle.pid() {
                         Err(BifCallError::from(CallError::CallingSelf))
                     } else {
                         let deadline = host.call_deadline(timeout);
@@ -3395,7 +3395,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                         let payload = host
                             .encode_detached(&msg)
                             .map_err(|e| BifCallError::from(SendError::Encode(e)))?;
-                        host.send_remote(handle.self_pid(), &remote, &payload);
+                        host.send_remote(handle.pid(), &remote, &payload);
                         Ok(())
                     }
                 }
@@ -4931,7 +4931,7 @@ impl<'inv> BifThreadCtx<'inv> {
     #[must_use]
     pub fn pid(&self) -> Pid {
         match &self.backend {
-            BifThreadBackend::Host { raw_ctx, host } => host.raw_to_erly_pid(raw_ctx.self_pid()),
+            BifThreadBackend::Host { raw_ctx, host } => host.raw_to_erly_pid(raw_ctx.pid()),
             #[cfg(all(
                 unix,
                 any(feature = "dev-reload", feature = "dev-reload-leaf"),
@@ -4985,7 +4985,7 @@ impl<'inv> BifThreadCtx<'inv> {
             BifThreadBackend::Host { raw_ctx, host } => {
                 raw_ctx.is_cancelled()
                     || host.stopped.load(Ordering::Acquire)
-                    || !host.dir.is_alive(raw_ctx.self_pid())
+                    || !host.dir.is_alive(raw_ctx.pid())
             }
             #[cfg(all(
                 unix,
@@ -5229,7 +5229,7 @@ impl<'inv> BifThreadCtx<'inv> {
                 let Some(target_raw) = host.resolve_dest(&dst) else {
                     return Err(BifCallError::from(CallError::noproc()));
                 };
-                if target_raw == raw_ctx.self_pid() {
+                if target_raw == raw_ctx.pid() {
                     return Err(BifCallError::from(CallError::CallingSelf));
                 }
                 let deadline = host.call_deadline(timeout);
@@ -5301,7 +5301,7 @@ impl<'inv> BifThreadCtx<'inv> {
                         if raw_ctx.is_cancelled() || host.stopped.load(Ordering::Acquire) {
                             return Err(BifCallError::Cancelled);
                         }
-                        host.send_remote(raw_ctx.self_pid(), &remote, &payload);
+                        host.send_remote(raw_ctx.pid(), &remote, &payload);
                         Ok(())
                     }
                 }

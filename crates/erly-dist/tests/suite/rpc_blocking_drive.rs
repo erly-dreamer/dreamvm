@@ -172,7 +172,7 @@ fn same_batch_reply_and_close_report_node_down() {
 
     let mut rpc = mock_rpc();
     let mut adapter = PostCloseStub {
-        self_pid: rpc.self_pid().clone(),
+        self_pid: rpc.pid().clone(),
         emitted: false,
     };
     let (pending_id, _msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
@@ -365,7 +365,7 @@ fn reply_wins_over_deadline_after_outbound_drain() {
     let reply_term = atom_term("pong");
     let mut rpc = mock_rpc();
     let mut adapter = DeadlineRaceStub {
-        self_pid: rpc.self_pid().clone(),
+        self_pid: rpc.pid().clone(),
         rpc_alias: None,
         reply_pending: None,
         reply_term: reply_term.clone(),
@@ -468,7 +468,7 @@ fn surfaces_adapter_send_error() {
     let peer = atom("peer@127.0.0.1");
     let monitor = DistMessage::MonitorP {
         from: Pid::new(peer.clone(), 1, 0, 1),
-        to: MonitorTarget::Pid(rpc.self_pid().clone()),
+        to: MonitorTarget::Pid(rpc.pid().clone()),
         ref_: Ref::new(peer, 1, &[1, 2, 3]).expect("valid ref"),
     };
     let mut adapter = SendFails {
@@ -631,7 +631,7 @@ fn final_batch_auto_reply_is_sent_before_drive_returns() {
     };
     let monitor_msg = DistMessage::MonitorP {
         from: Pid::new(peer_atom.clone(), 1, 0, 1),
-        to: MonitorTarget::Pid(rpc.self_pid().clone()),
+        to: MonitorTarget::Pid(rpc.pid().clone()),
         ref_: Ref::new(peer_atom, 1, &[1, 2, 3]).expect("valid ref"),
     };
 

@@ -371,7 +371,7 @@ crash_receiver_loop(Rem) ->
         // Home 1: Spawn `AsyncFutureHome` testing:
         //  (a) Drop-cancelled `PendingRequest` retiring alias/monitor BEFORE mailbox reuse!
         //  (b) Successful `PendingRequest` `$gen_call`!
-        //  (c) Same-pid `apply_beam` (`self()` == `handle.self_pid()`) & `apply_beam_caught`!
+        //  (c) Same-pid `apply_beam` (`self()` == `handle.pid()`) & `apply_beam_caught`!
         let slow_srv = sim.spawn_beam_mfa("c12_poly_peer", "slow_gen_server_loop", &[]);
         let atom_add = atoms.intern("slow_op");
         let atom_fast = atoms.intern("fast_op");
@@ -380,7 +380,7 @@ crash_receiver_loop(Rem) ->
         let atom_zero_err = atoms.intern("zero_forbidden");
 
         let async_pid = sim.spawn_async_future(move |handle| async move {
-            let my_pid = handle.self_pid();
+            let my_pid = handle.pid();
 
             // 1. Start a `$gen_call` to `slow_srv`, poll once so `StartCall` is dispatched,
             //    and then DROP `PendingRequest` before `slow_srv` replies!
@@ -556,7 +556,7 @@ crash_receiver_loop(Rem) ->
 
         let (scoped_pid_observed, handle) = pool.spawn_external();
         block_on_external(&handle, async {
-            let my_pid = handle.self_pid();
+            let my_pid = handle.pid();
 
             // Spawn a `.beam` echo peer targeting the external home's pid.
             let beam_echo = pool.spawn_beam_mfa(

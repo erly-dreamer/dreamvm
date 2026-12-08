@@ -47,7 +47,7 @@ fn observe(node: &Node, targets: &[&ProcessHandle]) -> mpsc::Receiver<(Pid, Opti
         for pid in &pids {
             ctx.monitor(pid).expect("monitor a local pid");
         }
-        ctx.send(ctx.self_pid(), atom("armed"))
+        ctx.send(ctx.pid(), atom("armed"))
             .expect("send the marker to itself");
         while let Some(delivery) = ctx.recv::<OwnedTerm>().await {
             match delivery {

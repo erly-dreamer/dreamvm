@@ -110,7 +110,7 @@ impl HandleCall<ApplyDiscount> for DiscountRules {
         if self.initialized {
             return apply_discount(request, context);
         }
-        let service_pid = context.self_pid().clone();
+        let service_pid = context.pid().clone();
         let prepared = process_rules::initialize_discount_prepare(context)
             .expect("live service prepares argument-free import");
         TypedCallReply::<_, Self>::import(prepared, move |rules, result, context| {
@@ -127,7 +127,7 @@ fn apply_discount(
     request: ApplyDiscount,
     context: &mut ServiceContext<'_>,
 ) -> TypedCallReply<Discounted, DiscountRules> {
-    let service_pid = context.self_pid().clone();
+    let service_pid = context.pid().clone();
     context
         .send_self((atom("discount_request"), request.subtotal, request.credits))
         .expect("live service queues its owned request");
@@ -209,7 +209,7 @@ fn process_imports_preserve_pid_mailbox_dictionary_and_thread_across_caught_erro
     // survives `apply_caught` `function_clause`, and preserves unread mail order.
     let (async_tx, async_rx) = mpsc::channel();
     node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
-        let pid = ctx.self_pid();
+        let pid = ctx.pid();
         ctx.send(pid.clone(), (atom("left"), 7_u64))
             .map_err(process_failure)?;
         ctx.send(pid.clone(), (atom("quote_request"), 120_u64, 20_u64))
@@ -246,7 +246,7 @@ fn process_imports_preserve_pid_mailbox_dictionary_and_thread_across_caught_erro
     // Thread home: same invariants plus OS thread identity preserved.
     let (thread_tx, thread_rx) = mpsc::channel();
     node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
-        let pid = ctx.self_pid();
+        let pid = ctx.pid();
         let original_thread = std::thread::current().id();
         ctx.send(pid.clone(), (atom("left"), 7_u64))
             .map_err(process_failure)?;

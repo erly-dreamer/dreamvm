@@ -122,7 +122,7 @@ struct PeerCoverState {
     /// The `self_pid` of the pool worker's `Rpc` on the connection this
     /// state was recorded under. The pool creates a fresh `Rpc` per
     /// connection, so a mismatch against the current callback's
-    /// `rpc.self_pid()` means the peer reconnected after `begin` and the
+    /// `rpc.pid()` means the peer reconnected after `begin` and the
     /// recorded inventory/anchor lease belongs to a previous generation.
     owner_pid: Pid,
     /// Stashed anchor pid and registered action count.
@@ -216,7 +216,7 @@ where
                         // Recorded under this connection: the callback's
                         // `Rpc` is the pool worker's owner for exactly one
                         // connection generation.
-                        owner_pid: rpc.self_pid().clone(),
+                        owner_pid: rpc.pid().clone(),
                         anchor_pid: None,
                         instrumented: Vec::new(),
                         resolved_path: CoverPath::Native,
@@ -524,7 +524,7 @@ where
                 // Recorded under this connection: the callback's `Rpc` is
                 // the pool worker's owner for exactly one connection
                 // generation.
-                owner_pid: rpc.self_pid().clone(),
+                owner_pid: rpc.pid().clone(),
                 anchor_pid: None,
                 instrumented: Vec::new(),
                 resolved_path: CoverPath::Native,
@@ -752,7 +752,7 @@ fn begin_peer_with_rollback_flag<A: Adapter>(
 
     // Step 3: derive local node name.
     let local_node: NodeName = {
-        let node_atom = rpc.self_pid().node();
+        let node_atom = rpc.pid().node();
         NodeName::parse(node_atom.as_str()).unwrap_or_else(|_| {
             NodeName::parse("erly@127.0.0.1").expect("fallback node name is valid")
         })
@@ -1005,7 +1005,7 @@ fn peer_snapshot<A: Adapter>(
 /// on them would, for example, clear a replacement node's coverage mode
 /// or snapshot modules it never instrumented.
 fn ensure_owner_connection(rpc: &Rpc, cs: &PeerCoverState) -> Result<(), CoverClientError> {
-    if rpc.self_pid() != &cs.owner_pid {
+    if rpc.pid() != &cs.owner_pid {
         return Err(CoverClientError::Cluster {
             source: Box::from(
                 "peer reconnected since begin; recorded cover state is stale \
@@ -1482,7 +1482,7 @@ mod begin_peer_retry_classification {
         let (mut adapter, _sent) = MockAdapter::new(replies);
 
         let mut cs = PeerCoverState {
-            owner_pid: rpc.self_pid().clone(),
+            owner_pid: rpc.pid().clone(),
             anchor_pid: None,
             instrumented: Vec::new(),
             resolved_path: CoverPath::Native,
@@ -1532,7 +1532,7 @@ mod begin_peer_retry_classification {
         let (mut adapter, _sent) = MockAdapter::new(replies);
 
         let mut cs = PeerCoverState {
-            owner_pid: rpc.self_pid().clone(),
+            owner_pid: rpc.pid().clone(),
             anchor_pid: None,
             instrumented: Vec::new(),
             resolved_path: CoverPath::Native,
@@ -1821,7 +1821,7 @@ mod drive_pending_classification {
         let (mut adapter, sent) = MockAdapter::new(replies);
         let mut rpc = test_rpc();
         let mut cs = PeerCoverState {
-            owner_pid: rpc.self_pid().clone(),
+            owner_pid: rpc.pid().clone(),
             anchor_pid: None,
             instrumented: Vec::new(),
             resolved_path: CoverPath::FormPatch,
@@ -1917,7 +1917,7 @@ mod owner_connection_guard {
     fn snapshot_accepts_state_from_the_current_connection() {
         let mut rpc = mock_rpc();
         let (mut adapter, _sent) = MockAdapter::new(vec![]);
-        let cs = state_with_owner(rpc.self_pid().clone());
+        let cs = state_with_owner(rpc.pid().clone());
         peer_snapshot(&mut rpc, &mut adapter, &cs, Duration::from_millis(50))
             .expect("state from the current connection is fresh");
     }

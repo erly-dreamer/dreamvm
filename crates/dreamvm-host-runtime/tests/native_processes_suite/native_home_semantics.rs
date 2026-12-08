@@ -418,7 +418,7 @@ fn registered_names_resolve_from_the_first_instruction() {
         .spawn_process_blocking(
             ProcessSpec::thread(move |mut ctx| {
                 let own = thread_node.whereis("named_thread").map(|h| h.pid());
-                let _ = thread_tx.send(own == Some(ctx.self_pid()));
+                let _ = thread_tx.send(own == Some(ctx.pid()));
                 ctx.ready();
                 Ok(())
             })
@@ -430,7 +430,7 @@ fn registered_names_resolve_from_the_first_instruction() {
         .spawn_process_blocking(
             ProcessSpec::async_task(move |mut ctx| async move {
                 let own = async_node.whereis("named_async").map(|h| h.pid());
-                let _ = tx.send(own == Some(ctx.self_pid()));
+                let _ = tx.send(own == Some(ctx.pid()));
                 ctx.ready();
                 Ok(())
             })
@@ -454,7 +454,7 @@ fn fiber_timers_take_destination_message_then_delay() {
     let node = vm.node();
     let (tx, rx) = mpsc::channel();
     node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-        let me = fiber.self_pid();
+        let me = fiber.pid();
         fiber
             .send_after(me.clone(), atom("bare"), Duration::from_millis(5))
             .expect("send_after arms");
@@ -579,7 +579,7 @@ fn ping_from(node: &Node, kind: &str, echoes: Vec<Pid>) -> Vec<bool> {
                 let answers = echoes
                     .iter()
                     .map(|echo| {
-                        ctx.send(echo.clone(), (ctx.self_pid(), "ping".to_owned()))
+                        ctx.send(echo.clone(), (ctx.pid(), "ping".to_owned()))
                             .expect("send");
                         matches!(ctx.recv_timeout::<String>(wait), Ok(Delivery::Info(t)) if t == "ping")
                     })
@@ -594,7 +594,7 @@ fn ping_from(node: &Node, kind: &str, echoes: Vec<Pid>) -> Vec<bool> {
                 ctx.ready();
                 let mut answers = Vec::new();
                 for echo in &echoes {
-                    ctx.send(echo.clone(), (ctx.self_pid(), "ping".to_owned()))
+                    ctx.send(echo.clone(), (ctx.pid(), "ping".to_owned()))
                         .expect("send");
                     answers.push(matches!(
                         ctx.recv_timeout::<String>(wait).await,
@@ -611,7 +611,7 @@ fn ping_from(node: &Node, kind: &str, echoes: Vec<Pid>) -> Vec<bool> {
             node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
                 let mut answers = Vec::new();
                 for echo in &echoes {
-                    let me = fiber.self_pid();
+                    let me = fiber.pid();
                     fiber
                         .send(echo.clone(), (me, "ping".to_owned()))
                         .expect("send");
@@ -634,7 +634,7 @@ fn ping_from(node: &Node, kind: &str, echoes: Vec<Pid>) -> Vec<bool> {
                 .block_on(node.with_process(async |ctx| {
                     let mut answers = Vec::new();
                     for echo in &echoes {
-                        let me = ctx.self_pid();
+                        let me = ctx.pid();
                         ctx.send(echo.clone(), (me, "ping".to_owned()))
                             .expect("send");
                         answers.push(matches!(
@@ -1229,7 +1229,7 @@ fn a_child_that_exits_at_once_still_signals_its_link_parent() {
         let (pid_tx, pid_rx) = mpsc::channel();
         let _ = node.spawn_process_blocking(
             ProcessSpec::thread(move |ctx| {
-                let _ = pid_tx.send(ctx.self_pid());
+                let _ = pid_tx.send(ctx.pid());
                 Err(dreamvm_host_runtime::ProcessExit::stop("early"))
             })
             .link_to_parent(parent.clone()),
@@ -1318,7 +1318,7 @@ fn fibers_link_monitor_and_time_like_the_other_contexts() {
             } => Some((mref == *monitor.reference(), reason_atom)),
             _ => None,
         };
-        let me = fiber.self_pid();
+        let me = fiber.pid();
         let timer = fiber
             .send_after(me, atom("later"), Duration::from_secs(60))
             .expect("send_after");
@@ -1363,7 +1363,7 @@ fn a_down_in_flight_at_demonitor_never_arrives() {
         let monitor = ctx.monitor(&victim_pid).expect("monitor");
         ctx.exit(&victim_pid, atom("kill")).expect("exit");
         ctx.demonitor(&monitor).expect("demonitor");
-        let me = ctx.self_pid();
+        let me = ctx.pid();
         ctx.send(me, atom("marker")).expect("send to self");
         let first = ctx.recv::<Atom>().await;
         let later = ctx.recv_timeout::<Atom>(Duration::from_millis(300)).await;
@@ -1400,7 +1400,7 @@ fn a_fiber_never_receives_a_down_after_demonitor() {
         let monitor = fiber.monitor(&victim_pid).expect("monitor");
         fiber.exit(&victim_pid, atom("kill")).expect("exit");
         fiber.demonitor(&monitor).expect("demonitor");
-        let me = fiber.self_pid();
+        let me = fiber.pid();
         fiber.send(me, atom("marker")).expect("send to self");
         let first = fiber.recv::<Atom>();
         let later = fiber.recv_timeout::<Atom>(Duration::from_millis(300));

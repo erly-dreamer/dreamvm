@@ -136,7 +136,7 @@ fn restricted_routes_run_from_the_declaration_scope() {
             let via_async: Atom = restricted::eval::node(&async_node, TIMEOUT)
                 .await
                 .expect("async eval route");
-            let pid = ctx.self_pid();
+            let pid = ctx.pid();
             let alive: bool = restricted::apply::is_process_alive(&mut ctx, pid)
                 .await
                 .expect("apply route as this process");

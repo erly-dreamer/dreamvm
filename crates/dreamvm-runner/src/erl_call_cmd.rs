@@ -1214,7 +1214,7 @@ impl Session {
         let gleader = if fetch_stdout {
             Term::Tuple(vec![
                 Term::Atom(Atom::known("send_stdout_to_caller")),
-                Term::Pid(self.rpc.self_pid().clone()),
+                Term::Pid(self.rpc.pid().clone()),
             ])
         } else {
             Term::Atom(Atom::known("user"))

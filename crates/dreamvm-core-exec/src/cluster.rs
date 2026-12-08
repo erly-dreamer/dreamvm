@@ -21372,14 +21372,14 @@ mod core_vm_hardening_tests {
         let dir1 = Arc::clone(&sim.dir);
         let dir2 = Arc::clone(&sim.dir);
         let p1 = sim.spawn_async_future(move |handle| async move {
-            let pid = handle.self_pid();
+            let pid = handle.pid();
             assert!(!dir1.set_scheduler_wall_time(pid, true));
             handle.sleep_ms(10).await;
             assert!(dir1.set_scheduler_wall_time(pid, false));
             RawWord::atom(ATOM_OK)
         });
         let p2 = sim.spawn_async_future(move |handle| async move {
-            let pid = handle.self_pid();
+            let pid = handle.pid();
             handle.sleep_ms(5).await;
             assert!(dir2.set_scheduler_wall_time(pid, true));
             // Exit without calling false: terminate_actor must release p2's hold.

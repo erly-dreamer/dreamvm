@@ -243,7 +243,7 @@ fn increment<'ctx, 'call, 'vm>(
 
 /// Read the executing native process identity from its current context.
 pub fn current_process_from_context(context: &AsyncCtx) -> Pid {
-    context.self_pid()
+    context.pid()
 }
 
 #[bif(
@@ -922,7 +922,7 @@ pub fn schedule_async_tick(
     ctx: &mut AsyncCtx,
     delay: std::time::Duration,
 ) -> Result<Ref, ProcessEffectError> {
-    ctx.send_after(ctx.self_pid(), (), delay)
+    ctx.send_after(ctx.pid(), (), delay)
 }
 
 /// Receive with one SDK-owned async mailbox deadline.
@@ -938,7 +938,7 @@ pub fn schedule_thread_tick(
     ctx: &mut ThreadCtx,
     delay: std::time::Duration,
 ) -> Result<Ref, ProcessEffectError> {
-    ctx.send_after(ctx.self_pid(), (), delay)
+    ctx.send_after(ctx.pid(), (), delay)
 }
 
 /// Await a point-in-time process summary without blocking the host task.

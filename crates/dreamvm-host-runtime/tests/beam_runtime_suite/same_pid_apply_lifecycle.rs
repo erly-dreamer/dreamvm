@@ -168,7 +168,7 @@ fn dropping_a_body_while_its_apply_runs_kills_the_process() {
     caller().block_on(async {
         tokio::select! {
             _ = node.with_process(async |ctx| {
-                ctx.send(&watcher, ctx.self_pid()).expect("announce");
+                ctx.send(&watcher, ctx.pid()).expect("announce");
                 let _ = ctx.recv::<Atom>().await;
                 let _ = ctx.apply::<_, OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]).await;
             }) => panic!("the apply waits for a ping that never comes"),
@@ -186,7 +186,7 @@ fn abandoning_a_running_apply_kills_the_process() {
     let node = vm.node().clone();
     let (watcher, running, down) = watcher(&node);
     let outcome = caller().block_on(node.with_process(async |ctx| {
-        ctx.send(&watcher, ctx.self_pid()).expect("announce");
+        ctx.send(&watcher, ctx.pid()).expect("announce");
         let _ = ctx.recv::<Atom>().await;
         tokio::select! {
             _ = ctx.apply::<_, OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]) => "applied",
@@ -429,7 +429,7 @@ fn a_fiber_that_panics_after_an_apply_retires_on_its_thread() {
             let me = fiber
                 .apply::<_, Pid>("erlang", "self", &[] as &[Atom])
                 .expect("self/0");
-            assert_eq!(me, fiber.self_pid());
+            assert_eq!(me, fiber.pid());
             let _ = fiber.recv::<OwnedTerm>();
             panic!("the fiber fails after its apply returned");
         }))
@@ -786,7 +786,7 @@ fn a_raw_call_keeps_its_exact_reply_tag_across_an_import() {
     let target = service.pid().clone();
     let reply = caller()
         .block_on(node.with_process(async |ctx| {
-            let me = ctx.self_pid();
+            let me = ctx.pid();
             let request = (atom("$gen_call"), (me, (atom("tag"), 42_i64)), atom("wait"));
             ctx.send(&target, request).expect("call");
             ctx.send(&target, (atom("release"), 9_i64))

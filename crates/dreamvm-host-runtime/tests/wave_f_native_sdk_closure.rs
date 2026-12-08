@@ -1449,7 +1449,7 @@ impl TypedGenServer for VaultAsyncService {
     ) -> dreamvm_host_runtime::TypedAction<Self> {
         match msg {
             VaultCast::NotifyAndHibernate(obs) => {
-                ctx.send(obs, (Atom::known("from_cast"), ctx.self_pid()))
+                ctx.send(obs, (Atom::known("from_cast"), ctx.pid()))
                     .expect("cast send");
                 dreamvm_host_runtime::TypedAction::Hibernate
             }
@@ -1461,7 +1461,7 @@ impl TypedGenServer for VaultAsyncService {
         msg: Self::Info,
         ctx: &mut dreamvm_host_runtime::ServiceContext<'_>,
     ) -> dreamvm_host_runtime::TypedAction<Self> {
-        ctx.send(msg.0, (Atom::known("from_info"), ctx.self_pid()))
+        ctx.send(msg.0, (Atom::known("from_info"), ctx.pid()))
             .expect("info send");
         dreamvm_host_runtime::TypedAction::Continue
     }
@@ -1472,7 +1472,7 @@ impl TypedGenServer for VaultAsyncService {
         ctx: &mut dreamvm_host_runtime::ServiceContext<'_>,
     ) {
         if let Some(obs) = self.stats.term_observer.lock().unwrap().clone() {
-            let _ = ctx.send(obs, (Atom::known("from_terminate"), ctx.self_pid()));
+            let _ = ctx.send(obs, (Atom::known("from_terminate"), ctx.pid()));
         }
     }
 
@@ -1514,7 +1514,7 @@ impl dreamvm_host_runtime::HandleCall<SyncVaultSendProbe> for VaultAsyncService 
             req.observer,
             (
                 Atom::known("from_sync_cb"),
-                ctx.self_pid(),
+                ctx.pid(),
                 Atom::known("sync_call"),
             ),
         )
@@ -1546,7 +1546,7 @@ impl AsyncHandleCall<AsyncVaultCall> for VaultAsyncService {
                 TypedCallReply::Reply(u64::from(prev))
             }
             AsyncVaultCall::StopAndNotify(obs) => {
-                cx.send(obs, (Atom::known("before_stop"), cx.self_pid()))
+                cx.send(obs, (Atom::known("before_stop"), cx.pid()))
                     .expect("send before stop");
                 TypedCallReply::stop(self.public_rev, "normal")
             }
@@ -1599,7 +1599,7 @@ async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_se
     );
     let probe_out: SeqTraceProbeOut = node
         .with_process(async |proc| {
-            let caller_pid = proc.self_pid();
+            let caller_pid = proc.pid();
             proc.apply_typed_caught(
                 &mfa!("f1_probe", "probe_serialized_seq_trace", 2),
                 (
@@ -1649,7 +1649,7 @@ async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_se
     //    (b) Explicit `TypedAction::Hibernate` + `ctx.send` from `handle_cast` & `handle_info`:
     node.with_process(async |proc| {
         use dreamvm_host_runtime::Delivery;
-        let me = proc.self_pid();
+        let me = proc.pid();
         let hib_pre_cast = stats.hibernations.load(Ordering::SeqCst);
         vault
             .cast(VaultCast::NotifyAndHibernate(me.clone()))
@@ -1766,9 +1766,9 @@ async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_se
     let term_pair: ((Atom, erly_symbols::Pid), (Atom, erly_symbols::Pid)) = node
         .with_process(async |proc| {
             use dreamvm_host_runtime::Delivery;
-            *stats.term_observer.lock().unwrap() = Some(proc.self_pid());
+            *stats.term_observer.lock().unwrap() = Some(proc.pid());
             let rev: u64 = vault
-                .call(AsyncVaultCall::StopAndNotify(proc.self_pid()), timeout)
+                .call(AsyncVaultCall::StopAndNotify(proc.pid()), timeout)
                 .await
                 .expect("StopAndNotify");
             assert_eq!(rev, 16);

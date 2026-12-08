@@ -1235,7 +1235,7 @@ impl<'y> Fiber<'y> {
     ///
     /// Never in practice: a fiber's own pid is always a local pid.
     #[must_use]
-    pub fn self_pid(&self) -> ErlPid {
+    pub fn pid(&self) -> ErlPid {
         dreamvm_core_word::erly_bridge::local_raw_word_to_erly_pid(
             self.host.raw_pid,
             &self.host.local_node,
@@ -2559,7 +2559,7 @@ mod tests {
         let results_clone = Arc::clone(&results);
 
         let mut coro = PinnedCoroutine::from_body(FiberBuild::default(), move |fiber| {
-            let pid = fiber.self_pid();
+            let pid = fiber.pid();
             let raw_pid = fiber.raw_pid();
             let results_drop = Arc::clone(&results_clone);
 

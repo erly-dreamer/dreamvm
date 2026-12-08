@@ -49,7 +49,7 @@ impl TypedGenServer for Recorder {
 
     fn handle_cast(&mut self, msg: OwnedTerm, ctx: &mut ServiceContext<'_>) -> TypedAction<Self> {
         // Resources this service creates are owned by this very process.
-        let me = ctx.self_pid();
+        let me = ctx.pid();
         assert_eq!(
             Some(ctx.resource_owner().pid().raw()),
             RawWord::local_pid_from_numbers(me.id(), me.serial())
@@ -61,7 +61,7 @@ impl TypedGenServer for Recorder {
             ctx.send_self(atom("echoed")).expect("send_self");
         } else if msg.as_atom() == Some(atom("later")) {
             ctx.send_after(
-                ctx.self_pid(),
+                ctx.pid(),
                 atom("timer_fired"),
                 Duration::from_millis(5),
             )

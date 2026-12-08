@@ -937,7 +937,6 @@ const BLOCKING_TWINS: &[&str] = &[
     "process_summary_blocking",
     "send_blocking",
     "cast_blocking",
-    "reply_blocking",
     "summary_blocking",
     "multi_call_blocking",
 ];
@@ -1380,7 +1379,7 @@ mod tests {
 
     #[test]
     fn l020_covers_the_messaging_blocking_twins() {
-        for twin in ["cast_blocking", "reply_blocking"] {
+        for twin in ["cast_blocking", "send_blocking"] {
             let src = format!("async fn f(n: N) {{ n.{twin}(a, b); }}");
             assert!(fires(&src, "DVM-L020"), "{twin} in async must fire");
         }

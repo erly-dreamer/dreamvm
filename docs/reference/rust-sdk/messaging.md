@@ -75,7 +75,7 @@ let _ = ctx.reply(from, 42_i64);
 Async and thread bodies reply via `ctx.reply(from, value)` and fibers via
 `fiber.reply(from, value)` so the process itself is the sender. When detached
 work computes the answer, move `ReplyTo` into that work and answer via
-`Node::reply` (or `Node::reply_blocking`). A `TypedGenServer` returns
+`Node::reply`. A `TypedGenServer` returns
 `TypedCallReply::NoReply` and extracts the capability with
 `ServiceContext::take_reply_to` (or returns `TypedCallReply::defer(future)`).
 
@@ -356,7 +356,7 @@ operations (`ServiceContext` provides `send_after`, `start_timer`, and
 # use std::time::Duration;
 # use dreamvm::process::AsyncCtx;
 # fn example(ctx: &AsyncCtx) -> Result<(), Box<dyn std::error::Error>> {
-let timer = ctx.start_timer(ctx.self_pid(), atom("sweep"), Duration::from_secs(1))?;
+let timer = ctx.start_timer(ctx.pid(), atom("sweep"), Duration::from_secs(1))?;
 if let Some(left) = ctx.read_timer(&timer)? {
     println!("sweep in {left:?}");
 }

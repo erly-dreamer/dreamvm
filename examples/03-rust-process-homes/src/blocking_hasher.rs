@@ -26,7 +26,7 @@ pub fn hasher_child(node: Node) -> Child {
             // Tell the coordinator this worker can take requests. The first
             // hasher starts before the coordinator exists, so this send may
             // find no one registered yet.
-            let _ = ctx.send(COORDINATOR, CoordinatorMessage::HasherReady(ctx.self_pid()));
+            let _ = ctx.send(COORDINATOR, CoordinatorMessage::HasherReady(ctx.pid()));
 
             while let Some(delivery) = ctx.recv::<VerifyDigest>() {
                 if let Delivery::Call { msg, from } = delivery {

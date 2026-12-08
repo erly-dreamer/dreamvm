@@ -2281,7 +2281,7 @@ async fn test_02a_all_three_models_full_surface() {
     let node = vm.node();
 
     node.with_process(async |proc| {
-        let obs = proc.self_pid();
+        let obs = proc.pid();
         let srv: Pid = proc
             .apply(
                 "erlang",
@@ -3603,7 +3603,7 @@ async fn test_07_mailbox_and_receive_save_cursor_preservation() {
     let node = vm.node();
 
     node.with_process(async |proc| {
-        let obs = proc.self_pid();
+        let obs = proc.pid();
         let srv: Pid = proc
             .apply(
                 "erlang",
@@ -4139,7 +4139,7 @@ async fn test_09_hibernate0_and_hibernate3_with_reentrant_frames() {
     let node = vm.node();
 
     node.with_process(async |proc| {
-        let obs = proc.self_pid();
+        let obs = proc.pid();
 
         // 1. `hibernate/0` preserves `caller_frames` across Async, Fiber, AND Thread!
         for (func, offset) in [
@@ -4714,7 +4714,7 @@ async fn test_12_owner_down_bare_vm_debugger_quiescence_and_snapshot() {
 
         // 1a. Normal Pid exit across Async, Fiber, Thread: 0 on BIF return, 1 on Pid exit!
         node.with_process(async |proc| {
-            let obs = proc.self_pid();
+            let obs = proc.pid();
             for mode in ["async", "fiber", "thread"] {
                 let counter = Arc::new(AtomicUsize::new(0));
                 *lock_unpoisoned(owner_stash()) = Some(OwnerStash {
@@ -4777,7 +4777,7 @@ async fn test_12_owner_down_bare_vm_debugger_quiescence_and_snapshot() {
             held: Vec::new(),
         });
         node.with_process(async |proc| {
-            let obs = proc.self_pid();
+            let obs = proc.pid();
             let (_pid, _mon): (Pid, OwnedTerm) = proc
                 .apply(
                     "reent_conf_beam",
@@ -4970,7 +4970,7 @@ async fn test_12_owner_down_bare_vm_debugger_quiescence_and_snapshot() {
                 .unwrap();
 
             for (mode, expected_tag) in [("async", 11_i64), ("fiber", 22_i64), ("thread", 33_i64)] {
-                let obs = proc.self_pid();
+                let obs = proc.pid();
                 let n_cl = proc.node().clone();
                 let bg = tokio::spawn(async move {
                     n_cl.eval::<_, (Atom, i64)>(
