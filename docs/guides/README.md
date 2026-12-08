@@ -112,7 +112,9 @@ For a quick tour of every capability with runnable excerpts, start at the
   boot snapshots, and tree-shaking.
 - [Distributed clusters](distributed-clusters.md): node names, cookies, EPMD,
   `NamedVm`, `VmCluster`, `pg`, `global`, and Mnesia.
-- Use [Observability and debugging](observability-and-debugging/README.md) to
+- [Testing and simulation](testing-and-sim/README.md): run Rust and BEAM tests,
+  advance virtual time, and replay a failing distributed scenario.
+- [Observability and debugging](observability-and-debugging/README.md):
   inspect a running node, find where a request spends its time, or replay a
   worker failure from a saved incident.
 - [Performance and scheduling](performance.md): adaptive BIF reductions,
