@@ -1182,6 +1182,23 @@ pub struct AsyncCtx {
 }
 
 impl AsyncCtx {
+    /// Read the VM extension registered under `T`.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.node.extension()
+    }
+
+    /// Read the VM extension registered under `T`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] after shutdown.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        self.node.try_extension()
+    }
+
     /// The VM-internal word for this process's pid.
     #[inline]
     #[must_use]
@@ -1597,6 +1614,23 @@ pub struct ThreadCtx<'ctx, 'raw> {
 }
 
 impl ThreadCtx<'_, '_> {
+    /// Read the VM extension registered under `T`.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.node.extension()
+    }
+
+    /// Read the VM extension registered under `T`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] after shutdown.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        self.node.try_extension()
+    }
+
     /// Calls `M:F(Args)` as this process: the same pid, mailbox, and process
     /// dictionary. The thread waits while its scheduler runs the BEAM code.
     ///
@@ -1988,10 +2022,34 @@ impl ThreadCtx<'_, '_> {
 #[cfg(feature = "fiber")]
 pub struct Fiber<'y> {
     inner: dreamvm_fiber::Fiber<'y>,
+    node: Node,
 }
 
 #[cfg(feature = "fiber")]
 impl Fiber<'_> {
+    /// The node hosting this fiber.
+    #[must_use]
+    pub const fn node(&self) -> &Node {
+        &self.node
+    }
+
+    /// Read the VM extension registered under `T`.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.node.extension()
+    }
+
+    /// Read the VM extension registered under `T`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] after shutdown.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        self.node.try_extension()
+    }
+
     #[inline(always)]
     #[must_use]
     pub(crate) const fn raw_pid(&self) -> RawWord {
@@ -2542,7 +2600,7 @@ impl ProcessSpec<home::Fiber> {
             stack_bytes: DEFAULT_STACK_BYTES,
             trap_exit: false,
             init_timeout: None,
-            action: ProcessSpecAction::Build(Box::new(move |_node, stack_bytes, init_gate| {
+            action: ProcessSpecAction::Build(Box::new(move |node, stack_bytes, init_gate| {
                 let cb = Box::new(move |res: Result<(), ProcessExit>| match res {
                     Ok(()) => init_gate.mark_ready(),
                     Err(e) => init_gate.mark_failed(e),
@@ -2551,7 +2609,10 @@ impl ProcessSpec<home::Fiber> {
                     stack_bytes,
                     Some(cb),
                     move |raw_fiber| {
-                        let mut fiber = Fiber { inner: raw_fiber };
+                        let mut fiber = Fiber {
+                            inner: raw_fiber,
+                            node,
+                        };
                         body(&mut fiber)
                     },
                 );
@@ -2677,6 +2738,23 @@ pub struct ServiceInitContext<'a> {
 }
 
 impl ServiceInitContext<'_> {
+    /// Read the VM extension registered under `T`.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.node.extension()
+    }
+
+    /// Read the VM extension registered under `T`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] after shutdown.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        self.node.try_extension()
+    }
+
     /// `gen_server:call(To, Req, Timeout)` from a `typed_async` initializer.
     ///
     /// The service is not running yet, so the call is made from a helper
@@ -2733,6 +2811,23 @@ pub struct ServiceContext<'a> {
 }
 
 impl ServiceContext<'_> {
+    /// Read the VM extension registered under `T`.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.node.extension()
+    }
+
+    /// Read the VM extension registered under `T`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] after shutdown.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        self.node.try_extension()
+    }
+
     /// Canonical PID of this service.
     #[inline]
     #[must_use]
@@ -3178,6 +3273,23 @@ pub struct SerializedServiceContext<'a> {
 }
 
 impl SerializedServiceContext<'_> {
+    /// Read the VM extension registered under `T`.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.node.extension()
+    }
+
+    /// Read the VM extension registered under `T`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] after shutdown.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        self.node.try_extension()
+    }
+
     /// Canonical PID of this service.
     #[inline]
     #[must_use]
@@ -5238,7 +5350,7 @@ pub(crate) fn panic_message(incident: Box<dyn std::any::Any + Send>) -> String {
 /// Drops a caught panic's payload under its own unwind guard, so a payload
 /// whose destructor panics does not escape the code that caught it. A payload
 /// that keeps panicking as it drops is leaked.
-fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+pub(crate) fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
     let mut current = payload;
     for _ in 0..2 {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(current))) {
@@ -9665,6 +9777,19 @@ mod host_load_tests {
 
 /// `error:Reason`, as a BEAM function raises it.
 #[cfg(feature = "beam-core")]
+pub(crate) fn pin_atom_map_schema(
+    atoms: &dreamvm_core_word::AtomTable,
+    literals: &dreamvm_core_heap::literal_pool::LiteralPool,
+    keys: &[Atom],
+) -> Result<dreamvm_core_bif::AtomMapSchema, EvalError> {
+    dreamvm_core_bif::AtomMapSchema::pin(atoms, literals, keys).map_err(|err| {
+        raised_error(match err {
+            dreamvm_core_bif::BifErr::BadArg => "badarg",
+            _ => "system_limit",
+        })
+    })
+}
+
 fn raised_error(reason: &'static str) -> EvalError {
     EvalError::Raised {
         class: ExceptionClass::Error,
@@ -11609,16 +11734,7 @@ impl Node {
             .core
             .current_code_server()
             .ok_or(EvalError::Unavailable)?;
-        inner
-            .run_with_memory_quota(|| {
-                dreamvm_core_bif::AtomMapSchema::pin(&inner.atoms, &cs.literals, keys)
-            })
-            .map_err(|err| {
-                raised_error(match err {
-                    dreamvm_core_bif::BifErr::BadArg => "badarg",
-                    _ => "system_limit",
-                })
-            })
+        inner.run_with_memory_quota(|| pin_atom_map_schema(&inner.atoms, &cs.literals, keys))
     }
 
     /// Stores `value` for everything that runs in this VM, replacing an earlier one of
@@ -11646,10 +11762,58 @@ impl Node {
         self.core.inner.extensions.insert_arc(value)
     }
 
+    /// Install a value and return this handle. Passing `Arc<T>` registers
+    /// it under `Arc<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] if the store has closed.
+    pub fn with_extension<T: std::any::Any + Send + Sync>(
+        self,
+        value: T,
+    ) -> Result<Self, ExtensionError> {
+        self.insert_extension(value)?;
+        Ok(self)
+    }
+
+    /// Install a shared value under `T` and return this handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] if the store has closed.
+    pub fn with_extension_arc<T: std::any::Any + Send + Sync>(
+        self,
+        value: Arc<T>,
+    ) -> Result<Self, ExtensionError> {
+        self.insert_extension_arc(value)?;
+        Ok(self)
+    }
+
     /// The VM's `T`, or `None` when there is none or the VM has stopped.
     #[must_use]
     pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
         self.core.inner.extensions.get()
+    }
+
+    /// Look up the VM extension registered under `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] after shutdown.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        self.core.inner.extensions.try_get()
+    }
+
+    /// Sample live and peak memory attributed to this VM. Enable accounting
+    /// with [`VmConfig::track_memory`] or [`VmConfig::max_memory`].
+    #[must_use]
+    pub fn memory_snapshot(&self) -> Option<crate::IsolateMemorySnapshot> {
+        let inner = &self.core.inner;
+        let account = inner.memory_quota.as_ref()?;
+        let _ = inner.check_memory_limit();
+        Some(account.snapshot())
     }
 
     /// The VM's `T`, storing what `init` returns when there is none.
@@ -12369,12 +12533,33 @@ impl VmConfig {
         self
     }
 
-    /// Starts the VM with `value` among its extensions: Rust values that native functions
-    /// and processes of one VM share, at most one of each type. A second value of the same
-    /// type replaces the first. See [`Node::extension`].
+    /// Register a value for this VM's Rust callbacks. Passing `Arc<T>` here
+    /// registers it under `Arc<T>`. To register under `T`, use
+    /// [`Self::with_extension_arc`].
     #[must_use]
-    pub fn with_extension<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
-        self.core = self.core.with_extension(value);
+    pub fn with_extension<T: std::any::Any + Send + Sync>(self, value: T) -> Self {
+        self.with_extension_arc(Arc::new(value))
+    }
+
+    /// Register an existing shared value under the type `T`.
+    #[must_use]
+    pub fn with_extension_arc<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
+        self.core = self.core.with_extension_arc(value);
+        self
+    }
+
+    /// Initialize an extension before application boot. The callback can read
+    /// earlier extensions and pin map schemas. If it returns an error, startup
+    /// fails and releases the VM's references in reverse registration order.
+    /// Any external `Arc` clones keep their values alive.
+    #[must_use]
+    pub fn with_extension_init<T, E, F>(mut self, init: F) -> Self
+    where
+        T: std::any::Any + Send + Sync,
+        E: std::fmt::Display,
+        F: Fn(&crate::ExtensionInitCtx<'_>) -> Result<T, E> + Send + Sync + 'static,
+    {
+        self.core = self.core.with_extension_init(init);
         self
     }
 
@@ -12514,6 +12699,14 @@ impl VmConfig {
     #[must_use]
     pub fn ets_limit(mut self, limit: u32) -> Self {
         self.core = self.core.ets_limit(limit, true);
+        self
+    }
+
+    /// Enable or disable per-VM accounting for [`Node::memory_snapshot`].
+    /// A configured memory ceiling always enables accounting.
+    #[must_use]
+    pub fn track_memory(mut self, enabled: bool) -> Self {
+        self.core = self.core.track_memory(enabled);
         self
     }
 

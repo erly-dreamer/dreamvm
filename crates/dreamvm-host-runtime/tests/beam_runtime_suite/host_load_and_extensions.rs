@@ -93,7 +93,7 @@ fn gated_vm() -> (Vm, Receiver<()>) {
     let config = VmConfig::new()
         .library_dir(otp.root().join("lib"))
         .drain_timeout(Duration::ZERO)
-        .with_extension(Arc::new(Gate(Mutex::new(tx))));
+        .with_extension_arc(Arc::new(Gate(Mutex::new(tx))));
     (Vm::start_blocking(config).expect("VM boots"), rx)
 }
 
@@ -243,7 +243,8 @@ impl Drop for Dropped {
 #[test]
 fn extension_is_dropped_by_stop_and_refused_afterwards() {
     let (dropped, drops) = Dropped::new();
-    let vm = Vm::start_blocking(VmConfig::new().with_extension(Arc::new(7_u64))).expect("VM boots");
+    let vm =
+        Vm::start_blocking(VmConfig::new().with_extension_arc(Arc::new(7_u64))).expect("VM boots");
     let node = vm.node().clone();
     node.insert_extension(dropped).expect("VM runs");
     // `init` can use the VM's extensions itself.
@@ -276,7 +277,7 @@ fn extension_is_dropped_when_the_vm_stops_itself() {
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(otp.root().join("lib"))
-            .with_extension(Arc::new(dropped)),
+            .with_extension_arc(Arc::new(dropped)),
     )
     .expect("VM boots");
     // The VM can stop before the call's own reply arrives.
@@ -300,7 +301,7 @@ fn extension_reaches_an_isolates_on_load_and_is_dropped_by_its_stop() {
         "-module(load_seen).\n-on_load(init/0).\ninit() -> load_gate_native:started().\n",
     );
     let vm = VmIsolate::builder()
-        .with_extension(Arc::new(Gate(Mutex::new(tx))))
+        .with_extension_arc(Arc::new(Gate(Mutex::new(tx))))
         .with_beam_module(module, "load_seen")
         .build()
         .expect("isolate boots");
@@ -351,7 +352,7 @@ fn boot_image_restore_delivers_extensions_to_on_load() {
     drop(base);
     let restored = VmIsolate::builder()
         .boot_image(image)
-        .with_extension(Arc::new(Gate(Mutex::new(tx))))
+        .with_extension_arc(Arc::new(Gate(Mutex::new(tx))))
         .with_beam_module(module, "load_seen")
         .build()
         .expect("restore with extension and on_load module");

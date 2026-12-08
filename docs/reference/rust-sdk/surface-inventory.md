@@ -158,7 +158,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (361 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (370 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -297,14 +297,16 @@ The named modules below remain the complete facade.
 | `decode_grain_bytes` | `dreamvm-host-runtime` |
 | `encode_grain_bytes` | `dreamvm-host-runtime` |
 
-### `dreamvm::codec` (tier `candidate`, 12 items)
+### `dreamvm::codec` (tier `candidate`, 18 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `AtomView` | `dreamvm-nif` |
 | `BeamException` | `dreamvm-nif` |
 | `BigInt` | `dreamvm-nif` |
 | `ByteList` | `dreamvm-nif` |
 | `Bytes` | `dreamvm-nif` |
+| `BytesView` | `dreamvm-nif` |
 | `Decode` | `dreamvm-nif` |
 | `DecodeError` | `dreamvm-nif` |
 | `DecodeFailure` | `dreamvm-nif` |
@@ -313,6 +315,10 @@ The named modules below remain the complete facade.
 | `EvalArgs` | `dreamvm-nif` |
 | `ExceptionClass` | `dreamvm-nif` |
 | `OwnedTerm` | `dreamvm-nif` |
+| `TermCursor` | `dreamvm-nif` |
+| `TermKind` | `dreamvm-nif` |
+| `TermView` | `dreamvm-nif` |
+| `TupleView` | `dreamvm-nif` |
 
 ### `dreamvm::codec::raw` (tier `internal`, 6 items)
 
@@ -368,7 +374,7 @@ The named modules below remain the complete facade.
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-core-code` |
 
-### `dreamvm::embed` (tier `experimental`, 41 items)
+### `dreamvm::embed` (tier `experimental`, 44 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -391,6 +397,9 @@ The named modules below remain the complete facade.
 | `EmbeddedArchive` | `dreamvm-host-runtime` |
 | `EmbeddedFileType` | `dreamvm-host-runtime` |
 | `ExtensionError` | `dreamvm-core-bif` |
+| `ExtensionInitCtx` | `dreamvm-host-runtime` |
+| `ExtensionInitError` | `dreamvm-host-runtime` |
+| `IsolateMemorySnapshot` | `dreamvm-host-runtime` |
 | `LimitError` | `dreamvm-host-runtime` |
 | `MAX_SCHEDULERS` | `dreamvm-host-runtime` |
 | `MixBuild` | `dreamvm-host-runtime` |
@@ -444,7 +453,7 @@ The named modules below remain the complete facade.
 | `IsolateId` | `dreamvm-host-runtime` |
 | `IsolateMemoryQuota` | `dreamvm-host-runtime` |
 | `IsolateMemorySnapshot` | `dreamvm-host-runtime` |
-| `IsolateOutcome` | `dreamvm` |
+| `IsolateOutcome` | `dreamvm-host-runtime` |
 | `IsolateSchedulerPool` | `dreamvm` |
 | `PortCapability` | `dreamvm-host-runtime` |
 | `PrevalidatedBootImage` | `dreamvm-host-runtime` |

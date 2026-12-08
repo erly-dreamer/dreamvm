@@ -1120,15 +1120,21 @@ fn safe_vm_isolate_facade_load_eval_bridge_and_shutdown() {
     assert!(snap.total_bytes() > 0);
 
     let (ep_a, ep_b) = iso.connect_bridge(IsolateId(9002), 1024);
-    ep_a.send(&EtfTerm::SmallInteger(7))
+    ep_a.send_etf(&EtfTerm::SmallInteger(7))
         .expect("bridge send within cap");
+    let peer = VmIsolate::new(IsolateConfig::new(IsolateId(9002))).unwrap();
     assert_eq!(
         iso.deliver_bridge_message(&ep_b, "nonexistent_proc")
+            .unwrap_err(),
+        dreamvm::sandbox::IsolateBridgeError::EndpointMismatch
+    );
+    assert_eq!(
+        peer.deliver_bridge_message(&ep_b, "nonexistent_proc")
             .unwrap_err(),
         dreamvm::sandbox::IsolateBridgeError::NoTarget("nonexistent_proc".to_owned())
     );
 
-    let outcome = iso.shutdown(Duration::from_secs(1));
+    let outcome = iso.stop_with_timeout(Duration::from_secs(1));
     assert_eq!(outcome, VmIsolateShutdownOutcome::Drained);
 }
 
@@ -1153,7 +1159,7 @@ fn vm_isolate_atom_delta_limit_blocks_unseen_mfa_and_args() {
         .capture_boot_image()
         .expect("capture boot image with extra_helper");
     assert_eq!(
-        template.shutdown(Duration::from_secs(1)),
+        template.stop_with_timeout(Duration::from_secs(1)),
         VmIsolateShutdownOutcome::Drained
     );
 
@@ -1279,7 +1285,7 @@ fn vm_isolate_atom_delta_limit_blocks_unseen_mfa_and_args() {
         "expected at least 6 AtomDeltaExhausted audit records, got {exhausted_events}"
     );
 
-    let outcome = iso.shutdown(Duration::from_secs(1));
+    let outcome = iso.stop_with_timeout(Duration::from_secs(1));
     assert_eq!(outcome, VmIsolateShutdownOutcome::Drained);
 }
 
@@ -1329,4 +1335,112 @@ fn re_pathological_scan_respects_sandbox_fuel_and_exit_kill() {
         elapsed < Duration::from_secs(2),
         "exit(Pid, kill) took too long ({elapsed:?}); regex matcher must yield cooperatively"
     );
+}
+
+#[test]
+fn isolate_resume_decodes_the_same_pending_call_and_allows_cancellation() {
+    use dreamvm::sandbox::{IsolateConfig, IsolateEvalError, IsolateFuelBudget, IsolateOutcome};
+
+    let vm = VmIsolate::new(IsolateConfig::default().with_extension(7_u64)).unwrap();
+    assert_eq!(vm.try_extension::<u64>().unwrap().as_deref(), Some(&7));
+    let zero = IsolateFuelBudget::new(0);
+    assert_eq!(
+        vm.eval_call::<i64>("erlang", "abs", (-42_i64,), zero)
+            .unwrap(),
+        IsolateOutcome::FuelExhausted { consumed_reds: 0 },
+    );
+    assert!(matches!(
+        vm.eval_raw("erlang", "abs", (-18_i64,), zero),
+        Err(IsolateEvalError::CallInProgress)
+    ));
+    assert_eq!(
+        vm.resume_with_fuel::<i64>(10_000).unwrap(),
+        IsolateOutcome::Completed(42),
+    );
+    vm.eval_raw("erlang", "abs", (-18_i64,), zero).unwrap();
+    assert!(vm.cancel_call());
+    assert!(!vm.cancel_call());
+    assert_eq!(
+        vm.eval_raw("erlang", "abs", (-7_i64,), IsolateFuelBudget::new(10_000))
+            .unwrap(),
+        IsolateOutcome::Completed(OwnedTerm::from(7_i64)),
+    );
+    let _ = vm.stop();
+}
+
+#[test]
+fn isolate_bridge_drains_for_the_owner_and_consumes_decode_failures() {
+    use dreamvm::sandbox::{EtfTerm, IsolateBridgeError, IsolateConfig, IsolateId};
+
+    let sender = VmIsolate::new(IsolateConfig::new(IsolateId(1))).unwrap();
+    let receiver = VmIsolate::new(IsolateConfig::new(IsolateId(2))).unwrap();
+    let (a, b) = sender.connect_bridge(receiver.isolate_id(), 1024);
+    assert_eq!(receiver.bridge_recv_raw(&b), Ok(None));
+    a.send(&(Atom::known("result"), 42_i64)).unwrap();
+    a.send(&17_i64).unwrap();
+    a.send_etf(&EtfTerm::Pid(Pid::new(Atom::known("node@host"), 1, 0, 0)))
+        .unwrap();
+    a.close();
+    assert_eq!(
+        sender.bridge_recv_raw(&b),
+        Err(IsolateBridgeError::EndpointMismatch)
+    );
+    assert_eq!(
+        receiver.bridge_recv::<(Atom, i64)>(&b),
+        Ok(Some((Atom::known("result"), 42))),
+    );
+    assert!(matches!(
+        receiver.bridge_recv::<String>(&b),
+        Err(IsolateBridgeError::Decode(_))
+    ));
+    assert_eq!(
+        receiver.bridge_recv_etf(&b),
+        Ok(Some(EtfTerm::Atom(Atom::known("undefined"))))
+    );
+    assert_eq!(
+        receiver.bridge_recv_raw(&b),
+        Err(IsolateBridgeError::Closed)
+    );
+}
+
+#[test]
+fn isolate_bridge_refuses_resources_and_destination_quota() {
+    use dreamvm::codec::EncodeError;
+    use dreamvm::sandbox::{IsolateBridgeError, IsolateConfig, IsolateId};
+
+    #[dreamvm::resources::resource]
+    struct BridgeResource;
+
+    let sender = VmIsolate::new(IsolateConfig::new(IsolateId(1))).unwrap();
+    let receiver = VmIsolate::new(IsolateConfig::new(IsolateId(2)).with_memory_quota(
+        IsolateMemoryQuota {
+            max_binary_bytes: 4096,
+            ..IsolateMemoryQuota::default()
+        },
+    ))
+    .unwrap();
+    let (a, b) = sender.connect_bridge(receiver.isolate_id(), 32 * 1024);
+    let resource = dreamvm::resources::Resource::new(BridgeResource);
+    assert_eq!(
+        a.send(&resource),
+        Err(IsolateBridgeError::Encode(
+            EncodeError::MissingResourceTable
+        ))
+    );
+    assert_eq!(receiver.bridge_recv_raw(&b), Ok(None));
+    let baseline = receiver.memory_snapshot();
+    let binary = Bytes::from(vec![7; 256]);
+    a.send(&binary).unwrap();
+    let detached = receiver.bridge_recv_raw(&b).unwrap().unwrap();
+    assert_eq!(detached.as_bytes_cow().as_deref(), Some(binary.as_slice()));
+    drop(detached);
+    let after = receiver.memory_snapshot();
+    assert_eq!(after.processes_bytes, baseline.processes_bytes);
+    assert_eq!(after.binary_bytes, baseline.binary_bytes);
+    a.send(&Bytes::from(vec![0; 8192])).unwrap();
+    assert_eq!(
+        receiver.bridge_recv_raw(&b),
+        Err(IsolateBridgeError::QuotaRejected)
+    );
+    assert_eq!(receiver.bridge_recv_raw(&b), Ok(None));
 }

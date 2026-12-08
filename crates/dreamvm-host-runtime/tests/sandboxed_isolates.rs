@@ -955,13 +955,11 @@ fn fuel_budget_preemption_resumption_and_scheduler_pool_fairness() {
             assert_eq!(active, 2);
             assert!(matches!(
                 pool.last_outcome(idx_runaway),
-                Some(IsolateOutcome::FuelExhausted { .. })
+                Some(Ok(dreamvm_host_runtime::TypedIsolateOutcome::FuelExhausted { .. }))
             ));
             assert_eq!(
-                pool.last_outcome(idx_healthy),
-                Some(&IsolateOutcome::Completed(ExecOutcome::Value(etf_int(
-                    500 * 501 / 2
-                )))),
+                pool.last_outcome_etf(idx_healthy).unwrap().unwrap(),
+                dreamvm_host_runtime::TypedIsolateOutcome::Completed(etf_int(500 * 501 / 2)),
                 "the healthy tenant finishes its sum beside the runaway"
             );
         })
@@ -1605,7 +1603,7 @@ fn isolate_bridge_delta_atoms_and_redacted_crashdumps() {
             // Oversized message (> 256 B) refused!
             let too_big = Term::Binary(vec![0x42; 512]);
             assert!(matches!(
-                ep_a.send(&too_big),
+                ep_a.send_etf(&too_big),
                 Err(IsolateBridgeError::MessageTooLarge { max_bytes: 256, .. })
             ));
 
@@ -1617,7 +1615,7 @@ fn isolate_bridge_delta_atoms_and_redacted_crashdumps() {
                 Term::Binary(b"bridge-payload".to_vec()),
                 Term::Pid(forged_pid),
             ]);
-            ep_a.send(&msg).expect("ep_a.send within limit");
+            ep_a.send_etf(&msg).expect("ep_a.send within limit");
             assert!(
                 ep_b.deliver_next_to_registered(&mut iso_b, "inbox_srv")
                     .expect("deliver to inbox_srv")

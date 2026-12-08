@@ -107,6 +107,9 @@ pub enum BootError {
     /// Startup reached a BEAM-specific configuration or runtime failure.
     #[error("{0}")]
     Beam(#[source] Box<BeamBootError>),
+    /// A configured VM extension failed its initializer.
+    #[error(transparent)]
+    ExtensionInit(#[from] crate::ExtensionInitError),
     /// `VmConfig::os_signals(true)` could not claim the process's OS signals:
     /// another VM in this process owns them ([`ClaimError::AlreadyOwned`]),
     /// or the signal dispatcher could not start.
@@ -119,6 +122,7 @@ pub enum BootError {
 impl From<CoreBootError> for BootError {
     fn from(err: CoreBootError) -> Self {
         match err {
+            CoreBootError::ExtensionInit(error) => Self::ExtensionInit(error),
             CoreBootError::InvalidNodeName(name) => Self::Runtime {
                 source: SchedulerRuntimeError::InvalidNodeName(name),
             },

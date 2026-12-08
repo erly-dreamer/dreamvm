@@ -2,8 +2,8 @@
 
 mod tenant_pool;
 
-use dreamvm::prelude::atom;
-use dreamvm::sandbox::{EtfTerm, IsolateOutcome};
+use dreamvm::prelude::{Atom, atom};
+use dreamvm::sandbox::IsolateOutcome;
 
 use tenant_pool::Tenant;
 
@@ -12,26 +12,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run() -> Result<EtfTerm, Box<dyn std::error::Error>> {
+fn run() -> Result<i64, Box<dyn std::error::Error>> {
     let scorer = Tenant::new(1, 4_000, 256 * 1024)?;
     let reviewer = Tenant::new(2, 1_000, 64 * 1024)?;
 
-    let first = scorer.call("score", &[EtfTerm::from(25_000)])?;
+    let first = scorer.call::<(Atom, i64)>("score", (25_000_i64,))?;
     let IsolateOutcome::FuelExhausted { consumed_reds } = first else {
         return Err(format!("expected the scorer to yield, got {first:?}").into());
     };
     println!("Scorer yielded after {consumed_reds} reductions");
 
-    let reservation = reviewer.call("reserve_bytes", &[EtfTerm::from(128 * 1024)])?;
-    if reservation != IsolateOutcome::Completed(EtfTerm::Atom(atom("system_limit"))) {
+    let reservation = reviewer.call::<Atom>("reserve_bytes", (128 * 1024_i64,))?;
+    if reservation != IsolateOutcome::Completed(atom("system_limit")) {
         return Err(format!("expected the reviewer to refuse 128 KiB, got {reservation:?}").into());
     }
     println!("Reviewer refused 128 KiB under its 64 KiB binary cap");
-
-    let waiting = reviewer.call("receive_score", &[])?;
-    if !matches!(waiting, IsolateOutcome::Idle { .. }) {
-        return Err(format!("expected the reviewer to wait for a score, got {waiting:?}").into());
-    }
 
     // Give the parked call another bounded turn each time it runs out of fuel.
     let mut score = first;
@@ -46,16 +41,13 @@ fn run() -> Result<EtfTerm, Box<dyn std::error::Error>> {
     };
     println!("Scorer resumed and returned {score:?}");
 
-    // The Rust host explicitly grants a bridge and routes the value to a mailbox.
     let (send, receive) = scorer.vm.connect_bridge(reviewer.vm.isolate_id(), 128);
     let bytes = send.send(&score)?;
-    if !reviewer
+    let score = reviewer
         .vm
-        .deliver_bridge_message(&receive, "score_inbox")?
-    {
-        return Err("expected the reviewer's mailbox to receive the score".into());
-    }
-    let reviewed = reviewer.resume()?;
+        .bridge_recv::<(Atom, i64)>(&receive)?
+        .ok_or("expected the reviewer to receive the score")?;
+    let reviewed = reviewer.call("review_score", (score,))?;
     let IsolateOutcome::Completed(reviewed) = reviewed else {
         return Err(format!("expected a reviewed score, got {reviewed:?}").into());
     };
@@ -69,7 +61,7 @@ mod tests {
 
     #[test]
     fn reviewer_adds_ten_to_the_resumed_scorers_total() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(run()?, EtfTerm::from(312_512_510));
+        assert_eq!(run()?, 312_512_510);
         Ok(())
     }
 }

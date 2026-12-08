@@ -2133,7 +2133,7 @@ impl VmIsolate {
         explicit_atom_limit: Option<dreamvm_core_word::AtomLimit>,
         preload_boot_support: bool,
         host_beam_modules: &[(Vec<u8>, String)],
-        extensions: dreamvm_core_bif::InitialExtensions,
+        extensions: crate::extensions::InitialExtensions,
     ) -> Result<Self, crate::core_vm::IsolateBootError> {
         Self::restore_from_snapshot_impl(
             image,
@@ -2152,14 +2152,20 @@ impl VmIsolate {
     fn restore_from_snapshot_impl(
         image: &PrevalidatedBootImage,
         config: VmIsolateConfig,
-        isolate_cfg: Option<crate::isolate::IsolateConfig>,
+        mut isolate_cfg: Option<crate::isolate::IsolateConfig>,
         vm_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
         explicit_atom_limit: Option<dreamvm_core_word::AtomLimit>,
         preload_boot_support: bool,
         host_beam_modules: &[(Vec<u8>, String)],
         apply_realm: bool,
-        extensions: dreamvm_core_bif::InitialExtensions,
+        extensions: crate::extensions::InitialExtensions,
     ) -> Result<Self, crate::core_vm::IsolateBootError> {
+        let mut initial = isolate_cfg
+            .as_mut()
+            .map_or_else(Default::default, |config| {
+                std::mem::take(&mut config.extensions)
+            });
+        initial.append(extensions);
         let _ = crate::core_vm::retain_core_bif_registrations();
         let tpl = image.ensure_template()?;
         let effective_limit = explicit_atom_limit.unwrap_or(config.atom_limit.0);
@@ -2207,7 +2213,7 @@ impl VmIsolate {
             }
         };
 
-        let mut extensions = Some(extensions);
+        let mut initial = Some(initial);
         run_in_scope(&mut || {
             let resources = SharedColdResourceTable::new();
             let mut cold_map: HashMap<ColdHandleId, ColdRef> =
@@ -2560,8 +2566,7 @@ impl VmIsolate {
                 isolate_state.clone(),
                 vm_quota.clone(),
             );
-            vm.extensions()
-                .insert_initial(extensions.take().unwrap_or_default());
+            vm.install_initial_extensions(initial.take().unwrap_or_default())?;
             if preload_boot_support {
                 vm.preload_boot_support_modules()?;
             }

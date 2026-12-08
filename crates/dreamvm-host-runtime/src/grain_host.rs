@@ -658,7 +658,7 @@ impl<T> GrainCodec for T where T: BeamEncode + for<'de> BeamDecode<'de> + Send +
 /// configuration and VM extensions.
 pub struct GrainInitContext<'a> {
     config: &'a Option<Arc<dyn std::any::Any + Send + Sync>>,
-    extensions: &'a Arc<dreamvm_core_bif::VmExtensions>,
+    extensions: &'a Arc<crate::extensions::VmExtensions>,
 }
 
 impl GrainInitContext<'_> {
@@ -6627,7 +6627,7 @@ pub struct GrainHost {
     #[cfg(feature = "tokio")]
     tokio_handle: std::sync::OnceLock<tokio::runtime::Handle>,
     default_store: Mutex<Arc<dyn GrainStorageAdapter>>,
-    extensions: Arc<dreamvm_core_bif::VmExtensions>,
+    extensions: Arc<crate::extensions::VmExtensions>,
     owns_extensions: bool,
     directory: Arc<GrainDirectory>,
     quorum: Arc<QuorumLease>,
@@ -6684,7 +6684,7 @@ impl GrainHost {
         core: Option<Weak<CoreNodeInner>>,
         #[cfg(feature = "tokio")] standalone_atoms: Option<Weak<AtomTable>>,
         #[cfg(feature = "tokio")] tokio_handle: Option<tokio::runtime::Handle>,
-        extensions: Option<Arc<dreamvm_core_bif::VmExtensions>>,
+        extensions: Option<Arc<crate::extensions::VmExtensions>>,
     ) -> Arc<Self> {
         let now_ms = current_epoch_ms();
         let directory = Arc::new(GrainDirectory::new());
@@ -6707,8 +6707,9 @@ impl GrainHost {
                 .map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
             default_store: Mutex::new(Arc::new(InMemoryGrainStore::new())),
             owns_extensions: extensions.is_none(),
-            extensions: extensions
-                .unwrap_or_else(|| Arc::new(dreamvm_core_bif::VmExtensions::new())),
+            extensions: extensions.unwrap_or_else(|| {
+                Arc::new(crate::extensions::VmExtensions::owned(Arc::default()))
+            }),
             directory,
             quorum,
             semaphore,
@@ -7105,14 +7106,14 @@ impl GrainHost {
     #[cfg(feature = "beam-core")]
     pub(crate) fn get_or_init_for_isolate(
         atoms: &Arc<AtomTable>,
-        extensions: Arc<dreamvm_core_bif::VmExtensions>,
+        extensions: Arc<crate::extensions::VmExtensions>,
     ) -> Arc<Self> {
         Self::get_or_init_for_atoms_inner(atoms, Some(extensions))
     }
 
     fn get_or_init_for_atoms_inner(
         atoms: &Arc<AtomTable>,
-        extensions: Option<Arc<dreamvm_core_bif::VmExtensions>>,
+        extensions: Option<Arc<crate::extensions::VmExtensions>>,
     ) -> Arc<Self> {
         #[cfg(feature = "beam-core")]
         if let Some(nch) = crate::native_children::NativeChildHost::for_vm(atoms) {
@@ -7235,7 +7236,7 @@ impl GrainHost {
     /// The unified `VmExtensions` store backing this host.
     #[must_use]
     pub fn vm_extensions(&self) -> &Arc<dreamvm_core_bif::VmExtensions> {
-        &self.extensions
+        self.extensions.core()
     }
 
     pub(crate) fn node_name_str(&self) -> String {

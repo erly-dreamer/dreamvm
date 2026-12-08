@@ -1,5 +1,5 @@
 -module(tenant_rules).
--export([score/1, receive_score/0, reserve_bytes/1]).
+-export([score/1, review_score/1, reserve_bytes/1]).
 
 score(Items) ->
     {score, sum(Items, 0)}.
@@ -9,11 +9,8 @@ sum(0, Total) ->
 sum(Items, Total) ->
     sum(Items - 1, Total + Items).
 
-receive_score() ->
-    true = register(score_inbox, self()),
-    receive
-        {score, Total} -> Total + 10
-    end.
+review_score({score, Total}) ->
+    Total + 10.
 
 reserve_bytes(Size) ->
     try byte_size(binary:copy(<<0>>, Size))

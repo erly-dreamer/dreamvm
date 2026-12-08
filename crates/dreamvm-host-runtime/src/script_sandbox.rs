@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_core_actor::{DetachedTerm, ProcessLimit};
+use dreamvm_core_bif::ExtensionError;
 pub use dreamvm_core_bif::{
     AllowedModules, BifVisibilityMask, CoreBifRegistry, SandboxPolicy, SandboxPolicyError,
     SandboxSurface, required_surface_for_mfa,
 };
-use dreamvm_core_bif::{ExtensionError, InitialExtensions};
+
+use crate::extensions::InitialExtensions;
 use dreamvm_core_code::beam_loader::load_beam_module_with;
 use dreamvm_core_code::{
     ApplicationBundle, ApplicationBundleError, CodePath, EmbeddedApplication, EmbeddedArchive,
@@ -508,7 +510,14 @@ impl ScriptSandboxBuilder {
     /// Gives the sandbox's native functions `value`, replacing an earlier one of the same
     /// type. They read it with `env.extension::<T>()`; scripts cannot reach it.
     #[must_use]
-    pub fn with_extension<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
+    pub fn with_extension<T: std::any::Any + Send + Sync>(self, value: T) -> Self {
+        self.with_extension_arc(Arc::new(value))
+    }
+
+    /// Register a shared extension under `T`. Passing `Arc<T>` to
+    /// [`Self::with_extension`] registers it under `Arc<T>`.
+    #[must_use]
+    pub fn with_extension_arc<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
         self.extensions.insert(value);
         self
     }
@@ -541,11 +550,12 @@ impl ScriptSandboxBuilder {
             ..VirtualIoRealm::strict_pure()
         };
         let isolate_id = IsolateId(NEXT_SANDBOX_ID.fetch_add(1, Ordering::Relaxed));
-        let iso_cfg = IsolateConfig::new(isolate_id)
+        let mut iso_cfg = IsolateConfig::new(isolate_id)
             .with_max_delta_atoms(self.atom_delta_limit as usize)
             .with_memory_quota(self.memory_quota)
             .with_io_realm(io_realm)
             .with_audit_sink(audit_bridge);
+        iso_cfg.extensions = self.extensions;
 
         let mut vm = if let Some(image) = &self.boot_image {
             VmIsolate::isolate_from_snapshot(image, iso_cfg)?
@@ -573,10 +583,13 @@ impl ScriptSandboxBuilder {
                 )),
                 slice_policy: iso_cfg.slice_policy,
             };
+            let initial = std::mem::take(&mut iso_cfg.extensions);
             let (atoms, st) = build_isolate_atoms_and_state(frozen_base, iso_cfg);
             let mut vm = st.enter_scope(|| {
                 VmIsolate::with_config_and_atoms(vm_cfg, atoms, Some(Arc::clone(&st)))
             });
+            vm.install_initial_extensions(initial)
+                .map_err(IsolateBootError::from)?;
             if self.policy.surface >= SandboxSurface::VirtualNode {
                 st.enter_scope(|| vm.preload_boot_support_modules())?;
             }
@@ -587,7 +600,6 @@ impl ScriptSandboxBuilder {
         // Synchronous `ScriptSandbox` runs on `SimCluster`'s virtual clock, so
         // `schedule = "thread"` reentrant BIFs are always rejected with `error:notsup`.
         vm.disable_reentrant_thread_workers();
-        vm.extensions().insert_initial(self.extensions);
 
         let mut pending_loads: Vec<(String, Vec<u8>)> = Vec::new();
         let mut code_path = CodePath::new();
@@ -821,6 +833,56 @@ impl ScriptSandbox {
     #[must_use]
     pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
         self.vm.extension()
+    }
+
+    /// Registers an existing shared value by `T` for native callbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] if this sandbox's store is closed.
+    pub fn insert_extension_arc<T: std::any::Any + Send + Sync>(
+        &self,
+        value: Arc<T>,
+    ) -> Result<(), ExtensionError> {
+        self.vm.insert_extension_arc(value)
+    }
+
+    /// Install a value and return this handle. Passing `Arc<T>` registers
+    /// it under `Arc<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] if the store has closed.
+    pub fn with_extension<T: std::any::Any + Send + Sync>(
+        self,
+        value: T,
+    ) -> Result<Self, ExtensionError> {
+        self.insert_extension(value)?;
+        Ok(self)
+    }
+
+    /// Install a shared value under `T` and return this handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] if the store has closed.
+    pub fn with_extension_arc<T: std::any::Any + Send + Sync>(
+        self,
+        value: Arc<T>,
+    ) -> Result<Self, ExtensionError> {
+        self.insert_extension_arc(value)?;
+        Ok(self)
+    }
+
+    /// Reads the extension registered under `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] if this sandbox's store is closed.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        self.vm.try_extension()
     }
 
     /// Loads a `.beam` module the host trusts, and returns its name.

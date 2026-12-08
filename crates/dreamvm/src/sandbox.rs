@@ -63,14 +63,15 @@
 //! let outcome: IsolateOutcome<i64> =
 //!     isolate.eval_call("erlang", "abs", (-7_i64,), IsolateFuelBudget::new(10_000))?;
 //! assert_eq!(outcome, IsolateOutcome::Completed(7));
-//! let _ = isolate.shutdown(Duration::from_secs(1));
+//! let _ = isolate.stop_with_timeout(Duration::from_secs(1));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use dreamvm_host_runtime::TypedIsolateOutcome;
+use crate::embed::ExtensionError;
+pub use dreamvm_host_runtime::TypedIsolateOutcome as IsolateOutcome;
 pub use dreamvm_host_runtime::raw_gen_server::EtfTerm;
 pub use dreamvm_host_runtime::script_sandbox::{
     AllowedModules, BifVisibilityMask, DEFAULT_SCRIPT_ATOM_DELTA_LIMIT,
@@ -89,28 +90,8 @@ pub use dreamvm_host_runtime::{
     VirtualDuplexPipe, VirtualIoRealm, VirtualPipeRegistry, VirtualPortRegistry,
     VmIsolateShutdownOutcome, attach_signed_beam_envelope,
 };
+use dreamvm_nif::{Decode, OwnedTerm};
 use erly_symbols::Atom;
-
-/// Typed result of evaluating or stepping a capability-gated [`VmIsolate`] under a finite
-/// reduction fuel budget.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IsolateOutcome<T = EtfTerm> {
-    /// The watched entry call returned a value before exhausting fuel.
-    Completed(T),
-    /// All runnable processes inside the isolate reached quiescence without completing the call.
-    Idle {
-        /// Reductions consumed during this tranche.
-        consumed_reds: u64,
-    },
-    /// Preempted cleanly at a turn boundary after exhausting fuel; call
-    /// [`VmIsolate::resume_with_fuel`] to grant another tranche.
-    FuelExhausted {
-        /// Reductions consumed before preemption.
-        consumed_reds: u64,
-    },
-    /// Isolate terminated due to `erlang:halt` or [`ExhaustionPolicy::TerminateIsolate`].
-    Terminated(IsolateExitReason),
-}
 
 fn convert_host_outcome(
     outcome: dreamvm_host_runtime::IsolateOutcome,
@@ -134,17 +115,6 @@ fn convert_host_outcome(
         dreamvm_host_runtime::IsolateOutcome::Terminated(reason) => {
             Ok(IsolateOutcome::Terminated(reason))
         }
-    }
-}
-
-fn convert_typed_outcome<T>(outcome: TypedIsolateOutcome<T>) -> IsolateOutcome<T> {
-    match outcome {
-        TypedIsolateOutcome::Completed(val) => IsolateOutcome::Completed(val),
-        TypedIsolateOutcome::Idle { consumed_reds } => IsolateOutcome::Idle { consumed_reds },
-        TypedIsolateOutcome::FuelExhausted { consumed_reds } => {
-            IsolateOutcome::FuelExhausted { consumed_reds }
-        }
-        TypedIsolateOutcome::Terminated(reason) => IsolateOutcome::Terminated(reason),
     }
 }
 
@@ -210,6 +180,55 @@ impl VmIsolate {
         self.id
     }
 
+    /// Install a value and return this isolate. Passing `Arc<T>` registers
+    /// it under `Arc<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] if the store has closed.
+    pub fn with_extension<T: std::any::Any + Send + Sync>(
+        self,
+        value: T,
+    ) -> Result<Self, ExtensionError> {
+        self.with_extension_arc(std::sync::Arc::new(value))
+    }
+
+    /// Install a shared value under `T` and return this isolate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] if the store has closed.
+    pub fn with_extension_arc<T: std::any::Any + Send + Sync>(
+        mut self,
+        value: std::sync::Arc<T>,
+    ) -> Result<Self, ExtensionError> {
+        self.inner
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert_extension_arc(value)?;
+        Ok(self)
+    }
+
+    /// Reads the VM extension registered under `T`.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
+        self.try_extension().ok().flatten()
+    }
+
+    /// Reads the VM extension registered under `T`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] when the store is closed.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<std::sync::Arc<T>>, ExtensionError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_extension()
+    }
+
     /// Loads host-trusted `.beam` module bytes into this isolate and returns the loaded module [`Atom`].
     ///
     /// # Errors
@@ -254,12 +273,25 @@ impl VmIsolate {
         budget: IsolateFuelBudget,
     ) -> Result<IsolateOutcome<R>, IsolateEvalError>
     where
-        R: for<'a> crate::codec::Decode<'a>,
+        R: for<'a> Decode<'a>,
     {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let out =
-            inner.eval_typed_with_fuel(module, function, &args, budget.max_reds_per_window)?;
-        Ok(convert_typed_outcome(out))
+        inner.eval_typed_with_fuel(module, function, &args, budget.max_reds_per_window)
+    }
+
+    /// Call a BEAM function and detach its return value for later inspection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same execution and encoding errors as [`Self::eval_call`].
+    pub fn eval_raw(
+        &self,
+        module: &str,
+        function: &str,
+        args: impl dreamvm_nif::EvalArgs,
+        budget: IsolateFuelBudget,
+    ) -> Result<IsolateOutcome, IsolateEvalError> {
+        self.eval_call(module, function, args, budget)
     }
 
     /// Calls `module:function(args...)` with dynamic [`EtfTerm`] arguments under `budget`.
@@ -285,13 +317,44 @@ impl VmIsolate {
     /// # Errors
     ///
     /// Returns [`IsolateEvalError`] on uncaught BEAM exception or internal execution failure.
-    pub fn resume_with_fuel(
+    pub fn resume_with_fuel<R: for<'a> Decode<'a>>(
+        &self,
+        max_reds: u64,
+    ) -> Result<IsolateOutcome<R>, IsolateEvalError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resume_typed_with_fuel(max_reds)
+    }
+
+    /// Resume and detach the completed return value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an execution, decode, or BEAM exception error.
+    pub fn resume_with_fuel_raw(&self, max_reds: u64) -> Result<IsolateOutcome, IsolateEvalError> {
+        self.resume_with_fuel(max_reds)
+    }
+
+    /// Resume and project the completed return value into ETF.
+    ///
+    /// # Errors
+    ///
+    /// Returns an execution or BEAM exception error.
+    pub fn resume_with_fuel_etf(
         &self,
         max_reds: u64,
     ) -> Result<IsolateOutcome<EtfTerm>, IsolateEvalError> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let out = inner.resume_with_fuel(max_reds)?;
-        convert_host_outcome(out)
+        convert_host_outcome(inner.resume_with_fuel(max_reds)?)
+    }
+
+    /// Cancel a pending call and reap its actor.
+    pub fn cancel_call(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancel_call()
     }
 
     /// Creates a bounded, value-copying [`IsolateBridge`] endpoint pair between this isolate
@@ -303,6 +366,49 @@ impl VmIsolate {
         max_message_bytes: usize,
     ) -> (IsolateEndpoint, IsolateEndpoint) {
         IsolateBridge::pair(self.id, peer_id, max_message_bytes, self.audit_sink.clone())
+    }
+
+    /// Receive the next message and decode it as `R`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint belongs to another isolate, a closed
+    /// endpoint has no messages left, or quota admission or decoding fails.
+    /// Messages with a decode error are consumed.
+    pub fn bridge_recv<R: for<'a> Decode<'a>>(
+        &self,
+        endpoint: &IsolateEndpoint,
+    ) -> Result<Option<R>, IsolateBridgeError> {
+        self.bridge_recv_raw(endpoint)?
+            .map(|term| term.decode().map_err(IsolateBridgeError::from))
+            .transpose()
+    }
+
+    /// Receive the next message as a detached term.
+    ///
+    /// # Errors
+    ///
+    /// Returns an endpoint, quota, or decode error. An empty open endpoint
+    /// returns `Ok(None)`.
+    pub fn bridge_recv_raw(
+        &self,
+        endpoint: &IsolateEndpoint,
+    ) -> Result<Option<OwnedTerm>, IsolateBridgeError> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        endpoint.recv_raw(&inner)
+    }
+
+    /// Receive the next message as an ETF value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an endpoint, quota, or decode error.
+    pub fn bridge_recv_etf(
+        &self,
+        endpoint: &IsolateEndpoint,
+    ) -> Result<Option<EtfTerm>, IsolateBridgeError> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        endpoint.recv_etf(&inner)
     }
 
     /// Pops the next queued cross-isolate message from `endpoint` and delivers it to
@@ -347,13 +453,22 @@ impl VmIsolate {
         inner.capture_snapshot_before_listen()
     }
 
+    /// Stops and drains the isolate, waiting for its workers to finish.
+    #[must_use]
+    pub fn stop(self) -> VmIsolateShutdownOutcome {
+        self.inner
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stop()
+    }
+
     /// Stops this isolate under a single monotonic `timeout`, draining active schedulers,
     /// closing resources, joining spawned worker threads, and running pending resource finalizers.
     ///
     /// Returns [`VmIsolateShutdownOutcome::TimedOut`] if the drain or worker joins exceed
     /// `timeout`, detaching any still-running worker threads cleanly until physical exit.
     #[must_use]
-    pub fn shutdown(self, timeout: Duration) -> VmIsolateShutdownOutcome {
+    pub fn stop_with_timeout(self, timeout: Duration) -> VmIsolateShutdownOutcome {
         let inner = self
             .inner
             .into_inner()
@@ -385,16 +500,22 @@ impl IsolateSchedulerPool {
         self.inner.add_isolate(inner)
     }
 
-    /// Most recent outcome recorded for `slot_idx`.
+    /// Most recent outcome recorded for `slot_idx`, with any value detached.
     #[must_use]
     pub fn last_outcome(
         &self,
         slot_idx: usize,
+    ) -> Option<Result<IsolateOutcome, IsolateEvalError>> {
+        self.inner.last_outcome(slot_idx)
+    }
+
+    /// Most recent outcome recorded for `slot_idx`, with any value converted to ETF.
+    #[must_use]
+    pub fn last_outcome_etf(
+        &self,
+        slot_idx: usize,
     ) -> Option<Result<IsolateOutcome<EtfTerm>, IsolateEvalError>> {
-        self.inner
-            .last_outcome(slot_idx)
-            .cloned()
-            .map(convert_host_outcome)
+        self.inner.last_outcome_etf(slot_idx)
     }
 
     /// Replenishes every non-terminated isolate's token-bucket window up to its configured

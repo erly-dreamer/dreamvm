@@ -580,7 +580,7 @@ pub mod embed {
     //!
     //! struct Greeting(&'static str);
     //!
-    //! let vm = Vm::start_blocking(VmConfig::new().with_extension(Arc::new(Greeting("hi"))))?;
+    //! let vm = Vm::start_blocking(VmConfig::new().with_extension_arc(Arc::new(Greeting("hi"))))?;
     //! let greeting = vm.node().extension::<Greeting>().expect("set above");
     //! assert_eq!(greeting.0, "hi");
     //! assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
@@ -610,9 +610,10 @@ pub mod embed {
     pub use dreamvm_host_runtime::{
         AtomLimit, BeamBootError, BeamBootStage, BeamEnvironment, BeamEnvironmentError, BootError,
         ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError, ConfigError,
-        DEFAULT_SLICE_REDUCTIONS, LimitError, MAX_SCHEDULERS, ProcessLimit, SchedulerTopology,
-        SchedulerTopologyError, ShutdownError, ShutdownOutcome, SliceBudgetHandle, SlicePolicy,
-        SlicePolicyError, Vm, VmConfig, VmRunError,
+        DEFAULT_SLICE_REDUCTIONS, ExtensionInitCtx, ExtensionInitError, IsolateMemorySnapshot,
+        LimitError, MAX_SCHEDULERS, ProcessLimit, SchedulerTopology, SchedulerTopologyError,
+        ShutdownError, ShutdownOutcome, SliceBudgetHandle, SlicePolicy, SlicePolicyError, Vm,
+        VmConfig, VmRunError,
     };
 }
 

@@ -16,8 +16,8 @@ When the score is ready, Rust passes it to the other tenant for review.
 - **`IsolateMemoryQuota`** caps tracked memory. With `RaiseSystemLimit`, a
   refused allocation raises the Erlang error `system_limit`.
 - **`IsolateBridge`** copies a value between isolates as bytes in Erlang
-  External Term Format (ETF). Rust chooses which registered BEAM mailbox
-  receives the value.
+  External Term Format (ETF). Rust reads the copied value with the receiver's
+  `bridge_recv` and passes it into the receiver's rules.
 
 These isolates run inside the Rust process. Use a separate process and an OS
 sandbox for hostile workloads. [Trust and isolation](../../docs/concepts/trust-and-isolation.md)
@@ -30,19 +30,19 @@ sandbox for hostile workloads. [Trust and isolation](../../docs/concepts/trust-a
    memory cap.
 2. Start the scorer on 25,000 items. It yields with `FuelExhausted`. While it
    waits, the reviewer tries to allocate a 128 KiB binary, catches
-   `system_limit`, then starts waiting for a message in `score_inbox`.
+   `system_limit`.
 3. Give the scorer more bounded turns until it returns `{score, 312512500}`.
    Send that value across the bridge, with a 128-byte message limit.
-4. Deliver the value to `score_inbox` and resume the reviewer. Its Erlang
-   `receive` picks up the tuple and returns `312512510`.
+4. Read the typed score from the bridge in the reviewer isolate and pass it
+   to `review_score/1`. The Erlang function returns `312512510`.
 
 ## File Map
 
 | File | Role | What It Does |
 | :--- | :--- | :--- |
-| `src/main.rs` | Entrypoint and test | Alternates tenant turns and delivers the score |
+| `src/main.rs` | Entrypoint and test | Alternates tenant turns and transfers the score |
 | `src/tenant_pool.rs` | Rust host | Loads the rules and sets each tenant's limits |
-| `beam/tenant_rules.erl` | Erlang rules | Computes, receives, and reviews the score |
+| `beam/tenant_rules.erl` | Erlang rules | Computes and reviews the score |
 | `build.rs` | Build script | Compiles the Erlang module for the binary to embed |
 | `dreamvm.toml` | Project manifest | Gives the DREAM CLI the Rust entry point |
 | `Cargo.toml` | Build manifest | Selects the `beam-core` feature and the compiler helper |

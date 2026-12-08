@@ -16,10 +16,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::extensions::{ExtensionInitError, InitialExtensions, VmExtensions};
 use dreamvm_core_actor::DetachedTerm;
 #[cfg(feature = "ports")]
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
-use dreamvm_core_bif::{ExtensionError, InitialExtensions, VmExtensions};
+use dreamvm_core_bif::ExtensionError;
 use dreamvm_core_code::beam_loader::load_beam_module_with;
 use dreamvm_core_code::{CodeServer, EmbeddedFileType, HostWriteFn};
 use dreamvm_core_exec::{MultiSchedulerPool, SimCluster};
@@ -565,6 +566,9 @@ pub enum IsolateBootError {
     /// Decoding or rehydrating a [`crate::snapshot::PrevalidatedBootImage`] failed.
     #[error(transparent)]
     SnapshotDecode(#[from] crate::snapshot::SnapshotDecodeError),
+    /// A configured extension failed during startup.
+    #[error(transparent)]
+    ExtensionInit(#[from] ExtensionInitError),
     /// Incompatible builder or isolate configuration options were combined.
     #[error("invalid isolate configuration: {0}")]
     InvalidConfig(String),
@@ -603,13 +607,18 @@ impl VmIsolateBuilder {
         Self::default()
     }
 
-    /// Starts the VM with `value` among its [`VmExtensions`], replacing an earlier one of
-    /// the same type.
+    /// Starts the VM with an extension registered under the value's Rust type.
     ///
     /// Extensions are installed before host modules from [`Self::with_beam_module`] load,
     /// so an `on_load` function can read them on both fresh isolates and
     /// [`Self::boot_image`] restores.
-    pub fn with_extension<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
+    pub fn with_extension<T: std::any::Any + Send + Sync>(self, value: T) -> Self {
+        self.with_extension_arc(Arc::new(value))
+    }
+
+    /// Register a shared extension under `T`. Passing `Arc<T>` to
+    /// [`Self::with_extension`] registers it under `Arc<T>`.
+    pub fn with_extension_arc<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
         self.extensions.insert(value);
         self
     }
@@ -925,7 +934,7 @@ impl VmIsolateBuilder {
                         Arc::new(dreamvm_resources::env_store::EnvStore::from_host());
                 }
                 let mut vm = VmIsolate::with_config(vm_cfg);
-                vm.extensions().insert_initial(self.extensions);
+                vm.install_initial_extensions(self.extensions)?;
                 if self.preload_boot_support.unwrap_or(false) {
                     vm.preload_boot_support_modules()?;
                 }
@@ -1116,6 +1125,7 @@ pub struct VmIsolate {
     dir: Arc<dreamvm_core_actor::PidSlotDirectory>,
     atoms: Arc<AtomTable>,
     shared_cs: Arc<CodeServer>,
+    extensions: Arc<VmExtensions>,
     code_path: Arc<RwLock<CodePath>>,
     #[cfg(feature = "ets")]
     ets_registry: Arc<dreamvm_ets::registry::CoreEtsRegistry>,
@@ -1400,6 +1410,7 @@ impl VmIsolate {
 
         let cs = Arc::new(cs);
         let shared_cs = Arc::clone(&cs);
+        let extensions = Arc::new(VmExtensions::owned(Arc::clone(&shared_cs.extensions)));
         let shared_lits = cs.global_literals();
         #[cfg(feature = "ets")]
         let ets_registry = Arc::new(dreamvm_ets::registry::CoreEtsRegistry::with_atoms(
@@ -1467,7 +1478,7 @@ impl VmIsolate {
             &dir,
             code_view.clone(),
             &shared_cs.nodes,
-            &shared_cs.extensions,
+            &extensions,
         );
         #[cfg(feature = "ports")]
         let port_host = {
@@ -1585,6 +1596,7 @@ impl VmIsolate {
             dir,
             atoms,
             shared_cs,
+            extensions,
             code_path,
             #[cfg(feature = "ets")]
             ets_registry,
@@ -1626,6 +1638,7 @@ impl VmIsolate {
         isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
         vm_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
     ) -> Self {
+        let extensions = Arc::new(VmExtensions::owned(Arc::clone(&shared_cs.extensions)));
         let shared_resources = shared_cs.resources.clone();
         let res_key = shared_resources.table_id();
         let shared_lits = shared_cs.global_literals();
@@ -1656,7 +1669,7 @@ impl VmIsolate {
             &dir,
             code_view.clone(),
             &shared_cs.nodes,
-            &shared_cs.extensions,
+            &extensions,
         );
         #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
@@ -1796,6 +1809,7 @@ impl VmIsolate {
             dir,
             atoms,
             shared_cs,
+            extensions,
             code_path,
             #[cfg(feature = "ets")]
             ets_registry,
@@ -1897,7 +1911,7 @@ impl VmIsolate {
     pub fn grain_host(&self) -> Arc<crate::grain_host::GrainHost> {
         crate::grain_host::GrainHost::get_or_init_for_isolate(
             &self.atoms,
-            Arc::clone(&self.shared_cs.extensions),
+            Arc::clone(&self.extensions),
         )
     }
 
@@ -2641,7 +2655,18 @@ impl VmIsolate {
     }
 
     pub(crate) fn extensions(&self) -> &VmExtensions {
-        &self.shared_cs.extensions
+        &self.extensions
+    }
+
+    pub(crate) fn install_initial_extensions(
+        &self,
+        extensions: InitialExtensions,
+    ) -> Result<(), ExtensionInitError> {
+        extensions.install(
+            self.extensions(),
+            &self.atoms,
+            Some(&self.shared_cs.literals),
+        )
     }
 
     /// Stores `value` for this VM's native functions, replacing an earlier one of the same
@@ -2661,6 +2686,56 @@ impl VmIsolate {
     #[must_use]
     pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
         self.extensions().get()
+    }
+
+    /// Stores an existing shared extension under `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] once this isolate stops.
+    pub fn insert_extension_arc<T: std::any::Any + Send + Sync>(
+        &self,
+        value: Arc<T>,
+    ) -> Result<(), ExtensionError> {
+        self.extensions().insert_arc(value)
+    }
+
+    /// Install a value and return this handle. Passing `Arc<T>` registers
+    /// it under `Arc<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] if the store has closed.
+    pub fn with_extension<T: std::any::Any + Send + Sync>(
+        self,
+        value: T,
+    ) -> Result<Self, ExtensionError> {
+        self.insert_extension(value)?;
+        Ok(self)
+    }
+
+    /// Install a shared value under `T` and return this handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] if the store has closed.
+    pub fn with_extension_arc<T: std::any::Any + Send + Sync>(
+        self,
+        value: Arc<T>,
+    ) -> Result<Self, ExtensionError> {
+        self.insert_extension_arc(value)?;
+        Ok(self)
+    }
+
+    /// Reads the extension registered under `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionError::VmStopped`] once this isolate stops.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        self.extensions().try_get()
     }
 
     /// Boots a [`VmIsolate`] from `config`, runs `body(&mut vm)`, then calls

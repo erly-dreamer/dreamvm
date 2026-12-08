@@ -18,6 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::extensions::{ExtensionInitCtx, ExtensionInitError, InitialExtensions, VmExtensions};
 use crate::fiber_types::FiberDest;
 #[cfg(feature = "fiber")]
 use crate::fiber_types::FiberTimerProvider;
@@ -43,7 +44,6 @@ use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::nif_rustler_bridge::{
     CoreVmRustlerCallbacks, CoreVmRustlerLease, attach_core_rustler_vm,
 };
-use dreamvm_core_bif::{InitialExtensions, VmExtensions};
 #[cfg(feature = "beam-core")]
 use dreamvm_core_code::{
     CodeModule, CodePath, CodeServer, EmbeddedFileType,
@@ -551,6 +551,9 @@ pub enum CoreBootError {
     /// to; drop that attachment first.
     #[error("a native child host already serves this VM; drop its attachment first")]
     NativeChildHostAlreadyAttached,
+    /// A configured extension failed during startup.
+    #[error(transparent)]
+    ExtensionInit(#[from] ExtensionInitError),
     /// VM boot exceeded the configured `max_memory` byte ceiling.
     #[error(
         "VM memory usage ({used_bytes} bytes) exceeds configured max_memory limit ({limit_bytes} bytes)"
@@ -8128,6 +8131,7 @@ pub struct CoreVmConfig {
     ets_limit: Option<u32>,
     ets_quota: Option<u32>,
     max_memory: Option<u64>,
+    track_memory: bool,
     max_threads: usize,
     thread_acquire_timeout: Duration,
     drain_timeout: Duration,
@@ -8179,6 +8183,7 @@ impl CoreVmConfig {
             ets_limit: None,
             ets_quota: None,
             max_memory: None,
+            track_memory: false,
             max_threads: 16,
             thread_acquire_timeout: Duration::from_millis(200),
             drain_timeout: Duration::from_secs(2),
@@ -8363,6 +8368,19 @@ impl CoreVmConfig {
         self
     }
 
+    /// Enables per-VM accounting even when there is no memory ceiling.
+    #[must_use]
+    pub const fn track_memory(mut self, enabled: bool) -> Self {
+        self.track_memory = enabled;
+        self
+    }
+
+    fn memory_account(&self) -> Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>> {
+        self.max_memory
+            .or(self.track_memory.then_some(u64::MAX))
+            .map(dreamvm_core_heap::quota::IsolateQuotaAccount::with_max_total_bytes)
+    }
+
     /// Seeds the VM's [`AtomTable`] in `O(1)` from an immutable [`FrozenAtomBase`](dreamvm_core_word::FrozenAtomBase)
     /// (`1..=N_frozen`, assigning dynamic runtime atoms strictly at `>= N_frozen + 1`).
     #[must_use]
@@ -8377,11 +8395,29 @@ impl CoreVmConfig {
         self.drain_timeout
     }
 
-    /// Starts the VM with `value` among its [`VmExtensions`], replacing an earlier one of
-    /// the same type.
+    /// Registers an extension under its Rust type. Passing an `Arc<T>`
+    /// here registers the type `Arc<T>`.
     #[must_use]
-    pub fn with_extension<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
+    pub fn with_extension<T: std::any::Any + Send + Sync>(self, value: T) -> Self {
+        self.with_extension_arc(Arc::new(value))
+    }
+
+    /// Registers an existing shared extension under `T`.
+    #[must_use]
+    pub fn with_extension_arc<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
         self.extensions.insert(value);
+        self
+    }
+
+    /// Runs an extension initializer during startup, in configuration order.
+    #[must_use]
+    pub fn with_extension_init<T, E, F>(mut self, init: F) -> Self
+    where
+        T: std::any::Any + Send + Sync,
+        E: std::fmt::Display,
+        F: Fn(&ExtensionInitCtx<'_>) -> Result<T, E> + Send + Sync + 'static,
+    {
+        self.extensions.init(init);
         self
     }
 
@@ -9640,9 +9676,7 @@ impl CoreVm {
 
     /// Boots a [`CoreVm`] from `config`.
     pub fn start(config: CoreVmConfig) -> Result<Self, CoreBootError> {
-        let vm_quota = config
-            .max_memory
-            .map(dreamvm_core_heap::quota::IsolateQuotaAccount::with_max_total_bytes);
+        let vm_quota = config.memory_account();
         dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), || {
             Self::start_inner(config, vm_quota.clone())
         })
@@ -9687,14 +9721,33 @@ impl CoreVm {
         #[cfg(feature = "fiber")]
         let wake_queue = FiberWakeQueue::new();
 
+        #[cfg(not(feature = "beam-core"))]
+        let extensions = {
+            let extensions = Arc::new(VmExtensions::owned(Arc::default()));
+            config.extensions.install(&extensions, &atoms, None)?;
+            extensions
+        };
         #[cfg(feature = "beam-core")]
-        let (dir, resources, cs_arc, cp_arc, rustler_lease, ets_guard, subsystems_opt, backend) = {
+        let (
+            dir,
+            resources,
+            cs_arc,
+            cp_arc,
+            rustler_lease,
+            ets_guard,
+            subsystems_opt,
+            backend,
+            extensions,
+        ) = {
             let _ = retain_host_beam_bifs();
 
             // BEAM code and distribution name remote nodes through one table, so an
             // external pid that crosses between them keeps its node.
             let mut cs = CodeServer::with_node_table(Arc::clone(&nodes));
-            cs.extensions.insert_initial(config.extensions);
+            let extensions = Arc::new(VmExtensions::owned(Arc::clone(&cs.extensions)));
+            config
+                .extensions
+                .install(&extensions, &atoms, Some(&cs.literals))?;
             if config.dev_reload
                 || std::env::var_os("DREAMVM_DEV").is_some_and(|v| v == "1" || v == "true")
             {
@@ -9825,7 +9878,7 @@ impl CoreVm {
                 &dir,
                 pool.code_server_view(),
                 &cs_arc.nodes,
-                &cs_arc.extensions,
+                &extensions,
             );
 
             // ETS host hooks (`give_away` / `heir` transfer messages).
@@ -10114,6 +10167,7 @@ impl CoreVm {
                 Some(ets_guard),
                 Some(subsystems),
                 CorePoolBackend::Beam(Mutex::new(Some(pool))),
+                extensions,
             )
         };
 
@@ -10164,17 +10218,6 @@ impl CoreVm {
             let _ = subsystems.timers.set(Arc::downgrade(&timers));
         }
         wire_pid_liveness(&owners, &dir);
-        #[cfg(feature = "beam-core")]
-        let extensions = cs_arc
-            .as_ref()
-            .map(|cs| Arc::clone(&cs.extensions))
-            .unwrap_or_default();
-        #[cfg(not(feature = "beam-core"))]
-        let extensions = {
-            let extensions = Arc::new(VmExtensions::new());
-            extensions.insert_initial(config.extensions);
-            extensions
-        };
         let inner = Arc::new(CoreNodeInner {
             vm_id,
             node_atom,
@@ -10264,9 +10307,7 @@ impl CoreVm {
     /// Boots a pure-Rust [`NativeActorPool`]-backed [`CoreVm`] (usable even when
     /// `feature = "beam-core"` is unified across a workspace).
     pub fn start_native(config: CoreVmConfig) -> Result<Self, CoreBootError> {
-        let vm_quota = config
-            .max_memory
-            .map(dreamvm_core_heap::quota::IsolateQuotaAccount::with_max_total_bytes);
+        let vm_quota = config.memory_account();
         dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), || {
             Self::start_native_inner(config, vm_quota.clone())
         })
@@ -10331,8 +10372,8 @@ impl CoreVm {
             node_atom.clone(),
             Arc::clone(&creation_cell),
         );
-        let extensions = Arc::new(VmExtensions::new());
-        extensions.insert_initial(config.extensions);
+        let extensions = Arc::new(VmExtensions::owned(Arc::default()));
+        config.extensions.install(&extensions, &atoms, None)?;
         let inner = Arc::new(CoreNodeInner {
             vm_id,
             node_atom,
@@ -10429,6 +10470,7 @@ impl CoreVm {
             .as_ref()
             .map(|view| Arc::clone(&view.current().extensions))
             .unwrap_or_default();
+        let extensions = Arc::new(VmExtensions::attached(extensions));
         let inner = Arc::new(CoreNodeInner {
             vm_id,
             node_atom,

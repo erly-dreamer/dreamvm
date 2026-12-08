@@ -523,7 +523,7 @@ use dreamvm::prelude::*;
 struct Requests(AtomicU64);
 
 let vm = Vm::start_blocking(
-    VmConfig::new().with_extension(Arc::new(Requests::default())),
+    VmConfig::new().with_extension_arc(Arc::new(Requests::default())),
 )?;
 let node = vm.node().clone();
 node.extension::<Requests>()
@@ -539,18 +539,35 @@ assert_eq!(node.insert_extension(1_u8), Err(ExtensionError::VmStopped));
 
 | `Node` method | Behavior |
 | --- | --- |
-| `extension::<T>()` | Returns `Option<Arc<T>>` |
+| `extension::<T>()` / `try_extension::<T>()` | Looks up the value. The fallible method distinguishes a missing extension from a stopped VM |
 | `insert_extension(value)` / `insert_extension_arc(arc)` | Stores a value, replacing an earlier one of the same type |
 | `get_or_insert_extension_with(init)` | Returns the stored value, or stores what `init` returns. Threads that race here can each run `init`, and all get the value stored first |
 | `remove_extension::<T>()` | Takes the value out |
 
-`VmIsolateBuilder` and `ScriptSandboxBuilder` have `with_extension` too. Native
-functions read extensions with `env.extension::<T>()`; see
-[Use a value the VM holds](native-functions.md#use-a-value-the-vm-holds).
+Use `with_extension(value)` to register a value under its Rust type or
+`with_extension_arc(arc)` to register a shared `Arc<T>` under `T`. Passing
+an `Arc<T>` to `with_extension` registers it under `Arc<T>`. The same
+methods are available on `IsolateConfig` and `ScriptSandboxBuilder`.
+Process and service contexts can read extensions directly. Native functions
+read them through the BIF environment.
+[Use a value the VM holds](native-functions.md#use-a-value-the-vm-holds)
 
-The VM drops its extensions as the last step of stopping, after its processes,
-threads, stop hooks, and resource destructors are done with them. A value lives
-on while other code holds an `Arc` to it.
+Use `VmConfig::with_extension_init` when a value needs access to a VM's
+previously registered extensions or a pinned `AtomMapSchema`.
+Initializers run in configuration order, before application startup and
+module loading hooks. If an initializer fails, boot returns
+`BootError::ExtensionInit`.
+
+The VM releases its extension references in reverse registration order after
+its processes, threads, stop hooks, and resource destructors finish.
+Re-registering a type puts the new value last in registration order. External
+`Arc` clones keep their values alive until those clones are released.
+
+To sample live and peak memory attributed to a running VM, start it with
+`VmConfig::track_memory(true)` or set a ceiling with `VmConfig::max_memory`.
+`Node::memory_snapshot()` returns `Some(snapshot)` when accounting is enabled.
+The snapshot covers storage attributed to that VM. Arbitrary host Rust
+allocations and process-wide allocator statistics are outside that measurement.
 
 ## Explicit shutdown (`Vm::stop` and `ShutdownError`)
 

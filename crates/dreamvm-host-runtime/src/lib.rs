@@ -58,6 +58,12 @@ pub mod distribution;
 pub mod embedded_node;
 #[cfg(feature = "runtime-base")]
 pub mod errors;
+#[cfg(feature = "runtime-base")]
+mod extensions;
+#[cfg(feature = "runtime-base")]
+pub use dreamvm_core_heap::quota::IsolateMemorySnapshot;
+#[cfg(feature = "runtime-base")]
+pub use extensions::{ExtensionInitCtx, ExtensionInitError};
 /// BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVM.Grain` actor runtime.
 ///
 /// stability: experimental
@@ -179,10 +185,9 @@ pub use isolate::{
     AuditEvent, AuditRecord, AuditSink, BoundedMemFs, CborVecAuditSink, ClockEntropyProvider,
     CodeLoadPolicy, ExhaustionPolicy, IpCidr, IsolateBridge, IsolateBridgeError, IsolateConfig,
     IsolateEndpoint, IsolateEvalError, IsolateExitReason, IsolateFuelBudget, IsolateId,
-    IsolateMemoryQuota, IsolateMemorySnapshot, IsolateOutcome, IsolateSchedulerPool,
-    PortCapability, SignedCodeVerifier, SocketProvider, TypedIsolateOutcome, VfsProvider,
-    VirtualDuplexPipe, VirtualIoRealm, VirtualPipeRegistry, VirtualPortRegistry, VmProfile,
-    attach_signed_beam_envelope,
+    IsolateMemoryQuota, IsolateOutcome, IsolateSchedulerPool, PortCapability, SignedCodeVerifier,
+    SocketProvider, TypedIsolateOutcome, VfsProvider, VirtualDuplexPipe, VirtualIoRealm,
+    VirtualPipeRegistry, VirtualPortRegistry, VmProfile, attach_signed_beam_envelope,
 };
 #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
 pub use native_children::{

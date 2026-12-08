@@ -1,6 +1,7 @@
+use dreamvm::codec::{Decode, EvalArgs};
 use dreamvm::sandbox::{
-    EtfTerm, ExhaustionPolicy, IsolateBootError, IsolateConfig, IsolateEvalError,
-    IsolateFuelBudget, IsolateId, IsolateMemoryQuota, IsolateOutcome, VmIsolate,
+    ExhaustionPolicy, IsolateBootError, IsolateConfig, IsolateEvalError, IsolateFuelBudget,
+    IsolateId, IsolateMemoryQuota, IsolateOutcome, VmIsolate,
 };
 
 const TENANT_RULES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tenant_rules.beam"));
@@ -27,15 +28,15 @@ impl Tenant {
         Ok(Self { vm, fuel })
     }
 
-    pub fn call(
+    pub fn call<R: for<'a> Decode<'a>>(
         &self,
         function: &str,
-        args: &[EtfTerm],
-    ) -> Result<IsolateOutcome, IsolateEvalError> {
-        self.vm.eval_etf("tenant_rules", function, args, self.fuel)
+        args: impl EvalArgs,
+    ) -> Result<IsolateOutcome<R>, IsolateEvalError> {
+        self.vm.eval_call("tenant_rules", function, args, self.fuel)
     }
 
-    pub fn resume(&self) -> Result<IsolateOutcome, IsolateEvalError> {
+    pub fn resume<R: for<'a> Decode<'a>>(&self) -> Result<IsolateOutcome<R>, IsolateEvalError> {
         self.vm.resume_with_fuel(self.fuel.max_reds_per_window)
     }
 }

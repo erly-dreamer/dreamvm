@@ -202,8 +202,11 @@ cooperative round-robin scheduling across tenants, construct a capability-gated
 `IsolateMemoryQuota` hold per-isolate capability restrictions, `VirtualIoRealm`
 policies, atom-delta caps, fuel budgets, and memory ceilings. Load modules with
 `load_beam(&bytes)` or `load_signed_beam(&envelope)`, evaluate typed calls with
-`eval_call` (or raw ETF terms with `eval_etf`), resume preempted slices with
-`resume_with_fuel`, and terminate cleanly with `shutdown(timeout)`.
+`eval_call`, resume preempted slices with `resume_with_fuel::<R>`, and stop
+with `stop()` or `stop_with_timeout(timeout)`. Use `eval_raw` and
+`resume_with_fuel_raw` for `OwnedTerm`, or the `_etf` methods for `EtfTerm`.
+While an entry call is pending, resume it or call `cancel_call()` before
+starting another.
 
 ```rust
 use std::time::Duration;
@@ -232,12 +235,37 @@ assert_eq!(isolate.isolate_id(), IsolateId(1));
 let outcome: IsolateOutcome<i64> =
     isolate.eval_call("factorial", "fact", (5_i64,), IsolateFuelBudget::new(10_000))?;
 assert_eq!(outcome, IsolateOutcome::Completed(120));
-let _ = isolate.shutdown(Duration::from_secs(1));
+let _ = isolate.stop_with_timeout(Duration::from_secs(1));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-For a runnable walkthrough of independent quotas, resumption, and mailbox
-delivery, see [Multi-tenant isolates](../../../examples/10-multi-tenant-isolates/README.md).
+A bridge admits a typed value with `send` and decodes it under the receiving
+isolate's atom and memory quotas. Only the endpoint's owner can receive from
+it. A closed endpoint can still deliver queued messages. Decode failures
+consume the message.
+
+```rust
+use dreamvm::sandbox::{IsolateConfig, IsolateFuelBudget, IsolateId, IsolateOutcome, VmIsolate};
+
+let sender = VmIsolate::new(IsolateConfig::new(IsolateId(1)))?;
+let receiver = VmIsolate::new(IsolateConfig::new(IsolateId(2)))?;
+let started = sender.eval_call::<i64>("erlang", "abs", (-42_i64,), IsolateFuelBudget::new(0))?;
+assert!(matches!(started, IsolateOutcome::FuelExhausted { .. }));
+let IsolateOutcome::Completed(value) = sender.resume_with_fuel::<i64>(10_000)? else {
+    return Err("expected the call to complete".into());
+};
+
+let (send, receive) = sender.connect_bridge(receiver.isolate_id(), 128);
+send.send(&value)?;
+assert_eq!(receiver.bridge_recv::<i64>(&receive)?, Some(42));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Use `send_etf` and `bridge_recv_etf` for ETF values or `bridge_recv_raw`
+for a detached term. Pids, ports, and references are replaced with the atom
+`undefined`. Resources, closures, and native records are refused.
+
+For a runnable walkthrough of independent quotas, resumption, and typed transfer, see [Multi-tenant isolates](../../../examples/10-multi-tenant-isolates/README.md).
 
 - **Pre-warmed boot snapshots (`PrevalidatedBootImage`):** Snapshot capture at a
   quiescent pre-listen boundary compacts live actor heaps into read-only
@@ -264,7 +292,7 @@ delivery, see [Multi-tenant isolates](../../../examples/10-multi-tenant-isolates
     allocations), enforcing `max_total_bytes` and `max_binary_bytes` ceilings
     (`error:system_limit` on refusal), while ordinary direct Rust allocations
     (such as a local `Vec`) are not capped by the isolate quota ceiling.
-  - `VmIsolate::shutdown(timeout)` enforces one monotonic `timeout` across core
+  - `VmIsolate::stop_with_timeout(timeout)` enforces one monotonic `timeout` across core
     drain and worker joins (with scheduler joins and resource cleanup occurring
     outside that deadline), returning `VmIsolateShutdownOutcome::TimedOut` if a
     blocked `Thread` worker exceeds the deadline and detaching that worker
