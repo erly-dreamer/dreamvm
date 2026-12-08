@@ -706,12 +706,12 @@ impl CallbackCtx {
     /// # Errors
     ///
     /// Returns [`EvalError`] if BEAM execution is unavailable or codec conversion fails.
-    pub fn apply<Resp>(
-        &self,
+    pub fn apply<'ctx, Resp>(
+        &'ctx self,
         module: &str,
         function: &str,
         args: impl dreamvm_nif::EvalArgs,
-    ) -> impl std::future::Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl std::future::Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'a> BeamDecode<'a>,
     {
@@ -723,12 +723,12 @@ impl CallbackCtx {
     /// # Errors
     ///
     /// Returns [`EvalError`] if BEAM execution is unavailable, target raises, or codecs fail.
-    pub fn apply_caught<Resp>(
-        &self,
+    pub fn apply_caught<'ctx, Resp>(
+        &'ctx self,
         module: &str,
         function: &str,
         args: impl dreamvm_nif::EvalArgs,
-    ) -> impl std::future::Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl std::future::Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'a> BeamDecode<'a>,
     {
@@ -743,11 +743,11 @@ impl CallbackCtx {
     ///
     /// Returns [`EvalError`] on arity mismatch, unavailable BEAM runtime, caught exception,
     /// encode failure, or source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure).
-    pub fn apply_mfa_caught<Resp>(
-        &self,
+    pub fn apply_mfa_caught<'ctx, Resp>(
+        &'ctx self,
         target: impl core::borrow::Borrow<erly_symbols::Mfa>,
         cohort: impl dreamvm_nif::EvalArgs,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'a> BeamDecode<'a>,
     {

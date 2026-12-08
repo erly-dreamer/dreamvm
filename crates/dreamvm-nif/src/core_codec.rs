@@ -6204,7 +6204,8 @@ pub trait EvalArgs {
     fn arity(&self) -> usize;
 
     /// Encode all arguments in this cohort directly into `sink`, writing their
-    /// root `RawWord`s into `a caller-validated buffer of length `self.arity()` and returning the count.
+    /// root `RawWord`s into a caller-validated buffer of length `self.arity()`
+    /// and returning the count.
     ///
     /// # Errors
     ///
@@ -6216,8 +6217,8 @@ pub trait EvalArgs {
     ) -> Result<usize, CoreEncodeError>;
 
     /// Encode all arguments in this cohort into an [`ImportArgBuilder`](crate::imports::ImportArgBuilder),
-    /// keeping `<= 8` immediate arguments inline on the stack and spilling compound or
-    /// `9..=16` arguments into a single `SPACE_DETACHED` multi-root slab.
+    /// keeping `<= 16` immediate arguments inline on the stack and spilling compound or
+    /// `17..=255` arguments into a single `SPACE_DETACHED` multi-root slab.
     ///
     /// # Errors
     ///

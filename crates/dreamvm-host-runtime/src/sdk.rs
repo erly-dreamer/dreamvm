@@ -1363,6 +1363,9 @@ impl AsyncCtx {
     /// It resolves as `erlang:apply/3` does: a loaded or BIF export, or a module
     /// autoloaded from the code path.
     ///
+    /// Arguments encode before the future is returned and can be dropped before
+    /// awaiting it.
+    ///
     /// Dropped before the scheduler starts it, the call never runs. Once its
     /// BEAM code runs as this process it cannot be abandoned halfway, so a
     /// [`Node::with_process`] body that drops it then ends the process with
@@ -1371,12 +1374,12 @@ impl AsyncCtx {
     /// # Errors
     ///
     /// Returns [`EvalError`] if BEAM execution is unavailable or codec conversion fails.
-    pub fn apply<Resp>(
-        &self,
+    pub fn apply<'ctx, Resp>(
+        &'ctx self,
         module: &str,
         function: &str,
         args: impl EvalArgs,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'a> BeamDecode<'a>,
     {
@@ -1392,13 +1395,13 @@ impl AsyncCtx {
     ///
     /// # Errors
     /// Returns [`EvalError`] if evaluation fails.
-    pub fn eval<Resp>(
-        &self,
+    pub fn eval<'ctx, Resp>(
+        &'ctx self,
         module: &str,
         function: &str,
         args: impl EvalArgs,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
@@ -1414,12 +1417,12 @@ impl AsyncCtx {
     ///
     /// # Errors
     /// Returns [`EvalError`] on arity mismatch or evaluation failure.
-    pub fn eval_mfa<Resp>(
-        &self,
+    pub fn eval_mfa<'ctx, Resp>(
+        &'ctx self,
         target: impl core::borrow::Borrow<Mfa>,
         args: impl EvalArgs,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
@@ -1546,12 +1549,12 @@ impl AsyncCtx {
     /// # Errors
     ///
     /// Returns [`EvalError`] if BEAM execution is unavailable, target raises, or codecs fail.
-    pub fn apply_caught<Resp>(
-        &self,
+    pub fn apply_caught<'ctx, Resp>(
+        &'ctx self,
         module: &str,
         function: &str,
         args: impl EvalArgs,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'a> BeamDecode<'a>,
     {
@@ -1570,11 +1573,11 @@ impl AsyncCtx {
     ///
     /// Returns [`EvalError`] on arity mismatch, unavailable BEAM runtime, uncaught BEAM
     /// exception, encode failure, or source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure).
-    pub fn apply_mfa_caught<Resp>(
-        &self,
+    pub fn apply_mfa_caught<'ctx, Resp>(
+        &'ctx self,
         target: impl core::borrow::Borrow<Mfa>,
         cohort: impl EvalArgs,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'a> BeamDecode<'a>,
     {
@@ -3267,11 +3270,11 @@ impl SerializedServiceContext<'_> {
     /// # Errors
     ///
     /// Returns [`EvalError`] on arity mismatch, BEAM exception, or decode failure.
-    pub fn apply_mfa_caught<Resp>(
-        &mut self,
+    pub fn apply_mfa_caught<'ctx, Resp>(
+        &'ctx mut self,
         target: impl core::borrow::Borrow<Mfa>,
         cohort: impl EvalArgs,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'de> BeamDecode<'de>,
     {
@@ -11688,8 +11691,8 @@ impl Node {
 
     /// Evaluates `module:function(args)` on a separate BEAM process with `timeout`.
     ///
-    /// Arguments encode before this method returns its future. Tuples, including
-    /// tuples containing borrowed strings, and borrowed slices are accepted.
+    /// Arguments encode before this method returns its future. You can drop
+    /// borrowed inputs and this node handle before awaiting the future.
     /// Evaluation starts when polled. Dropping the future requests termination
     /// of its helper process, including during module autoload, and discards
     /// any late result.
@@ -11702,11 +11705,13 @@ impl Node {
         function: &str,
         args: impl EvalArgs,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'static
     where
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
-        self.eval_with_arity(module, function, args, timeout, None)
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        let prep = self.prepare_eval(module, function, &args);
+        self.eval_prepared(module, function, prep, deadline)
     }
 
     /// Evaluates on a separate BEAM process under an [`EntryBudget`] of
@@ -11739,7 +11744,7 @@ impl Node {
         function: &str,
         args: impl EvalArgs,
         budget: EntryBudget,
-    ) -> impl Future<Output = Result<Resp, BoundedEvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, BoundedEvalError>> + Send + 'static
     where
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
@@ -11782,34 +11787,28 @@ impl Node {
         target: impl core::borrow::Borrow<Mfa>,
         args: impl EvalArgs,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'static
     where
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
         let mfa = target.borrow();
-        self.eval_with_arity(
-            mfa.module.as_str(),
-            mfa.function.as_str(),
-            args,
-            timeout,
-            Some(mfa.arity),
-        )
+        let (module, function) = (mfa.module.as_str(), mfa.function.as_str());
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        let prep = check_eval_arity(module, function, args.arity(), Some(mfa.arity))
+            .and_then(|()| self.prepare_eval(module, function, &args));
+        self.eval_prepared(module, function, prep, deadline)
     }
 
-    fn eval_with_arity<'ctx, Resp, Args: EvalArgs>(
-        &'ctx self,
+    fn eval_prepared<Resp>(
+        &self,
         module: &str,
         function: &str,
-        args: Args,
-        timeout: Duration,
-        expected: Option<u32>,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx + use<'ctx, Resp, Args>
+        prep: Result<ImportArgPack, EvalError>,
+        deadline: Instant,
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'static + use<Resp>
     where
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
-        let deadline = dreamvm_core_actor::instant_after(timeout);
-        let prep = check_eval_arity(module, function, args.arity(), expected)
-            .and_then(|()| self.prepare_eval(module, function, &args));
         let (module, function) = (module.to_owned(), function.to_owned());
         let node = self.clone();
         async move {

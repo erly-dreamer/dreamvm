@@ -11,8 +11,12 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[cfg(feature = "tokio")]
+use dreamvm_bif_macro::bif;
 #[cfg(feature = "fiber")]
 use dreamvm_host_runtime::FiberApplyError;
+#[cfg(feature = "tokio")]
+use dreamvm_host_runtime::reentrant_bif::{BifAsyncCtx, BifCallError};
 #[cfg(feature = "tokio")]
 use dreamvm_host_runtime::{Delivery, DownObject, EvalError};
 use dreamvm_host_runtime::{ProcessSpec, ShutdownOutcome, Vm, VmConfig, atom};
@@ -42,6 +46,47 @@ fn caller() -> tokio::runtime::Runtime {
 fn is_undef(err: &EvalError) -> bool {
     matches!(err, EvalError::Raised { class, reason, .. }
         if class.to_string() == "error" && reason.as_atom() == Some(atom("undef")))
+}
+
+#[cfg(feature = "tokio")]
+#[bif(module = "borrowed_apply_probe", name = "echo", typed)]
+async fn echo_borrowed_args(ctx: &mut BifAsyncCtx<'_>) -> Result<String, BifCallError> {
+    let call = {
+        let text = String::from("BIF");
+        let args = [text.as_str()];
+        ctx.apply::<String>("erlang", "iolist_to_binary", args.as_slice())
+    };
+    call.await
+}
+
+#[test]
+#[cfg(feature = "tokio")]
+fn eval_and_apply_futures_outlive_borrowed_arguments() {
+    let vm = otp_vm();
+    let node = vm.node();
+    caller().block_on(async {
+        let evaluation = {
+            let node = node.clone();
+            let text = String::from("eval");
+            node.eval::<String>("erlang", "iolist_to_binary", (text.as_str(),), TIMEOUT)
+        };
+        assert_eq!(evaluation.await.unwrap(), "eval");
+
+        node.with_process(async |ctx| {
+            let call = {
+                let module = String::from("erlang");
+                let function = String::from("iolist_to_binary");
+                let text = String::from("apply");
+                ctx.apply::<String>(&module, &function, (text.as_str(),))
+            };
+            assert_eq!(call.await.unwrap(), "apply");
+            let echoed: String = ctx.apply("borrowed_apply_probe", "echo", ()).await.unwrap();
+            assert_eq!(echoed, "BIF");
+        })
+        .await
+        .expect("borrowed process");
+    });
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]

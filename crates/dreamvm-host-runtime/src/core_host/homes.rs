@@ -3674,12 +3674,12 @@ impl CoreAsyncCtx {
     ///
     /// # Errors
     /// Returns [`EvalError`] if BEAM execution or argument encoding fails.
-    pub fn apply<Resp>(
-        &self,
+    pub fn apply<'ctx, Resp>(
+        &'ctx self,
         module: &str,
         function: &str,
         args: impl dreamvm_nif::EvalArgs,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
@@ -3695,16 +3695,17 @@ impl CoreAsyncCtx {
     ///
     /// # Errors
     /// Returns [`EvalError`] for BEAM exceptions and codec failures.
-    pub fn apply_caught<Resp>(
-        &self,
+    pub fn apply_caught<'ctx, Resp>(
+        &'ctx self,
         module: &str,
         function: &str,
         args: impl dreamvm_nif::EvalArgs,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        self.apply_caught_with_arity(module, function, args, None)
+        let prep = self.prepare_apply(module, &args);
+        self.apply_prepared_caught(module, function, prep)
     }
 
     fn prepare_apply(
@@ -3764,42 +3765,39 @@ impl CoreAsyncCtx {
     ///
     /// # Errors
     /// Returns [`EvalError`] for arity mismatch, BEAM exceptions, or codec failures.
-    pub fn apply_mfa_caught<Resp>(
-        &self,
+    pub fn apply_mfa_caught<'ctx, Resp>(
+        &'ctx self,
         target: impl core::borrow::Borrow<erly_symbols::Mfa>,
         args: impl dreamvm_nif::EvalArgs,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx
     where
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let mfa = target.borrow();
-        self.apply_caught_with_arity(
-            mfa.module.as_str(),
-            mfa.function.as_str(),
-            args,
-            Some(mfa.arity),
-        )
+        let (module, function) = (mfa.module.as_str(), mfa.function.as_str());
+        let got = args.arity();
+        let prep = if got == mfa.arity as usize {
+            self.prepare_apply(module, &args)
+        } else {
+            Err(EvalError::ArityMismatch {
+                module: module.to_owned(),
+                function: function.to_owned(),
+                expected: mfa.arity,
+                got: got as u32,
+            })
+        };
+        self.apply_prepared_caught(module, function, prep)
     }
 
-    fn apply_caught_with_arity<'ctx, Resp, Args: dreamvm_nif::EvalArgs>(
+    fn apply_prepared_caught<'ctx, Resp>(
         &'ctx self,
         module: &str,
         function: &str,
-        args: Args,
-        expected: Option<u32>,
-    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx + use<'ctx, Resp, Args>
+        prep: Result<Vec<DetachedTerm>, EvalError>,
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx + use<'ctx, Resp>
     where
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        let prep = match expected {
-            Some(expected) if args.arity() != expected as usize => Err(EvalError::ArityMismatch {
-                module: module.to_owned(),
-                function: function.to_owned(),
-                expected,
-                got: args.arity() as u32,
-            }),
-            _ => self.prepare_apply(module, &args),
-        };
         let (module, function) = (module.to_owned(), function.to_owned());
         async move {
             match self

@@ -158,7 +158,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (359 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (360 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -297,7 +297,7 @@ The named modules below remain the complete facade.
 | `decode_grain_bytes` | `dreamvm-host-runtime` |
 | `encode_grain_bytes` | `dreamvm-host-runtime` |
 
-### `dreamvm::codec` (tier `candidate`, 11 items)
+### `dreamvm::codec` (tier `candidate`, 12 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -310,6 +310,7 @@ The named modules below remain the complete facade.
 | `DecodeFailure` | `dreamvm-nif` |
 | `Encode` | `dreamvm-nif` |
 | `EncodeError` | `dreamvm-nif` |
+| `EvalArgs` | `dreamvm-nif` |
 | `ExceptionClass` | `dreamvm-nif` |
 | `OwnedTerm` | `dreamvm-nif` |
 
@@ -317,8 +318,8 @@ The named modules below remain the complete facade.
 
 | Item | Owning subsystem |
 | --- | --- |
-| `BeamCohortEncode` | `dreamvm-nif` |
 | `BrandWord` | `dreamvm-core-word` |
+| `EvalArgs` | `dreamvm-nif` |
 | `RawWord` | `dreamvm-core-word` |
 | `TermSink` | `dreamvm-nif` |
 | `TurnDecoder` | `dreamvm-nif` |
@@ -412,7 +413,7 @@ The named modules below remain the complete facade.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmRunError` | `dreamvm-host-runtime` |
 
-### `dreamvm::sandbox` (tier `experimental`, 51 items)
+### `dreamvm::sandbox` (tier `experimental`, 50 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -449,7 +450,6 @@ The named modules below remain the complete facade.
 | `SandboxPolicy` | `dreamvm-host-runtime` |
 | `SandboxPolicyError` | `dreamvm-host-runtime` |
 | `SandboxSurface` | `dreamvm-host-runtime` |
-| `ScriptCallArgs` | `dreamvm-host-runtime` |
 | `ScriptEvalError` | `dreamvm-host-runtime` |
 | `ScriptSandbox` | `dreamvm-host-runtime` |
 | `ScriptSandboxBuilder` | `dreamvm-host-runtime` |
@@ -610,7 +610,7 @@ The named modules below remain the complete facade.
 | `TermConversionError` | `dreamvm-host-runtime` |
 | `Timeout` | `dreamvm-host-runtime` |
 
-### `dreamvm::imports` (tier `experimental`, 7 items)
+### `dreamvm::imports` (tier `experimental`, 8 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -618,6 +618,7 @@ The named modules below remain the complete facade.
 | `BeamExportVerificationError` | `dreamvm-nif` |
 | `BeamModuleImportDeclaration` | `dreamvm-nif` |
 | `ImportError` | `dreamvm-nif` |
+| `ImportResultPolicy` | `dreamvm-nif` |
 | `ProcessImport` | `dreamvm-nif` |
 | `beam_module` | `dreamvm-nif-derive` |
 | `registered_beam_module_imports` | `dreamvm-nif` |
