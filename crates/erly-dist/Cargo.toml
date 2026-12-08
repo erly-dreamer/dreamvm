@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "Erlang distribution protocol sans-io state machines, RPC, inet_opts, connection pools, and blocking/tokio/TLS/QUIC transports."
+documentation = "https://docs.rs/erly-dist"
+categories = ["network-programming"]
+keywords = ["beam", "erlang", "distribution", "rpc"]
 
 # Layer 3 per ADR 0001 / 0009. Surface documented in crate rustdoc.
 

@@ -19,11 +19,12 @@ use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv};
 #[cfg(feature = "beam-core")]
 use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, RawWord};
 
-const EMBEDDED_OTP_MATRIX_TOML: &str = include_str!("../../../otp-matrix.toml");
-const EMBEDDED_MISE_TOML: &str = include_str!("../../../mise.toml");
-const EMBEDDED_RUST_TOOLCHAIN_TOML: &str = include_str!("../../../rust-toolchain.toml");
+const EMBEDDED_OTP_MATRIX_TOML: &str = include_str!(concat!(env!("OUT_DIR"), "/otp-matrix.toml"));
+const EMBEDDED_MISE_TOML: &str = include_str!(concat!(env!("OUT_DIR"), "/mise.toml"));
+const EMBEDDED_RUST_TOOLCHAIN_TOML: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/rust-toolchain.toml"));
 const EMBEDDED_COMPAT_MATRIX_MD: &str =
-    include_str!("../../../docs/reference/beam-compat-matrix.md");
+    include_str!(concat!(env!("OUT_DIR"), "/beam-compat-matrix.md"));
 
 /// OTP-unspecified traversal orders, table identifiers, and internal sizing
 /// counters where DREAM uses its own safe-Rust representation rather than
@@ -598,6 +599,42 @@ mod tests {
             extract_toml_string(EMBEDDED_MISE_TOML, "tools", "gleam"),
             Some(report.toolchain.gleam_version)
         );
+    }
+
+    #[test]
+    fn packaged_compat_inputs_match_workspace_sources() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ws_root = manifest.parent().and_then(std::path::Path::parent);
+        let Some(ws_root) = ws_root else {
+            return;
+        };
+        let pairs: &[(&str, &str)] = &[
+            ("otp-matrix.toml", "otp-matrix.toml"),
+            ("mise.toml", "mise.toml"),
+            ("rust-toolchain.toml", "rust-toolchain.toml"),
+            (
+                "docs/reference/beam-compat-matrix.md",
+                "beam-compat-matrix.md",
+            ),
+        ];
+        for &(ws_rel, out_name) in pairs {
+            let ws_src = ws_root.join(ws_rel);
+            if !ws_src.is_file() {
+                continue;
+            }
+            let packaged = manifest.join("compat_inputs").join(out_name);
+            assert!(
+                packaged.is_file(),
+                "packaged copy missing: {}",
+                packaged.display()
+            );
+            let ws_bytes = std::fs::read(&ws_src).unwrap();
+            let pkg_bytes = std::fs::read(&packaged).unwrap();
+            assert_eq!(
+                ws_bytes, pkg_bytes,
+                "compat_inputs/{out_name} has drifted from {ws_rel}"
+            );
+        }
     }
 
     #[test]

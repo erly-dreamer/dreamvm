@@ -2,6 +2,7 @@
 //! dev-reload `.dreamvm_abi_stamp`.
 
 use std::env;
+use std::path::Path;
 use std::process::Command;
 
 fn main() {
@@ -9,6 +10,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PROFILE");
     println!("cargo:rerun-if-env-changed=OPT_LEVEL");
     println!("cargo:rerun-if-env-changed=TARGET");
+
+    stage_workspace_files();
 
     // Everything captured below feeds only the dev-reload stamp (`dev_reload`)
     // and its leaf builder. Skip the rustc identity subprocess and the
@@ -79,5 +82,47 @@ fn main() {
         && target_os != "ios"
     {
         println!("cargo:rustc-link-arg=-Wl,--export-dynamic");
+    }
+}
+
+fn stage_workspace_files() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ws_root = manifest_dir.parent().and_then(Path::parent);
+    let out_dir = env::var_os("OUT_DIR").expect("OUT_DIR");
+    let out = Path::new(&out_dir);
+
+    let staged = [
+        ("otp-matrix.toml", "otp-matrix.toml"),
+        ("mise.toml", "mise.toml"),
+        ("rust-toolchain.toml", "rust-toolchain.toml"),
+        (
+            "docs/reference/beam-compat-matrix.md",
+            "beam-compat-matrix.md",
+        ),
+    ];
+    let compat_inputs = manifest_dir.join("compat_inputs");
+    for (ws_rel, out_name) in staged {
+        let dst = out.join(out_name);
+        let ws_src = ws_root.map(|r| r.join(ws_rel));
+        if let Some(ref src) = ws_src
+            && src.is_file()
+        {
+            println!("cargo:rerun-if-changed={}", src.display());
+            std::fs::copy(src, &dst).unwrap_or_else(|e| {
+                panic!(
+                    "dreamvm-host-runtime build.rs: failed to stage {}: {e}",
+                    ws_rel
+                )
+            });
+        } else {
+            let packaged = compat_inputs.join(out_name);
+            println!("cargo:rerun-if-changed={}", packaged.display());
+            std::fs::copy(&packaged, &dst).unwrap_or_else(|e| {
+                panic!(
+                    "dreamvm-host-runtime build.rs: failed to stage packaged {}: {e}",
+                    out_name
+                )
+            });
+        }
     }
 }

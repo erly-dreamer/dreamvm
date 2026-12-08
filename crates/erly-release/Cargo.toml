@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "OTP release artifacts (.rel, .app, .appup, .relup, .boot, sys.config, vm.args, RELEASES), optional tarball walker, and optional project/lockfile discovery."
+documentation = "https://docs.rs/erly-release"
+categories = ["development-tools"]
+keywords = ["beam", "erlang", "otp", "release"]
 
 # Layer 2: pure-Rust OTP release artifacts and Mix/rebar3/Gleam project discovery
 # (see crates/xtask/src/check_layers.rs).

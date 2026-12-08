@@ -6,11 +6,18 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 description = "DREAM's Rust SDK and embeddable BEAM virtual machine for actors, supervision, clustering, sandboxed isolates, and OTP/Elixir interop"
+documentation = "https://docs.rs/dreamvm"
+categories = ["concurrency", "network-programming", "virtualization"]
+keywords = ["beam", "erlang", "elixir", "actors", "vm"]
+
+[package.metadata.docs.rs]
+features = ["full", "toolchain", "quic", "serde"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["full"]
 
-# 1. Pure-Rust local supervised actors (0 BEAM bytecode, 0 JIT, 0 C deps)
+# Pure-Rust local supervised actors with Tokio
 actors = [
     "tokio",
     "dreamvm-host-runtime/actors",
@@ -29,7 +36,7 @@ fiber = [
     "dreamvm-runner?/fiber",
 ]
 
-# 2. Multi-node Erlang distribution (`actors + cluster` over TCP has 0 BEAM bytecode and 0 C deps)
+# Multi-node Erlang distribution over TCP, TLS, or QUIC
 cluster = [
     "tokio",
     "dep:dreamvm-cluster",
@@ -49,7 +56,7 @@ quic = [
     "dreamvm-runner?/quic",
 ]
 
-# 3. Minimal embedded / sandboxed BEAM interpreter (`tokio` off, `corosensei` off, `ring` off)
+# Minimal embedded BEAM interpreter
 beam-core = [
     "dep:dreamvm-bif-macro",
     "dep:dreamvm-core-code",

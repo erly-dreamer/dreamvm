@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "Offline BEAM persistence formats: ETS tab2file snapshots, DETS v9 tables, disk_log logs, and Mnesia directories."
+documentation = "https://docs.rs/erly-storage"
+categories = ["database-implementations"]
+keywords = ["beam", "erlang", "ets", "dets", "mnesia"]
 
 [features]
 default = ["ets"]

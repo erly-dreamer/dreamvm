@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "Erlang Port Mapper Daemon (EPMD) protocol codec, daemon state machine, cookie reader, and blocking/tokio adapters."
+documentation = "https://docs.rs/erly-epmd"
+categories = ["network-programming"]
+keywords = ["beam", "erlang", "epmd"]
 
 # Layer 3 per ADR 0001 / 0009. Surface documented in crate rustdoc.
 

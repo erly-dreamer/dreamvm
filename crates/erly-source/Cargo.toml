@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "Tree-sitter lossless source CST parsing for Erlang, Elixir, and Gleam, plus Elixir scanners for module and function definitions, relationship calls, and doc attributes."
+documentation = "https://docs.rs/erly-source"
+categories = ["parser-implementations"]
+keywords = ["beam", "erlang", "elixir", "gleam"]
 
 # Layer 2: isolates C tree-sitter grammars and rowan lossless CSTs.
 

@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "Erlang external term format encode, decode, streaming visitor, and text/packet dialects for the erly toolbox."
+documentation = "https://docs.rs/erly-etf"
+categories = ["encoding"]
+keywords = ["beam", "erlang", "etf", "serialization"]
 
 # Layer 1: format readers and codecs (see crates/xtask/src/check_layers.rs).
 # Core wire codec is `#![no_std]` + `alloc` with default `std` feature.

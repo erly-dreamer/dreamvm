@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "Set-theoretic BEAM type lattice over an arena BDD manager, with optional spec lowering."
+documentation = "https://docs.rs/erly-types"
+categories = ["algorithms"]
+keywords = ["beam", "erlang", "types", "bdd"]
 
 # Layer 2: analysis-substrate foundation crate.
 

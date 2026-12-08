@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "OTP stdlib type-signature corpus over the erly-types lattice."
+documentation = "https://docs.rs/erly-types-stdlib"
+categories = ["development-tools"]
+keywords = ["beam", "erlang", "types", "stdlib"]
 
 # Layer 2: analysis-tier data crate.
 

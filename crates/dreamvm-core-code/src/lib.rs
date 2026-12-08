@@ -2607,7 +2607,7 @@ pub enum CodeOpKind {
 pub struct CodeOpReceiptKey {
     /// The requesting process's pid word, or [`Self::RUST_CALLER`].
     pub caller: u64,
-    /// From [`CodeServerShared::alloc_code_op_id`].
+    /// From [`CodeServer::alloc_code_op_id`].
     pub op_id: u64,
     pub kind: CodeOpKind,
 }

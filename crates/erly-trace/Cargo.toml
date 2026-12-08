@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "Sans-I/O codecs for BEAM trace events, profiler output (cprof, eprof, fprof, msacc), cover data, and allocator/carrier diagnostics, with synchronous file-based session and trace readers."
+documentation = "https://docs.rs/erly-trace"
+categories = ["development-tools::profiling"]
+keywords = ["beam", "erlang", "trace", "profiler"]
 
 [features]
 default = ["events"]

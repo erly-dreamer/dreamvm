@@ -340,4 +340,33 @@ mod tests {
         let hex: String = expected.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(first.sha256(), hex);
     }
+
+    #[test]
+    fn packaged_elixir_sources_match_host_runtime_canonical() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let host_rt = manifest.join("../dreamvm-host-runtime/sources");
+        if !host_rt.is_dir() {
+            return;
+        }
+        for name in ["dreamvm_elixir.ex", "dreamvm_grain_elixir.ex"] {
+            let canonical = host_rt.join(name);
+            let packaged = manifest.join("sources").join(name);
+            assert!(
+                canonical.is_file(),
+                "missing canonical host-runtime source {}",
+                canonical.display()
+            );
+            assert!(
+                packaged.is_file(),
+                "missing packaged Elixir source {}",
+                packaged.display()
+            );
+            let ws_bytes = std::fs::read(&canonical).unwrap();
+            let pkg_bytes = std::fs::read(&packaged).unwrap();
+            assert_eq!(
+                ws_bytes, pkg_bytes,
+                "sources/{name} has drifted from host-runtime canonical"
+            );
+        }
+    }
 }

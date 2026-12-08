@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "Read-only live BEAM node and cluster inspection codecs, remote trace/profiler sessions, and nanny-lease anchors"
+documentation = "https://docs.rs/erly-inspect"
+categories = ["development-tools"]
+keywords = ["beam", "erlang", "inspection", "trace"]
 
 [features]
 default = []

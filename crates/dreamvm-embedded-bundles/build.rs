@@ -62,14 +62,20 @@ fn main() {
     // Re-run when this script, the pins, the Elixir facade source, or the license dirs change.
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
-    println!("cargo:rerun-if-changed=../dreamvm-host-runtime/sources/dreamvm_elixir.ex");
+    println!("cargo:rerun-if-changed=sources/dreamvm_elixir.ex");
+    println!("cargo:rerun-if-changed=sources/dreamvm_grain_elixir.ex");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for sibling in [
+        "../dreamvm-host-runtime/sources/dreamvm_elixir.ex",
+        "../dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex",
+    ] {
+        let path = manifest_dir.join(sibling);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
     println!("cargo:rerun-if-changed=licenses/otp");
     println!("cargo:rerun-if-changed=licenses/elixir");
-    let workspace_grain = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex");
-    if workspace_grain.exists() {
-        println!("cargo:rerun-if-changed={}", workspace_grain.display());
-    }
     let workspace_mise = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mise.toml");
     if workspace_mise.exists() {
         println!("cargo:rerun-if-changed={}", workspace_mise.display());
@@ -1050,14 +1056,31 @@ fn pinned_tool_version(key: &str) -> Option<String> {
 
 fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, Vec<u8>)> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root above crates/dreamvm-embedded-bundles");
-    let wrapper_rel = "crates/dreamvm-host-runtime/sources/dreamvm_elixir.ex";
-    let grain_rel = "crates/dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex";
-    let source = workspace_root.join(wrapper_rel);
-    let grain_source = workspace_root.join(grain_rel);
+    let ws_root = manifest_dir.parent().and_then(Path::parent);
+    let local_wrapper = manifest_dir.join("sources/dreamvm_elixir.ex");
+    let local_grain = manifest_dir.join("sources/dreamvm_grain_elixir.ex");
+    let (source, wrapper_base) = ws_root
+        .and_then(|r| {
+            let p = r.join("crates/dreamvm-host-runtime/sources/dreamvm_elixir.ex");
+            p.is_file().then_some((p, r))
+        })
+        .unwrap_or((local_wrapper, manifest_dir));
+    let (grain_source, grain_base) = ws_root
+        .and_then(|r| {
+            let p = r.join("crates/dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex");
+            p.is_file().then_some((p, r))
+        })
+        .unwrap_or((local_grain, manifest_dir));
+    let wrapper_rel = source
+        .strip_prefix(wrapper_base)
+        .unwrap_or(&source)
+        .to_string_lossy()
+        .into_owned();
+    let grain_rel = grain_source
+        .strip_prefix(grain_base)
+        .unwrap_or(&grain_source)
+        .to_string_lossy()
+        .into_owned();
     assert!(
         source.is_file(),
         "dreamvm-embedded-bundles: missing Elixir wrapper source at {}",
@@ -1106,11 +1129,11 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
             }
         }
     }
-    cmd.current_dir(workspace_root)
+    cmd.current_dir(wrapper_base)
         .arg("-o")
         .arg(&ebin_out)
-        .arg(wrapper_rel)
-        .arg(grain_rel);
+        .arg(&source)
+        .arg(&grain_source);
     let run = run_bounded(&mut cmd, std::time::Duration::from_secs(20)).unwrap_or_else(|err| {
         panic!(
             "dreamvm-embedded-bundles: failed to run {} on {}: {err}",
@@ -1136,11 +1159,11 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
 
     let mut entries = Vec::new();
     for (beam_name, src_rel) in [
-        ("Elixir.DreamVM.beam", wrapper_rel),
-        ("Elixir.DreamVM.Debug.beam", wrapper_rel),
-        ("Elixir.DreamVM.Grain.beam", grain_rel),
-        ("Elixir.DreamVM.Native.beam", wrapper_rel),
-        ("Elixir.DreamVM.Sim.beam", wrapper_rel),
+        ("Elixir.DreamVM.beam", &*wrapper_rel),
+        ("Elixir.DreamVM.Debug.beam", &*wrapper_rel),
+        ("Elixir.DreamVM.Grain.beam", &*grain_rel),
+        ("Elixir.DreamVM.Native.beam", &*wrapper_rel),
+        ("Elixir.DreamVM.Sim.beam", &*wrapper_rel),
     ] {
         let path = ebin_out.join(beam_name);
         let raw_bytes = std::fs::read(&path).unwrap_or_else(|err| {
@@ -1286,12 +1309,24 @@ fn packer_hash() -> u64 {
 /// [`packer_hash`] plus the Elixir wrapper sources compiled into the Elixir
 /// archive, so editing them repacks only that archive.
 fn elixir_packer_hash() -> u64 {
-    hash_inputs(&[
-        "build.rs",
-        "build_support.rs",
-        "../dreamvm-host-runtime/sources/dreamvm_elixir.ex",
-        "../dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex",
-    ])
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ws_wrapper = manifest.join("../dreamvm-host-runtime/sources/dreamvm_elixir.ex");
+    let ws_grain = manifest.join("../dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex");
+    if ws_wrapper.is_file() && ws_grain.is_file() {
+        hash_inputs(&[
+            "build.rs",
+            "build_support.rs",
+            "../dreamvm-host-runtime/sources/dreamvm_elixir.ex",
+            "../dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex",
+        ])
+    } else {
+        hash_inputs(&[
+            "build.rs",
+            "build_support.rs",
+            "sources/dreamvm_elixir.ex",
+            "sources/dreamvm_grain_elixir.ex",
+        ])
+    }
 }
 
 fn hash_inputs(names: &[&str]) -> u64 {

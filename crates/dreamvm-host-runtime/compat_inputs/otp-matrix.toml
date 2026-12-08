@@ -1,0 +1,120 @@
+# The BEAM toolchain version manifest.
+#
+# `[canonical]` is the single source of truth for the toolchain DREAM is
+# developed and tested against. `mise.toml` mirrors it (mise needs a readable
+# `[tools]` table), and `cargo xtask check-version-stamps` enforces that
+# mise.toml, every oracle / provenance `otp_version` stamp, and the corpus
+# coordinates below all agree with it. Bumping a canonical version here is the
+# one edit a toolchain bump needs; `cargo xtask regen-canonical` does the rest.
+#
+# This workspace owns the canonical pin. The erly crates are members of the
+# same workspace and share it; `cargo xtask check-version-stamps` keeps the
+# tree aligned with it.
+
+[canonical]
+# Must match `mise.toml` exactly.
+erlang = "29.1.2"
+elixir = "1.20.5-otp-29"
+gleam = "1.19.2"
+
+# Supported peer OTP major rows used to compile multi-OTP companion `.beam` artifacts.
+[[erlang]]
+major = 26
+version = "26.2.5.21"
+
+[[erlang]]
+major = 27
+version = "27.3.4.12"
+
+[[erlang]]
+major = 28
+version = "28.5"
+
+[[erlang]]
+major = 29
+version = "29.1.2"
+
+# Upstream conformance corpora: the projects' own test suites, used as a
+# parity oracle by the corpus test tier.
+#
+# There is deliberately NO version field here. The upstream tag is DERIVED from
+# `[canonical]` by the `tag_rule` below, so a bump stays one edit and a second
+# version literal cannot drift out of step with the pin. `commit` is the tag
+# dereferenced to an immutable commit, recorded by
+# `cargo xtask upstream-corpus refresh`; because a commit is content-addressed
+# there is no digest to go stale, and acquisition never depends on how -- or
+# whether -- the toolchain itself was installed.
+#
+# `paths` are cone sparse-checkout roots. Only these are fetched, which is why
+# a corpus costs seconds and tens of megabytes rather than a full clone.
+
+[canonical.corpus.otp]
+repo = "https://github.com/erlang/otp"
+# OTP publishes annotated tags, so the recorded commit is the dereferenced
+# object (`OTP-29.1.2^{}`), not the tag object itself.
+tag_rule = "OTP-{erlang}"
+# `tag` and `commit` are both written by `upstream-corpus refresh`, never by
+# hand. `tag` is what makes staleness detectable offline: the gate re-derives
+# the rule against `[canonical]` and compares, so a bumped pin with an
+# unrefreshed corpus fails instead of quietly pairing new tools with an old
+# corpus.
+tag = "OTP-29.1.2"
+commit = "d199a49a01a2079afb6f2c5c9ae047cd4555e68d"
+paths = [
+    "lib/stdlib/test",
+    "lib/kernel/test",
+    "lib/compiler/test",
+    "lib/common_test/test_server",
+    # The emulator's own test suite: the people who define the behaviour DREAM
+    # reimplements, testing the thing DREAM reimplements. 104 suites, of which
+    # ~69 are pure Erlang and runnable immediately; the rest are contained by
+    # per-case verdicts, since a case needing a C driver fails identically on
+    # both engines and so records no divergence at all.
+    "erts/emulator/test",
+    "erts/test",
+]
+
+[canonical.corpus.elixir]
+repo = "https://github.com/elixir-lang/elixir"
+# The mise pin carries an `-otp-NN` suffix that upstream tags do not.
+tag_rule = "v{elixir_base}"
+tag = "v1.20.5"
+commit = "4a28692668bef879029291b7ff329a84a1f933bb"
+paths = [
+    "lib/elixir/test",
+    "lib/elixir/scripts",
+    "lib/ex_unit/test",
+    "lib/mix/test",
+]
+
+# Tools an upstream corpus needs present in order to run itself, as opposed to
+# the corpora themselves.
+#
+# Deliberately NOT under `[canonical.corpus.*]`. Those entries derive their tag
+# from `[canonical]` because they ARE the pinned toolchain's own suites; a tool
+# here versions independently of OTP, so it carries a literal `tag` and no
+# `tag_rule`. `cargo xtask upstream-corpus refresh` re-resolves that tag to its
+# commit exactly as it does for a corpus, so re-pinning stays one edit and the
+# recorded commit can never be an orphan of the tag beside it.
+
+[corpus_tool.proper]
+# PropEr, the property-based testing tool OTP's own suites reach for.
+#
+# Thirteen upstream suites call `ct_property_test:init_per_suite/1`, which
+# searches the code path for `eqc`, `proper` or `triq` and returns
+# `{skip, "No property testing tool found"}` when it finds none. Without this
+# entry those suites skip on BOTH engines, and a symmetric skip produces no
+# divergence -- so ~320 cases over `lists`, `binary`, `queue`, `sets`,
+# `base64`, `gb_sets`, `calendar`, `ets`, `uri_string`, `array`, `json` and
+# `shell_docs` read as coverage while measuring nothing.
+#
+# Fetched, never vendored, like every other upstream corpus: PropEr is GPL-3.0,
+# it is a test-time tool rather than anything DREAM links or ships, and the
+# corpus tier compiles it with the pinned `erlc` into the target directory.
+#
+# The `v` tag is a lightweight tag, so `refresh` records the tag object itself
+# -- which for a lightweight tag IS the commit.
+repo = "https://github.com/proper-testing/proper"
+tag = "v1.5.0"
+commit = "5640d0715d4b346676267504d8e84398e2a29f75"
+paths = ["src", "include"]

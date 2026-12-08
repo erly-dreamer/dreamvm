@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = true
 description = "OTP erl_crash.dump reader, text encoder, and structured CBOR schemas for the erly toolbox."
+documentation = "https://docs.rs/erly-crashdump"
+categories = ["parser-implementations"]
+keywords = ["beam", "erlang", "crashdump"]
 
 # Layer 2: text crashdump reader and encoder, and structured CBOR schemas.
 # Uses erly-symbols for the typed identities.

@@ -1,0 +1,74 @@
+# vim: ft=toml.jinja2
+# mise project config: pins the BEAM-side toolchain so DREAM's
+# differential tests, .beam fixture compilation, and oracle generation
+# all run against a known reference implementation.
+#
+# DREAM is BEAM-compatible by design (Principle 4); the pinned OTP
+# version is the canonical reference. Bumping a tool here is a
+# deliberate change with implications for fixtures and oracles --
+# see ADR 0008 and `CONTRIBUTING.md`.
+#
+# erly is a workspace member, so this file is the single shared
+# fixture-toolchain pin for the whole monorepo; tool bumps are one
+# coordinated change.
+#
+# The Rust toolchain is pinned here too (see `rust` under [tools]).
+# mise's env export sets RUSTUP_TOOLCHAIN, which OVERRIDES
+# `rust-toolchain.toml` -- so the two pins MUST move together or the
+# override silently wins. Treat `rust-toolchain.toml` as the value of
+# record (the exact dev compiler); this `rust` entry exists so mise-driven
+# shells and CI resolve that same version rather than the global mise
+# `rust = "latest"` (which floats and only agreed with the toml by
+# coincidence).
+#
+# To install everything pinned below: `mise install`.
+
+[tools]
+# Canonical BEAM reference. DREAM differential tests run against this
+# version. See ADR 0008.
+erlang = "29.1.2"
+
+# Elixir release compiled for the pinned OTP. The version string's
+# `-otp-NN` suffix must match the major OTP above.
+elixir = "1.20.5-otp-29"
+
+# Erlang project producer. `dreamvm build` imports this exact version into its
+# content-addressed build-tool cache when an omitted rebar3 tool is first used.
+# As with `gleam` below, a bump here MUST move the checked release-asset digest
+# in `crates/dreamvm-cli/src/build_cmd/beam_project/tools.rs::remote_tool_artifact`
+# in the same commit.
+rebar = "3.25.1"
+
+# Gleam release, and the Gleam project producer. `dreamvm build` imports
+# this exact version into its content-addressed build-tool cache when an
+# omitted gleam tool is first used, so a bump here MUST move the checked
+# release-asset digests in
+# `crates/dreamvm-cli/src/build_cmd/beam_project/tools.rs::remote_tool_artifact`
+# (six platform rows) in the same commit -- the table fails closed on an
+# unknown pin, so a half-bump breaks `dreamvm build` for Gleam projects.
+#
+# DREAM consumes only `gleam export erlang-shipment` output (per-app
+# `ebin/*.beam` + `.app`), never the compiler's `_gleam_artefacts/*.cache`
+# metadata, so the `ModuleInterface` reshapes between Gleam releases (1.16.0
+# replaced the Cap'n Proto schema with a bincode/serde encoding outright) do
+# not reach DREAM. That is erly-syntax's surface, via its gleam-gated
+# `gleam_cache` module.
+gleam = "1.19.2"
+
+# Rust-side task runner. `just gate` (fast pre-commit) and
+# `just preflight` (full local CI sweep) are the canonical entry
+# points; see `justfile`.
+just = "1.51.0"
+
+# Parallel workspace test runner used by `just preflight`. The GitHub backend
+# installs nextest's verified release artifact without depending on a
+# pre-existing Cargo installation. Keep this exact pin aligned with the
+# nextest CLI assumptions documented in xtask's preflight stages.
+"github:nextest-rs/nextest" = "cargo-nextest-0.9.138"
+
+# Host Rust toolchain. Pinned here AND in `rust-toolchain.toml`; the two
+# MUST match (see the header note on the RUSTUP_TOOLCHAIN override).
+# DREAM's workspace MSRV is 1.100, and the erly workspace members share this
+# same pin so one checkout resolves one rustc and one consistent set of
+# clippy lints. Bump both files together whenever the pin moves.
+rust = { version = "1.100.0", components = "clippy,rustfmt" }

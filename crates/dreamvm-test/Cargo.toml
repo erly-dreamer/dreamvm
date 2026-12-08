@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 description = "Test BEAM modules and native services inside an embedded DREAM VM"
+documentation = "https://docs.rs/dreamvm-test"
+categories = ["development-tools::testing"]
+keywords = ["beam", "erlang", "testing"]
 
 [features]
 default = ["runtime"]
