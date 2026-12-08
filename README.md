@@ -11,6 +11,19 @@ ERTS (the Erlang Runtime System) does for Erlang/OTP. Embed it as a Rust
 library when your application owns `main`, or use its CLI to run, test, and
 package a BEAM application with its Rust services.
 
+Interoperability is only part of what `dreamvm` builds into the runtime.
+Alongside Cranelift JIT and ahead-of-time compilation, DREAM ships with
+[durable grains](docs/guides/grains/README.md) (key-addressed virtual actors
+with snapshots, journaling, and reminders),
+[capability-gated sandboxes and isolates](docs/guides/sandboxing.md) with CPU
+fuel and memory quotas, [Erlang distribution](docs/guides/distribution/README.md)
+over TCP, mutual TLS, and QUIC,
+[deterministic simulation testing](docs/guides/testing-and-sim/README.md) with
+virtual time and fault injection, live `dreamvm top` and
+[time-travel replay debugging](docs/guides/observability-and-debugging/README.md),
+and [single-binary builds](docs/guides/build-and-ops/README.md) with embedded
+boot snapshots. See [the feature overview](docs/features.md) for the full list.
+
 Starting from Mix, rebar3, or Gleam (the Elixir, Erlang, and Gleam build
 tools)? Jump to [calling Rust from BEAM](#call-rust-from-beam) or
 [trying DREAM in an existing BEAM project](#try-dream-in-an-existing-beam-project).
