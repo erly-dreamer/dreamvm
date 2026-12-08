@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-cluster",
  "dreamvm-core-bif",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-alloc"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "allocator-api2",
  "hashbrown",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-macro"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-bif-stdlib"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "adler",
  "chrono",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-cluster"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-core-actor",
  "dreamvm-core-heap",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-actor"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "crc32fast",
  "dreamvm-alloc",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-bif"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-code"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-exec"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-alloc",
  "dreamvm-core-actor",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-heap"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-core-word",
  "erly-symbols",
@@ -391,14 +391,14 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-core-word"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "erly-symbols",
 ]
 
 [[package]]
 name = "dreamvm-etf"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-host-runtime"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "ciborium",
  "dreamvm-alloc",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-nif"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-core-bif",
  "dreamvm-core-heap",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-nif-derive"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-resources"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-runner"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "dreamvm-alloc",
  "dreamvm-bif-stdlib",
@@ -524,7 +524,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "erly-beam"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "erly-crashdump"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "base64",
  "ciborium",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "erly-dist"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "erly-epmd",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "erly-epmd"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "erly-symbols",
  "rand 0.9.5",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "erly-etf"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "erly-symbols",
  "flate2",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "erly-inspect"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "erly-dist",
  "erly-etf",
@@ -591,14 +591,14 @@ dependencies = [
 
 [[package]]
 name = "erly-pcre2"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "memchr",
 ]
 
 [[package]]
 name = "erly-release"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "erly-beam",
  "erly-etf",
@@ -609,14 +609,14 @@ dependencies = [
 
 [[package]]
 name = "erly-symbols"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "erly-syntax"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "bitcode",
  "erly-etf",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "erly-trace"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "erly-types"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",

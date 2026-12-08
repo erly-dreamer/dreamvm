@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "erly-dist"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "erly-etf",
  "erly-symbols",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "erly-etf"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "erly-symbols",
  "flate2",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "erly-symbols"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "serde",
 ]

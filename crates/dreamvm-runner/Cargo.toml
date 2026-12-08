@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "Lean deployed runtime entrypoint, OTP/Elixir launcher, config resolver, and daemon runner for assembled DREAM executables"
 
 [lib]
@@ -110,21 +111,21 @@ test-observability = ["dreamvm-host-runtime/test-observability"]
 
 [dependencies]
 clap = { workspace = true, optional = true }
-dreamvm-alloc = { path = "../dreamvm-alloc", version = "0.1.0-dev" }
-dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev", default-features = false, optional = true }
-dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", default-features = false, optional = true }
-dreamvm-core-actor = { path = "../dreamvm-core-actor", version = "0.1.0-dev", default-features = false, features = ["native-processes"] }
-dreamvm-core-bif = { path = "../dreamvm-core-bif", version = "0.1.0-dev", optional = true }
-dreamvm-core-code = { path = "../dreamvm-core-code", version = "0.1.0-dev", optional = true }
-dreamvm-core-exec = { path = "../dreamvm-core-exec", version = "0.1.0-dev", optional = true }
-dreamvm-core-heap = { path = "../dreamvm-core-heap", version = "0.1.0-dev" }
-dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0-dev", default-features = false, optional = true }
-dreamvm-core-word = { path = "../dreamvm-core-word", version = "0.1.0-dev" }
+dreamvm-alloc = { path = "../dreamvm-alloc", version = "0.1.0" }
+dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0", default-features = false, optional = true }
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0", default-features = false, optional = true }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", version = "0.1.0", default-features = false, features = ["native-processes"] }
+dreamvm-core-bif = { path = "../dreamvm-core-bif", version = "0.1.0", optional = true }
+dreamvm-core-code = { path = "../dreamvm-core-code", version = "0.1.0", optional = true }
+dreamvm-core-exec = { path = "../dreamvm-core-exec", version = "0.1.0", optional = true }
+dreamvm-core-heap = { path = "../dreamvm-core-heap", version = "0.1.0" }
+dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0", default-features = false, optional = true }
+dreamvm-core-word = { path = "../dreamvm-core-word", version = "0.1.0" }
 dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
-dreamvm-ets = { path = "../dreamvm-ets", version = "0.1.0-dev", optional = true }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0-dev", default-features = false, features = ["actors", "config"] }
-dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0-dev", default-features = false, features = ["distribution"], optional = true }
-dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
+dreamvm-ets = { path = "../dreamvm-ets", version = "0.1.0", optional = true }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0", default-features = false, features = ["actors", "config"] }
+dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0", default-features = false, features = ["distribution"], optional = true }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0" }
 erly-beam = { workspace = true, optional = true }
 erly-crashdump = { workspace = true, features = ["serde"], optional = true }
 erly-dist = { workspace = true, features = ["tokio"], optional = true }

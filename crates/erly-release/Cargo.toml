@@ -1,6 +1,6 @@
 [package]
 name = "erly-release"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -22,9 +22,9 @@ project = ["dep:toml"]
 serde = ["dep:serde", "erly-symbols/serde", "erly-etf/serde", "erly-beam/serde"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev" }
-erly-etf = { path = "../erly-etf", version = "0.1.0-dev", features = ["consult"] }
-erly-beam = { path = "../erly-beam", version = "0.1.0-dev" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0", features = ["consult"] }
+erly-beam = { path = "../erly-beam", version = "0.1.0" }
 thiserror = { workspace = true }
 tempfile = "3"
 # Pure-Rust zlib-rs backend when `tarball` is enabled.

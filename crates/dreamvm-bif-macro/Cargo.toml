@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "Attribute macro for declaring DREAM BIFs"
 
 [lib]
@@ -22,7 +23,7 @@ trybuild = { workspace = true }
 # local dependency names exactly as a renamed downstream consumer would,
 # and the alias is a Rust keyword, so generated paths must use raw
 # identifiers (`r#type`).
-type = { package = "dreamvm-core-bif", version = "0.1.0-dev", path = "../dreamvm-core-bif" }
+type = { package = "dreamvm-core-bif", version = "0.1.0", path = "../dreamvm-core-bif" }
 dreamvm-core-word = { workspace = true }
 inv = { package = "inventory", version = "0.3" }
 

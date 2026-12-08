@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "Single-register BIF ABI, core BIF registry, yielding BIFs, and NIF/Rustler bridge"
 
 [dependencies]

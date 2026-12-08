@@ -1,6 +1,6 @@
 [package]
 name = "erly-beam"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -25,8 +25,8 @@ ez = ["dep:zip"]
 serde = ["dep:serde", "erly-symbols/serde", "erly-etf/serde"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev" }
-erly-etf = { path = "../erly-etf", version = "0.1.0-dev" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
 # Pure-Rust zlib-rs backend (overrides workspace `zlib` C backend).
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 # RustCrypto MD5 for module_md5 (beam_lib:md5/1 identity).

@@ -339,7 +339,7 @@ mod tests {
                 Some("Apache-2.0"),
                 true,
                 vec![
-                    dep("pub-dep", "^0.1.0-dev", true, true),
+                    dep("pub-dep", "^0.1.0", true, true),
                     dep("internal-helper", "*", false, true), // dev-dep on internal is ok
                 ],
             ),
@@ -354,7 +354,7 @@ mod tests {
                 Some("Apache-2.0"),
                 true,
                 vec![
-                    dep("internal-helper", "^0.1.0-dev", true, true),
+                    dep("internal-helper", "^0.1.0", true, true),
                     dep("pub-dep", "*", true, true),
                 ],
             ),
@@ -388,11 +388,11 @@ mod tests {
     #[test]
     fn parse_cargo_tree_and_validate_all_four_profile_closures() {
         let sample = "\
-dreamvm v0.1.0-dev (/ws/crates/dreamvm)
-dreamvm-core-actor v0.1.0-dev (/ws/crates/dreamvm-core-actor)
+dreamvm v0.1.0 (/ws/crates/dreamvm)
+dreamvm-core-actor v0.1.0 (/ws/crates/dreamvm-core-actor)
 tokio v1.47.1 (*)
 erly-symbols v0.1.0 (/ws/crates/erly-symbols)
-dreamvm-bif-macro v0.1.0-dev (proc-macro)
+dreamvm-bif-macro v0.1.0 (proc-macro)
 [build-dependencies]
 cc v1.2.0
 ";

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "Unified DREAM VM assembly, configuration, logging, dev hot-reload, sandboxed isolates, and native actor runtime"
 
 [features]
@@ -171,24 +172,24 @@ c-openssl = ["crypto", "dreamvm-bif-crypto/c-openssl"]
 [dependencies]
 arc-swap = { workspace = true, optional = true }
 ciborium = { workspace = true, optional = true }
-dreamvm-alloc = { path = "../dreamvm-alloc", version = "0.1.0-dev", optional = true }
-dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0-dev", default-features = false, optional = true }
-dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev", default-features = false, optional = true }
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0-dev", optional = true }
-dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", default-features = false, optional = true }
-dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0-dev", default-features = false, optional = true }
-dreamvm-core-actor = { path = "../dreamvm-core-actor", version = "0.1.0-dev", default-features = false, features = ["native-processes"], optional = true }
+dreamvm-alloc = { path = "../dreamvm-alloc", version = "0.1.0", optional = true }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0", default-features = false, optional = true }
+dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0", default-features = false, optional = true }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0", optional = true }
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0", default-features = false, optional = true }
+dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0", default-features = false, optional = true }
+dreamvm-core-actor = { path = "../dreamvm-core-actor", version = "0.1.0", default-features = false, features = ["native-processes"], optional = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-exec = { workspace = true, optional = true }
 dreamvm-core-heap = { workspace = true }
-dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0", default-features = false, optional = true }
 dreamvm-core-word = { workspace = true }
 dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
-dreamvm-ets = { path = "../dreamvm-ets", version = "0.1.0-dev", optional = true }
-dreamvm-fiber = { path = "../dreamvm-fiber", version = "0.1.0-dev", optional = true }
-dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0-dev", optional = true }
-dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev", default-features = false }
+dreamvm-ets = { path = "../dreamvm-ets", version = "0.1.0", optional = true }
+dreamvm-fiber = { path = "../dreamvm-fiber", version = "0.1.0", optional = true }
+dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0", optional = true }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0", default-features = false }
 erly-crashdump = { workspace = true, default-features = false, features = ["cbor"], optional = true }
 erly-etf = { workspace = true, optional = true }
 erly-release = { workspace = true, optional = true }

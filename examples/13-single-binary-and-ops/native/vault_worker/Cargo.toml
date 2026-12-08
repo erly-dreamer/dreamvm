@@ -11,5 +11,5 @@ publish = false
 # `beam-core` is all a typed service needs to be started from BEAM code.
 # Leaving the default `full` profile off keeps the code generator out of the
 # `aot-only` executable. The path points at the SDK in this repository; a
-# project outside it depends on `dreamvm = "=0.1.0-dev"` instead.
+# project outside it depends on `dreamvm = "=0.1.0"` instead.
 dreamvm = { path = "../../../../crates/dreamvm", default-features = false, features = ["beam-core"] }

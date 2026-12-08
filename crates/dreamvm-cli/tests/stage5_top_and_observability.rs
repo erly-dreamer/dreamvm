@@ -226,7 +226,7 @@ fn dreamvm_top_cli_supports_local_vm_and_offline_dump_with_native_filter_and_sor
     // 2. Offline `--dump` mode verifying `--native` filter, `--sort memory`, and `--limit`.
     let tmp = support::tempdir("stage5-top-dump");
     let dump_path = tmp.join("snap.dump.cbor");
-    let mut dump = CrashDump::new("top_test", "2026-11-24T00:00:00Z", "DREAM 0.1.0-dev");
+    let mut dump = CrashDump::new("top_test", "2026-11-24T00:00:00Z", "DREAM 0.1.0");
     dump.schedulers.push(SchedulerInfo {
         id: 1,
         current_process: Some("<0.10.0>".to_owned()),

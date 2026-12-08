@@ -67,7 +67,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0-dev"
+version = "0.1.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
@@ -75,25 +75,25 @@ rust-version = "1.100"
 repository = "https://github.com/erly-dreamer/dreamvm"
 
 [workspace.dependencies]
-dreamvm-core-word = { path = "crates/dreamvm-core-word", version = "0.1.0-dev" }
-dreamvm-test-toolchain = { path = "crates/dreamvm-test-toolchain", version = "0.1.0-dev" }
-dreamvm-core-heap = { path = "crates/dreamvm-core-heap", version = "0.1.0-dev" }
-dreamvm-core-bif = { path = "crates/dreamvm-core-bif", version = "0.1.0-dev" }
-dreamvm-core-code = { path = "crates/dreamvm-core-code", version = "0.1.0-dev" }
-dreamvm-embedded-bundles = { path = "crates/dreamvm-embedded-bundles", version = "0.1.0-dev" }
-dreamvm-core-actor = { path = "crates/dreamvm-core-actor", version = "0.1.0-dev" }
-dreamvm-core-exec = { path = "crates/dreamvm-core-exec", version = "0.1.0-dev" }
-dreamvm-runner = { path = "crates/dreamvm-runner", version = "0.1.0-dev" }
+dreamvm-core-word = { path = "crates/dreamvm-core-word", version = "0.1.0" }
+dreamvm-test-toolchain = { path = "crates/dreamvm-test-toolchain", version = "0.1.0" }
+dreamvm-core-heap = { path = "crates/dreamvm-core-heap", version = "0.1.0" }
+dreamvm-core-bif = { path = "crates/dreamvm-core-bif", version = "0.1.0" }
+dreamvm-core-code = { path = "crates/dreamvm-core-code", version = "0.1.0" }
+dreamvm-embedded-bundles = { path = "crates/dreamvm-embedded-bundles", version = "0.1.0" }
+dreamvm-core-actor = { path = "crates/dreamvm-core-actor", version = "0.1.0" }
+dreamvm-core-exec = { path = "crates/dreamvm-core-exec", version = "0.1.0" }
+dreamvm-runner = { path = "crates/dreamvm-runner", version = "0.1.0" }
 # Consolidated L0-L3 erly foundation, format, release, syntax, type, forensics, wire, and inspection crates.
-erly-symbols = { path = "crates/erly-symbols", version = "0.1.0-dev" }
-erly-etf = { path = "crates/erly-etf", version = "0.1.0-dev" }
-erly-beam = { path = "crates/erly-beam", version = "0.1.0-dev" }
-erly-release = { path = "crates/erly-release", version = "0.1.0-dev" }
-erly-syntax = { path = "crates/erly-syntax", version = "0.1.0-dev" }
-erly-types = { path = "crates/erly-types", version = "0.1.0-dev" }
-erly-trace = { path = "crates/erly-trace", version = "0.1.0-dev" }
-erly-epmd = { path = "crates/erly-epmd", version = "0.1.0-dev" }
-erly-inspect = { path = "crates/erly-inspect", version = "0.1.0-dev" }
+erly-symbols = { path = "crates/erly-symbols", version = "0.1.0" }
+erly-etf = { path = "crates/erly-etf", version = "0.1.0" }
+erly-beam = { path = "crates/erly-beam", version = "0.1.0" }
+erly-release = { path = "crates/erly-release", version = "0.1.0" }
+erly-syntax = { path = "crates/erly-syntax", version = "0.1.0" }
+erly-types = { path = "crates/erly-types", version = "0.1.0" }
+erly-trace = { path = "crates/erly-trace", version = "0.1.0" }
+erly-epmd = { path = "crates/erly-epmd", version = "0.1.0" }
+erly-inspect = { path = "crates/erly-inspect", version = "0.1.0" }
 tempfile = "3"
 
 # Build-time and runtime workspace deps. New entries land here as
@@ -135,7 +135,7 @@ num-traits = "0.2"
 # Pure-Rust libm provides error functions used by `math:erf/1` and
 # `math:erfc/1` in `dreamvm-bif-stdlib`.
 libm = "0.2"
-erly-pcre2 = { path = "crates/erly-pcre2", version = "0.1.0-dev" }
+erly-pcre2 = { path = "crates/erly-pcre2", version = "0.1.0" }
 html5ever = "0.40"
 # The workspace disables chrono's defaults and enables `clock` for every
 # inheritor. `dreamvm-bif-stdlib` reads the system clock and the `fs` feature
@@ -144,9 +144,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 # Erlang distribution protocol, RPC, inet_opts, pools, and transports.
-erly-dist = { path = "crates/erly-dist", version = "0.1.0-dev" }
+erly-dist = { path = "crates/erly-dist", version = "0.1.0" }
 # OTP erl_crash.dump text reader, encoder, and structured CBOR schemas.
-erly-crashdump = { path = "crates/erly-crashdump", version = "0.1.0-dev" }
+erly-crashdump = { path = "crates/erly-crashdump", version = "0.1.0" }
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 tokio = { version = "1", features = ["net", "rt", "io-util", "time", "sync", "macros", "rt-multi-thread", "fs", "signal"] }
 # Concurrent multi-peer drive loop. `join_all` awaits a dynamic set of

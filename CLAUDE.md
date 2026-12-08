@@ -9,8 +9,8 @@ Erlang distribution and can also run standalone, giving pure Rust applications
 the BEAM process model without needing Erlang at all. It is a ground-up
 implementation, not a port of the C BEAM.
 
-DREAM is in pre-0.1 (`0.1.0-dev`) development toward its first public release
-series (prior internal milestones remain in Git history and annotated tags).
+DREAM is in its first public release series (`0.1`, starting with `0.1.0`).
+Prior internal milestones remain in Git history and annotated tags.
 Current work focuses on Rust and BEAM interoperability alongside
 sub-1.0x OTP performance: a coherent public Rust SDK, runtime ownership,
 mixed-language application assembly, executable examples, and developer

@@ -24,9 +24,9 @@ inventory = { workspace = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["logging"] }
-dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0-dev" }
-dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev" }
-dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev" }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0" }
+dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0" }
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0" }
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
 
 # `surface-inventory` and `check-bif-duplicates` parse `#[bif]` attributes,

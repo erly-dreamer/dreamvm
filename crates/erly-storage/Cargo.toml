@@ -1,6 +1,6 @@
 [package]
 name = "erly-storage"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,14 +20,14 @@ mnesia = ["dets", "disk-log", "dep:erly-symbols"]
 serde = ["dep:serde", "erly-etf/serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-etf = { path = "../erly-etf", version = "0.1.0-dev" }
-erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev", optional = true }
+erly-etf = { path = "../erly-etf", version = "0.1.0" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0", optional = true }
 md-5 = { workspace = true }
 serde = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"

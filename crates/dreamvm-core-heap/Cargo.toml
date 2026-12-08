@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "Generational per-actor memory regions, origin-accounted allocation, maps, binaries, ETS, and streaming ETF"
 
 [lints.rust]

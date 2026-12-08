@@ -1,6 +1,6 @@
 [package]
 name = "erly-etf"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -31,7 +31,7 @@ io-lib = ["std"]
 serde = ["dep:serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev", default-features = false }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0", default-features = false }
 # Pure-Rust zlib-rs backend when `std` feature is enabled (compressed tag 80).
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 smallvec = "1"

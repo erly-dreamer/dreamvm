@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "DREAM's Rust SDK and embeddable BEAM virtual machine for actors, supervision, clustering, sandboxed isolates, and OTP/Elixir interop"
 documentation = "https://docs.rs/dreamvm"
 categories = ["concurrency", "network-programming", "virtualization"]
@@ -144,23 +145,23 @@ test-observability = ["dreamvm-host-runtime/test-observability", "dreamvm-runner
 c-openssl = ["crypto", "dreamvm-host-runtime/c-openssl", "dreamvm-runner?/c-openssl"]
 
 [dependencies]
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0-dev", optional = true }
-dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0", optional = true }
+dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0", default-features = false, optional = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true, optional = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-word = { workspace = true }
-dreamvm-fiber = { path = "../dreamvm-fiber", version = "0.1.0-dev", optional = true }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0-dev", default-features = false, features = ["runtime-base"] }
-dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0-dev" }
-dreamvm-nif-derive = { path = "../dreamvm-nif-derive", version = "0.1.0-dev" }
-dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
+dreamvm-fiber = { path = "../dreamvm-fiber", version = "0.1.0", optional = true }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0", default-features = false, features = ["runtime-base"] }
+dreamvm-nif = { path = "../dreamvm-nif", version = "0.1.0" }
+dreamvm-nif-derive = { path = "../dreamvm-nif-derive", version = "0.1.0" }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 tokio = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-dreamvm-runner = { path = "../dreamvm-runner", version = "0.1.0-dev", default-features = false, optional = true }
+dreamvm-runner = { path = "../dreamvm-runner", version = "0.1.0", default-features = false, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

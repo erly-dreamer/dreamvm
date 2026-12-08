@@ -51,7 +51,7 @@ process_discount(_Bad) ->
     let mut dump = CrashDump::new(
         "negative_discount_bps",
         "2026-11-23T00:00:00Z",
-        "DREAM 0.1.0-dev",
+        "DREAM 0.1.0",
     );
     dump.incidents.push(IncidentEntry {
         incident_id: 7,

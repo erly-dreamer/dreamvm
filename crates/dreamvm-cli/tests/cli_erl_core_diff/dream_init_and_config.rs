@@ -16,7 +16,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
     std::fs::create_dir_all(root.join("native/src")).unwrap();
     std::fs::write(
         root.join("native/Cargo.toml"),
-        "[workspace]\n[package]\nname = \"billing_native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
+        "[workspace]\n[package]\nname = \"billing_native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm = \"=0.1.0\"\n",
     )
     .unwrap();
     std::fs::write(root.join("native/src/lib.rs"), "").unwrap();
@@ -86,7 +86,7 @@ fn dreamvm_init_that_fails_preparing_the_sdk_can_be_run_again() {
     let root = dir.path();
     std::fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm = \"=0.1.0\"\n",
     )
     .unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();

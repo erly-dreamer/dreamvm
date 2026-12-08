@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "Typed owned and turn-borrowed value codec for the native BEAM boundary"
 
 [features]
@@ -17,8 +18,8 @@ serde = ["dep:serde", "dep:serde_json"]
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
-dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
-dreamvm-nif-derive = { path = "../dreamvm-nif-derive", version = "0.1.0-dev", optional = true }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0" }
+dreamvm-nif-derive = { path = "../dreamvm-nif-derive", version = "0.1.0", optional = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }

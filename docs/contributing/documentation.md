@@ -185,11 +185,10 @@ side.
   `DREAMVM_DEV`, etc.) for all DREAM-owned settings while keeping standard
   upstream OTP, Elixir, and Rust variables (`ERL_*`, `RELEASE_*`, `MIX_ENV`,
   `HEX_HOME`, `RUST_LOG`, `RUST_MIN_STACK`, `CARGO_*`) verbatim.
-- **No pre-1.0 deprecation notes or migration tables:** DREAM has not shipped a
-  public release (`0.1.0-dev`). Never add deprecation callouts, `"changed
-  from ..."` notes, legacy-name cross-references, or migration tables anywhere
-  in `docs/` or `examples/`. Document the current surface directly as the only
-  surface.
+- **No pre-1.0 deprecation notes or migration tables:** During the `0.1`
+  release series, document the current API. Never add deprecation callouts,
+  `"changed from ..."` notes, legacy-name cross-references, or migration tables
+  in `docs/` or `examples/`.
 - **Zero-env runnable commands:** Guides and examples must run with plain
   `cargo run`, `cargo test`, or `dreamvm ...` commands without requiring manual
   `export DREAMVM_OTP_ROOT=...` or hardcoded `/opt/otp` paths. Rely on DREAM's

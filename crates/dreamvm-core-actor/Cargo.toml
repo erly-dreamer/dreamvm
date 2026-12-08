@@ -15,12 +15,12 @@ beam = ["native-processes", "dep:dreamvm-core-code", "dep:dreamvm-core-bif"]
 
 [dependencies]
 crc32fast = { workspace = true, optional = true }
-dreamvm-alloc = { path = "../dreamvm-alloc", version = "0.1.0-dev" }
+dreamvm-alloc = { path = "../dreamvm-alloc", version = "0.1.0" }
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true, optional = true }
 dreamvm-core-code = { workspace = true, optional = true }
-dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
+dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0" }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true, optional = true }
 thiserror = { workspace = true }

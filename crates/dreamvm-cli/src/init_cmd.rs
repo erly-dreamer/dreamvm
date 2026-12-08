@@ -776,7 +776,7 @@ edition = "2024"
 
     #[test]
     fn sdk_patch_paths_join_components_under_the_bundled_source() {
-        let (_dir, native, lock) = project(&package("[dependencies]\ndreamvm = \"=0.1.0-dev\"\n"));
+        let (_dir, native, lock) = project(&package("[dependencies]\ndreamvm = \"=0.1.0\"\n"));
         let root = bundled_source_root(1);
         assert_eq!(root, Path::new("../.dreamvm/source/dreamvm"));
         ensure_cargo_sdk_patch_config(&native, &native, &root, &lock, &DREAMVM).unwrap();
@@ -908,7 +908,7 @@ edition = "2024"
         std::fs::write(sdk.join("src/lib.rs"), "").unwrap();
         std::fs::write(
             sdk.join("Cargo.toml"),
-            "[package]\nname = \"dreamvm\"\nversion = \"0.1.0-dev\"\n",
+            "[package]\nname = \"dreamvm\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
         let wanted = sdk_patches_needed(&native).unwrap();
@@ -926,8 +926,8 @@ edition = "2024"
     #[test]
     fn the_2021_dev_dependencies_spelling_and_renames_are_read() {
         let wanted = wanted_for(&package(
-            "[dev_dependencies]\ndreamvm-test = \"=0.1.0-dev\"\n\
-             [dependencies]\nsdk = { package = \"dreamvm\", version = \"=0.1.0-dev\" }\n",
+            "[dev_dependencies]\ndreamvm-test = \"=0.1.0\"\n\
+             [dependencies]\nsdk = { package = \"dreamvm\", version = \"=0.1.0\" }\n",
         ));
         assert_eq!(wanted, ["dreamvm", "dreamvm-test"]);
     }
@@ -937,7 +937,7 @@ edition = "2024"
     #[test]
     fn a_registry_defined_in_the_workspace_config_is_read() {
         let (_dir, native, _lock) = project(&package(
-            "[dependencies]\ndreamvm = \"=0.1.0-dev\"\n\
+            "[dependencies]\ndreamvm = \"=0.1.0\"\n\
              helper = { version = \"1\", registry = \"private\" }\n",
         ));
         std::fs::create_dir_all(native.join(".cargo")).unwrap();
@@ -983,13 +983,13 @@ edition = "2024"
         member("members/sdk-one", "[dependencies]\nrustler = \"0.37\"\n");
         member(
             "crates/a/b/c/d",
-            "[dev-dependencies]\ndreamvm-test = \"=0.1.0-dev\"\n",
+            "[dev-dependencies]\ndreamvm-test = \"=0.1.0\"\n",
         );
         member(
             "implicit",
-            "[dependencies]\ndreamvm-liveview = \"=0.1.0-dev\"\n",
+            "[dependencies]\ndreamvm-liveview = \"=0.1.0\"\n",
         );
-        member("unrelated", "[dependencies]\ndreamvm = \"=0.1.0-dev\"\n");
+        member("unrelated", "[dependencies]\ndreamvm = \"=0.1.0\"\n");
         let names: Vec<_> = sdk_patches_needed(root)
             .unwrap()
             .into_iter()

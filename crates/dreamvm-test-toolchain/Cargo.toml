@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "Locate the pinned OTP and Elixir toolchains and run bounded child processes for DREAM tests"
 
 [dependencies]

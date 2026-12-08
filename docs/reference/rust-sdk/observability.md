@@ -56,7 +56,7 @@ bytes, and `OriginAlloc` `rust_heap_bytes` grouped by `(crate, type, home)`:
 
 ```erlang
 Groups = dreamvm_native:info().
-%% [#{crate => <<"dreamvm-host-runtime@0.1.0-dev">>,
+%% [#{crate => <<"dreamvm-host-runtime@0.1.0">>,
 %%    type => rate_limiter,
 %%    home => service,
 %%    count => 4,

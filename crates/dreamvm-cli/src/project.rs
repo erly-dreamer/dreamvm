@@ -1747,7 +1747,7 @@ mod tests {
                 &outside.join(name).join("Cargo.toml"),
                 &format!(
                     "[workspace]\n[package]\nname = {:?}\nversion = \"0.1.0\"\n[dependencies]\n\
-                     dreamvm = \"=0.1.0-dev\"\n",
+                     dreamvm = \"=0.1.0\"\n",
                     name.replace('/', "-")
                 ),
             );

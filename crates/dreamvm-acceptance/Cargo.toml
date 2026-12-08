@@ -3,7 +3,7 @@ name = "dreamvm-acceptance"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = false
 license.workspace = true
 description = "Whole-system acceptance support for DREAM clusters and mixed Rust/BEAM applications"
 

@@ -1,6 +1,6 @@
 [package]
 name = "erly-crashdump"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -26,7 +26,7 @@ cbor = ["dep:ciborium", "dep:serde", "serde"]
 serde = ["dep:serde", "erly-symbols/serde"]
 
 [dependencies]
-erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev" }
+erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 # base64 is used by the term decoder for heap binaries (`Yh<size>:<b64>`)
 # and the external / distributed-external term encodings (`E<size>:<b64>`),
 # and by `encode_binary_body` for `=binary` section bodies.

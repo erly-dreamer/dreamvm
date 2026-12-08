@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 # The SDK in this repository. A project outside it depends on
-# `dreamvm = "=0.1.0-dev"` instead.
+# `dreamvm = "=0.1.0"` instead.
 dreamvm = { path = "../../../../crates/dreamvm" }
 hex = "0.4"
 hmac = "0.12"

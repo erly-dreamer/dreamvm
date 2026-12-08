@@ -25,7 +25,7 @@ fn doctor_compat_human_and_json_match_dreamvm_compat_report_and_live_otp() {
     );
     let human_stdout = String::from_utf8_lossy(&human.stdout);
     for needle in [
-        "DREAM compatibility report (dreamvm 0.1.0-dev)",
+        "DREAM compatibility report (dreamvm 0.1.0)",
         "29.1.2 (erts-17.1.1)",
         "1.20.5-otp-29",
         "1.19.2",
@@ -51,7 +51,7 @@ fn doctor_compat_human_and_json_match_dreamvm_compat_report_and_live_otp() {
     let parsed: Value =
         serde_json::from_slice(&json_run.stdout).expect("compat --json emits valid JSON");
 
-    assert_eq!(parsed["toolchain"]["dreamvm_version"], "0.1.0-dev");
+    assert_eq!(parsed["toolchain"]["dreamvm_version"], "0.1.0");
     assert_eq!(parsed["toolchain"]["otp_release"], "29.1.2");
     assert_eq!(parsed["toolchain"]["erts_version"], "17.1.1");
     assert_eq!(parsed["toolchain"]["elixir_version"], "1.20.5-otp-29");

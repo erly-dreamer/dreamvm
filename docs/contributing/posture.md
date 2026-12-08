@@ -24,12 +24,12 @@ and alternative execution homes are additive.
 
 ## Current stage
 
-DREAM is in pre-0.1 (`0.1.0-dev`) development toward its first public release
-series; prior internal milestones remain in Git history and annotated tags,
-while public release history begins in `CHANGELOG.md` with the first public
-release. [Features](../features.md) and
-[Known limitations](../reference/known-limitations.md) describe current
-capabilities, and ADR 0007 defines the later 1.0 stability commitment.
+DREAM is in its first public release series (`0.1`, starting with `0.1.0`).
+Prior internal milestones remain in Git history and annotated tags. Public
+release history starts with `0.1.0` in `CHANGELOG.md`.
+[Features](../features.md) and [Known limitations](../reference/known-limitations.md)
+describe current capabilities, and ADR 0007 defines the later 1.0 stability
+commitment.
 
 Before 1.0, the better API design wins and obsolete variants are removed.
 BEAM-observable behavior does not receive the same freedom: compatibility is a

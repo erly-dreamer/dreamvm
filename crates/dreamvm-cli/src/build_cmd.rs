@@ -6347,7 +6347,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("native/worker/Cargo.toml"),
-            "[package]\nname = \"local-worker\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
+            "[package]\nname = \"local-worker\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm = \"=0.1.0\"\n",
         )
         .unwrap();
         std::fs::write(root.join("native/worker/src/lib.rs"), "").unwrap();
@@ -6386,7 +6386,7 @@ mod tests {
         assert!(toml.contains("[patch.crates-io]"), "{toml}");
         assert!(
             toml.contains(
-                "dreamvm = { version = \"=0.1.0-dev\", path = \".dreamvm/source/dreamvm/crates/dreamvm\" }"
+                "dreamvm = { version = \"=0.1.0\", path = \".dreamvm/source/dreamvm/crates/dreamvm\" }"
             ),
             "{toml}"
         );
@@ -6564,10 +6564,10 @@ mod tests {
         package(
             "native/nif_fast",
             "nif-fast",
-            "dreamvm = \"=0.1.0-dev\"\nshared = { path = \"../shared\" }\n",
+            "dreamvm = \"=0.1.0\"\nshared = { path = \"../shared\" }\n",
         );
-        package("native/shared", "shared", "dreamvm = \"=0.1.0-dev\"\n");
-        package("native/nif_old", "nif-old", "dreamvm = \"=0.1.0-dev\"\n");
+        package("native/shared", "shared", "dreamvm = \"=0.1.0\"\n");
+        package("native/nif_old", "nif-old", "dreamvm = \"=0.1.0\"\n");
 
         let mut manifest =
             BuildManifest::parse("[project]\nruntime = \"minimal\"\n[build]\nsnapshot = false\n")
@@ -6604,7 +6604,7 @@ mod tests {
         std::fs::write(
             root.join("native/svc/Cargo.toml"),
             "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
-             workspace = \"../../ws\"\n[dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
+             workspace = \"../../ws\"\n[dependencies]\ndreamvm = \"=0.1.0\"\n",
         )
         .unwrap();
         std::fs::write(root.join("native/svc/src/lib.rs"), "").unwrap();
@@ -6633,7 +6633,7 @@ mod tests {
         std::fs::write(
             root.join("native/Cargo.toml"),
             "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
-             [dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
+             [dependencies]\ndreamvm = \"=0.1.0\"\n",
         )
         .unwrap();
         std::fs::write(root.join("native/src/lib.rs"), "").unwrap();
@@ -6670,7 +6670,7 @@ mod tests {
         std::fs::write(
             native.join("nif/Cargo.toml"),
             "[package]\nname = \"nif\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
-             [dependencies]\ndreamvm = \"=0.1.0-dev\"\n\
+             [dependencies]\ndreamvm = \"=0.1.0\"\n\
              helper = { version = \"1\", registry = \"private\" }\n",
         )
         .unwrap();
@@ -9005,7 +9005,7 @@ mod tests {
         std::fs::write(
             leaf.join("Cargo.toml"),
             "[workspace]\n[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
-             [dependencies]\ndreamvm = { version = \"=0.1.0-dev\", default-features = false }\n",
+             [dependencies]\ndreamvm = { version = \"=0.1.0\", default-features = false }\n",
         )
         .unwrap();
         std::fs::write(leaf.join("src/lib.rs"), "").unwrap();
@@ -9095,7 +9095,7 @@ mod tests {
         std::fs::create_dir_all(elsewhere.join("src")).unwrap();
         std::fs::write(
             elsewhere.join("Cargo.toml"),
-            "[package]\nname = \"dreamvm\"\nversion = \"0.1.0-dev\"\nedition = \"2024\"\n\
+            "[package]\nname = \"dreamvm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
              [features]\nbeam-core = []\n",
         )
         .unwrap();
@@ -9106,7 +9106,7 @@ mod tests {
             .to_string();
         assert!(error.contains("\"leaf\" depends on"), "{error}");
         assert!(error.contains("vendored/crates/dreamvm"), "{error}");
-        assert!(error.contains("dreamvm = \"=0.1.0-dev\""), "{error}");
+        assert!(error.contains("dreamvm = \"=0.1.0\""), "{error}");
     }
 
     #[test]
@@ -9768,7 +9768,7 @@ mod tests {
                 dir.join("Cargo.toml"),
                 format!(
                     "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\
-                     [dependencies]\ndreamvm = \"=0.1.0-dev\"\n"
+                     [dependencies]\ndreamvm = \"=0.1.0\"\n"
                 ),
             )
             .unwrap();
@@ -9906,7 +9906,7 @@ dependencies = [
 
 [[package]]
 name = "dreamvm-runner"
-version = "0.1.0-dev"
+version = "0.1.0"
 
 [[package]]
 name = "ported-nif-rustler"

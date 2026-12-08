@@ -62,9 +62,9 @@ dreamvm-core-exec = { workspace = true }
 [dev-dependencies]
 libc = "0.2"
 tempfile = { workspace = true }
-dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0-dev" }
-dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev" }
-dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev" }
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto", version = "0.1.0" }
+dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0" }
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0" }
 dreamvm-core-bif = { workspace = true }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-test-toolchain = { workspace = true }

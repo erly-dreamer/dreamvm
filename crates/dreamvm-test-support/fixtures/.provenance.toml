@@ -12,8 +12,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-12-08T07:57:36Z"
-git_commit       = "b79f0ee418af32234460fb81725bd8e695d6b330"
+generated_at     = "2026-12-08T13:51:18Z"
+git_commit       = "03936d94d663415ebec4410f40e36a127353fd05"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -209,7 +209,7 @@ process_info_ordering = "323c360cf86a9094e20edc83766cbc9a81dff1de15ef858871e5707
 process_info_self_list_dict = "df82af04039b62d0a6c192a8d3e3629d47a5f6f9e6572be610be2d3dbd88cfb3"
 process_suspend_resume = "bc486f6a4778e1c52dc286c9a38c441a343af3a2ad85acd505d23e80fd8953e4"
 promoted_timeout = "e071e38958c2e9ebdb0b385958b4f1c019913a2472f316dc7e5db259e1c627e8"
-purge_live_frame = "b94951a6774372506ed290f15bdd1b099b7cb8eda9a5b72c8000ccf336495465"
+purge_live_frame = "92a88d5c21ddd73808f52853010412cb1152d53e8b0df061973a8901e70dc1ab"
 r3_relup_app = "031e2e6c321566e3e8cf21eb5a08c3f39c4a263aefeb483c8155ae87886f4238"
 r3_relup_server = "67c6f943006b31147fbd1c712171167702dedf12d7fe4e6604e9092399e973e7"
 r3_relup_server_v2 = "8972f01ed7cf1ee64780da32b085043d653fb091bd130c819d4d99f1024e6e10"

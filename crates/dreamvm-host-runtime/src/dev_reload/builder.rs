@@ -1744,10 +1744,10 @@ mod tests {
         );
         let renamed = leaf(
             "renamed",
-            "sdk = { package = \"dreamvm\", version = \"=0.1.0-dev\" }\n",
+            "sdk = { package = \"dreamvm\", version = \"=0.1.0\" }\n",
         );
         assert!(renamed.uses_dream_sdk && renamed.sdk_path_deps.is_empty());
-        assert!(leaf("nif", "dreamvm-nif = \"=0.1.0-dev\"\n").uses_dream_sdk);
+        assert!(leaf("nif", "dreamvm-nif = \"=0.1.0\"\n").uses_dream_sdk);
         let plain = leaf("plain", "serde = \"1\"\n");
         assert!(!plain.uses_dream_sdk && !plain.uses_rustler);
     }

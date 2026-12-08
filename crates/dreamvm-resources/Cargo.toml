@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "Native resource lifecycles and VM-owned coordination for DREAM"
 
 [features]

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
+repository.workspace = true
 description = "Build-time helpers for packaging BEAM applications for DREAM"
 
 [features]
@@ -23,9 +24,9 @@ cli-assembly = [
 [dependencies]
 dreamvm-core-code = { workspace = true }
 dreamvm-core-exec = { workspace = true, optional = true }
-dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0-dev", default-features = false, features = ["aot-emit"], optional = true }
+dreamvm-core-jit = { path = "../dreamvm-core-jit", version = "0.1.0", default-features = false, features = ["aot-emit"], optional = true }
 dreamvm-core-word = { workspace = true }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0-dev", default-features = false, features = [
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", version = "0.1.0", default-features = false, features = [
     "beam-std",
     "ports",
     "password",
@@ -38,7 +39,7 @@ erly-etf = { workspace = true, optional = true }
 erly-release = { workspace = true }
 erly-symbols = { workspace = true }
 erly-syntax = { workspace = true, default-features = false, features = ["elixir"], optional = true }
-erly-types-stdlib = { path = "../erly-types-stdlib", version = "0.1.0-dev", features = ["beam-check"], optional = true }
+erly-types-stdlib = { path = "../erly-types-stdlib", version = "0.1.0", features = ["beam-check"], optional = true }
 flate2 = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
