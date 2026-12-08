@@ -1677,33 +1677,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn liveview_example_publishes_its_declared_beam_fixtures() {
-        let example =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/10-phoenix-rust-liveview");
-        let manifest = example.join("native/pulse_views/Cargo.toml");
-        let metadata = cargo_metadata::MetadataCommand::new()
-            .manifest_path(&manifest)
-            .other_options(vec!["--locked".to_owned()])
-            .exec()
-            .unwrap();
-        let fixtures =
-            beam_fixtures::for_leaf(serde_json::to_value(metadata).unwrap(), &manifest).unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let inputs = NativeInputs::new(tmp.path(), Vec::new());
-        let published = inputs
-            .publish_companions(&[], [&fixtures].into_iter())
-            .unwrap()
-            .unwrap();
-        let ebin = published.ebin.unwrap();
-        for name in [
-            "Elixir.DreamVM.LiveView.beam",
-            "Elixir.DreamVM.LiveView.Adapter.beam",
-        ] {
-            assert!(ebin.join(name).is_file(), "{name}");
-        }
-    }
-
     /// `dreamvm dev` goes on when a crate does not compile.
     #[test]
     fn an_incomplete_build_still_refuses_two_owners_of_one_module() {

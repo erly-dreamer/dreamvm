@@ -185,17 +185,6 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(live_reentrant_bifs_hot_reload_across_async_fiber_thread_inflight_retire_and_select)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
-# leaf_reload and leaf_lifecycle share one Cargo target, so the runtime is
-# rebuilt once rather than twice. One runs at a time: waiting on the other's
-# build lock would count against the waiting test's cap.
-[test-groups.liveview-leaf-builds]
-max-threads = 1
-
-[[profile.default.overrides]]
-filter = 'test(leaf_views_reload_independently_and_keep_old_render_closures) | test(leaf_callbacks_await_on_the_phoenix_process)'
-test-group = 'liveview-leaf-builds'
-slow-timeout = { period = "60s", terminate-after = 6 }
-
 # heart_watchdog_matches_otp drives six shutdown shapes on the pinned OTP `erl`
 # and on DREAM's, and two of them can only resolve after heart's own 11-second
 # beat timeout and its kill retries. ~150s in isolation; 60s x 4 leaves room for

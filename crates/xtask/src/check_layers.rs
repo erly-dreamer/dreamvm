@@ -59,7 +59,6 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-runner", 15),
         ("dreamvm", 16),
         ("dreamvm-cli", 16),
-        ("dreamvm-liveview", 16),
     ];
     entries.iter().copied().collect()
 }
@@ -75,7 +74,6 @@ pub(crate) fn layer_excluded_crates() -> HashSet<&'static str> {
         "linked-rustler-consumer",
         "dreamvm-bif-macro",
         "dreamvm-nif-derive",
-        "dreamvm-liveview-macro",
         "dreamvm-acceptance",
         "rustler",
         "dreamvm-rustler-macros",

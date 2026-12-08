@@ -94,9 +94,8 @@ For a quick tour of every capability with runnable excerpts, start at the
   `companion_modules`.
 - [Migrating Rustler NIFs](migrating-nifs.md): compile existing Rustler `0.37.4`
   crates statically into DREAM and compare against stock OTP.
-- [Phoenix and LiveView](phoenix-liveview.md): write typed Rust LiveViews
-  (`dreamvm-liveview`) with `DreamVM.LiveView.Adapter`, `heex!`, `heex_svg!`,
-  and calls to services and PubSub.
+- [Phoenix and Rust LiveView](https://github.com/erly-dreamer/dreamvm-liveview/blob/main/docs/guides/phoenix-liveview.md) shows how to mount typed views
+  from `dreamvm-liveview = "0.1"` with `DreamVM.LiveView.Adapter`.
 - [Embedding DREAM](embedding.md): embed `Vm` inside a Rust binary that owns
   `main()` and Tokio, using `VmConfig::from_project()` or `RuntimeBundle`.
 - [Run untrusted BEAM scripts in `ScriptSandbox`](script-sandbox.md): evaluate

@@ -69,7 +69,8 @@ What you can build with DREAM:
   and supervise Rust services from OTP via `DreamVM.Native.spawn_link/2,3`.
 - **Phoenix and typed Rust LiveViews.** Run unmodified Phoenix applications and
   author high-throughput LiveViews in typed Rust with compile-time checked
-  `heex!` and `heex_svg!` templates mounted via `DreamVM.LiveView.Adapter`.
+  `heex!` and `heex_svg!` templates. Add `dreamvm-liveview = "0.1"` to
+  your Rust crate. [Rust LiveView SDK](https://github.com/erly-dreamer/dreamvm-liveview)
 - **Capability-gated script sandboxes and isolates.** Evaluate tenant-supplied
   `.beam` rules synchronously on the calling Rust thread (`ScriptSandbox`) or in
   multi-process `VmIsolate` sandboxes with capability allowlists, reduction
@@ -239,7 +240,6 @@ to your project:
 | Polyglot | [07-rust-bifs-and-rustler-nifs](examples/07-rust-bifs-and-rustler-nifs/) | Statically linked `#[bif(typed)]` functions and an unchanged Rustler 0.37.4 NIF running on both DREAM and stock OTP. |
 | Polyglot | [08-elixir-durable-grains](examples/08-elixir-durable-grains/) | Persisted Elixir virtual actors with `use DreamVM.Grain`, `storage_dir`, and recorded effect replay. |
 | Polyglot | [09-gleam-and-rust-workers](examples/09-gleam-and-rust-workers/) | Gleam OTP application starting and calling a supervised Rust worker via `#[term(tuple)]` and `dreamvm_native:spawn_link/3`. |
-| Polyglot | [10-phoenix-rust-liveview](examples/10-phoenix-rust-liveview/) | Typed Rust LiveView assigns, events, and `heex!`/`heex_svg!` templates served over Phoenix via `DreamVM.LiveView.Adapter`. |
 | Distributed | [11-distributed-cluster-and-grains](examples/11-distributed-cluster-and-grains/) | Three-node `VmCluster` with live grain migration (`migrate_to`) and availability branch merging (`reconcile_branches`). |
 | Testing | [12-deterministic-sim-and-chaos](examples/12-deterministic-sim-and-chaos/) | Single-thread multi-node simulation (`dreamvm test --sim`), `[[test.sim]]` chaos faults, and `.sim.cbor` replay. |
 | Operations | [13-single-binary-and-ops](examples/13-single-binary-and-ops/) | Single-binary packaging (`dreamvm build`), live snapshots, `dreamvm top`, and `dreamvm inspect crashdump`. |

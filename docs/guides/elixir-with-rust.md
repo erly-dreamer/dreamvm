@@ -139,21 +139,20 @@ Elixir module atoms carry an `"Elixir."` prefix at the BEAM level:
   deduplicate retries by `request_id`, and passivate idle grains automatically.
   See [Durable virtual actors](durable-grains.md) and
   [`08-elixir-durable-grains`](../../examples/08-elixir-durable-grains/).
-- **Phoenix and typed Rust LiveViews:** DREAM runs unmodified Phoenix apps and
-  lets individual routes mount Rust views (`dreamvm-liveview`) through
-  `DreamVM.LiveView.Adapter`, combining Phoenix's WebSocket diff engine with
-  compile-time checked `heex!` and `heex_svg!` templates. See
-  [Phoenix and LiveView](phoenix-liveview.md) and
-  [`10-phoenix-rust-liveview`](../../examples/10-phoenix-rust-liveview/).
+- **Phoenix and typed Rust LiveViews:** DREAM runs unmodified Phoenix apps. To
+  mount a typed Rust view on a route, add `dreamvm-liveview = "0.1"` to your
+  linked Rust crate and use `DreamVM.LiveView.Adapter` in Phoenix. The adapter
+  serves compile-time checked templates over Phoenix WebSockets; see the
+  [Rust LiveView guide](https://github.com/erly-dreamer/dreamvm-liveview/blob/main/docs/guides/phoenix-liveview.md).
 
 ## Live reload, checks, and testing
 
 Run `dreamvm dev` inside your project directory to watch `.ex`, `.heex`,
 `config/*.exs` (applying runtime config diffs live), `mix.exs`, and linked Rust
 crates in one session while preserving open sockets and layout-compatible Rust
-state. In Mix-owned projects (such as `07-rust-bifs-and-rustler-nifs` or
-`10-phoenix-rust-liveview`), `dreamvm dev` opens an interactive IEx prompt where
-you can call `DreamVM.code_info()` directly; in Rust-owned projects (such as
+state. In Mix-owned projects such as `07-rust-bifs-and-rustler-nifs`,
+`dreamvm dev` opens an interactive IEx prompt where you can call
+`DreamVM.code_info()` directly; in Rust-owned projects (such as
 `06-rust-and-elixir-services`), `dreamvm dev` supervises the Rust host binary
 instead, so call `DreamVM.code_info()` (`:dreamvm.code_info/0`) from application
 code or inspect reachable named nodes live with `dreamvm top`. See

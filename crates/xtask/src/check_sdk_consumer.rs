@@ -35,9 +35,9 @@ struct Consumer {
     run_tests: bool,
 }
 
-/// Every Cargo manifest under `examples/` plus the LiveView parity harness.
+/// Standalone Cargo manifests under `examples/`.
 /// Examples whose Rust code is a leaf crate built by `dreamvm` itself (07, 09,
-/// 10, 13) are exercised by `dreamvm run` and `dreamvm test` instead.
+/// 13) are exercised by `dreamvm run` and `dreamvm test` instead.
 const EXAMPLES: &[Consumer] = &[
     Consumer {
         dir: "examples/01-rust-rate-limiter",
@@ -107,26 +107,6 @@ const EXAMPLES: &[Consumer] = &[
         ],
         profile: Profile::Standalone,
         run_tests: true,
-    },
-    // The LiveView parity harness's real HTTP/WebSocket differential needs an
-    // explicitly prepared Phoenix application (`just liveview-parity`), so
-    // only its binary and test targets are compiled here.
-    Consumer {
-        dir: "acceptance/liveview_parity",
-        package: "dreamvm-liveview-parity",
-        dependencies: &[
-            ("dreamvm", Normal),
-            ("dreamvm-liveview", Normal),
-            ("dreamvm", Development),
-            ("dreamvm-acceptance", Development),
-            ("dreamvm-host-runtime", Development),
-            ("dreamvm-test", Development),
-            ("tokio", Development),
-            ("serde_json", Development),
-            ("tempfile", Development),
-        ],
-        profile: Profile::Default,
-        run_tests: false,
     },
 ];
 

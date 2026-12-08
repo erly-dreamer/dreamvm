@@ -827,7 +827,7 @@ mod tests {
         let packages = required_hex_packages(root.path()).unwrap();
         assert_eq!(packages, [hex_package("telemetry", "1.4.1")].into());
 
-        let acceptance = root.path().join("acceptance/liveview_parity/beam");
+        let acceptance = root.path().join("acceptance/phoenix_app");
         fs::create_dir_all(&acceptance).unwrap();
         fs::write(
             acceptance.join("mix.lock"),

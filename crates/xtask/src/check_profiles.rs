@@ -7,8 +7,8 @@ use std::process::Command;
 use cargo_metadata::{DependencyKind, MetadataCommand};
 
 /// Target unified monorepo crate totals when `dreamvm` exposes all four profiles at L10.
-pub(crate) const TARGET_WORKSPACE_CRATES: usize = 50;
-pub(crate) const TARGET_PUBLISHABLE_CRATES: usize = 44;
+pub(crate) const TARGET_WORKSPACE_CRATES: usize = 48;
+pub(crate) const TARGET_PUBLISHABLE_CRATES: usize = 42;
 pub(crate) const TARGET_INTERNAL_CRATES: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +119,7 @@ pub(crate) fn check_publishability(packages: &[PackageSpec]) -> Vec<String> {
     errors
 }
 
-/// Verify the target `50 = 44 publishable + 6 internal` workspace crate count.
+/// Verify the target `48 = 42 publishable + 6 internal` workspace crate count.
 pub(crate) fn check_workspace_counts(packages: &[PackageSpec]) -> Vec<String> {
     let total = packages.len();
     let publishable = packages.iter().filter(|p| p.publishable).count();

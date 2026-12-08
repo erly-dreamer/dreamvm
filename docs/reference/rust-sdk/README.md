@@ -48,7 +48,7 @@ invoke linked `#[bif]` or supported Rustler functions as ordinary module exports
 
 - [Virtual actors (`dreamvm::grain`)](grains.md) (paired with the [durable grains guide](../../guides/durable-grains.md))
 - [Script sandbox and isolates](sandbox.md) (paired with the [script sandbox guide](../../guides/script-sandbox.md))
-- [Phoenix LiveView Rust SDK](liveview.md) (paired with the [Phoenix and LiveView guide](../../guides/phoenix-liveview.md))
+- [Phoenix LiveView Rust SDK](https://github.com/erly-dreamer/dreamvm-liveview/blob/main/docs/reference/rust-sdk/liveview.md) for the separate `dreamvm-liveview = "0.1"` crate
 - [Keep supported Rustler source](rustler-functions.md) (paired with [migrating NIFs](../../guides/migrating-nifs.md))
 - [Keep Rustler resources](rustler-resources.md)
 - [Use Serde values in a Rustler-compatible NIF](rustler-serde.md)

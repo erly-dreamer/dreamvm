@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (143 verbs)
+## The BEAM-visible surface (129 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -69,12 +69,6 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `DreamVM.Grain.rewrite/1` | `experimental` | `dreamvm-host-runtime` |
 | `DreamVM.Grain.schedule_reminder/3` | `experimental` | `dreamvm-host-runtime` |
 | `DreamVM.Grain.state/0` | `experimental` | `dreamvm-host-runtime` |
-| `DreamVM.LiveView.__using__/1` | `experimental` | `dreamvm-liveview` |
-| `DreamVM.LiveView.Adapter.handle_event/3` | `experimental` | `dreamvm-liveview` |
-| `DreamVM.LiveView.Adapter.handle_info/2` | `experimental` | `dreamvm-liveview` |
-| `DreamVM.LiveView.Adapter.handle_params/3` | `experimental` | `dreamvm-liveview` |
-| `DreamVM.LiveView.Adapter.mount/3` | `experimental` | `dreamvm-liveview` |
-| `DreamVM.LiveView.Adapter.render/1` | `experimental` | `dreamvm-liveview` |
 | `DreamVM.Native.child_spec/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Native.get_state/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Native.get_state/2` | `experimental` | `dreamvm-embedded-bundles` |
@@ -139,14 +133,6 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_grain:schedule_reminder/3` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_grain:state/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_internal:emit_log_event/1` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_liveview:handle_event/4` | `internal` | `dreamvm-liveview` |
-| `dreamvm_liveview:handle_info/3` | `internal` | `dreamvm-liveview` |
-| `dreamvm_liveview:handle_params/5` | `internal` | `dreamvm-liveview` |
-| `dreamvm_liveview:mount/6` | `internal` | `dreamvm-liveview` |
-| `dreamvm_liveview:render_dynamics/3` | `internal` | `dreamvm-liveview` |
-| `dreamvm_liveview:render_dynamics_paired/4` | `internal` | `dreamvm-liveview` |
-| `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
-| `dreamvm_liveview:template_paired/2` | `internal` | `dreamvm-liveview` |
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:info/0` | `experimental` | `dreamvm-host-runtime` |

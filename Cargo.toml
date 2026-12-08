@@ -45,8 +45,6 @@ members = [
     "crates/dreamvm-ets",
     "crates/dreamvm-fiber",
     "crates/dreamvm-host-runtime",
-    "crates/dreamvm-liveview",
-    "crates/dreamvm-liveview-macro",
     "crates/dreamvm-nif",
     "crates/dreamvm-nif-derive",
     "crates/dreamvm-resources",

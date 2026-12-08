@@ -14,14 +14,10 @@ PubSub, Presence, JSON endpoints, TLS, and HTTP/2.
   checks.
 - `rustler_oracle/` contains the shared-source stock-OTP and DREAM Rustler NIF
   conformance corpus (`just rustler-oracle`).
-- `liveview_parity/` contains the `dreamvm-liveview` wire, host-contract, and
-  Playwright browser parity harness against stock Phoenix (`just liveview-parity`
-  and `just liveview-parity-browser`).
 - `crates/dreamvm-acceptance/` contains the Rust harness and scenarios.
 
-`phoenix_app/` exercises BEAM-only Phoenix applications, while
-`liveview_parity/` exercises typed Rust LiveViews mounted through
-`DreamVM.LiveView.Adapter`.
+The parity suites for typed Rust views live with the separate SDK.
+[Rust LiveView SDK](https://github.com/erly-dreamer/dreamvm-liveview)
 
 ## Prepare and run
 

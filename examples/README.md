@@ -1,6 +1,6 @@
 # DREAM Examples
 
-Each directory in `examples/` (`01` to `14`) is a self-contained, runnable
+Each directory in `examples/` is a self-contained, runnable
 project written for someone evaluating or learning DREAM from scratch. Every
 example includes a `dreamvm.toml` manifest, so you can `cd` into any directory
 and run `dreamvm run` and `dreamvm test` without setting environment variables
@@ -45,10 +45,6 @@ step-by-step walkthrough.
 - **Gleam developer:**
   Start at [`09-gleam-and-rust-workers`](09-gleam-and-rust-workers/README.md) to
   supervise and call a typed `#[term(tuple)]` Rust service from Gleam.
-- **Phoenix LiveView in Rust:**
-  Jump to [`10-phoenix-rust-liveview`](10-phoenix-rust-liveview/README.md) for
-  compile-time-checked `heex!` and `heex_svg!` views mounted through
-  `DreamVM.LiveView.Adapter`.
 - **Stateful virtual actors ("grains") and multi-node clusters:**
   Read [`04-rust-durable-grains`](04-rust-durable-grains/README.md) (Rust) or
   [`08-elixir-durable-grains`](08-elixir-durable-grains/README.md) (Elixir) on a
@@ -62,7 +58,7 @@ step-by-step walkthrough.
   [`14-standalone-erly-inspector`](14-standalone-erly-inspector/README.md) for
   parsing `.beam` and ETF bytes in pure Rust without linking the VM.
 
-## All Fourteen Examples at a Glance
+## Examples at a Glance
 
 | Example | Track and Profile | What You Will Build and Learn | Commands |
 | :--- | :--- | :--- | :--- |
@@ -75,7 +71,6 @@ step-by-step walkthrough.
 | [`07-rust-bifs-and-rustler-nifs`](07-rust-bifs-and-rustler-nifs/README.md) | Track 3: Polyglot (Mix + Rust BIFs + Rustler) | Webhook HMAC verification comparing `#[bif(typed)]` (`dirty_cpu`) side by side with an unchanged statically linked `#[rustler::nif]` crate | `dreamvm run` / `dreamvm test` |
 | [`08-elixir-durable-grains`](08-elixir-durable-grains/README.md) | Track 3: Elixir (`use DreamVM.Grain`) | Store gift card grains with `storage_dir`: lazy wake, retry dedup, recorded receipt replay, card-to-card transfers, and passivation | `dreamvm run` / `dreamvm test` |
 | [`09-gleam-and-rust-workers`](09-gleam-and-rust-workers/README.md) | Track 3: Polyglot (Gleam + Rust) | Typed Gleam search app supervising a `#[term(tuple)]` Rust BM25 scorer through `dreamvm_native` with clean OTP shutdown | `dreamvm run` / `dreamvm test` |
-| [`10-phoenix-rust-liveview`](10-phoenix-rust-liveview/README.md) | Track 3: LiveView (`dreamvm-liveview`) | Real-time service status dashboard on Phoenix (`DreamVM.LiveView.Adapter`): `heex!`, `heex_svg!`, `KeyedRows`, PubSub, and calls to a Rust service | `dreamvm run` / `dreamvm test` / `dreamvm dev` |
 | [`11-distributed-cluster-and-grains`](11-distributed-cluster-and-grains/README.md) | Track 4: Cluster (`actors, cluster, grains`) | 3-node pure-Rust `VmCluster`: per-member `NamedVm::enable_cluster_grains`, `migrate_to`, `Consistency` quorum, and branch merge after a heal | `dreamvm run` / `dreamvm test` |
 | [`12-deterministic-sim-and-chaos`](12-deterministic-sim-and-chaos/README.md) | Track 4: Simulation (`[[test.sim]]`) | `rebar3` distributed job leases under `net,vfs` chaos: virtual-time jumps, fault shrinking, `.sim.cbor` reproducers, and `--replay` | `dreamvm run` / `dreamvm test` / `dreamvm test --sim` |
 | [`13-single-binary-and-ops`](13-single-binary-and-ops/README.md) | Track 4: Ops (`dreamvm build` + `dreamvm top`) | Packaging Elixir + Rust into `build/ops_demo` (`aot-only`) plus `dreamvm top` and `dreamvm inspect crashdump` | `dreamvm run` / `dreamvm test` / `dreamvm build` |
@@ -86,6 +81,8 @@ Run each command from inside the example directory, for example
 
 ## Related Projects
 
+- The [Rust LiveView example](https://github.com/erly-dreamer/dreamvm-liveview/tree/main/examples/phoenix-rust-liveview) shows typed Phoenix views with
+  `dreamvm-liveview = "0.1"`.
 - The [Phoenix acceptance application](../acceptance/phoenix_app/README.md)
   exercises BEAM-only Phoenix LiveView, Channels, PubSub, Presence, TLS, and
   LiveDashboard.

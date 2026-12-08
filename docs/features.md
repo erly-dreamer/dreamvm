@@ -177,57 +177,26 @@ pub fn apply_discount(subtotal_cents: u64, bps: u16) -> Result<u64, DiscountErro
 
 ## Phoenix and Typed Rust LiveViews
 
-Cargo profile: `full` (plus `dreamvm-liveview` for Rust views).
+DREAM runs Elixir Phoenix applications with HTTP/1, HTTP/2, TLS, Channels,
+PubSub, Presence, and LiveView. The `full` profile includes this support.
 
-DREAM runs unmodified Elixir Phoenix applications (HTTP/1, HTTP/2, TLS,
-Channels, PubSub, Presence, and LiveView) and also lets teams implement
-high-throughput views in Rust with `dreamvm-liveview` mounted through
-`DreamVM.LiveView.Adapter`. Phoenix keeps ownership of the WebSocket process,
-navigation, and wire diffing, while Rust `LiveView` callbacks decode declared
-fields from socket assigns and render escaped HTML and SVG through compile-time
-checked `heex!` and `heex_svg!` macros that catch missing fields or unsafe
-attribute interpolation during `cargo build`. Async callbacks can await
-services, `Phoenix.PubSub`, and other BEAM functions on the LiveView's own
-process.
+To write a view in Rust, add the ecosystem crate to the Rust library linked
+into your Phoenix application.
 
-```rust,ignore
-use dreamvm_liveview::prelude::*;
-
-#[derive(Assigns)]
-struct StatusAssigns { service: String, healthy: bool }
-#[derive(LiveEvent)]
-enum StatusEvent { ToggleHealth }
-struct ServiceBadge;
-
-impl LiveView for ServiceBadge {
-    const NAME: &'static str = "service_badge";
-    type Assigns = StatusAssigns;
-    type Event = StatusEvent;
-    type Info = StatusEvent;
-    fn template() -> &'static Template<StatusAssigns> {
-        heex!(StatusAssigns, "<button phx-click=\"toggle_health\">{@service}: {@healthy}</button>")
-    }
-    fn mount(_: Payload<'_>, _: Payload<'_>, _: Payload<'_>, ctx: &MountCtx<'_>) -> Result<ViewStep<StatusAssigns>, ViewError> {
-        Ok(ctx.ready(StatusAssigns { service: "edge-api".into(), healthy: true }))
-    }
-    async fn handle_event(event: StatusEvent, mut a: StatusAssigns, _: &mut ViewCtx<'_>) -> Result<ViewReady<StatusAssigns>, LiveViewError> {
-        match event {
-            StatusEvent::ToggleHealth => {
-                a.healthy = !a.healthy;
-                Ok(ViewReady::new(a))
-            }
-        }
-    }
-}
-
-register_live_view!(ServiceBadge);
+```toml
+[dependencies]
+dreamvm-liveview = "0.1"
 ```
 
-- **Examples:** [10-phoenix-rust-liveview](../examples/10-phoenix-rust-liveview/),
-  [acceptance/phoenix_app](../acceptance/phoenix_app/)
-- **Guide:** [Phoenix and LiveView](guides/phoenix-liveview.md)
-- **Reference:** [LiveView SDK contract](reference/rust-sdk/liveview.md),
-  [Phoenix conformance](reference/conformance/phoenix.md)
+Mount the view with `DreamVM.LiveView.Adapter`. Phoenix owns the WebSocket,
+navigation, and wire diffing. Rust callbacks decode socket assigns and render
+escaped HTML and SVG with the checked `heex!` and `heex_svg!` macros. Async
+callbacks can call services and PubSub on the LiveView process.
+
+- [Rust LiveView guide](https://github.com/erly-dreamer/dreamvm-liveview/blob/main/docs/guides/phoenix-liveview.md) and [SDK reference](https://github.com/erly-dreamer/dreamvm-liveview/blob/main/docs/reference/rust-sdk/liveview.md)
+- [Phoenix application with Rust views](https://github.com/erly-dreamer/dreamvm-liveview/tree/main/examples/phoenix-rust-liveview)
+- [Phoenix VM conformance](reference/conformance/phoenix.md) and its
+  [acceptance application](../acceptance/phoenix_app/)
 
 ## Capability-Gated Script Sandboxes and Isolates
 
@@ -351,7 +320,7 @@ iex(1)> DreamVM.code_info()
 ```
 
 - **Examples:** [06-rust-and-elixir-services](../examples/06-rust-and-elixir-services/),
-  [10-phoenix-rust-liveview](../examples/10-phoenix-rust-liveview/)
+  [Phoenix application with Rust views](https://github.com/erly-dreamer/dreamvm-liveview/tree/main/examples/phoenix-rust-liveview)
 - **Guide:** [Interactive development and hot reload](guides/dev-workflow-and-hot-reload.md)
 - **Reference:** [CLI reference](reference/dreamvm-cli.md),
   [Dev reload contract](reference/rust-sdk/dev-reload.md),

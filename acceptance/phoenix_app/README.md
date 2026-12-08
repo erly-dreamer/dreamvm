@@ -18,7 +18,7 @@ for the fixture and release build recipes.
 The supervision tree starts PubSub, telemetry and ETS services, Presence, and
 the HTTPS endpoint. It contains no application-specific native child or Rust
 LiveView adapter. For a Phoenix application with LiveViews written in Rust, see
-the [Phoenix Rust LiveView example](../../examples/10-phoenix-rust-liveview/README.md).
+the [Phoenix Rust LiveView example](https://github.com/erly-dreamer/dreamvm-liveview/tree/main/examples/phoenix-rust-liveview).
 
 ## Prepare fixtures
 

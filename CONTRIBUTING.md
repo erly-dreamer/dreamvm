@@ -165,12 +165,12 @@ authoritative layer map:
 | `L13` | `dreamvm-core-actor`, `dreamvm-fiber`, `dreamvm-core-exec`, `dreamvm-ets`, `dreamvm-bif-io` | Actor kernel, fibers, bytecode interpreter, ETS, and I/O BIFs |
 | `L14` | `dreamvm-core-jit`, `dreamvm-cluster` | Cranelift JIT/AOT compiler and distributed clustering |
 | `L15` | `dreamvm-host-runtime`, `dreamvm-build`, `dreamvm-runner` | Host runtime integration, app assembly, and standalone runner |
-| `L16` | `dreamvm`, `dreamvm-cli`, `dreamvm-liveview` | Public Rust SDK facade, CLI, and Rust LiveView |
+| `L16` | `dreamvm`, `dreamvm-cli` | Public Rust SDK facade and CLI |
 
 Build-time, proc-macro, test/acceptance, shim, and tooling crates (`xtask`,
 `dreamvm-test-support`, `dreamvm-test`, `dreamvm-test-macro`,
 `linked-rustler-consumer`, `dreamvm-bif-macro`, `dreamvm-nif-derive`,
-`dreamvm-liveview-macro`, `dreamvm-acceptance`, `rustler`,
+`dreamvm-acceptance`, `rustler`,
 `dreamvm-rustler-macros`) are excluded from layer enforcement.
 
 Core execution paths:

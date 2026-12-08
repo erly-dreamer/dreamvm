@@ -827,20 +827,6 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             Some("--cfg acceptance"),
         ),
-        (
-            "liveview parity clippy",
-            &[
-                "clippy",
-                "--frozen",
-                "--manifest-path",
-                "acceptance/liveview_parity/Cargo.toml",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            None,
-        ),
         // Tests run under `cargo nextest` instead of `cargo test`. cargo test
         // runs the workspace's ~649 test binaries one at a time, holding the
         // machine to ~1 core while the rest sit idle (measured baseline:
@@ -966,10 +952,6 @@ fn cmd_preflight() -> Result<(), String> {
                 // The lint walks each directory recursively (skipping `target/`
                 // and dot directories), so new examples are covered as they land.
                 "examples",
-                "acceptance/liveview_parity/src",
-                "acceptance/liveview_parity/tests",
-                "crates/dreamvm-liveview/src",
-                "crates/dreamvm-liveview/tests",
                 "tests/external-consumers/native-sdk/src",
             ],
             None,

@@ -13,7 +13,7 @@ process drains within a bounded grace period.
 Try it live in
 [Rust and Elixir services](../../examples/06-rust-and-elixir-services/README.md)
 (Rust-outer hot reload) or
-[Phoenix and Rust LiveView](../../examples/10-phoenix-rust-liveview/README.md)
+[Phoenix and Rust LiveView](https://github.com/erly-dreamer/dreamvm-liveview/tree/main/examples/phoenix-rust-liveview)
 (BEAM-outer Phoenix reload).
 
 ## Start a development session
@@ -30,8 +30,8 @@ $ dreamvm dev
 
 - **BEAM-outer projects** (`mix.exs`, `gleam.toml`, `rebar.config`, or
   `dreamvm.toml`): `dreamvm` hosts the persistent VM, preloads linked `[rust]`
-  leaf crates (including `companion_modules` stubs and
-  `Elixir.DreamVM.LiveView.Adapter.beam` when `dreamvm-liveview` is present),
+  leaf crates and their companion modules, such as the adapter declared
+  by `dreamvm-liveview = "0.1"`,
   starts `phx.server` or an interactive shell, intercepts `:erlang.load_nif/2`
   for local Rust crates, and watches BEAM and Rust sources together.
 - **Rust-outer projects** (`Cargo.toml` with `src/main.rs` or `[[bin]]`):
@@ -308,7 +308,7 @@ in `erl`) directly at the prompt whenever you want an explicit check.
 ## Next steps
 
 - [Rust and Elixir services example](../../examples/06-rust-and-elixir-services/README.md)
-  and [Phoenix and Rust LiveView example](../../examples/10-phoenix-rust-liveview/README.md).
+  and [Phoenix and Rust LiveView example](https://github.com/erly-dreamer/dreamvm-liveview/tree/main/examples/phoenix-rust-liveview).
 - [Dev reload SDK contract](../reference/rust-sdk/dev-reload.md) for exact
   types, error tuples, ABI stamp verification, descriptor handoff, and
   production release rules.

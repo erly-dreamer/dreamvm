@@ -143,8 +143,8 @@ Each language guide focuses on the idioms and examples for that ecosystem:
 
 - **[Elixir with Rust](elixir-with-rust.md):** `DreamVM.Native.spawn_link/2,3`,
   `use DreamVM.Grain` (`08-elixir-durable-grains`), `Elixir.` module prefixes,
-  `dreamvm dev`, and `DreamVM.LiveView.Adapter` (`06-rust-and-elixir-services`,
-  `10-phoenix-rust-liveview`).
+  and `dreamvm dev` (`06-rust-and-elixir-services`). The ecosystem crate
+  provides `DreamVM.LiveView.Adapter`. [Rust LiveView SDK](https://github.com/erly-dreamer/dreamvm-liveview)
 - **[Erlang with Rust](erlang-with-rust.md):** `dreamvm_native:spawn_link/2,3`,
   `-behaviour(dreamvm_grain)`, `raw::GenServer`, `rebar3`, `dreamvm check --specs`,
   and deterministic simulation (`05-sandboxed-tenant-rules`,

@@ -242,7 +242,6 @@ features = ["unicode"]
   (`0.37.4`), `dreamvm build` patches `rustler` to DREAM's source shim
   automatically; see the
   [Rust BIFs and Rustler NIFs example](../../../examples/07-rust-bifs-and-rustler-nifs/),
-  [Phoenix and Rust LiveView example](../../../examples/10-phoenix-rust-liveview/),
   and [Rustler compatibility report](../rustler-compatibility-report.md).
 - **Unwinding requirement:** Assembly rejects `panic = "abort"` in `RUSTFLAGS`
   or `CARGO_BUILD_RUSTFLAGS` because native panic isolation requires unwinding;
