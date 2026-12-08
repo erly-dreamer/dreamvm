@@ -97,8 +97,8 @@ pub(crate) const SUPPORT_MODULES: &[&[u8]] = &[
 const ELIXIR_SUPPORT_ROOT: &str = "/__dreamvm_elixir_support__";
 
 /// Put [`ELIXIR_SUPPORT_MODULES`] at the end of `code_path`, as an `ebin` in
-/// an in-memory archive, unless `code_path` already resolves `Elixir.DreamVM`
-/// (the embedded Elixir carries these modules). They are not loaded: like
+/// an in-memory archive, unless `code_path` already resolves every module
+/// in the list. They are not loaded: like
 /// Elixir's own modules, each loads on its first call. Returns the added
 /// `ebin`.
 #[cfg(feature = "beam-core")]
@@ -107,10 +107,10 @@ pub fn add_elixir_support_path(
 ) -> Option<std::path::PathBuf> {
     static ARCHIVE: std::sync::OnceLock<dreamvm_core_code::EmbeddedArchive> =
         std::sync::OnceLock::new();
-    if matches!(
-        code_path.resolve_module_name_cow("Elixir.DreamVM"),
-        Ok(Some(_))
-    ) {
+    if ELIXIR_SUPPORT_MODULES
+        .iter()
+        .all(|(module, _)| matches!(code_path.resolve_module_name_cow(module), Ok(Some(_))))
+    {
         return None;
     }
     let archive = ARCHIVE.get_or_init(|| {

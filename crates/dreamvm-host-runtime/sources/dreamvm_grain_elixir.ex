@@ -7,10 +7,31 @@ defmodule DreamVM.Grain do
 
   @type grain_key :: {atom(), term()}
   @type restored_state :: :fresh | {:snapshot, term()}
+  @type reminder :: %{
+          id: non_neg_integer(),
+          name: String.t(),
+          due_epoch_ms: non_neg_integer(),
+          payload: term()
+        }
+  @type reminder_schedule ::
+          {:after_ms, non_neg_integer()}
+          | {:one_shot, non_neg_integer()}
+          | {:every_ms, pos_integer()}
+          | {:repeating, non_neg_integer(), pos_integer()}
 
+  @doc """
+  Starts an activation for `id`. Initialize state for `:fresh` or resume
+  from the restored state in `{:snapshot, state}`.
+  """
   @callback activate(id :: term(), restored :: restored_state()) ::
               {:ok, state :: term()} | {:error, reason :: term()}
 
+  @doc """
+  Handles a synchronous request. Return `{:reply, reply}` to keep the current
+  state, or `{:reply, reply, state}` to replace it. Unlike `GenServer`,
+  `:noreply` and `{:noreply, state}` reply `:ok` immediately. The `from`
+  argument identifies the caller and cannot be used to reply later.
+  """
   @callback handle_call(req :: term(), from :: term(), state :: term()) ::
               {:reply, term()}
               | {:reply, term(), term()}
@@ -19,6 +40,10 @@ defmodule DreamVM.Grain do
               | {:call_and_continue, grain_key(), term(), timeout(), term()}
               | {:error, term()}
 
+  @doc """
+  Handles an asynchronous message. Return `:ok` or `:noreply` to keep the
+  current state, or include the new state in either tuple form.
+  """
   @callback handle_cast(msg :: term(), state :: term()) ::
               :noreply
               | {:noreply, term()}
@@ -26,9 +51,17 @@ defmodule DreamVM.Grain do
               | {:ok, term()}
               | {:call_and_continue, grain_key(), term(), timeout(), term()}
 
-  @callback handle_reminder(reminder :: map(), state :: term()) ::
+  @doc """
+  Handles a due durable reminder. The map contains `:id`, `:name`,
+  `:due_epoch_ms` in Unix epoch milliseconds, and `:payload`.
+  """
+  @callback handle_reminder(reminder :: reminder(), state :: term()) ::
               :noreply | {:noreply, term()} | :ok | {:ok, term()} | {:error, term()}
 
+  @doc """
+  Resumes a turn that returned `{:call_and_continue, target, request, timeout, arg}`.
+  Receives `{arg, result}` and the latest grain state after the call completes.
+  """
   @callback handle_continue(arg :: {term(), term()}, latest_state :: term()) ::
               {:reply, term()}
               | {:reply, term(), term()}
@@ -44,12 +77,23 @@ defmodule DreamVM.Grain do
   @callback passivate(state :: term()) ::
               :ok | {:ok, term()} | {:error, term()}
 
+  @doc """
+  Migrates a stored snapshot from an older schema version. Return the updated
+  snapshot state or an error to stop the migration.
+  """
   @callback upcast(from_schema :: pos_integer(), old_state :: term()) ::
               {:ok, term()} | {:error, term()}
 
+  @doc """
+  Migrates an older journal entry before the runtime replays it.
+  """
   @callback upcast_entry(from_schema :: pos_integer(), old_entry :: term()) ::
               {:ok, term()} | {:error, term()}
 
+  @doc """
+  Reconciles a partition branch with the winning state under availability
+  mode. Return the merged state using the branch state and metadata.
+  """
   @callback merge(winner_state :: term(), branch_state :: term(), branch_meta :: map()) ::
               {:ok, term()} | {:error, term()}
 
@@ -66,10 +110,29 @@ defmodule DreamVM.Grain do
   @doc """
   Configures the calling module as a `DreamVM.Grain` virtual actor.
 
-  Compile-time options passed to `use DreamVM.Grain, ...` (such as `durability:`,
-  `idle_timeout:`, `reentrancy:`, `partition:`, `schema:`, or `storage_dir:`) become the
-  module's defaults returned by `__grain_options__/0` and merged by `register_type/0,1`.
-  The host ignores option keys it does not recognize.
+  Options passed to `use DreamVM.Grain, ...` become defaults that
+  `register_type/1` can override. The host ignores unrecognized atom keys.
+
+    * `mode:` selects `:single`, `:stateless_worker` (one worker per
+      scheduler), or `{:stateless_worker, max_local_workers}`.
+    * `max_concurrent_activations:` caps concurrent activations in single mode.
+    * `max_queued_requests:` bounds the per-grain request queue.
+    * `durability:` selects `:none`, `:snapshot`, or `:journal`.
+    * `journal_filter:` selects `:all` or `:calls_and_reminders_only`.
+    * `max_journal_entries_before_snapshot:` sets the journal compaction
+      threshold. Use `0` to disable threshold-based snapshots.
+    * `dedup_capacity:` limits the request IDs kept for deduplication.
+    * `storage_dir:` is the UTF-8 path for this grain type's durable storage.
+    * `schema:` is the positive integer schema version of new stored data.
+    * `partition:` selects `:consistency`, `{:consistency, lease_ms}`, or
+      `:availability`.
+    * `lease_ttl:` overrides the consistency lease in positive milliseconds.
+    * `reentrancy:` selects `:none`, `:call_chain`, or `:interleave`.
+    * `idle_timeout:` is the passivation delay in milliseconds. Use `:none`,
+      `:infinity`, or `nil` to disable idle passivation.
+    * `drain_window:` sets the time in milliseconds to accept forwarded
+      requests after handoff. Use `0` for the default.
+    * `module:` selects the callback module and defaults to the grain module.
   """
   defmacro __using__(opts) do
     quote bind_quoted: [opts: opts] do
@@ -191,16 +254,25 @@ defmodule DreamVM.Grain do
   def effect(label, fun), do: :dreamvm_grain.effect(label, fun)
 
   @doc """
-  Schedules a durable reminder on the active grain.
+  Schedules a named durable reminder on the active grain and returns its ID.
+  The payload is passed to `handle_reminder/2` when the reminder fires.
+
+    * `{:after_ms, delay}` fires once after `delay` milliseconds.
+    * `{:one_shot, epoch_ms}` fires once at the given Unix epoch time.
+    * `{:every_ms, interval}` fires every `interval` milliseconds, starting
+      one interval from now.
+    * `{:repeating, first_epoch_ms, interval}` fires first at the given Unix
+      epoch time, then every `interval` milliseconds.
   """
-  @spec schedule_reminder(term(), term(), term()) :: {:ok, non_neg_integer()} | {:error, term()}
+  @spec schedule_reminder(atom() | String.t(), reminder_schedule(), term()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
   def schedule_reminder(name, schedule, payload),
     do: :dreamvm_grain.schedule_reminder(name, schedule, payload)
 
   @doc """
   Cancels a previously scheduled durable `reminder_id`.
   """
-  @spec cancel_reminder(term()) :: {:ok, boolean()} | {:error, term()}
+  @spec cancel_reminder(non_neg_integer()) :: {:ok, boolean()} | {:error, term()}
   def cancel_reminder(reminder_id), do: :dreamvm_grain.cancel_reminder(reminder_id)
 
   @doc """
@@ -227,12 +299,12 @@ defmodule DreamVM.Grain do
   @doc """
   Returns node-wide grain observability counters and Top-K hot grains.
   """
-  @spec info() :: map()
+  @spec info() :: map() | {:error, :notsup}
   def info, do: :dreamvm_grain.info()
 
   @doc """
   Returns observability metadata for `target` (`grain_type` or `{grain_type, id}`).
   """
-  @spec info(term()) :: term()
+  @spec info(atom() | grain_key()) :: map() | :undefined | {:error, :notsup}
   def info(target), do: :dreamvm_grain.info(target)
 end

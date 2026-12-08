@@ -224,6 +224,8 @@ standalone target directly (even outside a project). Otherwise, inside a
 `dreamvm.toml` project, `dreamvm test --sim` compiles BEAM sources,
 auto-prepends compiled `ebin` directories, and executes all `[[test.sim]]`
 scenarios declared in `dreamvm.toml` (CLI flags override scenario defaults).
+Simulation runs BEAM code and warns when the project configures `[rust]`
+crates, which are skipped in this mode.
 When multiple `[[test.sim]]` scenarios run in one invocation, each derives a
 distinct reproducer filename (`<module>_<function>.sim.cbor`, or
 `<stem>_<module>_<function>.sim.cbor` when `--out-reproducer` is set) so

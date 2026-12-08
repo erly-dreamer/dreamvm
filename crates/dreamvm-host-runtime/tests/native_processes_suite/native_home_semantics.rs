@@ -8,9 +8,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    CallError, Delivery, HandleCall, NoMessage, Node, ProcessHandle, ProcessSpec, ServiceContext,
-    ServiceSpec, ShutdownOutcome, SpawnError, ThreadCtx, TypedCallReply, TypedGenServer, Vm,
-    VmConfig, atom,
+    CallError, Delivery, HandleCall, NoMessage, Node, ProcessExit, ProcessHandle, ProcessSpec,
+    ServiceContext, ServiceSpec, ShutdownOutcome, SpawnError, ThreadCtx, TypedCallReply,
+    TypedGenServer, Vm, VmConfig, atom,
 };
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
@@ -211,6 +211,95 @@ fn async_thread_and_fiber_panics_share_one_reason_shape() {
         assert_rust_panic(&reason, message);
     }
     assert_vm_serves(node);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn shutdown_delivery_preserves_the_reason_in_each_home() {
+    let vm = boot();
+    let node = vm.node();
+    let long_detail = "x".repeat(256);
+    for detail in [
+        None,
+        Some("drain_timeout"),
+        Some("shutdown"),
+        Some(""),
+        Some(&long_detail),
+    ] {
+        let exit = detail.map_or_else(ProcessExit::shutdown, ProcessExit::shutdown_with);
+        let async_exit = exit.clone();
+        let thread_exit = exit.clone();
+        let async_home = node
+            .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+                let _ = ctx.recv::<OwnedTerm>().await;
+                Err(async_exit)
+            }))
+            .expect("async starts");
+        let thread_home = node
+            .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                let _ = ctx.recv::<OwnedTerm>();
+                Err(thread_exit)
+            }))
+            .expect("thread starts");
+        #[cfg_attr(not(feature = "fiber"), allow(unused_mut))]
+        let mut homes = vec![async_home, thread_home];
+        #[cfg(feature = "fiber")]
+        homes.push(
+            node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                let _ = fiber.recv::<OwnedTerm>();
+                Err(exit)
+            }))
+            .expect("fiber starts"),
+        );
+        for home in &homes {
+            let reason = exit_reason(node, home, send_go);
+            match detail {
+                None => assert_eq!(reason.as_atom(), Some(atom("shutdown"))),
+                Some(detail) if detail == long_detail => assert_eq!(
+                    reason
+                        .decode::<(Atom, String)>()
+                        .expect("shutdown binary detail"),
+                    (atom("shutdown"), long_detail.clone()),
+                ),
+                Some(detail) => assert_eq!(
+                    reason
+                        .decode::<(Atom, Atom)>()
+                        .expect("shutdown atom detail"),
+                    (atom("shutdown"), atom(detail)),
+                ),
+            }
+        }
+    }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn shutdown_during_init_preserves_the_detail_in_each_home() {
+    let vm = boot();
+    let node = vm.node();
+    let async_home = node.spawn_process_blocking(ProcessSpec::async_task(|_| async {
+        Err(ProcessExit::shutdown_with("drain_timeout"))
+    }));
+    let thread_home = node.spawn_process_blocking(ProcessSpec::thread(|_| {
+        Err(ProcessExit::shutdown_with("drain_timeout"))
+    }));
+    #[cfg_attr(not(feature = "fiber"), allow(unused_mut))]
+    let mut results = vec![async_home, thread_home];
+    #[cfg(feature = "fiber")]
+    results.push(node.spawn_process_blocking(ProcessSpec::fiber(|_| {
+        Err(ProcessExit::shutdown_with("drain_timeout"))
+    })));
+    for result in results {
+        let Err(SpawnError::InitFailed { reason }) = result else {
+            panic!("expected init failure, got {result:?}");
+        };
+        assert_eq!(
+            reason
+                .decode::<(Atom, Atom)>()
+                .expect("structured init reason"),
+            (atom("shutdown"), atom("drain_timeout")),
+        );
+    }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 

@@ -114,23 +114,22 @@ where
     decode_nif_on_owner(&temp, root, atoms, resources, None)
 }
 
-#[cfg(feature = "fiber")]
 pub(crate) fn encode_exit_reason(
     atoms: &AtomTable,
     reason: &str,
     shutdown_detail: Option<&str>,
 ) -> DetachedTerm {
-    let reason_id = atoms.intern(reason);
-    if let Some(detail) = shutdown_detail {
-        let detail_id = atoms.intern(detail);
-        let mut temp = RegionOwner::with_capacity(8, 4);
-        let w = temp
-            .try_alloc_tuple2(RawWord::atom(reason_id), RawWord::atom(detail_id))
-            .expect("small heap never fails");
-        DetachedTerm::from_owner(&mut temp, w)
-    } else {
-        DetachedTerm::immediate(RawWord::atom(reason_id))
-    }
+    let Some(detail) = shutdown_detail else {
+        let reason = dreamvm_core_word::erly_bridge::intern_atom_checked(atoms, reason)
+            .unwrap_or(RawWord::atom(dreamvm_core_word::ATOM_BADARG));
+        return DetachedTerm::immediate(reason);
+    };
+    let tag = Atom::known("shutdown");
+    let encoded = match Atom::from_utf8(detail.as_bytes()) {
+        Ok(detail) => encode_to_detached(&(tag, detail), atoms, None),
+        Err(_) => encode_to_detached(&(tag, detail), atoms, None),
+    };
+    encoded.unwrap_or_else(|_| DetachedTerm::immediate(RawWord::atom(atoms.intern("system_limit"))))
 }
 
 #[inline]
@@ -4778,8 +4777,8 @@ impl StackfulFiberDriver {
                 shutdown_detail,
             } => {
                 if let Some(cb) = self.on_init.take() {
-                    let pe = if shutdown_detail.is_some() {
-                        ProcessExit::shutdown_with(reason.clone())
+                    let pe = if let Some(detail) = shutdown_detail.as_deref() {
+                        ProcessExit::shutdown_with(detail)
                     } else {
                         ProcessExit::stop(reason.clone())
                     };
@@ -5898,7 +5897,6 @@ impl CoreProcessSpec {
     }
 
     /// Builds a bounded OS-thread process specification returning an arbitrary detached exit reason.
-    #[cfg_attr(feature = "fiber", allow(dead_code))]
     pub(crate) fn thread_detached<F>(body: F) -> Self
     where
         F: FnOnce(&mut CoreThreadCtx<'_>) -> Result<(), DetachedTerm> + Send + 'static,

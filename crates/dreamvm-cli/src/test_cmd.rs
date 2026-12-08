@@ -151,16 +151,19 @@ fn discover(args: &TestArgs) -> Result<Option<Project>, TestError> {
 // `--sim`
 // ---------------------------------------------------------------------------
 
+fn sim_rust_warning(project: &Project) -> Option<&'static str> {
+    (project.rust_manifest().is_some() || !project.config().rust_packages.is_empty()).then_some(
+        "warning: dreamvm test --sim does not load [rust] crates. Simulation runs BEAM code.",
+    )
+}
+
 fn run_sim(args: &TestArgs) -> Result<ExitCode, TestError> {
     let project = discover(args)?;
     let mut pa = Vec::new();
     let mut scenarios = Vec::new();
     if let Some(project) = &project {
-        if !project.has_beam_code() && project.rust_manifest().is_some() {
-            eprintln!(
-                "warning: [rust] project has no BEAM code; \
-                 `--sim` exercises BEAM modules in a deterministic cluster"
-            );
+        if let Some(warning) = sim_rust_warning(project) {
+            eprintln!("{warning}");
         }
         project.compile_beam("test", &project.child_env("test", None), None)?;
         if let Some(missing) = project.missing_code_paths().first() {
@@ -505,6 +508,43 @@ fn run_without_project(args: &TestArgs) -> Result<ExitCode, TestError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sim_warns_about_rust_crates_even_in_mixed_projects() {
+        let dir = tempfile::tempdir().expect("project directory");
+        let manifest = dir.path().join("dreamvm.toml");
+        for (project, rust, has_beam, should_warn) in [
+            ("", "", false, false),
+            (
+                "",
+                "[rust]\nmanifest = \"native/Cargo.toml\"\n",
+                false,
+                true,
+            ),
+            ("code_paths = [\"ebin\"]\n", "", true, false),
+            (
+                "code_paths = [\"ebin\"]\n",
+                "[rust]\nmanifest = \"native/Cargo.toml\"\n",
+                true,
+                true,
+            ),
+        ] {
+            std::fs::write(
+                &manifest,
+                format!("[project]\nname = \"sim_probe\"\n{project}{rust}"),
+            )
+            .expect("write project manifest");
+            let project = Project::discover_with(dir.path(), SubcommandKind::Test, false, |_| None)
+                .expect("valid manifest")
+                .expect("project found");
+            assert_eq!(project.has_beam_code(), has_beam);
+            assert_eq!(
+                sim_rust_warning(&project)
+                    .is_some_and(|warning| warning.contains("does not load [rust] crates")),
+                should_warn
+            );
+        }
+    }
 
     #[test]
     fn cargo_filters_follow_the_libtest_contract() {

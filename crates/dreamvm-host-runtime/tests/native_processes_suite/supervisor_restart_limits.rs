@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::{
@@ -304,6 +304,103 @@ fn a_transient_child_stopping_with_a_shutdown_tuple_is_not_restarted() {
         .count_children_blocking()
         .expect("count_children");
     assert_eq!((counts.specs, counts.active), (1, 0), "kept, not restarted");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn transient_children_classify_process_body_shutdowns_in_each_home() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    for (exit, restart) in [
+        (ProcessExit::shutdown(), false),
+        (ProcessExit::shutdown_with("drain_timeout"), false),
+        (ProcessExit::stop("failed"), true),
+    ] {
+        let async_exit = exit.clone();
+        let thread_exit = exit.clone();
+        let spec = SupervisorSpec::new()
+            .intensity(3, TIMEOUT)
+            .child(
+                Child::process(atom("async"), move || {
+                    let exit = async_exit.clone();
+                    ProcessSpec::async_task(|mut ctx| async move {
+                        let _ = ctx.recv::<OwnedTerm>().await;
+                        Err(exit)
+                    })
+                })
+                .restart(RestartType::Transient),
+            )
+            .child(
+                Child::process(atom("thread"), move || {
+                    let exit = thread_exit.clone();
+                    ProcessSpec::thread(move |mut ctx| {
+                        let _ = ctx.recv::<OwnedTerm>();
+                        Err(exit)
+                    })
+                })
+                .restart(RestartType::Transient),
+            );
+        #[cfg(feature = "fiber")]
+        let spec = spec.child(
+            Child::process(atom("fiber"), move || {
+                let exit = exit.clone();
+                ProcessSpec::fiber(move |fiber| {
+                    let _ = fiber.recv::<OwnedTerm>();
+                    Err(exit)
+                })
+            })
+            .restart(RestartType::Transient),
+        );
+        let supervisor = vm
+            .node()
+            .spawn_supervisor_blocking(spec)
+            .expect("supervisor starts");
+        let initial = supervisor.children_blocking().expect("initial children");
+        for child in &initial {
+            let process = running(&initial, child.id.as_str());
+            process.send_blocking(atom("stop")).expect("stop child");
+        }
+
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let children = supervisor.children_blocking().expect("child status");
+            assert_eq!(children.len(), initial.len());
+            if children.iter().all(|child| match &child.status {
+                SupervisorChildStatus::Stopped => !restart,
+                SupervisorChildStatus::Running(handle) => {
+                    restart && handle.pid() != running(&initial, child.id.as_str()).pid()
+                }
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unexpected child statuses: {children:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn linked_supervisor_propagates_abnormal_parent_exit_without_shutdown_wrapper() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let parent = node
+        .spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
+            let _ = ctx.recv::<OwnedTerm>();
+            Err(ProcessExit::stop("parent_failed"))
+        }))
+        .expect("parent starts");
+    let supervisor = node
+        .spawn_supervisor_linked_blocking(SupervisorSpec::new(), parent.pid())
+        .expect("supervisor starts");
+    let downs = observe(node, &[supervisor.process()]);
+    parent.send_blocking(atom("stop")).expect("stop parent");
+    assert_eq!(
+        downs.recv_timeout(TIMEOUT).expect("supervisor DOWN"),
+        (supervisor.pid(), Some("parent_failed".to_owned()))
+    );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 

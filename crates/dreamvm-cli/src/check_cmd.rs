@@ -320,6 +320,17 @@ pub(crate) fn runtime_library_code_path(
         code_path.add_paths(elixir.lib_ebin_dirs());
         code_path.add_embedded_archive(elixir.clone());
     }
+    let files: Vec<_> = dreamvm_host_runtime::RUNNER_SUPPORT_MODULES
+        .iter()
+        .map(|&(module, beam)| (format!("lib/dreamvm/ebin/{module}.beam"), beam))
+        .collect();
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, beam)| (path.as_str(), *beam))
+        .collect();
+    let support = dreamvm_core_code::EmbeddedArchive::from_files("/__dreamvm_support__", &files);
+    code_path.add_paths(support.lib_ebin_dirs());
+    code_path.add_embedded_archive(support);
     dreamvm_host_runtime::add_elixir_support_path(&mut code_path);
     Ok(code_path)
 }
@@ -459,6 +470,22 @@ fn diagnostic_kind_str(kind: SpecDiagnosticKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_library_path_resolves_runner_and_elixir_support() {
+        let path = runtime_library_code_path(None, None).expect("runtime library path");
+        for (module, _) in dreamvm_host_runtime::RUNNER_SUPPORT_MODULES
+            .iter()
+            .chain(dreamvm_host_runtime::ELIXIR_SUPPORT_MODULES)
+        {
+            assert!(
+                path.resolve_module_name_cow(module)
+                    .expect("read BEAM")
+                    .is_some(),
+                "missing support module {module}"
+            );
+        }
+    }
 
     #[test]
     fn project_lint_roots_keep_declared_libraries_and_drop_only_an_absent_root_src() {

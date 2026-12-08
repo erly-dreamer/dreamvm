@@ -27,8 +27,9 @@ Every `ProcessSpec` body (`async_task`, `thread`, and `fiber`) returns
 - `Err(ProcessExit::stop(reason))` exits with the atom reason you supply. A
   reason other than `normal` or `shutdown` is abnormal: it triggers linked
   exits and `Transient` supervisor restarts.
-- `Err(ProcessExit::shutdown(""))` exits with `shutdown`, which supervisors
-  treat as an intentional stop rather than a crash.
+- `Err(ProcessExit::shutdown())` exits with `shutdown` (and
+  `Err(ProcessExit::shutdown_with(detail))` exits with `{shutdown, detail}`),
+  which supervisors treat as an intentional stop rather than a crash.
 
 ```rust,no_run
 use dreamvm::prelude::*;

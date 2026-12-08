@@ -2263,16 +2263,12 @@ impl ProcessSpec<home::AsyncTask> {
                         Err(exit) => {
                             init_gate.mark_failed(exit.clone());
                             drop(panic_guard);
-                            if exit.reason_atom != "normal" {
-                                let atom_id = node.core.inner.atoms.intern(&exit.reason_atom);
-                                let _ = exit_ctx
-                                    .apply::<RawWord, RawWord>(
-                                        "__dreamvm_host",
-                                        "raise_exit",
-                                        &[RawWord::atom(atom_id)],
-                                    )
-                                    .await;
-                            }
+                            let reason = crate::core_host::homes::encode_exit_reason(
+                                &node.core.inner.atoms,
+                                &exit.reason_atom,
+                                exit.shutdown_detail(),
+                            );
+                            exit_ctx.raise_exit_detached(reason).await;
                         }
                     }
                 });
@@ -2298,7 +2294,8 @@ impl ProcessSpec<home::Thread> {
             trap_exit: false,
             init_timeout: None,
             action: ProcessSpecAction::Build(Box::new(move |node, _stack, init_gate| {
-                let spec = CoreProcessSpec::thread(move |raw_tctx| {
+                let atoms = Arc::clone(&node.core.inner.atoms);
+                let spec = CoreProcessSpec::thread_detached(move |raw_tctx| {
                     let panic_guard = InitPanicGuard(init_gate.clone());
                     let tctx = ThreadCtx {
                         inner: raw_tctx,
@@ -2311,7 +2308,13 @@ impl ProcessSpec<home::Thread> {
                         Err(exit) => init_gate.mark_failed(exit.clone()),
                     }
                     drop(panic_guard);
-                    res.map_err(|e| e.reason_atom)
+                    res.map_err(|exit| {
+                        crate::core_host::homes::encode_exit_reason(
+                            &atoms,
+                            &exit.reason_atom,
+                            exit.shutdown_detail(),
+                        )
+                    })
                 });
                 (spec, true)
             })),
@@ -10507,12 +10510,25 @@ impl Node {
     ) -> Result<(), SpawnError> {
         let failure = match wait.recv(init_rx, Some(budget)) {
             Ok(Ok(())) => return Ok(()),
-            Ok(Err(exit)) => SpawnError::InitFailed {
-                reason: Atom::from_utf8(exit.reason_atom.as_bytes()).map_or_else(
-                    |_| init_failure_reason(self, &exit.reason_atom),
-                    OwnedTerm::from_atom,
-                ),
-            },
+            Ok(Err(exit)) => {
+                let reason = if let Some(detail) = exit.shutdown_detail() {
+                    let inner = &self.core.inner;
+                    let detached = crate::core_host::homes::encode_exit_reason(
+                        &inner.atoms,
+                        &exit.reason_atom,
+                        Some(detail),
+                    );
+                    inner
+                        .decode_detached(&detached)
+                        .unwrap_or_else(|_| OwnedTerm::from_atom(Atom::known("badarg")))
+                } else {
+                    Atom::from_utf8(exit.reason_atom.as_bytes()).map_or_else(
+                        |_| init_failure_reason(self, &exit.reason_atom),
+                        OwnedTerm::from_atom,
+                    )
+                };
+                SpawnError::InitFailed { reason }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => SpawnError::InitTimeout { timeout: budget },
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if self.core.inner.stopped.load(Ordering::Acquire) {
@@ -10905,7 +10921,7 @@ impl Node {
                     startup_tx,
                 ) {
                     Ok(()) => Ok(()),
-                    Err(SupExit::Atom(atom)) => Err(ProcessExit::shutdown_with(atom)),
+                    Err(SupExit::Atom(atom)) => Err(ProcessExit::stop(atom)),
                     Err(SupExit::Term(term)) => fiber.exit_self(term),
                 }
             })

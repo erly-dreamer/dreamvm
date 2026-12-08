@@ -614,13 +614,29 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
         return ExitCode::from(crate::EXIT_USAGE);
     }
 
-    let beam_blobs = match collect_beam_blobs(&args.pa) {
+    let mut beam_blobs = match collect_beam_blobs(&args.pa) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("dreamvm test --sim: {e}");
             return ExitCode::FAILURE;
         }
     };
+
+    let elixir_map = crate::check_cmd::runtime_library_code_path(None, None)
+        .map_err(|error| error.to_string())
+        .and_then(|path| {
+            path.resolve_module_name_cow("Elixir.Map")
+                .map(|module| module.map(|(_, bytes)| bytes.into_owned()))
+                .map_err(|error| error.to_string())
+        });
+    match elixir_map {
+        Ok(Some(beam)) => beam_blobs.insert(0, beam),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("dreamvm test --sim: failed resolving Elixir.Map: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     let chaos = match parse_chaos(&args.chaos) {
         Ok(c) => c,
@@ -860,6 +876,20 @@ mod tests {
             Replay::Resolved => "resolved",
             Replay::Failed { outcome, .. } => outcome,
         }
+    }
+
+    #[test]
+    fn sim_preloads_elixir_map() {
+        assert_eq!(
+            run_sim(&SimOptions {
+                nodes: 1,
+                schedulers: 1,
+                module: Some("Elixir.Map".to_owned()),
+                function: "new".to_owned(),
+                ..SimOptions::default()
+            }),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]

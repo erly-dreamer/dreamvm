@@ -4028,16 +4028,16 @@ fn parse_asymmetric_opt(heap: &RegionOwner, atoms: &AtomTable, w: RawWord) -> Op
     }
     let asym_atom = atoms.intern("asymmetric");
     heap.with_turn_read(w, |read, bw| {
-        let mut ic = 0u32;
-        if let Some(val_bw) = dreamvm_core_heap::flatmap::map_get_atom(read, bw, asym_atom, &mut ic)
-        {
-            return match val_bw.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
-                Some("true") => Some(true),
-                Some("false") => Some(false),
-                _ => None,
-            };
+        if dreamvm_core_heap::term_cmp::map_size(read, w)? != 1 {
+            return None;
         }
-        None
+        let mut ic = 0u32;
+        let value = dreamvm_core_heap::flatmap::map_get_atom(read, bw, asym_atom, &mut ic)?;
+        match value.as_atom().and_then(|a| atoms.resolve(a)).as_deref() {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        }
     })
     .flatten()
 }

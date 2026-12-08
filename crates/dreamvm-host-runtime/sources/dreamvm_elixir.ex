@@ -50,11 +50,14 @@ defmodule DreamVM do
   def incident_info(incident_id), do: :dreamvm.incident_info(incident_id)
 
   @doc """
-  Tags the calling process's causal request context with `metadata` (keyword list or map).
+  Tags the calling process with a route given as an atom, string, or charlist.
+  You can also pass a map or keyword list with a `:route` key, or clear the
+  context with `false` or `:clear`. Use `%{}` to select the default route.
   """
-  @spec context(keyword() | map() | term()) :: term()
-  def context(metadata) when is_list(metadata), do: :dreamvm.context(Map.new(metadata))
-  def context(metadata), do: :dreamvm.context(metadata)
+  @spec context(atom() | String.t() | charlist() | keyword() | map()) ::
+          {:ok, pos_integer()} | :ok
+  def context([{key, _} | _] = opts) when is_atom(key), do: :dreamvm.context(Map.new(opts))
+  def context(route_or_opts), do: :dreamvm.context(route_or_opts)
 
   @doc """
   Returns causal request-context metadata for `target` (`:self`, a local `pid()`,
@@ -242,20 +245,24 @@ defmodule DreamVM.Sim do
   @doc """
   Partitions links between `side_a` and `side_b` with options.
 
-  Accepts a keyword list, map, or the atom `:asymmetric`.  The keyword
-  `one_way:` is normalized to the `:asymmetric` key that the runtime reads.
+  Pass `asymmetric: true` in a keyword list or `%{asymmetric: true}` as a map
+  for a one-way partition. The atom `:asymmetric` also selects this mode.
+  Keyword lists also accept `one_way:` as an alias. Supplying both keys or
+  an unknown key raises `:badarg`.
   """
   @spec partition(term(), term(), keyword() | map() | atom()) :: :ok | {:error, term()}
   def partition(side_a, side_b, opts) when is_list(opts) do
-    map = Map.new(opts)
+    case Map.new(opts) do
+      %{one_way: _, asymmetric: _} ->
+        :erlang.error(:badarg)
 
-    map =
-      case Map.pop(map, :one_way) do
-        {nil, m} -> m
-        {val, m} -> Map.put_new(m, :asymmetric, val)
-      end
+      %{one_way: value} = map ->
+        normalized = :maps.put(:asymmetric, value, :maps.remove(:one_way, map))
+        :dreamvm_sim.partition(side_a, side_b, normalized)
 
-    :dreamvm_sim.partition(side_a, side_b, map)
+      map ->
+        :dreamvm_sim.partition(side_a, side_b, map)
+    end
   end
 
   def partition(side_a, side_b, opts), do: :dreamvm_sim.partition(side_a, side_b, opts)
@@ -385,12 +392,21 @@ defmodule DreamVM.Debug do
   def lineage(target), do: :dreamvm_debug.lineage(target)
 
   @doc """
-  Arms causal context propagation on `target_or_rule` with `metadata` (keyword list or map).
-  """
-  @spec arm_context(term(), keyword() | map() | term()) :: term()
-  def arm_context(target_or_rule, metadata) when is_list(metadata),
-    do: :dreamvm_debug.arm_context(target_or_rule, Map.new(metadata))
+  Arms causal context propagation on a PID or local registered name. Pass a
+  route as an atom, string, charlist, or `[route: route]`, or pass `false` to
+  disarm propagation.
 
-  def arm_context(target_or_rule, metadata),
-    do: :dreamvm_debug.arm_context(target_or_rule, metadata)
+  An MFA tuple registers an ingress rule. Pass a route, or a map or keyword
+  list with optional `:route` and `:ttl_ms` keys.
+  """
+  @spec arm_context(pid() | atom() | mfa(), atom() | String.t() | charlist() | keyword() | map()) ::
+          :ok | :noproc | {:ok, pos_integer()}
+  def arm_context({_, _, _} = rule, [{key, _} | _] = opts) when is_atom(key),
+    do: :dreamvm_debug.arm_context(rule, Map.new(opts))
+
+  def arm_context(target, [route: route]) when is_pid(target) or is_atom(target),
+    do: :dreamvm_debug.arm_context(target, route)
+
+  def arm_context(target_or_rule, route_or_opts),
+    do: :dreamvm_debug.arm_context(target_or_rule, route_or_opts)
 end

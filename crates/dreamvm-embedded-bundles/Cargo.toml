@@ -31,6 +31,7 @@ zip = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["beam-core"] }
 dreamvm-test-toolchain = { workspace = true }
 erly-beam = { workspace = true }
 erly-etf = { workspace = true }

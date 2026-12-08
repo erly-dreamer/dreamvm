@@ -92,6 +92,18 @@ pub enum Term {
 }
 
 impl Term {
+    /// Construct an ETF integer using the smallest integer tag for `n`.
+    #[must_use]
+    pub fn from_i64(n: i64) -> Self {
+        crate::term_from_i64(n)
+    }
+
+    /// Construct an ETF integer using the smallest integer tag for `n`.
+    #[must_use]
+    pub fn from_u64(n: u64) -> Self {
+        crate::term_from_u64(n)
+    }
+
     /// Construct a native-record term from its wire-level fields.
     ///
     /// This is the ergonomic construction path for [`Term::NativeRecord`];

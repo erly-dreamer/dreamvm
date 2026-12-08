@@ -253,7 +253,8 @@ let worker = ProcessSpec::thread(|mut ctx| {
 ```
 
 `Ok(())` and `ProcessExit::normal()` exit with `normal`,
-`ProcessExit::shutdown("")` exits with `shutdown`, and
+`ProcessExit::shutdown()` exits with `shutdown`,
+`ProcessExit::shutdown_with(detail)` exits with `{shutdown, detail}`, and
 `ProcessExit::stop(reason)` exits with an abnormal atom reason (non-atom
 `OwnedTerm` values normalize to `stopped`; use a `TypedGenServer` stop action
 when the exit reason must carry an arbitrary compound term).

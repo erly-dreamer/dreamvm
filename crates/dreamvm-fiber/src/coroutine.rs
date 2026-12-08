@@ -172,7 +172,7 @@ impl std::fmt::Debug for FiberHostContext {
     }
 }
 
-/// Accepted exit-reason types for [`ProcessExit::stop`] and [`ProcessExit::shutdown`].
+/// Accepted exit-reason types for [`ProcessExit::stop`] and [`ProcessExit::shutdown_with`].
 pub trait IntoProcessExitReason {
     /// Convert into an exit reason atom name.
     fn into_process_exit_reason(self) -> String;
@@ -261,16 +261,14 @@ impl ProcessExit {
     /// Orderly OTP shutdown with a detail reason (`{:shutdown, detail}`).
     ///
     /// OTP supervisors treat `{shutdown, _}` as a graceful exit that does not
-    /// trigger `transient` restarts.
+    /// trigger `transient` restarts. Empty detail and the detail `"shutdown"`
+    /// are preserved. Detail beyond the 255-character atom limit is a UTF-8
+    /// binary.
     #[must_use]
     pub fn shutdown_with(detail: impl IntoProcessExitReason) -> Self {
-        let s = detail.into_process_exit_reason();
-        if s.is_empty() || s == "shutdown" {
-            return Self::shutdown();
-        }
         Self {
             reason_atom: "shutdown".to_owned(),
-            shutdown_detail: Some(s),
+            shutdown_detail: Some(detail.into_process_exit_reason()),
         }
     }
 

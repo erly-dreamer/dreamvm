@@ -11,16 +11,16 @@
 # recipe-output bytes that drifted from the last recorded state are caught.
 
 otp_version      = "29.1.2"
-compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR];elixir=1.20.5-otp-29;elixirc-scrub-env=[ELIXIR_ERL_OPTIONS,ERL_COMPILER_OPTIONS]"
-generated_at     = "2026-12-08T07:14:25Z"
-git_commit       = "3e59449e9189fd406e9416660540ba99b400c6ff"
+compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR];erlc-scoped-opts=[+debug_info:dreamvm,dreamvm_debug,dreamvm_grain,dreamvm_native,dreamvm_sim];elixir=1.20.5-otp-29;elixirc-scrub-env=[ELIXIR_ERL_OPTIONS,ERL_COMPILER_OPTIONS]"
+generated_at     = "2026-12-08T08:19:02Z"
+git_commit       = "d18c9fe771609af9ada528c41832cfa675b39dfd"
 
 [sources]
-"Elixir.DreamVM" = "aa09f5f637ef0b3a8f8ca85e10cf4fc26f89df14601883ec6b9f60a08abc5639"
-"Elixir.DreamVM.Debug" = "aa09f5f637ef0b3a8f8ca85e10cf4fc26f89df14601883ec6b9f60a08abc5639"
-"Elixir.DreamVM.Grain" = "91120082284942ee2e665d6c9ed3fc4bc0e4db17bd0a5db9eae32f247688409f"
-"Elixir.DreamVM.Native" = "aa09f5f637ef0b3a8f8ca85e10cf4fc26f89df14601883ec6b9f60a08abc5639"
-"Elixir.DreamVM.Sim" = "aa09f5f637ef0b3a8f8ca85e10cf4fc26f89df14601883ec6b9f60a08abc5639"
+"Elixir.DreamVM" = "e80a82b4b3601f21ddd7a6e33623d3211df53a34ee98e5afa69b1db7ab7413de"
+"Elixir.DreamVM.Debug" = "e80a82b4b3601f21ddd7a6e33623d3211df53a34ee98e5afa69b1db7ab7413de"
+"Elixir.DreamVM.Grain" = "67feb966909d663712feb4604c9d15fff9cd97a1c5677d77229dd617af36e4fd"
+"Elixir.DreamVM.Native" = "e80a82b4b3601f21ddd7a6e33623d3211df53a34ee98e5afa69b1db7ab7413de"
+"Elixir.DreamVM.Sim" = "e80a82b4b3601f21ddd7a6e33623d3211df53a34ee98e5afa69b1db7ab7413de"
 __dreamvm_dirty_typed_park = "d200f2286a0b970625f3c37de9f3103cd13234648ad1cc11f0517773846b67aa"
 __dreamvm_grain_host = "9cd7a2f29b8c8352bc5e065e313eb9c96c3168ddae024c1a68cbc242c99332d2"
 __dreamvm_host = "f19d13248e8e9c5d83cca3587c3a4c71481504298c23e8b16f263454ec16db34"

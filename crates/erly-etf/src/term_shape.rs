@@ -1103,6 +1103,14 @@ mod tests {
         assert_eq!(term_to_i64(&Term::Atom(Atom::known("foo"))), None);
     }
 
+    #[test]
+    fn integer_constructors_from_i64_and_u64() {
+        assert_eq!(Term::from_i64(42), Term::SmallInteger(42));
+        assert_eq!(Term::from_i64(-42), Term::Integer(-42));
+        assert_eq!(term_to_i64(&Term::from_i64(i64::MIN)), Some(i64::MIN));
+        assert_eq!(term_to_u64(&Term::from_u64(u64::MAX)), Some(u64::MAX));
+    }
+
     // ---- term_from_i64 / term_from_u64 / From<i64> ----
 
     #[test]

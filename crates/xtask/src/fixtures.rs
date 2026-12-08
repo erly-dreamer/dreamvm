@@ -957,6 +957,7 @@ const ERLC_FIXTURE_OPTS: &[&str] = &["+deterministic"];
 /// Public user-facing Erlang modules that additionally get `+debug_info` so
 /// `h(Module)`, `Code.fetch_docs/1`, and `Code.Typespec.fetch_specs/1` work
 /// from the BEAM shell and Elixir tooling.
+const ERLC_PUBLIC_DEBUG_INFO_OPT: &str = "+debug_info";
 const ERLC_PUBLIC_DEBUG_INFO_MODULES: &[&str] = &[
     "dreamvm",
     "dreamvm_native",
@@ -989,17 +990,39 @@ fn compile_pipeline_fingerprint() -> String {
     )
 }
 
-/// [`compile_pipeline_fingerprint`], plus the `elixirc` inputs when `loc` has
-/// `.ex` sources, so an Elixir bump invalidates only the fixtures it compiles.
+/// Adds scoped compiler settings only for locations with matching sources.
 fn location_pipeline_fingerprint(
     loc: &FixtureLocation,
     workspace_root: &Path,
 ) -> Result<String, String> {
     let mut fingerprint = compile_pipeline_fingerprint();
-    let has_elixir = std::fs::read_dir(&loc.sources_dir)
-        .map_err(|e| format!("reading sources dir {}: {e}", loc.sources_dir.display()))?
-        .flatten()
-        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "ex"));
+    let mut has_elixir = false;
+    let mut debug_modules = Vec::new();
+    let entries = std::fs::read_dir(&loc.sources_dir)
+        .map_err(|e| format!("reading sources dir {}: {e}", loc.sources_dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("reading sources entry: {e}"))?
+            .path();
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("ex") => has_elixir = true,
+            Some("erl") => {
+                if let Some(module) = path.file_stem().and_then(|stem| stem.to_str())
+                    && ERLC_PUBLIC_DEBUG_INFO_MODULES.contains(&module)
+                {
+                    debug_modules.push(module.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !debug_modules.is_empty() {
+        debug_modules.sort();
+        fingerprint.push_str(&format!(
+            ";erlc-scoped-opts=[{ERLC_PUBLIC_DEBUG_INFO_OPT}:{}]",
+            debug_modules.join(",")
+        ));
+    }
     if has_elixir {
         let elixir = read_pinned_tool_version(workspace_root, "elixir")?;
         fingerprint.push_str(&format!(
@@ -1159,7 +1182,7 @@ fn compile_erl_batch(
             .arg("--")
             .arg("erlc")
             .args(ERLC_FIXTURE_OPTS)
-            .arg("+debug_info")
+            .arg(ERLC_PUBLIC_DEBUG_INFO_OPT)
             .arg("-o")
             .arg(tmp.path())
             .args(pub_names.iter().map(|(f, _)| f))
@@ -1352,7 +1375,7 @@ fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result
         .arg("erlc")
         .args(ERLC_FIXTURE_OPTS);
     if ERLC_PUBLIC_DEBUG_INFO_MODULES.contains(&stem) {
-        cmd.arg("+debug_info");
+        cmd.arg(ERLC_PUBLIC_DEBUG_INFO_OPT);
     }
     cmd.arg("-o")
         .arg(tmp.path())
