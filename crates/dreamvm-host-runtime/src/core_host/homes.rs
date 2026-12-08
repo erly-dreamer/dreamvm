@@ -102,6 +102,7 @@ pub fn encode_to_detached<T: NifBeamEncode>(
 
 /// [`encode_to_detached`] with the code server's local node identity so that
 /// PIDs, ports, and references encode with the correct node and creation.
+#[cfg(feature = "beam-core")]
 pub fn encode_to_detached_for_node<T: NifBeamEncode>(
     val: &T,
     atoms: &AtomTable,
@@ -157,6 +158,7 @@ pub(crate) fn encode_exit_reason(
 
 /// [`decode_from_detached`] with the code server's local node identity so that
 /// PIDs, ports, and references decode as local when they belong to this node.
+#[cfg(feature = "beam-core")]
 pub fn decode_from_detached_for_node<T>(
     det: &DetachedTerm,
     atoms: &AtomTable,
