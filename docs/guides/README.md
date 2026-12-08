@@ -117,6 +117,9 @@ For a quick tour of every capability with runnable excerpts, start at the
 - [Observability and debugging](observability-and-debugging/README.md):
   inspect a running node, find where a request spends its time, or replay a
   worker failure from a saved incident.
+- [Build and operations](build-and-ops/README.md): package single binaries and
+  boot snapshots, tune JIT/AOT codegen and tree-shaking, and run production
+  daemons.
 - [Performance and scheduling](performance.md): adaptive BIF reductions,
   process-home trade-offs, message batching, and release benchmarking.
 

@@ -1,0 +1,231 @@
+# Production daemons and releases
+
+The [Parcel executable](01-single-binary-and-snapshots.md) has two useful
+ways to start. From the directory where you copied it, try them in turn.
+
+```sh
+./parcel run
+./parcel daemon --start parcel --healthz-addr 127.0.0.1:9090 --shutdown-time 10000
+```
+
+`run` delivers the message and exits when the configured function returns.
+`daemon` starts the named OTP application and stays in the foreground, so
+your service manager can track the process it actually started. The command
+names `parcel` explicitly because a copied executable's daemon gets its
+start list from runtime configuration and repeatable `--start APP` options.
+It doesn't call Parcel's delivery function.
+
+## See when the node is ready
+
+Leave the daemon running and open a second terminal on the same host.
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9090/healthz
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9090/readyz
+```
+
+Once Parcel has started, both requests should print `200`. They answer
+different questions during boot. As soon as the probe listener is serving,
+`/healthz` can answer `200`, while `/readyz` answers `503` until OTP has
+finished booting and the requested applications have started. If the probe
+port is already occupied, DREAM can continue running after logging the bind
+error, so check the listener as well as the process.
+
+Press Ctrl-C in the first terminal when you're done. For a web service, also
+make a request on the application's own port. A ready VM and a working
+Phoenix route tell you different things about the deployment.
+
+## Give the same binary different settings
+
+Suppose Parcel is installed as `/opt/parcel/bin/parcel`. Save a runtime
+manifest as `/etc/parcel/dreamvm.toml` for the service account to read.
+Here the node starts Parcel, uses two scheduler threads, and caps memory
+accounted by the VM at 512 MiB. Size that cap for your workload and leave
+room for the rest of the process under a container memory limit.
+
+```toml
+[project]
+start_apps = ["parcel"]
+
+[vm]
+schedulers = 2
+
+[limits]
+max_memory = "512MiB"
+
+[observability]
+health_bind = "127.0.0.1:9090"
+```
+
+Inspect the settings with `dreamvm config effective` on a workstation or run
+the same command on the deployed binary. Try an environment override for one
+invocation, then validate the configuration you'll actually start.
+
+```sh
+DREAMVM_LOG_LEVEL=info /opt/parcel/bin/parcel config effective --profile prod \
+  --manifest /etc/parcel/dreamvm.toml
+/opt/parcel/bin/parcel daemon --manifest /etc/parcel/dreamvm.toml --check
+```
+
+Find `logging.level` in the first command's output. Its source names
+`DREAMVM_LOG_LEVEL`, so you can tell how the value got there. The second
+command parses the settings without booting applications or binding sockets.
+Follow it with a real start and a request to check that the application works.
+
+`--manifest FILE` selects the base manifest. Without it, the daemon looks for
+`dreamvm.toml` in its working directory. To layer a site-specific runtime file
+over the base, use `--config FILE` or `DREAMVM_CONFIG`. Recognized environment
+variables override that file, and explicit options such as `--log-level` and
+`--healthz-addr` take priority. The daemon defaults to the `prod` profile.
+Keep application settings such as database credentials in the application's
+runtime configuration. For all supported keys and their sources, use the
+[configuration reference](../../reference/configuration.md).
+
+## Give a distributed node a name
+
+An independent Parcel instance can run unnamed. When peers need to call it,
+give the node a name and a shared distribution cookie. EPMD, the Erlang Port
+Mapper Daemon, lets another node look up the distribution port for a name.
+For a local test, give the service account a private cookie file at
+`$HOME/.erlang.cookie` (mode `0600`) and run the following from the directory
+holding the binary.
+
+```sh
+./parcel daemon --start parcel --name parcel@127.0.0.1 --listen-port 9100 \
+  --epmd-mode private --epmd-address 127.0.0.1:4370
+```
+
+Here `9100` is the distribution listener and `4370` is the registry.
+Configure peers to use the same registry port and cookie. Use `--sname` for
+a short node name with an undotted host, or `--name` for long names as above.
+The [daemon and cluster command reference](../../reference/cli/daemon-and-cluster.md)
+covers cookie sources, Erlang launch arguments, and how to ping a named node.
+
+| `--epmd-mode` | What happens when the node needs EPMD |
+| --- | --- |
+| `auto` (default) | Reuse a registry that answers at the configured address, or start one on that port. |
+| `embedded` | Start a registry on all interfaces in the address family at the selected port. |
+| `external` | Use a separately managed registry at the configured address. |
+| `private` | Start a registry bound to the exact address supplied. A loopback address keeps it local. |
+| `none` | Disable EPMD registration. Peers that rely on EPMD lookup won't find this node there. |
+
+## Serve Phoenix assets and start the endpoint
+
+For a Phoenix project called `my_app`, prepare the files the browser will
+request before assembling the server. From the Mix project directory, with
+its production dependencies and asset tools installed, run the project's
+asset deployment alias and check the digest manifest.
+
+```sh
+MIX_ENV=prod mix assets.deploy
+test -s priv/static/cache_manifest.json
+dreamvm build --profile prod
+```
+
+The standard Phoenix alias builds and fingerprints the assets under
+`priv/static/`. DREAM's Mix producer runs `mix compile` and packages the
+resulting application and its `priv/` files. This order lets a browser fetch
+the fingerprinted file that the page names, even on a host with no asset
+toolchain.
+
+For a single executable, supply the endpoint's production settings at
+startup, for example with an OTP `sys.config` containing the application's
+endpoint configuration. In that file, Erlang's `{server, true}` is the
+equivalent of Elixir's `server: true`. Supply the HTTP bind address, port,
+secret key base, and any database settings your application needs.
+An ordinary assembled Mix project carries the application archives. Booting
+a Mix release tree also runs the release's configuration providers, including
+the usual `config/runtime.exs` that reads `PHX_SERVER`. Setting that variable
+alone on a copied binary only helps if startup code actually reads it.
+
+```sh
+./build/my_app daemon --start my_app \
+  --sys-config /etc/my_app/sys.config --healthz-addr 127.0.0.1:9090
+```
+
+If you already deploy a Mix release and want its generated Phoenix startup
+configuration, keep that directory layout. After the same asset step, build
+the release and point the distribution CLI at its root. Set the credentials
+your `runtime.exs` expects, such as `SECRET_KEY_BASE` and `DATABASE_URL`,
+in the service environment.
+
+```sh
+MIX_ENV=prod mix release
+PHX_SERVER=true dreamvm daemon --release-root _build/prod/rel/my_app \
+  --healthz-addr 127.0.0.1:9090
+```
+
+The release supplies its boot script, `vm.args`, and `sys.config`. With
+the generated Phoenix runtime configuration, `PHX_SERVER=true` enables
+the endpoint. Once `/readyz` succeeds, fetch a real application route and
+one fingerprinted asset it references on the HTTP port you've configured.
+That checks routing and packaging together. The
+[Mix release reference](../../reference/operations/mix-releases.md) explains
+release discovery and overrides, and the
+[Phoenix release guide](https://hexdocs.pm/phoenix/releases.html) covers
+asset preparation and migrations.
+
+## Let the service manager own shutdown
+
+For the installed Parcel binary and manifest above, create a `parcel` service
+account with a writable home and use this systemd unit.
+
+```systemd
+[Unit]
+Description=Parcel delivery service
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=parcel
+WorkingDirectory=/opt/parcel
+ExecStartPre=/opt/parcel/bin/parcel daemon --manifest /etc/parcel/dreamvm.toml --check
+ExecStart=/opt/parcel/bin/parcel daemon --manifest /etc/parcel/dreamvm.toml --shutdown-time 10000
+Restart=on-failure
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+DREAM sends `READY=1` to systemd when it marks the node ready, so dependent
+units can wait for application startup. With the default signal handling,
+`SIGTERM` after boot asks OTP to stop its applications and lets their
+supervision trees shut down. During teardown DREAM clears readiness and sends
+`STOPPING=1`. A `SIGTERM` during boot cancels startup.
+
+Here `--shutdown-time 10000` gives OTP ten seconds before it forces the
+remaining processes to stop. Zero means an unbounded drain. Set the service
+manager's deadline longer so there's time to finish and exit. For a web
+service, take the instance out of traffic and let its HTTP server finish
+in-flight requests within that budget. Try a stop under load with a request
+whose completion you can observe.
+
+In a container, copy a binary built for the image's CPU and C library and
+start the daemon directly so it receives `SIGTERM`. This Kubernetes pod spec
+fragment assumes a `parcel` image containing `/opt/parcel/bin/parcel`.
+It supplies the start application and probe address on the command line.
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 15
+  containers:
+    - name: parcel
+      image: parcel:0.1
+      command: ["/opt/parcel/bin/parcel"]
+      args: ["daemon", "--start", "parcel", "--healthz-addr", "0.0.0.0:9090", "--shutdown-time", "10000"]
+      readinessProbe:
+        httpGet: {path: /readyz, port: 9090}
+      livenessProbe:
+        httpGet: {path: /healthz, port: 9090}
+```
+
+The kubelet reaches the probe on the pod's IP, which is why this listener
+binds beyond loopback. Keep the probe port off the public Service. If your
+builder runs on a different platform, install the target's linker and native
+dependencies and [test the cross-build](02-codegen-shaking-and-cross-builds.md#build-for-the-host-that-will-run-it)
+inside the intended image.
+
+Once traffic reaches the node, you can follow a request further than a health
+check. Use [metrics, logging, and top](../observability-and-debugging/01-metrics-logging-and-top.md)
+to find the worker whose mailbox grows when deliveries slow down.
