@@ -106,9 +106,9 @@ NIFs.
   from `dreamvm-liveview = "0.1"` with `DreamVM.LiveView.Adapter`.
 - [Embedding DREAM](embedding.md): embed `Vm` inside a Rust binary that owns
   `main()` and Tokio, using `VmConfig::from_project()` or `RuntimeBundle`.
-- [Run untrusted BEAM scripts in `ScriptSandbox`](script-sandbox.md): evaluate
-  compiled Erlang or Elixir rules synchronously on the calling Rust thread with
-  capability allowlists, reduction fuel, memory caps, and audit sinks.
+- [Run tenant rules inside a Rust host](sandboxing.md) covers one-off Erlang
+  and Elixir rules, persistent workers with per-tenant quotas, and typed
+  bridges to host services.
 - [Standalone `erly-*` crates](standalone-erly-crates.md): parse `.beam`
   containers, ETF payloads, crashdumps, and distribution frames in pure Rust
   without starting a VM.
