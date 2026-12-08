@@ -33,12 +33,12 @@ behavior.
 | `+S N` / `+S N:M` | PARTIAL | Host CPUs (`1..=1,024`) | `[vm] schedulers` (total only) | Accepts `:M`, `N:`, `0`, and negative deltas; see [Scheduler topology](#scheduler-topology-s). |
 | `+t N` | HONORED | `1,048,576` (`8,192..=2,147,483,647`) | `[limits] max_atoms` | Fixed at startup; exhaustion raises catchable `error:system_limit` instead of aborting the VM. |
 | `+e N` | HONORED | `65,536` (`1..=2,147,483,647`) | `[limits] max_ets_tables` | Maximum concurrent ETS tables. |
-| `+A N` | HONORED | `1` worker by default (`1..=1,024`) | `[vm] async_threads` | An explicit `+A` outside the range fails startup. A configured thread count overrides an inherited `ERL_THREAD_POOL_SIZE`, which is clamped to range. |
+| `+A N` | HONORED | `4` for daemon, `1` for unnamed `erl` launches (`1..=1,024`) | `[vm] async_threads` | An explicit `+A` outside the range fails startup. A configured thread count overrides an inherited `ERL_THREAD_POOL_SIZE`, which is clamped to range. |
 | `+zdbbl N` | HONORED | `1,024` KiB | `vm.args` / trailing flags only | Per-connection distribution send busy limit; suspends senders and emits `{monitor, Pid, busy_dist_port, Node}`. |
 | `+Bd` / `+Bi` / `+Bc` | STORED | `+Bd` | `vm.args` / trailing flags only | Readable via `erlang:system_info(break_ignored)`; daemons still handle both `SIGTERM` and `SIGINT` gracefully. |
 | `+W i\|w\|e` | HONORED | `w` | `vm.args` / trailing flags only | Controls legacy `error_logger:warning_map/0` (`w` warning, `e` error, `i` info). |
 | `+pc latin1\|unicode` | HONORED | `latin1` | `vm.args` / trailing flags only | Controls `io:printable_range/0`, `~tp`, `io_lib:printable_list/1`, and log formatting (`VmConfig::unicode_printable_range(true)` in Rust). |
-| `-shutdown_time N` | HONORED | No deadline by default (milliseconds) | Daemon option `--shutdown-time MS` | A positive value bounds the drain. Zero has [different meanings for the two flags](#shutdown-deadline--shutdown_time-and-code-mode--mode). |
+| `-shutdown_time N` | HONORED | No deadline by default (milliseconds) | `[vm] shutdown_timeout` or `--shutdown-time MS` | A positive value bounds the drain. Zero has [different meanings for the two flags](#shutdown-deadline--shutdown_time-and-code-mode--mode). |
 | `-mode embedded\|interactive` | HONORED | `interactive` | `vm.args` or trailing `-mode embedded` | `embedded` disables on-demand disk loading and requires `.boot` preloads. |
 | `-config PATH` | HONORED | none | `--sys-config FILE` | Appends `.config` if absent; repeatable, last value wins. Overrides the release's `sys.config`, which release discovery reads first; `--sys-config` files override both. |
 | `-name` / `-sname` | HONORED | `nonode@nohost` | `[node] name` | Supports `${VAR}` expansion; prefer `-name` in multi-subnet production clusters. |
@@ -120,12 +120,9 @@ fires, forces the remaining processes to terminate. The option replaces any
 `-shutdown_time` in the launch arguments. `--shutdown-time 0` is DREAM's way to
 say "no deadline" and removes the flag, so the drain waits indefinitely; a
 native `-shutdown_time 0` on an `erl` command line instead starts an immediate
-timer. Without the option, a `-shutdown_time` in the launch arguments applies
-unchanged, and without either the drain is unbounded.
-
-`dreamvm.toml` `[vm] shutdown_timeout` is resolved in
-`dreamvm config effective` for host and SDK consumers; the daemon does not
-read it, and no kernel `shutdown_timeout` setting supplies the deadline. Also
+timer. Without the option, a guest `-shutdown_time` applies unchanged. An
+explicit `[vm] shutdown_timeout` supplies the deadline when both flags are
+absent. The drain is unbounded when all three are unset. Also
 configure a finite OS stop timeout in your service manager (`TimeoutStopSec=`
 in `systemd` or `terminationGracePeriodSeconds` in Kubernetes, for example
 `35s`) as the hard wall-clock kill boundary, which covers a stall that `init`'s
@@ -142,11 +139,11 @@ Mailboxes in DREAM have no message-count cap (matching OTP);
 a rejection limit. Bound runaway memory growth with `max_heap_size`,
 `message_queue_data`, and node-wide `[limits] max_memory` in `dreamvm.toml`:
 
-- Set **`max_heap_size`** with `erlang:process_flag/2` for one process,
-  `erlang:spawn_opt/2` at process creation, or `erlang:system_flag/2` for
-  newly spawned processes. The daemon doesn't apply OTP's `+hmax` launcher
-  flag or the `[limits] default_max_heap_words` value shown by
-  `dreamvm config effective`. Pass a non-negative word integer
+- Set **`max_heap_size`** globally for daemon launches with
+  `[limits] default_max_heap_words` in `dreamvm.toml` (the daemon does not
+  apply OTP's `+hmax` launcher flag), or per process with
+  `erlang:process_flag/2`, `erlang:spawn_opt/2`, or `erlang:system_flag/2`.
+  Pass a non-negative word integer
   (`0` disables the cap) or a map with keys `size`, `kill`, `error_logger`, and
   `include_shared_binaries`. Omitted keys inherit system defaults, unknown keys
   are ignored, and a nonzero `size` below `min_heap_size` raises `badarg`.

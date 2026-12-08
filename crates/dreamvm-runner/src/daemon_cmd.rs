@@ -143,6 +143,7 @@ pub(crate) struct DaemonLaunchState {
     pub(crate) config_descriptors: std::collections::BTreeMap<i32, Arc<[u8]>>,
     /// Whether OTP's own sources give a log level other than the resolved one.
     pub(crate) otp_level_differs: bool,
+    shutdown_timeout_ms: Option<u64>,
     /// The launch's application environment.
     pub(crate) env: Vec<EnvTuple>,
     pub(crate) erlexec_prepared: bool,
@@ -324,7 +325,8 @@ pub struct DaemonArgs {
     #[cfg_attr(feature = "cli", arg(long = "epmd-address", value_name = "ADDR"))]
     pub epmd_address: Option<String>,
 
-    /// EPMD sourcing policy: `auto` (default), `embedded`, or `external`.
+    /// EPMD sourcing policy: `auto` (default), `embedded`, `external`,
+    /// `private`, or `none`.
     #[cfg_attr(feature = "cli", arg(long = "epmd-mode", value_name = "MODE"))]
     pub epmd_mode: Option<String>,
 
@@ -333,8 +335,8 @@ pub struct DaemonArgs {
     /// A positive value is passed to `init` and replaces any `-shutdown_time`
     /// in the launch arguments. `0` waits for the drain indefinitely, unlike a
     /// native `-shutdown_time 0`, which starts an immediate timer. When
-    /// omitted, the launch arguments decide, and without one the drain is
-    /// unbounded.
+    /// omitted, the guest flag takes precedence over an explicit
+    /// `[vm] shutdown_timeout`. The drain is unbounded if none is set.
     #[cfg_attr(feature = "cli", arg(long = "shutdown-time", value_name = "MS"))]
     pub shutdown_time: Option<u64>,
 
@@ -923,7 +925,7 @@ impl std::fmt::Display for DaemonError {
 impl std::error::Error for DaemonError {}
 
 impl DaemonError {
-    #[cfg(feature = "cli")]
+    #[cfg(any(feature = "cli", test))]
     pub(crate) const fn exit_code(&self) -> u8 {
         self.code
     }
@@ -992,6 +994,7 @@ fn run_inner(
     let config::ResolvedLaunch {
         config,
         otp_level_differs,
+        shutdown_timeout_ms,
         ..
     } = resolve_config(
         &args,
@@ -1000,6 +1003,7 @@ fn run_inner(
         &launch_state.env,
     )?;
     launch_state.otp_level_differs = otp_level_differs;
+    launch_state.shutdown_timeout_ms = shutdown_timeout_ms;
     if let Some(layout) = release_layout.as_ref() {
         apply_resolved_release_environment(&mut args, layout, &config);
     }
@@ -1091,12 +1095,7 @@ fn run_inner(
     };
 
     let is_daemon = !launch_state.erlexec_prepared;
-    let async_threads = resolved_async_threads(
-        &args,
-        config.scheduler.async_threads,
-        is_daemon,
-        config.node.is_some(),
-    )?;
+    let async_threads = resolved_async_threads(&args, config.scheduler.async_threads, is_daemon)?;
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder.enable_all();
     rt_builder.worker_threads(async_threads);
@@ -1150,6 +1149,30 @@ fn install_fatal_panic_hook(crashdump: &dreamvm_host_runtime::config::CrashdumpC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn daemon_epmd_mode_help_lists_every_policy() {
+        use clap::{CommandFactory, Parser};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            daemon: DaemonCommand,
+        }
+
+        let help = Cli::command().render_long_help().to_string();
+        let policy_help = help
+            .split("--epmd-mode")
+            .nth(1)
+            .unwrap()
+            .split("\n      --")
+            .next()
+            .unwrap();
+        for mode in ["auto", "embedded", "external", "private", "none"] {
+            assert!(policy_help.contains(mode), "{policy_help}");
+        }
+    }
 
     /// A configuration check starts nothing, so it leaves the caller's panic
     /// hook alone; a hook it replaced would keep capturing for a daemon that
@@ -1205,16 +1228,16 @@ mod tests {
             ..DaemonArgs::default()
         };
         args.launch_flags = Some(args.launch_flags().unwrap().into_owned());
-        let mut shown = format!("{args:?}\n{args:#?}");
+        let shown = format!("{args:?}\n{args:#?}");
         #[cfg(feature = "cli")]
-        {
+        let shown = {
             let erl = ErlCommand {
                 args: DaemonArgs::default(),
                 erl_flags: erl_flags.clone(),
             };
             let daemon = DaemonCommand { args, erl_flags };
-            shown = format!("{shown}\n{erl:?}\n{daemon:?}");
-        }
+            format!("{shown}\n{erl:?}\n{daemon:?}")
+        };
         assert!(!shown.contains("hunter2"), "{shown}");
         for visible in [
             "visible-mode",

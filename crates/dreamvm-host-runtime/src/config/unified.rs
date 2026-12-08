@@ -47,7 +47,8 @@ const DEFAULT_MAX_PORTS: usize = 65_536;
 
 pub(crate) const MAX_SCHEDULER_THREADS: usize = 1_024;
 const DEFAULT_DIRTY_IO_SCHEDULERS: usize = 10;
-const DEFAULT_ASYNC_THREADS: usize = 4;
+/// Default number of async worker threads for the Tokio runtime.
+pub const DEFAULT_ASYNC_THREADS: usize = 4;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_NET_TICKTIME_MS: u64 = 60_000;
 const DEFAULT_LOG_RING_CAPACITY: usize = 1_024;
@@ -1700,6 +1701,15 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
             "limits.max_atoms",
             n.to_string(),
             "8192..=2147483647",
+        ));
+    }
+    if let Some(words) = ov.limits.default_max_heap_words
+        && words as u64 > u64::MAX >> 3
+    {
+        return Err(UnifiedConfigError::invalid_setting(
+            "limits.default_max_heap_words",
+            words.to_string(),
+            "a word count that fits in 61 bits",
         ));
     }
     if let Some(n) = ov.limits.max_ets_tables
@@ -3626,6 +3636,7 @@ impl ResolvedDreamConfig {
                     })
                     .or_else(|| configured("limits.max_ports").then_some(e.max_ports as u64)),
                 max_memory: e.max_memory.map(|b| b.as_bytes()),
+                default_max_heap_words: e.default_max_heap_words as u64,
                 async_threads: vm_flags.async_threads.or_else(|| {
                     configured("vm.async_threads")
                         .then(|| u32::try_from(e.async_threads).unwrap_or(1024))

@@ -17,9 +17,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::OnceLock;
 
+use crate::EMBEDDED_PROJECT_ENTRY;
 use crate::{EXIT_USAGE, RunCodeSources, RuntimeBundleProvider, daemon_cmd};
+pub use crate::{EmbeddedProjectEntry, register_project_entry};
 
 /// Arguments for `run`.
 #[derive(clap::Args, Debug, Clone, Default)]
@@ -148,25 +149,6 @@ pub fn report_unrecognized(program: &str, lone_argument: Option<&str>, in_projec
              <module:function/arity> [terms...])"
         ),
     }
-}
-
-/// `[project] entry` and `start_apps` embedded in an assembled executable.
-#[derive(Clone, Copy, Debug)]
-pub struct EmbeddedProjectEntry {
-    /// `[project] entry` (`module:function/arity`), if configured.
-    pub entry: Option<&'static str>,
-    /// `[project] start_apps`, started in order before `entry` runs.
-    pub start_apps: &'static [&'static str],
-}
-
-static EMBEDDED_PROJECT_ENTRY: OnceLock<EmbeddedProjectEntry> = OnceLock::new();
-
-/// Record the project entry `dreamvm build` embedded into this executable.
-///
-/// `run` with no positional arguments starts these applications and calls
-/// the entry function.
-pub fn register_project_entry(entry: EmbeddedProjectEntry) {
-    let _ = EMBEDDED_PROJECT_ENTRY.set(entry);
 }
 
 /// A parsed `[project] entry`.

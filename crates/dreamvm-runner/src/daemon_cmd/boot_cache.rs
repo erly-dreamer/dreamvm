@@ -508,6 +508,7 @@ pub(super) fn select_boot_cache(
         || config.scheduler.max_ets_tables.is_some()
         || config.scheduler.max_ports.is_some()
         || config.scheduler.max_memory.is_some()
+        || config.scheduler.default_max_heap_words != 0
         || config.scheduler.dirty_cpu_schedulers.is_some()
         || config.scheduler.dirty_cpu_schedulers_online.is_some()
         || config.scheduler.dirty_cpu_percentages.is_some()

@@ -36,7 +36,7 @@ $ dreamvm daemon --name api@127.0.0.1 --cookie local-dev --start my_app
 | `--epmd-mode MODE` | Select `auto`, `embedded`, `external`, `private`, or `none` as described below. |
 | `--healthz-addr IP:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
 | `--slice-reductions VALUE` | Set scheduler preemption slice reductions (`>= 1`) or `cooperative` (accepted on `daemon`, `erl`, and `run`; language tools inherit `[vm] slice_reductions` or `DREAMVM_SLICE_REDUCTIONS`). |
-| `--shutdown-time MS` | Bound the daemon's shutdown drain. A positive `MS` forwards `-shutdown_time MS` to OTP `init`, which forces the remaining processes to stop when it fires; `0` means no deadline (unbounded drain). Also set the service manager's stop timeout (`TimeoutStopSec=` / `terminationGracePeriodSeconds`) as the hard wall-clock kill boundary. |
+| `--shutdown-time MS` | Bound the daemon's shutdown drain. A positive `MS` forwards `-shutdown_time MS` to OTP `init`, which forces the remaining processes to stop when it fires; `0` means no deadline (unbounded drain). When omitted, the daemon checks the guest's `-shutdown_time` and then an explicit `[vm] shutdown_timeout`. Also set the service manager's stop timeout (`TimeoutStopSec=` / `terminationGracePeriodSeconds`) as the hard wall-clock kill boundary. |
 | `--shell` | Start an interactive Erlang shell on the node. |
 | `--crashdump-format FORMAT` | Write `text`, `cbor`, or `both` (default) on a fatal fault. |
 | `--check` | Parse and validate `dreamvm.toml`, `vm.args`, `sys.config`, environment overrides, and node/cookie settings without booting the BEAM runtime, loading `.app` files for `start_apps`, or binding sockets. |

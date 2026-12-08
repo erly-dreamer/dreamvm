@@ -112,9 +112,11 @@ booted once its configured applications run and `init` reports `started`.
 
 `--shutdown-time 30000` gives OTP's `init` 30 seconds to stop applications
 before it forces the remaining processes to terminate. Zero lets them drain
-indefinitely. Set a longer wall-clock deadline in the service manager, such
-as the 35 seconds in the examples below. For the interaction with `vm.args`
-and `[vm] shutdown_timeout`, see [VM tuning](vm-tuning.md#shutdown-deadline--shutdown_time-and-code-mode--mode).
+indefinitely. When you omit the option, a guest `-shutdown_time` takes
+precedence over an explicit `[vm] shutdown_timeout` in `dreamvm.toml`. Set a
+longer wall-clock deadline in the service manager, such as the 35 seconds in
+the examples below. For the full precedence rules, see
+[VM tuning](vm-tuning.md#shutdown-deadline--shutdown_time-and-code-mode--mode).
 
 ### Exit status
 

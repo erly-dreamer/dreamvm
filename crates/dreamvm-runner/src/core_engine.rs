@@ -501,6 +501,7 @@ pub(crate) struct CoreVmLimits {
     pub atom: dreamvm_core_word::AtomLimit,
     pub slice_policy: dreamvm_host_runtime::core_vm::SlicePolicy,
     pub max_memory: Option<u64>,
+    pub default_max_heap_words: u64,
 }
 
 pub(crate) const fn core_slice_policy_from_config(
@@ -579,7 +580,13 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
             None => VmIsolate::with_config_and_memory_limit(cfg, limits.max_memory),
         }
     };
-    finish_core_vm_setup(vm, mode, online, jit_startup_grace)
+    finish_core_vm_setup(
+        vm,
+        mode,
+        online,
+        limits.default_max_heap_words,
+        jit_startup_grace,
+    )
 }
 
 pub(crate) fn build_core_vm_from_boot_snapshot(
@@ -595,7 +602,13 @@ pub(crate) fn build_core_vm_from_boot_snapshot(
     let vm =
         VmIsolate::from_snapshot_with_config_and_memory_limit(snapshot, cfg, limits.max_memory)
             .map_err(|e| format!("failed to restore cached boot snapshot: {e}"))?;
-    finish_core_vm_setup(vm, mode, online, jit_startup_grace)
+    finish_core_vm_setup(
+        vm,
+        mode,
+        online,
+        limits.default_max_heap_words,
+        jit_startup_grace,
+    )
 }
 
 /// Projects the runner's scheduler counts and limits onto a VM configuration.
@@ -627,8 +640,18 @@ fn finish_core_vm_setup(
     mut vm: VmIsolate,
     mode: CoreEngineMode,
     online: usize,
+    default_max_heap_words: u64,
     jit_startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
 ) -> Result<VmIsolate, String> {
+    if default_max_heap_words != 0 {
+        let max_heap = dreamvm_core_heap::region::MaxHeapSize {
+            size: default_max_heap_words,
+            ..Default::default()
+        };
+        vm.code_server()
+            .max_heap_size
+            .store(max_heap.pack(), std::sync::atomic::Ordering::Release);
+    }
     vm.claim_os_signals(daemon_cmd::route_os_signal)
         .map_err(|e| format!("failed to claim OS signals: {e}"))?;
     // A restored boot snapshot may already hold some of these modules.

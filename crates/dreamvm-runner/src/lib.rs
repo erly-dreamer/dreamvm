@@ -62,7 +62,10 @@ pub const EXIT_INTERNAL: u8 = 4;
 /// listening is not a command failure, so `BrokenPipe` counts as written. Any
 /// other failure is the caller's to report with its own exit status, instead
 /// of the panic `print!` raises.
-#[cfg(any(feature = "cli", feature = "beam-std"))]
+#[cfg(any(
+    feature = "cli",
+    all(feature = "beam-std", any(feature = "distribution", test))
+))]
 pub(crate) fn write_report<W: std::io::Write>(out: &mut W, bytes: &[u8]) -> std::io::Result<()> {
     match out.write_all(bytes).and_then(|()| out.flush()) {
         Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
@@ -71,7 +74,7 @@ pub(crate) fn write_report<W: std::io::Write>(out: &mut W, bytes: &[u8]) -> std:
 }
 
 /// [`write_report`] to standard output.
-#[cfg(any(feature = "cli", feature = "beam-std"))]
+#[cfg(any(feature = "cli", all(feature = "beam-std", feature = "distribution")))]
 pub(crate) fn write_stdout_report(bytes: &[u8]) -> std::io::Result<()> {
     write_report(&mut std::io::stdout().lock(), bytes)
 }
@@ -228,15 +231,32 @@ rustler::init!(
     load = rustler_compatibility::tests::macro_probe_load
 );
 
+/// `[project] entry` and `start_apps` embedded in an assembled executable.
+#[derive(Clone, Copy, Debug)]
+pub struct EmbeddedProjectEntry {
+    /// `[project] entry` (`module:function/arity`), if configured.
+    pub entry: Option<&'static str>,
+    /// `[project] start_apps`, started in order before `entry` runs.
+    pub start_apps: &'static [&'static str],
+}
+
+pub(crate) static EMBEDDED_PROJECT_ENTRY: std::sync::OnceLock<EmbeddedProjectEntry> =
+    std::sync::OnceLock::new();
+
+/// Record the project entry `dreamvm build` embedded into this executable.
+///
+/// `run` with no positional arguments starts these applications and calls
+/// the entry function.
+pub fn register_project_entry(entry: EmbeddedProjectEntry) {
+    let _ = EMBEDDED_PROJECT_ENTRY.set(entry);
+}
+
 #[cfg(feature = "beam-std")]
 pub use core_engine::DevModeHooks;
 #[cfg(all(feature = "beam-std", feature = "aot"))]
 pub use core_engine::StaticAotModuleSpec;
 #[cfg(all(feature = "cli", feature = "beam-std"))]
-pub use run_cmd::{
-    EmbeddedProjectEntry, ProjectEntry, RunArgs, RunInvocation, entry_erl_flags,
-    parse_project_entry, register_project_entry,
-};
+pub use run_cmd::{ProjectEntry, RunArgs, RunInvocation, entry_erl_flags, parse_project_entry};
 
 /// Registers workstation `dreamvm dev` callbacks from `dreamvm-cli`.
 #[cfg(feature = "beam-std")]
@@ -1784,7 +1804,7 @@ pub(crate) fn parse_mfa(mfa: &str) -> Result<(String, String, u32), String> {
     Ok((module.to_string(), function.to_string(), arity))
 }
 
-#[cfg(all(feature = "cli", feature = "beam-std"))]
+#[cfg(all(feature = "beam-std", any(feature = "cli", test)))]
 fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
     use erly_etf::Term;
     enum Work<'a> {
@@ -1871,7 +1891,7 @@ fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
 
 /// Parse an optionally signed decimal integer of any size, or `None` when
 /// `source` is not one.
-#[cfg(all(feature = "cli", feature = "beam-std"))]
+#[cfg(all(feature = "beam-std", any(feature = "cli", test)))]
 fn parse_integer_arg(source: &str) -> Result<Option<erly_etf::Term>, String> {
     use erly_etf::{BigInt, Sign, Term};
     let (negative, digits) = match source.as_bytes().first() {
@@ -1926,7 +1946,7 @@ fn parse_integer_arg(source: &str) -> Result<Option<erly_etf::Term>, String> {
 }
 
 /// Decode the escapes of a single-quoted atom body: `\'` and `\\`.
-#[cfg(all(feature = "cli", feature = "beam-std"))]
+#[cfg(all(feature = "beam-std", any(feature = "cli", test)))]
 fn unquote_atom(inner: &str) -> Result<String, String> {
     let mut name = String::new();
     name.try_reserve(inner.len())
@@ -1955,7 +1975,7 @@ fn unquote_atom(inner: &str) -> Result<String, String> {
     Ok(name)
 }
 
-#[cfg(all(feature = "cli", feature = "beam-std"))]
+#[cfg(all(feature = "beam-std", any(feature = "cli", test)))]
 fn split_elements(source: &str) -> Result<Vec<&str>, String> {
     let mut elements = Vec::new();
     let mut depth = 0i64;
@@ -2676,11 +2696,13 @@ mod unit_tests {
         args.iter().map(|s| s.to_string()).collect()
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn peer_self_spawn_standard_io_routes() {
         assert!(is_emulator_self_exec(&v(&["-user", "peer"])));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn peer_self_spawn_with_sname_routes() {
         assert!(is_emulator_self_exec(&v(&[
@@ -2688,6 +2710,7 @@ mod unit_tests {
         ])));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn peer_self_spawn_distribution_clause_routes() {
         assert!(is_emulator_self_exec(&v(&[
@@ -2700,6 +2723,7 @@ mod unit_tests {
         ])));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn slave_mk_cmd_vector_routes() {
         assert!(is_emulator_self_exec(&v(&[
@@ -2717,11 +2741,13 @@ mod unit_tests {
         ])));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn peer_self_spawn_leading_emulator_flag_routes() {
         assert!(is_emulator_self_exec(&v(&["+S1:1", "-user", "peer"])));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn leading_emulator_flag_spellings_route() {
         for first in ["+S", "+P", "+K", "+A", "+t", "+MBas", "++S"] {
@@ -2732,6 +2758,7 @@ mod unit_tests {
         }
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn daemon_forward_compat_name_does_not_route() {
         assert!(!is_emulator_self_exec(&v(&[
@@ -2744,6 +2771,7 @@ mod unit_tests {
         ])));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn ct_run_vector_does_not_route() {
         assert!(!is_emulator_self_exec(&v(&[
@@ -2759,6 +2787,7 @@ mod unit_tests {
         ])));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn launcher_own_options_do_not_route() {
         for own in LAUNCHER_OWN_OPTIONS {
@@ -2769,16 +2798,19 @@ mod unit_tests {
         }
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn elixir_user_flag_routes() {
         assert!(is_emulator_self_exec(&v(&["-user", "elixir", "+iex"])));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn empty_args_do_not_route() {
         assert!(!is_emulator_self_exec(&[]));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn a_leading_bare_word_stays_a_subcommand() {
         assert!(!is_emulator_self_exec(&v(&["daemon"])));
@@ -3887,12 +3919,14 @@ mod unit_tests {
         assert_eq!(parse_one("{ }").unwrap(), Term::Tuple(Vec::new()));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn parse_mfa_rejects_arity_beyond_255() {
         assert_eq!(parse_mfa("m:f/255").unwrap().2, 255);
         assert!(parse_mfa("m:f/256").is_err());
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn run_target_keeps_dotted_module_names_and_explicit_paths() {
         let dir = tempfile::tempdir().unwrap();
@@ -3917,6 +3951,7 @@ mod unit_tests {
         assert!(resolve_run_target(Path::new("plain/"), "plain", &path).is_none());
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn parse_mfa_valid() {
         let (m, f, a) = parse_mfa("factorial:fact/1").unwrap();
@@ -3925,16 +3960,19 @@ mod unit_tests {
         assert_eq!(a, 1);
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn parse_mfa_missing_colon() {
         assert!(parse_mfa("factorialfact/1").is_err());
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn parse_mfa_missing_slash() {
         assert!(parse_mfa("factorial:fact").is_err());
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn parse_mfa_bad_arity() {
         assert!(parse_mfa("factorial:fact/xyz").is_err());
@@ -4000,6 +4038,7 @@ mod unit_tests {
         );
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn inspect_write_failure_is_an_error_not_a_panic() {
         struct Closed;
@@ -4015,6 +4054,7 @@ mod unit_tests {
     }
 
     /// A buffered writer reports its failure when flushed, not when written.
+    #[cfg(feature = "cli")]
     #[test]
     fn inspect_flush_failure_is_an_error_not_a_panic() {
         struct FlushFails;
@@ -4030,6 +4070,7 @@ mod unit_tests {
         assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn chunk_summary_reads_the_container_without_loading_code() {
         let bytes = dreamvm_test_support::fixtures::fixture_bytes("factorial");
@@ -4040,6 +4081,7 @@ mod unit_tests {
         assert!(summary.lines().last().unwrap().starts_with("MD5: "));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn chunk_summary_ignores_empty_optional_chunks_and_unloadable_code() {
         let bytes = dreamvm_test_support::fixtures::fixture_bytes("factorial");

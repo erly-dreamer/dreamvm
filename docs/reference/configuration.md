@@ -162,7 +162,7 @@ $ dreamvm config effective --locked --json
 | `beam` | table | unset | Single BEAM producer (`{ kind = "mix" \| "gleam" \| "rebar3", project?, manifest?, tool?, profile?, timeout_seconds? }`). Shorthand for a one-element `beam_projects`; a table may not set both. |
 | `beam_projects` | array of tables | `[]` | Ordered multi-producer list (`[[project.beam_projects]]`). Across files, profiles, and targets, `beam` and `beam_projects` act as one setting: the highest-precedence table that sets either one supplies the whole producer list, and `beam_projects = []` there means no producers. |
 | `applications` | array of tables | `[]` | Pre-built OTP application directories (`[[project.applications]]` with `name`, `path`, optional `version`). |
-| `start_apps` | array of strings | `[]` | OTP applications started automatically via `application:ensure_all_started/1` in order after `.boot` finishes; any startup error stops daemon boot before readiness is published. |
+| `start_apps` | array of strings | `[]` | OTP applications started automatically via `application:ensure_all_started/1` in order after `.boot` finishes; any startup error stops daemon boot before readiness is published. An assembled daemon falls back to its embedded list when no configuration file or `--start` is supplied. |
 | `code_paths` | array of paths | `[]` | Extra `ebin` directories, searched in this order. They act as `-pa` directories below the command line's own, so they come before bundled applications, OTP, and `ERL_LIBS`. With `-mode embedded`, an explicit `-path` replaces them, as it does `-pa`. |
 
 ### `[rust]`
@@ -262,25 +262,18 @@ Duration fields accept integer seconds or unit-suffixed strings (`"500ms"`,
 strings (`"64KiB"`, `"512MiB"`, `"2GiB"`, `"10MB"`). Both parsers strip
 underscores from the numeric part before parsing (`"1_000ms"`, `"2_GiB"`).
 
-Several `[vm]` and `[limits]` settings are resolved into
-`dreamvm config effective` for host/SDK configuration consumers while
-`dreamvm daemon` reads OTP runtime flags or relies on the service manager:
-
 - `[vm] async_threads`, `[limits] max_atoms`, and `[limits] max_ports` set the
   running VM's values when the launch has no `+A <N>`, `+t <N>`, or `+Q <N>`
-  flag (in `vm.args` or trailing `--` arguments). `async_threads` and
-  `max_ports` in turn override an inherited `ERL_THREAD_POOL_SIZE` and
-  `ERL_MAX_PORTS`. With none of these set, the VM starts `1` async thread.
-- For the default process heap cap, `dreamvm daemon` reads `+hmax` /
-  `erlang:system_flag(max_heap_size, ...)`; `[limits] default_max_heap_words`
-  is resolved in `dreamvm config effective` for host/SDK configuration
-  consumers.
-- `[vm] shutdown_timeout` is resolved in `dreamvm config effective` for host/SDK
-  consumers; `dreamvm daemon` does not read it. Bound the daemon's `SIGTERM`
-  drain with `--shutdown-time MS` (a positive `MS` forwards `-shutdown_time` to
-  OTP `init`; `0` is an unbounded drain) and set the service manager's stop
-  timeout (`TimeoutStopSec=` in `systemd`, `terminationGracePeriodSeconds` in
-  Kubernetes) as the hard wall-clock kill boundary.
+  flag. `async_threads` and `max_ports` also take precedence over inherited
+  `ERL_THREAD_POOL_SIZE` and `ERL_MAX_PORTS`. The daemon defaults to four async
+  threads.
+- `[limits] default_max_heap_words` sets the default per-process heap ceiling.
+  Erlang code can change that default with `erlang:system_flag(max_heap_size, ...)`.
+- The daemon takes its shutdown deadline from `--shutdown-time MS`, a guest
+  `-shutdown_time` flag, or an explicit `[vm] shutdown_timeout`, in that order.
+  With none of these set, the drain has no deadline. The service manager's stop
+  timeout is the hard wall-clock kill boundary.
+
 - `vm.dirty_cpu_schedulers` and `vm.dirty_io_schedulers` configure OTP-compatible
   readback and pool sizing (`dirty_cpu_schedulers` does not create a separate
   dirty-CPU scheduler thread pool; see [VM tuning](operations/vm-tuning.md)).
@@ -290,15 +283,15 @@ Several `[vm]` and `[limits]` settings are resolved into
 | `vm.schedulers` | `1..=1024` | logical CPUs | Normal scheduler thread count (`+S`). Sets total and starts all online; use `+S N:M` in `vm.args` when initial online count differs. |
 | `vm.dirty_cpu_schedulers` | `1..=1024` | matches `schedulers` | Dirty CPU scheduler thread count (`+SDcpu`). |
 | `vm.dirty_io_schedulers` | `1..=1024` | `10` | Dirty I/O scheduler thread count (`+SDio`). |
-| `vm.async_threads` | `1..=1024` | `4` | Async worker count (`+A`). A VM where nothing sets it starts `1`. |
+| `vm.async_threads` | `1..=1024` | `4` | Async worker count (`+A`). An unnamed `erl`-compatible launch defaults to `1`. |
 | `vm.slice_reductions` | integer `>= 1` or `"cooperative"` | `4000` | Preemption reduction slice budget per scheduler turn (`"cooperative"` disables reduction preemption). |
-| `vm.shutdown_timeout` | duration (`"10s"`, `"500ms"`) | `"10s"` | Graceful shutdown timeout resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, enforce the hard OS deadline via `TimeoutStopSec=` / `terminationGracePeriodSeconds`). |
+| `vm.shutdown_timeout` | duration (`"10s"`, `"500ms"`) | `"10s"` | Graceful shutdown timeout shown by `dreamvm config effective`. The daemon applies this setting only when configured explicitly and when the command line and guest flags leave it unset. |
 | `limits.max_memory` | byte size (`"2GiB"`, `"512MiB"`, or integer) | unlimited (`0`) | Hard origin-accounted memory ceiling across heaps, binaries, ETS, atoms, and code. |
 | `limits.max_processes` | `1024..=134217727` | `1048576` | Process table limit (`+P`, rounded up to power of two except at maximum). |
 | `limits.max_atoms` | `8192..=2147483647` | `1048576` | Atom table limit (`+t`). |
 | `limits.max_ets_tables` | `1..=2147483647` | `65536` | ETS table limit (`+e`). |
 | `limits.max_ports` | `1024..=134217727` | `65536` | Port table limit (`+Q`). |
-| `limits.default_max_heap_words` | integer | `0` | Default per-actor `max_heap_size` in words (`0` means unbounded) resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, pass `+hmax` or call `erlang:system_flag(max_heap_size, ...)`). |
+| `limits.default_max_heap_words` | integer | `0` | Default per-process `max_heap_size` in words (`0` means unbounded). |
 
 ### `[node]` and `[node.tls]`
 

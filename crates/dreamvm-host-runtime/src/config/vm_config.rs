@@ -884,9 +884,12 @@ pub struct SchedulerConfig {
     /// Optional VM memory ceiling in bytes (`DREAMVM_MAX_MEMORY`, `[limits] max_memory`).
     pub max_memory: Option<u64>,
 
+    /// Default per-process heap ceiling in words. Zero leaves heaps unbounded.
+    pub default_max_heap_words: u64,
+
     /// `+A <N>`, async thread pool size (`DREAMVM_ASYNC_THREADS`, `[vm] async_threads`).
     ///
-    /// `None` uses the default of 1.
+    /// `None` leaves the default to the launcher.
     pub async_threads: Option<u32>,
 
     /// `+S <N>` / `+S <N>:<M>`, scheduler thread count (total).

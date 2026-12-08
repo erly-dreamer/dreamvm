@@ -353,18 +353,35 @@ pub(super) fn resolve_config(
         erl_tool,
         read_cookie: true,
     };
-    resolve_launch_config(args, release_layout, &cli, env, resolution)
+    let mut launch = resolve_launch_config(args, release_layout, &cli, env, resolution)?;
+    let embedded = crate::EMBEDDED_PROJECT_ENTRY
+        .get()
+        .map_or(&[][..], |entry| entry.start_apps);
+    launch.apply_embedded_start_apps(&args.start, embedded);
+    Ok(launch)
 }
 
 /// A launch's resolved configuration.
 pub(super) struct ResolvedLaunch {
-    #[cfg_attr(not(feature = "cli"), expect(dead_code))]
     loaded: LoadedConfig,
     pub(super) config: VmConfig,
     #[cfg_attr(not(feature = "cli"), expect(dead_code))]
     vm_flags: VmFlags,
     /// Whether OTP's own sources give a log level other than `config`'s.
     pub(super) otp_level_differs: bool,
+    /// `[vm] shutdown_timeout` from the TOML config, in milliseconds.
+    pub(super) shutdown_timeout_ms: Option<u64>,
+}
+
+impl ResolvedLaunch {
+    fn apply_embedded_start_apps(&mut self, cli_start: &[String], embedded: &[&str]) {
+        if self.loaded.file.is_none() && cli_start.is_empty() {
+            self.config
+                .boot
+                .start_apps
+                .extend(embedded.iter().map(|app| (*app).to_owned()));
+        }
+    }
 }
 
 /// How one command resolves a launch.
@@ -447,6 +464,12 @@ fn resolve_launch_config(
                 _ => None,
             })
     };
+    let shutdown_timeout_ms = match resolved.provenance_of("vm.shutdown_timeout") {
+        Some(rung) if *rung != ConfigRung::Default => {
+            Some(resolved.effective.shutdown_timeout.as_millis())
+        }
+        _ => None,
+    };
     let config = resolved.to_vm_config(dir, &vm_flags, epmd_module);
     let otp_level_differs = match otp_level {
         None => config.logging.level != "notice",
@@ -458,6 +481,7 @@ fn resolve_launch_config(
         config,
         vm_flags,
         otp_level_differs,
+        shutdown_timeout_ms,
     })
 }
 
@@ -1374,6 +1398,9 @@ mod shim_cache_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreamvm_host_runtime::config::unified::{
+        UnifiedDreamToml, UnifiedResolveInputs, resolve_unified,
+    };
 
     #[test]
     fn a_bare_config_flag_naming_the_release_file_is_not_read_twice() {
@@ -1402,5 +1429,49 @@ mod tests {
         args.launch_flags = Some(args.launch_flags().unwrap().into_owned());
         drop_repeated_release_config(&mut args);
         assert_eq!(flags(&args), ["-config"]);
+    }
+    #[test]
+    fn embedded_apps_are_used_only_without_launch_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("launch.toml");
+        let empty = "[project]\nstart_apps = []\n";
+        std::fs::write(&file, empty).unwrap();
+        for (manifest_path, config_path, start, expected) in [
+            (None, None, vec![], vec!["embedded"]),
+            (Some(file.clone()), None, vec![], vec![]),
+            (None, Some(file), vec![], vec![]),
+            (None, None, vec!["explicit".to_owned()], vec![]),
+        ] {
+            let args = DaemonArgs {
+                manifest: manifest_path,
+                config: config_path,
+                start,
+                ..DaemonArgs::default()
+            };
+            let mut launch = resolve_config(&args, None, false, &[]).unwrap();
+            launch.apply_embedded_start_apps(&args.start, &["embedded"]);
+            assert_eq!(launch.config.boot.start_apps, expected);
+        }
+    }
+
+    #[test]
+    fn daemon_async_threads_match_the_effective_config() {
+        let args = DaemonArgs {
+            beam_env: BeamEnvMode::Empty,
+            ..DaemonArgs::default()
+        };
+        for source in ["", "[vm]\nasync_threads = 7\n"] {
+            let resolved = resolve_unified(&UnifiedResolveInputs {
+                subcommand: SubcommandKind::Daemon,
+                base_file: Some(UnifiedDreamToml::parse(source).unwrap()),
+                ..UnifiedResolveInputs::default()
+            })
+            .unwrap();
+            let config = resolved.to_vm_config(Path::new("."), &VmFlags::default(), None);
+            let threads =
+                resolved_async_threads(&args, config.scheduler.async_threads, true).unwrap();
+            assert_eq!(threads, resolved.effective.async_threads);
+        }
+        assert_eq!(resolved_async_threads(&args, None, false).unwrap(), 1);
     }
 }

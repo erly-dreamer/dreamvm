@@ -230,22 +230,10 @@ fn run_core_node_inner(
     } = resolve_scheduler_counts(&config.scheduler)?;
 
     let (vm_flags, _) = parse_launch_vm_flags(&args)?;
-    let limits = CoreVmLimits {
-        process: resolve_process_limit(config.scheduler.max_processes)?,
-        atom: resolve_atom_limit(config.scheduler.max_atoms)?,
-        slice_policy: crate::core_engine::core_slice_policy_from_config(
-            config.scheduler.slice_reductions,
-        ),
-        max_memory: config.scheduler.max_memory,
-    };
+    let limits = resolve_core_vm_limits(&config.scheduler)?;
     // `dreamvm daemon` is the launcher; the `erl`-family tools arrive with erlexec's flags.
     let daemon = !launch_state.erlexec_prepared;
-    let async_threads = resolved_async_threads(
-        &args,
-        config.scheduler.async_threads,
-        daemon,
-        config.node.is_some(),
-    )?;
+    let async_threads = resolved_async_threads(&args, config.scheduler.async_threads, daemon)?;
     let jit_startup_grace = launch_state
         .elixir_cli_startup
         .then(|| Arc::new(AtomicBool::new(true)));
@@ -264,7 +252,11 @@ fn run_core_node_inner(
     let config = with_policy_cookie(config, &cookie_home)?;
     select_guest_cookie(&mut guest.flags, &config, &cookie_home);
     select_guest_node(&mut guest, &args, selected_node.as_deref(), &config)?;
-    select_guest_shutdown_time(&mut guest.flags, args.shutdown_time);
+    select_guest_shutdown_time(
+        &mut guest.flags,
+        args.shutdown_time,
+        launch_state.shutdown_timeout_ms,
+    );
 
     let mut start_apps: Vec<String> = Vec::new();
     for app in config.boot.start_apps.iter().chain(&args.start) {
@@ -1155,9 +1147,20 @@ fn restored_or_cold<T>(
     }
 }
 
-/// Give `init` the `--shutdown-time` deadline: its `-shutdown_time` flag, which
-/// replaces the launch's own. `0` is no deadline, so it removes them.
-fn select_guest_shutdown_time(flags: &mut Vec<GuestFlag>, shutdown_time: Option<u64>) {
+/// Select the deadline passed to OTP init. A DREAM deadline of zero removes
+/// the flag because OTP treats `-shutdown_time 0` as an immediate timeout.
+fn select_guest_shutdown_time(
+    flags: &mut Vec<GuestFlag>,
+    cli_ms: Option<u64>,
+    configured_ms: Option<u64>,
+) {
+    let shutdown_time = cli_ms.or_else(|| {
+        if flags.iter().any(|(name, _)| name == "-shutdown_time") {
+            None
+        } else {
+            configured_ms
+        }
+    });
     let Some(milliseconds) = shutdown_time else {
         return;
     };
@@ -1849,7 +1852,6 @@ pub(super) fn resolved_async_threads(
     args: &DaemonArgs,
     configured_async_threads: Option<u32>,
     is_daemon: bool,
-    is_distributed: bool,
 ) -> Result<usize, DaemonError> {
     if let Some(requested) = parse_launch_vm_flags(args)?.0.async_threads {
         if !(1..=1024).contains(&requested) {
@@ -1873,10 +1875,10 @@ pub(super) fn resolved_async_threads(
     if let Some(configured) = inherited.as_deref() {
         return Ok(otp_async_threads_from_env(configured));
     }
-    if !is_daemon && !is_distributed {
+    if !is_daemon {
         return Ok(1);
     }
-    Ok(1)
+    Ok(dreamvm_host_runtime::config::unified::DEFAULT_ASYNC_THREADS)
 }
 
 const ELIXIR_STARTUP_PREWARM_COHORT: &[&str] = &[
@@ -2484,6 +2486,16 @@ fn resolve_atom_limit(requested: Option<u64>) -> Result<dreamvm_core_word::AtomL
     }
 }
 
+fn resolve_core_vm_limits(config: &SchedulerConfig) -> Result<CoreVmLimits, DaemonError> {
+    Ok(CoreVmLimits {
+        process: resolve_process_limit(config.max_processes)?,
+        atom: resolve_atom_limit(config.max_atoms)?,
+        slice_policy: crate::core_engine::core_slice_policy_from_config(config.slice_reductions),
+        max_memory: config.max_memory,
+        default_max_heap_words: config.default_max_heap_words,
+    })
+}
+
 /// `+P` or `[scheduler] max_processes`, already range-checked by `dreamvm-host-runtime`.
 fn resolve_process_limit(
     requested: Option<u64>,
@@ -2525,15 +2537,8 @@ pub(crate) fn resolve_run_vm_settings(
     let default_args = DaemonArgs::default();
     let default_flags = dreamvm_host_runtime::config::VmFlags::default();
     let async_threads =
-        resolved_async_threads(&default_args, config.scheduler.async_threads, false, false)?;
-    let limits = CoreVmLimits {
-        process: resolve_process_limit(config.scheduler.max_processes)?,
-        atom: resolve_atom_limit(config.scheduler.max_atoms)?,
-        slice_policy: crate::core_engine::core_slice_policy_from_config(
-            config.scheduler.slice_reductions,
-        ),
-        max_memory: config.scheduler.max_memory,
-    };
+        resolved_async_threads(&default_args, config.scheduler.async_threads, false)?;
+    let limits = resolve_core_vm_limits(&config.scheduler)?;
     Ok(ResolvedRunVmSettings {
         scheduler_total: counts.total,
         scheduler_online: counts.online,
@@ -2959,28 +2964,75 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_time_replaces_the_guests_init_flag() {
-        let flags = |ms: Option<u64>| {
-            let mut flags = vec![
-                guest_flag("-shutdown_time", ["5000"]),
-                guest_flag("-noshell", [""; 0]),
-                guest_flag("-shutdown_time", ["7"]),
-            ];
-            select_guest_shutdown_time(&mut flags, ms);
+    fn shutdown_timeout_respects_cli_guest_and_explicit_config_precedence() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("dreamvm.toml");
+        let resolve_timeout = |raw| {
+            std::fs::write(&file, raw).unwrap();
+            let args = DaemonArgs {
+                manifest: Some(file.clone()),
+                ..DaemonArgs::default()
+            };
+            config::resolve_config(&args, None, false, &[])
+                .unwrap()
+                .shutdown_timeout_ms
+        };
+        let default = resolve_timeout("");
+        assert_eq!(default, None);
+        let explicit = resolve_timeout("[vm]\nshutdown_timeout = \"250ms\"\n");
+        assert_eq!(explicit, Some(250));
+        let guest = |ms| vec![guest_flag("-shutdown_time", [ms])];
+        let flags = |mut flags: Vec<GuestFlag>, cli, configured| {
+            select_guest_shutdown_time(&mut flags, cli, configured);
             flags
                 .iter()
-                .map(|(name, values)| {
-                    let values: Vec<_> = values.iter().map(lossy_text).collect();
-                    format!("{name} {}", values.join(" ")).trim_end().to_owned()
+                .flat_map(|(name, values)| {
+                    std::iter::once(name.clone()).chain(values.iter().map(lossy_text))
                 })
                 .collect::<Vec<_>>()
         };
+        assert!(flags(vec![], None, default).is_empty());
+        assert_eq!(flags(vec![], None, explicit), ["-shutdown_time", "250"]);
         assert_eq!(
-            flags(None),
-            ["-shutdown_time 5000", "-noshell", "-shutdown_time 7"]
+            flags(guest("5000"), None, default),
+            ["-shutdown_time", "5000"]
         );
-        assert_eq!(flags(Some(250)), ["-shutdown_time 250", "-noshell"]);
-        assert_eq!(flags(Some(0)), ["-noshell"]);
+        assert_eq!(
+            flags(guest("5000"), None, explicit),
+            ["-shutdown_time", "5000"]
+        );
+        assert_eq!(
+            flags(guest("5000"), Some(125), explicit),
+            ["-shutdown_time", "125"]
+        );
+        assert!(flags(guest("5000"), Some(0), explicit).is_empty());
+    }
+
+    #[test]
+    fn configured_heap_limit_reaches_the_vms_process_default() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("dreamvm.toml");
+        std::fs::write(&file, "[limits]\ndefault_max_heap_words = 65536\n").unwrap();
+        let args = DaemonArgs {
+            manifest: Some(file),
+            ..DaemonArgs::default()
+        };
+        let config = config::resolve_config(&args, None, false, &[])
+            .unwrap()
+            .config;
+        let limits = resolve_core_vm_limits(&config.scheduler).unwrap();
+        let vm = build_core_vm_configured_with_jit_grace(
+            CoreEngineMode::Interp,
+            1,
+            1,
+            limits,
+            Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+            None,
+        )
+        .unwrap();
+        let limit = vm.code_server().system_max_heap_size();
+        assert_eq!(limit.size, 65536);
+        assert!(limit.kill);
     }
 
     fn lossy_text(arg: &InitArg) -> String {
