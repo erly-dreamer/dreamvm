@@ -4,6 +4,7 @@
 //! supervision built directly over [`crate::core_host`].
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 #[cfg(any(feature = "beam-core", feature = "config"))]
@@ -181,6 +182,60 @@ impl From<tokio::task::JoinError> for ShutdownError {
         } else {
             Self::HostTaskPanicked { source }
         }
+    }
+}
+
+/// Error from [`Vm::run`] or [`Vm::run_blocking`].
+///
+/// `Boot` means the VM never started, so no body result exists.
+/// `Shutdown` means the body completed and produced `output`, but the
+/// background shutdown task failed.
+pub enum VmRunError<R> {
+    /// The VM failed to boot.
+    Boot(BootError),
+    /// The body ran to completion, but the shutdown task failed.
+    Shutdown {
+        /// The value the body returned before the shutdown failed.
+        output: R,
+        /// Why the shutdown task failed.
+        error: ShutdownError,
+    },
+}
+
+impl<R> fmt::Display for VmRunError<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Boot(e) => fmt::Display::fmt(e, f),
+            Self::Shutdown { error, .. } => write!(f, "VM shutdown failed: {error}"),
+        }
+    }
+}
+
+impl<R: fmt::Debug> fmt::Debug for VmRunError<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Boot(e) => f.debug_tuple("Boot").field(e).finish(),
+            Self::Shutdown { output, error } => f
+                .debug_struct("Shutdown")
+                .field("output", output)
+                .field("error", error)
+                .finish(),
+        }
+    }
+}
+
+impl<R: fmt::Debug> std::error::Error for VmRunError<R> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Boot(e) => Some(e),
+            Self::Shutdown { error, .. } => Some(error),
+        }
+    }
+}
+
+impl<R> From<BootError> for VmRunError<R> {
+    fn from(e: BootError) -> Self {
+        Self::Boot(e)
     }
 }
 
@@ -14021,38 +14076,47 @@ impl Vm {
         self.node.verify_beam_module_exports_for(declarations)
     }
 
-    /// Starts an embedded [`Vm`] from `config`, executes `body(node)` asynchronously,
-    /// and guarantees bounded graceful [`Self::stop`] on both `Ok` and early `?` `Err`
-    /// returns, surfacing the body's result and the stop's result.
+    /// Starts an embedded [`Vm`] from `config`, runs `body(node)` asynchronously, and
+    /// guarantees bounded graceful [`Self::stop`] on both `Ok` and early `?` `Err` returns.
     ///
-    /// The body's result is returned even when the stop's background task
-    /// fails; that failure is the second element's [`ShutdownError`], distinct
-    /// from [`ShutdownOutcome::TimedOut`], which reports an expired drain.
+    /// On success the body's result and the [`ShutdownOutcome`] are returned together.
+    /// [`VmRunError::Boot`] means the VM never started (no body result). A
+    /// failed shutdown task is [`VmRunError::Shutdown`], which carries both the
+    /// body's output and the [`ShutdownError`]; this is distinct from
+    /// [`ShutdownOutcome::TimedOut`], which reports an expired drain.
     ///
     /// # Errors
     ///
-    /// Returns [`BootError`] if VM startup fails.
+    /// Returns [`VmRunError::Boot`] if VM startup fails, or
+    /// [`VmRunError::Shutdown`] if the shutdown task fails after the body completes.
     pub async fn run<F, R>(
         config: VmConfig,
         body: F,
-    ) -> Result<(R, Result<ShutdownOutcome, ShutdownError>), BootError>
+    ) -> Result<(R, ShutdownOutcome), VmRunError<R>>
     where
         F: AsyncFnOnce(Node) -> R,
     {
         let vm = Self::start(config).await?;
         let node = vm.node().clone();
         let out = body(node).await;
-        Ok((out, vm.stop().await))
+        match vm.stop().await {
+            Ok(outcome) => Ok((out, outcome)),
+            Err(error) => Err(VmRunError::Shutdown { output: out, error }),
+        }
     }
 
     /// Blocking twin of [`Self::run`]: starts an embedded [`Vm`], executes `body(node)`,
     /// and guarantees bounded graceful [`Self::stop_blocking`] on both `Ok` and early `?`
-    /// `Err` returns, surfacing `(R, ShutdownOutcome)`.
+    /// `Err` returns.
     ///
     /// # Errors
     ///
-    /// Returns [`BootError`] if VM startup fails.
-    pub fn run_blocking<F, R>(config: VmConfig, body: F) -> Result<(R, ShutdownOutcome), BootError>
+    /// Returns [`VmRunError::Boot`] if VM startup fails. The blocking stop path
+    /// cannot fail, so [`VmRunError::Shutdown`] is never returned here.
+    pub fn run_blocking<F, R>(
+        config: VmConfig,
+        body: F,
+    ) -> Result<(R, ShutdownOutcome), VmRunError<R>>
     where
         F: FnOnce(Node) -> R,
     {

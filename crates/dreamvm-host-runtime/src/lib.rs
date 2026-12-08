@@ -212,7 +212,7 @@ pub use sdk::{
     SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
     SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx,
     TrapSignalError, TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate,
-    TypedImport, Vm, VmConfig, WaitError, atom, classify_delivery_slab, home,
+    TypedImport, Vm, VmConfig, VmRunError, WaitError, atom, classify_delivery_slab, home,
 };
 #[cfg(feature = "runtime-base")]
 #[doc(hidden)]

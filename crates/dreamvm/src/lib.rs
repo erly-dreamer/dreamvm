@@ -658,7 +658,7 @@ pub mod embed {
         ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError, ConfigError,
         DEFAULT_SLICE_REDUCTIONS, LimitError, MAX_SCHEDULERS, ProcessLimit, SchedulerTopology,
         SchedulerTopologyError, ShutdownError, ShutdownOutcome, SliceBudgetHandle, SlicePolicy,
-        SlicePolicyError, Vm, VmConfig,
+        SlicePolicyError, Vm, VmConfig, VmRunError,
     };
 }
 

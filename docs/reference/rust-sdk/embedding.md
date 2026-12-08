@@ -29,10 +29,10 @@ VM alive, and operations on a stopped VM return `VmStopped`.
   scheduler threads (`ShutdownOutcome::{Drained, TimedOut, Halted { status }}`).
   Dropping `Vm` skips the cooperative drain and proceeds to teardown.
 - `Vm::run(config, f).await` / `Vm::run_blocking(config, f)`: scope a VM to one
-  closure and guarantee bounded `stop` on both `Ok` and `Err` returns. The
-  async `run` returns the closure's result with the stop's
-  `Result<ShutdownOutcome, ShutdownError>`, so a failed shutdown task stays
-  distinct from a `TimedOut` drain:
+  closure and guarantee bounded `stop` on both `Ok` and `Err` returns.
+  `VmRunError::Boot` means the VM never started; `VmRunError::Shutdown` carries
+  the body's output alongside the `ShutdownError`, distinct from
+  `ShutdownOutcome::TimedOut` which reports an expired drain:
 
 ```rust
 use dreamvm::prelude::*;
