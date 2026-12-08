@@ -18,8 +18,8 @@ rationale and workload selection, see
 
 | Cargo feature combination | Exposed `dreamvm::grain` surface |
 | --- | --- |
-| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `ActivationMode`, `DurabilityMode`, `FsWalConfig`, `FsWalGrainStore`, `GrainCodec`, `GrainEpoch`, `GrainError`, `GrainHost`, `GrainHostInfo`, `GrainId`, `GrainKey`, `GrainOptions`, `HotGrainSnapshot`, `InMemoryGrainStore`, `JournalFilter`, `MergeFn`, `Node::evict_and_purge_grain_blocking`, `PartitionPolicy`, `ReconcileRefusal`, `ReentrancyPolicy`, `ReminderDelivery`, `ReminderId`, `ReminderSchedule`, `RequestId`, `StorageError`, `SyncGrainCtx`, `SyncGrainRef`, `SyncGrainSpec`; custom storage SPI and fault-injection types live under `dreamvm::grain::storage` (`GrainStorageAdapter`, `StoreId`, `StaleEpoch`, `LoadedGrainRecord`, `RewriteLoadOutcome`, `ListKeysPage`, `SnapshotRecord`, `SnapshotPayloadKind`, `JournalRecord`, `JournalTurnKind`, `ReminderRecord`, `BranchId`, `BranchMeta`, `BranchRecord`, `ChainId`, `DedupEntry`, `DedupKey`, `MemFaultInjector`, `FaultAction`, `FaultOp`, `encode_grain_bytes`, `decode_grain_bytes`) |
-| `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_in_memory`, `Node::grain`, `Node::call_dynamic_grain`, `Node::call_dynamic_grain_blocking`, `Node::cast_dynamic_grain`, `GrainRef::call_with_timeout`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_blocking`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
+| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `ActivationMode`, `DurabilityMode`, `FsWalConfig`, `FsWalGrainStore`, `GrainCodec`, `GrainEpoch`, `GrainError`, `GrainHost`, `GrainHostInfo`, `GrainId`, `GrainKey`, `GrainOptions`, `HotGrainSnapshot`, `InMemoryGrainStore`, `JournalFilter`, `MergeFn`, `Node::evict_and_purge_grain_blocking`, `Node::passivate_grain_barrier_blocking`, `Node::await_grain_passivation`, `Node::sweep_idle_grains_now`, `PassivationOutcome`, `SweepOutcome`, `PartitionPolicy`, `ReconcileRefusal`, `ReentrancyPolicy`, `ReminderDelivery`, `ReminderId`, `ReminderSchedule`, `RequestId`, `StorageError`, `SyncGrainCtx`, `SyncGrainRef`, `SyncGrainSpec`; custom storage SPI and fault-injection types live under `dreamvm::grain::storage` (`GrainStorageAdapter`, `StoreId`, `StaleEpoch`, `LoadedGrainRecord`, `RewriteLoadOutcome`, `ListKeysPage`, `SnapshotRecord`, `SnapshotPayloadKind`, `JournalRecord`, `JournalTurnKind`, `ReminderRecord`, `BranchId`, `BranchMeta`, `BranchRecord`, `ChainId`, `DedupEntry`, `DedupKey`, `MemFaultInjector`, `FaultAction`, `FaultOp`, `encode_grain_bytes`, `decode_grain_bytes`) |
+| `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_in_memory`, `Node::grain`, `Node::call_dynamic_grain`, `Node::call_dynamic_grain_blocking`, `Node::cast_dynamic_grain`, `Node::passivate_grain_barrier`, `Node::sweep_idle_grains_now_async`, `GrainRef::call_with_timeout`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_blocking`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
 | `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `NamedVm::enable_cluster_grains`, `GrainRef::migrate_to`, `GrainRef::migrate_to_blocking`, `ClusterGrainCoordinator`, `ClusterGrainResidence` |
 
 ## Identity, tokens, and codec traits
@@ -59,6 +59,44 @@ implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
   decodes canonical ETF v131 bytes into `T` (useful inside `upcast` and
   `upcast_entry`), returning `Err(GrainError::CorruptSnapshot(_))` on malformed
   or mismatched payloads.
+
+### `JsonState<T>`
+
+`dreamvm::grain::JsonState<T>` (re-export of `dreamvm::codec::Json<T>`, `features = ["serde"]`)
+wraps `T` in a newtype that serializes/deserializes as JSON text via serde.
+A `GrainSpec` or `SyncGrainSpec` with `type State = JsonState<MyState>` stores
+and restores its state as JSON.
+
+### `GrainInitContext`
+
+`GrainInitContext<'a>` is passed to `GrainSpec::initial_state_with` and
+`SyncGrainSpec::initial_state_with` when a grain activates for the first time
+(or loads with no stored state). It carries:
+
+- `config::<C>() -> Option<&C>`: the typed config value passed to
+  `register_grain_with` or `register_sync_grain_with`, downcast to `C`.
+- `extension::<T>() -> Option<Arc<T>>`: a VM extension from the shared
+  `Arc<VmExtensions>`.
+
+### `PassivationOutcome` and `SweepOutcome`
+
+`PassivationOutcome` describes the result of a passivation barrier:
+
+| Variant | Meaning |
+|---|---|
+| `Passivated { epoch }` | Clean passivation at the given epoch. |
+| `AlreadyCold` | No activation existed. |
+| `Fenced(GrainError)` | Activation was fenced (zombie kill, lease expiry). |
+| `Migrated { epoch, destination }` | Activation migrated to another node. |
+| `Evicted { epoch }` | Activation was evicted without passivation. |
+| `Shutdown` | The grain host shut down. |
+
+`SweepOutcome` summarizes an idle grain sweep:
+
+- `passivated: usize`: grains that passivated successfully.
+- `already_cold: usize`: grains that were already cold.
+- `timed_out: usize`: grains that could not complete before the deadline.
+- `failed: Vec<(GrainKey, GrainError)>`: grains that failed to passivate.
 
 ### Monotonic and causal tokens
 
@@ -307,6 +345,11 @@ configurations without Tokio:
   running turns finish; their queued and later calls run on the new registration. A call
   that was starting a grain at that moment can fail with
   `GrainError::HandoffFailed`. Registering it unchanged keeps its grains running.
+- `node.register_grain_with::<G: GrainSpec, C: Send + Sync + 'static>(store: Arc<dyn GrainStorageAdapter>, config: C) -> Result<(), GrainError>`:
+  like `register_grain` but attaches a typed `config` value
+  that the grain receives through `GrainInitContext::config::<C>()` during `initial_state_with`.
+- `node.register_sync_grain_with::<G: SyncGrainSpec, C: Send + Sync + 'static>(store: Arc<dyn GrainStorageAdapter>, config: C) -> Result<(), GrainError>`:
+  sync equivalent.
 - `node.register_grain_in_memory::<G: GrainSpec>() -> Result<Arc<InMemoryGrainStore>, GrainError>`
 - `node.grain::<G: GrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> GrainRef<G>`
 - `node.call_dynamic_grain::<K: GrainId, Req: GrainCodec, Resp: GrainCodec>(grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`, and blocking sibling `call_dynamic_grain_blocking`):
@@ -392,24 +435,45 @@ configurations without Tokio:
 - `sweep_idle_grains(self: &Arc<Self>, now_mono_ms: u64)`: passivates resident
   grains whose `idle_timeout` has elapsed. A grain keeps the `idle_timeout` it
   was activated with.
-- `passivate_grain_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<(), GrainError>`:
+- `passivate_grain_barrier_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<PassivationOutcome, GrainError>`:
   forces clean passivation (invoking `on_passivate` and writing a fenced
-  snapshot when durable) and returns once it is done. The running turn finishes
-  first, and so do requests a `GrainSpec` or BEAM grain queued earlier. Later
-  requests wait, so steady traffic
-  cannot hold the passivation off. A Rust `GrainSpec` grain with requests waiting
-  by then saves its state and keeps its activation to run them; a BEAM grain runs
-  them on its next activation. If that activation cannot start, those requests
-  fail and the passivation still succeeds. With `ReentrancyPolicy::Interleave`,
-  where a turn may wait for a later request, later requests still start, and the
-  passivation, like a branch merge, waits for a moment with no turn running. Passivation needs the same admission as a
-  turn: a `PartitionPolicy::Consistency` grain without its quorum lease returns
-  the refusal, keeps its activation, and writes nothing. A failed passivation
-  returns its error and keeps the grain running with its unsaved state.
+  snapshot when durable) and returns a `PassivationOutcome` once done. Returns
+  `PassivationOutcome::AlreadyCold` if no activation exists. The running turn
+  finishes first, and so do requests a `GrainSpec` or BEAM grain queued earlier.
+  A Rust async grain can keep its activation to run late mail. The barrier
+  returns `GrainError::PassivationRefused` in that case. A BEAM grain hands
+  later mail to its successor. The barrier reports the original activation's
+  departure even if the successor fails to start. With `ReentrancyPolicy::Interleave`,
+  later requests can run while a turn is suspended. Passivation waits until all
+  running turns finish. A hook failure or a refused quorum lease returns the
+  error to the caller. A grain whose own snapshot write is fenced departs
+  with `PassivationOutcome::Fenced`.
+- `passivate_grain_barrier(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<PassivationOutcome, GrainError>` (`async`, `features = ["grains", "tokio"]`):
+  async twin of `passivate_grain_barrier_blocking`.
+
+  The blocking executor runs synchronous passivation hooks and snapshot writes.
+  A synchronous hook or write already underway can finish after the barrier
+  returns `GrainError::CallTimedOut`.
+
+- `await_passivation_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<PassivationOutcome, GrainError>`:
+  waits for the observed activation to depart. Returns `AlreadyCold` when no
+  activation exists. Otherwise reports whether that activation passivated,
+  moved, was evicted or fenced, or stopped during shutdown. The deadline
+  bounds how long the caller waits.
+- `await_passivation(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<PassivationOutcome, GrainError>` (`async`, `features = ["grains", "tokio"]`):
+  async twin of `await_passivation_blocking`.
+- `sweep_idle_grains_now(self: &Arc<Self>, timeout: Duration) -> SweepOutcome`:
+  sweeps resident Sync, Async, and BEAM grains whose `idle_timeout` has
+  elapsed and that have no running turn. It attaches to each captured
+  activation before dispatching passivation, and collects all settlements
+  under one deadline. If new mail keeps an activation resident, its sweep
+  entry reports `GrainError::PassivationRefused`.
+- `sweep_idle_grains_now_async(self: &Arc<Self>, timeout: Duration) -> SweepOutcome` (`async`, `features = ["grains", "tokio"]`):
+  async twin of `sweep_idle_grains_now`.
 - `evict_without_passivate_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<(), GrainError>`:
   drops the in-memory resident immediately without calling `on_passivate` or
   writing a snapshot (used to test ungraceful crash recovery), and returns once
-  the activation has stopped, or `GrainError::HandoffFailed` if it does not
+  the activation has stopped, or `GrainError::CallTimedOut` if it does not
   confirm within `timeout`. A call that would start a new activation of the key
   waits until the old one has stopped or the eviction gives up. That call waits
   on its own thread: when the thread is the only one driving the Tokio runtime

@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (129 verbs)
+## The BEAM-visible surface (132 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -115,6 +115,8 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_debug:shadow_stack/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:shadow_stack/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_debug:thaw/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_grain:await_passivation/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:await_passivation/2` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_grain:call/2` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_grain:call/3` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_grain:cancel_reminder/1` | `experimental` | `dreamvm-host-runtime` |
@@ -124,6 +126,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_grain:info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_grain:info/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_grain:passivate/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:passivate/2` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_grain:persist/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_grain:persist/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_grain:put_state/1` | `experimental` | `dreamvm-host-runtime` |
@@ -155,7 +158,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (356 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (359 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -225,7 +228,7 @@ The named modules below remain the complete facade.
 - `calls`
 - `mfa`
 
-### `dreamvm::grain` (tier `experimental`, 33 items)
+### `dreamvm::grain` (tier `experimental`, 36 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -243,6 +246,7 @@ The named modules below remain the complete facade.
 | `GrainHost` | `dreamvm-host-runtime` |
 | `GrainHostInfo` | `dreamvm-host-runtime` |
 | `GrainId` | `dreamvm-host-runtime` |
+| `GrainInitContext` | `dreamvm-host-runtime` |
 | `GrainKey` | `dreamvm-host-runtime` |
 | `GrainOptions` | `dreamvm-host-runtime` |
 | `GrainRef` | `dreamvm-host-runtime` |
@@ -252,6 +256,7 @@ The named modules below remain the complete facade.
 | `JournalFilter` | `dreamvm-host-runtime` |
 | `MergeFn` | `dreamvm-host-runtime` |
 | `PartitionPolicy` | `dreamvm-host-runtime` |
+| `PassivationOutcome` | `dreamvm-host-runtime` |
 | `ReconcileRefusal` | `dreamvm-host-runtime` |
 | `ReentrancyPolicy` | `dreamvm-host-runtime` |
 | `ReminderDelivery` | `dreamvm-host-runtime` |
@@ -259,6 +264,7 @@ The named modules below remain the complete facade.
 | `ReminderSchedule` | `dreamvm-host-runtime` |
 | `RequestId` | `dreamvm-host-runtime` |
 | `StorageError` | `dreamvm-host-runtime` |
+| `SweepOutcome` | `dreamvm-host-runtime` |
 | `SyncGrainCtx` | `dreamvm-host-runtime` |
 | `SyncGrainRef` | `dreamvm-host-runtime` |
 | `SyncGrainSpec` | `dreamvm-host-runtime` |

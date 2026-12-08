@@ -564,6 +564,19 @@ handle_cast(passivate_now, Count) ->
   its unsaved state and a blocking passivation request returns the error.
   A `passivate/1` callback that calls its own grain gets `{error, calling_self}`,
   as a `gen_server` calling itself would deadlock.
+- `passivate(Target, Timeout)`: force-passivate a specific grain `{GrainType, Id}`
+  and wait up to `Timeout` milliseconds for the barrier to complete. `Timeout`
+  may be a non-negative integer or the atom `infinity`. Returns
+  `{ok, {passivated, Epoch}}` on success, `{ok, already_cold}` if no
+  activation exists, `{ok, evicted}`, `{ok, {fenced, Reason}}`,
+  `{ok, {migrated, Node}}`, or `{error, timeout}` if the barrier does not
+  complete in time. A failed hook or lease check returns `{error, Reason}`.
+  A timeout ends the caller's wait. A passivation already underway can finish
+  later.
+- `await_passivation(Target)` and `await_passivation(Target, Timeout)` observe
+  the current activation and return when it departs. The default timeout is
+  5000 ms. Pass a non-negative integer in milliseconds or `infinity`.
+  The result has the same shape as `passivate/2`.
 - `drain(TargetNode)`: migrate active local grains to `TargetNode` with their
   queued calls and casts. It returns `{error, timeout}` after 15
   seconds. The moves then go on, and no late answer reaches the caller's mailbox.
