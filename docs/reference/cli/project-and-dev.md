@@ -45,7 +45,7 @@ The Erlang starter uses rebar3, the Elixir starter uses Mix, and the Gleam
 starter uses Gleam's build tool. In a mixed starter, hyphens in the project
 name become underscores in the executable name. Inside `native/service`,
 Cargo can check and test the Rust code using the starter's
-[SDK source and Cargo patches](../../guides/install.md#use-the-matching-rust-sdk).
+[SDK source and Cargo patches](../../guides/install.md#use-the-rust-sdk-crates).
 
 ## Initialize and inspect configuration (`dreamvm init`, `dreamvm config`)
 
