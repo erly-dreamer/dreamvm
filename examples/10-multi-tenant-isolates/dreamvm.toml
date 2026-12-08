@@ -1,0 +1,6 @@
+[project]
+name = "multi-tenant-isolates"
+runtime = "minimal"
+
+[rust]
+manifest = "Cargo.toml"

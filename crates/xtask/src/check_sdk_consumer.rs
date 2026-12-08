@@ -84,6 +84,13 @@ const EXAMPLES: &[Consumer] = &[
         run_tests: false,
     },
     Consumer {
+        dir: "examples/10-multi-tenant-isolates",
+        package: "multi-tenant-isolates",
+        dependencies: &[("dreamvm", Normal), ("dreamvm-build", Build)],
+        profile: Profile::Features(&["beam-core"]),
+        run_tests: true,
+    },
+    Consumer {
         dir: "examples/11-distributed-cluster-and-grains",
         package: "distributed-cluster-and-grains",
         dependencies: &[("dreamvm", Normal), ("tokio", Normal)],

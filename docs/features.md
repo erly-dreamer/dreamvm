@@ -251,7 +251,8 @@ fn eval_tenant_rules(
 }
 ```
 
-- **Example:** [05-sandboxed-tenant-rules](../examples/05-sandboxed-tenant-rules/)
+- **Examples:** [05-sandboxed-tenant-rules](../examples/05-sandboxed-tenant-rules/),
+  [10-multi-tenant-isolates](../examples/10-multi-tenant-isolates/)
 - **Guides and concepts:** [Run untrusted BEAM scripts in ScriptSandbox](guides/script-sandbox.md),
   [Trust and isolation boundaries](concepts/trust-and-isolation.md)
 - **Reference:** [Sandbox and isolate contract](reference/rust-sdk/sandbox.md)

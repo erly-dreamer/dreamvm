@@ -236,6 +236,9 @@ let _ = isolate.shutdown(Duration::from_secs(1));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+For a runnable walkthrough of independent quotas, resumption, and mailbox
+delivery, see [Multi-tenant isolates](../../../examples/10-multi-tenant-isolates/README.md).
+
 - **Pre-warmed boot snapshots (`PrevalidatedBootImage`):** Snapshot capture at a
   quiescent pre-listen boundary compacts live actor heaps into read-only
   old-generation slices, seals boot atoms, and freezes module bytecode and

@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "multi-tenant-isolates"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+dreamvm = { path = "../../crates/dreamvm", version = "0.1.0-dev", default-features = false, features = ["beam-core"] }
+
+[build-dependencies]
+dreamvm-build = { path = "../../crates/dreamvm-build", version = "0.1.0-dev" }
