@@ -120,6 +120,9 @@ For a quick tour of every capability with runnable excerpts, start at the
 - [Build and operations](build-and-ops/README.md): package single binaries and
   boot snapshots, tune JIT/AOT codegen and tree-shaking, and run production
   daemons.
+- [Cookbook](cookbook/README.md): focused cross-cutting recipes for Axum +
+  Tokio embedding, backpressure, custom grain storage, and CI differential
+  testing.
 - [Performance and scheduling](performance.md): adaptive BIF reductions,
   process-home trade-offs, message batching, and release benchmarking.
 
