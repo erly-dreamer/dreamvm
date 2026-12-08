@@ -30,6 +30,7 @@ pub use dreamvm_runner::{
     compiled_runtime_bundle, default_runtime_bundle, register_build_info, run_assembled,
 };
 
+mod beam_fixtures;
 mod bisect_cmd;
 mod build_cmd;
 mod check_cmd;

@@ -201,9 +201,7 @@ impl ProducedApplications {
     }
 }
 
-/// Run every producer. `companion_ebin` holds the companion stubs and the
-/// LiveView adapter, which Mix compiles against (loaded through `ERL_AFLAGS`,
-/// since Mix prunes code paths outside the project's dependencies).
+/// Run every producer with the staged companions on the compiler's code path.
 pub(super) fn produce(
     projects: &[BeamProjectSection],
     manifest_dir: &Path,
@@ -268,6 +266,7 @@ pub(super) fn produce(
                     host_path,
                     producer_path,
                     package_cache.as_ref(),
+                    companion_ebin,
                 )?);
             }
             BeamProjectSection::Gleam(producer) => {
@@ -278,6 +277,7 @@ pub(super) fn produce(
                     host_path,
                     producer_path,
                     package_cache.as_ref(),
+                    companion_ebin,
                 )?);
             }
         }
@@ -295,6 +295,7 @@ fn run_rebar3_producer(
     host_path: &std::ffi::OsStr,
     producer_path: &std::ffi::OsStr,
     package_cache: Option<&ProducerPackageCache>,
+    companion_ebin: Option<&Path>,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "rebar3", "rebar.config")?;
     let tool = resolve_external_tool(
@@ -308,6 +309,7 @@ fn run_rebar3_producer(
     let lock_before = read_lock(&lock_path, "rebar3")?;
     let command = ProducerCommand::rebar3(tool, &project, &producer.profile)
         .with_package_cache(package_cache, ProducerPackageManager::Rebar3)
+        .with_companion_ebin(companion_ebin)
         .with_path(producer_path);
     let result = run_producer_command(&command, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "rebar3", result)?;
@@ -338,6 +340,7 @@ fn run_gleam_producer(
     host_path: &std::ffi::OsStr,
     producer_path: &std::ffi::OsStr,
     package_cache: Option<&ProducerPackageCache>,
+    companion_ebin: Option<&Path>,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Gleam", "gleam.toml")?;
     let tool = resolve_external_tool(
@@ -359,6 +362,7 @@ fn run_gleam_producer(
     }
     let command = ProducerCommand::gleam(tool, &project)
         .with_package_cache(package_cache, ProducerPackageManager::Gleam)
+        .with_companion_ebin(companion_ebin)
         .with_path(producer_path);
     let result = run_producer_command(&command, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Gleam", result)?;
@@ -414,14 +418,10 @@ fn run_mix_producer(
         ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix", deps_result)?;
     }
 
-    let mut compile = ProducerCommand::mix(&tool, &project, &workspace, &["compile"])
+    let compile = ProducerCommand::mix(&tool, &project, &workspace, &["compile"])
         .with_package_cache(package_cache, ProducerPackageManager::Mix)
+        .with_companion_ebin(companion_ebin)
         .with_path(producer_path);
-    if let Some(ebin) = companion_ebin {
-        let generated = crate::project::companion_erl_aflags(ebin);
-        let aflags = crate::project::join_aflags(&generated, crate::mix_cmd::user_aflags());
-        compile = compile.with_env("ERL_AFLAGS", aflags);
-    }
     let compile_result = run_producer_command(&compile, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix", compile_result)?;
 

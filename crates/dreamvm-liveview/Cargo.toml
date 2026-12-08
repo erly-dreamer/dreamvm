@@ -10,6 +10,12 @@ documentation = "https://docs.rs/dreamvm-liveview"
 categories = ["web-programming"]
 keywords = ["beam", "phoenix", "liveview", "elixir"]
 
+[package.metadata.dreamvm]
+beam_fixtures = [
+    "fixtures/Elixir.DreamVM.LiveView.beam",
+    "fixtures/Elixir.DreamVM.LiveView.Adapter.beam",
+]
+
 [dependencies]
 dreamvm = { path = "../dreamvm", version = "0.1.0-dev", default-features = false, features = ["beam-core"] }
 dreamvm-liveview-macro = { path = "../dreamvm-liveview-macro", version = "0.1.0-dev" }

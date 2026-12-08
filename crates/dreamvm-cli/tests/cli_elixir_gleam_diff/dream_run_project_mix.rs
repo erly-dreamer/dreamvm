@@ -184,7 +184,7 @@ fn run_keeps_companion_modules_loaded_through_mix_code_path_pruning() {
     std::fs::create_dir_all(project.join("native/src")).expect("create native crate");
     std::fs::write(
         project.join("native/Cargo.toml"),
-        "[package]\nname = \"probe_bifs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[workspace]\nresolver = \"3\"\n",
     )
     .expect("write Cargo.toml");
     std::fs::write(

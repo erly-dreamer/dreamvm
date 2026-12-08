@@ -484,14 +484,34 @@ impl StagedGeneration {
         }
         let ebin = self.staging.path().join("ebin");
         let path = ebin.join(format!("{module}.beam"));
-        std::fs::create_dir_all(&ebin)
-            .and_then(|()| std::fs::write(&path, bytes))
-            .map_err(|error| {
-                format!("cannot write companion module {}: {error}", path.display())
-            })?;
+        std::fs::create_dir_all(&ebin).map_err(|error| {
+            format!(
+                "cannot create companion directory {}: {error}",
+                ebin.display()
+            )
+        })?;
+        if path.is_file() {
+            if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+                return Ok(());
+            }
+            return Err(format!("conflicting companion modules named {module:?}"));
+        }
+        std::fs::write(&path, bytes).map_err(|error| {
+            format!("cannot write companion module {}: {error}", path.display())
+        })?;
         self.hash(module.as_bytes());
         self.hash(bytes);
         self.has_beams = true;
+        Ok(())
+    }
+
+    pub(crate) fn add_fixtures(
+        &mut self,
+        fixtures: &crate::beam_fixtures::BeamFixtures,
+    ) -> Result<(), String> {
+        for (name, bytes) in fixtures {
+            self.add_beam(name.strip_suffix(".beam").unwrap_or(name), bytes)?;
+        }
         Ok(())
     }
 

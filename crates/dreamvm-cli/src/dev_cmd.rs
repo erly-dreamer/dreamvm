@@ -26,6 +26,7 @@ use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::Node;
 use dreamvm_host_runtime::core_vm::VmIsolate;
 use dreamvm_host_runtime::dev::OwnedTerm;
+use dreamvm_host_runtime::dev_reload::builder::build_dev_leaf_cdylib_with;
 use dreamvm_host_runtime::dev_reload::{
     DevCompileDiagnostic, DevCrateReloadReport, DevReloadRegistry, DiscoveredLeafCrate,
     ForeignNifClassification, PrecompiledNifDiagnostic, ResourceReloadAction, ServiceReloadAction,
@@ -34,6 +35,7 @@ use dreamvm_host_runtime::dev_reload::{
 };
 use erly_symbols::Atom;
 
+use crate::beam_fixtures::{self, BeamFixtures};
 use crate::mix_graph::{GraphLeaf, MixGraph, canonical};
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
@@ -295,8 +297,8 @@ struct GlobalDevSession {
     mix_unreadable: Mutex<Option<String>>,
     /// Crates of the Mix project's other packages, loaded at startup like its own.
     package_leaves: Mutex<Vec<DiscoveredLeafCrate>>,
-    /// What each loaded crate registers, by crate manifest.
-    exports: Mutex<HashMap<PathBuf, crate::companions::LeafExports>>,
+    /// Companion inputs from each loaded crate, by crate manifest.
+    loaded_leaves: Mutex<HashMap<PathBuf, Arc<LoadedLeaf>>>,
     /// Project environment variables (including `--port`) applied directly to the VM's `EnvStore`.
     project_env: Mutex<Vec<(String, std::ffi::OsString)>>,
     /// Libraries the startup prebuild built/loaded, by crate manifest, which the
@@ -305,6 +307,11 @@ struct GlobalDevSession {
     last_verdict: Mutex<String>,
     last_error_location: Mutex<Option<(String, usize)>>,
     live_vm: Mutex<Option<LiveVmDevHandle>>,
+}
+
+struct LoadedLeaf {
+    exports: crate::companions::LeafExports,
+    fixtures: BeamFixtures,
 }
 
 /// A Mix project's resolved packages and their Rust crates.
@@ -439,13 +446,36 @@ impl GlobalDevSession {
         }
     }
 
-    /// Remembers what `leaf` registers, for its companion modules.
-    fn record_exports(&self, leaf: &DiscoveredLeafCrate, report: &DevCrateReloadReport) {
+    fn build_leaf(
+        &self,
+        leaf: &DiscoveredLeafCrate,
+    ) -> Result<(PathBuf, BeamFixtures), Vec<DevCompileDiagnostic>> {
+        build_dev_leaf_cdylib_with(
+            leaf,
+            &self.dream_crates_dir,
+            &self.work_dir,
+            &self.cargo_target_dir,
+            |cdylib, metadata| {
+                let fixtures = beam_fixtures::for_leaf(metadata, &leaf.manifest_path)?;
+                Ok((cdylib.to_path_buf(), fixtures))
+            },
+        )
+    }
+
+    fn record_loaded_leaf(
+        &self,
+        leaf: &DiscoveredLeafCrate,
+        report: &DevCrateReloadReport,
+        fixtures: BeamFixtures,
+    ) {
         let exports = crate::companions::LeafExports::from_report(leaf, report);
-        self.exports
+        self.loaded_leaves
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(leaf.manifest_path.clone(), exports);
+            .insert(
+                leaf.manifest_path.clone(),
+                Arc::new(LoadedLeaf { exports, fixtures }),
+            );
     }
 }
 
@@ -653,7 +683,7 @@ fn ensure_global_dev_session(
         mix_packages: Mutex::new(None),
         mix_unreadable: Mutex::new(None),
         package_leaves: Mutex::new(Vec::new()),
-        exports: Mutex::new(HashMap::new()),
+        loaded_leaves: Mutex::new(HashMap::new()),
         project_env: Mutex::new(Vec::new()),
         prebuilt: Mutex::new(HashMap::new()),
         last_verdict: Mutex::new("initial boot ready".to_owned()),
@@ -3619,19 +3649,14 @@ fn run_beam_outer(
             "[dreamvm dev] prebuilding leaf Rust crate `{}`...",
             leaf.package_name
         );
-        match build_dev_leaf_cdylib(
-            leaf,
-            &session.dream_crates_dir,
-            &session.work_dir,
-            &session.cargo_target_dir,
-        ) {
-            Ok(cdylib_path) => match session
+        match session.build_leaf(leaf) {
+            Ok((cdylib_path, fixtures)) => match session
                 .registry
                 .load_crate_generation(&leaf.crate_ident, &cdylib_path)
             {
                 Ok(report) => {
                     eprintln!("{}", format_reload_report_banner(&report));
-                    session.record_exports(leaf, &report);
+                    session.record_loaded_leaf(leaf, &report, fixtures);
                     session
                         .prebuilt
                         .lock()
@@ -3968,9 +3993,9 @@ fn sync_companion_modules_to_dev_ebin(
     if let Some(packages) = &packages {
         inputs.graphs.push(packages.graph.clone());
     }
-    let exports: Vec<_> = {
+    let loaded: Vec<_> = {
         let loaded = session
-            .exports
+            .loaded_leaves
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         leaves
@@ -3978,8 +4003,9 @@ fn sync_companion_modules_to_dev_ebin(
             .filter_map(|leaf| loaded.get(&leaf.manifest_path).cloned())
             .collect()
     };
+    let exports: Vec<_> = loaded.iter().map(|leaf| leaf.exports.clone()).collect();
     let modules = inputs.companion_modules(&exports, exports.len() == leaves.len())?;
-    inputs.publish_companions(&modules)
+    inputs.publish_companions(&modules, loaded.iter().map(|leaf| &leaf.fixtures))
 }
 
 fn collect_pa_flags_for_ebins(root: &Path, companion_ebin: Option<&Path>) -> Vec<String> {
@@ -4367,13 +4393,8 @@ fn beam_outer_watch_loop(
 
                 if !changed_leaves.is_empty() {
                     for leaf in &changed_leaves {
-                        match build_dev_leaf_cdylib(
-                            leaf,
-                            &session.dream_crates_dir,
-                            &session.work_dir,
-                            &session.cargo_target_dir,
-                        ) {
-                            Ok(cdylib_path) => {
+                        match session.build_leaf(leaf) {
+                            Ok((cdylib_path, fixtures)) => {
                                 leaf_compile_errors.remove(&leaf.manifest_path);
                                 let loaded = session
                                     .registry
@@ -4387,7 +4408,7 @@ fn beam_outer_watch_loop(
                                             leaf_stamps
                                                 .insert(leaf.manifest_path.clone(), stamps.clone());
                                         }
-                                        session.record_exports(leaf, &report);
+                                        session.record_loaded_leaf(leaf, &report, fixtures);
                                         let companion_generation =
                                             sync_companion_modules_to_dev_ebin(
                                                 root, dev_config, session, &leaves,
@@ -6470,7 +6491,13 @@ fn run_external_producer_tool(
         .ok_or_else(|| format!("`{tool_name}` executable not found on PATH"))?;
     let mut args = vec![subcmd];
     args.extend(extra_args.iter().map(String::as_str));
-    let envs = [("DREAMVM_DEV".to_owned(), std::ffi::OsString::from("1"))];
+    let mut envs = vec![("DREAMVM_DEV".to_owned(), std::ffi::OsString::from("1"))];
+    let ebin = root.join(".dreamvm/companions/ebin");
+    if ebin.is_dir() {
+        let flags = crate::project::companion_erl_aflags(&ebin);
+        let flags = crate::project::join_aflags(&flags, crate::mix_cmd::user_aflags());
+        envs.push(("ERL_AFLAGS".to_owned(), flags));
+    }
     crate::project::run_with_beam_shims(
         &exe,
         &args,

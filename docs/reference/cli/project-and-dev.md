@@ -387,6 +387,29 @@ crate's `bif_module!("name")` default, which is read from `src/lib.rs` (or
 stops the build with an error naming the file. Stubs list exports found in
 source and are not stamped as spec verified.
 
+A Rust library that ships precompiled Erlang or Elixir modules can declare
+them in its `Cargo.toml`.
+
+```toml
+[package.metadata.dreamvm]
+beam_fixtures = ["fixtures/my_adapter.beam"]
+```
+
+Include those files when you publish the crate. Use paths relative to the
+crate's manifest directory, with forward slashes and without `..` components.
+Symlink targets must stay inside the crate. Name each file after its BEAM
+module, followed by `.beam`. Packages can share a fixture filename when
+the files have identical contents.
+
+Set `[rust] manifest` in `dreamvm.toml` to your library's `Cargo.toml` to
+build it with `dreamvm dev`, `dreamvm mix`, and `dreamvm run` even when
+its SDK dependencies come through an ecosystem crate such as
+`dreamvm-liveview`.
+
+DREAM stages fixtures from the native crate and its resolved Rust
+dependencies in `.dreamvm/companions/ebin` for BEAM compilation. Assembled
+executables carry the modules in the `dreamvm_companions` application.
+
 Follow the [assembly walkthrough](../../guides/assembly.md) to try a copied
 executable, or look up a manifest field in the
 [configuration reference](../configuration.md).

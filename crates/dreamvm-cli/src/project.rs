@@ -26,20 +26,12 @@ use dreamvm_host_runtime::dev_reload::{
 };
 use dreamvm_runner::toolchain::{self, MixOutput};
 
+use crate::beam_fixtures::{self, BeamFixtures};
 use crate::companions::{self, Generation, LeafExports, StagedGeneration};
 use crate::mix_graph::{GraphLeaf, MixGraph, MixGraphId, canonical};
 
 /// Process-list variable naming leaf `cdylib`s a child `dreamvm` loads at startup.
 pub(crate) const PRELOAD_CDYLIBS_ENV: &str = "DREAMVM_PRELOAD_CDYLIBS";
-
-/// The `.beam` for the `DreamVM.LiveView` macro module (`use DreamVM.LiveView`).
-pub(crate) const LIVEVIEW_BEAM: &[u8] =
-    include_bytes!("../../dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.beam");
-
-/// The `.beam` for the `DreamVM.LiveView.Adapter` module that
-/// `dreamvm-liveview` leaf crates call into.
-pub(crate) const LIVEVIEW_ADAPTER_BEAM: &[u8] =
-    include_bytes!("../../dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.Adapter.beam");
 
 /// A loaded `dreamvm.toml` project.
 pub(crate) struct Project {
@@ -93,7 +85,7 @@ pub(crate) enum ProjectShape {
 pub(crate) struct NativePrep {
     /// Built leaf `cdylib`s, in discovery order.
     pub cdylibs: Vec<PathBuf>,
-    /// Directory of companion stubs and the LiveView adapter, when there are any.
+    /// Directory of companion stubs and ecosystem fixtures, when there are any.
     pub companion_ebin: Option<PathBuf>,
     /// The stubs in `companion_ebin`.
     pub companions: Vec<CompanionModuleInput>,
@@ -418,17 +410,19 @@ impl Project {
             }
         }
         // Only `[rust] manifest` may lead out of the project through a link.
+        let explicit_manifest = self.config().rust_manifest.is_some();
         let manifest = match self.config().rust_manifest {
             Some(ref manifest) => Some(self.path(manifest)),
             None => manifest_inside(&self.dir, &self.dir),
         };
-        if let Some(manifest) = manifest {
-            leaves.extend(parse_leaf_manifest(&manifest)?);
+        if let Some(manifest) = &manifest {
+            leaves.extend(parse_leaf_manifest(manifest)?);
         }
         let mut seen = Vec::new();
         leaves.retain(|leaf| {
-            let keep =
-                (leaf.uses_dream_sdk || leaf.uses_rustler) && !seen.contains(&leaf.manifest_path);
+            let configured = explicit_manifest && manifest.as_ref() == Some(&leaf.manifest_path);
+            let keep = (configured || leaf.uses_dream_sdk || leaf.uses_rustler)
+                && !seen.contains(&leaf.manifest_path);
             seen.push(leaf.manifest_path.clone());
             keep
         });
@@ -660,7 +654,7 @@ impl NativeInputs {
     pub(crate) fn prepare(&self) -> Result<NativePrep, String> {
         if self.leaves.is_empty() {
             let modules = self.companion_modules(&[], true)?;
-            let generation = self.publish_companions(&modules)?;
+            let generation = self.publish_companions(&modules, std::iter::empty())?;
             let (companion_ebin, in_use) = generation
                 .map(|generation| (generation.ebin, generation.in_use))
                 .unzip();
@@ -703,10 +697,16 @@ impl NativeInputs {
                 &dirs.dream_crates_dir,
                 &dirs.work_dir,
                 &dirs.cargo_target_dir,
-                |cdylib| staged.add_cdylib(cdylib),
+                |cdylib, metadata| {
+                    let fixtures = beam_fixtures::for_leaf(metadata, &leaf.manifest_path)?;
+                    Ok((staged.add_cdylib(cdylib)?, fixtures))
+                },
             );
             match built {
-                Ok(cdylib) => libraries.push((leaf, cdylib)),
+                Ok((cdylib, fixtures)) => {
+                    staged.add_fixtures(&fixtures)?;
+                    libraries.push((leaf, cdylib));
+                }
                 Err(diagnostics) => {
                     let mut message = format!("Rust crate `{}` failed to build", leaf.package_name);
                     for d in &diagnostics {
@@ -726,7 +726,7 @@ impl NativeInputs {
         let exports = self.read_exports(&libraries, &dirs.work_dir)?;
         let modules = self.companion_modules(&exports, true)?;
         self.check_collisions(&modules)?;
-        self.add_beams(&mut staged, &modules)?;
+        staged.add_stubs(&modules)?;
         let generation = staged.publish()?;
         Ok(NativePrep {
             cdylibs: generation.cdylibs,
@@ -807,42 +807,28 @@ impl NativeInputs {
         crate::companion_discovery::discover_companion_modules(listed, &roots)
     }
 
-    /// Publish `modules`, and the LiveView adapter when a crate uses
-    /// `dreamvm-liveview`, without any libraries. `None` when there are none.
+    /// Publish companion stubs and fixtures without libraries.
     ///
     /// # Errors
     ///
-    /// Returns a message when they collide with a real module or cannot be
-    /// written.
-    pub(crate) fn publish_companions(
+    /// Returns a message when they collide with another module or cannot be written.
+    pub(crate) fn publish_companions<'a>(
         &self,
         modules: &[CompanionModuleInput],
+        fixtures: impl Iterator<Item = &'a BeamFixtures>,
     ) -> Result<Option<Generation>, String> {
         self.check_collisions(modules)?;
-        if modules.is_empty() && !self.uses_liveview() {
+        let mut fixtures = fixtures.filter(|files| !files.is_empty()).peekable();
+        if modules.is_empty() && fixtures.peek().is_none() {
             companions::clear(&self.dir)?;
             return Ok(None);
         }
         let mut staged = StagedGeneration::new(&self.dir)?;
-        self.add_beams(&mut staged, modules)?;
-        staged.publish().map(Some)
-    }
-
-    fn add_beams(
-        &self,
-        staged: &mut StagedGeneration,
-        modules: &[CompanionModuleInput],
-    ) -> Result<(), String> {
         staged.add_stubs(modules)?;
-        if self.uses_liveview() {
-            staged.add_beam("Elixir.DreamVM.LiveView", LIVEVIEW_BEAM)?;
-            staged.add_beam("Elixir.DreamVM.LiveView.Adapter", LIVEVIEW_ADAPTER_BEAM)?;
+        for files in fixtures {
+            staged.add_fixtures(files)?;
         }
-        Ok(())
-    }
-
-    fn uses_liveview(&self) -> bool {
-        self.leaves.iter().any(|found| uses_liveview(&found.leaf))
+        staged.publish().map(Some)
     }
 }
 
@@ -1008,6 +994,11 @@ pub(crate) fn compile_beam_projects(
     envs: &[(String, OsString)],
     native: Option<&NativePrep>,
 ) -> Result<(), String> {
+    let companion_flags = native
+        .and_then(|native| native.companion_ebin.as_deref())
+        .map(|ebin| join_aflags(&companion_erl_aflags(ebin), crate::mix_cmd::user_aflags()));
+    let mut producer_env = envs.to_vec();
+    producer_env.extend(companion_flags.map(|flags| ("ERL_AFLAGS".to_owned(), flags)));
     for project in projects {
         match project.kind {
             BeamProjectKind::Mix => {
@@ -1026,9 +1017,9 @@ pub(crate) fn compile_beam_projects(
                 } else {
                     vec!["as", profile, "compile"]
                 };
-                run_beam_tool(project, "rebar3", &args, envs)?;
+                run_beam_tool(project, "rebar3", &args, &producer_env)?;
             }
-            BeamProjectKind::Gleam => run_beam_tool(project, "gleam", &["build"], envs)?,
+            BeamProjectKind::Gleam => run_beam_tool(project, "gleam", &["build"], &producer_env)?,
         }
     }
     Ok(())
@@ -1047,26 +1038,6 @@ fn fetch_mix_deps(
     command.arg("deps.get").stdin(Stdio::null());
     toolchain::run_mix_task(command, "deps.get", &project.dir, MixOutput::Inherit)
         .map_err(|error| error.to_string())
-}
-
-fn uses_liveview(leaf: &DiscoveredLeafCrate) -> bool {
-    let Ok(raw) = std::fs::read_to_string(&leaf.manifest_path) else {
-        return false;
-    };
-    let Ok(doc) = toml::from_str::<toml::Table>(&raw) else {
-        return false;
-    };
-    let pkg_dir = leaf
-        .manifest_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
-    let (ws_deps, workspace_root) =
-        match dreamvm_host_runtime::dev_reload::cargo_workspace(&leaf.manifest_path) {
-            Ok(ws) => (ws.dependencies, ws.root),
-            Err(_) => (toml::Table::new(), pkg_dir.to_path_buf()),
-        };
-    dreamvm_host_runtime::dev_reload::sdk_dependencies(&doc, pkg_dir, &ws_deps, &workspace_root)
-        .has_liveview_dep
 }
 
 /// Apply resolved project environment variables to a child command, clearing
@@ -1549,59 +1520,187 @@ mod tests {
         .expect("manifest found")
     }
 
-    /// Example 10's manifest: the SDK by path, in a workspace of its own.
     #[test]
-    fn liveview_companions_are_written_for_a_path_dependency() {
+    fn configured_ecosystem_only_leaf_supplies_beam_fixtures() {
         let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("native/app");
+        let ecosystem = tmp.path().join("native/ecosystem");
+        let manifest = app.join("Cargo.toml");
+        write(&app.join("src/lib.rs"), "");
         write(
-            &tmp.path().join("dreamvm.toml"),
-            "[project]\nname = \"pulse\"\nruntime = \"elixir\"\nbeam = { kind = \"mix\" }\n\n\
-             [rust]\nmanifest = \"native/pulse_views/Cargo.toml\"\n",
+            &manifest,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             [dependencies]\necosystem = { path = \"../ecosystem\" }\n",
         );
-        write(&tmp.path().join("mix.exs"), "");
-        let native = tmp.path().join("native/pulse_views");
-        write(&native.join("src/lib.rs"), "");
-        for sdk in ["dreamvm", "dreamvm-liveview"] {
-            let sdk_dir = tmp.path().join("sdk").join(sdk);
-            write(&sdk_dir.join("src/lib.rs"), "");
+        write(&ecosystem.join("src/lib.rs"), "");
+        write(
+            &ecosystem.join("Cargo.toml"),
+            "[package]\nname = \"ecosystem\"\nversion = \"0.1.0\"\n\
+             [package.metadata.dreamvm]\nbeam_fixtures = [\"arith.beam\"]\n",
+        );
+        let bytes = dreamvm_test_support::fixtures::fixture_bytes("arith");
+        std::fs::write(ecosystem.join("arith.beam"), bytes).unwrap();
+
+        let config = tmp.path().join("dreamvm.toml");
+        let project = "[project]\nname = \"app\"\nruntime = \"otp\"\n";
+        write(&config, project);
+        assert!(load(tmp.path()).leaf_crates().unwrap().is_empty());
+
+        write(
+            &config,
+            &format!("{project}[rust]\nmanifest = \"native/app/Cargo.toml\"\n"),
+        );
+        let inputs = load(tmp.path())
+            .native_inputs_with("dev", Vec::new())
+            .unwrap();
+        assert_eq!(inputs.leaves.len(), 1);
+        let leaf = &inputs.leaves[0].leaf;
+        assert_eq!(leaf.manifest_path, manifest);
+        assert!(!leaf.uses_dream_sdk && !leaf.uses_rustler);
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(&leaf.manifest_path)
+            .exec()
+            .unwrap();
+        let fixtures =
+            beam_fixtures::for_leaf(serde_json::to_value(metadata).unwrap(), &leaf.manifest_path)
+                .unwrap();
+        assert_eq!(fixtures.get("arith.beam").map(Vec::as_slice), Some(bytes));
+    }
+
+    #[test]
+    fn ecosystem_beam_fixtures_are_published_and_cannot_escape_the_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("ecosystem");
+        write(&package.join("src/lib.rs"), "");
+        let manifest = package.join("Cargo.toml");
+        let bytes = dreamvm_test_support::fixtures::fixture_bytes("arith");
+        std::fs::create_dir_all(package.join("fixtures")).unwrap();
+        std::fs::write(package.join("fixtures/arith.beam"), bytes).unwrap();
+        std::fs::write(tmp.path().join("escape.beam"), bytes).unwrap();
+
+        let resolve = |path: &str| {
             write(
-                &sdk_dir.join("Cargo.toml"),
-                &format!("[package]\nname = {sdk:?}\nversion = \"0.1.0\"\n"),
-            );
-        }
-        for (deps, expected) in [
-            (
-                "dreamvm = { path = \"../../sdk/dreamvm\" }\n\
-                 dreamvm-liveview = { path = \"../../sdk/dreamvm-liveview\" }\n",
-                true,
-            ),
-            ("dreamvm-liveview = \"=0.1.0-dev\"\n", true),
-            ("dreamvm = { path = \"../../sdk/dreamvm\" }\n", false),
-        ] {
-            write(
-                &native.join("Cargo.toml"),
+                &manifest,
                 &format!(
-                    "[workspace]\n\n[package]\nname = \"pulse_views\"\nversion = \"0.0.0\"\n\
-                     edition = \"2024\"\npublish = false\n\n[dependencies]\n{deps}"
+                    "[package]\nname = \"ecosystem-example\"\nversion = \"0.1.0\"\n\
+                     [package.metadata.dreamvm]\nbeam_fixtures = [{path:?}]\n",
                 ),
             );
-            let project = load(tmp.path());
-            let inputs = project.native_inputs_with("dev", Vec::new()).unwrap();
-            assert_eq!(inputs.leaves.len(), 1, "{deps}");
-            let published = inputs.publish_companions(&[]).unwrap();
-            let ebin = published.and_then(|generation| generation.ebin);
-            assert_eq!(ebin.is_some(), expected, "{deps}");
-            if let Some(ebin) = ebin {
-                for (beam, bytes) in [
-                    ("Elixir.DreamVM.LiveView.beam", LIVEVIEW_BEAM),
-                    (
-                        "Elixir.DreamVM.LiveView.Adapter.beam",
-                        LIVEVIEW_ADAPTER_BEAM,
-                    ),
-                ] {
-                    assert_eq!(std::fs::read(ebin.join(beam)).unwrap(), bytes, "{beam}");
-                }
-            }
+            let metadata = cargo_metadata::MetadataCommand::new()
+                .manifest_path(&manifest)
+                .exec()
+                .unwrap();
+            beam_fixtures::for_leaf(serde_json::to_value(metadata).unwrap(), &manifest)
+        };
+        let fixtures = resolve("fixtures/arith.beam").unwrap();
+        let inputs = NativeInputs::new(tmp.path(), Vec::new());
+        let published = inputs
+            .publish_companions(&[], [&fixtures].into_iter())
+            .unwrap()
+            .unwrap();
+        let ebin = published.ebin.unwrap();
+        assert_eq!(std::fs::read(ebin.join("arith.beam")).unwrap(), bytes);
+        for path in [
+            "fixtures/readme.txt",
+            "fixtures/.beam",
+            "fixtures/..beam",
+            "fixtures/...beam",
+        ] {
+            std::fs::write(package.join(path), bytes).unwrap();
+        }
+        let absolute = tmp.path().join("escape.beam");
+        for path in [
+            "../escape.beam",
+            absolute.to_str().unwrap(),
+            "fixtures/readme.txt",
+            "fixtures/.beam",
+            "fixtures/..beam",
+            "fixtures/...beam",
+            "C:arith.beam",
+            r"fixtures\arith.beam",
+        ] {
+            let error = resolve(path).unwrap_err();
+            assert!(error.contains("invalid beam_fixtures path"), "{error}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path().join("escape.beam"), package.join("link.beam"))
+                .unwrap();
+            let error = resolve("link.beam").unwrap_err();
+            assert!(error.contains("invalid beam_fixtures path"), "{error}");
+        }
+    }
+
+    #[test]
+    fn duplicate_beam_fixtures_must_have_identical_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("Cargo.toml");
+        let bytes = dreamvm_test_support::fixtures::fixture_bytes("arith");
+        for (dir, name, dependencies) in [
+            (
+                tmp.path().to_path_buf(),
+                "app",
+                "[dependencies]\necosystem = { path = \"ecosystem\" }\n",
+            ),
+            (tmp.path().join("ecosystem"), "ecosystem", ""),
+        ] {
+            write(&dir.join("src/lib.rs"), "");
+            write(
+                &dir.join("Cargo.toml"),
+                &format!(
+                    "[package]\nname = {name:?}\nversion = \"0.1.0\"\n\
+                     [package.metadata.dreamvm]\nbeam_fixtures = [\"arith.beam\"]\n{dependencies}",
+                ),
+            );
+            std::fs::write(dir.join("arith.beam"), bytes).unwrap();
+        }
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(&manifest)
+            .exec()
+            .unwrap();
+        let metadata = serde_json::to_value(metadata).unwrap();
+        let fixtures = beam_fixtures::for_leaf(metadata.clone(), &manifest).unwrap();
+        assert_eq!(
+            fixtures,
+            BeamFixtures::from([("arith.beam".to_owned(), bytes.to_vec())])
+        );
+
+        std::fs::write(
+            tmp.path().join("ecosystem/arith.beam"),
+            dreamvm_test_support::fixtures::fixture_bytes("factorial"),
+        )
+        .unwrap();
+        let error = beam_fixtures::for_leaf(metadata, &manifest).unwrap_err();
+        assert!(
+            error.contains("conflicting BEAM fixtures named \"arith.beam\""),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn liveview_example_publishes_its_declared_beam_fixtures() {
+        let example =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/10-phoenix-rust-liveview");
+        let manifest = example.join("native/pulse_views/Cargo.toml");
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(&manifest)
+            .other_options(vec!["--locked".to_owned()])
+            .exec()
+            .unwrap();
+        let fixtures =
+            beam_fixtures::for_leaf(serde_json::to_value(metadata).unwrap(), &manifest).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let inputs = NativeInputs::new(tmp.path(), Vec::new());
+        let published = inputs
+            .publish_companions(&[], [&fixtures].into_iter())
+            .unwrap()
+            .unwrap();
+        let ebin = published.ebin.unwrap();
+        for name in [
+            "Elixir.DreamVM.LiveView.beam",
+            "Elixir.DreamVM.LiveView.Adapter.beam",
+        ] {
+            assert!(ebin.join(name).is_file(), "{name}");
         }
     }
 

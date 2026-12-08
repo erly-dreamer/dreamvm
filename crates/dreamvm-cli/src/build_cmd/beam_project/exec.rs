@@ -248,8 +248,12 @@ impl ProducerCommand {
         }
     }
 
-    pub(super) fn with_env(mut self, name: &str, value: std::ffi::OsString) -> Self {
-        self.env.insert(name.into(), value);
+    pub(super) fn with_companion_ebin(mut self, ebin: Option<&Path>) -> Self {
+        if let Some(ebin) = ebin {
+            let generated = crate::project::companion_erl_aflags(ebin);
+            let aflags = crate::project::join_aflags(&generated, crate::mix_cmd::user_aflags());
+            self.env.insert("ERL_AFLAGS".into(), aflags);
+        }
         self
     }
 

@@ -200,9 +200,8 @@ pub(crate) fn bundled_source_root(depth: usize) -> PathBuf {
 
 /// SDK crates a project can depend on, with the bundled directory under `crates/` that
 /// `[patch.crates-io]` points each at.
-pub(crate) const SDK_CRATES: [(&str, &str); 4] = [
+pub(crate) const SDK_CRATES: [(&str, &str); 3] = [
     ("dreamvm", "dreamvm"),
-    ("dreamvm-liveview", "dreamvm-liveview"),
     ("dreamvm-test", "dreamvm-test"),
     ("rustler", "dreamvm-rustler-shim"),
 ];
@@ -845,7 +844,7 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        assert_eq!(names, ["dreamvm-liveview", "dreamvm-test", "rustler"]);
+        assert_eq!(names, ["dreamvm-test", "rustler"]);
     }
 
     #[test]

@@ -507,6 +507,7 @@ fn rebar3_clean_copy_produces_an_ordered_application_graph_with_priv() {
         &std::env::var_os("PATH").unwrap_or_default(),
         &std::env::var_os("PATH").unwrap_or_default(),
         None,
+        None,
     )
     .unwrap();
 
@@ -554,6 +555,7 @@ fn gleam_clean_copy_exports_locked_dependencies_and_priv() {
         normalized.path(),
         &std::env::var_os("PATH").unwrap_or_default(),
         &std::env::var_os("PATH").unwrap_or_default(),
+        None,
         None,
     )
     .unwrap();
@@ -895,6 +897,7 @@ fn missing_gleam_manifest_names_the_resolved_recovery_command() {
         normalized.path(),
         &std::env::var_os("PATH").unwrap_or_default(),
         &std::env::var_os("PATH").unwrap_or_default(),
+        None,
         None,
     )
     .unwrap_err()

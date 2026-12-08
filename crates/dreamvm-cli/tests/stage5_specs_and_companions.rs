@@ -326,7 +326,7 @@ fn dev_once_synthesizes_companion_modules_from_dream_toml_and_rust_bif_sources()
     fs::create_dir_all(tmp.join("rust_bifs/src")).unwrap();
     fs::write(
         tmp.join("rust_bifs/Cargo.toml"),
-        "[package]\nname = \"math_bif\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[workspace]\nresolver = \"3\"\n",
     )
     .unwrap();
     fs::write(
@@ -380,7 +380,7 @@ fn dev_once_drops_removed_companions_and_fails_when_the_stub_directory_is_unwrit
     fs::create_dir_all(tmp.join("rust_bifs/src")).unwrap();
     fs::write(
         tmp.join("rust_bifs/Cargo.toml"),
-        "[package]\nname = \"math_bif\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[workspace]\nresolver = \"3\"\n",
     )
     .unwrap();
     fs::write(

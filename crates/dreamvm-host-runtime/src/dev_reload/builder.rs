@@ -58,15 +58,7 @@ impl DiscoveredLeafCrate {
 pub struct SdkDependencies {
     /// Depends on `rustler`.
     pub rustler: bool,
-    /// Depends on `dreamvm` by version rather than by path.
-    pub dreamvm: bool,
-    /// Depends on `dreamvm-liveview` by version rather than by path.
-    pub dreamvm_liveview: bool,
-    /// Depends on `dreamvm-liveview` at all, so it needs the Elixir companion
-    /// modules.
-    pub has_liveview_dep: bool,
-    /// Depends on any SDK crate: `dreamvm`, `dreamvm-liveview`, `dreamvm-nif`,
-    /// or `dreamvm-core-bif`.
+    /// Depends on `dreamvm`, `dreamvm-nif`, or `dreamvm-core-bif`.
     pub sdk: bool,
     /// Directories of the SDK crates depended on by `path`.
     pub sdk_path_deps: Vec<PathBuf>,
@@ -123,18 +115,12 @@ pub fn sdk_dependencies(
                 }
                 git_dep = tbl.get("git").and_then(toml::Value::as_str).or(git_dep);
             }
-            let by_version = path_dep.is_none();
             match actual_pkg {
                 "rustler" => {
                     usage.rustler = true;
                     continue;
                 }
-                "dreamvm" => usage.dreamvm |= by_version,
-                "dreamvm-liveview" => {
-                    usage.has_liveview_dep = true;
-                    usage.dreamvm_liveview |= by_version;
-                }
-                "dreamvm-nif" | "dreamvm-core-bif" => {}
+                "dreamvm" | "dreamvm-nif" | "dreamvm-core-bif" => {}
                 _ => continue,
             }
             usage.sdk = true;
@@ -635,7 +621,6 @@ impl LeafCargoProfileSpec {
 const SUPPLIED_PACKAGES: &[(&str, &str)] = &[
     ("rustler", "dreamvm-rustler-shim"),
     ("dreamvm", "dreamvm"),
-    ("dreamvm-liveview", "dreamvm-liveview"),
     ("dreamvm-nif", "dreamvm-nif"),
     ("dreamvm-core-bif", "dreamvm-core-bif"),
     ("dreamvm-resources", "dreamvm-resources"),
@@ -686,9 +671,7 @@ fn wrapper_patches(
         source.retain(|name, spec| {
             let package = spec.get("package").and_then(toml::Value::as_str);
             let package = package.unwrap_or(name);
-            !SUPPLIED_PACKAGES
-                .iter()
-                .any(|(supplied, _)| *supplied == package)
+            !is_supplied_package(package)
         });
         for (_, spec) in source.iter_mut() {
             if let Some(path) = spec.get("path").and_then(toml::Value::as_str) {
@@ -791,14 +774,22 @@ fn foreign_sdk_package(
     dream_crates_dir: &Path,
 ) -> Option<String> {
     let host = dream_crates_dir.canonicalize().ok()?;
-    metadata["packages"].as_array()?.iter().find_map(|package| {
+    let packages = metadata["packages"].as_array()?;
+    let is_host_package = |package: &serde_json::Value| {
+        package["manifest_path"].as_str().is_some_and(|path| {
+            Path::new(path)
+                .canonicalize()
+                .is_ok_and(|manifest| manifest.starts_with(&host))
+        })
+    };
+    packages.iter().find_map(|package| {
         let name = package["name"].as_str()?;
-        let is_sdk = name == "rustler" || host.join(name).join("Cargo.toml").is_file();
+        let is_sdk = is_supplied_package(name)
+            || packages
+                .iter()
+                .any(|other| other["name"] == name && is_host_package(other));
         let manifest = Path::new(package["manifest_path"].as_str()?);
-        let supplied = manifest
-            .canonicalize()
-            .is_ok_and(|manifest| manifest.starts_with(&host));
-        if !is_sdk || supplied {
+        if !is_sdk || is_host_package(package) {
             return None;
         }
         let version = package["version"].as_str().unwrap_or("?");
@@ -850,20 +841,22 @@ fn checkout_revision(checkout: &Path) -> Option<String> {
         .then(|| revision.to_owned())
 }
 
-/// Whether `name` is a package of the DREAM checkout with `dream_crates_dir`.
-fn is_dream_package(name: &str, dream_crates_dir: &Path) -> bool {
-    dream_crates_dir.join(name).join("Cargo.toml").is_file()
+fn is_supplied_package(name: &str) -> bool {
+    SUPPLIED_PACKAGES
+        .iter()
+        .any(|(package, _)| *package == name)
 }
 
 /// Whether a `[patch]` in `patches` takes an SDK package from Git.
-fn patches_sdk_from_git(patches: &toml::Table, dream_crates_dir: &Path) -> bool {
+fn patches_sdk_from_git(patches: &toml::Table) -> bool {
     patches
         .values()
         .filter_map(toml::Value::as_table)
         .flatten()
         .any(|(name, spec)| {
             let package = spec.get("package").and_then(toml::Value::as_str);
-            spec.get("git").is_some() && is_dream_package(package.unwrap_or(name), dream_crates_dir)
+            let package = package.unwrap_or(name);
+            spec.get("git").is_some() && package != "rustler" && is_supplied_package(package)
         })
 }
 
@@ -880,8 +873,7 @@ fn check_git_sdk(
     workspace: &CargoWorkspace,
     dream_crates_dir: &Path,
 ) -> Result<(), String> {
-    let names_git =
-        !leaf.sdk_git_deps.is_empty() || patches_sdk_from_git(&workspace.patches, dream_crates_dir);
+    let names_git = !leaf.sdk_git_deps.is_empty() || patches_sdk_from_git(&workspace.patches);
     let manifest = std::path::absolute(&leaf.manifest_path)
         .map_err(|e| format!("cannot resolve {}: {e}", leaf.manifest_path.display()))?;
     let mut cargo = cargo_command();
@@ -951,7 +943,10 @@ fn foreign_git_sdk(
                             .is_ok_and(|manifest| manifest.starts_with(host))
                     })
                 });
-            let is_sdk = from_dream || is_dream_package(name, dream_crates_dir);
+            // A leaf can ask for upstream Rustler before the wrapper supplies
+            // the compatible shim. A package from DREAM's own Git repo still
+            // carries that repo's revision.
+            let is_sdk = from_dream || (name != "rustler" && is_supplied_package(name));
             from_git |= is_sdk && url.is_some();
             let matches_host =
                 is_host_path || (from_dream && revision.is_some() && revision == host_revision);
@@ -1009,12 +1004,13 @@ pub fn build_dev_leaf_cdylib(
         dream_crates_dir,
         work_dir,
         cargo_target_dir,
-        |cdylib| Ok(cdylib.to_path_buf()),
+        |cdylib, _| Ok(cdylib.to_path_buf()),
     )
 }
 
 /// [`build_dev_leaf_cdylib`], handing the library to `capture` before another
-/// process may rebuild it. The next build of the same leaf replaces the file,
+/// process may rebuild it, along with Cargo's resolved wrapper metadata.
+/// The next build of the same leaf replaces the file,
 /// so a caller that shares its Cargo target with others links or copies it
 /// there.
 ///
@@ -1026,7 +1022,7 @@ pub fn build_dev_leaf_cdylib_with<T>(
     dream_crates_dir: &Path,
     work_dir: &Path,
     cargo_target_dir: &Path,
-    capture: impl FnOnce(&Path) -> Result<T, String>,
+    capture: impl FnOnce(&Path, serde_json::Value) -> Result<T, String>,
 ) -> Result<T, Vec<DevCompileDiagnostic>> {
     if let Some(line) = leaf.crate_type_without_rlib {
         return Err(vec![DevCompileDiagnostic {
@@ -1403,7 +1399,7 @@ pub extern "C" fn __dreamvm_dev_register(
     if output.status.success()
         && let Some(path) = built_artifact
     {
-        return capture(&path).map_err(|message| manifest_diagnostic(leaf, message));
+        return capture(&path, metadata).map_err(|message| manifest_diagnostic(leaf, message));
     }
 
     if diagnostics.is_empty() {
@@ -2043,6 +2039,39 @@ mod tests {
             "dreamvm-host-runtime",
             &format!("[features]\n{features}"),
         );
+    }
+
+    #[test]
+    fn dev_reload_wrapper_keeps_an_external_liveview_and_patches_its_sdk() {
+        let dir = tempfile::tempdir().unwrap();
+        let crates = dir.path().join("host/crates");
+        empty_host_crates(&crates);
+        package(&crates.join("dreamvm-liveview"), "dreamvm-liveview", "");
+        let ecosystem = package(
+            &dir.path().join("ecosystem"),
+            "dreamvm-liveview",
+            "[dependencies]\ndreamvm = \"=0.1.0\"\n",
+        );
+        let leaf = package(
+            &dir.path().join("leaf"),
+            "leaf",
+            "[dependencies]\ndreamvm-liveview = { path = \"../ecosystem\" }\n",
+        );
+        assert!(leaf.sdk_path_deps.is_empty());
+        let wrapper = rendered_wrapper(&leaf, &crates);
+        assert!(
+            wrapper["patch"]["crates-io"]
+                .get("dreamvm-liveview")
+                .is_none()
+        );
+        let wrapper = library_leaf(
+            &dir.path().join("wrapper"),
+            &toml::to_string(&wrapper).unwrap(),
+        );
+        let metadata = cargo_metadata(&wrapper.manifest_path, &["--offline"]).unwrap();
+        assert_eq!(foreign_sdk_package(&metadata, &leaf, &crates), None);
+        assert!(package_at(&metadata, &ecosystem.manifest_path).is_some());
+        assert!(package_at(&metadata, &crates.join("dreamvm/Cargo.toml")).is_some());
     }
 
     #[test]

@@ -290,16 +290,9 @@ pub(crate) struct CrateEntry {
     pub features: Vec<String>,
     pub default_features: bool,
     pub rustler_shim: bool,
-    /// Depends on `dreamvm-liveview` by version, so Cargo must be pointed at
-    /// the bundled copy.
-    pub uses_dreamvm_liveview: bool,
-    /// Depends on `dreamvm-liveview` by version or by path, so its Elixir
-    /// companion modules are staged.
-    pub has_liveview_dep: bool,
-    pub uses_dreamvm: bool,
     pub uses_dreamvm_nif: bool,
     pub uses_dreamvm_core_bif: bool,
-    /// Directories of SDK crates (`dreamvm`, `dreamvm-liveview`, `dreamvm-nif`, `dreamvm-core-bif`)
+    /// Directories of SDK crates (`dreamvm`, `dreamvm-nif`, `dreamvm-core-bif`)
     /// this crate depends on by `path` rather than by version.
     pub sdk_path_deps: Vec<PathBuf>,
 }
@@ -836,9 +829,6 @@ pub(crate) fn discover_rust_crates(
                     features: manifest.rust.features.clone(),
                     default_features: manifest.rust.default_features,
                     rustler_shim: dep_usage.rustler,
-                    uses_dreamvm_liveview: dep_usage.dreamvm_liveview,
-                    has_liveview_dep: dep_usage.has_liveview_dep,
-                    uses_dreamvm: dep_usage.dreamvm,
                     uses_dreamvm_nif: pkg_uses_versioned_dep(pkg_doc, &ws_deps, "dreamvm-nif"),
                     uses_dreamvm_core_bif: pkg_uses_versioned_dep(
                         pkg_doc,
@@ -1893,16 +1883,12 @@ fn pkg_uses_versioned_dep(pkg_doc: &toml::Table, ws_deps: &toml::Table, target_p
 /// `rustler` shim) external native crates ask for from `source_root`, or an
 /// empty string when none needs one.
 fn sdk_patches(manifest: &BuildManifest, manifest_dir: &Path, source_root: &Path) -> String {
-    let needs_liveview_patch = manifest
-        .native
-        .crates
-        .iter()
-        .any(|e| e.uses_dreamvm_liveview && is_external_entry(e, manifest_dir));
+    // A native crate can reach the facade through an ecosystem dependency.
     let needs_dreamvm_patch = manifest
         .native
         .crates
         .iter()
-        .any(|e| e.uses_dreamvm && is_external_entry(e, manifest_dir));
+        .any(|entry| is_external_entry(entry, manifest_dir));
     let needs_nif_patch = manifest
         .native
         .crates
@@ -1919,13 +1905,6 @@ fn sdk_patches(manifest: &BuildManifest, manifest_dir: &Path, source_root: &Path
         .iter()
         .any(|entry| entry.rustler_shim);
     let mut patch_body = String::new();
-    if needs_liveview_patch {
-        patch_body.push_str(&sdk_crate_patch(
-            "dreamvm-liveview",
-            "dreamvm-liveview",
-            source_root,
-        ));
-    }
     if needs_dreamvm_patch {
         patch_body.push_str(&sdk_crate_patch("dreamvm", "dreamvm", source_root));
     }
@@ -2561,13 +2540,21 @@ fn generate_and_build(
                 eprintln!("dreamvm build: {error}");
                 EXIT_BUILD_FAILED
             })?;
-        let companion_ebin =
-            stage_companion_ebin(&effective_manifest, &companions, workspace.path()).map_err(
+        let fixtures = if manifest.beam_projects.is_empty() {
+            Default::default()
+        } else {
+            rust_outer_beam_fixtures(&binary, &target, options.locked, &manifest.rust).map_err(
                 |error| {
                     eprintln!("dreamvm build: {error}");
                     EXIT_BUILD_FAILED
                 },
-            )?;
+            )?
+        };
+        let companion_ebin = stage_companion_ebin(&companions, &fixtures, workspace.path())
+            .map_err(|error| {
+                eprintln!("dreamvm build: {error}");
+                EXIT_BUILD_FAILED
+            })?;
         let produced = beam_project::produce(
             &manifest.beam_projects,
             &manifest_dir,
@@ -2633,43 +2620,6 @@ fn generate_and_build(
             return Err(EXIT_BUILD_FAILED);
         }
     };
-
-    let companions = resolve_companion_modules_for_manifest(&effective_manifest, &manifest_dir)
-        .map_err(|error| {
-            eprintln!("dreamvm build: {error}");
-            EXIT_BUILD_FAILED
-        })?;
-    let companion_ebin = stage_companion_ebin(&effective_manifest, &companions, crate_dir.path())
-        .map_err(|error| {
-        eprintln!("dreamvm build: {error}");
-        EXIT_BUILD_FAILED
-    })?;
-    let produced = beam_project::produce(
-        &effective_manifest.beam_projects,
-        &manifest_dir,
-        crate_dir.path(),
-        options.package_cache,
-        companion_ebin.as_deref(),
-    )
-    .map_err(|error| {
-        eprintln!("dreamvm build: {error}");
-        EXIT_BUILD_FAILED
-    })?;
-    effective_manifest
-        .applications
-        .extend(produced.applications().iter().cloned());
-    validate_effective_application_identities(&effective_manifest.applications).map_err(
-        |error| {
-            eprintln!("dreamvm build: {error}");
-            EXIT_BUILD_FAILED
-        },
-    )?;
-    enforce_application_bundle_limits(effective_manifest.applications.len(), 0, 0, 0).map_err(
-        |error| {
-            eprintln!("dreamvm build: {error}");
-            EXIT_BUILD_FAILED
-        },
-    )?;
 
     let src_dir = crate_dir.path().join("src");
     if let Err(e) = ensure_generated_subdirectory(crate_dir.path(), &["src"]) {
@@ -2739,6 +2689,133 @@ fn generate_and_build(
         );
         EXIT_BUILD_FAILED
     })?;
+    // Every file of the ejected crate this build writes goes through the
+    // generation, so an error before it commits (after `cargo fetch` has
+    // resolved the new generation) restores the previous one whole and the
+    // ejected crate still builds. What the new generation retires is deleted
+    // only after the commit.
+    let mut generation = GenerationBackup::new(crate_dir.path());
+    let cargo_toml = generate_cargo_toml_with_source_root(
+        &effective_manifest,
+        &manifest_dir,
+        &generated_dir,
+        &source_root,
+    );
+    write_generated_file(
+        &mut generation,
+        &crate_dir.path().join("Cargo.toml"),
+        cargo_toml.as_bytes(),
+    )?;
+    write_generated_cargo_config(
+        crate_dir.path(),
+        &runtime_archives,
+        &sdk_patches(&effective_manifest, &manifest_dir, &source_root),
+        &mut generation,
+    )
+    .map_err(|error| {
+        eprintln!("dreamvm build: {error}");
+        EXIT_BUILD_FAILED
+    })?;
+
+    let manifest_sha = sha256_hex(manifest_bytes);
+    let main_rs = src_dir.join("main.rs");
+    if !main_rs.is_file() {
+        write_generated_file(&mut generation, &main_rs, b"fn main() {}\n")?;
+    }
+    let bundled_lock_bytes = std::fs::read(&bundled_lock).map_err(|error| {
+        eprintln!(
+            "dreamvm build: cannot read bundled runtime lockfile {}: {error}",
+            bundled_lock.display()
+        );
+        EXIT_BUILD_FAILED
+    })?;
+    let (seeded_lock_bytes, allowed_external_pkgs) = seed_assembled_cargo_lock(
+        &bundled_lock_bytes,
+        user_lock_bytes.as_ref().map(|(_, b)| b.as_slice()),
+    )
+    .map_err(|error| {
+        eprintln!("dreamvm build: {error}");
+        EXIT_BUILD_FAILED
+    })?;
+    let eject_lock_path = crate_dir.path().join("Cargo.lock");
+    let preserve_ejected_lock =
+        options.eject.is_some() && !options.force && lockfile_has_assembled_root(&eject_lock_path);
+    // `cargo fetch` rewrites the lock itself, so it is kept even where this build leaves it
+    // as it is.
+    generation.snapshot(&eject_lock_path).map_err(|error| {
+        eprintln!(
+            "dreamvm build: cannot save {}: {error}",
+            eject_lock_path.display()
+        );
+        EXIT_BUILD_FAILED
+    })?;
+    if !preserve_ejected_lock {
+        write_file(&eject_lock_path, &seeded_lock_bytes)?;
+    }
+
+    let fixtures = if effective_manifest.native.crates.is_empty() {
+        Default::default()
+    } else {
+        let mut cargo_options = vec!["--filter-platform".to_owned(), target.clone()];
+        if preserve_ejected_lock && options.locked {
+            cargo_options.push("--locked".to_owned());
+        }
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(generated_dir.join("Cargo.toml"))
+            .current_dir(&generated_dir)
+            .other_options(cargo_options)
+            .exec()
+            .map_err(|error| {
+                eprintln!("dreamvm build: cannot resolve native Cargo dependencies: {error}");
+                EXIT_BUILD_FAILED
+            })?;
+        let root = metadata.root_package().ok_or_else(|| {
+            eprintln!("dreamvm build: Cargo did not resolve the assembled package");
+            EXIT_BUILD_FAILED
+        })?;
+        crate::beam_fixtures::discover(&metadata, root).map_err(|error| {
+            eprintln!("dreamvm build: {error}");
+            EXIT_BUILD_FAILED
+        })?
+    };
+
+    let companions = resolve_companion_modules_for_manifest(&effective_manifest, &manifest_dir)
+        .map_err(|error| {
+            eprintln!("dreamvm build: {error}");
+            EXIT_BUILD_FAILED
+        })?;
+    let companion_ebin =
+        stage_companion_ebin(&companions, &fixtures, crate_dir.path()).map_err(|error| {
+            eprintln!("dreamvm build: {error}");
+            EXIT_BUILD_FAILED
+        })?;
+    let produced = beam_project::produce(
+        &effective_manifest.beam_projects,
+        &manifest_dir,
+        crate_dir.path(),
+        options.package_cache,
+        companion_ebin.as_deref(),
+    )
+    .map_err(|error| {
+        eprintln!("dreamvm build: {error}");
+        EXIT_BUILD_FAILED
+    })?;
+    effective_manifest
+        .applications
+        .extend(produced.applications().iter().cloned());
+    validate_effective_application_identities(&effective_manifest.applications).map_err(
+        |error| {
+            eprintln!("dreamvm build: {error}");
+            EXIT_BUILD_FAILED
+        },
+    )?;
+    enforce_application_bundle_limits(effective_manifest.applications.len(), 0, 0, 0).map_err(
+        |error| {
+            eprintln!("dreamvm build: {error}");
+            EXIT_BUILD_FAILED
+        },
+    )?;
+
     if options.verify_specs {
         let applications: Vec<PathBuf> = effective_manifest
             .applications
@@ -2747,17 +2824,12 @@ fn generate_and_build(
             .collect();
         verify_application_specs(&applications, &effective_manifest, &manifest_dir)?;
     }
-    // Every file of the ejected crate this build writes goes through the
-    // generation, so an error before it commits (after `cargo fetch` has
-    // resolved the new generation) restores the previous one whole and the
-    // ejected crate still builds. What the new generation retires is deleted
-    // only after the commit.
-    let mut generation = GenerationBackup::new(crate_dir.path());
     let mut application_bundle = match materialize_application_bundle(
         &effective_manifest,
         &manifest_dir,
         crate_dir.path(),
         &companions,
+        &fixtures,
         &mut generation,
     ) {
         Ok(bundle) => bundle,
@@ -2766,14 +2838,20 @@ fn generate_and_build(
             return Err(EXIT_BUILD_FAILED);
         }
     };
-    if effective_manifest.applications.is_empty() && !application_bundle.applications.is_empty() {
-        for app_info in &application_bundle.applications {
-            effective_manifest.applications.push(ApplicationSection {
-                name: app_info.name.clone(),
-                version: app_info.version.clone(),
-                path: PathBuf::new(),
-            });
-        }
+    if let Some(companion_app) = application_bundle
+        .applications
+        .iter()
+        .find(|app| app.name == "dreamvm_companions")
+        && !effective_manifest
+            .applications
+            .iter()
+            .any(|app| app.name == companion_app.name)
+    {
+        effective_manifest.applications.push(ApplicationSection {
+            name: companion_app.name.clone(),
+            version: companion_app.version.clone(),
+            path: PathBuf::new(),
+        });
     }
 
     let mut shaken_otp_override: Option<Vec<u8>> = None;
@@ -2868,17 +2946,6 @@ fn generate_and_build(
             .unwrap_or(generate_static_build_rs())
             .as_bytes(),
     )?;
-    let cargo_toml = generate_cargo_toml_with_source_root(
-        &effective_manifest,
-        &manifest_dir,
-        &generated_dir,
-        &source_root,
-    );
-    write_generated_file(
-        &mut generation,
-        &crate_dir.path().join("Cargo.toml"),
-        cargo_toml.as_bytes(),
-    )?;
     write_generated_cargo_config(
         crate_dir.path(),
         &runtime_archives,
@@ -2889,52 +2956,6 @@ fn generate_and_build(
         eprintln!("dreamvm build: {error}");
         EXIT_BUILD_FAILED
     })?;
-
-    let manifest_sha = sha256_hex(manifest_bytes);
-    let placeholder = generate_main_rs(
-        &effective_manifest,
-        &target,
-        &manifest_sha,
-        "pending",
-        &runtime_archives,
-        &application_bundle.applications,
-        application_bundle.bundle_sha256.as_deref(),
-    );
-    let main_rs = src_dir.join("main.rs");
-    if !main_rs.is_file() {
-        write_generated_file(&mut generation, &main_rs, placeholder.as_bytes())?;
-    }
-
-    let bundled_lock_bytes = std::fs::read(&bundled_lock).map_err(|error| {
-        eprintln!(
-            "dreamvm build: cannot read bundled runtime lockfile {}: {error}",
-            bundled_lock.display()
-        );
-        EXIT_BUILD_FAILED
-    })?;
-    let (seeded_lock_bytes, allowed_external_pkgs) = seed_assembled_cargo_lock(
-        &bundled_lock_bytes,
-        user_lock_bytes.as_ref().map(|(_, b)| b.as_slice()),
-    )
-    .map_err(|error| {
-        eprintln!("dreamvm build: {error}");
-        EXIT_BUILD_FAILED
-    })?;
-    let eject_lock_path = crate_dir.path().join("Cargo.lock");
-    let preserve_ejected_lock =
-        options.eject.is_some() && !options.force && lockfile_has_assembled_root(&eject_lock_path);
-    // `cargo fetch` rewrites the lock itself, so it is kept even where this build leaves it
-    // as it is.
-    generation.snapshot(&eject_lock_path).map_err(|error| {
-        eprintln!(
-            "dreamvm build: cannot save {}: {error}",
-            eject_lock_path.display()
-        );
-        EXIT_BUILD_FAILED
-    })?;
-    if !preserve_ejected_lock {
-        write_file(&eject_lock_path, &seeded_lock_bytes)?;
-    }
 
     // The seeded lock does not yet list the generated root package, so Cargo
     // must be allowed to add it: `--locked` applies here only to an ejected
@@ -3218,10 +3239,7 @@ fn seed_assembled_cargo_lock(
             ) else {
                 continue;
             };
-            if matches!(
-                name,
-                "rustler" | "dreamvm" | "dreamvm-liveview" | "dreamvm-test"
-            ) {
+            if matches!(name, "rustler" | "dreamvm" | "dreamvm-test") {
                 continue;
             }
             let (bucket, ord) = parse_lock_semver(version);
@@ -3578,6 +3596,57 @@ fn rust_outer_binary(
     crate::project::cargo_binary_in(&cargo_toml, manifest.rust.bin.as_deref())
 }
 
+fn rust_outer_beam_fixtures(
+    binary: &crate::project::CargoBinary,
+    target: &str,
+    locked: bool,
+    rust: &ResolvedRustBuild,
+) -> Result<crate::beam_fixtures::BeamFixtures, String> {
+    let mut command = cargo_metadata::MetadataCommand::new();
+    let mut options = vec!["--filter-platform".to_owned(), target.to_owned()];
+    if locked {
+        options.push("--locked".to_owned());
+    }
+    command
+        .manifest_path(&binary.manifest)
+        .other_options(options);
+    if !rust.default_features {
+        command.features(cargo_metadata::CargoOpt::NoDefaultFeatures);
+    }
+    if !rust.features.is_empty() {
+        command.features(cargo_metadata::CargoOpt::SomeFeatures(
+            rust.features.clone(),
+        ));
+    }
+    let metadata = command
+        .exec()
+        .map_err(|error| format!("cannot resolve native Cargo dependencies: {error}"))?;
+    let package = match &binary.package {
+        Some(name) => metadata
+            .workspace_packages()
+            .into_iter()
+            .find(|package| package.name.as_str() == name),
+        None => metadata.root_package().or_else(|| {
+            metadata
+                .workspace_default_packages()
+                .into_iter()
+                .find(|package| {
+                    package
+                        .targets
+                        .iter()
+                        .any(|target| target.is_bin() && target.name == binary.bin)
+                })
+        }),
+    }
+    .ok_or_else(|| {
+        format!(
+            "Cargo did not resolve the package for binary {:?}",
+            binary.bin
+        )
+    })?;
+    crate::beam_fixtures::discover(&metadata, package)
+}
+
 /// The project context exported to a Rust-outer binary's Cargo build, with
 /// the produced BEAM applications' library directories.
 fn rust_outer_build_env(
@@ -3856,22 +3925,15 @@ fn resolve_companion_modules_for_manifest(
         .map_err(BuildError::BadApplication)
 }
 
-/// Write the companion stubs, and the LiveView adapter when a native crate
-/// uses `dreamvm-liveview`, into `<workspace>/.dreamvm/companions/ebin` for the
-/// producers to compile against. `None` when there is nothing to stage.
+/// Stage companion stubs and ecosystem fixtures for the BEAM producers.
 fn stage_companion_ebin(
-    manifest: &BuildManifest,
     companions: &[dreamvm_build::companion_stubs::CompanionModuleInput],
+    fixtures: &crate::beam_fixtures::BeamFixtures,
     workspace: &Path,
 ) -> Result<Option<PathBuf>, BuildError> {
-    let liveview = manifest
-        .native
-        .crates
-        .iter()
-        .any(|entry| entry.has_liveview_dep);
     let ebin = workspace.join(".dreamvm/companions/ebin");
     let _ = std::fs::remove_dir_all(&ebin);
-    if companions.is_empty() && !liveview {
+    if companions.is_empty() && fixtures.is_empty() {
         return Ok(None);
     }
     std::fs::create_dir_all(&ebin).map_err(|error| {
@@ -3881,19 +3943,7 @@ fn stage_companion_ebin(
         .map_err(|error| {
             BuildError::BadApplication(format!("cannot synthesize companion stubs: {error}"))
         })?;
-    if liveview {
-        let liveview_macro = ebin.join("Elixir.DreamVM.LiveView.beam");
-        std::fs::write(&liveview_macro, crate::project::LIVEVIEW_BEAM).map_err(|error| {
-            BuildError::BadApplication(format!(
-                "cannot write {}: {error}",
-                liveview_macro.display()
-            ))
-        })?;
-        let adapter = ebin.join("Elixir.DreamVM.LiveView.Adapter.beam");
-        std::fs::write(&adapter, crate::project::LIVEVIEW_ADAPTER_BEAM).map_err(|error| {
-            BuildError::BadApplication(format!("cannot write {}: {error}", adapter.display()))
-        })?;
-    }
+    crate::beam_fixtures::write_to_ebin(fixtures, &ebin).map_err(BuildError::BadApplication)?;
     Ok(Some(ebin))
 }
 
@@ -3905,6 +3955,7 @@ fn materialize_application_bundle(
     manifest_dir: &Path,
     crate_dir: &Path,
     companions: &[dreamvm_build::companion_stubs::CompanionModuleInput],
+    fixtures: &crate::beam_fixtures::BeamFixtures,
     generation: &mut GenerationBackup,
 ) -> Result<MaterializedApplicationBundle, BuildError> {
     ensure_generated_subdirectory(crate_dir, &[".dreamvm"]).map_err(|error| {
@@ -3913,7 +3964,7 @@ fn materialize_application_bundle(
             crate_dir.join(".dreamvm").display()
         ))
     })?;
-    if manifest.applications.is_empty() && companions.is_empty() {
+    if manifest.applications.is_empty() && companions.is_empty() && fixtures.is_empty() {
         // The nonempty path publishes third-party notices beside the
         // applications; a generation with none must retire the stale ones.
         for stale in [".dreamvm/applications", ".dreamvm/notices"] {
@@ -3934,53 +3985,28 @@ fn materialize_application_bundle(
             destination_dir.display()
         ))
     })?;
-    let mut applications = Vec::with_capacity(manifest.applications.len().max(1));
+    let standalone_stubs = if manifest.applications.is_empty() {
+        companions
+    } else {
+        &[]
+    };
+    let has_companion_app = !standalone_stubs.is_empty() || !fixtures.is_empty();
+    if has_companion_app
+        && manifest
+            .applications
+            .iter()
+            .any(|app| app.name == "dreamvm_companions")
+    {
+        return Err(BuildError::BadApplication(
+            "application name dreamvm_companions is reserved for the generated companion bundle"
+                .to_owned(),
+        ));
+    }
+    let application_count = manifest.applications.len() + usize::from(has_companion_app);
+    enforce_application_bundle_limits(application_count, 0, 0, 0)?;
+    let mut applications = Vec::with_capacity(application_count);
     let mut expected_archives = std::collections::BTreeSet::new();
     let mut staged_archives: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    if manifest.applications.is_empty() {
-        // Removed on every exit, including the error returns below.
-        let stage = tempfile::Builder::new()
-            .prefix("companion_app_stage-")
-            .tempdir_in(crate_dir.join(".dreamvm"))
-            .map_err(|error| {
-                BuildError::BadApplication(format!(
-                    "cannot create the companion staging directory: {error}"
-                ))
-            })?;
-        let stage_root = stage.path();
-        let stage_ebin = stage_root.join("ebin");
-        std::fs::create_dir_all(&stage_ebin).map_err(|error| {
-            BuildError::BadApplication(format!("cannot create {}: {error}", stage_ebin.display()))
-        })?;
-        let app_file = companion_app_resource(companions);
-        std::fs::write(
-            stage_ebin.join("dreamvm_companions.app"),
-            app_file.as_bytes(),
-        )
-        .map_err(|error| {
-            BuildError::BadApplication(format!("cannot write companion .app file: {error}"))
-        })?;
-        dreamvm_build::companion_stubs::write_companion_stubs_to_ebin(
-            &stage_ebin,
-            Some("dreamvm_companions"),
-            companions,
-        )
-        .map_err(|e| {
-            BuildError::BadApplication(format!("cannot synthesize companion stubs: {e}"))
-        })?;
-        let bytes = pack_application("dreamvm_companions", "0.1.0", stage_root).map_err(|e| {
-            BuildError::BadApplication(format!("cannot pack companion application: {e}"))
-        })?;
-        let digest = sha256_hex(&bytes);
-        let destination = destination_dir.join("dreamvm_companions-0.1.0.zip");
-        expected_archives.insert(destination.clone());
-        staged_archives.push((destination, bytes));
-        applications.push(dreamvm_resources::ApplicationBuildInfo {
-            name: "dreamvm_companions".to_owned(),
-            version: "0.1.0".to_owned(),
-            sha256: digest,
-        });
-    }
     let bundled_names: std::collections::BTreeSet<_> = manifest
         .applications
         .iter()
@@ -3990,6 +4016,40 @@ fn materialize_application_bundle(
     let mut archive_bytes = 0_u64;
     let mut uncompressed_bytes = 0_u64;
     let mut archive_entries = 0_usize;
+    let mut account_archive = |application: &str, bytes: &[u8]| {
+        archive_bytes = archive_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| {
+                BuildError::BadApplication("bundle archive byte count overflow".to_string())
+            })?;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|error| {
+            BuildError::BadApplication(format!(
+                "cannot inspect packed archive for {:?}: {error}",
+                application
+            ))
+        })?;
+        let entry_count = archive.len();
+        for index in 0..entry_count {
+            let file = archive.by_index(index).map_err(|error| {
+                BuildError::BadApplication(format!(
+                    "cannot inspect packed archive entry for {:?}: {error}",
+                    application
+                ))
+            })?;
+            uncompressed_bytes = uncompressed_bytes.checked_add(file.size()).ok_or_else(|| {
+                BuildError::BadApplication("bundle uncompressed byte count overflow".to_string())
+            })?;
+        }
+        archive_entries = archive_entries.checked_add(entry_count).ok_or_else(|| {
+            BuildError::BadApplication("bundle archive file count overflow".to_string())
+        })?;
+        enforce_application_bundle_limits(
+            application_count,
+            archive_bytes,
+            uncompressed_bytes,
+            archive_entries,
+        )
+    };
     for (idx, application) in manifest.applications.iter().enumerate() {
         let root = if application.path.is_absolute() {
             application.path.clone()
@@ -4060,40 +4120,8 @@ fn materialize_application_bundle(
                 },
             )?
         };
+        account_archive(&application.name, &bytes)?;
         let digest = sha256_hex(&bytes);
-        archive_bytes = archive_bytes
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| {
-                BuildError::BadApplication("bundle archive byte count overflow".to_string())
-            })?;
-        let mut archive =
-            zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).map_err(|error| {
-                BuildError::BadApplication(format!(
-                    "cannot inspect packed archive for {:?}: {error}",
-                    application.name
-                ))
-            })?;
-        let entry_count = archive.len();
-        for index in 0..entry_count {
-            let file = archive.by_index(index).map_err(|error| {
-                BuildError::BadApplication(format!(
-                    "cannot inspect packed archive entry for {:?}: {error}",
-                    application.name
-                ))
-            })?;
-            uncompressed_bytes = uncompressed_bytes.checked_add(file.size()).ok_or_else(|| {
-                BuildError::BadApplication("bundle uncompressed byte count overflow".to_string())
-            })?;
-        }
-        archive_entries = archive_entries.checked_add(entry_count).ok_or_else(|| {
-            BuildError::BadApplication("bundle archive file count overflow".to_string())
-        })?;
-        enforce_application_bundle_limits(
-            manifest.applications.len(),
-            archive_bytes,
-            uncompressed_bytes,
-            archive_entries,
-        )?;
         let destination =
             destination_dir.join(format!("{}-{}.zip", application.name, application.version));
         expected_archives.insert(destination.clone());
@@ -4101,6 +4129,62 @@ fn materialize_application_bundle(
         applications.push(dreamvm_resources::ApplicationBuildInfo {
             name: application.name.clone(),
             version: application.version.clone(),
+            sha256: digest,
+        });
+    }
+    if has_companion_app {
+        // Removed on every exit, including the error returns below.
+        let stage = tempfile::Builder::new()
+            .prefix("companion_app_stage-")
+            .tempdir_in(crate_dir.join(".dreamvm"))
+            .map_err(|error| {
+                BuildError::BadApplication(format!(
+                    "cannot create the companion staging directory: {error}"
+                ))
+            })?;
+        let stage_root = stage.path();
+        let stage_ebin = stage_root.join("ebin");
+        std::fs::create_dir_all(&stage_ebin).map_err(|error| {
+            BuildError::BadApplication(format!("cannot create {}: {error}", stage_ebin.display()))
+        })?;
+        let app_file = companion_app_resource(
+            standalone_stubs
+                .iter()
+                .map(|stub| stub.module.as_str())
+                .chain(
+                    fixtures
+                        .keys()
+                        .map(|name| name.strip_suffix(".beam").unwrap_or(name)),
+                ),
+        );
+        std::fs::write(
+            stage_ebin.join("dreamvm_companions.app"),
+            app_file.as_bytes(),
+        )
+        .map_err(|error| {
+            BuildError::BadApplication(format!("cannot write companion .app file: {error}"))
+        })?;
+        dreamvm_build::companion_stubs::write_companion_stubs_to_ebin(
+            &stage_ebin,
+            Some("dreamvm_companions"),
+            standalone_stubs,
+        )
+        .map_err(|e| {
+            BuildError::BadApplication(format!("cannot synthesize companion stubs: {e}"))
+        })?;
+        crate::beam_fixtures::write_to_ebin(fixtures, &stage_ebin)
+            .map_err(BuildError::BadApplication)?;
+        let bytes = pack_application("dreamvm_companions", "0.1.0", stage_root).map_err(|e| {
+            BuildError::BadApplication(format!("cannot pack companion application: {e}"))
+        })?;
+        account_archive("dreamvm_companions", &bytes)?;
+        let digest = sha256_hex(&bytes);
+        let destination = destination_dir.join("dreamvm_companions-0.1.0.zip");
+        expected_archives.insert(destination.clone());
+        staged_archives.push((destination, bytes));
+        applications.push(dreamvm_resources::ApplicationBuildInfo {
+            name: "dreamvm_companions".to_owned(),
+            version: "0.1.0".to_owned(),
             sha256: digest,
         });
     }
@@ -4130,21 +4214,19 @@ fn materialize_application_bundle(
     })
 }
 
-/// The `.app` text of the synthetic application that carries companion stubs.
+/// The `.app` text of the generated application that carries companions.
 /// Module names are arbitrary configured strings, so each is written as a
 /// source-level atom, quoting and escaping it when it needs it.
-fn companion_app_resource(
-    companions: &[dreamvm_build::companion_stubs::CompanionModuleInput],
-) -> String {
+fn companion_app_resource<'a>(names: impl Iterator<Item = &'a str>) -> String {
     let mut modules = String::new();
-    for (index, companion) in companions.iter().enumerate() {
+    for (index, name) in names.enumerate() {
         if index > 0 {
             modules.push_str(", ");
         }
-        erly_symbols::push_atom_name(&mut modules, &companion.module);
+        erly_symbols::push_atom_name(&mut modules, name);
     }
     format!(
-        "{{application, dreamvm_companions, [\n  {{description, \"DREAM companion BIF stubs\"}},\n  {{vsn, \"0.1.0\"}},\n  {{modules, [{modules}]}},\n  {{registered, []}},\n  {{applications, [kernel, stdlib]}}\n]}}.\n"
+        "{{application, dreamvm_companions, [\n  {{description, \"DREAM companion modules\"}},\n  {{vsn, \"0.1.0\"}},\n  {{modules, [{modules}]}},\n  {{registered, []}},\n  {{applications, [kernel, stdlib]}}\n]}}.\n"
     )
 }
 
@@ -4404,7 +4486,11 @@ fn validate_application_resource(
     }
 }
 
-fn read_bounded_file(path: &Path, limit: u64, limit_name: &str) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_bounded_file(
+    path: &Path,
+    limit: u64,
+    limit_name: &str,
+) -> std::io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
     let metadata_size = file.metadata()?.len();
     if metadata_size > limit {
@@ -5393,6 +5479,7 @@ mod tests {
             manifest_dir,
             crate_dir,
             &companions,
+            &Default::default(),
             &mut generation,
         )?;
         generation.commit();
@@ -5456,9 +5543,6 @@ mod tests {
                 features: vec!["unicode".to_owned()],
                 default_features: false,
                 rustler_shim: false,
-                uses_dreamvm_liveview: false,
-                has_liveview_dep: false,
-                uses_dreamvm: true,
                 uses_dreamvm_nif: false,
                 uses_dreamvm_core_bif: false,
                 sdk_path_deps: Vec::new(),
@@ -5473,9 +5557,6 @@ mod tests {
                 features: Vec::new(),
                 default_features: true,
                 rustler_shim: false,
-                uses_dreamvm_liveview: false,
-                has_liveview_dep: false,
-                uses_dreamvm: true,
                 uses_dreamvm_nif: false,
                 uses_dreamvm_core_bif: false,
                 sdk_path_deps: Vec::new(),
@@ -6256,7 +6337,6 @@ mod tests {
             manifest.native.crates[0].source_label(),
             "path:native/worker"
         );
-        assert!(manifest.native.crates[0].uses_dreamvm);
         assert!(!manifest.native.crates[0].default_features);
         assert_eq!(manifest.native.crates[0].features, ["fast-path"]);
         assert_eq!(
@@ -6295,56 +6375,134 @@ mod tests {
         );
     }
 
-    /// Example 10 depends on the SDK by path. Its companions are staged like a
-    /// versioned dependency's, without a Cargo patch that could not apply.
     #[test]
-    fn liveview_companions_are_staged_for_a_path_dependency() {
-        let scratch = cargo_test_tempdir().expect("tempdir");
-        for sdk in ["dreamvm", "dreamvm-liveview"] {
-            let package = scratch.path().join("crates").join(sdk);
-            std::fs::create_dir_all(package.join("src")).unwrap();
-            std::fs::write(package.join("src/lib.rs"), "").unwrap();
+    fn build_cmd_stages_and_packs_ecosystem_beam_fixtures_with_a_transitive_sdk_patch() {
+        let scratch = cargo_test_tempdir().unwrap();
+        let root = scratch.path();
+        let source_root = root.join("sdk");
+        let ecosystem = root.join("ecosystem");
+        let project = root.join("project");
+        let native = project.join("native/worker");
+        let generated = root.join("generated");
+        let package = |dir: &Path, name: &str, version: &str, extra: &str| {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "").unwrap();
             std::fs::write(
-                package.join("Cargo.toml"),
-                format!(
-                    "[package]\nname = \"{sdk}\"\nversion = \"0.1.0-dev\"\nedition = \"2024\"\n"
-                ),
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = {name:?}\nversion = {version:?}\n{extra}"),
             )
             .unwrap();
-        }
-        let root = &scratch.path().join("examples/pulse");
-        let native = root.join("native/pulse_views");
-        std::fs::create_dir_all(native.join("src")).unwrap();
-        std::fs::write(native.join("src/lib.rs"), "").unwrap();
-        std::fs::write(
-            native.join("Cargo.toml"),
-            "[workspace]\n\n[package]\nname = \"pulse_views\"\nversion = \"0.0.0\"\n\
-             edition = \"2024\"\npublish = false\n\n[dependencies]\n\
-             dreamvm = { path = \"../../../../crates/dreamvm\" }\n\
-             dreamvm-liveview = { path = \"../../../../crates/dreamvm-liveview\" }\n",
-        )
-        .unwrap();
+        };
         let mut manifest = BuildManifest::parse(
             "[project]\nruntime = \"minimal\"\n[build]\nsnapshot = false\n\
-             [rust]\nmanifest = \"native/pulse_views/Cargo.toml\"\n",
+             [rust]\nmanifest = \"native/worker/Cargo.toml\"\n",
         )
         .unwrap();
-        discover_rust_crates(&mut manifest, root).unwrap();
-        let [entry] = manifest.native.crates.as_slice() else {
-            panic!("expected one crate: {:?}", manifest.native.crates.len());
+        package(
+            &source_root.join("crates/dreamvm"),
+            "dreamvm",
+            runner_version(),
+            "",
+        );
+        let runner_features = generated_runner_features(&manifest)
+            .into_iter()
+            .map(|feature| format!("{feature} = []\n"))
+            .collect::<String>();
+        package(
+            &source_root.join("crates/dreamvm-runner"),
+            "dreamvm-runner",
+            runner_version(),
+            &format!("[features]\n{runner_features}"),
+        );
+        package(
+            &ecosystem,
+            "custom-ecosystem",
+            "0.1.0",
+            &format!(
+                "[dependencies]\ndreamvm = \"={}\"\n\
+                 [package.metadata.dreamvm]\nbeam_fixtures = [\"fixtures/arith.beam\"]\n",
+                runner_version()
+            ),
+        );
+        let bytes = dreamvm_test_support::fixtures::fixture_bytes("arith");
+        std::fs::create_dir_all(ecosystem.join("fixtures")).unwrap();
+        std::fs::write(ecosystem.join("fixtures/arith.beam"), bytes).unwrap();
+        package(
+            &native,
+            "worker",
+            "0.1.0",
+            "[dependencies]\ncustom-ecosystem = { path = \"../../../ecosystem\" }\n",
+        );
+        discover_rust_crates(&mut manifest, &project).unwrap();
+        assert_eq!(manifest.native.crates[0].name, "worker");
+        std::fs::create_dir_all(generated.join("src")).unwrap();
+        std::fs::write(generated.join("src/main.rs"), "fn main() {}").unwrap();
+        let cargo =
+            generate_cargo_toml_with_source_root(&manifest, &project, &generated, &source_root);
+        std::fs::write(generated.join("Cargo.toml"), cargo).unwrap();
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(generated.join("Cargo.toml"))
+            .current_dir(&generated)
+            .other_options(vec!["--offline".to_owned()])
+            .exec()
+            .unwrap();
+        let resolved = |name| {
+            metadata
+                .packages
+                .iter()
+                .find(|package| package.name.as_str() == name)
+                .unwrap()
+                .manifest_path
+                .as_std_path()
         };
-        assert!(entry.has_liveview_dep);
-        assert!(!entry.uses_dreamvm_liveview);
+        assert_eq!(
+            resolved("dreamvm"),
+            source_root.join("crates/dreamvm/Cargo.toml")
+        );
+        assert_eq!(resolved("custom-ecosystem"), ecosystem.join("Cargo.toml"));
 
-        let ebin = stage_companion_ebin(&manifest, &[], root)
+        let fixtures =
+            crate::beam_fixtures::discover(&metadata, metadata.root_package().unwrap()).unwrap();
+        let ebin = stage_companion_ebin(&[], &fixtures, &generated)
             .unwrap()
-            .expect("LiveView companions");
-        for beam in [
-            "Elixir.DreamVM.LiveView.beam",
-            "Elixir.DreamVM.LiveView.Adapter.beam",
-        ] {
-            assert!(ebin.join(beam).is_file(), "{beam}");
-        }
+            .unwrap();
+        assert_eq!(std::fs::read(ebin.join("arith.beam")).unwrap(), bytes);
+
+        manifest.applications.push(ApplicationSection {
+            name: "mini_app".to_owned(),
+            version: "0.1.0".to_owned(),
+            path: aot_app(root, &["factorial"]),
+        });
+        let mut generation = GenerationBackup::new(&generated);
+        let bundle = materialize_application_bundle(
+            &manifest,
+            &project,
+            &generated,
+            &[],
+            &fixtures,
+            &mut generation,
+        )
+        .unwrap();
+        assert!(
+            bundle
+                .applications
+                .iter()
+                .any(|app| app.name == "dreamvm_companions")
+        );
+        assert!(bundle.applications.iter().any(|app| app.name == "mini_app"));
+        let file = std::fs::File::open(
+            generated.join(".dreamvm/applications/dreamvm_companions-0.1.0.zip"),
+        )
+        .unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut fixture = Vec::new();
+        use std::io::Read as _;
+        archive
+            .by_name("ebin/arith.beam")
+            .unwrap()
+            .read_to_end(&mut fixture)
+            .unwrap();
+        assert_eq!(fixture, bytes);
     }
 
     /// Workspace members are those Cargo reports: a glob other than `dir/*`,
@@ -6501,7 +6659,7 @@ mod tests {
     }
 
     #[test]
-    fn rustler_shim_crate_auto_discovers_rustler_and_injects_only_shim_patch() {
+    fn rustler_shim_crate_auto_discovers_rustler_and_injects_shim_patch() {
         let scratch = cargo_test_tempdir().expect("tempdir");
         let root = scratch.path();
         std::fs::create_dir_all(root.join("native/rustler/src")).unwrap();
@@ -6519,14 +6677,13 @@ mod tests {
         discover_rust_crates(&mut manifest, root).unwrap();
         assert_eq!(manifest.native.crates.len(), 1);
         assert!(manifest.native.crates[0].rustler_shim);
-        assert!(!manifest.native.crates[0].uses_dreamvm);
 
         let toml = generate_cargo_toml(&manifest, root, &root.join("build/dreamvm"));
         assert!(toml.contains("[patch.crates-io]"));
         assert!(toml.contains(
             "rustler = { path = \".dreamvm/source/dreamvm/crates/dreamvm-rustler-shim\" }"
         ));
-        assert!(!toml.contains("dreamvm = {"));
+        assert!(toml.contains("dreamvm = {"));
         assert!(toml.contains("ported-nif-rustler = { path = \"../../native/rustler\" }"));
 
         let main = generate_main_rs(
@@ -6830,7 +6987,7 @@ mod tests {
                 },
             )
             .collect();
-        let text = companion_app_resource(&companions);
+        let text = companion_app_resource(companions.iter().map(|stub| stub.module.as_str()));
         let app = erly_release::app_resource::from_source_bytes(text.as_bytes())
             .expect("the synthetic .app text parses");
         let parsed: Vec<&str> = app.modules.iter().map(|atom| atom.as_str()).collect();
@@ -8006,6 +8163,7 @@ mod tests {
                 dir.path(),
                 &generated,
                 &companions,
+                &Default::default(),
                 generation,
             )
             .unwrap();
@@ -8132,8 +8290,15 @@ mod tests {
         let next = manifest("2.0.0");
         let companions = resolve_companion_modules_for_manifest(&next, dir.path()).unwrap();
         let mut generation = GenerationBackup::new(&generated);
-        materialize_application_bundle(&next, dir.path(), &generated, &companions, &mut generation)
-            .unwrap();
+        materialize_application_bundle(
+            &next,
+            dir.path(),
+            &generated,
+            &companions,
+            &Default::default(),
+            &mut generation,
+        )
+        .unwrap();
         assert!(!old.exists(), "the stale archive is retired in the attempt");
         drop(generation);
 
@@ -8146,8 +8311,15 @@ mod tests {
 
         // Committed, the same attempt keeps the new generation.
         let mut generation = GenerationBackup::new(&generated);
-        materialize_application_bundle(&next, dir.path(), &generated, &companions, &mut generation)
-            .unwrap();
+        materialize_application_bundle(
+            &next,
+            dir.path(),
+            &generated,
+            &companions,
+            &Default::default(),
+            &mut generation,
+        )
+        .unwrap();
         generation.commit();
         assert!(!old.exists());
         assert!(
@@ -8766,7 +8938,6 @@ mod tests {
         std::fs::create_dir_all(generated.join("src")).unwrap();
         let toml =
             generate_cargo_toml_with_source_root(&manifest, &project, &generated, &source_root);
-        assert!(!toml.contains("[patch.crates-io]"), "{toml}");
         std::fs::write(generated.join("Cargo.toml"), toml).unwrap();
         std::fs::write(generated.join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::copy(workspace.join("Cargo.lock"), generated.join("Cargo.lock")).unwrap();
@@ -8780,6 +8951,16 @@ mod tests {
             "the runner and the leaf must share one SDK copy:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let lock: toml::Value =
+            toml::from_str(&std::fs::read_to_string(generated.join("Cargo.lock")).unwrap())
+                .unwrap();
+        let mut facade = lock["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|package| package["name"].as_str() == Some("dreamvm"));
+        assert!(facade.next().unwrap().get("source").is_none());
+        assert!(facade.next().is_none());
     }
 
     #[test]
@@ -9278,6 +9459,7 @@ mod tests {
             dir.path(),
             &generated,
             &companions,
+            &Default::default(),
             &mut generation,
         )
         .unwrap();
@@ -9582,7 +9764,7 @@ mod tests {
             ]
         );
         let companions = resolve_companion_modules_for_manifest(&manifest, root).unwrap();
-        let ebin = stage_companion_ebin(&manifest, &companions, root)
+        let ebin = stage_companion_ebin(&companions, &Default::default(), root)
             .unwrap()
             .unwrap();
         for module in ["fast_price", "tax", "currency"] {
@@ -9593,7 +9775,7 @@ mod tests {
         let companions = resolve_companion_modules_for_manifest(&manifest, root).unwrap();
         assert!(companions.is_empty());
         assert!(
-            stage_companion_ebin(&manifest, &companions, root)
+            stage_companion_ebin(&companions, &Default::default(), root)
                 .unwrap()
                 .is_none()
         );

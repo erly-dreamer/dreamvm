@@ -345,8 +345,8 @@ fn a_build_does_not_pass_on_the_companions_of_an_enclosing_mix() {
     }
 }
 
-/// A listed companion module is read from the Rust sources when no crate uses
-/// the SDK, so this compiles neither language.
+/// A listed companion module is read from the Rust sources of an empty Cargo
+/// workspace, so this compiles neither language.
 #[test]
 fn a_companion_never_hides_a_module_that_is_not_compiled_yet() {
     let tmp = support::tempdir("mix-clean-collision");
@@ -360,7 +360,7 @@ fn a_companion_never_hides_a_module_that_is_not_compiled_yet() {
     );
     write(
         &tmp.join("rust/Cargo.toml"),
-        "[workspace]\n[package]\nname = \"rust\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[workspace]\nresolver = \"3\"\n",
     );
     write(
         &tmp.join("rust/src/lib.rs"),
