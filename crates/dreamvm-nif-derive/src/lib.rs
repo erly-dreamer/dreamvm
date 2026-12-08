@@ -1615,6 +1615,12 @@ fn check_import_signature(f: &ForeignItemFn) -> syn::Result<()> {
              MFA, not a method. Declare it as a free function.",
         ));
     }
+    if sig.inputs.len() > 255 {
+        return Err(syn::Error::new_spanned(
+            &sig.inputs,
+            "BEAM import arity must be in 0..=255",
+        ));
+    }
     if !sig.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
             &sig.generics,

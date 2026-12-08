@@ -8,11 +8,11 @@
 use std::fmt;
 use std::sync::Arc;
 
-use dreamvm::codec::Decode;
+use dreamvm::codec::{Decode, EvalArgs};
 use dreamvm::prelude::{Atom, atom};
 use dreamvm::sandbox::{
     AuditEvent, CborVecAuditSink, ExhaustionPolicy, IsolateMemoryQuota, SandboxSurface,
-    ScriptCallArgs, ScriptEvalError, ScriptSandbox, ScriptSandboxError,
+    ScriptEvalError, ScriptSandbox, ScriptSandboxError,
 };
 
 /// The rules in `rules/`, compiled and packed by `build.rs`.
@@ -79,15 +79,14 @@ impl TenantSandbox {
     }
 
     /// Call any loaded function with a chosen budget, decoding the result as `Out`.
-    pub fn call<Args, Out>(
+    pub fn call<Out>(
         &mut self,
         module: &str,
         function: &str,
-        args: Args,
+        args: impl EvalArgs,
         budget_reds: u64,
     ) -> Result<Out, ScriptEvalError>
     where
-        Args: ScriptCallArgs,
         Out: for<'a> Decode<'a>,
     {
         self.sandbox.eval_call(module, function, args, budget_reds)

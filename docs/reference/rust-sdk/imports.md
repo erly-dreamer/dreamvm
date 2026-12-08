@@ -172,7 +172,9 @@ count first; a mismatch returns `EvalError::ArityMismatch` without running
 anything. Eval and apply share `EvalArgs`. Use `()` for no arguments,
 `(value,)` for one, `((x, y),)` for one BEAM tuple, and `(items,)` for one
 BEAM list. Tuples support up to 16 arguments. Slices, arrays, and vectors
-support up to 255. Use `&[OwnedTerm]` when a dynamic argument list mixes types.
+support up to 255. Isolated eval rejects larger lists with `system_limit`
+before it encodes any argument. Use `&[OwnedTerm]` when a dynamic argument
+list mixes types.
 The async methods encode borrowed arguments before returning the future.
 
 If BEAM code raises, the helper exits and the caller receives

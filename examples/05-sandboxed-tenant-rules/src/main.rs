@@ -38,10 +38,10 @@ fn step_1_apply_promo(rules: &mut TenantSandbox) -> Result<PromoQuote, ScriptEva
 // Rust is refused before any code runs.
 fn step_2_block_host_access(rules: &mut TenantSandbox) -> (ScriptEvalError, ScriptEvalError) {
     let shell = rules
-        .call::<_, OwnedTerm>("rogue_tenant", "try_shell", (), PROBE_BUDGET_REDS)
+        .call::<OwnedTerm>("rogue_tenant", "try_shell", (), PROBE_BUDGET_REDS)
         .expect_err("the pure surface hides os:cmd/1");
     let self_pid = rules
-        .call::<_, OwnedTerm>("erlang", "self", (), PROBE_BUDGET_REDS)
+        .call::<OwnedTerm>("erlang", "self", (), PROBE_BUDGET_REDS)
         .expect_err("the pure surface hides erlang:self/0");
     println!("Step 2: try_shell(): {shell}; erlang:self(): {self_pid}");
     (shell, self_pid)
@@ -53,10 +53,10 @@ fn step_3_stop_runaway_rules(
     rules: &mut TenantSandbox,
 ) -> Result<(ScriptEvalError, ScriptEvalError, PromoQuote), ScriptEvalError> {
     let spin = rules
-        .call::<_, i64>("rogue_tenant", "spin_forever", (0_i64,), PROBE_BUDGET_REDS)
+        .call::<i64>("rogue_tenant", "spin_forever", (0_i64,), PROBE_BUDGET_REDS)
         .expect_err("an endless loop runs out of budget");
     let bomb = rules
-        .call::<_, Bytes>(
+        .call::<Bytes>(
             "rogue_tenant",
             "binary_bomb",
             (1024 * 1024_i64,),

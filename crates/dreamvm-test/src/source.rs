@@ -305,7 +305,7 @@ mod tests {
         let call = SourceCall::new(live.node(), Duration::from_secs(5));
 
         let missing_export = call
-            .apply("arith", "missing_export_fn", ())
+            .apply("arith", "missing_export_fn", &[])
             .expect_err("missing export on loaded module must fail");
         assert!(
             matches!(
@@ -321,7 +321,7 @@ mod tests {
         );
 
         let missing_module = call
-            .apply("no_such_source_module_xyz", "go", ())
+            .apply("no_such_source_module_xyz", "go", &[])
             .expect_err("unloaded module not on code path must fail");
         assert!(
             matches!(missing_module, TestVmError::ModuleNotOnCodePath(ref m) if m == "no_such_source_module_xyz"),
@@ -351,7 +351,7 @@ mod tests {
         let call = SourceCall::new(live.node(), Duration::from_secs(5));
 
         let err = call
-            .apply("on_load_fail", "answer", ())
+            .apply("on_load_fail", "answer", &[])
             .expect_err("module with failing -on_load must fail with undef");
         assert!(
             matches!(

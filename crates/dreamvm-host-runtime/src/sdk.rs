@@ -1562,7 +1562,7 @@ impl AsyncCtx {
         }
     }
 
-    /// Calls `M:F(Args)` as this process using a heterogeneous [`EvalArgs`](dreamvm_nif::EvalArgs)
+    /// Calls `M:F(Args)` as this process using a heterogeneous [`EvalArgs`]
     /// tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking `args.arity() == target.arity`
     /// **before** encoding a single word and encoding borrowed arguments synchronously before awaiting.
     ///
@@ -1641,7 +1641,7 @@ impl ThreadCtx<'_, '_> {
     }
 
     /// Calls `M:F(Args)` as this OS-thread process using a heterogeneous
-    /// [`EvalArgs`](dreamvm_nif::EvalArgs) tuple (`()`, `(a0,)`, ..., up to
+    /// [`EvalArgs`] tuple (`()`, `(a0,)`, ..., up to
     /// 16-tuples), checking `args.arity() == target.arity` **before** encoding a single word.
     ///
     /// # Errors
@@ -11854,6 +11854,13 @@ impl Node {
                 crate::core_host::homes::CorePoolBackend::Native(_)
             ) {
                 return Err(EvalError::Unavailable);
+            }
+            if args.arity() > 255 {
+                return Err(EvalError::Raised {
+                    class: ExceptionClass::Error,
+                    reason: OwnedTerm::from_atom(Atom::known("system_limit")),
+                    stacktrace: OwnedTerm::nil(),
+                });
             }
             ImportArgPack::from_cohort(
                 args,

@@ -324,7 +324,7 @@ runs, so keep closures short and non-reentrant. `close` drops the inner state
 once and causes later accesses to return `ResourceError::AlreadyClosed`; locks
 poisoned by a panic return `ResourceError::Poisoned`.
 
-## Conversion errors and `dreamvm::codec::raw::EvalArgs`
+## Conversion errors and `EvalArgs`
 
 `DecodeError` classifies shape mismatches (`WrongType { expected, actual }`,
 `MissingField`, `DuplicateField`, `OutOfRange`, and `Resource`). Boundary
@@ -332,17 +332,17 @@ operations retain the raw term alongside decode errors:
 
 - `CallError::Decode { source, error }` and `EvalError::Decode { source, error }`
   keep the reply as an `OwnedTerm`.
-- Cohort-based BEAM calls (`Node::eval`, `Node::eval_mfa`, `AsyncCtx::apply_mfa_caught`,
+- BEAM calls (`Node::eval`, `Node::eval_mfa`, `AsyncCtx::apply_mfa_caught`,
   `Fiber::apply_mfa_caught`, and `#[beam_module]` `eval::`, `apply::`, and
   `fiber::` wrappers) return `ResultDecode(DecodeFailure)` on structured decode
   failures, reporting the exact field/index path (for example
   `expected i64 at .items[3].price, got atom 'nil'`) and exposing `raw_term()`
   plus `fallback_decode::<T>()`.
 
-`dreamvm::codec::raw::EvalArgs` is implemented for `()` through
-16-element Rust tuples (`(A0,)`, `(A0, A1)`, ..., up to 16 arguments). The
-outer tuple represents the BEAM argument list: pass `((x, y),)` for a single
-2-tuple argument and `(items,)` for a single list argument.
+`dreamvm::codec::EvalArgs` accepts `()` and tuples of up to 16 arguments.
+Pass `((x, y),)` for one BEAM tuple and `(items,)` for one BEAM list. Slices,
+arrays, and vectors support up to 255 arguments. Use `&[OwnedTerm]` when a
+dynamic argument list mixes types.
 
 ## Atom safety
 

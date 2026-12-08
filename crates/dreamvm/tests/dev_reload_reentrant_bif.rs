@@ -569,25 +569,24 @@ dreamvm = {{ path = {:?} }}
         let _observer = node
             .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
                 let _ = obs_ready_tx.send(ctx.pid());
-                loop {
-                    match ctx.recv_timeout::<OwnedTerm>(Duration::from_secs(20)).await {
-                        Ok(Delivery::Info(term)) => {
-                            if let Ok((tag, pid)) = term.decode::<(Atom, Pid)>() {
-                                if tag.as_str() == "inflight_live" {
-                                    let _ = live_tx.send(pid);
-                                } else if tag.as_str() == "gate_received_call" {
-                                    let _ = gate_tx.send(());
-                                }
-                            } else if let Ok((tag, _pid, (val, res))) =
-                                term.decode::<(Atom, Pid, (i64, OwnedTerm))>()
-                                && tag.as_str() == "inflight_done"
-                            {
-                                let _ = done_tx.send((val, res));
-                                break;
-                            }
+                // The observer stays alive while the host rebuilds the next generation.
+                // The test bounds each host wait for its reports.
+                while let Some(delivery) = ctx.recv::<OwnedTerm>().await {
+                    let Delivery::Info(term) = delivery else {
+                        continue;
+                    };
+                    if let Ok((tag, pid)) = term.decode::<(Atom, Pid)>() {
+                        if tag.as_str() == "inflight_live" {
+                            let _ = live_tx.send(pid);
+                        } else if tag.as_str() == "gate_received_call" {
+                            let _ = gate_tx.send(());
                         }
-                        Ok(_) => continue,
-                        Err(_) => break,
+                    } else if let Ok((tag, _pid, (val, res))) =
+                        term.decode::<(Atom, Pid, (i64, OwnedTerm))>()
+                        && tag.as_str() == "inflight_done"
+                    {
+                        let _ = done_tx.send((val, res));
+                        break;
                     }
                 }
                 Ok(())

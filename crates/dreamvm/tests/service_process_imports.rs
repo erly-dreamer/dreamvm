@@ -326,3 +326,46 @@ fn deferred_reply_rejects_a_foreign_node() {
     let _ = second.stop_blocking();
     let _ = first.stop_blocking();
 }
+
+#[cfg(feature = "fiber")]
+#[test]
+fn fiber_reply_rejects_a_foreign_vm() {
+    use dreamvm::process::FiberSendError;
+
+    let first = Vm::start_blocking(VmConfig::new().native_only()).expect("first VM");
+    let second = Vm::start_blocking(VmConfig::new().native_only()).expect("second VM");
+    let (handoff, handle) = mpsc::channel();
+    let process = first
+        .node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut cx| {
+            cx.ready();
+            if let Ok(Delivery::Call { from, .. }) = cx.recv_timeout::<OwnedTerm>(TIMEOUT) {
+                handoff.send(from).expect("hand off caller's reply handle");
+            }
+            Ok(())
+        }))
+        .expect("origin receiver");
+    std::thread::scope(|scope| {
+        let caller = scope.spawn(|| first.node().call_blocking(process, Recorded, TIMEOUT));
+        let from = handle
+            .recv_timeout(TIMEOUT)
+            .expect("first VM dispatches call");
+        let (_, receipt) = second
+            .node()
+            .spawn_monitored_blocking(ProcessSpec::fiber(move |cx| {
+                assert!(matches!(
+                    cx.reply(from, 42_i64),
+                    Err(FiberSendError::ForeignProcessHandle { .. })
+                ));
+                Ok(())
+            }))
+            .expect("second VM fiber");
+        assert_eq!(
+            receipt.wait_timeout_blocking(TIMEOUT).unwrap().as_atom(),
+            Some(atom("normal"))
+        );
+        let _ = caller.join().expect("caller exits");
+    });
+    let _ = second.stop_blocking();
+    let _ = first.stop_blocking();
+}

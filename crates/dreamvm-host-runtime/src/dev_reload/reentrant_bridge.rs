@@ -3612,6 +3612,11 @@ pub(crate) fn dev_leaf_encode_call_fun_list<F: BeamEncode, Args: EvalArgs>(
     args: &Args,
     meta: &DevLeafMeta,
 ) -> Result<(u32, u32, DetachedTerm), BifCallError> {
+    if args.arity() > 255 {
+        return Err(BifCallError::from(EvalError::Encode(
+            CoreEncodeError::SystemLimit,
+        )));
+    }
     let (m, f) = dev_leaf_intern_mfa("erlang", "apply")?;
     let fun_det =
         dev_leaf_encode_value(fun, meta).map_err(|e| BifCallError::from(EvalError::Encode(e)))?;

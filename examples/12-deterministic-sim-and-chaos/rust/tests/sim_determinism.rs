@@ -78,13 +78,7 @@ fn run_scenario(scenario: &str, seed: u64) -> OwnedTerm {
         assert_eq!(started.as_str(), "ok");
     }
     cluster
-        .call_on(
-            "node_a",
-            "lease_sim_suite",
-            scenario,
-            (),
-            50_000,
-        )
+        .call_on("node_a", "lease_sim_suite", scenario, (), 50_000)
         .expect("scenario finishes")
 }
 
@@ -124,7 +118,10 @@ fn walkthrough_timeline_is_schedule_invariant(sim: &mut SimVm) -> OwnedTerm {
     for beam in lease_beams() {
         sim.load_beam(beam).expect("load module");
     }
-    let args = (Atom::from_static("job_lease_fenced"), Atom::from_static("split"));
+    let args = (
+        Atom::from_static("job_lease_fenced"),
+        Atom::from_static("split"),
+    );
     sim.call("lease_sim_suite", "timeline", args, 10_000)
         .expect("timeline runs")
 }

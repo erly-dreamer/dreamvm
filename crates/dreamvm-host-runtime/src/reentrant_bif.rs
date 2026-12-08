@@ -2299,6 +2299,11 @@ impl ReentrantBifHost {
         fun: &F,
         args: &Args,
     ) -> Result<Vec<DetachedTerm>, BifCallError> {
+        if args.arity() > 255 {
+            return Err(BifCallError::from(EvalError::Encode(
+                CoreEncodeError::SystemLimit,
+            )));
+        }
         let fun_det = self
             .encode_detached(fun)
             .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;

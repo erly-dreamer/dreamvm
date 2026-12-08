@@ -685,6 +685,7 @@ impl ImportArgPack {
 struct ImportArgSink<'a, 'vm> {
     builder: &'a mut ImportArgBuilder<'vm>,
     mark: Option<(usize, YoungMark)>,
+    had_owner: bool,
     overflow: Option<OverflowScratch>,
 }
 
@@ -734,8 +735,12 @@ impl ImportArgSink<'_, '_> {
 impl Drop for ImportArgSink<'_, '_> {
     fn drop(&mut self) {
         if let (Some((_, mark)), Some(owner)) = (self.mark.take(), self.builder.owner.as_mut()) {
-            let rewound = owner.rewind_young(mark);
-            debug_assert!(rewound, "import argument encoding never collects");
+            if self.had_owner {
+                let rewound = owner.rewind_young(mark);
+                debug_assert!(rewound, "import argument encoding never collects");
+            } else {
+                self.builder.owner = None;
+            }
         }
     }
 }
@@ -927,6 +932,7 @@ impl<'a> ImportArgBuilder<'a> {
                 .map_err(|_| CoreEncodeError::SystemLimit)?;
         }
         let mut sink = ImportArgSink {
+            had_owner: self.owner.is_some(),
             builder: self,
             mark: None,
             overflow: None,
@@ -1294,6 +1300,50 @@ mod tests {
             <(Vec<i64>, String)>::decode_beam(&TurnDecoder::new(read, &atoms, &scratch), root)
         });
         assert_eq!(decoded, Some(Ok((vec![42; 255], "after overflow".into()))));
+    }
+
+    #[test]
+    fn import_packs_mixed_owned_terms_past_the_inline_buffer() {
+        let atoms = AtomTable::with_bootstrap();
+        let node = Atom::known("nonode@nohost");
+        let mut values = vec![OwnedTerm::from_i64(42); 16];
+        values.push(OwnedTerm::encode(&(Atom::known("ok"), "tail")).unwrap());
+        let pack =
+            ImportArgPack::from_cohort(&values.as_slice(), &atoms, None, None, &node, 0).unwrap();
+        let mut owner = RegionOwner::with_capacity(8, 0);
+        let roots = pack.materialize_onto(&mut owner).unwrap();
+        assert_eq!(roots.len(), 17);
+        assert_eq!(roots[15].as_small(), Some(42));
+        let decoded = owner.with_turn_read(roots[16], |read, root| {
+            let scratch = TurnByteScratch::new();
+            <(Atom, String)>::decode_beam(&TurnDecoder::new(read, &atoms, &scratch), root)
+        });
+        assert_eq!(decoded, Some(Ok((Atom::known("ok"), "tail".to_owned()))));
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn import_serializes_json_once() {
+        use std::cell::Cell;
+
+        struct Counted<'a>(&'a Cell<usize>);
+        impl serde::Serialize for Counted<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.set(self.0.get() + 1);
+                serializer.serialize_str("serialized once")
+            }
+        }
+
+        let atoms = AtomTable::with_bootstrap();
+        let node = Atom::known("nonode@nohost");
+        let count = Cell::new(0);
+        let mut builder = ImportArgBuilder::new(1, &atoms, None, None, &node, 0);
+        builder
+            .push_encode(&crate::types::Json(Counted(&count)))
+            .unwrap();
+        let pack = builder.finish_encode().unwrap();
+        assert_eq!(pack.len(), 1);
+        assert_eq!(count.get(), 1);
     }
 
     #[test]

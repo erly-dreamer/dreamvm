@@ -1682,6 +1682,13 @@ impl<'y> Fiber<'y> {
     }
 
     fn pack_apply_args(&self, args: &impl EvalArgs) -> Result<ImportArgPack, FiberApplyError> {
+        if args.arity() > 255 {
+            return Err(FiberApplyError::Caught {
+                class: ExceptionClass::Error,
+                reason: OwnedTerm::from_atom(Atom::known("system_limit")),
+                stacktrace: OwnedTerm::nil(),
+            });
+        }
         ImportArgPack::from_cohort(
             args,
             &self.host.atoms,

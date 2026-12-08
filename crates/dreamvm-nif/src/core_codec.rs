@@ -6288,6 +6288,7 @@ macro_rules! impl_eval_args_tuples {
                     sink: &mut S,
                     out: &mut [RawWord],
                 ) -> Result<usize, CoreEncodeError> {
+                    let out = out.get_mut(..$arity).ok_or(CoreEncodeError::SystemLimit)?;
                     $(
                         out[$idx] = self.$idx.encode_beam(sink)?;
                     )+
@@ -6338,6 +6339,9 @@ impl<T: BeamEncode> EvalArgs for [T] {
         sink: &mut S,
         out: &mut [RawWord],
     ) -> Result<usize, CoreEncodeError> {
+        let out = out
+            .get_mut(..self.len())
+            .ok_or(CoreEncodeError::SystemLimit)?;
         for (arg, root) in self.iter().zip(out.iter_mut()) {
             *root = arg.encode_beam(sink)?;
         }
