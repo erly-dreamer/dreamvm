@@ -7,7 +7,7 @@ and a journal recover after an interruption.
 
 Start with the [trail counter from Chapter 1](01-what-is-a-grain.md). If
 you're using Elixir or Erlang, you can make the same choice of snapshot or
-journal and set `storage_dir` when you [register a BEAM grain](../durable-grains.md#write-grains-in-elixir-and-erlang).
+journal and set `storage_dir` when you [register a BEAM grain](05-elixir-and-erlang-grains.md).
 BEAM is the runtime model shared by Erlang and Elixir.
 
 ## Run the ridge counter twice
@@ -130,5 +130,6 @@ in snapshot mode because the worker stopped before saving. Run it again
 with the journal options above and another fresh directory, and the third
 hiker gets `3` because both earlier crossings were already committed.
 
-When the sensor messages change shape, carry the same recovery test forward
-into [schema evolution](04-schema-evolution.md).
+Continue with [passivation, effects, and reminders](03-passivation-effects-and-reminders.md)
+to wake a sleeping grain for scheduled work. When sensor messages change
+shape, carry the same recovery test into [schema evolution](04-schema-evolution.md).

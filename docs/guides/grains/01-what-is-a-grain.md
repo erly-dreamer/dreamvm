@@ -22,7 +22,7 @@ The handler works like an Erlang `gen_server` or Elixir `GenServer` callback.
 It receives a message and works with the process's private state.
 You register the grain type once and DREAM finds or starts the worker for each
 key. We'll try it in Rust here. You can also [write the handler in Elixir with
-`DreamVM.Grain` or in Erlang with `dreamvm_grain`](../durable-grains.md#write-grains-in-elixir-and-erlang).
+`DreamVM.Grain` or in Erlang with `dreamvm_grain`](05-elixir-and-erlang-grains.md).
 
 ## What happens between hikers?
 
