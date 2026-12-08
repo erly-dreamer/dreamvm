@@ -272,6 +272,78 @@ fn bigint_to_i64(b: &BigInt) -> Option<i64> {
 }
 
 // ---------------------------------------------------------------------------
+// Term construction from integer primitives
+// ---------------------------------------------------------------------------
+
+/// Build a [`Term`] from an `i64`, choosing the smallest ETF variant.
+///
+/// - `0..=255` -> [`Term::SmallInteger`]
+/// - `-2_147_483_648..=2_147_483_647` (i32 range) -> [`Term::Integer`]
+/// - otherwise -> [`Term::BigInt`]
+pub fn term_from_i64(v: i64) -> Term {
+    if let Ok(small) = u8::try_from(v) {
+        return Term::SmallInteger(small);
+    }
+    if let Ok(int) = i32::try_from(v) {
+        return Term::Integer(int);
+    }
+    let (sign, magnitude) = if v >= 0 {
+        (Sign::Positive, v as u64)
+    } else {
+        (Sign::Negative, (v as u64).wrapping_neg())
+    };
+    Term::BigInt(bigint_from_u64(sign, magnitude))
+}
+
+/// Build a [`Term`] from a `u64`, choosing the smallest ETF variant.
+///
+/// - `0..=255` -> [`Term::SmallInteger`]
+/// - `256..=2_147_483_647` -> [`Term::Integer`]
+/// - otherwise -> [`Term::BigInt`]
+pub fn term_from_u64(v: u64) -> Term {
+    if let Ok(small) = u8::try_from(v) {
+        return Term::SmallInteger(small);
+    }
+    if let Ok(int) = i32::try_from(v) {
+        return Term::Integer(int);
+    }
+    Term::BigInt(bigint_from_u64(Sign::Positive, v))
+}
+
+fn bigint_from_u64(sign: Sign, mag: u64) -> BigInt {
+    let bytes = mag.to_le_bytes();
+    let len = 8 - bytes.iter().rev().take_while(|&&b| b == 0).count();
+    BigInt {
+        sign,
+        digits: bytes[..len.max(1)].to_vec(),
+    }
+}
+
+impl From<i64> for Term {
+    fn from(v: i64) -> Self {
+        term_from_i64(v)
+    }
+}
+
+impl From<u64> for Term {
+    fn from(v: u64) -> Self {
+        term_from_u64(v)
+    }
+}
+
+impl From<i32> for Term {
+    fn from(v: i32) -> Self {
+        term_from_i64(i64::from(v))
+    }
+}
+
+impl From<u32> for Term {
+    fn from(v: u32) -> Self {
+        term_from_u64(u64::from(v))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shape-asserting decode helpers
 // ---------------------------------------------------------------------------
 //
@@ -1029,6 +1101,94 @@ mod tests {
     fn term_to_i64_non_integer_is_none() {
         assert_eq!(term_to_i64(&Term::Nil), None);
         assert_eq!(term_to_i64(&Term::Atom(Atom::known("foo"))), None);
+    }
+
+    // ---- term_from_i64 / term_from_u64 / From<i64> ----
+
+    #[test]
+    fn from_i64_small_integer_range() {
+        assert_eq!(term_from_i64(0), Term::SmallInteger(0));
+        assert_eq!(term_from_i64(255), Term::SmallInteger(255));
+        assert_eq!(Term::from(0_i64), Term::SmallInteger(0));
+    }
+
+    #[test]
+    fn from_i64_integer_range() {
+        assert_eq!(term_from_i64(256), Term::Integer(256));
+        assert_eq!(term_from_i64(-1), Term::Integer(-1));
+        assert_eq!(term_from_i64(i32::MAX as i64), Term::Integer(i32::MAX));
+        assert_eq!(term_from_i64(i32::MIN as i64), Term::Integer(i32::MIN));
+    }
+
+    #[test]
+    fn from_i64_bigint_range() {
+        let big_pos = term_from_i64(i64::MAX);
+        assert_eq!(term_to_i64(&big_pos), Some(i64::MAX));
+        let big_neg = term_from_i64(i64::MIN);
+        assert_eq!(term_to_i64(&big_neg), Some(i64::MIN));
+        let mid = term_from_i64(i32::MAX as i64 + 1);
+        assert_eq!(term_to_i64(&mid), Some(i32::MAX as i64 + 1));
+        let mid_neg = term_from_i64(i32::MIN as i64 - 1);
+        assert_eq!(term_to_i64(&mid_neg), Some(i32::MIN as i64 - 1));
+    }
+
+    #[test]
+    fn from_i64_roundtrip_through_encode_decode() {
+        for &v in &[
+            0_i64,
+            1,
+            255,
+            256,
+            -1,
+            i32::MAX as i64,
+            i32::MIN as i64,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            let term = term_from_i64(v);
+            let bytes = crate::encode_with_prefix(&term);
+            let decoded = crate::decode_with_prefix(&bytes).unwrap();
+            assert_eq!(term_to_i64(&decoded), Some(v), "roundtrip failed for {v}");
+        }
+    }
+
+    #[test]
+    fn from_u64_small_integer_range() {
+        assert_eq!(term_from_u64(0), Term::SmallInteger(0));
+        assert_eq!(term_from_u64(255), Term::SmallInteger(255));
+        assert_eq!(Term::from(0_u64), Term::SmallInteger(0));
+    }
+
+    #[test]
+    fn from_u64_integer_range() {
+        assert_eq!(term_from_u64(256), Term::Integer(256));
+        assert_eq!(term_from_u64(i32::MAX as u64), Term::Integer(i32::MAX));
+    }
+
+    #[test]
+    fn from_u64_bigint_range() {
+        let big = term_from_u64(u64::MAX);
+        assert_eq!(term_to_u64(&big), Some(u64::MAX));
+        let mid = term_from_u64(i32::MAX as u64 + 1);
+        assert_eq!(term_to_u64(&mid), Some(i32::MAX as u64 + 1));
+    }
+
+    #[test]
+    fn from_u64_roundtrip_through_encode_decode() {
+        for &v in &[0_u64, 1, 255, 256, u64::MAX, i32::MAX as u64 + 1] {
+            let term = term_from_u64(v);
+            let bytes = crate::encode_with_prefix(&term);
+            let decoded = crate::decode_with_prefix(&bytes).unwrap();
+            assert_eq!(term_to_u64(&decoded), Some(v), "roundtrip failed for {v}");
+        }
+    }
+
+    #[test]
+    fn from_i32_and_u32_impls() {
+        assert_eq!(Term::from(42_i32), Term::SmallInteger(42));
+        assert_eq!(Term::from(-1_i32), Term::Integer(-1));
+        assert_eq!(Term::from(42_u32), Term::SmallInteger(42));
+        assert_eq!(Term::from(300_u32), Term::Integer(300));
     }
 
     // ---- expect_atom ----
