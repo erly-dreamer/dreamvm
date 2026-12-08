@@ -700,7 +700,7 @@ impl fmt::Display for GrainError {
                 detail,
             } => write!(
                 f,
-                "cannot restore grain state for schema_version {schema_version}: {detail};                  increment the schema version and implement upcast when changing the persisted state shape"
+                "cannot restore grain state for schema_version {schema_version}: {detail}; increment the schema version and implement upcast when changing the persisted state shape"
             ),
             Self::ReminderNotFound(id) => write!(f, "reminder {:?} not found", id),
             Self::HandoffFailed(msg) => write!(f, "grain handoff failed: {msg}"),

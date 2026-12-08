@@ -1148,6 +1148,7 @@ const DIAGNOSTIC_FIELDS: &[(&str, Option<&str>)] = &[
     ("beam", None),
     ("beam_projects", None),
     ("kind", Some("\"mix\", \"gleam\", or \"rebar3\"")),
+    ("mix_env", None),
     ("applications", None),
     ("start_apps", None),
     ("code_paths", None),

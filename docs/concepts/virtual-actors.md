@@ -88,10 +88,11 @@ flowchart LR
   on the BEAM). Even with a merge function, an update can be lost or counted
   twice during [partition recovery](../reference/known-limitations.md#durable-grains).
 - **Cycle-safe reentrancy and replay:** Under `ReentrancyPolicy::CallChain`, a
-  grain awaiting an outbound `call_grain` admits reentrant calls carrying the
-  same chain ID while keeping unrelated callers queued FIFO. Rust enforces safe
-  state access at compile time via borrow-bounded `ctx.state` / `ctx.update`
-  closures; BEAM checks state revisions at runtime to catch lost updates. In
+  grain awaiting an outbound grain call (`ctx.grain::<Target>(&id).call(...)`
+  in Rust) admits reentrant calls carrying the same chain ID while keeping
+  unrelated callers queued FIFO. Rust enforces safe state access at compile
+  time via borrow-bounded `ctx.state` / `ctx.update` closures. BEAM checks
+  state revisions at runtime to catch lost updates. In
   `DurabilityMode::Journal`, external steps wrapped in `effect` record their
   results in the log so crash recovery replays completed steps instead of
   repeating external side effects.

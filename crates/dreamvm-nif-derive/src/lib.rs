@@ -950,14 +950,17 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
     let container = parse_term_attrs(&input.attrs)?;
     let mut tags = Vec::new();
     let mut shape_check = TokenStream2::new();
-    match &input.data {
-        Data::Struct(data) if is_tuple_shaped(&container, &data.fields) => {
+    match (&input.data, container.elixir_struct.as_ref()) {
+        (Data::Struct(data), _) if is_tuple_shaped(&container, &data.fields) => {
             tags.push(match container.tag {
                 Some(tag) => tag,
                 None => checked_wire_name(ident)?,
             });
         }
-        Data::Struct(data) if !container.open_map => {
+        (Data::Struct(_), Some(module)) => {
+            tags.push(module.value());
+        }
+        (Data::Struct(data), None) if !container.open_map => {
             let Fields::Named(fields) = &data.fields else {
                 unreachable!("map-shaped structs have named fields");
             };
@@ -1002,7 +1005,7 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
                 }
             };
         }
-        Data::Enum(data) => {
+        (Data::Enum(data), _) => {
             for variant in &data.variants {
                 let attrs = parse_term_attrs(&variant.attrs)?;
                 tags.push(wire_name_for_key(&attrs, &variant.ident, false)?);

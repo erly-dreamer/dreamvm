@@ -3348,9 +3348,11 @@ impl<R: Request> CallRequestTags for AsyncCall<R> {
 
 /// Compose multiple [`Request`] types for [`TypedGenServer::Calls`].
 ///
-/// Derived map requests reject undeclared keys. If you opt in to
+/// Derived plain map requests reject undeclared keys. If you opt in to
 /// `#[term(open_map)]`, put more specific requests first because the first
-/// matching decoder handles the call. Declared tuple and enum tags must be unique.
+/// matching decoder handles the call. Elixir struct requests match the exact
+/// module tag and ignore unknown keys. Tuple, enum, and Elixir struct tags
+/// must be unique within the declaration.
 ///
 /// ```compile_fail
 /// use dreamvm_host_runtime::calls;

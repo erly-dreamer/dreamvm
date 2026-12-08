@@ -2464,6 +2464,10 @@ impl<G: SyncGrainSpec> SyncGrainRef<G> {
     /// # Errors
     ///
     /// Returns [`GrainError::CallTimedOut`] if eviction misses its deadline.
+    ///
+    /// # Panics
+    ///
+    /// See [`GrainHost::evict_without_passivate_blocking`] for calling contexts.
     pub fn evict_without_passivate(&self, timeout: Duration) -> Result<(), GrainError> {
         self.host
             .evict_without_passivate_blocking(&self.key, timeout)
@@ -2474,6 +2478,10 @@ impl<G: SyncGrainSpec> SyncGrainRef<G> {
     /// # Errors
     ///
     /// Returns [`GrainError`] if eviction or storage deletion fails.
+    ///
+    /// # Panics
+    ///
+    /// See [`GrainHost::evict_and_purge_grain_blocking`] for calling contexts.
     pub fn purge_persistent(&self, timeout: Duration) -> Result<bool, GrainError> {
         self.host.evict_and_purge_grain_blocking(&self.key, timeout)
     }
@@ -2933,6 +2941,10 @@ impl<G: GrainSpec> GrainRef<G> {
     ///
     /// Returns [`GrainError::CallTimedOut`] if eviction does not complete
     /// within `timeout`.
+    ///
+    /// # Panics
+    ///
+    /// See [`GrainHost::evict_without_passivate_blocking`] for calling contexts.
     pub fn evict_without_passivate(&self, timeout: Duration) -> Result<(), GrainError> {
         self.host
             .evict_without_passivate_blocking(&self.key, timeout)
@@ -2943,8 +2955,12 @@ impl<G: GrainSpec> GrainRef<G> {
     /// # Errors
     ///
     /// Returns [`GrainError`] if eviction or storage deletion fails.
+    ///
+    /// # Panics
+    ///
+    /// See [`GrainHost::evict_and_purge_grain_blocking`] for calling contexts.
     pub fn purge_persistent(&self, timeout: Duration) -> Result<bool, GrainError> {
-        crate::blocking::run(|| self.host.evict_and_purge_grain_blocking(&self.key, timeout))
+        self.host.evict_and_purge_grain_blocking(&self.key, timeout)
     }
 
     /// Observe the passivation of the activation the caller sees now,
@@ -11553,10 +11569,7 @@ impl GrainHost {
     /// a snapshot (used to test ungraceful crash recovery and `EffectCompletion` journal replay).
     /// Returns once the activation has stopped; a key with no activation returns at once.
     ///
-    /// While the eviction waits, a call that would activate the key again waits on the
-    /// thread that made it. When that thread is the only one driving the Tokio runtime an
-    /// async Rust grain runs on, as with a current-thread runtime, the grain cannot stop
-    /// meanwhile: the eviction fails after `timeout` and the waiting call then goes on.
+    /// Calls that would activate the key again wait for the eviction.
     ///
     /// A synchronous grain still busy with a turn after `timeout` starts no other turn, and
     /// calls to its key wait until that turn ends. Meanwhile another eviction or purge of the
@@ -11566,17 +11579,26 @@ impl GrainHost {
     ///
     /// Returns [`GrainError::CallTimedOut`] if the activation does not confirm it stopped
     /// within `timeout`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a DREAM scheduler or fiber, or when called directly on a single-threaded
+    /// Tokio runtime. From such a Tokio runtime, use `tokio::task::spawn_blocking`.
     pub fn evict_without_passivate_blocking(
         self: &Arc<Self>,
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<(), GrainError> {
-        let deadline = instant_after(timeout);
-        let (removed, reserved) = self.begin_purge_blocking(key, deadline)?;
-        match removed {
-            Some(resident) => self.evict_removed_blocking(resident, deadline, |_| drop(reserved)),
-            None => Ok(()),
-        }
+        crate::blocking::run(|| {
+            let deadline = instant_after(timeout);
+            let (removed, reserved) = self.begin_purge_blocking(key, deadline)?;
+            match removed {
+                Some(resident) => {
+                    self.evict_removed_blocking(resident, deadline, |_| drop(reserved))
+                }
+                None => Ok(()),
+            }
+        })
     }
 
     /// Take over `key`, which a purge has just acquired, from the activation it `removed`.
@@ -11752,26 +11774,33 @@ impl GrainHost {
     /// Returns [`GrainError`] if the backing storage purge fails, or
     /// [`GrainError::HandoffFailed`] if the activation does not confirm it stopped within
     /// `timeout`; storage is then left as it was.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a DREAM scheduler or fiber, or when called directly on a single-threaded
+    /// Tokio runtime. From Tokio, you can await `evict_and_purge_grain`.
     pub fn evict_and_purge_grain_blocking(
         self: &Arc<Self>,
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<bool, GrainError> {
-        let deadline = instant_after(timeout);
-        let (removed, reserved) = self.begin_purge_blocking(key, deadline)?;
-        let Some(removed) = removed else {
-            return self.purge_reserved(key, reserved);
-        };
-        let mut purged = None;
-        let evicted = self.evict_removed_blocking(removed, deadline, |stopped| {
-            if stopped {
-                purged = Some(self.purge_reserved(key, reserved));
+        crate::blocking::run(|| {
+            let deadline = instant_after(timeout);
+            let (removed, reserved) = self.begin_purge_blocking(key, deadline)?;
+            let Some(removed) = removed else {
+                return self.purge_reserved(key, reserved);
+            };
+            let mut purged = None;
+            let evicted = self.evict_removed_blocking(removed, deadline, |stopped| {
+                if stopped {
+                    purged = Some(self.purge_reserved(key, reserved));
+                }
+            });
+            match purged {
+                Some(purged) => purged,
+                None => evicted.map(|()| false),
             }
-        });
-        match purged {
-            Some(purged) => purged,
-            None => evicted.map(|()| false),
-        }
+        })
     }
 
     /// Async counterpart to [`Self::evict_and_purge_grain_blocking`] (`feature = "tokio"`).

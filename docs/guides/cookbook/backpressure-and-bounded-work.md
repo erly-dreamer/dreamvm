@@ -47,7 +47,7 @@ the limit counts waiting requests and excludes the running turn.
 
 ## Give a grain call a deadline
 
-Use `call_with_timeout` when the caller has a latency budget. Keep a
+Pass the caller's latency budget as a `Duration` to `call`. Keep a
 refused increment distinct from one whose result is unknown. After registration,
 get a handle for one key with `let counter = node.grain::<Counter>("ridge");`
 and pass `&counter` to `increment`.
