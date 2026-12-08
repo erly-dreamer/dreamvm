@@ -214,6 +214,11 @@ own BEAM modules at boot: the Erlang modules `dreamvm`, `dreamvm_native`,
 uses, including one found by `VmConfig::from_project` or
 `VmConfig::with_elixir`.
 
+For an MFA with heterogeneous arguments, pass a Rust tuple directly to
+`node.eval::<Reply>(module, function, (first, second), timeout)`. A one-element
+argument list is `(value,)`, and an empty argument list is `()`. Borrowed
+strings and slices encode before the async call returns its future.
+
 ## Immutable `RuntimeBundle` archives
 
 `RuntimeBundle` attaches validated in-memory ZIP archives to one `VmConfig`:
@@ -361,7 +366,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(a.connected_nodes().contains(&beta));
     let node: Atom = a
         .node()
-        .eval("erlang", "node", Vec::<i64>::new(), Duration::from_secs(5))
+        .eval("erlang", "node", (), Duration::from_secs(5))
         .await?;
     assert_eq!(node.as_str(), "alpha@127.0.0.1");
 

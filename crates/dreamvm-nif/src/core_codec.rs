@@ -87,7 +87,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::types::{ByteList, Bytes};
 
-fn fallback_node_table() -> &'static NodeIdentityTable {
+pub(crate) fn fallback_node_table() -> &'static NodeIdentityTable {
     static FALLBACK_NODES: OnceLock<NodeIdentityTable> = OnceLock::new();
     FALLBACK_NODES.get_or_init(NodeIdentityTable::new)
 }
@@ -672,7 +672,7 @@ impl DecodeFailure {
     /// Call `fallback_decode` to try a broader type:
     ///
     /// ```rust,ignore
-    /// match node.eval_blocking::<_, String>("text", "title", (), timeout) {
+    /// match node.eval_blocking::<String>("text", "title", (), timeout) {
     ///     Ok(title) => println!("{title}"),
     ///     Err(EvalError::ResultDecode(failure)) => {
     ///         // The function may have returned a Unicode charlist.
@@ -6029,6 +6029,100 @@ where
     }
 }
 
+macro_rules! bare_import_policy_body {
+    () => {
+        type Value = Self;
+        type Error = core::convert::Infallible;
+
+        fn decode_reply(
+            reply: crate::imports::ImportReply,
+        ) -> Result<Self, crate::imports::ImportError> {
+            crate::imports::decode_import_reply(reply)
+        }
+    };
+}
+
+macro_rules! bare_import_policy {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl crate::imports::ImportResultPolicy for $ty { bare_import_policy_body!(); })+
+    };
+}
+
+bare_import_policy!(
+    (),
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    f32,
+    f64,
+    String,
+    Bytes,
+    ByteList,
+    BigInt,
+    Atom,
+    CorePid,
+    ErlyPid,
+    ErlyPort,
+    ErlyRef,
+    RawWord,
+    OwnedTerm,
+    erly_etf::Term,
+);
+
+impl<T> crate::imports::ImportResultPolicy for Box<T>
+where
+    T: for<'a> BeamDecode<'a>,
+{
+    bare_import_policy_body!();
+}
+impl<T> crate::imports::ImportResultPolicy for Option<T>
+where
+    T: for<'a> BeamDecode<'a>,
+{
+    bare_import_policy_body!();
+}
+impl<T> crate::imports::ImportResultPolicy for Vec<T>
+where
+    T: for<'a> BeamDecode<'a>,
+{
+    bare_import_policy_body!();
+}
+impl<T, const N: usize> crate::imports::ImportResultPolicy for [T; N]
+where
+    T: for<'a> BeamDecode<'a>,
+{
+    bare_import_policy_body!();
+}
+impl<K, V, H> crate::imports::ImportResultPolicy for HashMap<K, V, H>
+where
+    Self: for<'a> BeamDecode<'a>,
+{
+    bare_import_policy_body!();
+}
+impl<K, V> crate::imports::ImportResultPolicy for BTreeMap<K, V>
+where
+    Self: for<'a> BeamDecode<'a>,
+{
+    bare_import_policy_body!();
+}
+impl<T: ResourceState> crate::imports::ImportResultPolicy for CoreResource<T> {
+    bare_import_policy_body!();
+}
+#[cfg(feature = "serde")]
+impl<T: serde::de::DeserializeOwned> crate::imports::ImportResultPolicy for crate::types::Json<T> {
+    bare_import_policy_body!();
+}
+
 macro_rules! impl_tuples {
     ($(($arity:literal : $($idx:tt => $name:ident),+)),+ $(,)?) => {
         $(
@@ -6038,6 +6132,11 @@ macro_rules! impl_tuples {
                     let elems = [$(self.$idx.encode_beam(sink)?),+];
                     sink.write_tuple(&elems)
                 }
+            }
+
+            impl<$($name),+> crate::imports::ImportResultPolicy for ($($name,)+)
+            where Self: for<'a> BeamDecode<'a> {
+                bare_import_policy_body!();
             }
 
             impl<'a, $($name: BeamDecode<'a>),+> BeamDecode<'a> for ($($name,)+) {
@@ -6086,22 +6185,26 @@ impl_tuples!(
     (16 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10, 11 => T11, 12 => T12, 13 => T13, 14 => T14, 15 => T15),
 );
 
-/// Maximum tuple cohort arity supported by [`BeamCohortEncode`].
-pub const MAX_BEAM_COHORT_ARITY: usize = 16;
+/// Number of argument roots that fit in the inline encoding buffer.
+pub const INLINE_EVAL_ARITY: usize = 16;
 
-/// Heterogeneous typed BEAM argument list (`()`, `(A0,)`, `(A0, A1)`, ..., up to
-/// 16-tuples) written directly into BEAM heap words with zero AST staging.
+/// The argument list for a BEAM call. Use a tuple of up to 16 arguments or a
+/// slice, array, or vector of up to 255 encodable values.
 ///
-/// The outer Rust tuple is unambiguously the BEAM argument list:
-/// - `()` passes `0` arguments,
-/// - `((x, y),)` passes a single 2-tuple BEAM argument,
-/// - `(items,)` passes a single list BEAM argument.
-pub trait BeamCohortEncode {
-    /// Static BEAM argument count (`0..=16`).
-    const ARITY: usize;
+/// `()` passes no arguments, `(value,)` passes one, `((x, y),)` passes one
+/// BEAM tuple, and `(items,)` passes one BEAM list. Use `&[OwnedTerm]` for a
+/// dynamic list of mixed argument types.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as BEAM call arguments",
+    label = "expected a BEAM argument list",
+    note = "use `()` for no args, `(value,)` for one arg, `((x, y),)` for one tuple, `(items,)` for one list, or `&[OwnedTerm]` for dynamic mixed args"
+)]
+pub trait EvalArgs {
+    /// Number of arguments supplied by this value.
+    fn arity(&self) -> usize;
 
     /// Encode all arguments in this cohort directly into `sink`, writing their
-    /// root `RawWord`s into `out[..Self::ARITY]` and returning `Self::ARITY`.
+    /// root `RawWord`s into `a caller-validated buffer of length `self.arity()` and returning the count.
     ///
     /// # Errors
     ///
@@ -6109,7 +6212,7 @@ pub trait BeamCohortEncode {
     fn encode_cohort<S: TermSink>(
         &self,
         sink: &mut S,
-        out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+        out: &mut [RawWord],
     ) -> Result<usize, CoreEncodeError>;
 
     /// Encode all arguments in this cohort into an [`ImportArgBuilder`](crate::imports::ImportArgBuilder),
@@ -6125,14 +6228,16 @@ pub trait BeamCohortEncode {
     ) -> Result<(), CoreEncodeError>;
 }
 
-impl<C: BeamCohortEncode + ?Sized> BeamCohortEncode for &C {
-    const ARITY: usize = C::ARITY;
+impl<C: EvalArgs + ?Sized> EvalArgs for &C {
+    fn arity(&self) -> usize {
+        (**self).arity()
+    }
 
     #[inline]
     fn encode_cohort<S: TermSink>(
         &self,
         sink: &mut S,
-        out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+        out: &mut [RawWord],
     ) -> Result<usize, CoreEncodeError> {
         (**self).encode_cohort(sink, out)
     }
@@ -6146,14 +6251,16 @@ impl<C: BeamCohortEncode + ?Sized> BeamCohortEncode for &C {
     }
 }
 
-impl BeamCohortEncode for () {
-    const ARITY: usize = 0;
+impl EvalArgs for () {
+    fn arity(&self) -> usize {
+        0
+    }
 
     #[inline(always)]
     fn encode_cohort<S: TermSink>(
         &self,
         _sink: &mut S,
-        _out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+        _out: &mut [RawWord],
     ) -> Result<usize, CoreEncodeError> {
         Ok(0)
     }
@@ -6167,17 +6274,19 @@ impl BeamCohortEncode for () {
     }
 }
 
-macro_rules! impl_beam_cohort_encode {
+macro_rules! impl_eval_args_tuples {
     ($(($arity:literal : $($idx:tt => $name:ident),+)),+ $(,)?) => {
         $(
-            impl<$($name: BeamEncode),+> BeamCohortEncode for ($($name,)+) {
-                const ARITY: usize = $arity;
+            impl<$($name: BeamEncode),+> EvalArgs for ($($name,)+) {
+                fn arity(&self) -> usize {
+                    $arity
+                }
 
                 #[inline]
                 fn encode_cohort<S: TermSink>(
                     &self,
                     sink: &mut S,
-                    out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+                    out: &mut [RawWord],
                 ) -> Result<usize, CoreEncodeError> {
                     $(
                         out[$idx] = self.$idx.encode_beam(sink)?;
@@ -6200,7 +6309,7 @@ macro_rules! impl_beam_cohort_encode {
     };
 }
 
-impl_beam_cohort_encode!(
+impl_eval_args_tuples!(
     (1 : 0 => A0),
     (2 : 0 => A0, 1 => A1),
     (3 : 0 => A0, 1 => A1, 2 => A2),
@@ -6219,61 +6328,70 @@ impl_beam_cohort_encode!(
     (16 : 0 => A0, 1 => A1, 2 => A2, 3 => A3, 4 => A4, 5 => A5, 6 => A6, 7 => A7, 8 => A8, 9 => A9, 10 => A10, 11 => A11, 12 => A12, 13 => A13, 14 => A14, 15 => A15),
 );
 
-/// Encode a [`BeamCohortEncode`] argument list directly into a live [`BifCtx<'call>`]
-/// young heap (`OverflowScratch` fallback if full) without staging through ASTs or slabs,
-/// writing the encoded values into `out[..len]` and returning `len` in scalar registers.
-///
-/// `out` is written only on success, but a failed or panicking encode leaves the
-/// terms it already built on the calling process's heap, where they are ordinary
-/// garbage. Nothing here undoes effects the native call has committed: messages
-/// and signals it sent, a continuation it handed over by trapping, or resources
-/// it published into a shared table.
-///
-/// # Errors
-///
-/// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn encode_cohort_to_bif_ctx<'call, C: BeamCohortEncode>(
-    cohort: &C,
-    ctx: &mut BifCtx<'call>,
-    atoms: &AtomTable,
-    resources: Option<&SharedColdResourceTable>,
-    nodes: Option<&NodeIdentityTable>,
-    local_node: Option<&Atom>,
-    creation: u32,
-    out: &mut [BifVal<'call>; MAX_BEAM_COHORT_ARITY],
-) -> Result<usize, CoreEncodeError> {
-    let mut sink = BifCtxSink::new(ctx, atoms);
-    if let Some(res) = resources {
-        sink = sink.with_shared_cold_table(res);
+impl<T: BeamEncode> EvalArgs for [T] {
+    fn arity(&self) -> usize {
+        self.len()
     }
-    if let Some(n) = nodes {
-        sink = sink.with_node_table(n);
+
+    fn encode_cohort<S: TermSink>(
+        &self,
+        sink: &mut S,
+        out: &mut [RawWord],
+    ) -> Result<usize, CoreEncodeError> {
+        for (arg, root) in self.iter().zip(out.iter_mut()) {
+            *root = arg.encode_beam(sink)?;
+        }
+        Ok(self.len())
     }
-    if let Some(ln) = local_node {
-        sink = sink.with_local_node(ln, creation);
+
+    fn encode_into_import_builder(
+        &self,
+        builder: &mut crate::imports::ImportArgBuilder<'_>,
+    ) -> Result<(), CoreEncodeError> {
+        for arg in self {
+            builder.push_encode(arg)?;
+        }
+        Ok(())
     }
-    let mut raw_out = [RawWord::NIL; MAX_BEAM_COHORT_ARITY];
-    let len = cohort.encode_cohort(&mut sink, &mut raw_out)?;
-    for (dst, &src) in out[..len].iter_mut().zip(&raw_out[..len]) {
-        *dst = BifVal::from_raw_unchecked_call(src);
-    }
-    Ok(len)
 }
 
-/// Encode a [`BeamCohortEncode`] argument list directly into `owner`'s `SPACE_YOUNG`
-/// heap (`OverflowScratch` fallback absorbed in place) with zero AST staging,
-/// writing the encoded roots into `out[..C::ARITY]` and returning `C::ARITY` in
-/// scalar registers.
+macro_rules! impl_eval_args_as_slice {
+    ($container:ty, $($generics:tt)*) => {
+        impl<T: BeamEncode, $($generics)*> EvalArgs for $container {
+            fn arity(&self) -> usize {
+                self.len()
+            }
+
+            fn encode_cohort<S: TermSink>(
+                &self,
+                sink: &mut S,
+                out: &mut [RawWord],
+            ) -> Result<usize, CoreEncodeError> {
+                self.as_slice().encode_cohort(sink, out)
+            }
+
+            fn encode_into_import_builder(
+                &self,
+                builder: &mut crate::imports::ImportArgBuilder<'_>,
+            ) -> Result<(), CoreEncodeError> {
+                self.as_slice().encode_into_import_builder(builder)
+            }
+        }
+    };
+}
+
+impl_eval_args_as_slice!(Vec<T>,);
+impl_eval_args_as_slice!([T; N], const N: usize);
+
+/// Encode arguments directly into `owner` and pass their relocated roots to
+/// `finish` once encoding succeeds.
 ///
 /// # Rollback boundary
 ///
-/// The call is all-or-nothing for `owner` and `out`. If an argument fails to
-/// encode, `cohort` reports a root count other than `C::ARITY`, or an encoder
+/// If an argument fails to encode, `args` reports a different root count, or an encoder
 /// panics, `owner` returns to its state before the call: the young cursor and
 /// capacity, off-heap binaries, resource custody, and the pending-collection
-/// flag. `out` is written only after every argument succeeded.
+/// flag. `finish` runs after encoding is committed.
 ///
 /// That works because a synchronous encode never collects, sends, or traps.
 /// The rollback does not reach anything outside `owner`:
@@ -6287,7 +6405,7 @@ pub fn encode_cohort_to_bif_ctx<'call, C: BeamCohortEncode>(
 ///   ordinary error and does roll back.
 ///
 /// Encoding inside a native call has no rollback of its own. That covers
-/// [`encode_cohort_to_bif_ctx`], [`BifCtxSink`], and the `Env` that
+/// [`BifCtxSink`] and the `Env` that
 /// [`with_nif_env`](dreamvm_core_bif::nif_rustler_bridge::with_nif_env) opens
 /// for a Rustler NIF: its drop guard keeps the advanced heap cursors on return
 /// and on unwind alike, and messages the call sent or a trap it handed over
@@ -6296,21 +6414,30 @@ pub fn encode_cohort_to_bif_ctx<'call, C: BeamCohortEncode>(
 /// # Errors
 ///
 /// Returns [`CoreEncodeError`] if any argument fails validation or heap limits,
-/// and [`CoreEncodeError::SystemLimit`] if `C::ARITY` exceeds
-/// [`MAX_BEAM_COHORT_ARITY`] or `cohort` reports a different root count.
+/// or [`CoreEncodeError::SystemLimit`] if arity exceeds 255 or the encoder
+/// reports a different root count.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_cohort_onto_owner<C: BeamCohortEncode>(
-    cohort: &C,
+pub fn with_encoded_eval_args<R>(
+    args: &(impl EvalArgs + ?Sized),
     owner: &mut RegionOwner,
     atoms: &AtomTable,
     resources: Option<&SharedColdResourceTable>,
     nodes: Option<&NodeIdentityTable>,
     local_node: &str,
     creation: u32,
-    out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
-) -> Result<usize, CoreEncodeError> {
-    let Some(out) = out.get_mut(..C::ARITY) else {
-        return Err(CoreEncodeError::SystemLimit);
+    finish: impl FnOnce(&mut RegionOwner, &[RawWord]) -> Result<R, CoreEncodeError>,
+) -> Result<R, CoreEncodeError> {
+    let arity = usize::from(u8::try_from(args.arity()).map_err(|_| CoreEncodeError::SystemLimit)?);
+    let mut inline = [RawWord::NIL; INLINE_EVAL_ARITY];
+    let mut spill = Vec::new();
+    let roots = if let Some(roots) = inline.get_mut(..arity) {
+        roots
+    } else {
+        spill
+            .try_reserve_exact(arity)
+            .map_err(|_| CoreEncodeError::SystemLimit)?;
+        spill.resize(arity, RawWord::NIL);
+        &mut spill
     };
     let from = owner.young_top;
     let mark = owner.young_mark();
@@ -6318,7 +6445,6 @@ pub fn encode_cohort_onto_owner<C: BeamCohortEncode>(
         let rewound = owner.rewind_young(mark);
         debug_assert!(rewound, "a cohort encode never collects");
     });
-    let mut staged = [RawWord::NIL; MAX_BEAM_COHORT_ARITY];
     let (encoded, overflow) = rollback
         .with_heap_mut(|h| {
             let mut sink = HeapMutSink::new(h, atoms).with_local_node(local_node, creation);
@@ -6328,19 +6454,19 @@ pub fn encode_cohort_onto_owner<C: BeamCohortEncode>(
             if let Some(n) = nodes {
                 sink = sink.with_node_table(n);
             }
-            cohort.encode_cohort(&mut sink, &mut staged)
+            args.encode_cohort(&mut sink, roots)
         })
         .ok_or(CoreEncodeError::SystemLimit)?;
-    if encoded? != C::ARITY {
+    if encoded? != arity {
         return Err(CoreEncodeError::SystemLimit);
     }
-    let roots = &mut staged[..C::ARITY];
     if let Some(ov) = overflow {
         rollback.absorb_overflow(ov, from, roots);
     }
-    DropGuard::dismiss(rollback);
-    out.copy_from_slice(roots);
-    Ok(C::ARITY)
+    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+        return Err(CoreEncodeError::SystemLimit);
+    }
+    finish(DropGuard::dismiss(rollback), roots)
 }
 
 // ---------------------------------------------------------------------------

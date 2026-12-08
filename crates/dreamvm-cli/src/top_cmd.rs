@@ -407,12 +407,7 @@ fn report_from_loaded_node(
         ),
     ];
     let reply = node
-        .eval_blocking::<Vec<(Atom, OwnedTerm)>, OwnedTerm>(
-            "dreamvm",
-            "top",
-            &[opts],
-            Duration::from_secs(10),
-        )
+        .eval_blocking::<OwnedTerm>("dreamvm", "top", &[opts], Duration::from_secs(10))
         .map_err(|e| (EXIT_EXCEPTION, format!("local dreamvm:top/1 failed: {e}")))?;
     let reply: Term = reply.decode().map_err(|e| {
         (

@@ -804,7 +804,7 @@ stop(_State) ->
     };
     let on_code_path = |ebin: &Path| -> bool {
         // `code:del_path/1` is `true` only for a directory that was on the path.
-        node.eval_blocking::<OwnedTerm, OwnedTerm>(
+        node.eval_blocking::<OwnedTerm>(
             "code",
             "del_path",
             &[charlist(ebin)],
@@ -2544,13 +2544,13 @@ call_secret() ->
         .with_beam_module(caller_beam)
         .build()
         .expect("build ScriptSandbox");
-    let sb_direct = sandbox.eval_call::<(), i64>("dev_isolation_probe_mod", "secret", (), 10_000);
+    let sb_direct = sandbox.eval_call::<i64>("dev_isolation_probe_mod", "secret", (), 10_000);
     assert!(
         sb_direct.is_err(),
         "ScriptSandbox must refuse direct calls to process-global dev BIFs: {sb_direct:?}"
     );
     let sb_indirect: Atom = sandbox
-        .eval_call::<(), Atom>("dev_isolation_caller", "call_secret", (), 10_000)
+        .eval_call::<Atom>("dev_isolation_caller", "call_secret", (), 10_000)
         .expect("ScriptSandbox caller catches undef");
     assert_eq!(
         sb_indirect.as_str(),

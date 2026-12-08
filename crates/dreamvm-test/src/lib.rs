@@ -1750,7 +1750,7 @@ pub fn replay(
                     oracle::etf_to_owned_term(&etf)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let outcome = match node.eval_blocking::<OwnedTerm, OwnedTerm>(
+            let outcome = match node.eval_blocking::<OwnedTerm>(
                 module,
                 function,
                 &owned_args,

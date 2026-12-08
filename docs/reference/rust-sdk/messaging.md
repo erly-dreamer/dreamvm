@@ -77,7 +77,9 @@ Async and thread bodies reply via `ctx.reply(from, value)` and fibers via
 work computes the answer, move `ReplyTo` into that work and answer via
 `Node::reply`. A `TypedGenServer` returns
 `TypedCallReply::NoReply` and extracts the capability with
-`ServiceContext::take_reply_to` (or returns `TypedCallReply::defer(future)`).
+`ServiceContext::take_reply_to` (or returns `TypedCallReply::defer(future)`). A deferred `ReplyTo` belongs to the
+VM that received the call, including calls from remote BEAM nodes. Reply
+through that VM. A different VM returns `SendError::ForeignReplyHandle`.
 
 While a reply is outstanding, do not block the receive loop waiting on work
 that calls back into the same process. Start detached work, keep receiving, and

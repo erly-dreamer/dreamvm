@@ -19,10 +19,10 @@ fn a_registered_port_reports_its_name_through_port_info() {
     .expect("VM boots");
     let observed = vm
         .node()
-        .eval_blocking::<OwnedTerm, OwnedTerm>(
+        .eval_blocking::<OwnedTerm>(
             "port_name_probe",
             "registered_name",
-            &[],
+            (),
             Duration::from_secs(10),
         )
         .expect("probe runs");

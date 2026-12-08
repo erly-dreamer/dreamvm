@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `encode_cohort_onto_owner` is all-or-nothing: a failed or panicking encode
+//! `with_encoded_eval_args` is all-or-nothing: a failed or panicking encode
 //! leaves the target heap, its binaries, its resource custody, and the caller's
 //! roots as they were.
 
@@ -11,14 +11,14 @@ use dreamvm_core_heap::cold_resources::{SharedColdResourceTable, alloc_cold_hand
 use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, RawWord};
-use dreamvm_nif::core_codec::{BeamCohortEncode, MAX_BEAM_COHORT_ARITY};
+use dreamvm_nif::core_codec::{EvalArgs, INLINE_EVAL_ARITY};
 use dreamvm_nif::imports::ImportArgBuilder;
 use dreamvm_nif::{
     BeamDecode, BeamEncode, Bytes, CoreEncodeError, Resource, TermSink, TurnByteScratch,
-    TurnDecoder, encode_cohort_onto_owner,
+    TurnDecoder, with_encoded_eval_args,
 };
 
-const UNTOUCHED: [RawWord; MAX_BEAM_COHORT_ARITY] = [RawWord::small(77); MAX_BEAM_COHORT_ARITY];
+const UNTOUCHED: [RawWord; INLINE_EVAL_ARITY] = [RawWord::small(77); INLINE_EVAL_ARITY];
 
 struct Panics;
 
@@ -31,14 +31,19 @@ impl BeamEncode for Panics {
 /// Encodes `C` but declares `ARITY` arguments.
 struct Declares<const ARITY: usize, C>(C);
 
-impl<const ARITY: usize, C: BeamCohortEncode> BeamCohortEncode for Declares<ARITY, C> {
-    const ARITY: usize = ARITY;
+impl<const ARITY: usize, C: EvalArgs> EvalArgs for Declares<ARITY, C> {
+    fn arity(&self) -> usize {
+        ARITY
+    }
 
     fn encode_cohort<S: TermSink>(
         &self,
         sink: &mut S,
-        out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+        out: &mut [RawWord],
     ) -> Result<usize, CoreEncodeError> {
+        if out.len() < self.0.arity() {
+            return Ok(self.0.arity());
+        }
         self.0.encode_cohort(sink, out)
     }
 
@@ -103,12 +108,12 @@ impl Fixture {
         }
     }
 
-    fn encode<C: BeamCohortEncode>(
+    fn encode<C: EvalArgs>(
         &mut self,
         cohort: &C,
-        out: &mut [RawWord; MAX_BEAM_COHORT_ARITY],
+        out: &mut [RawWord; INLINE_EVAL_ARITY],
     ) -> Result<usize, CoreEncodeError> {
-        encode_cohort_onto_owner(
+        with_encoded_eval_args(
             cohort,
             &mut self.owner,
             &self.atoms,
@@ -116,16 +121,15 @@ impl Fixture {
             None,
             "nonode@nohost",
             0,
-            out,
+            |_, roots| {
+                out[..roots.len()].copy_from_slice(roots);
+                Ok(roots.len())
+            },
         )
     }
 
     #[track_caller]
-    fn assert_rolls_back<C: BeamCohortEncode>(
-        &mut self,
-        cohort: &C,
-        expected: Option<CoreEncodeError>,
-    ) {
+    fn assert_rolls_back<C: EvalArgs>(&mut self, cohort: &C, expected: Option<CoreEncodeError>) {
         let before = self.snapshot();
         let mut out = UNTOUCHED;
         let outcome = catch_unwind(AssertUnwindSafe(|| self.encode(cohort, &mut out)));

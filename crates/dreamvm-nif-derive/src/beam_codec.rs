@@ -382,10 +382,39 @@ pub(crate) fn expand_beam_decode(
         Data::Union(_) => unreachable!("unions rejected above"),
     };
 
+    let policy = if orig_lifetimes.is_empty() {
+        let mut policy_generics = input.generics.clone();
+        policy_generics
+            .make_where_clause()
+            .predicates
+            .push(syn::parse_quote!(
+                Self: for<'__beam_dec> dreamvm_nif::__private::BeamDecode<'__beam_dec>
+            ));
+        let (policy_impl, _, policy_where) = policy_generics.split_for_impl();
+        quote! {
+            impl #policy_impl dreamvm_nif::imports::ImportResultPolicy
+                for #ident #ty_generics #policy_where
+            {
+                type Value = Self;
+                type Error = ::core::convert::Infallible;
+
+                fn decode_reply(reply: dreamvm_nif::imports::ImportReply)
+                    -> ::core::result::Result<Self, dreamvm_nif::ImportError>
+                {
+                    dreamvm_nif::imports::decode_import_reply(reply)
+                }
+            }
+        }
+    } else {
+        quote!()
+    };
+
     Ok(quote! {
         const _: () = {
             #[allow(unused_imports)]
             use #nif_path as dreamvm_nif;
+
+            #policy
 
             impl #impl_generics dreamvm_nif::__private::BeamDecode<'__beam_dec>
                 for #ident #ty_generics #where_clause

@@ -380,7 +380,7 @@ end
     // 2. Verify stitched 4-language stacktrace (`Rust with_process -> Erlang -> Elixir -> Gleam`)!
     let (frame_modules, stack_bytes): (Vec<Atom>, Bytes) = node
         .with_process(async |proc| {
-            proc.apply::<i64, (Vec<Atom>, Bytes)>("dbg2_probe", "capture_4lang_stack", &[])
+            proc.apply::<(Vec<Atom>, Bytes)>("dbg2_probe", "capture_4lang_stack", ())
                 .await
                 .expect("capture_4lang_stack")
         })

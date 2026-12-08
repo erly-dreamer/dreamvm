@@ -334,7 +334,7 @@ fn pure_script_blocks_all_forbidden_surfaces_and_allows_pure_compute() {
         // An exception's reason prints in Erlang term syntax, exactly as
         // `erlang:display/1` prints it on the pinned OTP.
         let raised = sandbox
-            .eval_call::<_, OwnedTerm>("sec_probe", "raise_rule_error", (7_i64,), 100_000)
+            .eval_call::<OwnedTerm>("sec_probe", "raise_rule_error", (7_i64,), 100_000)
             .expect_err("raise_rule_error raises");
         assert_eq!(
             raised.to_string(),
@@ -344,7 +344,7 @@ fn pure_script_blocks_all_forbidden_surfaces_and_allows_pure_compute() {
         // A reason built from shared subterms prints 2^14 leaves in full; the
         // message stops at its cap and the whole term stays in `reason`.
         let shared = sandbox
-            .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (14_i64,), 100_000)
+            .eval_call::<OwnedTerm>("sec_probe", "raise_shared", (14_i64,), 100_000)
             .expect_err("raise_shared raises");
         let message = shared.to_string();
         assert!(message.starts_with("script raised error:{{{{"), "{message}");
@@ -358,7 +358,7 @@ fn pure_script_blocks_all_forbidden_surfaces_and_allows_pure_compute() {
         // The sandbox gets back the memory the exception used and keeps working.
         assert_eq!(
             sandbox
-                .eval_call::<_, i64>("sec_probe", "allowed_helper", (1_i64,), 100_000)
+                .eval_call::<i64>("sec_probe", "allowed_helper", (1_i64,), 100_000)
                 .expect("a call after a large exception"),
             11
         );
@@ -416,7 +416,7 @@ fn pure_script_blocks_all_forbidden_surfaces_and_allows_pure_compute() {
         }
 
         // PureScript also blocks arbitrary dynamic atom creation via `binary_to_atom/2`.
-        let dyn_atom_err = sandbox.eval_call::<(Bytes, i64), i64>(
+        let dyn_atom_err = sandbox.eval_call::<i64>(
             "sec_probe",
             "atom_bomb",
             (Bytes::from(b"blocked_dyn_".as_slice()), 1_i64),
@@ -475,7 +475,7 @@ fn allowed_modules_and_surface_escalation_enforce_capabilities() {
         .expect("allowlisted module callable");
     assert_eq!(ok_val, 15);
 
-    let blocked = sandbox.eval_call::<(i64,), i64>("extra_helper", "triple", (5_i64,), 50_000);
+    let blocked = sandbox.eval_call::<i64>("extra_helper", "triple", (5_i64,), 50_000);
     assert!(
         matches!(blocked, Err(ScriptEvalError::Undef { .. })),
         "module outside AllowedModules must be rejected with Undef, got {blocked:?}"
@@ -511,17 +511,12 @@ fn memory_atom_fuel_and_safe_binary_to_term_bombs_are_contained() {
         .expect("build memory-bounded sandbox");
 
     // 1. Off-heap binary bomb fails with MemoryQuotaExceeded.
-    let bin_err = mem_sandbox.eval_call::<(i64,), Bytes>(
-        "sec_probe",
-        "binary_bomb",
-        (512 * 1024_i64,),
-        100_000,
-    );
+    let bin_err =
+        mem_sandbox.eval_call::<Bytes>("sec_probe", "binary_bomb", (512 * 1024_i64,), 100_000);
     assert_eq!(bin_err, Err(ScriptEvalError::MemoryQuotaExceeded));
 
     // 2. Map bomb exceeds memory quota or fuel without crashing host.
-    let map_err =
-        mem_sandbox.eval_call::<(i64,), i64>("sec_probe", "map_bomb", (10_000_i64,), 500_000);
+    let map_err = mem_sandbox.eval_call::<i64>("sec_probe", "map_bomb", (10_000_i64,), 500_000);
     assert!(
         matches!(
             map_err,
@@ -541,8 +536,7 @@ fn memory_atom_fuel_and_safe_binary_to_term_bombs_are_contained() {
     assert_eq!(recovered, 42);
 
     // 4. Infinite recursion hits FuelExhausted cleanly and reaps actor.
-    let fuel_err =
-        mem_sandbox.eval_call::<(i64,), i64>("sec_probe", "spin_forever", (0_i64,), 1_500);
+    let fuel_err = mem_sandbox.eval_call::<i64>("sec_probe", "spin_forever", (0_i64,), 1_500);
     assert_eq!(
         fuel_err,
         Err(ScriptEvalError::FuelExhausted { budget_reds: 1_500 })
@@ -572,7 +566,7 @@ fn memory_atom_fuel_and_safe_binary_to_term_bombs_are_contained() {
         .build()
         .expect("build atom-capped sandbox");
     assert!(atom_sandbox.remaining_atom_delta() <= 128);
-    let atom_err = atom_sandbox.eval_call::<(Bytes, i64), i64>(
+    let atom_err = atom_sandbox.eval_call::<i64>(
         "sec_probe",
         "atom_bomb",
         (Bytes::from(b"bomb_atom_".as_slice()), 200_i64),
@@ -682,13 +676,13 @@ fn app_zip_bytes_and_shared_boot_image_work_across_instances() {
 
     assert_eq!(
         iso_a
-            .eval_call::<(i64,), i64>("extra_helper", "triple", (7_i64,), 50_000)
+            .eval_call::<i64>("extra_helper", "triple", (7_i64,), 50_000)
             .expect("iso_a triple"),
         21
     );
     assert_eq!(
         iso_b
-            .eval_call::<(i64,), i64>("extra_helper", "triple", (11_i64,), 50_000)
+            .eval_call::<i64>("extra_helper", "triple", (11_i64,), 50_000)
             .expect("iso_b triple"),
         33
     );
@@ -984,7 +978,7 @@ fn results_handed_to_the_host_release_their_quota() {
             )
             .expect("pure_compute");
         let _ = sandbox
-            .eval_call::<_, OwnedTerm>("sec_probe", "raise_rule_error", (7_i64,), 100_000)
+            .eval_call::<OwnedTerm>("sec_probe", "raise_rule_error", (7_i64,), 100_000)
             .expect_err("raise_rule_error raises");
     };
     call(&mut sandbox);
@@ -1030,7 +1024,7 @@ fn a_raised_reason_larger_than_the_memory_quota_is_refused() {
 
     // A reason that fits comes back whole.
     let fits = sandbox
-        .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (2_i64,), 100_000)
+        .eval_call::<OwnedTerm>("sec_probe", "raise_shared", (2_i64,), 100_000)
         .expect_err("raise_shared raises");
     let ScriptEvalError::Exception { class, reason } = fits else {
         panic!("expected an exception, got {fits:?}");
@@ -1042,7 +1036,7 @@ fn a_raised_reason_larger_than_the_memory_quota_is_refused() {
     // the one its completion record keeps, stay within the quota on the way to
     // the host.
     let near = sandbox
-        .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (16_i64,), 100_000)
+        .eval_call::<OwnedTerm>("sec_probe", "raise_shared", (16_i64,), 100_000)
         .expect_err("raise_shared raises");
     assert!(
         matches!(near, ScriptEvalError::Exception { .. }),
@@ -1056,8 +1050,7 @@ fn a_raised_reason_larger_than_the_memory_quota_is_refused() {
 
     // 2^40 references to `leaf` cannot be copied out within 8 MiB: the copy
     // stops at the quota instead of expanding the term.
-    let refused =
-        sandbox.eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (40_i64,), 100_000);
+    let refused = sandbox.eval_call::<OwnedTerm>("sec_probe", "raise_shared", (40_i64,), 100_000);
     assert_eq!(refused, Err(ScriptEvalError::MemoryQuotaExceeded));
     let peak = sandbox.memory_snapshot().processes_peak_bytes;
     assert!(
@@ -1074,7 +1067,7 @@ fn a_raised_reason_larger_than_the_memory_quota_is_refused() {
     // The sandbox keeps working.
     assert_eq!(
         sandbox
-            .eval_call::<_, i64>("sec_probe", "allowed_helper", (1_i64,), 100_000)
+            .eval_call::<i64>("sec_probe", "allowed_helper", (1_i64,), 100_000)
             .expect("a call after a refused exception"),
         11
     );
@@ -1082,7 +1075,7 @@ fn a_raised_reason_larger_than_the_memory_quota_is_refused() {
     // Under `TerminateIsolate` the refusal ends the isolate.
     let mut terminating = build(ExhaustionPolicy::TerminateIsolate);
     assert_eq!(
-        terminating.eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (40_i64,), 100_000),
+        terminating.eval_call::<OwnedTerm>("sec_probe", "raise_shared", (40_i64,), 100_000),
         Err(ScriptEvalError::MemoryQuotaExceeded)
     );
 }
@@ -1189,7 +1182,7 @@ fn vm_isolate_atom_delta_limit_blocks_unseen_mfa_and_args() {
 
     // Unseen module, function, and argument atoms are blocked for eval_call.
     let err_call_mod = iso
-        .eval_call::<_, i64>("unseen_mod_eval_call_9003", "triple", (1_i64,), budget)
+        .eval_call::<i64>("unseen_mod_eval_call_9003", "triple", (1_i64,), budget)
         .expect_err("unseen module must fail under eval_call");
     assert!(
         matches!(
@@ -1200,7 +1193,7 @@ fn vm_isolate_atom_delta_limit_blocks_unseen_mfa_and_args() {
     );
 
     let err_call_fun = iso
-        .eval_call::<_, i64>(
+        .eval_call::<i64>(
             "extra_helper",
             "unseen_fun_eval_call_9003",
             (1_i64,),
@@ -1217,7 +1210,7 @@ fn vm_isolate_atom_delta_limit_blocks_unseen_mfa_and_args() {
 
     let unseen_call_arg = Atom::from_utf8(b"unseen_arg_eval_call_9003").expect("valid atom");
     let err_call_arg = iso
-        .eval_call::<_, i64>("extra_helper", "triple", (unseen_call_arg,), budget)
+        .eval_call::<i64>("extra_helper", "triple", (unseen_call_arg,), budget)
         .expect_err("unseen arg atom must fail under eval_call");
     assert!(
         matches!(
@@ -1307,7 +1300,7 @@ fn re_pathological_scan_respects_sandbox_fuel_and_exit_kill() {
 
     let started = std::time::Instant::now();
     let fuel_err = pure_sandbox
-        .eval_call::<_, OwnedTerm>("sec_probe", "re_scan_pathological", (), 5_000)
+        .eval_call::<OwnedTerm>("sec_probe", "re_scan_pathological", (), 5_000)
         .expect_err("pathological 200 KiB \\w+\\d scan must exhaust 5000 fuel");
     let elapsed = started.elapsed();
     assert!(

@@ -779,17 +779,17 @@ pub async fn reent_conf_async_surface(
         .expect("apply_caught ok");
     assert_eq!(p2, me);
     let caught_err: BeamRaised = cx
-        .apply_caught::<_, OwnedTerm>("reent_conf_beam", "raise_deep", &[atom("a_caught")])
+        .apply_caught::<OwnedTerm>("reent_conf_beam", "raise_deep", &[atom("a_caught")])
         .await?
         .expect_err("apply_caught error");
     assert_eq!(caught_err.class.as_str(), "error");
 
-    // `apply_typed_caught`
+    // `apply_mfa_caught`
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("add_with_self"), 2);
     let (p3, sum3): (Pid, i64) = cx
-        .apply_typed_caught(&mfa, (30_i64, 3_i64))
+        .apply_mfa_caught(&mfa, (30_i64, 3_i64))
         .await?
-        .expect("apply_typed_caught ok");
+        .expect("apply_mfa_caught ok");
     assert_eq!(p3, me);
 
     // `#[import(process)]`
@@ -800,7 +800,7 @@ pub async fn reent_conf_async_surface(
     let (p_fun, fun_val): (Pid, i64) = cx.call_fun(&fun_ok, (9_i64,)).await?;
     assert_eq!(p_fun, me);
     let fun_caught = cx
-        .call_fun_caught::<_, _, OwnedTerm>(&fun_err, (atom("f_async"),))
+        .call_fun_caught::<OwnedTerm>(&fun_err, (atom("f_async"),))
         .await?
         .expect_err("call_fun_caught throw");
     assert_eq!(fun_caught.class.as_str(), "throw");
@@ -878,22 +878,22 @@ pub fn reent_conf_fiber_surface(
     assert!(!cx.is_cancelled());
     let me = cx.pid();
 
-    let (p1, sum1): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[10_i64, 5_i64])?;
+    let (p1, sum1): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [10_i64, 5_i64])?;
     assert_eq!(p1, me);
 
     let (p2, sum2): (Pid, i64) = cx
-        .apply_caught("reent_conf_beam", "add_with_self", &[20_i64, 7_i64])?
+        .apply_caught("reent_conf_beam", "add_with_self", [20_i64, 7_i64])?
         .expect("fiber apply_caught ok");
     assert_eq!(p2, me);
     let caught_err = cx
-        .apply_caught::<_, OwnedTerm>("reent_conf_beam", "raise_deep", &[atom("f_caught")])?
+        .apply_caught::<OwnedTerm>("reent_conf_beam", "raise_deep", &[atom("f_caught")])?
         .expect_err("fiber apply_caught error");
     assert_eq!(caught_err.class.as_str(), "error");
 
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("add_with_self"), 2);
     let (p3, sum3): (Pid, i64) = cx
-        .apply_typed_caught(&mfa, (30_i64, 3_i64))?
-        .expect("fiber apply_typed_caught ok");
+        .apply_mfa_caught(&mfa, (30_i64, 3_i64))?
+        .expect("fiber apply_mfa_caught ok");
     assert_eq!(p3, me);
 
     let (p_imp, imp_val) = reent_conf_imports::import_echo_fiber(cx, 7)?;
@@ -902,7 +902,7 @@ pub fn reent_conf_fiber_surface(
     let (p_fun, fun_val): (Pid, i64) = cx.call_fun(&fun_ok, (9_i64,))?;
     assert_eq!(p_fun, me);
     let fun_caught = cx
-        .call_fun_caught::<_, _, OwnedTerm>(&fun_err, (atom("f_fiber"),))?
+        .call_fun_caught::<OwnedTerm>(&fun_err, (atom("f_fiber"),))?
         .expect_err("fiber call_fun_caught throw");
     assert_eq!(fun_caught.class.as_str(), "throw");
 
@@ -968,22 +968,22 @@ pub fn reent_conf_thread_surface(
     assert!(!cx.is_cancelled());
     let me = cx.pid();
 
-    let (p1, sum1): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[10_i64, 5_i64])?;
+    let (p1, sum1): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [10_i64, 5_i64])?;
     assert_eq!(p1, me);
 
     let (p2, sum2): (Pid, i64) = cx
-        .apply_caught("reent_conf_beam", "add_with_self", &[20_i64, 7_i64])?
+        .apply_caught("reent_conf_beam", "add_with_self", [20_i64, 7_i64])?
         .expect("thread apply_caught ok");
     assert_eq!(p2, me);
     let caught_err = cx
-        .apply_caught::<_, OwnedTerm>("reent_conf_beam", "raise_deep", &[atom("t_caught")])?
+        .apply_caught::<OwnedTerm>("reent_conf_beam", "raise_deep", &[atom("t_caught")])?
         .expect_err("thread apply_caught error");
     assert_eq!(caught_err.class.as_str(), "error");
 
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("add_with_self"), 2);
     let (p3, sum3): (Pid, i64) = cx
-        .apply_typed_caught(&mfa, (30_i64, 3_i64))?
-        .expect("thread apply_typed_caught ok");
+        .apply_mfa_caught(&mfa, (30_i64, 3_i64))?
+        .expect("thread apply_mfa_caught ok");
     assert_eq!(p3, me);
 
     let (p_imp, imp_val) = reent_conf_imports::import_echo_blocking(cx, 7)?;
@@ -992,7 +992,7 @@ pub fn reent_conf_thread_surface(
     let (p_fun, fun_val): (Pid, i64) = cx.call_fun(&fun_ok, (9_i64,))?;
     assert_eq!(p_fun, me);
     let fun_caught = cx
-        .call_fun_caught::<_, _, OwnedTerm>(&fun_err, (atom("f_thread"),))?
+        .call_fun_caught::<OwnedTerm>(&fun_err, (atom("f_thread"),))?
         .expect_err("thread call_fun_caught throw");
     assert_eq!(fun_caught.class.as_str(), "throw");
 
@@ -1380,7 +1380,7 @@ pub async fn reent_conf_sites_pub_async(
     schedule = "fiber"
 )]
 pub fn reent_conf_sites_pub_fiber(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<i64, BifCallError> {
-    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[x, 20_i64])?;
+    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [x, 20_i64])?;
     Ok(v)
 }
 
@@ -1391,7 +1391,7 @@ pub fn reent_conf_sites_pub_fiber(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<i6
     schedule = "thread"
 )]
 pub fn reent_conf_sites_pub_thread(cx: &mut BifThreadCtx<'_>, x: i64) -> Result<i64, BifCallError> {
-    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[x, 30_i64])?;
+    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [x, 30_i64])?;
     Ok(v)
 }
 
@@ -1419,7 +1419,7 @@ pub async fn reent_conf_sites_priv_async(
     schedule = "fiber"
 )]
 pub fn reent_conf_sites_priv_fiber(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<i64, BifCallError> {
-    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[x, 200_i64])?;
+    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [x, 200_i64])?;
     Ok(v)
 }
 
@@ -1434,7 +1434,7 @@ pub fn reent_conf_sites_priv_thread(
     cx: &mut BifThreadCtx<'_>,
     x: i64,
 ) -> Result<i64, BifCallError> {
-    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[x, 300_i64])?;
+    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [x, 300_i64])?;
     Ok(v)
 }
 
@@ -1693,7 +1693,7 @@ pub fn reent_conf_quota_fiber_nested(
     if depth <= 1 {
         return Ok(1);
     }
-    let child: i64 = cx.apply("reent_conf_quota", "fiber_nested_quota", &[depth - 1])?;
+    let child: i64 = cx.apply("reent_conf_quota", "fiber_nested_quota", [depth - 1])?;
     Ok(child + 1)
 }
 
@@ -1766,7 +1766,7 @@ pub fn reent_conf_recv_park_fiber(
 ) -> Result<i64, BifCallError> {
     cx.send(ProcessDest::from(obs), atom("parked_in_bif"))?;
     cx.sleep(Duration::from_millis(20))?;
-    let (_p, a): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[5_i64, 6_i64])?;
+    let (_p, a): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [5_i64, 6_i64])?;
     let b = cx.call(
         ProcessDest::from(srv),
         ReentCalc { n: 8 },
@@ -1788,7 +1788,7 @@ pub fn reent_conf_recv_park_thread(
 ) -> Result<i64, BifCallError> {
     cx.send(ProcessDest::from(obs), atom("parked_in_bif"))?;
     cx.sleep(Duration::from_millis(20))?;
-    let (_p, a): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[5_i64, 6_i64])?;
+    let (_p, a): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [5_i64, 6_i64])?;
     let b = cx.call(
         ProcessDest::from(srv),
         ReentCalc { n: 9 },
@@ -1815,7 +1815,7 @@ pub async fn reent_conf_pre_rm_park_async(cx: &mut BifAsyncCtx<'_>) -> Result<At
 )]
 pub fn reent_conf_pre_rm_park_fiber(cx: &mut BifFiberCtx<'_>) -> Result<Atom, BifCallError> {
     cx.sleep(Duration::from_millis(5))?;
-    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[1_i64, 2_i64])?;
+    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [1_i64, 2_i64])?;
     assert_eq!(v, 3);
     Ok(atom("ok"))
 }
@@ -1828,7 +1828,7 @@ pub fn reent_conf_pre_rm_park_fiber(cx: &mut BifFiberCtx<'_>) -> Result<Atom, Bi
 )]
 pub fn reent_conf_pre_rm_park_thread(cx: &mut BifThreadCtx<'_>) -> Result<Atom, BifCallError> {
     cx.sleep(Duration::from_millis(5))?;
-    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[1_i64, 2_i64])?;
+    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [1_i64, 2_i64])?;
     assert_eq!(v, 3);
     Ok(atom("ok"))
 }
@@ -1948,7 +1948,7 @@ pub async fn reent_conf_hib3_async(
 ) -> Result<Atom, BifCallError> {
     let _g = DropCounterGuard(&HIB3_DROPS_ASYNC);
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("hib3_child"), 2);
-    match cx.apply_typed_caught::<Atom, _>(&mfa, (obs, tag)).await? {
+    match cx.apply_mfa_caught::<Atom>(&mfa, (obs, tag)).await? {
         Ok(v) => Ok(v),
         Err(raised) => Err(raised.into()),
     }
@@ -1967,7 +1967,7 @@ pub fn reent_conf_hib3_fiber(
 ) -> Result<Atom, BifCallError> {
     let _g = DropCounterGuard(&HIB3_DROPS_FIBER);
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("hib3_child"), 2);
-    match cx.apply_typed_caught::<Atom, _>(&mfa, (obs, tag))? {
+    match cx.apply_mfa_caught::<Atom>(&mfa, (obs, tag))? {
         Ok(v) => Ok(v),
         Err(raised) => Err(raised.into()),
     }
@@ -1986,7 +1986,7 @@ pub fn reent_conf_hib3_thread(
 ) -> Result<Atom, BifCallError> {
     let _g = DropCounterGuard(&HIB3_DROPS_THREAD);
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("hib3_child"), 2);
-    let res = cx.apply_typed_caught::<Atom, _>(&mfa, (obs, tag));
+    let res = cx.apply_mfa_caught::<Atom>(&mfa, (obs, tag));
     if matches!(res, Err(BifCallError::Cancelled)) || cx.is_cancelled() {
         HIB3_THREAD_CANCELLED.store(true, Ordering::SeqCst);
     }
@@ -2186,7 +2186,7 @@ pub async fn reent_conf_dbg_async(
 ) -> Result<i64, BifCallError> {
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("inner_dbg_park"), 2);
     let (_tag, val): (Atom, i64) = cx
-        .apply_typed_caught(&mfa, (notify, 11_i64))
+        .apply_mfa_caught(&mfa, (notify, 11_i64))
         .await?
         .expect("dbg_async inner");
     Ok(val)
@@ -2201,7 +2201,7 @@ pub async fn reent_conf_dbg_async(
 pub fn reent_conf_dbg_fiber(cx: &mut BifFiberCtx<'_>, notify: Pid) -> Result<i64, BifCallError> {
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("inner_dbg_park"), 2);
     let (_tag, val): (Atom, i64) = cx
-        .apply_typed_caught(&mfa, (notify, 22_i64))?
+        .apply_mfa_caught(&mfa, (notify, 22_i64))?
         .expect("dbg_fiber inner");
     Ok(val)
 }
@@ -2215,7 +2215,7 @@ pub fn reent_conf_dbg_fiber(cx: &mut BifFiberCtx<'_>, notify: Pid) -> Result<i64
 pub fn reent_conf_dbg_thread(cx: &mut BifThreadCtx<'_>, notify: Pid) -> Result<i64, BifCallError> {
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("inner_dbg_park"), 2);
     let (_tag, val): (Atom, i64) = cx
-        .apply_typed_caught(&mfa, (notify, 33_i64))?
+        .apply_mfa_caught(&mfa, (notify, 33_i64))?
         .expect("dbg_thread inner");
     Ok(val)
 }
@@ -2240,7 +2240,7 @@ pub async fn reent_conf_quiesce_async(
 )]
 pub fn reent_conf_quiesce_fiber(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<i64, BifCallError> {
     cx.sleep(Duration::from_millis(5))?;
-    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", &[x, 23_i64])?;
+    let (_p, v): (Pid, i64) = cx.apply("reent_conf_beam", "add_with_self", [x, 23_i64])?;
     Ok(v)
 }
 
@@ -3239,7 +3239,7 @@ fn test_04_dev_reload_dynamic_dispatch_and_races() {
     let node_b = vm_b.node();
     assert_eq!(
         node_b
-            .eval_blocking::<_, i64>(
+            .eval_blocking::<i64>(
                 "reent_conf_reload_patched",
                 "call_ext",
                 &[7_i64],
@@ -3250,7 +3250,7 @@ fn test_04_dev_reload_dynamic_dispatch_and_races() {
     );
     assert_eq!(
         node_b
-            .eval_blocking::<_, i64>(
+            .eval_blocking::<i64>(
                 "reent_conf_reload_patched",
                 "call_local",
                 &[7_i64],
@@ -3269,7 +3269,7 @@ fn test_04_dev_reload_dynamic_dispatch_and_races() {
     );
     assert_eq!(
         node_b
-            .eval_blocking::<_, i64>(
+            .eval_blocking::<i64>(
                 "reent_conf_reload_patched",
                 "call_ext",
                 &[8_i64],
@@ -3280,7 +3280,7 @@ fn test_04_dev_reload_dynamic_dispatch_and_races() {
     );
     assert_eq!(
         node_b
-            .eval_blocking::<_, i64>(
+            .eval_blocking::<i64>(
                 "reent_conf_reload_patched",
                 "call_local",
                 &[8_i64],
@@ -3623,7 +3623,7 @@ async fn test_07_mailbox_and_receive_save_cursor_preservation() {
             let srv_cl = srv.clone();
             let worker = tokio::spawn(async move {
                 node_cl
-                    .eval::<_, (i64, Vec<(Atom, i64)>)>(
+                    .eval::<(i64, Vec<(Atom, i64)>)>(
                         "reent_conf_beam",
                         "selective_recv_driver",
                         vec![obs_cl, srv_cl],
@@ -4150,7 +4150,7 @@ async fn test_09_hibernate0_and_hibernate3_with_reentrant_frames() {
             let n_cl = proc.node().clone();
             let obs_cl = obs.clone();
             let j = tokio::spawn(async move {
-                n_cl.eval::<_, i64>("reent_conf_hib", func, vec![obs_cl], Duration::from_secs(5))
+                n_cl.eval::<i64>("reent_conf_hib", func, vec![obs_cl], Duration::from_secs(5))
                     .await
                     .unwrap_or_else(|e| panic!("{func}: {e:?}"))
             });
@@ -4660,7 +4660,7 @@ fn test_11_script_sandbox_virtual_clock_and_external_wait() {
 
     // 3. `std::future::pending::<()>()` returns `Err(ScriptEvalError::Blocked)`!
     let blocked =
-        sandbox.eval_call::<_, i64>("reent_conf_script", "pending_external_async", (), 100_000);
+        sandbox.eval_call::<i64>("reent_conf_script", "pending_external_async", (), 100_000);
     assert_eq!(
         blocked,
         Err(ScriptEvalError::Blocked),
@@ -4668,7 +4668,7 @@ fn test_11_script_sandbox_virtual_clock_and_external_wait() {
     );
 
     // 4. `Thread` BIF rejected with `error:notsup` even when `allow_reentrant_thread_bifs` is true!
-    let thr = sandbox.eval_call::<_, i64>("reent_conf_script", "thread_rejected", (), 100_000);
+    let thr = sandbox.eval_call::<i64>("reent_conf_script", "thread_rejected", (), 100_000);
     assert!(
         matches!(thr, Err(ScriptEvalError::Exception { ref class, ref reason })
             if class == "error" && reason.as_atom() == Some(atom("notsup"))),
@@ -4973,7 +4973,7 @@ async fn test_12_owner_down_bare_vm_debugger_quiescence_and_snapshot() {
                 let obs = proc.pid();
                 let n_cl = proc.node().clone();
                 let bg = tokio::spawn(async move {
-                    n_cl.eval::<_, (Atom, i64)>(
+                    n_cl.eval::<(Atom, i64)>(
                         "reent_conf_beam",
                         "outer_dbg_call",
                         vec![
@@ -5243,7 +5243,7 @@ fn wedged_reentrant_bif_detaches_without_extending_deadline() {
         .expect("VM boots");
     let node = vm.node().clone();
     let caller = std::thread::spawn(move || {
-        node.eval_blocking::<_, Atom>(
+        node.eval_blocking::<Atom>(
             "reent_conf_wedge",
             "wait_for_gate",
             &[] as &[i64],

@@ -421,6 +421,9 @@ impl From<&Atom> for FiberDest {
 
 /// Caller routing tag extracted from a `$gen_call` envelope (`{ClientPid, Tag}`).
 pub struct ReplyTo {
+    /// VM that accepted the call, including calls from remote nodes.
+    #[doc(hidden)]
+    pub vm_id: u64,
     /// Canonical caller PID.
     pub client_pid: ErlPid,
     /// Immediate local caller `RawWord`, or `RawWord::nil()` for a caller on another node.
@@ -1141,6 +1144,7 @@ pub const SIGNAL_TAG: &str = "$dreamvm_signal";
 #[allow(clippy::too_many_lines)]
 pub fn classify_delivery_slab<T>(
     slab: DetachedTermSlab,
+    vm_id: u64,
     atoms: &Arc<AtomTable>,
     resources: Option<&Arc<SharedColdResourceTable>>,
     nodes: Option<&Arc<NodeIdentityTable>>,
@@ -1329,6 +1333,7 @@ where
         }) => Delivery::Call {
             msg,
             from: ReplyTo {
+                vm_id,
                 client_pid,
                 raw_client: if raw_client.as_pid().is_some() {
                     raw_client
@@ -1419,6 +1424,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 bad_from,
+                1,
                 &atoms,
                 Some(&resources),
                 Some(&nodes),
@@ -1460,6 +1466,7 @@ mod tests {
         let slab = subterm_to_slab(&mut owner, root).unwrap();
         match classify_delivery_slab::<u64>(
             slab,
+            1,
             &atoms,
             Some(&resources),
             Some(&nodes),
@@ -1494,6 +1501,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 join_slab,
+                1,
                 &atoms,
                 Some(&resources),
                 Some(&nodes),
@@ -1518,6 +1526,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 extra_pg,
+                1,
                 &atoms,
                 Some(&resources),
                 Some(&nodes),
@@ -1540,6 +1549,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 bad_nodeup,
+                1,
                 &atoms,
                 Some(&resources),
                 Some(&nodes),

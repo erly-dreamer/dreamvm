@@ -57,9 +57,9 @@ use dreamvm_fiber::{
     FiberTerminal, PinnedCoroutine,
 };
 use dreamvm_nif::core_codec::{
-    BeamCohortEncode, BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, DecodeFailure,
-    HeapMutSink, MAX_BEAM_COHORT_ARITY, OwnedTerm, TurnByteScratch, TurnDecoder,
-    encode_cohort_onto_owner, encode_to_detached_slab_with_node,
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, DecodeFailure, EvalArgs, HeapMutSink,
+    OwnedTerm, TurnByteScratch, TurnDecoder, encode_to_detached_slab_with_node,
+    with_encoded_eval_args,
 };
 use dreamvm_nif::imports::{
     ImportArgBuilder, ImportArgPack, ImportError, ImportReply, encode_arg_with_vm_tables,
@@ -2025,7 +2025,11 @@ extern "C" fn host_send_sync_cb(tok: *mut c_void, dest: DevOwnedSlab, msg: DevOw
                     Err(SendError::NotRegistered { .. }) => return DevStatus::NotRegistered as u32,
                     Err(SendError::VmStopped) => return DevStatus::Cancelled as u32,
                     Err(SendError::Encode(_)) => return DevStatus::SystemLimit as u32,
-                    Err(SendError::Destination(_) | SendError::Resolve(_)) => {
+                    Err(
+                        SendError::Destination(_)
+                        | SendError::Resolve(_)
+                        | SendError::ForeignReplyHandle,
+                    ) => {
                         return DevStatus::BadArg as u32;
                     }
                 };
@@ -3420,6 +3424,7 @@ impl DevLeafMeta {
             local_node,
             self.creation,
         )
+        .with_vm_id(Some(self.vm_table_id))
     }
 
     pub(crate) fn encode_import_arg<T: BeamEncode>(
@@ -3566,17 +3571,19 @@ pub(crate) fn dev_leaf_encode_slice_list<A: BeamEncode>(
     .unwrap_or(Err(CoreEncodeError::SystemLimit))
 }
 
-pub(crate) fn dev_leaf_encode_cohort_list<Args: BeamCohortEncode>(
+pub(crate) fn dev_leaf_encode_cohort_list<Args: EvalArgs>(
     args: &Args,
     meta: &DevLeafMeta,
 ) -> Result<DetachedTerm, CoreEncodeError> {
-    if Args::ARITY == 0 {
+    if args.arity() > 255 {
+        return Err(CoreEncodeError::SystemLimit);
+    }
+    if args.arity() == 0 {
         return Ok(DetachedTerm::immediate(RawWord::NIL));
     }
     with_active_tables(|atoms, nodes, resources| {
-        let mut owner = RegionOwner::with_capacity(32 + Args::ARITY * 6, 8);
-        let mut roots = [RawWord::NIL; MAX_BEAM_COHORT_ARITY];
-        let len = encode_cohort_onto_owner(
+        let mut owner = RegionOwner::with_capacity(32 + args.arity() * 6, 8);
+        with_encoded_eval_args(
             args,
             &mut owner,
             atoms,
@@ -3584,23 +3591,23 @@ pub(crate) fn dev_leaf_encode_cohort_list<Args: BeamCohortEncode>(
             nodes,
             meta.local_node.as_str(),
             meta.creation,
-            &mut roots,
-        )?;
-        owner.reserve_young(len * 2);
-        let mut list_w = RawWord::nil();
-        for &w in roots[..len].iter().rev() {
-            let idx = owner.young_top;
-            owner.young[idx] = w;
-            owner.young[idx + 1] = list_w;
-            owner.young_top = idx + 2;
-            list_w = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
-        }
-        Ok(DetachedTerm::from_owner(&mut owner, list_w))
+            |owner, roots| {
+                owner.reserve_young(roots.len() * 2);
+                let mut list_w = RawWord::NIL;
+                for &w in roots.iter().rev() {
+                    let idx = owner.alloc_young(2);
+                    owner.young[idx] = w;
+                    owner.young[idx + 1] = list_w;
+                    list_w = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
+                }
+                Ok(DetachedTerm::from_owner(owner, list_w))
+            },
+        )
     })
     .unwrap_or(Err(CoreEncodeError::SystemLimit))
 }
 
-pub(crate) fn dev_leaf_encode_call_fun_list<F: BeamEncode, Args: BeamCohortEncode>(
+pub(crate) fn dev_leaf_encode_call_fun_list<F: BeamEncode, Args: EvalArgs>(
     fun: &F,
     args: &Args,
     meta: &DevLeafMeta,
@@ -3691,18 +3698,6 @@ pub(crate) fn dev_leaf_decode_detached<T: for<'de> BeamDecode<'de>>(
         expected: "active dev host context",
         actual: "detached",
     }))
-}
-
-pub(crate) fn dev_leaf_decode_reply<Resp: for<'de> BeamDecode<'de>>(
-    det: &DetachedTerm,
-    meta: &DevLeafMeta,
-) -> Result<Resp, BifCallError> {
-    dev_leaf_decode_detached(det, meta).map_err(|error| {
-        BifCallError::from(EvalError::Decode {
-            source: dev_leaf_owned_term(det, meta),
-            error,
-        })
-    })
 }
 
 pub(crate) fn dev_leaf_decode_reply_detailed<Resp: for<'de> BeamDecode<'de>>(
@@ -4972,6 +4967,7 @@ fn leaf_resume_fiber_safe(
                     return bif_err_step_out(BifErr::BadArg);
                 };
                 let host_ctx = FiberHostContext {
+                    vm_id: meta.vm_table_id,
                     raw_pid: RawWord(meta.caller_pid_raw),
                     resource_owner: owner.clone(),
                     atoms: Arc::clone(meta.import_atoms_arc()),

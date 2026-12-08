@@ -759,7 +759,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
                         2,
                     );
                     let res: (Atom, i64) = cx
-                        .apply_typed_caught(&mfa, (notify_pid, 77_i64))
+                        .apply_mfa_caught(&mfa, (notify_pid, 77_i64))
                         .await
                         .expect("inner_debugger_park");
                     Ok::<_, CallbackError>(res.1)
@@ -769,7 +769,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
             let node_cl = proc.node().clone();
             let spawned = tokio::spawn(async move {
                 node_cl
-                    .eval::<_, OwnedTerm>(
+                    .eval::<OwnedTerm>(
                         "stage1_probe",
                         "outer_debugger_frame",
                         vec![
@@ -947,7 +947,7 @@ async fn review_regressions_stacktrace_process_info_purge_drop_and_external_recv
             let wait_fun_cl = wait_fun.clone();
             let bg = tokio::spawn(async move {
                 node_cl
-                    .eval::<_, OwnedTerm>(
+                    .eval::<OwnedTerm>(
                         "stage1_probe",
                         "outer_with_catch_park",
                         vec![
@@ -1065,7 +1065,7 @@ async fn review_regressions_stacktrace_process_info_purge_drop_and_external_recv
             let obs2 = proc.pid();
             let bg_tail = tokio::spawn(async move {
                 node_cl2
-                    .eval::<_, OwnedTerm>(
+                    .eval::<OwnedTerm>(
                         "tmp_tail_mod",
                         "entry",
                         vec![
@@ -1245,7 +1245,7 @@ async fn review_regressions_startup_pdict_contained_drop_and_external_recv() {
             let node_cl = proc.node().clone();
             let _bg_kill = tokio::spawn(async move {
                 let _ = node_cl
-                    .eval::<_, OwnedTerm>(
+                    .eval::<OwnedTerm>(
                         "erlang",
                         "apply",
                         vec![

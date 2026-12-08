@@ -75,8 +75,8 @@ pub use dreamvm_host_runtime::raw_gen_server::EtfTerm;
 pub use dreamvm_host_runtime::script_sandbox::{
     AllowedModules, BifVisibilityMask, DEFAULT_SCRIPT_ATOM_DELTA_LIMIT,
     DEFAULT_SCRIPT_CLOCK_RESOLUTION_NS, DEFAULT_SCRIPT_MAX_TOTAL_BYTES, SandboxPolicy,
-    SandboxPolicyError, SandboxSurface, ScriptCallArgs, ScriptEvalError, ScriptSandbox,
-    ScriptSandboxBuilder, ScriptSandboxError,
+    SandboxPolicyError, SandboxSurface, ScriptEvalError, ScriptSandbox, ScriptSandboxBuilder,
+    ScriptSandboxError,
 };
 #[cfg(feature = "crypto")]
 pub use dreamvm_host_runtime::sign_beam_ed25519;
@@ -246,15 +246,14 @@ impl VmIsolate {
     ///
     /// Returns [`IsolateEvalError`] on invalid inputs, argument encode failure, return decode
     /// failure, uncaught BEAM exception, or internal execution failure.
-    pub fn eval_call<Args, R>(
+    pub fn eval_call<R>(
         &self,
         module: &str,
         function: &str,
-        args: Args,
+        args: impl dreamvm_nif::EvalArgs,
         budget: IsolateFuelBudget,
     ) -> Result<IsolateOutcome<R>, IsolateEvalError>
     where
-        Args: ScriptCallArgs,
         R: for<'a> crate::codec::Decode<'a>,
     {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);

@@ -1990,8 +1990,24 @@ impl CoreNodeInner {
         DetachedTerm::from_owner(temp, tuple)
     }
 
-    /// Where the reply to `to` goes, or `None` for a caller this VM cannot
-    /// reach, whose reply is dropped as `gen:reply/2` drops one to a gone caller.
+    /// Admit an atom through the host VM atom limit and return its word index.
+    pub(crate) fn intern_atom_checked(
+        &self,
+        name: &str,
+    ) -> Result<u32, crate::errors::AtomInternError> {
+        use crate::errors::AtomInternError;
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(AtomInternError::VmStopped);
+        }
+        if name.chars().count() > 255 {
+            return Err(AtomInternError::NameTooLong);
+        }
+        self.atoms
+            .try_intern(name)
+            .map_err(|full| AtomInternError::TableFull { limit: full.limit })
+    }
+
+    /// Where the reply goes. An unreachable caller drops the reply.
     pub(crate) fn reply_route(&self, to: &crate::fiber_types::ReplyTo) -> Option<ReplyRoute> {
         match to.tag_ref_id {
             Some(alias) if alias & ALIAS_REF_FLAG != 0 => Some(ReplyRoute::Alias(alias)),
@@ -2184,33 +2200,19 @@ impl CoreNodeInner {
         }
     }
 
-    /// Encode a heterogeneous [`BeamCohortEncode`] argument tuple onto a temporary
-    /// `SPACE_YOUNG` `RegionOwner` (`OverflowScratch` fallback absorbed in place) and
-    /// extract each argument's `DetachedTerm` without intermediate AST staging.
-    pub(crate) fn encode_cohort_detached<Args: dreamvm_nif::BeamCohortEncode>(
+    pub(crate) fn encode_eval_args(
         &self,
-        cohort: &Args,
+        args: &impl dreamvm_nif::EvalArgs,
     ) -> Result<Vec<DetachedTerm>, CoreEncodeError> {
-        if Args::ARITY == 0 {
-            return Ok(Vec::new());
-        }
-        let mut owner = RegionOwner::with_capacity(32 + Args::ARITY * 4, 8);
-        let mut roots = [RawWord::NIL; dreamvm_nif::core_codec::MAX_BEAM_COHORT_ARITY];
-        let len = dreamvm_nif::encode_cohort_onto_owner(
-            cohort,
-            &mut owner,
+        let pack = dreamvm_nif::imports::ImportArgPack::from_cohort(
+            args,
             &self.atoms,
             Some(&self.resources),
             Some(&self.nodes),
-            self.node_atom.as_str(),
+            &self.node_atom,
             self.creation(),
-            &mut roots,
         )?;
-        let mut out = Vec::with_capacity(len);
-        for &w in &roots[..len] {
-            out.push(DetachedTerm::from_owner(&mut owner, w));
-        }
-        Ok(out)
+        import_pack_to_detached_terms(&pack).map_err(Into::into)
     }
 
     /// Verifies a slice/iterator of [`dreamvm_nif::BeamModuleImportDeclaration`]s against
@@ -3372,8 +3374,8 @@ impl CoreAsyncCtx {
         V: NifBeamEncode,
         Prev: for<'turn> NifBeamDecode<'turn>,
     {
+        let key = RawWord::atom(self.inner.intern_atom_checked(key)?);
         let value = self.inner.encode_detached(val).map_err(CallError::Encode)?;
-        let key = RawWord::atom(self.inner.atoms.intern(key));
         match self.handle.pdict(key, Some(value)).await {
             Some(old) => self
                 .inner
@@ -3440,6 +3442,9 @@ impl CoreAsyncCtx {
         to: &crate::fiber_types::ReplyTo,
         reply: &R,
     ) -> Result<(), SendError> {
+        if to.vm_id != self.inner.vm_id {
+            return Err(SendError::ForeignReplyHandle);
+        }
         let mut temp = RegionOwner::with_capacity(32, 8);
         let reply = self
             .inner
@@ -3665,73 +3670,59 @@ impl CoreAsyncCtx {
         .await
     }
 
-    /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`** via `ParkedNativeActivation`!
-    pub async fn apply<A, Resp>(
+    /// Runs a BEAM call on this process, propagating an uncaught exception.
+    ///
+    /// # Errors
+    /// Returns [`EvalError`] if BEAM execution or argument encoding fails.
+    pub fn apply<Resp>(
         &self,
         module: &str,
         function: &str,
-        args: &[A],
-    ) -> Result<Resp, EvalError>
+        args: impl dreamvm_nif::EvalArgs,
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
     where
-        A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        #[cfg(not(feature = "beam-core"))]
-        if module != "__dreamvm_host" {
-            let _ = (function, args);
-            return Err(EvalError::Unavailable);
+        let prep = self.prepare_apply(module, &args);
+        let (module, function) = (module.to_owned(), function.to_owned());
+        async move {
+            let det = self.handle.apply_beam(&module, &function, prep?).await;
+            self.inner.decode_reply_detailed(&det)
         }
-        #[cfg(feature = "beam-core")]
-        if module != "__dreamvm_host" && matches!(self.inner.backend, CorePoolBackend::Native(_)) {
-            let _ = (function, args);
-            return Err(EvalError::Unavailable);
-        }
-        let mut det_args = Vec::with_capacity(args.len());
-        for a in args {
-            det_args.push(self.inner.encode_detached(a).map_err(EvalError::Encode)?);
-        }
-        let det = self.handle.apply_beam(module, function, det_args).await;
-        self.inner.decode_reply(&det)
     }
 
-    /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`**, catching BEAM exceptions!
-    pub async fn apply_caught<A, Resp>(
+    /// Runs a BEAM call on this process and reports any BEAM exception.
+    ///
+    /// # Errors
+    /// Returns [`EvalError`] for BEAM exceptions and codec failures.
+    pub fn apply_caught<Resp>(
         &self,
         module: &str,
         function: &str,
-        args: &[A],
-    ) -> Result<Resp, EvalError>
+        args: impl dreamvm_nif::EvalArgs,
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
     where
-        A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        #[cfg(not(feature = "beam-core"))]
-        if module != "__dreamvm_host" {
-            let _ = (function, args);
-            return Err(EvalError::Unavailable);
-        }
-        #[cfg(feature = "beam-core")]
-        if module != "__dreamvm_host" && matches!(self.inner.backend, CorePoolBackend::Native(_)) {
-            let _ = (function, args);
-            return Err(EvalError::Unavailable);
-        }
-        let mut det_args = Vec::with_capacity(args.len());
-        for a in args {
-            det_args.push(self.inner.encode_detached(a).map_err(EvalError::Encode)?);
-        }
-        match self
-            .handle
-            .apply_beam_caught(module, function, det_args)
-            .await
-        {
-            Ok(det) => self.inner.decode_reply(&det),
-            Err(caught) => Err(self.inner.raised_with_stacktrace(
-                caught.class.as_atom(),
-                &caught.reason,
-                Some(&caught.stacktrace),
-            )),
-        }
+        self.apply_caught_with_arity(module, function, args, None)
     }
+
+    fn prepare_apply(
+        &self,
+        module: &str,
+        args: &impl dreamvm_nif::EvalArgs,
+    ) -> Result<Vec<DetachedTerm>, EvalError> {
+        #[cfg(not(feature = "beam-core"))]
+        let available = module == "__dreamvm_host";
+        #[cfg(feature = "beam-core")]
+        let available =
+            module == "__dreamvm_host" || !matches!(self.inner.backend, CorePoolBackend::Native(_));
+        if !available {
+            return Err(EvalError::Unavailable);
+        }
+        self.inner.encode_eval_args(args).map_err(EvalError::Encode)
+    }
+
     /// Invokes a `.beam` `M:F(Args)` with a pre-packed [`dreamvm_nif::imports::ImportArgPack`]
     /// on the **exact same `Pid`**, catching BEAM exceptions!
     pub async fn apply_packed_caught<Resp>(
@@ -3769,50 +3760,51 @@ impl CoreAsyncCtx {
         }
     }
 
-    /// Invokes `M:F(Args)` on **this exact `Pid`** using a heterogeneous
-    /// [`dreamvm_nif::BeamCohortEncode`] tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking
-    /// `Args::ARITY == target.arity` **before** encoding a single word and encoding borrowed
-    /// inputs synchronously before awaiting.
-    pub fn apply_typed_caught<Resp, Args>(
+    /// Calls a parsed MFA on this process, catching BEAM exceptions.
+    ///
+    /// # Errors
+    /// Returns [`EvalError`] for arity mismatch, BEAM exceptions, or codec failures.
+    pub fn apply_mfa_caught<Resp>(
         &self,
         target: impl core::borrow::Borrow<erly_symbols::Mfa>,
-        cohort: Args,
+        args: impl dreamvm_nif::EvalArgs,
     ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
     where
-        Args: dreamvm_nif::BeamCohortEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let mfa = target.borrow();
-        let module = mfa.module.as_str().to_owned();
-        let function = mfa.function.as_str().to_owned();
-        let expected = mfa.arity;
-        let prep: Result<Vec<DetachedTerm>, EvalError> = if Args::ARITY != expected as usize {
-            Err(EvalError::ArityMismatch {
-                module: module.clone(),
-                function: function.clone(),
+        self.apply_caught_with_arity(
+            mfa.module.as_str(),
+            mfa.function.as_str(),
+            args,
+            Some(mfa.arity),
+        )
+    }
+
+    fn apply_caught_with_arity<'ctx, Resp, Args: dreamvm_nif::EvalArgs>(
+        &'ctx self,
+        module: &str,
+        function: &str,
+        args: Args,
+        expected: Option<u32>,
+    ) -> impl Future<Output = Result<Resp, EvalError>> + Send + 'ctx + use<'ctx, Resp, Args>
+    where
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        let prep = match expected {
+            Some(expected) if args.arity() != expected as usize => Err(EvalError::ArityMismatch {
+                module: module.to_owned(),
+                function: function.to_owned(),
                 expected,
-                got: Args::ARITY as u32,
-            })
-        } else {
-            #[cfg(not(feature = "beam-core"))]
-            let avail = module == "__dreamvm_host";
-            #[cfg(feature = "beam-core")]
-            let avail = module == "__dreamvm_host"
-                || !matches!(self.inner.backend, CorePoolBackend::Native(_));
-            if !avail {
-                Err(EvalError::Unavailable)
-            } else {
-                self.inner
-                    .encode_cohort_detached(&cohort)
-                    .map_err(EvalError::Encode)
-            }
+                got: args.arity() as u32,
+            }),
+            _ => self.prepare_apply(module, &args),
         };
-        drop(cohort);
+        let (module, function) = (module.to_owned(), function.to_owned());
         async move {
-            let det_args = prep?;
             match self
                 .handle
-                .apply_beam_caught(&module, &function, det_args)
+                .apply_beam_caught(&module, &function, prep?)
                 .await
             {
                 Ok(det) => self.inner.decode_reply_detailed(&det),
@@ -3867,11 +3859,8 @@ impl CoreThreadCtx<'_> {
         V: NifBeamEncode,
         Prev: for<'turn> NifBeamDecode<'turn>,
     {
-        let _ = Atom::from_utf8(key.as_bytes()).map_err(|_| {
-            CallError::Encode(dreamvm_nif::core_codec::CoreEncodeError::AtomTooLong)
-        })?;
+        let key_w = RawWord::atom(self.inner.intern_atom_checked(key)?);
         let val_det = self.inner.encode_detached(val).map_err(CallError::Encode)?;
-        let key_w = RawWord::atom(self.inner.atoms.intern(key));
         let prev_opt = self
             .raw_ctx
             .pdict(key_w, Some(val_det))
@@ -3944,6 +3933,9 @@ impl CoreThreadCtx<'_> {
         to: &crate::fiber_types::ReplyTo,
         reply: &R,
     ) -> Result<(), SendError> {
+        if to.vm_id != self.inner.vm_id {
+            return Err(SendError::ForeignReplyHandle);
+        }
         let mut temp = RegionOwner::with_capacity(32, 8);
         let reply = self
             .inner
@@ -4055,14 +4047,13 @@ impl CoreThreadCtx<'_> {
     /// Runs `M:F(Args)` as this process, resolved as `erlang:apply/3` does,
     /// blocking this thread until it returns. An uncaught exception ends the
     /// process, as it would end an Erlang process.
-    pub fn apply<A, Resp>(
+    pub fn apply<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl dreamvm_nif::EvalArgs,
     ) -> Result<Resp, EvalError>
     where
-        A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         self.apply_on_self(module, function, args, false)
@@ -4070,28 +4061,26 @@ impl CoreThreadCtx<'_> {
 
     /// [`Self::apply`], returning an uncaught exception as
     /// [`EvalError::Raised`] instead of ending the process.
-    pub fn apply_caught<A, Resp>(
+    pub fn apply_caught<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl dreamvm_nif::EvalArgs,
     ) -> Result<Resp, EvalError>
     where
-        A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         self.apply_on_self(module, function, args, true)
     }
 
-    fn apply_on_self<A, Resp>(
+    fn apply_on_self<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl dreamvm_nif::EvalArgs,
         catch_exceptions: bool,
     ) -> Result<Resp, EvalError>
     where
-        A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         #[cfg(not(feature = "beam-core"))]
@@ -4101,10 +4090,11 @@ impl CoreThreadCtx<'_> {
         if !available {
             return Err(EvalError::Unavailable);
         }
-        let mut det_args = Vec::with_capacity(args.len());
-        for arg in args {
-            det_args.push(self.inner.encode_detached(arg).map_err(EvalError::Encode)?);
-        }
+        let det_args = self
+            .inner
+            .encode_eval_args(&args)
+            .map_err(EvalError::Encode)?;
+        drop(args);
         let outcome = self
             .raw_ctx
             .apply_beam(
@@ -4115,7 +4105,7 @@ impl CoreThreadCtx<'_> {
             )
             .ok_or_else(|| self.inner.closed_eval_error())?;
         match outcome {
-            Ok(det) => self.inner.decode_reply(&det),
+            Ok(det) => self.inner.decode_reply_detailed(&det),
             Err(caught) => Err(self.inner.raised_with_stacktrace(
                 caught.class.as_atom(),
                 &caught.reason,
@@ -4159,56 +4149,28 @@ impl CoreThreadCtx<'_> {
         }
     }
 
-    /// Invokes `M:F(Args)` on this OS thread's **own** `Pid` using a heterogeneous
-    /// [`dreamvm_nif::BeamCohortEncode`] tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking
-    /// `Args::ARITY == target.arity` **before** encoding a single word.
-    pub fn apply_typed_caught<Resp, Args>(
+    /// Calls a parsed MFA on this process, catching BEAM exceptions.
+    ///
+    /// # Errors
+    /// Returns [`EvalError`] for arity mismatch, BEAM exceptions, or codec failures.
+    pub fn apply_mfa_caught<Resp>(
         &mut self,
         target: impl core::borrow::Borrow<erly_symbols::Mfa>,
-        cohort: Args,
+        args: impl dreamvm_nif::EvalArgs,
     ) -> Result<Resp, EvalError>
     where
-        Args: dreamvm_nif::BeamCohortEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let mfa = target.borrow();
-        if Args::ARITY != mfa.arity as usize {
+        if args.arity() != mfa.arity as usize {
             return Err(EvalError::ArityMismatch {
                 module: mfa.module.as_str().to_owned(),
                 function: mfa.function.as_str().to_owned(),
                 expected: mfa.arity,
-                got: Args::ARITY as u32,
+                got: args.arity() as u32,
             });
         }
-        #[cfg(not(feature = "beam-core"))]
-        let available = false;
-        #[cfg(feature = "beam-core")]
-        let available = !matches!(self.inner.backend, CorePoolBackend::Native(_));
-        if !available {
-            return Err(EvalError::Unavailable);
-        }
-        let det_args = self
-            .inner
-            .encode_cohort_detached(&cohort)
-            .map_err(EvalError::Encode)?;
-        drop(cohort);
-        let outcome = self
-            .raw_ctx
-            .apply_beam(
-                mfa.module.as_str().to_owned(),
-                mfa.function.as_str().to_owned(),
-                det_args,
-                true,
-            )
-            .ok_or_else(|| self.inner.closed_eval_error())?;
-        match outcome {
-            Ok(det) => self.inner.decode_reply_detailed(&det),
-            Err(caught) => Err(self.inner.raised_with_stacktrace(
-                caught.class.as_atom(),
-                &caught.reason,
-                Some(&caught.stacktrace),
-            )),
-        }
+        self.apply_caught(mfa.module.as_str(), mfa.function.as_str(), args)
     }
 }
 
@@ -5127,6 +5089,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                 }
             };
             self.coro.set_host_context(FiberHostContext {
+                vm_id: self.inner.vm_id,
                 raw_pid: raw_ctx.self_pid,
                 resource_owner: owner.clone(),
                 atoms: Arc::clone(&self.inner.atoms),
@@ -7926,14 +7889,12 @@ impl CoreNode {
         }
     }
 
-    /// Evaluates pre-encoded `DetachedTermSlab` arguments on an isolated `.beam`
-    /// runner actor bounded by [`crate::sdk::EntryBudget`].
     #[cfg(feature = "beam-core")]
-    pub fn eval_bounded_slab_blocking(
+    pub(crate) fn eval_bounded_packed(
         &self,
         module: &str,
         function: &str,
-        args: &[DetachedTermSlab],
+        args: &dreamvm_nif::imports::ImportArgPack,
         budget: crate::sdk::EntryBudget,
     ) -> Result<DetachedTermSlab, crate::sdk::BoundedEvalError> {
         use crate::sdk::BoundedEvalError;
@@ -7942,14 +7903,8 @@ impl CoreNode {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(BoundedEvalError::Eval(EvalError::VmStopped));
         }
-        if matches!(self.inner.backend, CorePoolBackend::Native(_)) {
-            return Err(BoundedEvalError::Eval(EvalError::Unavailable));
-        }
-        let mut det_args = Vec::with_capacity(args.len());
-        for slab in args {
-            let det = slab_to_detached_term(slab).map_err(|err| EvalError::Encode(err.into()))?;
-            det_args.push(det);
-        }
+        let det_args =
+            import_pack_to_detached_terms(args).map_err(|err| EvalError::Encode(err.into()))?;
         let dir = &self.inner.dir;
         let total_reds = || {
             dir.shards
@@ -10998,12 +10953,7 @@ mod undef_tests {
         let node = vm.node();
         let bytes = fixture_bytes("Elixir.PortedNif.Native");
         let eval = || {
-            node.eval_blocking::<_, OwnedTerm>(
-                "PortedNif.Native",
-                "load",
-                (),
-                Duration::from_secs(1),
-            )
+            node.eval_blocking::<OwnedTerm>("PortedNif.Native", "load", (), Duration::from_secs(1))
         };
         assert!(matches!(eval(), Err(EvalError::Undef { hint: None, .. })));
         node.load_beam_bytes_blocking(bytes)
@@ -12478,12 +12428,8 @@ mod custody_unit_tests {
         let coro = PinnedCoroutine::from_body(build, move |fiber| {
             let _probe = probe;
             let infinity = [Atom::known("infinity")];
-            let _ = fiber.eval::<_, OwnedTerm>(
-                "dreamvm_host_init",
-                "shutdown",
-                &infinity,
-                Duration::MAX,
-            );
+            let _ =
+                fiber.eval::<OwnedTerm>("dreamvm_host_init", "shutdown", &infinity, Duration::MAX);
             Ok(())
         })
         .unwrap();
@@ -12786,7 +12732,7 @@ mod custody_unit_tests {
                     stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
                 },
                 move |fiber| {
-                    let _ = tx.send(fiber.apply_caught::<i64, OwnedTerm>("lists", "nope", &[]));
+                    let _ = tx.send(fiber.apply_caught::<OwnedTerm>("lists", "nope", ()));
                     Ok(())
                 },
             )

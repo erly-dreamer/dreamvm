@@ -17,7 +17,7 @@ fn eval_errors_follow_the_raised_exception() {
 
     // A raised reason arrives as the exact term.
     let reason = OwnedTerm::encode(&(atom("bad"), 1_i64)).expect("reason");
-    let raised = node.eval_blocking::<_, OwnedTerm>("erlang", "error", &[reason], TIMEOUT);
+    let raised = node.eval_blocking::<OwnedTerm>("erlang", "error", &[reason], TIMEOUT);
     let Err(EvalError::Raised { class, reason, .. }) = raised else {
         panic!("expected a raise, got {raised:?}");
     };
@@ -25,7 +25,7 @@ fn eval_errors_follow_the_raised_exception() {
     assert_eq!(reason.decode::<(Atom, i64)>().unwrap(), (atom("bad"), 1));
 
     // exit(timeout) from the callee is a raise, not an eval deadline.
-    let exited = node.eval_blocking::<_, OwnedTerm>("erlang", "exit", &[atom("timeout")], TIMEOUT);
+    let exited = node.eval_blocking::<OwnedTerm>("erlang", "exit", &[atom("timeout")], TIMEOUT);
     assert!(
         matches!(&exited, Err(EvalError::Raised { class, reason, .. })
             if class.as_str() == "exit" && reason.as_atom() == Some(atom("timeout"))),
@@ -33,13 +33,13 @@ fn eval_errors_follow_the_raised_exception() {
     );
 
     // Only a missing evaluated function is Undef; an undef deeper down is a raise.
-    let missing = node.eval_blocking::<OwnedTerm, OwnedTerm>("no_such_mod", "f", &[], TIMEOUT);
+    let missing = node.eval_blocking::<OwnedTerm>("no_such_mod", "f", (), TIMEOUT);
     assert!(
         matches!(&missing, Err(EvalError::Undef { module, function, arity: 0, .. })
             if module == "no_such_mod" && function == "f"),
         "{missing:?}"
     );
-    let nested = node.eval_blocking::<_, OwnedTerm>(
+    let nested = node.eval_blocking::<OwnedTerm>(
         "erlang",
         "apply",
         &[
@@ -56,12 +56,8 @@ fn eval_errors_follow_the_raised_exception() {
     );
 
     // The eval deadline itself is Timeout.
-    let slow = node.eval_blocking::<_, OwnedTerm>(
-        "timer",
-        "sleep",
-        &[5_000_i64],
-        Duration::from_millis(50),
-    );
+    let slow =
+        node.eval_blocking::<OwnedTerm>("timer", "sleep", &[5_000_i64], Duration::from_millis(50));
     assert!(matches!(slow, Err(EvalError::Timeout)), "{slow:?}");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
@@ -85,9 +81,9 @@ fn an_undef_inside_an_autoloaded_module_is_a_raise() {
     .expect("VM boots");
 
     // The evaluated function exists once autoloaded; its own call is what fails.
-    let raised =
-        vm.node()
-            .eval_blocking::<OwnedTerm, OwnedTerm>("undef_inside", "call", &[], TIMEOUT);
+    let raised = vm
+        .node()
+        .eval_blocking::<OwnedTerm>("undef_inside", "call", (), TIMEOUT);
     assert!(
         matches!(&raised, Err(EvalError::Raised { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
@@ -107,7 +103,7 @@ fn safe_binary_to_term_requires_an_active_export() {
     .expect("VM boots");
     let result = vm
         .node()
-        .eval_blocking::<OwnedTerm, OwnedTerm>("safe_export_probe", "run", &[], TIMEOUT)
+        .eval_blocking::<OwnedTerm>("safe_export_probe", "run", (), TIMEOUT)
         .expect("probe runs");
     // Pinned OTP 29.1.2 returns {badarg, {m, f}, 1, true} for this probe:
     // the runtime-interned names match the decoded fun identity, the safe
@@ -171,21 +167,12 @@ fn fiber_apply_eval_and_imports_preserve_in_body_undef_origin() {
     let (tx, rx) = mpsc::channel();
     vm.node()
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-            let eval_inside =
-                fiber.eval::<OwnedTerm, OwnedTerm>("undef_inside", "call", &[], TIMEOUT);
-            let apply_inside =
-                fiber.apply_caught::<OwnedTerm, OwnedTerm>("undef_inside", "call", &[]);
-            let eval_missing = fiber.eval::<OwnedTerm, OwnedTerm>(
-                "dream_no_such_fiber_mod",
-                "missing",
-                &[],
-                TIMEOUT,
-            );
-            let apply_missing = fiber.apply_caught::<OwnedTerm, OwnedTerm>(
-                "dream_no_such_fiber_mod",
-                "missing",
-                &[],
-            );
+            let eval_inside = fiber.eval::<OwnedTerm>("undef_inside", "call", (), TIMEOUT);
+            let apply_inside = fiber.apply_caught::<OwnedTerm>("undef_inside", "call", ());
+            let eval_missing =
+                fiber.eval::<OwnedTerm>("dream_no_such_fiber_mod", "missing", (), TIMEOUT);
+            let apply_missing =
+                fiber.apply_caught::<OwnedTerm>("dream_no_such_fiber_mod", "missing", ());
             let imp_eval_inside =
                 fiber.invoke_import_fiber(&UNDEF_INSIDE_REG, ImportArgPack::empty(), TIMEOUT);
             let imp_proc_inside =
@@ -307,8 +294,7 @@ fn fiber_and_eval_attribute_body_undef_after_self_delete_as_caught() {
     let node = vm.node();
 
     // Node::eval_blocking on an exported function that deletes its own module before raising undef.
-    let node_res =
-        node.eval_blocking::<OwnedTerm, OwnedTerm>("self_delete_undef_probe", "call", &[], TIMEOUT);
+    let node_res = node.eval_blocking::<OwnedTerm>("self_delete_undef_probe", "call", (), TIMEOUT);
     assert!(
         matches!(&node_res, Err(EvalError::Raised { reason, .. }) if reason.as_atom() == Some(atom("undef"))),
         "node eval of self-deleting module raising undef must stay Raised: {node_res:?}"
@@ -334,7 +320,7 @@ fn fiber_and_eval_attribute_body_undef_after_self_delete_as_caught() {
         run_in_fiber(
             &beam_bytes,
             Box::new(|fiber| matches!(
-                fiber.eval::<OwnedTerm, OwnedTerm>("self_delete_undef_probe", "call", &[], TIMEOUT),
+                fiber.eval::<OwnedTerm>("self_delete_undef_probe", "call", (), TIMEOUT),
                 Err(FiberApplyError::Caught { reason, .. }) if reason.as_atom() == Some(atom("undef"))
             ))
         ),
@@ -344,7 +330,7 @@ fn fiber_and_eval_attribute_body_undef_after_self_delete_as_caught() {
         run_in_fiber(
             &beam_bytes,
             Box::new(|fiber| matches!(
-                fiber.apply_caught::<OwnedTerm, OwnedTerm>("self_delete_undef_probe", "call", &[]),
+                fiber.apply_caught::<OwnedTerm>("self_delete_undef_probe", "call", ()),
                 Err(FiberApplyError::Caught { reason, .. }) if reason.as_atom() == Some(atom("undef"))
             ))
         ),
@@ -438,7 +424,7 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
     let node = vm.node();
 
     // 1. Direct host eval on first-call autoloaded self-deleting module.
-    let eval_res = node.eval_blocking::<OwnedTerm, OwnedTerm>("auto_sd_eval", "call", &[], TIMEOUT);
+    let eval_res = node.eval_blocking::<OwnedTerm>("auto_sd_eval", "call", (), TIMEOUT);
     assert!(
         matches!(&eval_res, Err(EvalError::Raised { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
@@ -446,10 +432,10 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
     );
 
     // 2. Bounded host eval on first-call autoloaded self-deleting module.
-    let bounded_res = node.eval_bounded_blocking::<OwnedTerm, OwnedTerm>(
+    let bounded_res = node.eval_bounded_blocking::<OwnedTerm>(
         "auto_sd_bounded",
         "call",
-        &[],
+        (),
         EntryBudget {
             max_reductions: 100_000,
             max_idle: TIMEOUT,
@@ -462,7 +448,7 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
     );
 
     // 3. Direct built-in `erlang:error(undef)` must also remain Raised, never Undef.
-    let direct_bif = node.eval_blocking::<_, OwnedTerm>(
+    let direct_bif = node.eval_blocking::<OwnedTerm>(
         "erlang",
         "error",
         &[OwnedTerm::from_atom(atom("undef"))],
@@ -490,14 +476,12 @@ fn autoloaded_self_deleting_module_undef_is_caught_not_missing_target() {
 
         let (tx, rx) = mpsc::channel();
         node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-            let f_eval =
-                fiber.eval::<OwnedTerm, OwnedTerm>("auto_sd_fiber_eval", "call", &[], TIMEOUT);
-            let f_apply =
-                fiber.apply_caught::<OwnedTerm, OwnedTerm>("auto_sd_fiber_apply", "call", &[]);
+            let f_eval = fiber.eval::<OwnedTerm>("auto_sd_fiber_eval", "call", (), TIMEOUT);
+            let f_apply = fiber.apply_caught::<OwnedTerm>("auto_sd_fiber_apply", "call", ());
             let f_imp_eval =
                 fiber.invoke_import_fiber(&IMP_EVAL_REG, ImportArgPack::empty(), TIMEOUT);
             let f_imp_proc = fiber.invoke_process_import(&IMP_PROC_REG, ImportArgPack::empty());
-            let f_direct_bif = fiber.apply_caught::<_, OwnedTerm>(
+            let f_direct_bif = fiber.apply_caught::<OwnedTerm>(
                 "erlang",
                 "error",
                 &[OwnedTerm::from_atom(atom("undef"))],
@@ -592,17 +576,16 @@ fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
 
     // 1. Spoofed `erlang:raise(error, undef, [{?MODULE, f, [], []}])` from an
     //    existing exported function must always classify as Raised/Caught, never Undef.
-    let eval_spoof =
-        node.eval_blocking::<OwnedTerm, OwnedTerm>("spoofed_undef_probe", "f", &[], TIMEOUT);
+    let eval_spoof = node.eval_blocking::<OwnedTerm>("spoofed_undef_probe", "f", (), TIMEOUT);
     assert!(
         matches!(&eval_spoof, Err(EvalError::Raised { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "spoofed undef stacktrace in eval_blocking must stay Raised, got {eval_spoof:?}"
     );
-    let bounded_spoof = node.eval_bounded_blocking::<OwnedTerm, OwnedTerm>(
+    let bounded_spoof = node.eval_bounded_blocking::<OwnedTerm>(
         "spoofed_undef_probe",
         "f",
-        &[],
+        (),
         EntryBudget {
             max_reductions: 100_000,
             max_idle: TIMEOUT,
@@ -624,21 +607,17 @@ fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
         )
         .expect("set backtrace_depth = 1");
 
-    let eval_missing = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-        "dream_missing_bt1_mod",
-        "missing",
-        &[],
-        TIMEOUT,
-    );
+    let eval_missing =
+        node.eval_blocking::<OwnedTerm>("dream_missing_bt1_mod", "missing", (), TIMEOUT);
     assert!(
         matches!(&eval_missing, Err(EvalError::Undef { module, function, arity: 0, .. })
             if module == "dream_missing_bt1_mod" && function == "missing"),
         "missing target with backtrace_depth = 1 in eval_blocking must report Undef, got {eval_missing:?}"
     );
-    let bounded_missing = node.eval_bounded_blocking::<OwnedTerm, OwnedTerm>(
+    let bounded_missing = node.eval_bounded_blocking::<OwnedTerm>(
         "dream_missing_bt1_mod",
         "missing",
-        &[],
+        (),
         EntryBudget {
             max_reductions: 100_000,
             max_idle: TIMEOUT,
@@ -665,21 +644,15 @@ fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
 
         let (tx, rx) = mpsc::channel();
         node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-            let f_eval_spoof =
-                fiber.eval::<OwnedTerm, OwnedTerm>("spoofed_undef_probe", "f", &[], TIMEOUT);
-            let f_apply_spoof =
-                fiber.apply_caught::<OwnedTerm, OwnedTerm>("spoofed_undef_probe", "f", &[]);
+            let f_eval_spoof = fiber.eval::<OwnedTerm>("spoofed_undef_probe", "f", (), TIMEOUT);
+            let f_apply_spoof = fiber.apply_caught::<OwnedTerm>("spoofed_undef_probe", "f", ());
             let f_imp_eval_spoof =
                 fiber.invoke_import_fiber(&SPOOF_REG, ImportArgPack::empty(), TIMEOUT);
             let f_imp_proc_spoof = fiber.invoke_process_import(&SPOOF_REG, ImportArgPack::empty());
-            let f_eval_missing = fiber.eval::<OwnedTerm, OwnedTerm>(
-                "dream_missing_bt1_mod",
-                "missing",
-                &[],
-                TIMEOUT,
-            );
+            let f_eval_missing =
+                fiber.eval::<OwnedTerm>("dream_missing_bt1_mod", "missing", (), TIMEOUT);
             let f_apply_missing =
-                fiber.apply_caught::<OwnedTerm, OwnedTerm>("dream_missing_bt1_mod", "missing", &[]);
+                fiber.apply_caught::<OwnedTerm>("dream_missing_bt1_mod", "missing", ());
             let f_imp_eval_missing =
                 fiber.invoke_import_fiber(&MISSING_BT1_REG, ImportArgPack::empty(), TIMEOUT);
             let f_imp_proc_missing =
@@ -766,7 +739,7 @@ fn over_arity_fiber_apply_caught_and_eval_preserve_system_limit() {
     let node = vm.node();
     let long_args = vec![0_i64; 1024];
 
-    let node_res = node.eval_blocking::<i64, OwnedTerm>("erlang", "abs", &long_args, TIMEOUT);
+    let node_res = node.eval_blocking::<OwnedTerm>("erlang", "abs", &long_args, TIMEOUT);
     assert!(
         matches!(&node_res, Err(EvalError::Raised { class, reason, .. })
             if class.as_str() == "error" && reason.as_atom() == Some(atom("system_limit"))),
@@ -776,8 +749,8 @@ fn over_arity_fiber_apply_caught_and_eval_preserve_system_limit() {
     let (tx, rx) = mpsc::channel();
     let fiber_args = long_args.clone();
     node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-        let caught = fiber.apply_caught::<i64, OwnedTerm>("erlang", "abs", &fiber_args);
-        let evaled = fiber.eval::<i64, OwnedTerm>("erlang", "abs", &fiber_args, TIMEOUT);
+        let caught = fiber.apply_caught::<OwnedTerm>("erlang", "abs", &fiber_args);
+        let evaled = fiber.eval::<OwnedTerm>("erlang", "abs", &fiber_args, TIMEOUT);
         let _ = tx.send((caught, evaled));
         Ok(())
     }))
@@ -803,7 +776,7 @@ fn a_parsed_mfa_with_the_wrong_argument_count_is_an_arity_mismatch() {
     let target: erly_symbols::Mfa = "erlang:abs/1".parse().expect("mfa");
     let result = vm
         .node()
-        .eval_mfa_blocking::<i64, i64>(&target, &[1, 2], Duration::from_secs(5));
+        .eval_mfa_blocking::<i64>(&target, &[1, 2], Duration::from_secs(5));
     assert!(
         matches!(
             result,

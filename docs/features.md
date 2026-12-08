@@ -245,7 +245,7 @@ fn eval_tenant_rules(
     )?;
     assert_eq!(quote, PromoQuote { discount_cents: 1_800, total_cents: 10_200 });
 
-    let spin = sandbox.eval_call::<(i64,), i64>("rogue_tenant", "spin_forever", (0,), 2_000);
+    let spin = sandbox.eval_call::<i64>("rogue_tenant", "spin_forever", (0,), 2_000);
     assert!(matches!(spin, Err(ScriptEvalError::FuelExhausted { budget_reds: 2_000 })));
     Ok(())
 }

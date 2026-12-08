@@ -72,7 +72,7 @@ fn run() -> Result<Report, Error> {
     let UnitPrice::UnitPrice(poster) = cache.call_blocking(poster, TIMEOUT)? else {
         return Err("the catalog has no poster".into());
     };
-    let german_tax = tax_policy::calculate_blocking(node, "DE".to_owned(), poster, TIMEOUT)?;
+    let german_tax = tax_policy::calculate_blocking(node, "DE", poster, TIMEOUT)?;
     println!("Step 2: a {poster} cent poster has {german_tax} cents of German tax");
     let unknown_region_error = step_2_unknown_region(node, poster)?;
 
@@ -98,14 +98,8 @@ fn run() -> Result<Report, Error> {
 /// Elixir's `Checkout.place_order("mug", 2, "US-CA")`, which prices and
 /// reserves the order through the Rust cache.
 fn step_1_place_order(node: &Node) -> Result<OrderSummary, Error> {
-    // Arguments of different Rust types are encoded to `OwnedTerm` first.
-    let args = [
-        OwnedTerm::encode(&"mug".to_owned())?,
-        OwnedTerm::encode(&2_i64)?,
-        OwnedTerm::encode(&"US-CA".to_owned())?,
-    ];
     let order: Result<OrderSummary, OwnedTerm> =
-        node.eval_blocking(CHECKOUT, "place_order", &args, TIMEOUT)?;
+        node.eval_blocking(CHECKOUT, "place_order", ("mug", 2_i64, "US-CA"), TIMEOUT)?;
     let order = order.map_err(|reason| format!("place_order failed: {reason:?}"))?;
     println!("Step 1: Elixir placed an order through the Rust cache: {order:?}");
     Ok(order)
@@ -114,7 +108,7 @@ fn step_1_place_order(node: &Node) -> Result<OrderSummary, Error> {
 /// TaxPolicy raises for a region it has no rate for. The raise reaches Rust
 /// as `ImportError::Raised`, carrying the Elixir exception.
 fn step_2_unknown_region(node: &Node, subtotal: i64) -> Result<String, Error> {
-    match tax_policy::calculate_blocking(node, "Atlantis".to_owned(), subtotal, TIMEOUT) {
+    match tax_policy::calculate_blocking(node, "Atlantis", subtotal, TIMEOUT) {
         Err(ImportError::Raised(exception)) => {
             let message: String =
                 node.eval_blocking("Elixir.Exception", "message", &[exception.reason], TIMEOUT)?;
@@ -167,7 +161,7 @@ fn step_4_reload(node: &Node, cache: &ProcessHandle, poster: i64) -> Result<Relo
         &[TAX_POLICY_UPDATE.to_owned()],
         TIMEOUT,
     )?;
-    let german_tax = tax_policy::calculate_blocking(node, "DE".to_owned(), poster, TIMEOUT)?;
+    let german_tax = tax_policy::calculate_blocking(node, "DE", poster, TIMEOUT)?;
     let same_cache_pid = node.whereis("inventory_cache").map(|c| c.pid()) == Some(cache.pid());
     let state: HashMap<Atom, OwnedTerm> = call_checkout(node, "cache_state")?;
     let reservations = reservations(&state)?;
@@ -184,7 +178,7 @@ fn step_4_reload(node: &Node, cache: &ProcessHandle, poster: i64) -> Result<Relo
 
 /// Calls a zero-argument function of `Fulfillment.Checkout`.
 fn call_checkout<T: for<'a> Decode<'a>>(node: &Node, function: &str) -> Result<T, Error> {
-    Ok(node.eval_blocking(CHECKOUT, function, &[] as &[i64], TIMEOUT)?)
+    Ok(node.eval_blocking(CHECKOUT, function, (), TIMEOUT)?)
 }
 
 fn reservations(state: &HashMap<Atom, OwnedTerm>) -> Result<u32, Error> {

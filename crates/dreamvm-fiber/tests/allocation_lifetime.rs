@@ -28,6 +28,7 @@ fn make_host_ctx() -> (FiberHostContext, Arc<CoreResourceOwnerRegistry>) {
     let cpid = CorePid::new(0, 1);
     let local_node = Atom::known("nonode@nohost");
     let ctx = FiberHostContext {
+        vm_id: 1,
         raw_pid: cpid.raw(),
         resource_owner: owners.owner_for(cpid),
         atoms,

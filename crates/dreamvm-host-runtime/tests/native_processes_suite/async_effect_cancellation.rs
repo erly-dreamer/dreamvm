@@ -327,7 +327,7 @@ fn a_monitor_from_a_dropped_body_does_not_outlive_it() {
     let watched = target.pid().clone();
     let monitored_by = || -> Vec<Pid> {
         let (_, pids) = node
-            .eval_blocking::<_, (Atom, Vec<Pid>)>(
+            .eval_blocking::<(Atom, Vec<Pid>)>(
                 "erlang",
                 "process_info",
                 &[

@@ -95,15 +95,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!((tag.as_str(), net, fee, total), ("ok", 100, 10, 110));
 
     // Infinite loops stop at the fuel budget without leaking the actor.
-    let fuel_hit = sandbox.eval_call::<(i64,), i64>("pricing_rules", "spin", (0_i64,), 2_000);
+    let fuel_hit = sandbox.eval_call::<i64>("pricing_rules", "spin", (0_i64,), 2_000);
     assert!(matches!(fuel_hit, Err(ScriptEvalError::FuelExhausted { budget_reds: 2_000 })));
 
     // Capabilities outside PureScript fail immediately as Undef.
-    let blocked = sandbox.eval_call::<(), Atom>("erlang", "self", (), 50_000);
+    let blocked = sandbox.eval_call::<Atom>("erlang", "self", (), 50_000);
     assert!(matches!(blocked, Err(ScriptEvalError::Undef { .. })));
 
     // Exceeding the memory quota stops execution and writes an audit record.
-    let mem_hit = sandbox.eval_call::<(i64,), Bytes>(
+    let mem_hit = sandbox.eval_call::<Bytes>(
         "pricing_rules",
         "try_binary_bomb",
         (1_048_576_i64,),

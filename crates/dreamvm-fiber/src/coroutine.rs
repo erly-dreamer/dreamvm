@@ -115,6 +115,8 @@ fn recycle_stack(stack_bytes: usize, stack: DefaultStack) {
 /// Host VM context installed once before a [`PinnedCoroutine`]'s first step.
 #[derive(Clone)]
 pub struct FiberHostContext {
+    /// Identity of the VM that hosts this fiber.
+    pub vm_id: u64,
     /// Immediate `RawWord` PID of this fiber actor.
     pub raw_pid: RawWord,
     /// Process-bound `CoreResourceOwner` capability.

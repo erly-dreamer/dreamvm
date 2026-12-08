@@ -761,14 +761,11 @@ fn fiber_apply_errors_carry_the_reason_and_reject_invalid_names() {
     let (tx, rx) = mpsc::channel();
     node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
         // Monitoring an unregistered name raises `error:badarg`.
-        let caught = fiber.apply_caught::<_, OwnedTerm>(
-            "typed_stop_contract",
-            "stop_order",
-            &[atom("nobody")],
-        );
+        let caught =
+            fiber.apply_caught::<OwnedTerm>("typed_stop_contract", "stop_order", &[atom("nobody")]);
         let long = "m".repeat(300);
-        let bad_module = fiber.apply_caught::<Atom, OwnedTerm>(&long, "f", &[]);
-        let bad_function = fiber.apply_caught::<Atom, OwnedTerm>("erlang", &long, &[]);
+        let bad_module = fiber.apply_caught::<OwnedTerm>(&long, "f", ());
+        let bad_function = fiber.apply_caught::<OwnedTerm>("erlang", &long, ());
         let _ = tx.send((caught, bad_module, bad_function));
         Ok(())
     }))

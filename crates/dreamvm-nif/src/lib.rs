@@ -23,7 +23,7 @@ pub use core_codec::{
 };
 pub use imports::{
     BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration, ImportError,
-    registered_beam_module_imports,
+    ImportResultPolicy, registered_beam_module_imports,
 };
 pub use types::*;
 

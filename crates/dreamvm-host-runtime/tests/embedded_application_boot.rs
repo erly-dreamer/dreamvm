@@ -92,10 +92,10 @@ fn otp_lib() -> std::path::PathBuf {
 fn running_applications(vm: &Vm) -> Vec<String> {
     let running: Vec<(Atom, OwnedTerm, OwnedTerm)> = vm
         .node()
-        .eval_blocking::<OwnedTerm, _>(
+        .eval_blocking::<_>(
             "application",
             "which_applications",
-            &[],
+            (),
             Duration::from_secs(5),
         )
         .expect("application controller answers");

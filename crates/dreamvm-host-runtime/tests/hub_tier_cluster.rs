@@ -338,7 +338,7 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
     // 2. BEAM `dreamvm_cluster:members/0` on `w1` reports all 5 cluster members!
     let mut beam_members: Vec<String> = vm_w1
         .node()
-        .eval::<_, Vec<Atom>>("dreamvm_cluster", "members", Vec::<i64>::new(), TIMEOUT)
+        .eval::<Vec<Atom>>("dreamvm_cluster", "members", Vec::<i64>::new(), TIMEOUT)
         .await
         .expect("dreamvm_cluster:members/0 on w1")
         .into_iter()

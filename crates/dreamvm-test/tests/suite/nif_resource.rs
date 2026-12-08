@@ -73,7 +73,7 @@ fn selected_wrong_typed_decode_of_resource_term_fails() {
 
     let vm = loaded_live_vm();
     let ticket = Resource::new(Ticket { seat: 1 });
-    let result = vm.node().eval_blocking::<_, Resource<Other>>(
+    let result = vm.node().eval_blocking::<Resource<Other>>(
         "nif_resource_fixture",
         "echo",
         &[ticket],

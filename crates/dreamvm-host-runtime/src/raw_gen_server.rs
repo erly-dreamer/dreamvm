@@ -44,8 +44,7 @@ use dreamvm_core_word::{
 };
 use dreamvm_nif::imports::{
     BeamModuleImportDeclaration, ImportArgBuilder, ImportArgPack, ImportArgumentEncoder,
-    ImportError, ImportReply, PrepareProcessImportHost, ProcessImport, decode_import_reply,
-    encode_arg_with_vm_tables,
+    ImportError, ImportReply, PrepareProcessImportHost, ProcessImport, encode_arg_with_vm_tables,
 };
 use dreamvm_nif::{BeamException, ExceptionClass};
 use dreamvm_resources::core_resource::CoreResourceOwner;
@@ -409,18 +408,23 @@ pub enum CallReply<S> {
 
 impl<S: Send + 'static> CallReply<S> {
     /// Runs `import` in this process, then continues with `resume`.
-    pub fn import<T, F>(state: S, import: ProcessImport<T>, resume: F) -> Self
+    pub fn import<T, E, F>(state: S, import: ProcessImport<T, E>, resume: F) -> Self
     where
-        T: for<'a> dreamvm_nif::core_codec::BeamDecode<'a> + 'static,
-        F: FnOnce(S, Result<T, ImportError>, &mut Context<'_>) -> Self + Send + 'static,
+        T: 'static,
+        E: 'static,
+        F: FnOnce(S, Result<T, ImportError<E>>, &mut Context<'_>) -> Self + Send + 'static,
     {
-        let (registration, arguments) = import.into_parts();
+        let (registration, arguments, decode) = import.into_parts();
         Self::Import(Apply {
             state,
             registration,
             arguments,
             resume: Box::new(move |state, reply, ctx| {
-                resume(state, reply.and_then(decode_import_reply), ctx)
+                resume(
+                    state,
+                    reply.map_err(ImportError::into_domain).and_then(decode),
+                    ctx,
+                )
             }),
         })
     }
@@ -470,18 +474,23 @@ pub enum Action<S> {
 
 impl<S: Send + 'static> Action<S> {
     /// Runs `import` in this process, then continues with `resume`.
-    pub fn import<T, F>(state: S, import: ProcessImport<T>, resume: F) -> Self
+    pub fn import<T, E, F>(state: S, import: ProcessImport<T, E>, resume: F) -> Self
     where
-        T: for<'a> dreamvm_nif::core_codec::BeamDecode<'a> + 'static,
-        F: FnOnce(S, Result<T, ImportError>, &mut Context<'_>) -> Self + Send + 'static,
+        T: 'static,
+        E: 'static,
+        F: FnOnce(S, Result<T, ImportError<E>>, &mut Context<'_>) -> Self + Send + 'static,
     {
-        let (registration, arguments) = import.into_parts();
+        let (registration, arguments, decode) = import.into_parts();
         Self::Import(Apply {
             state,
             registration,
             arguments,
             resume: Box::new(move |state, reply, ctx| {
-                resume(state, reply.and_then(decode_import_reply), ctx)
+                resume(
+                    state,
+                    reply.map_err(ImportError::into_domain).and_then(decode),
+                    ctx,
+                )
             }),
         })
     }
@@ -554,7 +563,9 @@ impl Context<'_> {
         let route = match inner.send_route(&dest) {
             Ok(route) => route,
             Err(SendError::NotRegistered { name }) => return Err(EffectError::NotRegistered(name)),
-            Err(SendError::Destination(_)) => return Err(EffectError::RemoteUnsupported),
+            Err(SendError::Destination(_) | SendError::ForeignReplyHandle) => {
+                return Err(EffectError::RemoteUnsupported);
+            }
             Err(SendError::VmStopped) => return Err(EffectError::VmStopped),
             // Raw destinations are pids and plain names: no `global`/`via` lookup runs
             // and nothing is encoded while routing.
@@ -782,7 +793,8 @@ impl ImportArgumentEncoder for Context<'_> {
             Some(&n.nodes),
             &n.node_atom,
             n.creation(),
-        ))
+        )
+        .with_vm_id(Some(n.vm_id)))
     }
 
     fn encode_import_arg<T: dreamvm_nif::core_codec::BeamEncode>(
@@ -1668,26 +1680,59 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
     }
 
     /// Places a requested apply's arguments on the process heap.
-    fn finish_step(&mut self, heap: &mut RegionOwner, step: ServiceTurnStep) -> ServiceTurnStep {
-        match step {
-            ServiceTurnStep::ApplyBeam {
-                mod_name,
-                fun_name,
-                catch_exceptions,
-                ..
-            } => {
-                let pack = std::mem::take(&mut self.apply_arguments);
+    fn finish_step(
+        &mut self,
+        heap: &mut RegionOwner,
+        mut step: ServiceTurnStep,
+    ) -> ServiceTurnStep {
+        while let ServiceTurnStep::ApplyBeam {
+            mod_name,
+            fun_name,
+            catch_exceptions,
+            ..
+        } = step
+        {
+            let pack = std::mem::take(&mut self.apply_arguments);
+            let Err(error) = pack.check_vm(self.inner().vm_id) else {
                 let Some(args) = pack.materialize_onto(heap) else {
                     return ServiceTurnStep::stop_atom(self.inner().atoms.intern("system_limit"));
                 };
-                ServiceTurnStep::ApplyBeam {
+                return ServiceTurnStep::ApplyBeam {
                     mod_name,
                     fun_name,
                     args,
                     catch_exceptions,
-                }
-            }
-            other => other,
+                };
+            };
+            let pending = self
+                .pending_apply
+                .take()
+                .expect("an apply step has a continuation");
+            let state = match self.take_state() {
+                Ok(state) => state,
+                Err(reason) => return self.exit_step(&reason),
+            };
+            step = self.resume_import(pending, state, Err(error));
+        }
+        step
+    }
+
+    fn resume_import(
+        &mut self,
+        pending: PendingApply<G::State>,
+        state: G::State,
+        reply: Result<ImportReply, ImportError>,
+    ) -> ServiceTurnStep {
+        match pending {
+            PendingApply::Call(resume, _) => match self.callback(|ctx| resume(state, reply, ctx)) {
+                Ok(next) => self.apply_call_reply(next),
+                Err(panicked) => panicked,
+            },
+            PendingApply::Action(resume, _) => match self.callback(|ctx| resume(state, reply, ctx))
+            {
+                Ok(next) => self.apply_action(next),
+                Err(panicked) => panicked,
+            },
         }
     }
 
@@ -1802,25 +1847,13 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
                 Err(reason) => return self.exit_step(&reason),
             };
             let inner = Arc::clone(&self.node.core.inner);
-            let reply = |registration: &'static BeamModuleImportDeclaration| {
-                import_reply(heap, &inner, registration, outcome)
-            };
-            let step = match pending {
-                PendingApply::Call(resume, registration) => {
-                    let result = reply(registration);
-                    match self.callback(|ctx| resume(state, result, ctx)) {
-                        Ok(next) => self.apply_call_reply(next),
-                        Err(panicked) => panicked,
-                    }
-                }
-                PendingApply::Action(resume, registration) => {
-                    let result = reply(registration);
-                    match self.callback(|ctx| resume(state, result, ctx)) {
-                        Ok(next) => self.apply_action(next),
-                        Err(panicked) => panicked,
-                    }
+            let registration = match &pending {
+                PendingApply::Call(_, registration) | PendingApply::Action(_, registration) => {
+                    *registration
                 }
             };
+            let reply = import_reply(heap, &inner, registration, outcome);
+            let step = self.resume_import(pending, state, reply);
             let step = self.finish_step(heap, step);
             self.sent.flush(outbound, alias_outbound);
             step

@@ -1,5 +1,5 @@
 //! End-to-end Wave F (`Batch F1`) integration suite covering:
-//! 1. `BeamCohortEncode` (`()`..`16`-tuples, single-tuple/list disambiguation, pre-encode
+//! 1. `EvalArgs` (`()`..`16`-tuples, single-tuple/list disambiguation, pre-encode
 //!    arity check, borrowed `&str`/`&[u8]`/`&Fun`, and source-preserving `DecodeFailure`
 //!    with `.items[3].price` path formatting without re-running side-effecting BEAM code).
 //! 2. Caller-honest `#[beam_module("...")]` (`eval::`, `apply::`, `fiber::` submodules,
@@ -237,10 +237,12 @@ pub enum PricingError {
     OutOfStock,
 }
 
+pub type QuoteResult = Result<Quote, PricingError>;
+
 #[beam_module("f1_probe")]
 pub mod f1_pricing {
     #[import]
-    pub fn quote(sku: &str, qty: u64) -> Result<Quote, PricingError>;
+    pub fn quote(sku: &str, qty: u64) -> QuoteResult;
 }
 
 #[derive(Debug, PartialEq, Eq, Decode)]
@@ -505,8 +507,30 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
     node.verify_beam_module_exports()
         .expect("f1_probe:quote/2 satisfies #[beam_module]");
     let timeout = Duration::from_secs(5);
+    let borrowed = String::from("borrowed");
+    assert_eq!(
+        node.eval::<usize>("erlang", "byte_size", (borrowed.as_str(),), timeout)
+            .await
+            .unwrap(),
+        8
+    );
+    let args = [borrowed.as_str()];
+    assert_eq!(
+        node.eval_bounded::<usize>(
+            "erlang",
+            "byte_size",
+            args.as_slice(),
+            dreamvm_host_runtime::EntryBudget {
+                max_reductions: 20_000,
+                max_idle: timeout,
+            }
+        )
+        .await
+        .unwrap(),
+        8
+    );
 
-    // 3. `BeamCohortEncode`: 0-arity `()`, single 2-tuple `((x, y),)`, single list `(items,)`,
+    // 3. `EvalArgs`: 0-arity `()`, single 2-tuple `((x, y),)`, single list `(items,)`,
     //    12-tuple, 16-tuple, and pre-encode `ArityMismatch` check!
     let z: i64 = node
         .eval_mfa(&mfa!("f1_probe", "zero_arity", 0), (), timeout)
@@ -561,7 +585,7 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
     assert_eq!(s16, 136);
 
     let arity_err = node
-        .eval_mfa::<_, i64>(&mfa!("f1_probe", "sum2", 3), (1_i64, 2_i64), timeout)
+        .eval_mfa::<i64>(&mfa!("f1_probe", "sum2", 3), (1_i64, 2_i64), timeout)
         .await
         .expect_err("arity mismatch caught before encoding");
     assert!(matches!(
@@ -590,22 +614,22 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
                     total_cents: 1_000,
                 }
             );
-            proc.apply_typed_caught(
+            proc.apply_mfa_caught(
                 &mfa!("f1_probe", "borrow_echo", 3),
                 (local_s.as_str(), local_b.as_slice(), &fun_len),
             )
             .await
-            .expect("apply_typed_caught borrowed cohort")
+            .expect("apply_mfa_caught borrowed cohort")
         })
         .await
         .expect("with_process");
     assert_eq!(async_res, (14, 4, 140));
 
-    // Verify `CallbackCtx::apply_typed_caught` inside `node.fun_async`:
+    // Verify `CallbackCtx::apply_mfa_caught` inside `node.fun_async`:
     let cb_fun = node
         .fun_async(|cx: CallbackCtx, (sku,): (String,)| async move {
             let s: i64 = cx
-                .apply_typed_caught(&mfa!("f1_probe", "sum2", 2), (sku.len() as i64, 100_i64))
+                .apply_mfa_caught(&mfa!("f1_probe", "sum2", 2), (sku.len() as i64, 100_i64))
                 .await?;
             Ok::<_, CallbackError>(s)
         })
@@ -620,7 +644,7 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
         .expect("eval_args fun_async");
     assert_eq!(cb_val, 105);
 
-    // Verify `Fiber::apply_typed_caught` and `f1_pricing::fiber::quote`:
+    // Verify `Fiber::apply_mfa_caught` and `f1_pricing::fiber::quote`:
     let (_fiber_proc, fiber_receipt) = node
         .spawn_monitored(ProcessSpec::fiber(|fiber| {
             let local_sku = String::from("FIBER-SKU");
@@ -634,8 +658,8 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
                 ImportError::Domain(PricingError::OutOfStock)
             ));
             let s: i64 = fiber
-                .apply_typed_caught(&mfa!("f1_probe", "sum2", 2), (21_i64, 21_i64))
-                .expect("fiber apply_typed_caught");
+                .apply_mfa_caught(&mfa!("f1_probe", "sum2", 2), (21_i64, 21_i64))
+                .expect("fiber apply_mfa_caught");
             assert_eq!(s, 42);
             Ok(())
         }))
@@ -675,7 +699,7 @@ async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
     assert_eq!(init_ok.as_str(), "ok");
 
     let corrupt_err = node
-        .eval_mfa::<_, StrictOrder>(
+        .eval_mfa::<StrictOrder>(
             &mfa!("f1_probe", "mutate_and_return_corrupt_order", 0),
             (),
             timeout,
@@ -866,7 +890,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
             .intern_atom("f1_unknown_tier_probe")
             .map_err(|e| e.to_string())?;
         let atoms_before = node
-            .eval_mfa::<_, u64>(
+            .eval_mfa::<u64>(
                 &mfa!("erlang", "system_info", 1),
                 (Atom::known("atom_count"),),
                 timeout,
@@ -883,7 +907,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
             .map_err(|e| e.to_string())?;
         assert_eq!(bif_ok.as_str(), "ok");
         let atoms_after = node
-            .eval_mfa::<_, u64>(
+            .eval_mfa::<u64>(
                 &mfa!("erlang", "system_info", 1),
                 (Atom::known("atom_count"),),
                 timeout,
@@ -1109,7 +1133,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
     let node = vm.node();
     let timeout = Duration::from_secs(5);
     let res_key = node
-        .eval_mfa::<_, u64>(
+        .eval_mfa::<u64>(
             &mfa!("f1_order_rules", "current_resources_table_id", 0),
             (),
             timeout,
@@ -1537,7 +1561,7 @@ impl AsyncHandleCall<AsyncVaultCall> for VaultAsyncService {
             AsyncVaultCall::ReadRev => TypedCallReply::Reply(self.public_rev),
             AsyncVaultCall::MarkSensitive => {
                 let prev: bool = cx
-                    .apply_typed_caught(
+                    .apply_mfa_caught(
                         &mfa!("erlang", "process_flag", 2),
                         (Atom::known("sensitive"), true),
                     )
@@ -1600,7 +1624,7 @@ async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_se
     let probe_out: SeqTraceProbeOut = node
         .with_process(async |proc| {
             let caller_pid = proc.pid();
-            proc.apply_typed_caught(
+            proc.apply_mfa_caught(
                 &mfa!("f1_probe", "probe_serialized_seq_trace", 2),
                 (
                     vault_pid.clone(),

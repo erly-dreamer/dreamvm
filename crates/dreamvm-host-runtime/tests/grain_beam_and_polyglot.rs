@@ -383,7 +383,7 @@ run_base() ->
         .expect("build pure_script sandbox");
 
     let direct_err = sandbox
-        .eval_call::<(), OwnedTerm>("dreamvm_grain", "info", (), 20_000)
+        .eval_call::<OwnedTerm>("dreamvm_grain", "info", (), 20_000)
         .expect_err("PureScript must block direct dreamvm_grain:info/0");
     assert_eq!(
         direct_err,
@@ -395,7 +395,7 @@ run_base() ->
     );
 
     let indirect_err = sandbox
-        .eval_call::<(), OwnedTerm>("sandbox_grain_probe", "try_grain_info", (), 20_000)
+        .eval_call::<OwnedTerm>("sandbox_grain_probe", "try_grain_info", (), 20_000)
         .expect_err("PureScript must block indirect dreamvm_grain:info/0");
     assert!(
         matches!(

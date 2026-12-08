@@ -81,7 +81,7 @@ fn run_rule(tenant_rule_beam: &[u8]) -> Result<Option<i64>, Box<dyn std::error::
         .with_surface(SandboxSurface::PureScript)
         .with_beam_module(tenant_rule_beam)
         .build()?;
-    match sandbox.eval_call::<(i64,), i64>("tenant_rule", "eval", (10,), 20_000) {
+    match sandbox.eval_call::<i64>("tenant_rule", "eval", (10,), 20_000) {
         Ok(score) => Ok(Some(score)),
         Err(ScriptEvalError::MemoryQuotaExceeded) => Ok(None),
         Err(err) => Err(err.into()),

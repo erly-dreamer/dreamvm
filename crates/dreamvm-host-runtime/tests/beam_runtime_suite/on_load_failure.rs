@@ -29,15 +29,14 @@ fn failed_on_load_answers_ensure_loaded_and_leaves_calls_undef() {
     let node = vm.node();
 
     let loaded = node
-        .eval_blocking::<_, OwnedTerm>("code", "ensure_loaded", &[atom("on_load_refused")], TIMEOUT)
+        .eval_blocking::<OwnedTerm>("code", "ensure_loaded", &[atom("on_load_refused")], TIMEOUT)
         .expect("ensure_loaded answers instead of retrying the load");
     assert_eq!(
         loaded.decode::<(Atom, Atom)>().unwrap(),
         (atom("error"), atom("on_load_failure"))
     );
 
-    let called =
-        node.eval_blocking::<OwnedTerm, OwnedTerm>("on_load_refused", "hello", &[], TIMEOUT);
+    let called = node.eval_blocking::<OwnedTerm>("on_load_refused", "hello", (), TIMEOUT);
     assert!(matches!(called, Err(EvalError::Undef { .. })), "{called:?}");
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
@@ -59,8 +58,7 @@ fn host_load_reports_a_refused_on_load() {
         ),
         "{loaded:?}"
     );
-    let called =
-        node.eval_blocking::<OwnedTerm, OwnedTerm>("on_load_refused", "hello", &[], TIMEOUT);
+    let called = node.eval_blocking::<OwnedTerm>("on_load_refused", "hello", (), TIMEOUT);
     assert!(matches!(called, Err(EvalError::Undef { .. })), "{called:?}");
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
@@ -104,7 +102,7 @@ fn host_load_reports_a_load_that_meets_a_running_on_load() {
     );
     let hello = vm
         .node()
-        .eval_blocking::<OwnedTerm, Atom>("on_load_slow", "hello", &[], TIMEOUT)
+        .eval_blocking::<Atom>("on_load_slow", "hello", (), TIMEOUT)
         .expect("the loaded module answers");
     assert_eq!(hello, atom("world"));
 

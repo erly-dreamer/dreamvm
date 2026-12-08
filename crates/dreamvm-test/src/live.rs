@@ -586,7 +586,7 @@ impl LiveVm {
         }
         self.dynamic_code_mutated.store(true, Ordering::Release);
         self.node
-            .eval_blocking::<OwnedTerm, OwnedTerm>(module, function, args, remaining)
+            .eval_blocking::<OwnedTerm>(module, function, args, remaining)
             .map_err(|error| match error {
                 dreamvm_host_runtime::EvalError::Timeout => TestVmError::CallTimeout { timeout },
                 other => TestVmError::Eval(other),

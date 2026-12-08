@@ -200,7 +200,7 @@ use dreamvm::process::{AsyncCtx, EvalError};
 async fn quote_as_me(ctx: &mut AsyncCtx) -> Result<OwnedTerm, EvalError> {
     let me = ctx.pid();
     let _ = ctx.send(me, (atom("quote_request"), 120_u64, 20_u64));
-    ctx.apply::<OwnedTerm, OwnedTerm>("order_rules", "quote_in_process", &[]).await
+    ctx.apply::<OwnedTerm>("order_rules", "quote_in_process", ()).await
 }
 # fn main() {}
 ```

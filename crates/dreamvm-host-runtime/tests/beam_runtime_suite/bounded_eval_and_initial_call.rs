@@ -124,7 +124,7 @@ fn eval_bounded_enforces_reduction_and_idle_budgets() {
         max_idle: Duration::from_millis(200),
     };
     let sum: i64 = node
-        .eval_bounded_blocking("sdk_bounded_ic_probe", "add", &[20_i64, 22_i64], roomy)
+        .eval_bounded_blocking("sdk_bounded_ic_probe", "add", [20_i64, 22_i64], roomy)
         .expect("roomy eval_bounded_blocking");
     assert_eq!(sum, 42);
 
@@ -135,7 +135,7 @@ fn eval_bounded_enforces_reduction_and_idle_budgets() {
         max_idle: Duration::from_secs(1),
     };
     let over_budget: Result<i64, BoundedEvalError> =
-        node.eval_bounded_blocking("sdk_bounded_ic_probe", "burn", &[500_i64], small_reds);
+        node.eval_bounded_blocking("sdk_bounded_ic_probe", "burn", [500_i64], small_reds);
     assert!(
         matches!(over_budget, Err(BoundedEvalError::ReductionLimit { used }) if used > 50),
         "completed over-budget eval must report ReductionLimit, got {over_budget:?}"
@@ -158,7 +158,7 @@ fn eval_bounded_enforces_reduction_and_idle_budgets() {
         max_idle: Duration::from_millis(200),
     };
     let clean_after_kill: i64 = node
-        .eval_bounded_blocking("sdk_bounded_ic_probe", "add", &[20_i64, 22_i64], tiny_reds)
+        .eval_bounded_blocking("sdk_bounded_ic_probe", "add", [20_i64, 22_i64], tiny_reds)
         .expect("killed runner reductions must not bleed into next eval_bounded");
     assert_eq!(clean_after_kill, 42);
 
@@ -402,7 +402,7 @@ fn every_host_process_home_and_eval_runner_answers_descriptive_initial_call() {
     let with_proc_ic = rt
         .block_on(node.with_process(async |ctx| {
             let self_pid = ctx.pid();
-            node.eval::<_, (Atom, (Atom, Atom, u64))>(
+            node.eval::<(Atom, (Atom, Atom, u64))>(
                 "sdk_bounded_ic_probe",
                 "ic_of",
                 vec![self_pid],

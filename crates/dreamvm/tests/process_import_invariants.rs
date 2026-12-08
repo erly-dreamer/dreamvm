@@ -218,7 +218,7 @@ fn process_imports_preserve_pid_mailbox_dictionary_and_thread_across_caught_erro
             .await
             .map_err(process_failure)?;
         let failure = ctx
-            .apply_caught::<i64, OwnedTerm>("process_import_order_rules", "quote", &[-1, 0])
+            .apply_caught::<OwnedTerm>("process_import_order_rules", "quote", &[-1, 0])
             .await
             .unwrap_err();
         check_caught(failure).map_err(process_failure)?;
@@ -255,7 +255,7 @@ fn process_imports_preserve_pid_mailbox_dictionary_and_thread_across_caught_erro
         let ProcessQuote { caller, quote } =
             process_rules::quote_in_process_blocking(&mut ctx).map_err(process_failure)?;
         let failure = ctx
-            .apply_caught::<i64, OwnedTerm>("process_import_order_rules", "quote", &[-1, 0])
+            .apply_caught::<OwnedTerm>("process_import_order_rules", "quote", &[-1, 0])
             .unwrap_err();
         check_caught(failure).map_err(process_failure)?;
         let dictionary = process_rules::last_quote_blocking(&mut ctx).map_err(process_failure)?;

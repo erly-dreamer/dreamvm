@@ -96,7 +96,7 @@ assert_eq!(fact_5, 120);
 ### `ScriptSandbox` methods
 
 - `eval_call::<Args, Out>(module, function, args, max_fuel_reds)`: encode `args`
-  (`ScriptCallArgs`), spawn a single BEAM process, drive it synchronously on the
+  (`EvalArgs`), spawn a single BEAM process, drive it synchronously on the
   calling thread up to `max_fuel_reds` reductions, and decode the return term
   into `Out`.
 - `eval_call_raw(module, function, args, max_fuel_reds)`: slice-based sibling

@@ -53,13 +53,11 @@ fn async_apply_resolves_bifs_unloaded_modules_and_undef() {
         .block_on(node.with_process(async |ctx| {
             // A BIF export.
             assert_eq!(
-                ctx.apply::<_, i64>("erlang", "abs", &[-5_i64])
-                    .await
-                    .unwrap(),
+                ctx.apply::<i64>("erlang", "abs", &[-5_i64]).await.unwrap(),
                 5
             );
             match ctx
-                .apply_caught::<_, OwnedTerm>("erlang", "error", &[atom("boom")])
+                .apply_caught::<OwnedTerm>("erlang", "error", &[atom("boom")])
                 .await
             {
                 Err(EvalError::Raised { class, reason, .. }) => {
@@ -77,16 +75,14 @@ fn async_apply_resolves_bifs_unloaded_modules_and_undef() {
             assert!(!loaded, "queue starts unloaded");
             let queue = (vec![7_i64], Vec::<i64>::new());
             assert_eq!(
-                ctx.apply::<_, i64>("queue", "head", &[queue])
-                    .await
-                    .unwrap(),
+                ctx.apply::<i64>("queue", "head", &[queue]).await.unwrap(),
                 7
             );
 
             // Truly undefined functions, in an unknown module and in `erlang`.
             for (module, function) in [("dream_no_such_module", "f"), ("erlang", "no_such_bif")] {
                 let err = ctx
-                    .apply_caught::<_, OwnedTerm>(module, function, &[1_i64])
+                    .apply_caught::<OwnedTerm>(module, function, &[1_i64])
                     .await
                     .expect_err("undefined function raises");
                 assert!(is_undef(&err), "{module}:{function}/1 raised {err:?}");
@@ -149,11 +145,10 @@ fn fiber_apply_resolves_bifs_unloaded_modules_and_undef() {
     let (tx, rx) = mpsc::channel();
     vm.node()
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-            let abs = fiber.apply::<_, i64>("erlang", "abs", &[-5_i64]);
-            let boom = fiber.apply_caught::<_, OwnedTerm>("erlang", "error", &[atom("boom")]);
-            let queue =
-                fiber.apply::<_, Vec<i64>>("queue", "to_list", &[(vec![2_i64], vec![1_i64])]);
-            let undef = fiber.apply_caught::<_, OwnedTerm>("dream_no_such_module", "f", &[1_i64]);
+            let abs = fiber.apply::<i64>("erlang", "abs", &[-5_i64]);
+            let boom = fiber.apply_caught::<OwnedTerm>("erlang", "error", &[atom("boom")]);
+            let queue = fiber.apply::<Vec<i64>>("queue", "to_list", &[(vec![2_i64], vec![1_i64])]);
+            let undef = fiber.apply_caught::<OwnedTerm>("dream_no_such_module", "f", &[1_i64]);
             let _ = tx.send((abs, boom, queue, undef));
             Ok(())
         }))

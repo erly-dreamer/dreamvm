@@ -7,11 +7,22 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm::codec::OwnedTerm;
-use dreamvm::imports::{ImportError, beam_module};
+use dreamvm::imports::{ImportError, ProcessImport, beam_module};
 use dreamvm::prelude::*;
-use dreamvm::process::EvalError;
+use dreamvm::process::{EvalError, SendError};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Eq, Encode, Decode)]
+#[term(tag = "quote")]
+struct Quote(u64);
+
+#[derive(Debug, PartialEq, Eq, Encode, Decode)]
+enum PricingError {
+    OutOfStock,
+}
+
+type QuoteResult = Result<Quote, PricingError>;
 
 #[beam_module("erlang")]
 mod process_erlang {
@@ -23,6 +34,21 @@ mod process_erlang {
 
     #[import(process)]
     pub fn list_to_tuple(list: Vec<i64>) -> (i64, i64);
+
+    #[import(process, name = "hd")]
+    pub fn first_quote(quotes: Vec<QuoteResult>) -> QuoteResult;
+
+    #[import(name = "integer_to_binary")]
+    pub fn decimal(number: u64) -> String;
+
+    #[import(name = "integer_to_binary")]
+    pub fn in_base(number: u64, base: u64) -> String;
+}
+
+#[beam_module("erlang")]
+mod bare_erlang {
+    #[import(bare, name = "hd")]
+    pub fn first_quote(quotes: Vec<QuoteResult>) -> QuoteResult;
 }
 
 #[derive(Encode, Decode, Request)]
@@ -126,7 +152,7 @@ fn a_thread_applies_and_imports_as_its_own_process() {
                 .expect("the import reads this process's dictionary");
             let pair = process_erlang::list_to_tuple_blocking(&mut ctx, vec![1, 2])
                 .expect("a BIF import returns a tuple");
-            let raised = ctx.apply_caught::<_, OwnedTerm>("erlang", "error", &[atom("boom")]);
+            let raised = ctx.apply_caught::<OwnedTerm>("erlang", "error", &[atom("boom")]);
             let _ = tx.send((
                 previous.as_atom() == Some(atom("undefined")),
                 stored.decode::<i64>().ok(),
@@ -168,7 +194,7 @@ fn an_uncaught_exception_from_a_thread_apply_ends_the_process() {
         .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
             ctx.ready();
             let _ = ctx.recv::<OwnedTerm>();
-            let ended = ctx.apply::<_, OwnedTerm>("erlang", "error", &[atom("boom")]);
+            let ended = ctx.apply::<OwnedTerm>("erlang", "error", &[atom("boom")]);
             let _ = released_tx.send(matches!(ended, Err(EvalError::WorkerUnavailable(_))));
             Ok(())
         }))
@@ -197,4 +223,106 @@ fn an_uncaught_exception_from_a_thread_apply_ends_the_process() {
         .expect("{Reason, Stack}");
     assert_eq!(reason, atom("boom"));
     let _ = vm.stop_blocking();
+}
+
+struct PreparedQuote(Option<ProcessImport<Quote, PricingError>>);
+
+impl TypedGenServer for PreparedQuote {
+    type Calls = Recorded;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<Recorded> for PreparedQuote {
+    fn handle_call(
+        &mut self,
+        _: Recorded,
+        cx: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<i64, Self> {
+        let prepared = self.0.take().unwrap_or_else(|| {
+            process_erlang::first_quote_prepare(cx, vec![Err(PricingError::OutOfStock)])
+                .expect("prepare local quote")
+        });
+        TypedCallReply::import(prepared, |_, result, _| {
+            let reply = match result {
+                Err(ImportError::Domain(PricingError::OutOfStock)) => 1,
+                Err(ImportError::ForeignVm) => 2,
+                other => panic!("unexpected quote result: {other:?}"),
+            };
+            TypedCallReply::Reply(reply)
+        })
+    }
+}
+
+#[test]
+fn prepared_import_keeps_the_aliased_domain_policy_and_its_vm() {
+    let first = Vm::start_blocking(VmConfig::new()).expect("first VM");
+    let second = Vm::start_blocking(VmConfig::new()).expect("second VM");
+    let (prepared_tx, prepared_rx) = mpsc::channel();
+    first
+        .node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut cx| {
+            prepared_tx
+                .send(
+                    process_erlang::first_quote_prepare(
+                        &mut cx,
+                        vec![Err(PricingError::OutOfStock)],
+                    )
+                    .expect("prepare foreign quote"),
+                )
+                .expect("send prepared quote");
+            Ok(())
+        }))
+        .expect("origin process");
+    let foreign = prepared_rx.recv_timeout(TIMEOUT).expect("prepared quote");
+    let mut foreign = Some(foreign);
+    let service = second
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(move || PreparedQuote(foreign.take())))
+        .expect("second VM service");
+    assert_eq!(service.call_blocking(Recorded, TIMEOUT).unwrap(), 2);
+    assert_eq!(service.call_blocking(Recorded, TIMEOUT).unwrap(), 1);
+    let node = second.node();
+    assert_eq!(
+        process_erlang::decimal_blocking(node, 255, TIMEOUT).unwrap(),
+        "255"
+    );
+    assert_eq!(
+        process_erlang::in_base_blocking(node, 255, 16, TIMEOUT).unwrap(),
+        "FF"
+    );
+    assert_eq!(
+        bare_erlang::first_quote_blocking(node, vec![Err(PricingError::OutOfStock)], TIMEOUT)
+            .unwrap(),
+        Err(PricingError::OutOfStock)
+    );
+    let _ = second.stop_blocking();
+    let _ = first.stop_blocking();
+}
+
+#[test]
+fn deferred_reply_rejects_a_foreign_node() {
+    let first = Vm::start_blocking(VmConfig::new().native_only()).expect("first VM");
+    let second = Vm::start_blocking(VmConfig::new().native_only()).expect("second VM");
+    let foreign = second.node().clone();
+    let (reported, result) = mpsc::channel();
+    let process = first
+        .node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut cx| {
+            cx.ready();
+            if let Ok(Delivery::Call { from, .. }) = cx.recv_timeout::<OwnedTerm>(TIMEOUT) {
+                reported
+                    .send(foreign.reply(from, 42_i64))
+                    .expect("report reply attempt");
+            }
+            Ok(())
+        }))
+        .expect("receiver");
+    let _ = first.node().call_blocking(process, Recorded, TIMEOUT);
+    assert!(matches!(
+        result.recv_timeout(TIMEOUT).unwrap(),
+        Err(SendError::ForeignReplyHandle)
+    ));
+    let _ = second.stop_blocking();
+    let _ = first.stop_blocking();
 }

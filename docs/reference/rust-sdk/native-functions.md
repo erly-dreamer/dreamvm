@@ -94,7 +94,7 @@ pub async fn apply_and_check(
 ) -> Result<u64, BifCallError> {
     let base = rules::normalize(cx, cents).await?;
     let adjusted: u64 = match cx
-        .apply_typed_caught(&mfa!("order_rules_beam", "cap", 1), (base,))
+        .apply_mfa_caught(&mfa!("order_rules_beam", "cap", 1), (base,))
         .await?
     {
         Ok(capped) => capped,
@@ -168,19 +168,19 @@ are synchronous on all three contexts. Codec bounds follow standard SDK traits:
 encoded inputs (`A`, `F`, `M`, `K`, `V`) implement `Encode`, decoded outputs
 (`Resp`, `V`, `Prev`) implement `for<'de> Decode<'de>`, `$gen_call` requests
 implement `Req: Request`, and heterogeneous argument tuples (`Args` on
-`apply_typed_caught`, `call_fun`, and `call_fun_caught`) accept tuple cohorts
-from `()` through 16 elements (`BeamCohortEncode`):
+`apply_mfa_caught`, `call_fun`, and `call_fun_caught`) accept `EvalArgs`
+with tuples of up to 16 elements and slices, arrays, or vectors of up to 255.
 
 | Method | Signature / behavior |
 | --- | --- |
 | `pid(&self) -> Pid` | Returns the calling BEAM process's canonical `Pid` (`self()` stays identical across nested calls) |
 | `is_cancelled(&self) -> bool` | `true` once the calling process exited, discarded its call stack via `erlang:hibernate/3`, or the VM began stopping |
-| `apply(&mut self, module: &str, function: &str, args: &[A]) -> Result<Resp, BifCallError>` | Calls `module:function(args)` on the caller's `Pid` (`A: Encode`, `Resp: for<'de> Decode<'de>`); uncaught BEAM exceptions return `Err(BifCallError::Raised(Box<BeamRaised>))` |
-| `apply_caught(&mut self, module: &str, function: &str, args: &[A]) -> Result<Result<Resp, BeamRaised>, BifCallError>` | Same-pid MFA call (`A: Encode`, `Resp: for<'de> Decode<'de>`) returning caught BEAM exceptions as `Ok(Err(BeamRaised))` |
-| `apply_typed_caught(&mut self, target: impl Borrow<Mfa>, args: Args) -> Result<Result<Resp, BeamRaised>, BifCallError>` | Checks `Args::ARITY == target.arity` before encoding a heterogeneous tuple of up to 16 arguments (`Args: BeamCohortEncode`, `Resp: for<'de> Decode<'de>`); reply decode mismatches return `BifCallError::ResultDecode(Box<DecodeFailure>)` retaining the raw term and path |
+| `apply(&mut self, module: &str, function: &str, args: impl EvalArgs) -> Result<Resp, BifCallError>` | Calls `module:function(args)` on the caller's `Pid` (`Resp: for<'de> Decode<'de>`); uncaught BEAM exceptions return `Err(BifCallError::Raised(Box<BeamRaised>))` |
+| `apply_caught(&mut self, module: &str, function: &str, args: impl EvalArgs) -> Result<Result<Resp, BeamRaised>, BifCallError>` | Same-pid MFA call (`Resp: for<'de> Decode<'de>`) returning caught BEAM exceptions as `Ok(Err(BeamRaised))` |
+| `apply_mfa_caught(&mut self, target: impl Borrow<Mfa>, args: impl EvalArgs) -> Result<Result<Resp, BeamRaised>, BifCallError>` | Checks `args.arity() == target.arity` before encoding. Reply decode mismatches return `BifCallError::ResultDecode(Box<DecodeFailure>)` retaining the raw term and path |
 | `#[import(process)]` wrappers | `BifAsyncCtx` works with `func(cx, ...).await`, `BifFiberCtx` with `func_fiber(cx, ...)`, and `BifThreadCtx` with `func_blocking(cx, ...)`. `?` converts default `ImportError` (`ImportError<Infallible>`) into `BifCallError`; wrappers declaring a custom domain error return `ImportError<E>` and must map `E` explicitly |
-| `call_fun(&mut self, fun: &F, args: Args) -> Result<Resp, BifCallError>` | Invokes a BEAM `fun` (`F: Encode`, such as `OwnedTerm` or captured `Fun`) on the caller's `Pid` via same-pid `erlang:apply/2` with a tuple cohort of up to 16 arguments |
-| `call_fun_caught(&mut self, fun: &F, args: Args) -> Result<Result<Resp, BeamRaised>, BifCallError>` | Same-pid `erlang:apply/2` (`F: Encode`, tuple cohort up to 16 arguments) returning caught BEAM exceptions as `Ok(Err(BeamRaised))` |
+| `call_fun(&mut self, fun: &F, args: impl EvalArgs) -> Result<Resp, BifCallError>` | Invokes a BEAM `fun` (`F: Encode`, such as `OwnedTerm` or captured `Fun`) on the caller's `Pid` via same-pid `erlang:apply/2` with the supplied arguments |
+| `call_fun_caught(&mut self, fun: &F, args: impl EvalArgs) -> Result<Result<Resp, BeamRaised>, BifCallError>` | Same-pid `erlang:apply/2` (`F: Encode`) returning caught BEAM exceptions as `Ok(Err(BeamRaised))` |
 | `call(&mut self, dest: impl Into<ProcessDest>, req: Req, timeout: Duration) -> Result<Req::Reply, BifCallError>` | Drop-safe OTP `$gen_call` (`Req: Request`) using a reply alias and post-timeout drain without disturbing unread mailbox messages (requires `SandboxSurface::SupervisedActors`) |
 | `send(&mut self, dest: impl Into<ProcessDest>, msg: M) -> Result<(), BifCallError>` | Synchronous on all three contexts (no `.await`, `M: Encode`); delivers in FIFO order with the process's other sends; sends to a dead `Pid` succeed silently (requires `SandboxSurface::SupervisedActors`) |
 | `sleep(&mut self, duration: Duration) -> Result<(), BifCallError>` | Suspends on the scheduler shard's timer wheel (`BifAsyncCtx` / `BifFiberCtx`, virtual-clock deterministic under `ScriptSandbox`) or on a cancellable worker condvar (`BifThreadCtx`, returning `Err(BifCallError::Cancelled)` promptly on exit or stop) |

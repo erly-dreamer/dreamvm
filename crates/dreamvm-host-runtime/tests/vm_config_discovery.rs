@@ -422,7 +422,7 @@ fn vm_config_from_project_dir_applies_runtime_limits_schedulers_and_max_memory()
     ];
     let over_err = vm
         .node()
-        .eval_blocking::<_, OwnedTerm>(
+        .eval_blocking::<OwnedTerm>(
             "binary",
             "copy",
             &copy_args,

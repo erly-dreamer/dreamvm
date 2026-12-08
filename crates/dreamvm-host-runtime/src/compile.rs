@@ -103,12 +103,12 @@ impl Node {
         let deadline = dreamvm_core_actor::instant_after(timeout);
         let run = |stage, module: &str, function: &str, args: &[OwnedTerm]| {
             let left = deadline.saturating_duration_since(Instant::now());
-            self.eval_blocking::<OwnedTerm, OwnedTerm>(module, function, args, left)
+            self.eval_blocking::<OwnedTerm>(module, function, args, left)
                 .map_err(|source| CompileError::Eval { stage, source })
         };
         let run_lists = |stage, module: &str, function: &str, args: &[Vec<OwnedTerm>]| {
             let left = deadline.saturating_duration_since(Instant::now());
-            self.eval_blocking::<Vec<OwnedTerm>, OwnedTerm>(module, function, args, left)
+            self.eval_blocking::<OwnedTerm>(module, function, args, left)
                 .map_err(|source| CompileError::Eval { stage, source })
         };
 

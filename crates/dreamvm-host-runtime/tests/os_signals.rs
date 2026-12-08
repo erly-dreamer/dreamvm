@@ -75,7 +75,7 @@ fn an_owning_vm_traps_and_delivers_os_signals() {
         .expect("signal server stand-in starts");
     let ok: Atom = vm
         .node()
-        .eval_blocking::<OwnedTerm, Atom>(
+        .eval_blocking::<Atom>(
             "os",
             "set_signal",
             &[

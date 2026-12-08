@@ -1044,7 +1044,7 @@ fn core_same_pid_rust_to_beam_apply_across_homes() {
     let _th = node
         .spawn_process(CoreProcessSpec::thread(move |ctx| {
             let diff: i64 = ctx
-                .apply("arith", "sub", &[100_i64, 58_i64])
+                .apply("arith", "sub", [100_i64, 58_i64])
                 .expect("thread apply arith:sub");
             let _ = th_tx.send(diff);
             Ok(())

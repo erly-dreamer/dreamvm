@@ -1556,22 +1556,47 @@ fn is_valid_module(s: &str) -> bool {
         && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
 }
 
-fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<bool> {
-    let mut process = false;
-    if matches!(attr.meta, syn::Meta::Path(_)) {
-        return Ok(false);
-    }
-    attr.parse_nested_meta(|meta| {
-        if meta.path.is_ident("process") {
-            process = true;
-            Ok(())
-        } else if meta.path.is_ident("inline") {
-            Err(meta.error("inline imports are unavailable; use #[import(process)] with an exclusive process context, or #[import] for isolated evaluation"))
-        } else {
-            Err(meta.error("unknown `#[import]` option; expected `process` or no option"))
-        }
+#[derive(Default)]
+struct ImportOptions {
+    process: bool,
+    bare: bool,
+    name: Option<LitStr>,
+}
+
+fn import_options(f: &ForeignItemFn) -> syn::Result<ImportOptions> {
+    let mut imports = f.attrs.iter().filter(|attr| attr.path().is_ident("import"));
+    let attr = imports.next().ok_or_else(|| {
+        syn::Error::new_spanned(
+            &f.sig.ident,
+            "every function inside `#[beam_module]` must carry `#[import]` or `#[import(process)]`",
+        )
     })?;
-    Ok(process)
+    if let Some(duplicate) = imports.next() {
+        return Err(syn::Error::new_spanned(
+            duplicate,
+            "duplicate `#[import]` attribute on one function",
+        ));
+    }
+    let mut options = ImportOptions::default();
+    if !matches!(attr.meta, syn::Meta::Path(_)) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("process") && !options.process {
+                options.process = true;
+            } else if meta.path.is_ident("bare") && !options.bare {
+                options.bare = true;
+            } else if meta.path.is_ident("name") && options.name.is_none() {
+                let name: LitStr = meta.value()?.parse()?;
+                check_atom_length(&name.value(), &name)?;
+                options.name = Some(name);
+            } else if meta.path.is_ident("inline") {
+                return Err(meta.error("inline imports are unavailable; use #[import(process)] with an exclusive process context, or #[import] for isolated evaluation"));
+            } else {
+                return Err(meta.error("expected one of `process`, `bare`, or `name = \"...\"` (each at most once)"));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(options)
 }
 
 fn check_import_signature(f: &ForeignItemFn) -> syn::Result<()> {
@@ -1612,91 +1637,56 @@ fn reject_ambiguous_byte_list(ty: &Type, boundary: &str, direction: &str) -> syn
     Ok(())
 }
 
-enum ImportReturnShape {
-    Bare(TokenStream2),
-    ResultPair {
-        ok_ty: TokenStream2,
-        err_ty: TokenStream2,
-    },
+struct ImportReturnShape {
+    value: TokenStream2,
+    error: TokenStream2,
+    decoder: TokenStream2,
+    bare: bool,
 }
 
 impl ImportReturnShape {
     fn wrapper_result_ty(&self) -> TokenStream2 {
-        match self {
-            Self::Bare(ok_ty) => quote!(::core::result::Result<#ok_ty, dreamvm_nif::ImportError>),
-            Self::ResultPair { ok_ty, err_ty } => {
-                quote!(::core::result::Result<#ok_ty, dreamvm_nif::ImportError<#err_ty>>)
-            }
-        }
-    }
-
-    fn process_import_ty(&self) -> TokenStream2 {
-        match self {
-            Self::Bare(ok_ty) => quote!(#ok_ty),
-            Self::ResultPair { ok_ty, err_ty } => {
-                quote!(::core::result::Result<#ok_ty, #err_ty>)
-            }
-        }
+        let Self { value, error, .. } = self;
+        quote!(::core::result::Result<#value, dreamvm_nif::ImportError<#error>>)
     }
 
     fn decode_expr(&self) -> TokenStream2 {
-        match self {
-            Self::Bare(ok_ty) => {
-                quote!(dreamvm_nif::imports::decode_import_reply::<#ok_ty>(__reply))
-            }
-            Self::ResultPair { ok_ty, err_ty } => {
-                quote!(dreamvm_nif::imports::decode_import_result_reply::<#ok_ty, #err_ty>(__reply))
-            }
-        }
+        let decoder = &self.decoder;
+        quote!(#decoder(__reply))
     }
 
     fn map_err_expr(&self, expr: TokenStream2) -> TokenStream2 {
-        match self {
-            Self::Bare(_) => expr,
-            Self::ResultPair { .. } => {
-                quote!((#expr).map_err(dreamvm_nif::ImportError::into_domain))
-            }
+        if self.bare {
+            expr
+        } else {
+            quote!((#expr).map_err(dreamvm_nif::ImportError::into_domain))
         }
     }
 }
 
-fn import_return_shape(ret: &ReturnType) -> syn::Result<ImportReturnShape> {
-    match ret {
-        ReturnType::Default => Ok(ImportReturnShape::Bare(quote!(()))),
+fn import_return_shape(ret: &ReturnType, bare: bool) -> syn::Result<ImportReturnShape> {
+    let ty = match ret {
+        ReturnType::Default => quote!(()),
         ReturnType::Type(_, ty) => {
-            if let Type::Path(tp) = ty.as_ref()
-                && tp.qself.is_none()
-                && let Some(seg) = tp.path.segments.last()
-                && seg.ident == "Result"
-            {
-                let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
-                    return Err(syn::Error::new_spanned(
-                        ty,
-                        "`#[import]` `Result` return types must specify both `Ok` and `Err` types: `Result<Out, Err>`",
-                    ));
-                };
-                let mut type_args = args.args.iter().filter_map(|arg| match arg {
-                    syn::GenericArgument::Type(t) => Some(t),
-                    _ => None,
-                });
-                let (Some(ok_t), Some(err_t), None) =
-                    (type_args.next(), type_args.next(), type_args.next())
-                else {
-                    return Err(syn::Error::new_spanned(
-                        ty,
-                        "`#[import]` `Result` return types must specify both `Ok` and `Err` types: `Result<Out, Err>`",
-                    ));
-                };
-                reject_ambiguous_byte_list(ok_t, "typed import return", "decodes")?;
-                reject_ambiguous_byte_list(err_t, "typed import error", "decodes")?;
-                return Ok(ImportReturnShape::ResultPair {
-                    ok_ty: quote!(#ok_t),
-                    err_ty: quote!(#err_t),
-                });
-            }
             reject_ambiguous_byte_list(ty, "typed import return", "decodes")?;
-            Ok(ImportReturnShape::Bare(quote!(#ty)))
+            quote!(#ty)
         }
+    };
+    if bare {
+        Ok(ImportReturnShape {
+            decoder: quote!(dreamvm_nif::imports::decode_import_reply::<#ty>),
+            value: ty,
+            error: quote!(::core::convert::Infallible),
+            bare,
+        })
+    } else {
+        let policy = quote!(<#ty as dreamvm_nif::imports::ImportResultPolicy>);
+        Ok(ImportReturnShape {
+            value: quote!(#policy::Value),
+            error: quote!(#policy::Error),
+            decoder: quote!(#policy::decode_reply),
+            bare,
+        })
     }
 }
 
@@ -1849,11 +1839,12 @@ fn build_apply_submodule_items(
         ret_shape,
     } = ctx;
     let wrapper_ret = ret_shape.wrapper_result_ty();
-    let process_import_ty = ret_shape.process_import_ty();
-    let prepare_err_ty = match ret_shape {
-        ImportReturnShape::Bare(_) => quote!(dreamvm_nif::ImportError),
-        ImportReturnShape::ResultPair { err_ty, .. } => quote!(dreamvm_nif::ImportError<#err_ty>),
-    };
+    let ImportReturnShape {
+        value,
+        error,
+        decoder,
+        ..
+    } = ret_shape;
     let decode_expr = ret_shape.decode_expr();
     let pack_expr = quote! {
         (|| -> ::core::result::Result<dreamvm_nif::imports::ImportArgPack, dreamvm_nif::ImportError> {
@@ -1889,11 +1880,11 @@ fn build_apply_submodule_items(
         #fn_vis fn #prepare_fn_name<__H: dreamvm_nif::imports::PrepareProcessImportHost>(
             host: &mut __H,
             #(#prepare_decls),*
-        ) -> ::core::result::Result<dreamvm_nif::imports::ProcessImport<#process_import_ty>, #prepare_err_ty> {
+        ) -> ::core::result::Result<dreamvm_nif::imports::ProcessImport<#value, #error>, dreamvm_nif::ImportError<#error>> {
             let __args = #pack_expr;
             #drop_steps
             let __args = #mapped_args?;
-            ::core::result::Result::Ok(dreamvm_nif::imports::ProcessImport::new(#reg_path, __args))
+            ::core::result::Result::Ok(dreamvm_nif::imports::ProcessImport::new(#reg_path, __args, #decoder))
         }
 
         #(#fn_cfgs)*
@@ -2201,9 +2192,24 @@ fn expand_beam_module(
     let mut declared_targets: std::collections::HashMap<(String, usize), Vec<usize>> =
         std::collections::HashMap::new();
     let mut deferred_collisions = Vec::new();
-    for (idx, function) in module.fns.iter().enumerate() {
-        let wire_name = inferred_wire_name(&function.sig.ident);
-        check_atom_length(&wire_name, &function.sig.ident)?;
+    let options = module
+        .fns
+        .iter()
+        .map(import_options)
+        .collect::<syn::Result<Vec<_>>>()?;
+    let wire_names: Vec<_> = module
+        .fns
+        .iter()
+        .zip(&options)
+        .map(|(f, options)| {
+            options
+                .name
+                .as_ref()
+                .map_or_else(|| inferred_wire_name(&f.sig.ident), LitStr::value)
+        })
+        .collect();
+    for (idx, (function, wire_name)) in module.fns.iter().zip(&wire_names).enumerate() {
+        check_atom_length(wire_name, &function.sig.ident)?;
         let arity = function.sig.inputs.len();
         let target = (wire_name.clone(), arity);
         // A target shared by more than two declarations must fail whenever
@@ -2271,25 +2277,8 @@ fn expand_beam_module(
     let mut apply_items = Vec::new();
     let mut fiber_items = Vec::new();
 
-    for f in &module.fns {
-        let mut import_attrs = f
-            .attrs
-            .iter()
-            .filter(|attribute| attribute.path().is_ident("import"));
-        let import_attr = import_attrs.next().ok_or_else(|| {
-            syn::Error::new_spanned(
-                &f.sig.ident,
-                "every function inside `#[beam_module]` must carry `#[import]` \
-                     or `#[import(process)]`",
-            )
-        })?;
-        if let Some(duplicate) = import_attrs.next() {
-            return Err(syn::Error::new_spanned(
-                duplicate,
-                "duplicate `#[import]` attribute on one function",
-            ));
-        }
-        let process = parse_import_attr(import_attr)?;
+    for ((f, options), fn_str) in module.fns.iter().zip(options).zip(wire_names) {
+        let process = options.process;
         check_import_signature(f)?;
 
         let fn_name = &f.sig.ident;
@@ -2348,7 +2337,6 @@ fn expand_beam_module(
             .iter()
             .filter(|attr| !attr.path().is_ident("import") && !is_gate_attr(attr))
             .collect();
-        let fn_str = inferred_wire_name(fn_name);
         let rust_fn_str = rust_identifier(fn_name);
 
         let args: Vec<&syn::PatType> = f
@@ -2448,7 +2436,7 @@ fn expand_beam_module(
         let drop_steps =
             retire_import_arguments(arg_bindings.iter().map(|(_, value)| value.clone()));
 
-        let ret_shape = import_return_shape(&f.sig.output)?;
+        let ret_shape = import_return_shape(&f.sig.output, options.bare)?;
         let reg_name = format_ident!("{}_{}_IMPORT", rust_fn_str.to_uppercase(), arity);
         let reg_init = quote! {
             dreamvm_nif::imports::BeamModuleImportDeclaration {

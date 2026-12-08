@@ -585,6 +585,17 @@ fn unavailable_in(shared: &SharedColdResourceTable, arity: u8) -> ColdRef {
     }))
 }
 
+impl<Args: FunArgs, Out> dreamvm_nif::ImportResultPolicy for Fun<Args, Out> {
+    type Value = Self;
+    type Error = core::convert::Infallible;
+
+    fn decode_reply(
+        reply: dreamvm_nif::imports::ImportReply,
+    ) -> Result<Self, dreamvm_nif::ImportError> {
+        dreamvm_nif::imports::decode_import_reply(reply)
+    }
+}
+
 impl<'turn, Args: FunArgs, Out> BeamDecode<'turn> for Fun<Args, Out> {
     fn decode_beam(
         dec: &TurnDecoder<'turn, '_>,
@@ -695,17 +706,16 @@ impl CallbackCtx {
     /// # Errors
     ///
     /// Returns [`EvalError`] if BEAM execution is unavailable or codec conversion fails.
-    pub async fn apply<A, Resp>(
+    pub fn apply<Resp>(
         &self,
         module: &str,
         function: &str,
-        args: &[A],
-    ) -> Result<Resp, EvalError>
+        args: impl dreamvm_nif::EvalArgs,
+    ) -> impl std::future::Future<Output = Result<Resp, EvalError>> + Send + '_
     where
-        A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
-        self.core.apply(module, function, args).await
+        self.core.apply(module, function, args)
     }
 
     /// Calls `M:F(Args)` on **this exact `Pid`**, catching BEAM exceptions (`throw`/`error`/`exit`).
@@ -713,37 +723,35 @@ impl CallbackCtx {
     /// # Errors
     ///
     /// Returns [`EvalError`] if BEAM execution is unavailable, target raises, or codecs fail.
-    pub async fn apply_caught<A, Resp>(
+    pub fn apply_caught<Resp>(
         &self,
         module: &str,
         function: &str,
-        args: &[A],
-    ) -> Result<Resp, EvalError>
+        args: impl dreamvm_nif::EvalArgs,
+    ) -> impl std::future::Future<Output = Result<Resp, EvalError>> + Send + '_
     where
-        A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
-        self.core.apply_caught(module, function, args).await
+        self.core.apply_caught(module, function, args)
     }
 
-    /// Calls `M:F(Args)` on **this exact `Pid`** using a heterogeneous [`BeamCohortEncode`](dreamvm_nif::BeamCohortEncode)
-    /// tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking `Args::ARITY == target.arity`
+    /// Calls `M:F(Args)` on **this exact `Pid`** using a heterogeneous [`EvalArgs`](dreamvm_nif::EvalArgs)
+    /// tuple (`()`, `(a0,)`, ..., up to 16-tuples), checking `args.arity() == target.arity`
     /// **before** encoding a single word and encoding borrowed arguments synchronously before awaiting.
     ///
     /// # Errors
     ///
     /// Returns [`EvalError`] on arity mismatch, unavailable BEAM runtime, caught exception,
     /// encode failure, or source-preserving [`DecodeFailure`](dreamvm_nif::DecodeFailure).
-    pub fn apply_typed_caught<Resp, Args>(
+    pub fn apply_mfa_caught<Resp>(
         &self,
         target: impl core::borrow::Borrow<erly_symbols::Mfa>,
-        cohort: Args,
+        cohort: impl dreamvm_nif::EvalArgs,
     ) -> impl Future<Output = Result<Resp, EvalError>> + Send + '_
     where
-        Args: dreamvm_nif::BeamCohortEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
-        self.core.apply_typed_caught(target, cohort)
+        self.core.apply_mfa_caught(target, cohort)
     }
 
     /// Reads `get(Key)` from the invoking actor's process dictionary.

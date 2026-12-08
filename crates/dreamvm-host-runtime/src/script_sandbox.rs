@@ -26,8 +26,7 @@ use dreamvm_core_word::{
     ATOM_ERROR, ATOM_EXIT, AtomLimit, AtomTable, FrozenAtomBase, NodeIdentityTable, RawWord,
 };
 use dreamvm_nif::core_codec::{
-    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, HeapMutSink, OwnedTerm,
-    TurnByteScratch, TurnDecoder,
+    BeamDecode, CoreDecodeError, CoreEncodeError, OwnedTerm, TurnByteScratch, TurnDecoder,
 };
 use erly_symbols::Atom;
 
@@ -763,152 +762,6 @@ fn collect_zip_beam_modules(
     Ok(ExtractedZipModules { beam_dirs, modules })
 }
 
-mod sealed {
-    use dreamvm_nif::core_codec::{BeamEncode, OwnedTerm};
-
-    pub trait Sealed {}
-
-    impl Sealed for () {}
-    impl Sealed for Vec<OwnedTerm> {}
-    impl Sealed for &Vec<OwnedTerm> {}
-    impl Sealed for &[OwnedTerm] {}
-    impl<const N: usize> Sealed for [OwnedTerm; N] {}
-    impl<const N: usize> Sealed for &[OwnedTerm; N] {}
-
-    macro_rules! impl_sealed_tuples {
-        ($($name:ident),+ $(,)?) => {
-            impl<$($name: BeamEncode),+> Sealed for ($($name,)+) {}
-            impl<$($name: BeamEncode),+> Sealed for &($($name,)+) {}
-        };
-    }
-
-    impl_sealed_tuples!(T0);
-    impl_sealed_tuples!(T0, T1);
-    impl_sealed_tuples!(T0, T1, T2);
-    impl_sealed_tuples!(T0, T1, T2, T3);
-    impl_sealed_tuples!(T0, T1, T2, T3, T4);
-    impl_sealed_tuples!(T0, T1, T2, T3, T4, T5);
-    impl_sealed_tuples!(T0, T1, T2, T3, T4, T5, T6);
-    impl_sealed_tuples!(T0, T1, T2, T3, T4, T5, T6, T7);
-}
-
-/// Argument pack accepted by [`ScriptSandbox::eval_call`].
-///
-/// Implemented for `()`, Rust tuples `(T0,)` through `(T0, ..., T7)` (and references to them)
-/// where each element implements [`BeamEncode`], and dynamic slices/arrays/vectors of
-/// [`OwnedTerm`].
-pub trait ScriptCallArgs: sealed::Sealed {
-    /// Returns the number of BEAM arguments in this pack.
-    fn arity(&self) -> usize;
-
-    /// Encodes all arguments directly into `sink`.
-    #[doc(hidden)]
-    fn encode_all(&self, sink: &mut HeapMutSink<'_, '_>) -> Result<Vec<RawWord>, CoreEncodeError>;
-}
-
-impl ScriptCallArgs for () {
-    fn arity(&self) -> usize {
-        0
-    }
-
-    fn encode_all(&self, _sink: &mut HeapMutSink<'_, '_>) -> Result<Vec<RawWord>, CoreEncodeError> {
-        Ok(Vec::new())
-    }
-}
-
-impl ScriptCallArgs for &[OwnedTerm] {
-    fn arity(&self) -> usize {
-        self.len()
-    }
-
-    fn encode_all(&self, sink: &mut HeapMutSink<'_, '_>) -> Result<Vec<RawWord>, CoreEncodeError> {
-        let mut out = Vec::with_capacity(self.len());
-        for arg in *self {
-            out.push(arg.encode_beam(sink)?);
-        }
-        Ok(out)
-    }
-}
-
-impl ScriptCallArgs for Vec<OwnedTerm> {
-    fn arity(&self) -> usize {
-        self.len()
-    }
-
-    fn encode_all(&self, sink: &mut HeapMutSink<'_, '_>) -> Result<Vec<RawWord>, CoreEncodeError> {
-        self.as_slice().encode_all(sink)
-    }
-}
-
-impl ScriptCallArgs for &Vec<OwnedTerm> {
-    fn arity(&self) -> usize {
-        self.len()
-    }
-
-    fn encode_all(&self, sink: &mut HeapMutSink<'_, '_>) -> Result<Vec<RawWord>, CoreEncodeError> {
-        self.as_slice().encode_all(sink)
-    }
-}
-
-impl<const N: usize> ScriptCallArgs for [OwnedTerm; N] {
-    fn arity(&self) -> usize {
-        N
-    }
-
-    fn encode_all(&self, sink: &mut HeapMutSink<'_, '_>) -> Result<Vec<RawWord>, CoreEncodeError> {
-        self.as_slice().encode_all(sink)
-    }
-}
-
-impl<const N: usize> ScriptCallArgs for &[OwnedTerm; N] {
-    fn arity(&self) -> usize {
-        N
-    }
-
-    fn encode_all(&self, sink: &mut HeapMutSink<'_, '_>) -> Result<Vec<RawWord>, CoreEncodeError> {
-        self.as_slice().encode_all(sink)
-    }
-}
-
-macro_rules! impl_script_call_args_tuple {
-    ($count:expr => $(($idx:tt, $name:ident)),+ $(,)?) => {
-        impl<$($name: BeamEncode),+> ScriptCallArgs for ($($name,)+) {
-            fn arity(&self) -> usize {
-                $count
-            }
-
-            fn encode_all(
-                &self,
-                sink: &mut HeapMutSink<'_, '_>,
-            ) -> Result<Vec<RawWord>, CoreEncodeError> {
-                Ok(vec![$(self.$idx.encode_beam(sink)?),+])
-            }
-        }
-
-        impl<$($name: BeamEncode),+> ScriptCallArgs for &($($name,)+) {
-            fn arity(&self) -> usize {
-                $count
-            }
-
-            fn encode_all(
-                &self,
-                sink: &mut HeapMutSink<'_, '_>,
-            ) -> Result<Vec<RawWord>, CoreEncodeError> {
-                Ok(vec![$(self.$idx.encode_beam(sink)?),+])
-            }
-        }
-    };
-}
-
-impl_script_call_args_tuple!(1 => (0, T0));
-impl_script_call_args_tuple!(2 => (0, T0), (1, T1));
-impl_script_call_args_tuple!(3 => (0, T0), (1, T1), (2, T2));
-impl_script_call_args_tuple!(4 => (0, T0), (1, T1), (2, T2), (3, T3));
-impl_script_call_args_tuple!(5 => (0, T0), (1, T1), (2, T2), (3, T3), (4, T4));
-impl_script_call_args_tuple!(6 => (0, T0), (1, T1), (2, T2), (3, T3), (4, T4), (5, T5));
-impl_script_call_args_tuple!(7 => (0, T0), (1, T1), (2, T2), (3, T3), (4, T4), (5, T5), (6, T6));
-impl_script_call_args_tuple!(8 => (0, T0), (1, T1), (2, T2), (3, T3), (4, T4), (5, T5), (6, T6), (7, T7));
-
 /// Synchronous, Tokio-free BEAM script sandbox executing on the calling Rust thread.
 ///
 /// A `ScriptSandbox` owns one isolated single-scheduler [`VmIsolate`] configured with a
@@ -1161,15 +1014,14 @@ impl ScriptSandbox {
     /// Returns [`ScriptEvalError`] if arguments fail to encode, the target MFA is undefined or
     /// disallowed by [`SandboxPolicy`], fuel or memory/atom quotas are exceeded, the script raises
     /// an uncaught exception, or the return term does not decode as `Out`.
-    pub fn eval_call<Args, Out>(
+    pub fn eval_call<Out>(
         &mut self,
         module: &str,
         function: &str,
-        args: Args,
+        args: impl dreamvm_nif::EvalArgs,
         max_fuel_reds: u64,
     ) -> Result<Out, ScriptEvalError>
     where
-        Args: ScriptCallArgs,
         Out: for<'a> BeamDecode<'a>,
     {
         let detached = self.eval_call_detached(module, function, &args, max_fuel_reds)?;
@@ -1223,7 +1075,7 @@ impl ScriptSandbox {
         self.retire(None)
     }
 
-    fn eval_call_detached<Args: ScriptCallArgs>(
+    fn eval_call_detached<Args: dreamvm_nif::EvalArgs>(
         &mut self,
         module: &str,
         function: &str,
@@ -1478,7 +1330,7 @@ impl ScriptSandbox {
         }
     }
 
-    fn encode_args_detached<Args: ScriptCallArgs>(
+    fn encode_args_detached<Args: dreamvm_nif::EvalArgs>(
         &self,
         args: &Args,
         cs: &Arc<dreamvm_core_code::CodeServer>,
@@ -1486,33 +1338,22 @@ impl ScriptSandbox {
     ) -> Result<Vec<DetachedTerm>, ScriptEvalError> {
         let encode_and_detach = || -> Result<Vec<DetachedTerm>, ScriptEvalError> {
             let mut owner = RegionOwner::with_literals(256, 64, cs.global_literals());
-            let mut encode_err: Option<CoreEncodeError> = None;
-            let result = owner.with_heap_mut(|heap| {
-                let mut sink = HeapMutSink::new(heap, atoms)
-                    .with_shared_cold_table(&cs.resources)
-                    .with_node_table(&cs.nodes);
-                match args.encode_all(&mut sink) {
-                    Ok(words) => words,
-                    Err(err) => {
-                        encode_err = Some(err);
-                        Vec::new()
-                    }
-                }
-            });
-            if let Some(err) = encode_err {
-                return Err(ScriptEvalError::Encode(err));
-            }
-            let (mut words, ov) =
-                result.ok_or(ScriptEvalError::Encode(CoreEncodeError::SystemLimit))?;
-            if let Some(overflow) = ov {
-                owner.absorb_overflow(overflow, 0, &mut words);
-            }
-            let mut det_args = Vec::with_capacity(words.len());
-            for w in words {
-                det_args.push(DetachedTerm::from_owner(&mut owner, w));
-            }
-            drop(owner);
-            Ok(det_args)
+            dreamvm_nif::with_encoded_eval_args(
+                args,
+                &mut owner,
+                atoms,
+                Some(&cs.resources),
+                Some(&cs.nodes),
+                "nonode@nohost",
+                0,
+                |owner, roots| {
+                    Ok(roots
+                        .iter()
+                        .map(|&w| DetachedTerm::from_owner(owner, w))
+                        .collect())
+                },
+            )
+            .map_err(ScriptEvalError::Encode)
         };
 
         if let Some(st) = self.vm.isolate_state() {
@@ -1815,12 +1656,12 @@ atom_bomb(N, Pad) ->
             .expect("build");
         // Asking for more than the policy allows spends, and reports, the policy's cap.
         assert_eq!(
-            sb.eval_call::<_, OwnedTerm>("sb_outcome_probe", "spin", (), 1_000_000),
+            sb.eval_call::<OwnedTerm>("sb_outcome_probe", "spin", (), 1_000_000),
             Err(ScriptEvalError::FuelExhausted { budget_reds: 2_000 })
         );
         // Asking for less keeps the smaller budget.
         assert_eq!(
-            sb.eval_call::<_, OwnedTerm>("sb_outcome_probe", "spin", (), 500),
+            sb.eval_call::<OwnedTerm>("sb_outcome_probe", "spin", (), 500),
             Err(ScriptEvalError::FuelExhausted { budget_reds: 500 })
         );
         assert_eq!(live(&mut sb), 0, "an exhausted call's process is retired");
@@ -1834,7 +1675,7 @@ atom_bomb(N, Pad) ->
             .build()
             .expect("build");
         assert_eq!(
-            sb.eval_call::<_, OwnedTerm>("sb_outcome_probe", "wait_forever", (), 1_000_000),
+            sb.eval_call::<OwnedTerm>("sb_outcome_probe", "wait_forever", (), 1_000_000),
             Err(ScriptEvalError::Blocked)
         );
         assert_eq!(live(&mut sb), 0, "a blocked call's process is retired");
@@ -1876,7 +1717,7 @@ atom_bomb(N, Pad) ->
             .build()
             .expect("build");
         assert_eq!(
-            sb.eval_call::<_, OwnedTerm>("sb_outcome_probe", "bomb", (), 100_000),
+            sb.eval_call::<OwnedTerm>("sb_outcome_probe", "bomb", (), 100_000),
             Err(ScriptEvalError::MemoryQuotaExceeded)
         );
         // Counts spawned processes, including any still queued to start.
@@ -1895,7 +1736,7 @@ atom_bomb(N, Pad) ->
         );
         for _ in 0..8 {
             assert_eq!(
-                sb.eval_call::<_, i64>("sb_outcome_probe", "noop", (), 100_000),
+                sb.eval_call::<i64>("sb_outcome_probe", "noop", (), 100_000),
                 Err(ScriptEvalError::MemoryQuotaExceeded)
             );
         }
@@ -1906,11 +1747,11 @@ atom_bomb(N, Pad) ->
         );
         // Every call is refused, whatever else is wrong with it.
         assert_eq!(
-            sb.eval_call::<_, i64>("sb_outcome_probe", "no_such_fun", (), 100_000),
+            sb.eval_call::<i64>("sb_outcome_probe", "no_such_fun", (), 100_000),
             Err(ScriptEvalError::MemoryQuotaExceeded)
         );
         assert_eq!(
-            sb.eval_call::<_, i64>("sb_outcome_probe", "noop", (), 0),
+            sb.eval_call::<i64>("sb_outcome_probe", "noop", (), 0),
             Err(ScriptEvalError::MemoryQuotaExceeded)
         );
         assert!(sb.reset_heap(), "retirement needs no guest code to run");
@@ -1931,15 +1772,11 @@ atom_bomb(N, Pad) ->
             })
             .build()
             .expect("build");
-        let terminating = sb.eval_call::<_, OwnedTerm>(
-            "sb_outcome_probe",
-            "atom_bomb",
-            (100_000_i64,),
-            5_000_000,
-        );
+        let terminating =
+            sb.eval_call::<OwnedTerm>("sb_outcome_probe", "atom_bomb", (100_000_i64,), 5_000_000);
         assert_eq!(terminating, Err(ScriptEvalError::AtomLimitExceeded));
         assert_eq!(
-            sb.eval_call::<_, OwnedTerm>("sb_outcome_probe", "noop", (), 100_000),
+            sb.eval_call::<OwnedTerm>("sb_outcome_probe", "noop", (), 100_000),
             terminating,
             "the call after termination reports the terminating call's reason"
         );
@@ -2025,14 +1862,11 @@ atom_bomb(N, Pad) ->
 
         for refused in ["sb_on_load_spins", "sb_on_load_escapes"] {
             assert!(matches!(
-                sb.eval_call::<_, u32>(refused, "v", (), 10_000),
+                sb.eval_call::<u32>(refused, "v", (), 10_000),
                 Err(ScriptEvalError::Undef { .. })
             ));
         }
-        assert_eq!(
-            sb.eval_call::<_, u32>("sb_on_load_ok", "v", (), 10_000),
-            Ok(1)
-        );
+        assert_eq!(sb.eval_call::<u32>("sb_on_load_ok", "v", (), 10_000), Ok(1));
         assert_eq!(live_actor_pids(sb.vm.sim_cluster_mut().unwrap()), []);
     }
 

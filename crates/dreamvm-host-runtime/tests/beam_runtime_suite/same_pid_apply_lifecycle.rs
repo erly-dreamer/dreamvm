@@ -79,7 +79,7 @@ fn count(counter: &AtomicUsize) -> usize {
 /// reports at the deadline.
 fn runs(node: &Node, pid: &Pid, module: &str, function: &str, timeout: Duration) -> bool {
     let info = node
-        .eval_blocking::<_, OwnedTerm>(
+        .eval_blocking::<OwnedTerm>(
             "erlang",
             "process_info",
             &[
@@ -170,7 +170,7 @@ fn dropping_a_body_while_its_apply_runs_kills_the_process() {
             _ = node.with_process(async |ctx| {
                 ctx.send(&watcher, ctx.pid()).expect("announce");
                 let _ = ctx.recv::<Atom>().await;
-                let _ = ctx.apply::<_, OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]).await;
+                let _ = ctx.apply::<OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]).await;
             }) => panic!("the apply waits for a ping that never comes"),
             () = until(&running) => {}
         }
@@ -189,7 +189,7 @@ fn abandoning_a_running_apply_kills_the_process() {
         ctx.send(&watcher, ctx.pid()).expect("announce");
         let _ = ctx.recv::<Atom>().await;
         tokio::select! {
-            _ = ctx.apply::<_, OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]) => "applied",
+            _ = ctx.apply::<OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]) => "applied",
             () = until(&running) => "abandoned",
         }
     }));
@@ -213,7 +213,7 @@ fn an_apply_dropped_before_it_starts_never_runs() {
             let put = [atom("applied"), atom("yes")];
             tokio::select! {
                 biased;
-                _ = ctx.apply::<_, OwnedTerm>("erlang", "put", &put) => {
+                _ = ctx.apply::<OwnedTerm>("erlang", "put", &put) => {
                     panic!("the ready branch wins");
                 }
                 () = std::future::ready(()) => {}
@@ -252,10 +252,10 @@ fn concurrent_applies_each_get_their_own_result() {
     vm.node()
         .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
             ctx.ready();
-            let mut first = Box::pin(ctx.apply::<_, i64>("erlang", "abs", &[-1_i64]));
+            let mut first = Box::pin(ctx.apply::<i64>("erlang", "abs", &[-1_i64]));
             let put = [atom("applied"), atom("yes")];
-            let mut dropped = Some(Box::pin(ctx.apply::<_, OwnedTerm>("erlang", "put", &put)));
-            let mut last = Box::pin(ctx.apply::<_, i64>("erlang", "abs", &[-3_i64]));
+            let mut dropped = Some(Box::pin(ctx.apply::<OwnedTerm>("erlang", "put", &put)));
+            let mut last = Box::pin(ctx.apply::<i64>("erlang", "abs", &[-3_i64]));
             poll_fn(|cx| {
                 assert!(first.as_mut().poll(cx).is_pending());
                 assert!(dropped.as_mut().unwrap().as_mut().poll(cx).is_pending());
@@ -266,7 +266,7 @@ fn concurrent_applies_each_get_their_own_result() {
             .await;
             let (last, first) = tokio::join!(last, first);
             let key = [atom("applied")];
-            let stored = ctx.apply::<_, Atom>("erlang", "get", &key).await;
+            let stored = ctx.apply::<Atom>("erlang", "get", &key).await;
             let _ = tx.send((first.ok(), last.ok(), stored.ok()));
             Ok(())
         }))
@@ -288,7 +288,7 @@ fn a_caught_apply_does_not_catch_a_max_heap_kill() {
         .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
             ctx.ready();
             let _ = ctx.recv::<OwnedTerm>().await;
-            ctx.apply::<_, OwnedTerm>(
+            ctx.apply::<OwnedTerm>(
                 "erlang",
                 "process_flag",
                 &[
@@ -299,7 +299,7 @@ fn a_caught_apply_does_not_catch_a_max_heap_kill() {
             .await
             .expect("set max_heap_size");
             let grown = ctx
-                .apply_caught::<_, Vec<i64>>("lists", "seq", &[1_i64, 100_000])
+                .apply_caught::<Vec<i64>>("lists", "seq", &[1_i64, 100_000])
                 .await;
             let _ = tx.send(format!("resumed with {:?}", grown.map(|list| list.len())));
             Ok(())
@@ -368,7 +368,7 @@ fn a_vm_stop_during_an_apply_retires_each_home_once() {
             let _ = held_tx.send(resource);
             ctx.ready();
             let _ = ctx
-                .apply::<_, OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64])
+                .apply::<OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64])
                 .await;
             panic!("the apply cannot return before the VM stops");
         }))
@@ -386,7 +386,7 @@ fn a_vm_stop_during_an_apply_retires_each_home_once() {
         .node()
         .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
             ctx.ready();
-            let applied = ctx.apply::<_, OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]);
+            let applied = ctx.apply::<OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]);
             let _ = returned_tx.send(applied.is_err());
             Ok(())
         }))
@@ -402,7 +402,7 @@ fn a_vm_stop_during_an_apply_retires_each_home_once() {
         .node()
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             let _state = OnDrop(std::thread::current().id(), dropped_tx);
-            let _ = fiber.apply::<_, OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]);
+            let _ = fiber.apply::<OwnedTerm>(MIXED, "recv_then_reply", &[60_000_i64]);
             panic!("the apply cannot return before the VM stops");
         }))
         .expect("fiber starts");
@@ -427,7 +427,7 @@ fn a_fiber_that_panics_after_an_apply_retires_on_its_thread() {
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             let _state = OnDrop(std::thread::current().id(), dropped_tx);
             let me = fiber
-                .apply::<_, Pid>("erlang", "self", &[] as &[Atom])
+                .apply::<Pid>("erlang", "self", &[] as &[Atom])
                 .expect("self/0");
             assert_eq!(me, fiber.pid());
             let _ = fiber.recv::<OwnedTerm>();
@@ -813,8 +813,8 @@ fn overlapping_same_pid_applies_queue_and_return_distinct_results() {
     let node = vm.node();
     let (r1, r2) = caller()
         .block_on(node.with_process(async |ctx| {
-            let f1 = ctx.apply_caught::<i64, i64>("erlang", "+", &[10, 20]);
-            let f2 = ctx.apply_caught::<i64, i64>("erlang", "*", &[6, 7]);
+            let f1 = ctx.apply_caught::<i64>("erlang", "+", &[10, 20]);
+            let f2 = ctx.apply_caught::<i64>("erlang", "*", &[6, 7]);
             tokio::join!(f1, f2)
         }))
         .expect("with_process completes");

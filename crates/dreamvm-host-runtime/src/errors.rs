@@ -98,6 +98,9 @@ pub enum CallError {
     /// The server was gone or exited before replying: `noproc`, or its exit reason.
     #[error("server is down: {}", .0.display_limited(1024))]
     ServerDown(OwnedTerm),
+    /// The process dictionary key was refused by the VM atom table.
+    #[error("invalid process dictionary key: {0}")]
+    Atom(#[from] AtomInternError),
     /// The request could not be encoded.
     #[error("request encode error: {0}")]
     Encode(#[source] CoreEncodeError),
@@ -166,6 +169,9 @@ pub enum SendError {
         /// The unregistered name.
         name: Atom,
     },
+    /// The reply handle came from a different VM.
+    #[error("reply handle belongs to a different VM")]
+    ForeignReplyHandle,
     /// The message could not be encoded.
     #[error("message encode error: {0}")]
     Encode(#[source] CoreEncodeError),

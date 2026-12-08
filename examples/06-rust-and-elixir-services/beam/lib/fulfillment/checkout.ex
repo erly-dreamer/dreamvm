@@ -29,7 +29,7 @@ defmodule Fulfillment.Checkout do
   end
 
   defp tax(region, subtotal) do
-    {:ok, TaxPolicy.calculate(region, subtotal)}
+    {:ok, TaxPolicy.calculate!(region, subtotal)}
   rescue
     ArgumentError -> {:error, {:no_tax_rate, region}}
   end

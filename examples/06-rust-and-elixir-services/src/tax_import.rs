@@ -13,8 +13,8 @@ use dreamvm::imports::beam_module;
 
 #[beam_module("Elixir.Fulfillment.TaxPolicy")]
 pub mod tax_policy {
-    /// `Fulfillment.TaxPolicy.calculate(region, subtotal_cents)`: the tax in
+    /// `Fulfillment.TaxPolicy.calculate!(region, subtotal_cents)`: the tax in
     /// cents. Generates `calculate` (async) and `calculate_blocking`.
-    #[import]
-    pub fn calculate(region: String, subtotal_cents: i64) -> i64;
+    #[import(name = "calculate!")]
+    pub fn calculate(region: &str, subtotal_cents: i64) -> i64;
 }

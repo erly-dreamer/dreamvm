@@ -1,6 +1,5 @@
 //! Typed calls from Rust into BEAM modules (`#[beam_module]`).
 
-use core::marker::PhantomData;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,14 +8,14 @@ use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable,
 };
-use dreamvm_core_heap::region::RegionOwner;
+use dreamvm_core_heap::region::{OverflowScratch, RegionOwner, YoungMark};
 use dreamvm_core_word::{ATOM_ERROR, ATOM_OK, AtomTable, NodeIdentityTable, RawWord};
 use erly_symbols::Atom;
 use num_bigint::BigInt;
 
 use crate::core_codec::{
-    BeamCohortEncode, BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, DecodeFailure,
-    HeapMutSink, OwnedTerm, TermSink, TurnByteScratch, TurnDecoder,
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, DecodeFailure, EvalArgs, HeapMutSink,
+    INLINE_EVAL_ARITY, OwnedTerm, TermSink, TurnByteScratch, TurnDecoder,
     encode_to_detached_slab_with_node,
 };
 use crate::types::BeamException;
@@ -52,6 +51,8 @@ pub enum ImportError<E = core::convert::Infallible> {
         /// Underlying runtime dispatch error.
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// A prepared import was handed to a VM other than its origin.
+    ForeignVm,
     /// The VM stopped before the imported call completed.
     VmStopped,
     /// The host blocking worker pool could not start or panicked while driving the import.
@@ -78,6 +79,7 @@ impl<E: std::fmt::Debug> std::fmt::Display for ImportError<E> {
             Self::ResultDecode(failure) => write!(f, "import reply decode failed: {failure}"),
             Self::Domain(err) => write!(f, "import returned error: {err:?}"),
             Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
+            Self::ForeignVm => f.write_str("prepared import belongs to a different VM"),
             Self::VmStopped => f.write_str("VM stopped before import completed"),
             Self::WorkerUnavailable(detail) => {
                 write!(f, "import worker unavailable: {detail}")
@@ -171,6 +173,7 @@ impl ImportError<core::convert::Infallible> {
             Self::ResultDecode(f) => ImportError::ResultDecode(f),
             Self::Domain(never) => match never {},
             Self::Dispatch { source } => ImportError::Dispatch { source },
+            Self::ForeignVm => ImportError::ForeignVm,
             Self::VmStopped => ImportError::VmStopped,
             Self::WorkerUnavailable(detail) => ImportError::WorkerUnavailable(detail),
             Self::InvalidReply => ImportError::InvalidReply,
@@ -502,24 +505,68 @@ where
     }
 }
 
+/// Decoding policy for a typed `#[import]` return value.
+///
+/// `Result<T, E>` decodes `{ok, T}` as the success value and `{error, E}` as
+/// [`ImportError::Domain`]. Other types decode the returned term directly.
+/// Deriving `Decode` provides that direct policy for owned types. A manual
+/// decoder can implement this trait or use `#[import(bare)]`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no BEAM import result policy",
+    note = "derive `Decode`, implement `ImportResultPolicy`, or use `#[import(bare)]` to decode the returned term directly"
+)]
+pub trait ImportResultPolicy {
+    /// Value returned by a successful import.
+    type Value;
+    /// Domain error returned by the BEAM function, if any.
+    type Error;
+
+    /// Decodes the returned BEAM term using this policy.
+    ///
+    /// # Errors
+    /// Returns [`ImportError`] if decoding fails or the function returned a domain error.
+    fn decode_reply(reply: ImportReply) -> Result<Self::Value, ImportError<Self::Error>>;
+}
+
+impl<T, E> ImportResultPolicy for Result<T, E>
+where
+    T: for<'a> BeamDecode<'a>,
+    E: for<'a> BeamDecode<'a>,
+{
+    type Value = T;
+    type Error = E;
+
+    fn decode_reply(reply: ImportReply) -> Result<T, ImportError<E>> {
+        decode_import_result_reply(reply)
+    }
+}
+
 /// Compact multi-root argument bundle for `#[beam_module]` imports.
 ///
-/// Up to `8` immediate arguments (`Small`, `Atom`, `[]`, `{}`, local `Pid`, local
+/// Up to `16` immediate arguments (`Small`, `Atom`, `[]`, `{}`, local `Pid`, local
 /// `Port`) travel inline on the stack with **zero heap allocations**. When an
-/// import exceeds `8` arguments or encodes compound heap values, binaries, or
+/// import exceeds `16` arguments or encodes compound heap values, binaries, or
 /// resource handles, all arguments share a **single** `SPACE_DETACHED`
 /// [`DetachedTermSlab`] rather than allocating one slab per argument.
 pub struct ImportArgPack {
+    vm_id: Option<u64>,
     arity: u32,
-    inline: [RawWord; 8],
-    slab: Option<DetachedTermSlab>,
+    roots: ImportArgRoots,
+}
+
+enum ImportArgRoots {
+    Inline([RawWord; INLINE_EVAL_ARITY]),
+    Slab(DetachedTermSlab),
 }
 
 impl std::fmt::Debug for ImportArgPack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImportArgPack")
             .field("arity", &self.arity)
-            .field("inline_only", &self.slab.is_none())
+            .field(
+                "inline_only",
+                &matches!(self.roots, ImportArgRoots::Inline(_)),
+            )
             .finish()
     }
 }
@@ -536,9 +583,9 @@ impl ImportArgPack {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
+            vm_id: None,
             arity: 0,
-            inline: [RawWord::NIL; 8],
-            slab: None,
+            roots: ImportArgRoots::Inline([RawWord::NIL; INLINE_EVAL_ARITY]),
         }
     }
 
@@ -560,19 +607,20 @@ impl ImportArgPack {
     #[inline]
     #[must_use]
     pub fn inline_immediates(&self) -> Option<&[RawWord]> {
-        self.slab
-            .is_none()
-            .then(|| &self.inline[..self.arity as usize])
+        match &self.roots {
+            ImportArgRoots::Inline(roots) => Some(&roots[..self.len()]),
+            ImportArgRoots::Slab(_) => None,
+        }
     }
 
-    /// Encode a heterogeneous [`BeamCohortEncode`] tuple into an [`ImportArgPack`],
-    /// keeping `<= 8` immediate arguments inline on the stack (`0` heap allocations)
-    /// and packing compound or `9..=16` arguments into a single `SPACE_DETACHED` slab.
+    /// Encode a heterogeneous [`EvalArgs`] tuple into an [`ImportArgPack`],
+    /// keeping `<= 16` immediate arguments inline on the stack (`0` heap allocations)
+    /// and packing compound or `17..=255` arguments into a single `SPACE_DETACHED` slab.
     ///
     /// # Errors
     ///
     /// Returns [`CoreEncodeError`] if any argument fails validation or heap limits.
-    pub fn from_cohort<C: BeamCohortEncode>(
+    pub fn from_cohort<C: EvalArgs>(
         cohort: &C,
         atoms: &AtomTable,
         resources: Option<&SharedColdResourceTable>,
@@ -580,10 +628,28 @@ impl ImportArgPack {
         local_node: &Atom,
         creation: u32,
     ) -> Result<Self, CoreEncodeError> {
+        let arity =
+            usize::from(u8::try_from(cohort.arity()).map_err(|_| CoreEncodeError::SystemLimit)?);
         let mut builder =
-            ImportArgBuilder::new(C::ARITY, atoms, resources, nodes, local_node, creation);
+            ImportArgBuilder::new(arity, atoms, resources, nodes, local_node, creation);
         cohort.encode_into_import_builder(&mut builder)?;
+        if builder.count != arity {
+            return Err(CoreEncodeError::SystemLimit);
+        }
         builder.finish_encode()
+    }
+
+    /// Checks the originating VM before materializing a prepared import.
+    ///
+    /// # Errors
+    /// Returns [`ImportError::ForeignVm`] if the import came from a different VM.
+    #[doc(hidden)]
+    pub fn check_vm(&self, vm_id: u64) -> Result<(), ImportError> {
+        if self.vm_id == Some(vm_id) {
+            Ok(())
+        } else {
+            Err(ImportError::ForeignVm)
+        }
     }
 
     /// Materialize all argument roots onto `owner` in argument order.
@@ -593,10 +659,10 @@ impl ImportArgPack {
         if arity == 0 {
             return Some(Vec::new());
         }
-        if self.slab.is_none() {
-            return Some(self.inline[..arity].to_vec());
-        }
-        let slab = self.slab.as_ref()?;
+        let slab = match &self.roots {
+            ImportArgRoots::Inline(roots) => return Some(roots[..arity].to_vec()),
+            ImportArgRoots::Slab(slab) => slab,
+        };
         let from = owner.young_top;
         let (res, ov) =
             owner.with_heap_mut(|h| crate::core_codec::copy_detached_slab_into_heap(slab, h))?;
@@ -614,134 +680,202 @@ impl ImportArgPack {
     }
 }
 
-struct ImmediateArgSink<'a> {
-    atoms: &'a AtomTable,
-    nodes: Option<&'a NodeIdentityTable>,
-    local_node: &'a str,
-    local_creation: u32,
+// Keep overflow coordinates stable across writes until the encoder returns
+// its root. Only then can we absorb overflow and relocate that root.
+struct ImportArgSink<'a, 'vm> {
+    builder: &'a mut ImportArgBuilder<'vm>,
+    mark: Option<(usize, YoungMark)>,
+    overflow: Option<OverflowScratch>,
 }
 
-impl TermSink for ImmediateArgSink<'_> {
-    #[inline(always)]
+impl ImportArgSink<'_, '_> {
+    fn with_heap(
+        &mut self,
+        write: impl FnOnce(&mut HeapMutSink<'_, '_>) -> Result<RawWord, CoreEncodeError>,
+    ) -> Result<RawWord, CoreEncodeError> {
+        let builder = &mut *self.builder;
+        let owner = builder
+            .owner
+            .get_or_insert_with(|| RegionOwner::with_capacity(128, 0));
+        self.mark
+            .get_or_insert_with(|| (owner.young_top, owner.young_mark()));
+        let (word, overflow) = owner
+            .with_heap_mut(|heap| {
+                heap.overflow = self.overflow.take();
+                let mut sink = HeapMutSink::new(heap, builder.atoms)
+                    .with_local_node(builder.local_node.as_str(), builder.creation);
+                if let Some(resources) = builder.resources {
+                    sink = sink.with_shared_cold_table(resources);
+                }
+                if let Some(nodes) = builder.nodes {
+                    sink = sink.with_node_table(nodes);
+                }
+                write(&mut sink)
+            })
+            .ok_or(CoreEncodeError::SystemLimit)?;
+        self.overflow = overflow;
+        word
+    }
+
+    fn finish(mut self, mut root: RawWord) -> Result<RawWord, CoreEncodeError> {
+        if let Some(overflow) = self.overflow.take() {
+            let owner = self.builder.owner.as_mut().expect("overflow has an owner");
+            let from = self.mark.as_ref().expect("overflow has a mark").0;
+            owner.absorb_overflow(overflow, from, core::slice::from_mut(&mut root));
+        }
+        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+            return Err(CoreEncodeError::SystemLimit);
+        }
+        self.mark = None;
+        Ok(root)
+    }
+}
+
+impl Drop for ImportArgSink<'_, '_> {
+    fn drop(&mut self) {
+        if let (Some((_, mark)), Some(owner)) = (self.mark.take(), self.builder.owner.as_mut()) {
+            let rewound = owner.rewind_young(mark);
+            debug_assert!(rewound, "import argument encoding never collects");
+        }
+    }
+}
+
+macro_rules! import_heap_writes {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(fn $name(&mut self, $($arg: $ty),*) -> Result<RawWord, CoreEncodeError> {
+            self.with_heap(|sink| sink.$name($($arg),*))
+        })*
+    };
+}
+
+impl TermSink for ImportArgSink<'_, '_> {
     fn atoms(&self) -> &AtomTable {
-        self.atoms
+        self.builder.atoms
     }
 
-    #[inline(always)]
     fn local_node_str(&self) -> &str {
-        self.local_node
+        self.builder.local_node.as_str()
     }
 
-    #[inline(always)]
     fn local_creation(&self) -> u32 {
-        self.local_creation
+        self.builder.creation
     }
 
-    #[inline(always)]
     fn node_table(&self) -> &NodeIdentityTable {
-        static FALLBACK: std::sync::OnceLock<NodeIdentityTable> = std::sync::OnceLock::new();
-        self.nodes
-            .unwrap_or_else(|| FALLBACK.get_or_init(NodeIdentityTable::new))
+        self.builder
+            .nodes
+            .unwrap_or_else(|| crate::core_codec::fallback_node_table())
     }
 
-    #[inline(always)]
+    fn shared_cold_table(&self) -> Option<&SharedColdResourceTable> {
+        self.builder.resources
+    }
+
     fn write_i64(&mut self, val: i64) -> Result<RawWord, CoreEncodeError> {
-        RawWord::try_from_i64(val).ok_or(CoreEncodeError::InlineCapacityExceeded)
+        if let Some(word) = RawWord::try_from_i64(val) {
+            Ok(word)
+        } else {
+            self.with_heap(|sink| sink.write_i64(val))
+        }
     }
 
-    #[inline(always)]
     fn write_u64(&mut self, val: u64) -> Result<RawWord, CoreEncodeError> {
-        i64::try_from(val)
-            .ok()
-            .and_then(RawWord::try_from_i64)
-            .ok_or(CoreEncodeError::InlineCapacityExceeded)
+        self.write_u128(u128::from(val))
     }
 
-    #[inline(always)]
     fn write_i128(&mut self, val: i128) -> Result<RawWord, CoreEncodeError> {
-        i64::try_from(val)
-            .ok()
-            .and_then(RawWord::try_from_i64)
-            .ok_or(CoreEncodeError::InlineCapacityExceeded)
+        if let Ok(small) = i64::try_from(val) {
+            self.write_i64(small)
+        } else {
+            self.with_heap(|sink| sink.write_i128(val))
+        }
     }
 
-    #[inline(always)]
     fn write_u128(&mut self, val: u128) -> Result<RawWord, CoreEncodeError> {
-        i64::try_from(val)
-            .ok()
-            .and_then(RawWord::try_from_i64)
-            .ok_or(CoreEncodeError::InlineCapacityExceeded)
+        if let Ok(small) = i64::try_from(val) {
+            self.write_i64(small)
+        } else {
+            self.with_heap(|sink| sink.write_u128(val))
+        }
     }
 
     fn write_bigint(&mut self, val: &BigInt) -> Result<RawWord, CoreEncodeError> {
-        i64::try_from(val)
-            .ok()
-            .and_then(RawWord::try_from_i64)
-            .ok_or(CoreEncodeError::InlineCapacityExceeded)
-    }
-
-    fn write_f64(&mut self, val: f64) -> Result<RawWord, CoreEncodeError> {
-        if !val.is_finite() {
-            return Err(CoreEncodeError::NonFiniteFloat);
+        if let Ok(small) = i64::try_from(val) {
+            self.write_i64(small)
+        } else {
+            self.with_heap(|sink| sink.write_bigint(val))
         }
-        Err(CoreEncodeError::InlineCapacityExceeded)
-    }
-
-    fn write_binary(&mut self, _bytes: &[u8]) -> Result<RawWord, CoreEncodeError> {
-        Err(CoreEncodeError::InlineCapacityExceeded)
-    }
-
-    fn write_cons(&mut self, _head: RawWord, _tail: RawWord) -> Result<RawWord, CoreEncodeError> {
-        Err(CoreEncodeError::InlineCapacityExceeded)
     }
 
     fn write_tuple(&mut self, elems: &[RawWord]) -> Result<RawWord, CoreEncodeError> {
         if elems.is_empty() {
             Ok(RawWord::EMPTY_TUPLE)
         } else {
-            Err(CoreEncodeError::InlineCapacityExceeded)
+            self.with_heap(|sink| sink.write_tuple(elems))
         }
-    }
-
-    fn write_map_pairs(
-        &mut self,
-        _pairs: &[(RawWord, RawWord)],
-    ) -> Result<RawWord, CoreEncodeError> {
-        Err(CoreEncodeError::InlineCapacityExceeded)
     }
 
     fn write_cold_resource(
         &mut self,
-        _alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
-        _alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdRef,
+        alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
+        alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdRef,
     ) -> Result<RawWord, CoreEncodeError> {
-        Err(CoreEncodeError::InlineCapacityExceeded)
+        self.with_heap(|sink| sink.write_cold_resource(alloc_excl, alloc_shared))
     }
 
-    fn write_boxed_words(&mut self, _words: &[RawWord]) -> Result<RawWord, CoreEncodeError> {
-        Err(CoreEncodeError::InlineCapacityExceeded)
+    fn write_wire_fun(
+        &mut self,
+        module: u32,
+        index: u32,
+        arity: u8,
+        old_index: i32,
+        old_uniq: i32,
+        uniq: &[u8; 16],
+        creator_pid: RawWord,
+        free_vars: &[RawWord],
+    ) -> Result<RawWord, CoreEncodeError> {
+        self.with_heap(|sink| {
+            sink.write_wire_fun(
+                module,
+                index,
+                arity,
+                old_index,
+                old_uniq,
+                uniq,
+                creator_pid,
+                free_vars,
+            )
+        })
+    }
+
+    import_heap_writes! {
+        fn write_f64(val: f64);
+        fn write_binary(bytes: &[u8]);
+        fn write_cons(head: RawWord, tail: RawWord);
+        fn write_map_pairs(pairs: &[(RawWord, RawWord)]);
+        fn write_boxed_words(words: &[RawWord]);
+        fn write_detached_slab(slab: &DetachedTermSlab);
+        fn write_bitstring(bytes: &[u8], bits_in_last_byte: u8);
+        fn write_export_fun(module: u32, function: u32, arity: u8);
+        fn write_native_record(module: u32, name: u32, exported: bool, fields: &[u32], vals: &[RawWord]);
     }
 }
 
 /// Multi-argument encoder used by `#[beam_module]` wrappers to pack all import
 /// arguments into one [`ImportArgPack`].
 pub struct ImportArgBuilder<'a> {
+    vm_id: Option<u64>,
     atoms: &'a AtomTable,
     resources: Option<&'a SharedColdResourceTable>,
     nodes: Option<&'a NodeIdentityTable>,
     local_node: &'a Atom,
     creation: u32,
-    inline: [RawWord; 8],
+    inline: [RawWord; INLINE_EVAL_ARITY],
     count: usize,
-    spilled: Option<(RegionOwner, Vec<RawWord>)>,
+    reserve: usize,
+    spill: Vec<RawWord>,
+    owner: Option<RegionOwner>,
 }
-
-/// Hard cap on the initial reservation hint in [`ImportArgBuilder::new`].
-///
-/// BEAM MFA arity is bounded at 255; capping the initial reservation keeps an
-/// arbitrary caller-supplied hint from triggering capacity overflow while the
-/// region and root vector still grow on demand if more arguments are pushed.
-const MAX_IMPORT_ARG_RESERVE: usize = 256;
 
 impl<'a> ImportArgBuilder<'a> {
     /// Construct a multi-argument builder bound to a VM's tables.
@@ -754,23 +888,27 @@ impl<'a> ImportArgBuilder<'a> {
         local_node: &'a Atom,
         creation: u32,
     ) -> Self {
-        let spilled = (arity > 8).then(|| {
-            let reserve = arity.min(MAX_IMPORT_ARG_RESERVE);
-            (
-                RegionOwner::with_capacity(64 + reserve * 4, 0),
-                Vec::with_capacity(reserve),
-            )
-        });
         Self {
+            vm_id: None,
             atoms,
             resources,
             nodes,
             local_node,
             creation,
-            inline: [RawWord::NIL; 8],
+            inline: [RawWord::NIL; INLINE_EVAL_ARITY],
             count: 0,
-            spilled,
+            reserve: arity.min(255),
+            spill: Vec::new(),
+            owner: None,
         }
+    }
+
+    /// Binds the resulting argument pack to the originating VM.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_vm_id(mut self, vm_id: Option<u64>) -> Self {
+        self.vm_id = vm_id;
+        self
     }
 
     /// Encode one borrowed argument into this pack, returning [`CoreEncodeError`] directly.
@@ -779,42 +917,27 @@ impl<'a> ImportArgBuilder<'a> {
     ///
     /// Returns [`CoreEncodeError`] if `value` fails validation or heap limits.
     pub fn push_encode<T: BeamEncode>(&mut self, value: &T) -> Result<(), CoreEncodeError> {
-        if self.spilled.is_none() && self.count < 8 {
-            let mut imm = ImmediateArgSink {
-                atoms: self.atoms,
-                nodes: self.nodes,
-                local_node: self.local_node.as_str(),
-                local_creation: self.creation,
-            };
-            match value.encode_beam(&mut imm) {
-                Ok(raw) => {
-                    self.inline[self.count] = raw;
-                    self.count += 1;
-                    return Ok(());
-                }
-                Err(CoreEncodeError::InlineCapacityExceeded) => {}
-                Err(other) => return Err(other),
-            }
-            let mut roots = Vec::with_capacity(8);
-            roots.extend_from_slice(&self.inline[..self.count]);
-            self.spilled = Some((RegionOwner::with_capacity(128, 0), roots));
+        if self.count == 255 {
+            return Err(CoreEncodeError::SystemLimit);
         }
-
-        let (owner, roots) = self.spilled.get_or_insert_with(|| {
-            let mut r = Vec::with_capacity(8);
-            r.extend_from_slice(&self.inline[..self.count]);
-            (RegionOwner::with_capacity(128, 0), r)
-        });
-        let w = encode_value_on_owner(
-            value,
-            owner,
-            self.atoms,
-            self.resources,
-            self.nodes,
-            self.local_node.as_str(),
-            self.creation,
-        )?;
-        roots.push(w);
+        if self.count >= INLINE_EVAL_ARITY {
+            let remaining = self.reserve.saturating_sub(self.count).max(1);
+            self.spill
+                .try_reserve(remaining)
+                .map_err(|_| CoreEncodeError::SystemLimit)?;
+        }
+        let mut sink = ImportArgSink {
+            builder: self,
+            mark: None,
+            overflow: None,
+        };
+        let root = value.encode_beam(&mut sink)?;
+        let root = sink.finish(root)?;
+        if let Some(slot) = self.inline.get_mut(self.count) {
+            *slot = root;
+        } else {
+            self.spill.push(root);
+        }
         self.count += 1;
         Ok(())
     }
@@ -834,19 +957,25 @@ impl<'a> ImportArgBuilder<'a> {
     ///
     /// Returns [`CoreEncodeError`] if extracting a detached slab fails.
     pub fn finish_encode(self) -> Result<ImportArgPack, CoreEncodeError> {
-        let arity = u32::try_from(self.count).map_err(|_| CoreEncodeError::SystemLimit)?;
-        let Some((mut owner, roots)) = self.spilled else {
+        let arity = self.count as u32;
+        if self.owner.is_none() && self.spill.is_empty() {
             return Ok(ImportArgPack {
+                vm_id: self.vm_id,
                 arity,
-                inline: self.inline,
-                slab: None,
+                roots: ImportArgRoots::Inline(self.inline),
             });
-        };
-        owner.reserve_young(1 + roots.len());
+        }
+        let mut owner = self
+            .owner
+            .unwrap_or_else(|| RegionOwner::with_capacity(self.count + 1, 0));
+        owner.reserve_young(1 + self.count);
         let idx = owner.young_top;
-        owner.young[idx] = RawWord::tuple_header(roots.len());
-        owner.young[idx + 1..idx + 1 + roots.len()].copy_from_slice(&roots);
-        owner.young_top = idx + 1 + roots.len();
+        let inline = &self.inline[..self.count.min(INLINE_EVAL_ARITY)];
+        owner.young[idx] = RawWord::tuple_header(self.count);
+        let split = idx + 1 + inline.len();
+        owner.young[idx + 1..split].copy_from_slice(inline);
+        owner.young[split..idx + 1 + self.count].copy_from_slice(&self.spill);
+        owner.young_top = idx + 1 + self.count;
         let tup = RawWord::direct(
             dreamvm_core_word::TAG_TUPLE,
             dreamvm_core_word::SPACE_YOUNG,
@@ -854,9 +983,9 @@ impl<'a> ImportArgBuilder<'a> {
         );
         let slab = crate::core_codec::owner_into_detached_slab(owner, tup)?;
         Ok(ImportArgPack {
+            vm_id: self.vm_id,
             arity,
-            inline: [RawWord::NIL; 8],
-            slab: Some(slab),
+            roots: ImportArgRoots::Slab(slab),
         })
     }
 
@@ -870,52 +999,15 @@ impl<'a> ImportArgBuilder<'a> {
     }
 }
 
-fn encode_value_on_owner<T: BeamEncode>(
-    val: &T,
-    owner: &mut RegionOwner,
-    atoms: &AtomTable,
-    resources: Option<&SharedColdResourceTable>,
-    nodes: Option<&NodeIdentityTable>,
-    local_node: &str,
-    creation: u32,
-) -> Result<RawWord, CoreEncodeError> {
-    let from = owner.young_top;
-    let mut err = None;
-    let out = owner.with_heap_mut(|h| {
-        let mut sink = HeapMutSink::new(h, atoms).with_local_node(local_node, creation);
-        if let Some(res) = resources {
-            sink = sink.with_shared_cold_table(res);
-        }
-        if let Some(n) = nodes {
-            sink = sink.with_node_table(n);
-        }
-        match val.encode_beam(&mut sink) {
-            Ok(w) => w,
-            Err(e) => {
-                err = Some(e);
-                RawWord::nil()
-            }
-        }
-    });
-    if let Some(e) = err {
-        return Err(e);
-    }
-    let (mut word, overflow) = out.ok_or(CoreEncodeError::SystemLimit)?;
-    if let Some(ov) = overflow {
-        owner.absorb_overflow(ov, from, core::slice::from_mut(&mut word));
-    }
-    Ok(word)
-}
-
 /// Prepared same-PID service import retaining encoded arguments without borrowing
 /// the caller's callback context or local sources.
-pub struct ProcessImport<T> {
+pub struct ProcessImport<T, E = core::convert::Infallible> {
     registration: &'static BeamModuleImportDeclaration,
     arguments: ImportArgPack,
-    _marker: PhantomData<fn() -> T>,
+    decode: fn(ImportReply) -> Result<T, ImportError<E>>,
 }
 
-impl<T> std::fmt::Debug for ProcessImport<T> {
+impl<T, E> std::fmt::Debug for ProcessImport<T, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProcessImport")
             .field("registration", &self.registration)
@@ -924,18 +1016,19 @@ impl<T> std::fmt::Debug for ProcessImport<T> {
     }
 }
 
-impl<T> ProcessImport<T> {
+impl<T, E> ProcessImport<T, E> {
     /// Construct a prepared process import from a packed argument bundle.
     #[doc(hidden)]
     #[must_use]
     pub const fn new(
         registration: &'static BeamModuleImportDeclaration,
         arguments: ImportArgPack,
+        decode: fn(ImportReply) -> Result<T, ImportError<E>>,
     ) -> Self {
         Self {
             registration,
             arguments,
-            _marker: PhantomData,
+            decode,
         }
     }
 
@@ -945,10 +1038,17 @@ impl<T> ProcessImport<T> {
         self.registration
     }
 
-    /// Consume into `(registration, arguments)`.
+    /// Consume into the registration, arguments, and result decoder.
     #[must_use]
-    pub fn into_parts(self) -> (&'static BeamModuleImportDeclaration, ImportArgPack) {
-        (self.registration, self.arguments)
+    #[allow(clippy::type_complexity)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        &'static BeamModuleImportDeclaration,
+        ImportArgPack,
+        fn(ImportReply) -> Result<T, ImportError<E>>,
+    ) {
+        (self.registration, self.arguments, self.decode)
     }
 }
 
@@ -1163,24 +1263,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn immediate_sink_refuses_bit_counts_outside_the_bitstring_domain() {
+    fn import_encodes_compound_argument_once_across_overflow() {
+        use std::cell::Cell;
+
+        struct Counted<'a>(&'a Cell<usize>);
+        impl BeamEncode for Counted<'_> {
+            fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+                self.0.set(self.0.get() + 1);
+                (vec![42_i64; 255], "after overflow").encode_beam(sink)
+            }
+        }
+
         let atoms = AtomTable::with_bootstrap();
-        let mut sink = ImmediateArgSink {
-            atoms: &atoms,
-            nodes: None,
-            local_node: "nonode@nohost",
-            local_creation: 0,
-        };
-        // An out-of-domain count is a caller error, not a reason to retry on a heap sink.
-        for bits in [0, 9, 255] {
+        let count = Cell::new(0);
+        let pack = ImportArgPack::from_cohort(
+            &(1_i64, Counted(&count)),
+            &atoms,
+            None,
+            None,
+            &Atom::known("nonode@nohost"),
+            0,
+        )
+        .expect("pack arguments");
+        assert_eq!(count.get(), 1);
+        let mut owner = RegionOwner::with_capacity(8, 0);
+        let roots = pack.materialize_onto(&mut owner).expect("import roots");
+        assert_eq!(roots[0].as_small(), Some(1));
+        let decoded = owner.with_turn_read(roots[1], |read, root| {
+            let scratch = TurnByteScratch::new();
+            <(Vec<i64>, String)>::decode_beam(&TurnDecoder::new(read, &atoms, &scratch), root)
+        });
+        assert_eq!(decoded, Some(Ok((vec![42; 255], "after overflow".into()))));
+    }
+
+    #[test]
+    fn eval_checks_dynamic_arity_before_encoding() {
+        struct NeverEncode;
+        impl BeamEncode for NeverEncode {
+            fn encode_beam<S: TermSink>(&self, _: &mut S) -> Result<RawWord, CoreEncodeError> {
+                panic!("oversized argument list reached encoder")
+            }
+        }
+        let atoms = AtomTable::with_bootstrap();
+        let node = Atom::known("nonode@nohost");
+        fn check(args: impl EvalArgs, expected: usize, atoms: &AtomTable, node: &Atom) {
+            let pack = ImportArgPack::from_cohort(&args, atoms, None, None, node, 0).unwrap();
+            assert_eq!(pack.len(), expected);
+            let mut owner = RegionOwner::with_capacity(8, 0);
             assert_eq!(
-                sink.write_bitstring(&[0xAB], bits),
-                Err(CoreEncodeError::SystemLimit)
+                pack.materialize_onto(&mut owner),
+                Some(vec![RawWord::small(1); expected])
             );
         }
-        assert_eq!(
-            sink.write_bitstring(&[0xA0], 3),
-            Err(CoreEncodeError::InlineCapacityExceeded)
-        );
+        check((), 0, &atoms, &node);
+        check((1_i64,), 1, &atoms, &node);
+        check([1_i64; 8], 8, &atoms, &node);
+        check(vec![1_i64; 9], 9, &atoms, &node);
+        let array = [1_i64; 16];
+        let vector = vec![1_i64; 17];
+        check(array, 16, &atoms, &node);
+        check(&vector, 17, &atoms, &node);
+        assert_eq!(array.len(), 16);
+        assert_eq!(vector.len(), 17);
+        check(&[1_i64; 255][..], 255, &atoms, &node);
+        assert!(matches!(
+            ImportArgPack::from_cohort(&[const { NeverEncode }; 256], &atoms, None, None, &node, 0),
+            Err(CoreEncodeError::SystemLimit)
+        ));
     }
 }

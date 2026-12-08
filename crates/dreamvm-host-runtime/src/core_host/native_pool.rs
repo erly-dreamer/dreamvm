@@ -1856,7 +1856,7 @@ mod tests {
             .node()
             .spawn_process_blocking(ProcessSpec::async_task(move |ctx| async move {
                 let answer = ctx
-                    .apply_caught::<i64, OwnedTerm>("__dreamvm_host", "no_such_host_call", &[])
+                    .apply_caught::<OwnedTerm>("__dreamvm_host", "no_such_host_call", ())
                     .await;
                 let _ = tx.send(answer.is_err());
                 Ok(())
@@ -1877,7 +1877,7 @@ mod tests {
                 fiber.trap_exit(true);
                 fiber.trap_exit(false);
                 let caught = fiber
-                    .apply_caught::<i64, OwnedTerm>("__dreamvm_host", "no_such_host_call", &[])
+                    .apply_caught::<OwnedTerm>("__dreamvm_host", "no_such_host_call", ())
                     .is_err();
                 let _ = tx.send(caught);
                 Ok(())

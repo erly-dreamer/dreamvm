@@ -15,8 +15,8 @@ use dreamvm_core_word::{
     TAG_BOXED, TAG_TUPLE,
 };
 use dreamvm_nif::core_codec::{
-    BeamCohortEncode, BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, DecodeFailure,
-    OwnedTerm, TurnByteScratch, TurnDecoder, encode_to_detached_slab_with_node,
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, DecodeFailure, EvalArgs, OwnedTerm,
+    TurnByteScratch, TurnDecoder, encode_to_detached_slab_with_node,
 };
 use dreamvm_nif::imports::{
     BeamModuleImportDeclaration, FiberImportHost, FiberProcessImportHost, ImportArgBuilder,
@@ -104,6 +104,9 @@ impl From<&Atom> for FiberDest {
 
 /// Caller routing tag extracted from a `$gen_call` envelope (`{ClientPid, Tag}`).
 pub struct ReplyTo {
+    /// VM that accepted the call, including calls from remote nodes.
+    #[doc(hidden)]
+    pub vm_id: u64,
     /// Canonical caller PID.
     pub client_pid: ErlPid,
     /// Immediate local caller `RawWord`, or `RawWord::nil()` for a caller on
@@ -632,6 +635,18 @@ impl From<Cancelled> for FiberCallError {
 }
 
 /// Rejects a module or function name that cannot be a BEAM atom, as `eval` does.
+fn check_arity(target: &Mfa, arity: usize) -> Result<(), FiberApplyError> {
+    if arity != target.arity as usize {
+        return Err(FiberApplyError::ArityMismatch {
+            module: target.module.as_str().to_owned(),
+            function: target.function.as_str().to_owned(),
+            expected: target.arity,
+            got: arity as u32,
+        });
+    }
+    Ok(())
+}
+
 fn check_function_names(module: &str, function: &str) -> Result<(), FiberApplyError> {
     Atom::from_utf8(module.as_bytes()).map_err(|source| FiberApplyError::InvalidModuleName {
         name: module.to_owned(),
@@ -907,6 +922,7 @@ pub const SIGNAL_TAG: &str = "$dreamvm_signal";
 #[allow(clippy::too_many_lines)]
 pub fn classify_delivery_slab<T>(
     slab: DetachedTermSlab,
+    vm_id: u64,
     atoms: &Arc<AtomTable>,
     resources: Option<&Arc<SharedColdResourceTable>>,
     nodes: Option<&Arc<NodeIdentityTable>>,
@@ -1100,6 +1116,7 @@ where
         }) => Delivery::Call {
             msg,
             from: ReplyTo {
+                vm_id,
                 client_pid,
                 raw_client: if raw_client.as_pid().is_some() {
                     raw_client
@@ -1300,6 +1317,7 @@ impl<'y> Fiber<'y> {
         };
         classify_delivery_slab(
             slab,
+            self.host.vm_id,
             &self.host.atoms,
             Some(&self.host.resources),
             Some(&self.host.nodes),
@@ -1438,6 +1456,9 @@ impl<'y> Fiber<'y> {
     ///
     /// Returns [`FiberSendError`] if encoding fails, the caller is gone, or the VM stopped.
     pub fn reply<R: BeamEncode>(&mut self, to: ReplyTo, reply: R) -> Result<(), FiberSendError> {
+        if to.vm_id != self.host.vm_id {
+            return Err(FiberSendError::ForeignProcessHandle { pid: to.client_pid });
+        }
         self.check_live()?;
         let payload = self.encode_slab(&reply).map_err(FiberSendError::Encode)?;
         match self.park(FiberDesire::Reply {
@@ -1633,54 +1654,43 @@ impl<'y> Fiber<'y> {
     /// # Errors
     ///
     /// Returns [`FiberApplyError`] if BEAM execution is disabled or codec conversion fails.
-    pub fn apply<A, Resp>(
+    pub fn apply<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl EvalArgs,
     ) -> Result<Resp, FiberApplyError>
     where
-        A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
         if !self.host.beam_enabled {
             return Err(FiberApplyError::BeamUnavailable);
         }
         check_function_names(module, function)?;
-        let encoded = self.pack_apply_args(args)?;
+        let encoded = self.pack_apply_args(&args)?;
+        drop(args);
         match self.park(FiberDesire::ApplyBeam {
             module: module.to_owned(),
             function: function.to_owned(),
             args: encoded,
             catch_exceptions: false,
         })? {
-            FiberResume::ApplyResult(Ok(slab)) => {
-                self.decode_slab(&slab).map_err(FiberApplyError::Decode)
-            }
+            FiberResume::ApplyResult(Ok(slab)) => self.decode_slab_detailed(*slab),
             FiberResume::ApplyResult(Err(err)) => Err(err),
             _ => unwind_cancelled(),
         }
     }
 
-    fn pack_apply_args<A: BeamEncode>(&self, args: &[A]) -> Result<ImportArgPack, FiberApplyError> {
-        let mut builder = ImportArgBuilder::new(
-            args.len(),
+    fn pack_apply_args(&self, args: &impl EvalArgs) -> Result<ImportArgPack, FiberApplyError> {
+        ImportArgPack::from_cohort(
+            args,
             &self.host.atoms,
             Some(&self.host.resources),
             Some(&self.host.nodes),
             &self.host.local_node,
             self.host.creation(),
-        );
-        for arg in args {
-            builder.push(arg).map_err(|err| match err {
-                ImportError::Encode(e) => FiberApplyError::Encode(e),
-                _ => FiberApplyError::BeamUnavailable,
-            })?;
-        }
-        builder.finish().map_err(|err| match err {
-            ImportError::Encode(e) => FiberApplyError::Encode(e),
-            _ => FiberApplyError::BeamUnavailable,
-        })
+        )
+        .map_err(FiberApplyError::Encode)
     }
 
     fn decode_slab_detailed<Resp>(&self, slab: DetachedTermSlab) -> Result<Resp, FiberApplyError>
@@ -1726,107 +1736,22 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Calls `M:F(Args)` as this fiber using a heterogeneous [`BeamCohortEncode`] tuple
-    /// (`()`, `(a0,)`, ..., up to 16-tuples), catching BEAM exceptions and validating
-    /// `Args::ARITY == target.arity` **before** encoding a single word.
+    /// Calls a parsed MFA on this fiber, catching BEAM exceptions.
     ///
     /// # Errors
-    ///
-    /// Returns [`FiberApplyError`] on arity mismatch, disabled BEAM execution, uncaught
-    /// BEAM exception, argument encode failure, or source-preserving [`DecodeFailure`].
-    pub fn apply_typed_caught<Resp, Args>(
+    /// Returns [`FiberApplyError`] on arity mismatch, unavailable BEAM execution,
+    /// exception, or codec failure.
+    pub fn apply_mfa_caught<Resp>(
         &mut self,
         target: impl core::borrow::Borrow<Mfa>,
-        cohort: Args,
+        args: impl EvalArgs,
     ) -> Result<Resp, FiberApplyError>
     where
-        Args: BeamCohortEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
         let mfa = target.borrow();
-        if Args::ARITY != mfa.arity as usize {
-            return Err(FiberApplyError::ArityMismatch {
-                module: mfa.module.as_str().to_owned(),
-                function: mfa.function.as_str().to_owned(),
-                expected: mfa.arity,
-                got: Args::ARITY as u32,
-            });
-        }
-        if !self.host.beam_enabled {
-            return Err(FiberApplyError::BeamUnavailable);
-        }
-        let encoded = ImportArgPack::from_cohort(
-            &cohort,
-            &self.host.atoms,
-            Some(&self.host.resources),
-            Some(&self.host.nodes),
-            &self.host.local_node,
-            self.host.creation(),
-        )
-        .map_err(FiberApplyError::Encode)?;
-        drop(cohort);
-        match self.park(FiberDesire::ApplyBeam {
-            module: mfa.module.as_str().to_owned(),
-            function: mfa.function.as_str().to_owned(),
-            args: encoded,
-            catch_exceptions: true,
-        })? {
-            FiberResume::ApplyResult(Ok(slab)) => self.decode_slab_detailed(*slab),
-            FiberResume::ApplyResult(Err(err)) => Err(err),
-            _ => unwind_cancelled(),
-        }
-    }
-
-    /// Evaluates `M:F(Args)` from this fiber on a crash-isolated `.beam` runner using a
-    /// heterogeneous [`BeamCohortEncode`] tuple (`()`, `(a0,)`, ..., up to 16-tuples),
-    /// checking `Args::ARITY == target.arity` **before** encoding a single word.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FiberApplyError`] on arity mismatch, timeout, raised exception, or codec failure.
-    pub fn eval_args<Resp, Args>(
-        &mut self,
-        target: impl core::borrow::Borrow<Mfa>,
-        cohort: Args,
-        timeout: Duration,
-    ) -> Result<Resp, FiberApplyError>
-    where
-        Args: BeamCohortEncode,
-        Resp: for<'a> BeamDecode<'a>,
-    {
-        let deadline = dreamvm_core_actor::instant_after(timeout);
-        let mfa = target.borrow();
-        if Args::ARITY != mfa.arity as usize {
-            return Err(FiberApplyError::ArityMismatch {
-                module: mfa.module.as_str().to_owned(),
-                function: mfa.function.as_str().to_owned(),
-                expected: mfa.arity,
-                got: Args::ARITY as u32,
-            });
-        }
-        if !self.host.beam_enabled {
-            return Err(FiberApplyError::BeamUnavailable);
-        }
-        let encoded = ImportArgPack::from_cohort(
-            &cohort,
-            &self.host.atoms,
-            Some(&self.host.resources),
-            Some(&self.host.nodes),
-            &self.host.local_node,
-            self.host.creation(),
-        )
-        .map_err(FiberApplyError::Encode)?;
-        drop(cohort);
-        match self.park(FiberDesire::EvalIsolated {
-            module: mfa.module.as_str().to_owned(),
-            function: mfa.function.as_str().to_owned(),
-            args: encoded,
-            deadline,
-        })? {
-            FiberResume::ApplyResult(Ok(slab)) => self.decode_slab_detailed(*slab),
-            FiberResume::ApplyResult(Err(err)) => Err(err),
-            _ => unwind_cancelled(),
-        }
+        check_arity(mfa, args.arity())?;
+        self.apply_caught(mfa.module.as_str(), mfa.function.as_str(), args)
     }
 
     /// Calls `M:F(Args)` as this fiber, catching BEAM exceptions.
@@ -1837,30 +1762,28 @@ impl<'y> Fiber<'y> {
     /// # Errors
     ///
     /// Returns [`FiberApplyError`] if BEAM execution is disabled, the target raises, or codecs fail.
-    pub fn apply_caught<A, Resp>(
+    pub fn apply_caught<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl EvalArgs,
     ) -> Result<Resp, FiberApplyError>
     where
-        A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
         if !self.host.beam_enabled {
             return Err(FiberApplyError::BeamUnavailable);
         }
         check_function_names(module, function)?;
-        let encoded = self.pack_apply_args(args)?;
+        let encoded = self.pack_apply_args(&args)?;
+        drop(args);
         match self.park(FiberDesire::ApplyBeam {
             module: module.to_owned(),
             function: function.to_owned(),
             args: encoded,
             catch_exceptions: true,
         })? {
-            FiberResume::ApplyResult(Ok(slab)) => {
-                self.decode_slab(&slab).map_err(FiberApplyError::Decode)
-            }
+            FiberResume::ApplyResult(Ok(slab)) => self.decode_slab_detailed(*slab),
             FiberResume::ApplyResult(Err(err)) => Err(err),
             _ => unwind_cancelled(),
         }
@@ -1871,15 +1794,14 @@ impl<'y> Fiber<'y> {
     /// # Errors
     ///
     /// Returns [`FiberApplyError`] on timeout, raised exception, undef, or codec failure.
-    pub fn eval<A, Resp>(
+    pub fn eval<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl EvalArgs,
         timeout: Duration,
     ) -> Result<Resp, FiberApplyError>
     where
-        A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
         let deadline = dreamvm_core_actor::instant_after(timeout);
@@ -1887,16 +1809,15 @@ impl<'y> Fiber<'y> {
             return Err(FiberApplyError::BeamUnavailable);
         }
         check_function_names(module, function)?;
-        let encoded = self.pack_apply_args(args)?;
+        let encoded = self.pack_apply_args(&args)?;
+        drop(args);
         match self.park(FiberDesire::EvalIsolated {
             module: module.to_owned(),
             function: function.to_owned(),
             args: encoded,
             deadline,
         })? {
-            FiberResume::ApplyResult(Ok(slab)) => {
-                self.decode_slab(&slab).map_err(FiberApplyError::Decode)
-            }
+            FiberResume::ApplyResult(Ok(slab)) => self.decode_slab_detailed(*slab),
             FiberResume::ApplyResult(Err(err)) => Err(err),
             _ => unwind_cancelled(),
         }
@@ -1907,23 +1828,16 @@ impl<'y> Fiber<'y> {
     /// # Errors
     ///
     /// Returns [`FiberApplyError`] on arity mismatch, timeout, raised exception, or codec failure.
-    pub fn eval_mfa<A, Resp>(
+    pub fn eval_mfa<Resp>(
         &mut self,
         target: &Mfa,
-        args: &[A],
+        args: impl EvalArgs,
         timeout: Duration,
     ) -> Result<Resp, FiberApplyError>
     where
-        A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
-        if args.len() != target.arity as usize {
-            return Err(FiberApplyError::Undef {
-                module: target.module.as_str().to_owned(),
-                function: target.function.as_str().to_owned(),
-                arity: args.len() as u32,
-            });
-        }
+        check_arity(target, args.arity())?;
         self.eval(
             target.module.as_str(),
             target.function.as_str(),
@@ -2117,7 +2031,8 @@ impl ImportArgumentEncoder for Fiber<'_> {
             Some(self.host.nodes.as_ref()),
             &self.host.local_node,
             self.host.creation(),
-        ))
+        )
+        .with_vm_id(Some(self.host.vm_id)))
     }
 
     fn encode_import_arg<T: BeamEncode>(&self, value: &T) -> Result<DetachedTermSlab, ImportError> {
@@ -2224,6 +2139,7 @@ mod tests {
         let cpid = CorePid::new(0, 1);
         let local_node = Atom::known("nonode@nohost");
         let ctx = FiberHostContext {
+            vm_id: 1,
             raw_pid: cpid.raw(),
             resource_owner: owners.owner_for(cpid),
             atoms,
@@ -2295,6 +2211,7 @@ mod tests {
         .unwrap();
         match classify_delivery_slab::<u64>(
             slab,
+            1,
             &ctx.atoms,
             Some(&ctx.resources),
             Some(&ctx.nodes),
@@ -2333,6 +2250,7 @@ mod tests {
         .unwrap();
         match classify_delivery_slab::<u64>(
             slab,
+            1,
             &ctx.atoms,
             Some(&ctx.resources),
             Some(&ctx.nodes),
@@ -2366,6 +2284,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 slab,
+                1,
                 &ctx.atoms,
                 Some(&ctx.resources),
                 Some(&ctx.nodes),
@@ -2390,6 +2309,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 slab,
+                1,
                 &ctx.atoms,
                 Some(&ctx.resources),
                 Some(&ctx.nodes),
@@ -2414,6 +2334,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 slab,
+                1,
                 &ctx.atoms,
                 Some(&ctx.resources),
                 Some(&ctx.nodes),
@@ -2447,6 +2368,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 slab3,
+                1,
                 &ctx.atoms,
                 Some(&ctx.resources),
                 Some(&ctx.nodes),
@@ -2467,6 +2389,7 @@ mod tests {
         let slab = owner_word_to_slab(&mut owner, env);
         match classify_delivery_slab::<u64>(
             slab,
+            1,
             &ctx.atoms,
             Some(&ctx.resources),
             Some(&ctx.nodes),
@@ -2489,6 +2412,7 @@ mod tests {
         let slab = owner_word_to_slab(&mut owner, env);
         match classify_delivery_slab::<u64>(
             slab,
+            1,
             &ctx.atoms,
             Some(&ctx.resources),
             Some(&ctx.nodes),
@@ -2512,6 +2436,7 @@ mod tests {
         let slab = owner_word_to_slab(&mut owner, env);
         match classify_delivery_slab::<u64>(
             slab,
+            1,
             &ctx.atoms,
             Some(&ctx.resources),
             Some(&ctx.nodes),
@@ -2587,6 +2512,7 @@ mod tests {
                     );
                     log.push(("cast", cast_ok));
                     let reply_to = ReplyTo {
+                        vm_id: 1,
                         client_pid: self.pid.clone(),
                         raw_client: self.raw_pid,
                         tag_ref_id: None,
@@ -2716,7 +2642,7 @@ mod tests {
         let mut coro = PinnedCoroutine::from_body(FiberBuild::default(), move |fiber| {
             let mfa = Mfa::new(Atom::known("demo"), Atom::known("run"), 0);
             let err = fiber
-                .apply_typed_caught::<FailFirstThenSucceed, ()>(&mfa, ())
+                .apply_mfa_caught::<FailFirstThenSucceed>(&mfa, ())
                 .err()
                 .expect("first decode failure must not be retried into Ok");
             if let FiberApplyError::ResultDecode(failure) = err {
@@ -2773,6 +2699,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 join_slab,
+                1,
                 &ctx.atoms,
                 Some(&ctx.resources),
                 Some(&ctx.nodes),
@@ -2797,6 +2724,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 extra_slab,
+                1,
                 &ctx.atoms,
                 Some(&ctx.resources),
                 Some(&ctx.nodes),
@@ -2815,6 +2743,7 @@ mod tests {
         assert!(matches!(
             classify_delivery_slab::<u64>(
                 bad_tag_slab,
+                1,
                 &ctx.atoms,
                 Some(&ctx.resources),
                 Some(&ctx.nodes),

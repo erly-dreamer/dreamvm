@@ -57,8 +57,8 @@ use dreamvm_fiber::{
     FiberResume, FiberSendError, FiberStepOutcome, FiberTerminal, PinnedCoroutine,
 };
 use dreamvm_nif::core_codec::{
-    BeamCohortEncode, BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, DecodeFailure,
-    HeapMutSink, OwnedTerm, TurnByteScratch, TurnDecoder,
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, DecodeFailure, EvalArgs, HeapMutSink,
+    OwnedTerm, TurnByteScratch, TurnDecoder,
 };
 #[cfg(feature = "fiber")]
 use dreamvm_nif::imports::FiberProcessImportHost;
@@ -93,11 +93,11 @@ use crate::core_host::homes::{
 ))]
 use crate::dev_reload::reentrant_bridge::{
     DevLeafAsyncBridge, DevLeafAsyncStartArgs, DevLeafResumeVal, DevLeafThreadBridge,
-    DevLeafThreadStartArgs, PendingLeafStep, dev_leaf_decode_detached, dev_leaf_decode_reply,
+    DevLeafThreadStartArgs, PendingLeafStep, dev_leaf_decode_detached,
     dev_leaf_decode_reply_detailed, dev_leaf_dest_foreign_pid, dev_leaf_encode_call_fun_list,
     dev_leaf_encode_cohort_list, dev_leaf_encode_dest, dev_leaf_encode_import_pack_list,
-    dev_leaf_encode_slice_list, dev_leaf_encode_value, dev_leaf_import_error, dev_leaf_intern_mfa,
-    dev_leaf_raised, dev_leaf_send_sync, dev_leaf_wrap_import_reply, map_call_resume,
+    dev_leaf_encode_value, dev_leaf_import_error, dev_leaf_intern_mfa, dev_leaf_raised,
+    dev_leaf_send_sync, dev_leaf_wrap_import_reply, map_call_resume,
 };
 #[cfg(all(
     unix,
@@ -353,6 +353,7 @@ impl From<ImportError> for BifCallError {
             ImportError::Dispatch { source } => Self::Dispatch(source.to_string()),
             ImportError::WorkerUnavailable(s) => Self::from(EvalError::WorkerUnavailable(s)),
             ImportError::InvalidReply => Self::InvalidReply,
+            ImportError::ForeignVm => Self::Dispatch(err.to_string()),
             ImportError::Domain(never) => match never {},
         }
     }
@@ -1795,6 +1796,7 @@ impl ReentrantBifHost {
                     .map(|(_, c)| Arc::clone(c))
                     .unwrap_or_else(|| Arc::new(AtomicU32::new(creation)));
                 coro.set_host_context(FiberHostContext {
+                    vm_id: self.vm_id.unwrap_or_default(),
                     raw_pid: caller_pid,
                     resource_owner: owner.clone(),
                     atoms: Arc::clone(&self.atoms),
@@ -2128,18 +2130,6 @@ impl ReentrantBifHost {
         )
     }
 
-    fn decode_reply<Resp>(&self, det: &DetachedTerm) -> Result<Resp, BifCallError>
-    where
-        Resp: for<'de> BeamDecode<'de>,
-    {
-        self.decode_detached(det).map_err(|error| {
-            BifCallError::from(EvalError::Decode {
-                source: self.owned_term(det),
-                error,
-            })
-        })
-    }
-
     fn decode_reply_detailed<Resp>(&self, det: &DetachedTerm) -> Result<Resp, BifCallError>
     where
         Resp: for<'de> BeamDecode<'de>,
@@ -2233,82 +2223,20 @@ impl ReentrantBifHost {
         }
     }
 
-    fn encode_slice_detached<A: BeamEncode>(
+    fn with_eval_args<R>(
         &self,
-        module: &str,
-        function: &str,
-        args: &[A],
-    ) -> Result<(String, String, Vec<DetachedTerm>), BifCallError> {
-        validate_mfa_names(module, function)?;
-        let mut det_args = Vec::with_capacity(args.len());
-        for arg in args {
-            det_args.push(
-                self.encode_detached(arg)
-                    .map_err(|e| BifCallError::from(EvalError::Encode(e)))?,
-            );
-        }
-        Ok((module.to_owned(), function.to_owned(), det_args))
-    }
-
-    fn encode_cohort_detached<Args: BeamCohortEncode>(
-        &self,
-        cohort: &Args,
-    ) -> Result<Vec<DetachedTerm>, CoreEncodeError> {
-        if Args::ARITY == 0 {
-            return Ok(Vec::new());
-        }
+        args: &impl EvalArgs,
+        finish: impl FnOnce(&mut RegionOwner, &[RawWord]) -> Result<R, CoreEncodeError>,
+    ) -> Result<R, CoreEncodeError> {
+        let arity =
+            usize::from(u8::try_from(args.arity()).map_err(|_| CoreEncodeError::SystemLimit)?);
         with_host_quota(self.quota.as_ref(), || {
             if dreamvm_core_heap::quota::is_current_isolate_terminated() {
                 return Err(CoreEncodeError::SystemLimit);
             }
             let (local_node, creation) = self.local_identity();
-            let mut owner = RegionOwner::with_capacity(32 + Args::ARITY * 4, 8);
-            let mut roots = [RawWord::NIL; dreamvm_nif::core_codec::MAX_BEAM_COHORT_ARITY];
-            let len = dreamvm_nif::core_codec::encode_cohort_onto_owner(
-                cohort,
-                &mut owner,
-                &self.atoms,
-                Some(&self.resources),
-                Some(&self.nodes),
-                local_node.as_str(),
-                creation,
-                &mut roots,
-            )?;
-            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
-                return Err(CoreEncodeError::SystemLimit);
-            }
-            let _slab_res = if owner.young_top > 4 {
-                try_reserve_encode_bytes(
-                    owner
-                        .young_top
-                        .saturating_mul(core::mem::size_of::<RawWord>()),
-                )?
-            } else {
-                None
-            };
-            let mut out = Vec::with_capacity(len);
-            for &w in &roots[..len] {
-                out.push(DetachedTerm::from_owner(&mut owner, w));
-            }
-            Ok(out)
-        })
-    }
-
-    fn encode_cohort_list_detached<Args: BeamCohortEncode>(
-        &self,
-        args: &Args,
-    ) -> Result<DetachedTerm, CoreEncodeError> {
-        if Args::ARITY == 0 {
-            return Ok(DetachedTerm::immediate(RawWord::nil()));
-        }
-        with_host_quota(self.quota.as_ref(), || {
-            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
-                return Err(CoreEncodeError::SystemLimit);
-            }
-            let (local_node, creation) = self.local_identity();
-            let mut owner = RegionOwner::with_capacity(32 + Args::ARITY * 6, 8);
-            let mut roots = [RawWord::NIL; dreamvm_nif::core_codec::MAX_BEAM_COHORT_ARITY];
-            let len = dreamvm_nif::core_codec::encode_cohort_onto_owner(
+            let mut owner = RegionOwner::with_capacity(32 + arity * 4, 8);
+            dreamvm_nif::with_encoded_eval_args(
                 args,
                 &mut owner,
                 &self.atoms,
@@ -2316,34 +2244,57 @@ impl ReentrantBifHost {
                 Some(&self.nodes),
                 local_node.as_str(),
                 creation,
-                &mut roots,
-            )?;
-            if dreamvm_core_heap::quota::is_current_isolate_terminated() {
-                return Err(CoreEncodeError::SystemLimit);
-            }
-            owner.reserve_young(len * 2);
-            let mut list_w = RawWord::nil();
-            for &w in roots[..len].iter().rev() {
-                let idx = owner.young_top;
-                owner.young[idx] = w;
-                owner.young[idx + 1] = list_w;
-                owner.young_top = idx + 2;
-                list_w = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
-            }
-            let _slab_res = if owner.young_top > 4 {
-                try_reserve_encode_bytes(
-                    owner
-                        .young_top
-                        .saturating_mul(core::mem::size_of::<RawWord>()),
-                )?
-            } else {
-                None
-            };
-            Ok(DetachedTerm::from_owner(&mut owner, list_w))
+                finish,
+            )
         })
     }
 
-    fn encode_call_fun_args<F: BeamEncode, Args: BeamCohortEncode>(
+    fn encode_cohort_detached(
+        &self,
+        args: &impl EvalArgs,
+    ) -> Result<Vec<DetachedTerm>, CoreEncodeError> {
+        if args.arity() == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_eval_args(args, |owner, roots| {
+            let _reservation = try_reserve_encode_bytes(
+                owner
+                    .young_top
+                    .saturating_mul(core::mem::size_of::<RawWord>()),
+            )?;
+            Ok(roots
+                .iter()
+                .map(|&word| DetachedTerm::from_owner(owner, word))
+                .collect())
+        })
+    }
+
+    fn encode_cohort_list_detached(
+        &self,
+        args: &impl EvalArgs,
+    ) -> Result<DetachedTerm, CoreEncodeError> {
+        if args.arity() == 0 {
+            return Ok(DetachedTerm::immediate(RawWord::NIL));
+        }
+        self.with_eval_args(args, |owner, roots| {
+            owner.reserve_young(roots.len() * 2);
+            let mut list = RawWord::NIL;
+            for &word in roots.iter().rev() {
+                let idx = owner.alloc_young(2);
+                owner.young[idx] = word;
+                owner.young[idx + 1] = list;
+                list = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
+            }
+            let _reservation = try_reserve_encode_bytes(
+                owner
+                    .young_top
+                    .saturating_mul(core::mem::size_of::<RawWord>()),
+            )?;
+            Ok(DetachedTerm::from_owner(owner, list))
+        })
+    }
+
+    fn encode_call_fun_args<F: BeamEncode, Args: EvalArgs>(
         &self,
         fun: &F,
         args: &Args,
@@ -2512,6 +2463,7 @@ impl ReentrantBifHost {
             local_node,
             self.creation(),
         )
+        .with_vm_id(self.vm_id)
     }
 
     fn encode_import_arg<T: BeamEncode>(
@@ -2541,6 +2493,25 @@ impl ReentrantBifHost {
             creation,
         })
     }
+}
+
+fn check_apply_target(
+    module: &str,
+    function: &str,
+    arity: usize,
+    expected: Option<u32>,
+) -> Result<(), BifCallError> {
+    if let Some(expected) = expected
+        && arity != expected as usize
+    {
+        return Err(BifCallError::from(EvalError::ArityMismatch {
+            module: module.to_owned(),
+            function: function.to_owned(),
+            expected,
+            got: arity as u32,
+        }));
+    }
+    validate_mfa_names(module, function)
 }
 
 pub(crate) fn validate_mfa_names(module: &str, function: &str) -> Result<(), BifCallError> {
@@ -2608,16 +2579,6 @@ enum BifAsyncBackend {
         any(debug_assertions, feature = "force-dev-reload")
     ))]
     DevLeaf(DevLeafAsyncBridge),
-}
-
-enum AsyncApplyPrep {
-    Host(String, String, Vec<DetachedTerm>),
-    #[cfg(all(
-        unix,
-        any(feature = "dev-reload", feature = "dev-reload-leaf"),
-        any(debug_assertions, feature = "force-dev-reload")
-    ))]
-    DevLeaf(u32, u32, DetachedTerm),
 }
 
 enum AsyncCohortPrep {
@@ -2761,259 +2722,122 @@ impl<'inv> BifAsyncCtx<'inv> {
         }
     }
 
-    /// Calls `module:function(args)` on the caller's own `Pid`.
+    /// Calls `module:function(args)` on the caller's own PID and propagates
+    /// a raised BEAM exception through [`BifCallError`].
     ///
-    /// Arguments are validated and encoded eagerly before awaiting so the returned
-    /// future is `Send` without requiring `A: Sync`. If the target raises a BEAM
-    /// exception, returns `Err(BifCallError::Raised(raised))` so `?` runs local
-    /// Rust destructors and rethrows `(class, reason, stacktrace)` verbatim.
+    /// The call runs to completion or exception on that PID, sharing its
+    /// mailbox, process dictionary, links, and monitors. Use
+    /// `ctx.call(dest, req, timeout)` for bounded cross-process RPC. Rust code
+    /// that holds a `Node` can use `node.eval(module, function, args, timeout)`
+    /// to run on a separate BEAM process.
     ///
     /// # Errors
-    ///
-    /// Returns [`BifCallError`] on invalid MFA name, raised BEAM exception, codec
-    /// failure, or cancellation.
-    pub fn apply<A, Resp>(
+    /// Returns [`BifCallError`] on an invalid target, codec failure, or exception.
+    pub fn apply<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl EvalArgs,
     ) -> impl Future<Output = Result<Resp, BifCallError>> + Send + '_
     where
-        A: BeamEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
-        let prep = match &self.backend {
-            BifAsyncBackend::Host { host, .. } => {
-                if self.is_cancelled() {
-                    Err(BifCallError::Cancelled)
-                } else {
-                    host.encode_slice_detached(module, function, args)
-                        .map(|(m, f, a)| AsyncApplyPrep::Host(m, f, a))
-                }
-            }
-            #[cfg(all(
-                unix,
-                any(feature = "dev-reload", feature = "dev-reload-leaf"),
-                any(debug_assertions, feature = "force-dev-reload")
-            ))]
-            BifAsyncBackend::DevLeaf(bridge) => {
-                if bridge.is_cancelled() {
-                    Err(BifCallError::Cancelled)
-                } else {
-                    dev_leaf_intern_mfa(module, function).and_then(|(m, f)| {
-                        dev_leaf_encode_slice_list(args, &bridge.meta)
-                            .map(|a| AsyncApplyPrep::DevLeaf(m, f, a))
-                            .map_err(|e| BifCallError::from(EvalError::Encode(e)))
-                    })
-                }
-            }
-        };
-        async move {
-            match (prep?, &self.backend) {
-                (
-                    AsyncApplyPrep::Host(module, function, det_args),
-                    BifAsyncBackend::Host { handle, host },
-                ) => match handle.apply_beam_caught(&module, &function, det_args).await {
-                    Ok(det) => host.decode_reply(&det),
-                    Err(caught) => Err(BifCallError::from(host.raised_from_caught(&caught))),
-                },
-                #[cfg(all(
-                    unix,
-                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
-                    any(debug_assertions, feature = "force-dev-reload")
-                ))]
-                (
-                    AsyncApplyPrep::DevLeaf(mod_atom, fun_atom, args_list),
-                    BifAsyncBackend::DevLeaf(bridge),
-                ) => match bridge
-                    .await_step(PendingLeafStep::ApplyBeam {
-                        mod_atom,
-                        fun_atom,
-                        args_list,
-                        catch_exceptions: true,
-                    })
-                    .await
-                {
-                    DevLeafResumeVal::ApplyReturned(det) => {
-                        dev_leaf_decode_reply(&det, &bridge.meta)
-                    }
-                    DevLeafResumeVal::ApplyRaised {
-                        class_atom,
-                        reason,
-                        stacktrace,
-                    } => Err(BifCallError::from(dev_leaf_raised(
-                        class_atom,
-                        &reason,
-                        &stacktrace,
-                        &bridge.meta,
-                    ))),
-                    _ => Err(BifCallError::Cancelled),
-                },
-                #[cfg(all(
-                    unix,
-                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
-                    any(debug_assertions, feature = "force-dev-reload")
-                ))]
-                _ => Err(BifCallError::Cancelled),
-            }
-        }
+        let call = self.apply_caught(module, function, args);
+        async move { call.await?.map_err(BifCallError::from) }
     }
 
-    /// Calls `module:function(args)` on the caller's own `Pid`, returning any
-    /// caught BEAM exception as `Ok(Err(BeamRaised))`.
+    /// Calls `module:function(args)` on the caller's own PID, returning a BEAM
+    /// exception as `Ok(Err(BeamRaised))`.
     ///
     /// # Errors
-    ///
-    /// Returns [`BifCallError`] on invalid MFA name, codec failure, or cancellation.
-    pub fn apply_caught<A, Resp>(
+    /// Returns [`BifCallError`] on an invalid target, codec failure, or cancellation.
+    pub fn apply_caught<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl EvalArgs,
     ) -> impl Future<Output = Result<Result<Resp, BeamRaised>, BifCallError>> + Send + '_
     where
-        A: BeamEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
-        let prep = match &self.backend {
-            BifAsyncBackend::Host { host, .. } => {
-                if self.is_cancelled() {
-                    Err(BifCallError::Cancelled)
-                } else {
-                    host.encode_slice_detached(module, function, args)
-                        .map(|(m, f, a)| AsyncApplyPrep::Host(m, f, a))
-                }
-            }
-            #[cfg(all(
-                unix,
-                any(feature = "dev-reload", feature = "dev-reload-leaf"),
-                any(debug_assertions, feature = "force-dev-reload")
-            ))]
-            BifAsyncBackend::DevLeaf(bridge) => {
-                if bridge.is_cancelled() {
-                    Err(BifCallError::Cancelled)
-                } else {
-                    dev_leaf_intern_mfa(module, function).and_then(|(m, f)| {
-                        dev_leaf_encode_slice_list(args, &bridge.meta)
-                            .map(|a| AsyncApplyPrep::DevLeaf(m, f, a))
-                            .map_err(|e| BifCallError::from(EvalError::Encode(e)))
-                    })
-                }
-            }
-        };
-        async move {
-            match (prep?, &self.backend) {
-                (
-                    AsyncApplyPrep::Host(module, function, det_args),
-                    BifAsyncBackend::Host { handle, host },
-                ) => match handle.apply_beam_caught(&module, &function, det_args).await {
-                    Ok(det) => host.decode_reply(&det).map(Ok),
-                    Err(caught) => Ok(Err(host.raised_from_caught(&caught))),
-                },
-                #[cfg(all(
-                    unix,
-                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
-                    any(debug_assertions, feature = "force-dev-reload")
-                ))]
-                (
-                    AsyncApplyPrep::DevLeaf(mod_atom, fun_atom, args_list),
-                    BifAsyncBackend::DevLeaf(bridge),
-                ) => match bridge
-                    .await_step(PendingLeafStep::ApplyBeam {
-                        mod_atom,
-                        fun_atom,
-                        args_list,
-                        catch_exceptions: true,
-                    })
-                    .await
-                {
-                    DevLeafResumeVal::ApplyReturned(det) => {
-                        dev_leaf_decode_reply(&det, &bridge.meta).map(Ok)
-                    }
-                    DevLeafResumeVal::ApplyRaised {
-                        class_atom,
-                        reason,
-                        stacktrace,
-                    } => Ok(Err(dev_leaf_raised(
-                        class_atom,
-                        &reason,
-                        &stacktrace,
-                        &bridge.meta,
-                    ))),
-                    _ => Err(BifCallError::Cancelled),
-                },
-                #[cfg(all(
-                    unix,
-                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
-                    any(debug_assertions, feature = "force-dev-reload")
-                ))]
-                _ => Err(BifCallError::Cancelled),
-            }
-        }
+        self.apply_with_arity(module, function, args, None)
     }
 
-    /// Calls `target` (`M:F/A`) on the caller's own `Pid` with a heterogeneous
-    /// [`BeamCohortEncode`] tuple, checking `Args::ARITY == target.arity` before
-    /// encoding and returning caught BEAM exceptions as `Ok(Err(BeamRaised))`.
+    /// Calls a parsed MFA on the caller's own PID.
     ///
     /// # Errors
-    ///
-    /// Returns [`BifCallError`] on arity mismatch, encode failure, source-preserving
-    /// [`DecodeFailure`], or cancellation.
-    pub fn apply_typed_caught<Resp, Args>(
+    /// Returns [`BifCallError`] on arity mismatch, codec failure, or exception.
+    pub fn apply_mfa<Resp>(
         &mut self,
         target: impl Borrow<Mfa>,
-        args: Args,
+        args: impl EvalArgs,
+    ) -> impl Future<Output = Result<Resp, BifCallError>> + Send + '_
+    where
+        Resp: for<'de> BeamDecode<'de>,
+    {
+        let call = self.apply_mfa_caught(target, args);
+        async move { call.await?.map_err(BifCallError::from) }
+    }
+
+    /// Calls a parsed MFA on the caller's own PID, returning a BEAM exception
+    /// as `Ok(Err(BeamRaised))`.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] on arity mismatch, codec failure, or cancellation.
+    pub fn apply_mfa_caught<Resp>(
+        &mut self,
+        target: impl Borrow<Mfa>,
+        args: impl EvalArgs,
     ) -> impl Future<Output = Result<Result<Resp, BeamRaised>, BifCallError>> + Send + '_
     where
-        Args: BeamCohortEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
         let mfa = target.borrow();
-        let module = mfa.module.as_str().to_owned();
-        let function = mfa.function.as_str().to_owned();
-        let expected = mfa.arity;
-        let prep = match &self.backend {
-            BifAsyncBackend::Host { host, .. } => {
-                if self.is_cancelled() {
-                    Err(BifCallError::Cancelled)
-                } else if Args::ARITY != expected as usize {
-                    Err(BifCallError::from(EvalError::ArityMismatch {
-                        module: module.clone(),
-                        function: function.clone(),
-                        expected,
-                        got: Args::ARITY as u32,
-                    }))
-                } else {
-                    host.encode_cohort_detached(&args)
-                        .map(AsyncCohortPrep::Host)
-                        .map_err(|e| BifCallError::from(EvalError::Encode(e)))
-                }
+        self.apply_with_arity(
+            mfa.module.as_str(),
+            mfa.function.as_str(),
+            args,
+            Some(mfa.arity),
+        )
+    }
+
+    fn apply_with_arity<'ctx, Resp, Args: EvalArgs>(
+        &'ctx mut self,
+        module: &str,
+        function: &str,
+        args: Args,
+        expected: Option<u32>,
+    ) -> impl Future<Output = Result<Result<Resp, BeamRaised>, BifCallError>>
+    + Send
+    + 'ctx
+    + use<'ctx, 'inv, Resp, Args>
+    where
+        Resp: for<'de> BeamDecode<'de>,
+    {
+        let prep = check_apply_target(module, function, args.arity(), expected).and_then(|()| {
+            if self.is_cancelled() {
+                return Err(BifCallError::Cancelled);
             }
-            #[cfg(all(
-                unix,
-                any(feature = "dev-reload", feature = "dev-reload-leaf"),
-                any(debug_assertions, feature = "force-dev-reload")
-            ))]
-            BifAsyncBackend::DevLeaf(bridge) => {
-                if bridge.is_cancelled() {
-                    Err(BifCallError::Cancelled)
-                } else if Args::ARITY != expected as usize {
-                    Err(BifCallError::from(EvalError::ArityMismatch {
-                        module: module.clone(),
-                        function: function.clone(),
-                        expected,
-                        got: Args::ARITY as u32,
-                    }))
-                } else {
-                    dev_leaf_intern_mfa(&module, &function).and_then(|(m, f)| {
+            match &self.backend {
+                BifAsyncBackend::Host { host, .. } => host
+                    .encode_cohort_detached(&args)
+                    .map(AsyncCohortPrep::Host)
+                    .map_err(|e| BifCallError::from(EvalError::Encode(e))),
+                #[cfg(all(
+                    unix,
+                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                    any(debug_assertions, feature = "force-dev-reload")
+                ))]
+                BifAsyncBackend::DevLeaf(bridge) => {
+                    dev_leaf_intern_mfa(module, function).and_then(|(m, f)| {
                         dev_leaf_encode_cohort_list(&args, &bridge.meta)
                             .map(|a| AsyncCohortPrep::DevLeaf(m, f, a))
                             .map_err(|e| BifCallError::from(EvalError::Encode(e)))
                     })
                 }
             }
-        };
+        });
+        let (module, function) = (module.to_owned(), function.to_owned());
         drop(args);
         async move {
             match (prep?, &self.backend) {
@@ -3072,14 +2896,12 @@ impl<'inv> BifAsyncCtx<'inv> {
     ///
     /// Returns [`BifCallError`] on raised BEAM exception, encode failure,
     /// source-preserving [`DecodeFailure`], or cancellation.
-    pub fn call_fun<F, Args, Resp>(
+    pub fn call_fun<Resp>(
         &mut self,
-        fun: &F,
-        args: Args,
+        fun: &impl BeamEncode,
+        args: impl EvalArgs,
     ) -> impl Future<Output = Result<Resp, BifCallError>> + Send + '_
     where
-        F: BeamEncode,
-        Args: BeamCohortEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
         let prep = match &self.backend {
@@ -3163,14 +2985,12 @@ impl<'inv> BifAsyncCtx<'inv> {
     ///
     /// Returns [`BifCallError`] on encode failure, source-preserving [`DecodeFailure`],
     /// or cancellation.
-    pub fn call_fun_caught<F, Args, Resp>(
+    pub fn call_fun_caught<Resp>(
         &mut self,
-        fun: &F,
-        args: Args,
+        fun: &impl BeamEncode,
+        args: impl EvalArgs,
     ) -> impl Future<Output = Result<Result<Resp, BeamRaised>, BifCallError>> + Send + '_
     where
-        F: BeamEncode,
-        Args: BeamCohortEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
         let prep = match &self.backend {
@@ -3986,39 +3806,7 @@ impl<'inv> BifFiberCtx<'inv> {
         }
     }
 
-    fn pack_slice<A: BeamEncode>(&self, args: &[A]) -> Result<ImportArgPack, BifCallError> {
-        match &self.backend {
-            BifFiberBackend::Host { host, .. } => {
-                let (local_node, creation) = host.local_identity();
-                let mut builder = ImportArgBuilder::new(
-                    args.len(),
-                    &host.atoms,
-                    Some(&host.resources),
-                    Some(&host.nodes),
-                    &local_node,
-                    creation,
-                );
-                for arg in args {
-                    builder.push(arg).map_err(|err| match err {
-                        ImportError::Encode(e) => BifCallError::from(EvalError::Encode(e)),
-                        other => BifCallError::from(other),
-                    })?;
-                }
-                builder.finish().map_err(|err| match err {
-                    ImportError::Encode(e) => BifCallError::from(EvalError::Encode(e)),
-                    other => BifCallError::from(other),
-                })
-            }
-            #[cfg(all(
-                unix,
-                any(feature = "dev-reload", feature = "dev-reload-leaf"),
-                any(debug_assertions, feature = "force-dev-reload")
-            ))]
-            BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
-        }
-    }
-
-    fn pack_call_fun<F: BeamEncode, Args: BeamCohortEncode>(
+    fn pack_call_fun<F: BeamEncode, Args: EvalArgs>(
         &self,
         fun: &F,
         args: &Args,
@@ -4060,48 +3848,99 @@ impl<'inv> BifFiberCtx<'inv> {
         }
     }
 
-    /// Calls `module:function(args)` synchronously on the caller's own `Pid`.
+    /// Calls `module:function(args)` on the caller's own PID and propagates
+    /// a raised BEAM exception through [`BifCallError`].
+    ///
+    /// The call runs to completion or exception on that PID, sharing its
+    /// mailbox, process dictionary, links, and monitors. Use
+    /// `ctx.call(dest, req, timeout)` for bounded cross-process RPC. Rust code
+    /// that holds a `Node` can use `node.eval(module, function, args, timeout)`
+    /// to run on a separate BEAM process.
     ///
     /// # Errors
-    ///
-    /// Returns [`BifCallError`] on invalid MFA name, raised BEAM exception, codec
-    /// failure, or cancellation.
-    pub fn apply<A, Resp>(
+    /// Returns [`BifCallError`] on an invalid target, codec failure, or exception.
+    pub fn apply<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl EvalArgs,
     ) -> Result<Resp, BifCallError>
     where
-        A: BeamEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
-        match self.apply_caught(module, function, args)? {
-            Ok(val) => Ok(val),
-            Err(raised) => Err(BifCallError::from(raised)),
-        }
+        self.apply_caught(module, function, args)?
+            .map_err(BifCallError::from)
     }
 
-    /// Calls `module:function(args)` synchronously on the caller's own `Pid`,
-    /// returning any caught BEAM exception as `Ok(Err(BeamRaised))`.
+    /// Calls `module:function(args)` on the caller's own PID, returning a BEAM
+    /// exception as `Ok(Err(BeamRaised))`.
     ///
     /// # Errors
-    ///
-    /// Returns [`BifCallError`] on invalid MFA name, codec failure, or cancellation.
-    pub fn apply_caught<A, Resp>(
+    /// Returns [`BifCallError`] on an invalid target, codec failure, or cancellation.
+    pub fn apply_caught<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl EvalArgs,
     ) -> Result<Result<Resp, BeamRaised>, BifCallError>
     where
-        A: BeamEncode,
+        Resp: for<'de> BeamDecode<'de>,
+    {
+        self.apply_with_arity(module, function, args, None)
+    }
+
+    /// Calls a parsed MFA on the caller's own PID.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] on arity mismatch, codec failure, or exception.
+    pub fn apply_mfa<Resp>(
+        &mut self,
+        target: impl Borrow<Mfa>,
+        args: impl EvalArgs,
+    ) -> Result<Resp, BifCallError>
+    where
+        Resp: for<'de> BeamDecode<'de>,
+    {
+        self.apply_mfa_caught(target, args)?
+            .map_err(BifCallError::from)
+    }
+
+    /// Calls a parsed MFA on the caller's own PID, returning a BEAM exception
+    /// as `Ok(Err(BeamRaised))`.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] on arity mismatch, codec failure, or cancellation.
+    pub fn apply_mfa_caught<Resp>(
+        &mut self,
+        target: impl Borrow<Mfa>,
+        args: impl EvalArgs,
+    ) -> Result<Result<Resp, BeamRaised>, BifCallError>
+    where
+        Resp: for<'de> BeamDecode<'de>,
+    {
+        let mfa = target.borrow();
+        self.apply_with_arity(
+            mfa.module.as_str(),
+            mfa.function.as_str(),
+            args,
+            Some(mfa.arity),
+        )
+    }
+
+    fn apply_with_arity<Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: impl EvalArgs,
+        expected: Option<u32>,
+    ) -> Result<Result<Resp, BeamRaised>, BifCallError>
+    where
         Resp: for<'de> BeamDecode<'de>,
     {
         if self.is_cancelled() {
             return Err(BifCallError::Cancelled);
         }
-        validate_mfa_names(module, function)?;
+        check_apply_target(module, function, args.arity(), expected)?;
         #[cfg(all(
             unix,
             any(feature = "dev-reload", feature = "dev-reload-leaf"),
@@ -4109,88 +3948,6 @@ impl<'inv> BifFiberCtx<'inv> {
         ))]
         if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
             let (mod_atom, fun_atom) = dev_leaf_intern_mfa(module, function)?;
-            let args_list = dev_leaf_encode_slice_list(args, &bridge.meta)
-                .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
-            return match bridge.park_step(PendingLeafStep::ApplyBeam {
-                mod_atom,
-                fun_atom,
-                args_list,
-                catch_exceptions: true,
-            }) {
-                DevLeafResumeVal::ApplyReturned(det) => {
-                    dev_leaf_decode_reply(&det, &bridge.meta).map(Ok)
-                }
-                DevLeafResumeVal::ApplyRaised {
-                    class_atom,
-                    reason,
-                    stacktrace,
-                } => Ok(Err(dev_leaf_raised(
-                    class_atom,
-                    &reason,
-                    &stacktrace,
-                    &bridge.meta,
-                ))),
-                _ => Err(BifCallError::Cancelled),
-            };
-        }
-        let pack = self.pack_slice(args)?;
-        match self.apply_pack_caught(module, function, pack)? {
-            Ok(slab) => match &self.backend {
-                BifFiberBackend::Host { host, .. } => match host.decode_slab::<Resp>(&slab) {
-                    Ok(val) => Ok(Ok(val)),
-                    Err(error) => Err(BifCallError::from(EvalError::Decode {
-                        source: host.owned_term_from_slab(slab),
-                        error,
-                    })),
-                },
-                #[cfg(all(
-                    unix,
-                    any(feature = "dev-reload", feature = "dev-reload-leaf"),
-                    any(debug_assertions, feature = "force-dev-reload")
-                ))]
-                BifFiberBackend::DevLeaf(_) => Err(BifCallError::Cancelled),
-            },
-            Err(raised) => Ok(Err(raised)),
-        }
-    }
-
-    /// Calls `target` (`M:F/A`) on the caller's own `Pid` with a heterogeneous
-    /// [`BeamCohortEncode`] tuple, checking `Args::ARITY == target.arity` before
-    /// encoding and returning caught BEAM exceptions as `Ok(Err(BeamRaised))`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BifCallError`] on arity mismatch, encode failure, source-preserving
-    /// [`DecodeFailure`], or cancellation.
-    pub fn apply_typed_caught<Resp, Args>(
-        &mut self,
-        target: impl Borrow<Mfa>,
-        args: Args,
-    ) -> Result<Result<Resp, BeamRaised>, BifCallError>
-    where
-        Args: BeamCohortEncode,
-        Resp: for<'de> BeamDecode<'de>,
-    {
-        if self.is_cancelled() {
-            return Err(BifCallError::Cancelled);
-        }
-        let mfa = target.borrow();
-        if Args::ARITY != mfa.arity as usize {
-            return Err(BifCallError::from(EvalError::ArityMismatch {
-                module: mfa.module.as_str().to_owned(),
-                function: mfa.function.as_str().to_owned(),
-                expected: mfa.arity,
-                got: Args::ARITY as u32,
-            }));
-        }
-        #[cfg(all(
-            unix,
-            any(feature = "dev-reload", feature = "dev-reload-leaf"),
-            any(debug_assertions, feature = "force-dev-reload")
-        ))]
-        if let BifFiberBackend::DevLeaf(bridge) = &mut self.backend {
-            let (mod_atom, fun_atom) =
-                dev_leaf_intern_mfa(mfa.module.as_str(), mfa.function.as_str())?;
             let args_list = dev_leaf_encode_cohort_list(&args, &bridge.meta)
                 .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
             drop(args);
@@ -4237,7 +3994,7 @@ impl<'inv> BifFiberCtx<'inv> {
             BifFiberBackend::DevLeaf(_) => return Err(BifCallError::Cancelled),
         };
         drop(args);
-        match self.apply_pack_caught(mfa.module.as_str(), mfa.function.as_str(), pack)? {
+        match self.apply_pack_caught(module, function, pack)? {
             Ok(slab) => match &self.backend {
                 BifFiberBackend::Host { host, .. } => host.decode_slab_detailed(slab).map(Ok),
                 #[cfg(all(
@@ -4257,10 +4014,12 @@ impl<'inv> BifFiberCtx<'inv> {
     ///
     /// Returns [`BifCallError`] on raised BEAM exception, encode failure,
     /// source-preserving [`DecodeFailure`], or cancellation.
-    pub fn call_fun<F, Args, Resp>(&mut self, fun: &F, args: Args) -> Result<Resp, BifCallError>
+    pub fn call_fun<Resp>(
+        &mut self,
+        fun: &impl BeamEncode,
+        args: impl EvalArgs,
+    ) -> Result<Resp, BifCallError>
     where
-        F: BeamEncode,
-        Args: BeamCohortEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
         match self.call_fun_caught(fun, args)? {
@@ -4276,14 +4035,12 @@ impl<'inv> BifFiberCtx<'inv> {
     ///
     /// Returns [`BifCallError`] on encode failure, source-preserving [`DecodeFailure`],
     /// or cancellation.
-    pub fn call_fun_caught<F, Args, Resp>(
+    pub fn call_fun_caught<Resp>(
         &mut self,
-        fun: &F,
-        args: Args,
+        fun: &impl BeamEncode,
+        args: impl EvalArgs,
     ) -> Result<Result<Resp, BeamRaised>, BifCallError>
     where
-        F: BeamEncode,
-        Args: BeamCohortEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
         if self.is_cancelled() {
@@ -4996,105 +4753,99 @@ impl<'inv> BifThreadCtx<'inv> {
         }
     }
 
-    /// Calls `module:function(args)` on the caller's own `Pid`, blocking this
-    /// worker thread until the scheduler finishes the BEAM call.
+    /// Calls `module:function(args)` on the caller's own PID and propagates
+    /// a raised BEAM exception through [`BifCallError`].
+    ///
+    /// The call runs to completion or exception on that PID, sharing its
+    /// mailbox, process dictionary, links, and monitors. Use
+    /// `ctx.call(dest, req, timeout)` for bounded cross-process RPC. Rust code
+    /// that holds a `Node` can use `node.eval(module, function, args, timeout)`
+    /// to run on a separate BEAM process.
     ///
     /// # Errors
-    ///
-    /// Returns [`BifCallError`] on invalid MFA name, raised BEAM exception, codec
-    /// failure, or cancellation.
-    pub fn apply<A, Resp>(
+    /// Returns [`BifCallError`] on an invalid target, codec failure, or exception.
+    pub fn apply<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl EvalArgs,
     ) -> Result<Resp, BifCallError>
     where
-        A: BeamEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
-        match self.apply_caught(module, function, args)? {
-            Ok(val) => Ok(val),
-            Err(raised) => Err(BifCallError::from(raised)),
-        }
+        self.apply_caught(module, function, args)?
+            .map_err(BifCallError::from)
     }
 
-    /// Calls `module:function(args)` on the caller's own `Pid`, returning any
-    /// caught BEAM exception as `Ok(Err(BeamRaised))`.
+    /// Calls `module:function(args)` on the caller's own PID, returning a BEAM
+    /// exception as `Ok(Err(BeamRaised))`.
     ///
     /// # Errors
-    ///
-    /// Returns [`BifCallError`] on invalid MFA name, codec failure, or cancellation.
-    pub fn apply_caught<A, Resp>(
+    /// Returns [`BifCallError`] on an invalid target, codec failure, or cancellation.
+    pub fn apply_caught<Resp>(
         &mut self,
         module: &str,
         function: &str,
-        args: &[A],
+        args: impl EvalArgs,
     ) -> Result<Result<Resp, BeamRaised>, BifCallError>
     where
-        A: BeamEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
-        if self.is_cancelled() {
-            return Err(BifCallError::Cancelled);
-        }
-        match &self.backend {
-            BifThreadBackend::Host { raw_ctx, host } => {
-                let (m, f, det_args) = host.encode_slice_detached(module, function, args)?;
-                match raw_ctx
-                    .apply_beam(m, f, det_args, true)
-                    .ok_or(BifCallError::Cancelled)?
-                {
-                    Ok(det) => host.decode_reply(&det).map(Ok),
-                    Err(caught) => Ok(Err(host.raised_from_caught(&caught))),
-                }
-            }
-            #[cfg(all(
-                unix,
-                any(feature = "dev-reload", feature = "dev-reload-leaf"),
-                any(debug_assertions, feature = "force-dev-reload")
-            ))]
-            BifThreadBackend::DevLeaf(bridge) => {
-                let (mod_atom, fun_atom) = dev_leaf_intern_mfa(module, function)?;
-                let args_list = dev_leaf_encode_slice_list(args, &bridge.meta)
-                    .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
-                match bridge.apply_raw(mod_atom, fun_atom, args_list)? {
-                    Ok(det) => dev_leaf_decode_reply(&det, &bridge.meta).map(Ok),
-                    Err(raised) => Ok(Err(raised)),
-                }
-            }
-        }
+        self.apply_with_arity(module, function, args, None)
     }
 
-    /// Calls `target` (`M:F/A`) on the caller's own `Pid` with a heterogeneous
-    /// [`BeamCohortEncode`] tuple, checking `Args::ARITY == target.arity` before
-    /// encoding and returning caught BEAM exceptions as `Ok(Err(BeamRaised))`.
+    /// Calls a parsed MFA on the caller's own PID.
     ///
     /// # Errors
-    ///
-    /// Returns [`BifCallError`] on arity mismatch, encode failure, source-preserving
-    /// [`DecodeFailure`], or cancellation.
-    pub fn apply_typed_caught<Resp, Args>(
+    /// Returns [`BifCallError`] on arity mismatch, codec failure, or exception.
+    pub fn apply_mfa<Resp>(
         &mut self,
         target: impl Borrow<Mfa>,
-        args: Args,
+        args: impl EvalArgs,
+    ) -> Result<Resp, BifCallError>
+    where
+        Resp: for<'de> BeamDecode<'de>,
+    {
+        self.apply_mfa_caught(target, args)?
+            .map_err(BifCallError::from)
+    }
+
+    /// Calls a parsed MFA on the caller's own PID, returning a BEAM exception
+    /// as `Ok(Err(BeamRaised))`.
+    ///
+    /// # Errors
+    /// Returns [`BifCallError`] on arity mismatch, codec failure, or cancellation.
+    pub fn apply_mfa_caught<Resp>(
+        &mut self,
+        target: impl Borrow<Mfa>,
+        args: impl EvalArgs,
     ) -> Result<Result<Resp, BeamRaised>, BifCallError>
     where
-        Args: BeamCohortEncode,
+        Resp: for<'de> BeamDecode<'de>,
+    {
+        let mfa = target.borrow();
+        self.apply_with_arity(
+            mfa.module.as_str(),
+            mfa.function.as_str(),
+            args,
+            Some(mfa.arity),
+        )
+    }
+
+    fn apply_with_arity<Resp>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: impl EvalArgs,
+        expected: Option<u32>,
+    ) -> Result<Result<Resp, BeamRaised>, BifCallError>
+    where
         Resp: for<'de> BeamDecode<'de>,
     {
         if self.is_cancelled() {
             return Err(BifCallError::Cancelled);
         }
-        let mfa = target.borrow();
-        if Args::ARITY != mfa.arity as usize {
-            return Err(BifCallError::from(EvalError::ArityMismatch {
-                module: mfa.module.as_str().to_owned(),
-                function: mfa.function.as_str().to_owned(),
-                expected: mfa.arity,
-                got: Args::ARITY as u32,
-            }));
-        }
+        check_apply_target(module, function, args.arity(), expected)?;
         match &self.backend {
             BifThreadBackend::Host { raw_ctx, host } => {
                 let det_args = host
@@ -5102,12 +4853,7 @@ impl<'inv> BifThreadCtx<'inv> {
                     .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
                 drop(args);
                 match raw_ctx
-                    .apply_beam(
-                        mfa.module.as_str().to_owned(),
-                        mfa.function.as_str().to_owned(),
-                        det_args,
-                        true,
-                    )
+                    .apply_beam(module.to_owned(), function.to_owned(), det_args, true)
                     .ok_or(BifCallError::Cancelled)?
                 {
                     Ok(det) => host.decode_reply_detailed(&det).map(Ok),
@@ -5120,8 +4866,7 @@ impl<'inv> BifThreadCtx<'inv> {
                 any(debug_assertions, feature = "force-dev-reload")
             ))]
             BifThreadBackend::DevLeaf(bridge) => {
-                let (mod_atom, fun_atom) =
-                    dev_leaf_intern_mfa(mfa.module.as_str(), mfa.function.as_str())?;
+                let (mod_atom, fun_atom) = dev_leaf_intern_mfa(module, function)?;
                 let args_list = dev_leaf_encode_cohort_list(&args, &bridge.meta)
                     .map_err(|e| BifCallError::from(EvalError::Encode(e)))?;
                 drop(args);
@@ -5139,10 +4884,12 @@ impl<'inv> BifThreadCtx<'inv> {
     ///
     /// Returns [`BifCallError`] on raised BEAM exception, encode failure,
     /// source-preserving [`DecodeFailure`], or cancellation.
-    pub fn call_fun<F, Args, Resp>(&mut self, fun: &F, args: Args) -> Result<Resp, BifCallError>
+    pub fn call_fun<Resp>(
+        &mut self,
+        fun: &impl BeamEncode,
+        args: impl EvalArgs,
+    ) -> Result<Resp, BifCallError>
     where
-        F: BeamEncode,
-        Args: BeamCohortEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
         match self.call_fun_caught(fun, args)? {
@@ -5158,14 +4905,12 @@ impl<'inv> BifThreadCtx<'inv> {
     ///
     /// Returns [`BifCallError`] on encode failure, source-preserving [`DecodeFailure`],
     /// or cancellation.
-    pub fn call_fun_caught<F, Args, Resp>(
+    pub fn call_fun_caught<Resp>(
         &mut self,
-        fun: &F,
-        args: Args,
+        fun: &impl BeamEncode,
+        args: impl EvalArgs,
     ) -> Result<Result<Resp, BeamRaised>, BifCallError>
     where
-        F: BeamEncode,
-        Args: BeamCohortEncode,
         Resp: for<'de> BeamDecode<'de>,
     {
         if self.is_cancelled() {

@@ -28,9 +28,9 @@ any other child process, and each side calls the other directly.
   developers: a supervisor is a process that starts child processes and
   restarts them when they fail.
 - **Calling Elixir from Rust with types (`#[beam_module]`, `#[import]`):** A
-  body-less Rust signature such as `fn calculate(region: String,
+  body-less Rust signature such as `fn calculate(region: &str,
   subtotal_cents: i64) -> i64` becomes a function that runs
-  `Fulfillment.TaxPolicy.calculate/2`. When the Elixir code raises, Rust gets
+  `Fulfillment.TaxPolicy.calculate!/2`. When the Elixir code raises, Rust gets
   `ImportError::Raised` with the Elixir exception instead of a crash. For
   Elixir developers: a Rust `Result` is either `Ok(value)` or `Err(error)`,
   much like `{:ok, value}` and `{:error, reason}`.
@@ -51,7 +51,7 @@ any other child process, and each side calls the other directly.
    Rust then calls Elixir's `Checkout.place_order("mug", 2, "US-CA")`, which
    asks the cache for the price and reserves two mugs.
 2. **Step 2 - Call Elixir from Rust:** Rust asks the cache for a poster's
-   price, then calls `TaxPolicy.calculate/2` through the typed import for
+   price, then calls `TaxPolicy.calculate!/2` through the typed import for
    Germany. For `"Atlantis"`, which has no tax rate, the Elixir function raises
    and Rust receives `ImportError::Raised` with the exception message.
 3. **Step 3 - Share the catalog and inspect the cache:** Elixir returns the
@@ -77,7 +77,7 @@ Read the files in this order:
 | `src/catalog_resource.rs` | **DREAM (Rust)** | `CatalogIndex`, the `#[resource]` that Rust and Elixir share |
 | `beam/lib/fulfillment/checkout.ex` | **DREAM (Elixir)** | Places orders with `GenServer.call/2` and reads the cache state with `DreamVM.Native.inspect_state/1` |
 | `beam/lib/fulfillment/tax_policy.ex` | **DREAM (Elixir)** | Regional tax rates; raises for an unknown region |
-| `src/tax_import.rs` | **DREAM (Rust)** | The `#[beam_module]` declaration that calls `TaxPolicy.calculate/2` from Rust |
+| `src/tax_import.rs` | **DREAM (Rust)** | The `#[beam_module]` declaration that calls `TaxPolicy.calculate!/2` from Rust |
 | `beam/updates/tax_policy.ex` | **DREAM (Elixir)** | The next version of `TaxPolicy`, which Step 4 loads into the running program |
 | `beam/lib/fulfillment/application.ex` | **Host Support (OTP)** | The Elixir supervisor that starts the Rust cache with `DreamVM.Native.spawn_link/3` |
 | `src/lib.rs` | **Host Support** | Makes the service a library, so `dreamvm test` can load it into the ExUnit VM |

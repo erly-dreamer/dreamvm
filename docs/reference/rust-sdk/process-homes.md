@@ -90,7 +90,7 @@ impl AsyncHandleCall<FetchAdjusted> for Ledger {
         cx: &mut SerializedServiceContext<'_>,
     ) -> TypedCallReply<Result<i64, String>, Self> {
         let abs_delta: i64 = match cx
-            .apply_typed_caught(&mfa!("erlang", "abs", 1), (req.delta,))
+            .apply_mfa_caught(&mfa!("erlang", "abs", 1), (req.delta,))
             .await
         {
             Ok(value) => value,
@@ -407,7 +407,7 @@ parameter:
 All three contexts are invariant in `'inv` so they cannot be escaped or unified
 with `'static`, and they share the same capability surface (`pid()`,
 `is_cancelled()`, `resource_owner()`, `apply`, `apply_caught`,
-`apply_typed_caught`, `call_fun`, `call_fun_caught`, `call`, `send`, `sleep`,
+`apply_mfa_caught`, `call_fun`, `call_fun_caught`, `call`, `send`, `sleep`,
 `pdict_get`, `pdict_put`, and `#[import(process)]` wrappers):
 
 - **Caller identity and mailbox preservation:** Reentrant BIFs share `self()`

@@ -177,7 +177,7 @@ run() ->
     assert!(!loaded_before);
     let match_count: i64 = vm
         .node()
-        .eval_blocking::<i64, i64>("host_trap_and_asn1_probe", "run", &[], TIMEOUT)
+        .eval_blocking::<i64>("host_trap_and_asn1_probe", "run", (), TIMEOUT)
         .expect("run probe");
     assert_eq!(match_count, 2);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
@@ -227,7 +227,7 @@ stop(_State) ->
         .expect("compile stalled_stop_app");
     let started: Atom = vm
         .node()
-        .eval_blocking::<i64, Atom>("stalled_stop_app", "install_and_start", &[], TIMEOUT)
+        .eval_blocking::<Atom>("stalled_stop_app", "install_and_start", (), TIMEOUT)
         .expect("start stalled_stop_app");
     assert_eq!(started, atom("ok"));
 
@@ -333,10 +333,10 @@ fn init_start_and_boot_report_failures_and_refuse_overlap() {
     // A second init cannot register: the start fails at once and the first init stays.
     let (result, same_init): ((Atom, Atom), bool) = vm
         .node()
-        .eval_blocking::<i64, _>(
+        .eval_blocking::<_>(
             "host_init_probe",
             "second_start",
-            &[],
+            (),
             Duration::from_secs(3),
         )
         .expect("a second start returns");
@@ -346,10 +346,10 @@ fn init_start_and_boot_report_failures_and_refuse_overlap() {
     // A boot process that fails outside the boot driver's own reports still answers.
     let malformed: Atom = vm
         .node()
-        .eval_blocking::<i64, _>(
+        .eval_blocking::<_>(
             "host_init_probe",
             "malformed_boot",
-            &[],
+            (),
             Duration::from_secs(3),
         )
         .expect("a malformed boot returns");
@@ -358,7 +358,7 @@ fn init_start_and_boot_report_failures_and_refuse_overlap() {
     // A boot request while another boot runs is refused; the running boot still answers.
     let (first, second): (Atom, (Atom, Atom)) = vm
         .node()
-        .eval_blocking::<i64, _>("host_init_probe", "overlapping_boot", &[], TIMEOUT)
+        .eval_blocking::<_>("host_init_probe", "overlapping_boot", (), TIMEOUT)
         .expect("overlapping boots return");
     assert_eq!(first, atom("ok"));
     assert_eq!(second, (atom("error"), atom("already_booting")));
@@ -366,12 +366,7 @@ fn init_start_and_boot_report_failures_and_refuse_overlap() {
     // A boot process killed before it reports answers its caller and frees the next boot.
     let (killed, next): ((Atom, (Atom, Atom)), Atom) = vm
         .node()
-        .eval_blocking::<i64, _>(
-            "host_init_probe",
-            "killed_boot",
-            &[],
-            Duration::from_secs(3),
-        )
+        .eval_blocking::<_>("host_init_probe", "killed_boot", (), Duration::from_secs(3))
         .expect("a killed boot returns");
     assert_eq!(
         killed,
@@ -411,7 +406,7 @@ fn init_answers_requests_while_it_shuts_the_kernel_down() {
     let vm = probe_vm();
     let (result, (status, argument)): (Atom, ((Atom, Atom), Atom)) = vm
         .node()
-        .eval_blocking::<i64, _>("host_init_probe", "asking_shutdown", &[], TIMEOUT)
+        .eval_blocking::<_>("host_init_probe", "asking_shutdown", (), TIMEOUT)
         .expect("shutdown returns with the kernel process's answers");
     assert_eq!(result, atom("ok"));
     assert_eq!(status, (atom("stopping"), atom("started")));

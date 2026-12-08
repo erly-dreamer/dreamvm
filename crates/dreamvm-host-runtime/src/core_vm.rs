@@ -7419,7 +7419,7 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
         let mut pure_sb = ScriptSandboxBuilder::new().build().expect("PureScript");
         assert!(
             matches!(
-                pure_sb.eval_call::<_, bool>("erlang", "is_alive", (), 10_000),
+                pure_sb.eval_call::<bool>("erlang", "is_alive", (), 10_000),
                 Err(ScriptEvalError::Undef { .. })
             ),
             "PureScript (Ring 0) must still gate erlang:is_alive/0"

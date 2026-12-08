@@ -73,7 +73,7 @@ fn run_scenario(scenario: &str, seed: u64) -> OwnedTerm {
     }
     for peer in ["node_b", "node_c"] {
         let started: Atom = cluster
-            .call_on(peer, "lease_sim_suite", "start_peer", &[] as &[Atom], 1_000)
+            .call_on(peer, "lease_sim_suite", "start_peer", (), 1_000)
             .expect("start worker");
         assert_eq!(started.as_str(), "ok");
     }
@@ -82,7 +82,7 @@ fn run_scenario(scenario: &str, seed: u64) -> OwnedTerm {
             "node_a",
             "lease_sim_suite",
             scenario,
-            &[] as &[Atom],
+            (),
             50_000,
         )
         .expect("scenario finishes")
@@ -124,11 +124,8 @@ fn walkthrough_timeline_is_schedule_invariant(sim: &mut SimVm) -> OwnedTerm {
     for beam in lease_beams() {
         sim.load_beam(beam).expect("load module");
     }
-    let args = [
-        Atom::from_static("job_lease_fenced"),
-        Atom::from_static("split"),
-    ];
-    sim.call("lease_sim_suite", "timeline", &args, 10_000)
+    let args = (Atom::from_static("job_lease_fenced"), Atom::from_static("split"));
+    sim.call("lease_sim_suite", "timeline", args, 10_000)
         .expect("timeline runs")
 }
 

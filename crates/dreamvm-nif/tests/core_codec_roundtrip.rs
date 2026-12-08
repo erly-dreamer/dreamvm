@@ -1106,8 +1106,8 @@ fn turn_byte_scratch_o1_pages_and_cohort_scalar_return() {
 
     let atoms = AtomTable::with_bootstrap();
     let mut owner = RegionOwner::with_capacity(64, 16);
-    let mut out = [RawWord::NIL; dreamvm_nif::core_codec::MAX_BEAM_COHORT_ARITY];
-    let len = dreamvm_nif::encode_cohort_onto_owner(
+    let mut out = [RawWord::NIL; dreamvm_nif::core_codec::INLINE_EVAL_ARITY];
+    let len = dreamvm_nif::with_encoded_eval_args(
         &(10i64, 20i64, 30i64),
         &mut owner,
         &atoms,
@@ -1115,7 +1115,10 @@ fn turn_byte_scratch_o1_pages_and_cohort_scalar_return() {
         None,
         "nonode@nohost",
         0,
-        &mut out,
+        |_, roots| {
+            out[..roots.len()].copy_from_slice(roots);
+            Ok(roots.len())
+        },
     )
     .unwrap();
     assert_eq!(len, 3);

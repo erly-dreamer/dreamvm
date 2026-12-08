@@ -20,7 +20,10 @@ path; a Rust-only `actors` runtime returns `Unavailable`.
 - **Function name and arity:** Each body-less signature inside the `mod` block
   carries `#[import]` or `#[import(process)]`. The Rust identifier converts to
   snake case for the BEAM function name (`HTTPStatus` -> `http_status`,
-  `r#type` -> `type`), and the parameter count is the BEAM arity. Declarations
+  `r#type` -> `type`). Use `#[import(name = "valid?")]` to bind an exact BEAM
+  name. Distinct Rust names can bind different arities of the same BEAM
+  function. Two imports for the same module, function, and arity conflict.
+  Declarations
   cannot be `async`, take `self`, or declare type parameters. Visibility,
   rustdoc comments, and declaration attributes such as `#[cfg]` and
   `#[deprecated]` are preserved: a `cfg` gates the declaration's registration
@@ -59,8 +62,8 @@ mod catalog {
 # fn main() {}
 ```
 
-Declaring an imported function as `-> Result<Out, DomainErr>` (where both `Out`
-and `DomainErr` implement `Decode`) maps `{ok, Out}` to `Ok(Out)` and
+Declaring `Result<Out, DomainErr>` or an alias of it (where both types
+implement `Decode`) maps `{ok, Out}` to `Ok(Out)` and
 `{error, DomainErr}` to `Err(ImportError::Domain(err))`, while any unexpected
 return shape produces `Err(ImportError::ResultDecode(DecodeFailure))` retaining
 the raw term and field path:
@@ -79,10 +82,12 @@ pub enum PricingError {
     OutOfStock,
 }
 
+pub type QuoteResult = Result<Quote, PricingError>;
+
 #[beam_module("Elixir.MyApp.Pricing")]
 pub mod pricing {
     #[import]
-    pub fn quote(sku: &str, qty: u64) -> Result<Quote, PricingError>;
+    pub fn quote(sku: &str, qty: u64) -> QuoteResult;
 }
 
 async fn check_quote(node: &Node) -> Result<Quote, ImportError<PricingError>> {
@@ -90,6 +95,11 @@ async fn check_quote(node: &Node) -> Result<Quote, ImportError<PricingError>> {
 }
 # fn main() {}
 ```
+
+The same policy applies when a prepared `#[import(process)]` resumes a service
+callback. For a manually decoded return type, implement `ImportResultPolicy`
+or use `#[import(bare)]` to decode the entire returned term. `bare` also lets
+Rust receive the decoded `Result<T, E>` as the success value.
 
 Each `#[beam_module]` generates three explicit caller-scoped submodules for
 every `#[import]` declaration:
@@ -132,7 +142,7 @@ and failure boundary:
 # use dreamvm::prelude::*;
 # use dreamvm::process::EvalError;
 async fn absolute(node: &Node) -> Result<i64, EvalError> {
-    node.eval("erlang", "abs", vec![-42_i64], std::time::Duration::from_secs(2))
+    node.eval::<i64>("erlang", "abs", (-42_i64,), std::time::Duration::from_secs(2))
         .await
 }
 ```
@@ -147,16 +157,17 @@ use dreamvm::process::Mfa;
 # let vm = Vm::start_blocking(VmConfig::new())?;
 # let node = vm.node();
 let absolute: Mfa = "erlang:abs/1".parse()?;
-let result: i64 = node.eval_mfa_blocking(&absolute, &[-42_i64], std::time::Duration::from_secs(2))?;
+let result: i64 = node.eval_mfa_blocking(&absolute, (-42_i64,), std::time::Duration::from_secs(2))?;
 # Ok(()) }
 ```
 
 `eval_mfa` and `eval_mfa_blocking` check the MFA's arity against the argument
 count first; a mismatch returns `EvalError::ArityMismatch` without running
-anything. Both async and blocking forms accept any `EvalArgs` implementation:
-slices (`&[T]`), arrays (`[T; N]`), `Vec<T>`, or heterogeneous tuples `()`
-through 16 elements `(A0, A1, ...)`. Pass `((x, y),)` for a single 2-tuple
-argument.
+anything. Eval and apply share `EvalArgs`. Use `()` for no arguments,
+`(value,)` for one, `((x, y),)` for one BEAM tuple, and `(items,)` for one
+BEAM list. Tuples support up to 16 arguments. Slices, arrays, and vectors
+support up to 255. Use `&[OwnedTerm]` when a dynamic argument list mixes types.
+The async methods encode borrowed arguments before returning the future.
 
 If BEAM code raises, the helper exits and the caller receives
 `EvalError::Raised { class, reason }`. When the target is not exported, the
@@ -165,8 +176,7 @@ function is `Raised`. On timeout, DREAM kills the helper and returns
 `EvalError::Timeout`. A module or function name that cannot be a BEAM atom
 returns `EvalError::InvalidModuleName` or `EvalError::InvalidFunctionName`
 before dispatch. A return value that does not decode returns
-`EvalError::Decode`, retaining the returned term in `source` (or
-`EvalError::ResultDecode` for typed cohort calls).
+`EvalError::ResultDecode`, retaining the returned term and decode path.
 
 ### Isolated calls from a fiber
 

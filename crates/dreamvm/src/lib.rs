@@ -371,7 +371,9 @@ pub mod codec {
         BeamDecode as Decode, BeamEncode as Encode, CoreDecodeError as DecodeError,
         CoreEncodeError as EncodeError, DecodeFailure,
     };
-    pub use dreamvm_nif::{BeamException, BigInt, ByteList, Bytes, ExceptionClass, OwnedTerm};
+    pub use dreamvm_nif::{
+        BeamException, BigInt, ByteList, Bytes, EvalArgs, ExceptionClass, OwnedTerm,
+    };
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
 
     pub mod raw {
@@ -379,9 +381,7 @@ pub mod codec {
         //!
         //! **Stability: internal.**
         pub use dreamvm_core_word::{BrandWord, RawWord};
-        pub use dreamvm_nif::core_codec::{
-            BeamCohortEncode, TermSink, TurnDecoder, encode_to_bif_ctx,
-        };
+        pub use dreamvm_nif::core_codec::{EvalArgs, TermSink, TurnDecoder, encode_to_bif_ctx};
     }
 }
 
@@ -1064,7 +1064,7 @@ pub mod imports {
     pub use dreamvm_nif::imports::ProcessImport;
     pub use dreamvm_nif::{
         BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration, ImportError,
-        registered_beam_module_imports,
+        ImportResultPolicy, registered_beam_module_imports,
     };
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }

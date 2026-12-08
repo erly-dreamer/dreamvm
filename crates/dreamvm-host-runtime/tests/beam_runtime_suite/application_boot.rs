@@ -35,7 +35,7 @@ fn elixir_starts_and_compiles_a_module() {
         .eval_blocking("Elixir.Code", "compile_string", &[source], TIMEOUT)
         .expect("Code.compile_string defines the module");
     let answer: Atom = node
-        .eval_blocking::<OwnedTerm, Atom>("Elixir.BootProbe", "go", &[], TIMEOUT)
+        .eval_blocking::<Atom>("Elixir.BootProbe", "go", (), TIMEOUT)
         .expect("the compiled module runs");
     assert_eq!(answer, atom("ok"));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

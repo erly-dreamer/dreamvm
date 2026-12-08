@@ -440,10 +440,10 @@ end
         config = config.with_beam_bytes(beam(module));
     }
     let vm = Vm::start_blocking(config).expect("DREAM starts");
-    let result = vm.node().eval_blocking::<RawWord, erly_beam::Atom>(
+    let result = vm.node().eval_blocking::<erly_beam::Atom>(
         "Elixir.WrapperProbe",
         "vm_entry",
-        &[],
+        (),
         Duration::from_secs(5),
     );
     assert_eq!(result.expect("wrapper VM probe"), atom("ok"));

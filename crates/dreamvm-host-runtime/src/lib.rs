@@ -165,8 +165,8 @@ pub use dreamvm_core_exec::sim_cluster_multi::{
 use dreamvm_core_jit as _;
 #[cfg(feature = "runtime-base")]
 pub use dreamvm_nif::{
-    BeamCohortEncode, BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration,
-    DecodeFailure, mfa, registered_beam_module_imports,
+    BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration, DecodeFailure,
+    EvalArgs, mfa, registered_beam_module_imports,
 };
 #[cfg(all(feature = "runtime-base", feature = "cluster"))]
 pub use embedded_node::{
@@ -202,7 +202,7 @@ pub use sdk::{
     AsyncCall, AsyncCtx, AsyncHandleCall, AtomInternError, AtomLimit, AutoShutdown,
     BeamEnvironment, BeamEnvironmentError, BirthMonitorReceipt, BoundedEvalError, CallError, Child,
     ChildType, ConfigError, DEFAULT_STACK_BYTES, DeferredCallReply, Delivery, DownObject,
-    EntryBudget, EvalArgs, EvalError, FiberApplyError, FiberCallError, FiberSendError, HandleCall,
+    EntryBudget, EvalError, FiberApplyError, FiberCallError, FiberSendError, HandleCall,
     HibernateAfter, IntoNodeDest, IntoServiceInit, IntoStopReason, IntrospectionError, LimitError,
     MemoryStats, Modules, MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError,
     NodeDownReason, NodeInfo, NodeType, OsSignal, PidScopeError, ProcessDest, ProcessEffectError,

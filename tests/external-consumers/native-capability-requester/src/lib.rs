@@ -926,7 +926,7 @@ mod tests {
         let _reference = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             // Eval is an independent public isolated driver, available in
             // both feature compositions. Do not infer dependency features.
-            let beam = match fiber.eval::<Vec<u64>, u64>(
+            let beam = match fiber.eval::<u64>(
                 "erlang", "length", &[vec![1_u64, 2, 3]], Duration::from_secs(5),
             ) {
                 Ok(3) => true,

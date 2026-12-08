@@ -181,7 +181,7 @@ fn load_beam_bytes_reports_old_code_in_use() {
     let node = vm.node();
     node.load_beam_bytes_blocking(&HELD).expect("first load");
     let _holder: Pid = node
-        .eval_blocking::<OwnedTerm, _>("load_held", "hold", &[], TIMEOUT)
+        .eval_blocking::<_>("load_held", "hold", (), TIMEOUT)
         .expect("a process holds the first generation");
     node.load_beam_bytes_blocking(&HELD).expect("second load");
     assert_raised(&node.load_beam_bytes_blocking(&HELD), "not_purged");

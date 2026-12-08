@@ -1253,7 +1253,7 @@ pub fn config_expr_to_owned_term(value: &ConfigValue, node: &Node) -> Result<Own
         ConfigValue::Term(term) => Ok(term.clone()),
         ConfigValue::Elixir(expr) => {
             let t = expr.trim();
-            node.eval_blocking::<String, (OwnedTerm, OwnedTerm)>(
+            node.eval_blocking::<(OwnedTerm, OwnedTerm)>(
                 "Elixir.Code",
                 "eval_string",
                 &[t.to_owned()],
@@ -1298,7 +1298,7 @@ fn extract_binary_bytes(
     if let Ok(utf8) = bin_term.decode::<String>() {
         return Ok(utf8.into_bytes());
     }
-    node.eval_blocking::<OwnedTerm, Vec<u8>>(
+    node.eval_blocking::<Vec<u8>>(
         "erlang",
         "binary_to_list",
         std::slice::from_ref(bin_term),
@@ -1378,10 +1378,10 @@ fn parse_app_compile_env_keys(
 pub fn discover_live_config_metadata(node: &Node) -> Result<ConfigEnvMetadata, String> {
     let mut meta = ConfigEnvMetadata::default();
     let loaded = node
-        .eval_blocking::<OwnedTerm, Vec<(Atom, OwnedTerm, OwnedTerm)>>(
+        .eval_blocking::<Vec<(Atom, OwnedTerm, OwnedTerm)>>(
             "application",
             "loaded_applications",
-            &[],
+            (),
             Duration::from_secs(2),
         )
         .map_err(|e| format!("application:loaded_applications/0 failed: {e}"))?;
@@ -1389,7 +1389,7 @@ pub fn discover_live_config_metadata(node: &Node) -> Result<ConfigEnvMetadata, S
     for (app_atom, _, _) in loaded {
         let app_str = app_atom.as_str().to_owned();
         let mod_term = node
-            .eval_blocking::<OwnedTerm, OwnedTerm>(
+            .eval_blocking::<OwnedTerm>(
                 "application",
                 "get_key",
                 &[
@@ -1408,7 +1408,7 @@ pub fn discover_live_config_metadata(node: &Node) -> Result<ConfigEnvMetadata, S
             && mod_atom.as_str() != "[]"
         {
             let exported = node
-                .eval_blocking::<OwnedTerm, bool>(
+                .eval_blocking::<bool>(
                     "erlang",
                     "function_exported",
                     &[
@@ -1440,7 +1440,7 @@ pub fn discover_live_config_metadata(node: &Node) -> Result<ConfigEnvMetadata, S
         let name_term = OwnedTerm::encode(&app_file_chars)
             .map_err(|e| format!("failed to encode `{app_str}.app` filename: {e}"))?;
         let where_term = node
-            .eval_blocking::<OwnedTerm, OwnedTerm>(
+            .eval_blocking::<OwnedTerm>(
                 "code",
                 "where_is_file",
                 &[name_term],
@@ -1454,7 +1454,7 @@ pub fn discover_live_config_metadata(node: &Node) -> Result<ConfigEnvMetadata, S
             continue;
         }
         let file_term = node
-            .eval_blocking::<OwnedTerm, OwnedTerm>(
+            .eval_blocking::<OwnedTerm>(
                 "erl_prim_loader",
                 "get_file",
                 &[where_term],
@@ -1490,7 +1490,7 @@ fn eval_expect_ok(
     args: &[OwnedTerm],
     timeout: Duration,
 ) -> Result<(), String> {
-    match node.eval_blocking::<OwnedTerm, OwnedTerm>(module, function, args, timeout) {
+    match node.eval_blocking::<OwnedTerm>(module, function, args, timeout) {
         Ok(resp) if is_ok_atom(&resp) => Ok(()),
         Ok(other) => Err(format!(
             "{module}:{function}/{} returned {other:?}",
@@ -1510,7 +1510,7 @@ fn normalize_logger_primary_level(val: &OwnedTerm) -> OwnedTerm {
 
 fn logger_default_primary_level(node: &Node, timeout: Duration) -> Result<OwnedTerm, String> {
     let mod_term = node
-        .eval_blocking::<OwnedTerm, OwnedTerm>(
+        .eval_blocking::<OwnedTerm>(
             "application",
             "get_key",
             &[
@@ -1543,7 +1543,7 @@ fn logger_default_primary_level(node: &Node, timeout: Duration) -> Result<OwnedT
     // On bare OTP, restore the configured `kernel` `logger_level` env when set,
     // falling back to OTP 29.1.2 `logger:get_logger_level/0` (`info`) when unset.
     let kernel_level = node
-        .eval_blocking::<OwnedTerm, OwnedTerm>(
+        .eval_blocking::<OwnedTerm>(
             "application",
             "get_env",
             &[
@@ -1596,7 +1596,7 @@ fn eval_ensure_all_started(
     app_term: &OwnedTerm,
     timeout: Duration,
 ) -> Result<Vec<Atom>, String> {
-    match node.eval_blocking::<OwnedTerm, OwnedTerm>(
+    match node.eval_blocking::<OwnedTerm>(
         "application",
         "ensure_all_started",
         std::slice::from_ref(app_term),
@@ -1845,7 +1845,7 @@ fn apply_three_rung_config_plan_on_node_with_status(
                 {
                     ConfigChangeCallbackOutcome::Skipped("no confirmed env updates".to_owned())
                 } else {
-                    match node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                    match node.eval_blocking::<OwnedTerm>(
                         "application",
                         "get_key",
                         &[app_term, OwnedTerm::from_atom(Atom::known("mod"))],
@@ -1941,13 +1941,12 @@ fn apply_three_rung_config_plan_on_node_with_status(
             ConfigReloadRung::Rung2TargetedAppBounce { app, keys } => {
                 // Execute each application's checked bounce locally from start to finish so
                 // unrelated applications' Rung 1 callbacks never observe another app stopped.
-                let running_apps = match node
-                    .eval_blocking::<OwnedTerm, Vec<(Atom, OwnedTerm, OwnedTerm)>>(
-                        "application",
-                        "which_applications",
-                        &[],
-                        timeout,
-                    ) {
+                let running_apps = match node.eval_blocking::<Vec<(Atom, OwnedTerm, OwnedTerm)>>(
+                    "application",
+                    "which_applications",
+                    (),
+                    timeout,
+                ) {
                     Ok(apps) => apps,
                     Err(err) => {
                         actions.push(format!(
@@ -1984,7 +1983,7 @@ fn apply_three_rung_config_plan_on_node_with_status(
                 let stopped = if !was_running {
                     false
                 } else {
-                    match node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                    match node.eval_blocking::<OwnedTerm>(
                         "application",
                         "stop",
                         std::slice::from_ref(&app_term),
@@ -2197,12 +2196,7 @@ fn publish_dep_ebin(
     let path_term = OwnedTerm::encode(&charlist)
         .map_err(|err| format!("cannot encode {}: {err}", ebin.display()))?;
     let reply = node
-        .eval_blocking::<OwnedTerm, OwnedTerm>(
-            "code",
-            "add_pathz",
-            &[path_term],
-            Duration::from_secs(3),
-        )
+        .eval_blocking::<OwnedTerm>("code", "add_pathz", &[path_term], Duration::from_secs(3))
         .map_err(|err| {
             format!(
                 "code:add_pathz/1 failed for {}: {err} (modules are loaded)",
@@ -2223,7 +2217,7 @@ fn publish_dep_ebin(
 /// `already_loaded` and starting from the old one.
 fn start_dep_application(node: &Node, app: &str, app_term: &OwnedTerm) -> Result<DepMount, String> {
     let reply = node
-        .eval_blocking::<OwnedTerm, OwnedTerm>(
+        .eval_blocking::<OwnedTerm>(
             "application",
             "load",
             std::slice::from_ref(app_term),
@@ -2242,7 +2236,7 @@ fn start_dep_application(node: &Node, app: &str, app_term: &OwnedTerm) -> Result
     let loaded_here = reply.as_atom().is_some();
     eval_ensure_all_started(node, app_term, Duration::from_secs(5)).map_err(|err| {
         let unloaded = if loaded_here {
-            match node.eval_blocking::<OwnedTerm, OwnedTerm>(
+            match node.eval_blocking::<OwnedTerm>(
                 "application",
                 "unload",
                 std::slice::from_ref(app_term),
@@ -3054,10 +3048,10 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
                     }
                 }
                 if let Some(live) = session.live_vm_handle() {
-                    let _ = live.node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                    let _ = live.node.eval_blocking::<OwnedTerm>(
                         "Elixir.IEx.Helpers",
                         "recompile",
-                        &[],
+                        (),
                         Duration::from_secs(5),
                     );
                 }
@@ -3088,7 +3082,7 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
                     if let Some(pid) = live_local_pid(&live.atoms, lingering.pid)
                         && let Ok(pid_term) = OwnedTerm::encode(&pid)
                     {
-                        let _ = live.node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                        let _ = live.node.eval_blocking::<OwnedTerm>(
                             "erlang",
                             "exit",
                             &[pid_term, OwnedTerm::from_atom(Atom::known("kill"))],
@@ -3100,7 +3094,7 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
                 if let Some(mod_name) = live.atoms.resolve(mod_atom_id)
                     && let Ok(ma) = Atom::from_utf8(mod_name.as_bytes())
                 {
-                    let _ = live.node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                    let _ = live.node.eval_blocking::<OwnedTerm>(
                         "code",
                         "soft_purge",
                         &[OwnedTerm::from_atom(ma)],
@@ -5034,12 +5028,7 @@ pub fn read_live_config_on_node(
 
         let merged_term = match (main_term, runtime_term) {
             (Some(base), Some(rt)) => node
-                .eval_blocking::<OwnedTerm, OwnedTerm>(
-                    "Elixir.Config.Reader",
-                    "merge",
-                    &[base, rt],
-                    timeout,
-                )
+                .eval_blocking::<OwnedTerm>("Elixir.Config.Reader", "merge", &[base, rt], timeout)
                 .map_err(|err| {
                     format!("{}: Config.Reader.merge/2 failed: {err}", runtime.display())
                 })?,

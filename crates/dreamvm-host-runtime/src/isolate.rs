@@ -1947,21 +1947,20 @@ impl VmIsolate {
         Ok((mod_name, raw_beam))
     }
 
-    /// Spawns `module:function(args...)` using typed `ScriptCallArgs` and decodes the return value
+    /// Spawns `module:function(args...)` using [`dreamvm_nif::EvalArgs`] and decodes the return value
     /// directly via `BeamDecode`, enforcing `max_reds` reduction fuel.
     ///
     /// # Errors
     /// Returns [`IsolateEvalError`] on invalid inputs, argument encode failure, return decode
     /// failure, uncaught BEAM exception, or internal execution failure.
-    pub fn eval_typed_with_fuel<Args, R>(
+    pub fn eval_typed_with_fuel<R>(
         &mut self,
         module: &str,
         function: &str,
-        args: &Args,
+        args: &impl dreamvm_nif::EvalArgs,
         max_reds: u64,
     ) -> Result<TypedIsolateOutcome<R>, IsolateEvalError>
     where
-        Args: crate::script_sandbox::ScriptCallArgs,
         R: for<'a> dreamvm_nif::core_codec::BeamDecode<'a>,
     {
         if module.is_empty() || module.chars().count() > 255 {
@@ -1989,34 +1988,22 @@ impl VmIsolate {
                     64,
                     cs.global_literals(),
                 );
-                let mut encode_err = None;
-                let result = owner.with_heap_mut(|heap| {
-                    let mut sink = dreamvm_nif::core_codec::HeapMutSink::new(heap, &atoms)
-                        .with_shared_cold_table(&cs.resources)
-                        .with_node_table(&cs.nodes);
-                    match args.encode_all(&mut sink) {
-                        Ok(words) => words,
-                        Err(err) => {
-                            encode_err = Some(err);
-                            Vec::new()
-                        }
-                    }
-                });
-                if let Some(err) = encode_err {
-                    return Err(IsolateEvalError::Encode(err));
-                }
-                let (mut words, ov) = result.ok_or(IsolateEvalError::Encode(
-                    dreamvm_nif::core_codec::CoreEncodeError::SystemLimit,
-                ))?;
-                if let Some(overflow) = ov {
-                    owner.absorb_overflow(overflow, 0, &mut words);
-                }
-                let mut det_args = Vec::with_capacity(words.len());
-                for w in words {
-                    det_args.push(dreamvm_core_actor::DetachedTerm::from_owner(&mut owner, w));
-                }
-                drop(owner);
-                Ok(det_args)
+                dreamvm_nif::with_encoded_eval_args(
+                    args,
+                    &mut owner,
+                    &atoms,
+                    Some(&cs.resources),
+                    Some(&cs.nodes),
+                    "nonode@nohost",
+                    0,
+                    |owner, roots| {
+                        Ok(roots
+                            .iter()
+                            .map(|&w| dreamvm_core_actor::DetachedTerm::from_owner(owner, w))
+                            .collect())
+                    },
+                )
+                .map_err(IsolateEvalError::Encode)
             };
         let det_args = if let Some(st) = self.isolate_state().cloned() {
             match st.enter_scope(encode_and_detach) {

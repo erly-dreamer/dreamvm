@@ -345,7 +345,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
             if cmd.as_str() == "recurse" {
                 let self_f = holder_cl.lock().unwrap().clone().unwrap();
                 // Call the same `fun_mut` from a fresh process while this body runs.
-                return match node_cl.eval_blocking::<_, i64>(
+                return match node_cl.eval_blocking::<i64>(
                     "erlang",
                     "apply",
                     &[
@@ -417,7 +417,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
                 .expect("self installed");
             me.control().close();
             node_in_body
-                .eval_blocking::<_, i64>(
+                .eval_blocking::<i64>(
                     "erlang",
                     "apply",
                     &[
@@ -559,7 +559,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
             break;
         }
         if let Ok(true) = node
-            .eval::<_, bool>("erlang", "garbage_collect", Vec::<i64>::new(), timeout)
+            .eval::<bool>("erlang", "garbage_collect", Vec::<i64>::new(), timeout)
             .await
         {
             gc_succeeded = true;
@@ -730,7 +730,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
                 })
                 .expect("scoped f1");
             vm2_node
-                .eval_blocking::<_, i64>(
+                .eval_blocking::<i64>(
                     "fun_probe",
                     "call_scoped_f1",
                     &[
