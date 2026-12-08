@@ -27,6 +27,9 @@ For a quick tour of every capability with runnable excerpts, start at the
 
 ## Start here
 
+- [Start with DREAM](start/README.md): step-by-step installation, Rust
+  vocabulary bridge and first supervised service, and troubleshooting for common
+  newcomer errors.
 - [Install DREAM](install.md): install pinned toolchains with `mise`, build
   `dreamvm` from source and add it to `PATH`, create `erl`/`iex`/`mix` toolchain
   launchers with `dreamvm link`, and verify with `dreamvm doctor`.
@@ -59,6 +62,9 @@ For a quick tour of every capability with runnable excerpts, start at the
 - [Supervision](supervision.md): `SupervisorSpec`, `Child::service` and
   `Child::process`, crash recovery behind registered names, and runtime child
   management.
+- [Supervision and failure](actors/03-supervision-and-failure.md): links,
+  monitors, structured `{shutdown, Detail}` exits, and supervision trees paired
+  across Rust, Erlang, and Elixir.
 - [Durable virtual actors (grains)](durable-grains.md): build keyed stateful
   entities in Rust (`GrainSpec`), Elixir (`use DreamVM.Grain`), or Erlang
   (`-behaviour(dreamvm_grain)`) with request deduplication, recording external
