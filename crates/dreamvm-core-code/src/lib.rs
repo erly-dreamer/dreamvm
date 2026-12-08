@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-code`
+//! Internal runtime crate for loading BEAM modules. Applications embed DREAM
+//! through the [`dreamvm` SDK](https://docs.rs/dreamvm).
 //!
-//! Loads BEAM modules into the instruction and metadata tables used by the interpreter
-//! and native compiler. The code server coordinates module generations, export
-//! invalidation, and transactional `on_load` staging.
+//! The loader translates compiled `.beam` files into instructions for the
+//! interpreter and native compiler. The [`CodeServer`] tracks current and old
+//! module versions. When a replacement defines an `on_load` callback, the code
+//! server waits for it to succeed before exposing the new exports to callers.
 
 /// The OTP release version pinned in the workspace `mise.toml`.
 pub const SUPPORTED_OTP_RELEASE: &str = env!("DREAMVM_SUPPORTED_OTP_RELEASE");

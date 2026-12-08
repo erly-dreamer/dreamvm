@@ -1,84 +1,31 @@
-//! Locate the OTP and Elixir installations used by DREAM's toolchain-backed
-//! tests.
+//! Testing support crate for finding Erlang/OTP and Elixir installations and
+//! running child processes with a deadline. In application tests, use
+//! `dreamvm_test::toolchain` from [`dreamvm-test`](https://docs.rs/dreamvm-test).
 //!
-//! This is test infrastructure, excluded from the production dependency
-//! graph. Add `dreamvm-test-toolchain` to `[dev-dependencies]` when a test needs
-//! to resolve an OTP executable, list installed application `ebin` directories,
-//! find one named application, or run a bounded child process. `dreamvm-test`
-//! re-exports this crate as `dreamvm_test::toolchain`.
-//!
-//! It depends on no VM crate. A VM crate's own unit tests use it directly: a
-//! dev-dependency that depends back on the VM crate, as `dreamvm-test` does,
-//! would link a second copy of that crate into its unit-test binary.
-//!
-//! # Quick start
-//!
-//! ```no_run
-//! # fn main() -> Result<(), dreamvm_test_toolchain::OtpToolchainError> {
-//! use dreamvm_test_toolchain::OtpInstallation;
-//!
-//! let otp = OtpInstallation::discover()?;
-//! let _erlc = otp.executable("erlc")?;
-//! let _stdlib = otp.app_ebin("stdlib")?;
-//! # Ok(())
-//! # }
+//! ```toml
+//! [dev-dependencies]
+//! dreamvm-test = "0.1"
 //! ```
 //!
-//! # Background
+//! [`OtpInstallation::discover`] looks for an installation under
+//! `DREAMVM_OTP_ROOT`, then asks the `erl` executable on `PATH` for its root.
+//! Use the resulting [`OtpInstallation`] to find the Erlang compiler (`erlc`)
+//! or an application's compiled modules (`ebin`). Discovery checks the release
+//! against [`PINNED_OTP_VERSION`]. [`OtpToolchainError::is_absent`] lets a test
+//! distinguish a missing installation from a version mismatch.
 //!
-//! DREAM's reference OTP version is pinned in the workspace `mise.toml`, and
-//! committed fixture and oracle provenance record that version. This crate
-//! locates an installation of that toolchain without assuming a package
-//! manager or a contributor's home directory: [`OtpInstallation::discover`]
-//! checks `DREAMVM_OTP_ROOT`, then asks the `erl` on `PATH` for
-//! `code:root_dir()`; [`ElixirInstallation::discover`] checks
-//! `DREAMVM_ELIXIR_ROOT`, then resolves the `elixir` executable on `PATH`.
+//! [`ElixirInstallation::discover`] looks under `DREAMVM_ELIXIR_ROOT`, then
+//! resolves `elixir` on `PATH`. The resulting [`ElixirInstallation`] locates
+//! compiled Elixir applications.
 //!
-//! # Identity is checked, not assumed
+//! When comparing DREAM with Erlang/OTP, call
+//! [`OtpInstallation::require_canonical_beam`] to verify that the reference
+//! executable runs the stock VM. [`OtpOraclePool`] reuses Erlang workers across
+//! comparisons.
 //!
-//! Discovery rejects an installation that is not [`PINNED_OTP_VERSION`]. A
-//! differential against a different OTP release does not measure what it
-//! claims to, and passing quietly is worse than not running — so a
-//! present-but-wrong toolchain is a hard error while a genuinely absent one is
-//! skippable, which [`OtpToolchainError::is_absent`] distinguishes.
-//!
-//! A test that uses an installation as a *differential oracle* should also call
-//! [`OtpInstallation::require_canonical_beam`]. DREAM ships `erl`, `erlc`,
-//! `escript`, and `ct_run` compatibility entries under those exact names and
-//! puts its own link directory first on `PATH` for Mix, so an oracle resolved
-//! by name can silently be DREAM. Comparing DREAM against itself passes and
-//! proves nothing; `emu_flavor` separates them (`jit` versus `emu`).
-//!
-//! # Main entry points
-//!
-//! - [`OtpInstallation`] resolves an OTP root, its `bin` executables, and its
-//!   application `ebin` directories.
-//! - [`ElixirInstallation`] resolves an Elixir root and its application
-//!   `ebin` directories.
-//! - `discover()` on either type reads the environment and `PATH` and caches
-//!   successful results per `(DREAMVM_*_ROOT, PATH)` snapshot; `from_root()`
-//!   selects an explicit root without environment access.
-//! - [`run_bounded`], [`output_bounded`], [`spawn_bounded`], and
-//!   [`try_spawn_bounded`] run child
-//!   (see [`spawn_bounded_with_input`] for one that needs an open stdin)
-//!   processes in dedicated process groups with event-driven pipe-EOF wakeup.
-//! - [`OtpOraclePool`] maintains a bounded, self-healing pool of persistent
-//!   canonical C-BEAM workers over loopback `{packet, 4}` TCP for millisecond
-//!   differential evaluation and deterministic `compile:forms/2` compilation.
-//!
-//! # Related crates
-//!
-//! `dreamvm-test` is the public test facade; its `Vm::with_otp` and
-//! `otp_root` helpers build on [`OtpInstallation::discover`]. This crate
-//! exists separately so the VM crates' own tests can reach discovery without
-//! a dependency cycle through the facade.
-//!
-//! # Runtime stance
-//!
-//! Synchronous. OTP discovery shells out to `erl` when the environment
-//! variable is unset; Elixir discovery and the explicit-root inspectors use
-//! filesystem reads. The crate creates no async runtime. There are no Cargo
-//! feature flags.
+//! For individual commands, [`run_bounded`] and [`output_bounded`] wait for
+//! completion up to a deadline. Use [`spawn_bounded`] or [`try_spawn_bounded`]
+//! to manage a running child, or [`spawn_bounded_with_input`] to supply stdin.
 
 mod bounded;
 mod oracle_pool;

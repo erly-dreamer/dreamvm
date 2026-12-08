@@ -1,66 +1,19 @@
-//! Write Rustler NIFs that compile and run on both stock BEAM and DREAM from
-//! one source.
+//! Procedural macros behind DREAM's `rustler` compatibility shim. Use them
+//! through `rustler` to expose Rust functions to BEAM code. A crate that uses
+//! the supported Rustler 0.37.4 API can build from the same source for
+//! Erlang/OTP and for a statically linked DREAM executable.
 //!
-//! `#[nif]` wraps a Rustler NIF in a DREAM native function and registers it,
-//! `init!` binds the BEAM module once at the crate root, and Rustler's product
-//! and enum derives generate ordinary `Encoder` and `Decoder` implementations.
-//! Each macro emits ordinary DREAM constructs under Rustler's names, so a
-//! Rustler 0.37 crate that stays within the shim's supported surface compiles
-//! without source changes once its Cargo dependency points at the DREAM shim.
+//! Mark each exported function with [`nif`] (`#[rustler::nif]`) and call
+//! [`init`] once at the crate root to name the BEAM module that exports it.
+//! Use [`resource_impl`] to declare callbacks for a Rustler resource.
 //!
-//! # Quick start
+//! The derive macros convert between Rust and BEAM data types.
 //!
-//! ```ignore
-//! #[rustler::nif]
-//! fn add(left: i64, right: i64) -> i64 {
-//!     left + right
-//! }
-//!
-//! #[derive(rustler::NifMap)]
-//! struct Point { x: i64, y: i64 }
-//!
-//! rustler::init!("Elixir.MyApp.Nif");
-//! ```
-//!
-//! # Background: Rustler NIF portability
-//!
-//! Rustler is the Rust crate for writing BEAM NIFs against stock OTP. DREAM
-//! ships the same source-level surface by redirecting the `rustler` Cargo
-//! dependency to a compatibility shim. These macros are the proc-macro half of
-//! that shim: they accept Rustler's attribute and derive spellings and expand
-//! to a native-function wrapper with link-time registrations, plus codec
-//! implementations. One Rustler source file then builds and runs unchanged on
-//! stock BEAM, where real Rustler loads a compiled `.so`, and on DREAM, where
-//! the wrapped NIFs are linked into the build.
-//!
-//! The pairing rests on a Rustler crate being one BEAM module per crate.
-//! `init!("Mod")` defines a crate-root `const __DREAM_RUSTLER_MODULE`, and each
-//! `#[nif]` registration reads its module from that const.
-//!
-//! # Main entry points
-//!
-//! - [`nif`]: wrap and register a `#[rustler::nif]` function.
-//! - [`resource_impl`]: declare a Rustler resource type and its callbacks.
-//! - [`init`]: bind the BEAM module and register the load entry once per crate.
-//! - [`NifMap`], [`NifTuple`], [`NifRecord`], [`NifStruct`], [`NifException`]:
-//!   product-shape derives.
-//! - [`NifUnitEnum`], [`NifTaggedEnum`], [`NifUntaggedEnum`]: enum derives.
-//!
-//! # Related crates
-//!
-//! - `dreamvm-rustler-shim` (published as `rustler`): the facade crate that
-//!   re-exports these macros and the runtime types (`Term`, `Env`, `Atom`,
-//!   `Encoder`, `Decoder`) the generated code references. Application crates
-//!   depend on `rustler`, not on this proc-macro crate directly.
-//!
-//! # Stance
-//!
-//! This is a proc-macro crate: it runs at Rust build time and emits code that
-//! reaches the runtime only through `::rustler::...` paths, alongside plain
-//! `::core` and `::std` items. It carries no runtime and defines no feature
-//! flags. The generated registrations and codec impls are ordinary DREAM
-//! constructs; the macro layer is a source-compatible preprocessor over
-//! Rustler's attribute and derive names.
+//! - [`NifMap`], [`NifTuple`], and [`NifRecord`] represent a Rust struct as a
+//!   BEAM map, tuple, or tagged record tuple.
+//! - [`NifStruct`] and [`NifException`] represent Elixir structs and exceptions.
+//! - [`NifUnitEnum`], [`NifTaggedEnum`], and [`NifUntaggedEnum`] convert enum
+//!   variants to and from BEAM values.
 
 extern crate proc_macro;
 

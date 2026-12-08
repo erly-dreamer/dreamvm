@@ -1,73 +1,17 @@
-//! Remove repeated VM setup from synchronous DREAM tests.
+//! Procedural macro behind the [`dreamvm-test`](https://docs.rs/dreamvm-test)
+//! test harness. Add `dreamvm-test = "0.1"` to your dev-dependencies to use
+//! the [`test`] attribute as `#[dreamvm_test::test]`.
 //!
-//! `#[dreamvm_test::test]` is an attribute re-exported by the `dreamvm-test`
-//! crate. Each annotated test receives a fresh `&mut Vm`, `&mut LiveVm`, or
-//! `&mut SimVm` and runs as an ordinary `#[test]`, so a suite does not repeat
-//! the same VM construction or deterministic seed loop in every body.
+//! Apply the attribute to a synchronous function with one parameter, such as
+//! `fn loads_module(vm: &mut Vm)`. The generated Rust test creates a fresh VM
+//! and passes it to the function. For a `Vm` or `LiveVm` test, use
+//! `#[dreamvm_test::test(otp)]` to include installed Erlang/OTP libraries, or
+//! `#[dreamvm_test::test(elixir)]` to include the Elixir libraries as well.
 //!
-//! # Quick start
-//!
-//! ```ignore
-//! use dreamvm_test::{LiveVm, OwnedTerm, SimVm, Vm};
-//!
-//! #[dreamvm_test::test]
-//! fn minimal_fixture(vm: &mut Vm) {
-//!     vm.load_beam(BYTES).unwrap();
-//!     let out = vm.call("m", "f", &[]).unwrap();
-//!     assert_eq!(vm.decode::<i64>(&out).unwrap(), 42);
-//! }
-//!
-//! #[dreamvm_test::test(otp)]
-//! fn with_otp_code_path(vm: &mut LiveVm) -> Result<(), dreamvm_test::TestVmError> {
-//!     let sum = vm.eval_erl("lists:sum([20, 22]).")?;
-//!     assert_eq!(sum.decode::<i64>()?, 42);
-//!     Ok(())
-//! }
-//!
-//! #[dreamvm_test::test(sim, schedulers = 4, seeds = 8)]
-//! fn schedule_invariant(sim: &mut SimVm) -> i64 {
-//!     sim.load_beam(BYTES).unwrap();
-//!     sim.call("m", "f", (16_i64,), 10_000).unwrap()
-//! }
-//! ```
-//!
-//! # Supported options
-//!
-//! - No arguments: minimal runtime (`Vm::new()`, `LiveVm::new()`, or default
-//!   simulated schedulers and seeds on `SimVm`).
-//! - `otp`: discovered OTP code path (`Vm::with_otp()` / `LiveVm::with_otp()`).
-//! - `elixir`: discovered OTP and Elixir code path (`Vm::with_elixir()` /
-//!   `LiveVm::with_elixir()`).
-//! - `sim`, `schedulers = N` (1 to 1024), `seeds = K`: deterministic
-//!   multi-seed execution on `&mut SimVm`. Return `()` for assertion-only
-//!   bodies. Any other return type must be a `Result<T, E>` (or an alias of
-//!   one): an `Err` fails the test, and the `Ok` values are asserted equal
-//!   across seeds. Add `value` to compare a non-`Result` return
-//!   `T: PartialEq + Debug` across seeds instead.
-//!
-//! The generated function replaces the original: a `&mut Vm`/`&mut LiveVm`
-//! body runs in a closure, and a `&mut SimVm` body becomes a local function
-//! of the same name that the harness calls once per seed.
-//!
-//! `#[should_panic]` is accepted only on a plain `&mut Vm` test. VM setup and
-//! seed replay run outside the body, so a panic there would satisfy it.
-//!
-//! # Main entry points
-//!
-//! - [`test`]: the `#[dreamvm_test::test]` attribute.
-//!
-//! # Related crates
-//!
-//! - `dreamvm-test`: re-exports this attribute as `dreamvm_test::test` and
-//!   provides the `Vm`, `LiveVm`, `SimVm`, and fixture infrastructure the
-//!   generated test drives.
-//!
-//! # Limitations
-//!
-//! This is a compile-time proc-macro crate: it owns syntax parsing, signature
-//! validation, and expansion. VM behavior, fixtures, OTP discovery, and test
-//! error reporting belong to `dreamvm-test`. Use a normal `#[test]` (or
-//! `#[tokio::test]`) when a test needs an async body or custom construction.
+//! For a `&mut SimVm` test, `#[dreamvm_test::test(sim, schedulers = 4, seeds = 8)]`
+//! runs the body with eight deterministic scheduler seeds. Put assertions in the
+//! body, return a `Result` to compare successful values across seeds, or add
+//! `value` to compare a plain return value.
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};

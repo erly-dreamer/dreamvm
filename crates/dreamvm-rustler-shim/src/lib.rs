@@ -1,32 +1,33 @@
-//! Run an unchanged Rustler 0.37 NIF crate on DREAM.
+//! Source-compatible shim for the high-level `rustler` 0.37.4 API supported by
+//! static DREAM builds. When `dreamvm build` links a crate that uses this API,
+//! it patches the `rustler` dependency and links the natively implemented
+//! functions (NIFs) into the executable. The same Rust source can use upstream
+//! Rustler on Erlang/OTP.
 //!
-//! This package carries the `rustler` crate name so an existing high-level
-//! Rustler NIF crate compiles and runs without source changes. Mark each NIF
-//! with [`nif`] and bind its wrapper module with [`init!`], exactly as in an
-//! ordinary Rustler crate. A DREAM build patches this package over the
-//! `crates-io` `rustler`, so one source runs on stock BEAM (with real Rustler)
-//! and on DREAM (with this shim). The shim lowers those declarations onto
-//! DREAM's native-function registrations; it does not load a shared library.
+//! Mark each function that BEAM code can call with [`nif`], then use [`init!`]
+//! at the crate root to name the module that exports it.
 //!
 //! ```no_run
-//! fn echo_term(term: rustler::Term<'_>) -> rustler::Term<'_> {
-//!     let env = term.get_env();
-//!     term.in_env(env)
+//! #[rustler::nif]
+//! fn byte_count(bytes: rustler::Binary<'_>) -> usize {
+//!     bytes.len()
 //! }
+//!
+//! rustler::init!("Elixir.MyApp.Native");
+//! # fn main() {}
 //! ```
 //!
-//! # Main entry points
+//! A [`Term`] is a BEAM value in a call's [`Env`]. [`Decoder`] reads a Rust
+//! value from a term, and [`Encoder`] converts a Rust value back into a term.
 //!
-//! - [`nif`] and [`init!`]: attribute a NIF and bind its wrapper module.
-//! - [`Term`]: a `16 B` copyable handle to one BEAM term, valid for one call.
-//! - [`Env`]: the `8 B` call-scoped environment carrying heap and process capabilities.
-//! - [`Encoder`] and [`Decoder`]: Rustler's value codec used by generated `#[nif]` glue.
-//! - Value types: [`Atom`], [`Binary`], [`NewBinary`], [`OwnedBinary`],
-//!   [`LocalPid`], [`Reference`], and [`ResourceArc`].
-//! - Derive codecs: [`NifMap`], [`NifTuple`], [`NifRecord`], [`NifStruct`],
-//!   [`NifException`], [`NifUnitEnum`], [`NifTaggedEnum`], [`NifUntaggedEnum`].
-//! - [`schedule::SchedulerFlags`] and [`schedule::consume_timeslice`] for
-//!   scheduling class and timeslice accounting.
+//! - Work with named constants ([`Atom`]), process identifiers ([`LocalPid`]),
+//!   unique references ([`Reference`]), and shared Rust resources ([`ResourceArc`]).
+//! - Read bytes with [`Binary`] or allocate them with [`NewBinary`] and [`OwnedBinary`].
+//! - Derive conversions for structs with [`NifMap`], [`NifTuple`], [`NifRecord`],
+//!   [`NifStruct`], or [`NifException`], and for enums with [`NifUnitEnum`],
+//!   [`NifTaggedEnum`], or [`NifUntaggedEnum`].
+//! - Choose a scheduling class with [`schedule::SchedulerFlags`] and report
+//!   time used with [`schedule::consume_timeslice`].
 
 mod init_resource_allocation {
     std::thread_local! {

@@ -1,24 +1,17 @@
-//! Build-time embedded OTP and Elixir runtime archives and pinned toolchain
-//! metadata for DREAM.
+//! Internal runtime crate for embedding Erlang/OTP and Elixir libraries in a
+//! DREAM executable. Applications select the bundles through the
+//! [`dreamvm` SDK](https://docs.rs/dreamvm).
 //!
-//! This leaf crate isolates the large immutable OTP and Elixir archive blobs
-//! from higher-layer runtime crates so edits to the interpreter, actor
-//! scheduler, BIFs, or CLI do not trigger recompilation of the embedded
-//! `.rodata` archives.
+//! Both bundles are optional. Enable `embedded-otp` to include Erlang/OTP,
+//! or `embedded-elixir` to include both archives. Packing Elixir from an
+//! installation requires its `bin/elixirc` to compile the DREAM wrapper
+//! modules. To supply prepacked archives at build time, set
+//! `DREAMVM_EMBED_OTP_ARCHIVE` and
+//! `DREAMVM_EMBED_ELIXIR_ARCHIVE` for the bundles you enable.
 //!
-//! Both archive features (`embedded-otp` and `embedded-elixir`) are off by
-//! default. When enabled, `build.rs` packs the pinned installation trees (or
-//! installs prepacked archives supplied via `DREAMVM_EMBED_OTP_ARCHIVE` and
-//! `DREAMVM_EMBED_ELIXIR_ARCHIVE`) and records their SHA-256 sidecars.
-//! [`embedded_otp`] and [`embedded_elixir`] cache the constructed
-//! [`EmbeddedArchive`] inside process-wide [`std::sync::OnceLock`]s so
-//! repeated VM boots share one parsed ZIP central directory in `O(1)`.
-//!
-//! Packing the Elixir archive from an installation also compiles the DREAM
-//! wrapper modules, so the selected Elixir root (`DREAMVM_ELIXIR_ROOT` or the
-//! pinned installation) must be a full install that contains its own
-//! `bin/elixirc`; the build fails otherwise rather than using another compiler
-//! from `PATH`. Prepacked archives need no compiler.
+//! [`embedded_otp`] and [`embedded_elixir`] each return an optional
+//! [`EmbeddedArchive`]. Each accessor uses a process-wide [`std::sync::OnceLock`]
+//! so VMs in the same process share the parsed archive.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
