@@ -297,14 +297,14 @@ reason.
 `Service` or `Result<Service, E>` (encoding `Err(e)` into
 `SpawnError::InitFailed { reason }`, or `badarg` if unencodable; factory panics
 return `SpawnError::FactoryPanicked { message }`, and
-`typed_async_with_init_timeout` returns `SpawnError::InitTimeout`).
+an async builder with `init_timeout(timeout)` returns `SpawnError::InitTimeout`).
 
 When a pre-constructed `TypedGenServer` instance owns non-cloneable resources
 and is started once outside a restarting supervisor, pass it directly to
 `Node::spawn_service_once(service)` (or `Node::spawn_service_once_blocking(service)`).
 Services with reconstructible caches implement `TypedHibernate` and start via
-`ServiceSpec::hibernating_typed` (raw services use `raw::Hibernate` with
-`ServiceSpec::hibernating_gen_server`), or
+`ServiceSpec::builder(factory).hibernate(after).build()` (raw services use
+`raw::Hibernate` with `ServiceSpec::gen_server_builder`), or
 `Node::spawn_hibernating_service_once` for a value started once.
 
 ## Links, monitors, and supervisors

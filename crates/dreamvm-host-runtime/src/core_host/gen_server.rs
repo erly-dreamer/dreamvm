@@ -112,6 +112,23 @@ pub(crate) fn decode_nif_on_owner_with_arcs<T>(
 where
     T: for<'turn> NifBeamDecode<'turn>,
 {
+    decode_on_owner_with(owner, word, atoms, resources, node, vm_arcs, |dec, word| {
+        T::decode_beam(dec, word)
+    })
+}
+
+pub(crate) fn decode_on_owner_with<T>(
+    owner: &RegionOwner,
+    word: RawWord,
+    atoms: &AtomTable,
+    resources: Option<&SharedColdResourceTable>,
+    node: Option<LocalNode<'_>>,
+    vm_arcs: Option<VmDecodeArcs<'_>>,
+    decode: impl for<'a, 'turn> FnOnce(
+        &TurnDecoder<'a, 'turn>,
+        dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<T, CoreDecodeError>,
+) -> Result<T, CoreDecodeError> {
     owner
         .with_turn_read(word, |read, bw| {
             let scratch = TurnByteScratch::new();
@@ -127,7 +144,7 @@ where
             if let Some((atoms_arc, res_arc, nodes_arc)) = vm_arcs {
                 dec = dec.with_vm_arcs(atoms_arc, res_arc, nodes_arc);
             }
-            T::decode_beam(&dec, bw)
+            decode(&dec, bw)
         })
         .ok_or(CoreDecodeError::WrongType {
             expected: "valid turn term",

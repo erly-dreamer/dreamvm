@@ -100,11 +100,10 @@ fn typed_service_hibernates_when_idle_or_asked_and_resumes_on_demand() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let node = vm.node();
     node.spawn_service_blocking(
-        ServiceSpec::hibernating_typed(
-            || Sleeper { count: 0 },
-            HibernateAfter::After(Duration::from_millis(10)),
-        )
-        .named("sleeper"),
+        ServiceSpec::builder(|| Sleeper { count: 0 })
+            .hibernate(HibernateAfter::After(Duration::from_millis(10)))
+            .build()
+            .named("sleeper"),
     )
     .expect("hibernating typed service starts");
 

@@ -1034,6 +1034,12 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
         ensure_is_map(self.read, word)
     }
 
+    /// Returns the number of entries if this term is a map.
+    #[must_use]
+    pub fn map_size(&self, word: BrandWord<'turn>) -> Option<usize> {
+        dreamvm_core_heap::term_cmp::map_size(self.read, word.raw())
+    }
+
     /// Look up an atom-keyed map field using `atom_key` and `ic`, returning
     /// `Ok(None)` if the atom has never been interned or the key is absent, and
     /// `Err(WrongType)` if `map_word` is not a map.

@@ -112,9 +112,9 @@ impl HandleCall<PricingCall> for PriceEngine {
     }
 }
 
-fn start_price_engine(init: &PricingInit) -> ServiceSpec {
+fn start_price_engine(init: PricingInit) -> ServiceSpec {
     let factor = init.factor;
-    ServiceSpec::typed_inspectable(move || PriceEngine { factor })
+    ServiceSpec::builder(move || PriceEngine { factor }).inspectable().build()
 }
 
 dreamvm::register_service!("price_engine", start_price_engine);

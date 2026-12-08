@@ -71,8 +71,8 @@ pub use crate::core_host::{
     DEFAULT_SLICE_REDUCTIONS, ProcessDest, SliceBudgetHandle, SlicePolicy, SlicePolicyError,
 };
 pub use crate::errors::{
-    AtomInternError, CallError, NodeDestError, PidScopeError, ReferenceMintError, ResolveError,
-    SendError, WaitError,
+    AtomInternError, CallError, InitExpired, NodeDestError, PidScopeError, ReferenceMintError,
+    ResolveError, SendError, WaitError,
 };
 pub use crate::node_dest::{IntoNodeDest, NodeDest};
 pub use crate::process_effects::{IntoStopReason, ProcessEffectError, ProcessMonitor};
@@ -2637,8 +2637,8 @@ impl<H> ProcessSpec<H> {
     }
 
     /// Register `name` atomically when spawning this process.
-    pub fn named(mut self, name: impl Into<String>) -> Self {
-        self.registered_name = Some(name.into());
+    pub fn named(mut self, name: impl IntoAtomName) -> Self {
+        self.registered_name = Some(name.into_atom_name());
         self
     }
 
@@ -2730,14 +2730,56 @@ impl<'a> BeamDecode<'a> for NoMessage {
     }
 }
 
-/// Initialization context passed to `ServiceSpec::typed_with_init` / `typed_async`.
-pub struct ServiceInitContext<'a> {
+/// Capabilities available while a typed service initializes.
+///
+/// The context can move into an async initializer. Its accessors expire as
+/// soon as initialization finishes, fails, or exceeds its deadline.
+#[derive(Clone)]
+pub struct ServiceInitContext {
     raw_pid: RawWord,
-    owner: &'a CoreResourceOwner,
-    node: &'a Node,
+    owner: CoreResourceOwner,
+    node: Node,
+    expired: Arc<AtomicBool>,
+    deadline: Option<Instant>,
 }
 
-impl ServiceInitContext<'_> {
+struct ExpireServiceInit(Arc<AtomicBool>);
+
+impl Drop for ExpireServiceInit {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl ServiceInitContext {
+    fn new(
+        node: &Node,
+        seat: &ServiceSeat,
+        deadline: Option<Instant>,
+    ) -> (Self, ExpireServiceInit) {
+        let expired = Arc::new(AtomicBool::new(false));
+        let ctx = Self {
+            raw_pid: seat.raw_pid,
+            owner: seat.owner.clone(),
+            node: node.clone(),
+            expired: Arc::clone(&expired),
+            deadline,
+        };
+        (ctx, ExpireServiceInit(expired))
+    }
+
+    fn check_live(&self) -> Result<(), InitExpired> {
+        if self.expired.load(Ordering::Acquire)
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Err(InitExpired)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Read the VM extension registered under `T`.
     #[must_use]
     pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
@@ -2755,14 +2797,12 @@ impl ServiceInitContext<'_> {
         self.node.try_extension()
     }
 
-    /// `gen_server:call(To, Req, Timeout)` from a `typed_async` initializer.
-    ///
-    /// The service is not running yet, so the call is made from a helper
-    /// process rather than from the service's reserved pid.
+    /// Calls another service from a temporary helper process during initialization.
     ///
     /// # Errors
     ///
-    /// Returns [`CallError`] as [`Node::call`] does.
+    /// Returns [`CallError::InitExpired`] once initialization ends, or the same
+    /// errors as [`Node::call`].
     pub async fn call<R>(
         &self,
         to: impl IntoNodeDest,
@@ -2773,28 +2813,41 @@ impl ServiceInitContext<'_> {
         R: Request + Send + 'static,
         R::Reply: Send + 'static,
     {
+        self.check_live()?;
         self.node.call(to, req, timeout).await
     }
 
-    /// Canonical PID assigned to the initializing service.
-    #[inline]
-    #[must_use]
-    pub fn pid(&self) -> Pid {
-        self.node.core.inner.raw_to_erly_pid(self.raw_pid)
+    /// Returns the canonical PID reserved for the initializing service.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InitExpired`] once initialization ends.
+    pub fn pid(&self) -> Result<Pid, InitExpired> {
+        self.check_live()?;
+        Ok(self.node.core.inner.raw_to_erly_pid(self.raw_pid))
     }
 
-    /// Process-bound `CoreResourceOwner` capability.
-    #[inline]
-    #[must_use]
-    pub const fn resource_owner(&self) -> &CoreResourceOwner {
-        self.owner
+    /// Borrows the reserved PID's resource owner. A clone obtained during
+    /// initialization remains valid for the lifetime of a successfully started
+    /// service. If startup fails, the VM revokes that clone and fires owner-down
+    /// callbacks for its resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InitExpired`] once initialization ends.
+    pub fn resource_owner(&self) -> Result<&CoreResourceOwner, InitExpired> {
+        self.check_live()?;
+        Ok(&self.owner)
     }
 
-    /// Cloneable [`Node`] handle for this VM.
-    #[inline]
-    #[must_use]
-    pub const fn node(&self) -> &Node {
-        self.node
+    /// Borrows the VM's node handle during initialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InitExpired`] once initialization ends.
+    pub fn node(&self) -> Result<&Node, InitExpired> {
+        self.check_live()?;
+        Ok(&self.node)
     }
 }
 
@@ -3233,31 +3286,120 @@ impl<S: ?Sized> TypedAction<S> {
 }
 
 /// Type-level request list node used by [`calls!`](crate::calls).
-pub struct CallCons<Head, Tail>(PhantomData<(Head, Tail)>);
+pub struct CallCons<Head, Tail, const VALID: bool = true>(PhantomData<(Head, Tail)>);
+
+/// Checks the declared wire tags for a call list at compile time.
+#[doc(hidden)]
+pub const fn unique_call_tags(requests: &[&[&str]]) -> bool {
+    let mut i = 0;
+    while i < requests.len() {
+        let mut j = 0;
+        while j < i {
+            let mut k = 0;
+            while k < requests[i].len() {
+                let mut l = 0;
+                while l < requests[j].len() {
+                    assert!(
+                        !const_str_eq(requests[i][k], requests[j][l]),
+                        "duplicate request tag in calls! or async_calls!"
+                    );
+                    l += 1;
+                }
+                k += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// Marks a [`Request`] type in [`TypedGenServer::Calls`] (or [`calls!`](crate::calls)) for
 /// lending serialized asynchronous dispatch via [`AsyncHandleCall`].
 pub struct AsyncCall<R>(PhantomData<fn() -> R>);
 
+#[doc(hidden)]
+pub trait CallRequestTags {
+    const TAGS: &'static [&'static str];
+}
+
+impl<R: Request> CallRequestTags for R {
+    const TAGS: &'static [&'static str] = R::TAGS;
+}
+
+impl<R: Request> CallRequestTags for AsyncCall<R> {
+    const TAGS: &'static [&'static str] = R::TAGS;
+}
+
 /// Compose multiple [`Request`] types for [`TypedGenServer::Calls`].
+///
+/// Derived map requests reject undeclared keys. If you opt in to
+/// `#[term(open_map)]`, put more specific requests first because the first
+/// matching decoder handles the call. Declared tuple and enum tags must be unique.
+///
+/// ```compile_fail
+/// use dreamvm_host_runtime::calls;
+/// use dreamvm_nif::{Decode, Encode, Request};
+///
+/// #[derive(Encode, Decode, Request)]
+/// #[term(tag = "write")]
+/// #[reply(())]
+/// struct Put(i64);
+///
+/// #[derive(Encode, Decode, Request)]
+/// #[term(tag = "write")]
+/// #[reply(())]
+/// struct Replace(i64);
+///
+/// type Ambiguous = calls!(Put, Replace);
+/// const _: usize = std::mem::size_of::<Ambiguous>();
+/// ```
 #[macro_export]
 macro_rules! calls {
+    (@list $single:ty) => { $single };
+    (@list $head:ty, $($rest:ty),+) => {
+        $crate::CallCons<$head, $crate::calls!(@list $($rest),+)>
+    };
     ($single:ty $(,)?) => {
         $single
     };
     ($head:ty, $($rest:ty),+ $(,)?) => {
-        $crate::CallCons<$head, $crate::calls!($($rest),+)>
+        $crate::CallCons<$head, $crate::calls!(@list $($rest),+), {
+            $crate::unique_call_tags(&[<$head as $crate::CallRequestTags>::TAGS, $(<$rest as $crate::CallRequestTags>::TAGS),+])
+        }>
     };
 }
 
 /// Compose one or more [`AsyncHandleCall`] request types for [`TypedGenServer::Calls`].
+/// Routing follows the same rules as [`calls!`](crate::calls).
 #[macro_export]
 macro_rules! async_calls {
+    (@list $single:ty) => { $crate::AsyncCall<$single> };
+    (@list $head:ty, $($rest:ty),+) => {
+        $crate::CallCons<$crate::AsyncCall<$head>, $crate::async_calls!(@list $($rest),+)>
+    };
     ($single:ty $(,)?) => {
         $crate::AsyncCall<$single>
     };
     ($head:ty, $($rest:ty),+ $(,)?) => {
-        $crate::CallCons<$crate::AsyncCall<$head>, $crate::async_calls!($($rest),+)>
+        $crate::CallCons<$crate::AsyncCall<$head>, $crate::async_calls!(@list $($rest),+), {
+            $crate::unique_call_tags(&[<$head as $crate::CallRequestTags>::TAGS, $(<$rest as $crate::CallRequestTags>::TAGS),+])
+        }>
     };
 }
 
@@ -3727,6 +3869,34 @@ impl<S: ?Sized + 'static> CallDispatch<S> {
     }
 }
 
+fn decode_service_request<R: Request + for<'a> BeamDecode<'a>>(
+    node: &Node,
+    term: &DetachedTerm,
+) -> Option<R> {
+    let inner = &node.core.inner;
+    let mut owner = RegionOwner::with_capacity(16, 8);
+    let root = term.materialize_into(&mut owner);
+    crate::core_host::gen_server::decode_on_owner_with(
+        &owner,
+        root,
+        &inner.atoms,
+        Some(&inner.resources),
+        Some(inner.local_node()),
+        Some((&inner.atoms, Some(&inner.resources), Some(&inner.nodes))),
+        |dec, word| {
+            if R::matches_shape(dec, word) {
+                R::decode_beam(dec, word)
+            } else {
+                Err(CoreDecodeError::WrongType {
+                    expected: "declared request keys",
+                    actual: "other term",
+                })
+            }
+        },
+    )
+    .ok()
+}
+
 impl<S, R> DispatchTypedCalls<S> for R
 where
     S: HandleCall<R>,
@@ -3742,6 +3912,9 @@ where
         req_bw: dreamvm_core_word::BrandWord<'turn>,
         ctx: &mut ServiceContext<'_>,
     ) -> Option<CallDispatch<S>> {
+        if !R::matches_shape(dec, req_bw) {
+            return None;
+        }
         let req = R::decode_beam(dec, req_bw).ok()?;
         let reply = <S as HandleCall<R>>::handle_call(service, req, ctx);
         Some(CallDispatch::from_reply(
@@ -3755,7 +3928,7 @@ where
         node: &Node,
         req_det: &DetachedTerm,
     ) -> Option<(usize, Box<dyn std::any::Any + Send>)> {
-        let req = node.core.inner.decode_detached::<R>(req_det).ok()?;
+        let req = decode_service_request::<R>(node, req_det)?;
         Some((0, Box::new(req)))
     }
 
@@ -3811,7 +3984,7 @@ where
         node: &Node,
         req_det: &DetachedTerm,
     ) -> Option<(usize, Box<dyn std::any::Any + Send>)> {
-        let req = node.core.inner.decode_detached::<R>(req_det).ok()?;
+        let req = decode_service_request::<R>(node, req_det)?;
         Some((0, Box::new(req)))
     }
 
@@ -3962,7 +4135,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
 
 /// A typed service whose state can be compacted while it waits.
 ///
-/// Start it with [`ServiceSpec::hibernating_typed`] or
+/// Start it with [`ServiceSpec::builder`] or
 /// [`Node::spawn_hibernating_service_once`]; it hibernates on
 /// [`TypedCallReply::ReplyHibernate`], [`TypedAction::Hibernate`], or an idle
 /// [`HibernateAfter::After`] deadline, and resumes before its next message.
@@ -4062,7 +4235,7 @@ struct TypedGenServerHome<S: TypedGenServer> {
     sent: crate::raw_gen_server::TurnSends,
     /// Cached `process_flag(sensitive, bool)` bit refreshed before `step_message`.
     sensitive_hint: bool,
-    /// Optional monomorphic `Inspect` renderer attached via `ServiceSpec::typed_inspectable`.
+    /// Optional monomorphic `Inspect` renderer attached by the service builder.
     inspect_fn: Option<TypedStateInspectFn<S>>,
 }
 
@@ -5282,6 +5455,21 @@ pub struct ServiceSpec {
     spawner: RepeatableServiceSpawner,
 }
 
+/// Spawn options for a service supplied as a single instance.
+#[derive(Default)]
+pub struct OnceServiceOptions {
+    name: Option<String>,
+}
+
+impl OnceServiceOptions {
+    /// Register the instance under this atom name when it starts.
+    pub fn named(name: impl IntoAtomName) -> Self {
+        Self {
+            name: Some(name.into_atom_name()),
+        }
+    }
+}
+
 /// What a service initializer returns: the service, or `Result<S, E>`.
 ///
 /// An `Err` becomes [`SpawnError::InitFailed`] with the encoded `E` as its exact
@@ -5361,227 +5549,279 @@ pub(crate) fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
     std::mem::forget(current);
 }
 
-impl ServiceSpec {
-    /// Construct a repeatable `ServiceSpec` whose state automatically renders via
-    /// `#[derive(Inspect)]` when queried by `dreamvm_native:get_state/1,2` or
-    /// `dreamvm_native:inspect_state/1,2`.
-    pub fn typed_inspectable<S, O, F>(constructor: F) -> Self
-    where
-        S: TypedGenServer + dreamvm_nif::Inspect,
-        O: IntoServiceInit<S>,
-        F: FnMut() -> O + Send + 'static,
-    {
-        let constructor = Mutex::new(constructor);
+/// Builds a repeatable service before erasing the callback state type.
+#[must_use = "call build() to create a service specification"]
+pub struct ServiceBuilder<S, F, const ASYNC: bool = false> {
+    init: F,
+    options: TypedServiceOptions<S>,
+    name: Option<String>,
+    timeout: Option<Duration>,
+}
+
+struct TypedServiceOptions<S> {
+    hibernation: Option<TypedHibernation<S>>,
+    inspect_fn: Option<TypedStateInspectFn<S>>,
+}
+
+impl<S> Default for TypedServiceOptions<S> {
+    fn default() -> Self {
         Self {
-            registered_name: None,
-            spawner: Arc::new(
-                move |node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
-                    spawn_typed_service_inner_ext(
-                        &node,
-                        placement,
-                        None,
-                        Some(dreamvm_nif::render_inspect_to_detached_slab::<S>),
-                        |ctx| {
-                            (lock_init(&constructor))()
-                                .into_service_init(ctx.node)
+            hibernation: None,
+            inspect_fn: None,
+        }
+    }
+}
+
+impl<S, F, const ASYNC: bool> ServiceBuilder<S, F, ASYNC> {
+    fn new(init: F) -> Self {
+        Self {
+            init,
+            options: TypedServiceOptions::default(),
+            name: None,
+            timeout: None,
+        }
+    }
+
+    /// Register the service under this atom name when it starts.
+    pub fn named(mut self, name: impl IntoAtomName) -> Self {
+        self.name = Some(name.into_atom_name());
+        self
+    }
+
+    /// Limit initialization time, including the synchronous factory call.
+    /// Blocking work is checked when it returns.
+    pub fn init_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Render diagnostic state using the service's [`dreamvm_nif::Inspect`] implementation.
+    pub fn inspectable(mut self) -> Self
+    where
+        S: dreamvm_nif::Inspect,
+    {
+        self.options.inspect_fn = Some(dreamvm_nif::render_inspect_to_detached_slab::<S>);
+        self
+    }
+
+    /// Compact the service into its dormant state on an explicit hibernate
+    /// action or according to the given idle policy.
+    pub fn hibernate<H>(mut self, after: HibernateAfter) -> Self
+    where
+        S: TypedHibernate<Dormant = H>,
+    {
+        self.options.hibernation = Some(TypedHibernation::new(after));
+        self
+    }
+}
+
+impl<S, O, F> ServiceBuilder<S, F>
+where
+    S: TypedGenServer,
+    O: IntoServiceInit<S> + 'static,
+    F: FnMut(ServiceInitContext) -> O + Send + 'static,
+{
+    /// Finish the repeatable service specification.
+    pub fn build(self) -> ServiceSpec {
+        let Self {
+            init,
+            options,
+            name,
+            timeout,
+        } = self;
+        let init = Mutex::new(init);
+        ServiceSpec {
+            registered_name: name,
+            spawner: Arc::new(move |node, placement, _wait| {
+                spawn_typed_service(&node, placement, &options, |seat, origin_slot| {
+                    let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+                    let deadline = timeout.map(dreamvm_core_actor::instant_after);
+                    let (ctx, expire) = ServiceInitContext::new(&node, seat, deadline);
+                    dreamvm_resources::core_resource::with_core_resource_owner(
+                        seat.owner.clone(),
+                        || {
+                            let output = (lock_init(&init))(ctx);
+                            drop(expire);
+                            check_init_deadline(timeout.zip(deadline))?;
+                            output
+                                .into_service_init(&node)
                                 .map_err(|reason| SpawnError::InitFailed { reason })
                         },
                     )
-                },
-            ),
+                })
+            }),
         }
     }
+}
 
-    /// Construct a repeatable `ServiceSpec` from a synchronous constructor closure.
-    ///
-    /// The constructor returns the service or `Result<S, E>`; see [`IntoServiceInit`].
-    pub fn typed<S, O, F>(mut constructor: F) -> Self
+#[cfg(feature = "tokio")]
+impl<S, O, F, Fut> ServiceBuilder<S, F, true>
+where
+    S: TypedGenServer,
+    O: IntoServiceInit<S> + 'static,
+    F: FnMut(ServiceInitContext) -> Fut + Send + 'static,
+    Fut: Future<Output = O> + Send + 'static,
+{
+    /// Finish the repeatable service specification.
+    pub fn build(self) -> ServiceSpec {
+        let Self {
+            init,
+            options,
+            name,
+            timeout,
+        } = self;
+        let init = Mutex::new(init);
+        ServiceSpec {
+            registered_name: name,
+            spawner: Arc::new(move |node, placement, wait| {
+                spawn_typed_service(&node, placement, &options, |seat, origin_slot| {
+                    run_async_service_init(&node, seat, origin_slot, timeout, wait, &init)
+                })
+            }),
+        }
+    }
+}
+
+/// Configures a service implemented using the raw OTP callback interface.
+#[must_use = "call build() to create a service specification"]
+pub struct RawServiceBuilder<G> {
+    init_args: crate::raw_gen_server::EtfTerm,
+    build: fn(crate::raw_gen_server::EtfTerm, HibernateAfter) -> ServiceSpec,
+    after: HibernateAfter,
+    _server: PhantomData<fn() -> G>,
+}
+
+impl<G: crate::raw_gen_server::GenServer> RawServiceBuilder<G> {
+    /// Enable state compaction on hibernate actions and according to the idle policy.
+    pub fn hibernate(mut self, after: HibernateAfter) -> Self
     where
-        S: TypedGenServer,
-        O: IntoServiceInit<S>,
-        F: FnMut() -> O + Send + 'static,
+        G: crate::raw_gen_server::Hibernate,
     {
-        Self::typed_with_init(move |_ctx| constructor())
+        self.build = ServiceSpec::raw::<G, crate::raw_gen_server::WithHibernation<G>>;
+        self.after = after;
+        self
     }
 
-    /// Construct a repeatable `ServiceSpec` with access to [`ServiceInitContext`] during initialization.
+    /// Finish the repeatable service specification.
+    pub fn build(self) -> ServiceSpec {
+        (self.build)(self.init_args, self.after)
+    }
+}
+
+/// An atom name accepted by service and supervisor specifications.
+pub trait IntoAtomName {
+    /// Own the name until the VM validates and interns it at spawn.
+    fn into_atom_name(self) -> String;
+}
+
+impl<T: AsRef<str>> IntoAtomName for T {
+    fn into_atom_name(self) -> String {
+        self.as_ref().to_owned()
+    }
+}
+
+fn check_init_deadline(deadline: Option<(Duration, Instant)>) -> Result<(), SpawnError> {
+    if let Some((timeout, deadline)) = deadline
+        && Instant::now() >= deadline
+    {
+        return Err(SpawnError::InitTimeout { timeout });
+    }
+    Ok(())
+}
+
+impl ServiceSpec {
+    /// Configure a repeatable typed service from a synchronous factory.
     ///
-    /// The initializer returns the service or `Result<S, E>`; see [`IntoServiceInit`].
+    /// See [`IntoServiceInit`] for factories that return a service or `Result<S, E>`.
+    pub fn builder<S, O, F>(
+        mut factory: F,
+    ) -> ServiceBuilder<S, impl FnMut(ServiceInitContext) -> O + Send>
+    where
+        S: TypedGenServer,
+        O: IntoServiceInit<S> + 'static,
+        F: FnMut() -> O + Send + 'static,
+    {
+        Self::builder_with_init(move |_| factory())
+    }
+
+    /// Configure a typed service whose synchronous factory uses an init context.
+    pub fn builder_with_init<S, O, F>(init: F) -> ServiceBuilder<S, F>
+    where
+        S: TypedGenServer,
+        O: IntoServiceInit<S> + 'static,
+        F: FnMut(ServiceInitContext) -> O + Send + 'static,
+    {
+        ServiceBuilder::new(init)
+    }
+
+    /// Configure a typed service whose factory returns an initializer future.
+    #[cfg(feature = "tokio")]
+    pub fn builder_async<S, O, F, Fut>(init: F) -> ServiceBuilder<S, F, true>
+    where
+        S: TypedGenServer,
+        O: IntoServiceInit<S> + 'static,
+        F: FnMut(ServiceInitContext) -> Fut + Send + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+    {
+        ServiceBuilder::new(init)
+    }
+
+    /// Construct a repeatable service from a synchronous factory.
+    ///
+    /// See [`IntoServiceInit`] for factories that return a service or `Result<S, E>`.
+    pub fn typed<S, O, F>(factory: F) -> Self
+    where
+        S: TypedGenServer,
+        O: IntoServiceInit<S> + 'static,
+        F: FnMut() -> O + Send + 'static,
+    {
+        Self::builder(factory).build()
+    }
+
+    /// Construct a repeatable service with an owned initialization context.
     pub fn typed_with_init<S, O, F>(init: F) -> Self
     where
         S: TypedGenServer,
-        O: IntoServiceInit<S>,
-        F: FnMut(&mut ServiceInitContext<'_>) -> O + Send + 'static,
+        O: IntoServiceInit<S> + 'static,
+        F: FnMut(ServiceInitContext) -> O + Send + 'static,
     {
-        let init = Mutex::new(init);
-        Self {
-            registered_name: None,
-            spawner: Arc::new(
-                move |node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
-                    spawn_typed_service_inner(&node, placement, None, |ctx| {
-                        let output = (lock_init(&init))(ctx);
-                        output
-                            .into_service_init(ctx.node)
-                            .map_err(|reason| SpawnError::InitFailed { reason })
-                    })
-                },
-            ),
-        }
+        Self::builder_with_init(init).build()
     }
 
-    /// Construct a repeatable `ServiceSpec` with an async initializer closure.
+    /// Construct a repeatable service from an async initializer.
     ///
-    /// The future resolves to the service or `Result<S, E>`; see
-    /// [`IntoServiceInit`]. It runs off the scheduler and waits without a
-    /// deadline; see [`Self::typed_async_with_init_timeout`].
+    /// Pass a closure such as `move |ctx| { let dep = dep.clone(); async move { ... } }`
+    /// so each start owns its future's inputs. The factory can be called again
+    /// before an earlier future completes. Use [`Self::builder_async`] to set
+    /// an initialization deadline.
     #[cfg(feature = "tokio")]
-    pub fn typed_async<S, O, F>(init: F) -> Self
+    pub fn typed_async<S, O, F, Fut>(init: F) -> Self
     where
         S: TypedGenServer,
-        O: IntoServiceInit<S>,
-        F: for<'a> FnMut(
-                &'a mut ServiceInitContext<'_>,
-            ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
-            + Send
-            + 'static,
+        O: IntoServiceInit<S> + 'static,
+        F: FnMut(ServiceInitContext) -> Fut + Send + 'static,
+        Fut: Future<Output = O> + Send + 'static,
     {
-        Self::async_typed(init, None, None)
+        Self::builder_async(init).build()
     }
 
-    /// [`Self::typed_async`] whose initializer must finish within `timeout`;
-    /// otherwise the spawn returns [`SpawnError::InitTimeout`] and the
-    /// provisional process and its name are released.
-    ///
-    /// The deadline covers the call to `init` as well as the future it returns.
-    /// Blocking work is not interrupted: a deadline that passes during it is
-    /// reported once the initializer next yields.
-    #[cfg(feature = "tokio")]
-    pub fn typed_async_with_init_timeout<S, O, F>(init: F, timeout: Duration) -> Self
-    where
-        S: TypedGenServer,
-        O: IntoServiceInit<S>,
-        F: for<'a> FnMut(
-                &'a mut ServiceInitContext<'_>,
-            ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
-            + Send
-            + 'static,
-    {
-        Self::async_typed(init, Some(timeout), None)
-    }
-
-    /// [`Self::typed_async`] for a [`TypedHibernate`] service; see
-    /// [`Self::hibernating_typed`].
-    #[cfg(feature = "tokio")]
-    pub fn hibernating_typed_async<S, O, F>(init: F, hibernate_after: HibernateAfter) -> Self
-    where
-        S: TypedHibernate,
-        O: IntoServiceInit<S>,
-        F: for<'a> FnMut(
-                &'a mut ServiceInitContext<'_>,
-            ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
-            + Send
-            + 'static,
-    {
-        Self::async_typed(init, None, Some(TypedHibernation::new(hibernate_after)))
-    }
-
-    /// [`Self::hibernating_typed_async`] whose initializer must finish within `timeout`.
-    #[cfg(feature = "tokio")]
-    pub fn hibernating_typed_async_with_init_timeout<S, O, F>(
-        init: F,
-        hibernate_after: HibernateAfter,
-        timeout: Duration,
-    ) -> Self
-    where
-        S: TypedHibernate,
-        O: IntoServiceInit<S>,
-        F: for<'a> FnMut(
-                &'a mut ServiceInitContext<'_>,
-            ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
-            + Send
-            + 'static,
-    {
-        Self::async_typed(
-            init,
-            Some(timeout),
-            Some(TypedHibernation::new(hibernate_after)),
-        )
-    }
-
-    #[cfg(feature = "tokio")]
-    fn async_typed<S, O, F>(
-        init: F,
-        timeout: Option<Duration>,
-        hibernation: Option<TypedHibernation<S>>,
-    ) -> Self
-    where
-        S: TypedGenServer,
-        O: IntoServiceInit<S>,
-        F: for<'a> FnMut(
-                &'a mut ServiceInitContext<'_>,
-            ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
-            + Send
-            + 'static,
-    {
-        let init = Mutex::new(init);
-        Self {
-            registered_name: None,
-            spawner: Arc::new(
-                move |node: Node, placement: Placement, wait: &mut ReadyWait<'_, '_>| {
-                    spawn_async_typed_service::<S, O, F>(
-                        &node,
-                        placement,
-                        hibernation,
-                        timeout,
-                        wait,
-                        &init,
-                    )
-                },
-            ),
-        }
-    }
-
-    /// A [`TypedHibernate`] service built by `constructor` that hibernates on a
-    /// hibernate reply or action, or after `hibernate_after` without messages.
-    ///
-    /// The constructor returns the service or `Result<S, E>`; see [`IntoServiceInit`].
-    pub fn hibernating_typed<S, O, F>(constructor: F, hibernate_after: HibernateAfter) -> Self
-    where
-        S: TypedHibernate,
-        O: IntoServiceInit<S>,
-        F: FnMut() -> O + Send + 'static,
-    {
-        let constructor = Mutex::new(constructor);
-        Self {
-            registered_name: None,
-            spawner: Arc::new(
-                move |node: Node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
-                    let hibernation = Some(TypedHibernation::new(hibernate_after));
-                    spawn_typed_service_inner(&node, placement, hibernation, |ctx| {
-                        (lock_init(&constructor))()
-                            .into_service_init(ctx.node)
-                            .map_err(|reason| SpawnError::InitFailed { reason })
-                    })
-                },
-            ),
-        }
-    }
-
-    /// A raw OTP `gen_server` started with `init_args`; see [`crate::raw_gen_server`].
+    /// A raw OTP `gen_server` started with `init_args`.
     pub fn gen_server<G: crate::raw_gen_server::GenServer>(
         init_args: crate::raw_gen_server::EtfTerm,
     ) -> Self {
-        Self::raw::<G, crate::raw_gen_server::NoHibernation>(init_args, HibernateAfter::Never)
+        Self::gen_server_builder::<G>(init_args).build()
     }
 
-    /// A raw `gen_server` that compacts its state through
-    /// [`Hibernate`](crate::raw_gen_server::Hibernate) on a hibernate action or
-    /// after `hibernate_after` without messages.
-    pub fn hibernating_gen_server<G: crate::raw_gen_server::Hibernate>(
+    /// Configure a raw OTP `gen_server` before building its specification.
+    pub fn gen_server_builder<G: crate::raw_gen_server::GenServer>(
         init_args: crate::raw_gen_server::EtfTerm,
-        hibernate_after: HibernateAfter,
-    ) -> Self {
-        Self::raw::<G, crate::raw_gen_server::WithHibernation<G>>(init_args, hibernate_after)
+    ) -> RawServiceBuilder<G> {
+        RawServiceBuilder {
+            init_args,
+            build: Self::raw::<G, crate::raw_gen_server::NoHibernation>,
+            after: HibernateAfter::Never,
+            _server: PhantomData,
+        }
     }
 
     fn raw<G, H>(init_args: crate::raw_gen_server::EtfTerm, hibernate_after: HibernateAfter) -> Self
@@ -5611,14 +5851,8 @@ impl ServiceSpec {
     }
 
     /// Register `name` atomically when spawning this service.
-    pub fn registered(mut self, name: Atom) -> Self {
-        self.registered_name = Some(name.as_str().to_owned());
-        self
-    }
-
-    /// Register `name` atomically when spawning this service.
-    pub fn named(mut self, name: impl Into<String>) -> Self {
-        self.registered_name = Some(name.into());
+    pub fn named(mut self, name: impl IntoAtomName) -> Self {
+        self.registered_name = Some(name.into_atom_name());
         self
     }
 
@@ -5640,14 +5874,15 @@ impl ServiceSpec {
 /// accounting and [`CoreResourceOwner`] scoping are entered only for each
 /// synchronous `poll` and dropped before any fiber yield between polls.
 #[cfg(feature = "tokio")]
-struct ScopedInitFuture<F> {
+struct ScopedInitFuture<'a, F> {
     future: F,
+    expired: &'a AtomicBool,
     origin_slot: u16,
     owner: CoreResourceOwner,
 }
 
 #[cfg(feature = "tokio")]
-impl<F: Future + Unpin> Future for ScopedInitFuture<F> {
+impl<F: Future + Unpin> Future for ScopedInitFuture<'_, F> {
     type Output = F::Output;
 
     fn poll(
@@ -5656,272 +5891,163 @@ impl<F: Future + Unpin> Future for ScopedInitFuture<F> {
     ) -> std::task::Poll<Self::Output> {
         let this = self.get_mut();
         let _acct = dreamvm_alloc::enter_origin_slot(this.origin_slot);
-        dreamvm_resources::core_resource::with_core_resource_owner(this.owner.clone(), || {
-            Pin::new(&mut this.future).poll(cx)
-        })
+        let result =
+            dreamvm_resources::core_resource::with_core_resource_owner(this.owner.clone(), || {
+                Pin::new(&mut this.future).poll(cx)
+            });
+        if result.is_ready() {
+            this.expired.store(true, Ordering::Release);
+        }
+        result
     }
 }
 
 #[cfg(feature = "tokio")]
-#[allow(clippy::too_many_lines)]
-fn spawn_async_typed_service<S, O, F>(
+fn run_async_service_init<S, O, F, Fut>(
     node: &Node,
-    placement: Placement,
-    hibernation: Option<TypedHibernation<S>>,
+    seat: &ServiceSeat,
+    origin_slot: u16,
     timeout: Option<Duration>,
     wait: &mut ReadyWait<'_, '_>,
     init: &Mutex<F>,
-) -> Result<ProcessHandle, SpawnError>
+) -> Result<S, SpawnError>
 where
     S: TypedGenServer,
     O: IntoServiceInit<S>,
-    F: for<'a> FnMut(
-            &'a mut ServiceInitContext<'_>,
-        ) -> Pin<Box<dyn Future<Output = O> + Send + 'a>>
-        + Send
-        + 'static,
+    F: FnMut(ServiceInitContext) -> Fut,
+    Fut: Future<Output = O> + Send + 'static,
 {
-    let inner = &node.core.inner;
-    if inner.stopped.load(Ordering::Acquire) {
-        return Err(SpawnError::VmStopped);
-    }
-    let Placement {
-        name: reg_name,
-        link: initial_link,
-        initial_monitor,
-        native_type,
-        parentage,
-    } = placement;
-    let parent = initial_link;
-    let (group_leader, dictionary) =
-        parentage.map_or((None, Vec::new()), |p| (Some(p.group_leader), p.dictionary));
-    let (sched_id, raw_pid, slot_idx) =
-        inner.reserve_pid().ok_or(SpawnError::ProcessLimitReached)?;
-    // Dropping it on any failure below releases the pid and its name.
-    let custody = SpawnCustody::new(PidReservationGuard::new(&inner.dir, raw_pid));
-    let cohort_atom = native_type.unwrap_or_else(|| inner.atoms.intern(NATIVE_SERVICE_MODULE));
-    let (origin_slot, account) = inner.lease_native_account(raw_pid, cohort_atom);
-    if let Some(type_atom) = native_type {
-        inner.dir.set_native_type_name(raw_pid, type_atom);
-        if let Some(slot) = inner.dir.slot_for_pid(raw_pid) {
-            slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 1);
-        }
-    } else if let Some(slot) = inner.dir.slot_for_pid(raw_pid) {
-        slot.set_initial_call(
-            inner.atoms.intern(NATIVE_SERVICE_MODULE),
-            inner.atoms.intern("init"),
-            1,
-        );
-    }
-    if let Some(ref name) = reg_name
-        && let Err(conflict) = node.register_reserved(name, raw_pid)
-    {
-        return Err(conflict);
-    }
-    let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
-    let owner = inner.owners.owner_for(cpid);
-    let owner_down = SharedOwnerDownGuard {
-        owners: Arc::clone(&inner.owners),
-        pid: cpid,
-        _account: account,
+    let deadline = timeout.map(dreamvm_core_actor::instant_after);
+    let bounds = timeout.zip(deadline);
+    let (ctx, expire) = ServiceInitContext::new(node, seat, deadline);
+    let future = {
+        let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+        dreamvm_resources::core_resource::with_core_resource_owner(seat.owner.clone(), || {
+            (lock_init(init))(ctx)
+        })
     };
-    let tokio = inner.tokio.clone();
-
-    // Never hold `OriginSlotGuard` or `CoreResourceOwner` across `wait.block_on`,
-    // which suspends a supervisor fiber on `ReadyWait::Fiber`. Enter thread-local
-    // scopes only around each synchronous step (factory call, each `poll`, and
-    // service assembly).
-    let built: Result<(dreamvm_core_actor::SpawnTarget, bool), SpawnError> =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // The deadline starts before the factory runs, so its synchronous work counts too.
-            let deadline = timeout.map(dreamvm_core_actor::instant_after);
-            let output = {
-                let mut init_ctx = ServiceInitContext {
-                    raw_pid,
-                    owner: &owner,
-                    node,
-                };
-                // The shared factory is locked only while it builds the future;
-                // the caller then drives it without the lock and without holding
-                // thread-local guards across fiber yields.
-                let future = {
-                    let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-                    dreamvm_resources::core_resource::with_core_resource_owner(
-                        owner.clone(),
-                        || (lock_init(init))(&mut init_ctx),
-                    )
-                };
-                let scoped = ScopedInitFuture {
-                    future,
-                    origin_slot,
-                    owner: owner.clone(),
-                };
-                match (timeout, deadline) {
-                    (Some(timeout), Some(deadline)) => {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        let output = wait
-                            .block_on(&tokio, async { tokio::time::timeout(left, scoped).await })
-                            .map_err(|_| SpawnError::InitTimeout { timeout })?;
-                        // A future that was ready at once wins its race with
-                        // the timer, so the deadline is checked here too.
-                        if Instant::now() > deadline {
-                            return Err(SpawnError::InitTimeout { timeout });
-                        }
-                        output
-                    }
-                    _ => wait.block_on(&tokio, scoped),
-                }
-            };
-
-            let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-            let (service, trap_exit) =
-                dreamvm_resources::core_resource::with_core_resource_owner(owner.clone(), || {
-                    output
-                        .into_service_init(node)
-                        .map(|service| (service, S::trap_exit()))
-                        .map_err(|reason| SpawnError::InitFailed { reason })
-                })?;
-
-            if <S::Calls as DispatchTypedCalls<S>>::HAS_ASYNC_CALLS {
-                let node_clone = node.clone();
-                let home = CoreAsyncCtx::build_serialized_service_future_home(
-                    Arc::clone(inner),
-                    raw_pid,
-                    Arc::clone(&inner.dir),
-                    origin_slot,
-                    owner,
-                    owner_down,
-                    move |core_ctx| {
-                        run_serialized_service_loop::<S>(
-                            core_ctx,
-                            node_clone,
-                            raw_pid,
-                            parent,
-                            trap_exit,
-                            service,
-                            hibernation,
-                            None,
-                        )
-                    },
-                );
-                Ok((dreamvm_core_actor::SpawnTarget::RustFuture(home), trap_exit))
-            } else {
-                let mut home = TypedGenServerHome {
-                    owner,
-                    _owner_down: owner_down,
-                    state: TypedSlot::Active(service),
-                    hibernation,
-                    last_activity: Instant::now(),
-                    raw_pid,
-                    node: node.clone(),
-                    monitors: crate::process_effects::ServiceMonitors::default(),
-                    timeout_generation: 0,
-                    timeout_arms: 0,
-                    pending_import: None,
-                    import_handled: None,
-                    timeout_after: None,
-                    timeout_timer: None,
-                    hibernate_timer: None,
-                    parent,
-                    suspended: false,
-                    trap_exit,
-                    sent: crate::raw_gen_server::TurnSends::default(),
-                    sensitive_hint: false,
-                    inspect_fn: None,
-                };
-                home.arm_hibernate_check();
-                Ok((
-                    dreamvm_core_actor::SpawnTarget::RustService(Box::new(home)),
-                    false,
-                ))
-            }
-        })) {
-            Ok(res) => res,
-            Err(incident) => {
-                return Err(SpawnError::FactoryPanicked {
-                    message: panic_message(incident),
-                });
-            }
-        };
-
-    let (target, spawn_trap_exit) = built?;
-
-    let initial_link = initial_link
-        .and_then(|p| crate::core_host::homes::link_at_spawn(&inner.dir, p, raw_pid).then_some(p));
-    let spawn = dreamvm_core_actor::PendingSpawn {
-        pid: raw_pid,
-        slot_idx,
-        target,
-        initial_link,
-        initial_remote_link: None,
-        initial_monitor,
-        young_cap: 256,
-        old_cap: 256,
-        mem_opts: dreamvm_core_actor::SpawnMemOpts {
-            trap_exit: spawn_trap_exit,
-            ..dreamvm_core_actor::SpawnMemOpts::default()
-        },
-        group_leader,
-        dictionary,
-        trace: Vec::new(),
-        seq_token: None,
-        spawn_reply: None,
+    let expired = Arc::clone(&expire.0);
+    let mut scoped = ScopedInitFuture {
+        future: std::pin::pin!(future),
+        expired: &expired,
+        origin_slot,
+        owner: seat.owner.clone(),
     };
-    inner.dir.shards[sched_id as usize].enqueue_spawn_with_custody(spawn, custody);
-    if initial_link.is_none() {
-        node.shutdown_track.record_standalone(raw_pid);
-    }
-    Ok(ProcessHandle {
-        core: node.core.handle_for_raw(raw_pid),
-        node: node.clone(),
+    // Expire the context before dropping the future on completion, timeout, or unwind.
+    let expire_before_future = expire;
+    check_init_deadline(bounds)?;
+    let tokio = &node.core.inner.tokio;
+    let output = if let Some((timeout, deadline)) = bounds {
+        let deadline = tokio::time::Instant::from_std(deadline);
+        wait.block_on(tokio, async {
+            let result = tokio::time::timeout_at(deadline, &mut scoped).await;
+            expired.store(true, Ordering::Release);
+            result
+        })
+        .map_err(|_| SpawnError::InitTimeout { timeout })?
+    } else {
+        wait.block_on(tokio, &mut scoped)
+    };
+    drop(expire_before_future);
+    check_init_deadline(bounds)?;
+
+    let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+    dreamvm_resources::core_resource::with_core_resource_owner(seat.owner.clone(), || {
+        output
+            .into_service_init(node)
+            .map_err(|reason| SpawnError::InitFailed { reason })
     })
 }
 
-fn spawn_typed_service_inner<S, F>(
-    node: &Node,
-    placement: Placement,
-    hibernation: Option<TypedHibernation<S>>,
-    init: F,
-) -> Result<ProcessHandle, SpawnError>
-where
-    S: TypedGenServer,
-    F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, SpawnError>,
-{
-    spawn_typed_service_inner_ext(node, placement, hibernation, None, init)
+/// Keep the seat until initialization succeeds. On any failure, close the
+/// inbox first, then revoke its resources before answering queued signals.
+struct InitializingSeat<'a> {
+    seat: Option<ServiceSeat>,
+    dir: &'a dreamvm_core_actor::PidSlotDirectory,
 }
 
-fn spawn_typed_service_inner_ext<S, F>(
+impl Drop for InitializingSeat<'_> {
+    fn drop(&mut self) {
+        if let Some(seat) = self.seat.take() {
+            let pid = seat.raw_pid;
+            let residual = self.dir.begin_exit(pid);
+            drop(seat);
+            if let Some(residual) = residual {
+                self.dir.answer_signals_after_exit(pid, residual);
+            }
+        }
+    }
+}
+
+fn spawn_typed_service<S: TypedGenServer>(
     node: &Node,
     placement: Placement,
-    hibernation: Option<TypedHibernation<S>>,
-    inspect_fn: Option<TypedStateInspectFn<S>>,
-    init: F,
-) -> Result<ProcessHandle, SpawnError>
-where
-    S: TypedGenServer,
-    F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, SpawnError>,
-{
-    if <S::Calls as DispatchTypedCalls<S>>::HAS_ASYNC_CALLS {
-        return spawn_serialized_typed_service(node, placement, hibernation, inspect_fn, init);
-    }
+    options: &TypedServiceOptions<S>,
+    init: impl FnOnce(&ServiceSeat, u16) -> Result<S, SpawnError>,
+) -> Result<ProcessHandle, SpawnError> {
+    use dreamvm_core_actor::SpawnTarget;
     let parent = placement.link;
-    spawn_service_home(node, placement, |seat| {
-        let init_owner = seat.owner.clone();
-        let state = dreamvm_resources::core_resource::with_core_resource_owner(init_owner, || {
-            let mut init_ctx = ServiceInitContext {
-                raw_pid: seat.raw_pid,
-                owner: &seat.owner,
-                node,
-            };
-            init(&mut init_ctx)
-        })?;
+    spawn_service_target(node, placement, |seat, origin_slot| {
+        let mut initializing = InitializingSeat {
+            seat: Some(seat),
+            dir: &node.core.inner.dir,
+        };
+        let seat = initializing
+            .seat
+            .as_ref()
+            .expect("the initializer owns its reserved seat");
+        let service = init(seat, origin_slot)?;
+        let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+        let trap_exit = {
+            dreamvm_resources::core_resource::with_core_resource_owner(
+                seat.owner.clone(),
+                S::trap_exit,
+            )
+        };
+        let ServiceSeat {
+            raw_pid,
+            owner,
+            owner_down,
+        } = initializing
+            .seat
+            .take()
+            .expect("successful initialization keeps its seat");
+        let TypedServiceOptions {
+            hibernation,
+            inspect_fn,
+        } = *options;
+        if <S::Calls as DispatchTypedCalls<S>>::HAS_ASYNC_CALLS {
+            let inner = &node.core.inner;
+            let node = node.clone();
+            let home = CoreAsyncCtx::build_serialized_service_future_home(
+                Arc::clone(inner),
+                raw_pid,
+                Arc::clone(&inner.dir),
+                origin_slot,
+                owner,
+                owner_down,
+                move |core_ctx| {
+                    run_serialized_service_loop(
+                        core_ctx,
+                        node,
+                        raw_pid,
+                        parent,
+                        trap_exit,
+                        service,
+                        hibernation,
+                        inspect_fn,
+                    )
+                },
+            );
+            return Ok((SpawnTarget::RustFuture(home), trap_exit));
+        }
         let mut home = TypedGenServerHome {
-            owner: seat.owner,
-            _owner_down: seat.owner_down,
-            state: TypedSlot::Active(state),
+            owner,
+            _owner_down: owner_down,
+            state: TypedSlot::Active(service),
             hibernation,
             last_activity: Instant::now(),
-            raw_pid: seat.raw_pid,
+            raw_pid,
             node: node.clone(),
             monitors: crate::process_effects::ServiceMonitors::default(),
             timeout_generation: 0,
@@ -5933,145 +6059,27 @@ where
             hibernate_timer: None,
             parent,
             suspended: false,
-            trap_exit: S::trap_exit(),
+            trap_exit,
             sent: crate::raw_gen_server::TurnSends::default(),
             sensitive_hint: false,
             inspect_fn,
         };
         home.arm_hibernate_check();
-        Ok(Box::new(home))
+        Ok((SpawnTarget::RustService(Box::new(home)), false))
     })
 }
 
-#[allow(clippy::too_many_lines)]
-fn spawn_serialized_typed_service<S, F>(
+fn spawn_typed_service_once<S: TypedGenServer>(
     node: &Node,
     placement: Placement,
     hibernation: Option<TypedHibernation<S>>,
-    inspect_fn: Option<TypedStateInspectFn<S>>,
-    init: F,
-) -> Result<ProcessHandle, SpawnError>
-where
-    S: TypedGenServer,
-    F: FnOnce(&mut ServiceInitContext<'_>) -> Result<S, SpawnError>,
-{
-    let inner = &node.core.inner;
-    if inner.stopped.load(Ordering::Acquire) {
-        return Err(SpawnError::VmStopped);
-    }
-    let Placement {
-        name: reg_name,
-        link: initial_link,
-        initial_monitor,
-        native_type,
-        parentage,
-    } = placement;
-    let parent = initial_link;
-    let (group_leader, dictionary) =
-        parentage.map_or((None, Vec::new()), |p| (Some(p.group_leader), p.dictionary));
-    let (sched_id, raw_pid, slot_idx) =
-        inner.reserve_pid().ok_or(SpawnError::ProcessLimitReached)?;
-    // Dropping it on any failure below releases the pid and its name.
-    let custody = SpawnCustody::new(PidReservationGuard::new(&inner.dir, raw_pid));
-    let cohort_atom = native_type.unwrap_or_else(|| inner.atoms.intern(NATIVE_SERVICE_MODULE));
-    let (origin_slot, account) = inner.lease_native_account(raw_pid, cohort_atom);
-    if let Some(type_atom) = native_type {
-        inner.dir.set_native_type_name(raw_pid, type_atom);
-        if let Some(slot) = inner.dir.slot_for_pid(raw_pid) {
-            slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 1);
-        }
-    } else if let Some(slot) = inner.dir.slot_for_pid(raw_pid) {
-        slot.set_initial_call(
-            inner.atoms.intern(NATIVE_SERVICE_MODULE),
-            inner.atoms.intern("init"),
-            1,
-        );
-    }
-    if let Some(ref name) = reg_name
-        && let Err(conflict) = node.register_reserved(name, raw_pid)
-    {
-        return Err(conflict);
-    }
-    let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
-    let owner = inner.owners.owner_for(cpid);
-    let owner_down = SharedOwnerDownGuard {
-        owners: Arc::clone(&inner.owners),
-        pid: cpid,
-        _account: account,
+    service: S,
+) -> Result<ProcessHandle, SpawnError> {
+    let options = TypedServiceOptions {
+        hibernation,
+        inspect_fn: None,
     };
-    // Every callback that can unwind runs here, while releasing the reserved
-    // pid still retracts the process and its name.
-    let (service, trap_exit) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-        dreamvm_resources::core_resource::with_core_resource_owner(owner.clone(), || {
-            let mut init_ctx = ServiceInitContext {
-                raw_pid,
-                owner: &owner,
-                node,
-            };
-            init(&mut init_ctx).map(|service| (service, S::trap_exit()))
-        })
-    })) {
-        Ok(Ok(started)) => started,
-        Ok(Err(error)) => return Err(error),
-        Err(incident) => {
-            return Err(SpawnError::FactoryPanicked {
-                message: panic_message(incident),
-            });
-        }
-    };
-
-    let initial_link = initial_link
-        .and_then(|p| crate::core_host::homes::link_at_spawn(&inner.dir, p, raw_pid).then_some(p));
-    let node_clone = node.clone();
-    let home = CoreAsyncCtx::build_serialized_service_future_home(
-        Arc::clone(inner),
-        raw_pid,
-        Arc::clone(&inner.dir),
-        origin_slot,
-        owner,
-        owner_down,
-        move |core_ctx| {
-            run_serialized_service_loop::<S>(
-                core_ctx,
-                node_clone,
-                raw_pid,
-                parent,
-                trap_exit,
-                service,
-                hibernation,
-                inspect_fn,
-            )
-        },
-    );
-    let spawn = dreamvm_core_actor::PendingSpawn {
-        pid: raw_pid,
-        slot_idx,
-        target: dreamvm_core_actor::SpawnTarget::RustFuture(home),
-        initial_link,
-        initial_remote_link: None,
-        initial_monitor,
-        young_cap: 256,
-        old_cap: 256,
-        mem_opts: dreamvm_core_actor::SpawnMemOpts {
-            trap_exit,
-            ..dreamvm_core_actor::SpawnMemOpts::default()
-        },
-        group_leader,
-        dictionary,
-        trace: Vec::new(),
-        seq_token: None,
-        spawn_reply: None,
-    };
-    inner.dir.shards[sched_id as usize].enqueue_spawn_with_custody(spawn, custody);
-    // A linked service stops with its parent; VM stop retires only the rest.
-    if initial_link.is_none() {
-        node.shutdown_track.record_standalone(raw_pid);
-    }
-    Ok(ProcessHandle {
-        core: CoreProcessHandle::new_raw(raw_pid, node.core.clone()),
-        node: node.clone(),
-    })
+    spawn_typed_service(node, placement, &options, |_, _| Ok(service))
 }
 
 struct SerializedState<S> {
@@ -7147,6 +7155,17 @@ pub(crate) fn spawn_service_home<F>(
 where
     F: FnOnce(ServiceSeat) -> Result<Box<dyn ServiceHomeObj>, SpawnError>,
 {
+    spawn_service_target(node, placement, |seat, origin_slot| {
+        let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
+        build(seat).map(|home| (dreamvm_core_actor::SpawnTarget::RustService(home), false))
+    })
+}
+
+fn spawn_service_target(
+    node: &Node,
+    placement: Placement,
+    build: impl FnOnce(ServiceSeat, u16) -> Result<(dreamvm_core_actor::SpawnTarget, bool), SpawnError>,
+) -> Result<ProcessHandle, SpawnError> {
     let inner = &node.core.inner;
     if inner.stopped.load(Ordering::Acquire) {
         return Err(SpawnError::VmStopped);
@@ -7194,18 +7213,16 @@ where
             _account: account,
         },
     };
-    let home = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _acct = dreamvm_alloc::enter_origin_slot(origin_slot);
-        build(seat)
-    })) {
-        Ok(Ok(home)) => home,
-        Ok(Err(error)) => return Err(error),
-        Err(incident) => {
-            return Err(SpawnError::FactoryPanicked {
-                message: panic_message(incident),
-            });
-        }
-    };
+    let (target, trap_exit) =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(seat, origin_slot))) {
+            Ok(Ok(home)) => home,
+            Ok(Err(error)) => return Err(error),
+            Err(incident) => {
+                return Err(SpawnError::FactoryPanicked {
+                    message: panic_message(incident),
+                });
+            }
+        };
 
     let initial_link = initial_link.and_then(|parent| {
         crate::core_host::homes::link_at_spawn(&inner.dir, parent, raw_pid).then_some(parent)
@@ -7213,13 +7230,16 @@ where
     let spawn = dreamvm_core_actor::PendingSpawn {
         pid: raw_pid,
         slot_idx,
-        target: dreamvm_core_actor::SpawnTarget::RustService(home),
+        target,
         initial_link,
         initial_remote_link: None,
         initial_monitor,
         young_cap: 256,
         old_cap: 256,
-        mem_opts: dreamvm_core_actor::SpawnMemOpts::default(),
+        mem_opts: dreamvm_core_actor::SpawnMemOpts {
+            trap_exit,
+            ..dreamvm_core_actor::SpawnMemOpts::default()
+        },
         group_leader,
         dictionary,
         trace: Vec::new(),
@@ -7232,7 +7252,7 @@ where
     }
 
     Ok(ProcessHandle {
-        core: node.core.handle_for_raw(raw_pid),
+        core: CoreProcessHandle::new_raw(raw_pid, node.core.clone()),
         node: node.clone(),
     })
 }
@@ -7782,15 +7802,9 @@ impl SupervisorSpec {
         }
     }
 
-    /// Register `name` locally for the supervisor process.
-    pub fn registered(mut self, name: Atom) -> Self {
-        self.name = Some(name.as_str().to_owned());
-        self
-    }
-
-    /// Register `name` locally for the supervisor process.
-    pub fn named(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
+    /// Register the supervisor under this atom name when spawning.
+    pub fn named(mut self, name: impl IntoAtomName) -> Self {
+        self.name = Some(name.into_atom_name());
         self
     }
 
@@ -11218,9 +11232,7 @@ impl Node {
         &self,
         service: S,
     ) -> Result<ProcessHandle, SpawnError> {
-        crate::blocking::run(|| {
-            spawn_typed_service_inner(self, Placement::default(), None, move |_ctx| Ok(service))
-        })
+        self.spawn_service_once_with_blocking(service, OnceServiceOptions::default())
     }
 
     /// Spawns a single-instance [`TypedGenServer`] value asynchronously.
@@ -11232,59 +11244,53 @@ impl Node {
         &self,
         service: S,
     ) -> Result<ProcessHandle, SpawnError> {
-        let node = self.clone();
-        crate::oneshot::spawn_blocking_async(move || {
-            spawn_typed_service_inner(&node, Placement::default(), None, move |_ctx| Ok(service))
-        })
-        .await
-        .map_err(SpawnError::from_spawn_blocking)?
+        self.spawn_service_once_with(service, OnceServiceOptions::default())
+            .await
     }
 
-    /// Spawns a single-instance [`TypedGenServer`] value synchronously under `name`.
+    /// Spawns a single service instance synchronously with the given options.
     ///
     /// # Errors
     ///
     /// Returns [`SpawnError`] if spawning or name registration fails.
-    pub fn spawn_named_service_once_blocking<S: TypedGenServer>(
+    pub fn spawn_service_once_with_blocking<S: TypedGenServer>(
         &self,
-        name: Atom,
         service: S,
+        options: OnceServiceOptions,
     ) -> Result<ProcessHandle, SpawnError> {
-        let registered_name = Some(name.as_str().to_owned());
         crate::blocking::run(|| {
-            spawn_typed_service_inner(
+            spawn_typed_service_once(
                 self,
                 Placement {
-                    name: registered_name,
+                    name: options.name,
                     ..Placement::default()
                 },
                 None,
-                move |_ctx| Ok(service),
+                service,
             )
         })
     }
 
-    /// Spawns a single-instance [`TypedGenServer`] value asynchronously under `name`.
+    /// Spawns a single service instance asynchronously with the given options.
     ///
     /// # Errors
     ///
     /// Returns [`SpawnError`] if spawning or name registration fails.
-    pub async fn spawn_named_service_once<S: TypedGenServer>(
+    pub async fn spawn_service_once_with<S: TypedGenServer>(
         &self,
-        name: Atom,
         service: S,
+        options: OnceServiceOptions,
     ) -> Result<ProcessHandle, SpawnError> {
         let node = self.clone();
-        let registered_name = Some(name.as_str().to_owned());
         crate::oneshot::spawn_blocking_async(move || {
-            spawn_typed_service_inner(
+            spawn_typed_service_once(
                 &node,
                 Placement {
-                    name: registered_name,
+                    name: options.name,
                     ..Placement::default()
                 },
                 None,
-                move |_ctx| Ok(service),
+                service,
             )
         })
         .await
@@ -11303,9 +11309,7 @@ impl Node {
     ) -> Result<ProcessHandle, SpawnError> {
         crate::blocking::run(|| {
             let hibernation = Some(TypedHibernation::new(hibernate_after));
-            spawn_typed_service_inner(self, Placement::default(), hibernation, move |_ctx| {
-                Ok(service)
-            })
+            spawn_typed_service_once(self, Placement::default(), hibernation, service)
         })
     }
 
@@ -11322,9 +11326,7 @@ impl Node {
         let node = self.clone();
         crate::oneshot::spawn_blocking_async(move || {
             let hibernation = Some(TypedHibernation::new(hibernate_after));
-            spawn_typed_service_inner(&node, Placement::default(), hibernation, move |_ctx| {
-                Ok(service)
-            })
+            spawn_typed_service_once(&node, Placement::default(), hibernation, service)
         })
         .await
         .map_err(SpawnError::from_spawn_blocking)?
@@ -15227,10 +15229,10 @@ mod supervisor_init_scoping_tests {
         let yielded_tx = Arc::new(Mutex::new(Some(yielded_tx)));
 
         let service_spec = ServiceSpec::typed_async(move |ctx| {
-            let child_cpid = ctx.resource_owner().pid();
+            let child_cpid = ctx.resource_owner().expect("initializing").pid();
             let yielded_tx = Arc::clone(&yielded_tx);
             let resume_rx = Arc::clone(&resume_rx);
-            Box::pin(async move {
+            async move {
                 assert_eq!(
                     CoreResourceOwner::current().map(|o| o.pid()),
                     Some(child_cpid),
@@ -15249,7 +15251,7 @@ mod supervisor_init_scoping_tests {
                     "child owner is re-entered during resumed poll"
                 );
                 ReadyService
-            })
+            }
         })
         .named("async_scoped_svc");
 
@@ -15317,13 +15319,11 @@ mod supervisor_init_scoping_tests {
 
         let panicking_child = Child::service(
             Atom::known("panicking_async_svc"),
-            ServiceSpec::typed_async(|_ctx| {
-                Box::pin(async move {
-                    tokio::task::yield_now().await;
-                    panic!("deliberate async init panic");
-                    #[allow(unreachable_code)]
-                    ReadyService
-                })
+            ServiceSpec::typed_async(|_ctx| async move {
+                tokio::task::yield_now().await;
+                panic!("deliberate async init panic");
+                #[allow(unreachable_code)]
+                ReadyService
             })
             .named("panicking_async_svc_name"),
         );

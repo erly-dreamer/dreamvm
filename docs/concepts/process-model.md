@@ -58,7 +58,7 @@ let sup = node.spawn_supervisor_blocking(
 )?;
 sup.start_child_blocking(Child::service(
     atom("webhook_worker"),
-    ServiceSpec::typed(WebhookWorker::new).registered(atom("webhook_worker")),
+    ServiceSpec::typed(WebhookWorker::new).named(atom("webhook_worker")),
 ))?;
 // If webhook_worker panics on a bad payload, its private state is dropped
 // and the supervisor starts a fresh instance under the same registered name.

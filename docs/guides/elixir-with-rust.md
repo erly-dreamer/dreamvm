@@ -106,8 +106,8 @@ children = [
 Once started, Elixir callers use `GenServer.call(:inventory_cache, request)` and
 `GenServer.cast/2` directly. When the Rust state derives `Inspect` (with
 `#[inspect(redact)]` on sensitive fields) and the registered factory constructs
-it with `ServiceSpec::typed_inspectable` (rather than `ServiceSpec::typed`,
-which leaves state opaque), Elixir can inspect live state safely by PID:
+it with `ServiceSpec::builder(factory).inspectable().build()`, Elixir can
+inspect live state safely by PID:
 
 ```elixir
 pid = Process.whereis(:inventory_cache)

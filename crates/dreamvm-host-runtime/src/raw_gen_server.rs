@@ -2492,10 +2492,11 @@ mod timeout_timer_tests {
     /// Starts a [`Recorder`] that would hibernate after an hour idle.
     fn start_recorder(vm: &Vm) -> crate::sdk::ProcessHandle {
         vm.node()
-            .spawn_service_blocking(ServiceSpec::hibernating_gen_server::<Recorder>(
-                EtfTerm::Nil,
-                HibernateAfter::After(Duration::from_secs(3600)),
-            ))
+            .spawn_service_blocking(
+                ServiceSpec::gen_server_builder::<Recorder>(EtfTerm::Nil)
+                    .hibernate(HibernateAfter::After(Duration::from_secs(3600)))
+                    .build(),
+            )
             .expect("raw service starts")
     }
 

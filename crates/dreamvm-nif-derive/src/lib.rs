@@ -152,6 +152,7 @@ struct TermAttrs {
     byte_list: bool,
     keys: Option<MapKeyKind>,
     elixir_struct: Option<LitStr>,
+    open_map: bool,
 }
 
 const MAX_ATOM_CHARACTERS: usize = 255;
@@ -190,6 +191,11 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
                     return Err(meta.error("duplicate `default` option"));
                 }
                 out.default = true;
+            } else if meta.path.is_ident("open_map") {
+                if out.open_map {
+                    return Err(meta.error("duplicate `open_map` option"));
+                }
+                out.open_map = true;
             } else if meta.path.is_ident("byte_list") {
                 if out.byte_list {
                     return Err(meta.error("duplicate `byte_list` option"));
@@ -239,7 +245,7 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
                 return Err(meta.error(
                     "unknown `#[term(...)]` option; recognized options are `tuple`, \
                      `tag = \"...\"`, `rename = \"...\"`, `keys = \"...\"`, `default`, \
-                     `byte_list`, and `elixir_struct = \"...\"`, each valid only where the derive supports it",
+                     `byte_list`, `elixir_struct = \"...\"`, and `open_map`, each valid only where the derive supports it",
                 ));
             }
             Ok(())
@@ -348,6 +354,12 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
                 ));
             }
             let tuple_shaped = is_tuple_shaped(&container, &data.fields);
+            if container.open_map && tuple_shaped {
+                return Err(syn::Error::new_spanned(
+                    input,
+                    "`#[term(open_map)]` applies only to map-shaped request structs",
+                ));
+            }
             if container.keys.is_some() && tuple_shaped {
                 return Err(syn::Error::new_spanned(
                     input,
@@ -368,6 +380,7 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
                 || container.tuple
                 || container.default
                 || container.byte_list
+                || container.open_map
             {
                 return Err(syn::Error::new_spanned(
                     input,
@@ -392,6 +405,7 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
                     || attrs.default
                     || attrs.byte_list
                     || attrs.elixir_struct.is_some()
+                    || attrs.open_map
                 {
                     return Err(syn::Error::new_spanned(
                         variant,
@@ -434,6 +448,12 @@ fn validate_field_attribute_locations(fields: &Fields, tuple_shaped: bool) -> sy
             return Err(syn::Error::new_spanned(
                 field,
                 "`elixir_struct` belongs on the struct",
+            ));
+        }
+        if attrs.open_map {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`#[term(open_map)]` belongs on a map-shaped request struct",
             ));
         }
         if attrs.keys.is_some() {
@@ -855,7 +875,7 @@ pub fn derive_native_beam_decode(input: TokenStream) -> TokenStream {
 // ===========================================================================
 
 /// Derive `Request`: associate a typed synchronous request with its `#[reply(Type)]`.
-#[proc_macro_derive(Request, attributes(reply))]
+#[proc_macro_derive(Request, attributes(reply, term))]
 pub fn derive_request(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_request(input, ExpansionTarget::Component)
@@ -865,7 +885,7 @@ pub fn derive_request(input: TokenStream) -> TokenStream {
 
 #[doc(hidden)]
 #[allow(non_snake_case)]
-#[proc_macro_derive(NativeRequest, attributes(reply))]
+#[proc_macro_derive(NativeRequest, attributes(reply, term))]
 pub fn derive_native_request(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_request(input, ExpansionTarget::NativeFacade)
@@ -927,6 +947,69 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
         )
     })?;
 
+    let container = parse_term_attrs(&input.attrs)?;
+    let mut tags = Vec::new();
+    let mut shape_check = TokenStream2::new();
+    match &input.data {
+        Data::Struct(data) if is_tuple_shaped(&container, &data.fields) => {
+            tags.push(match container.tag {
+                Some(tag) => tag,
+                None => checked_wire_name(ident)?,
+            });
+        }
+        Data::Struct(data) if !container.open_map => {
+            let Fields::Named(fields) = &data.fields else {
+                unreachable!("map-shaped structs have named fields");
+            };
+            let binary_keys = container.keys == Some(MapKeyKind::Binary);
+            validate_unique_map_fields(&fields.named, binary_keys)?;
+            let mut lookups = Vec::new();
+            for field in &fields.named {
+                let attrs = parse_term_attrs(&field.attrs)?;
+                let name = wire_name_for_key(
+                    &attrs,
+                    field.ident.as_ref().expect("named field"),
+                    binary_keys,
+                )?;
+                let lookup = if binary_keys {
+                    let name = syn::LitByteStr::new(name.as_bytes(), field.span());
+                    quote!(__dec.get_binary_map_field(__word, #name))
+                } else {
+                    quote!({
+                        static __KEY: __dreamvm_request_mod::CachedAtomKey =
+                            __dreamvm_request_mod::CachedAtomKey::new(#name);
+                        static __CACHE: __dreamvm_request_mod::FlatMapFieldCache =
+                            __dreamvm_request_mod::FlatMapFieldCache::new();
+                        __dec.get_cached_map_field(__word, &__KEY, &__CACHE)
+                    })
+                };
+                lookups.push(quote! {
+                    + usize::from(::core::matches!(#lookup, ::core::result::Result::Ok(
+                        ::core::option::Option::Some(_)
+                    )))
+                });
+            }
+            let max_keys = lookups.len();
+            shape_check = quote! {
+                fn matches_shape<'__turn>(
+                    __dec: &__dreamvm_request_mod::TurnDecoder<'_, '__turn>,
+                    __word: __dreamvm_request_mod::BrandWord<'__turn>,
+                ) -> bool {
+                    let ::core::option::Option::Some(__size) = __dec.map_size(__word) else {
+                        return false;
+                    };
+                    __size <= #max_keys && __size == 0 #(#lookups)*
+                }
+            };
+        }
+        Data::Enum(data) => {
+            for variant in &data.variants {
+                let attrs = parse_term_attrs(&variant.attrs)?;
+                tags.push(wire_name_for_key(&attrs, &variant.ident, false)?);
+            }
+        }
+        _ => {}
+    }
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     Ok(quote! {
         const _: () = {
@@ -935,6 +1018,8 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 
             impl #impl_generics __dreamvm_request_mod::Request for #ident #ty_generics #where_clause {
                 type Reply = #reply_ty;
+                const TAGS: &'static [&'static str] = &[#(#tags),*];
+                #shape_check
             }
         };
     })

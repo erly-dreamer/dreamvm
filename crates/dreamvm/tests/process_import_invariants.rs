@@ -199,7 +199,7 @@ fn process_imports_preserve_pid_mailbox_dictionary_and_thread_across_caught_erro
     let _rules = node
         .spawn_service_blocking(
             ServiceSpec::typed(|| DiscountRules { initialized: false })
-                .registered(atom("process_import_discount_rules")),
+                .named(atom("process_import_discount_rules")),
         )
         .expect("spawn DiscountRules");
 

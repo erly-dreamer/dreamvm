@@ -254,7 +254,7 @@ pub mod __private {
 ///
 /// `type_name` is an exact atom name matched by
 /// `dreamvm_native:spawn_link(Type, Arguments)` and
-/// `dreamvm_native:spawn_link(Type, Arguments, Name)`. The constructor borrows a
+/// `dreamvm_native:spawn_link(Type, Arguments, Name)`. The constructor owns the
 /// decoded initialization value and returns the ordinary [`process::ServiceSpec`].
 /// Choose a unique type name in the executable. Keep this synchronous
 /// constructor short; use `ServiceSpec::typed_async` for asynchronous
@@ -272,7 +272,7 @@ pub mod __private {
 ///     type Cast = NoMessage;
 ///     type Info = NoMessage;
 /// }
-/// fn counter(init: &Init) -> ServiceSpec {
+/// fn counter(init: Init) -> ServiceSpec {
 ///     let initial = init.initial;
 ///     ServiceSpec::typed(move || Counter(initial))
 /// }
@@ -858,9 +858,9 @@ pub mod process {
     //! type. Casts reach `handle_cast` and plain messages reach `handle_info`.
     //! [`NoMessage`] marks an unsupported channel. A preconstructed value
     //! starts once directly through [`Node::spawn_service_once`] (or under a
-    //! registered atom name via [`Node::spawn_named_service_once`]).
+    //! registered atom name via [`Node::spawn_service_once_with`]).
     //! [`TypedHibernate`] with [`HibernateAfter`] (via
-    //! [`ServiceSpec::hibernating_typed`] or
+    //! [`ServiceSpec::builder`] or
     //! [`Node::spawn_hibernating_service_once`]) lets an idle service keep a
     //! smaller dormant state.
     //! A callback that needs a BEAM function's result returns
@@ -914,16 +914,18 @@ pub mod process {
         BoundedEvalError, CallError, CallbackCtx, CallbackError, CallbackResult, CallbackScope,
         Child, ChildType, CompileError, CompileStage, DEFAULT_STACK_BYTES, DeferredCallReply,
         EntryBudget, EvalArgs, EvalError, FiberApplyError, FiberCallError, FiberSendError, Fun,
-        FunArgs, FunControl, HandleCall, HibernateAfter, IntoCallbackReturn, IntoNodeDest,
-        IntoServiceInit, IntoStopReason, Modules, MultiCallOutcome, NoMessage, Node, NodeDest,
-        NodeDestError, PidScopeError, ProcessDest, ProcessEffectError, ProcessExit, ProcessHandle,
-        ProcessHome, ProcessMonitor, ProcessScopeError, ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout,
-        ReferenceMintError, RegisteredNameOwner, ResolveError, RestartType, SendError,
-        SerializedServiceContext, ServiceContext, ServiceInitContext, ServiceSpec, Shutdown,
-        SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
-        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
-        SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedGenServer,
-        TypedHibernate, TypedImport, WaitError, async_calls, calls,
+        FunArgs, FunControl, HandleCall, HibernateAfter, InitExpired, IntoAtomName,
+        IntoCallbackReturn, IntoNodeDest, IntoServiceInit, IntoStopReason, Modules,
+        MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError, OnceServiceOptions,
+        PidScopeError, ProcessDest, ProcessEffectError, ProcessExit, ProcessHandle, ProcessHome,
+        ProcessMonitor, ProcessScopeError, ProcessSpec, RESOLVE_TIMEOUT, RawServiceBuilder,
+        RecvTimeout, ReferenceMintError, RegisteredNameOwner, ResolveError, RestartType, SendError,
+        SerializedServiceContext, ServiceBuilder, ServiceContext, ServiceInitContext, ServiceSpec,
+        Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
+        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx, TryRecvError,
+        TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, TypedImport, WaitError,
+        async_calls, calls,
     };
     pub use dreamvm_host_runtime::{OsSignal, SignalTrap, TrapSignalError};
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
@@ -954,7 +956,7 @@ pub mod process {
         //! stops with any reason term. `sys:suspend/1`, `sys:resume/1`,
         //! `sys:get_status/1`, and `sys:terminate/2` behave as they do for an
         //! Erlang `gen_server`. [`Hibernate`] with
-        //! [`ServiceSpec::hibernating_gen_server`](super::ServiceSpec::hibernating_gen_server)
+        //! [`ServiceSpec::gen_server_builder`](super::ServiceSpec::gen_server_builder)
         //! swaps the working state for a smaller dormant form while the service
         //! waits.
         //!

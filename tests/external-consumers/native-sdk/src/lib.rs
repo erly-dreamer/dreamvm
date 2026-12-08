@@ -166,7 +166,7 @@ pub fn raw_callback_monitor(context: &mut Ctx<'_>, target: Pid) -> Result<Ref, E
 
 /// Build reusable and supervised service specifications through the public facade.
 pub fn service_facade_contract() -> (ServiceSpec, Child) {
-    let spec = ServiceSpec::typed(|| Counter { calls: 0 }).registered(atom("sdk_counter"));
+    let spec = ServiceSpec::typed(|| Counter { calls: 0 }).named(atom("sdk_counter"));
     (
         spec.clone(),
         Child::service(atom("counter_slot"), spec)
@@ -176,11 +176,10 @@ pub fn service_facade_contract() -> (ServiceSpec, Child) {
 
 /// Async service initialization remains available through the curated facade.
 pub fn async_service_facade_contract() -> (ServiceSpec, Child) {
-    let spec = ServiceSpec::typed_async_with_init_timeout(
-        |_| Box::pin(async { Counter { calls: 0 } }),
-        std::time::Duration::from_secs(5),
-    )
-    .registered(atom("async_sdk_counter"));
+    let spec = ServiceSpec::builder_async(|_| async { Counter { calls: 0 } })
+        .init_timeout(std::time::Duration::from_secs(5))
+        .build()
+        .named(atom("async_sdk_counter"));
     (
         spec.clone(),
         Child::service(atom("async_counter_slot"), spec),
@@ -1719,7 +1718,7 @@ mod tests {
             .expect("start external consumer VM");
         let planner = vm
             .node()
-            .spawn_service_blocking(crate::planner_service(7).registered(atom("typed_planner")))
+            .spawn_service_blocking(crate::planner_service(7).named(atom("typed_planner")))
             .expect("admit ETF service through the current specification");
         assert_eq!(
             planner

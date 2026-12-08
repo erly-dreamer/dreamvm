@@ -105,10 +105,11 @@ fn a_raw_gen_server_runs_hibernates_and_refuses_beam_imports_without_beam() {
     let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM boots");
     let node = vm.node();
     let service = node
-        .spawn_service_blocking(ServiceSpec::hibernating_gen_server::<Napper>(
-            EtfTerm::Nil,
-            HibernateAfter::Never,
-        ))
+        .spawn_service_blocking(
+            ServiceSpec::gen_server_builder::<Napper>(EtfTerm::Nil)
+                .hibernate(HibernateAfter::Never)
+                .build(),
+        )
         .expect("raw service starts");
     let ask = |what| service.call_blocking(Ask(what), TIMEOUT).expect("call");
     assert_eq!(ask("ping"), atom("pong"));
@@ -130,10 +131,11 @@ fn a_raw_gen_server_keeps_its_dormant_state_through_an_idle_check() {
     let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM boots");
     let node = vm.node();
     let service = node
-        .spawn_service_blocking(ServiceSpec::hibernating_gen_server::<Napper>(
-            EtfTerm::Nil,
-            HibernateAfter::After(Duration::from_millis(20)),
-        ))
+        .spawn_service_blocking(
+            ServiceSpec::gen_server_builder::<Napper>(EtfTerm::Nil)
+                .hibernate(HibernateAfter::After(Duration::from_millis(20)))
+                .build(),
+        )
         .expect("raw service starts");
     assert_eq!(
         service.call_blocking(Ask("nap"), TIMEOUT).expect("nap"),
@@ -365,10 +367,11 @@ fn a_continuing_raw_server_yields_its_scheduler_between_continuations() {
         .spawn_service_blocking(ServiceSpec::gen_server::<Spinner>(EtfTerm::Nil))
         .expect("spinner starts");
     let probe = node
-        .spawn_service_blocking(ServiceSpec::hibernating_gen_server::<Napper>(
-            EtfTerm::Nil,
-            HibernateAfter::Never,
-        ))
+        .spawn_service_blocking(
+            ServiceSpec::gen_server_builder::<Napper>(EtfTerm::Nil)
+                .hibernate(HibernateAfter::Never)
+                .build(),
+        )
         .expect("probe starts");
     assert_eq!(
         probe

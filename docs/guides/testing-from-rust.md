@@ -146,7 +146,7 @@ decision(Amount, Disputes) ->
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = LiveVm::with_otp()?;
     vm.node().spawn_service_blocking(
-        ServiceSpec::typed(|| RiskEngine).registered(atom("risk_engine")),
+        ServiceSpec::typed(|| RiskEngine).named(atom("risk_engine")),
     )?;
 
     vm.load_erl(CHECKOUT_GUARD, Duration::from_secs(10))?;

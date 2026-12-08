@@ -43,7 +43,7 @@ fn run() -> Result<Report, Error> {
     node.spawn_process_blocking(async_fetcher::fetcher_spec())?;
     let _supervisor = node.spawn_supervisor_blocking(
         SupervisorSpec::new()
-            .registered(atom("pipeline_supervisor"))
+            .named(atom("pipeline_supervisor"))
             .child(blocking_hasher::hasher_child(node.clone())),
     )?;
     // The supervisor returns once its first hasher is ready.

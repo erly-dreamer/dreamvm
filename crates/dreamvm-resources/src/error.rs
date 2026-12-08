@@ -67,7 +67,7 @@ pub enum ResourceOwnerError {
     /// The VM captured by this owner capability has stopped.
     VmStopped,
     /// The owning process exited before the resource could be registered.
-    OwnerExited,
+    OwnerDead,
     /// The supplied pid was not minted by this registry's VM.
     ForeignOwner,
 }
@@ -77,7 +77,7 @@ impl fmt::Display for ResourceOwnerError {
         match self {
             Self::NoProcessContext => write!(f, "no BEAM process is running in this context"),
             Self::VmStopped => write!(f, "the resource owner's VM has stopped"),
-            Self::OwnerExited => write!(f, "the resource owner process has exited"),
+            Self::OwnerDead => write!(f, "the resource owner process has exited"),
             Self::ForeignOwner => write!(f, "the resource owner belongs to another VM"),
         }
     }

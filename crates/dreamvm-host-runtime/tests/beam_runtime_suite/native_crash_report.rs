@@ -112,7 +112,7 @@ inventory::submit! {
         prepare: |arguments, atoms, resources, nodes, local_node, creation| {
             prepare_registered_service(
                 arguments, atoms, resources, nodes, local_node, creation,
-                |_: &OwnedTerm| ServiceSpec::typed(Policy::start),
+                |_: OwnedTerm| ServiceSpec::typed(Policy::start),
             )
         },
     }

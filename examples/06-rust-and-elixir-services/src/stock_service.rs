@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 
-use dreamvm::introspection::DynInspect;
 use dreamvm::prelude::*;
 use dreamvm::resources::Resource;
 
@@ -66,15 +65,17 @@ pub struct InventoryCache {
 
 /// Builds the cache from the start argument Elixir passes:
 /// `{[{sku, units}, ...], warehouse_api_key}`.
-fn start(init: &(Vec<(String, u32)>, String)) -> ServiceSpec {
-    let (stock, key) = init.clone();
+fn start(init: (Vec<(String, u32)>, String)) -> ServiceSpec {
+    let (stock, key) = init;
     // The closure runs again for each restart, so it copies what it needs.
-    ServiceSpec::typed(move || InventoryCache {
+    ServiceSpec::builder(move || InventoryCache {
         available: stock.iter().cloned().collect(),
         reservations: 0,
         catalog: Resource::new(CatalogIndex::example()),
         warehouse_api_key: key.clone(),
     })
+    .inspectable()
+    .build()
 }
 
 // Lets Elixir start this service with
@@ -85,10 +86,6 @@ impl TypedGenServer for InventoryCache {
     type Calls = calls![Reserve, Price, ShareCatalog];
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn inspect(&self) -> Option<&dyn DynInspect> {
-        Some(self)
-    }
 }
 
 impl HandleCall<Reserve> for InventoryCache {

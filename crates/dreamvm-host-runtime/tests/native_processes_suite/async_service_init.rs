@@ -51,11 +51,9 @@ impl HandleCall<Ping> for Warmed {
 }
 
 fn warmed_spec() -> ServiceSpec {
-    ServiceSpec::typed_async(|_ctx| {
-        Box::pin(async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            Warmed
-        })
+    ServiceSpec::typed_async(|_ctx| async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Warmed
     })
 }
 
@@ -125,16 +123,15 @@ fn the_init_awaits_a_process_on_the_same_scheduler() {
             Ok(())
         })
     });
-    let waiting = ServiceSpec::typed_async_with_init_timeout(
-        move |_ctx| {
-            let released = released.lock().unwrap().take().expect("one init");
-            Box::pin(async move {
-                released.await.expect("the sibling releases the init");
-                Warmed
-            })
-        },
-        Duration::from_secs(3),
-    )
+    let waiting = ServiceSpec::builder_async(move |_ctx| {
+        let released = released.lock().unwrap().take().expect("one init");
+        async move {
+            released.await.expect("the sibling releases the init");
+            Warmed
+        }
+    })
+    .init_timeout(Duration::from_secs(3))
+    .build()
     .named("released_service");
     let _sup = vm
         .node()
@@ -247,13 +244,12 @@ fn an_async_init_deadline_counts_the_factorys_synchronous_work() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     // The returned future is ready at once, so only a deadline checked after
     // the initializer returns catches the slow factory.
-    let slow = ServiceSpec::typed_async_with_init_timeout(
-        |_ctx| {
-            std::thread::sleep(Duration::from_millis(300));
-            Box::pin(async { Warmed })
-        },
-        Duration::from_millis(100),
-    );
+    let slow = ServiceSpec::builder_async(|_ctx| {
+        std::thread::sleep(Duration::from_millis(300));
+        async { Warmed }
+    })
+    .init_timeout(Duration::from_millis(100))
+    .build();
     let started = vm.node().spawn_service_blocking(slow);
     assert!(
         matches!(

@@ -266,7 +266,7 @@ while borrowing local non-`Send` values:
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let vm = Vm::start(VmConfig::new()).await?;
 # let node = vm.node();
-# node.spawn_service(ServiceSpec::typed(|| Counter(0)).registered(atom("counter"))).await?;
+# node.spawn_service(ServiceSpec::typed(|| Counter(0)).named(atom("counter"))).await?;
 let total = node
     .with_process(async |ctx| -> Result<i64, Box<dyn std::error::Error>> {
         let first = ctx.call(atom("counter"), GetCount, Duration::from_secs(1)).await?;

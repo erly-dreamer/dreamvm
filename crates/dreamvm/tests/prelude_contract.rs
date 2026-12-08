@@ -59,7 +59,7 @@ fn process_body() {
         }
         Err(ProcessExit::stop("mailbox_closed"))
     })
-    .registered(Atom::known("prelude_contract"));
+    .named(Atom::known("prelude_contract"));
 }
 
 fn host_handles(

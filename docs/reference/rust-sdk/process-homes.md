@@ -151,12 +151,15 @@ impl TypedGenServer for Heartbeat {
 
 Additional service contracts:
 
-- **Async initialization (`ServiceSpec::typed_async`):** borrows a
+- **Async initialization (`ServiceSpec::typed_async`):** owns a
   `ServiceInitContext` (`ServiceInitContext::call` runs from a temporary helper
-  before the service pid is live). `typed_async_with_init_timeout` enforces a
-  startup deadline (`SpawnError::InitTimeout`).
+  before the service PID is live). Configure a deadline with
+  `ServiceSpec::builder_async(init).init_timeout(timeout).build()`. After
+  initialization ends, retained contexts report `InitExpired`. A resource
+  owner cloned during startup stays valid while the service lives. Failed
+  starts revoke the owner and notify its resources.
 - **Dormant compaction (`TypedHibernate`):** started with
-  `ServiceSpec::hibernating_typed`, swaps working state for a compact dormant
+  `ServiceSpec::builder(factory).hibernate(after).build()`, swaps working state for a compact dormant
   representation on `ReplyHibernate`, `Hibernate`, or after
   `HibernateAfter::After(idle)`, resuming before the next message.
 - **Unmatched messages and `terminate`:** an unrecognized `$gen_call` exits

@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Repeatable factory for supervised services:
     let _reusable = node.spawn_service_blocking(
-        ServiceSpec::typed(|| PingServer).registered(atom("ping_srv")),
+        ServiceSpec::typed(|| PingServer).named(atom("ping_srv")),
     )?;
 
     // Or start a preconstructed value once when supervision is not needed:

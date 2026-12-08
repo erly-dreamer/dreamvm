@@ -94,7 +94,7 @@ fn reporting_worker(id: &str, starts: Sender<()>) -> Child {
             while ctx.recv::<OwnedTerm>().is_some() {}
             Ok(())
         })
-        .registered(name.clone())
+        .named(name.clone())
     })
 }
 
@@ -133,7 +133,7 @@ fn a_parent_exit_queued_before_a_call_stops_the_supervisor_first() {
         std::thread::spawn(move || {
             node.spawn_supervisor_linked_blocking(
                 SupervisorSpec::new()
-                    .registered(atom("exit_first_sup"))
+                    .named(atom("exit_first_sup"))
                     .child(gated_worker("gated", started_tx, gate_rx)),
                 holder,
             )
@@ -181,7 +181,7 @@ fn count_children_counts_only_live_children_as_active() {
         std::thread::spawn(move || {
             node.spawn_supervisor_blocking(
                 SupervisorSpec::new()
-                    .registered(atom("liveness_sup"))
+                    .named(atom("liveness_sup"))
                     .child(reporting_worker("victim", victim_tx))
                     .child(gated_worker("gated", started_tx, gate_rx)),
             )
@@ -262,7 +262,7 @@ fn a_parent_exit_during_failing_restarts_stops_the_supervisor() {
     let supervisor = node
         .spawn_supervisor_linked_blocking(
             SupervisorSpec::new()
-                .registered(atom("retrying_sup"))
+                .named(atom("retrying_sup"))
                 .intensity(1, Duration::from_millis(50))
                 .child(flaky_worker(
                     "flaky",

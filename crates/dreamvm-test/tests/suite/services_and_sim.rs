@@ -145,12 +145,12 @@ fn live_vm_hosts_stubs_services_and_beam_together() {
     // A typed service sends heterogeneous messages to the sink.
     let notifier = live
         .node()
-        .spawn_named_service_once_blocking(
-            atom("notifier_svc"),
+        .spawn_service_once_with_blocking(
             SinkNotifier {
                 prefix: "svc".to_owned(),
                 sink: live.sink(),
             },
+            dreamvm_host_runtime::OnceServiceOptions::named(atom("notifier_svc")),
         )
         .expect("the notifier service starts");
 

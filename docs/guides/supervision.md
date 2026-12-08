@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let supervisor = node.spawn_supervisor_blocking(
         SupervisorSpec::new()
-            .registered(atom("webhook_supervisor"))
+            .named(atom("webhook_supervisor"))
             .intensity(3, Duration::from_secs(60)),
     )?;
     let _ = supervisor;
@@ -72,13 +72,13 @@ fn build_tree() -> SupervisorSpec {
         atom("primary_webhook_worker"),
         // Process registration name used by callers:
         ServiceSpec::typed(|| WebhookWorker { delivered: 0 })
-            .registered(atom("webhook_worker")),
+            .named(atom("webhook_worker")),
     )
     .restart(RestartType::Transient)
     .shutdown(Shutdown::Timeout(Duration::from_secs(5)));
 
     SupervisorSpec::new()
-        .registered(atom("webhook_supervisor"))
+        .named(atom("webhook_supervisor"))
         .intensity(3, Duration::from_secs(60))
         .child(worker)
 }
@@ -86,8 +86,8 @@ fn build_tree() -> SupervisorSpec {
 
 Keep factory closures fast and non-blocking because they run on a scheduler
 thread during startup and restarts; use `ServiceSpec::typed_async` when
-initialization awaits async setup, or `ServiceSpec::hibernating_typed` (and
-`ServiceSpec::hibernating_gen_server` for `raw::GenServer`) when idle workers
+initialization awaits async setup, or `ServiceSpec::builder(factory).hibernate(after).build()` (and
+`ServiceSpec::gen_server_builder` for `raw::GenServer`) when idle workers
 should compact into a dormant state.
 
 Note on `Shutdown::Timeout`: when stopping a `TypedGenServer`, DREAM invokes
@@ -127,7 +127,7 @@ fn webhook_child() -> Child {
             }
             Ok(())
         })
-        .registered(atom("webhook_worker"))
+        .named(atom("webhook_worker"))
         .init_timeout(Duration::from_secs(1))
     })
     .restart(RestartType::Transient)

@@ -1597,14 +1597,15 @@ async fn serialized_service_preserves_sender_pid_honors_hibernate_and_redacts_se
     let stats = VaultStats::default();
     let stats_init = stats.clone();
     let vault = node
-        .spawn_service(ServiceSpec::hibernating_typed(
-            move || VaultAsyncService {
+        .spawn_service(
+            ServiceSpec::builder(move || VaultAsyncService {
                 public_rev: 10,
                 api_secret: "sk-live-top-secret".to_owned(),
                 stats: stats_init.clone(),
-            },
-            HibernateAfter::After(Duration::from_millis(30)),
-        ))
+            })
+            .hibernate(HibernateAfter::After(Duration::from_millis(30)))
+            .build(),
+        )
         .await
         .expect("spawn hibernating serialized service");
     let vault_pid = vault.pid();

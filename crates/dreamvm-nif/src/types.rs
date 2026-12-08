@@ -308,6 +308,17 @@ impl std::borrow::Borrow<[u8]> for ByteList {
 pub trait Request: crate::core_codec::BeamEncode {
     /// Reply value returned to callers for this request.
     type Reply: crate::core_codec::BeamEncode + for<'a> crate::core_codec::BeamDecode<'a>;
+
+    #[doc(hidden)]
+    const TAGS: &'static [&'static str] = &[];
+
+    #[doc(hidden)]
+    fn matches_shape<'turn>(
+        _dec: &crate::core_codec::TurnDecoder<'_, 'turn>,
+        _word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> bool {
+        true
+    }
 }
 
 impl<T: Request + ?Sized> Request for &T {

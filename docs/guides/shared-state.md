@@ -32,7 +32,7 @@ full supervision semantics:
 # use dreamvm::process::SpawnError;
 # fn start(node: &Node) -> Result<(), SpawnError> {
 node.spawn_service_blocking(
-    ServiceSpec::typed(RouteTable::load).registered(atom("route_table")),
+    ServiceSpec::typed(RouteTable::load).named(atom("route_table")),
 )?;
 # Ok(())
 # }

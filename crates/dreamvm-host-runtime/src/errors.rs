@@ -83,9 +83,17 @@ impl From<SlabTransferError> for dreamvm_fiber::FiberCallError {
     }
 }
 
+/// A service initialization context can no longer be used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("service initialization has ended")]
+pub struct InitExpired;
+
 /// Why a `gen_server:call`-style request failed.
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
+    /// The service initializer that made this call has already finished.
+    #[error(transparent)]
+    InitExpired(#[from] InitExpired),
     /// The VM stopped before the call completed.
     #[error("VM is stopped")]
     VmStopped,

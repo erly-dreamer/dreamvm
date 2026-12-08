@@ -108,7 +108,7 @@ pub fn prepare_registered_service<Init, F>(
 ) -> Result<ServiceSpec, PrepareServiceError>
 where
     Init: for<'a> BeamDecode<'a>,
-    F: Fn(&Init) -> ServiceSpec,
+    F: Fn(Init) -> ServiceSpec,
 {
     let scratch = TurnByteScratch::new();
     let init_val = slab
@@ -121,7 +121,7 @@ where
         })
         .map_err(PrepareServiceError::Decode)?;
     let _caught = CaughtDispatch::new();
-    catch_unwind(AssertUnwindSafe(|| constructor(&init_val)))
+    catch_unwind(AssertUnwindSafe(|| constructor(init_val)))
         .map_err(|incident| PrepareServiceError::Panicked(panic_message(incident)))
 }
 

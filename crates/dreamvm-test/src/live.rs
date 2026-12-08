@@ -915,12 +915,12 @@ where
         .parse::<Atom>()
         .map_err(|source| StubServerError::InvalidName { source })?;
     vm.node()
-        .spawn_named_service_once_blocking(
-            atom,
+        .spawn_service_once_with_blocking(
             Stub::<R, _> {
                 handler,
                 request: PhantomData,
             },
+            dreamvm_host_runtime::OnceServiceOptions::named(atom),
         )
         .map_err(|source| StubServerError::Spawn {
             name: name.to_owned(),

@@ -68,7 +68,7 @@ acknowledgements. Startup failures before readiness report distinct
   factory closure before the process starts fails with
   `SpawnError::FactoryPanicked { message }`.
 - Exceeding `ProcessSpec::init_timeout` (for receive-loop processes) or the
-  deadline passed to `ServiceSpec::typed_async_with_init_timeout` (plain
+  deadline passed to `ServiceSpec::builder_async(init).init_timeout(timeout)` (plain
   `ServiceSpec::typed_async` has no default timeout) before signaling readiness
   fails with `SpawnError::InitTimeout { timeout }`. The async deadline covers
   the initializer call itself as well as the future it returns.

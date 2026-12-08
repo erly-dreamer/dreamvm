@@ -28,7 +28,7 @@ const REPLACEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 pub fn start_webhook_supervisor(node: &Node) -> Result<SupervisorHandle, SpecError> {
     node.spawn_supervisor_blocking(
         SupervisorSpec::new()
-            .registered(atom("webhook_supervisor"))
+            .named(atom("webhook_supervisor"))
             .strategy(SupervisorStrategy::OneForOne)
             .intensity(3, Duration::from_secs(60))
             .child(worker_child(WEBHOOK_WORKER)),

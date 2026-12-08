@@ -227,11 +227,12 @@ fn an_idle_raw_server_hibernates_and_resumes_on_the_next_message() {
     let vm = boot();
     let node = vm.node();
     node.spawn_service_blocking(
-        ServiceSpec::hibernating_gen_server::<SleepyServer>(
-            EtfTerm::SmallInteger(3),
-            dreamvm_host_runtime::HibernateAfter::After(Duration::from_millis(10)),
-        )
-        .named("sleepy_counter"),
+        ServiceSpec::gen_server_builder::<SleepyServer>(EtfTerm::SmallInteger(3))
+            .hibernate(dreamvm_host_runtime::HibernateAfter::After(
+                Duration::from_millis(10),
+            ))
+            .build()
+            .named("sleepy_counter"),
     )
     .expect("hibernating service starts");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

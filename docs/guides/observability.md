@@ -118,11 +118,11 @@ its producers.
 How you inspect a Rust service depends on whether it uses `ServiceSpec::typed`
 or `ServiceSpec::gen_server`:
 
-- **Typed services (`ServiceSpec::typed` and `ServiceSpec::typed_inspectable`):**
+- **Typed services:**
   typed services answer OTP `sys` status requests with opaque state by default.
   Derive `Inspect` on your state struct (marking secrets with
   `#[inspect(redact)]` or `#[inspect(skip)]`) and start with
-  `ServiceSpec::typed_inspectable` so operators can query safe structured
+  `ServiceSpec::builder(factory).inspectable().build()` so operators can query safe structured
   snapshots via `dreamvm_native:get_state/1,2` and
   `dreamvm_native:inspect_state/1,2`.
 - **Raw `gen_server` services (`ServiceSpec::gen_server`):** answer OTP's `sys`

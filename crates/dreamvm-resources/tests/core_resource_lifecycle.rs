@@ -233,7 +233,7 @@ fn owner_down_registry_isolates_panics_and_revokes_exited_or_stopped_owners() {
     assert_eq!(seen_panic.load(Ordering::SeqCst), 404);
     assert_eq!(seen_clean.load(Ordering::SeqCst), 404);
 
-    // Late registration after process exit is rejected with `OwnerExited`.
+    // Late registration after process exit is rejected with `OwnerDead`.
     let late = CoreResource::new_owned(
         OwnedSocket {
             owner_down_pid: Arc::new(AtomicUsize::new(0)),
@@ -241,7 +241,7 @@ fn owner_down_registry_isolates_panics_and_revokes_exited_or_stopped_owners() {
         },
         &owner,
     );
-    assert_eq!(late.unwrap_err(), ResourceOwnerError::OwnerExited);
+    assert_eq!(late.unwrap_err(), ResourceOwnerError::OwnerDead);
 
     // An owner capability minted before shutdown is rejected at registration
     // with `VmStopped` once the VM has stopped.

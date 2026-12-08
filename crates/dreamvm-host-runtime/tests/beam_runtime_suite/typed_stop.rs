@@ -256,8 +256,7 @@ impl<const TRAP: bool> TypedGenServer for ParentLinked<TRAP> {
     }
 }
 
-fn parent_linked<const TRAP: bool>(observer: &Pid) -> ServiceSpec {
-    let observer = observer.clone();
+fn parent_linked<const TRAP: bool>(observer: Pid) -> ServiceSpec {
     ServiceSpec::typed(move || ParentLinked::<TRAP> {
         observer: observer.clone(),
     })
@@ -446,8 +445,7 @@ inventory::submit! {
         prepare: |arguments, atoms, resources, nodes, local_node, creation| {
             prepare_registered_service(
                 arguments, atoms, resources, nodes, local_node, creation,
-                |observer: &Pid| {
-                    let observer = observer.clone();
+                |observer: Pid| {
                     ServiceSpec::typed(move || TypedParentLinked {
                         observer: observer.clone(),
                     })
@@ -463,8 +461,7 @@ inventory::submit! {
         prepare: |arguments, atoms, resources, nodes, local_node, creation| {
             prepare_registered_service(
                 arguments, atoms, resources, nodes, local_node, creation,
-                |observer: &Pid| {
-                    let observer = observer.clone();
+                |observer: Pid| {
                     ServiceSpec::typed(move || SerializedParentLinked {
                         observer: observer.clone(),
                     })
@@ -480,9 +477,9 @@ inventory::submit! {
         prepare: |arguments, atoms, resources, nodes, local_node, creation| {
             prepare_registered_service(
                 arguments, atoms, resources, nodes, local_node, creation,
-                |observer: &Pid| {
+                |observer: Pid| {
                     ServiceSpec::gen_server::<RawParentLinked>(
-                        dreamvm_host_runtime::raw_gen_server::EtfTerm::Pid(observer.clone()),
+                        dreamvm_host_runtime::raw_gen_server::EtfTerm::Pid(observer),
                     )
                 },
             )
@@ -783,15 +780,16 @@ impl HandleCall<Count> for DormantCounter {
 fn hibernating_service_spec_is_repeatable_and_once_spawns_work_directly() {
     let vm = boot();
     let node = vm.node();
-    let spec = ServiceSpec::hibernating_typed(
-        || DormantCounter(41),
-        dreamvm_host_runtime::HibernateAfter::After(Duration::from_millis(5)),
-    )
-    .registered(atom("repeatable_hib_counter"));
+    let spec = ServiceSpec::builder(|| DormantCounter(41))
+        .hibernate(dreamvm_host_runtime::HibernateAfter::After(
+            Duration::from_millis(5),
+        ))
+        .build()
+        .named(atom("repeatable_hib_counter"));
 
     let handle = node
         .spawn_service_blocking(spec.clone())
-        .expect("first spawn of hibernating_typed succeeds");
+        .expect("first spawn of the hibernating service succeeds");
     assert_eq!(
         node.whereis("repeatable_hib_counter").map(|h| h.pid()),
         Some(handle.pid())
@@ -833,8 +831,11 @@ fn hibernating_service_spec_is_repeatable_and_once_spawns_work_directly() {
     assert_eq!(hib_once_val, 10);
 
     let _plain = node
-        .spawn_named_service_once_blocking(atom("once_plain_tally"), Tally { count: 7 })
-        .expect("spawn_named_service_once_blocking succeeds");
+        .spawn_service_once_with_blocking(
+            Tally { count: 7 },
+            dreamvm_host_runtime::OnceServiceOptions::named(atom("once_plain_tally")),
+        )
+        .expect("named service starts");
     let plain_val: i64 = node
         .call_blocking(atom("once_plain_tally"), Count, Duration::from_secs(5))
         .expect("call registered one-shot service");
@@ -1088,10 +1089,9 @@ impl HandleCall<Count> for UnresumableCounter {
 #[test]
 fn a_failed_resume_is_the_sys_terminate_exit_reason() {
     let reason = sys_terminate_exit_reason(
-        ServiceSpec::hibernating_typed(
-            || UnresumableCounter,
-            dreamvm_host_runtime::HibernateAfter::Never,
-        ),
+        ServiceSpec::builder(|| UnresumableCounter)
+            .hibernate(dreamvm_host_runtime::HibernateAfter::Never)
+            .build(),
         "unresumable_counter",
         // The cast makes the service go dormant before the request.
         true,

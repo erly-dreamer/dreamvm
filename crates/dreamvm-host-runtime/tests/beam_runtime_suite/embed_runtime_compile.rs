@@ -160,7 +160,7 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
             }
             Ok(())
         })
-        .registered(atom("transient_worker"))
+        .named(atom("transient_worker"))
         .link_to_parent(parent)
     })
     .restart(RestartType::Transient);
@@ -168,7 +168,7 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
     let _sup = node
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
-                .registered(atom("test_sup"))
+                .named(atom("test_sup"))
                 .intensity(5, Duration::from_secs(60))
                 .child(child),
         )

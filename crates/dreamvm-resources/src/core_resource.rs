@@ -666,7 +666,7 @@ impl CoreResourceOwnerRegistry {
     /// [`Self::fire_owner_down`] swept `pid`, or when the hook from
     /// [`Self::set_pid_liveness_hook`] reports `pid` dead: registering a
     /// resource with it returns [`ResourceOwnerError::VmStopped`] or
-    /// [`ResourceOwnerError::OwnerExited`].
+    /// [`ResourceOwnerError::OwnerDead`].
     ///
     /// Without a liveness hook the registry remembers only the last few exits
     /// of each process-table slot, so the pid of a process that exited longer
@@ -727,7 +727,7 @@ impl CoreResourceOwnerRegistry {
     /// Fire all live [`CoreOnOwnerDown`] hooks registered under `owner` and
     /// revoke `owner`. Capabilities minted for it before or after the sweep are
     /// dead, so late async registrations fail with
-    /// [`ResourceOwnerError::OwnerExited`].
+    /// [`ResourceOwnerError::OwnerDead`].
     ///
     /// Hooks execute outside the registry lock inside [`CaughtDispatch`] +
     /// `catch_unwind`. Returns the number of live hook dispatches attempted;
@@ -798,7 +798,7 @@ impl CoreResourceOwnerRegistry {
             return Err(ResourceOwnerError::VmStopped);
         }
         if !owner.lease.alive.load(Ordering::Acquire) {
-            return Err(ResourceOwnerError::OwnerExited);
+            return Err(ResourceOwnerError::OwnerDead);
         }
         let mut buckets = lock_unpoisoned(&self.buckets);
         if self.stopped.load(Ordering::Acquire) {
@@ -809,7 +809,7 @@ impl CoreResourceOwnerRegistry {
         // drained by that sweep or rejected now. Checking before `entry`
         // keeps a dead owner from leaving an empty bucket behind.
         if !owner.lease.alive.load(Ordering::Acquire) {
-            return Err(ResourceOwnerError::OwnerExited);
+            return Err(ResourceOwnerError::OwnerDead);
         }
         buckets.next_hook_id += 1;
         let hook_id = buckets.next_hook_id;
@@ -1890,7 +1890,7 @@ impl<T: CoreOnOwnerDown> CoreResource<T> {
     /// # Errors
     ///
     /// Returns [`ResourceOwnerError::VmStopped`] or
-    /// [`ResourceOwnerError::OwnerExited`].
+    /// [`ResourceOwnerError::OwnerDead`].
     pub fn new_owned(value: T, owner: &CoreResourceOwner) -> Result<Self, ResourceOwnerError> {
         let resource = Self::new_counted(value);
         resource.track_owner(owner)?;
@@ -1909,7 +1909,7 @@ impl<T: CoreOnOwnerDown> CoreResource<T> {
     /// # Errors
     ///
     /// Returns [`ResourceOwnerError::VmStopped`] or
-    /// [`ResourceOwnerError::OwnerExited`].
+    /// [`ResourceOwnerError::OwnerDead`].
     pub fn track_owner(&self, owner: &CoreResourceOwner) -> Result<(), ResourceOwnerError> {
         self.inner.inner_ref().bind_owner(owner, |seq| {
             Arc::new(ExplicitOwnerHook {
@@ -2478,7 +2478,7 @@ mod tests {
             // not recreate a bucket for the dead owner.
             assert_eq!(
                 CoreResource::new_owned(Probe, &owner).unwrap_err(),
-                ResourceOwnerError::OwnerExited
+                ResourceOwnerError::OwnerDead
             );
             // Owners that never registered a hook leave nothing either.
             let idle = CorePid::new(5000 + serial, 1);
@@ -2872,7 +2872,7 @@ mod tests {
             assert_eq!(registry.fire_owner_down(pid(1)), 0);
             assert_eq!(
                 resource.track_owner(&registry.owner_for(pid(1))),
-                Err(ResourceOwnerError::OwnerExited)
+                Err(ResourceOwnerError::OwnerDead)
             );
             assert_eq!(registry.fire_owner_down(pid(2)), 1);
             assert_eq!(counts.get(), (1, 0));
@@ -2991,7 +2991,7 @@ mod tests {
             assert_eq!(
                 CoreResource::new_owned(Tracked::new(&counts), &registry.owner_for(pid(1)))
                     .unwrap_err(),
-                ResourceOwnerError::OwnerExited
+                ResourceOwnerError::OwnerDead
             );
             assert_eq!(tracked(&registry), (0, 0));
 
@@ -3082,7 +3082,7 @@ mod tests {
             let counts = Counts::default();
             assert_eq!(
                 CoreResource::new_owned(Tracked::new(&counts), &stale).unwrap_err(),
-                ResourceOwnerError::OwnerExited
+                ResourceOwnerError::OwnerDead
             );
             assert_eq!(tracked(&registry), (0, 0));
             assert!(mints_live(&registry, slot(8_193)));
@@ -3172,7 +3172,7 @@ mod tests {
                 for old in unswept.iter().chain([&stale]) {
                     assert_eq!(
                         CoreResource::new_owned(Tracked::new(&Counts::default()), old).unwrap_err(),
-                        ResourceOwnerError::OwnerExited
+                        ResourceOwnerError::OwnerDead
                     );
                 }
                 let _second = CoreResource::new_owned(Tracked::new(&counts), &owner)

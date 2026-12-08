@@ -300,7 +300,7 @@ fn lazy_html_nif_and_linked_native_supervisor_work_end_to_end_on_beam() {
     let sup_handle = node
         .spawn_supervisor_linked_blocking(
             SupervisorSpec::new()
-                .registered(atom("linked_native_sup"))
+                .named(atom("linked_native_sup"))
                 .child(worker_spec)
                 .child(nested_sup),
             beam_parent_pid.clone(),

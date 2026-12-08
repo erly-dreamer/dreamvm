@@ -162,17 +162,15 @@ fn an_async_initializer_calls_another_service() {
     )
     .expect("peer starts");
     node.spawn_service_blocking(
-        ServiceSpec::typed_async(|ctx| {
-            Box::pin(async move {
-                let seen = ctx
-                    .call(atom("peer"), Log, Duration::from_secs(5))
-                    .await
-                    .expect("init calls the peer");
-                Recorder {
-                    seen,
-                    watched: None,
-                }
-            })
+        ServiceSpec::typed_async(|ctx| async move {
+            let seen = ctx
+                .call(atom("peer"), Log, Duration::from_secs(5))
+                .await
+                .expect("init calls the peer");
+            Recorder {
+                seen,
+                watched: None,
+            }
         })
         .named("copier"),
     )

@@ -116,13 +116,13 @@ mod end_to_end {
         let counter_a = dream_a
             .node()
             .spawn_service_blocking(
-                ServiceSpec::typed(|| TypedCounter { total: 0 }).registered(atom("counter")),
+                ServiceSpec::typed(|| TypedCounter { total: 0 }).named(atom("counter")),
             )
             .expect("spawn counter A");
         let counter_b = dream_b
             .node()
             .spawn_service_blocking(
-                ServiceSpec::typed(|| TypedCounter { total: 0 }).registered(atom("counter")),
+                ServiceSpec::typed(|| TypedCounter { total: 0 }).named(atom("counter")),
             )
             .expect("spawn counter B");
 
@@ -177,7 +177,7 @@ mod end_to_end {
         let counter_c = dream_c
             .node()
             .spawn_service_blocking(
-                ServiceSpec::typed(|| TypedCounter { total: 0 }).registered(atom("counter")),
+                ServiceSpec::typed(|| TypedCounter { total: 0 }).named(atom("counter")),
             )
             .expect("spawn counter C");
         assert_eq!(counter_a.pid(), counter_c.pid());

@@ -302,7 +302,7 @@ fn supervisor_specs_follow_otp_validation() {
     ));
 
     let duplicate = SupervisorSpec::new()
-        .registered(atom("dup_sup"))
+        .named(atom("dup_sup"))
         .child(worker("x"))
         .child(worker("x"));
     assert!(matches!(

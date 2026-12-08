@@ -24,7 +24,7 @@ enum CounterReply {
 
 struct Counter(i64);
 
-fn counter(_args: &Vec<OwnedTerm>) -> ServiceSpec {
+fn counter(_args: Vec<OwnedTerm>) -> ServiceSpec {
     ServiceSpec::typed(|| Counter(0))
 }
 

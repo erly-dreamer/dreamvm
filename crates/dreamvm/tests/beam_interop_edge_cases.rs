@@ -63,13 +63,13 @@ struct CounterInit {
     _initial: i64,
 }
 
-fn counter_factory(_init: &CounterInit) -> ServiceSpec {
+fn counter_factory(_init: CounterInit) -> ServiceSpec {
     ServiceSpec::typed(|| RetainingService)
 }
 
 dreamvm::register_service!("edge_case_counter_factory", counter_factory);
 
-fn panicking_constructor(_: &Atom) -> ServiceSpec {
+fn panicking_constructor(_: Atom) -> ServiceSpec {
     panic!("constructor_refused")
 }
 

@@ -206,7 +206,7 @@ fn start_service(home: Home) -> (Vm, ProcessHandle) {
 
     let handle = match home {
         Home::TypedGenServer => node
-            .spawn_service_blocking(ServiceSpec::typed(|| EchoService).registered(name))
+            .spawn_service_blocking(ServiceSpec::typed(|| EchoService).named(name))
             .expect("typed gen_server starts"),
         Home::AsyncTask => node
             .spawn_process_blocking(

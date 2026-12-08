@@ -106,7 +106,7 @@ type Error = Box<dyn std::error::Error>;
 
 async fn quote_books(node: Node) -> Result<u64, Error> {
     let desk = ServiceSpec::typed(|| PriceDesk { cents: 100 })
-        .registered(atom("book_prices"));
+        .named(atom("book_prices"));
     node.spawn_service(desk).await?;
     node.cast("book_prices", SetPrice(250)).await?;
     Ok(node.call("book_prices", Quote(3), Duration::from_secs(2)).await?)
@@ -168,7 +168,7 @@ let desk = ServiceSpec::typed(move || PriceDesk {
     cents: 100,
     tasks: tasks.clone(),
 })
-.registered(atom("book_prices"));
+.named(atom("book_prices"));
 ```
 
 Replace the original `impl HandleCall<Quote> for PriceDesk` with this block

@@ -208,22 +208,23 @@ pub use sdk::{
     BeamEnvironment, BeamEnvironmentError, BirthMonitorReceipt, BoundedEvalError, CallError, Child,
     ChildType, ConfigError, DEFAULT_STACK_BYTES, DeferredCallReply, Delivery, DownObject,
     EntryBudget, EvalError, FiberApplyError, FiberCallError, FiberSendError, HandleCall,
-    HibernateAfter, IntoNodeDest, IntoServiceInit, IntoStopReason, IntrospectionError, LimitError,
-    MemoryStats, Modules, MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError,
-    NodeDownReason, NodeInfo, NodeType, OsSignal, PidScopeError, ProcessDest, ProcessEffectError,
-    ProcessExit, ProcessHandle, ProcessHome, ProcessLimit, ProcessMonitor, ProcessScopeError,
-    ProcessSpec, ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError,
-    RegisteredNameOwner, ReplyTo, ResolveError, RestartType, SendError, SerializedServiceContext,
-    ServiceContext, ServiceInitContext, ServiceSpec, Shutdown, ShutdownError, ShutdownOutcome,
-    SignalTrap, SliceBudgetHandle, SlicePolicy, SlicePolicyError, SpawnError, SpecError,
-    SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-    SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx,
-    TrapSignalError, TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate,
-    TypedImport, Vm, VmConfig, VmRunError, WaitError, atom, classify_delivery_slab, home,
+    HibernateAfter, InitExpired, IntoAtomName, IntoNodeDest, IntoServiceInit, IntoStopReason,
+    IntrospectionError, LimitError, MemoryStats, Modules, MultiCallOutcome, NoMessage, Node,
+    NodeDest, NodeDestError, NodeDownReason, NodeInfo, NodeType, OnceServiceOptions, OsSignal,
+    PidScopeError, ProcessDest, ProcessEffectError, ProcessExit, ProcessHandle, ProcessHome,
+    ProcessLimit, ProcessMonitor, ProcessScopeError, ProcessSpec, ProcessSummary, RESOLVE_TIMEOUT,
+    RawServiceBuilder, RecvTimeout, ReferenceMintError, RegisteredNameOwner, ReplyTo, ResolveError,
+    RestartType, SendError, SerializedServiceContext, ServiceBuilder, ServiceContext,
+    ServiceInitContext, ServiceSpec, Shutdown, ShutdownError, ShutdownOutcome, SignalTrap,
+    SliceBudgetHandle, SlicePolicy, SlicePolicyError, SpawnError, SpecError, SupervisorChild,
+    SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+    SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx, TrapSignalError,
+    TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, TypedImport, Vm,
+    VmConfig, VmRunError, WaitError, atom, classify_delivery_slab, home,
 };
 #[cfg(feature = "runtime-base")]
 #[doc(hidden)]
-pub use sdk::{AsyncCallStep, CallCons, Dest, DispatchTypedCalls};
+pub use sdk::{AsyncCallStep, CallCons, CallRequestTags, Dest, DispatchTypedCalls, unique_call_tags};
 #[cfg(feature = "beam-core")]
 pub use snapshot::{
     PrevalidatedBootImage, SNAPSHOT_FORMAT_VERSION, SnapshotCaptureError, SnapshotDecodeError,

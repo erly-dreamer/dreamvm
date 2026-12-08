@@ -62,7 +62,7 @@ fn counter() -> Child {
             }
             Ok(())
         })
-        .registered(atom("parcel_counter"))
+        .named(atom("parcel_counter"))
     })
     .restart(RestartType::Transient)
 }

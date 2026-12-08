@@ -34,6 +34,7 @@ pub fn config() -> VmConfig {
 /// features another package enables.
 pub fn classify_call_error(error: &CallError) -> &'static str {
     match error {
+        CallError::InitExpired(_) => "init_expired",
         CallError::VmStopped => "vm_stopped",
         CallError::CallingSelf => "calling_self",
         CallError::Timeout => "timeout",
@@ -212,9 +213,14 @@ pub fn process_specs() {
         fiber_process_spec(),
     );
     let _reusable_child = reusable_process_child();
-    let service = ServiceSpec::typed(|| Echo).registered(atom("native_echo"));
+    let service = ServiceSpec::typed(|| Echo).named(atom("native_echo"));
     let _child = Child::service(atom("echo_slot"), service);
-    let _one_shot = |node: &Node| node.spawn_named_service_once_blocking(atom("one_shot_echo"), Echo);
+    let _one_shot = |node: &Node| {
+        node.spawn_service_once_with_blocking(
+            Echo,
+            sdk::process::OnceServiceOptions::named(atom("one_shot_echo")),
+        )
+    };
 }
 
 #[cfg(test)]
@@ -562,19 +568,20 @@ mod tests {
         let factory_resumes = Arc::clone(&resumes);
         let supervisor = vm
             .node()
-            .spawn_supervisor_blocking(SupervisorSpec::new().children([
-                Child::service(plain_id.clone(), ServiceSpec::typed(|| Echo)),
-                Child::service(
-                    sleeping_id.clone(),
-                    ServiceSpec::hibernating_typed(
-                        move || HibernatingEcho {
+            .spawn_supervisor_blocking(
+                SupervisorSpec::new().children([
+                    Child::service(plain_id.clone(), ServiceSpec::typed(|| Echo)),
+                    Child::service(
+                        sleeping_id.clone(),
+                        ServiceSpec::builder(move || HibernatingEcho {
                             hibernations: Arc::clone(&factory_hibernations),
                             resumes: Arc::clone(&factory_resumes),
-                        },
-                        HibernateAfter::Never,
+                        })
+                        .hibernate(HibernateAfter::Never)
+                        .build(),
                     ),
-                ),
-            ]))
+                ]),
+            )
             .expect("start anonymous typed children");
 
         assert_eq!(
@@ -612,7 +619,7 @@ mod tests {
                     generation: generation as u64,
                 }
             })
-            .registered(service_name.clone()),
+            .named(service_name.clone()),
         );
         let supervisor = node
             .spawn_supervisor_blocking(
@@ -656,7 +663,7 @@ mod tests {
         let child_id = atom("typed_child_slot");
         let factory_runs = Arc::new(AtomicUsize::new(0));
         let existing = node
-            .spawn_service_blocking(ServiceSpec::typed(|| Echo).registered(service_name.clone()))
+            .spawn_service_blocking(ServiceSpec::typed(|| Echo).named(service_name.clone()))
             .expect("occupy the registered name");
 
         let child_factory_runs = Arc::clone(&factory_runs);
@@ -668,7 +675,7 @@ mod tests {
                         child_factory_runs.fetch_add(1, Ordering::SeqCst);
                         Echo
                     })
-                    .registered(service_name.clone()),
+                    .named(service_name.clone()),
                 )),
             )
             .expect_err("the supervised child cannot take an occupied name");
@@ -705,14 +712,13 @@ mod tests {
 
         let child = Child::service(
             atom("sleeping_echo_slot"),
-            ServiceSpec::hibernating_typed(
-                move || HibernatingEcho {
-                    hibernations: Arc::clone(&factory_hibernations),
-                    resumes: Arc::clone(&factory_resumes),
-                },
-                HibernateAfter::After(Duration::from_millis(10)),
-            )
-            .registered(service_name.clone()),
+            ServiceSpec::builder(move || HibernatingEcho {
+                hibernations: Arc::clone(&factory_hibernations),
+                resumes: Arc::clone(&factory_resumes),
+            })
+            .hibernate(HibernateAfter::After(Duration::from_millis(10)))
+            .build()
+            .named(service_name.clone()),
         );
         let _supervisor = node
             .spawn_supervisor_blocking(SupervisorSpec::new().child(child))
@@ -745,18 +751,20 @@ mod tests {
                 SupervisorSpec::new().children([
                     Child::service(
                         anonymous_id.clone(),
-                        ServiceSpec::hibernating_gen_server::<RawHibernatingCounter>(
+                        ServiceSpec::gen_server_builder::<RawHibernatingCounter>(
                             EtfTerm::SmallInteger(0),
-                            HibernateAfter::After(Duration::from_millis(10)),
-                        ),
+                        )
+                        .hibernate(HibernateAfter::After(Duration::from_millis(10)))
+                        .build(),
                     ),
                     Child::service(
                         named.clone(),
-                        ServiceSpec::hibernating_gen_server::<RawHibernatingCounter>(
+                        ServiceSpec::gen_server_builder::<RawHibernatingCounter>(
                             EtfTerm::SmallInteger(40),
-                            HibernateAfter::Never,
                         )
-                        .registered(named.clone()),
+                        .hibernate(HibernateAfter::Never)
+                        .build()
+                        .named(named.clone()),
                     ),
                 ]),
             )
@@ -791,11 +799,11 @@ mod tests {
             .expect("start first echo service");
         let second_echo = second
             .node()
-            .spawn_service_blocking(ServiceSpec::typed(|| Echo).registered(atom("echo")))
+            .spawn_service_blocking(ServiceSpec::typed(|| Echo).named(atom("echo")))
             .expect("start second echo service");
         let duplicate = second
             .node()
-            .spawn_service_blocking(ServiceSpec::typed(|| Echo).registered(atom("echo")))
+            .spawn_service_blocking(ServiceSpec::typed(|| Echo).named(atom("echo")))
             .expect_err("typed services expose registered-name collisions");
         assert!(matches!(
             duplicate,

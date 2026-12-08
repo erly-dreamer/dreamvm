@@ -212,7 +212,7 @@ peer frames). Do not use a `Foreign` stash on actors that accept synchronous
 the request itself decodes as `Handshake`, so any other `$gen_call` arrives
 wrapped inside `Delivery::Foreign` and would be dropped. Actors that serve
 `call` requests should finish setup before readiness
-(`ServiceSpec::typed_async` / `ServiceSpec::typed_async_with_init_timeout`), or
+(`ServiceSpec::typed_async` / `ServiceSpec::builder_async(init).init_timeout(timeout).build()`), or
 decode both phases through one unified protocol enum so early calls receive an
 immediate `Err(NotReady)` reply.
 
@@ -297,6 +297,12 @@ declare `type Calls = async_calls![Lookup];` and implement
 `AsyncHandleCall<Lookup>` (use `ServiceSpec::typed_async` separately when the
 service's `init` constructor itself is `async`). If a caller's deadline expires
 before `node.reply` runs, DREAM drops the late reply cleanly.
+
+Derived map requests match only their declared keys, so a lookup with an
+`id` and an update with `id` and `value` can appear in either order in
+`calls!` or `async_calls!`. If a request explicitly uses
+`#[term(open_map)]` to accept extra keys, put more specific handlers first.
+Tuple and enum tags declared in a call list must be unique.
 
 ## What to read next
 

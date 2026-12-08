@@ -96,13 +96,15 @@ impl HandleCall<ScorerCall> for ScorerState {
     }
 }
 
-fn build_scorer(rev: &i64) -> ServiceSpec {
-    let model_rev = (*rev).max(0) as u32;
-    ServiceSpec::typed_inspectable(move || ScorerState {
+fn build_scorer(rev: i64) -> ServiceSpec {
+    let model_rev = rev.max(0) as u32;
+    ServiceSpec::builder(move || ScorerState {
         model_rev,
         scratch_buf: Vec::new(),
         upstream_api_key: "sk-live-super-secret".to_owned(),
     })
+    .inspectable()
+    .build()
 }
 
 inventory::submit! {

@@ -31,7 +31,7 @@ enum CounterReply {
 
 struct Counter(i64);
 
-fn counter(_args: &Vec<OwnedTerm>) -> ServiceSpec {
+fn counter(_args: Vec<OwnedTerm>) -> ServiceSpec {
     ServiceSpec::typed(|| Counter(0))
 }
 
@@ -59,7 +59,7 @@ impl HandleCall<CounterCall> for Counter {
 
 dreamvm::register_service!("leaf_counter", counter);
 
-fn exploding(_args: &Vec<OwnedTerm>) -> ServiceSpec {
+fn exploding(_args: Vec<OwnedTerm>) -> ServiceSpec {
     panic!("leaf constructor refused")
 }
 
@@ -217,7 +217,7 @@ impl HandleCall<AskCall> for Asker {
     }
 }
 
-fn asker(_args: &Vec<OwnedTerm>) -> ServiceSpec {
+fn asker(_args: Vec<OwnedTerm>) -> ServiceSpec {
     ServiceSpec::typed(|| Asker)
 }
 

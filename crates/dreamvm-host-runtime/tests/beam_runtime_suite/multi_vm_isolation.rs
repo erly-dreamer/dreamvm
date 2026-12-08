@@ -52,7 +52,7 @@ fn registered(vm: &Vm, name: &str) -> ProcessHandle {
                 }
                 Ok(())
             })
-            .registered(atom(name)),
+            .named(atom(name)),
         )
         .unwrap_or_else(|error| panic!("register {name}: {error:?}"))
 }

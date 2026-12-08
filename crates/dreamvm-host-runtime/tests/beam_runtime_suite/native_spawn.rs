@@ -64,8 +64,7 @@ impl HandleCall<Ping> for Planner {
     }
 }
 
-fn planner(value: &i64) -> ServiceSpec {
-    let value = *value;
+fn planner(value: i64) -> ServiceSpec {
     ServiceSpec::typed_with_init(move |_| {
         if value < 0 {
             Err("negative_plan".to_owned())
@@ -90,7 +89,7 @@ inventory::submit! {
 static SLOW_RELEASE: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
     std::sync::Mutex::new(None);
 
-fn slow_planner(_: &Atom) -> ServiceSpec {
+fn slow_planner(_: Atom) -> ServiceSpec {
     ServiceSpec::typed_with_init(move |_| {
         let release = SLOW_RELEASE.lock().unwrap().take().expect("one slow start");
         release.recv().expect("the test releases initialization");
@@ -157,15 +156,13 @@ impl HandleCall<Get> for GraphService {
     }
 }
 
-fn graph_service(graph: &OwnedTerm) -> ServiceSpec {
-    let graph = graph.clone();
+fn graph_service(graph: OwnedTerm) -> ServiceSpec {
     ServiceSpec::typed(move || GraphService {
         graph: graph.clone(),
     })
 }
 
-fn graph_rejection(graph: &OwnedTerm) -> ServiceSpec {
-    let graph = graph.clone();
+fn graph_rejection(graph: OwnedTerm) -> ServiceSpec {
     ServiceSpec::typed(move || Err::<GraphService, _>((atom("rejected"), graph.clone())))
 }
 

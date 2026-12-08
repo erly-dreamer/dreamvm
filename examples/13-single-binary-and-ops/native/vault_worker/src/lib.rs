@@ -86,7 +86,7 @@ struct VaultConfig {
 
 /// Builds the vault from its start argument. The closure runs again for
 /// every restart, so each instance gets its own copy of the key.
-fn token_vault(config: &VaultConfig) -> ServiceSpec {
+fn token_vault(config: VaultConfig) -> ServiceSpec {
     let signing_key = config.signing_key.clone();
     ServiceSpec::typed(move || TokenVault {
         signing_key: signing_key.clone(),

@@ -40,7 +40,7 @@ impl HandleCall<CounterCall> for Counter {
 }
 
 /// The start arguments are an empty list.
-fn counter(_args: &Vec<i64>) -> ServiceSpec {
+fn counter(_args: Vec<i64>) -> ServiceSpec {
     ServiceSpec::typed(|| Counter { value: 0 })
 }
 

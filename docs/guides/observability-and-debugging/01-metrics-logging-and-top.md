@@ -69,7 +69,7 @@ struct TokenVault {
 ```
 
 For your own typed service, pass its constructor to
-`ServiceSpec::typed_inspectable` to enable that view. The example uses
+`ServiceSpec::builder(factory).inspectable().build()` to enable that view. The example uses
 `ServiceSpec::typed` and supplies the same view through its
 `TypedGenServer::inspect` method. Both let the caller use ordinary BEAM
 inspection while the Rust service owns its key.

@@ -11770,7 +11770,7 @@ mod custody_unit_tests {
             node.inner.dir.release_pid(reserved);
             assert!(matches!(
                 owns(reserved),
-                Err(dreamvm_resources::core_resource::ResourceOwnerError::OwnerExited)
+                Err(dreamvm_resources::core_resource::ResourceOwnerError::OwnerDead)
             ));
         }
         struct Owned;
