@@ -255,6 +255,14 @@ fn create_elixir_project(path: &Path, name: &str) -> Result<(), String> {
     write(path.join("native/service/Cargo.toml"), &native_cargo(name))?;
     write(path.join("native/service/src/lib.rs"), MIXED_NATIVE_RS)?;
     prepare_mixed_rust_sdk(path)?;
+    write(
+        path.join("test/test_helper.exs"),
+        "ExUnit.start()\n",
+    )?;
+    write(
+        path.join(format!("test/{app}_test.exs")),
+        &elixir_test(&module),
+    )?;
     write(path.join("README.md"), &mixed_readme(name, "Elixir"))?;
     write(
         path.join(".formatter.exs"),
@@ -582,6 +590,18 @@ fn elixir_app(module: &str) -> String {
          \x20 def run do\n\
          \x20   {{:ok, counter}} = :dreamvm_native.spawn_link(:dreamvm_counter, [], :counter)\n\
          \x20   GenServer.call(counter, {{:increment, 42}})\n\
+         \x20 end\n\
+         end\n"
+    )
+}
+
+fn elixir_test(module: &str) -> String {
+    format!(
+        "defmodule {module}Test do\n\
+         \x20 use ExUnit.Case\n\
+         \n\
+         \x20 test \"Rust counter increments\" do\n\
+         \x20   assert {{:count, 42}} = {module}.run()\n\
          \x20 end\n\
          end\n"
     )
