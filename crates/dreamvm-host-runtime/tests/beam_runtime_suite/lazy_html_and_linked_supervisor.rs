@@ -286,7 +286,7 @@ fn lazy_html_nif_and_linked_native_supervisor_work_end_to_end_on_beam() {
             while let Some(del) = ctx.recv::<Atom>() {
                 if let Delivery::Exit { reason_atom, .. } = del {
                     let _ = down_tx.send(reason_atom);
-                    return Err(ProcessExit::shutdown("shutdown"));
+                    return Err(ProcessExit::shutdown());
                 }
             }
             Ok(())

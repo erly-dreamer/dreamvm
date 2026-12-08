@@ -10905,7 +10905,7 @@ impl Node {
                     startup_tx,
                 ) {
                     Ok(()) => Ok(()),
-                    Err(SupExit::Atom(atom)) => Err(ProcessExit::shutdown(atom)),
+                    Err(SupExit::Atom(atom)) => Err(ProcessExit::shutdown_with(atom)),
                     Err(SupExit::Term(term)) => fiber.exit_self(term),
                 }
             })

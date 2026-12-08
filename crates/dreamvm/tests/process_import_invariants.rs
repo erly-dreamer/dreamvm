@@ -144,7 +144,7 @@ fn apply_discount(
 }
 
 fn process_failure(error: impl std::fmt::Display) -> ProcessExit {
-    ProcessExit::shutdown(error.to_string())
+    ProcessExit::shutdown_with(error.to_string())
 }
 
 fn check_caught(error: EvalError) -> Result<(), io::Error> {

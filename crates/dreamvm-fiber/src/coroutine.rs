@@ -213,11 +213,30 @@ impl IntoProcessExitReason for dreamvm_nif::core_codec::OwnedTerm {
 }
 
 /// Explicit exit reason returned by a process body (`Err(ProcessExit)`).
+///
+/// OTP recognises three graceful exit reasons that do not trigger `transient`
+/// supervisor restarts: `:normal`, bare `:shutdown`, and `{:shutdown, Detail}`.
+/// Use [`ProcessExit::normal`], [`ProcessExit::shutdown`], and
+/// [`ProcessExit::shutdown_with`] respectively.
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
-#[error("process exited with reason '{reason_atom}'")]
 pub struct ProcessExit {
-    /// Canonical exit reason atom name (e.g. `"normal"`, `"shutdown"`, or custom stop reason).
+    /// Canonical exit reason atom name (`"normal"`, `"shutdown"`, or a custom
+    /// stop reason). When [`shutdown_detail`](Self::shutdown_detail) is `Some`,
+    /// this is always `"shutdown"`.
     pub reason_atom: String,
+    /// When present, the exit reason is `{shutdown, detail}` rather than a
+    /// bare atom. OTP supervisors treat this as a graceful (non-restartable)
+    /// shutdown.
+    shutdown_detail: Option<String>,
+}
+
+impl std::fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.shutdown_detail {
+            Some(detail) => write!(f, "process exited with reason '{{shutdown, {detail}}}'"),
+            None => write!(f, "process exited with reason '{}'", self.reason_atom),
+        }
+    }
 }
 
 impl ProcessExit {
@@ -226,20 +245,32 @@ impl ProcessExit {
     pub fn normal() -> Self {
         Self {
             reason_atom: "normal".to_owned(),
+            shutdown_detail: None,
         }
     }
 
-    /// Orderly OTP shutdown exit (`:shutdown` when `detail` converts to an empty
-    /// string; otherwise the converted `detail` becomes the full exit reason atom name).
+    /// Bare orderly OTP shutdown exit (`:shutdown`).
     #[must_use]
-    pub fn shutdown(detail: impl IntoProcessExitReason) -> Self {
-        let s = detail.into_process_exit_reason();
+    pub fn shutdown() -> Self {
         Self {
-            reason_atom: if s.is_empty() {
-                "shutdown".to_owned()
-            } else {
-                s
-            },
+            reason_atom: "shutdown".to_owned(),
+            shutdown_detail: None,
+        }
+    }
+
+    /// Orderly OTP shutdown with a detail reason (`{:shutdown, detail}`).
+    ///
+    /// OTP supervisors treat `{shutdown, _}` as a graceful exit that does not
+    /// trigger `transient` restarts.
+    #[must_use]
+    pub fn shutdown_with(detail: impl IntoProcessExitReason) -> Self {
+        let s = detail.into_process_exit_reason();
+        if s.is_empty() || s == "shutdown" {
+            return Self::shutdown();
+        }
+        Self {
+            reason_atom: "shutdown".to_owned(),
+            shutdown_detail: Some(s),
         }
     }
 
@@ -252,7 +283,20 @@ impl ProcessExit {
     pub fn stop(reason: impl IntoProcessExitReason) -> Self {
         Self {
             reason_atom: reason.into_process_exit_reason(),
+            shutdown_detail: None,
         }
+    }
+
+    /// Whether this exit is graceful (`normal`, `shutdown`, or `{shutdown, _}`).
+    #[must_use]
+    pub fn is_graceful(&self) -> bool {
+        matches!(self.reason_atom.as_str(), "normal" | "shutdown")
+    }
+
+    /// The shutdown detail, if this is a `{shutdown, detail}` exit.
+    #[must_use]
+    pub fn shutdown_detail(&self) -> Option<&str> {
+        self.shutdown_detail.as_deref()
     }
 }
 
@@ -280,7 +324,13 @@ pub enum FiberTerminal {
     /// Body returned `Ok(())` or `Err(ProcessExit::normal())`.
     Normal,
     /// Body returned `Err(ProcessExit)` with a non-normal reason.
-    Stopped(String),
+    /// `shutdown_detail` is `Some` when the exit is `{shutdown, detail}`.
+    Stopped {
+        /// The exit reason atom (e.g. `"shutdown"`, `"killed"`).
+        reason: String,
+        /// When `Some`, the exit is `{shutdown, detail}`, not a bare atom.
+        shutdown_detail: Option<String>,
+    },
     /// Body panicked or violated the yield protocol; carries bounded panic text.
     Panicked(String),
 }
@@ -400,7 +450,10 @@ impl PinnedCoroutine {
                 Ok(()) => FiberTerminal::Normal,
                 Err(exit) if exit.reason_atom == "normal" => FiberTerminal::Normal,
                 Err(exit) => match Atom::from_utf8(exit.reason_atom.as_bytes()) {
-                    Ok(_) => FiberTerminal::Stopped(exit.reason_atom),
+                    Ok(_) => FiberTerminal::Stopped {
+                        reason: exit.reason_atom,
+                        shutdown_detail: exit.shutdown_detail,
+                    },
                     Err(_) => {
                         let msg = format!(
                             "invalid fiber exit reason atom ({} chars): {}",

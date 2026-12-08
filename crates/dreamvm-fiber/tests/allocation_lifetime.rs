@@ -265,7 +265,10 @@ fn overlong_fiber_exit_reason_does_not_publish_invalid_atom() {
             FiberStepOutcome::Completed(t) => t,
             other => panic!("expected Completed, got {other:?}"),
         },
-        FiberTerminal::Stopped(valid_255),
+        FiberTerminal::Stopped {
+            reason: valid_255,
+            shutdown_detail: None
+        },
     );
 
     // 256-char reason exceeds OTP's atom cap and must not publish as Stopped.
@@ -364,7 +367,10 @@ fn stackful_non_send_rc_across_yield_and_same_thread_cancellation_drop() {
             FiberStepOutcome::Completed(t) => t,
             other => panic!("expected completion, got {other:?}"),
         },
-        FiberTerminal::Stopped("done_42".to_owned()),
+        FiberTerminal::Stopped {
+            reason: "done_42".to_owned(),
+            shutdown_detail: None
+        },
     );
 
     // 2. Same-thread cancellation drop unwinds suspended stack frames and runs `Drop`!

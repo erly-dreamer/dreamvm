@@ -5083,7 +5083,7 @@ fn leaf_resume_fiber_safe(
                             slab_a: leaf_panic_detail(&msg),
                             ..empty_step_out(DevStepKind::Panicked)
                         },
-                        FiberTerminal::Normal | FiberTerminal::Stopped(_) => {
+                        FiberTerminal::Normal | FiberTerminal::Stopped { .. } => {
                             bif_err_step_out(BifErr::BadArg)
                         }
                     }

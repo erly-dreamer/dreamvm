@@ -1369,11 +1369,16 @@ impl FiberCoroutine for ReentrantFiberCoro {
                             FiberTerminal::Normal => AsyncFunOutcome::Returned(
                                 DetachedTerm::immediate(RawWord::atom(ATOM_OK)),
                             ),
-                            FiberTerminal::Stopped(reason) => AsyncFunOutcome::Raised {
+                            FiberTerminal::Stopped {
+                                reason,
+                                shutdown_detail,
+                            } => AsyncFunOutcome::Raised {
                                 class_atom: ATOM_EXIT,
-                                reason: DetachedTerm::immediate(RawWord::atom(
-                                    self.host.atoms.intern(&reason),
-                                )),
+                                reason: crate::core_host::homes::encode_exit_reason(
+                                    &self.host.atoms,
+                                    &reason,
+                                    shutdown_detail.as_deref(),
+                                ),
                                 stacktrace: None,
                                 error_info_module: None,
                             },

@@ -114,6 +114,28 @@ where
     decode_nif_on_owner(&temp, root, atoms, resources, None)
 }
 
+/// Encode an exit reason as a [`DetachedTerm`].
+///
+/// When `shutdown_detail` is `Some`, the reason is `{shutdown, detail}`;
+/// otherwise it is a bare atom.
+pub(crate) fn encode_exit_reason(
+    atoms: &AtomTable,
+    reason: &str,
+    shutdown_detail: Option<&str>,
+) -> DetachedTerm {
+    let reason_id = atoms.intern(reason);
+    if let Some(detail) = shutdown_detail {
+        let detail_id = atoms.intern(detail);
+        let mut temp = RegionOwner::with_capacity(8, 4);
+        let w = temp
+            .try_alloc_tuple2(RawWord::atom(reason_id), RawWord::atom(detail_id))
+            .expect("small heap never fails");
+        DetachedTerm::from_owner(&mut temp, w)
+    } else {
+        DetachedTerm::immediate(RawWord::atom(reason_id))
+    }
+}
+
 #[inline]
 /// The reference this node mints for kernel reference `id`. It carries the
 /// OTP reference numbers the VM's own reference term for `id` has, so the two
@@ -4737,6 +4759,15 @@ impl StackfulFiberDriver {
         }
     }
 
+    fn emit_raise_exit_step_detached(
+        &mut self,
+        heap: &mut RegionOwner,
+        reason: DetachedTerm,
+    ) -> FiberStep {
+        let w = reason.materialize_into(heap);
+        self.emit_raise_exit_step(heap, w)
+    }
+
     fn finish_terminal(&mut self, heap: &mut RegionOwner, terminal: FiberTerminal) -> FiberStep {
         match terminal {
             FiberTerminal::Normal => {
@@ -4745,12 +4776,21 @@ impl StackfulFiberDriver {
                 self.wait_state = StackfulWaitState::Done(normal);
                 FiberStep::Done(normal)
             }
-            FiberTerminal::Stopped(reason) => {
+            FiberTerminal::Stopped {
+                reason,
+                shutdown_detail,
+            } => {
                 if let Some(cb) = self.on_init.take() {
-                    cb(Err(ProcessExit::stop(reason.clone())));
+                    let pe = if shutdown_detail.is_some() {
+                        ProcessExit::shutdown_with(reason.clone())
+                    } else {
+                        ProcessExit::stop(reason.clone())
+                    };
+                    cb(Err(pe));
                 }
-                let atom_id = self.inner.atoms.intern(&reason);
-                self.emit_raise_exit_step(heap, RawWord::atom(atom_id))
+                let det =
+                    encode_exit_reason(&self.inner.atoms, &reason, shutdown_detail.as_deref());
+                self.emit_raise_exit_step_detached(heap, det)
             }
             FiberTerminal::Panicked(msg) => {
                 if let Some(cb) = self.on_init.take() {
