@@ -31,7 +31,7 @@ pub use declaration::BifDeclaration;
 pub use extensions::{ExtensionError, InitialExtensions, VmExtensions};
 pub use registry::{
     AdaptiveBifStats, CORE_BIF_TABLE, CoreBifContinuation, CoreBifEntry, CoreBifEnv, CoreBifFn,
-    CoreBifParksCaller, CoreBifRegistration, CoreBifRegistry, CoreBifRowSnapshot,
+    CoreBifMeta, CoreBifParksCaller, CoreBifRegistration, CoreBifRegistry, CoreBifRowSnapshot,
     CoreBifTableContribution, CoreYieldingHooks, FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS,
     PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
     ReentrantStartFn, SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED, WARMUP_STAGE_WARMED,
@@ -69,6 +69,15 @@ use dreamvm_core_word::{
 
 use term_ops::admit_words;
 
+/// Capability for VM code that is trusted to uphold raw word provenance.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct BifRawToken(());
+
+/// Available to VM components that depend on the raw ABI directly.
+#[doc(hidden)]
+pub const BIF_RAW: BifRawToken = BifRawToken(());
+
 /// A handle to a BEAM term, valid until the native function that received or built it
 /// returns. Allocating on the heap does not invalidate it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,7 +92,7 @@ impl<'call> BifVal<'call> {
     /// a word kept from another call names whatever now sits at that address.
     #[doc(hidden)]
     #[inline(always)]
-    pub const fn from_raw_unchecked_call(raw: RawWord) -> Self {
+    pub const fn from_raw_unchecked_call(_: BifRawToken, raw: RawWord) -> Self {
         Self {
             raw,
             _brand: PhantomData,
@@ -92,7 +101,7 @@ impl<'call> BifVal<'call> {
 
     #[doc(hidden)]
     #[inline(always)]
-    pub const fn raw(self) -> RawWord {
+    pub const fn raw(self, _: BifRawToken) -> RawWord {
         self.raw
     }
 
@@ -101,27 +110,27 @@ impl<'call> BifVal<'call> {
     /// Callers with arbitrary `i64` values must use `RawWord::try_from_i64` or
     /// `dreamvm_core_heap::bigint::from_i64`.
     #[inline(always)]
-    pub const fn small(val: i64) -> Self {
+    pub const fn small(_: BifRawToken, val: i64) -> Self {
         debug_assert!(
             val >= SMALL_MIN && val <= SMALL_MAX,
             "BifVal::small requires value in SMALL_MIN..=SMALL_MAX"
         );
-        Self::from_raw_unchecked_call(RawWord::small(val))
+        Self::from_raw_unchecked_call(BIF_RAW, RawWord::small(val))
     }
 
     #[inline(always)]
-    pub const fn atom(index: u32) -> Self {
-        Self::from_raw_unchecked_call(RawWord::atom(index))
+    pub const fn atom(_: BifRawToken, index: u32) -> Self {
+        Self::from_raw_unchecked_call(BIF_RAW, RawWord::atom(index))
     }
 
     #[inline(always)]
-    pub const fn pid(local_id: u32, generation: u16) -> Self {
-        Self::from_raw_unchecked_call(RawWord::pid(local_id, generation))
+    pub const fn pid(_: BifRawToken, local_id: u32, generation: u16) -> Self {
+        Self::from_raw_unchecked_call(BIF_RAW, RawWord::pid(local_id, generation))
     }
 
     #[inline(always)]
     pub const fn nil() -> Self {
-        Self::from_raw_unchecked_call(RawWord::nil())
+        Self::from_raw_unchecked_call(BIF_RAW, RawWord::nil())
     }
 
     /// Whether this is the empty list, which ends every proper list.
@@ -137,7 +146,7 @@ impl<'call> BifVal<'call> {
     }
 
     #[inline(always)]
-    pub const fn as_atom(self) -> Option<u32> {
+    pub const fn as_atom(self, _: BifRawToken) -> Option<u32> {
         self.raw.as_atom()
     }
 }
@@ -219,9 +228,9 @@ impl<'call> BifRet<'call> {
     }
 
     #[inline(always)]
-    pub const fn from_heap_result(res: Result<RawWord, HeapErr>) -> Self {
+    pub const fn from_heap_result(_: BifRawToken, res: Result<RawWord, HeapErr>) -> Self {
         match res {
-            Ok(raw) => Self::ok(BifVal::from_raw_unchecked_call(raw)),
+            Ok(raw) => Self::ok(BifVal::from_raw_unchecked_call(BIF_RAW, raw)),
             Err(e) => Self::err(BifErr::from_heap_err(e)),
         }
     }
@@ -247,7 +256,7 @@ impl<'call> BifRet<'call> {
 
     /// Returns the single-register cold-outcome sentinel (`0x77D`).
     #[inline(always)]
-    pub const fn cold_outcome() -> Self {
+    pub const fn cold_outcome(_: BifRawToken) -> Self {
         Self {
             raw: ((Self::COLD_ERR_CODE as u64) << 8) | ERR_SENTINEL_TAG,
             _brand: PhantomData,
@@ -266,7 +275,7 @@ impl<'call> BifRet<'call> {
             let code = ((self.raw >> 8) & 0xFF) as u8;
             Err(BifErr::from_code(code))
         } else {
-            Ok(BifVal::from_raw_unchecked_call(RawWord(self.raw)))
+            Ok(BifVal::from_raw_unchecked_call(BIF_RAW, RawWord(self.raw)))
         }
     }
 }
@@ -395,7 +404,7 @@ impl<'call> BifCtx<'call> {
     #[doc(hidden)]
     #[inline(always)]
     pub fn brand_raw(&self, raw: RawWord) -> BifVal<'call> {
-        BifVal::from_raw_unchecked_call(raw)
+        BifVal::from_raw_unchecked_call(BIF_RAW, raw)
     }
 
     /// Nanoseconds of Erlang monotonic time, as `erlang:monotonic_time(nanosecond)`
@@ -498,29 +507,65 @@ impl<'call> BifCtx<'call> {
     pub fn as_cons(&self, val: BifVal<'call>) -> Option<(BifVal<'call>, BifVal<'call>)> {
         let pair = self.heap.object_tail(val.raw, TAG_CONS)?.get(..2)?;
         Some((
-            BifVal::from_raw_unchecked_call(pair[0]),
-            BifVal::from_raw_unchecked_call(pair[1]),
+            BifVal::from_raw_unchecked_call(BIF_RAW, pair[0]),
+            BifVal::from_raw_unchecked_call(BIF_RAW, pair[1]),
         ))
     }
 
     #[inline(always)]
     pub fn cons(&mut self, head: BifVal<'call>, tail: BifVal<'call>) -> BifVal<'call> {
-        BifVal::from_raw_unchecked_call(self.heap.alloc_cons(head.raw, tail.raw))
+        BifVal::from_raw_unchecked_call(BIF_RAW, self.heap.alloc_cons(head.raw, tail.raw))
     }
 
     #[inline(always)]
     pub fn tuple2(&mut self, a: BifVal<'call>, b: BifVal<'call>) -> BifVal<'call> {
-        BifVal::from_raw_unchecked_call(self.heap.alloc_tuple2(a.raw, b.raw))
+        BifVal::from_raw_unchecked_call(BIF_RAW, self.heap.alloc_tuple2(a.raw, b.raw))
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_cons(
+        &mut self,
+        head: BifVal<'call>,
+        tail: BifVal<'call>,
+    ) -> Result<BifVal<'call>, BifErr> {
+        admit_words(&mut self.heap, 2, &[head.raw, tail.raw])?;
+        Ok(self.cons(head, tail))
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_tuple2(
+        &mut self,
+        a: BifVal<'call>,
+        b: BifVal<'call>,
+    ) -> Result<BifVal<'call>, BifErr> {
+        admit_words(&mut self.heap, 3, &[a.raw, b.raw])?;
+        Ok(self.tuple2(a, b))
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_tuple3(
+        &mut self,
+        a: BifVal<'call>,
+        b: BifVal<'call>,
+        c: BifVal<'call>,
+    ) -> Result<BifVal<'call>, BifErr> {
+        let words = [a.raw, b.raw, c.raw];
+        admit_words(&mut self.heap, 4, &words)?;
+        let raw = self.heap.alloc_tuple(&words);
+        Ok(self.brand_raw(raw))
     }
 
     pub fn tuple(&mut self, elems: &[BifVal<'call>]) -> BifVal<'call> {
         let raw_elems: Vec<RawWord> = elems.iter().map(|e| e.raw).collect();
-        BifVal::from_raw_unchecked_call(self.heap.alloc_tuple(&raw_elems))
+        BifVal::from_raw_unchecked_call(BIF_RAW, self.heap.alloc_tuple(&raw_elems))
     }
 
     #[inline(always)]
     pub fn binary(&mut self, bytes: &[u8]) -> BifVal<'call> {
-        BifVal::from_raw_unchecked_call(alloc_binary_raw(&mut self.heap, bytes))
+        BifVal::from_raw_unchecked_call(BIF_RAW, alloc_binary_raw(&mut self.heap, bytes))
     }
 
     /// [`Self::binary`], or [`BifErr::SystemLimit`] for more than
@@ -531,7 +576,7 @@ impl<'call> BifCtx<'call> {
             return Err(BifErr::SystemLimit);
         }
         try_alloc_binary_raw(&mut self.heap, bytes)
-            .map(BifVal::from_raw_unchecked_call)
+            .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
             .map_err(BifErr::from_heap_err)
     }
 
@@ -540,7 +585,10 @@ impl<'call> BifCtx<'call> {
     /// isolate's memory quota has no room.
     pub fn try_tuple(&mut self, elems: &[BifVal<'call>]) -> Result<BifVal<'call>, BifErr> {
         if elems.is_empty() {
-            return Ok(BifVal::from_raw_unchecked_call(RawWord::EMPTY_TUPLE));
+            return Ok(BifVal::from_raw_unchecked_call(
+                BIF_RAW,
+                RawWord::EMPTY_TUPLE,
+            ));
         }
         if elems.len() > term_ops::MAX_TUPLE_ARITY {
             return Err(BifErr::SystemLimit);
@@ -548,6 +596,7 @@ impl<'call> BifCtx<'call> {
         let words: Vec<RawWord> = elems.iter().map(|e| e.raw).collect();
         admit_words(&mut self.heap, 1 + words.len(), &words)?;
         Ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
             self.heap.alloc_tuple(&words),
         ))
     }
@@ -557,7 +606,7 @@ impl<'call> BifCtx<'call> {
     /// isolate's memory quota has no room.
     pub fn try_list(&mut self, elems: &[BifVal<'call>]) -> Result<BifVal<'call>, BifErr> {
         if elems.is_empty() {
-            return Ok(BifVal::from_raw_unchecked_call(RawWord::NIL));
+            return Ok(BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::NIL));
         }
         if elems.len() > term_ops::MAX_CONTAINER_LEN {
             return Err(BifErr::SystemLimit);
@@ -565,6 +614,7 @@ impl<'call> BifCtx<'call> {
         let words: Vec<RawWord> = elems.iter().map(|e| e.raw).collect();
         admit_words(&mut self.heap, 2 * words.len(), &words)?;
         Ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
             self.heap.alloc_word_list(&words),
         ))
     }
@@ -578,6 +628,7 @@ impl<'call> BifCtx<'call> {
         }
         admit_words(&mut self.heap, 2, &[])?;
         Ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
             self.heap.alloc_float(value),
         ))
     }
@@ -606,7 +657,7 @@ pub fn bif_hd<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifRet<'call> 
     let w = list.raw.0;
     if (w & TAG_MASK) == TAG_CONS {
         return match direct_cons_cell(ctx, w) {
-            Some(&[head, _]) => BifRet::ok(BifVal::from_raw_unchecked_call(head)),
+            Some(&[head, _]) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, head)),
             None => BifRet::err(BifErr::BadArg),
         };
     }
@@ -632,7 +683,7 @@ pub fn bif_tl<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifRet<'call> 
     let w = list.raw.0;
     if (w & TAG_MASK) == TAG_CONS {
         return match direct_cons_cell(ctx, w) {
-            Some(&[_, tail]) => BifRet::ok(BifVal::from_raw_unchecked_call(tail)),
+            Some(&[_, tail]) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tail)),
             None => BifRet::err(BifErr::BadArg),
         };
     }
@@ -680,7 +731,7 @@ pub fn bif_element<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     match tail.get(elem_idx) {
-        Some(&word) => BifRet::ok(BifVal::from_raw_unchecked_call(word)),
+        Some(&word) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, word)),
         None => BifRet::err(BifErr::BadArg),
     }
 }
@@ -693,9 +744,10 @@ pub fn bif_map_get<'call>(
     key: BifVal<'call>,
     map: BifVal<'call>,
 ) -> BifRet<'call> {
-    BifRet::from_heap_result(flatmap_or_hamt_get_in_heap(
-        &ctx.heap, atoms, map.raw, key.raw,
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        flatmap_or_hamt_get_in_heap(&ctx.heap, atoms, map.raw, key.raw),
+    )
 }
 
 /// `maps:put/3` — functional map insert with automatic `FlatMap(32) -> HAMT(33)` promotion.
@@ -707,7 +759,10 @@ pub fn bif_map_put<'call>(
     val: BifVal<'call>,
     map: BifVal<'call>,
 ) -> BifRet<'call> {
-    BifRet::from_heap_result(map_put_raw(&mut ctx.heap, atoms, map.raw, key.raw, val.raw))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        map_put_raw(&mut ctx.heap, atoms, map.raw, key.raw, val.raw),
+    )
 }
 
 /// Inline-cached `%{map | key => new_val}` exact update of an atom key. `ic_slot` caches
@@ -721,19 +776,16 @@ pub fn bif_update_map_exact<'call>(
     new_val: BifVal<'call>,
     ic_slot: &mut u32,
 ) -> BifRet<'call> {
-    BifRet::from_heap_result(update_map_exact_raw(
-        &mut ctx.heap,
-        map.raw,
-        key_atom_idx,
-        new_val.raw,
-        ic_slot,
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        update_map_exact_raw(&mut ctx.heap, map.raw, key_atom_idx, new_val.raw, ic_slot),
+    )
 }
 
 /// `erlang:byte_size/1` — returns byte size of `HeapBin`, `RefcBin`, or `SubBin`.
 #[inline(always)]
 pub fn bif_byte_size<'call>(ctx: &BifCtx<'call>, bin: BifVal<'call>) -> BifRet<'call> {
-    BifRet::from_heap_result(binary_byte_size_raw(&ctx.heap, bin.raw))
+    BifRet::from_heap_result(BIF_RAW, binary_byte_size_raw(&ctx.heap, bin.raw))
 }
 
 /// `binary:part/3` — allocates a zero-copy 4-word `SubBin` window (supporting negative `len` per OTP).
@@ -747,12 +799,10 @@ pub fn bif_binary_part<'call>(
     let (Some(pos_i64), Some(len_i64)) = (pos.as_small(), len.as_small()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(binary_part_signed_raw(
-        &mut ctx.heap,
-        bin.raw,
-        pos_i64,
-        len_i64,
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        binary_part_signed_raw(&mut ctx.heap, bin.raw, pos_i64, len_i64),
+    )
 }
 
 /// Zero-copy unsigned `SubBin` slice helper (`<<Header:Pos/binary, Part:Len/binary, _/binary>>`).
@@ -763,12 +813,10 @@ pub fn bif_sub_binary_slice<'call>(
     byte_offset: usize,
     byte_len: usize,
 ) -> BifRet<'call> {
-    BifRet::from_heap_result(sub_binary_slice_raw(
-        &mut ctx.heap,
-        bin.raw,
-        byte_offset,
-        byte_len,
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        sub_binary_slice_raw(&mut ctx.heap, bin.raw, byte_offset, byte_len),
+    )
 }
 
 /// Amortized `O(1)` `bs_append` BIF wrapper.
@@ -778,7 +826,7 @@ pub fn bif_bs_append_bytes<'call>(
     bin: BifVal<'call>,
     extra: &[u8],
 ) -> BifRet<'call> {
-    BifRet::from_heap_result(bs_append_bytes_raw(&mut ctx.heap, bin.raw, extra))
+    BifRet::from_heap_result(BIF_RAW, bs_append_bytes_raw(&mut ctx.heap, bin.raw, extra))
 }
 
 /// Infallible helper building `{ok, payload}` using Rust `1.100.0` `Result<BifVal, !>`.
@@ -796,22 +844,22 @@ pub fn bif_ok_tuple<'call>(
 
 #[inline(always)]
 pub fn bif_bs_start_match<'call>(ctx: &mut BifCtx<'call>, bin: BifVal<'call>) -> BifRet<'call> {
-    BifRet::from_heap_result(bs_start_match_raw(&mut ctx.heap, bin.raw))
+    BifRet::from_heap_result(BIF_RAW, bs_start_match_raw(&mut ctx.heap, bin.raw))
 }
 
 #[inline(always)]
 pub fn bif_bs_get_u8<'call>(ctx: &mut BifCtx<'call>, mctx: BifVal<'call>) -> BifRet<'call> {
-    BifRet::from_heap_result(bs_get_u8_raw(&mut ctx.heap, mctx.raw))
+    BifRet::from_heap_result(BIF_RAW, bs_get_u8_raw(&mut ctx.heap, mctx.raw))
 }
 
 #[inline(always)]
 pub fn bif_bs_get_u16_be<'call>(ctx: &mut BifCtx<'call>, mctx: BifVal<'call>) -> BifRet<'call> {
-    BifRet::from_heap_result(bs_get_u16_be_raw(&mut ctx.heap, mctx.raw))
+    BifRet::from_heap_result(BIF_RAW, bs_get_u16_be_raw(&mut ctx.heap, mctx.raw))
 }
 
 #[inline(always)]
 pub fn bif_bs_get_u32_be<'call>(ctx: &mut BifCtx<'call>, mctx: BifVal<'call>) -> BifRet<'call> {
-    BifRet::from_heap_result(bs_get_u32_be_raw(&mut ctx.heap, mctx.raw))
+    BifRet::from_heap_result(BIF_RAW, bs_get_u32_be_raw(&mut ctx.heap, mctx.raw))
 }
 
 #[inline(always)]
@@ -820,7 +868,10 @@ pub fn bif_bs_get_binary_bytes<'call>(
     mctx: BifVal<'call>,
     byte_len: usize,
 ) -> BifRet<'call> {
-    BifRet::from_heap_result(bs_get_binary_bytes_raw(&mut ctx.heap, mctx.raw, byte_len))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        bs_get_binary_bytes_raw(&mut ctx.heap, mctx.raw, byte_len),
+    )
 }
 
 #[inline(always)]
@@ -874,11 +925,10 @@ pub fn bif_ws_mask_xor4<'call>(
                         last.0 &= (1u64 << (rem * 8)) - 1;
                     }
                     ctx.advance_young_top(top + total_words);
-                    return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-                        TAG_BOXED,
-                        SPACE_YOUNG,
-                        top,
-                    )));
+                    return BifRet::ok(BifVal::from_raw_unchecked_call(
+                        BIF_RAW,
+                        RawWord::direct(TAG_BOXED, SPACE_YOUNG, top),
+                    ));
                 }
             }
         }
@@ -989,9 +1039,14 @@ mod tests {
                     bif_byte_size(ctx, p_bin).into_result().unwrap().as_small(),
                     Some(45)
                 );
-                let slice_neg = bif_binary_part(ctx, p_bin, BifVal::small(20), BifVal::small(-5))
-                    .into_result()
-                    .unwrap();
+                let slice_neg = bif_binary_part(
+                    ctx,
+                    p_bin,
+                    BifVal::small(BIF_RAW, 20),
+                    BifVal::small(BIF_RAW, -5),
+                )
+                .into_result()
+                .unwrap();
                 assert_eq!(
                     bif_byte_size(ctx, slice_neg)
                         .into_result()
@@ -1004,7 +1059,7 @@ mod tests {
                 let masked = bif_ws_mask_xor4(ctx, p_bin, mask).into_result().unwrap();
                 let unmasked = bif_ws_mask_xor4(ctx, masked, mask).into_result().unwrap();
 
-                let list = ctx.cons(BifVal::small(77), BifVal::small(88));
+                let list = ctx.cons(BifVal::small(BIF_RAW, 77), BifVal::small(BIF_RAW, 88));
                 assert_eq!(
                     bif_hd(ctx, list).into_result().unwrap().as_small(),
                     Some(77)
@@ -1018,23 +1073,27 @@ mod tests {
                     Err(BifErr::BadArg)
                 );
 
-                let ok_t = bif_ok_tuple(ctx, BifVal::atom(ATOM_OK), unmasked)
+                let ok_t = bif_ok_tuple(ctx, BifVal::atom(BIF_RAW, ATOM_OK), unmasked)
                     .into_result()
                     .unwrap();
                 assert_eq!(
-                    bif_element(ctx, BifVal::small(1), ok_t)
+                    bif_element(ctx, BifVal::small(BIF_RAW, 1), ok_t)
                         .into_result()
                         .unwrap()
-                        .as_atom(),
+                        .as_atom(crate::BIF_RAW),
                     Some(ATOM_OK)
                 );
                 assert_eq!(
-                    bif_element(ctx, BifVal::small(2), ok_t)
+                    bif_element(ctx, BifVal::small(BIF_RAW, 2), ok_t)
                         .into_result()
                         .unwrap(),
                     unmasked
                 );
-                (slice_neg.raw(), masked.raw(), ok_t.raw())
+                (
+                    slice_neg.raw(crate::BIF_RAW),
+                    masked.raw(crate::BIF_RAW),
+                    ok_t.raw(crate::BIF_RAW),
+                )
             })
             .unwrap();
         assert!(ov.is_none());
@@ -1071,21 +1130,27 @@ mod tests {
 
     #[test]
     fn bif_val_small_bounds_roundtrip() {
-        assert_eq!(BifVal::small(SMALL_MIN).as_small(), Some(SMALL_MIN));
-        assert_eq!(BifVal::small(SMALL_MAX).as_small(), Some(SMALL_MAX));
+        assert_eq!(
+            BifVal::small(BIF_RAW, SMALL_MIN).as_small(),
+            Some(SMALL_MIN)
+        );
+        assert_eq!(
+            BifVal::small(BIF_RAW, SMALL_MAX).as_small(),
+            Some(SMALL_MAX)
+        );
     }
 
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "SMALL_MIN..=SMALL_MAX")]
     fn bif_val_small_rejects_above_max_in_debug() {
-        let _ = BifVal::small(SMALL_MAX + 1);
+        let _ = BifVal::small(BIF_RAW, SMALL_MAX + 1);
     }
 
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "SMALL_MIN..=SMALL_MAX")]
     fn bif_val_small_rejects_below_min_in_debug() {
-        let _ = BifVal::small(SMALL_MIN - 1);
+        let _ = BifVal::small(BIF_RAW, SMALL_MIN - 1);
     }
 }

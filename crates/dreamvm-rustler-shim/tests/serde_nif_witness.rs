@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use dreamvm_core_bif::nif_rustler_bridge::{CoreVmRustlerCallbacks, attach_core_rustler_vm};
 use dreamvm_core_bif::yielding::{BifColdOutcome, ExcClass, take_pending_cold_outcome};
-use dreamvm_core_bif::{BifVal, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_word::{NodeIdentityTable, RawWord};
@@ -63,9 +63,9 @@ fn a_serde_argument_that_does_not_convert_raises_nif_panicked() {
     let (outcome, _) = owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &domain.atoms, &ets);
-            env.resources = &domain.table;
+            env.meta.resources = &domain.table;
             // An integer is not a `String`.
-            let ret = (nif.func)(&mut env, &[BifVal::small(7)]);
+            let ret = (nif.func)(&mut env, &[BifVal::small(BIF_RAW, 7)]);
             assert!(ret.is_err());
             take_pending_cold_outcome()
         })

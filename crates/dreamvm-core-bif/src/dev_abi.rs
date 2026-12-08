@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Pure `#[repr(C)]` wire descriptors for same-pid reentrant `#[bif(typed)]`
+//! Pure `#[repr(C)]` wire descriptors for same-pid reentrant `#[bif]`
 //! functions loaded across `dreamvm dev` `cdylib` generations (`#![forbid(unsafe_code)]`).
 //!
 //! Every struct uses explicit C-compatible layout with zero Rust tuples, zero

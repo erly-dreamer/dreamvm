@@ -184,7 +184,13 @@ extern crate self as dreamvm;
 /// code needs only the SDK dependency.
 #[doc(hidden)]
 pub mod __private {
-    pub use dreamvm_core_bif as core_bif;
+    pub mod core_bif {
+        pub use dreamvm_core_bif::{
+            BifDeclaration, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifFn, CoreBifRegistration,
+            PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
+            RegionOwnerBifExt, dev_abi,
+        };
+    }
     pub use dreamvm_core_heap as core_heap;
     pub use dreamvm_core_word as core_word;
     pub use dreamvm_host_runtime as host_runtime;
@@ -195,10 +201,11 @@ pub mod __private {
     pub use dreamvm_nif::core_codec::{
         BifCtxSink, CachedAtomKey, FlatMapFieldCache, TurnByteScratch,
     };
+    pub use dreamvm_nif_derive::native_beam_module;
     pub use dreamvm_resources as resources;
     pub use erly_symbols as symbols;
     pub use inventory;
-    /// Runtime entry helpers for same-pid reentrant `#[bif(typed)]` expansions.
+    /// Runtime entry helpers for same-pid reentrant `#[bif]` expansions.
     #[cfg(feature = "beam-core")]
     #[doc(hidden)]
     pub mod reentrant {
@@ -377,7 +384,13 @@ pub mod codec {
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
 
     pub mod raw {
-        //! Low-level word and sink primitives used by derive expansions and manual codecs.
+        //! Low-level word and sink primitives for manual codecs.
+        //!
+        //! A manual [`Encode`](super::Encode) implementation must return words
+        //! produced by its supplied [`TermSink`]. A [`RawWord`] alone carries
+        //! no proof that an address belongs to that sink. Manual decoders
+        //! must read words from the corresponding [`TurnDecoder`].
+        //! Derives and public BIF builders preserve provenance by construction.
         //!
         //! **Stability: internal.**
         pub use dreamvm_core_word::{BrandWord, RawWord};
@@ -422,7 +435,7 @@ pub mod bif {
     //! the dispatch shim. The runtime owns reduction accounting and panic
     //! isolation.
     //!
-    //! Most functions use `#[bif(module = "...", typed)]`, which infers the
+    //! The `#[bif(module = "...")]` attribute infers the
     //! BEAM arity from the Rust parameters, decodes arguments via
     //! [`Decode`](crate::codec::Decode), and encodes return values via
     //! [`Encode`](crate::codec::Encode) (turning `Result<T, E>` into `{ok, T}`
@@ -437,7 +450,7 @@ pub mod bif {
     //!     InvalidPercent,
     //! }
     //!
-    //! #[bif(module = "native_example", typed)]
+    //! #[bif(module = "native_example")]
     //! pub fn apply_discount(cents: u64, percent: u8) -> Result<u64, DiscountError> {
     //!     if percent > 100 {
     //!         return Err(DiscountError::InvalidPercent);
@@ -451,95 +464,28 @@ pub mod bif {
     //! The function keeps its name and signature, so Rust code and plain unit
     //! tests call `apply_discount(1000, 10)` directly, without a VM.
     //!
-    //! For low-level term inspection or custom arity dispatch, omit `typed` and
-    //! declare `arity` explicitly: the callback takes a [`BifCtx`] (stateless)
-    //! or [`BifEnv`] (when accessing VM tables such as atoms, ETS, or
-    //! resources) and a [`BifVal`] argument slice, returning a [`BifRet`].
-    //! `name` defaults to the Rust function name, and `cost` defaults to one
-    //! reduction. [`macro@bif_module`] supplies the module name for a group of
-    //! declarations.
+    //! Add `raw, arity = N` to inspect arguments with [`BifEnv`] and [`BifVal`].
+    //! Return a value or a [`BifFailure`] to raise a custom BEAM exception.
+    //! Use `elixir = "MyApp.Native"` to register an Elixir alias.
+    //! [`macro@bif_module`] supplies the module name for a group of declarations.
     //!
     //! ```
-    //! use dreamvm::bif::{BifCtx, BifRet, BifVal, bif};
+    //! use dreamvm::bif::{BifEnv, BifErr, BifTestHarness, BifVal, bif};
     //!
-    //! #[bif(module = "native_example", arity = 1)]
-    //! fn identity<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
-    //!     BifRet::ok(args[0])
-    //! }
-    //! ```
-    //!
-    //! With [`BifEnvDecode`] in scope, `env.decode::<T>(args[0])` decodes an
-    //! argument into any [`Decode`](crate::codec::Decode) type and
-    //! `env.encode(&value)` encodes a Rust result onto the calling process's
-    //! heap. The example below sums two `i64` operands and raises `badarith`
-    //! when the sum leaves the `i64` range:
-    //!
-    //! ```
-    //! use dreamvm::bif::{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif};
-    //! # use dreamvm::__private::core_bif::{
-    //! #     CoreBifEnv, RegionOwnerBifExt as _, SandboxSurface, TRUSTED_BIF_VISIBILITY_MASK,
-    //! # };
-    //! # use dreamvm::__private::core_heap::cold_resources::SharedColdResourceTable;
-    //! # use dreamvm::__private::core_heap::ets::EtsRegistry;
-    //! # use dreamvm::__private::core_heap::region::RegionOwner;
-    //! # use dreamvm::__private::core_word::{AtomTable, RawWord};
-    //!
-    //! /// `native_example:sum_pair({Label, {A, B}})` answers `A + B` for `i64`
-    //! /// operands and raises `badarith` when the sum overflows.
-    //! #[bif(module = "native_example", arity = 1)]
-    //! fn sum_pair<'ctx, 'call, 'vm>(
-    //!     env: &mut BifEnv<'ctx, 'call, 'vm>,
-    //!     args: &[BifVal<'call>],
-    //! ) -> BifRet<'call> {
-    //!     let Ok((_label, (a, b))) = env.decode::<(String, (i64, i64))>(args[0]) else {
-    //!         return BifRet::err(BifErr::BadArg);
-    //!     };
-    //!     let Some(sum) = a.checked_add(b) else {
-    //!         return BifRet::err(BifErr::BadArith);
-    //!     };
-    //!     match env.encode(&sum) {
-    //!         Ok(sum) => BifRet::ok(sum),
-    //!         Err(_) => BifRet::err(BifErr::SystemLimit),
-    //!     }
+    //! #[bif(raw, module = "native_example", arity = 1)]
+    //! fn sum_pair<'call>(env: &mut BifEnv<'_, 'call>, args: &[BifVal<'call>])
+    //!     -> Result<BifVal<'call>, BifErr>
+    //! {
+    //!     let (a, b): (i64, i64) = env.decode(args[0]).map_err(|_| BifErr::BadArg)?;
+    //!     let sum = a.checked_add(b).ok_or(BifErr::BadArith)?;
+    //!     env.encode(&sum).map_err(|_| BifErr::SystemLimit)
     //! }
     //!
-    //! # /// Runs `sum_pair({"sum", {a, b}})`; `Ok` is whether the reply is the small integer `want`.
-    //! # fn call_sum_pair(a: i64, b: i64, want: i64) -> Result<bool, u8> {
-    //! #     let atoms = AtomTable::with_bootstrap();
-    //! #     let ets = EtsRegistry::new();
-    //! #     let resources = SharedColdResourceTable::new();
-    //! #     let mut owner = RegionOwner::with_capacity(1 << 12, 64);
-    //! #     let (outcome, _overflow) = owner
-    //! #         .with_bif_ctx(|ctx| {
-    //! #             let mut env = CoreBifEnv {
-    //! #                 ctx,
-    //! #                 self_pid: RawWord::nil(),
-    //! #                 atoms: &atoms,
-    //! #                 ets: &ets,
-    //! #                 resources: &resources,
-    //! #                 persistent_terms: None,
-    //! #                 regex_cache: None,
-    //! #                 extensions: None,
-    //! #                 is_dev_leaf: false,
-    //! #                 schedulers: 1,
-    //! #                 sandbox_surface: SandboxSurface::TrustedNode,
-    //! #                 bif_visibility: &TRUSTED_BIF_VISIBILITY_MASK,
-    //! #                 bad_culprit: RawWord::nil(),
-    //! #             };
-    //! #             let arg = env.encode(&("sum".to_owned(), (a, b))).expect("encode operands");
-    //! #             let ret = sum_pair(&mut env, &[arg]);
-    //! #             match ret.err_code() {
-    //! #                 Some(code) => Err(code),
-    //! #                 None => Ok(ret == BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(want)))),
-    //! #             }
-    //! #         })
-    //! #         .expect("with_bif_ctx");
-    //! #     outcome
-    //! # }
-    //! # assert_eq!(call_sum_pair(20, 22, 42), Ok(true));
-    //! # assert_eq!(call_sum_pair(-5, 2, -3), Ok(true));
-    //! # assert_eq!(call_sum_pair(i64::MAX, 1, 0), Err(BifErr::BadArith as u8));
-    //! # assert_eq!(call_sum_pair(i64::MIN, -1, 0), Err(BifErr::BadArith as u8));
+    //! let sum = BifTestHarness::run::<i64>(|env| {
+    //!     let pair = env.encode(&(20_i64, 22_i64)).map_err(|_| BifErr::SystemLimit)?;
+    //!     sum_pair(env, &[pair])
+    //! });
+    //! assert_eq!(sum, Ok(42));
     //! ```
     //!
     //! To branch on a term's type or read part of it without converting the
@@ -553,7 +499,7 @@ pub mod bif {
     //! module or omitted native function fails before the wrapper is loaded.
     pub use dreamvm_bif_macro::{bif, bif_module};
     pub use dreamvm_core_bif::{
-        AtomMapSchema, AtomView, BifCtx, BifErr, BifRet, BifVal, BytesView, FlatMapValues, IntView,
+        AtomMapSchema, AtomView, BifErr, BifRet, BifVal, BytesView, FlatMapValues, IntView,
         ListIter, ListView, MapView, TermView, TupleView,
     };
     pub use dreamvm_core_code::register_nif_interception;
@@ -563,8 +509,8 @@ pub mod bif {
     pub use dreamvm_host_runtime::reentrant_bif::{
         BeamRaised, BifAsyncCtx, BifCallError, BifThreadCtx,
     };
-    pub use dreamvm_nif::core_codec::{BifEnv, BifEnvDecode};
     pub use dreamvm_nif::typed_bif::TypedBifRaiseError;
+    pub use dreamvm_nif::{BifEnv, BifFailure, BifTestHarness, ExceptionClass};
 }
 
 pub mod embed {
@@ -1062,12 +1008,12 @@ pub mod imports {
     //! Every wrapper returns `Result<T, `[`ImportError`]`>`. A target module
     //! or function that is not exported when the wrapper runs is reported
     //! then, as [`ImportError::Undef`].
+    pub use dreamvm_bif_macro::beam_module;
     pub use dreamvm_nif::imports::ProcessImport;
     pub use dreamvm_nif::{
         BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration, ImportError,
         ImportResultPolicy, registered_beam_module_imports,
     };
-    pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }
 
 pub mod resources {

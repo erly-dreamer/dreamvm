@@ -3,7 +3,7 @@
 DREAM runs Mix and Phoenix applications on OTP 29 semantics while letting Elixir
 and Rust share one process tree, memory space, and executable. Elixir can
 supervise stateful Rust `GenServer` workers, run durable virtual actors with
-`use DreamVM.Grain`, call statically linked `#[bif(typed)]` functions or
+`use DreamVM.Grain`, call statically linked `#[bif]` functions or
 unchanged Rustler `0.37.4` NIF crates, and mount typed Rust LiveViews.
 
 For packaging a Mix + Rust project into `build/<name>` with `dreamvm.toml`, see
@@ -35,7 +35,7 @@ no `dreamvm.toml` is required.
    ```rust,ignore
    use dreamvm::bif::bif;
 
-   #[bif(module = "shop_native", typed)]
+   #[bif(module = "shop_native")]
    fn total_cents(price: i64, quantity: i64) -> i64 {
        price * quantity
    }
@@ -124,7 +124,7 @@ Elixir module atoms carry an `"Elixir."` prefix at the BEAM level:
 - **Calling Elixir from Rust:** declare `#[beam_module("Elixir.Fulfillment.TaxPolicy")]`
   to generate checked Rust functions that map Elixir exceptions to
   `ImportError::Raised`. See [Call BEAM code from Rust](calling-beam-from-rust.md).
-- **Calling Rust from Elixir:** write `#[bif(module = "Elixir.MyApp.Native", typed)]`
+- **Calling Rust from Elixir:** write `#[bif(module = "Elixir.MyApp.Native")]`
   and call `MyApp.Native` without defining it in Elixir, or keep an
   existing `@on_load :erlang.load_nif/2` module backed by a Rustler `0.37.4`
   crate. See [Call Rust from BEAM code](calling-rust-from-beam.md),

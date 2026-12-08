@@ -208,4 +208,4 @@ fn check_remaining(service: &ProcessHandle) -> Result<u64, Box<dyn std::error::E
 - [Messaging](messaging.md): calls, casts, info messages, and mailbox patterns.
 - [Call BEAM code from Rust](calling-beam-from-rust.md) and
   [Call Rust from BEAM code](calling-rust-from-beam.md): using the same codec on
-  `#[beam_module]` imports and `#[bif(typed)]` functions.
+  `#[beam_module]` imports and `#[bif]` functions.

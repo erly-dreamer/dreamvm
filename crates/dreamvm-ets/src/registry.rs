@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use dreamvm_core_bif::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv};
 use dreamvm_core_heap::bigint::from_u64;
 use dreamvm_core_heap::cold_resources::{
     ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap, read_cold_handle_in_heap,
@@ -2374,10 +2374,10 @@ impl SelectPage {
     /// scheduler after billing the rounds already run.
     pub fn into_bif_ret<'call>(self, ctx: &mut BifCtx<'_>) -> BifRet<'call> {
         match self {
-            Self::Done(result) => BifRet::ok(BifVal::from_raw_unchecked_call(result)),
+            Self::Done(result) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, result)),
             Self::DoneCharged(result, visited) => {
                 ctx.charge_work(visited);
-                BifRet::ok(BifVal::from_raw_unchecked_call(result))
+                BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, result))
             }
             Self::Paused(paused) => {
                 ctx.charge_work(paused.visited);
@@ -5964,10 +5964,10 @@ pub fn ets_bif_new<'call>(
     let [name_arg, opts_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(name_atom) = name_arg.as_atom() else {
+    let Some(name_atom) = name_arg.as_atom(BIF_RAW) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let opts = match parse_ets_new_options(&mut env.ctx.heap, env.atoms, opts_arg.raw()) {
+    let opts = match parse_ets_new_options(&mut env.ctx.heap, env.atoms, opts_arg.raw(BIF_RAW)) {
         Ok(o) => o,
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
@@ -5979,7 +5979,7 @@ pub fn ets_bif_new<'call>(
         opts,
         env.is_process_alive,
     ) {
-        Ok((_, handle)) => BifRet::ok(BifVal::from_raw_unchecked_call(handle)),
+        Ok((_, handle)) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, handle)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -5992,7 +5992,7 @@ pub fn ets_bif_insert<'call>(
     let [tab_arg, obj_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -6001,10 +6001,10 @@ pub fn ets_bif_insert<'call>(
     match table.insert_in_heap(
         &mut env.ctx.heap,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        obj_arg.raw(),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        obj_arg.raw(BIF_RAW),
     ) {
-        Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
+        Ok(()) => BifRet::ok(BifVal::atom(BIF_RAW, ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6017,7 +6017,7 @@ pub fn ets_bif_insert_new<'call>(
     let [tab_arg, obj_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -6026,10 +6026,13 @@ pub fn ets_bif_insert_new<'call>(
     match table.insert_new_in_heap(
         &mut env.ctx.heap,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        obj_arg.raw(),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        obj_arg.raw(BIF_RAW),
     ) {
-        Ok(ok) => BifRet::ok(BifVal::atom(if ok { ATOM_TRUE } else { ATOM_FALSE })),
+        Ok(ok) => BifRet::ok(BifVal::atom(
+            BIF_RAW,
+            if ok { ATOM_TRUE } else { ATOM_FALSE },
+        )),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6042,18 +6045,21 @@ pub fn ets_bif_lookup<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
         sync_or_bad_arg!(env);
     }
-    BifRet::from_heap_result(table.lookup_in_heap(
-        &mut env.ctx.heap,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.lookup_in_heap(
+            &mut env.ctx.heap,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            key_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:lookup_element/3`.
@@ -6064,7 +6070,7 @@ pub fn ets_bif_lookup_element_3<'call>(
     let [tab_arg, key_arg, pos_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
@@ -6075,21 +6081,27 @@ pub fn ets_bif_lookup_element_3<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let pos = pos_i64 as usize;
-    if let Some(imm) =
-        table.lookup_immediate_element(env.self_pid, tab_arg.raw().as_atom(), key_arg.raw(), pos)
-    {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(imm));
+    if let Some(imm) = table.lookup_immediate_element(
+        env.self_pid,
+        tab_arg.raw(BIF_RAW).as_atom(),
+        key_arg.raw(BIF_RAW),
+        pos,
+    ) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, imm));
     }
     if table.table_type == TableType::OrderedSet {
         sync_or_bad_arg!(env);
     }
-    BifRet::from_heap_result(table.lookup_element_in_heap(
-        &mut env.ctx.heap,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-        pos,
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.lookup_element_in_heap(
+            &mut env.ctx.heap,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            key_arg.raw(BIF_RAW),
+            pos,
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:lookup_element/4`.
@@ -6100,7 +6112,7 @@ pub fn ets_bif_lookup_element_4<'call>(
     let [tab_arg, key_arg, pos_arg, default_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
@@ -6113,14 +6125,17 @@ pub fn ets_bif_lookup_element_4<'call>(
     if table.table_type == TableType::OrderedSet {
         sync_or_bad_arg!(env);
     }
-    BifRet::from_heap_result(table.lookup_element_default_in_heap(
-        &mut env.ctx.heap,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-        pos_i64 as usize,
-        default_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.lookup_element_default_in_heap(
+            &mut env.ctx.heap,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            key_arg.raw(BIF_RAW),
+            pos_i64 as usize,
+            default_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:member/2`.
@@ -6131,7 +6146,7 @@ pub fn ets_bif_member<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -6140,10 +6155,13 @@ pub fn ets_bif_member<'call>(
     match table.member_in_heap(
         &env.ctx.heap,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        key_arg.raw(BIF_RAW),
     ) {
-        Ok(present) => BifRet::ok(BifVal::atom(if present { ATOM_TRUE } else { ATOM_FALSE })),
+        Ok(present) => BifRet::ok(BifVal::atom(
+            BIF_RAW,
+            if present { ATOM_TRUE } else { ATOM_FALSE },
+        )),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6158,9 +6176,9 @@ pub fn ets_bif_delete_1<'call>(
     };
     match env
         .ets
-        .delete_table(&env.ctx.heap, env.self_pid, tab_arg.raw())
+        .delete_table(&env.ctx.heap, env.self_pid, tab_arg.raw(BIF_RAW))
     {
-        Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
+        Ok(()) => BifRet::ok(BifVal::atom(BIF_RAW, ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6173,7 +6191,7 @@ pub fn ets_bif_delete_2<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -6182,10 +6200,10 @@ pub fn ets_bif_delete_2<'call>(
     match table.delete_key_in_heap(
         &env.ctx.heap,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        key_arg.raw(BIF_RAW),
     ) {
-        Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
+        Ok(()) => BifRet::ok(BifVal::atom(BIF_RAW, ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6198,7 +6216,7 @@ pub fn ets_bif_delete_object<'call>(
     let [tab_arg, obj_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -6207,10 +6225,10 @@ pub fn ets_bif_delete_object<'call>(
     match table.delete_object_in_heap(
         &env.ctx.heap,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        obj_arg.raw(),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        obj_arg.raw(BIF_RAW),
     ) {
-        Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
+        Ok(()) => BifRet::ok(BifVal::atom(BIF_RAW, ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6223,11 +6241,11 @@ pub fn ets_bif_delete_all_objects<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match table.delete_all_objects(env.self_pid, tab_arg.raw().as_atom()) {
-        Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
+    match table.delete_all_objects(env.self_pid, tab_arg.raw(BIF_RAW).as_atom()) {
+        Ok(()) => BifRet::ok(BifVal::atom(BIF_RAW, ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6240,21 +6258,21 @@ pub fn ets_bif_internal_delete_all<'call>(
     let [tab_arg, cont_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_write(env.self_pid) {
         set_ets_cause("access");
         return BifRet::err(BifErr::BadArg);
     }
-    if cont_arg.raw() != RawWord::atom(ATOM_UNDEFINED) {
+    if cont_arg.raw(BIF_RAW) != RawWord::atom(ATOM_UNDEFINED) {
         return BifRet::ok(*cont_arg);
     }
-    match table.delete_all_objects_counted(env.self_pid, tab_arg.raw().as_atom()) {
-        Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(from_u64(
-            &mut env.ctx.heap,
-            n as u64,
-        ))),
+    match table.delete_all_objects_counted(env.self_pid, tab_arg.raw(BIF_RAW).as_atom()) {
+        Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            from_u64(&mut env.ctx.heap, n as u64),
+        )),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6303,7 +6321,7 @@ pub fn ets_bif_internal_request_all<'call>(
             }
         }
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(req_ref))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, req_ref))
 }
 
 /// BIF entrypoint for `ets:match_spec_compile/1`.
@@ -6314,12 +6332,15 @@ pub fn ets_bif_match_spec_compile<'call>(
     let [ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(env.ets.compile_match_spec_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.cold,
-        ms_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        env.ets.compile_match_spec_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.cold,
+            ms_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:is_compiled_ms/1`.
@@ -6330,8 +6351,12 @@ pub fn ets_bif_is_compiled_ms<'call>(
     let [term_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let ok = CoreEtsRegistry::is_compiled_ms_in_heap(&env.ctx.heap, env.cold, term_arg.raw());
-    BifRet::ok(BifVal::atom(if ok { ATOM_TRUE } else { ATOM_FALSE }))
+    let ok =
+        CoreEtsRegistry::is_compiled_ms_in_heap(&env.ctx.heap, env.cold, term_arg.raw(BIF_RAW));
+    BifRet::ok(BifVal::atom(
+        BIF_RAW,
+        if ok { ATOM_TRUE } else { ATOM_FALSE },
+    ))
 }
 
 /// BIF entrypoint for `ets:match_spec_run_r/3`.
@@ -6342,15 +6367,18 @@ pub fn ets_bif_match_spec_run_r<'call>(
     let [list_arg, cms_arg, acc_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(env.ets.match_spec_run_r_in_heap(
-        &mut env.ctx.heap,
-        env.self_pid,
-        env.atoms,
-        env.cold,
-        list_arg.raw(),
-        cms_arg.raw(),
-        acc_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        env.ets.match_spec_run_r_in_heap(
+            &mut env.ctx.heap,
+            env.self_pid,
+            env.atoms,
+            env.cold,
+            list_arg.raw(BIF_RAW),
+            cms_arg.raw(BIF_RAW),
+            acc_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:take/2`.
@@ -6361,18 +6389,21 @@ pub fn ets_bif_take<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
         sync_or_bad_arg!(env);
     }
-    BifRet::from_heap_result(table.take_in_heap(
-        &mut env.ctx.heap,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.take_in_heap(
+            &mut env.ctx.heap,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            key_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:update_counter/3`.
@@ -6383,20 +6414,23 @@ pub fn ets_bif_update_counter_3<'call>(
     let [tab_arg, key_arg, op_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
         sync_or_bad_arg!(env);
     }
-    BifRet::from_heap_result(table.update_counter_in_heap(
-        &mut env.ctx.heap,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-        op_arg.raw(),
-        None,
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.update_counter_in_heap(
+            &mut env.ctx.heap,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            key_arg.raw(BIF_RAW),
+            op_arg.raw(BIF_RAW),
+            None,
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:update_counter/4`.
@@ -6407,20 +6441,23 @@ pub fn ets_bif_update_counter_4<'call>(
     let [tab_arg, key_arg, op_arg, def_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
         sync_or_bad_arg!(env);
     }
-    BifRet::from_heap_result(table.update_counter_in_heap(
-        &mut env.ctx.heap,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-        op_arg.raw(),
-        Some(def_arg.raw()),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.update_counter_in_heap(
+            &mut env.ctx.heap,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            key_arg.raw(BIF_RAW),
+            op_arg.raw(BIF_RAW),
+            Some(def_arg.raw(BIF_RAW)),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:update_element/3`.
@@ -6431,7 +6468,7 @@ pub fn ets_bif_update_element_3<'call>(
     let [tab_arg, key_arg, spec_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -6440,12 +6477,15 @@ pub fn ets_bif_update_element_3<'call>(
     match table.update_element_in_heap(
         &mut env.ctx.heap,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-        spec_arg.raw(),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        key_arg.raw(BIF_RAW),
+        spec_arg.raw(BIF_RAW),
         None,
     ) {
-        Ok(found) => BifRet::ok(BifVal::atom(if found { ATOM_TRUE } else { ATOM_FALSE })),
+        Ok(found) => BifRet::ok(BifVal::atom(
+            BIF_RAW,
+            if found { ATOM_TRUE } else { ATOM_FALSE },
+        )),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6458,7 +6498,7 @@ pub fn ets_bif_update_element_4<'call>(
     let [tab_arg, key_arg, spec_arg, def_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
@@ -6467,12 +6507,15 @@ pub fn ets_bif_update_element_4<'call>(
     match table.update_element_in_heap(
         &mut env.ctx.heap,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-        spec_arg.raw(),
-        Some(def_arg.raw()),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        key_arg.raw(BIF_RAW),
+        spec_arg.raw(BIF_RAW),
+        Some(def_arg.raw(BIF_RAW)),
     ) {
-        Ok(found) => BifRet::ok(BifVal::atom(if found { ATOM_TRUE } else { ATOM_FALSE })),
+        Ok(found) => BifRet::ok(BifVal::atom(
+            BIF_RAW,
+            if found { ATOM_TRUE } else { ATOM_FALSE },
+        )),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6502,7 +6545,7 @@ pub fn ets_bif_select_1<'call>(
         env.atoms,
         env.cold,
         env.self_pid,
-        cont_arg.raw(),
+        cont_arg.raw(BIF_RAW),
     );
     select_page_bif_ret(env.ctx, page)
 }
@@ -6515,21 +6558,24 @@ pub fn ets_bif_select_2<'call>(
     let [tab_arg, ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
     // An empty match specification matches nothing (`analyze_pattern` with no heads).
-    if ms_arg.raw().is_nil() && table.can_read(env.self_pid) {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::nil()));
+    if ms_arg.raw(BIF_RAW).is_nil() && table.can_read(env.self_pid) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::nil()));
     }
-    BifRet::from_heap_result(table.select_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        ms_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.select_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            ms_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:select/3`.
@@ -6540,7 +6586,7 @@ pub fn ets_bif_select_3<'call>(
     let [tab_arg, ms_arg, limit_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
@@ -6551,23 +6597,27 @@ pub fn ets_bif_select_3<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
-    if ms_arg.raw().is_nil() {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(end_of_table_word(
-            env.atoms,
-        )));
+    if ms_arg.raw(BIF_RAW).is_nil() {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            end_of_table_word(env.atoms),
+        ));
     }
-    let ms = match CompiledMatchSpec::compile_from_heap(&mut env.ctx.heap, env.atoms, ms_arg.raw())
-    {
+    let ms = match CompiledMatchSpec::compile_from_heap(
+        &mut env.ctx.heap,
+        env.atoms,
+        ms_arg.raw(BIF_RAW),
+    ) {
         Ok(m) => Arc::new(m),
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    let heads = ms_heads(&env.ctx.heap, ms_arg.raw());
+    let heads = ms_heads(&env.ctx.heap, ms_arg.raw(BIF_RAW));
     let page = env.ets.select_chunk_page(
         &mut env.ctx.heap,
         env.atoms,
         env.cold,
         env.self_pid,
-        tab_arg.raw(),
+        tab_arg.raw(BIF_RAW),
         ms,
         &heads,
         limit_i64 as usize,
@@ -6584,25 +6634,25 @@ pub fn ets_bif_select_count<'call>(
     let [tab_arg, ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
     // An empty match specification matches nothing (`analyze_pattern` with no heads).
-    if ms_arg.raw().is_nil() && table.can_read(env.self_pid) {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(0)));
+    if ms_arg.raw(BIF_RAW).is_nil() && table.can_read(env.self_pid) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(0)));
     }
     match table.select_count_in_heap(
         &mut env.ctx.heap,
         env.atoms,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        ms_arg.raw(),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        ms_arg.raw(BIF_RAW),
     ) {
-        Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(from_u64(
-            &mut env.ctx.heap,
-            n as u64,
-        ))),
+        Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            from_u64(&mut env.ctx.heap, n as u64),
+        )),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6615,25 +6665,25 @@ pub fn ets_bif_select_delete<'call>(
     let [tab_arg, ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
     // An empty match specification matches nothing (`analyze_pattern` with no heads).
-    if ms_arg.raw().is_nil() && table.can_write(env.self_pid) {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(0)));
+    if ms_arg.raw(BIF_RAW).is_nil() && table.can_write(env.self_pid) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(0)));
     }
     match table.select_delete_in_heap(
         &mut env.ctx.heap,
         env.atoms,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        ms_arg.raw(),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        ms_arg.raw(BIF_RAW),
     ) {
-        Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(from_u64(
-            &mut env.ctx.heap,
-            n as u64,
-        ))),
+        Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            from_u64(&mut env.ctx.heap, n as u64),
+        )),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6646,7 +6696,7 @@ pub fn ets_bif_select_replace<'call>(
     let [tab_arg, ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
@@ -6654,13 +6704,13 @@ pub fn ets_bif_select_replace<'call>(
         &mut env.ctx.heap,
         env.atoms,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        ms_arg.raw(),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        ms_arg.raw(BIF_RAW),
     ) {
-        Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(from_u64(
-            &mut env.ctx.heap,
-            n as u64,
-        ))),
+        Ok(n) => BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            from_u64(&mut env.ctx.heap, n as u64),
+        )),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6681,21 +6731,24 @@ pub fn ets_bif_select_reverse_2<'call>(
     let [tab_arg, ms_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
     // An empty match specification matches nothing (`analyze_pattern` with no heads).
-    if ms_arg.raw().is_nil() && table.can_read(env.self_pid) {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::nil()));
+    if ms_arg.raw(BIF_RAW).is_nil() && table.can_read(env.self_pid) {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::nil()));
     }
-    BifRet::from_heap_result(table.select_reverse_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        ms_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.select_reverse_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            ms_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:select_reverse/3`.
@@ -6706,7 +6759,7 @@ pub fn ets_bif_select_reverse_3<'call>(
     let [tab_arg, ms_arg, limit_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
@@ -6717,23 +6770,27 @@ pub fn ets_bif_select_reverse_3<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
-    if ms_arg.raw().is_nil() {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(end_of_table_word(
-            env.atoms,
-        )));
+    if ms_arg.raw(BIF_RAW).is_nil() {
+        return BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            end_of_table_word(env.atoms),
+        ));
     }
-    let ms = match CompiledMatchSpec::compile_from_heap(&mut env.ctx.heap, env.atoms, ms_arg.raw())
-    {
+    let ms = match CompiledMatchSpec::compile_from_heap(
+        &mut env.ctx.heap,
+        env.atoms,
+        ms_arg.raw(BIF_RAW),
+    ) {
         Ok(m) => Arc::new(m),
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    let heads = ms_heads(&env.ctx.heap, ms_arg.raw());
+    let heads = ms_heads(&env.ctx.heap, ms_arg.raw(BIF_RAW));
     let page = env.ets.select_chunk_page(
         &mut env.ctx.heap,
         env.atoms,
         env.cold,
         env.self_pid,
-        tab_arg.raw(),
+        tab_arg.raw(BIF_RAW),
         ms,
         &heads,
         limit_i64 as usize,
@@ -6758,17 +6815,20 @@ pub fn ets_bif_match_2<'call>(
     let [tab_arg, pat_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
-    BifRet::from_heap_result(table.match_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        pat_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.match_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            pat_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:match/3`.
@@ -6779,7 +6839,7 @@ pub fn ets_bif_match_3<'call>(
     let [tab_arg, pat_arg, limit_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
@@ -6790,17 +6850,17 @@ pub fn ets_bif_match_3<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
-    let ms = match compile_pattern_ms(&mut env.ctx.heap, env.atoms, pat_arg.raw(), "$$") {
+    let ms = match compile_pattern_ms(&mut env.ctx.heap, env.atoms, pat_arg.raw(BIF_RAW), "$$") {
         Ok(m) => Arc::new(m),
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    let heads = [pat_arg.raw()];
+    let heads = [pat_arg.raw(BIF_RAW)];
     let page = env.ets.select_chunk_page(
         &mut env.ctx.heap,
         env.atoms,
         env.cold,
         env.self_pid,
-        tab_arg.raw(),
+        tab_arg.raw(BIF_RAW),
         ms,
         &heads,
         limit_i64 as usize,
@@ -6825,17 +6885,20 @@ pub fn ets_bif_match_object_2<'call>(
     let [tab_arg, pat_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
-    BifRet::from_heap_result(table.match_object_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        pat_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.match_object_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            pat_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:match_object/3`.
@@ -6846,7 +6909,7 @@ pub fn ets_bif_match_object_3<'call>(
     let [tab_arg, pat_arg, limit_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
@@ -6860,18 +6923,18 @@ pub fn ets_bif_match_object_3<'call>(
     let ms = match CompiledMatchSpec::compile_match_object_from_heap(
         &mut env.ctx.heap,
         env.atoms,
-        pat_arg.raw(),
+        pat_arg.raw(BIF_RAW),
     ) {
         Ok(m) => Arc::new(m),
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
-    let heads = [pat_arg.raw()];
+    let heads = [pat_arg.raw(BIF_RAW)];
     let page = env.ets.select_chunk_page(
         &mut env.ctx.heap,
         env.atoms,
         env.cold,
         env.self_pid,
-        tab_arg.raw(),
+        tab_arg.raw(BIF_RAW),
         ms,
         &heads,
         limit_i64 as usize,
@@ -6888,7 +6951,7 @@ pub fn ets_bif_match_delete<'call>(
     let [tab_arg, pat_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     sync_or_bad_arg!(env);
@@ -6896,10 +6959,10 @@ pub fn ets_bif_match_delete<'call>(
         &mut env.ctx.heap,
         env.atoms,
         env.self_pid,
-        tab_arg.raw().as_atom(),
-        pat_arg.raw(),
+        tab_arg.raw(BIF_RAW).as_atom(),
+        pat_arg.raw(BIF_RAW),
     ) {
-        Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
+        Ok(()) => BifRet::ok(BifVal::atom(BIF_RAW, ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -6912,15 +6975,18 @@ pub fn ets_bif_first<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(table.first_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.first_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+        ),
+    )
 }
 
 /// BIF entrypoint for `erts_internal:ets_lookup_binary_info/2`: the binaries
@@ -6932,7 +6998,7 @@ pub fn ets_bif_lookup_binary_info<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
@@ -6943,16 +7009,16 @@ pub fn ets_bif_lookup_binary_info<'call>(
         sync_or_bad_arg!(env);
     }
     let infos = {
-        let _lock = match table.mutation_read_via(tab_arg.raw().as_atom()) {
+        let _lock = match table.mutation_read_via(tab_arg.raw(BIF_RAW).as_atom()) {
             Ok(lock) => lock,
             Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
         };
         table
             .table
-            .binary_infos_for_key(&env.ctx.heap, key_arg.raw())
+            .binary_infos_for_key(&env.ctx.heap, key_arg.raw(BIF_RAW))
     };
     let list = binary_info_list(&mut env.ctx.heap, infos);
-    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, list))
 }
 
 /// BIF entrypoint for `erts_internal:ets_super_user/1` (`erl_db.c`).
@@ -6961,12 +7027,12 @@ pub fn ets_bif_super_user<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let on = match args {
-        [flag] if flag.raw() == RawWord::atom(ATOM_TRUE) => true,
-        [flag] if flag.raw() == RawWord::atom(ATOM_FALSE) => false,
+        [flag] if flag.raw(BIF_RAW) == RawWord::atom(ATOM_TRUE) => true,
+        [flag] if flag.raw(BIF_RAW) == RawWord::atom(ATOM_FALSE) => false,
         _ => return BifRet::err(BifErr::BadArg),
     };
     env.ets.set_super_user(env.self_pid, on);
-    BifRet::ok(BifVal::atom(ATOM_OK))
+    BifRet::ok(BifVal::atom(BIF_RAW, ATOM_OK))
 }
 
 /// BIF entrypoint for `ets:last/1`.
@@ -6977,15 +7043,18 @@ pub fn ets_bif_last<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(table.last_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.last_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:next/2`.
@@ -6996,19 +7065,22 @@ pub fn ets_bif_next<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
         sync_or_bad_arg!(env);
     }
-    BifRet::from_heap_result(table.next_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.next_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            key_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:prev/2`.
@@ -7019,19 +7091,22 @@ pub fn ets_bif_prev<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
         sync_or_bad_arg!(env);
     }
-    BifRet::from_heap_result(table.prev_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.prev_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            key_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:first_lookup/1`.
@@ -7042,15 +7117,18 @@ pub fn ets_bif_first_lookup<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(table.first_lookup_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.first_lookup_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:last_lookup/1`.
@@ -7061,15 +7139,18 @@ pub fn ets_bif_last_lookup<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(table.last_lookup_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.last_lookup_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:next_lookup/2`.
@@ -7080,19 +7161,22 @@ pub fn ets_bif_next_lookup<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
         sync_or_bad_arg!(env);
     }
-    BifRet::from_heap_result(table.next_lookup_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.next_lookup_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            key_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:prev_lookup/2`.
@@ -7103,19 +7187,22 @@ pub fn ets_bif_prev_lookup<'call>(
     let [tab_arg, key_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if table.table_type == TableType::OrderedSet {
         sync_or_bad_arg!(env);
     }
-    BifRet::from_heap_result(table.prev_lookup_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        key_arg.raw(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.prev_lookup_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            key_arg.raw(BIF_RAW),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:slot/2`.
@@ -7126,7 +7213,7 @@ pub fn ets_bif_slot<'call>(
     let [tab_arg, pos_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
@@ -7136,13 +7223,16 @@ pub fn ets_bif_slot<'call>(
     let Some(pos_i64) = pos_arg.as_small().filter(|&p| p >= 0) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(table.slot_in_heap(
-        &mut env.ctx.heap,
-        env.atoms,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-        pos_i64 as usize,
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.slot_in_heap(
+            &mut env.ctx.heap,
+            env.atoms,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+            pos_i64 as usize,
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:info/1`.
@@ -7153,22 +7243,22 @@ pub fn ets_bif_info_1<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let tab = tab_arg.raw();
+    let tab = tab_arg.raw(BIF_RAW);
     if !is_ets_tab_handle(&env.ctx.heap, tab) {
         set_ets_cause("type");
         return BifRet::err(BifErr::BadArg);
     }
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab) else {
-        return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
+        return BifRet::ok(BifVal::atom(BIF_RAW, ATOM_UNDEFINED));
     };
     let seq_before = table.rename_seq.load(AtomicOrdering::Acquire);
     let res = table.info_all_in_heap(&mut env.ctx.heap, env.atoms);
     if !table.name_is_current(tab.as_atom())
         || (tab.as_atom().is_some() && table.rename_seq.load(AtomicOrdering::Acquire) != seq_before)
     {
-        return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
+        return BifRet::ok(BifVal::atom(BIF_RAW, ATOM_UNDEFINED));
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(res))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, res))
 }
 
 /// BIF entrypoint for `ets:info/2`.
@@ -7179,15 +7269,15 @@ pub fn ets_bif_info_2<'call>(
     let [tab_arg, item_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let tab = tab_arg.raw();
+    let tab = tab_arg.raw(BIF_RAW);
     if !is_ets_tab_handle(&env.ctx.heap, tab) {
         set_ets_cause("type");
         return BifRet::err(BifErr::BadArg);
     }
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab) else {
-        return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
+        return BifRet::ok(BifVal::atom(BIF_RAW, ATOM_UNDEFINED));
     };
-    let Some(item_atom) = item_arg.as_atom() else {
+    let Some(item_atom) = item_arg.as_atom(BIF_RAW) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(item_name) = env.atoms.resolve(item_atom) else {
@@ -7198,10 +7288,10 @@ pub fn ets_bif_info_2<'call>(
     if !table.name_is_current(tab.as_atom())
         || (tab.as_atom().is_some() && table.rename_seq.load(AtomicOrdering::Acquire) != seq_before)
     {
-        return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
+        return BifRet::ok(BifVal::atom(BIF_RAW, ATOM_UNDEFINED));
     }
     match item {
-        Some(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+        Some(w) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w)),
         None => BifRet::err(BifErr::BadArg),
     }
 }
@@ -7214,23 +7304,23 @@ pub fn ets_bif_safe_fixtable<'call>(
     let [tab_arg, flag_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_read(env.self_pid) {
         set_ets_cause("access");
         return BifRet::err(BifErr::BadArg);
     }
-    let Ok(fix) = parse_bool_atom(flag_arg.raw()) else {
+    let Ok(fix) = parse_bool_atom(flag_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     // Fixation is table-level state; the name only has to still address this table.
-    let _lock = match table.mutation_read_via(tab_arg.raw().as_atom()) {
+    let _lock = match table.mutation_read_via(tab_arg.raw(BIF_RAW).as_atom()) {
         Ok(lock) => lock,
         Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
     };
     table.safe_fixtable(env.self_pid, fix);
-    BifRet::ok(BifVal::atom(ATOM_TRUE))
+    BifRet::ok(BifVal::atom(BIF_RAW, ATOM_TRUE))
 }
 
 /// BIF entrypoint for `ets:give_away/3`.
@@ -7244,16 +7334,16 @@ pub fn ets_bif_give_away<'call>(
     match env.ets.give_away_in_heap(
         &mut env.ctx.heap,
         env.self_pid,
-        tab_arg.raw(),
-        pid_arg.raw(),
-        gift_arg.raw(),
+        tab_arg.raw(BIF_RAW),
+        pid_arg.raw(BIF_RAW),
+        gift_arg.raw(BIF_RAW),
         env.is_process_alive,
     ) {
         Ok(transfer) => {
             if let Some(cb) = &mut env.on_transfer {
                 cb(transfer);
             }
-            BifRet::ok(BifVal::atom(ATOM_TRUE))
+            BifRet::ok(BifVal::atom(BIF_RAW, ATOM_TRUE))
         }
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
@@ -7267,22 +7357,25 @@ pub fn ets_bif_rename<'call>(
     let [tab_arg, name_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !table.can_write(env.self_pid) {
         set_ets_cause("access");
         return BifRet::err(BifErr::BadArg);
     }
-    let Some(new_name_atom) = name_arg.as_atom() else {
+    let Some(new_name_atom) = name_arg.as_atom(BIF_RAW) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(env.ets.rename_table(
-        &mut env.ctx.heap,
-        env.self_pid,
-        tab_arg.raw(),
-        new_name_atom,
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        env.ets.rename_table(
+            &mut env.ctx.heap,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW),
+            new_name_atom,
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:setopts/2`.
@@ -7297,11 +7390,11 @@ pub fn ets_bif_setopts<'call>(
         &mut env.ctx.heap,
         env.atoms,
         env.self_pid,
-        tab_arg.raw(),
-        opts_arg.raw(),
+        tab_arg.raw(BIF_RAW),
+        opts_arg.raw(BIF_RAW),
         env.is_process_alive,
     ) {
-        Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
+        Ok(()) => BifRet::ok(BifVal::atom(BIF_RAW, ATOM_TRUE)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -7314,14 +7407,17 @@ pub fn ets_bif_tab2list<'call>(
     let [tab_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw()) else {
+    let Some(table) = resolve_table_with_cause(env.ets, &env.ctx.heap, tab_arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(table.tab2list_in_heap(
-        &mut env.ctx.heap,
-        env.self_pid,
-        tab_arg.raw().as_atom(),
-    ))
+    BifRet::from_heap_result(
+        BIF_RAW,
+        table.tab2list_in_heap(
+            &mut env.ctx.heap,
+            env.self_pid,
+            tab_arg.raw(BIF_RAW).as_atom(),
+        ),
+    )
 }
 
 /// BIF entrypoint for `ets:whereis/1`.
@@ -7332,15 +7428,15 @@ pub fn ets_bif_whereis<'call>(
     let [name_arg] = args else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(name_atom) = name_arg.as_atom() else {
+    let Some(name_atom) = name_arg.as_atom(BIF_RAW) else {
         return BifRet::err(BifErr::BadArg);
     };
     match env.ets.whereis_ref_id(name_atom) {
         Some(ref_id) => {
             let tid_ref = env.ctx.heap.alloc_local_ref(ref_id);
-            BifRet::ok(BifVal::from_raw_unchecked_call(tid_ref))
+            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tid_ref))
         }
-        None => BifRet::ok(BifVal::atom(ATOM_UNDEFINED)),
+        None => BifRet::ok(BifVal::atom(BIF_RAW, ATOM_UNDEFINED)),
     }
 }
 
@@ -7353,7 +7449,7 @@ pub fn ets_bif_all<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     let list = env.ets.all_handles_in_heap(&mut env.ctx.heap);
-    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, list))
 }
 
 // ============================================================================
@@ -7638,14 +7734,14 @@ fn resolve_fast_table(
             } else {
                 (
                     0,
-                    env.ets.instance_id(),
+                    env.meta.ets.instance_id(),
                     BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire),
                 )
             }
         } else {
             (
                 0,
-                env.ets.instance_id(),
+                env.meta.ets.instance_id(),
                 BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire),
             )
         };
@@ -7669,7 +7765,7 @@ fn resolve_fast_table(
         None
     }) {
         if table.table_type != TableType::OrderedSet
-            || table.atoms_ptr == core::ptr::from_ref(env.atoms) as usize
+            || table.atoms_ptr == core::ptr::from_ref(env.meta.atoms) as usize
         {
             return Some(table);
         }
@@ -7697,11 +7793,11 @@ fn resolve_fast_table_miss(
     tab_key: u64,
     tab_word: RawWord,
 ) -> Option<Arc<CoreEtsTable>> {
-    let core_ets = resolve_core_ets_for_env(env.ets);
+    let core_ets = resolve_core_ets_for_env(env.meta.ets);
     let table = core_ets.resolve_table(&env.ctx.heap, tab_word)?;
     if table.table_type == TableType::OrderedSet {
         // A mismatched atom table is refused (`badarg`) on the checked path.
-        core_ets.sync_atoms(env.atoms).ok()?;
+        core_ets.sync_atoms(env.meta.atoms).ok()?;
     }
     let weak = Some(Arc::downgrade(&table));
     FAST_ETS_TLS.with(|cell| {
@@ -7718,7 +7814,7 @@ fn resolve_fast_table_miss(
         };
     });
     if table.table_type != TableType::OrderedSet
-        || table.atoms_ptr == core::ptr::from_ref(env.atoms) as usize
+        || table.atoms_ptr == core::ptr::from_ref(env.meta.atoms) as usize
     {
         Some(table)
     } else {
@@ -7738,25 +7834,32 @@ fn try_fast_ets_compat<'call>(
             let [tab_arg, key_arg] = args else {
                 return None;
             };
-            let table = resolve_fast_table(env, tab_arg.raw())?;
-            let via_name = tab_arg.raw().as_atom();
-            Some(BifRet::from_heap_result(table.lookup_in_heap(
-                &mut env.ctx.heap,
-                env.self_pid,
-                via_name,
-                key_arg.raw(),
-            )))
+            let table = resolve_fast_table(env, tab_arg.raw(BIF_RAW))?;
+            let via_name = tab_arg.raw(BIF_RAW).as_atom();
+            Some(BifRet::from_heap_result(
+                BIF_RAW,
+                table.lookup_in_heap(
+                    &mut env.ctx.heap,
+                    env.meta.self_pid,
+                    via_name,
+                    key_arg.raw(BIF_RAW),
+                ),
+            ))
         }
         (b"insert", 2) => {
             let [tab_arg, obj_arg] = args else {
                 return None;
             };
-            let table = resolve_fast_table(env, tab_arg.raw())?;
-            let via_name = tab_arg.raw().as_atom();
+            let table = resolve_fast_table(env, tab_arg.raw(BIF_RAW))?;
+            let via_name = tab_arg.raw(BIF_RAW).as_atom();
             Some(
-                match table.insert_in_heap(&mut env.ctx.heap, env.self_pid, via_name, obj_arg.raw())
-                {
-                    Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
+                match table.insert_in_heap(
+                    &mut env.ctx.heap,
+                    env.meta.self_pid,
+                    via_name,
+                    obj_arg.raw(BIF_RAW),
+                ) {
+                    Ok(()) => BifRet::ok(BifVal::atom(BIF_RAW, ATOM_TRUE)),
                     Err(e) => BifRet::err(BifErr::from_heap_err(e)),
                 },
             )
@@ -7765,9 +7868,9 @@ fn try_fast_ets_compat<'call>(
             let [tab_arg, key_arg, pos_arg] = args else {
                 return None;
             };
-            let table = resolve_fast_table(env, tab_arg.raw())?;
-            let via_name = tab_arg.raw().as_atom();
-            if !table.can_read(env.self_pid) {
+            let table = resolve_fast_table(env, tab_arg.raw(BIF_RAW))?;
+            let via_name = tab_arg.raw(BIF_RAW).as_atom();
+            if !table.can_read(env.meta.self_pid) {
                 set_ets_cause("access");
                 return Some(BifRet::err(BifErr::BadArg));
             }
@@ -7775,26 +7878,32 @@ fn try_fast_ets_compat<'call>(
                 return Some(BifRet::err(BifErr::BadArg));
             };
             let pos = pos_i64 as usize;
-            if let Some(imm) =
-                table.lookup_immediate_element(env.self_pid, via_name, key_arg.raw(), pos)
-            {
-                return Some(BifRet::ok(BifVal::from_raw_unchecked_call(imm)));
-            }
-            Some(BifRet::from_heap_result(table.lookup_element_in_heap(
-                &mut env.ctx.heap,
-                env.self_pid,
+            if let Some(imm) = table.lookup_immediate_element(
+                env.meta.self_pid,
                 via_name,
-                key_arg.raw(),
+                key_arg.raw(BIF_RAW),
                 pos,
-            )))
+            ) {
+                return Some(BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, imm)));
+            }
+            Some(BifRet::from_heap_result(
+                BIF_RAW,
+                table.lookup_element_in_heap(
+                    &mut env.ctx.heap,
+                    env.meta.self_pid,
+                    via_name,
+                    key_arg.raw(BIF_RAW),
+                    pos,
+                ),
+            ))
         }
         (b"lookup_element", 4) => {
             let [tab_arg, key_arg, pos_arg, def_arg] = args else {
                 return None;
             };
-            let table = resolve_fast_table(env, tab_arg.raw())?;
-            let via_name = tab_arg.raw().as_atom();
-            if !table.can_read(env.self_pid) {
+            let table = resolve_fast_table(env, tab_arg.raw(BIF_RAW))?;
+            let via_name = tab_arg.raw(BIF_RAW).as_atom();
+            if !table.can_read(env.meta.self_pid) {
                 set_ets_cause("access");
                 return Some(BifRet::err(BifErr::BadArg));
             }
@@ -7802,13 +7911,14 @@ fn try_fast_ets_compat<'call>(
                 return Some(BifRet::err(BifErr::BadArg));
             };
             Some(BifRet::from_heap_result(
+                BIF_RAW,
                 table.lookup_element_default_in_heap(
                     &mut env.ctx.heap,
-                    env.self_pid,
+                    env.meta.self_pid,
                     via_name,
-                    key_arg.raw(),
+                    key_arg.raw(BIF_RAW),
                     pos_i64 as usize,
-                    def_arg.raw(),
+                    def_arg.raw(BIF_RAW),
                 ),
             ))
         }
@@ -7816,28 +7926,37 @@ fn try_fast_ets_compat<'call>(
             let [tab_arg, key_arg, op_arg] = args else {
                 return None;
             };
-            let table = resolve_fast_table(env, tab_arg.raw())?;
-            let via_name = tab_arg.raw().as_atom();
-            Some(BifRet::from_heap_result(table.update_counter_in_heap(
-                &mut env.ctx.heap,
-                env.self_pid,
-                via_name,
-                key_arg.raw(),
-                op_arg.raw(),
-                None,
-            )))
+            let table = resolve_fast_table(env, tab_arg.raw(BIF_RAW))?;
+            let via_name = tab_arg.raw(BIF_RAW).as_atom();
+            Some(BifRet::from_heap_result(
+                BIF_RAW,
+                table.update_counter_in_heap(
+                    &mut env.ctx.heap,
+                    env.meta.self_pid,
+                    via_name,
+                    key_arg.raw(BIF_RAW),
+                    op_arg.raw(BIF_RAW),
+                    None,
+                ),
+            ))
         }
         (b"member", 2) => {
             let [tab_arg, key_arg] = args else {
                 return None;
             };
-            let table = resolve_fast_table(env, tab_arg.raw())?;
-            let via_name = tab_arg.raw().as_atom();
+            let table = resolve_fast_table(env, tab_arg.raw(BIF_RAW))?;
+            let via_name = tab_arg.raw(BIF_RAW).as_atom();
             Some(
-                match table.member_in_heap(&env.ctx.heap, env.self_pid, via_name, key_arg.raw()) {
-                    Ok(present) => {
-                        BifRet::ok(BifVal::atom(if present { ATOM_TRUE } else { ATOM_FALSE }))
-                    }
+                match table.member_in_heap(
+                    &env.ctx.heap,
+                    env.meta.self_pid,
+                    via_name,
+                    key_arg.raw(BIF_RAW),
+                ) {
+                    Ok(present) => BifRet::ok(BifVal::atom(
+                        BIF_RAW,
+                        if present { ATOM_TRUE } else { ATOM_FALSE },
+                    )),
                     Err(e) => BifRet::err(BifErr::from_heap_err(e)),
                 },
             )
@@ -7864,13 +7983,13 @@ fn dispatch_via_core_bif_env<'call, const NEEDS_HOOKS: bool>(
     if NEEDS_HOOKS {
         return dispatch_via_core_bif_env_with_hooks(env, args, f);
     }
-    let core_ets = resolve_core_ets_for_env(env.ets);
+    let core_ets = resolve_core_ets_for_env(env.meta.ets);
     let mut ets_env = CoreEtsBifEnv {
         ctx: env.ctx,
-        self_pid: env.self_pid,
-        atoms: env.atoms,
+        self_pid: env.meta.self_pid,
+        atoms: env.meta.atoms,
         ets: &core_ets,
-        cold: env.resources,
+        cold: env.meta.resources,
         is_process_alive: None,
         on_transfer: None,
         on_self_message: None,
@@ -7886,13 +8005,13 @@ fn dispatch_via_core_bif_env_with_hooks<'call>(
     args: &[BifVal<'call>],
     f: CoreEtsBifFn,
 ) -> BifRet<'call> {
-    let core_ets = resolve_core_ets_for_env(env.ets);
+    let core_ets = resolve_core_ets_for_env(env.meta.ets);
     let hooks = core_ets
         .host_hooks
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let self_pid = env.self_pid;
+    let self_pid = env.meta.self_pid;
     let mut transfer_cb = |tr: CoreEtsOwnerTransfer| {
         if let Some(sink) = &hooks.on_transfer {
             sink(tr);
@@ -7907,9 +8026,9 @@ fn dispatch_via_core_bif_env_with_hooks<'call>(
     let mut ets_env = CoreEtsBifEnv {
         ctx: env.ctx,
         self_pid,
-        atoms: env.atoms,
+        atoms: env.meta.atoms,
         ets: &core_ets,
-        cold: env.resources,
+        cold: env.meta.resources,
         is_process_alive: hooks
             .is_alive
             .as_ref()
@@ -7961,7 +8080,7 @@ macro_rules! declare_core_ets_bifs {
         ];
 
         $(
-            #[dreamvm_bif_macro::bif(module = $module, name = $bif_name, arity = $arity)]
+            #[dreamvm_bif_macro::bif(raw, module = $module, name = $bif_name, arity = $arity)]
             fn $compat_fn<'ctx, 'call, 'vm>(
                 env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
                 args: &[BifVal<'call>],

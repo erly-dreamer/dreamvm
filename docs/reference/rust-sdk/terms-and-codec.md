@@ -167,7 +167,7 @@ struct Settings {
     volume: u8,
 }
 
-#[bif(module = "settings", typed)]
+#[bif(module = "settings")]
 fn louder(mut settings: Json<Settings>) -> Json<Settings> {
     settings.volume = settings.volume.saturating_add(1);
     settings

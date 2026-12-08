@@ -16,8 +16,8 @@ use dreamvm_core_bif::dev_abi::{
 };
 use dreamvm_core_bif::registry::CoreBifRegistry;
 use dreamvm_core_bif::{
-    BifErr, BifRet, BifVal, CoreBifEnv, CoreBifFn, CoreBifRegistration, PreparedReentrantBox,
-    ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
+    BIF_RAW, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifFn, CoreBifRegistration,
+    PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
 };
 use dreamvm_core_heap::binary::binary_byte_size_raw;
 use dreamvm_core_word::RawWord;
@@ -92,7 +92,7 @@ static ROUTER: LiveViewRouter = LiveViewRouter {
 /// The calling VM's own opt-in. The table is process-wide, so a host that links
 /// `dreamvm-liveview` would otherwise serve leaf views on every VM it runs.
 fn enabled(env: &CoreBifEnv<'_, '_, '_>) -> bool {
-    NativeChildHost::for_vm(env.atoms)
+    NativeChildHost::for_vm(env.meta.atoms)
         .and_then(|host| host.node.core().current_code_server())
         .is_some_and(|code| code.is_dev_reload_enabled())
 }
@@ -244,7 +244,7 @@ fn router_rows() -> [CoreBifRegistration; 8] {
 }
 
 fn view_name(env: &CoreBifEnv<'_, '_, '_>, args: &[BifVal<'_>]) -> Result<String, BifErr> {
-    let raw = args.first().ok_or(BifErr::BadArity)?.raw();
+    let raw = args.first().ok_or(BifErr::BadArity)?.raw(BIF_RAW);
     let size = binary_byte_size_raw(&env.ctx.heap, raw).map_err(|_| BifErr::BadArg)?;
     if size.as_small().is_none_or(|n| n > MAX_VIEW_NAME_BYTES) {
         return Err(BifErr::SystemLimit);
@@ -274,7 +274,7 @@ fn paired(
 ) -> Result<LiveViewSlot, BifErr> {
     let name = view_name(env, args)?;
     let render_gen = render_gen
-        .raw()
+        .raw(BIF_RAW)
         .as_small()
         .and_then(|n| u64::try_from(n).ok())
         .ok_or(BifErr::BadArg)?;

@@ -18,8 +18,8 @@ home for your service, or compare the implementations in the
 
 | Context | Runs on | How it waits | Continues Rust stack/body after wait? | Main constraint |
 | --- | --- | --- | --- | --- |
-| `#[bif(typed)]` / `#[bif]` | Calling BEAM process's scheduler (or dirty pool when `schedule` is set) | Does not wait on normal scheduler | Not applicable | No own pid or mailbox; normal BIFs must never block |
-| Reentrant `#[bif(typed)]` (`BifAsyncCtx`, `BifFiberCtx`, `BifThreadCtx`) | Calling `Pid`'s scheduler shard (`Async` / `Fiber`) or bounded OS thread (`Thread`) | `.await` / `sleep` / `apply` / `call` on `Bif*Ctx` | Yes | Shares caller `Pid`, pdict, and `64`-frame stack; no `recv` or `try_recv` |
+| `#[bif]` | Calling BEAM process's scheduler (or dirty pool when `schedule` is set) | Does not wait on normal scheduler | Not applicable | No own pid or mailbox; normal BIFs must never block |
+| Reentrant `#[bif]` (`BifAsyncCtx`, `BifFiberCtx`, `BifThreadCtx`) | Calling `Pid`'s scheduler shard (`Async` / `Fiber`) or bounded OS thread (`Thread`) | `.await` / `sleep` / `apply` / `call` on `Bif*Ctx` | Yes | Shares caller `Pid`, pdict, and `64`-frame stack; no `recv` or `try_recv` |
 | `TypedGenServer` | Service process on a DREAM scheduler (Tokio used only for `AsyncHandleCall` / `defer`) | `AsyncHandleCall` (`.await`), `TypedCallReply::defer`, or `TypedCallReply::import` | Yes | Synchronous `HandleCall` callbacks run on the VM scheduler and must stay short |
 | `ProcessSpec::async_task` | Future polled on a DREAM scheduler thread; Tokio supplies only the timer and I/O context | `.await` (`AsyncCtx` and Tokio I/O); an `.await` that waits frees the scheduler thread, while an already-ready one continues without yielding | Yes | Never block inside a poll step (it stalls the DREAM scheduler); do not call `*_blocking` `Node` methods directly |
 | `ProcessSpec::thread` | Dedicated OS thread | Blocking `ThreadCtx`, `Node::*_blocking`, and OS/FFI calls | Yes | Consumes one `VmConfig::thread_ceiling` permit |
@@ -360,11 +360,11 @@ Unlike process homes, a `#[bif]` runs inside its BEAM caller without a separate
 pid or mailbox:
 
 ```rust
-use dreamvm::bif::{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif};
+use dreamvm::bif::{BifEnv, BifErr, BifRet, BifVal, bif};
 
-#[bif(module = "demo", arity = 1)]
-fn double<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+#[bif(raw, module = "demo", arity = 1)]
+fn double<'call>(
+    env: &mut BifEnv<'_, 'call>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(n) = args[0].as_small() else {
@@ -377,15 +377,13 @@ fn double<'ctx, 'call, 'vm>(
 }
 ```
 
-`BifEnv` lends the caller's heap and VM tables (`atoms`, ETS, resources,
-persistent terms) for the duration of that call; `BifCtx` covers pure
-immediate/heap work. Neither is a process handle: BIFs cannot receive mail,
-link, monitor, or arm timers. When bounded CPU or I/O work must leave the
+`BifEnv` lends access to the caller's heap, resources, and VM extensions for
+the duration of the call. A raw callback can inspect and build terms. When bounded CPU or I/O work must leave the
 normal scheduler without owning a mailbox, use
-`#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]` with owned parameter
+`#[bif(..., schedule = "dirty_cpu" | "dirty_io")]` with owned parameter
 types; when BEAM-called Rust code must suspend, call back into BEAM on the
 caller's own `Pid`, or call services via `$gen_call`, use a reentrant
-`#[bif(typed)]` function with `BifAsyncCtx`, `BifFiberCtx`, or `BifThreadCtx`
+`#[bif]` function with `BifAsyncCtx`, `BifFiberCtx`, or `BifThreadCtx`
 below. See [Write Rust functions that BEAM code can call](native-functions.md).
 
 Across any suspension or thread boundary, retain decoded Rust types or
@@ -393,16 +391,16 @@ Across any suspension or thread boundary, retain decoded Rust types or
 
 ## Same-pid reentrant BIF homes (`BifAsyncCtx`, `BifFiberCtx`, `BifThreadCtx`)
 
-A reentrant `#[bif(typed)]` function executes on the calling BEAM process's own
+A reentrant `#[bif]` function executes on the calling BEAM process's own
 `Pid` without creating a separate actor or draining the caller's mailbox. Take
 one of three lifetime-branded contexts from `dreamvm::bif` as the first
 parameter:
 
 | Attribute | Context | Auto-traits | Execution home and timer model |
 | --- | --- | --- | --- |
-| `#[bif(typed)] async fn` | `BifAsyncCtx<'inv>` | `Send + !Sync + !Clone + !Copy` | Polled on the caller's scheduler shard using the shard's local timer wheel; enters the VM's Tokio runtime (when configured) so Tokio futures also work |
-| `#[bif(typed, schedule = "fiber")] fn` (`fiber` feature) | `BifFiberCtx<'inv>` | `!Send + !Sync + !Clone + !Copy` | Runs on a scheduler-pinned `1 MiB` (`DEFAULT_STACK_BYTES`) coroutine stack; `sleep` parks on the shard's local timer wheel (real-time wall clock on multi-scheduler `Vm`, deterministic virtual time on single-scheduler `VmIsolate` and `ScriptSandbox`, where the evaluation loop can advance virtual time directly to the next deadline) |
-| `#[bif(typed, schedule = "thread")] fn` | `BifThreadCtx<'inv>` | `!Send + !Sync + !Clone + !Copy` | Runs on a dedicated OS worker thread guarded by `VmConfig::thread_ceiling`; `sleep` waits on a cancellable condvar and returns `Err(BifCallError::Cancelled)` on exit, `erlang:hibernate/3`, or VM stop |
+| `#[bif] async fn` | `BifAsyncCtx<'inv>` | `Send + !Sync + !Clone + !Copy` | Polled on the caller's scheduler shard using the shard's local timer wheel; enters the VM's Tokio runtime (when configured) so Tokio futures also work |
+| `#[bif(schedule = "fiber")] fn` (`fiber` feature) | `BifFiberCtx<'inv>` | `!Send + !Sync + !Clone + !Copy` | Runs on a scheduler-pinned `1 MiB` (`DEFAULT_STACK_BYTES`) coroutine stack; `sleep` parks on the shard's local timer wheel (real-time wall clock on multi-scheduler `Vm`, deterministic virtual time on single-scheduler `VmIsolate` and `ScriptSandbox`, where the evaluation loop can advance virtual time directly to the next deadline) |
+| `#[bif(schedule = "thread")] fn` | `BifThreadCtx<'inv>` | `!Send + !Sync + !Clone + !Copy` | Runs on a dedicated OS worker thread guarded by `VmConfig::thread_ceiling`; `sleep` waits on a cancellable condvar and returns `Err(BifCallError::Cancelled)` on exit, `erlang:hibernate/3`, or VM stop |
 
 All three contexts are invariant in `'inv` so they cannot be escaped or unified
 with `'static`, and they share the same capability surface (`pid()`,

@@ -8,8 +8,8 @@ use dreamvm_core_actor::{
     Actor, ColdSuspendedState, LocalTimerWheel, TurnOutcome, TurnOutcomeView, XRegFile,
 };
 use dreamvm_core_bif::{
-    BifErr, CoreBifEnv, CoreBifRegistry, CoreBifRowSnapshot, ReentrantBifEntry, ReentrantStartErr,
-    RegionOwnerBifExt,
+    BIF_RAW, BifErr, CoreBifEnv, CoreBifRegistry, CoreBifRowSnapshot, ReentrantBifEntry,
+    ReentrantStartErr, RegionOwnerBifExt,
 };
 use dreamvm_core_code::{
     BIF_IC_HOST_INTERCEPT, BIF_IC_NOT_FOUND, BIF_IC_PURE_BEAM, BIF_IC_UNRESOLVED,
@@ -1690,20 +1690,23 @@ fn eval_core_bif_inner(
                 ctx.dirty_slot = dirty_slot.take();
                 let mut cenv = CoreBifEnv {
                     ctx,
-                    self_pid,
-                    atoms,
-                    ets: ets_ref,
-                    resources: res_ref,
-                    persistent_terms: pt_ref,
-                    regex_cache: env.code_server.map(|cs| &cs.regex_cache),
-                    extensions: env
-                        .code_server
-                        .filter(|_| !snap.is_some_and(|s| s.dylib_gen != 0))
-                        .map(|cs| &*cs.extensions),
-                    is_dev_leaf: snap.is_some_and(|s| s.dylib_gen != 0),
-                    schedulers,
-                    sandbox_surface,
-                    bif_visibility,
+                    meta: dreamvm_core_bif::CoreBifMeta {
+                        raise_term: dreamvm_core_bif::yielding::raise_bif_term,
+                        self_pid,
+                        atoms,
+                        ets: ets_ref,
+                        resources: res_ref,
+                        persistent_terms: pt_ref,
+                        regex_cache: env.code_server.map(|cs| &cs.regex_cache),
+                        extensions: env
+                            .code_server
+                            .filter(|_| !snap.is_some_and(|s| s.dylib_gen != 0))
+                            .map(|cs| &*cs.extensions),
+                        is_dev_leaf: snap.is_some_and(|s| s.dylib_gen != 0),
+                        schedulers,
+                        sandbox_surface,
+                        bif_visibility,
+                    },
                     bad_culprit: RawWord::nil(),
                 };
                 let _active_pid_guard =
@@ -1776,7 +1779,7 @@ fn eval_core_bif_inner(
                     }
                 }
                 let mapped = match ret.into_result() {
-                    Ok(v) => Some(Ok(v.raw())),
+                    Ok(v) => Some(Ok(v.raw(BIF_RAW))),
                     Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
                 };
                 (mapped, total_reds)
@@ -2218,21 +2221,24 @@ fn try_eval_core_bif_fast_inner(
             }
             let mut cenv = CoreBifEnv {
                 ctx,
-                self_pid,
-                atoms,
-                ets: ets_ref,
-                resources: res_ref,
-                persistent_terms: pt_ref,
-                regex_cache: code_server.map(|cs| &cs.regex_cache),
-                extensions: code_server
-                    .filter(|_| !snap.is_some_and(|s| s.dylib_gen != 0))
-                    .map(|cs| &*cs.extensions),
-                is_dev_leaf: snap.is_some_and(|s| s.dylib_gen != 0),
-                schedulers: code_server.map_or(1, |cs| {
-                    cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
-                }),
-                sandbox_surface,
-                bif_visibility,
+                meta: dreamvm_core_bif::CoreBifMeta {
+                    raise_term: dreamvm_core_bif::yielding::raise_bif_term,
+                    self_pid,
+                    atoms,
+                    ets: ets_ref,
+                    resources: res_ref,
+                    persistent_terms: pt_ref,
+                    regex_cache: code_server.map(|cs| &cs.regex_cache),
+                    extensions: code_server
+                        .filter(|_| !snap.is_some_and(|s| s.dylib_gen != 0))
+                        .map(|cs| &*cs.extensions),
+                    is_dev_leaf: snap.is_some_and(|s| s.dylib_gen != 0),
+                    schedulers: code_server.map_or(1, |cs| {
+                        cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
+                    }),
+                    sandbox_surface,
+                    bif_visibility,
+                },
                 bad_culprit: RawWord::nil(),
             };
             let _active_pid_guard =
@@ -2297,7 +2303,7 @@ fn try_eval_core_bif_fast_inner(
                 return (Some(Err(failure)), total_reds);
             }
             let mapped = match ret.into_result() {
-                Ok(v) => Some(Ok(v.raw())),
+                Ok(v) => Some(Ok(v.raw(BIF_RAW))),
                 Err(e) => Some(Err(CoreBifFailure::Fast(e, cenv.bad_culprit))),
             };
             (mapped, total_reds)
@@ -7161,7 +7167,7 @@ fn raise_reentrant_panic(
 }
 
 /// Strictly ordered one-shot admission, decode, commit, and staging path for a
-/// same-pid BEAM-reentrant `#[bif(typed)]` call (`Async`, `Fiber`, or `Thread`).
+/// same-pid BEAM-reentrant `#[bif]` call (`Async`, `Fiber`, or `Thread`).
 ///
 /// Never replays `(reent.start)(...)` under provisional-quota GC retry.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -7396,20 +7402,23 @@ fn stage_reentrant_bif_call(
         ctx.can_park = false;
         let mut cenv = CoreBifEnv {
             ctx,
-            self_pid,
-            atoms,
-            ets: ets_ref,
-            resources: res_ref,
-            persistent_terms: pt_ref,
-            regex_cache: env.code_server.map(|cs| &cs.regex_cache),
-            extensions: env
-                .code_server
-                .filter(|_| snap.dylib_gen == 0)
-                .map(|cs| &*cs.extensions),
-            is_dev_leaf: snap.dylib_gen != 0,
-            schedulers,
-            sandbox_surface,
-            bif_visibility,
+            meta: dreamvm_core_bif::CoreBifMeta {
+                raise_term: dreamvm_core_bif::yielding::raise_bif_term,
+                self_pid,
+                atoms,
+                ets: ets_ref,
+                resources: res_ref,
+                persistent_terms: pt_ref,
+                regex_cache: env.code_server.map(|cs| &cs.regex_cache),
+                extensions: env
+                    .code_server
+                    .filter(|_| snap.dylib_gen == 0)
+                    .map(|cs| &*cs.extensions),
+                is_dev_leaf: snap.dylib_gen != 0,
+                schedulers,
+                sandbox_surface,
+                bif_visibility,
+            },
             bad_culprit: RawWord::nil(),
         };
         let _caught = dreamvm_resources::CaughtDispatch::new();

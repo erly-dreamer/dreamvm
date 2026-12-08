@@ -13,22 +13,26 @@ use erly_symbols::Atom;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-#[bif(module = "bif_contract_native", name = "boom", arity = 1)]
+#[bif(raw, module = "bif_contract_native", name = "boom", arity = 1)]
 fn boom<'call>(_ctx: &mut BifCtx<'call>, _args: &[BifVal<'call>]) -> BifRet<'call> {
     panic!("bif_contract: deliberate panic");
 }
 
 /// Writes to the caller's heap, then panics with the allocation still live.
-#[bif(module = "bif_contract_native", name = "alloc_boom", arity = 1)]
+#[bif(raw, module = "bif_contract_native", name = "alloc_boom", arity = 1)]
 fn alloc_boom<'call>(ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
-    let tuple = ctx
+    let tuple = ctx.heap.alloc_tuple(&[
+        args[0].raw(dreamvm_core_bif::BIF_RAW),
+        args[0].raw(dreamvm_core_bif::BIF_RAW),
+        args[0].raw(dreamvm_core_bif::BIF_RAW),
+    ]);
+    let _cell = ctx
         .heap
-        .alloc_tuple(&[args[0].raw(), args[0].raw(), args[0].raw()]);
-    let _cell = ctx.heap.alloc_cons(tuple, args[0].raw());
+        .alloc_cons(tuple, args[0].raw(dreamvm_core_bif::BIF_RAW));
     panic!("bif_contract: panic after allocating");
 }
 
-#[bif(module = "bif_contract_native", name = "cost1", arity = 1)]
+#[bif(raw, module = "bif_contract_native", name = "cost1", arity = 1)]
 fn cost1<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }

@@ -11,7 +11,7 @@ and the [Rust BIFs and Rustler NIFs example](../../../examples/07-rust-bifs-and-
 
 | Approach | Choose it when | Rust dependency |
 | --- | --- | --- |
-| Option 1: DREAM-native (`#[bif(typed)]`, `#[bif]`) | You own the Rust source and want DREAM's typed codec, scoped `BifEnv`, dirty pool schedules, or same-pid BEAM-reentrant callbacks | `dreamvm` |
+| Option 1: DREAM-native (`#[bif]`) | You own the Rust source and want DREAM's typed codec, scoped `BifEnv`, dirty pool schedules, or same-pid BEAM-reentrant callbacks | `dreamvm` |
 | Option 2: Rustler compatibility (`#[rustler::nif]`) | An existing Rustler 0.37.4 crate must keep one shared source across standard Erlang/OTP and DREAM | `rustler`, wired to DREAM's shim during `dreamvm build` |
 
 Assembled production executables produced by `dreamvm build` link native crates
@@ -21,13 +21,13 @@ hot-reload is enabled in `dreamvm dev` on the workstation CLI
 
 ## Option 1: Write a DREAM-native function
 
-### Typed BIFs (`#[bif(typed)]`)
+### Typed BIFs (`#[bif]`)
 
-When a BIF has fixed argument and return types, add `typed` to `#[bif(...)]`.
-DREAM infers the BEAM arity from the Rust parameter list (excluding an optional
-leading `&mut BifCtx` or `&mut BifEnv`), decodes arguments directly via
-`dreamvm::codec::raw::TurnDecoder` without interning dynamic atoms, and encodes
-the return value onto the caller's heap:
+DREAM infers the BEAM arity from the Rust parameters and decodes each
+argument into its declared type. It encodes the result on the caller's heap.
+A lexical BIF may take a leading `&BifEnv<'_, 'call>` to inspect the caller's
+environment alongside borrowed `&str` or `&[u8]` arguments. Use owned inputs
+when the function needs `&mut BifEnv<'_, 'call>`, and return an owned value.
 
 ```rust
 use dreamvm::bif::bif;
@@ -44,7 +44,7 @@ pub enum RuleError {
     ZeroAmount,
 }
 
-#[bif(module = "order_rules", typed)]
+#[bif(module = "order_rules")]
 pub fn service_fee(net: u64, tier: FeeTier) -> Result<u64, RuleError> {
     if net == 0 {
         return Err(RuleError::ZeroAmount);
@@ -62,18 +62,18 @@ A `Result<T, DomainErr>` where `DomainErr: Encode` encodes as `{ok, T}` or
 exception in the caller instead.
 
 For CPU-intensive or blocking I/O helpers that must leave the scheduler thread,
-`#[bif(module = "...", typed, schedule = "dirty_cpu")]` and
+`#[bif(module = "...", schedule = "dirty_cpu")]` and
 `schedule = "dirty_io"` stage owned arguments onto a persistent off-scheduler
 worker pool and park only the calling BEAM process until completion. Borrowed
 `&[u8]` and `&str` parameters are rejected at compile time on dirty schedules;
-take `Bytes`, `String`, or `Vec<u8>` instead.
+take `Bytes` or `String` for binaries, or `ByteList` for lists of bytes.
 
 ### Same-pid reentrant typed BIFs
 
 When a native function needs to call back into BEAM, perform `$gen_call`,
 sleep, access the caller's process dictionary, or allocate `Pid`-owned
 resources while staying on the calling BEAM process's own `Pid`, declare a
-same-pid reentrant `#[bif(typed)]` function.
+same-pid reentrant `#[bif]` function.
 
 ```rust
 use dreamvm::bif::{BeamRaised, BifAsyncCtx, BifCallError, bif};
@@ -86,7 +86,7 @@ mod rules {
     pub fn normalize(cents: u64) -> u64;
 }
 
-#[bif(module = "order_rules", typed, error_info = "order_rules_err")]
+#[bif(module = "order_rules", error_info = "order_rules_err")]
 pub async fn apply_and_check(
     cx: &mut BifAsyncCtx<'_>,
     cents: u64,
@@ -113,11 +113,11 @@ exact leading `&mut` context parameter:
 
 | Declaration | Leading parameter (excluded from arity) | Execution model |
 | --- | --- | --- |
-| `#[bif(typed)] async fn ...` (or `schedule = "async"`) | `cx: &mut BifAsyncCtx<'_>` | Future polled on the caller's scheduler shard (no Tokio required for BEAM calls or `sleep`) |
-| `#[bif(typed, schedule = "fiber")] fn ...` | `cx: &mut BifFiberCtx<'_>` | Scheduler-pinned stackful coroutine (`fiber` Cargo feature) |
-| `#[bif(typed, schedule = "thread")] fn ...` | `cx: &mut BifThreadCtx<'_>` | Dedicated OS worker thread from the VM's bounded thread pool |
+| `#[bif] async fn ...` (or `schedule = "async"`) | `cx: &mut BifAsyncCtx<'_>` | Future polled on the caller's scheduler shard (no Tokio required for BEAM calls or `sleep`) |
+| `#[bif(schedule = "fiber")] fn ...` | `cx: &mut BifFiberCtx<'_>` | Scheduler-pinned stackful coroutine (`fiber` Cargo feature) |
+| `#[bif(schedule = "thread")] fn ...` | `cx: &mut BifThreadCtx<'_>` | Dedicated OS worker thread from the VM's bounded thread pool |
 
-Supported optional attribute keys on reentrant `#[bif(typed)]` functions:
+Supported optional attribute keys on reentrant `#[bif]` functions:
 
 - `module = "..."` (string literal or const path; defaults to crate-root
   `bif_module!("...")`).
@@ -132,7 +132,6 @@ Supported optional attribute keys on reentrant `#[bif(typed)]` functions:
 
 Compile-time rejections enforced by `#[bif]`:
 
-- Omitting `typed` on an `async fn` or with `schedule = "async" | "fiber" | "thread"`.
 - Pairing `async fn` with any schedule other than omitted or `"async"`, or
   pairing a non-`async fn` with `schedule = "async"`.
 - `unsafe fn`, variadic functions, or any non-Rust ABI (only default /
@@ -145,7 +144,7 @@ Compile-time rejections enforced by `#[bif]`:
   aliases for the matching `&mut Bif*Ctx<'_>` are accepted).
 - Borrowed or non-`Send` value arguments: every value parameter must implement
   `for<'de> Decode<'de> + Send + 'static` (borrowed `&str` and `&[u8]` fail at
-  compile time; use `String`, `Bytes`, or `Vec<u8>`).
+  compile time; use `String` or `Bytes`).
 
 #### Branded contexts and method surface
 
@@ -207,7 +206,7 @@ callbacks created by DREAM's native capture API and checks the arity when
 - **`BeamRaised`** (`dreamvm::bif::BeamRaised`): `{ pub class: ExceptionClass, pub reason: OwnedTerm, pub stacktrace: OwnedTerm }`. Implements `Display`, `std::error::Error`, and bidirectional `From<BeamException>`. Preserves the symbolic BEAM stacktrace verbatim for lossless rethrow.
 - **`BifCallError`** (`dreamvm::bif::BifCallError`): compact (`<= 64 B`) error enum boxing large variants (`Raised(Box<BeamRaised>)`, `Eval(Box<EvalError>)`, `Call(Box<CallError>)`, `Send(Box<SendError>)`, `ResultDecode(Box<DecodeFailure>)`) alongside `Bif(BifErr)`, `Decode(DecodeError)`, `InvalidReply`, `Dispatch(String)`, and `Cancelled`. `std::error::Error::source()` unwraps the boxed inner errors directly (`&BeamRaised`, `&EvalError`, `&CallError`, `&SendError`, `&DecodeFailure`, `&DecodeError`). Implements `From` for `BeamRaised`, `BifErr`, `EncodeError`, `DecodeError`, `DecodeFailure`, `EvalError`, `CallError`, `SendError`, and `ImportError`.
 
-Reentrant `#[bif(typed)]` return values use 3-tier autoref lowering:
+Reentrant `#[bif]` return values use 3-tier autoref lowering:
 
 1. **Tier 0 (`Result<T, BifCallError>`):** `Ok(val)` encodes `val` directly; `Err(err)` lowers to the OTP exception below.
 2. **Tier 1 (`Result<T, E>` where `E: TypedBifRaiseError`, such as `BifErr` or `EncodeError`):** `Ok(val)` encodes `val` directly; `Err(err)` raises `error:<bif_err>` (attaching `error_info` when declared). Tier 1 takes precedence over Tier 2 even when `E` also implements `Encode`.
@@ -229,7 +228,7 @@ Reentrant `#[bif(typed)]` return values use 3-tier autoref lowering:
 #### Feature flags, admission limits, sandboxing, and shutdown
 
 - **Cargo features:**
-  - `beam-core` (included in `full`): enables `dreamvm::bif`, `BifAsyncCtx`, `BifThreadCtx`, `BeamRaised`, `BifCallError`, and reentrant `#[bif(typed)]` code generation without requiring Tokio.
+  - `beam-core` (included in `full`): enables `dreamvm::bif`, `BifAsyncCtx`, `BifThreadCtx`, `BeamRaised`, `BifCallError`, and reentrant `#[bif]` code generation without requiring Tokio.
   - `fiber` (included in `full`): enables `BifFiberCtx` and `schedule = "fiber"` at compile time; disabling `fiber` causes a compile-time error for `schedule = "fiber"` and `BifFiberCtx`.
   - `tokio` (included in `actors` and `full`, off in bare `beam-core`): optional. When active on the VM, `BifAsyncCtx` polls and `BifThreadCtx` workers automatically enter the VM's Tokio runtime handle so user code may also call Tokio I/O, while pure BEAM callbacks and `cx.sleep` work without Tokio.
 - **Admission order and limits:**
@@ -260,19 +259,19 @@ Reentrant `#[bif(typed)]` return values use 3-tier autoref lowering:
   its thread-pool permit only when the worker body and its Rust guards finish
   (before OS thread-local destructors run).
 
-### Low-level term BIFs (`#[bif]`)
+### Raw term BIFs (`#[bif(raw)]`)
 
-When a BIF inspects polymorphic terms directly, declare `arity` explicitly and
+To inspect polymorphic terms directly, add `raw`, declare `arity` explicitly, and
 accept `&[BifVal<'call>]`:
 
 ```rust
-use dreamvm::bif::{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif, bif_module};
+use dreamvm::bif::{BifEnv, BifErr, BifRet, BifVal, bif, bif_module};
 
 bif_module!("native_math");
 
-#[bif(arity = 2)]
-fn add<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+#[bif(raw, arity = 2)]
+fn add<'call>(
+    env: &mut BifEnv<'_, 'call>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(left), Some(right)) = (args[0].as_small(), args[1].as_small()) else {
@@ -297,24 +296,23 @@ per function instead. `capability = "..."` records introspection metadata (for
 `Vm`; runtime BIF restriction uses `SandboxSurface` and `BifVisibilityMask`
 inside [`ScriptSandbox` and `VmIsolate`](sandbox.md).
 
-Choose the leading context parameter by what the function needs:
+Write the leading parameter as `&mut BifEnv<'_, 'call>`. The reference
+borrow has its own lifetime, separate from the heap access and call brand.
+Use `env.decode::<T>(val)` for owned [`Decode`](terms-and-codec.md) values and
+`env.encode(&value)` to build an [`Encode`](terms-and-codec.md) value on the
+caller's heap. `BifVal<'call>` stays valid until the call returns.
 
-| Parameter | Use it when |
-| --- | --- |
-| `&mut BifCtx<'call>` | The result is one of the arguments, or the function only inspects immediate values |
-| `&mut BifEnv<'ctx, 'call, 'vm>` | The function needs the VM atom table, ETS, resources, persistent terms, codec helpers, or the caller's pid |
+Return `Result<BifVal<'call>, BifErr>` for standard BEAM errors. Use
+`Result<BifVal<'call>, BifFailure<'call>>` to attach the offending term to
+`badmap` or `badkey`, or raise `error`, `exit`, or `throw` with a custom reason.
+You can also return `BifRet` directly. Test a raw callback with
+`BifTestHarness::run`, which encodes inputs and decodes the reply on a fresh
+heap without starting a VM.
 
-`BifVal<'call>` is valid only during this call. `BifVal::as_small` reads a
-small integer and `BifVal::as_atom` reads an atom index resolved through
-`env.atoms`. With `BifEnvDecode` in scope, `env.encode(&value)` writes any
-[`Encode`](terms-and-codec.md) value onto the caller's heap
-(`dreamvm::codec::raw::encode_to_bif_ctx(&value, env.ctx, env.atoms)` works when
-holding split fields), and `env.decode::<T>(args[0])` decodes an argument into
-any owned
-[`Decode`](terms-and-codec.md) type. Return `BifRet::ok(term)`, or
-`BifRet::err` with a `BifErr` (`BadArg`, `BadArity`, `BadMap`, `BadKey`,
-`SystemLimit`, or `BadArith`). A panic is caught and raises `error:rust_panic`
-in the caller while keeping the VM alive.
+Use `elixir = "MyApp.Native"` in `#[bif]` or `bif_module!` for the
+`Elixir.MyApp.Native` module atom. The same spelling works in
+`#[beam_module(elixir = "MyApp.Native")]` for typed imports. Use
+`raw_module = "Quoted.Erlang"` when you need that exact atom spelling.
 
 #### Look at a term without converting it
 
@@ -327,9 +325,9 @@ use dreamvm::bif::{BifEnv, BifErr, BifRet, BifVal, TermView, bif};
 
 /// `shapes:size(Term)` answers `{Kind, Size}`: the bytes of a binary, the
 /// entries of a map, or the elements of a list.
-#[bif(module = "shapes", arity = 1)]
-fn size<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+#[bif(raw, module = "shapes", arity = 1)]
+fn size<'call>(
+    env: &mut BifEnv<'_, 'call>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     match measure(env, args[0]) {
@@ -339,7 +337,7 @@ fn size<'ctx, 'call, 'vm>(
 }
 
 fn measure<'call>(
-    env: &mut BifEnv<'_, 'call, '_>,
+    env: &mut BifEnv<'_, 'call>,
     term: BifVal<'call>,
 ) -> Result<BifVal<'call>, BifErr> {
     let (kind, size) = match env.view(term) {
@@ -356,8 +354,9 @@ fn measure<'call>(
         }
         _ => return Err(BifErr::BadArg),
     };
-    let kind = env.intern_atom_val(kind)?;
-    env.alloc_tuple_val(&[kind, BifVal::small(size as i64)])
+    let kind = env.atom(kind)?;
+    let size = env.encode(&size).map_err(|_| BifErr::SystemLimit)?;
+    env.tuple2(kind, size)
 }
 # fn main() {}
 ```
@@ -378,15 +377,9 @@ A view borrows `env`, so finish with it before you build a term. The compiler
 enforces this. The `BifVal`s you read out of a view stay valid until the
 function returns.
 
-These builders return `Err(BifErr::SystemLimit)` when the heap or the
-[sandbox's memory quota](sandbox.md) has no room: `alloc_binary`,
-`alloc_sub_binary`, `alloc_float`, `alloc_tuple_val`, `alloc_list_val` and
-`alloc_map_from_pairs_val`. `intern_atom_val` does so when the atom table is
-full. A value that can never be built is `Err(BifErr::BadArg)`: NaN, an infinity,
-a range outside the binary, or an atom name over 255 characters.
-
-`alloc_sub_binary` does not copy. The part shares the original's storage and
-keeps all of it alive, so use `alloc_binary` for a small part you mean to keep.
+Use `binary`, `tuple`, `list`, or the fixed-arity `tuple2`, `tuple3`,
+`ok_tuple`, `error_tuple`, and `cons` to build terms. The builders return
+`SystemLimit` if the heap or [sandbox quota](sandbox.md) has no room.
 
 #### Read and build maps with a fixed set of keys
 
@@ -399,13 +392,13 @@ single comparison:
 use dreamvm::bif::{AtomMapSchema, BifEnv, BifErr, BifVal};
 use dreamvm::prelude::*;
 
-fn point_schema(env: &mut BifEnv<'_, '_, '_>) -> Result<AtomMapSchema, BifErr> {
+fn point_schema(env: &mut BifEnv<'_, '_>) -> Result<AtomMapSchema, BifErr> {
     env.pin_atom_map_schema(&[atom("x"), atom("y")])
 }
 
 /// Swaps the coordinates of `#{x => X, y => Y}`.
 fn swap<'call>(
-    env: &mut BifEnv<'_, 'call, '_>,
+    env: &mut BifEnv<'_, 'call>,
     schema: &AtomMapSchema,
     point: BifVal<'call>,
 ) -> Result<BifVal<'call>, BifErr> {
@@ -448,15 +441,17 @@ use dreamvm::prelude::*;
 struct Point(AtomMapSchema);
 
 /// `points:origin()` returns `#{x => 0, y => 0}`.
-#[bif(module = "points", arity = 0)]
-fn origin<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+#[bif(raw, module = "points", arity = 0)]
+fn origin<'call>(
+    env: &mut BifEnv<'_, 'call>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(point) = env.extension::<Point>() else {
         return BifRet::err(BifErr::BadArg);
     };
-    let zero = BifVal::small(0);
+    let Ok(zero) = env.encode(&0_i64) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
     match env.alloc_map_with_schema_input_order(&point.0, &[zero, zero]) {
         Ok(map) => BifRet::ok(map),
         Err(err) => BifRet::err(err),
@@ -481,8 +476,7 @@ type can have another layout than the one the running program stored.
 
 #### Read the clock
 
-`BifCtx` has `monotonic_ns`, `elapsed_monotonic_ns`, and `system_time_ns`, also
-reached as `env.ctx.monotonic_ns()`. They agree with `erlang:monotonic_time/1`
+`BifEnv` has `monotonic_ns`, `elapsed_monotonic_ns`, and `system_time_ns`. They agree with `erlang:monotonic_time/1`
 and `erlang:system_time/1` in the same process, also in a simulation or a
 sandbox with its own clock. `std::time::Instant` always reads the host clock.
 `dreamvm::time` has the same three functions for Rust code without a context. On
@@ -495,12 +489,11 @@ set before the wrapper loads. See
 
 ### Keep normal scheduler calls bounded
 
-Untyped `#[bif]` callbacks (taking `&mut BifCtx` or `&mut BifEnv`) and lexical
-`#[bif(typed)]` callbacks run on the calling process's normal scheduler thread
+Raw and typed lexical BIFs run on the calling process's normal scheduler thread
 and must not block, sleep, or wait for another process. Use
-`#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]` with owned parameter
+`#[bif(..., schedule = "dirty_cpu" | "dirty_io")]` with owned parameter
 types for bounded off-scheduler function calls, a same-pid reentrant
-`#[bif(typed)]` (`async fn`, `schedule = "fiber"`, or `schedule = "thread"`)
+`#[bif]` (`async fn`, `schedule = "fiber"`, or `schedule = "thread"`)
 when Rust must call back into BEAM or wait on the caller's own `Pid`, and a
 native process home when Rust should own its own mailbox or supervision
 lifecycle. See [Process homes](process-homes.md) for the waiting and suspension
@@ -580,9 +573,9 @@ charges.
 
 | Execution shape | Use it for |
 | --- | --- |
-| `#[bif(typed)]` / `#[bif]` | Short, bounded, non-blocking work finishing on the calling scheduler |
-| `#[bif(typed, schedule = "dirty_cpu" \| "dirty_io")]` | Bounded CPU-heavy or blocking I/O work with owned arguments offloaded to the blocking pool |
-| Reentrant `#[bif(typed)]` (`async fn`, `schedule = "fiber" \| "thread"`) | Same-pid BEAM callbacks, `$gen_call`, sleeps, process dictionary access, and `Pid`-owned resources without taking over the caller's mailbox |
+| `#[bif]` | Short, bounded, non-blocking work finishing on the calling scheduler |
+| `#[bif(schedule = "dirty_cpu" \| "dirty_io")]` | Bounded CPU-heavy or blocking I/O work with owned arguments offloaded to the blocking pool |
+| Reentrant `#[bif]` (`async fn`, `schedule = "fiber" \| "thread"`) | Same-pid BEAM callbacks, `$gen_call`, sleeps, process dictionary access, and `Pid`-owned resources without taking over the caller's mailbox |
 | Rustler dirty NIF | Existing Rustler source whose bounded call must leave the scheduler thread |
 | Native process or typed service | Waiting, long-lived state, mailboxes, backpressure, independent failure, or supervision |
 

@@ -8,16 +8,18 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use dreamvm::bif::{AtomMapSchema, BifEnv, BifErr, BifRet, BifVal, TermView, bif};
+use dreamvm::bif::{AtomMapSchema, BifEnv, BifErr, BifVal, TermView, bif};
 use dreamvm::prelude::*;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 static POINT: OnceLock<AtomMapSchema> = OnceLock::new();
 
-fn swapped<'call>(
-    env: &mut BifEnv<'_, 'call, '_>,
-    point: BifVal<'call>,
+/// `swap(Point)` for `#{x => X, y => Y}`.
+#[bif(raw, module = "term_view_bif", arity = 1)]
+fn swap<'call>(
+    env: &mut BifEnv<'_, 'call>,
+    args: &[BifVal<'call>],
 ) -> Result<BifVal<'call>, BifErr> {
     let schema = match POINT.get() {
         Some(schema) => schema,
@@ -27,7 +29,7 @@ fn swapped<'call>(
         }
     };
     let mut values = [None; 2];
-    env.extract_schema_values(point, schema, &mut values)?;
+    env.extract_schema_values(args[0], schema, &mut values)?;
     let [Some(x), Some(y)] = values else {
         return Err(BifErr::BadArg);
     };
@@ -37,20 +39,12 @@ fn swapped<'call>(
         return Err(BifErr::BadMap);
     };
     assert_eq!(view.get_atom("x"), Some(y));
-    assert!(view.values_for_descriptor(schema).is_some());
+    let values = env
+        .match_map_descriptor(swapped, schema)?
+        .ok_or(BifErr::BadMap)?;
+    let x = values.get(schema.slot(0).ok_or(BifErr::BadArg)?);
+    assert_eq!(view.get_atom("x"), x);
     Ok(swapped)
-}
-
-/// `swap(Point)` for `#{x => X, y => Y}`.
-#[bif(module = "term_view_bif", arity = 1)]
-fn swap<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    match swapped(env, args[0]) {
-        Ok(term) => BifRet::ok(term),
-        Err(err) => BifRet::err(err),
-    }
 }
 
 #[test]

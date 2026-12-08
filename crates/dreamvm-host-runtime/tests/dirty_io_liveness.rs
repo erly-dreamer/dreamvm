@@ -143,9 +143,9 @@ kill_blocked_reader(Path, AfterMs) ->
 "#;
 
 /// How many dirty I/O jobs are in flight for this VM's processes.
-#[bif(module = "dirty_io_native", typed)]
+#[bif(module = "dirty_io_native")]
 pub fn dirty_jobs_in_flight(env: &mut dreamvm_core_bif::CoreBifEnv<'_, '_, '_>) -> u64 {
-    dreamvm_nif::typed_bif::in_flight_dirty_bif_count(env.resources.table_id()) as u64
+    dreamvm_nif::typed_bif::in_flight_dirty_bif_count(env.meta.resources.table_id()) as u64
 }
 
 fn compile_erl(otp: &OtpInstallation, name: &str, src: &str) -> Vec<u8> {

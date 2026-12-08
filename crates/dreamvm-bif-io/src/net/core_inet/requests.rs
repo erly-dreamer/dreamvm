@@ -14,6 +14,7 @@
 //! descriptor is ready. A failure instead aborts every waiting requestor
 //! with the failure's reason.
 
+use dreamvm_core_bif::BIF_RAW;
 use std::collections::VecDeque;
 
 use super::*;
@@ -413,14 +414,15 @@ pub(super) fn queued_request_parking<'ctx, 'call, 'vm>(
     ref_v: BifVal<'call>,
     body: impl FnOnce(&mut CoreBifEnv<'ctx, 'call, 'vm>) -> RequestBody<'call>,
 ) -> BifRet<'call> {
-    let Ok((id, res)) = resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) else {
+    let Ok((id, res)) = resolve_socket_resource(env.ctx, env.meta.atoms, sock_v.raw(BIF_RAW))
+    else {
         return body(env).into_ret();
     };
-    let pid = env.self_pid;
-    let select_ref = queue_key(&env.ctx.heap, ref_v.raw());
+    let pid = env.meta.self_pid;
+    let select_ref = queue_key(&env.ctx.heap, ref_v.raw(BIF_RAW));
     if select_ref.is_none() {
         // Only a reader's `zero` poll takes part without a handle.
-        if kind != CoreRequestKind::Reader || !atom_eq(env.atoms, ref_v.raw(), "zero") {
+        if kind != CoreRequestKind::Reader || !atom_eq(env.meta.atoms, ref_v.raw(BIF_RAW), "zero") {
             return body(env).into_ret();
         }
         let (waiting, held_by_other) = {
@@ -437,7 +439,7 @@ pub(super) fn queued_request_parking<'ctx, 'call, 'vm>(
         if held_by_other {
             return BifRet::ok(
                 env.ctx
-                    .brand_raw(RawWord::atom(env.atoms.intern("timeout"))),
+                    .brand_raw(RawWord::atom(env.meta.atoms.intern("timeout"))),
             );
         }
     }
@@ -446,7 +448,10 @@ pub(super) fn queued_request_parking<'ctx, 'call, 'vm>(
         match entry {
             CoreRequestEntry::Proceed => {}
             CoreRequestEntry::Queued => {
-                return BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("select"))));
+                return BifRet::ok(
+                    env.ctx
+                        .brand_raw(RawWord::atom(env.meta.atoms.intern("select"))),
+                );
             }
             CoreRequestEntry::AlreadyQueued => return raise_invalid_state(env),
         }
@@ -466,8 +471,8 @@ pub(super) fn finish_parked_request<'call>(
     ref_v: BifVal<'call>,
     ret: BifRet<'call>,
 ) -> BifRet<'call> {
-    let select_ref = queue_key(&env.ctx.heap, ref_v.raw());
-    let Some(id) = extract_socket_handle(env.ctx, env.atoms, sock_v.raw()).ok() else {
+    let select_ref = queue_key(&env.ctx.heap, ref_v.raw(BIF_RAW));
+    let Some(id) = extract_socket_handle(env.ctx, env.meta.atoms, sock_v.raw(BIF_RAW)).ok() else {
         return ret;
     };
     match (
@@ -490,7 +495,7 @@ fn finish_request<'call>(
     select_ref: Option<u64>,
     ret: BifRet<'call>,
 ) -> BifRet<'call> {
-    let pid = env.self_pid;
+    let pid = env.meta.self_pid;
     let failure = failure_reason(env, ret);
     // OTP `unix_socket_syncio.c` (`send_check_fail`): a writer `EINVAL` does not
     // abort queued waiters, but still releases an unarmed or parked-dirty turn
@@ -536,8 +541,8 @@ fn finish_request<'call>(
 }
 
 pub(super) fn raise_invalid_state<'call>(env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
-    let invalid = RawWord::atom(env.atoms.intern("invalid"));
-    let state = RawWord::atom(env.atoms.intern("state"));
+    let invalid = RawWord::atom(env.meta.atoms.intern("invalid"));
+    let state = RawWord::atom(env.meta.atoms.intern("state"));
     let reason = alloc_tuple2_raw(env.ctx, invalid, state);
     raise_cold_raw(ExcClass::Error, reason)
 }
@@ -545,18 +550,18 @@ pub(super) fn raise_invalid_state<'call>(env: &mut CoreBifEnv<'_, 'call, '_>) ->
 /// The reason of an `{error, Reason}` or `{error, {Reason, Data}}` reply
 /// whose reason is an error atom.
 fn failure_reason(env: &CoreBifEnv<'_, '_, '_>, ret: BifRet<'_>) -> Option<&'static str> {
-    let value = ret.into_result().ok()?.raw();
+    let value = ret.into_result().ok()?.raw(BIF_RAW);
     let [tag, reason] = read_tuple(&env.ctx.heap, value)? else {
         return None;
     };
-    if !atom_eq(env.atoms, *tag, "error") {
+    if !atom_eq(env.meta.atoms, *tag, "error") {
         return None;
     }
     let reason = match read_tuple(&env.ctx.heap, *reason) {
         Some([reason, _data]) => *reason,
         _ => *reason,
     };
-    let name = atom_name_owned(env.atoms, reason)?;
+    let name = atom_name_owned(env.meta.atoms, reason)?;
     crate::net::socket_nif::errno::static_reason(&name)
 }
 

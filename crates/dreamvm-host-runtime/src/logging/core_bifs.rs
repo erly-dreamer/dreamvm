@@ -3,7 +3,7 @@
 
 use dreamvm_bif_macro::bif;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::binary::read_binary;
 use dreamvm_core_word::{ATOM_OK, RawWord};
 
@@ -12,7 +12,7 @@ use crate::logging::{WarningMapMode, backend, event};
 /// `dreamvm_internal:emit_log_event/1`: forwards an ETF-encoded log event.
 ///
 /// stability: internal
-#[bif(module = "dreamvm_internal", name = "emit_log_event", arity = 1)]
+#[bif(raw, module = "dreamvm_internal", name = "emit_log_event", arity = 1)]
 fn emit_log_event<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -22,7 +22,7 @@ fn emit_log_event<'call>(
     };
     let read = env.turn_read();
     let mut work_bytes = 0;
-    if let Some(bv) = read_binary(&read, read.brand(payload_val.raw())) {
+    if let Some(bv) = read_binary(&read, read.brand(payload_val.raw(BIF_RAW))) {
         work_bytes = decoded_work_bytes(bv.as_slice());
         if let Ok(term) = erly_etf::decode_with_prefix(bv.as_slice())
             && let Some(ev) = event::from_etf_event(&term)
@@ -33,7 +33,10 @@ fn emit_log_event<'call>(
     // Decoding and rendering run inline; bill them to the caller's slice in
     // proportion to the event so a log storm cannot starve the scheduler.
     env.ctx.charge_bytes(work_bytes);
-    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK)))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        RawWord::atom(ATOM_OK),
+    ))
 }
 
 /// The bytes decoding `payload` handles. A compressed term (`131, 80`) inflates
@@ -66,8 +69,11 @@ fn cbif_warning_map<'call>(
         WarningMapMode::Error => "error",
         WarningMapMode::Warning => "warning",
     };
-    let atom = env.atoms.intern(name);
-    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(atom)))
+    let atom = env.meta.atoms.intern(name);
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        RawWord::atom(atom),
+    ))
 }
 
 inventory::submit! {

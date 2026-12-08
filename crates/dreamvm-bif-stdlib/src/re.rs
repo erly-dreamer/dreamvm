@@ -22,7 +22,7 @@ use dreamvm_core_bif::term_ops::{AlignedBytes, MAX_BINARY_BYTES, MAX_CONTAINER_L
 use dreamvm_core_bif::yielding::{
     CoreYieldStep, CoreYieldingBif, ExcClass, TrapMfa, raise_cold_raw, trap_to, yield_core_bif,
 };
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, SandboxSurface};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifErr, BifRet, BifVal, SandboxSurface};
 use dreamvm_core_heap::bigint::from_i64;
 use dreamvm_core_heap::binary::{extract_otp_bitstring_raw, try_alloc_binary_raw};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
@@ -154,7 +154,7 @@ impl RegexProgramCache {
 
     /// Chooses trusted or sandbox bounds based on the active sandbox surface and quota state.
     fn for_env(env: &CoreBifEnv<'_, '_, '_>) -> Self {
-        if env.sandbox_surface != SandboxSurface::TrustedNode || has_active_isolate_quota() {
+        if env.meta.sandbox_surface != SandboxSurface::TrustedNode || has_active_isolate_quota() {
             Self::sandboxed()
         } else {
             Self::trusted()
@@ -200,13 +200,13 @@ impl RegexProgramCache {
     }
 }
 
-/// Resolves the active VM's [`RegexProgramCache`] from `env.regex_cache`.
+/// Resolves the active VM's [`RegexProgramCache`] from `env.meta.regex_cache`.
 ///
 /// Borrows the per-VM `OnceLock` slot owned by `CodeServerShared`, initializing
 /// it lazily on first use with zero per-call `Arc` refcount traffic. Returns
 /// `None` when no VM cache slot is attached (never falls back to a global static).
 fn cache_for_env<'vm>(env: &CoreBifEnv<'_, '_, 'vm>) -> Option<&'vm RegexProgramCache> {
-    let slot = env.regex_cache?;
+    let slot = env.meta.regex_cache?;
     let any = slot.get_or_init(|| Arc::new(RegexProgramCache::for_env(env)));
     any.downcast_ref::<RegexProgramCache>()
 }
@@ -413,7 +413,7 @@ fn parse_options(env: &CoreBifEnv<'_, '_, '_>, list: RawWord) -> Option<Options>
                     options.run_only = true;
                 }
                 (Some("capture"), &[_, values]) => {
-                    let index = RawWord::atom(env.atoms.intern("index"));
+                    let index = RawWord::atom(env.meta.atoms.intern("index"));
                     options.capture = Some((values, index));
                     options.run_only = true;
                 }
@@ -770,7 +770,7 @@ fn build_mp(
         program.code.newline(),
         Newline::Any | Newline::CrLf | Newline::AnyCrLf
     );
-    let tag = atom_word(env.atoms, "re_pattern");
+    let tag = atom_word(env.meta.atoms, "re_pattern");
     let backing_bytes = program.byte_size();
     let resource = env.alloc_resource_sized(CoreRegexRes { program }, backing_bytes);
     env.alloc_tuple(&[
@@ -886,7 +886,7 @@ fn export_term(
     header[12] = EXPORT_SERIALIZED;
     header[13] = u8::from(unicode);
 
-    let tag = atom_word(env.atoms, "re_exported_pattern");
+    let tag = atom_word(env.meta.atoms, "re_exported_pattern");
     let header = env.alloc_bytes(&header)?;
     let source = if env.is_binary(source) {
         source
@@ -904,7 +904,7 @@ pub(crate) fn impl_re_compile_1<'call>(
     let &[source] = args else {
         return badarg();
     };
-    compile(env, source.raw(), RawWord::nil(), false)
+    compile(env, source.raw(BIF_RAW), RawWord::nil(), false)
 }
 
 pub(crate) fn impl_re_compile_2<'call>(
@@ -914,15 +914,16 @@ pub(crate) fn impl_re_compile_2<'call>(
     let &[source, options] = args else {
         return badarg();
     };
-    compile(env, source.raw(), options.raw(), false)
+    compile(env, source.raw(BIF_RAW), options.raw(BIF_RAW), false)
 }
 
 pub(crate) fn impl_re_import_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(&[tag, header, source, options, encoded]) =
-        args.first().and_then(|term| env.tuple_elements(term.raw()))
+    let Some(&[tag, header, source, options, encoded]) = args
+        .first()
+        .and_then(|term| env.tuple_elements(term.raw(BIF_RAW)))
     else {
         return badarg();
     };
@@ -990,10 +991,10 @@ pub(crate) fn impl_re_inspect_2<'call>(
     let &[pattern, item] = args else {
         return badarg();
     };
-    let Some((program, _, _)) = read_mp(env, pattern.raw()) else {
+    let Some((program, _, _)) = read_mp(env, pattern.raw(BIF_RAW)) else {
         return badarg();
     };
-    if !env.is_atom_str(item.raw(), "namelist") {
+    if !env.is_atom_str(item.raw(BIF_RAW), "namelist") {
         return badarg();
     }
     let mut names = Vec::new();
@@ -1007,7 +1008,7 @@ pub(crate) fn impl_re_inspect_2<'call>(
         Ok(list) => list,
         Err(error) => return BifRet::err(error),
     };
-    let tag = atom_word(env.atoms, "namelist");
+    let tag = atom_word(env.meta.atoms, "namelist");
     let result = env.ctx.heap.alloc_tuple2(tag, list);
     env.ret_raw(result)
 }
@@ -1328,7 +1329,7 @@ fn run<'call>(
             let state = env
                 .ctx
                 .heap
-                .alloc_tuple2(options_term, atom_word(env.atoms, "false"));
+                .alloc_tuple2(options_term, atom_word(env.meta.atoms, "false"));
             return trap_to("re", "grun", &[subject, pattern, state]);
         }
         // PCRE2 takes the newline convention and `\R` only when it compiles.
@@ -1366,7 +1367,7 @@ fn run<'call>(
                 let tagged = env
                     .ctx
                     .heap
-                    .alloc_tuple2(atom_word(env.atoms, "compile"), reason);
+                    .alloc_tuple2(atom_word(env.meta.atoms, "compile"), reason);
                 return env.ret_error_tuple(tagged);
             }
             CompileOutcome::Compile(_) => return badarg(),
@@ -1380,7 +1381,7 @@ fn run<'call>(
                 Err(error) => return BifRet::err(error),
             };
             let need_clean = atom_word(
-                env.atoms,
+                env.meta.atoms,
                 if options.compile_only {
                     "true"
                 } else {
@@ -1493,7 +1494,7 @@ fn run<'call>(
         env.ctx.charge_work(spent_reds);
     }
 
-    let atoms = env.atoms;
+    let atoms = env.meta.atoms;
     match finish_match_step(
         env.ctx,
         atoms,
@@ -1522,8 +1523,8 @@ pub(crate) fn impl_re_run_2<'call>(
     };
     run(
         env,
-        subject.raw(),
-        pattern.raw(),
+        subject.raw(BIF_RAW),
+        pattern.raw(BIF_RAW),
         RawWord::nil(),
         ("re", "run", 3),
     )
@@ -1538,9 +1539,9 @@ pub(crate) fn impl_re_run_3<'call>(
     };
     run(
         env,
-        subject.raw(),
-        pattern.raw(),
-        options.raw(),
+        subject.raw(BIF_RAW),
+        pattern.raw(BIF_RAW),
+        options.raw(BIF_RAW),
         ("re", "run", 3),
     )
 }
@@ -1556,15 +1557,15 @@ pub(crate) fn impl_re_internal_run_4<'call>(
     let &[subject, pattern, options, first] = args else {
         return badarg();
     };
-    let is_first = env.is_atom_str(first.raw(), "true");
-    if !is_first && !env.is_atom_str(first.raw(), "false") {
+    let is_first = env.is_atom_str(first.raw(BIF_RAW), "true");
+    if !is_first && !env.is_atom_str(first.raw(BIF_RAW), "false") {
         return badarg();
     }
     run(
         env,
-        subject.raw(),
-        pattern.raw(),
-        options.raw(),
+        subject.raw(BIF_RAW),
+        pattern.raw(BIF_RAW),
+        options.raw(BIF_RAW),
         ("re", "internal_run", 4),
     )
 }
@@ -1782,7 +1783,7 @@ mod tests {
 
     fn build(env: &mut CoreBifEnv<'_, '_, '_>, term: &T) -> RawWord {
         match term {
-            Atom(name) => atom_word(env.atoms, name),
+            Atom(name) => atom_word(env.meta.atoms, name),
             Int(value) => env.alloc_i64(*value),
             Bin(bytes) => env.alloc_bytes(bytes).unwrap(),
             Str(text) => env.alloc_charlist(text).unwrap(),
@@ -1846,7 +1847,7 @@ mod tests {
     fn call(env: &mut CoreBifEnv<'_, '_, '_>, bif: Bif, args: &[T]) -> String {
         let args: Vec<_> = args
             .iter()
-            .map(|arg| BifVal::from_raw_unchecked_call(build(env, arg)))
+            .map(|arg| BifVal::from_raw_unchecked_call(BIF_RAW, build(env, arg)))
             .collect();
         let _ = take_error_cause();
         let result = bif(env, &args);
@@ -1863,7 +1864,7 @@ mod tests {
             }) => {
                 let mut res_tbl = ColdResourceTable::new();
                 loop {
-                    match work.step(env.ctx, env.atoms, &mut res_tbl, &mut roots, 4000) {
+                    match work.step(env.ctx, env.meta.atoms, &mut res_tbl, &mut roots, 4000) {
                         CoreYieldStep::Complete { result, .. } => return show(env, result),
                         CoreYieldStep::Failed { err, .. } => return format!("{err:?}"),
                         CoreYieldStep::Exception { reason_raw, .. } => {
@@ -1878,7 +1879,7 @@ mod tests {
             }
             Some(_) => panic!("unexpected cold outcome"),
             None => match result.into_result() {
-                Ok(value) => show(env, value.raw()),
+                Ok(value) => show(env, value.raw(BIF_RAW)),
                 Err(error) => match take_error_cause() {
                     Some(cause) => format!("{error:?} {cause}"),
                     None => format!("{error:?}"),
@@ -1890,8 +1891,11 @@ mod tests {
     /// The compiled pattern of `{ok, Pattern}`.
     fn compiled(env: &mut CoreBifEnv<'_, '_, '_>, source: &'static str, options: Vec<T>) -> T {
         let args = [build(env, &Str(source)), build(env, &List(options))]
-            .map(BifVal::from_raw_unchecked_call);
-        let result = impl_re_compile_2(env, &args).into_result().unwrap().raw();
+            .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
+        let result = impl_re_compile_2(env, &args)
+            .into_result()
+            .unwrap()
+            .raw(BIF_RAW);
         Raw(env.tuple_element(result, 1).expect("the pattern compiles"))
     }
 
@@ -1903,7 +1907,7 @@ mod tests {
         owner
             .with_bif_ctx(|ctx| {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
-                env.regex_cache = Some(&cache_slot);
+                env.meta.regex_cache = Some(&cache_slot);
                 test(&mut env);
             })
             .unwrap();
@@ -2204,8 +2208,11 @@ mod tests {
                 build(env, &Bin(b"a.c")),
                 build(env, &List(vec![Atom("export"), Atom("caseless")])),
             ]
-            .map(BifVal::from_raw_unchecked_call);
-            let result = impl_re_compile_2(env, &args).into_result().unwrap().raw();
+            .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
+            let result = impl_re_compile_2(env, &args)
+                .into_result()
+                .unwrap()
+                .raw(BIF_RAW);
             let exported = env.tuple_element(result, 1).unwrap();
             let header_bytes = env
                 .as_aligned_bytes(env.tuple_element(exported, 1).unwrap())
@@ -2221,11 +2228,11 @@ mod tests {
             assert_eq!(&header_bytes[8..12], &crc.to_be_bytes());
 
             // Native ERLYRE01 import decodes safely and matches identically.
-            let imported = BifVal::from_raw_unchecked_call(exported);
+            let imported = BifVal::from_raw_unchecked_call(BIF_RAW, exported);
             let pattern = impl_re_import_1(env, &[imported])
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(BIF_RAW);
             assert_eq!(show(env, pattern), "{re_pattern,0,0,0,#Ref}");
             assert_eq!(
                 call(env, impl_re_run_2, &[Str("xABC"), Raw(pattern)]),
@@ -2364,7 +2371,7 @@ mod tests {
             .with_bif_ctx(|ctx| {
                 ctx.reductions_remaining = 100;
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
-                env.regex_cache = Some(&cache_slot);
+                env.meta.regex_cache = Some(&cache_slot);
                 let big = vec![b'a'; 100_000];
                 let subj = env.alloc_bytes(&big).unwrap();
                 let pat = env.alloc_bytes(b"z").unwrap();
@@ -2374,9 +2381,9 @@ mod tests {
                 let ret = impl_re_run_3(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(subj),
-                        BifVal::from_raw_unchecked_call(pat),
-                        BifVal::from_raw_unchecked_call(opts),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, subj),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, pat),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, opts),
                     ],
                 );
                 assert!(ret.is_cold_outcome(), "large subject must yield");
@@ -2397,7 +2404,7 @@ mod tests {
                 let mut slices = 0usize;
                 let final_word = loop {
                     slices += 1;
-                    match work.step(env.ctx, env.atoms, &mut res_tbl, &mut roots, 500) {
+                    match work.step(env.ctx, env.meta.atoms, &mut res_tbl, &mut roots, 500) {
                         CoreYieldStep::BudgetExhausted { .. } | CoreYieldStep::Yielded { .. } => {
                             continue;
                         }

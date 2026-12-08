@@ -364,8 +364,8 @@ fn a_companion_never_hides_a_module_that_is_not_compiled_yet() {
     );
     write(
         &tmp.join("rust/src/lib.rs"),
-        "#[bif(module = \"shop_native\", typed)]\nfn a() -> i64 { 1 }\n\
-         #[bif(module = \"Elixir.Shop.Native\", typed)]\nfn b() -> i64 { 1 }\n",
+        "#[bif(module = \"shop_native\")]\nfn a() -> i64 { 1 }\n\
+         #[bif(module = \"Elixir.Shop.Native\")]\nfn b() -> i64 { 1 }\n",
     );
     // A declaration in a documentation example or a comment is none.
     write(
@@ -464,10 +464,10 @@ fn a_nested_mix_reuses_crates_only_while_dependencies_and_configuration_hold() {
 }
 
 const PRICE_RS: &str = "use dreamvm::bif::bif;\n\n\
-#[bif(module = \"shop_native\", typed)]\n\
+#[bif(module = \"shop_native\")]\n\
 fn total_cents(price: i64, quantity: i64) -> i64 {\n    price * quantity\n}\n\n\
 #[cfg(feature = \"rebates\")]\n\
-#[bif(module = \"shop_native\", typed)]\n\
+#[bif(module = \"shop_native\")]\n\
 fn rebate(price: i64) -> i64 {\n    price\n}\n";
 
 fn sdk_crate(dir: &Path, name: &str, lib: &str) {
@@ -510,7 +510,7 @@ fn mix_test_calls_rust_functions_and_a_nested_project_gets_its_own() {
     sdk_crate(
         &tax.join("native/tax-native"),
         "tax-native",
-        "#[dreamvm::bif::bif(module = \"tax_native\", typed)]\nfn rate() -> i64 {\n    21\n}\n",
+        "#[dreamvm::bif::bif(module = \"tax_native\")]\nfn rate() -> i64 {\n    21\n}\n",
     );
 
     let shop = tmp.join("shop");

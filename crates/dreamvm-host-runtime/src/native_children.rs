@@ -41,7 +41,7 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_word::{ATOM_ERROR, ATOM_OK, AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_nif::core_codec::{
@@ -366,14 +366,16 @@ fn error_tuple<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, reason: BifVal<'call>
 }
 
 fn error_atom<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, reason: &str) -> BifRet<'call> {
-    let reason = env.ctx.brand_raw(RawWord::atom(env.atoms.intern(reason)));
+    let reason = env
+        .ctx
+        .brand_raw(RawWord::atom(env.meta.atoms.intern(reason)));
     error_tuple(env, reason)
 }
 
 fn already_started<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, owner: RawWord) -> BifRet<'call> {
     let tag = env
         .ctx
-        .brand_raw(RawWord::atom(env.atoms.intern("already_started")));
+        .brand_raw(RawWord::atom(env.meta.atoms.intern("already_started")));
     let owner = env.ctx.brand_raw(owner);
     let reason = env.ctx.tuple2(tag, owner);
     error_tuple(env, reason)
@@ -387,15 +389,19 @@ fn unknown_native_type<'call>(
 ) -> BifRet<'call> {
     let mut known = env.ctx.brand_raw(RawWord::nil());
     for name in host.known_types().into_iter().rev() {
-        let name = env.ctx.brand_raw(RawWord::atom(env.atoms.intern(name)));
+        let name = env
+            .ctx
+            .brand_raw(RawWord::atom(env.meta.atoms.intern(name)));
         known = env.ctx.cons(name, known);
     }
     let tag = env
         .ctx
-        .brand_raw(RawWord::atom(env.atoms.intern("unknown_native_type")));
+        .brand_raw(RawWord::atom(env.meta.atoms.intern("unknown_native_type")));
     let ty = env.ctx.brand_raw(type_raw);
     let reason = env.ctx.tuple(&[tag, ty, known]);
-    let raise = env.ctx.brand_raw(RawWord::atom(env.atoms.intern("raise")));
+    let raise = env
+        .ctx
+        .brand_raw(RawWord::atom(env.meta.atoms.intern("raise")));
     BifRet::ok(env.ctx.tuple2(raise, reason))
 }
 
@@ -565,15 +571,22 @@ fn start_native_child<'call>(
     let (Some(type_atom), Some(name_atom)) = (type_raw.as_atom(), name_raw.as_atom()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let (Some(type_name), Some(name)) =
-        (env.atoms.resolve(type_atom), env.atoms.resolve(name_atom))
+    let (Some(type_name), Some(name)) = (
+        env.meta.atoms.resolve(type_atom),
+        env.meta.atoms.resolve(name_atom),
+    ) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(caller) = env
+        .meta
+        .self_pid
+        .as_pid()
+        .is_some()
+        .then_some(env.meta.self_pid)
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(caller) = env.self_pid.as_pid().is_some().then_some(env.self_pid) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some(host) = NativeChildHost::for_vm(env.atoms) else {
+    let Some(host) = NativeChildHost::for_vm(env.meta.atoms) else {
         return error_atom(env, "notsup");
     };
     let inner = &host.node.core().inner;
@@ -646,7 +659,7 @@ fn start_native_child<'call>(
         return error_atom(env, "system_limit");
     };
     // Interned now, so a reply that cannot be encoded can still be answered.
-    let system_limit = env.atoms.intern("system_limit");
+    let system_limit = env.meta.atoms.intern("system_limit");
     let start = RegisteredStart {
         host: Arc::clone(&host),
         registration,
@@ -689,7 +702,7 @@ fn start_native_child<'call>(
     }
     let pending = env
         .ctx
-        .brand_raw(RawWord::atom(env.atoms.intern("pending")));
+        .brand_raw(RawWord::atom(env.meta.atoms.intern("pending")));
     BifRet::ok(pending)
 }
 
@@ -702,12 +715,12 @@ fn cbif_start_native_child_6<'call>(
     };
     start_native_child(
         env,
-        ref_v.raw(),
-        type_v.raw(),
-        args_v.raw(),
-        name_v.raw(),
-        group_leader_v.raw(),
-        ancestors_v.raw(),
+        ref_v.raw(BIF_RAW),
+        type_v.raw(BIF_RAW),
+        args_v.raw(BIF_RAW),
+        name_v.raw(BIF_RAW),
+        group_leader_v.raw(BIF_RAW),
+        ancestors_v.raw(BIF_RAW),
     )
 }
 
@@ -737,13 +750,17 @@ fn cbif_halt_vm_1<'call>(
     let [status] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(status) = status.raw().as_small().and_then(|s| i32::try_from(s).ok()) else {
+    let Some(status) = status
+        .raw(BIF_RAW)
+        .as_small()
+        .and_then(|s| i32::try_from(s).ok())
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     let halt_fn: Box<dyn FnOnce() + Send> =
         if let Some(cb) = dreamvm_resources::vm_settings::current_halt_callback() {
             Box::new(move || cb(status))
-        } else if let Some(host) = NativeChildHost::for_vm(env.atoms) {
+        } else if let Some(host) = NativeChildHost::for_vm(env.meta.atoms) {
             let inner = Arc::clone(&host.node.core().inner);
             Box::new(move || inner.halt(status))
         } else {
@@ -756,7 +773,10 @@ fn cbif_halt_vm_1<'call>(
     {
         return error_atom(env, "system_limit");
     }
-    BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("ok"))))
+    BifRet::ok(
+        env.ctx
+            .brand_raw(RawWord::atom(env.meta.atoms.intern("ok"))),
+    )
 }
 
 inventory::submit! {

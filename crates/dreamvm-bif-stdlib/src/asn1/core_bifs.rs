@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::binary::{
     BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary_any_offset,
 };
@@ -200,7 +200,7 @@ fn cbif_decode_ber_tlv<'call>(
     let [arg0] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(input) = extract_iolist_input(env, arg0.raw()) else {
+    let Some(input) = extract_iolist_input(env, arg0.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
 
@@ -210,8 +210,8 @@ fn cbif_decode_ber_tlv<'call>(
             let Ok(pos) = i64::try_from(failure.position()) else {
                 return BifRet::err(BifErr::SystemLimit);
             };
-            let reason_atom = RawWord::atom(env.atoms.intern(failure.reason().otp_atom()));
-            let asn1_atom = RawWord::atom(env.atoms.intern("asn1"));
+            let reason_atom = RawWord::atom(env.meta.atoms.intern(failure.reason().otp_atom()));
+            let asn1_atom = RawWord::atom(env.meta.atoms.intern("asn1"));
             let rp = alloc_tuple(env, &[reason_atom, RawWord::small(pos)]);
             let inner = alloc_tuple(env, &[asn1_atom, rp]);
             let outer = alloc_tuple(env, &[RawWord::atom(ATOM_ERROR), inner]);
@@ -224,12 +224,12 @@ fn cbif_decode_ber_tlv<'call>(
         // one is a decoder bug, not an empty element.
         return raise_cold_raw(
             ExcClass::Error,
-            RawWord::atom(env.atoms.intern("internal_error")),
+            RawWord::atom(env.meta.atoms.intern("internal_error")),
         );
     };
     let rest_w = alloc_binary_raw(&mut env.ctx.heap, doc.rest());
     let res = alloc_tuple(env, &[tlv_w, rest_w]);
-    BifRet::ok(BifVal::from_raw_unchecked_call(res))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, res))
 }
 
 /// The `{Tag, Value}` term of `doc`'s root, rendered from its last node to its first so a
@@ -370,7 +370,7 @@ fn cbif_encode_ber_tlv<'call>(
     }
     let outcome = {
         let read = env.turn_read();
-        match plan_ber_encode(&read, arg0.raw()) {
+        match plan_ber_encode(&read, arg0.raw(BIF_RAW)) {
             None => BerEncodeOutcome::Invalid,
             Some((nodes, total_len)) => {
                 let mut out = Vec::new();
@@ -398,11 +398,11 @@ fn cbif_encode_ber_tlv<'call>(
     match outcome {
         BerEncodeOutcome::Ok(out) => {
             let bin_w = alloc_binary_raw(&mut env.ctx.heap, &out);
-            BifRet::ok(BifVal::from_raw_unchecked_call(bin_w))
+            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin_w))
         }
         BerEncodeOutcome::Invalid => {
             let err_tup = alloc_tuple(env, &[RawWord::atom(ATOM_ERROR), RawWord::small(-1)]);
-            BifRet::ok(BifVal::from_raw_unchecked_call(err_tup))
+            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, err_tup))
         }
         BerEncodeOutcome::SystemLimit => BifRet::err(BifErr::SystemLimit),
     }
@@ -417,7 +417,7 @@ fn cbif_encode_per_complete<'call>(
     };
     let packed_res = {
         let read = env.turn_read();
-        if let Some(bv) = read_binary_any_offset(&read, read.brand(arg0.raw())) {
+        if let Some(bv) = read_binary_any_offset(&read, read.brand(arg0.raw(BIF_RAW))) {
             let s = bv.as_slice();
             Some(if s.is_empty() {
                 Ok(Vec::new())
@@ -425,7 +425,7 @@ fn cbif_encode_per_complete<'call>(
                 per_complete(s)
             })
         } else {
-            extract_iolist_input(env, arg0.raw()).map(|input| {
+            extract_iolist_input(env, arg0.raw(BIF_RAW)).map(|input| {
                 let s = input.as_slice();
                 if s.is_empty() {
                     Ok(Vec::new())
@@ -441,14 +441,14 @@ fn cbif_encode_per_complete<'call>(
     match res {
         Ok(bytes) => {
             let bin_w = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            BifRet::ok(BifVal::from_raw_unchecked_call(bin_w))
+            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin_w))
         }
         Err(()) => {
             let err_tup = alloc_tuple(
                 env,
                 &[RawWord::atom(ATOM_ERROR), RawWord::small(i64::from(b'1'))],
             );
-            BifRet::ok(BifVal::from_raw_unchecked_call(err_tup))
+            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, err_tup))
         }
     }
 }
@@ -552,11 +552,13 @@ mod tests {
             .with_bif_ctx(|ctx| {
                 let input = alloc_binary_raw(&mut ctx.heap, &[0x30, 5, 0x04, 0, 0x02, 1, 5, 9]);
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
-                let result =
-                    cbif_decode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(input)])
-                        .into_result()
-                        .expect("decode_ber_tlv should succeed")
-                        .raw();
+                let result = cbif_decode_ber_tlv(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, input)],
+                )
+                .into_result()
+                .expect("decode_ber_tlv should succeed")
+                .raw(BIF_RAW);
                 let [tlv, rest] = env.tuple_elements(result).unwrap().to_vec()[..] else {
                     panic!("{{Tlv, Rest}}");
                 };
@@ -615,11 +617,13 @@ mod tests {
         let (mut decoded_word, overflow) = owner
             .with_bif_ctx(|ctx| {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
-                let out =
-                    cbif_decode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(input_word)])
-                        .into_result()
-                        .expect("decode_ber_tlv should succeed")
-                        .raw();
+                let out = cbif_decode_ber_tlv(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, input_word)],
+                )
+                .into_result()
+                .expect("decode_ber_tlv should succeed")
+                .raw(BIF_RAW);
                 assert!(
                     env.ctx.heap.young[..env.ctx.heap.young_top]
                         .iter()
@@ -652,10 +656,13 @@ mod tests {
         let (mut encoded_word, enc_overflow) = owner
             .with_bif_ctx(|ctx| {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
-                cbif_encode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(tlv_word)])
-                    .into_result()
-                    .expect("encode_ber_tlv should succeed")
-                    .raw()
+                cbif_encode_ber_tlv(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, tlv_word)],
+                )
+                .into_result()
+                .expect("encode_ber_tlv should succeed")
+                .raw(BIF_RAW)
             })
             .expect("bif ctx");
         if let Some(ov) = enc_overflow {
@@ -688,21 +695,25 @@ mod tests {
 
                 // 1. Direct unaligned whole-byte sub-binary input to decode_ber_tlv/1
                 let shifted_ber = alloc_shifted_whole_byte_binary(&mut env.ctx.heap, &ber, 3);
-                let dec_direct =
-                    cbif_decode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(shifted_ber)])
-                        .into_result()
-                        .expect("decode_ber_tlv accepts shifted whole-byte sub-binary")
-                        .raw();
+                let dec_direct = cbif_decode_ber_tlv(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, shifted_ber)],
+                )
+                .into_result()
+                .expect("decode_ber_tlv accepts shifted whole-byte sub-binary")
+                .raw(BIF_RAW);
 
                 // 2. Unaligned sub-binaries inside an iolist (both list head and improper tail)
                 let shifted_head = alloc_shifted_whole_byte_binary(&mut env.ctx.heap, &ber[..4], 5);
                 let shifted_tail = alloc_shifted_whole_byte_binary(&mut env.ctx.heap, &ber[4..], 7);
                 let iolist = alloc_cons(&mut env, shifted_head, shifted_tail);
-                let dec_iolist =
-                    cbif_decode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(iolist)])
-                        .into_result()
-                        .expect("decode_ber_tlv accepts shifted sub-binaries in iolist")
-                        .raw();
+                let dec_iolist = cbif_decode_ber_tlv(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, iolist)],
+                )
+                .into_result()
+                .expect("decode_ber_tlv accepts shifted sub-binaries in iolist")
+                .raw(BIF_RAW);
 
                 // 3. Unaligned whole-byte sub-binary primitive payload in encode_ber_tlv/1
                 let shifted_payload =
@@ -710,11 +721,13 @@ mod tests {
                 let oct_tlv = alloc_tuple(&mut env, &[RawWord::small(0x04), shifted_payload]);
                 let seq_list = alloc_cons(&mut env, oct_tlv, RawWord::nil());
                 let seq_tlv = alloc_tuple(&mut env, &[RawWord::small(0x10), seq_list]);
-                let enc_out =
-                    cbif_encode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(seq_tlv)])
-                        .into_result()
-                        .expect("encode_ber_tlv accepts shifted whole-byte sub-binary")
-                        .raw();
+                let enc_out = cbif_encode_ber_tlv(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, seq_tlv)],
+                )
+                .into_result()
+                .expect("encode_ber_tlv accepts shifted whole-byte sub-binary")
+                .raw(BIF_RAW);
 
                 // 4. Unaligned whole-byte sub-binary in encode_per_complete/1
                 // Opcode 20 = byte-aligned octets: [20, count=2, 0xAA, 0x55] -> <<0xAA, 0x55>>.
@@ -722,18 +735,21 @@ mod tests {
                 let shifted_per = alloc_shifted_whole_byte_binary(&mut env.ctx.heap, &per_in, 3);
                 let per_out = cbif_encode_per_complete(
                     &mut env,
-                    &[BifVal::from_raw_unchecked_call(shifted_per)],
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, shifted_per)],
                 )
                 .into_result()
                 .expect("encode_per_complete accepts shifted whole-byte sub-binary")
-                .raw();
+                .raw(BIF_RAW);
 
                 // 5. Partial-byte bitstring (not whole-byte) must still be rejected.
                 let backing = alloc_binary_raw(&mut env.ctx.heap, &[0xFF, 0x00]);
                 let partial = sub_bitstring_slice_raw(&mut env.ctx.heap, backing, 3, 5).unwrap();
                 assert_eq!(
-                    cbif_decode_ber_tlv(&mut env, &[BifVal::from_raw_unchecked_call(partial)])
-                        .into_result(),
+                    cbif_decode_ber_tlv(
+                        &mut env,
+                        &[BifVal::from_raw_unchecked_call(BIF_RAW, partial)]
+                    )
+                    .into_result(),
                     Err(BifErr::BadArg)
                 );
 

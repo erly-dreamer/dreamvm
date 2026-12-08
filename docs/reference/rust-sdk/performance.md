@@ -13,8 +13,8 @@ For practical tuning workflows, read the
 
 | Boundary shape | Use it when | Costs included in one round trip |
 | --- | --- | --- |
-| Synchronous `#[bif(typed)]` / `#[bif]` | Short, bounded work belongs inside the calling BEAM process | Argument decode, Rust body, result encode on caller heap |
-| Dirty `#[bif(typed, schedule = "dirty_cpu" \| "dirty_io")]` | Bounded CPU-heavy or blocking I/O call must leave the scheduler thread | Owned argument staging, pool handoff, caller trap/resume, result encode |
+| Synchronous `#[bif]` | Short, bounded work belongs inside the calling BEAM process | Argument decode, Rust body, result encode on caller heap |
+| Dirty `#[bif(schedule = "dirty_cpu" \| "dirty_io")]` | Bounded CPU-heavy or blocking I/O call must leave the scheduler thread | Owned argument staging, pool handoff, caller trap/resume, result encode |
 | Typed import (`#[import]`) or `Node::eval` | Rust calls a BEAM function in an isolated helper process | Argument encode, helper-process spawn/teardown, scheduling, result decode |
 | Process import (`#[import(process)]`) or `apply` | Native process enters BEAM under its own pid | Argument encode, same-pid continuation switch, result decode |
 | Native process or `TypedGenServer` | Rust owns state, a mailbox, or a supervised lifecycle | Request encode, mailbox copy/share, wakeup, handler decode, reply delivery |
@@ -29,7 +29,7 @@ Use owned codec types that match the wire representation:
 - `Bytes` encodes and decodes a BEAM binary (`Vec<u8>` encodes as a proper list
   and requires `#[term(byte_list)]` in derived structs).
 - `String` owns a UTF-8 binary; `&str` and `&[u8]` borrow incoming binary bytes
-  within a single `dreamvm::codec::raw::TurnDecoder` turn or `#[bif(typed)]`
+  within a single `dreamvm::codec::raw::TurnDecoder` turn or `#[bif]`
   normal-scheduler call.
 - `OwnedTerm` retains an arbitrary detached BEAM value across threads or
   suspensions.
@@ -82,7 +82,7 @@ and [Choose where native Rust runs](process-homes.md) for home selection rules.
 
 ## Dirty BIF pool offload
 
-`#[bif(module = "...", typed, schedule = "dirty_cpu")]` and
+`#[bif(module = "...", schedule = "dirty_cpu")]` and
 `schedule = "dirty_io"` stage owned arguments onto Tokio's blocking pool (or
 the VM's bounded four-worker, 64-job fallback pool when running without Tokio)
 and park only the calling BEAM process. Pool saturation raises

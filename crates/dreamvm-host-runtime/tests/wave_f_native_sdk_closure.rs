@@ -9,7 +9,7 @@
 //! 4. Atomic `spawn_monitored` (`BirthMonitorReceipt`, `0` `noproc` race on immediate exit,
 //!    clean demonitor on drop) and `Vm::run` / `dreamvm_host_runtime::core_vm::VmIsolate::run` bounded shutdown on
 //!    both `Ok` and early `?` `Err`.
-//! 5. Zero-ceremony `#[bif(typed)]` (inferred arity, zero dynamic atom interning, `&str`
+//! 5. Zero-ceremony `#[bif]` (inferred arity, zero dynamic atom interning, `&str`
 //!    borrows, leading `&mut BifCtx`, and `schedule = "dirty_cpu" | "dirty_io"`).
 
 #![forbid(unsafe_code)]
@@ -277,7 +277,7 @@ pub enum RuleError {
     UnsupportedTier,
 }
 
-#[bif(module = "f1_order_rules", typed)]
+#[bif(module = "f1_order_rules")]
 pub fn service_fee(net: u64, tier: FeeTier) -> Result<u64, RuleError> {
     match tier {
         FeeTier::Gold => Ok(net / 20),
@@ -286,12 +286,12 @@ pub fn service_fee(net: u64, tier: FeeTier) -> Result<u64, RuleError> {
     }
 }
 
-#[bif(module = "f1_order_rules", typed)]
+#[bif(module = "f1_order_rules")]
 pub fn slice_prefix_len(input: &str) -> usize {
     input.len()
 }
 
-#[bif(module = "f1_order_rules", typed)]
+#[bif(module = "f1_order_rules")]
 pub fn const_answer() -> i64 {
     42
 }
@@ -302,13 +302,13 @@ pub struct EchoTag {
     pub value: i64,
 }
 
-#[bif(module = "f1_order_rules", typed)]
+#[bif(module = "f1_order_rules")]
 pub fn ctx_tag(ctx: &mut BifCtx<'_>, val: i64) -> Result<EchoTag, BifErr> {
     ctx.extra_reds = ctx.extra_reds.saturating_add(1);
     Ok(EchoTag { value: val })
 }
 
-#[bif(module = "f1_order_rules", typed, schedule = "dirty_cpu")]
+#[bif(module = "f1_order_rules", schedule = "dirty_cpu")]
 pub fn dirty_digest_cpu(payload: Bytes) -> u64 {
     assert!(
         std::thread::current()
@@ -321,7 +321,7 @@ pub fn dirty_digest_cpu(payload: Bytes) -> u64 {
     })
 }
 
-#[bif(module = "f1_order_rules", typed, schedule = "dirty_io")]
+#[bif(module = "f1_order_rules", schedule = "dirty_io")]
 pub fn dirty_digest_io(payload: Bytes) -> u64 {
     assert!(
         std::thread::current()
@@ -885,7 +885,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
             "dropping BirthMonitorReceipt must demonitor cleanly without killing the child"
         );
 
-        // C. `#[bif(typed)]` normal + `dirty_cpu` / `dirty_io`:
+        // C. `#[bif]` normal + `dirty_cpu` / `dirty_io`:
         let dyn_atom = node
             .intern_atom("f1_unknown_tier_probe")
             .map_err(|e| e.to_string())?;
@@ -916,7 +916,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
             .map_err(|e| e.to_string())?;
         assert_eq!(
             atoms_before, atoms_after,
-            "#[bif(typed)] enum decoding must leave the atom count unchanged (no net interning)"
+            "#[bif] enum decoding must leave the atom count unchanged (no net interning)"
         );
 
         // The dirty CPU digest is specified independently of the worker's own
@@ -1012,12 +1012,12 @@ impl DirtyGate {
     }
 }
 
-#[bif(module = "f1_order_rules", typed)]
+#[bif(module = "f1_order_rules")]
 pub fn current_resources_table_id(env: &mut dreamvm_core_bif::CoreBifEnv<'_, '_, '_>) -> u64 {
-    env.resources.table_id() as u64
+    env.meta.resources.table_id() as u64
 }
 
-#[bif(module = "f1_order_rules", typed, schedule = "dirty_io")]
+#[bif(module = "f1_order_rules", schedule = "dirty_io")]
 pub fn dirty_gated_alloc() -> (dreamvm_nif::Resource<DirtyDropProbe>, Bytes) {
     let drops = {
         let mut g = DIRTY_GATE.mu.lock().unwrap();
@@ -1038,17 +1038,17 @@ pub fn dirty_gated_alloc() -> (dreamvm_nif::Resource<DirtyDropProbe>, Bytes) {
     (res, payload)
 }
 
-#[bif(module = "f1_order_rules", typed)]
+#[bif(module = "f1_order_rules")]
 pub fn mint_val_resource(val: u64) -> dreamvm_nif::Resource<DirtyValProbe> {
     dreamvm_nif::Resource::new(DirtyValProbe(val))
 }
 
-#[bif(module = "f1_order_rules", typed)]
+#[bif(module = "f1_order_rules")]
 pub fn read_val_resource(res: dreamvm_nif::Resource<DirtyValProbe>) -> Result<u64, BifErr> {
     res.with_value(|v| v.0).map_err(|_| BifErr::BadArg)
 }
 
-#[bif(module = "f1_order_rules", typed, schedule = "dirty_cpu")]
+#[bif(module = "f1_order_rules", schedule = "dirty_cpu")]
 pub fn dirty_standalone_roundtrip(
     tier: FeeTier,
     res: dreamvm_nif::Resource<DirtyValProbe>,
@@ -1089,7 +1089,7 @@ fn assert_expected_identities(local: &IdentityTriple, remote: &IdentityTriple) {
     assert_eq!(remote.2.creation(), 7);
 }
 
-#[bif(module = "f1_order_rules", typed)]
+#[bif(module = "f1_order_rules")]
 pub fn echo_identities(
     local: IdentityTriple,
     remote: IdentityTriple,
@@ -1098,7 +1098,7 @@ pub fn echo_identities(
     (local, remote)
 }
 
-#[bif(module = "f1_order_rules", typed, schedule = "dirty_cpu")]
+#[bif(module = "f1_order_rules", schedule = "dirty_cpu")]
 pub fn dirty_echo_identities(
     local: IdentityTriple,
     remote: IdentityTriple,
@@ -1309,11 +1309,11 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
                 &standalone_atoms,
                 dreamvm_core_bif::registry::fallback_ets_registry(),
             );
-            env.resources = &standalone_res;
+            env.meta.resources = &standalone_res;
             let ret = bif_fn(&mut env, &[a0, a1, a2]);
             ret.into_result()
                 .expect("standalone dirty BIF succeeded")
-                .raw()
+                .raw(dreamvm_core_bif::BIF_RAW)
         })
         .map(|(w, _)| w)
         .expect("with_bif_ctx");
@@ -1322,7 +1322,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
         standalone_atoms
             .lookup("f1_standalone_minted_atom")
             .is_some(),
-        "dirty BIF return value atom must be remapped & interned into env.atoms"
+        "dirty BIF return value atom must be remapped & interned into env.meta.atoms"
     );
     owner
         .with_turn_read(raw_ret, |read, bw| {
@@ -1349,7 +1349,7 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
         })
         .expect("with_turn_read");
 
-    // Part 3 (`[P0-1]` Bug B.2): `dreamvm_host_runtime::core_vm::VmIsolate` end-to-end execution of dirty `#[bif(typed)]`!
+    // Part 3 (`[P0-1]` Bug B.2): `dreamvm_host_runtime::core_vm::VmIsolate` end-to-end execution of dirty `#[bif]`!
     let mut core_vm = dreamvm_host_runtime::core_vm::VmIsolate::new();
     core_vm
         .load_bytes(&probe_beam, "f1_probe")

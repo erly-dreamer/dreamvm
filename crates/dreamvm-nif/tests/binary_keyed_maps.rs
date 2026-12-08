@@ -438,12 +438,12 @@ fn binary_keyed_overflow_roundtrip() {
         .with_bif_ctx(|ctx| {
             ctx.heap.young_top = 1;
             let encoded = encode_to_bif_ctx(&config, ctx, &atoms).expect("encode overflow");
-            assert_eq!(encoded.raw().tag(), TAG_OVERFLOW);
+            assert_eq!(encoded.raw(dreamvm_core_bif::BIF_RAW).tag(), TAG_OVERFLOW);
             let read = ctx.heap.turn_read();
             let scratch = TurnByteScratch::new();
             let dec = TurnDecoder::new(&read, &atoms, &scratch).with_vm_atom_domain(7);
             let decoded: BinaryConfig = dec
-                .decode(read.brand(encoded.raw()))
+                .decode(read.brand(encoded.raw(dreamvm_core_bif::BIF_RAW)))
                 .expect("decode overflow");
             assert_eq!(decoded, config);
         })

@@ -33,7 +33,7 @@ step-by-step walkthrough.
   Start at [`08-elixir-durable-grains`](08-elixir-durable-grains/README.md)
   (Elixir `use DreamVM.Grain`), then read
   [`07-rust-bifs-and-rustler-nifs`](07-rust-bifs-and-rustler-nifs/README.md) to
-  port an existing Rustler NIF or write `#[bif(typed)]` functions, and
+  port an existing Rustler NIF or write `#[bif]` functions, and
   [`06-rust-and-elixir-services`](06-rust-and-elixir-services/README.md) for a
   Rust program embedding a Mix project with `dreamvm dev` live reload.
 - **Erlang / OTP developer:**
@@ -71,7 +71,7 @@ step-by-step walkthrough.
 | [`04-rust-durable-grains`](04-rust-durable-grains/README.md) | Track 1: Pure Rust (`actors, grains`) | Payment ledger `GrainSpec` on `FsWalGrainStore`: `RequestId` dedup, `CallChain` transfers, recorded effect replay, reminders, and `upcast` | `dreamvm run` / `dreamvm test` |
 | [`05-sandboxed-tenant-rules`](05-sandboxed-tenant-rules/README.md) | Track 2: Sandbox (`beam-core`) | Synchronous promo rules in `ScriptSandbox` (`PureScript`): an `ErlangApp` `build.rs`, reduction budgets, a memory quota, blocked BIFs, and `with_audit_sink` | `dreamvm run` / `dreamvm test` |
 | [`06-rust-and-elixir-services`](06-rust-and-elixir-services/README.md) | Track 3: Polyglot (Rust embedding Mix) | `VmConfig::from_project()` embedding `beam/`: `DreamVM.Native.spawn_link`, `#[beam_module]`, a shared catalog resource, `inspect_state`, and `dreamvm dev` | `dreamvm run` / `dreamvm test` / `dreamvm dev` |
-| [`07-rust-bifs-and-rustler-nifs`](07-rust-bifs-and-rustler-nifs/README.md) | Track 3: Polyglot (Mix + Rust BIFs + Rustler) | Webhook HMAC verification comparing `#[bif(typed)]` (`dirty_cpu`) side by side with an unchanged statically linked `#[rustler::nif]` crate | `dreamvm run` / `dreamvm test` |
+| [`07-rust-bifs-and-rustler-nifs`](07-rust-bifs-and-rustler-nifs/README.md) | Track 3: Polyglot (Mix + Rust BIFs + Rustler) | Webhook HMAC verification comparing `#[bif]` (`dirty_cpu`) side by side with an unchanged statically linked `#[rustler::nif]` crate | `dreamvm run` / `dreamvm test` |
 | [`08-elixir-durable-grains`](08-elixir-durable-grains/README.md) | Track 3: Elixir (`use DreamVM.Grain`) | Store gift card grains with `storage_dir`: lazy wake, retry dedup, recorded receipt replay, card-to-card transfers, and passivation | `dreamvm run` / `dreamvm test` |
 | [`09-gleam-and-rust-workers`](09-gleam-and-rust-workers/README.md) | Track 3: Polyglot (Gleam + Rust) | Typed Gleam search app supervising a `#[term(tuple)]` Rust BM25 scorer through `dreamvm_native` with clean OTP shutdown | `dreamvm run` / `dreamvm test` |
 | [`10-multi-tenant-isolates`](10-multi-tenant-isolates/README.md) | Track 2: Sandbox (`beam-core`) | Two `VmIsolate` tenants with independent memory and fuel caps, deterministic resumption, and an ETF bridge to a BEAM mailbox | `dreamvm run` / `dreamvm test` |

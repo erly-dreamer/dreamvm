@@ -17,7 +17,7 @@ changes to its Rust source or its Elixir wrapper.
 
 ## New Concepts
 
-- **Typed native functions (`#[bif(module = "...", typed)]`):** A plain Rust
+- **Typed native functions (`#[bif(module = "...")]`):** A plain Rust
   function becomes a function of a BEAM module. `verify_signature` in
   `native/webhook_bifs` is called from Elixir as
   `:webhook_fast_bif.verify_signature(secret, header, body)`. DREAM decodes the
@@ -56,7 +56,7 @@ changes to its Rust source or its Elixir wrapper.
 `dreamvm run` builds both Rust crates, loads them into the VM, compiles the Mix
 project, and calls `WebhookHmac.Walkthrough.run/0`:
 
-1. **Step 1 - Call a `#[bif(typed)]` function from Elixir:** A body signed
+1. **Step 1 - Call a `#[bif]` function from Elixir:** A body signed
    with OTP's `:crypto` verifies and returns its timestamp. The same header
    with a changed body is `{:error, :bad_signature}`.
 2. **Step 2 - Fingerprint a batch on a dirty CPU thread:** `digest_batch/1`

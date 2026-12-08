@@ -70,7 +70,7 @@ use erly_symbols::term_hash::{
     TermView, make_hash2,
 };
 
-use crate::{BifCtx, BifErr, BifRet, BifVal};
+use crate::{BIF_RAW, BifCtx, BifErr, BifRet, BifVal};
 
 /// Hard `system_limit` cap (`256 MiB`) on `OwnedNifBinary` / `NewBinary` allocations.
 pub const MAX_NIF_BINARY_BYTES: usize = 256 * 1024 * 1024;
@@ -4162,7 +4162,7 @@ fn invoke_rustler_nif_inner<'call>(
                     raw: RawWord::nil(),
                 }; 8];
                 for (dst, src) in stack_terms.iter_mut().zip(args.iter()) {
-                    dst.raw = src.raw();
+                    dst.raw = src.raw(BIF_RAW);
                 }
                 let arg_slice = stack_terms.get(..args.len()).unwrap_or(&[]);
                 nif_fn(env, arg_slice)
@@ -4171,7 +4171,7 @@ fn invoke_rustler_nif_inner<'call>(
                 for src in args {
                     heap_terms.push(NifTerm {
                         env,
-                        raw: src.raw(),
+                        raw: src.raw(BIF_RAW),
                     });
                 }
                 nif_fn(env, &heap_terms)
@@ -4181,7 +4181,10 @@ fn invoke_rustler_nif_inner<'call>(
                     if env.is_badarg_marked() {
                         (BifRet::err(BifErr::BadArg), None)
                     } else {
-                        (BifRet::ok(BifVal::from_raw_unchecked_call(term.raw)), None)
+                        (
+                            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, term.raw)),
+                            None,
+                        )
                     }
                 }
                 Err(NifError::BadArg) => (BifRet::err(BifErr::BadArg), None),
@@ -4190,7 +4193,7 @@ fn invoke_rustler_nif_inner<'call>(
                         (BifRet::err(BifErr::BadArg), None)
                     } else {
                         match env.intern_atom(name) {
-                            Ok(atom) => (BifRet::ok(BifVal::atom(atom.as_u32())), None),
+                            Ok(atom) => (BifRet::ok(BifVal::atom(BIF_RAW, atom.as_u32())), None),
                             Err(_) => (BifRet::err(BifErr::BadArg), None),
                         }
                     }
@@ -4206,7 +4209,10 @@ fn invoke_rustler_nif_inner<'call>(
                             .borrow_mut()
                             .heap
                             .alloc_tuple2(RawWord::atom(ATOM_ERROR), payload.raw);
-                        (BifRet::ok(BifVal::from_raw_unchecked_call(tup)), None)
+                        (
+                            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup)),
+                            None,
+                        )
                     }
                 }
                 Err(NifError::RaiseAtom(name)) => match env.intern_atom(name) {

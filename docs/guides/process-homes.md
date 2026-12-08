@@ -211,12 +211,12 @@ short-lived caller with an explicit timeout. See
 
 When BEAM code needs to call Rust and let that Rust function call back into
 BEAM, suspend on timers, or perform `$gen_call` requests as the same process,
-use a same-pid reentrant `#[bif(typed)]` function taking one of three branded
+use a same-pid reentrant `#[bif]` function taking one of three branded
 contexts from `dreamvm::bif`:
 
 - `Async`: `async fn f(cx: &mut BifAsyncCtx<'_>, ...)` (default for `async fn`)
-- `Fiber`: `#[bif(typed, schedule = "fiber")] fn f(cx: &mut BifFiberCtx<'_>, ...)` (requires the `fiber` feature)
-- `Thread`: `#[bif(typed, schedule = "thread")] fn f(cx: &mut BifThreadCtx<'_>, ...)`
+- `Fiber`: `#[bif(schedule = "fiber")] fn f(cx: &mut BifFiberCtx<'_>, ...)` (requires the `fiber` feature)
+- `Thread`: `#[bif(schedule = "thread")] fn f(cx: &mut BifThreadCtx<'_>, ...)`
 
 ### Unified cross-language call stack
 

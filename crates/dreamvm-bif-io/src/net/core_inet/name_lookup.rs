@@ -5,6 +5,7 @@
 //! called, then a dirty I/O worker calls the resolver and builds the reply,
 //! and the calling process waits for it without holding its scheduler.
 
+use dreamvm_core_bif::BIF_RAW;
 use std::ffi::CString;
 use std::sync::{Arc, OnceLock};
 
@@ -138,7 +139,7 @@ fn on_dirty_io<'call>(
 /// OTP `decode_addrinfo_string`: `undefined` passes through, and anything else
 /// must be a string (as a binary for the worker).
 fn lookup_string(env: &mut CoreBifEnv<'_, '_, '_>, w: RawWord) -> Result<RawWord, BifErr> {
-    if atom_eq(env.atoms, w, "undefined") {
+    if atom_eq(env.meta.atoms, w, "undefined") {
         return Ok(w);
     }
     let bytes = latin1_c_string(env.ctx, w, MAX_INET_LIST_ELEMS).ok_or(BifErr::BadArg)?;
@@ -219,13 +220,13 @@ pub fn cbif_prim_net_nif_getaddrinfo_3<'ctx, 'call, 'vm>(
     let [host_v, serv_v, _hints_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    getaddrinfo_common(env, host_v.raw(), serv_v.raw())
+    getaddrinfo_common(env, host_v.raw(BIF_RAW), serv_v.raw(BIF_RAW))
 }
 
 /// OTP `decode_nameinfo_flags`: `undefined`, or a list of flag names, read
 /// up to the first tail that is not a list cell.
 fn decode_nameinfo_flags(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<i32> {
-    if atom_eq(env.atoms, w, "undefined") {
+    if atom_eq(env.meta.atoms, w, "undefined") {
         return Some(0);
     }
     if w != RawWord::NIL && env.ctx.as_cons(env.ctx.brand_raw(w)).is_none() {
@@ -239,7 +240,7 @@ fn decode_nameinfo_flags(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<i32
             return None;
         }
         count += 1;
-        flags |= match atom_name_owned(env.atoms, hd.raw())?.as_str() {
+        flags |= match atom_name_owned(env.meta.atoms, hd.raw(BIF_RAW))?.as_str() {
             "namereqd" => libc::NI_NAMEREQD,
             "dgram" => libc::NI_DGRAM,
             "nofqdn" => libc::NI_NOFQDN,
@@ -249,7 +250,7 @@ fn decode_nameinfo_flags(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<i32
             "idn" => libc::NI_IDN,
             _ => return None,
         };
-        cur = tl.raw();
+        cur = tl.raw(BIF_RAW);
     }
     Some(flags)
 }
@@ -264,10 +265,10 @@ pub fn cbif_prim_net_getnameinfo_2<'ctx, 'call, 'vm>(
     let [sa_v, flags_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Ok(sa) = decode_sockaddr(env.ctx, env.atoms, sa_v.raw()) else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+    let Ok(sa) = decode_sockaddr(env.ctx, env.meta.atoms, sa_v.raw(BIF_RAW)) else {
+        return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
     };
-    let Some(flags) = decode_nameinfo_flags(env, flags_v.raw()) else {
+    let Some(flags) = decode_nameinfo_flags(env, flags_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let addr = alloc_binary_raw(&mut env.ctx.heap, &sockaddr_bytes(&sa));

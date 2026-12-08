@@ -8,7 +8,9 @@
 use std::process::{Command, Stdio};
 
 use dreamvm_core_bif::yielding::{BifColdOutcome, CoreYieldStep, take_pending_cold_outcome};
-use dreamvm_core_bif::{BifCtx, BifErr, BifVal, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
+use dreamvm_core_bif::{
+    BIF_RAW, BifCtx, BifErr, BifVal, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt,
+};
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, bitstring_referenced_byte_size_raw, read_binary_any_offset_in_heap,
     sub_bitstring_slice_raw,
@@ -74,7 +76,7 @@ fn call(
     let ets = EtsRegistry::new();
     let args: Vec<BifVal<'_>> = args
         .iter()
-        .map(|&w| BifVal::from_raw_unchecked_call(w))
+        .map(|&w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
         .collect();
     let ret = CoreBifRegistry::call(
         slot,
@@ -82,7 +84,7 @@ fn call(
         &args,
     );
     if !ret.is_cold_outcome() {
-        return ret.into_result().map(|v| (v.raw(), 0));
+        return ret.into_result().map(|v| (v.raw(BIF_RAW), 0));
     }
     let Some(outcome) = take_pending_cold_outcome() else {
         panic!("{module}:{name}/{arity} left no outcome");

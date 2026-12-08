@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use dreamvm_core_bif::registry::CoreBifEnv;
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::cold_resources::{ColdRef, ResourceArc};
 use dreamvm_core_word::RawWord;
 use rustix::termios::{self, InputModes, LocalModes, OutputModes, SpecialCodeIndex, Termios};
@@ -181,7 +181,7 @@ pub(crate) fn impl_isatty_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(stream) = std_stream(env, args.first().map(|v| v.raw())) else {
+    let Some(stream) = std_stream(env, args.first().map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let fd = fd_of(stream);
@@ -201,7 +201,7 @@ pub(crate) fn impl_tty_create_1<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     // Only stdout or stderr: `tty_get_fd` must succeed and not name fd 0.
-    let Some(Some(out)) = std_stream(env, args.first().map(|v| v.raw())) else {
+    let Some(Some(out)) = std_stream(env, args.first().map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let tty = env.alloc_resource(TtyResource::new(out));
@@ -250,10 +250,14 @@ pub(crate) fn impl_tty_init_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(options) = args.get(1).map(|v| v.raw()).filter(|&w| env.is_map(w)) else {
+    let Some(options) = args
+        .get(1)
+        .map(|v| v.raw(BIF_RAW))
+        .filter(|&w| env.is_map(w))
+    else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(tty) = tty_arg(env, args.first().map(|v| v.raw())) else {
+    let Some(tty) = tty_arg(env, args.first().map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(input) = map_atom_value(env, options, "input") else {
@@ -297,7 +301,7 @@ pub(crate) fn impl_setlocale_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    if tty_arg(env, args.first().map(|v| v.raw())).is_none() {
+    if tty_arg(env, args.first().map(|v| v.raw(BIF_RAW))).is_none() {
         return BifRet::err(BifErr::BadArg);
     }
     // `setlocale(LC_CTYPE, "")` then `nl_langinfo(CODESET) == "UTF-8"`; on
@@ -320,10 +324,10 @@ pub(crate) fn impl_tty_is_open_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    if tty_arg(env, args.first().map(|v| v.raw())).is_none() {
+    if tty_arg(env, args.first().map(|v| v.raw(BIF_RAW))).is_none() {
         return BifRet::err(BifErr::BadArg);
     }
-    let Some(stream) = std_stream(env, args.get(1).map(|v| v.raw())) else {
+    let Some(stream) = std_stream(env, args.get(1).map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let fd = fd_of(stream);
@@ -345,7 +349,7 @@ pub(crate) fn impl_tty_window_size_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(tty) = tty_arg(env, args.first().map(|v| v.raw())) else {
+    let Some(tty) = tty_arg(env, args.first().map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let size = termios::tcgetwinsize(rustix::stdio::stdin())
@@ -402,12 +406,12 @@ pub(crate) fn impl_write_nif_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(tty) = tty_arg(env, args.first().map(|v| v.raw())) else {
+    let Some(tty) = tty_arg(env, args.first().map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(bytes) = args
         .get(1)
-        .and_then(|w| crate::core_bifs::flatten_iodata_ref(env, w.raw()))
+        .and_then(|w| crate::core_bifs::flatten_iodata_ref(env, w.raw(BIF_RAW)))
     else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -453,14 +457,17 @@ pub(crate) fn impl_read_nif_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let target_pid = env.self_pid;
-    let Some(tty) = tty_handle(env, args.first().map(|v| v.raw())) else {
+    let target_pid = env.meta.self_pid;
+    let Some(tty) = tty_handle(env, args.first().map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(limit) = args.get(2).and_then(|n| read_limit(env, n.raw())) else {
+    let Some(limit) = args.get(2).and_then(|n| read_limit(env, n.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(select_ref) = args.get(1).and_then(|r| env.local_ref_parts(r.raw())) else {
+    let Some(select_ref) = args
+        .get(1)
+        .and_then(|r| env.local_ref_parts(r.raw(BIF_RAW)))
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     let waiter = match input_waiter() {
@@ -530,11 +537,14 @@ pub(crate) fn impl_tty_select_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let target_pid = env.self_pid;
-    let Some(tty) = tty_handle(env, args.first().map(|v| v.raw())) else {
+    let target_pid = env.meta.self_pid;
+    let Some(tty) = tty_handle(env, args.first().map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(select_ref) = args.get(1).and_then(|r| env.local_ref_parts(r.raw())) else {
+    let Some(select_ref) = args
+        .get(1)
+        .and_then(|r| env.local_ref_parts(r.raw(BIF_RAW)))
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     match input_waiter() {
@@ -557,7 +567,7 @@ pub(crate) fn impl_isprint_1<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     // C `isprint((char) i)`: the printable ASCII range.
-    let Some(c) = args.first().and_then(|t| env.as_isize(t.raw())) else {
+    let Some(c) = args.first().and_then(|t| env.as_isize(t.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     env.ret_atom_str(if (0x20..=0x7E).contains(&c) {
@@ -585,7 +595,7 @@ pub(crate) fn impl_wcwidth_1<'call>(
 ) -> BifRet<'call> {
     let Some(cp) = args
         .first()
-        .and_then(|t| env.as_isize(t.raw()))
+        .and_then(|t| env.as_isize(t.raw(BIF_RAW)))
         .and_then(|c| i32::try_from(c).ok())
     else {
         return BifRet::err(BifErr::BadArg);
@@ -605,7 +615,7 @@ pub(crate) fn impl_wcswidth_1<'call>(
 ) -> BifRet<'call> {
     let Some(bytes) = args
         .first()
-        .and_then(|w| crate::core_bifs::flatten_iodata_ref(env, w.raw()))
+        .and_then(|w| crate::core_bifs::flatten_iodata_ref(env, w.raw(BIF_RAW)))
     else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -684,7 +694,7 @@ pub(crate) fn impl_tigetnum_nif_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(code) = cap_name(env, args.first().map(|v| v.raw())) else {
+    let Some(code) = cap_name(env, args.first().map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let value = database()
@@ -702,7 +712,7 @@ pub(crate) fn impl_tigetflag_nif_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(code) = cap_name(env, args.first().map(|v| v.raw())) else {
+    let Some(code) = cap_name(env, args.first().map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let set = database()
@@ -715,7 +725,7 @@ pub(crate) fn impl_tigetstr_nif_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(name) = cap_name(env, args.first().map(|v| v.raw())) else {
+    let Some(name) = cap_name(env, args.first().map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     // `tigetstr` takes a terminfo name; `(char *) -1` marks a name that is
@@ -794,7 +804,7 @@ pub(crate) fn impl_tputs_nif_2<'call>(
     use dreamvm_core_bif::term_ops::ListItem;
     let Some(mut cap) = args
         .first()
-        .and_then(|w| crate::core_bifs::flatten_iodata_ref(env, w.raw()))
+        .and_then(|w| crate::core_bifs::flatten_iodata_ref(env, w.raw(BIF_RAW)))
     else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -803,7 +813,7 @@ pub(crate) fn impl_tputs_nif_2<'call>(
     }
     let mut params = Vec::new();
     let mut ok = true;
-    if let Some(list) = args.get(1).map(|v| v.raw()) {
+    if let Some(list) = args.get(1).map(|v| v.raw(BIF_RAW)) {
         // Visiting one parameter past the limit rejects a longer list. A
         // parameter is a C `long` that ncurses narrows to `int`, so it wraps.
         env.visit_list(list, TPARM_MAX_PARAMS + 1, |item| {

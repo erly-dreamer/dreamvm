@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::term_ops::MAX_BINARY_BYTES;
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw, raise_nif_error_raw};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::binary::{read_binary, try_alloc_binary_raw};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_TUPLE,
@@ -292,7 +292,7 @@ fn publish_tracked_output(
 }
 
 fn raise_error_name<'call>(env: &CoreBifEnv<'_, 'call, '_>, name: &str) -> BifRet<'call> {
-    raise_cold_raw(ExcClass::Error, RawWord::atom(env.atoms.intern(name)))
+    raise_cold_raw(ExcClass::Error, RawWord::atom(env.meta.atoms.intern(name)))
 }
 
 fn raise_crypto_nif_error<'call>(
@@ -303,13 +303,13 @@ fn raise_crypto_nif_error<'call>(
     argument: i64,
     message: &str,
 ) -> BifRet<'call> {
-    let kind_atom = RawWord::atom(env.atoms.intern(kind));
+    let kind_atom = RawWord::atom(env.meta.atoms.intern(kind));
     let Ok(file_list) = env.alloc_charlist(file) else {
         return BifRet::err(BifErr::SystemLimit);
     };
-    let k_file = RawWord::atom(env.atoms.intern("c_file_name"));
-    let k_line = RawWord::atom(env.atoms.intern("c_file_line_num"));
-    let k_arg = RawWord::atom(env.atoms.intern("c_function_arg_num"));
+    let k_file = RawWord::atom(env.meta.atoms.intern("c_file_name"));
+    let k_line = RawWord::atom(env.meta.atoms.intern("c_file_line_num"));
+    let k_arg = RawWord::atom(env.meta.atoms.intern("c_function_arg_num"));
     let Ok(loc) = env.alloc_map_from_pairs(&[
         (k_file, file_list),
         (k_line, RawWord::small(line)),
@@ -369,10 +369,13 @@ fn impl_hash_nif<'call>(
     let [algo_v, data_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(mut state) = env.atom_str(algo_v.raw()).and_then(|s| new_hash_state(&s)) else {
+    let Some(mut state) = env
+        .atom_str(algo_v.raw(BIF_RAW))
+        .and_then(|s| new_hash_state(&s))
+    else {
         return raise_hash_nif(env, CryptoHashNifErrorKind::OneShotBadDigestType);
     };
-    let Some(bytes) = env.as_aligned_bytes(data_v.raw()) else {
+    let Some(bytes) = env.as_aligned_bytes(data_v.raw(BIF_RAW)) else {
         return raise_hash_nif(env, CryptoHashNifErrorKind::OneShotNotIolist);
     };
     state.update(&bytes);
@@ -386,7 +389,7 @@ fn impl_hash_init_nif<'call>(
     let [algo_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(algo_str) = env.atom_str(algo_v.raw()) else {
+    let Some(algo_str) = env.atom_str(algo_v.raw(BIF_RAW)) else {
         return raise_hash_nif(env, CryptoHashNifErrorKind::InitBadDigestType);
     };
     let Some(inner) = new_hash_state(&algo_str) else {
@@ -403,11 +406,12 @@ fn impl_hash_update_nif<'call>(
     let [state_v, data_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(mut state) = env.with_resource::<CoreHashRes, _>(state_v.raw(), |r| r.inner.clone())
+    let Some(mut state) =
+        env.with_resource::<CoreHashRes, _>(state_v.raw(BIF_RAW), |r| r.inner.clone())
     else {
         return raise_hash_nif(env, CryptoHashNifErrorKind::UpdateBadState);
     };
-    let Some(bytes) = env.as_aligned_bytes(data_v.raw()) else {
+    let Some(bytes) = env.as_aligned_bytes(data_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     state.update(&bytes);
@@ -422,7 +426,8 @@ fn impl_hash_final_nif<'call>(
     let [state_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(state) = env.with_resource::<CoreHashRes, _>(state_v.raw(), |r| r.inner.clone())
+    let Some(state) =
+        env.with_resource::<CoreHashRes, _>(state_v.raw(BIF_RAW), |r| r.inner.clone())
     else {
         return raise_hash_nif(env, CryptoHashNifErrorKind::FinalBadState);
     };
@@ -494,11 +499,12 @@ fn impl_hash_final_xof_nif<'call>(
     let [state_v, bits_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(state) = env.with_resource::<CoreHashRes, _>(state_v.raw(), |r| r.inner.clone())
+    let Some(state) =
+        env.with_resource::<CoreHashRes, _>(state_v.raw(BIF_RAW), |r| r.inner.clone())
     else {
         return raise_hash_nif(env, CryptoHashNifErrorKind::XofBadState);
     };
-    let Some(out_bits) = read_u32_ref(env, bits_v.raw()) else {
+    let Some(out_bits) = read_u32_ref(env, bits_v.raw(BIF_RAW)) else {
         return raise_hash_nif(env, CryptoHashNifErrorKind::XofBadLength);
     };
     let out_len = (out_bits >> 3) as usize;
@@ -663,12 +669,12 @@ fn init_cipher_from_args(
 ) -> Result<StreamState, CipherFailure> {
     let opt_raw = args
         .get(option_index)
-        .map(|v| v.raw())
+        .map(|v| v.raw(BIF_RAW))
         .ok_or(CipherFailure::Badarg)?;
     let options = parse_cipher_options(env, opt_raw, option_index as i64)?;
     let key = args
         .get(1)
-        .and_then(|v| flatten_iodata_ref(env, v.raw()))
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
         .ok_or_else(|| api_badarg(230, 1, "Bad key"))?;
     let owned_name;
     let cipher_name = match cipher_override {
@@ -676,12 +682,15 @@ fn init_cipher_from_args(
         None => {
             owned_name = args
                 .first()
-                .and_then(|v| env.atom_str(v.raw()))
+                .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
                 .ok_or_else(|| api_badarg(237, 0, "Cipher id is not an atom"))?;
             owned_name.as_str()
         }
     };
-    let iv_raw = args.get(2).map(|v| v.raw()).ok_or(CipherFailure::Badarg)?;
+    let iv_raw = args
+        .get(2)
+        .map(|v| v.raw(BIF_RAW))
+        .ok_or(CipherFailure::Badarg)?;
     let iv_is_undef = env.is_atom_str(iv_raw, "undefined");
     let iv_bytes = flatten_iodata_ref(env, iv_raw);
     init_stream_state_raw(cipher_name, &key, iv_bytes.as_deref(), iv_is_undef, options)
@@ -694,7 +703,7 @@ fn impl_ng_crypto_init_nif<'call>(
     let Some(arg0) = args.first() else {
         return BifRet::err(BifErr::BadArg);
     };
-    if let Some(cipher_name) = env.atom_str(arg0.raw()) {
+    if let Some(cipher_name) = env.atom_str(arg0.raw(BIF_RAW)) {
         return match init_cipher_from_args(env, args, Some(&cipher_name), 3) {
             Ok(state) => {
                 let res = env.alloc_resource(CoreCipherRes::new(state));
@@ -705,7 +714,7 @@ fn impl_ng_crypto_init_nif<'call>(
     }
     let Some(encrypt) = args
         .get(3)
-        .and_then(|v| env.atom_str(v.raw()))
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
         .and_then(|s| match s.as_str() {
             "true" => Some(true),
             "false" => Some(false),
@@ -713,7 +722,7 @@ fn impl_ng_crypto_init_nif<'call>(
         })
     else {
         let has_res = env
-            .with_resource::<CoreCipherRes, _>(arg0.raw(), |_| ())
+            .with_resource::<CoreCipherRes, _>(arg0.raw(BIF_RAW), |_| ())
             .is_some();
         if !has_res {
             return raise_cipher(env, api_badarg(707, 0, "Expected cipher name atom"));
@@ -722,7 +731,7 @@ fn impl_ng_crypto_init_nif<'call>(
     };
     // Take the context, not the resource table's shard lock, before waiting
     // on the context's own mutex.
-    let Some(res) = env.get_resource_arc::<CoreCipherRes>(arg0.raw()) else {
+    let Some(res) = env.get_resource_arc::<CoreCipherRes>(arg0.raw(BIF_RAW)) else {
         return raise_cipher(env, api_badarg(707, 0, "Expected cipher name atom"));
     };
     res.lock().reset_direction(encrypt);
@@ -888,7 +897,10 @@ fn impl_ng_crypto_update_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(data) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(data) = args
+        .get(1)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         return raise_cipher(env, api_badarg(745, 1, "expected binary"));
     };
     if let Err(err) = check_update_input_len(data.len()) {
@@ -898,11 +910,11 @@ fn impl_ng_crypto_update_nif<'call>(
         return raise_cipher(env, api_badarg(729, 0, "Bad State"));
     };
     if data.len() > CIPHER_UPDATE_SLICE_THRESHOLD {
-        return start_sliced_cipher_update(env, state_v.raw(), data);
+        return start_sliced_cipher_update(env, state_v.raw(BIF_RAW), data);
     }
     run_cipher_state_and_publish(
         env,
-        state_v.raw(),
+        state_v.raw(BIF_RAW),
         729,
         |state| state.max_update_output_len(data.len()),
         |next| next.update(&data),
@@ -918,7 +930,7 @@ fn impl_ng_crypto_final_nif<'call>(
     };
     run_cipher_state_and_publish(
         env,
-        state_v.raw(),
+        state_v.raw(BIF_RAW),
         771,
         StreamState::max_final_output_len,
         StreamState::finalize,
@@ -931,27 +943,28 @@ fn impl_ng_crypto_get_data_nif<'call>(
 ) -> BifRet<'call> {
     let Some(data) = args
         .first()
-        .and_then(|v| env.get_resource_arc::<CoreCipherRes>(v.raw()))
+        .and_then(|v| env.get_resource_arc::<CoreCipherRes>(v.raw(BIF_RAW)))
         .map(|res| res.lock().state().data())
     else {
         return raise_cipher(env, api_badarg(882, 0, "Bad State"));
     };
-    let k_enc = RawWord::atom(env.atoms.intern("encrypt"));
+    let k_enc = RawWord::atom(env.meta.atoms.intern("encrypt"));
     let v_enc = RawWord::atom(
-        env.atoms
+        env.meta
+            .atoms
             .intern(if data.encrypt { "true" } else { "false" }),
     );
-    let k_ps = RawWord::atom(env.atoms.intern("padding_size"));
+    let k_ps = RawWord::atom(env.meta.atoms.intern("padding_size"));
     let v_ps = env.alloc_i64(data.padding_size);
-    let k_pt = RawWord::atom(env.atoms.intern("padding_type"));
-    let v_pt = RawWord::atom(env.atoms.intern(match data.padding {
+    let k_pt = RawWord::atom(env.meta.atoms.intern("padding_type"));
+    let v_pt = RawWord::atom(env.meta.atoms.intern(match data.padding {
         CipherPadding::Undefined => "undefined",
         CipherPadding::None => "none",
         CipherPadding::Pkcs => "pkcs_padding",
         CipherPadding::Zero => "zero",
         CipherPadding::Random => "random",
     }));
-    let k_sz = RawWord::atom(env.atoms.intern("size"));
+    let k_sz = RawWord::atom(env.meta.atoms.intern("size"));
     let v_sz = env.alloc_i64(data.size);
     match env.alloc_map_from_pairs(&[(k_enc, v_enc), (k_ps, v_ps), (k_pt, v_pt), (k_sz, v_sz)]) {
         Ok(m) => env.ret_raw(m),
@@ -963,7 +976,10 @@ fn impl_ng_crypto_one_time_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(data) = args.get(3).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(data) = args
+        .get(3)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         return raise_cipher(env, api_badarg(851, 3, "expected binary as data"));
     };
     if data.len() > i32::MAX as usize {
@@ -983,36 +999,55 @@ fn impl_aead_cipher_nif_7<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let encrypt = match args.get(6).and_then(|v| env.atom_str(v.raw())).as_deref() {
+    let encrypt = match args
+        .get(6)
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
+        .as_deref()
+    {
         Some("true" | "undefined") => true,
         Some("false") => false,
         _ => return raise_cipher(env, aead_badarg(180, 6, "Bad enc flag")),
     };
-    let Some(cipher) = args.first().and_then(|v| env.atom_str(v.raw())) else {
+    let Some(cipher) = args.first().and_then(|v| env.atom_str(v.raw(BIF_RAW))) else {
         return raise_cipher(env, aead_badarg(187, 0, "non-atom cipher type"));
     };
-    let Some(key) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(key) = args
+        .get(1)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         return raise_cipher(env, aead_badarg(189, 1, "non-binary key"));
     };
-    let Some(iv) = args.get(2).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(iv) = args
+        .get(2)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         return raise_cipher(env, aead_badarg(191, 2, "non-binary iv"));
     };
-    let Some(data) = args.get(3).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(data) = args
+        .get(3)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         return raise_cipher(env, aead_badarg(193, 3, "non-binary text"));
     };
-    let Some(aad) = args.get(4).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(aad) = args
+        .get(4)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         return raise_cipher(env, aead_badarg(197, 4, "non-binary AAD"));
     };
     let tag_vec: Option<Vec<u8>>;
     let tag_len_opt: Option<usize>;
     if encrypt {
-        let Some(len) = args.get(5).and_then(|v| read_u32_ref(env, v.raw())) else {
+        let Some(len) = args.get(5).and_then(|v| read_u32_ref(env, v.raw(BIF_RAW))) else {
             return raise_cipher(env, aead_badarg(201, 5, "Bad Tag length"));
         };
         tag_len_opt = Some(len as usize);
         tag_vec = None;
     } else {
-        let Some(t) = args.get(5).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+        let Some(t) = args
+            .get(5)
+            .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+        else {
             return raise_cipher(env, aead_badarg(205, 5, "non-binary Tag"));
         };
         tag_len_opt = None;
@@ -1058,18 +1093,25 @@ fn impl_aead_cipher_init_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let encrypt = match args.get(3).and_then(|v| env.atom_str(v.raw())).as_deref() {
+    let encrypt = match args
+        .get(3)
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
+        .as_deref()
+    {
         Some("true") => true,
         Some("false") => false,
         _ => return raise_cipher(env, aead_badarg(95, 3, "Bad enc flag")),
     };
-    let Some(cipher) = args.first().and_then(|v| env.atom_str(v.raw())) else {
+    let Some(cipher) = args.first().and_then(|v| env.atom_str(v.raw(BIF_RAW))) else {
         return raise_cipher(env, aead_badarg(102, 0, "non-atom cipher type"));
     };
-    let Some(key) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(key) = args
+        .get(1)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_cipher(env, aead_badarg(105, 1, "non-binary key"));
     };
-    let Some(tag_len_u32) = args.get(2).and_then(|v| read_u32_ref(env, v.raw())) else {
+    let Some(tag_len_u32) = args.get(2).and_then(|v| read_u32_ref(env, v.raw(BIF_RAW))) else {
         return raise_cipher(env, aead_badarg(109, 2, "Bad Tag length"));
     };
     let tag_len = tag_len_u32 as usize;
@@ -1093,9 +1135,12 @@ fn impl_aead_cipher_nif_4<'call>(
         return raise_cipher(env, aead_badarg(244, 0, "Bad State"));
     };
     let has_state = env
-        .with_resource::<CoreAeadRes, _>(state_v.raw(), |_| true)
+        .with_resource::<CoreAeadRes, _>(state_v.raw(BIF_RAW), |_| true)
         .unwrap_or(false);
-    let Some(iv) = args.get(1).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(iv) = args
+        .get(1)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         // Validate state first per aead.c::aead_cipher_nif/4
         if !has_state {
             return raise_cipher(env, aead_badarg(244, 0, "Bad State"));
@@ -1105,16 +1150,22 @@ fn impl_aead_cipher_nif_4<'call>(
     if !has_state {
         return raise_cipher(env, aead_badarg(244, 0, "Bad State"));
     }
-    let Some(data) = args.get(2).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(data) = args
+        .get(2)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         return raise_cipher(env, aead_badarg(251, 2, "non-binary text"));
     };
     if data.len() > i32::MAX as usize {
         return raise_cipher(env, aead_badarg(251, 2, "non-binary text"));
     }
-    let Some(aad) = args.get(3).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(aad) = args
+        .get(3)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         return raise_cipher(env, aead_badarg(256, 3, "non-binary AAD"));
     };
-    let Some(outcome) = env.with_resource::<CoreAeadRes, _>(state_v.raw(), |res| {
+    let Some(outcome) = env.with_resource::<CoreAeadRes, _>(state_v.raw(BIF_RAW), |res| {
         let state = &res.state;
         let split = if state.encrypt {
             None
@@ -1147,8 +1198,8 @@ fn impl_hash_equals_nif<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let (Some(a), Some(b)) = (
-        env.as_aligned_bytes(a_v.raw()),
-        env.as_aligned_bytes(b_v.raw()),
+        env.as_aligned_bytes(a_v.raw(BIF_RAW)),
+        env.as_aligned_bytes(b_v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -1167,8 +1218,8 @@ fn impl_do_exor<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let (Some(a), Some(b)) = (
-        env.as_aligned_bytes(a_v.raw()),
-        env.as_aligned_bytes(b_v.raw()),
+        env.as_aligned_bytes(a_v.raw(BIF_RAW)),
+        env.as_aligned_bytes(b_v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -1190,7 +1241,11 @@ fn impl_enable_fips_mode_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    match args.first().and_then(|v| env.atom_str(v.raw())).as_deref() {
+    match args
+        .first()
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
+        .as_deref()
+    {
         Some("true") => env.ret_raw(RawWord::atom(ATOM_FALSE)),
         Some("false") => env.ret_raw(RawWord::atom(ATOM_TRUE)),
         _ => BifRet::err(BifErr::BadArg),
@@ -1203,26 +1258,26 @@ fn impl_cipher_info_nif<'call>(
 ) -> BifRet<'call> {
     let Some(info) = args
         .first()
-        .and_then(|v| env.atom_str(v.raw()))
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
         .and_then(|s| crate::info::lookup_cipher_info(&s))
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let kb = RawWord::atom(env.atoms.intern("block_size"));
+    let kb = RawWord::atom(env.meta.atoms.intern("block_size"));
     let vb = env.alloc_i64(i64::from(info.block_size));
-    let ki = RawWord::atom(env.atoms.intern("iv_length"));
+    let ki = RawWord::atom(env.meta.atoms.intern("iv_length"));
     let vi = env.alloc_i64(i64::from(info.iv_length));
-    let kk = RawWord::atom(env.atoms.intern("key_length"));
+    let kk = RawWord::atom(env.meta.atoms.intern("key_length"));
     let vk = env.alloc_i64(i64::from(info.key_length));
-    let km = RawWord::atom(env.atoms.intern("mode"));
-    let vm = RawWord::atom(env.atoms.intern(info.mode));
-    let kp = RawWord::atom(env.atoms.intern("prop_aead"));
+    let km = RawWord::atom(env.meta.atoms.intern("mode"));
+    let vm = RawWord::atom(env.meta.atoms.intern(info.mode));
+    let kp = RawWord::atom(env.meta.atoms.intern("prop_aead"));
     let vp = RawWord::atom(if info.prop_aead {
         ATOM_TRUE
     } else {
         ATOM_FALSE
     });
-    let kt = RawWord::atom(env.atoms.intern("type"));
+    let kt = RawWord::atom(env.meta.atoms.intern("type"));
     let vt = match info.nid {
         Some(n) => env.alloc_i64(n),
         None => RawWord::atom(ATOM_UNDEFINED),
@@ -1239,16 +1294,16 @@ fn impl_hash_info<'call>(
 ) -> BifRet<'call> {
     let Some(info) = args
         .first()
-        .and_then(|v| env.atom_str(v.raw()))
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
         .and_then(|s| crate::info::lookup_hash_info(&s))
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let kb = RawWord::atom(env.atoms.intern("block_size"));
+    let kb = RawWord::atom(env.meta.atoms.intern("block_size"));
     let vb = env.alloc_i64(i64::from(info.block_size));
-    let ks = RawWord::atom(env.atoms.intern("size"));
+    let ks = RawWord::atom(env.meta.atoms.intern("size"));
     let vs = env.alloc_i64(i64::from(info.size));
-    let kt = RawWord::atom(env.atoms.intern("type"));
+    let kt = RawWord::atom(env.meta.atoms.intern("type"));
     let vt = match info.nid {
         Some(n) => env.alloc_i64(n),
         None => RawWord::atom(ATOM_UNDEFINED),
@@ -1339,7 +1394,7 @@ fn strong_rand_bytes<'call>(
     args: &[BifVal<'call>],
     fill: impl FnOnce(&mut [u8]) -> Result<(), ()>,
 ) -> BifRet<'call> {
-    let Some(count) = args.first().and_then(|v| env.as_i64(v.raw())) else {
+    let Some(count) = args.first().and_then(|v| env.as_i64(v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !(0..=i64::from(i32::MAX)).contains(&count) {
@@ -1364,7 +1419,10 @@ fn impl_strong_rand_range_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(range) = args.first().and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(range) = args
+        .first()
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     if range.len() > i32::MAX as usize {
@@ -1385,8 +1443,8 @@ fn impl_rand_uniform_nif<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let (Some(from_b), Some(to_b)) = (
-        env.as_aligned_bytes(from_v.raw()),
-        env.as_aligned_bytes(to_v.raw()),
+        env.as_aligned_bytes(from_v.raw(BIF_RAW)),
+        env.as_aligned_bytes(to_v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -1416,13 +1474,13 @@ fn impl_mod_exp_nif<'call>(
     let [base_v, exp_v, mod_v, fmt_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(base) = env.as_aligned_bytes(base_v.raw()) else {
+    let Some(base) = env.as_aligned_bytes(base_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(exp) = env.as_aligned_bytes(exp_v.raw()) else {
+    let Some(exp) = env.as_aligned_bytes(exp_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(mod_b) = env.as_aligned_bytes(mod_v.raw()) else {
+    let Some(mod_b) = env.as_aligned_bytes(mod_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if base.len() > i32::MAX as usize
@@ -1431,7 +1489,7 @@ fn impl_mod_exp_nif<'call>(
     {
         return BifRet::err(BifErr::BadArg);
     }
-    let Some(format @ (0 | 4)) = env.as_i64(fmt_v.raw()) else {
+    let Some(format @ (0 | 4)) = env.as_i64(fmt_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let modulus = BigUint::from_bytes_be(&mod_b);
@@ -1468,20 +1526,26 @@ fn impl_mac_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(data) = args.get(3).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(data) = args
+        .get(3)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     if data.len() > i32::MAX as usize {
         return BifRet::err(BifErr::BadArg);
     }
-    let Some(key) = args.get(2).and_then(|v| flatten_iodata_ref(env, v.raw())) else {
+    let Some(key) = args
+        .get(2)
+        .and_then(|v| flatten_iodata_ref(env, v.raw(BIF_RAW)))
+    else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(mac_type) = args.first().and_then(|v| env.atom_str(v.raw())) else {
+    let Some(mac_type) = args.first().and_then(|v| env.atom_str(v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let subtype = match mac_type.as_str() {
-        "hmac" | "cmac" => match args.get(1).and_then(|v| env.atom_str(v.raw())) {
+        "hmac" | "cmac" => match args.get(1).and_then(|v| env.atom_str(v.raw(BIF_RAW))) {
             Some(s) => s,
             None => return BifRet::err(BifErr::BadArg),
         },
@@ -1565,7 +1629,7 @@ fn pbkdf2_job<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> Result<(Pbkdf2Job, bool), BifRet<'call>> {
-    let iter_count = match args.get(3).map(|v| read_u64_positive(env, v.raw())) {
+    let iter_count = match args.get(3).map(|v| read_u64_positive(env, v.raw(BIF_RAW))) {
         Some(Ok(v)) => v,
         Some(Err(true)) => {
             return Err(raise_crypto_nif_error(
@@ -1588,7 +1652,7 @@ fn pbkdf2_job<'call>(
             ));
         }
     };
-    let out_len = match args.get(4).map(|v| read_u64_positive(env, v.raw())) {
+    let out_len = match args.get(4).map(|v| read_u64_positive(env, v.raw(BIF_RAW))) {
         Some(Ok(v)) => v,
         Some(Err(true)) => {
             return Err(raise_crypto_nif_error(
@@ -1611,7 +1675,7 @@ fn pbkdf2_job<'call>(
             ));
         }
     };
-    let digest = match args.first().and_then(|v| env.atom_str(v.raw())) {
+    let digest = match args.first().and_then(|v| env.atom_str(v.raw(BIF_RAW))) {
         Some(name) => match Pbkdf2Digest::public(&name) {
             Some(d) => d,
             None if Pbkdf2Digest::registered_but_ineligible(&name) => {
@@ -1646,7 +1710,10 @@ fn pbkdf2_job<'call>(
             ));
         }
     };
-    let Some(pw) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(pw) = args
+        .get(1)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return Err(raise_crypto_nif_error(
             env,
             "pbkdf2_hmac.c",
@@ -1656,7 +1723,10 @@ fn pbkdf2_job<'call>(
             "Not binary",
         ));
     };
-    let Some(salt) = args.get(2).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(salt) = args
+        .get(2)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return Err(raise_crypto_nif_error(
             env,
             "pbkdf2_hmac.c",
@@ -1802,10 +1872,13 @@ fn impl_rsa_generate_key_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(bits @ 256..) = args.first().and_then(|v| read_u32_ref(env, v.raw())) else {
+    let Some(bits @ 256..) = args.first().and_then(|v| read_u32_ref(env, v.raw(BIF_RAW))) else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(exp_b) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(exp_b) = args
+        .get(1)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
     let req = RsaRequest {
@@ -1856,26 +1929,26 @@ fn impl_dh_generate_key_nif<'call>(
     // never equals the supplied one). So the term is validated here, without
     // copying it, and then not used.
     if let Some(private) = args.first()
-        && !env.is_binary(private.raw())
-        && !env.is_atom_str(private.raw(), "undefined")
+        && !env.is_binary(private.raw(BIF_RAW))
+        && !env.is_atom_str(private.raw(BIF_RAW), "undefined")
     {
         return raise_key_failure(env, KeyFailure::DhPrivateKey);
     }
     let (prime, generator) = match args
         .get(1)
         .ok_or(KeyFailure::Badarg)
-        .and_then(|v| read_dh_params_ref(env, v.raw()))
+        .and_then(|v| read_dh_params_ref(env, v.raw(BIF_RAW)))
     {
         Ok(v) => v,
         Err(f) => return raise_key_failure(env, f),
     };
-    let Some(mpint) = args.get(2).and_then(|v| read_u32_ref(env, v.raw())) else {
+    let Some(mpint) = args.get(2).and_then(|v| read_u32_ref(env, v.raw(BIF_RAW))) else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
     // `dh.c` takes any unsigned length up to `LONG_MAX` and clamps it below.
     let Some(length) = args
         .get(3)
-        .and_then(|v| env.as_u64(v.raw()))
+        .and_then(|v| env.as_u64(v.raw(BIF_RAW)))
         .filter(|&length| length <= i64::MAX as u64)
     else {
         return raise_key_failure(env, KeyFailure::Badarg);
@@ -1918,16 +1991,22 @@ fn impl_dh_compute_key_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(other_b) = args.first().and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(other_b) = args
+        .first()
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(priv_b) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(priv_b) = args
+        .get(1)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
     let (prime, _) = match args
         .get(2)
         .ok_or(KeyFailure::Badarg)
-        .and_then(|v| read_dh_params_ref(env, v.raw()))
+        .and_then(|v| read_dh_params_ref(env, v.raw(BIF_RAW)))
     {
         Ok(v) => v,
         Err(f) => return raise_key_failure(env, f),
@@ -1945,7 +2024,7 @@ fn impl_ec_generate_key_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(curve_t) = args.first().map(|v| v.raw()) else {
+    let Some(curve_t) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
     let Some(curve) = env.tuple_element(curve_t, 1).and_then(|t| env.atom_str(t)) else {
@@ -1954,7 +2033,7 @@ fn impl_ec_generate_key_nif<'call>(
     let private = match args
         .get(1)
         .ok_or(KeyFailure::Badarg)
-        .and_then(|v| read_opt_bin_key(env, v.raw()))
+        .and_then(|v| read_opt_bin_key(env, v.raw(BIF_RAW)))
     {
         Ok(v) => v,
         Err(f) => return raise_key_failure(env, f),
@@ -1977,10 +2056,13 @@ fn impl_ecdh_compute_key_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(other) = args.first().and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(other) = args
+        .first()
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(curve_t) = args.get(1).map(|v| v.raw()) else {
+    let Some(curve_t) = args.get(1).map(|v| v.raw(BIF_RAW)) else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
     let Some(def) = env.tuple_element(curve_t, 0) else {
@@ -1992,7 +2074,10 @@ fn impl_ecdh_compute_key_nif<'call>(
     let Some(curve) = env.tuple_element(curve_t, 1).and_then(|t| env.atom_str(t)) else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(private) = args.get(2).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(private) = args
+        .get(2)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
     match compute_ec_named(&curve, &other, &private) {
@@ -2005,7 +2090,7 @@ fn impl_evp_generate_key_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(curve) = args.first().and_then(|v| env.atom_str(v.raw())) else {
+    let Some(curve) = args.first().and_then(|v| env.atom_str(v.raw(BIF_RAW))) else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
     if !matches!(
@@ -2038,7 +2123,7 @@ fn impl_evp_generate_key_nif<'call>(
     let private = match args
         .get(1)
         .ok_or(KeyFailure::Badarg)
-        .and_then(|v| read_opt_bin_key(env, v.raw()))
+        .and_then(|v| read_opt_bin_key(env, v.raw(BIF_RAW)))
     {
         Ok(v) => v,
         // OTP reads the private key as a binary for every `evp.c` key type.
@@ -2055,13 +2140,19 @@ fn impl_evp_compute_key_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(curve) = args.first().and_then(|v| env.atom_str(v.raw())) else {
+    let Some(curve) = args.first().and_then(|v| env.atom_str(v.raw(BIF_RAW))) else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(other) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(other) = args
+        .get(1)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
-    let Some(private) = args.get(2).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(private) = args
+        .get(2)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_key_failure(env, KeyFailure::Badarg);
     };
     match compute_evp_key(&curve, &other, &private) {
@@ -2076,12 +2167,15 @@ fn impl_encapsulate_key_nif<'call>(
 ) -> BifRet<'call> {
     let Some(variant) = args
         .first()
-        .and_then(|v| env.atom_str(v.raw()))
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
         .and_then(|s| MlKemVariant::from_atom(&s))
     else {
         return raise_error_name(env, "error");
     };
-    let Some(public) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(public) = args
+        .get(1)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_error_name(env, "error");
     };
     match encapsulate(variant, &public) {
@@ -2096,15 +2190,21 @@ fn impl_decapsulate_key_nif<'call>(
 ) -> BifRet<'call> {
     let Some(variant) = args
         .first()
-        .and_then(|v| env.atom_str(v.raw()))
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
         .and_then(|s| MlKemVariant::from_atom(&s))
     else {
         return raise_error_name(env, "error");
     };
-    let Some(private) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(private) = args
+        .get(1)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_error_name(env, "error");
     };
-    let Some(ciphertext) = args.get(2).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(ciphertext) = args
+        .get(2)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_error_name(env, "error");
     };
     match decapsulate(variant, &private, &ciphertext) {
@@ -2367,16 +2467,18 @@ fn run_pkey_sign(
 ) -> Result<Vec<u8>, PkeyFailure> {
     let algorithm = args
         .first()
-        .and_then(|v| env.atom_str(v.raw()))
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
         .ok_or(PkeyFailure::Badarg)?;
     let digest = args
         .get(1)
-        .and_then(|v| env.atom_str(v.raw()))
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
         .ok_or(PkeyFailure::Badarg)?;
     check_digest(&algorithm, &digest)?;
     let source = read_pkey_input(
         env,
-        args.get(2).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?,
+        args.get(2)
+            .map(|v| v.raw(BIF_RAW))
+            .ok_or(PkeyFailure::Badarg)?,
     )?;
     let prehashed = source.prehashed;
     let input = if algorithm == "dss" {
@@ -2387,13 +2489,18 @@ fn run_pkey_sign(
     };
     let options = read_pkey_options(
         env,
-        args.get(4).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?,
+        args.get(4)
+            .map(|v| v.raw(BIF_RAW))
+            .ok_or(PkeyFailure::Badarg)?,
         4,
         &algorithm,
         &digest,
     )?;
     check_algorithm(&algorithm)?;
-    let key_ref = args.get(3).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?;
+    let key_ref = args
+        .get(3)
+        .map(|v| v.raw(BIF_RAW))
+        .ok_or(PkeyFailure::Badarg)?;
     match algorithm.as_str() {
         "rsa" => {
             let key = rsa_private_from_parts(&read_bin_list(env, key_ref, 16)?)?;
@@ -2450,16 +2557,18 @@ fn run_pkey_verify(
 ) -> Result<bool, PkeyFailure> {
     let algorithm = args
         .first()
-        .and_then(|v| env.atom_str(v.raw()))
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
         .ok_or(PkeyFailure::Badarg)?;
     let digest = args
         .get(1)
-        .and_then(|v| env.atom_str(v.raw()))
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
         .ok_or(PkeyFailure::Badarg)?;
     check_digest(&algorithm, &digest)?;
     let source = read_pkey_input(
         env,
-        args.get(2).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?,
+        args.get(2)
+            .map(|v| v.raw(BIF_RAW))
+            .ok_or(PkeyFailure::Badarg)?,
     )?;
     let prehashed = source.prehashed;
     let input = if algorithm == "dss" {
@@ -2470,17 +2579,22 @@ fn run_pkey_verify(
     };
     let options = read_pkey_options(
         env,
-        args.get(5).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?,
+        args.get(5)
+            .map(|v| v.raw(BIF_RAW))
+            .ok_or(PkeyFailure::Badarg)?,
         5,
         &algorithm,
         &digest,
     )?;
     let signature = args
         .get(3)
-        .and_then(|v| env.as_aligned_bytes(v.raw()))
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
         .ok_or(PkeyFailure::Badarg)?;
     check_algorithm(&algorithm)?;
-    let key_ref = args.get(4).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?;
+    let key_ref = args
+        .get(4)
+        .map(|v| v.raw(BIF_RAW))
+        .ok_or(PkeyFailure::Badarg)?;
     match algorithm.as_str() {
         "rsa" => {
             let parts = read_bin_list(env, key_ref, 2)?;
@@ -2723,24 +2837,31 @@ fn impl_pkey_crypt_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    match args.first().and_then(|v| env.atom_str(v.raw())).as_deref() {
+    match args
+        .first()
+        .and_then(|v| env.atom_str(v.raw(BIF_RAW)))
+        .as_deref()
+    {
         Some("rsa") => {}
         Some("dss" | "ecdsa" | "eddsa") => return raise_crypt(env, CryptFailure::Notsup),
         _ => return raise_crypt(env, rsa_nif_badarg(244, 0, "Bad algorithm")),
     }
-    let Some(input) = args.get(1).and_then(|v| env.as_aligned_bytes(v.raw())) else {
+    let Some(input) = args
+        .get(1)
+        .and_then(|v| env.as_aligned_bytes(v.raw(BIF_RAW)))
+    else {
         return raise_crypt(env, rsa_nif_badarg(1348, 1, "Expected binary"));
     };
     let private = args
         .get(4)
-        .is_some_and(|v| env.is_atom_str(v.raw(), "true"));
+        .is_some_and(|v| env.is_atom_str(v.raw(BIF_RAW), "true"));
     let encrypt = args
         .get(5)
-        .is_some_and(|v| env.is_atom_str(v.raw(), "true"));
+        .is_some_and(|v| env.is_atom_str(v.raw(BIF_RAW), "true"));
     let parts = match args
         .get(2)
         .ok_or_else(|| rsa_nif_badarg(1185, 2, "Expected a list of binaries"))
-        .and_then(|r| read_rsa_crypt_parts(env, r.raw(), private))
+        .and_then(|r| read_rsa_crypt_parts(env, r.raw(BIF_RAW), private))
     {
         Ok(p) => p,
         Err(f) => return raise_crypt(env, f),
@@ -2748,7 +2869,7 @@ fn impl_pkey_crypt_nif<'call>(
     let options = match args
         .get(3)
         .ok_or_else(|| rsa_nif_badarg(1185, 3, "Expected a list"))
-        .and_then(|v| read_rsa_crypt_options(env, v.raw()))
+        .and_then(|v| read_rsa_crypt_options(env, v.raw(BIF_RAW)))
     {
         Ok(o) => o,
         Err(f) => return raise_crypt(env, f),
@@ -2983,28 +3104,30 @@ fn try_ng_crypto_one_time_nif_5_fast<'call>(
     let [cipher_v, key_v, iv_v, data_v, opt_v] = args else {
         return None;
     };
-    let encrypt = match opt_v.raw().as_atom() {
+    let encrypt = match opt_v.raw(BIF_RAW).as_atom() {
         Some(ATOM_TRUE) => true,
         Some(ATOM_FALSE) => false,
         _ => return None,
     };
-    let cipher_atom = cipher_v.raw().as_atom()?;
-    let iv_is_undef = iv_v.raw().as_atom() == Some(ATOM_UNDEFINED);
+    let cipher_atom = cipher_v.raw(BIF_RAW).as_atom()?;
+    let iv_is_undef = iv_v.raw(BIF_RAW).as_atom() == Some(ATOM_UNDEFINED);
     let direct_out = {
         let read = env.turn_read();
-        let key_view = read_binary(&read, read.brand(key_v.raw()))?;
+        let key_view = read_binary(&read, read.brand(key_v.raw(BIF_RAW)))?;
         let iv_view = if iv_is_undef {
             None
         } else {
-            Some(read_binary(&read, read.brand(iv_v.raw()))?)
+            Some(read_binary(&read, read.brand(iv_v.raw(BIF_RAW)))?)
         };
-        let data_view = read_binary(&read, read.brand(data_v.raw()))?;
+        let data_view = read_binary(&read, read.brand(data_v.raw(BIF_RAW)))?;
         let data = data_view.as_slice();
         if data.len() > i32::MAX as usize {
             return None;
         }
-        let fast_name =
-            CRYPTO_ATOM_TLS.with(|c| c.borrow_mut().resolve_fast_stream(env.atoms, cipher_atom));
+        let fast_name = CRYPTO_ATOM_TLS.with(|c| {
+            c.borrow_mut()
+                .resolve_fast_stream(env.meta.atoms, cipher_atom)
+        });
         let direct = match fast_name {
             Some(name) => match run_one_time_cipher_direct(
                 name,
@@ -3027,6 +3150,7 @@ fn try_ng_crypto_one_time_nif_5_fast<'call>(
                 padding: CipherPadding::Undefined,
             };
             let state = env
+                .meta
                 .atoms
                 .with_str(cipher_atom, |name| {
                     init_stream_state_raw(
@@ -3048,7 +3172,7 @@ fn try_ng_crypto_one_time_nif_5_fast<'call>(
     let Ok(w) = direct_out.alloc_on_heap(&mut env.ctx.heap) else {
         return Some(BifRet::err(BifErr::SystemLimit));
     };
-    Some(BifRet::ok(BifVal::from_raw_unchecked_call(w)))
+    Some(BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w)))
 }
 
 fn cbif_ng_crypto_one_time_nif_5<'call>(
@@ -3088,28 +3212,28 @@ fn try_aead_cipher_nif_7_fast<'call>(
     let [cipher_v, key_v, iv_v, data_v, aad_v, tag_v, enc_v] = args else {
         return None;
     };
-    let encrypt = match enc_v.raw().as_atom() {
+    let encrypt = match enc_v.raw(BIF_RAW).as_atom() {
         Some(ATOM_TRUE | ATOM_UNDEFINED) => true,
         Some(ATOM_FALSE) => false,
         _ => return None,
     };
-    let cipher_atom = cipher_v.raw().as_atom()?;
+    let cipher_atom = cipher_v.raw(BIF_RAW).as_atom()?;
     let out = {
         let read = env.turn_read();
-        let key_view = read_binary(&read, read.brand(key_v.raw()))?;
-        let iv_view = read_binary(&read, read.brand(iv_v.raw()))?;
-        let data_view = read_binary(&read, read.brand(data_v.raw()))?;
-        let aad_view = read_binary(&read, read.brand(aad_v.raw()))?;
+        let key_view = read_binary(&read, read.brand(key_v.raw(BIF_RAW)))?;
+        let iv_view = read_binary(&read, read.brand(iv_v.raw(BIF_RAW)))?;
+        let data_view = read_binary(&read, read.brand(data_v.raw(BIF_RAW)))?;
+        let aad_view = read_binary(&read, read.brand(aad_v.raw(BIF_RAW)))?;
         let key = key_view.as_slice();
         let iv = iv_view.as_slice();
         let data = data_view.as_slice();
         let aad = aad_view.as_slice();
         let (tag_len_opt, tag_view) = if encrypt {
-            let n = tag_v.raw().as_small()?;
+            let n = tag_v.raw(BIF_RAW).as_small()?;
             let len = u32::try_from(n).ok()? as usize;
             (Some(len), None)
         } else {
-            let tv = read_binary(&read, read.brand(tag_v.raw()))?;
+            let tv = read_binary(&read, read.brand(tag_v.raw(BIF_RAW)))?;
             (None, Some(tv))
         };
         let tag = match (tag_len_opt, tag_view.as_ref()) {
@@ -3129,7 +3253,7 @@ fn try_aead_cipher_nif_7_fast<'call>(
         }
         let algo = CRYPTO_ATOM_TLS.with(|c| {
             c.borrow_mut()
-                .resolve_aead(env.atoms, cipher_atom, key.len())
+                .resolve_aead(env.meta.atoms, cipher_atom, key.len())
         })?;
         match aead_run_direct(algo, key, iv, data, aad, &tag) {
             Ok(out) => out,
@@ -3146,16 +3270,16 @@ fn try_aead_cipher_nif_7_fast<'call>(
                 return Some(BifRet::err(BifErr::SystemLimit));
             };
             let tup = alloc_tuple2_on_heap(&mut env.ctx.heap, ct_w, tg_w);
-            Some(BifRet::ok(BifVal::from_raw_unchecked_call(tup)))
+            Some(BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup)))
         }
         AeadDirectOutput::Plain(plain) => {
             let Ok(w) = plain.alloc_on_heap(&mut env.ctx.heap) else {
                 return Some(BifRet::err(BifErr::SystemLimit));
             };
-            Some(BifRet::ok(BifVal::from_raw_unchecked_call(w)))
+            Some(BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w)))
         }
         AeadDirectOutput::AuthenticationFailed => Some(BifRet::ok(
-            BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_ERROR)),
+            BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_ERROR)),
         )),
     }
 }
@@ -3205,21 +3329,23 @@ fn try_aead_cipher_nif_4_fast<'call>(
     let [state_v, iv_v, data_v, aad_v] = args else {
         return None;
     };
-    let id = read_cold_handle_in_heap(&env.ctx.heap, state_v.raw())?;
+    let id = read_cold_handle_in_heap(&env.ctx.heap, state_v.raw(BIF_RAW))?;
     if id.kind != ColdKind::Resource {
         return None;
     }
     let out = {
         let read = env.turn_read();
-        let iv_view = read_binary(&read, read.brand(iv_v.raw()))?;
-        let data_view = read_binary(&read, read.brand(data_v.raw()))?;
-        let aad_view = read_binary(&read, read.brand(aad_v.raw()))?;
+        let iv_view = read_binary(&read, read.brand(iv_v.raw(BIF_RAW)))?;
+        let data_view = read_binary(&read, read.brand(data_v.raw(BIF_RAW)))?;
+        let aad_view = read_binary(&read, read.brand(aad_v.raw(BIF_RAW)))?;
         let data = data_view.as_slice();
         if data.len() > i32::MAX as usize {
             return None;
         }
-        env.resources
-            .with_resource::<CoreAeadRes, _>(id.slot_idx, id.generation, |res| {
+        env.meta.resources.with_resource::<CoreAeadRes, _>(
+            id.slot_idx,
+            id.generation,
+            |res| {
                 let state = &res.state;
                 let split = if state.encrypt {
                     None
@@ -3236,7 +3362,8 @@ fn try_aead_cipher_nif_4_fast<'call>(
                     Err(CipherFailure::Allocation) => Some(Err(())),
                     Err(_) => None,
                 }
-            })??
+            },
+        )??
     };
     let Ok(out) = out else {
         return Some(BifRet::err(BifErr::SystemLimit));
@@ -3246,10 +3373,10 @@ fn try_aead_cipher_nif_4_fast<'call>(
             let Ok(w) = bytes.alloc_on_heap(&mut env.ctx.heap) else {
                 return Some(BifRet::err(BifErr::SystemLimit));
             };
-            Some(BifRet::ok(BifVal::from_raw_unchecked_call(w)))
+            Some(BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w)))
         }
         AeadAppendedDirectOutput::AuthenticationFailed => Some(BifRet::ok(
-            BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_ERROR)),
+            BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_ERROR)),
         )),
     }
 }
@@ -3582,17 +3709,20 @@ mod zero_copy_aead_tests {
             .with_bif_ctx(|ctx| {
                 let mut env = CoreBifEnv {
                     ctx,
-                    self_pid: RawWord::nil(),
-                    atoms: &atoms,
-                    ets: &ets,
-                    resources: &resources,
-                    persistent_terms: None,
-                    regex_cache: None,
-                    extensions: None,
-                    is_dev_leaf: false,
-                    schedulers: 1,
-                    sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
-                    bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+                    meta: dreamvm_core_bif::CoreBifMeta {
+                        raise_term: dreamvm_core_bif::yielding::raise_bif_term,
+                        self_pid: RawWord::nil(),
+                        atoms: &atoms,
+                        ets: &ets,
+                        resources: &resources,
+                        persistent_terms: None,
+                        regex_cache: None,
+                        extensions: None,
+                        is_dev_leaf: false,
+                        schedulers: 1,
+                        sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
+                        bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+                    },
                     bad_culprit: RawWord::nil(),
                 };
 
@@ -3613,18 +3743,18 @@ mod zero_copy_aead_tests {
                 let enc_res = cbif_aead_cipher_nif_7(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher_aes_gcm),
-                        BifVal::from_raw_unchecked_call(k_w),
-                        BifVal::from_raw_unchecked_call(iv_w),
-                        BifVal::from_raw_unchecked_call(pt_w),
-                        BifVal::from_raw_unchecked_call(aad_w),
-                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher_aes_gcm),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, k_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, pt_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_TRUE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let tup = env.ctx.heap.object_tail(enc_res, TAG_TUPLE).unwrap();
                 let (ct_w, tg_w) = (tup[1], tup[2]);
                 assert_eq!(
@@ -3638,18 +3768,18 @@ mod zero_copy_aead_tests {
                 let dec_w = cbif_aead_cipher_nif_7(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher_aes_gcm),
-                        BifVal::from_raw_unchecked_call(k_w),
-                        BifVal::from_raw_unchecked_call(iv_w),
-                        BifVal::from_raw_unchecked_call(ct_w),
-                        BifVal::from_raw_unchecked_call(aad_w),
-                        BifVal::from_raw_unchecked_call(tg_w),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher_aes_gcm),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, k_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, ct_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, tg_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_FALSE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 {
                     let read = env.turn_read();
                     assert_eq!(
@@ -3663,18 +3793,18 @@ mod zero_copy_aead_tests {
                 let fail_w = cbif_aead_cipher_nif_7(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher_aes_gcm),
-                        BifVal::from_raw_unchecked_call(k_w),
-                        BifVal::from_raw_unchecked_call(iv_w),
-                        BifVal::from_raw_unchecked_call(ct_w),
-                        BifVal::from_raw_unchecked_call(aad_w),
-                        BifVal::from_raw_unchecked_call(bad_tg),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher_aes_gcm),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, k_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, ct_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, bad_tg),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_FALSE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 assert_eq!(fail_w, RawWord::atom(ATOM_ERROR));
 
                 // 2. Large > 64B ChaCha20-Poly1305 from byte-aligned SubBin -> RefcBin output
@@ -3686,18 +3816,18 @@ mod zero_copy_aead_tests {
                 let enc_big = cbif_aead_cipher_nif_7(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher_chacha),
-                        BifVal::from_raw_unchecked_call(k32_w),
-                        BifVal::from_raw_unchecked_call(iv_w),
-                        BifVal::from_raw_unchecked_call(sub_w),
-                        BifVal::from_raw_unchecked_call(aad_w),
-                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher_chacha),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, k32_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, sub_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_TRUE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let btup = env.ctx.heap.object_tail(enc_big, TAG_TUPLE).unwrap();
                 let (bct_w, btg_w) = (btup[1], btup[2]);
                 assert_eq!(
@@ -3707,18 +3837,18 @@ mod zero_copy_aead_tests {
                 let bdec_w = cbif_aead_cipher_nif_7(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher_chacha),
-                        BifVal::from_raw_unchecked_call(k32_w),
-                        BifVal::from_raw_unchecked_call(iv_w),
-                        BifVal::from_raw_unchecked_call(bct_w),
-                        BifVal::from_raw_unchecked_call(aad_w),
-                        BifVal::from_raw_unchecked_call(btg_w),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher_chacha),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, k32_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, bct_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, btg_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_FALSE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 {
                     let read = env.turn_read();
                     assert_eq!(
@@ -3733,29 +3863,29 @@ mod zero_copy_aead_tests {
                 let ctr_ct = cbif_ng_crypto_one_time_nif_5(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher_ctr),
-                        BifVal::from_raw_unchecked_call(k32_w),
-                        BifVal::from_raw_unchecked_call(iv16_w),
-                        BifVal::from_raw_unchecked_call(sub_w),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher_ctr),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, k32_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv16_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, sub_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_TRUE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let ctr_pt = cbif_ng_crypto_one_time_nif_5(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher_ctr),
-                        BifVal::from_raw_unchecked_call(k32_w),
-                        BifVal::from_raw_unchecked_call(iv16_w),
-                        BifVal::from_raw_unchecked_call(ctr_ct),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher_ctr),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, k32_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv16_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, ctr_ct),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_FALSE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 {
                     let read = env.turn_read();
                     assert_eq!(
@@ -3772,35 +3902,35 @@ mod zero_copy_aead_tests {
                     let enc = cbif_aead_cipher_nif_7(
                         &mut env,
                         &[
-                            BifVal::from_raw_unchecked_call(cipher_aes256_gcm),
-                            BifVal::from_raw_unchecked_call(k_dyn),
-                            BifVal::from_raw_unchecked_call(iv_w),
-                            BifVal::from_raw_unchecked_call(pt_w),
-                            BifVal::from_raw_unchecked_call(aad_w),
-                            BifVal::from_raw_unchecked_call(RawWord::small(16)),
-                            BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, cipher_aes256_gcm),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, k_dyn),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, pt_w),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(16)),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_TRUE)),
                         ],
                     )
                     .into_result()
                     .unwrap()
-                    .raw();
+                    .raw(dreamvm_core_bif::BIF_RAW);
                     let et = env.ctx.heap.object_tail(enc, TAG_TUPLE).unwrap();
                     let (c_w, t_w) = (et[1], et[2]);
                     let dec = cbif_aead_cipher_nif_7(
                         &mut env,
                         &[
-                            BifVal::from_raw_unchecked_call(cipher_aes256_gcm),
-                            BifVal::from_raw_unchecked_call(k_dyn),
-                            BifVal::from_raw_unchecked_call(iv_w),
-                            BifVal::from_raw_unchecked_call(c_w),
-                            BifVal::from_raw_unchecked_call(aad_w),
-                            BifVal::from_raw_unchecked_call(t_w),
-                            BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, cipher_aes256_gcm),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, k_dyn),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, c_w),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, t_w),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_FALSE)),
                         ],
                     )
                     .into_result()
                     .unwrap()
-                    .raw();
+                    .raw(dreamvm_core_bif::BIF_RAW);
                     let read = env.turn_read();
                     assert_eq!(
                         read_binary(&read, read.brand(dec)).unwrap().as_slice(),
@@ -3811,51 +3941,51 @@ mod zero_copy_aead_tests {
                 let enc_state = cbif_aead_cipher_init_nif_4(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher_aes256_gcm),
-                        BifVal::from_raw_unchecked_call(k32_w),
-                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher_aes256_gcm),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, k32_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_TRUE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let dec_state = cbif_aead_cipher_init_nif_4(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher_aes256_gcm),
-                        BifVal::from_raw_unchecked_call(k32_w),
-                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher_aes256_gcm),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, k32_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_FALSE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let tls_sealed = cbif_aead_cipher_nif_4(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(enc_state),
-                        BifVal::from_raw_unchecked_call(iv_w),
-                        BifVal::from_raw_unchecked_call(sub_w),
-                        BifVal::from_raw_unchecked_call(aad_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, enc_state),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, sub_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let tls_opened = cbif_aead_cipher_nif_4(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(dec_state),
-                        BifVal::from_raw_unchecked_call(iv_w),
-                        BifVal::from_raw_unchecked_call(tls_sealed),
-                        BifVal::from_raw_unchecked_call(aad_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, dec_state),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, tls_sealed),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 {
                     let read = env.turn_read();
                     assert_eq!(
@@ -3901,13 +4031,13 @@ mod zero_copy_aead_tests {
                 let _ = cbif_aead_cipher_nif_7(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(RawWord::atom(chacha_id_in_1)),
-                        BifVal::from_raw_unchecked_call(key_w),
-                        BifVal::from_raw_unchecked_call(iv_w),
-                        BifVal::from_raw_unchecked_call(pt_w),
-                        BifVal::from_raw_unchecked_call(aad_w),
-                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(chacha_id_in_1)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, key_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, pt_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_TRUE)),
                     ],
                 )
                 .into_result()
@@ -3943,18 +4073,18 @@ mod zero_copy_aead_tests {
                 let sealed = cbif_aead_cipher_nif_7(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(RawWord::atom(aes_id_in_2)),
-                        BifVal::from_raw_unchecked_call(key_w),
-                        BifVal::from_raw_unchecked_call(iv_w),
-                        BifVal::from_raw_unchecked_call(pt_w),
-                        BifVal::from_raw_unchecked_call(aad_w),
-                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(aes_id_in_2)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, key_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, pt_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_TRUE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let tup = env.ctx.heap.object_tail(sealed, TAG_TUPLE).unwrap();
                 let (ct_w, tag_w) = (tup[1], tup[2]);
                 // Verify directly against explicit `AesGcm` decryption:
@@ -3990,18 +4120,18 @@ mod zero_copy_aead_tests {
                 let auth_fail = cbif_aead_cipher_nif_7(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(RawWord::atom(aes_id_in_2)),
-                        BifVal::from_raw_unchecked_call(key_w),
-                        BifVal::from_raw_unchecked_call(iv_w),
-                        BifVal::from_raw_unchecked_call(ct_w),
-                        BifVal::from_raw_unchecked_call(aad_w),
-                        BifVal::from_raw_unchecked_call(bad_tag_w),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(aes_id_in_2)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, key_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, ct_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, aad_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, bad_tag_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_FALSE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 assert_eq!(auth_fail.as_atom(), Some(atoms.intern("error")));
             })
             .unwrap();
@@ -4031,8 +4161,8 @@ mod zero_copy_aead_tests {
                 let ret = cbif_hash_nif_2(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(bad_algo),
-                        BifVal::from_raw_unchecked_call(data_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, bad_algo),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, data_w),
                     ],
                 );
                 assert!(ret.is_cold_outcome());
@@ -4075,11 +4205,11 @@ mod zero_copy_aead_tests {
                 let ret_pbkdf2 = cbif_pbkdf2_hmac_nif_5(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(sha256_atom),
-                        BifVal::from_raw_unchecked_call(pw_w),
-                        BifVal::from_raw_unchecked_call(salt_w),
-                        BifVal::from_raw_unchecked_call(RawWord::small(0)),
-                        BifVal::from_raw_unchecked_call(RawWord::small(16)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, sha256_atom),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, pw_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, salt_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(0)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(16)),
                     ],
                 );
                 assert!(ret_pbkdf2.is_cold_outcome());
@@ -4105,9 +4235,9 @@ mod zero_copy_aead_tests {
                 let ret_ecdh = cbif_ecdh_compute_key_nif_3(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(other_w),
-                        BifVal::from_raw_unchecked_call(bad_curve),
-                        BifVal::from_raw_unchecked_call(my_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, other_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, bad_curve),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, my_w),
                     ],
                 );
                 assert!(ret_ecdh.is_cold_outcome());
@@ -4152,45 +4282,45 @@ mod zero_copy_aead_tests {
                 let st_false = cbif_ng_crypto_init_nif_4(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher),
-                        BifVal::from_raw_unchecked_call(key),
-                        BifVal::from_raw_unchecked_call(iv),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, key),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_FALSE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let dec_expected = cbif_ng_crypto_update_nif_2(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(st_false),
-                        BifVal::from_raw_unchecked_call(data),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, st_false),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, data),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
 
                 let st_undef = cbif_ng_crypto_init_nif_4(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher),
-                        BifVal::from_raw_unchecked_call(key),
-                        BifVal::from_raw_unchecked_call(iv),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_UNDEFINED)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, key),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_UNDEFINED)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let info = cbif_ng_crypto_get_data_nif_1(
                     &mut env,
-                    &[BifVal::from_raw_unchecked_call(st_undef)],
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, st_undef)],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let k_enc = RawWord::atom(atoms.intern("encrypt"));
                 assert_eq!(
                     flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, info, k_enc),
@@ -4201,13 +4331,13 @@ mod zero_copy_aead_tests {
                 let undef_out = cbif_ng_crypto_update_nif_2(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(st_undef),
-                        BifVal::from_raw_unchecked_call(data),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, st_undef),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, data),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 {
                     let read = env.turn_read();
                     assert_eq!(
@@ -4225,21 +4355,21 @@ mod zero_copy_aead_tests {
                 let _ = cbif_ng_crypto_init_nif_4(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(st_undef),
-                        BifVal::from_raw_unchecked_call(empty_bin),
-                        BifVal::from_raw_unchecked_call(empty_bin),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, st_undef),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, empty_bin),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, empty_bin),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_FALSE)),
                     ],
                 )
                 .into_result()
                 .unwrap();
                 let info_after_reset = cbif_ng_crypto_get_data_nif_1(
                     &mut env,
-                    &[BifVal::from_raw_unchecked_call(st_undef)],
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, st_undef)],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 assert_eq!(
                     flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, info_after_reset, k_enc),
                     Ok(RawWord::atom(ATOM_FALSE))
@@ -4252,22 +4382,22 @@ mod zero_copy_aead_tests {
                 let st_prop_undef = cbif_ng_crypto_init_nif_4(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher),
-                        BifVal::from_raw_unchecked_call(key),
-                        BifVal::from_raw_unchecked_call(iv),
-                        BifVal::from_raw_unchecked_call(opt_list),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, key),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, opt_list),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let info_prop = cbif_ng_crypto_get_data_nif_1(
                     &mut env,
-                    &[BifVal::from_raw_unchecked_call(st_prop_undef)],
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, st_prop_undef)],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 assert_eq!(
                     flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, info_prop, k_enc),
                     Ok(RawWord::atom(ATOM_TRUE))
@@ -4305,15 +4435,15 @@ mod zero_copy_aead_tests {
                 let st = cbif_ng_crypto_init_nif_4(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(cipher),
-                        BifVal::from_raw_unchecked_call(key),
-                        BifVal::from_raw_unchecked_call(iv),
-                        BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cipher),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, key),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, iv),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(ATOM_TRUE)),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
 
                 let tight = Arc::new(IsolateQuotaAccount::new(IsolateMemoryQuota {
                     max_binary_bytes: 32,
@@ -4323,19 +4453,21 @@ mod zero_copy_aead_tests {
                     cbif_ng_crypto_update_nif_2(
                         &mut env,
                         &[
-                            BifVal::from_raw_unchecked_call(st),
-                            BifVal::from_raw_unchecked_call(payload),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, st),
+                            BifVal::from_raw_unchecked_call(BIF_RAW, payload),
                         ],
                     )
                     .into_result()
                 });
                 assert_eq!(err, Err(BifErr::SystemLimit));
 
-                let info =
-                    cbif_ng_crypto_get_data_nif_1(&mut env, &[BifVal::from_raw_unchecked_call(st)])
-                        .into_result()
-                        .unwrap()
-                        .raw();
+                let info = cbif_ng_crypto_get_data_nif_1(
+                    &mut env,
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, st)],
+                )
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let k_size = RawWord::atom(atoms.intern("size"));
                 assert_eq!(
                     flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, info, k_size),
@@ -4383,7 +4515,7 @@ mod zero_copy_aead_tests {
                 ) -> Result<(), BifErr> {
                     let args: Vec<BifVal<'call>> = args
                         .iter()
-                        .map(|w| BifVal::from_raw_unchecked_call(*w))
+                        .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, *w))
                         .collect();
                     nif(env, &args).into_result().map(|_| ())
                 }
@@ -4418,12 +4550,12 @@ mod zero_copy_aead_tests {
                 let state = {
                     let args: Vec<BifVal<'_>> = state_args(true)
                         .iter()
-                        .map(|w| BifVal::from_raw_unchecked_call(*w))
+                        .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, *w))
                         .collect();
                     cbif_aead_cipher_init_nif_4(&mut env, &args)
                         .into_result()
                         .unwrap()
-                        .raw()
+                        .raw(dreamvm_core_bif::BIF_RAW)
                 };
                 type Fast =
                     for<'a> fn(&mut CoreBifEnv<'_, 'a, '_>, &[BifVal<'a>]) -> Option<BifRet<'a>>;
@@ -4446,7 +4578,7 @@ mod zero_copy_aead_tests {
                     })));
                     let args: Vec<BifVal<'_>> = args
                         .iter()
-                        .map(|w| BifVal::from_raw_unchecked_call(*w))
+                        .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, *w))
                         .collect();
                     let ret = with_isolate_quota(Some(&counting), || fast(&mut env, &args));
                     assert_eq!(
@@ -4531,15 +4663,15 @@ mod bif_contract_tests {
         cbif_ng_crypto_init_nif_4(
             env,
             &[
-                BifVal::from_raw_unchecked_call(RawWord::atom(atoms.intern(cipher))),
-                BifVal::from_raw_unchecked_call(key),
-                BifVal::from_raw_unchecked_call(iv),
-                BifVal::from_raw_unchecked_call(options),
+                BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(atoms.intern(cipher))),
+                BifVal::from_raw_unchecked_call(BIF_RAW, key),
+                BifVal::from_raw_unchecked_call(BIF_RAW, iv),
+                BifVal::from_raw_unchecked_call(BIF_RAW, options),
             ],
         )
         .into_result()
         .unwrap()
-        .raw()
+        .raw(dreamvm_core_bif::BIF_RAW)
     }
 
     fn update(env: &mut CoreBifEnv<'_, '_, '_>, state: RawWord, bytes: &[u8]) {
@@ -4547,8 +4679,8 @@ mod bif_contract_tests {
         cbif_ng_crypto_update_nif_2(
             env,
             &[
-                BifVal::from_raw_unchecked_call(state),
-                BifVal::from_raw_unchecked_call(data),
+                BifVal::from_raw_unchecked_call(BIF_RAW, state),
+                BifVal::from_raw_unchecked_call(BIF_RAW, data),
             ],
         )
         .into_result()
@@ -4557,7 +4689,8 @@ mod bif_contract_tests {
 
     /// Finalizes `state`; `true` when the BIF raised an exception.
     fn finalize_raises(env: &mut CoreBifEnv<'_, '_, '_>, state: RawWord) -> bool {
-        let ret = cbif_ng_crypto_final_nif_1(env, &[BifVal::from_raw_unchecked_call(state)]);
+        let ret =
+            cbif_ng_crypto_final_nif_1(env, &[BifVal::from_raw_unchecked_call(BIF_RAW, state)]);
         let raised = ret.is_cold_outcome();
         if raised {
             take_pending_cold_outcome().expect("pending exception");
@@ -4571,10 +4704,11 @@ mod bif_contract_tests {
         state: RawWord,
         key: &str,
     ) -> RawWord {
-        let info = cbif_ng_crypto_get_data_nif_1(env, &[BifVal::from_raw_unchecked_call(state)])
-            .into_result()
-            .unwrap()
-            .raw();
+        let info =
+            cbif_ng_crypto_get_data_nif_1(env, &[BifVal::from_raw_unchecked_call(BIF_RAW, state)])
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
         flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, info, RawWord::atom(atoms.intern(key)))
             .unwrap()
     }
@@ -4647,9 +4781,11 @@ mod bif_contract_tests {
     ) -> Result<RawWord, BifErr> {
         let args: Vec<_> = args
             .iter()
-            .map(|&w| BifVal::from_raw_unchecked_call(w))
+            .map(|&w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
             .collect();
-        f(env, &args).into_result().map(|v| v.raw())
+        f(env, &args)
+            .into_result()
+            .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
     }
 
     /// An XOF read the isolate would refuse to publish is refused before any
@@ -4702,7 +4838,7 @@ mod bif_contract_tests {
                 h.finalize_xof().read(&mut expected);
             }
 
-            let args = [state, bits].map(BifVal::from_raw_unchecked_call);
+            let args = [state, bits].map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
             let ret = cbif_hash_final_xof_nif_2(env, &args);
             assert!(ret.is_cold_outcome(), "a long read yields");
             let Some(BifColdOutcome::Yield { work, roots }) =
@@ -4729,7 +4865,7 @@ mod bif_contract_tests {
 
             // At the threshold the read stays in the call and is billed there.
             let bits = RawWord::small(8 * XOF_SLICE_THRESHOLD as i64);
-            let args = [state, bits].map(BifVal::from_raw_unchecked_call);
+            let args = [state, bits].map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
             let ret = cbif_hash_final_xof_nif_2(env, &args);
             assert!(!ret.is_cold_outcome());
             assert_eq!(
@@ -4752,22 +4888,28 @@ mod bif_contract_tests {
             let salt = alloc_binary_raw(&mut env.ctx.heap, b"salt");
             let fills = Cell::new(0_u32);
             let rand = |env: &mut CoreBifEnv<'_, '_, '_>, len: i64| {
-                let args = [BifVal::from_raw_unchecked_call(RawWord::small(len))];
+                let args = [BifVal::from_raw_unchecked_call(
+                    BIF_RAW,
+                    RawWord::small(len),
+                )];
                 strong_rand_bytes(env, &args, |bytes| {
                     fills.set(fills.get() + 1);
                     bytes.fill(7);
                     Ok(())
                 })
                 .into_result()
-                .map(|v| v.raw())
+                .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
             };
             // `Ok` holds whether OTP would run the request without a dirty scheduler.
             let pbkdf2 = |env: &mut CoreBifEnv<'_, '_, '_>, len: i64| {
                 let args = [sha, password, salt, RawWord::small(1), RawWord::small(len)]
-                    .map(BifVal::from_raw_unchecked_call);
+                    .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
                 match pbkdf2_job(env, &args) {
                     Ok((_, direct)) => Ok(direct),
-                    Err(refused) => Err(refused.into_result().map(|v| v.raw()).unwrap_err()),
+                    Err(refused) => Err(refused
+                        .into_result()
+                        .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
+                        .unwrap_err()),
                 }
             };
 
@@ -4820,7 +4962,7 @@ mod bif_contract_tests {
     ) -> Result<ParkedUpdate, BifErr> {
         use dreamvm_core_bif::yielding::BifColdOutcome;
         let data = alloc_binary_raw(&mut env.ctx.heap, bytes);
-        let args = [state, data].map(BifVal::from_raw_unchecked_call);
+        let args = [state, data].map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
         let ret = cbif_ng_crypto_update_nif_2(env, &args);
         if !ret.is_cold_outcome() {
             return match ret.into_result() {
@@ -4927,10 +5069,13 @@ mod bif_contract_tests {
             RawWord::small(iterations),
             RawWord::small(32),
         ]
-        .map(BifVal::from_raw_unchecked_call);
+        .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
         let ret = cbif_pbkdf2_hmac_nif_5(env, &args);
         if !ret.is_cold_outcome() {
-            let key = ret.into_result().expect("derivation runs inline").raw();
+            let key = ret
+                .into_result()
+                .expect("derivation runs inline")
+                .raw(dreamvm_core_bif::BIF_RAW);
             return Ok(bytes_of(env, key));
         }
         match take_pending_cold_outcome().map(|outcome| *outcome) {
@@ -5020,9 +5165,9 @@ mod bif_contract_tests {
                 RawWord::small(200),
                 RawWord::small(PBKDF2_LEN as i64),
             ]
-            .map(BifVal::from_raw_unchecked_call);
-            let xof_args =
-                [state, RawWord::small(8 * XOF_LEN as i64)].map(BifVal::from_raw_unchecked_call);
+            .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
+            let xof_args = [state, RawWord::small(8 * XOF_LEN as i64)]
+                .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
 
             dreamvm_core_heap::quota::with_isolate_quota(Some(&quota), || {
                 assert_eq!(live(), 0);
@@ -5229,7 +5374,7 @@ mod bif_contract_tests {
                 let context = env
                     .get_resource_arc::<CoreCipherRes>(state)
                     .expect("cipher context");
-                let resources = env.resources.clone();
+                let resources = env.meta.resources.clone();
                 let (held, holder_ready) = mpsc::channel();
                 let (written, writers_done) = mpsc::channel();
                 // Plays a long update: owns the context until the writers
@@ -5397,14 +5542,14 @@ mod bif_contract_tests {
         ];
         let args: Vec<_> = args
             .iter()
-            .map(|&w| BifVal::from_raw_unchecked_call(w))
+            .map(|&w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
             .collect();
         let ret = cbif_pkey_sign_nif_5(env, &args);
         if ret.is_cold_outcome() {
             return Err(describe_raised(env, atoms));
         }
         match ret.into_result() {
-            Ok(signature) => Ok(bytes_of(env, signature.raw())),
+            Ok(signature) => Ok(bytes_of(env, signature.raw(dreamvm_core_bif::BIF_RAW))),
             Err(error) => Err(format!("{error:?}")),
         }
     }
@@ -5431,14 +5576,14 @@ mod bif_contract_tests {
         ];
         let args: Vec<_> = args
             .iter()
-            .map(|&w| BifVal::from_raw_unchecked_call(w))
+            .map(|&w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
             .collect();
         let ret = cbif_pkey_verify_nif_6(env, &args);
         if ret.is_cold_outcome() {
             return Err(describe_raised(env, atoms));
         }
         match ret.into_result() {
-            Ok(verdict) => Ok(verdict.raw() == RawWord::atom(ATOM_TRUE)),
+            Ok(verdict) => Ok(verdict.raw(dreamvm_core_bif::BIF_RAW) == RawWord::atom(ATOM_TRUE)),
             Err(error) => Err(format!("{error:?}")),
         }
     }
@@ -5704,7 +5849,8 @@ mod bif_contract_tests {
         private: Option<RawWord>,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let private = private.unwrap_or_else(|| atom(atoms, "undefined"));
-        let args = [atom(atoms, curve), private].map(BifVal::from_raw_unchecked_call);
+        let args =
+            [atom(atoms, curve), private].map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
         let ret = cbif_evp_generate_key_nif_2(env, &args);
         if ret.is_cold_outcome() {
             return Err(describe_raised(env, atoms));
@@ -5712,7 +5858,7 @@ mod bif_contract_tests {
         let pair = ret
             .into_result()
             .map_err(|error| format!("{error:?}"))?
-            .raw();
+            .raw(dreamvm_core_bif::BIF_RAW);
         let tuple = env.ctx.heap.object_tail(pair, TAG_TUPLE).unwrap();
         Ok((bytes_of(env, tuple[1]), bytes_of(env, tuple[2])))
     }
@@ -5797,12 +5943,16 @@ mod bif_contract_tests {
                     key,
                     RawWord::nil(),
                 ]
-                .map(BifVal::from_raw_unchecked_call);
+                .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
                 let ret = cbif_pkey_sign_nif_5(env, &args);
                 if ret.is_cold_outcome() {
                     return Err(describe_raised(env, atoms));
                 }
-                Ok(bytes_of(env, ret.into_result().unwrap().raw()).len())
+                Ok(bytes_of(
+                    env,
+                    ret.into_result().unwrap().raw(dreamvm_core_bif::BIF_RAW),
+                )
+                .len())
             };
             assert_eq!(sign(env, &private), Ok(2420));
             let refused = "error pkey.c:649 arg -1: Can't create PKEY fromdata";
@@ -5836,14 +5986,14 @@ mod bif_contract_tests {
         ];
         let args: Vec<_> = args
             .iter()
-            .map(|&w| BifVal::from_raw_unchecked_call(w))
+            .map(|&w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
             .collect();
         let ret = cbif_pkey_crypt_nif_6(env, &args);
         if ret.is_cold_outcome() {
             return Err(describe_raised(env, atoms));
         }
         match ret.into_result() {
-            Ok(ciphertext) => Ok(bytes_of(env, ciphertext.raw()).len()),
+            Ok(ciphertext) => Ok(bytes_of(env, ciphertext.raw(dreamvm_core_bif::BIF_RAW)).len()),
             Err(error) => Err(format!("{error:?}")),
         }
     }
@@ -5957,7 +6107,7 @@ mod bif_contract_tests {
                 RawWord::nil(),
             ] {
                 let args = [bogus, params, RawWord::small(0), RawWord::small(0)]
-                    .map(BifVal::from_raw_unchecked_call);
+                    .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
                 let ret = cbif_dh_generate_key_nif_4(env, &args);
                 assert!(ret.is_cold_outcome());
                 assert_eq!(
@@ -5977,11 +6127,11 @@ mod bif_contract_tests {
                     RawWord::small(0),
                     env.alloc_i64(length),
                 ]
-                .map(BifVal::from_raw_unchecked_call);
+                .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
                 let pair = cbif_dh_generate_key_nif_4(env, &args)
                     .into_result()
                     .unwrap()
-                    .raw();
+                    .raw(dreamvm_core_bif::BIF_RAW);
                 let tuple = env.ctx.heap.object_tail(pair, TAG_TUPLE).unwrap();
                 let private = BigUint::from_bytes_be(&bytes_of(env, tuple[2]));
                 assert!(private < p, "length {length}");

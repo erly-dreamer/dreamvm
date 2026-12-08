@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_core_bif::yielding::{BifColdOutcome, CoreYieldStep, take_pending_cold_outcome};
-use dreamvm_core_bif::{BifVal, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, read_binary, read_binary_bytes_any_offset, sub_bitstring_slice_raw,
 };
@@ -139,8 +139,8 @@ fn matches_and_split_search_a_shifted_whole_byte_binary() {
             let shifted = sub_bitstring_slice_raw(&mut ctx.heap, parent, 1, (n - 1) * 8).unwrap();
             let pat = alloc_binary_raw(&mut ctx.heap, mark);
             let args = [
-                BifVal::from_raw_unchecked_call(shifted),
-                BifVal::from_raw_unchecked_call(pat),
+                BifVal::from_raw_unchecked_call(BIF_RAW, shifted),
+                BifVal::from_raw_unchecked_call(BIF_RAW, pat),
             ];
 
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
@@ -223,8 +223,8 @@ fn yielded_shifted_subject_search_reuses_the_realigned_bytes_across_slices() {
                 sub_bitstring_slice_raw(&mut ctx.heap, padded_bin, 1, (shifted_len) * 8).unwrap();
             let pat = alloc_binary_raw(&mut ctx.heap, mark);
             let args = [
-                BifVal::from_raw_unchecked_call(shifted),
-                BifVal::from_raw_unchecked_call(pat),
+                BifVal::from_raw_unchecked_call(BIF_RAW, shifted),
+                BifVal::from_raw_unchecked_call(BIF_RAW, pat),
             ];
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
             let ret = (matches_bif.func)(&mut env, &args);

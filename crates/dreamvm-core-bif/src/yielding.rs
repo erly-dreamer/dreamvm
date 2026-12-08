@@ -15,7 +15,7 @@ use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::etf_wire::{LocalFunDecoder, LocalFunEncoder};
 use dreamvm_core_word::{AtomTable, RawWord};
 
-use crate::{BifCtx, BifErr, BifRet};
+use crate::{BIF_RAW, BifCtx, BifErr, BifRet};
 
 /// Erlang exception class (`error`, `exit`, `throw`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -132,7 +132,7 @@ pub trait CoreYieldingBif: Send + 'static {
     }
 }
 
-/// Cold control-transfer payload stashed when `BifRet` returns [`BifRet::cold_outcome()`] (`0x77D`).
+/// Cold control-transfer payload stashed when `BifRet` returns [`BifRet::cold_outcome`] (`0x77D`).
 pub enum BifColdOutcome {
     Exception {
         class: ExcClass,
@@ -199,7 +199,7 @@ fn stash_pending_cold_outcome(cold: Box<BifColdOutcome>) {
     });
 }
 
-/// Takes any cold outcome stashed by a `CoreBifFn` call returning [`BifRet::cold_outcome()`].
+/// Takes any cold outcome stashed by a `CoreBifFn` call returning [`BifRet::cold_outcome`].
 #[must_use]
 pub fn take_pending_cold_outcome() -> Option<Box<BifColdOutcome>> {
     PENDING_COLD_PRESENT.with(|f| {
@@ -235,7 +235,7 @@ fn clear_pending_cold_outcome_slow(flag: &core::cell::Cell<bool>) {
 #[must_use]
 pub fn await_dirty_bif_ret<'call>() -> BifRet<'call> {
     stash_pending_cold_outcome(Box::new(BifColdOutcome::AwaitDirty));
-    BifRet::cold_outcome()
+    BifRet::cold_outcome(BIF_RAW)
 }
 
 /// Continues the call as `work` over `roots` in later slices, which the runtime
@@ -245,7 +245,7 @@ pub fn await_dirty_bif_ret<'call>() -> BifRet<'call> {
 /// a guard, runs the slices to completion within the turn.
 pub fn yield_core_bif<'call>(work: Box<dyn CoreYieldingBif>, roots: ProcWordVec) -> BifRet<'call> {
     stash_pending_cold_outcome(Box::new(BifColdOutcome::Yield { work, roots }));
-    BifRet::cold_outcome()
+    BifRet::cold_outcome(BIF_RAW)
 }
 
 /// Continues the call as `module:function(args...)`, an Erlang function
@@ -264,7 +264,7 @@ pub fn trap_to<'call>(
         function,
         args: words,
     }));
-    BifRet::cold_outcome()
+    BifRet::cold_outcome(BIF_RAW)
 }
 
 /// Declines the native fast path so the runtime invokes the BEAM module's Erlang definition.
@@ -272,7 +272,18 @@ pub fn trap_to<'call>(
 #[inline(never)]
 pub fn decline_call<'call>() -> BifRet<'call> {
     stash_pending_cold_outcome(Box::new(BifColdOutcome::NotHandled));
-    BifRet::cold_outcome()
+    BifRet::cold_outcome(BIF_RAW)
+}
+
+/// Raises with a reason already encoded on the caller's heap. A pending
+/// control transfer owns the cold slot until the dispatcher consumes it.
+#[doc(hidden)]
+#[cold]
+pub fn raise_bif_term<'call>(class: ExcClass, reason: crate::BifVal<'call>) -> BifRet<'call> {
+    if PENDING_COLD_PRESENT.with(core::cell::Cell::get) {
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    raise_cold_raw(class, reason.raw(BIF_RAW))
 }
 
 /// Raises a cold Erlang exception with an already-materialized `reason_raw` term.
@@ -284,7 +295,7 @@ pub fn raise_cold_raw<'call>(class: ExcClass, reason_raw: RawWord) -> BifRet<'ca
         reason_raw,
         is_nif_error: false,
     }));
-    BifRet::cold_outcome()
+    BifRet::cold_outcome(BIF_RAW)
 }
 
 /// Raises a cold `erlang:nif_error/1,2` exception with an already-materialized `reason_raw` term.
@@ -296,12 +307,23 @@ pub fn raise_nif_error_raw<'call>(reason_raw: RawWord) -> BifRet<'call> {
         reason_raw,
         is_nif_error: true,
     }));
-    BifRet::cold_outcome()
+    BifRet::cold_outcome(BIF_RAW)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bif_exception_refuses_to_replace_a_pending_control_transfer() {
+        let _ = decline_call();
+        let ret = raise_bif_term(ExcClass::Throw, crate::BifVal::nil());
+        assert_eq!(ret.into_result(), Err(BifErr::SystemLimit));
+        assert!(matches!(
+            take_pending_cold_outcome().as_deref(),
+            Some(BifColdOutcome::NotHandled)
+        ));
+    }
 
     #[test]
     fn clear_pending_cold_outcome_discards_stale_stash() {

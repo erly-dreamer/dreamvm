@@ -33,7 +33,7 @@ use erly_symbols::Atom;
 
 use crate::registry::CoreBifEnv;
 use crate::term_ops::admit_words;
-use crate::{BifErr, BifVal};
+use crate::{BIF_RAW, BifErr, BifVal};
 
 type CallBrand<'call> = PhantomData<fn(&'call ()) -> &'call ()>;
 
@@ -73,8 +73,9 @@ pub enum TermView<'a, 'call> {
 }
 
 impl<'a, 'call> TermView<'a, 'call> {
-    fn new(heap: &'a HeapMut<'call>, atoms: &'a AtomTable, val: BifVal<'call>) -> Self {
-        let raw = val.raw();
+    #[doc(hidden)]
+    pub fn new(heap: &'a HeapMut<'call>, atoms: &'a AtomTable, val: BifVal<'call>) -> Self {
+        let raw = val.raw(BIF_RAW);
         if let Some(int) = raw.as_small() {
             return Self::Int(IntView::Small(int));
         }
@@ -99,7 +100,7 @@ impl<'a, 'call> TermView<'a, 'call> {
     }
 
     fn boxed(heap: &'a HeapMut<'call>, atoms: &'a AtomTable, val: BifVal<'call>) -> Option<Self> {
-        let raw = val.raw();
+        let raw = val.raw(BIF_RAW);
         let tail = heap.object_tail(raw, TAG_BOXED)?;
         let hdr = tail.first()?.0;
         let map = |len| {
@@ -405,13 +406,13 @@ macro_rules! term_slice_view {
             pub fn get(&self, idx: usize) -> Option<BifVal<'call>> {
                 self.words
                     .get(idx)
-                    .map(|&word| BifVal::from_raw_unchecked_call(word))
+                    .map(|&word| BifVal::from_raw_unchecked_call(BIF_RAW, word))
             }
 
             pub fn iter(&self) -> impl ExactSizeIterator<Item = BifVal<'call>> + use<'a, 'call> {
                 self.words
                     .iter()
-                    .map(|&word| BifVal::from_raw_unchecked_call(word))
+                    .map(|&word| BifVal::from_raw_unchecked_call(BIF_RAW, word))
             }
         }
     };
@@ -439,7 +440,7 @@ impl<'a, 'call> ListView<'a, 'call> {
     /// Whether this is `[]`.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.list.raw().is_nil()
+        self.list.raw(BIF_RAW).is_nil()
     }
 
     /// The head and tail, or `None` for `[]`.
@@ -462,7 +463,7 @@ impl<'a, 'call> ListView<'a, 'call> {
     pub fn to_vec(&self) -> Option<Vec<BifVal<'call>>> {
         let mut iter = self.iter();
         let elems = iter.by_ref().collect();
-        iter.tail().raw().is_nil().then_some(elems)
+        iter.tail().raw(BIF_RAW).is_nil().then_some(elems)
     }
 }
 
@@ -482,11 +483,11 @@ impl<'call> ListIter<'_, 'call> {
     }
 
     fn uncons(&self) -> Option<(BifVal<'call>, BifVal<'call>)> {
-        let cell = self.heap.object_tail(self.rest.raw(), TAG_CONS)?;
+        let cell = self.heap.object_tail(self.rest.raw(BIF_RAW), TAG_CONS)?;
         let [head, tail] = *cell.first_chunk::<2>()?;
         Some((
-            BifVal::from_raw_unchecked_call(head),
-            BifVal::from_raw_unchecked_call(tail),
+            BifVal::from_raw_unchecked_call(BIF_RAW, head),
+            BifVal::from_raw_unchecked_call(BIF_RAW, tail),
         ))
     }
 }
@@ -524,25 +525,30 @@ impl<'a, 'call> MapView<'a, 'call> {
     /// The value under `key`. Keys compare with `=:=`, so `1` does not find `1.0`.
     #[must_use]
     pub fn get(&self, key: BifVal<'call>) -> Option<BifVal<'call>> {
-        flatmap_or_hamt_get_in_heap(self.heap, Some(self.atoms), self.map.raw(), key.raw())
-            .ok()
-            .map(BifVal::from_raw_unchecked_call)
+        flatmap_or_hamt_get_in_heap(
+            self.heap,
+            Some(self.atoms),
+            self.map.raw(BIF_RAW),
+            key.raw(BIF_RAW),
+        )
+        .ok()
+        .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
     }
 
     /// The value under the atom `name`. Creates no atom when there is none by that name.
     #[must_use]
     pub fn get_atom(&self, name: &str) -> Option<BifVal<'call>> {
-        self.get(BifVal::atom(self.atoms.lookup(name)?))
+        self.get(BifVal::atom(BIF_RAW, self.atoms.lookup(name)?))
     }
 
     /// The value under the binary key `key` (byte-exact match).
     #[must_use]
     pub fn get_binary(&self, key: &[u8]) -> Option<BifVal<'call>> {
         let read = self.heap.turn_read();
-        map_get_binary_in_turn(&read, self.map.raw(), key)
+        map_get_binary_in_turn(&read, self.map.raw(BIF_RAW), key)
             .ok()
             .flatten()
-            .map(BifVal::from_raw_unchecked_call)
+            .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
     }
 
     /// The value under the binary key whose bytes are `key` (UTF-8).
@@ -563,11 +569,11 @@ impl<'a, 'call> MapView<'a, 'call> {
     ) -> Result<(), E> {
         let mut visit = |key, val| {
             f(
-                BifVal::from_raw_unchecked_call(key),
-                BifVal::from_raw_unchecked_call(val),
+                BifVal::from_raw_unchecked_call(BIF_RAW, key),
+                BifVal::from_raw_unchecked_call(BIF_RAW, val),
             )
         };
-        let root = self.map.raw();
+        let root = self.map.raw(BIF_RAW);
         if let Some((keys, vals)) = flatmap_entries_in_heap(self.heap, root) {
             return keys.iter().zip(vals).try_for_each(|(&k, &v)| visit(k, v));
         }
@@ -593,7 +599,7 @@ impl<'a, 'call> MapView<'a, 'call> {
         {
             return None;
         }
-        descriptor_values(self.heap, self.map.raw(), schema).map(FlatMapValues::new)
+        descriptor_values(self.heap, self.map.raw(BIF_RAW), schema).map(FlatMapValues::new)
     }
 }
 
@@ -682,7 +688,7 @@ impl<'call> CoreBifEnv<'_, 'call, '_> {
     /// Looks at `val` in place.
     #[must_use]
     pub fn view(&self, val: BifVal<'call>) -> TermView<'_, 'call> {
-        TermView::new(&self.ctx.heap, self.atoms, val)
+        TermView::new(&self.ctx.heap, self.meta.atoms, val)
     }
 
     /// Registers the atom keys `keys` with this VM.
@@ -693,26 +699,7 @@ impl<'call> CoreBifEnv<'_, 'call, '_> {
     /// does not belong to a VM. [`BifErr::SystemLimit`] for more than 32 keys, or when the
     /// VM has no room for the atoms or for another key set.
     pub fn pin_atom_map_schema(&mut self, keys: &[Atom]) -> Result<AtomMapSchema, BifErr> {
-        let literals = self.persistent_terms.ok_or(BifErr::BadArg)?.literals();
-        let schema = AtomMapSchema::pin(self.atoms, literals, keys)?;
-        self.cover_schema(&schema)?;
-        Ok(schema)
-    }
-
-    /// Checks that `schema` belongs to this VM and makes its keys readable on this heap.
-    fn cover_schema(&mut self, schema: &AtomMapSchema) -> Result<(), BifErr> {
-        let literals = self.persistent_terms.ok_or(BifErr::BadArg)?.literals();
-        if schema.table_id != self.atoms.table_id() || schema.pool_id != literals.pool_id() {
-            return Err(BifErr::BadArg);
-        }
-        let heap = &mut self.ctx.heap;
-        if heap.effective_lit().version() < schema.pinned.version {
-            heap.request_literals(&literals.covering(schema.pinned.version));
-        }
-        if heap.effective_lit().pool_id() != Some(schema.pool_id) {
-            return Err(BifErr::BadArg);
-        }
-        Ok(())
+        self.meta.pin_atom_map_schema(self.ctx, keys)
     }
 
     /// The values of `map` in [`AtomMapSchema::slot`] order, when it uses `schema`'s own
@@ -723,12 +710,11 @@ impl<'call> CoreBifEnv<'_, 'call, '_> {
     ///
     /// [`BifErr::BadArg`] when `schema` belongs to another VM.
     pub fn match_map_descriptor(
-        &mut self,
+        &self,
         map: BifVal<'call>,
         schema: &AtomMapSchema,
     ) -> Result<Option<FlatMapValues<'_, 'call>>, BifErr> {
-        self.cover_schema(schema)?;
-        Ok(descriptor_values(&self.ctx.heap, map.raw(), schema).map(FlatMapValues::new))
+        self.meta.match_map_descriptor(self.ctx, map, schema)
     }
 
     /// Reads the values of a map whose keys are exactly `schema`'s into `out`, in the order
@@ -745,34 +731,8 @@ impl<'call> CoreBifEnv<'_, 'call, '_> {
         schema: &AtomMapSchema,
         out: &mut [Option<BifVal<'call>>],
     ) -> Result<bool, BifErr> {
-        out.fill(None);
-        if out.len() != schema.len() {
-            return Err(BifErr::BadArg);
-        }
-        self.cover_schema(schema)?;
-        let heap = &self.ctx.heap;
-        if let Some(vals) = descriptor_values(heap, map.raw(), schema) {
-            for (dst, &slot) in out.iter_mut().zip(&schema.slots) {
-                *dst = vals.get(slot).map(|&v| BifVal::from_raw_unchecked_call(v));
-            }
-            return Ok(true);
-        }
-        let Some(len) = self.map_len(map.raw()) else {
-            self.bad_culprit = map.raw();
-            return Err(BifErr::BadMap);
-        };
-        if len != schema.len() {
-            return Ok(false);
-        }
-        for (idx, &key) in schema.keys.iter().enumerate() {
-            let Ok(val) = flatmap_or_hamt_get_in_heap(heap, Some(self.atoms), map.raw(), key)
-            else {
-                out.fill(None);
-                return Ok(false);
-            };
-            out[idx] = Some(BifVal::from_raw_unchecked_call(val));
-        }
-        Ok(true)
+        self.meta
+            .extract_schema_values(self.ctx, &mut self.bad_culprit, map, schema, out)
     }
 
     /// Builds a map from `schema`'s keys and `vals`, with `vals` in
@@ -788,7 +748,7 @@ impl<'call> CoreBifEnv<'_, 'call, '_> {
         schema: &AtomMapSchema,
         vals: &[BifVal<'call>],
     ) -> Result<BifVal<'call>, BifErr> {
-        self.alloc_schema_map(schema, vals, |idx| idx)
+        self.meta.alloc_schema_map(self.ctx, schema, vals, false)
     }
 
     /// Builds a map from `schema`'s keys and `vals`, with `vals` in the order the keys
@@ -802,31 +762,135 @@ impl<'call> CoreBifEnv<'_, 'call, '_> {
         schema: &AtomMapSchema,
         vals: &[BifVal<'call>],
     ) -> Result<BifVal<'call>, BifErr> {
-        self.alloc_schema_map(schema, vals, |idx| schema.slots[idx])
+        self.meta.alloc_schema_map(self.ctx, schema, vals, true)
+    }
+}
+
+impl crate::CoreBifMeta<'_> {
+    #[doc(hidden)]
+    pub fn pin_atom_map_schema(
+        &self,
+        ctx: &mut crate::BifCtx<'_>,
+        keys: &[Atom],
+    ) -> Result<AtomMapSchema, BifErr> {
+        let literals = self.persistent_terms.ok_or(BifErr::BadArg)?.literals();
+        let schema = AtomMapSchema::pin(self.atoms, literals, keys)?;
+        self.cover_schema(ctx, &schema)?;
+        Ok(schema)
     }
 
-    fn alloc_schema_map(
-        &mut self,
+    /// Reads the values of a map whose keys are exactly `schema`'s into `out`, in the order
+    /// the keys were declared, and returns `true`. Returns `false` when the map lacks a key
+    /// or has any other. `out` holds values only after `Ok(true)`, and `None`s otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`BifErr::BadMap`] when `map` is not a map. [`BifErr::BadArg`] when `schema` belongs
+    /// to another VM or `out` is not [`AtomMapSchema::len`] long.
+    pub fn extract_schema_values<'call>(
+        &self,
+        ctx: &mut crate::BifCtx<'call>,
+        bad_culprit: &mut RawWord,
+        map: BifVal<'call>,
+        schema: &AtomMapSchema,
+        out: &mut [Option<BifVal<'call>>],
+    ) -> Result<bool, BifErr> {
+        out.fill(None);
+        if out.len() != schema.len() {
+            return Err(BifErr::BadArg);
+        }
+        self.cover_schema(ctx, schema)?;
+        let heap = &ctx.heap;
+        if let Some(vals) = descriptor_values(heap, map.raw(BIF_RAW), schema) {
+            for (dst, &slot) in out.iter_mut().zip(&schema.slots) {
+                *dst = vals
+                    .get(slot)
+                    .map(|&v| BifVal::from_raw_unchecked_call(BIF_RAW, v));
+            }
+            return Ok(true);
+        }
+        let Some(len) = crate::term_ops::map_len_in_heap(heap, map.raw(BIF_RAW)) else {
+            *bad_culprit = map.raw(BIF_RAW);
+            return Err(BifErr::BadMap);
+        };
+        if len != schema.len() {
+            return Ok(false);
+        }
+        for (idx, &key) in schema.keys.iter().enumerate() {
+            let Ok(val) =
+                flatmap_or_hamt_get_in_heap(heap, Some(self.atoms), map.raw(BIF_RAW), key)
+            else {
+                out.fill(None);
+                return Ok(false);
+            };
+            out[idx] = Some(BifVal::from_raw_unchecked_call(BIF_RAW, val));
+        }
+        Ok(true)
+    }
+
+    #[doc(hidden)]
+    pub fn alloc_schema_map<'call>(
+        &self,
+        ctx: &mut crate::BifCtx<'call>,
         schema: &AtomMapSchema,
         vals: &[BifVal<'call>],
-        slot: impl Fn(usize) -> usize,
+        input_order: bool,
     ) -> Result<BifVal<'call>, BifErr> {
         if vals.len() != schema.len() {
             return Err(BifErr::BadArg);
         }
-        self.cover_schema(schema)?;
+        self.cover_schema(ctx, schema)?;
         let mut buf = [RawWord::nil(); MAX_FLATMAP_ARITY];
         for (idx, val) in vals.iter().enumerate() {
-            buf[slot(idx)] = val.raw();
+            buf[if input_order { schema.slots[idx] } else { idx }] = val.raw(BIF_RAW);
         }
         let words = &buf[..vals.len()];
-        let heap = &mut self.ctx.heap;
+        let heap = &mut ctx.heap;
         admit_words(heap, 2 + words.len(), words)?;
         let PinnedDescriptor {
             flags, keys_word, ..
         } = schema.pinned;
         alloc_flatmap_with_descriptor_raw(heap, flags, keys_word, words)
-            .map(BifVal::from_raw_unchecked_call)
+            .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
             .map_err(BifErr::from_heap_err)
+    }
+
+    /// Checks that `schema` belongs to this VM and makes its keys readable on this heap.
+    #[doc(hidden)]
+    pub fn cover_schema(
+        &self,
+        ctx: &mut crate::BifCtx<'_>,
+        schema: &AtomMapSchema,
+    ) -> Result<(), BifErr> {
+        let literals = self.persistent_terms.ok_or(BifErr::BadArg)?.literals();
+        if schema.table_id != self.atoms.table_id() || schema.pool_id != literals.pool_id() {
+            return Err(BifErr::BadArg);
+        }
+        let heap = &mut ctx.heap;
+        if heap.effective_lit().version() < schema.pinned.version {
+            heap.request_literals(&literals.covering(schema.pinned.version));
+        }
+        if heap.effective_lit().pool_id() != Some(schema.pool_id) {
+            return Err(BifErr::BadArg);
+        }
+        Ok(())
+    }
+
+    /// Reads a map descriptor from the current heap view.
+    #[doc(hidden)]
+    pub fn match_map_descriptor<'a, 'call>(
+        &self,
+        ctx: &'a crate::BifCtx<'call>,
+        map: BifVal<'call>,
+        schema: &AtomMapSchema,
+    ) -> Result<Option<FlatMapValues<'a, 'call>>, BifErr> {
+        let literals = self.persistent_terms.ok_or(BifErr::BadArg)?.literals();
+        if schema.table_id != self.atoms.table_id() || schema.pool_id != literals.pool_id() {
+            return Err(BifErr::BadArg);
+        }
+        if ctx.heap.effective_lit().pool_id() != Some(schema.pool_id) {
+            return Ok(None);
+        }
+        Ok(descriptor_values(&ctx.heap, map.raw(BIF_RAW), schema).map(FlatMapValues::new))
     }
 }

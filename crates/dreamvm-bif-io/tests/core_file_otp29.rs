@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use dreamvm_bif_io::core_file::{CoreFileBifRegistry, CoreFileRegistry, with_core_file_registry};
 use dreamvm_core_bif::yielding::{BifColdOutcome, ExcClass, take_pending_cold_outcome};
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::binary::{alloc_binary_raw, alloc_sub_bin_raw, read_binary};
 use dreamvm_core_heap::cold_resources::read_cold_handle_in_heap;
 use dreamvm_core_heap::ets::EtsRegistry;
@@ -53,7 +53,7 @@ fn call_file(
             CoreFileBifRegistry::call(slot, &mut cenv, &branded)
                 .into_result()
                 .unwrap()
-                .raw()
+                .raw(BIF_RAW)
         })
         .unwrap();
     res
@@ -64,7 +64,7 @@ fn alloc_atom_list(ctx: &mut BifCtx<'_>, atoms: &AtomTable, names: &[&str]) -> R
     for name in names.iter().rev() {
         let a = ctx.brand_raw(RawWord::atom(atoms.intern(name)));
         let t = ctx.brand_raw(list);
-        list = ctx.cons(a, t).raw();
+        list = ctx.cons(a, t).raw(BIF_RAW);
     }
     list
 }
@@ -260,14 +260,14 @@ fn call_file_ret(
                 return Err(255u8);
             }
             match ret.into_result() {
-                Ok(v) => Ok(v.raw()),
+                Ok(v) => Ok(v.raw(BIF_RAW)),
                 Err(e) => Err(e as u8),
             }
         })
         .unwrap();
     match raw_bits {
-        Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
-        Err(255) => BifRet::cold_outcome(),
+        Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w)),
+        Err(255) => BifRet::cold_outcome(BIF_RAW),
         Err(code) => BifRet::err(BifErr::from_code(code)),
     }
 }
@@ -347,7 +347,7 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
                 for &b in b"abc".iter().rev() {
                     let h = ctx.brand_raw(RawWord::small(i64::from(b)));
                     let t = ctx.brand_raw(l);
-                    l = ctx.cons(h, t).raw();
+                    l = ctx.cons(h, t).raw(BIF_RAW);
                 }
                 vec![l]
             },
@@ -430,7 +430,7 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
         )
         .into_result()
         .unwrap()
-        .raw();
+        .raw(BIF_RAW);
         let fd = owner.young[open_res.ptr_index() + 2];
         assert_eq!(reg.open_handle_count(), 1);
 
@@ -1177,12 +1177,12 @@ fn cached_regular_file_open_read_file_and_close_run_inline_with_zero_dirty_threa
                 let path_w = alloc_binary_raw(&mut ctx.heap, &native_path);
                 let args = [ctx.brand_raw(path_w)];
                 let mut cenv = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
-                cenv.resources = &resources;
+                cenv.meta.resources = &resources;
                 let ret = CoreFileBifRegistry::call(read_file_slot, &mut cenv, &args);
                 if ret.is_cold_outcome() {
                     None
                 } else {
-                    Some(ret.into_result().expect("ok tuple").raw())
+                    Some(ret.into_result().expect("ok tuple").raw(BIF_RAW))
                 }
             })
             .expect("bif ctx");
@@ -1222,12 +1222,12 @@ fn cached_regular_file_open_read_file_and_close_run_inline_with_zero_dirty_threa
                 let modes_w = alloc_atom_list(ctx, &atoms, &["read", "binary"]);
                 let args = [ctx.brand_raw(path_w), ctx.brand_raw(modes_w)];
                 let mut cenv = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
-                cenv.resources = &resources;
+                cenv.meta.resources = &resources;
                 let ret = CoreFileBifRegistry::call(open_slot, &mut cenv, &args);
                 if ret.is_cold_outcome() {
                     None
                 } else {
-                    Some(ret.into_result().expect("open ok").raw())
+                    Some(ret.into_result().expect("open ok").raw(BIF_RAW))
                 }
             })
             .expect("bif ctx");
@@ -1239,12 +1239,12 @@ fn cached_regular_file_open_read_file_and_close_run_inline_with_zero_dirty_threa
                     ctx.can_park = false;
                     let args = [ctx.brand_raw(handle_w)];
                     let mut cenv = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
-                    cenv.resources = &resources;
+                    cenv.meta.resources = &resources;
                     let ret = CoreFileBifRegistry::call(close_slot, &mut cenv, &args);
                     if ret.is_cold_outcome() {
                         None
                     } else {
-                        Some(ret.into_result().expect("close ok").raw())
+                        Some(ret.into_result().expect("close ok").raw(BIF_RAW))
                     }
                 })
                 .expect("bif ctx");
@@ -1296,7 +1296,7 @@ fn ipread_s32bu_p32bu_nif_refuses_an_oversized_declared_payload() {
         )
         .into_result()
         .unwrap()
-        .raw();
+        .raw(BIF_RAW);
         let fd = owner.young[open_res.ptr_index() + 2];
 
         let res = call_file(
@@ -1362,11 +1362,11 @@ fn fast_probe_can_park_false_without_dirty_waker_declines_cleanly_instead_of_pan
                 let modes_w = alloc_atom_list(ctx, &atoms, &["read", "write", "binary"]);
                 let args = [ctx.brand_raw(path_w), ctx.brand_raw(modes_w)];
                 let mut cenv = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
-                cenv.resources = &resources;
+                cenv.meta.resources = &resources;
                 let tup = CoreFileBifRegistry::call(open_slot, &mut cenv, &args)
                     .into_result()
                     .expect("open rw")
-                    .raw();
+                    .raw(BIF_RAW);
                 ctx.heap.young[tup.ptr_index() + 2]
             })
             .expect("open ctx");
@@ -1378,7 +1378,7 @@ fn fast_probe_can_park_false_without_dirty_waker_declines_cleanly_instead_of_pan
             .with_bif_ctx(|ctx| {
                 ctx.can_park = false;
                 let mut cenv = CoreBifEnv::with_defaults(ctx, pid, &atoms, &ets);
-                cenv.resources = &resources;
+                cenv.meta.resources = &resources;
                 let sync_args = [
                     cenv.ctx.brand_raw(handle_w),
                     cenv.ctx.brand_raw(RawWord::small(0)),

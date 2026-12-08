@@ -14,7 +14,7 @@ use dreamvm_core_word::{
 };
 
 use dreamvm_core_bif::registry::CoreBifEnv;
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 
 /// OTP's `HAMT_MAX_LEVEL` for its 64-bit map hash: one level per hash nibble.
 const HAMT_MAX_LEVEL: usize = 16;
@@ -28,7 +28,7 @@ pub(crate) fn map_info_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let map = args[0].raw();
+    let map = args[0].raw(BIF_RAW);
     let heap = &env.ctx.heap;
     let header = (map.0 & 0b111 == TAG_BOXED)
         .then(|| heap.object_tail(map, TAG_BOXED))
@@ -91,7 +91,7 @@ pub(crate) fn map_info_1<'call>(
         }
     }
     let heap = &mut env.ctx.heap;
-    let atom = |name: &str| RawWord::atom(env.atoms.intern(name));
+    let atom = |name: &str| RawWord::atom(env.meta.atoms.intern(name));
     let usage = |heap: &mut dreamvm_core_heap::region::HeapMut<'_>, counts: &[usize]| {
         let elems: Vec<RawWord> = counts.iter().map(|&n| RawWord::small(n as i64)).collect();
         heap.alloc_tuple(&elems)
@@ -110,7 +110,7 @@ pub(crate) fn map_info_1<'call>(
     for &row in rows.iter().rev() {
         list = heap.alloc_cons(row, list);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, list))
 }
 
 /// `erts_debug:lcnt_clear/0` and `lcnt_collect/0` without lock counting
@@ -119,7 +119,7 @@ pub(crate) fn lcnt_not_enabled<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    BifRet::ok(BifVal::atom(env.atoms.intern("error")))
+    BifRet::ok(BifVal::atom(BIF_RAW, env.meta.atoms.intern("error")))
 }
 
 /// `erts_debug:lcnt_control/1,2` without lock counting: `badarg` for every
@@ -137,7 +137,7 @@ pub(crate) fn interpreter_size_0<'call>(
     _env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    BifRet::ok(BifVal::small(0))
+    BifRet::ok(BifVal::small(BIF_RAW, 0))
 }
 
 /// `erts_debug:disassemble/1` on a JIT emulator: `false` for any argument,
@@ -146,7 +146,7 @@ pub(crate) fn disassemble_1<'call>(
     _env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    BifRet::ok(BifVal::atom(dreamvm_core_word::ATOM_FALSE))
+    BifRet::ok(BifVal::atom(BIF_RAW, dreamvm_core_word::ATOM_FALSE))
 }
 
 /// `erts_debug:copy_shared/2` (`beam_debug.c`): a copy of `Term` that keeps its
@@ -155,17 +155,17 @@ pub(crate) fn copy_shared_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let copy_literals = match args[1].raw() {
+    let copy_literals = match args[1].raw(BIF_RAW) {
         w if w == RawWord::atom(dreamvm_core_word::ATOM_TRUE) => true,
         w if w == RawWord::atom(dreamvm_core_word::ATOM_FALSE) => false,
         _ => return BifRet::err(BifErr::BadArg),
     };
     match dreamvm_core_heap::ets_full::copy_shared_to_heap(
         &mut env.ctx.heap,
-        args[0].raw(),
+        args[0].raw(BIF_RAW),
         copy_literals,
     ) {
-        Ok(copy) => BifRet::ok(BifVal::from_raw_unchecked_call(copy)),
+        Ok(copy) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, copy)),
         Err(_) => BifRet::err(BifErr::BadArg),
     }
 }
@@ -180,9 +180,9 @@ pub(crate) fn unaligned_bitstring_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let bits = args[0].raw();
+    let bits = args[0].raw(BIF_RAW);
     let Some(offset) = args[1]
-        .raw()
+        .raw(BIF_RAW)
         .as_small()
         .filter(|n| (1..8).contains(n))
         .map(|n| n as usize)
@@ -220,7 +220,7 @@ pub(crate) fn unaligned_bitstring_2<'call>(
         0,
         bit_len >> 3,
     ) {
-        Ok(sub) => BifRet::ok(BifVal::from_raw_unchecked_call(sub)),
+        Ok(sub) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, sub)),
         Err(_) => BifRet::err(BifErr::BadArg),
     }
 }
@@ -235,7 +235,7 @@ pub(crate) fn dist_ext_to_term_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let atom_tab = args[0].raw();
+    let atom_tab = args[0].raw(BIF_RAW);
     let attab: Option<Vec<u32>> = if atom_tab.0 == EMPTY_TUPLE_RAW {
         Some(Vec::new())
     } else {
@@ -252,7 +252,7 @@ pub(crate) fn dist_ext_to_term_2<'call>(
     };
     let bytes: Option<Vec<u8>> = {
         let read = env.turn_read();
-        read_binary_bytes_any_offset(&read, read.brand(args[1].raw()))
+        read_binary_bytes_any_offset(&read, read.brand(args[1].raw(BIF_RAW)))
     };
     let Some(body) = bytes
         .as_deref()
@@ -260,12 +260,12 @@ pub(crate) fn dist_ext_to_term_2<'call>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let local_id = VmIdentity::new(env.atoms, "nonode@nohost", 0);
+    let local_id = VmIdentity::new(env.meta.atoms, "nonode@nohost", 0);
     let ctx = EtfContext {
-        atoms: env.atoms,
-        nodes: &env.ets.nodes,
+        atoms: env.meta.atoms,
+        nodes: &env.meta.ets.nodes,
         local_id: &local_id,
-        cold_table: Some(env.resources),
+        cold_table: Some(env.meta.resources),
     };
     match decode_dist_body_to_heap(
         body,
@@ -276,7 +276,7 @@ pub(crate) fn dist_ext_to_term_2<'call>(
         EtfDecodeOpts::default(),
         None,
     ) {
-        Ok((term, _)) => BifRet::ok(BifVal::from_raw_unchecked_call(term)),
+        Ok((term, _)) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, term)),
         Err(_) => BifRet::err(BifErr::BadArg),
     }
 }

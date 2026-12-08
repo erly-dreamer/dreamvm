@@ -522,7 +522,7 @@ fn build_compat_report<'call>(
 ///
 /// stability: experimental
 #[cfg(feature = "beam-core")]
-#[bif(module = "dreamvm", name = "compat_report", arity = 0)]
+#[bif(raw, module = "dreamvm", name = "compat_report", arity = 0)]
 fn compat_report<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],

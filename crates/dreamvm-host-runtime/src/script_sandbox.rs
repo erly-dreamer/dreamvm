@@ -430,7 +430,7 @@ impl ScriptSandboxBuilder {
         self
     }
 
-    /// Enables or disables same-pid reentrant `#[bif(typed)]` (`Async` / `Fiber`),
+    /// Enables or disables same-pid reentrant `#[bif]` (`Async` / `Fiber`),
     /// captured async functions, and reentrant `call_fun` inside this sandbox.
     ///
     /// Defaults to `false` below [`SandboxSurface::TrustedNode`].

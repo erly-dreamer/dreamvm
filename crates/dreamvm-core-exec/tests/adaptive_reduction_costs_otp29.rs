@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use dreamvm_core_actor::{DetachedTerm, FlightKind, gate_bits};
 use dreamvm_core_bif::{
-    BifRet, BifVal, CoreBifEnv, CoreBifRegistration, CoreBifRegistry, TARGET_NS_PER_RED,
+    BIF_RAW, BifRet, BifVal, CoreBifEnv, CoreBifRegistration, CoreBifRegistry, TARGET_NS_PER_RED,
     WARMUP_STAGE_WARMED,
 };
 use dreamvm_core_code::beam_loader::load_beam_module_with;
@@ -63,7 +63,7 @@ fn cbif_cpu_burn_2<'call>(
     if extra > 0 {
         env.ctx.charge_work(extra);
     }
-    BifRet::ok(BifVal::atom(ATOM_OK))
+    BifRet::ok(BifVal::atom(BIF_RAW, ATOM_OK))
 }
 
 fn detached_small(d: &DetachedTerm) -> Option<i64> {

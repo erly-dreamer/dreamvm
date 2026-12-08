@@ -13,7 +13,7 @@ DREAM's public release history follows [Keep a Changelog](https://keepachangelog
   use links and monitors to react to exits. Workers can run as async tasks,
   on dedicated threads, or on fibers.
 - Call Erlang, Elixir, and Gleam modules from Rust with `#[beam_module]`, or
-  expose Rust functions to BEAM callers with `#[bif(typed)]`. The reference
+  expose Rust functions to BEAM callers with `#[bif]`. The reference
   toolchains are Erlang/OTP 29.1.2, Elixir 1.20.5, and Gleam 1.19.2.
   Rust closures can travel as callable BEAM values. Native extensions can use
   the supported [Rustler 0.37.4 APIs](docs/reference/rustler-compatibility-report.md),

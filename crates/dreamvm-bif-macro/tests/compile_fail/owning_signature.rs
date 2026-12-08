@@ -2,7 +2,7 @@
 
 use dreamvm_bif_macro::bif;
 
-#[bif(module = "demo", arity = 1)]
+#[bif(raw, module = "demo", arity = 1)]
 fn owning(value: u32) -> u32 {
     value
 }

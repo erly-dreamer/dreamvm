@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::to_i64_in_heap;
 use dreamvm_core_heap::binary::{BinView, alloc_binary_raw, read_binary_any_offset};
 use dreamvm_core_heap::flatmap::{
@@ -21,7 +21,7 @@ use super::{Attr, LazyHtmlDoc, LazyHtmlResource, Namespace, NodeId, NodeKind, is
 
 #[inline]
 const fn ok_raw<'call>(raw: RawWord) -> BifRet<'call> {
-    BifRet::ok(BifVal::from_raw_unchecked_call(raw))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, raw))
 }
 
 #[inline]
@@ -72,10 +72,10 @@ fn raise_elixir_exception<'call>(
     struct_name: &str,
     message: &str,
 ) -> BifRet<'call> {
-    let k_struct = RawWord::atom(env.atoms.intern("__struct__"));
-    let k_exc = RawWord::atom(env.atoms.intern("__exception__"));
-    let k_msg = RawWord::atom(env.atoms.intern("message"));
-    let v_struct = RawWord::atom(env.atoms.intern(struct_name));
+    let k_struct = RawWord::atom(env.meta.atoms.intern("__struct__"));
+    let k_exc = RawWord::atom(env.meta.atoms.intern("__exception__"));
+    let k_msg = RawWord::atom(env.meta.atoms.intern("message"));
+    let v_struct = RawWord::atom(env.meta.atoms.intern(struct_name));
     let v_msg = alloc_utf8(env, message);
     let mut pairs = [
         (k_struct, v_struct),
@@ -93,9 +93,9 @@ fn alloc_lazy_html_struct<'call>(
     resource: LazyHtmlResource,
 ) -> BifRet<'call> {
     let ref_word = env.alloc_resource(resource);
-    let k_struct = RawWord::atom(env.atoms.intern("__struct__"));
-    let k_res = RawWord::atom(env.atoms.intern("resource"));
-    let v_struct = RawWord::atom(env.atoms.intern("Elixir.LazyHTML"));
+    let k_struct = RawWord::atom(env.meta.atoms.intern("__struct__"));
+    let k_res = RawWord::atom(env.meta.atoms.intern("resource"));
+    let v_struct = RawWord::atom(env.meta.atoms.intern("Elixir.LazyHTML"));
     let mut pairs = [(k_struct, v_struct), (k_res, ref_word)];
     match alloc_small_flatmap(env, &mut pairs) {
         Some(map) => ok_raw(map),
@@ -108,9 +108,9 @@ fn alloc_lazy_html_struct_word(
     resource: LazyHtmlResource,
 ) -> Option<RawWord> {
     let ref_word = env.alloc_resource(resource);
-    let k_struct = RawWord::atom(env.atoms.intern("__struct__"));
-    let k_res = RawWord::atom(env.atoms.intern("resource"));
-    let v_struct = RawWord::atom(env.atoms.intern("Elixir.LazyHTML"));
+    let k_struct = RawWord::atom(env.meta.atoms.intern("__struct__"));
+    let k_res = RawWord::atom(env.meta.atoms.intern("resource"));
+    let v_struct = RawWord::atom(env.meta.atoms.intern("Elixir.LazyHTML"));
     let mut pairs = [(k_struct, v_struct), (k_res, ref_word)];
     alloc_small_flatmap(env, &mut pairs)
 }
@@ -196,11 +196,11 @@ fn parse_limits_from_args(
     args: &[BifVal<'_>],
 ) -> Option<ParseLimits> {
     Some(ParseLimits {
-        max_depth: decode_opt_usize(env, args[1].raw())?,
-        max_memory: decode_opt_usize(env, args[2].raw())?,
-        max_attributes: decode_opt_usize(env, args[3].raw())?,
+        max_depth: decode_opt_usize(env, args[1].raw(BIF_RAW))?,
+        max_memory: decode_opt_usize(env, args[2].raw(BIF_RAW))?,
+        max_attributes: decode_opt_usize(env, args[3].raw(BIF_RAW))?,
         max_nodes: None,
-        timeout_ms: decode_opt_u64(env, args[4].raw())?,
+        timeout_ms: decode_opt_u64(env, args[4].raw(BIF_RAW))?,
     })
 }
 
@@ -214,7 +214,7 @@ fn cbif_from_document_5<'call>(
     let Some(limits) = parse_limits_from_args(env, args) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some((input_len, parsed)) = with_binary_bytes(env, args[0].raw(), |bytes| {
+    let Some((input_len, parsed)) = with_binary_bytes(env, args[0].raw(BIF_RAW), |bytes| {
         (bytes.len(), parse_document_bytes(bytes, limits))
     }) else {
         return BifRet::err(BifErr::BadArg);
@@ -246,7 +246,7 @@ fn cbif_from_fragment_5<'call>(
     let Some(limits) = parse_limits_from_args(env, args) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some((input_len, parsed)) = with_binary_bytes(env, args[0].raw(), |bytes| {
+    let Some((input_len, parsed)) = with_binary_bytes(env, args[0].raw(BIF_RAW), |bytes| {
         (bytes.len(), parse_fragment_bytes(bytes, limits))
     }) else {
         return BifRet::err(BifErr::BadArg);
@@ -276,8 +276,8 @@ fn cbif_to_html_2<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let (Some(lh), Some(skip_ws)) = (
-        decode_lazy_html(env, lh_val.raw()),
-        decode_bool(skip_ws_val.raw()),
+        decode_lazy_html(env, lh_val.raw(BIF_RAW)),
+        decode_bool(skip_ws_val.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -321,7 +321,7 @@ fn encode_node_to_tree(
                     }
                 }
                 NodeKind::Comment(comment) => {
-                    let c_atom = RawWord::atom(env.atoms.intern("comment"));
+                    let c_atom = RawWord::atom(env.meta.atoms.intern("comment"));
                     let c_bin = alloc_utf8(env, comment);
                     let w = alloc_tuple(env, &[c_atom, c_bin]);
                     match stack.last_mut() {
@@ -407,9 +407,9 @@ fn cbif_to_tree_3<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let (Some(lh), Some(sort_attrs), Some(skip_ws)) = (
-        decode_lazy_html(env, lh_val.raw()),
-        decode_bool(sort_val.raw()),
-        decode_bool(skip_ws_val.raw()),
+        decode_lazy_html(env, lh_val.raw(BIF_RAW)),
+        decode_bool(sort_val.raw(BIF_RAW)),
+        decode_bool(skip_ws_val.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -708,7 +708,7 @@ fn cbif_from_tree_1<'call>(
         max_nodes: Some(FROM_TREE_MAX_NODES),
         timeout_ms: None,
     };
-    match decode_tree_into_doc(env, tree_val.raw(), limits) {
+    match decode_tree_into_doc(env, tree_val.raw(BIF_RAW), limits) {
         Ok((doc, roots, mem_bytes)) => {
             env.ctx.charge_items(doc.nodes.len());
             env.ctx.charge_bytes(mem_bytes);
@@ -739,8 +739,8 @@ fn cbif_query_2<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let (Some(lh), Some(sel_str)) = (
-        decode_lazy_html(env, lh_val.raw()),
-        decode_binary_string(env, sel_val.raw()),
+        decode_lazy_html(env, lh_val.raw(BIF_RAW)),
+        decode_binary_string(env, sel_val.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -792,8 +792,8 @@ fn cbif_filter_2<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let (Some(lh), Some(sel_str)) = (
-        decode_lazy_html(env, lh_val.raw()),
-        decode_binary_string(env, sel_val.raw()),
+        decode_lazy_html(env, lh_val.raw(BIF_RAW)),
+        decode_binary_string(env, sel_val.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -835,8 +835,8 @@ fn cbif_query_by_id_2<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let (Some(lh), Some(target_id)) = (
-        decode_lazy_html(env, lh_val.raw()),
-        decode_binary_string(env, id_val.raw()),
+        decode_lazy_html(env, lh_val.raw(BIF_RAW)),
+        decode_binary_string(env, id_val.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -876,7 +876,7 @@ fn cbif_child_nodes_1<'call>(
     let [lh_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(lh) = decode_lazy_html(env, lh_val.raw()) else {
+    let Some(lh) = decode_lazy_html(env, lh_val.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let mut children = Vec::new();
@@ -902,7 +902,7 @@ fn cbif_parent_node_1<'call>(
     let [lh_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(lh) = decode_lazy_html(env, lh_val.raw()) else {
+    let Some(lh) = decode_lazy_html(env, lh_val.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let mut parents = Vec::new();
@@ -933,7 +933,7 @@ fn cbif_nth_child_1<'call>(
     let [lh_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(lh) = decode_lazy_html(env, lh_val.raw()) else {
+    let Some(lh) = decode_lazy_html(env, lh_val.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let mut words = Vec::with_capacity(lh.roots.len());
@@ -954,7 +954,7 @@ fn cbif_css_path_1<'call>(
     let [lh_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(lh) = decode_lazy_html(env, lh_val.raw()) else {
+    let Some(lh) = decode_lazy_html(env, lh_val.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let paths = lh.doc.build_css_paths(&lh.roots);
@@ -972,12 +972,12 @@ fn cbif_text_2<'call>(
     let [lh_val, sep_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(lh) = decode_lazy_html(env, lh_val.raw()) else {
+    let Some(lh) = decode_lazy_html(env, lh_val.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let sep = if is_elixir_nil(env, sep_val.raw()) {
+    let sep = if is_elixir_nil(env, sep_val.raw(BIF_RAW)) {
         None
-    } else if let Some(s) = decode_binary_string(env, sep_val.raw()) {
+    } else if let Some(s) = decode_binary_string(env, sep_val.raw(BIF_RAW)) {
         Some(s)
     } else {
         return BifRet::err(BifErr::BadArg);
@@ -996,8 +996,8 @@ fn cbif_attribute_2<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let (Some(lh), Some(attr_name)) = (
-        decode_lazy_html(env, lh_val.raw()),
-        decode_binary_string(env, name_val.raw()),
+        decode_lazy_html(env, lh_val.raw(BIF_RAW)),
+        decode_binary_string(env, name_val.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -1021,7 +1021,7 @@ fn cbif_attributes_1<'call>(
     let [lh_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(lh) = decode_lazy_html(env, lh_val.raw()) else {
+    let Some(lh) = decode_lazy_html(env, lh_val.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let mut lists = Vec::new();
@@ -1041,7 +1041,7 @@ fn cbif_tag_1<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]
     let [lh_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(lh) = decode_lazy_html(env, lh_val.raw()) else {
+    let Some(lh) = decode_lazy_html(env, lh_val.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let mut tags = Vec::new();
@@ -1061,7 +1061,7 @@ fn cbif_nodes_1<'call>(
     let [lh_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(lh) = decode_lazy_html(env, lh_val.raw()) else {
+    let Some(lh) = decode_lazy_html(env, lh_val.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let mut items = Vec::with_capacity(lh.roots.len());
@@ -1095,7 +1095,7 @@ fn cbif_num_nodes_1<'call>(
     let [lh_val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(lh) = decode_lazy_html(env, lh_val.raw()) else {
+    let Some(lh) = decode_lazy_html(env, lh_val.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     ok_raw(RawWord::small(lh.roots.len() as i64))

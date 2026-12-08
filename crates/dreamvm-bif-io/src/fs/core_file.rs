@@ -32,7 +32,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{
-    BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
+    BIF_RAW, BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
 };
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
 use dreamvm_core_heap::binary::{
@@ -1459,7 +1459,7 @@ fn alloc_list_words(ctx: &mut BifCtx<'_>, elems: &[RawWord]) -> RawWord {
     for &item in elems.iter().rev() {
         let head_b = ctx.brand_raw(item);
         let tail_b = ctx.brand_raw(list);
-        list = ctx.cons(head_b, tail_b).raw();
+        list = ctx.cons(head_b, tail_b).raw(BIF_RAW);
     }
     list
 }
@@ -1472,7 +1472,7 @@ fn alloc_charlist(ctx: &mut BifCtx<'_>, bytes: &[u8]) -> Result<RawWord, BifErr>
     for &b in bytes.iter().rev() {
         let ch = ctx.brand_raw(RawWord::small(i64::from(b)));
         let tail = ctx.brand_raw(list);
-        list = ctx.cons(ch, tail).raw();
+        list = ctx.cons(ch, tail).raw(BIF_RAW);
     }
     Ok(list)
 }
@@ -1487,7 +1487,7 @@ fn alloc_utf8_charlist(ctx: &mut BifCtx<'_>, s: &str) -> Result<RawWord, BifErr>
     for ch in s.chars().rev() {
         let cw = ctx.brand_raw(RawWord::small(i64::from(u32::from(ch))));
         let tail = ctx.brand_raw(list);
-        list = ctx.cons(cw, tail).raw();
+        list = ctx.cons(cw, tail).raw(BIF_RAW);
     }
     Ok(list)
 }
@@ -1500,7 +1500,7 @@ fn alloc_codepoint_list(ctx: &mut BifCtx<'_>, chars: &[u32]) -> Result<RawWord, 
     for &ch in chars.iter().rev() {
         let cw = ctx.brand_raw(RawWord::small(i64::from(ch)));
         let tail = ctx.brand_raw(list);
-        list = ctx.cons(cw, tail).raw();
+        list = ctx.cons(cw, tail).raw(BIF_RAW);
     }
     Ok(list)
 }
@@ -1554,12 +1554,12 @@ fn alloc_u64_word(heap: &mut HeapMut<'_>, v: u64) -> RawWord {
 fn alloc_tuple2_raw(ctx: &mut BifCtx<'_>, a: RawWord, b: RawWord) -> RawWord {
     let ab = ctx.brand_raw(a);
     let bb = ctx.brand_raw(b);
-    ctx.tuple2(ab, bb).raw()
+    ctx.tuple2(ab, bb).raw(BIF_RAW)
 }
 
 fn alloc_tuple3_raw(ctx: &mut BifCtx<'_>, a: RawWord, b: RawWord, c: RawWord) -> RawWord {
     let vals = [ctx.brand_raw(a), ctx.brand_raw(b), ctx.brand_raw(c)];
-    ctx.tuple(&vals).raw()
+    ctx.tuple(&vals).raw(BIF_RAW)
 }
 
 fn alloc_ok_tuple<'call>(ctx: &mut BifCtx<'call>, val: RawWord) -> BifRet<'call> {
@@ -1670,8 +1670,8 @@ fn read_iodata_limited(
                 return Err(BifErr::SystemLimit);
             }
             visited_cells += 1;
-            stack.push((tl.raw(), nesting, true));
-            stack.push((hd.raw(), nesting + 1, false));
+            stack.push((tl.raw(BIF_RAW), nesting, true));
+            stack.push((hd.raw(BIF_RAW), nesting + 1, false));
             continue;
         }
         let room = max_bytes.saturating_sub(out.len());
@@ -1751,8 +1751,8 @@ fn decode_codepoint_list(
                 return Err(BifErr::SystemLimit);
             }
             visited_cells += 1;
-            stack.push((tl.raw(), nesting, true));
-            stack.push((hd.raw(), nesting + 1, false));
+            stack.push((tl.raw(BIF_RAW), nesting, true));
+            stack.push((hd.raw(BIF_RAW), nesting + 1, false));
             continue;
         }
         // `erts_native_filename_need`: a name list holds only characters and sublists.
@@ -1858,24 +1858,24 @@ fn decode_native_binary_path<'call>(
     };
     let mut bytes = match capped {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Err(alloc_error_atom(env.ctx, env.atoms, "einval")),
-        Err(_) => return Err(alloc_error_atom(env.ctx, env.atoms, "enametoolong")),
+        Ok(None) => return Err(alloc_error_atom(env.ctx, env.meta.atoms, "einval")),
+        Err(_) => return Err(alloc_error_atom(env.ctx, env.meta.atoms, "enametoolong")),
     };
     // `efile_marshal_path` requires a NUL terminator (`prim_file:internal_name2native/1`
     // appends one, sometimes doubly) and accepts any run of trailing NULs, so a binary
     // without one is `{error, einval}`.
     if bytes.last() != Some(&0) {
-        return Err(alloc_error_atom(env.ctx, env.atoms, "einval"));
+        return Err(alloc_error_atom(env.ctx, env.meta.atoms, "einval"));
     }
     while bytes.last() == Some(&0) {
         bytes.pop();
     }
     if bytes.len() > MAX_FILE_PATH_BYTES {
-        return Err(alloc_error_atom(env.ctx, env.atoms, "enametoolong"));
+        return Err(alloc_error_atom(env.ctx, env.meta.atoms, "enametoolong"));
     }
     // A term that is not a binary and an interior NUL are both `{error, einval}`
     // from `efile_marshal_path`, after the NIF has checked its other arguments.
-    bytes_to_pathbuf(bytes).ok_or_else(|| alloc_error_atom(env.ctx, env.atoms, "einval"))
+    bytes_to_pathbuf(bytes).ok_or_else(|| alloc_error_atom(env.ctx, env.meta.atoms, "einval"))
 }
 
 /// The open file `w` names. A term that is not a file handle is badarg; a handle
@@ -1907,7 +1907,7 @@ fn parse_open_modes(
         }
         count += 1;
         let (hd, tl) = ctx.as_cons(ctx.brand_raw(cur)).ok_or(BifErr::BadArg)?;
-        let item = hd.raw();
+        let item = hd.raw(BIF_RAW);
         if let Some(name) = atom_name_owned(atoms, item) {
             match name.as_str() {
                 "read" => modes.read = true,
@@ -1928,7 +1928,7 @@ fn parse_open_modes(
                 _ => {}
             }
         }
-        cur = tl.raw();
+        cur = tl.raw(BIF_RAW);
     }
     if !modes.read && !modes.write {
         modes.read = true;
@@ -3020,7 +3020,7 @@ fn alloc_file_info_record(ctx: &mut BifCtx<'_>, atoms: &AtomTable, info: &FileIn
         ctx.brand_raw(uid),
         ctx.brand_raw(gid),
     ];
-    ctx.tuple(&elems).raw()
+    ctx.tuple(&elems).raw(BIF_RAW)
 }
 
 /// The time format `proplist_get_value(time, Opts, local)` selects from `prim_file.erl`.
@@ -3045,7 +3045,7 @@ fn parse_time_format_opts<'call>(
             let reason = RawWord::atom(atoms.intern("function_clause"));
             return Err(raise_cold_raw(ExcClass::Error, reason));
         };
-        let item = hd.raw();
+        let item = hd.raw(BIF_RAW);
         if atom_eq(atoms, item, "time") {
             return Ok(None);
         }
@@ -3062,7 +3062,7 @@ fn parse_time_format_opts<'call>(
                 None
             });
         }
-        cur = tl.raw();
+        cur = tl.raw(BIF_RAW);
     }
     Ok(Some(FileTimeFormat::Local))
 }
@@ -3518,7 +3518,7 @@ fn finished_handle(
     env: &CoreBifEnv<'_, '_, '_>,
     fd_v: BifVal<'_>,
 ) -> Option<Arc<CoreFileResource>> {
-    let id = read_cold_handle_in_heap(&env.ctx.heap, fd_v.raw())?;
+    let id = read_cold_handle_in_heap(&env.ctx.heap, fd_v.raw(BIF_RAW))?;
     file_registry_from_env(env).get_file(id)
 }
 
@@ -3532,8 +3532,11 @@ fn reply_read<'call>(
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
         }
-        Ok(None) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof")))),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Ok(None) => BifRet::ok(
+            env.ctx
+                .brand_raw(RawWord::atom(env.meta.atoms.intern("eof"))),
+        ),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -3544,7 +3547,7 @@ fn reply_write<'call>(
 ) -> BifRet<'call> {
     match result {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -3611,11 +3614,11 @@ pub fn cbif_prim_file_open_nif_2<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     // As in OTP, a bad argument raises before the name's own errors are reported.
-    let modes = match parse_open_modes(env.ctx, env.atoms, modes_v.raw()) {
+    let modes = match parse_open_modes(env.ctx, env.meta.atoms, modes_v.raw(BIF_RAW)) {
         Ok(m) => m,
         Err(e) => return BifRet::err(e),
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(refused) => return refused,
     };
@@ -3682,7 +3685,7 @@ fn reply_open<'call>(
             let reg = file_registry_from_env(env);
             let cold = reg.insert_backing_with_kind(
                 backing,
-                env.self_pid,
+                env.meta.self_pid,
                 modes.read,
                 modes.write,
                 is_regular,
@@ -3690,7 +3693,7 @@ fn reply_open<'call>(
             let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
             alloc_ok_tuple(env.ctx, handle_w)
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -3722,7 +3725,7 @@ fn reply_close<'call>(
 ) -> BifRet<'call> {
     match closed {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -3734,13 +3737,13 @@ pub fn cbif_prim_file_close_1<'ctx, 'call, 'vm>(
     let [fd_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(id) = read_cold_handle_in_heap(&env.ctx.heap, fd_v.raw()) else {
+    let Some(id) = read_cold_handle_in_heap(&env.ctx.heap, fd_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let reg = file_registry_from_env(env);
     // `close_nif` answers `{error, einval}` for a file that is already closed.
     let Some(res) = reg.get_file(id) else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
     };
     let inline_close = !res.write_access && res.is_regular;
     if !inline_close && res.is_host_backing() && !env.can_park() {
@@ -3749,7 +3752,7 @@ pub fn cbif_prim_file_close_1<'ctx, 'call, 'vm>(
     // Taking the backing is the single transition from open to closed: a close that
     // raced this one and took it first leaves nothing here to close.
     let Some(backing) = res.take_backing() else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
     };
     drop(res);
     reg.retire_file(id);
@@ -3786,13 +3789,13 @@ pub fn cbif_prim_file_read_2<'ctx, 'call, 'vm>(
     let [fd_v, size_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
-    let size = match nif_nonneg_int64(env.ctx, env.atoms, size_v.raw()) {
+    let size = match nif_nonneg_int64(env.ctx, env.meta.atoms, size_v.raw(BIF_RAW)) {
         Ok(s) if s > MAX_FILE_IO_BYTES as u64 => {
-            return alloc_error_atom(env.ctx, env.atoms, "enomem");
+            return alloc_error_atom(env.ctx, env.meta.atoms, "enomem");
         }
         Ok(s) => s as usize,
         Err(ret) => return ret,
@@ -3825,11 +3828,11 @@ pub fn cbif_prim_file_write_2<'ctx, 'call, 'vm>(
     let [fd_v, data_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
-    let data = match read_iodata(env.ctx, data_v.raw(), MAX_FILE_IO_BYTES) {
+    let data = match read_iodata(env.ctx, data_v.raw(BIF_RAW), MAX_FILE_IO_BYTES) {
         Ok(d) => d,
         Err(e) => return BifRet::err(e),
     };
@@ -3854,16 +3857,16 @@ pub fn cbif_prim_file_pread_3<'ctx, 'call, 'vm>(
     let [fd_v, off_v, size_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
     let (off, size) = match (
-        nif_nonneg_int64(env.ctx, env.atoms, off_v.raw()),
-        nif_nonneg_int64(env.ctx, env.atoms, size_v.raw()),
+        nif_nonneg_int64(env.ctx, env.meta.atoms, off_v.raw(BIF_RAW)),
+        nif_nonneg_int64(env.ctx, env.meta.atoms, size_v.raw(BIF_RAW)),
     ) {
         (Ok(_), Ok(size)) if size > MAX_FILE_IO_BYTES as u64 => {
-            return alloc_error_atom(env.ctx, env.atoms, "enomem");
+            return alloc_error_atom(env.ctx, env.meta.atoms, "enomem");
         }
         (Ok(off), Ok(size)) => (off, size as usize),
         // `pread_nif_impl` checks that both are numbers before either's range.
@@ -3898,17 +3901,17 @@ pub fn cbif_prim_file_pwrite_3<'ctx, 'call, 'vm>(
     let [fd_v, off_v, data_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
     // `pwrite_nif_impl` rejects a non-number offset or bad iodata before it
     // range-checks the offset.
-    let off = match nif_nonneg_int64(env.ctx, env.atoms, off_v.raw()) {
+    let off = match nif_nonneg_int64(env.ctx, env.meta.atoms, off_v.raw(BIF_RAW)) {
         Err(ret) if ret.is_err() => return ret,
         off => off,
     };
-    let data = match read_iodata(env.ctx, data_v.raw(), MAX_FILE_IO_BYTES) {
+    let data = match read_iodata(env.ctx, data_v.raw(BIF_RAW), MAX_FILE_IO_BYTES) {
         Ok(d) => d,
         Err(e) => return BifRet::err(e),
     };
@@ -3973,20 +3976,20 @@ pub fn cbif_prim_file_seek_nif_3<'ctx, 'call, 'vm>(
     let [fd_v, mark_v, off_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_id, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
-    let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw()) else {
+    let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(mark_name) = atom_name_owned(env.atoms, mark_v.raw()) else {
+    let Some(mark_name) = atom_name_owned(env.meta.atoms, mark_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let seek = match mark_name.as_str() {
         "bof" => {
             if off < 0 {
-                return alloc_error_atom(env.ctx, env.atoms, "einval");
+                return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
             }
             SeekFrom::Start(off as u64)
         }
@@ -3999,7 +4002,7 @@ pub fn cbif_prim_file_seek_nif_3<'ctx, 'call, 'vm>(
             let pos_w = alloc_u64_word(&mut env.ctx.heap, pos);
             alloc_ok_tuple(env.ctx, pos_w)
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -4011,11 +4014,11 @@ pub fn cbif_prim_file_sync_nif_2<'ctx, 'call, 'vm>(
     let [fd_v, data_only_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_id, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
-    let Some(data_only) = read_int_i64(&env.ctx.heap, data_only_v.raw()) else {
+    let Some(data_only) = read_int_i64(&env.ctx.heap, data_only_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let sync = move |file: &File| {
@@ -4032,7 +4035,7 @@ pub fn cbif_prim_file_sync_nif_2<'ctx, 'call, 'vm>(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_ref() {
-            None => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+            None => return alloc_error_atom(env.ctx, env.meta.atoms, "einval"),
             // In-memory backings have nothing to flush.
             Some(CoreFileBacking::Immutable(_) | CoreFileBacking::MemFs { .. }) => {
                 return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
@@ -4079,7 +4082,7 @@ pub fn cbif_prim_file_truncate_1<'ctx, 'call, 'vm>(
     let [fd_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_id, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -4088,28 +4091,28 @@ pub fn cbif_prim_file_truncate_1<'ctx, 'call, 'vm>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(backing) = guard.as_mut() else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
     };
     if let CoreFileBacking::MemFs {
         fs, inode, cursor, ..
     } = backing
     {
         if !res.write_access {
-            return alloc_error_atom(env.ctx, env.atoms, "eacces");
+            return alloc_error_atom(env.ctx, env.meta.atoms, "eacces");
         }
         return match fs.truncate_inode(inode, *cursor) {
             Ok(()) => {
                 res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
                 BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
             }
-            Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+            Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
         };
     }
     let CoreFileBacking::Host(file) = backing else {
-        return alloc_error_atom(env.ctx, env.atoms, "ebadf");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "ebadf");
     };
     if !res.write_access {
-        return alloc_error_atom(env.ctx, env.atoms, "eacces");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "eacces");
     }
     if !env.can_park() {
         return dreamvm_core_bif::yielding::decline_call();
@@ -4155,11 +4158,16 @@ pub fn cbif_prim_file_allocate_3<'ctx, 'call, 'vm>(
     let [fd_v, off_v, len_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_id, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
-    let (off, len) = match nif_offset_and_length(env.ctx, env.atoms, off_v.raw(), len_v.raw()) {
+    let (off, len) = match nif_offset_and_length(
+        env.ctx,
+        env.meta.atoms,
+        off_v.raw(BIF_RAW),
+        len_v.raw(BIF_RAW),
+    ) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -4168,10 +4176,10 @@ pub fn cbif_prim_file_allocate_3<'ctx, 'call, 'vm>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(backing) = guard.as_ref() else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
     };
     let CoreFileBacking::Host(file) = backing else {
-        return alloc_error_atom(env.ctx, env.atoms, "enotsup");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "enotsup");
     };
     #[cfg(target_os = "linux")]
     {
@@ -4182,14 +4190,14 @@ pub fn cbif_prim_file_allocate_3<'ctx, 'call, 'vm>(
             }
             Err(errno) => {
                 let reason = crate::fs::errno::errno_to_atom(errno);
-                alloc_error_atom(env.ctx, env.atoms, reason.as_str())
+                alloc_error_atom(env.ctx, env.meta.atoms, reason.as_str())
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (file, off, len);
-        alloc_error_atom(env.ctx, env.atoms, "enotsup")
+        alloc_error_atom(env.ctx, env.meta.atoms, "enotsup")
     }
 }
 
@@ -4201,30 +4209,35 @@ pub fn cbif_prim_file_advise_4<'ctx, 'call, 'vm>(
     let [fd_v, off_v, len_v, adv_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_id, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
-    let (off, len) = match nif_offset_and_length(env.ctx, env.atoms, off_v.raw(), len_v.raw()) {
+    let (off, len) = match nif_offset_and_length(
+        env.ctx,
+        env.meta.atoms,
+        off_v.raw(BIF_RAW),
+        len_v.raw(BIF_RAW),
+    ) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
     // OTP answers einval for any advice that is not one of these atoms.
-    let Some(adv_name) = atom_name_owned(env.atoms, adv_v.raw()) else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+    let Some(adv_name) = atom_name_owned(env.meta.atoms, adv_v.raw(BIF_RAW)) else {
+        return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
     };
     if !matches!(
         adv_name.as_str(),
         "normal" | "random" | "sequential" | "will_need" | "dont_need" | "no_reuse"
     ) {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
     }
     let guard = res
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(backing) = guard.as_ref() else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
     };
     let CoreFileBacking::Host(file) = backing else {
         return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
@@ -4244,7 +4257,7 @@ pub fn cbif_prim_file_advise_4<'ctx, 'call, 'vm>(
             Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
             Err(errno) => {
                 let reason = crate::fs::errno::errno_to_atom(errno);
-                alloc_error_atom(env.ctx, env.atoms, reason.as_str())
+                alloc_error_atom(env.ctx, env.meta.atoms, reason.as_str())
             }
         }
     }
@@ -4263,7 +4276,7 @@ pub fn cbif_prim_file_read_handle_info_nif_1<'ctx, 'call, 'vm>(
     let [fd_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_id, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -4272,26 +4285,26 @@ pub fn cbif_prim_file_read_handle_info_nif_1<'ctx, 'call, 'vm>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(backing) = guard.as_ref() else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
     };
     if let CoreFileBacking::MemFs { fs, inode, .. } = backing {
         return match fs.stat_inode(inode) {
             Ok(info) => {
-                let w = alloc_file_info_record(env.ctx, env.atoms, &info);
+                let w = alloc_file_info_record(env.ctx, env.meta.atoms, &info);
                 BifRet::ok(env.ctx.brand_raw(w))
             }
-            Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+            Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
         };
     }
     let CoreFileBacking::Host(file) = backing else {
-        return alloc_error_atom(env.ctx, env.atoms, "enotsup");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "enotsup");
     };
     match fs_ops::read_handle_info(file, FileTimeFormat::Posix) {
         Ok(info) => {
-            let w = alloc_file_info_record(env.ctx, env.atoms, &info);
+            let w = alloc_file_info_record(env.ctx, env.meta.atoms, &info);
             BifRet::ok(env.ctx.brand_raw(w))
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -4303,7 +4316,7 @@ pub fn cbif_prim_file_get_handle_1<'ctx, 'call, 'vm>(
     let [fd_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (id, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -4312,7 +4325,7 @@ pub fn cbif_prim_file_get_handle_1<'ctx, 'call, 'vm>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(backing) = guard.as_ref() else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
     };
     match backing {
         CoreFileBacking::Host(file) => {
@@ -4328,7 +4341,7 @@ pub fn cbif_prim_file_get_handle_1<'ctx, 'call, 'vm>(
             #[cfg(not(unix))]
             {
                 let _ = file;
-                alloc_error_atom(env.ctx, env.atoms, "enotsup")
+                alloc_error_atom(env.ctx, env.meta.atoms, "enotsup")
             }
         }
         CoreFileBacking::Immutable(_) | CoreFileBacking::MemFs { .. } => {
@@ -4349,18 +4362,18 @@ pub fn cbif_prim_file_file_desc_to_ref_nif_1<'ctx, 'call, 'vm>(
     };
     let reg = file_registry_from_env(env);
     if !matches!(reg.vfs_policy(), CoreVfsPolicy::HostUnrestricted) {
-        return alloc_error_atom(env.ctx, env.atoms, "eacces");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "eacces");
     }
     // `file_desc_to_ref_nif`: a number that fits a C `int`, else `badarg`.
     let Some(fd_num) = fd_int_v
-        .raw()
+        .raw(BIF_RAW)
         .as_small()
         .and_then(|n| i32::try_from(n).ok())
     else {
         return BifRet::err(BifErr::BadArg);
     };
     if let Some(replay) = reg.open_configfd_replay(fd_num) {
-        let cold = reg.insert_backing(replay, env.self_pid, true, false);
+        let cold = reg.insert_backing(replay, env.meta.self_pid, true, false);
         let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
         return alloc_ok_tuple(env.ctx, handle_w);
     }
@@ -4369,19 +4382,19 @@ pub fn cbif_prim_file_file_desc_to_ref_nif_1<'ctx, 'call, 'vm>(
         // The handle's modes live on the Erlang side; the kernel answers a read
         // or write the descriptor does not allow.
         Ok(file) => {
-            let cold = reg.insert_file(file, env.self_pid, true, true);
+            let cold = reg.insert_file(file, env.meta.self_pid, true, true);
             let handle_w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
             alloc_ok_tuple(env.ctx, handle_w)
         }
         Err(errno) => {
             let reason = crate::fs::errno::errno_to_atom(errno);
-            alloc_error_atom(env.ctx, env.atoms, reason.as_str())
+            alloc_error_atom(env.ctx, env.meta.atoms, reason.as_str())
         }
     }
     #[cfg(not(unix))]
     {
         let _ = fd_num;
-        alloc_error_atom(env.ctx, env.atoms, "enotsup")
+        alloc_error_atom(env.ctx, env.meta.atoms, "enotsup")
     }
 }
 
@@ -4393,7 +4406,7 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
     let [fd_v, off_v, max_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let (_, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
+    let (_, res) = match resolve_file_resource(env.ctx, env.meta.atoms, fd_v.raw(BIF_RAW)) {
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
@@ -4401,14 +4414,14 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
     // non-negative int64 and a maximum below 2^31; a negative maximum admits no
     // payload, so it reads as `eof`.
     let (off, max_sz) = match (
-        nif_nonneg_int64(env.ctx, env.atoms, off_v.raw()),
-        nif_nonneg_int64(env.ctx, env.atoms, max_v.raw()),
+        nif_nonneg_int64(env.ctx, env.meta.atoms, off_v.raw(BIF_RAW)),
+        nif_nonneg_int64(env.ctx, env.meta.atoms, max_v.raw(BIF_RAW)),
     ) {
         (Ok(off), Ok(max)) if max < (1 << 31) => (off as i64, max as i64),
-        (Ok(_), Ok(_)) => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+        (Ok(_), Ok(_)) => return alloc_error_atom(env.ctx, env.meta.atoms, "einval"),
         (Err(a), Err(b)) => return if b.is_err() { b } else { a },
         (Err(ret), Ok(_)) => return ret,
-        (Ok(off), Err(ret)) => match read_int_i64(&env.ctx.heap, max_v.raw()) {
+        (Ok(off), Err(ret)) => match read_int_i64(&env.ctx.heap, max_v.raw(BIF_RAW)) {
             Some(max) if max < 0 => (off as i64, max),
             _ => return ret,
         },
@@ -4517,11 +4530,11 @@ fn reply_ipread<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     result: Result<Option<IpreadRecord>, PosixError>,
 ) -> BifRet<'call> {
-    let eof_w = RawWord::atom(env.atoms.intern("eof"));
+    let eof_w = RawWord::atom(env.meta.atoms.intern("eof"));
     let (size, ptr, payload) = match result {
         Ok(Some(record)) => record,
         Ok(None) => return BifRet::ok(env.ctx.brand_raw(eof_w)),
-        Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => return alloc_posix_error(env.ctx, env.meta.atoms, posix),
     };
     // No payload byte read, even for an empty payload, is `eof` in the result.
     let data_w = match payload {
@@ -4576,13 +4589,13 @@ pub fn cbif_prim_file_read_info_nif_2<'ctx, 'call, 'vm>(
     };
     // As in OTP, a bad argument raises before the name's own errors are reported.
     // `enif_get_int`: a C `int`, so a boolean, a float or a wider integer is badarg.
-    let Some(follow) = read_int_i64(&env.ctx.heap, follow_v.raw())
+    let Some(follow) = read_int_i64(&env.ctx.heap, follow_v.raw(BIF_RAW))
         .and_then(|n| i32::try_from(n).ok())
         .map(|n| n != 0)
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(refused) => return refused,
     };
@@ -4607,10 +4620,10 @@ fn reply_info_nif<'call>(
 ) -> BifRet<'call> {
     match info {
         Ok(info) => {
-            let w = alloc_file_info_record(env.ctx, env.atoms, &info);
+            let w = alloc_file_info_record(env.ctx, env.meta.atoms, &info);
             BifRet::ok(env.ctx.brand_raw(w))
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -4624,13 +4637,13 @@ fn cbif_read_file_info_common<'ctx, 'call, 'vm>(
     // `proplist_get_value/3` runs first in `prim_file.erl`, stopping at the first `time`
     // property; an unusable selection is refused after `stat`/`lstat` (`adjust_times/2`),
     // so missing paths still return `{error, enoent}`.
-    let fmt = match parse_time_format_opts(env.ctx, env.atoms, opts_w) {
+    let fmt = match parse_time_format_opts(env.ctx, env.meta.atoms, opts_w) {
         Ok(fmt) => fmt,
         Err(ret) => return ret,
     };
-    let path = match decode_path_arg(env.ctx, env.atoms, path_w) {
+    let path = match decode_path_arg(env.ctx, env.meta.atoms, path_w) {
         Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
+        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.meta.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
     let probe_fmt = fmt.unwrap_or(FileTimeFormat::Posix);
@@ -4657,12 +4670,12 @@ fn reply_file_info<'call>(
     (bad_time, info): (bool, Result<FileInfo, PosixError>),
 ) -> BifRet<'call> {
     match info {
-        Ok(_) if bad_time => alloc_error_atom(env.ctx, env.atoms, "badarg"),
+        Ok(_) if bad_time => alloc_error_atom(env.ctx, env.meta.atoms, "badarg"),
         Ok(info) => {
-            let rec = alloc_file_info_record(env.ctx, env.atoms, &info);
+            let rec = alloc_file_info_record(env.ctx, env.meta.atoms, &info);
             alloc_ok_tuple(env.ctx, rec)
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -4674,7 +4687,7 @@ pub fn cbif_prim_file_read_file_info_1<'ctx, 'call, 'vm>(
     let [p] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_read_file_info_common(env, args, p.raw(), RawWord::NIL, true)
+    cbif_read_file_info_common(env, args, p.raw(BIF_RAW), RawWord::NIL, true)
 }
 
 /// `prim_file:read_file_info/2`
@@ -4685,7 +4698,7 @@ pub fn cbif_prim_file_read_file_info_2<'ctx, 'call, 'vm>(
     let [p, o] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_read_file_info_common(env, args, p.raw(), o.raw(), true)
+    cbif_read_file_info_common(env, args, p.raw(BIF_RAW), o.raw(BIF_RAW), true)
 }
 
 /// `prim_file:read_link_info/1`
@@ -4696,7 +4709,7 @@ pub fn cbif_prim_file_read_link_info_1<'ctx, 'call, 'vm>(
     let [p] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_read_file_info_common(env, args, p.raw(), RawWord::NIL, false)
+    cbif_read_file_info_common(env, args, p.raw(BIF_RAW), RawWord::NIL, false)
 }
 
 /// `prim_file:read_link_info/2`
@@ -4707,7 +4720,7 @@ pub fn cbif_prim_file_read_link_info_2<'ctx, 'call, 'vm>(
     let [p, o] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_read_file_info_common(env, args, p.raw(), o.raw(), false)
+    cbif_read_file_info_common(env, args, p.raw(BIF_RAW), o.raw(BIF_RAW), false)
 }
 
 #[cfg(unix)]
@@ -4749,13 +4762,13 @@ pub fn cbif_prim_file_set_permissions_nif_2<'ctx, 'call, 'vm>(
     let [path_v, perm_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(mode_i) = read_int_i64(&env.ctx.heap, perm_v.raw()) else {
+    let Some(mode_i) = read_int_i64(&env.ctx.heap, perm_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Ok(mode) = u32::try_from(mode_i) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(refused) => return refused,
     };
@@ -4764,7 +4777,7 @@ pub fn cbif_prim_file_set_permissions_nif_2<'ctx, 'call, 'vm>(
         let reg = file_registry_from_env(env);
         let target = match check_host_attr_write_target(&reg, "set_permissions", &path) {
             Ok(t) => t,
-            Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
+            Err(posix) => return alloc_posix_error(env.ctx, env.meta.atoms, posix),
         };
         use rustix::fs::{AtFlags, CWD, Mode, OFlags, chmodat, fchmod, openat};
         let masked = mode & 0o6777;
@@ -4807,14 +4820,14 @@ pub fn cbif_prim_file_set_permissions_nif_2<'ctx, 'call, 'vm>(
             Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
             Err(errno) => {
                 let reason = crate::fs::errno::errno_to_atom(errno);
-                alloc_error_atom(env.ctx, env.atoms, reason.as_str())
+                alloc_error_atom(env.ctx, env.meta.atoms, reason.as_str())
             }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = (path, mode);
-        alloc_error_atom(env.ctx, env.atoms, "enotsup")
+        alloc_error_atom(env.ctx, env.meta.atoms, "enotsup")
     }
 }
 
@@ -4826,16 +4839,16 @@ pub fn cbif_prim_file_set_owner_nif_3<'ctx, 'call, 'vm>(
     let [path_v, uid_v, gid_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(uid_i) = read_int_i64(&env.ctx.heap, uid_v.raw()) else {
+    let Some(uid_i) = read_int_i64(&env.ctx.heap, uid_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(gid_i) = read_int_i64(&env.ctx.heap, gid_v.raw()) else {
+    let Some(gid_i) = read_int_i64(&env.ctx.heap, gid_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let (Ok(uid), Ok(gid)) = (i32::try_from(uid_i), i32::try_from(gid_i)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(refused) => return refused,
     };
@@ -4844,7 +4857,7 @@ pub fn cbif_prim_file_set_owner_nif_3<'ctx, 'call, 'vm>(
         let reg = file_registry_from_env(env);
         let target = match check_host_attr_write_target(&reg, "set_owner", &path) {
             Ok(t) => t,
-            Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
+            Err(posix) => return alloc_posix_error(env.ctx, env.meta.atoms, posix),
         };
         use rustix::fs::{AtFlags, CWD, Gid, Uid, chownat, fchown};
         let u = (uid != -1).then(|| Uid::from_raw(uid as u32));
@@ -4860,14 +4873,14 @@ pub fn cbif_prim_file_set_owner_nif_3<'ctx, 'call, 'vm>(
             Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
             Err(errno) => {
                 let reason = crate::fs::errno::errno_to_atom(errno);
-                alloc_error_atom(env.ctx, env.atoms, reason.as_str())
+                alloc_error_atom(env.ctx, env.meta.atoms, reason.as_str())
             }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = (path, uid, gid);
-        alloc_error_atom(env.ctx, env.atoms, "enotsup")
+        alloc_error_atom(env.ctx, env.meta.atoms, "enotsup")
     }
 }
 
@@ -4880,16 +4893,16 @@ pub fn cbif_prim_file_set_time_nif_4<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     // As in OTP, a bad argument raises before the name's own errors are reported.
-    let Some(atime) = read_int_i64(&env.ctx.heap, atime_v.raw()) else {
+    let Some(atime) = read_int_i64(&env.ctx.heap, atime_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(mtime) = read_int_i64(&env.ctx.heap, mtime_v.raw()) else {
+    let Some(mtime) = read_int_i64(&env.ctx.heap, mtime_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(_ctime) = read_int_i64(&env.ctx.heap, ctime_v.raw()) else {
+    let Some(_ctime) = read_int_i64(&env.ctx.heap, ctime_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(refused) => return refused,
     };
@@ -4900,7 +4913,7 @@ pub fn cbif_prim_file_set_time_nif_4<'ctx, 'call, 'vm>(
         let reg = file_registry_from_env(env);
         let target = match check_host_attr_write_target(&reg, "set_time", &path) {
             Ok(t) => t,
-            Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
+            Err(posix) => return alloc_posix_error(env.ctx, env.meta.atoms, posix),
         };
         use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, futimens, utimensat};
         let ts = Timestamps {
@@ -4924,14 +4937,14 @@ pub fn cbif_prim_file_set_time_nif_4<'ctx, 'call, 'vm>(
             Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
             Err(errno) => {
                 let reason = crate::fs::errno::errno_to_atom(errno);
-                alloc_error_atom(env.ctx, env.atoms, reason.as_str())
+                alloc_error_atom(env.ctx, env.meta.atoms, reason.as_str())
             }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = (path, atime, mtime);
-        alloc_error_atom(env.ctx, env.atoms, "enotsup")
+        alloc_error_atom(env.ctx, env.meta.atoms, "enotsup")
     }
 }
 
@@ -4943,7 +4956,7 @@ pub fn cbif_prim_file_list_dir_nif_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(refused) => return refused,
     };
@@ -4976,11 +4989,11 @@ fn reply_list_dir_nif<'call>(
                 let bin_raw = alloc_binary_raw(&mut env.ctx.heap, &name);
                 let bin = env.ctx.brand_raw(bin_raw);
                 let tail = env.ctx.brand_raw(list);
-                list = env.ctx.cons(bin, tail).raw();
+                list = env.ctx.cons(bin, tail).raw(BIF_RAW);
             }
             alloc_ok_tuple(env.ctx, list)
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -4990,9 +5003,9 @@ fn cbif_list_dir_common<'ctx, 'call, 'vm>(
     path_w: RawWord,
     skip_invalid: bool,
 ) -> BifRet<'call> {
-    let path = match decode_path_arg(env.ctx, env.atoms, path_w) {
+    let path = match decode_path_arg(env.ctx, env.meta.atoms, path_w) {
         Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
+        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.meta.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
     let reg = file_registry_from_env(env);
@@ -5024,7 +5037,7 @@ fn reply_list_dir<'call>(
             return BifRet::err(BifErr::SystemLimit);
         }
         Ok(entries) => entries,
-        Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => return alloc_posix_error(env.ctx, env.meta.atoms, posix),
     };
     let utf8 =
         crate::fs::encoding::resolve_native_name_encoding() == crate::fs::NativeNameEncoding::Utf8;
@@ -5040,9 +5053,9 @@ fn reply_list_dir<'call>(
                     FilenameWarningMode::Warning | FilenameWarningMode::Ignore => continue,
                     FilenameWarningMode::Error => {
                         let raw_name = alloc_binary_raw(&mut env.ctx.heap, &raw);
-                        let tag = RawWord::atom(env.atoms.intern("no_translation"));
+                        let tag = RawWord::atom(env.meta.atoms.intern("no_translation"));
                         let reason = alloc_tuple2_raw(env.ctx, tag, raw_name);
-                        let err = RawWord::atom(env.atoms.intern("error"));
+                        let err = RawWord::atom(env.meta.atoms.intern("error"));
                         let reply = alloc_tuple2_raw(env.ctx, err, reason);
                         return BifRet::ok(env.ctx.brand_raw(reply));
                     }
@@ -5066,7 +5079,7 @@ pub fn cbif_prim_file_list_dir_1<'ctx, 'call, 'vm>(
     let [p] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_list_dir_common(env, args, p.raw(), true)
+    cbif_list_dir_common(env, args, p.raw(BIF_RAW), true)
 }
 
 /// `prim_file:list_dir_all/1`
@@ -5077,7 +5090,7 @@ pub fn cbif_prim_file_list_dir_all_1<'ctx, 'call, 'vm>(
     let [p] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_list_dir_common(env, args, p.raw(), false)
+    cbif_list_dir_common(env, args, p.raw(BIF_RAW), false)
 }
 
 fn vfs_read_link(reg: &CoreFileRegistry, path: &Path) -> Result<Vec<u8>, PosixError> {
@@ -5174,7 +5187,7 @@ pub fn cbif_prim_file_read_link_nif_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(refused) => return refused,
     };
@@ -5184,7 +5197,7 @@ pub fn cbif_prim_file_read_link_nif_1<'ctx, 'call, 'vm>(
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5197,9 +5210,9 @@ pub fn cbif_prim_file_read_link_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
+    let path = match decode_path_arg(env.ctx, env.meta.atoms, path_v.raw(BIF_RAW)) {
         Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
+        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.meta.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
     let reg = file_registry_from_env(env);
@@ -5213,7 +5226,7 @@ pub fn cbif_prim_file_read_link_1<'ctx, 'call, 'vm>(
                         Err(e) => return BifRet::err(e),
                     },
                     Err(_) if allow_raw => alloc_binary_raw(&mut env.ctx.heap, &bytes),
-                    Err(_) => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+                    Err(_) => return alloc_error_atom(env.ctx, env.meta.atoms, "einval"),
                 }
             } else {
                 match alloc_charlist(env.ctx, &bytes) {
@@ -5223,7 +5236,7 @@ pub fn cbif_prim_file_read_link_1<'ctx, 'call, 'vm>(
             };
             alloc_ok_tuple(env.ctx, val)
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5253,15 +5266,15 @@ pub fn cbif_prim_file_make_dir_common<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     let path = if native_binary_only {
-        match decode_native_binary_path(env, path_v.raw()) {
+        match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
             Ok(p) => p,
             Err(refused) => return refused,
         }
     } else {
-        match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
+        match decode_path_arg(env.ctx, env.meta.atoms, path_v.raw(BIF_RAW)) {
             Ok(DecodedPath::Path(p)) => p,
             Ok(DecodedPath::BadPath) => {
-                return alloc_error_atom(env.ctx, env.atoms, "badarg");
+                return alloc_error_atom(env.ctx, env.meta.atoms, "badarg");
             }
             Err(e) => return BifRet::err(e),
         }
@@ -5269,7 +5282,7 @@ pub fn cbif_prim_file_make_dir_common<'ctx, 'call, 'vm>(
     let reg = file_registry_from_env(env);
     match vfs_make_dir(&reg, &path) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5299,15 +5312,15 @@ pub fn cbif_prim_file_del_dir_common<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     let path = if native_binary_only {
-        match decode_native_binary_path(env, path_v.raw()) {
+        match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
             Ok(p) => p,
             Err(refused) => return refused,
         }
     } else {
-        match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
+        match decode_path_arg(env.ctx, env.meta.atoms, path_v.raw(BIF_RAW)) {
             Ok(DecodedPath::Path(p)) => p,
             Ok(DecodedPath::BadPath) => {
-                return alloc_error_atom(env.ctx, env.atoms, "badarg");
+                return alloc_error_atom(env.ctx, env.meta.atoms, "badarg");
             }
             Err(e) => return BifRet::err(e),
         }
@@ -5315,7 +5328,7 @@ pub fn cbif_prim_file_del_dir_common<'ctx, 'call, 'vm>(
     let reg = file_registry_from_env(env);
     match vfs_del_dir(&reg, &path) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5345,15 +5358,15 @@ pub fn cbif_prim_file_del_file_common<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     let path = if native_binary_only {
-        match decode_native_binary_path(env, path_v.raw()) {
+        match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
             Ok(p) => p,
             Err(refused) => return refused,
         }
     } else {
-        match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
+        match decode_path_arg(env.ctx, env.meta.atoms, path_v.raw(BIF_RAW)) {
             Ok(DecodedPath::Path(p)) => p,
             Ok(DecodedPath::BadPath) => {
-                return alloc_error_atom(env.ctx, env.atoms, "badarg");
+                return alloc_error_atom(env.ctx, env.meta.atoms, "badarg");
             }
             Err(e) => return BifRet::err(e),
         }
@@ -5361,7 +5374,7 @@ pub fn cbif_prim_file_del_file_common<'ctx, 'call, 'vm>(
     let reg = file_registry_from_env(env);
     match vfs_delete(&reg, &path) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5443,27 +5456,27 @@ fn cbif_path_pair_common<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     let (a, b) = if native_binary_only {
-        let a = match decode_native_binary_path(env, a_v.raw()) {
+        let a = match decode_native_binary_path(env, a_v.raw(BIF_RAW)) {
             Ok(p) => p,
             Err(refused) => return refused,
         };
-        let b = match decode_native_binary_path(env, b_v.raw()) {
+        let b = match decode_native_binary_path(env, b_v.raw(BIF_RAW)) {
             Ok(p) => p,
             Err(refused) => return refused,
         };
         (a, b)
     } else {
-        let a = match decode_path_arg(env.ctx, env.atoms, a_v.raw()) {
+        let a = match decode_path_arg(env.ctx, env.meta.atoms, a_v.raw(BIF_RAW)) {
             Ok(DecodedPath::Path(p)) => p,
             Ok(DecodedPath::BadPath) => {
-                return alloc_error_atom(env.ctx, env.atoms, "badarg");
+                return alloc_error_atom(env.ctx, env.meta.atoms, "badarg");
             }
             Err(e) => return BifRet::err(e),
         };
-        let b = match decode_path_arg(env.ctx, env.atoms, b_v.raw()) {
+        let b = match decode_path_arg(env.ctx, env.meta.atoms, b_v.raw(BIF_RAW)) {
             Ok(DecodedPath::Path(p)) => p,
             Ok(DecodedPath::BadPath) => {
-                return alloc_error_atom(env.ctx, env.atoms, "badarg");
+                return alloc_error_atom(env.ctx, env.meta.atoms, "badarg");
             }
             Err(e) => return BifRet::err(e),
         };
@@ -5472,7 +5485,7 @@ fn cbif_path_pair_common<'ctx, 'call, 'vm>(
     let res = vfs_pair_op(&file_registry_from_env(env), op, &a, &b);
     match res {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5532,10 +5545,10 @@ pub fn cbif_prim_file_altname_nif_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if let Err(refused) = decode_native_binary_path(env, path_v.raw()) {
+    if let Err(refused) = decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
         return refused;
     }
-    alloc_error_atom(env.ctx, env.atoms, "enotsup")
+    alloc_error_atom(env.ctx, env.meta.atoms, "enotsup")
 }
 
 /// `prim_file:altname/1` -> `{error, enotsup}` on Unix
@@ -5546,9 +5559,9 @@ pub fn cbif_prim_file_altname_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
-        Ok(DecodedPath::Path(_)) => alloc_error_atom(env.ctx, env.atoms, "enotsup"),
-        Ok(DecodedPath::BadPath) => alloc_error_atom(env.ctx, env.atoms, "badarg"),
+    match decode_path_arg(env.ctx, env.meta.atoms, path_v.raw(BIF_RAW)) {
+        Ok(DecodedPath::Path(_)) => alloc_error_atom(env.ctx, env.meta.atoms, "enotsup"),
+        Ok(DecodedPath::BadPath) => alloc_error_atom(env.ctx, env.meta.atoms, "badarg"),
         Err(e) => BifRet::err(e),
     }
 }
@@ -5584,7 +5597,7 @@ pub fn cbif_prim_file_get_cwd_nif_0<'ctx, 'call, 'vm>(
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5619,12 +5632,12 @@ pub fn cbif_prim_file_get_cwd_0<'ctx, 'call, 'vm>(
             let bytes = dir.into_os_string().into_vec();
             #[cfg(not(unix))]
             let bytes = dir.to_string_lossy().into_owned().into_bytes();
-            match native_name_term(env.ctx, env.atoms, &bytes) {
+            match native_name_term(env.ctx, env.meta.atoms, &bytes) {
                 Ok(name) => alloc_ok_tuple(env.ctx, name),
                 Err(e) => BifRet::err(e),
             }
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5638,10 +5651,10 @@ pub fn cbif_prim_file_get_device_cwd_nif_1<'ctx, 'call, 'vm>(
     };
     // `enif_get_int` admits a C `int`; a wider integer is badarg before the
     // platform owner answers.
-    if read_int_i64(&env.ctx.heap, drive_v.raw()).is_none_or(|d| i32::try_from(d).is_err()) {
+    if read_int_i64(&env.ctx.heap, drive_v.raw(BIF_RAW)).is_none_or(|d| i32::try_from(d).is_err()) {
         return BifRet::err(BifErr::BadArg);
     }
-    alloc_error_atom(env.ctx, env.atoms, "enotsup")
+    alloc_error_atom(env.ctx, env.meta.atoms, "enotsup")
 }
 
 fn vfs_set_cwd(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
@@ -5675,14 +5688,14 @@ pub fn cbif_prim_file_set_cwd_nif_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(refused) => return refused,
     };
     let reg = file_registry_from_env(env);
     match vfs_set_cwd(&reg, &path) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5699,7 +5712,7 @@ pub fn cbif_prim_file_set_cwd_1<'ctx, 'call, 'vm>(
     // limit before any of it is read, then read once for both the check and the path.
     let capped = {
         let read = env.ctx.heap.as_turn_read();
-        read_binary_any_offset_capped(&read, read.brand(path_v.raw()), MAX_FILE_PATH_BYTES)
+        read_binary_any_offset_capped(&read, read.brand(path_v.raw(BIF_RAW)), MAX_FILE_PATH_BYTES)
             .map(|view| view.map(BinView::into_vec))
     };
     let path = match capped {
@@ -5709,23 +5722,23 @@ pub fn cbif_prim_file_set_cwd_1<'ctx, 'call, 'vm>(
                 == crate::fs::NativeNameEncoding::Utf8
                 && core::str::from_utf8(&bytes).is_err()
             {
-                return alloc_error_atom(env.ctx, env.atoms, "no_translation");
+                return alloc_error_atom(env.ctx, env.meta.atoms, "no_translation");
             }
             match bytes_to_pathbuf(bytes) {
                 Some(p) => p,
-                None => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
+                None => return alloc_error_atom(env.ctx, env.meta.atoms, "badarg"),
             }
         }
-        Ok(None) => match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
+        Ok(None) => match decode_path_arg(env.ctx, env.meta.atoms, path_v.raw(BIF_RAW)) {
             Ok(DecodedPath::Path(p)) => p,
-            Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
+            Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.meta.atoms, "badarg"),
             Err(e) => return BifRet::err(e),
         },
     };
     let reg = file_registry_from_env(env);
     match vfs_set_cwd(&reg, &path) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5772,7 +5785,7 @@ fn reply_read_file<'call>(
             let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
             alloc_ok_tuple(env.ctx, bin)
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5792,7 +5805,7 @@ fn reply_read_file_tracked<'call>(
             };
             alloc_ok_tuple(env.ctx, bin)
         }
-        Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
+        Err(posix) => alloc_posix_error(env.ctx, env.meta.atoms, posix),
     }
 }
 
@@ -5804,7 +5817,7 @@ pub fn cbif_prim_file_read_file_nif_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(refused) => return refused,
     };
@@ -5819,9 +5832,9 @@ pub fn cbif_prim_file_read_file_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
+    let path = match decode_path_arg(env.ctx, env.meta.atoms, path_v.raw(BIF_RAW)) {
         Ok(DecodedPath::Path(p)) => p,
-        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.atoms, "badarg"),
+        Ok(DecodedPath::BadPath) => return alloc_error_atom(env.ctx, env.meta.atoms, "badarg"),
         Err(e) => return BifRet::err(e),
     };
     read_file_reply(env, args, path)
@@ -5835,14 +5848,14 @@ pub fn cbif_prim_file_internal_name2native_1<'ctx, 'call, 'vm>(
     let [name_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if name_v.raw().0 == NIL_RAW {
+    if name_v.raw(BIF_RAW).0 == NIL_RAW {
         return alloc_binary_term(env.ctx, &[0]);
     }
-    if is_immediate_word(name_v.raw()) {
+    if is_immediate_word(name_v.raw(BIF_RAW)) {
         return BifRet::err(BifErr::BadArg);
     }
     let enc = crate::fs::encoding::resolve_native_name_encoding();
-    let (cps, raw_bin) = match decode_codepoint_list(env.ctx, name_v.raw()) {
+    let (cps, raw_bin) = match decode_codepoint_list(env.ctx, name_v.raw(BIF_RAW)) {
         Ok(v) => v,
         Err(e) => return BifRet::err(e),
     };
@@ -5869,10 +5882,10 @@ pub fn cbif_prim_file_internal_native2name_1<'ctx, 'call, 'vm>(
     let [bin_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_bin_bytes(&env.ctx.heap, bin_v.raw()) else {
+    let Some(bytes) = read_bin_bytes(&env.ctx.heap, bin_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match native_name_term(env.ctx, env.atoms, &bytes) {
+    match native_name_term(env.ctx, env.meta.atoms, &bytes) {
         Ok(w) => BifRet::ok(env.ctx.brand_raw(w)),
         Err(e) => BifRet::err(e),
     }
@@ -5888,7 +5901,7 @@ pub fn cbif_prim_file_internal_normalize_utf8_1<'ctx, 'call, 'vm>(
     let [arg] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(bytes) = read_bin_bytes(&env.ctx.heap, arg.raw()) else {
+    let Some(bytes) = read_bin_bytes(&env.ctx.heap, arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Ok(s) = core::str::from_utf8(&bytes) else {
@@ -5931,11 +5944,11 @@ pub fn cbif_prim_file_is_translatable_1<'ctx, 'call, 'vm>(
     };
     // `prim_file_is_translatable_1`: a binary only, valid UTF-8 unless names are latin1.
     let heap = &env.ctx.heap;
-    let Some(len) = read_whole_byte_len_in_heap(heap, arg.raw()) else {
+    let Some(len) = read_whole_byte_len_in_heap(heap, arg.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let translatable = match crate::fs::encoding::resolve_native_name_encoding() {
-        crate::fs::NativeNameEncoding::Utf8 => is_utf8_binary(heap, arg.raw(), len),
+        crate::fs::NativeNameEncoding::Utf8 => is_utf8_binary(heap, arg.raw(BIF_RAW), len),
         crate::fs::NativeNameEncoding::Latin1 => true,
     };
     let atom = if translatable { ATOM_TRUE } else { ATOM_FALSE };
@@ -5954,7 +5967,10 @@ pub fn cbif_file_native_name_encoding_0<'ctx, 'call, 'vm>(
         crate::fs::NativeNameEncoding::Utf8 => "utf8",
         crate::fs::NativeNameEncoding::Latin1 => "latin1",
     };
-    BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern(name))))
+    BifRet::ok(
+        env.ctx
+            .brand_raw(RawWord::atom(env.meta.atoms.intern(name))),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -6508,7 +6524,7 @@ mod tests {
                     let args = [ctx.brand_raw(name), ctx.brand_raw(modes)];
                     let mut env = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
                     let opened = cbif_prim_file_open_nif_2(&mut env, &args);
-                    let opened = opened.into_result().unwrap().raw();
+                    let opened = opened.into_result().unwrap().raw(BIF_RAW);
                     let handle = read_tuple(&env.ctx.heap, opened).unwrap()[1];
                     let id = read_cold_handle_in_heap(&env.ctx.heap, handle).unwrap();
                     // The racing close has taken the backing but not yet retired the handle.
@@ -6516,7 +6532,7 @@ mod tests {
 
                     let args = [env.ctx.brand_raw(handle)];
                     let reply = cbif_prim_file_close_1(&mut env, &args);
-                    let reply = reply.into_result().unwrap().raw();
+                    let reply = reply.into_result().unwrap().raw(BIF_RAW);
                     let reply = read_tuple(&env.ctx.heap, reply).unwrap();
                     assert_eq!(reply[0], RawWord::atom(atoms.intern("error")));
                     assert_eq!(reply[1], RawWord::atom(atoms.intern("einval")));
@@ -6571,7 +6587,7 @@ mod tests {
                     let args = [ctx.brand_raw(RawWord::small(i64::from(number)))];
                     let mut env = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
                     let reply = cbif_prim_file_file_desc_to_ref_nif_1(&mut env, &args);
-                    let reply = reply.into_result().unwrap().raw();
+                    let reply = reply.into_result().unwrap().raw(BIF_RAW);
                     let reply = read_tuple(&env.ctx.heap, reply).unwrap();
                     assert_eq!(reply[0], RawWord::atom(ATOM_OK));
                 })
@@ -6643,7 +6659,7 @@ mod tests {
                     let reply = CoreFileBifRegistry::call(slot, &mut cenv, &args)
                         .into_result()
                         .unwrap()
-                        .raw();
+                        .raw(BIF_RAW);
                     read_tuple(&cenv.ctx.heap, reply).map(<[RawWord]>::to_vec)
                 })
                 .unwrap()
@@ -6689,7 +6705,7 @@ mod tests {
                         CoreFileBifRegistry::call(slot, &mut cenv, &branded)
                             .into_result()
                             .unwrap()
-                            .raw()
+                            .raw(BIF_RAW)
                     })
                     .unwrap();
                 w
@@ -6811,7 +6827,7 @@ mod tests {
                     let mut cenv = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
                     CoreFileBifRegistry::call(slot_wr, &mut cenv, &args)
                         .into_result()
-                        .map(|v| v.raw())
+                        .map(|v| v.raw(BIF_RAW))
                 })
                 .unwrap();
             assert_eq!(written.ok(), Some(RawWord::atom(ATOM_OK)));
@@ -6863,7 +6879,7 @@ mod tests {
                     let val = CoreFileBifRegistry::call(slot_read, &mut env, &args)
                         .into_result()
                         .unwrap()
-                        .raw();
+                        .raw(BIF_RAW);
                     let tup = env.ctx.heap.young.get(val.ptr_index()..).unwrap();
                     assert_eq!(tup[1], RawWord::atom(ATOM_OK));
                     let bin_w = tup[2];
@@ -7524,8 +7540,8 @@ mod tests {
     fn small_ints(ctx: &BifCtx<'_>, mut w: RawWord) -> Vec<i64> {
         let mut out = Vec::new();
         while let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(w)) {
-            out.push(hd.raw().as_small().expect("small element"));
-            w = tl.raw();
+            out.push(hd.raw(BIF_RAW).as_small().expect("small element"));
+            w = tl.raw(BIF_RAW);
         }
         out
     }
@@ -7756,14 +7772,14 @@ mod tests {
                     let args = [ctx.brand_raw(name), ctx.brand_raw(modes)];
                     let mut env = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
                     let opened = cbif_prim_file_open_nif_2(&mut env, &args);
-                    let opened = opened.into_result().unwrap().raw();
+                    let opened = opened.into_result().unwrap().raw(BIF_RAW);
                     let handle = read_tuple(&env.ctx.heap, opened).unwrap()[1];
 
                     // The file stays owned and closes once; only the result is injected.
                     INJECTED_CLOSE_ERROR.with(|cell| cell.set(Some(PosixError::Ebadf)));
                     let args = [env.ctx.brand_raw(handle)];
                     let reply = cbif_prim_file_close_1(&mut env, &args);
-                    let reply = reply.into_result().unwrap().raw();
+                    let reply = reply.into_result().unwrap().raw(BIF_RAW);
                     let reply = read_tuple(&env.ctx.heap, reply).unwrap();
                     assert_eq!(reply[0], RawWord::atom(atoms.intern("error")));
                     assert_eq!(reply[1], RawWord::atom(atoms.intern("ebadf")));

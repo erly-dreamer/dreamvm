@@ -44,7 +44,7 @@ use dreamvm_core_word::{
 };
 
 use crate::registry::CoreBifEnv;
-use crate::{BifErr, BifRet, BifVal};
+use crate::{BIF_RAW, BifErr, BifRet, BifVal};
 
 /// Maximum binary allocation accepted by native builders (`256 MiB`).
 pub const MAX_BINARY_BYTES: usize = 256 * 1024 * 1024;
@@ -244,6 +244,16 @@ pub fn alloc_tuple_in_heap(heap: &mut HeapMut<'_>, elems: &[RawWord]) -> RawWord
     heap.alloc_tuple(elems)
 }
 
+pub(crate) fn map_len_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<usize> {
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_FLATMAP => Some(RawWord::header_payload(hdr)),
+        HDR_HAMT_NODE => hamt_head_size(tail),
+        _ => None,
+    }
+}
+
 /// Makes room for `words` words of terms that hold `elems`: free young words, or overflow
 /// space the isolate's memory quota admits. A term that holds a spilled element spills too.
 pub(crate) fn admit_words(
@@ -279,7 +289,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
     #[inline]
     pub fn atom_str(&self, raw: RawWord) -> Option<String> {
         let id = raw.as_atom()?;
-        self.atoms.resolve(id)
+        self.meta.atoms.resolve(id)
     }
 
     #[inline]
@@ -287,7 +297,8 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         let Some(id) = raw.as_atom() else {
             return false;
         };
-        self.atoms
+        self.meta
+            .atoms
             .with_read_slice(|slice| slice.get(id as usize).is_some_and(|s| s == expected))
     }
 
@@ -298,7 +309,8 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         if exceeds_atom_char_limit(name) {
             return Err(BifErr::SystemLimit);
         }
-        self.atoms
+        self.meta
+            .atoms
             .try_intern(name)
             .map(RawWord::atom)
             .map_err(|_| BifErr::SystemLimit)
@@ -677,13 +689,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
     }
 
     pub fn map_len(&self, raw: RawWord) -> Option<usize> {
-        let tail = self.ctx.heap.object_tail(raw, TAG_BOXED)?;
-        let hdr = tail.first()?.0;
-        match hdr & HDR_SUBTAG_MASK {
-            HDR_FLATMAP => Some(RawWord::header_payload(hdr)),
-            HDR_HAMT_NODE => hamt_head_size(tail),
-            _ => None,
-        }
+        map_len_in_heap(&self.ctx.heap, raw)
     }
 
     pub fn collect_map_pairs(&self, map: RawWord) -> Option<Vec<(RawWord, RawWord)>> {
@@ -722,7 +728,8 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         if id.kind != ColdKind::Resource {
             return None;
         }
-        self.resources
+        self.meta
+            .resources
             .get_resource_arc::<T>(id.slot_idx, id.generation)
     }
 
@@ -736,7 +743,8 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         if id.kind != ColdKind::Resource {
             return None;
         }
-        self.resources
+        self.meta
+            .resources
             .with_resource::<T, _>(id.slot_idx, id.generation, f)
     }
 
@@ -915,7 +923,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             )
             .map_err(BifErr::from_heap_err);
         }
-        let atoms_opt = Some(self.atoms);
+        let atoms_opt = Some(self.meta.atoms);
         if n <= MAX_FLATMAP_ARITY {
             // Single-sort, zero-`Vec` stack path; stable sort brings `=:=` keys
             // together in input order so the last entry wins.
@@ -967,15 +975,15 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         }
 
         let unique = self.last_wins_pairs(pairs);
-        build_map_from_unique_pairs(&mut self.ctx.heap, self.atoms, unique)
+        build_map_from_unique_pairs(&mut self.ctx.heap, self.meta.atoms, unique)
     }
 
     fn try_last_wins_pairs(
         &self,
         pairs: &[(RawWord, RawWord)],
     ) -> Result<Vec<(RawWord, RawWord)>, BifErr> {
-        let atoms_opt = Some(self.atoms);
-        let funs = self.atoms.fun_table();
+        let atoms_opt = Some(self.meta.atoms);
+        let funs = self.meta.atoms.fun_table();
         let mut unique: Vec<(RawWord, RawWord)> = Vec::new();
         unique
             .try_reserve_exact(pairs.len())
@@ -1026,7 +1034,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
     }
 
     pub fn alloc_resource<T: Any + Send + Sync + 'static>(&mut self, value: T) -> RawWord {
-        let cold = self.resources.alloc_resource(value);
+        let cold = self.meta.resources.alloc_resource(value);
         alloc_cold_handle_in_heap(&mut self.ctx.heap, &cold)
     }
 
@@ -1036,7 +1044,8 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         backing_bytes: usize,
     ) -> RawWord {
         let (cold, _holder) =
-            self.resources
+            self.meta
+                .resources
                 .alloc_resource_arc_sized(Arc::new(value), None, backing_bytes);
         alloc_cold_handle_in_heap(&mut self.ctx.heap, &cold)
     }
@@ -1046,7 +1055,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         value: T,
         dtor: impl FnOnce(&dyn Any) + Send + 'static,
     ) -> RawWord {
-        let cold = self.resources.alloc_resource_with_dtor(value, dtor);
+        let cold = self.meta.resources.alloc_resource_with_dtor(value, dtor);
         alloc_cold_handle_in_heap(&mut self.ctx.heap, &cold)
     }
 
@@ -1055,7 +1064,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
     ) -> (RawWord, ResourceArc<T>) {
-        let (cold, holder) = self.resources.alloc_resource_arc(arc, dtor);
+        let (cold, holder) = self.meta.resources.alloc_resource_arc(arc, dtor);
         (alloc_cold_handle_in_heap(&mut self.ctx.heap, &cold), holder)
     }
 
@@ -1087,13 +1096,13 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
     ) -> Result<BifVal<'call>, BifErr> {
         // A bad argument is `BadArg` however little room is left, so check before admitting.
         let heap = &mut self.ctx.heap;
-        let whole = BinBytes::in_heap(heap, bin.raw()).ok_or(BifErr::BadArg)?;
+        let whole = BinBytes::in_heap(heap, bin.raw(BIF_RAW)).ok_or(BifErr::BadArg)?;
         if offset.checked_add(len).is_none_or(|end| end > whole.len()) {
             return Err(BifErr::BadArg);
         }
-        admit_words(heap, 4, &[bin.raw()])?;
-        sub_bitstring_slice_raw(heap, bin.raw(), offset * 8, len * 8)
-            .map(BifVal::from_raw_unchecked_call)
+        admit_words(heap, 4, &[bin.raw(BIF_RAW)])?;
+        sub_bitstring_slice_raw(heap, bin.raw(BIF_RAW), offset * 8, len * 8)
+            .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
             .map_err(BifErr::from_heap_err)
     }
 
@@ -1119,7 +1128,8 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         if exceeds_atom_char_limit(name) {
             return Err(BifErr::BadArg);
         }
-        self.intern_atom(name).map(BifVal::from_raw_unchecked_call)
+        self.intern_atom(name)
+            .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
     }
 
     /// Builds a tuple.
@@ -1161,13 +1171,13 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         words
             .try_reserve_exact(pairs.len())
             .map_err(|_| BifErr::SystemLimit)?;
-        words.extend(pairs.iter().map(|(k, v)| (k.raw(), v.raw())));
+        words.extend(pairs.iter().map(|(k, v)| (k.raw(BIF_RAW), v.raw(BIF_RAW))));
         if large {
             words = self.try_last_wins_pairs(&words)?;
         }
         let heap = &mut self.ctx.heap;
         let need = if words.len() > MAX_FLATMAP_ARITY {
-            let funs = self.atoms.fun_table();
+            let funs = self.meta.atoms.fun_table();
             let mut hashes: Vec<u64> = Vec::new();
             hashes
                 .try_reserve_exact(words.len())
@@ -1187,16 +1197,16 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             .find(|w| w.tag() == TAG_OVERFLOW);
         admit_words(heap, need, spilled.as_slice())?;
         if large {
-            build_map_from_unique_pairs(heap, self.atoms, words)
+            build_map_from_unique_pairs(heap, self.meta.atoms, words)
         } else {
             self.alloc_map_from_pairs(&words)
         }
-        .map(BifVal::from_raw_unchecked_call)
+        .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
     }
 
     #[inline(always)]
     pub fn ret_raw(&self, raw: RawWord) -> BifRet<'call> {
-        BifRet::ok(BifVal::from_raw_unchecked_call(raw))
+        BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, raw))
     }
 
     #[inline(always)]

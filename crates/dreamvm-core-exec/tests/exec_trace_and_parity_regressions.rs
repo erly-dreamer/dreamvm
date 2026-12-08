@@ -352,14 +352,19 @@ fn sched_tracer_trace<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     // `trace(Tag, State, Tracee, Msg, Opts)` -> check whether `scheduler_id` key is in `Opts` map.
-    let opts = args[4].raw();
-    let sched_key = RawWord::atom(env.atoms.intern("scheduler_id"));
+    let opts = args[4].raw(dreamvm_core_bif::BIF_RAW);
+    let sched_key = RawWord::atom(env.meta.atoms.intern("scheduler_id"));
     let read = env.turn_read();
-    let has_sched =
-        dreamvm_core_heap::term_cmp::map_get_general(&read, Some(env.atoms), opts, sched_key, None)
-            .ok()
-            .flatten()
-            .is_some();
+    let has_sched = dreamvm_core_heap::term_cmp::map_get_general(
+        &read,
+        Some(env.meta.atoms),
+        opts,
+        sched_key,
+        None,
+    )
+    .ok()
+    .flatten()
+    .is_some();
     if has_sched {
         SCHED_TRACE_SAW_SCHED_ID.fetch_add(1, Ordering::Relaxed);
     }

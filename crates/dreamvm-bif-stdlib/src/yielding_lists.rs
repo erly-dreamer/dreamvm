@@ -16,7 +16,7 @@ use dreamvm_core_heap::{OriginAlloc, ProcWordVec, Processes};
 use dreamvm_core_word::{AtomTable, RawWord, SPACE_YOUNG, TAG_CONS, TAG_MASK, TAG_OVERFLOW};
 
 use dreamvm_core_bif::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifErr, BifRet, BifVal};
 
 /// Cells reversed per reduction (`>> 6`).
 const CELLS_PER_RED_SHIFT: u32 = 6;
@@ -157,7 +157,7 @@ impl CoreYieldingBif for Reverse {
 /// allocation for lists up to `16_384` cells, otherwise yields in slices.
 pub fn reverse<'call>(ctx: &mut BifCtx<'call>, list: RawWord, tail: RawWord) -> BifRet<'call> {
     if list.is_nil() {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(tail));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tail));
     }
     if !is_cons_word(list) {
         return BifRet::err(BifErr::BadArg);
@@ -171,7 +171,7 @@ pub fn reverse<'call>(ctx: &mut BifCtx<'call>, list: RawWord, tail: RawWord) -> 
     };
     ctx.charge_work(cells_to_reductions(taken));
     if rem.is_nil() {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc));
     }
     let mut roots = ProcWordVec::with_capacity_in(2, OriginAlloc::new());
     roots.push(rem);
@@ -599,7 +599,7 @@ pub fn subtract<'call>(
         ctx.charge_work(extra);
     }
     if complete {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(roots[SUB_RESULT]));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, roots[SUB_RESULT]));
     }
     let mut parked = ProcWordVec::with_capacity_in(roots.len(), OriginAlloc::new());
     parked.extend_from_slice(&roots);

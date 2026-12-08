@@ -387,7 +387,9 @@ fn probe_dreamvm_bif<'call>(
     env: &mut dreamvm_core_bif::registry::CoreBifEnv<'_, 'call, '_>,
     _args: &[dreamvm_core_bif::BifVal<'call>],
 ) -> dreamvm_core_bif::BifRet<'call> {
-    let probed = env.ctx.brand_raw(RawWord::atom(env.atoms.intern("probed")));
+    let probed = env
+        .ctx
+        .brand_raw(RawWord::atom(env.meta.atoms.intern("probed")));
     dreamvm_core_bif::BifRet::ok(probed)
 }
 

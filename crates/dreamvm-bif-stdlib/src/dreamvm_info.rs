@@ -77,7 +77,7 @@ fn native_entries(
 /// `dreamvm:build_info/0`: the provenance a `dreamvm build` executable stamped.
 ///
 /// stability: experimental
-#[bif(module = "dreamvm", name = "build_info", arity = 0)]
+#[bif(raw, module = "dreamvm", name = "build_info", arity = 0)]
 fn dreamvm_build_info<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],

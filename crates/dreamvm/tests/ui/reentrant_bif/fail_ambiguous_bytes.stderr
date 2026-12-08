@@ -1,0 +1,11 @@
+error: `Vec<u8>` is ambiguous in a BIF; use `dreamvm::codec::Bytes` for a binary or `dreamvm::codec::ByteList` for a list
+ --> tests/ui/reentrant_bif/fail_ambiguous_bytes.rs:4:16
+  |
+4 | fn size(value: Option<(u8, Vec<u8>)>) -> usize {
+  |                ^^^^^^^^^^^^^^^^^^^^^
+
+error: `Vec<u8>` is ambiguous in a BIF; use `dreamvm::codec::Bytes` for a binary or `dreamvm::codec::ByteList` for a list
+ --> tests/ui/reentrant_bif/fail_ambiguous_bytes.rs:9:15
+  |
+9 | fn bytes() -> Option<Vec<u8>> {
+  |               ^^^^^^^^^^^^^^^

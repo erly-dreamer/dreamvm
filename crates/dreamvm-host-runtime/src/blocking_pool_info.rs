@@ -24,12 +24,12 @@ use crate::native_children::NativeChildHost;
 /// `dreamvm:blocking_pool_info/0`: thread-home permits in use and the pool ceiling.
 ///
 /// stability: experimental
-#[bif(module = "dreamvm", name = "blocking_pool_info", arity = 0)]
+#[bif(raw, module = "dreamvm", name = "blocking_pool_info", arity = 0)]
 fn blocking_pool_info<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let pool = NativeChildHost::for_vm(env.atoms).map(|host| {
+    let pool = NativeChildHost::for_vm(env.meta.atoms).map(|host| {
         (
             host.node.core().thread_pool().active_permits(),
             host.node.max_threads,
@@ -40,11 +40,11 @@ fn blocking_pool_info<'call>(
         Some((_, ceiling)) => env.alloc_u64(ceiling as u64),
         // Fixed atom names intern through the infallible table path; the only
         // `intern_atom` failure is an over-long name.
-        None => RawWord::atom(env.atoms.intern("unknown")),
+        None => RawWord::atom(env.meta.atoms.intern("unknown")),
     };
     let pairs = [
-        (RawWord::atom(env.atoms.intern("in_flight")), in_flight),
-        (RawWord::atom(env.atoms.intern("pool_size")), pool_size),
+        (RawWord::atom(env.meta.atoms.intern("in_flight")), in_flight),
+        (RawWord::atom(env.meta.atoms.intern("pool_size")), pool_size),
     ];
     match env.alloc_map_from_pairs(&pairs) {
         Ok(map) => env.ret_raw(map),

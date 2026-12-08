@@ -1,0 +1,13 @@
+error: a BIF with `&mut BifEnv` cannot borrow `&str` or `&[u8]` arguments; use `&BifEnv`, `String`, or `Bytes`
+ --> tests/ui/reentrant_bif/fail_mutable_env_borrow.rs:4:44
+  |
+4 | fn count(_env: &mut BifEnv<'_, '_>, value: &[u8]) -> usize {
+  |                                            ^^^^^
+
+warning: unused import: `BifEnv`
+ --> tests/ui/reentrant_bif/fail_mutable_env_borrow.rs:1:20
+  |
+1 | use dreamvm::bif::{BifEnv, bif};
+  |                    ^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

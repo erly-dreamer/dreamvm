@@ -4144,7 +4144,7 @@ pub struct SpawnSeqTrace {
 }
 
 /// Error returned by upfront admission reservation or commit for a same-pid
-/// reentrant `#[bif(typed)]` invocation.
+/// reentrant `#[bif]` invocation.
 #[cfg(feature = "beam")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReentrantBifReserveErr {
@@ -4909,7 +4909,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
     }
 
     /// Upfront non-blocking admission reservation for a same-pid reentrant
-    /// `#[bif(typed)]`, invoked strictly before one-shot argument decoding.
+    /// `#[bif]`, invoked strictly before one-shot argument decoding.
     #[cfg(feature = "beam")]
     fn reserve_reentrant_bif(
         &self,
@@ -4919,7 +4919,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(ReentrantBifReserveErr::Unsupported)
     }
 
-    /// Commits a decoded reentrant `#[bif(typed)]` invocation together with its
+    /// Commits a decoded reentrant `#[bif]` invocation together with its
     /// upfront `reservation` into a ready execution-home payload.
     #[cfg(feature = "beam")]
     fn commit_reentrant_bif(

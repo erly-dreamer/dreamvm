@@ -1,8 +1,8 @@
-error: reentrant #[bif(typed)] callbacks do not support `capability = "..."`; use `SandboxPolicy::{allow_reentrant_bifs, allow_reentrant_thread_bifs}` to control runtime admission
- --> tests/ui/reentrant_bif/fail_capability_tag_rejected.rs:3:41
+error: reentrant #[bif] callbacks do not support `capability = "..."`; use `SandboxPolicy::{allow_reentrant_bifs, allow_reentrant_thread_bifs}` to control runtime admission
+ --> tests/ui/reentrant_bif/fail_capability_tag_rejected.rs:3:34
   |
-3 | #[bif(module = "m", typed, capability = "net")]
-  |                                         ^^^^^
+3 | #[bif(module = "m", capability = "net")]
+  |                                  ^^^^^
 
 warning: unused import: `BifAsyncCtx`
  --> tests/ui/reentrant_bif/fail_capability_tag_rejected.rs:1:20

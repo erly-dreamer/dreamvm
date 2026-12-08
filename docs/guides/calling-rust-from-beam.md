@@ -1,6 +1,6 @@
 # Call Rust from BEAM code
 
-Link a Rust crate into your application and declare `#[bif(typed)]` or `#[bif]`
+Link a Rust crate into your application and declare `#[bif]` or `#[bif]`
 functions to call Rust directly from Erlang, Elixir, or Gleam using an ordinary
 module, function, and arity.
 
@@ -11,17 +11,17 @@ calling BEAM process and the VM scheduler:
 
 | Shape | Declaration | Runs on | Choose it when |
 | --- | --- | --- | --- |
-| **Lexical `#[bif(typed)]`** | `#[bif(module = "...", typed)] fn ...` | Calling scheduler thread | Fast, sub-millisecond synchronous Rust with zero suspension, borrowed `&str` / `&[u8]` inputs, and no BEAM callbacks |
-| **Dirty `#[bif(typed)]`** | `#[bif(module = "...", typed, schedule = "dirty_cpu" \| "dirty_io")] fn ...` | Off-scheduler dirty worker pool | Bounded CPU-heavy or blocking I/O work with owned arguments that does not need to call back into BEAM |
-| **Same-pid reentrant `#[bif(typed)]`** | `async fn` (`schedule = "async"`), `schedule = "fiber"`, or `schedule = "thread"` | Calling process's own `Pid` (scheduler shard, coroutine stack, or bounded OS thread) | Rust needs to call back into BEAM (`apply`, `call_fun`, `#[import(process)]`), run `$gen_call`, sleep, read or write the process dictionary, or allocate `Pid`-owned resources |
+| **Lexical `#[bif]`** | `#[bif(module = "...")] fn ...` | Calling scheduler thread | Fast, sub-millisecond synchronous Rust with zero suspension, borrowed `&str` / `&[u8]` inputs, and no BEAM callbacks |
+| **Dirty `#[bif]`** | `#[bif(module = "...", schedule = "dirty_cpu" \| "dirty_io")] fn ...` | Off-scheduler dirty worker pool | Bounded CPU-heavy or blocking I/O work with owned arguments that does not need to call back into BEAM |
+| **Same-pid reentrant `#[bif]`** | `async fn` (`schedule = "async"`), `schedule = "fiber"`, or `schedule = "thread"` | Calling process's own `Pid` (scheduler shard, coroutine stack, or bounded OS thread) | Rust needs to call back into BEAM (`apply`, `call_fun`, `#[import(process)]`), run `$gen_call`, sleep, read or write the process dictionary, or allocate `Pid`-owned resources |
 
 When Rust should own a long-lived mailbox receive loop, persistent service
 state, or supervision lifecycle, use a native Rust process (`TypedGenServer` or
 `ProcessSpec`) instead; see [Choose a function or a Rust process](#choose-a-function-or-a-rust-process).
 
-## Write a typed native function (`#[bif(typed)]`)
+## Write a typed native function (`#[bif]`)
 
-Start with `#[bif(typed)]` whenever your function has fixed Rust parameter and
+Start with `#[bif]` whenever your function has fixed Rust parameter and
 return types. DREAM infers the BEAM arity from the parameter list, decodes
 arguments directly, and encodes the return value onto the caller's heap:
 
@@ -34,7 +34,7 @@ pub enum DiscountError {
     InvalidPercent,
 }
 
-#[bif(module = "pricing_native", typed)]
+#[bif(module = "pricing_native")]
 pub fn apply_discount(cents: u64, percent: u8) -> Result<u64, DiscountError> {
     if percent > 100 {
         return Err(DiscountError::InvalidPercent);
@@ -81,7 +81,7 @@ must leave the normal scheduler thread, add `schedule = "dirty_cpu"` or
 use dreamvm::bif::bif;
 use dreamvm::prelude::Bytes;
 
-#[bif(module = "pricing_native", typed, schedule = "dirty_cpu")]
+#[bif(module = "pricing_native", schedule = "dirty_cpu")]
 pub fn hash_batch(payload: Bytes) -> u64 {
     // Runs on the off-scheduler dirty CPU pool; owned arguments only.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -97,16 +97,16 @@ pub fn hash_batch(payload: Bytes) -> u64 {
 Dirty typed BIFs stage owned inputs off the scheduler thread. On a real-time
 VM only the calling BEAM process parks pending completion; a standalone
 caller submits the job to the dirty pool and waits for its result. Borrowed
-`&str`, `&[u8]`, `&mut BifCtx`, and `&mut BifEnv` parameters are rejected at
+`&str`, `&[u8]`, and `&mut BifEnv` parameters are rejected at
 compile time on dirty schedules; use owned types such as `String`, `Bytes`,
 or `Vec<u8>` instead.
 
-## Call back into BEAM on the caller's `Pid` (reentrant `#[bif(typed)]`)
+## Call back into BEAM on the caller's `Pid` (reentrant `#[bif]`)
 
 Sometimes a BEAM process calls a Rust function that needs to call back into
 Erlang or Elixir, make a `$gen_call` to a `gen_server`, sleep without stalling
 the scheduler, read or write the process dictionary, or allocate a resource
-tied to the calling process's lifetime. Same-pid reentrant `#[bif(typed)]`
+tied to the calling process's lifetime. Same-pid reentrant `#[bif]`
 functions let Rust suspend and re-enter BEAM while keeping the calling process's
 exact identity.
 
@@ -155,7 +155,7 @@ demo() ->
 ```rust
 use dreamvm::bif::{BifAsyncCtx, BifCallError, bif};
 
-#[bif(module = "pricing_native", typed)]
+#[bif(module = "pricing_native")]
 pub async fn normalized_quote(
     cx: &mut BifAsyncCtx<'_>,
     cents: u64,
@@ -205,7 +205,7 @@ impl OnOwnerDown for QuoteReceipt {
     fn on_owner_down(&self, _owner: Pid) {}
 }
 
-#[bif(module = "pricing_native", typed)]
+#[bif(module = "pricing_native")]
 pub async fn quote_async(
     cx: &mut BifAsyncCtx<'_>,
     tax_server: Pid,
@@ -267,7 +267,7 @@ pub struct TaxLookup {
     pub cents: u64,
 }
 
-#[bif(module = "pricing_native", typed, schedule = "fiber")]
+#[bif(module = "pricing_native", schedule = "fiber")]
 pub fn quote_fiber(
     cx: &mut BifFiberCtx<'_>,
     tax_server: Pid,
@@ -285,7 +285,7 @@ pub fn quote_fiber(
     Ok(base.saturating_add(tax))
 }
 
-#[bif(module = "pricing_native", typed, schedule = "thread")]
+#[bif(module = "pricing_native", schedule = "thread")]
 pub fn quote_thread(
     cx: &mut BifThreadCtx<'_>,
     tax_server: Pid,
@@ -323,32 +323,31 @@ chunks. See
 for the complete attribute grammar, error lowering table, sandbox opt-in flags,
 and admission limits.
 
-## Write an untyped `#[bif]` for polymorphic terms
+## Inspect polymorphic terms with a raw BIF
 
-Use untyped `#[bif(module = "...", arity = N)]` when you need polymorphic term
-inspection (`BifVal`) or direct access to the VM environment (`&mut BifEnv`):
+Add `raw, arity = N` to receive call-scoped `BifVal` arguments.
+This callback accepts a binary or a map and replies with its size.
 
 ```rust
-use dreamvm::bif::{BifCtx, BifErr, BifRet, BifVal, bif};
+use dreamvm::bif::{BifEnv, BifErr, BifFailure, BifVal, TermView, bif};
 
-#[bif(module = "pricing_native", arity = 1)]
-fn clamp_non_negative<'call>(
-    _ctx: &mut BifCtx<'call>,
+#[bif(raw, module = "pricing_native", arity = 1)]
+fn size<'call>(
+    env: &mut BifEnv<'_, 'call>,
     args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let Some(n) = args[0].as_small() else {
-        return BifRet::err(BifErr::BadArg);
+) -> Result<BifVal<'call>, BifFailure<'call>> {
+    let count = match env.view(args[0]) {
+        TermView::Bytes(bytes) => bytes.len(),
+        TermView::Map(map) => map.len(),
+        _ => return Err(BifErr::BadArg.into()),
     };
-    BifRet::ok(BifVal::small(n.max(0)))
+    Ok(env.encode(&count)?)
 }
 # fn main() {}
 ```
 
-`BifVal::as_small` in the example above accepts only immediate small integers;
-a boxed bignum yields `None`, and the BIF reports `BadArg` for it.
-
-Untyped `#[bif]` functions always run on normal scheduler threads (the macro
-rejects `schedule = "..."` without `typed`) and must stay bounded.
+Raw BIFs run on the caller's scheduler, so keep work bounded and use
+`env.charge_items(...)` when the work scales with the input.
 
 `#[bif(capability = "...")]` records introspection metadata (for `dreamvm mcp`
 and surface catalogs) and does not block calls on an ordinary `Vm`. Runtime BIF
@@ -366,23 +365,23 @@ Export the callbacks from a linked Rust module (and list the module under
 use dreamvm::bif::bif;
 use dreamvm::prelude::*;
 
-#[bif(module = "native_event_handler", typed)]
+#[bif(module = "native_event_handler")]
 pub fn init(initial: i64) -> (Atom, i64) {
     (atom("ok"), initial)
 }
 
-#[bif(module = "native_event_handler", typed)]
+#[bif(module = "native_event_handler")]
 pub fn handle_event(event: Atom, count: i64) -> (Atom, i64) {
     let next = if event == atom("increment") { count + 1 } else { count };
     (atom("ok"), next)
 }
 
-#[bif(module = "native_event_handler", typed)]
+#[bif(module = "native_event_handler")]
 pub fn handle_call(_req: Atom, count: i64) -> (Atom, i64, i64) {
     (atom("ok"), count, count)
 }
 
-#[bif(module = "native_event_handler", typed)]
+#[bif(module = "native_event_handler")]
 pub fn terminate(_reason: OwnedTerm, count: i64) -> i64 {
     count
 }
@@ -418,16 +417,16 @@ the full boundary (codec, scheduling, and delivery) rather than timing only a
 Rust function body.
 
 When a profiled pure-BEAM calculation is a bottleneck, replace it in place with
-a `#[bif(typed)]` function that preserves the exact module, function name,
+a `#[bif]` function that preserves the exact module, function name,
 arity, return shapes, and exceptions:
 
 1. **Keep the original BEAM implementation as an oracle.** Capture inputs
    covering empty collections, integer boundaries, invalid bytes, exceptions,
    and output order on the pinned OTP release.
 2. **Choose the right execution shape.** Put short bounded calculations in a
-   normal `#[bif(typed)]` or `#[bif]`, bounded CPU or blocking I/O helpers in
-   `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`, helpers that need
-   same-pid BEAM callbacks or `$gen_call` in a reentrant `#[bif(typed)]`
+   normal `#[bif]` or `#[bif]`, bounded CPU or blocking I/O helpers in
+   `#[bif(..., schedule = "dirty_cpu" | "dirty_io")]`, helpers that need
+   same-pid BEAM callbacks or `$gen_call` in a reentrant `#[bif]`
    (`async fn`, `schedule = "fiber"`, or `schedule = "thread"`), and stateful
    mailbox workers in a native [process home](process-homes.md).
 3. **Compare outputs against pinned OTP.** Run both implementations on the same
@@ -448,7 +447,7 @@ $ dreamvm check --specs --stamp
 ## Choose a function or a Rust process
 
 Use a lexical or dirty `#[bif]` function for a bounded operation with a direct
-return value, or a reentrant `#[bif(typed)]` when the function needs to call
+return value, or a reentrant `#[bif]` when the function needs to call
 back into BEAM, run `$gen_call`, sleep, or update the caller's process
 dictionary on the calling process's own `Pid`. Use a Rust process when Rust
 should own the mailbox receive loop and service state, handle arbitrary

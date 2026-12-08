@@ -215,14 +215,20 @@ fn test_tracer_enabled<'ctx, 'call, 'vm>(
     env: &mut dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
     _args: &[dreamvm_core_bif::BifVal<'call>],
 ) -> dreamvm_core_bif::BifRet<'call> {
-    dreamvm_core_bif::BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("trace"))))
+    dreamvm_core_bif::BifRet::ok(
+        env.ctx
+            .brand_raw(RawWord::atom(env.meta.atoms.intern("trace"))),
+    )
 }
 
 fn test_tracer_trace<'ctx, 'call, 'vm>(
     env: &mut dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
     _args: &[dreamvm_core_bif::BifVal<'call>],
 ) -> dreamvm_core_bif::BifRet<'call> {
-    dreamvm_core_bif::BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("ok"))))
+    dreamvm_core_bif::BifRet::ok(
+        env.ctx
+            .brand_raw(RawWord::atom(env.meta.atoms.intern("ok"))),
+    )
 }
 
 fn register_custom_tracer_nifs() {

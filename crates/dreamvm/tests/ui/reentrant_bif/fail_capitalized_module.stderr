@@ -1,0 +1,17 @@
+error: did you mean "Elixir.NativeProbe.Math" or `elixir = "NativeProbe.Math"`? Use `raw_module` for an exact atom spelling.
+ --> tests/ui/reentrant_bif/fail_capitalized_module.rs:4:16
+  |
+4 | #[bif(module = "NativeProbe.Math")]
+  |                ^^^^^^^^^^^^^^^^^^
+
+error: did you mean "Elixir.NativeProbe.Group" or `elixir = "NativeProbe.Group"`? Use `raw_module` for an exact atom spelling.
+ --> tests/ui/reentrant_bif/fail_capitalized_module.rs:9:13
+  |
+9 | bif_module!("NativeProbe.Group");
+  |             ^^^^^^^^^^^^^^^^^^^
+
+error: did you mean "Elixir.NativeProbe.Import" or `elixir = "NativeProbe.Import"`? Use `raw_module` for an exact atom spelling.
+  --> tests/ui/reentrant_bif/fail_capitalized_module.rs:11:15
+   |
+11 | #[beam_module("NativeProbe.Import")]
+   |               ^^^^^^^^^^^^^^^^^^^^

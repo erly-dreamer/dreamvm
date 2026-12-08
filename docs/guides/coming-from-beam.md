@@ -132,7 +132,7 @@ supervisors handle and restart like any crashed `GenServer`.
 | Supervisor (`Supervisor`, `child_spec`) | `SupervisorSpec`, `Child`, `DreamVM.Native.spawn_link/2,3` | Same restart strategies (`OneForOne`, etc.), intensity budgets, and shutdown timeouts |
 | Behaviour / Protocol | Rust `trait` (`TypedGenServer`, `Encode`, `Decode`) | Declares callbacks checked at compile time |
 | Immutable BEAM term | Owned Rust value or borrow (`&T`, `&str`) | Compile-time ownership lets Rust borrow binary slices or mutate actor fields in place safely |
-| C NIF / Rustler NIF | `#[bif(typed)]` or DREAM's Rustler `0.37.4` shim | Statically linked into the executable; panics become process exceptions rather than node crashes |
+| C NIF / Rustler NIF | `#[bif]` or DREAM's Rustler `0.37.4` shim | Statically linked into the executable; panics become process exceptions rather than node crashes |
 | Scheduler / dirty NIF pool | Process homes (`Async`, `Thread`, `Fiber`) and `schedule = "dirty_cpu"` | Polls async processes on DREAM schedulers (with Tokio timers and I/O), runs blocking calls on bounded OS threads, and cooperative steps on fibers |
 | Registry + DynamicSupervisor + DB persistence | Virtual actors (`DreamVM.Grain`, `dreamvm_grain`, `dreamvm::grain`) | Addresses stateful entities by `{Type, Id}` with lazy wake, effect receipt replay, and idle passivation |
 | Mix release / `rebar3 release` | `dreamvm build` (`build/<name>`) or `--release-root` | Packages BEAM apps, runtime stdlib, and linked Rust crates into one standalone binary |

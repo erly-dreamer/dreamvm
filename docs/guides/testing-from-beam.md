@@ -100,7 +100,7 @@ cadence, and heap sizes); see
 ## Test linked Rustler NIFs against stock OTP
 
 See the [Rust BIFs and Rustler NIFs example](../../examples/07-rust-bifs-and-rustler-nifs/README.md)
-for a concise runnable project comparing `#[bif(typed)]` and `#[rustler::nif]`.
+for a concise runnable project comparing `#[bif]` and `#[rustler::nif]`.
 To run the full shared-source Rustler compatibility oracle comparing stock OTP
 against an assembled DREAM binary:
 

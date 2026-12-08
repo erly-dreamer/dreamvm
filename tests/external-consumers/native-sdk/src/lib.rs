@@ -8,10 +8,9 @@ use sdk::process::ServiceContext as SvcCtx;
 
 use sdk::process::raw::Context as Ctx;
 
-use sdk::bif::BifEnvDecode;
 use sdk::bif::register_nif_interception;
-use sdk::bif::{BifCtx, BifEnv, BifErr, BifRet, BifVal, bif};
-use sdk::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder, encode_to_bif_ctx};
+use sdk::bif::{BifEnv, BifErr, BifRet, BifVal, bif};
+use sdk::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder};
 use sdk::codec::{BeamException, DecodeError, EncodeError};
 use sdk::dev::{ResourceReloadAction, ServiceReloadAction, take_or_bind_listener};
 use sdk::distribution::{
@@ -210,24 +209,18 @@ pub fn classify_spawn_error(error: &SpawnError) -> &'static str {
     }
 }
 
-#[bif(
-    module = "Elixir.NativeSdkConsumer.Nif",
-    name = "echo",
-    arity = 1
-)]
-fn echo<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+#[bif(raw, module = "Elixir.NativeSdkConsumer.Nif", name = "echo", arity = 1)]
+fn echo<'call>(_env: &mut BifEnv<'_, 'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }
 
 #[bif(
+    raw,
     module = "Elixir.NativeSdkConsumer.Nif",
     name = "increment",
     arity = 1
 )]
-fn increment<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
+fn increment<'call>(env: &mut BifEnv<'_, 'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     let Some(value) = args[0]
         .as_small()
         .and_then(|value| u64::try_from(value).ok())
@@ -235,7 +228,7 @@ fn increment<'ctx, 'call, 'vm>(
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    match encode_to_bif_ctx(&value, env.ctx, env.atoms) {
+    match env.encode(&value) {
         Ok(result) => BifRet::ok(result),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }
@@ -247,17 +240,15 @@ pub fn current_process_from_context(context: &AsyncCtx) -> Pid {
 }
 
 #[bif(
+    raw,
     module = "Elixir.NativeSdkConsumer.Nif",
     name = "list_size",
     arity = 1
 )]
-fn list_size<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
+fn list_size<'call>(env: &mut BifEnv<'_, 'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     // A proper list of non-negative integers; anything else is `badarg`.
     match env.decode::<Vec<u64>>(args[0]) {
-        Ok(values) => match encode_to_bif_ctx(&(values.len() as u64), env.ctx, env.atoms) {
+        Ok(values) => match env.encode(&(values.len() as u64)) {
             Ok(result) => BifRet::ok(result),
             Err(_) => BifRet::err(BifErr::SystemLimit),
         },
@@ -266,16 +257,14 @@ fn list_size<'ctx, 'call, 'vm>(
 }
 
 #[bif(
+    raw,
     module = "Elixir.NativeSdkConsumer.Nif",
     name = "byte_count",
     arity = 1
 )]
-fn byte_count<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
+fn byte_count<'call>(env: &mut BifEnv<'_, 'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     match env.decode::<Bytes>(args[0]) {
-        Ok(bytes) => match encode_to_bif_ctx(&(bytes.len() as u64), env.ctx, env.atoms) {
+        Ok(bytes) => match env.encode(&(bytes.len() as u64)) {
             Ok(result) => BifRet::ok(result),
             Err(_) => BifRet::err(BifErr::SystemLimit),
         },
@@ -578,11 +567,12 @@ pub fn reply_from_detached_work(node: &Node, from: ReplyTo, value: Pong) -> Resu
 
 /// Return an arbitrary open graph through the lexical argument boundary.
 #[bif(
+    raw,
     module = "native_sdk_consumer",
     name = "detach_open_term",
     arity = 1
 )]
-fn detach_open_term<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+fn detach_open_term<'call>(_env: &mut BifEnv<'_, 'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }
 
@@ -1978,12 +1968,12 @@ mod wave_f_sdk_facade_contracts {
     use sdk::prelude::*;
     use sdk::process::Fiber;
 
-    #[bif(module = "native_sdk_consumer_typed", typed)]
+    #[bif(module = "native_sdk_consumer_typed")]
     pub fn typed_double(x: i64) -> i64 {
         x * 2
     }
 
-    #[bif(module = "native_sdk_consumer_typed", typed, schedule = "dirty_cpu")]
+    #[bif(module = "native_sdk_consumer_typed", schedule = "dirty_cpu")]
     pub fn typed_dirty_len(bytes: Bytes) -> usize {
         bytes.len()
     }

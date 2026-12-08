@@ -3,7 +3,7 @@
 use dreamvm_bif_macro::bif;
 use r#type::{BifCtx, BifRet, BifVal};
 
-#[bif(name = "abs", arity = 1)]
+#[bif(raw, name = "abs", arity = 1)]
 fn bif_abs<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }

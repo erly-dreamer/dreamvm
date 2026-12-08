@@ -2,7 +2,7 @@
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_word::{ATOM_OK, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
 
 fn alloc_tuple(env: &mut CoreBifEnv<'_, '_, '_>, elems: &[RawWord]) -> RawWord {
@@ -46,12 +46,12 @@ fn build_child_spec(
     service: &'static str,
     native_type: &'static str,
 ) -> RawWord {
-    let service_atom = RawWord::atom(env.atoms.intern(service));
-    let native_atom = RawWord::atom(env.atoms.intern(native_type));
-    let dreamvm_native = RawWord::atom(env.atoms.intern("dreamvm_native"));
-    let spawn_link = RawWord::atom(env.atoms.intern("spawn_link"));
-    let permanent = RawWord::atom(env.atoms.intern("permanent"));
-    let worker = RawWord::atom(env.atoms.intern("worker"));
+    let service_atom = RawWord::atom(env.meta.atoms.intern(service));
+    let native_atom = RawWord::atom(env.meta.atoms.intern(native_type));
+    let dreamvm_native = RawWord::atom(env.meta.atoms.intern("dreamvm_native"));
+    let spawn_link = RawWord::atom(env.meta.atoms.intern("spawn_link"));
+    let permanent = RawWord::atom(env.meta.atoms.intern("permanent"));
+    let worker = RawWord::atom(env.meta.atoms.intern("worker"));
     let start_args = alloc_list(env, &[native_atom, RawWord::nil(), service_atom]);
     let start = alloc_tuple(env, &[dreamvm_native, spawn_link, start_args]);
     let modules = alloc_list(env, &[service_atom]);
@@ -75,13 +75,13 @@ fn cbif_os_mon_init_1<'call>(
     let [arg0] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if !arg0.raw().is_nil() {
-        let fc = RawWord::atom(env.atoms.intern("function_clause"));
+    if !arg0.raw(BIF_RAW).is_nil() {
+        let fc = RawWord::atom(env.meta.atoms.intern("function_clause"));
         return raise_cold_raw(ExcClass::Error, fc);
     }
     let enabled =
         dreamvm_resources::vm_settings::with_current_os_monitor(|state| state.start_workers());
-    let one_for_one = RawWord::atom(env.atoms.intern("one_for_one"));
+    let one_for_one = RawWord::atom(env.meta.atoms.intern("one_for_one"));
     let flags = alloc_tuple(
         env,
         &[one_for_one, RawWord::small(4), RawWord::small(3_600)],
@@ -99,7 +99,7 @@ fn cbif_os_mon_init_1<'call>(
     }
     let sup = alloc_tuple(env, &[flags, children]);
     let res = alloc_tuple(env, &[RawWord::atom(ATOM_OK), sup]);
-    BifRet::ok(BifVal::from_raw_unchecked_call(res))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, res))
 }
 
 fn cbif_os_mon_stop_1<'call>(
@@ -110,7 +110,10 @@ fn cbif_os_mon_stop_1<'call>(
         return BifRet::err(BifErr::BadArity);
     }
     dreamvm_resources::vm_settings::with_current_os_monitor(|state| state.stop_config());
-    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK)))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        RawWord::atom(ATOM_OK),
+    ))
 }
 
 inventory::submit! {

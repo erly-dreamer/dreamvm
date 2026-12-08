@@ -12,6 +12,7 @@
 
 extern crate dreamvm_rustler_shim as rustler;
 
+use dreamvm_core_bif::BIF_RAW;
 use std::process::Command;
 use std::time::Duration;
 
@@ -71,7 +72,7 @@ fn register_dev_row(module: &'static str) {
         _env: &mut dreamvm_core_bif::CoreBifEnv<'_, 'call, '_>,
         _args: &[dreamvm_core_bif::BifVal<'call>],
     ) -> dreamvm_core_bif::BifRet<'call> {
-        dreamvm_core_bif::BifRet::ok(dreamvm_core_bif::BifVal::small(42))
+        dreamvm_core_bif::BifRet::ok(dreamvm_core_bif::BifVal::small(BIF_RAW, 42))
     }
     let linked = rustler::core_rustler::runtime::lookup_registered_core_bif(
         "dev_rustler_wrapper_mod",

@@ -3,7 +3,7 @@
 use dreamvm_bif_macro::bif;
 use r#type::{BifCtx, BifRet, BifVal};
 
-#[bif(module = "test", arity = 1, charge_owner = "callback")]
+#[bif(raw, module = "test", arity = 1, charge_owner = "callback")]
 fn invalid<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }

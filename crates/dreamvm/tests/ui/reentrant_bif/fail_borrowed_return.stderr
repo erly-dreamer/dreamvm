@@ -1,0 +1,13 @@
+error: BIF return values cannot borrow from the caller's heap; return an owned value or a branded `BifVal` from a raw BIF
+ --> tests/ui/reentrant_bif/fail_borrowed_return.rs:4:64
+  |
+4 | fn echo<'call>(_env: &BifEnv<'_, 'call>, value: &'call str) -> &'call str {
+  |                                                                ^^^^^^^^^^
+
+warning: unused import: `BifEnv`
+ --> tests/ui/reentrant_bif/fail_borrowed_return.rs:1:20
+  |
+1 | use dreamvm::bif::{BifEnv, bif};
+  |                    ^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

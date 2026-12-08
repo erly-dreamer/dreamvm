@@ -7,7 +7,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use dreamvm_core_bif::{BifVal, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifVal, RegionOwnerBifExt};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::cold_resources::ResourceLayoutMeta;
 use dreamvm_core_word::RawWord;
@@ -54,7 +54,7 @@ fn make_probe_a(
             })
             .into_result()
             .expect("resource made")
-            .raw()
+            .raw(dreamvm_core_bif::BIF_RAW)
         })
         .expect("with_bif_ctx")
         .0
@@ -70,7 +70,7 @@ fn stale_generations(
 ) -> (u32, u32) {
     owner
         .with_bif_ctx(|ctx| {
-            let arg = BifVal::from_raw_unchecked_call(resource);
+            let arg = BifVal::from_raw_unchecked_call(BIF_RAW, resource);
             let mut gens = (u32::MAX, u32::MAX);
             let ret = run_core_nif(ctx, domain, Some(host), &[arg], |env, args| {
                 match args[0].decode::<ResourceArc<ProbeB>>() {
@@ -182,7 +182,7 @@ fn the_loader_stamps_the_final_generation_whatever_the_builder_order() {
     let (old, _) =
         owner
             .with_bif_ctx(|ctx| {
-                let arg = BifVal::from_raw_unchecked_call(resource);
+                let arg = BifVal::from_raw_unchecked_call(BIF_RAW, resource);
                 let mut old = 0;
                 let ret =
                     run_core_nif(ctx, &domain, Some(&mut host), &[arg], |env, args| {
@@ -340,7 +340,7 @@ fn handle_is_live<T: Resource>(
 ) -> bool {
     owner
         .with_bif_ctx(|ctx| {
-            let arg = BifVal::from_raw_unchecked_call(resource);
+            let arg = BifVal::from_raw_unchecked_call(BIF_RAW, resource);
             let mut live = false;
             let ret = run_core_nif(ctx, domain, Some(host), &[arg], |env, args| {
                 live = args[0].decode::<ResourceArc<T>>().is_ok();
@@ -365,7 +365,7 @@ fn make_probe_twin(
             })
             .into_result()
             .expect("resource made")
-            .raw()
+            .raw(dreamvm_core_bif::BIF_RAW)
         })
         .expect("with_bif_ctx")
         .0
@@ -600,7 +600,7 @@ fn a_resource_records_the_generation_of_the_row_it_was_allocated_under_whatever_
             })
             .into_result()
             .expect("resource made")
-            .raw()
+            .raw(dreamvm_core_bif::BIF_RAW)
         })
         .expect("with_bif_ctx")
         .0;
@@ -610,7 +610,7 @@ fn a_resource_records_the_generation_of_the_row_it_was_allocated_under_whatever_
     let (stored, _) =
         owner
             .with_bif_ctx(|ctx| {
-                let arg = BifVal::from_raw_unchecked_call(resource);
+                let arg = BifVal::from_raw_unchecked_call(BIF_RAW, resource);
                 let mut stored = u32::MAX;
                 let ret =
                     run_core_nif(ctx, &domain, Some(&mut host), &[arg], |env, args| {

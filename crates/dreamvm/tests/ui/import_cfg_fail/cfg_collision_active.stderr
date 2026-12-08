@@ -5,7 +5,7 @@ error[E0428]: the name `probe_prepare` is defined multiple times
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `probe_prepare` redefined here
   |
   = note: `probe_prepare` must be defined only once in the value namespace of this module
-  = note: this error originates in the attribute macro `beam_module` (in Nightly builds, run with -Z macro-backtrace for more info)
+  = note: this error originates in the attribute macro `::dreamvm::__private::native_beam_module` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error: cannot generate `probe_prepare` for `probe` because the module already declares that name
  --> tests/ui/import_cfg_fail/cfg_collision_active.rs:7:1
@@ -13,4 +13,4 @@ error: cannot generate `probe_prepare` for `probe` because the module already de
 7 | #[beam_module("cfg_probe")]
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
   |
-  = note: this error originates in the attribute macro `beam_module` (in Nightly builds, run with -Z macro-backtrace for more info)
+  = note: this error originates in the attribute macro `::dreamvm::__private::native_beam_module` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,8 +1,8 @@
 error: `schedule = "async"` requires an `async fn`; change `fn` to `async fn` or choose `schedule = "fiber"` / `schedule = "thread"`
- --> tests/ui/reentrant_bif/fail_sync_with_schedule_async.rs:3:39
+ --> tests/ui/reentrant_bif/fail_sync_with_schedule_async.rs:3:32
   |
-3 | #[bif(module = "m", typed, schedule = "async")]
-  |                                       ^^^^^^^
+3 | #[bif(module = "m", schedule = "async")]
+  |                                ^^^^^^^
 
 warning: unused import: `BifAsyncCtx`
  --> tests/ui/reentrant_bif/fail_sync_with_schedule_async.rs:1:20

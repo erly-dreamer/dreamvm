@@ -6,7 +6,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use dreamvm_core_bif::{BifVal, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifVal, RegionOwnerBifExt};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::{RawWord, SPACE_YOUNG, TAG_BOXED};
 use rustler::core_rustler::runtime::{
@@ -23,8 +23,10 @@ fn an_argument_that_cannot_be_detached_fails_without_a_worker_turn() {
     owner
         .with_bif_ctx(|ctx| {
             // A boxed word pointing far past the heap names no object.
-            let dangling =
-                BifVal::from_raw_unchecked_call(RawWord::direct(TAG_BOXED, SPACE_YOUNG, 1 << 40));
+            let dangling = BifVal::from_raw_unchecked_call(
+                BIF_RAW,
+                RawWord::direct(TAG_BOXED, SPACE_YOUNG, 1 << 40),
+            );
             spawn_dirty_core_nif(
                 SchedulerFlags::DirtyCpu,
                 ctx,

@@ -19,6 +19,61 @@ use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Ident, Item, LitStr, Meta, Token};
 
+pub(crate) fn normalize_module(key: &str, value: &LitStr) -> syn::Result<LitStr> {
+    let name = value.value();
+    match key {
+        "raw_module" => Ok(value.clone()),
+        "elixir" => {
+            if name.starts_with("Elixir.") || !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    "use an Elixir alias such as `elixir = \"MyApp.Native\"`",
+                ));
+            }
+            Ok(LitStr::new(&format!("Elixir.{name}"), value.span()))
+        }
+        "module"
+            if name.starts_with(|c: char| c.is_ascii_uppercase())
+                && !name.starts_with("Elixir.") =>
+        {
+            Err(syn::Error::new_spanned(
+                value,
+                format!(
+                    "did you mean \"Elixir.{name}\" or `elixir = \"{name}\"`? Use `raw_module` for an exact atom spelling."
+                ),
+            ))
+        }
+        "module" => Ok(value.clone()),
+        _ => Err(syn::Error::new_spanned(
+            value,
+            "expected `module`, `elixir`, or `raw_module`",
+        )),
+    }
+}
+
+pub(crate) struct ModuleLiteral(pub LitStr);
+
+impl Parse for ModuleLiteral {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let key = if input.peek(LitStr) {
+            "module".to_owned()
+        } else {
+            let key: Ident = input.parse()?;
+            if input.peek(Token![:]) {
+                input.parse::<Token![:]>()?;
+            } else {
+                input.parse::<Token![=]>()?;
+            }
+            key.to_string()
+        };
+        let value = input.parse()?;
+        if input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+        }
+        Ok(Self(normalize_module(&key, &value)?))
+    }
+}
+
 /// The statement form `bif_module!("mod");`, a bare module string that emits
 /// the crate-root convention const a module-less `#[bif]` reads.
 #[derive(Debug)]
@@ -28,12 +83,7 @@ pub(crate) struct StatementModule {
 
 impl Parse for StatementModule {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let module: LitStr = input.parse()?;
-        // A trailing comma is tolerated; anything else fails the enclosing
-        // end-of-input check instead of being silently discarded.
-        if input.peek(Token![,]) {
-            input.parse::<Token![,]>()?;
-        }
+        let ModuleLiteral(module) = input.parse()?;
         Ok(StatementModule { module })
     }
 }
@@ -79,14 +129,14 @@ impl Parse for BifModule {
             let value: LitStr = input.parse()?;
             input.parse::<Token![,]>()?;
             match key.to_string().as_str() {
-                "module" => {
+                "module" | "elixir" | "raw_module" => {
                     if module.is_some() {
                         return Err(syn::Error::new_spanned(
                             &key,
                             "duplicate bif_module! header key `module`",
                         ));
                     }
-                    module = Some(value);
+                    module = Some(normalize_module(&key.to_string(), &value)?);
                 }
                 "capability" => {
                     if capability.is_some() {
@@ -101,7 +151,7 @@ impl Parse for BifModule {
                     return Err(syn::Error::new_spanned(
                         &key,
                         format!(
-                            "unknown bif_module! header key `{other}`; expected `module` or `capability`"
+                            "unknown bif_module! header key `{other}`; expected `module`, `elixir`, `raw_module`, or `capability`"
                         ),
                     ));
                 }
@@ -190,13 +240,17 @@ fn stamp_bif_attr(
         }
     };
 
-    let has_module = metas.iter().any(|m| m.path().is_ident("module"));
+    let has_module = metas.iter().any(|m| {
+        ["module", "elixir", "raw_module"]
+            .iter()
+            .any(|key| m.path().is_ident(key))
+    });
     let has_capability = metas.iter().any(|m| m.path().is_ident("capability"));
 
     // Hoisted keys the site did not already spell, prepended ahead of its own.
     let mut prefix: Vec<Meta> = Vec::new();
     if !has_module {
-        prefix.push(syn::parse_quote!(module = #module));
+        prefix.push(syn::parse_quote!(raw_module = #module));
     }
     if let Some(cap) = capability
         && !has_capability

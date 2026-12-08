@@ -117,7 +117,7 @@ signatures, call statically linked Rust code from BEAM where panics become
 catchable process exceptions rather than C memory crashes, and let OTP
 supervisors start and monitor stateful Rust services as ordinary PIDs. Both
 sides exchange standard BEAM terms and `gen_server` messages. From BEAM, mark
-Rust callbacks with `#[bif(typed)]` (paired with `[rust] companion_modules` in
+Rust callbacks with `#[bif]` (paired with `[rust] companion_modules` in
 `dreamvm.toml` and optional `schedule = "dirty_cpu"` off-scheduler execution),
 compile and link Rustler 0.37.4 crates using supported APIs statically without
 source changes (see the
@@ -146,7 +146,7 @@ pub enum DiscountError {
 }
 
 // BEAM -> Rust: declared under `[rust] companion_modules = ["pricing_native"]`
-#[bif(module = "pricing_native", typed)]
+#[bif(module = "pricing_native")]
 pub fn apply_discount(subtotal_cents: u64, bps: u16) -> Result<u64, DiscountError> {
     if bps > 10_000 {
         return Err(DiscountError::InvalidBasisPoints);

@@ -170,7 +170,7 @@ fn detached_slab_enums_hamt_fallback_and_resources() {
         .with_bif_ctx(|ctx| {
             let c0 = encode_to_bif_ctx(&WireCommand::Ping, ctx, &atoms)
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
             let c1 = encode_to_bif_ctx(
                 &WireCommand::Upsert {
                     key: "alpha",
@@ -181,7 +181,7 @@ fn detached_slab_enums_hamt_fallback_and_resources() {
                 &atoms,
             )
             .unwrap()
-            .raw();
+            .raw(dreamvm_core_bif::BIF_RAW);
             let c2 = encode_to_bif_ctx(
                 &WireCommand::Positional {
                     left: 10,
@@ -191,13 +191,13 @@ fn detached_slab_enums_hamt_fallback_and_resources() {
                 &atoms,
             )
             .unwrap()
-            .raw();
+            .raw(dreamvm_core_bif::BIF_RAW);
             let rec = encode_to_bif_ctx(&PointRecord { x: -5, y: 9 }, ctx, &atoms)
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
             let pair = encode_to_bif_ctx(&PairTuple(7, "seven".to_owned()), ctx, &atoms)
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
             let big = BigInt::from(i128::MAX) * BigInt::from(19_i32);
             let nums = encode_to_bif_ctx(
                 &(
@@ -215,7 +215,7 @@ fn detached_slab_enums_hamt_fallback_and_resources() {
                 &atoms,
             )
             .unwrap()
-            .raw();
+            .raw(dreamvm_core_bif::BIF_RAW);
             let _probe_tuple = beam_encode_tuple_probe(ctx, &atoms, 11, 22);
 
             let mut res_sink =

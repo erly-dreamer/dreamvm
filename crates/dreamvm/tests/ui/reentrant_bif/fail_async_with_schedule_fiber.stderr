@@ -1,8 +1,8 @@
-error: `async fn` reentrant #[bif(typed)] cannot use `schedule = "fiber"`; omit `schedule` or use `schedule = "async"`, or drop `async` for synchronous schedules
- --> tests/ui/reentrant_bif/fail_async_with_schedule_fiber.rs:3:39
+error: `async fn` reentrant #[bif] cannot use `schedule = "fiber"`; omit `schedule` or use `schedule = "async"`, or drop `async` for synchronous schedules
+ --> tests/ui/reentrant_bif/fail_async_with_schedule_fiber.rs:3:32
   |
-3 | #[bif(module = "m", typed, schedule = "fiber")]
-  |                                       ^^^^^^^
+3 | #[bif(module = "m", schedule = "fiber")]
+  |                                ^^^^^^^
 
 warning: unused import: `BifAsyncCtx`
  --> tests/ui/reentrant_bif/fail_async_with_schedule_fiber.rs:1:20

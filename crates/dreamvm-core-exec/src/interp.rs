@@ -13,9 +13,10 @@ use dreamvm_core_actor::{
     ColdSuspendedState, LocalTimerWheel, MailboxQueue, OutboundMsg, TurnOutcome,
 };
 use dreamvm_core_bif::{
-    Bif1Id, Bif2Id, Bif3Id, BifErr, RegionOwnerBifExt, bif_binary_part, bif_bs_get_binary_bytes,
-    bif_bs_get_u8, bif_bs_get_u16_be, bif_bs_get_u32_be, bif_bs_start_match, bif_bs_test_tail,
-    bif_byte_size, bif_element, bif_hd, bif_map_get, bif_map_put, bif_tl, bif_update_map_exact,
+    BIF_RAW, Bif1Id, Bif2Id, Bif3Id, BifErr, RegionOwnerBifExt, bif_binary_part,
+    bif_bs_get_binary_bytes, bif_bs_get_u8, bif_bs_get_u16_be, bif_bs_get_u32_be,
+    bif_bs_start_match, bif_bs_test_tail, bif_byte_size, bif_element, bif_hd, bif_map_get,
+    bif_map_put, bif_tl, bif_update_map_exact,
 };
 use dreamvm_core_code::{
     CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer, ExportLookup,
@@ -588,7 +589,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                     let v = ctx.brand_raw(val_raw);
                     bif_update_map_exact(ctx, m, atom_idx, v, ic_slot)
                         .into_result()
-                        .map(|val| val.raw())
+                        .map(|val| val.raw(BIF_RAW))
                 }) else {
                     return TurnOutcome::fault(BifErr::SystemLimit as u32);
                 };
@@ -628,7 +629,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                         Bif1Id::Tl => bif_tl(ctx, a0),
                         Bif1Id::ByteSize => bif_byte_size(ctx, a0),
                     };
-                    r.into_result().map(|val| val.raw())
+                    r.into_result().map(|val| val.raw(BIF_RAW))
                 }) else {
                     return TurnOutcome::fault(BifErr::SystemLimit as u32);
                 };
@@ -671,7 +672,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                         Bif2Id::Element => bif_element(ctx, a0, a1),
                         Bif2Id::MapGet => bif_map_get(ctx, env.atoms, a0, a1),
                     };
-                    r.into_result().map(|val| val.raw())
+                    r.into_result().map(|val| val.raw(BIF_RAW))
                 }) else {
                     return TurnOutcome::fault(BifErr::SystemLimit as u32);
                 };
@@ -716,7 +717,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                         Bif3Id::BinaryPart => bif_binary_part(ctx, a0, a1, a2),
                         Bif3Id::MapPut => bif_map_put(ctx, env.atoms, a0, a1, a2),
                     };
-                    r.into_result().map(|val| val.raw())
+                    r.into_result().map(|val| val.raw(BIF_RAW))
                 }) else {
                     return TurnOutcome::fault(BifErr::SystemLimit as u32);
                 };
@@ -854,7 +855,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let Some((ret, overflow)) = env.heap.with_bif_ctx(|ctx| {
                     bif_bs_start_match(ctx, ctx.brand_raw(src_raw))
                         .into_result()
-                        .map(|v| v.raw())
+                        .map(|v| v.raw(BIF_RAW))
                 }) else {
                     return TurnOutcome::fault(FAULT_BAD_BS_MATCH);
                 };
@@ -884,7 +885,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let Some((ret, overflow)) = env.heap.with_bif_ctx(|ctx| {
                     bif_bs_get_u8(ctx, ctx.brand_raw(mctx_raw))
                         .into_result()
-                        .map(|v| v.raw())
+                        .map(|v| v.raw(BIF_RAW))
                 }) else {
                     return TurnOutcome::fault(FAULT_BAD_BS_MATCH);
                 };
@@ -914,7 +915,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let Some((ret, overflow)) = env.heap.with_bif_ctx(|ctx| {
                     bif_bs_get_u16_be(ctx, ctx.brand_raw(mctx_raw))
                         .into_result()
-                        .map(|v| v.raw())
+                        .map(|v| v.raw(BIF_RAW))
                 }) else {
                     return TurnOutcome::fault(FAULT_BAD_BS_MATCH);
                 };
@@ -944,7 +945,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let Some((ret, overflow)) = env.heap.with_bif_ctx(|ctx| {
                     bif_bs_get_u32_be(ctx, ctx.brand_raw(mctx_raw))
                         .into_result()
-                        .map(|v| v.raw())
+                        .map(|v| v.raw(BIF_RAW))
                 }) else {
                     return TurnOutcome::fault(FAULT_BAD_BS_MATCH);
                 };
@@ -981,7 +982,7 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let Some((ret, overflow)) = env.heap.with_bif_ctx(|ctx| {
                     bif_bs_get_binary_bytes(ctx, ctx.brand_raw(mctx_raw), byte_len)
                         .into_result()
-                        .map(|v| v.raw())
+                        .map(|v| v.raw(BIF_RAW))
                 }) else {
                     return TurnOutcome::fault(FAULT_BAD_BS_MATCH);
                 };

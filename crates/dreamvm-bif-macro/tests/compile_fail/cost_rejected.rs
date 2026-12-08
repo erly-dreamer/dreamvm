@@ -2,7 +2,7 @@
 use dreamvm_bif_macro::bif;
 use r#type::{BifCtx, BifRet, BifVal};
 
-#[bif(module = "erlang", name = "foo", arity = 1, cost = 10)]
+#[bif(raw, module = "erlang", name = "foo", arity = 1, cost = 10)]
 fn foo<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }

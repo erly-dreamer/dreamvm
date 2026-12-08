@@ -38,7 +38,7 @@ use std::mem::DropGuard;
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
-use dreamvm_core_bif::{BifCtx, BifVal, CoreBifEnv};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifVal};
 use dreamvm_core_heap::bigint::{
     from_i64, from_i128, from_sign_and_limbs, from_u64, from_u128, read_bigint_view,
 };
@@ -2157,7 +2157,7 @@ impl<'a, 'call> BifCtxSink<'a, 'call> {
         value: &T,
     ) -> Result<BifVal<'call>, CoreEncodeError> {
         let raw = value.encode_beam(self)?;
-        Ok(BifVal::from_raw_unchecked_call(raw))
+        Ok(BifVal::from_raw_unchecked_call(BIF_RAW, raw))
     }
 }
 
@@ -2359,9 +2359,6 @@ impl TermSink for BifCtxSink<'_, '_> {
     }
 }
 
-/// VM- and process-aware execution context passed to stateful `#[bif]` functions.
-pub type BifEnv<'ctx, 'call, 'vm> = CoreBifEnv<'ctx, 'call, 'vm>;
-
 /// Encode `value` directly into a live [`BifCtx<'call>`] young heap.
 ///
 /// The sink carries no cold resource table and no node identity. Without
@@ -2371,7 +2368,7 @@ pub type BifEnv<'ctx, 'call, 'vm> = CoreBifEnv<'ctx, 'call, 'vm>;
 /// node table. When the caller needs the VM's tables, attach them through
 /// [`BifCtxSink::with_shared_cold_table`], [`BifCtxSink::with_node_table`],
 /// and [`BifCtxSink::with_local_node`], or use the environment-aware
-/// [`BifEnvDecode::encode`], which attaches them from a [`CoreBifEnv`].
+/// [`crate::BifEnv::encode`], which attaches them from the caller.
 ///
 /// # Errors
 ///
@@ -2384,88 +2381,6 @@ pub fn encode_to_bif_ctx<'call, T: BeamEncode>(
 ) -> Result<BifVal<'call>, CoreEncodeError> {
     let mut sink = BifCtxSink::new(ctx, atoms);
     sink.encode_val(value)
-}
-
-/// Typed decoding and encoding on a `#[bif]` environment (`BifEnv` / `CoreBifEnv`).
-///
-/// Bring the trait into scope (`dreamvm::bif::BifEnvDecode`) and call
-/// `env.decode::<T>(args[0])` to decode an argument or `env.encode(&result)` to
-/// allocate a result onto the calling process's heap with full VM atom,
-/// resource, and node-identity tables attached.
-pub trait BifEnvDecode<'call> {
-    /// Decode `val` as `T`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreDecodeError`] if `val` does not match the shape of `T`.
-    fn decode<T>(&self, val: BifVal<'call>) -> Result<T, CoreDecodeError>
-    where
-        T: for<'a> BeamDecode<'a>;
-
-    /// Encode `value` onto the caller's heap with this environment's VM atom,
-    /// resource, and node tables.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreEncodeError`] if encoding `value` fails.
-    fn encode<T>(&mut self, value: &T) -> Result<BifVal<'call>, CoreEncodeError>
-    where
-        T: BeamEncode;
-}
-
-/// The `(local node atom, creation)` registered on `atoms`' node table, when present.
-fn env_local_node_info(atoms: &AtomTable) -> Option<(Atom, u32)> {
-    atoms.node_table()?.local().and_then(|(name, creation)| {
-        Atom::from_utf8(name.as_bytes())
-            .ok()
-            .map(|atom| (atom, creation))
-    })
-}
-
-fn decode_in_env<'turn, T>(
-    env: &CoreBifEnv<'_, '_, '_>,
-    read: &TurnRead<'_, 'turn>,
-    word: BrandWord<'turn>,
-) -> Result<T, CoreDecodeError>
-where
-    T: for<'a> BeamDecode<'a>,
-{
-    let scratch = TurnByteScratch::new();
-    let local_info = env_local_node_info(env.atoms);
-    let mut decoder =
-        TurnDecoder::new(read, env.atoms, &scratch).with_shared_cold_table(env.resources);
-    if let Some(nodes) = env.atoms.node_table() {
-        decoder = decoder.with_node_table(nodes);
-    }
-    if let Some((ref local_atom, creation)) = local_info {
-        decoder = decoder.with_local_node(local_atom, creation);
-    }
-    decoder.decode(word)
-}
-
-impl<'call> BifEnvDecode<'call> for CoreBifEnv<'_, 'call, '_> {
-    fn decode<T>(&self, val: BifVal<'call>) -> Result<T, CoreDecodeError>
-    where
-        T: for<'a> BeamDecode<'a>,
-    {
-        let read = self.ctx.heap.turn_read();
-        decode_in_env(self, &read, read.brand(val.raw()))
-    }
-
-    fn encode<T>(&mut self, value: &T) -> Result<BifVal<'call>, CoreEncodeError>
-    where
-        T: BeamEncode,
-    {
-        let local_info = env_local_node_info(self.atoms);
-        let mut sink = BifCtxSink::new(self.ctx, self.atoms).with_shared_cold_table(self.resources);
-        if let Some(nodes) = self.atoms.node_table() {
-            sink = sink.with_node_table(nodes);
-        }
-        if let Some((ref local_atom, creation)) = local_info {
-            sink = sink.with_local_node(local_atom, creation);
-        }
-        sink.encode_val(value)
-    }
 }
 
 /// Relocate a fresh single-space `RegionOwner` (`SPACE_YOUNG`) in place into a

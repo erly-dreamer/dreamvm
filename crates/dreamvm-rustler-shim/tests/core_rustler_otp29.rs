@@ -12,7 +12,7 @@ use std::thread;
 
 use dreamvm_core_actor::{DetachedTerm, SignalEnvelope};
 use dreamvm_core_bif::nif_rustler_bridge::{CoreVmRustlerCallbacks, attach_core_rustler_vm};
-use dreamvm_core_bif::{BifVal, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets::EtsRegistry;
@@ -140,7 +140,7 @@ fn env_8b_term_16b_derives_timeslice_and_simcluster_send() {
         let (decoded, _) = rx_owner
             .with_bif_ctx(|ctx| {
                 let mut pair = (String::new(), 0i64);
-                let val = BifVal::from_raw_unchecked_call(root_raw);
+                let val = BifVal::from_raw_unchecked_call(BIF_RAW, root_raw);
                 let ret = run_core_nif(ctx, &domain_for_rx, None, &[val], |_, args| {
                     pair = <(String, i64)>::decode(args[0])?;
                     Ok(args[0])
@@ -487,7 +487,7 @@ fn dirty_cpu_and_io_nifs_execute_off_scheduler_and_discard_safely_on_caller_deat
     let (arg_raw, _) = owner
         .with_bif_ctx(|ctx| {
             let payload = vec![0xABu8; 192];
-            ctx.binary(&payload).raw()
+            ctx.binary(&payload).raw(dreamvm_core_bif::BIF_RAW)
         })
         .expect("alloc arg");
 
@@ -495,7 +495,7 @@ fn dirty_cpu_and_io_nifs_execute_off_scheduler_and_discard_safely_on_caller_deat
     let mut raised = None;
     let (live_delivered, _) = owner
         .with_bif_ctx(|ctx| {
-            let arg = BifVal::from_raw_unchecked_call(arg_raw);
+            let arg = BifVal::from_raw_unchecked_call(BIF_RAW, arg_raw);
             let status = run_dirty_core_nif(
                 DirtyCallOpts {
                     flags: SchedulerFlags::DirtyIo,
@@ -522,7 +522,9 @@ fn dirty_cpu_and_io_nifs_execute_off_scheduler_and_discard_safely_on_caller_deat
                 },
             );
             match status {
-                DirtyResumeStatus::Delivered(ret) => Some(ret.into_result().map(|v| v.raw())),
+                DirtyResumeStatus::Delivered(ret) => {
+                    Some(ret.into_result().map(|v| v.raw(dreamvm_core_bif::BIF_RAW)))
+                }
                 DirtyResumeStatus::CallerDeadDiscarded => None,
             }
         })
@@ -541,7 +543,7 @@ fn dirty_cpu_and_io_nifs_execute_off_scheduler_and_discard_safely_on_caller_deat
 
     let (dead_discarded, _) = owner
         .with_bif_ctx(|ctx| {
-            let arg = BifVal::from_raw_unchecked_call(arg_raw);
+            let arg = BifVal::from_raw_unchecked_call(BIF_RAW, arg_raw);
             let status = run_dirty_core_nif(
                 DirtyCallOpts {
                     flags: SchedulerFlags::DirtyCpu,
@@ -634,7 +636,9 @@ fn heap_term_custody_runs_destructor_once_after_gc_and_suppresses_down() {
                 env.monitor(&arc, &target).expect("monitor target");
                 Ok(arc.encode(env))
             });
-            ret.into_result().expect("NIF returns the resource").raw()
+            ret.into_result()
+                .expect("NIF returns the resource")
+                .raw(dreamvm_core_bif::BIF_RAW)
         })
         .expect("with_bif_ctx");
     assert_eq!(domain.table.live_count(), 1, "the heap term keeps it");
@@ -822,18 +826,18 @@ fn dual_v1_v2_rustler_macros_register_and_execute_directly_on_core_bif_env() {
                 .encode(env))
             });
             let order_val = order_ret.into_result().expect("order encoded");
-            let price_val = BifVal::small(25);
+            let price_val = BifVal::small(BIF_RAW, 25);
 
             // Invoke the unchanged `#[rustler::nif]` function via its `CoreBifRegistration`!
             // No calling process: the dirty NIF runs to completion inline.
             let mut core_env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &domain.atoms, &ets);
-            core_env.resources = &domain.table;
+            core_env.meta.resources = &domain.table;
             let ret = (normal_reg.func)(&mut core_env, &[order_val, price_val]);
             let tup_val = ret.into_result().expect("dual normal NIF returned ok");
 
             // Also invoke the unchanged `#[rustler::nif(schedule = "DirtyCpu")]` via `CoreBifRegistration`!
             let bin_arg = core_env.ctx.binary(&[10, 20, 30, 40]);
-            let dirty_ret = (dirty_reg.func)(&mut core_env, &[bin_arg, BifVal::small(7)]);
+            let dirty_ret = (dirty_reg.func)(&mut core_env, &[bin_arg, BifVal::small(BIF_RAW, 7)]);
             let dirty_sum = dirty_ret
                 .into_result()
                 .expect("dual dirty NIF returned ok")

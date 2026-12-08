@@ -252,10 +252,7 @@ impl CoreBifEnv<'_, '_, '_> {
     /// [`ExtensionError::UnsupportedInDevReload`] in a function that `dreamvm dev`
     /// reloaded, and [`ExtensionError::VmStopped`] once the VM has stopped.
     pub fn try_extension<T: Any + Send + Sync>(&self) -> Result<Option<Arc<T>>, ExtensionError> {
-        if self.is_dev_leaf {
-            return Err(ExtensionError::UnsupportedInDevReload);
-        }
-        self.extensions.map_or(Ok(None), VmExtensions::try_get)
+        self.meta.try_extension()
     }
 
     /// Runs `call`, which enters a reloaded library, without the VM's extensions.
@@ -265,12 +262,23 @@ impl CoreBifEnv<'_, '_, '_> {
     /// layout.
     #[doc(hidden)]
     pub fn enter_dev_leaf<R>(&mut self, call: impl FnOnce(&mut Self) -> R) -> R {
-        let extensions = self.extensions.take();
-        let was_dev_leaf = core::mem::replace(&mut self.is_dev_leaf, true);
-        let out = call(self);
-        self.extensions = extensions;
-        self.is_dev_leaf = was_dev_leaf;
-        out
+        let extensions = self.meta.extensions.take();
+        let was_dev_leaf = core::mem::replace(&mut self.meta.is_dev_leaf, true);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(self)));
+        self.meta.extensions = extensions;
+        self.meta.is_dev_leaf = was_dev_leaf;
+        out.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
+impl crate::CoreBifMeta<'_> {
+    /// Reads an extension from the VM associated with this call.
+    #[doc(hidden)]
+    pub fn try_extension<T: Any + Send + Sync>(&self) -> Result<Option<Arc<T>>, ExtensionError> {
+        if self.is_dev_leaf {
+            return Err(ExtensionError::UnsupportedInDevReload);
+        }
+        self.extensions.map_or(Ok(None), VmExtensions::try_get)
     }
 }
 
@@ -363,7 +371,7 @@ mod tests {
             .with_bif_ctx(|ctx| {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
                 assert_eq!(env.try_extension::<u64>(), Ok(None));
-                env.extensions = Some(&store);
+                env.meta.extensions = Some(&store);
                 assert_eq!(env.extension::<u64>().as_deref(), Some(&7));
                 env.enter_dev_leaf(|env| {
                     assert_eq!(
@@ -371,8 +379,18 @@ mod tests {
                         Err(ExtensionError::UnsupportedInDevReload)
                     );
                     assert_eq!(env.extension::<u64>(), None);
-                    assert!(env.extensions.is_none());
+                    assert!(env.meta.extensions.is_none());
                 });
+                let panicked = catch_unwind(AssertUnwindSafe(|| {
+                    env.enter_dev_leaf(|env| {
+                        assert_eq!(
+                            env.try_extension::<u64>(),
+                            Err(ExtensionError::UnsupportedInDevReload)
+                        );
+                        panic!("leaf callback panics");
+                    });
+                }));
+                assert!(panicked.is_err());
                 assert_eq!(env.extension::<u64>().as_deref(), Some(&7));
             })
             .unwrap();

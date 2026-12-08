@@ -68,7 +68,7 @@ assert_eq!(fact_5, 120);
 - `with_mask_override` / `with_policy`: customize individual BIF slots or replace
   the full `SandboxPolicy`.
 - `with_allow_reentrant_bifs` / `with_allow_reentrant_thread_bifs`: opt into
-  same-pid reentrant `#[bif(typed)]` calls (`Async` and `Fiber`), `fun_async`
+  same-pid reentrant `#[bif]` calls (`Async` and `Fiber`), `fun_async`
   closures, and `call_fun`. Under `ScriptSandbox`, the `SandboxPolicy` gate
   runs first so a denied `Thread` BIF raises `error:undef`; once both
   `allow_reentrant_bifs` and `allow_reentrant_thread_bifs` permit it,
@@ -168,7 +168,7 @@ process the script spawned, makes a call that ends in `system_limit` or
 `SandboxPolicy` opt-in flags (`with_allow_reentrant_bifs`,
 `with_allow_reentrant_thread_bifs`, defaulting to `false` below
 `SandboxSurface::TrustedNode`) apply to `ScriptSandbox` and lower-level
-`CodeServer` sandbox policies. When denied, direct reentrant `#[bif(typed)]`
+`CodeServer` sandbox policies. When denied, direct reentrant `#[bif]`
 calls and reentrant `fun_async` closures raise `error:undef`:
 
 - **`allow_reentrant_bifs` (default `false` below `TrustedNode`):** Configured

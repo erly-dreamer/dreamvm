@@ -66,19 +66,19 @@ When `dreamvm build`, `dreamvm run`, `dreamvm test`, or `dreamvm dev` sees a
 workspace crate depending on `rustler`, it patches in DREAM's safe-Rust Rustler
 compatibility shim automatically. See the
 [Rust BIFs and Rustler NIFs example](../../examples/07-rust-bifs-and-rustler-nifs/README.md)
-for a side-by-side runnable project comparing `#[bif(typed)]` and
+for a side-by-side runnable project comparing `#[bif]` and
 `#[rustler::nif]`.
 
 ## Choose between Rustler and DREAM-native functions
 
-Use DREAM-native `#[bif(typed)]` functions for new DREAM-specific code. Use the
+Use DREAM-native `#[bif]` functions for new DREAM-specific code. Use the
 Rustler 0.37.4 compatibility shim when keeping the same Rust source building
 and running on standard Erlang/OTP is a concrete requirement.
 
 | Need | Choose | Reason |
 | --- | --- | --- |
 | One Rust crate must also run on standard Erlang/OTP | Rustler 0.37.4 compatibility shim | Keeps the upstream Rust source and BEAM `@on_load` wrapper unchanged within the supported shim subset. |
-| DREAM-specific typed values and process context | DREAM-native `#[bif(typed)]` / `#[bif]` | Uses DREAM's typed codec, adaptive reduction accounting, and scoped VM environment directly. |
+| DREAM-specific typed values and process context | DREAM-native `#[bif]` | Uses DREAM's typed codec, adaptive reduction accounting, and scoped VM environment directly. |
 | A long-lived Rust service with a pid and mailbox | Native process home | A function call cannot own state across turns or wait for messages. |
 | Raw C `erl_nif.h` ABI or dynamic `.so` loading | Separate OS process or stock OTP | DREAM does not load arbitrary C NIF shared objects. |
 

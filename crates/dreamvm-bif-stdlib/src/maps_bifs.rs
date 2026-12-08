@@ -3,7 +3,7 @@
 
 use crate::yielding_maps;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw, find_atom_key_fast,
@@ -42,9 +42,9 @@ fn cbif_maps_update<'call>(
     let [key_v, val_v, map_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let map_w = map_v.raw();
-    let key_w = key_v.raw();
-    let val_w = val_v.raw();
+    let map_w = map_v.raw(BIF_RAW);
+    let key_w = key_v.raw(BIF_RAW);
+    let val_w = val_v.raw(BIF_RAW);
 
     let hdr = {
         let Some(tail) = env.ctx.heap.object_tail(map_w, TAG_BOXED) else {
@@ -60,9 +60,14 @@ fn cbif_maps_update<'call>(
 
     match hdr & HDR_SUBTAG_MASK {
         HDR_HAMT_NODE => {
-            match hamt_update_existing_raw(&mut env.ctx.heap, Some(env.atoms), map_w, key_w, val_w)
-            {
-                Ok(Some(updated)) => BifRet::ok(BifVal::from_raw_unchecked_call(updated)),
+            match hamt_update_existing_raw(
+                &mut env.ctx.heap,
+                Some(env.meta.atoms),
+                map_w,
+                key_w,
+                val_w,
+            ) {
+                Ok(Some(updated)) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, updated)),
                 Ok(None) => {
                     env.bad_culprit = key_w;
                     BifRet::err(BifErr::BadKey)
@@ -114,7 +119,8 @@ fn cbif_maps_update<'call>(
                     env.bad_culprit = map_w;
                     return BifRet::err(BifErr::BadMap);
                 };
-                let Some(pos) = find_flatmap_key_in_heap(heap, Some(env.atoms), keys, key_w) else {
+                let Some(pos) = find_flatmap_key_in_heap(heap, Some(env.meta.atoms), keys, key_w)
+                else {
                     env.bad_culprit = key_w;
                     return BifRet::err(BifErr::BadKey);
                 };
@@ -132,7 +138,7 @@ fn cbif_maps_update<'call>(
                 keys_word,
                 &vals_buf[..arity],
             ) {
-                Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+                Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w)),
                 Err(_) => BifRet::err(BifErr::SystemLimit),
             }
         }
@@ -158,7 +164,7 @@ fn alloc_take_tuple<'call>(
     } else {
         env.ctx.heap.overflow_mut().alloc_tuple(&[val_w, rem_map])
     };
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
 }
 
 fn cbif_maps_take<'call>(
@@ -168,8 +174,8 @@ fn cbif_maps_take<'call>(
     let [key_v, map_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let map_w = map_v.raw();
-    let key_w = key_v.raw();
+    let map_w = map_v.raw(BIF_RAW);
+    let key_w = key_v.raw(BIF_RAW);
 
     let hdr = {
         let Some(tail) = env.ctx.heap.object_tail(map_w, TAG_BOXED) else {
@@ -184,9 +190,13 @@ fn cbif_maps_take<'call>(
     };
 
     match hdr & HDR_SUBTAG_MASK {
-        HDR_HAMT_NODE => match hamt_take_raw(&mut env.ctx.heap, Some(env.atoms), map_w, key_w) {
+        HDR_HAMT_NODE => match hamt_take_raw(&mut env.ctx.heap, Some(env.meta.atoms), map_w, key_w)
+        {
             Ok(Some((val_w, rem_map))) => alloc_take_tuple(env, val_w, rem_map),
-            Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_ERROR))),
+            Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(
+                BIF_RAW,
+                RawWord::atom(ATOM_ERROR),
+            )),
             Err(HeapErr::BadMap) => {
                 env.bad_culprit = map_w;
                 BifRet::err(BifErr::BadMap)
@@ -200,7 +210,10 @@ fn cbif_maps_take<'call>(
                 return BifRet::err(BifErr::BadMap);
             }
             if arity == 0 {
-                return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_ERROR)));
+                return BifRet::ok(BifVal::from_raw_unchecked_call(
+                    BIF_RAW,
+                    RawWord::atom(ATOM_ERROR),
+                ));
             }
             let was_all_atoms = (HeaderWord(hdr).flags() & FLATMAP_FLAG_ALL_ATOMS) != 0;
             let mut rem_keys = [RawWord::nil(); MAX_FLATMAP_ARITY];
@@ -233,8 +246,12 @@ fn cbif_maps_take<'call>(
                     env.bad_culprit = map_w;
                     return BifRet::err(BifErr::BadMap);
                 };
-                let Some(pos) = find_flatmap_key_in_heap(heap, Some(env.atoms), keys, key_w) else {
-                    return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_ERROR)));
+                let Some(pos) = find_flatmap_key_in_heap(heap, Some(env.meta.atoms), keys, key_w)
+                else {
+                    return BifRet::ok(BifVal::from_raw_unchecked_call(
+                        BIF_RAW,
+                        RawWord::atom(ATOM_ERROR),
+                    ));
                 };
                 let vals = &map_words[2..2 + arity];
                 let taken_v = vals[pos];
@@ -284,9 +301,9 @@ fn cbif_maps_from_keys<'call>(
     let [keys_v, val_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let val_w = val_v.raw();
-    if yielding_maps::list_builds_in_slices(&env.ctx.heap, keys_v.raw()) {
-        return yielding_maps::FromList::start_keys(keys_v.raw(), val_w);
+    let val_w = val_v.raw(BIF_RAW);
+    if yielding_maps::list_builds_in_slices(&env.ctx.heap, keys_v.raw(BIF_RAW)) {
+        return yielding_maps::FromList::start_keys(keys_v.raw(BIF_RAW), val_w);
     }
 
     // Zero-`Vec` stack fast path for `<= MAX_FLATMAP_ARITY` (32) keys.
@@ -295,7 +312,7 @@ fn cbif_maps_from_keys<'call>(
     let mut spilled: Option<Vec<RawWord>> = None;
     {
         let read = env.turn_read();
-        let mut cur = keys_v.raw();
+        let mut cur = keys_v.raw(BIF_RAW);
         while cur.tag() == TAG_CONS {
             let Some((h, t)) = read.as_cons(read.brand(cur)) else {
                 return BifRet::err(BifErr::BadArg);
@@ -323,12 +340,12 @@ fn cbif_maps_from_keys<'call>(
         if slice.iter().all(|k| k.is_atom()) {
             slice.sort_unstable_by_key(|k| k.0);
         } else {
-            slice.sort_by(|ka, kb| map_key_cmp(&read, Some(env.atoms), *ka, *kb));
+            slice.sort_by(|ka, kb| map_key_cmp(&read, Some(env.meta.atoms), *ka, *kb));
         }
         let mut write = 0usize;
         for read_idx in 0..slice.len() {
             let k = slice[read_idx];
-            if write > 0 && term_eq_exact(&read, Some(env.atoms), slice[write - 1], k) {
+            if write > 0 && term_eq_exact(&read, Some(env.meta.atoms), slice[write - 1], k) {
                 slice[write - 1] = k;
             } else {
                 slice[write] = k;
@@ -356,7 +373,7 @@ fn cbif_maps_from_keys<'call>(
     } else {
         let mut acc = alloc_empty_hamt_raw(heap);
         for &k in unique_keys {
-            match hamt_insert_raw(heap, Some(env.atoms), acc, k, val_w) {
+            match hamt_insert_raw(heap, Some(env.meta.atoms), acc, k, val_w) {
                 Ok(next) => acc = next,
                 Err(_) => return BifRet::err(BifErr::SystemLimit),
             }
@@ -364,7 +381,7 @@ fn cbif_maps_from_keys<'call>(
         Ok(acc)
     };
     match res {
-        Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+        Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w)),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }
 }
@@ -474,14 +491,14 @@ mod tests {
             let same = cbif_maps_update(
                 env,
                 &[
-                    BifVal::from_raw_unchecked_call(k0),
-                    BifVal::from_raw_unchecked_call(RawWord::small(0)),
-                    BifVal::from_raw_unchecked_call(fm),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, k0),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(0)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, fm),
                 ],
             )
             .into_result()
             .unwrap()
-            .raw();
+            .raw(BIF_RAW);
             assert_eq!(same, fm);
             assert_eq!(env.ctx.heap.young_top, top_before);
 
@@ -490,14 +507,14 @@ mod tests {
             let upd = cbif_maps_update(
                 env,
                 &[
-                    BifVal::from_raw_unchecked_call(k0),
-                    BifVal::from_raw_unchecked_call(f0),
-                    BifVal::from_raw_unchecked_call(fm),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, k0),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, f0),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, fm),
                 ],
             )
             .into_result()
             .unwrap()
-            .raw();
+            .raw(BIF_RAW);
             assert_ne!(upd, fm);
             assert_eq!(
                 flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, upd, k0).unwrap(),
@@ -513,9 +530,9 @@ mod tests {
             let err = cbif_maps_update(
                 env,
                 &[
-                    BifVal::from_raw_unchecked_call(k_missing),
-                    BifVal::from_raw_unchecked_call(RawWord::small(1)),
-                    BifVal::from_raw_unchecked_call(fm),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, k_missing),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(1)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, fm),
                 ],
             )
             .into_result();
@@ -526,25 +543,25 @@ mod tests {
             let miss = cbif_maps_take(
                 env,
                 &[
-                    BifVal::from_raw_unchecked_call(k_missing),
-                    BifVal::from_raw_unchecked_call(fm),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, k_missing),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, fm),
                 ],
             )
             .into_result()
             .unwrap()
-            .raw();
+            .raw(BIF_RAW);
             assert_eq!(miss, RawWord::atom(ATOM_ERROR));
 
             let tup = cbif_maps_take(
                 env,
                 &[
-                    BifVal::from_raw_unchecked_call(k0),
-                    BifVal::from_raw_unchecked_call(upd),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, k0),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, upd),
                 ],
             )
             .into_result()
             .unwrap()
-            .raw();
+            .raw(BIF_RAW);
             let tup_tail = env.ctx.heap.object_tail(tup, TAG_TUPLE).unwrap();
             assert_eq!(tup_tail[1], f0);
             let rem = tup_tail[2];
@@ -579,14 +596,14 @@ mod tests {
             let h_same = cbif_maps_update(
                 env,
                 &[
-                    BifVal::from_raw_unchecked_call(RawWord::small(0)),
-                    BifVal::from_raw_unchecked_call(RawWord::small(0)),
-                    BifVal::from_raw_unchecked_call(m),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(0)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(0)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, m),
                 ],
             )
             .into_result()
             .unwrap()
-            .raw();
+            .raw(BIF_RAW);
             assert_eq!(h_same, m);
             assert_eq!(env.ctx.heap.young_top, h_top_before);
 
@@ -594,14 +611,14 @@ mod tests {
             let h_upd = cbif_maps_update(
                 env,
                 &[
-                    BifVal::from_raw_unchecked_call(RawWord::small(0)),
-                    BifVal::from_raw_unchecked_call(f0),
-                    BifVal::from_raw_unchecked_call(m),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(0)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, f0),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, m),
                 ],
             )
             .into_result()
             .unwrap()
-            .raw();
+            .raw(BIF_RAW);
             assert_eq!(
                 flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, h_upd, RawWord::small(0)).unwrap(),
                 f0
@@ -616,9 +633,9 @@ mod tests {
                 cbif_maps_update(
                     env,
                     &[
-                        BifVal::from_raw_unchecked_call(RawWord::small(999)),
-                        BifVal::from_raw_unchecked_call(RawWord::small(1)),
-                        BifVal::from_raw_unchecked_call(h_upd),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(999)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(1)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, h_upd),
                     ],
                 )
                 .into_result(),
@@ -630,13 +647,13 @@ mod tests {
                 cbif_maps_take(
                     env,
                     &[
-                        BifVal::from_raw_unchecked_call(RawWord::small(999)),
-                        BifVal::from_raw_unchecked_call(h_upd),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(999)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, h_upd),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw(),
+                .raw(BIF_RAW),
                 RawWord::atom(ATOM_ERROR)
             );
 
@@ -646,13 +663,13 @@ mod tests {
                 let res_tup = cbif_maps_take(
                     env,
                     &[
-                        BifVal::from_raw_unchecked_call(RawWord::small(k)),
-                        BifVal::from_raw_unchecked_call(cur),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(k)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, cur),
                     ],
                 )
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(BIF_RAW);
                 let tt = env.ctx.heap.object_tail(res_tup, TAG_TUPLE).unwrap();
                 assert_eq!(tt[1], RawWord::small(k * 2));
                 cur = tt[2];

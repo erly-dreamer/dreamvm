@@ -225,7 +225,7 @@ pub(crate) enum ThreadJoinKind {
     /// A `CoreProcessSpec::thread` process whose shutdown may be unblocked by
     /// `on_vm_stop` hooks; always joined before shutdown completes.
     ThreadHome,
-    /// A reentrant `#[bif(typed, home = "thread")]` worker bounded by the
+    /// A reentrant `#[bif(home = "thread")]` worker bounded by the
     /// single shutdown deadline so wedged native code cannot hang `stop()`.
     /// Carries the exit signal set by the worker's outermost `Drop` guard
     /// after releasing its `ThreadPermit`.
@@ -8829,7 +8829,7 @@ pub(crate) struct HostBeamSubsystems {
     /// once the node exists; weak, because the timers hold the directory that
     /// holds these hooks.
     timers: std::sync::OnceLock<std::sync::Weak<HostTimerService>>,
-    /// Shared same-pid reentrant `#[bif(typed)]` admission and commit authority.
+    /// Shared same-pid reentrant `#[bif]` admission and commit authority.
     reentrant_host: Arc<crate::reentrant_bif::ReentrantBifHost>,
 }
 
@@ -14665,14 +14665,23 @@ mod custody_unit_tests {
         owner
             .with_bif_ctx(|ctx| {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), atoms, &ets);
-                env.resources = resources;
-                let stdout = BifVal::from_raw_unchecked_call(RawWord::atom(atoms.intern("stdout")));
+                env.meta.resources = resources;
+                let stdout = BifVal::from_raw_unchecked_call(
+                    dreamvm_core_bif::BIF_RAW,
+                    RawWord::atom(atoms.intern("stdout")),
+                );
                 let created = CoreBifRegistry::call(create, &mut env, &[stdout]).into_result();
-                let created = created.expect("tty_create/1").raw();
+                let created = created
+                    .expect("tty_create/1")
+                    .raw(dreamvm_core_bif::BIF_RAW);
                 let tty = env.tuple_elements(created).expect("{ok, Tty}")[1];
-                let args = [tty, select_ref].map(BifVal::from_raw_unchecked_call);
+                let args = [tty, select_ref]
+                    .map(|w| BifVal::from_raw_unchecked_call(dreamvm_core_bif::BIF_RAW, w));
                 let armed = CoreBifRegistry::call(select, &mut env, &args).into_result();
-                assert_eq!(armed.expect("tty_select/2").raw(), RawWord::atom(ATOM_OK));
+                assert_eq!(
+                    armed.expect("tty_select/2").raw(dreamvm_core_bif::BIF_RAW),
+                    RawWord::atom(ATOM_OK)
+                );
             })
             .expect("the NIFs run");
     }

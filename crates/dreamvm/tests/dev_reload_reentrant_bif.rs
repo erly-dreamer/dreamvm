@@ -1,5 +1,5 @@
 //! Stage 3A end-to-end verification of live `dev_reload` (`RTLD_NODELETE`) for
-//! same-pid BEAM-reentrant `#[bif(typed)]` callbacks (`Async`, `Fiber`, and `Thread`):
+//! same-pid BEAM-reentrant `#[bif]` callbacks (`Async`, `Fiber`, and `Thread`):
 //! - Boundary & `.dreamvm_abi_stamp` (`format_version = 4`, `vtable_version = 5`)
 //!   guards (`core_word_abi_digest`, `PinnedDlopenError::RegisterFailed(-2)`,
 //!   LOC caps, and zero `dlclose` tokens), and
@@ -253,7 +253,7 @@ start_inflight_worker(NotifyPid, GatePid) ->
         };
         let retire_fn = if include_retire_me {
             r#"
-#[bif(module = "dev_reent_mod", typed)]
+#[bif(module = "dev_reent_mod")]
 pub async fn retire_me(cx: &mut BifAsyncCtx<'_>, x: i64) -> Result<(Atom, i64), BifCallError> {
     let doubled: i64 = cx.apply("dev_reent_mod", "beam_double", &[x]).await?;
     Ok((atom("native_gen1"), doubled))
@@ -331,7 +331,7 @@ impl core::future::Future for ThreadTimer {{
     }}
 }}
 
-#[bif(module = "dev_reent_mod", typed)]
+#[bif(module = "dev_reent_mod")]
 pub async fn async_echo(
     cx: &mut BifAsyncCtx<'_>,
     x: i64,
@@ -354,7 +354,7 @@ pub async fn async_echo(
     Ok(({gen_tag}, result, res))
 }}
 
-#[bif(module = "dev_reent_mod", typed, schedule = "fiber")]
+#[bif(module = "dev_reent_mod", schedule = "fiber")]
 pub fn fiber_step(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<(i64, i64), BifCallError> {{
     if cx.try_extension::<u64>() != Err(ExtensionError::UnsupportedInDevReload) {{
         return Err(BifErr::BadArg.into());
@@ -364,7 +364,7 @@ pub fn fiber_step(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<(i64, i64), BifCal
     Ok(({gen_tag}, result))
 }}
 
-#[bif(module = "dev_reent_mod", typed, schedule = "thread")]
+#[bif(module = "dev_reent_mod", schedule = "thread")]
 pub fn thread_step(cx: &mut BifThreadCtx<'_>, x: i64) -> Result<(i64, i64), BifCallError> {{
     if cx.try_extension::<u64>() != Err(ExtensionError::UnsupportedInDevReload) {{
         return Err(BifErr::BadArg.into());
@@ -374,7 +374,7 @@ pub fn thread_step(cx: &mut BifThreadCtx<'_>, x: i64) -> Result<(i64, i64), BifC
     Ok(({gen_tag}, result))
 }}
 
-#[bif(module = "dev_reent_mod", typed)]
+#[bif(module = "dev_reent_mod")]
 pub async fn inflight_hold(
     cx: &mut BifAsyncCtx<'_>,
     notify_pid: Pid,
@@ -395,7 +395,7 @@ pub async fn inflight_hold(
     Ok(({gen_tag} * 1000 + stored + reply, res))
 }}
 
-#[bif(module = "dev_reent_mod", typed)]
+#[bif(module = "dev_reent_mod")]
 pub async fn select_cancel(
     cx: &mut BifAsyncCtx<'_>,
     silent_pid: Pid,
@@ -417,7 +417,7 @@ pub async fn select_cancel(
     .await
 }}
 
-#[bif(module = "dev_reent_mod", typed)]
+#[bif(module = "dev_reent_mod")]
 pub async fn borrow_res(
     _cx: &mut BifAsyncCtx<'_>,
     res: Resource<GenRes>,
@@ -426,7 +426,7 @@ pub async fn borrow_res(
     Ok(val)
 }}
 
-#[bif(module = "dev_reent_mod", typed)]
+#[bif(module = "dev_reent_mod")]
 pub async fn check_res_status(
     _cx: &mut BifAsyncCtx<'_>,
     term: OwnedTerm,

@@ -16,7 +16,7 @@ use dreamvm_core_bif::yielding::{
     raise_nif_error_raw, take_pending_cold_outcome, trap_to, yield_core_bif,
 };
 use dreamvm_core_bif::{
-    BifCtx, BifErr, BifRet, BifVal, RegionOwnerBifExt, bif_hd, bif_tl, bif_ws_mask_xor4,
+    BIF_RAW, BifCtx, BifErr, BifRet, BifVal, RegionOwnerBifExt, bif_hd, bif_tl, bif_ws_mask_xor4,
 };
 use dreamvm_core_heap::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_sub_bin_raw, bitstring_referenced_byte_size_raw,
@@ -143,7 +143,7 @@ fn abi_sizes_cold_sentinel_and_zero_alloc_fast_paths() {
     assert!(!is_immediate_word(RawWord::overflow_ref(TAG_CONS, 2)));
     assert!(!is_immediate_word(RawWord::overflow_ref(TAG_TUPLE, 4)));
 
-    let cold_ret = BifRet::<'static>::cold_outcome();
+    let cold_ret = BifRet::<'static>::cold_outcome(dreamvm_core_bif::BIF_RAW);
     assert!(cold_ret.is_err());
     assert!(cold_ret.is_cold_outcome());
     assert_eq!(cold_ret.err_code(), Some(BifRet::<'static>::COLD_ERR_CODE));
@@ -154,11 +154,11 @@ fn abi_sizes_cold_sentinel_and_zero_alloc_fast_paths() {
     let (ret, ov) = owner
         .with_bif_ctx(|ctx| {
             let tup = ctx.tuple(&[
-                BifVal::atom(ATOM_OK),
-                BifVal::small(100),
-                BifVal::small(200),
+                BifVal::atom(BIF_RAW, ATOM_OK),
+                BifVal::small(BIF_RAW, 100),
+                BifVal::small(BIF_RAW, 200),
             ]);
-            tup.raw()
+            tup.raw(dreamvm_core_bif::BIF_RAW)
         })
         .unwrap();
     assert!(ov.is_none());
@@ -283,7 +283,7 @@ fn cold_outcome_variants_exception_yield_trap_and_decline() {
             let _fp: CoreBifFn = bif_yield;
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 1, 1), &atoms, &ets);
             let ret = bif_yield(&mut env, &[]);
-            assert_eq!(ret, BifRet::cold_outcome());
+            assert_eq!(ret, BifRet::cold_outcome(BIF_RAW));
             assert_eq!(env.ctx.extra_reds, 5);
             let Some(BifColdOutcome::Yield {
                 work: mut cont,
@@ -319,7 +319,7 @@ fn term_ops_full_surface_and_builders() {
     let (raw_words, ov) = owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            env.resources = &resources;
+            env.meta.resources = &resources;
 
             let t_nil = RawWord::nil();
             let t_true = RawWord::atom(ATOM_TRUE);
@@ -340,7 +340,7 @@ fn term_ops_full_surface_and_builders() {
             let t_charlist = env.alloc_charlist("λA").unwrap();
             let t_ext_fun = alloc_external_fun(&mut env.ctx.heap, &atoms, "lists", "reverse", 1);
             let t_res = env.alloc_resource(MyRes(777));
-            let magic_cold = env.resources.alloc_magic_ref(MagicRefPayload::Custom {
+            let magic_cold = env.meta.resources.alloc_magic_ref(MagicRefPayload::Custom {
                 kind_tag: 9,
                 data: Arc::new("magic_val".to_owned()),
             });
@@ -382,7 +382,7 @@ fn term_ops_full_surface_and_builders() {
     owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 1, 5), &atoms, &ets);
-            env.resources = &resources;
+            env.meta.resources = &resources;
 
             assert!(raw_words[0].is_nil());
             assert_eq!(
@@ -486,7 +486,7 @@ fn term_ops_full_surface_and_builders() {
 
             let magic_id = env.read_cold_id(raw_words[18]).unwrap();
             assert_eq!(
-                env.resources.with_magic_ref(
+                env.meta.resources.with_magic_ref(
                     magic_id.slot_idx,
                     magic_id.generation,
                     |payload| matches!(payload, MagicRefPayload::Custom { kind_tag: 9, .. })
@@ -555,7 +555,7 @@ fn boxed_key_hamt_gc_survival_and_flatmap_ops() {
             return Err(BifErr::BadKey);
         };
         *slot = val;
-        build_map_from_unique_pairs(&mut env.ctx.heap, env.atoms, pairs)
+        build_map_from_unique_pairs(&mut env.ctx.heap, env.meta.atoms, pairs)
     }
 
     let (mut map_raw, ov) = owner
@@ -597,13 +597,13 @@ fn boxed_key_hamt_gc_survival_and_flatmap_ops() {
             let map = maps_remove(
                 &mut env,
                 &[
-                    BifVal::from_raw_unchecked_call(k_rem),
-                    BifVal::from_raw_unchecked_call(map),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, k_rem),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, map),
                 ],
             )
             .into_result()
             .unwrap()
-            .raw();
+            .raw(dreamvm_core_bif::BIF_RAW);
 
             let k44_2 = env.alloc_i64(44);
             let b44_new = env.alloc_bytes(b"key_44_new").unwrap();
@@ -612,14 +612,14 @@ fn boxed_key_hamt_gc_survival_and_flatmap_ops() {
             maps_put(
                 &mut env,
                 &[
-                    BifVal::from_raw_unchecked_call(k_new),
-                    BifVal::from_raw_unchecked_call(v4444),
-                    BifVal::from_raw_unchecked_call(map),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, k_new),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, v4444),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, map),
                 ],
             )
             .into_result()
             .unwrap()
-            .raw()
+            .raw(dreamvm_core_bif::BIF_RAW)
         })
         .unwrap();
 
@@ -664,13 +664,13 @@ fn boxed_key_hamt_gc_survival_and_flatmap_ops() {
             let flat = maps_remove(
                 &mut env,
                 &[
-                    BifVal::from_raw_unchecked_call(fk2_rem),
-                    BifVal::from_raw_unchecked_call(flat),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, fk2_rem),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, flat),
                 ],
             )
             .into_result()
             .unwrap()
-            .raw();
+            .raw(dreamvm_core_bif::BIF_RAW);
 
             assert!(env.is_map(map_raw));
             assert_eq!(env.map_len(map_raw), Some(45));
@@ -1117,7 +1117,7 @@ fn otp29_referenced_byte_size_match_ctx_i61_boundaries_cross_heap_and_resources(
     res_owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            env.resources = &shared_tbl;
+            env.meta.resources = &shared_tbl;
             let dtor_flag = Arc::clone(&dtor_ran);
             let (handle_word, res_arc) = env.alloc_resource_arc(
                 Arc::new(4242u64),
@@ -1149,10 +1149,16 @@ fn hd_tl_and_websocket_mask_fast_and_cold_paths() {
     let mut owner = RegionOwner::with_capacity(256, 64);
     owner
         .with_bif_ctx(|ctx| {
-            let cell = ctx.cons(BifVal::small(1), BifVal::small(2));
-            assert_eq!(bif_hd(ctx, cell).into_result(), Ok(BifVal::small(1)));
-            assert_eq!(bif_tl(ctx, cell).into_result(), Ok(BifVal::small(2)));
-            let not_list = BifVal::small(7);
+            let cell = ctx.cons(BifVal::small(BIF_RAW, 1), BifVal::small(BIF_RAW, 2));
+            assert_eq!(
+                bif_hd(ctx, cell).into_result(),
+                Ok(BifVal::small(BIF_RAW, 1))
+            );
+            assert_eq!(
+                bif_tl(ctx, cell).into_result(),
+                Ok(BifVal::small(BIF_RAW, 2))
+            );
+            let not_list = BifVal::small(BIF_RAW, 7);
             assert_eq!(bif_hd(ctx, not_list).into_result(), Err(BifErr::BadArg));
             assert_eq!(bif_tl(ctx, not_list).into_result(), Err(BifErr::BadArg));
 
@@ -1171,7 +1177,7 @@ fn hd_tl_and_websocket_mask_fast_and_cold_paths() {
                 let bin = ctx.binary(&payload);
                 let out = bif_ws_mask_xor4(ctx, bin, mask).into_result().unwrap();
                 assert_eq!(
-                    extract_aligned_bytes_in_heap(&ctx.heap, out.raw()),
+                    extract_aligned_bytes_in_heap(&ctx.heap, out.raw(dreamvm_core_bif::BIF_RAW)),
                     Some(expect(&payload)),
                     "{len}-byte payload"
                 );

@@ -24,7 +24,7 @@ use dreamvm_core_word::{
 };
 
 use dreamvm_core_bif::registry::{CoreBifEntry, CoreBifEnv};
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifErr, BifRet, BifVal};
 
 const MAP_NEXT_CHUNK_SIZE: usize = 32;
 const INLINE_TRAVERSAL_STACK: usize = 16;
@@ -872,10 +872,10 @@ fn format_bigint_to_list_slow<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     ctx.charge_items(limb_count.saturating_add(bytes.len()));
-    BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_raw(
-        &mut ctx.heap,
-        &bytes,
-    )))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        build_byte_list_raw(&mut ctx.heap, &bytes),
+    ))
 }
 
 /// `erlang:integer_to_binary/1` — base-10 stack `[u8; 24]` formatter returning `BifRet<'call>`
@@ -886,12 +886,12 @@ pub fn bif_integer_to_binary_10<'call>(
     int_val: BifVal<'call>,
 ) -> BifRet<'call> {
     let Some(val) = int_val.as_small() else {
-        return format_bigint_to_binary_slow(ctx, int_val.raw(), 10);
+        return format_bigint_to_binary_slow(ctx, int_val.raw(BIF_RAW), 10);
     };
     let mut buf = [0u8; 24];
     let formatted = format_i64_base10(val, &mut buf);
     let bin = alloc_small_heap_bin_raw(&mut ctx.heap, formatted);
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin))
 }
 
 /// `erlang:integer_to_binary/2` — bases `2..=36`, zero-`Vec` stack `[u8; 66]` buffer on `Small`.
@@ -907,12 +907,12 @@ pub fn bif_integer_to_binary<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     let Some(val) = int_val.as_small() else {
-        return format_bigint_to_binary_slow(ctx, int_val.raw(), base as u32);
+        return format_bigint_to_binary_slow(ctx, int_val.raw(BIF_RAW), base as u32);
     };
     let mut buf = [0u8; 66];
     let formatted = format_i64_base(val, base as u32, &mut buf);
     let bin = alloc_small_heap_bin_raw(&mut ctx.heap, formatted);
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin))
 }
 
 /// `erlang:integer_to_list/1`
@@ -921,14 +921,14 @@ pub fn bif_integer_to_list_10<'call>(
     int_val: BifVal<'call>,
 ) -> BifRet<'call> {
     let Some(val) = int_val.as_small() else {
-        return format_bigint_to_list_slow(ctx, int_val.raw(), 10);
+        return format_bigint_to_list_slow(ctx, int_val.raw(BIF_RAW), 10);
     };
     let mut buf = [0u8; 24];
     let formatted = format_i64_base10(val, &mut buf);
-    BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_raw(
-        &mut ctx.heap,
-        formatted,
-    )))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        build_byte_list_raw(&mut ctx.heap, formatted),
+    ))
 }
 
 /// `erlang:integer_to_list/2`
@@ -944,14 +944,14 @@ pub fn bif_integer_to_list<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     let Some(val) = int_val.as_small() else {
-        return format_bigint_to_list_slow(ctx, int_val.raw(), base as u32);
+        return format_bigint_to_list_slow(ctx, int_val.raw(BIF_RAW), base as u32);
     };
     let mut buf = [0u8; 66];
     let formatted = format_i64_base(val, base as u32, &mut buf);
-    BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_raw(
-        &mut ctx.heap,
-        formatted,
-    )))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        build_byte_list_raw(&mut ctx.heap, formatted),
+    ))
 }
 
 #[inline(always)]
@@ -1103,7 +1103,7 @@ pub fn bif_binary_to_integer<'call>(
     ctx: &mut BifCtx<'call>,
     bin_val: BifVal<'call>,
 ) -> BifRet<'call> {
-    bif_binary_to_integer_base(ctx, bin_val, BifVal::small(10))
+    bif_binary_to_integer_base(ctx, bin_val, BifVal::small(BIF_RAW, 10))
 }
 
 /// `erlang:binary_to_integer/2`
@@ -1119,7 +1119,7 @@ pub fn bif_binary_to_integer_base<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     let (byte_len, parsed_fast) = {
-        let Some(bytes) = read_binary_any_offset_in_heap(&ctx.heap, bin_val.raw()) else {
+        let Some(bytes) = read_binary_any_offset_in_heap(&ctx.heap, bin_val.raw(BIF_RAW)) else {
             return BifRet::err(BifErr::BadArg);
         };
         let slice = bytes.as_slice();
@@ -1129,11 +1129,11 @@ pub fn bif_binary_to_integer_base<'call>(
     match parsed_fast {
         PreviewInt::SmallOrU64 { neg, mag } => {
             let w = finalize_u64_integer(&mut ctx.heap, neg, mag);
-            BifRet::ok(BifVal::from_raw_unchecked_call(w))
+            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w))
         }
         PreviewInt::BigDigits { neg, owned } => {
             match parse_bigint_digits_slow(&mut ctx.heap, neg, &owned, base as u64) {
-                Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+                Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w)),
                 Err(e) => BifRet::err(e),
             }
         }
@@ -1184,7 +1184,7 @@ pub fn bif_list_to_integer<'call>(
     ctx: &mut BifCtx<'call>,
     list_val: BifVal<'call>,
 ) -> BifRet<'call> {
-    bif_list_to_integer_base(ctx, list_val, BifVal::small(10))
+    bif_list_to_integer_base(ctx, list_val, BifVal::small(BIF_RAW, 10))
 }
 
 /// `erlang:list_to_integer/2`
@@ -1202,7 +1202,7 @@ pub fn bif_list_to_integer_base<'call>(
     let mut stack_buf = [0u8; 64];
     let mut stack_len = 0usize;
     let mut spill: Option<Vec<u8>> = None;
-    let mut cur = list_val.raw();
+    let mut cur = list_val.raw(BIF_RAW);
 
     while is_cons_word(cur) {
         let Some(pair) = ctx.heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
@@ -1241,7 +1241,7 @@ pub fn bif_list_to_integer_base<'call>(
     };
     ctx.charge_items(slice.len());
     match parse_integer_bytes_in_heap(&mut ctx.heap, slice, base) {
-        Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+        Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w)),
         Err(e) => BifRet::err(e),
     }
 }
@@ -1252,7 +1252,7 @@ pub fn bif_list_to_integer_base<'call>(
 
 /// `erlang:tuple_to_list/1` — single-pass zero-`Vec` construction via `split_young_for_write`.
 pub fn bif_tuple_to_list<'call>(ctx: &mut BifCtx<'call>, tup_val: BifVal<'call>) -> BifRet<'call> {
-    let raw = tup_val.raw();
+    let raw = tup_val.raw(BIF_RAW);
     if raw.0 == EMPTY_TUPLE_RAW {
         return BifRet::ok(BifVal::nil());
     }
@@ -1286,11 +1286,10 @@ pub fn bif_tuple_to_list<'call>(ctx: &mut BifCtx<'call>, tup_val: BifVal<'call>)
             }
             ctx.advance_young_top(top + need);
             ctx.charge_items(arity);
-            return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-                TAG_CONS,
-                SPACE_YOUNG,
-                top,
-            )));
+            return BifRet::ok(BifVal::from_raw_unchecked_call(
+                BIF_RAW,
+                RawWord::direct(TAG_CONS, SPACE_YOUNG, top),
+            ));
         }
     }
 
@@ -1313,7 +1312,7 @@ pub fn bif_tuple_to_list<'call>(ctx: &mut BifCtx<'call>, tup_val: BifVal<'call>)
     };
     ctx.charge_items(elems.len());
     let list = build_word_list_raw(&mut ctx.heap, &elems, RawWord::nil());
-    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, list))
 }
 
 /// `erlang:list_to_tuple/1`
@@ -1326,9 +1325,12 @@ fn list_to_tuple_with_max<'call>(
     list_val: BifVal<'call>,
     max_arity: usize,
 ) -> BifRet<'call> {
-    let mut cur = list_val.raw();
+    let mut cur = list_val.raw(BIF_RAW);
     if cur.is_nil() {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::EMPTY_TUPLE));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord::EMPTY_TUPLE,
+        ));
     }
 
     let mut stack_elems = [RawWord::nil(); 16];
@@ -1368,19 +1370,17 @@ fn list_to_tuple_with_max<'call>(
     };
     ctx.charge_items(slice.len());
     let tup = ctx.heap.alloc_tuple(slice);
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
 }
 
 /// `erlang:binary_to_list/1`
 pub fn bif_binary_to_list<'call>(ctx: &mut BifCtx<'call>, bin_val: BifVal<'call>) -> BifRet<'call> {
-    let raw = bin_val.raw();
+    let raw = bin_val.raw(BIF_RAW);
     if let Some(src_slice) = borrow_refc_bin_slice(&ctx.heap, raw, 0, None) {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_from_refc(
-            &mut ctx.heap,
-            src_slice.0,
-            src_slice.1,
-            src_slice.2,
-        )));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            build_byte_list_from_refc(&mut ctx.heap, src_slice.0, src_slice.1, src_slice.2),
+        ));
     }
 
     enum Materialized {
@@ -1403,7 +1403,7 @@ pub fn bif_binary_to_list<'call>(ctx: &mut BifCtx<'call>, bin_val: BifVal<'call>
         }
         Materialized::Owned(v) => build_byte_list_raw(&mut ctx.heap, v),
     };
-    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, list))
 }
 
 /// `erlang:binary_to_list/3` (`1 <= Start <= Stop <= byte_size(Bin)`).
@@ -1422,16 +1422,14 @@ pub fn bif_binary_to_list_range<'call>(
     let start_idx = (start as usize) - 1;
     let stop_idx = stop as usize;
 
-    let raw = bin_val.raw();
+    let raw = bin_val.raw(BIF_RAW);
     if let Some((bin_id, off, len)) =
         borrow_refc_bin_slice(&ctx.heap, raw, start_idx, Some(stop_idx))
     {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_from_refc(
-            &mut ctx.heap,
-            bin_id,
-            off,
-            len,
-        )));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            build_byte_list_from_refc(&mut ctx.heap, bin_id, off, len),
+        ));
     }
 
     // Check the range first, then realign only the requested bytes.
@@ -1454,7 +1452,7 @@ pub fn bif_binary_to_list_range<'call>(
         }
         SubMat::Owned(v) => build_byte_list_raw(&mut ctx.heap, v),
     };
-    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, list))
 }
 
 #[inline(never)]
@@ -1500,13 +1498,13 @@ fn encode_iolist_total(heap: &mut HeapMut<'_>, total: u128) -> RawWord {
 /// `erlang:iolist_size/1` — tail-steps flat lists with an inline `[RawWord; 16]` stack
 /// (`0` `Vec` heap allocations on flat and `<= 16`-deep iolists; spill `Vec` for `10,000`-deep lists).
 pub fn bif_iolist_size<'call>(ctx: &mut BifCtx<'call>, iolist_val: BifVal<'call>) -> BifRet<'call> {
-    let root = iolist_val.raw();
+    let root = iolist_val.raw(BIF_RAW);
     if root.is_nil() {
-        return BifRet::ok(BifVal::small(0));
+        return BifRet::ok(BifVal::small(BIF_RAW, 0));
     }
     if let Some(len) = read_whole_byte_len_in_heap(&ctx.heap, root) {
         let w = encode_iolist_total(&mut ctx.heap, len as u128);
-        return BifRet::ok(BifVal::from_raw_unchecked_call(w));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w));
     }
     if !is_cons_word(root) {
         return BifRet::err(BifErr::BadArg);
@@ -1590,7 +1588,7 @@ pub fn bif_iolist_size<'call>(ctx: &mut BifCtx<'call>, iolist_val: BifVal<'call>
 
     ctx.charge_items(visited);
     let w = encode_iolist_total(&mut ctx.heap, total);
-    BifRet::ok(BifVal::from_raw_unchecked_call(w))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w))
 }
 
 // ============================================================================
@@ -1603,8 +1601,8 @@ pub fn bif_lists_append<'call>(
     list_a: BifVal<'call>,
     term_b: BifVal<'call>,
 ) -> BifRet<'call> {
-    let a_raw = list_a.raw();
-    let b_raw = term_b.raw();
+    let a_raw = list_a.raw(BIF_RAW);
+    let b_raw = term_b.raw(BIF_RAW);
     if a_raw.is_nil() {
         return BifRet::ok(term_b);
     }
@@ -1637,11 +1635,10 @@ pub fn bif_lists_append<'call>(
         if valid_young && cur.is_nil() {
             ctx.advance_young_top(top + count * 2);
             ctx.charge_items(count);
-            return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-                TAG_CONS,
-                SPACE_YOUNG,
-                top,
-            )));
+            return BifRet::ok(BifVal::from_raw_unchecked_call(
+                BIF_RAW,
+                RawWord::direct(TAG_CONS, SPACE_YOUNG, top),
+            ));
         }
         if valid_young && !cur.is_nil() && !is_cons_word(cur) {
             return BifRet::err(BifErr::BadArg);
@@ -1663,12 +1660,12 @@ pub fn bif_lists_append<'call>(
     }
     ctx.charge_items(elems.len());
     let out = build_word_list_raw(&mut ctx.heap, &elems, b_raw);
-    BifRet::ok(BifVal::from_raw_unchecked_call(out))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, out))
 }
 
 /// `lists:flatten/1` — iterative tail-stepping traversal (`0` Rust call-stack recursion).
 pub fn bif_lists_flatten<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>) -> BifRet<'call> {
-    let root = list_val.raw();
+    let root = list_val.raw(BIF_RAW);
     if root.is_nil() {
         return BifRet::ok(BifVal::nil());
     }
@@ -1726,7 +1723,7 @@ pub fn bif_lists_flatten<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>
 
     ctx.charge_items(flat.len());
     let out = build_word_list_raw(&mut ctx.heap, &flat, RawWord::nil());
-    BifRet::ok(BifVal::from_raw_unchecked_call(out))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, out))
 }
 
 // ============================================================================
@@ -1735,7 +1732,7 @@ pub fn bif_lists_flatten<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>
 
 /// `maps:keys/1`
 pub fn bif_maps_keys<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -> BifRet<'call> {
-    let map = map_val.raw();
+    let map = map_val.raw(BIF_RAW);
     if !ctx.heap.has_overflow()
         && let Some((read, young_free, top)) = ctx.split_young_for_write()
         && let Some(tail) = read.object_tail(map, TAG_BOXED)
@@ -1770,11 +1767,10 @@ pub fn bif_maps_keys<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -> 
                 };
             }
             ctx.advance_young_top(top + need);
-            return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-                TAG_CONS,
-                SPACE_YOUNG,
-                top,
-            )));
+            return BifRet::ok(BifVal::from_raw_unchecked_call(
+                BIF_RAW,
+                RawWord::direct(TAG_CONS, SPACE_YOUNG, top),
+            ));
         }
     }
     let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
@@ -1785,12 +1781,12 @@ pub fn bif_maps_keys<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -> 
     for &(k, _) in pairs.iter().rev() {
         acc = ctx.heap.alloc_cons(k, acc);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc))
 }
 
 /// `maps:values/1`
 pub fn bif_maps_values<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -> BifRet<'call> {
-    let map = map_val.raw();
+    let map = map_val.raw(BIF_RAW);
     if !ctx.heap.has_overflow()
         && let Some((read, young_free, top)) = ctx.split_young_for_write()
         && let Some(tail) = read.object_tail(map, TAG_BOXED)
@@ -1820,11 +1816,10 @@ pub fn bif_maps_values<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -
                 };
             }
             ctx.advance_young_top(top + need);
-            return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-                TAG_CONS,
-                SPACE_YOUNG,
-                top,
-            )));
+            return BifRet::ok(BifVal::from_raw_unchecked_call(
+                BIF_RAW,
+                RawWord::direct(TAG_CONS, SPACE_YOUNG, top),
+            ));
         }
     }
     let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
@@ -1835,12 +1830,12 @@ pub fn bif_maps_values<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -
     for &(_, v) in pairs.iter().rev() {
         acc = ctx.heap.alloc_cons(v, acc);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc))
 }
 
 /// `maps:to_list/1`
 pub fn bif_maps_to_list<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -> BifRet<'call> {
-    let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map_val.raw()) else {
+    let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map_val.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadMap);
     };
     ctx.charge_items(pairs.len());
@@ -1849,7 +1844,7 @@ pub fn bif_maps_to_list<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) 
         let tup = ctx.heap.alloc_tuple2(k, v);
         acc = ctx.heap.alloc_cons(tup, acc);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc))
 }
 
 /// `maps:from_list/1` — deduplicates (`last wins`) via exact `=:=` key equality (`+0.0 =/= -0.0`,
@@ -1861,7 +1856,7 @@ pub fn bif_maps_from_list<'call>(
     list_val: BifVal<'call>,
 ) -> BifRet<'call> {
     let mut raw_pairs: Vec<(RawWord, RawWord)> = Vec::new();
-    let mut cur = list_val.raw();
+    let mut cur = list_val.raw(BIF_RAW);
     while is_cons_word(cur) {
         let Some(pair) = ctx.heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
             return BifRet::err(BifErr::BadArg);
@@ -1887,7 +1882,7 @@ pub fn bif_maps_from_list<'call>(
     }
 
     if raw_pairs.is_empty() {
-        return BifRet::from_heap_result(alloc_flatmap_pairs_raw(&mut ctx.heap, &[]));
+        return BifRet::from_heap_result(BIF_RAW, alloc_flatmap_pairs_raw(&mut ctx.heap, &[]));
     }
     ctx.charge_items(raw_pairs.len());
 
@@ -1921,11 +1916,10 @@ pub fn bif_maps_from_list<'call>(
     }
 
     if unique.len() <= MAX_FLATMAP_ARITY {
-        return BifRet::from_heap_result(alloc_flatmap_pairs_with_atoms_raw(
-            &mut ctx.heap,
-            atoms,
-            &unique,
-        ));
+        return BifRet::from_heap_result(
+            BIF_RAW,
+            alloc_flatmap_pairs_with_atoms_raw(&mut ctx.heap, atoms, &unique),
+        );
     }
 
     let mut hamt = alloc_empty_hamt_raw(&mut ctx.heap);
@@ -1935,7 +1929,7 @@ pub fn bif_maps_from_list<'call>(
             Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
         }
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(hamt))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, hamt))
 }
 
 /// `erts_internal:map_next/3` — supports BOTH `iterator` cursor mode (`{K, V, Rest}` / `none` /
@@ -1950,20 +1944,21 @@ pub fn bif_erts_internal_map_next<'call>(
     iterator_atom_id: u32,
     none_atom_id: u32,
 ) -> BifRet<'call> {
-    let action_raw = action_val.raw();
-    let is_iter_mode = action_val.as_atom() == Some(iterator_atom_id);
+    let action_raw = action_val.raw(BIF_RAW);
+    let is_iter_mode = action_val.as_atom(BIF_RAW) == Some(iterator_atom_id);
     let is_list_mode = !is_iter_mode && (action_raw.is_nil() || is_cons_word(action_raw));
     if !is_iter_mode && !is_list_mode {
         return BifRet::err(BifErr::BadArg);
     }
 
-    let map = map_val.raw();
+    let map = map_val.raw(BIF_RAW);
     let is_trie = crate::yielding_maps::is_hamt(&ctx.heap, map);
-    let ordered = is_iter_mode && (pos_val.raw().is_nil() || is_cons_word(pos_val.raw()));
+    let ordered =
+        is_iter_mode && (pos_val.raw(BIF_RAW).is_nil() || is_cons_word(pos_val.raw(BIF_RAW)));
     if is_trie && !ordered {
         return trie_map_next(
             ctx,
-            pos_val.raw(),
+            pos_val.raw(BIF_RAW),
             map,
             is_iter_mode,
             action_raw,
@@ -1981,7 +1976,7 @@ pub fn bif_erts_internal_map_next<'call>(
     };
 
     if ordered {
-        let mut cur = pos_val.raw();
+        let mut cur = pos_val.raw(BIF_RAW);
         let mut chunk_pairs: Vec<(RawWord, RawWord)> = Vec::with_capacity(MAP_NEXT_CHUNK_SIZE);
         while is_cons_word(cur) && chunk_pairs.len() < MAP_NEXT_CHUNK_SIZE {
             let Some(cell) = ctx.heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
@@ -2008,7 +2003,7 @@ pub fn bif_erts_internal_map_next<'call>(
             return BifRet::err(BifErr::BadArg);
         }
         if chunk_pairs.is_empty() {
-            return BifRet::ok(BifVal::atom(none_atom_id));
+            return BifRet::ok(BifVal::atom(BIF_RAW, none_atom_id));
         }
         let mut acc = if cur.is_nil() {
             RawWord::atom(none_atom_id)
@@ -2018,7 +2013,7 @@ pub fn bif_erts_internal_map_next<'call>(
         for &(k, v) in chunk_pairs.iter().rev() {
             acc = ctx.heap.alloc_tuple(&[k, v, acc]);
         }
-        return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc));
     }
 
     let Some(pos_i64) = pos_val.as_small() else {
@@ -2062,11 +2057,11 @@ pub fn bif_erts_internal_map_next<'call>(
             acc = ctx.heap.alloc_cons(map, acc);
             acc = ctx.heap.alloc_cons(RawWord::small(end as i64), acc);
         }
-        return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc));
     }
 
     if pos == len {
-        return BifRet::ok(BifVal::atom(none_atom_id));
+        return BifRet::ok(BifVal::atom(BIF_RAW, none_atom_id));
     }
 
     let end = (pos + MAP_NEXT_CHUNK_SIZE).min(len);
@@ -2080,7 +2075,7 @@ pub fn bif_erts_internal_map_next<'call>(
             acc = ctx.heap.alloc_tuple(&[k, v, acc]);
         }
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc))
 }
 
 /// `erts_internal:map_next/3` over a hash trie, from OTP's integer path
@@ -2128,7 +2123,7 @@ fn trie_map_next<'call>(
         for &(k, v) in pairs.iter().rev() {
             acc = ctx.heap.alloc_tuple(&[k, v, acc]);
         }
-        return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc));
     }
     let mut acc = acc_in;
     for &(k, v) in &pairs {
@@ -2139,7 +2134,7 @@ fn trie_map_next<'call>(
         acc = ctx.heap.alloc_cons(map, acc);
         acc = ctx.heap.alloc_cons(path, acc);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc))
 }
 
 /// The non-negative integer `pos` as a `map_next` path; a trie is never so
@@ -2273,11 +2268,13 @@ fn cbif_erlang_binary_to_list_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let len = binary_len(env, a0.raw());
+    let len = binary_len(env, a0.raw(BIF_RAW));
     if let Some(len) = len {
         match crate::yielding_lists::binary_to_list_inline_reductions(len) {
             Some(r) => env.ctx.charge_work(r),
-            None => return crate::yielding_lists::binary_to_list_in_slices(a0.raw(), 0, len),
+            None => {
+                return crate::yielding_lists::binary_to_list_in_slices(a0.raw(BIF_RAW), 0, len);
+            }
         }
     }
     bif_binary_to_list(env.ctx, a0)
@@ -2295,16 +2292,20 @@ fn cbif_erlang_binary_to_list_3<'call>(
     let &[a0, a1, a2, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if let (Some(len), Some(start), Some(stop)) =
-        (binary_len(env, a0.raw()), a1.as_small(), a2.as_small())
-        && start >= 1
+    if let (Some(len), Some(start), Some(stop)) = (
+        binary_len(env, a0.raw(BIF_RAW)),
+        a1.as_small(),
+        a2.as_small(),
+    ) && start >= 1
         && stop >= start
         && (stop as usize) <= len
     {
         let (lo, hi) = (start as usize - 1, stop as usize);
         match crate::yielding_lists::binary_to_list_inline_reductions(hi - lo) {
             Some(r) => env.ctx.charge_work(r),
-            None => return crate::yielding_lists::binary_to_list_in_slices(a0.raw(), lo, hi),
+            None => {
+                return crate::yielding_lists::binary_to_list_in_slices(a0.raw(BIF_RAW), lo, hi);
+            }
         }
     }
     bif_binary_to_list_range(env.ctx, a0, a1, a2)
@@ -2339,7 +2340,7 @@ fn cbif_lists_flatten_1<'call>(
     };
     let ret = bif_lists_flatten(env.ctx, a0);
     if ret.into_result() == Err(BifErr::BadArg) {
-        let fc = RawWord::atom(env.atoms.intern("function_clause"));
+        let fc = RawWord::atom(env.meta.atoms.intern("function_clause"));
         return dreamvm_core_bif::yielding::raise_cold_raw(
             dreamvm_core_bif::yielding::ExcClass::Error,
             fc,
@@ -2355,12 +2356,12 @@ fn cbif_maps_keys_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if crate::yielding_maps::map_builds_in_slices(&env.ctx.heap, a0.raw()) {
-        return crate::yielding_maps::MapList::start(a0.raw(), false);
+    if crate::yielding_maps::map_builds_in_slices(&env.ctx.heap, a0.raw(BIF_RAW)) {
+        return crate::yielding_maps::MapList::start(a0.raw(BIF_RAW), false);
     }
     let ret = bif_maps_keys(env.ctx, a0);
     if ret.into_result() == Err(BifErr::BadMap) {
-        env.bad_culprit = a0.raw();
+        env.bad_culprit = a0.raw(BIF_RAW);
     }
     ret
 }
@@ -2372,12 +2373,12 @@ fn cbif_maps_values_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if crate::yielding_maps::map_builds_in_slices(&env.ctx.heap, a0.raw()) {
-        return crate::yielding_maps::MapList::start(a0.raw(), true);
+    if crate::yielding_maps::map_builds_in_slices(&env.ctx.heap, a0.raw(BIF_RAW)) {
+        return crate::yielding_maps::MapList::start(a0.raw(BIF_RAW), true);
     }
     let ret = bif_maps_values(env.ctx, a0);
     if ret.into_result() == Err(BifErr::BadMap) {
-        env.bad_culprit = a0.raw();
+        env.bad_culprit = a0.raw(BIF_RAW);
     }
     ret
 }
@@ -2389,12 +2390,12 @@ fn cbif_maps_to_list_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if !is_map_word(&env.ctx.heap, a0.raw()) {
+    if !is_map_word(&env.ctx.heap, a0.raw(BIF_RAW)) {
         return maps_iterator_to_list(env, a0);
     }
     let ret = bif_maps_to_list(env.ctx, a0);
     if ret.into_result() == Err(BifErr::BadMap) {
-        env.bad_culprit = a0.raw();
+        env.bad_culprit = a0.raw(BIF_RAW);
     }
     ret
 }
@@ -2405,10 +2406,10 @@ fn maps_iterator_to_list<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     iter_val: BifVal<'call>,
 ) -> BifRet<'call> {
-    let iterator_atom = env.atoms.intern("iterator");
-    let none_atom = env.atoms.intern("none");
+    let iterator_atom = env.meta.atoms.intern("iterator");
+    let none_atom = env.meta.atoms.intern("none");
     let mut pairs = Vec::new();
-    let mut iter = iter_val.raw();
+    let mut iter = iter_val.raw(BIF_RAW);
     loop {
         if iter.as_atom() == Some(none_atom) {
             break;
@@ -2433,28 +2434,28 @@ fn maps_iterator_to_list<'call>(
             .object_tail(iter, TAG_CONS)
             .and_then(|c| c.get(..2))
         else {
-            env.bad_culprit = iter_val.raw();
+            env.bad_culprit = iter_val.raw(BIF_RAW);
             return BifRet::err(BifErr::BadMap);
         };
         let path_ok =
             otp_map_path(&env.ctx.heap, path).is_some() || path.is_nil() || is_cons_word(path);
         if !path_ok || !is_map_word(&env.ctx.heap, map) {
-            env.bad_culprit = iter_val.raw();
+            env.bad_culprit = iter_val.raw(BIF_RAW);
             return BifRet::err(BifErr::BadMap);
         }
         let step = bif_erts_internal_map_next(
             env.ctx,
-            Some(env.atoms),
-            BifVal::from_raw_unchecked_call(path),
-            BifVal::from_raw_unchecked_call(map),
-            BifVal::atom(iterator_atom),
+            Some(env.meta.atoms),
+            BifVal::from_raw_unchecked_call(BIF_RAW, path),
+            BifVal::from_raw_unchecked_call(BIF_RAW, map),
+            BifVal::atom(BIF_RAW, iterator_atom),
             iterator_atom,
             none_atom,
         );
         match step.into_result() {
-            Ok(next) => iter = next.raw(),
+            Ok(next) => iter = next.raw(BIF_RAW),
             Err(_) => {
-                env.bad_culprit = iter_val.raw();
+                env.bad_culprit = iter_val.raw(BIF_RAW);
                 return BifRet::err(BifErr::BadMap);
             }
         }
@@ -2464,7 +2465,7 @@ fn maps_iterator_to_list<'call>(
         let tup = env.ctx.heap.alloc_tuple2(k, v);
         acc = env.ctx.heap.alloc_cons(tup, acc);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc))
 }
 
 fn is_map_word(heap: &HeapMut<'_>, w: RawWord) -> bool {
@@ -2480,10 +2481,10 @@ fn cbif_maps_from_list_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if crate::yielding_maps::list_builds_in_slices(&env.ctx.heap, a0.raw()) {
-        return crate::yielding_maps::FromList::start(a0.raw());
+    if crate::yielding_maps::list_builds_in_slices(&env.ctx.heap, a0.raw(BIF_RAW)) {
+        return crate::yielding_maps::FromList::start(a0.raw(BIF_RAW));
     }
-    bif_maps_from_list(env.ctx, Some(env.atoms), a0)
+    bif_maps_from_list(env.ctx, Some(env.meta.atoms), a0)
 }
 
 fn cbif_erts_internal_map_next_3<'call>(
@@ -2493,11 +2494,11 @@ fn cbif_erts_internal_map_next_3<'call>(
     let &[a0, a1, a2, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let iterator_atom = env.atoms.intern("iterator");
-    let none_atom = env.atoms.intern("none");
+    let iterator_atom = env.meta.atoms.intern("iterator");
+    let none_atom = env.meta.atoms.intern("none");
     bif_erts_internal_map_next(
         env.ctx,
-        Some(env.atoms),
+        Some(env.meta.atoms),
         a0,
         a1,
         a2,
@@ -2519,10 +2520,10 @@ fn cbif_erts_internal_term_type_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(name) = otp_term_type(&env.ctx.heap, a0.raw()) else {
+    let Some(name) = otp_term_type(&env.ctx.heap, a0.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::ok(BifVal::atom(env.atoms.intern(name)))
+    BifRet::ok(BifVal::atom(BIF_RAW, env.meta.atoms.intern(name)))
 }
 
 fn otp_term_type(heap: &HeapMut<'_>, w: RawWord) -> Option<&'static str> {
@@ -2601,14 +2602,14 @@ fn cbif_erts_internal_map_to_tuple_keys_1<'call>(
     let &[a0, ..] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let tail = env.ctx.heap.object_tail(a0.raw(), TAG_BOXED);
+    let tail = env.ctx.heap.object_tail(a0.raw(BIF_RAW), TAG_BOXED);
     match tail.and_then(|t| Some((t.first()?.0, t.get(1).copied()))) {
         Some((hdr, Some(keys))) if hdr & HDR_SUBTAG_MASK == HDR_FLATMAP => {
-            BifRet::ok(BifVal::from_raw_unchecked_call(keys))
+            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, keys))
         }
         Some((hdr, _)) if hdr & HDR_SUBTAG_MASK == HDR_HAMT_NODE => BifRet::err(BifErr::BadArg),
         _ => {
-            env.bad_culprit = a0.raw();
+            env.bad_culprit = a0.raw(BIF_RAW);
             BifRet::err(BifErr::BadMap)
         }
     }
@@ -2624,8 +2625,8 @@ fn cbif_erts_internal_map_hashmap_children_1<'call>(
         return BifRet::err(BifErr::BadArity);
     };
     let (inline_kvs, subnodes) = {
-        let Some(tail) = env.ctx.heap.object_tail(a0.raw(), TAG_BOXED) else {
-            env.bad_culprit = a0.raw();
+        let Some(tail) = env.ctx.heap.object_tail(a0.raw(BIF_RAW), TAG_BOXED) else {
+            env.bad_culprit = a0.raw(BIF_RAW);
             return BifRet::err(BifErr::BadMap);
         };
         let hdr = tail.first().map_or(0, |w| w.0);
@@ -2643,7 +2644,7 @@ fn cbif_erts_internal_map_hashmap_children_1<'call>(
                 None => return BifRet::err(BifErr::BadArg),
             },
             _ => {
-                env.bad_culprit = a0.raw();
+                env.bad_culprit = a0.raw(BIF_RAW);
                 return BifRet::err(BifErr::BadMap);
             }
         }
@@ -2657,7 +2658,7 @@ fn cbif_erts_internal_map_hashmap_children_1<'call>(
     for sub in subnodes {
         acc = env.ctx.heap.alloc_cons(sub, acc);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, acc))
 }
 
 // ============================================================================
@@ -2890,7 +2891,7 @@ mod unit_tests {
             .with_bif_ctx(|ctx| {
                 let mut list20 = BifVal::nil();
                 for i in (0..20i64).rev() {
-                    list20 = ctx.cons(BifVal::small(i), list20);
+                    list20 = ctx.cons(BifVal::small(BIF_RAW, i), list20);
                 }
                 assert!(
                     list_to_tuple_with_max(ctx, list20, 20)
@@ -2994,7 +2995,7 @@ mod unit_tests {
             .with_bif_ctx(|ctx| {
                 let mut list = BifVal::nil();
                 for i in 0..256i64 {
-                    list = ctx.cons(BifVal::small(i & 0xFF), list);
+                    list = ctx.cons(BifVal::small(BIF_RAW, i & 0xFF), list);
                 }
                 ctx.extra_reds = 0;
                 assert!(bif_iolist_size(ctx, list).into_result().is_ok());

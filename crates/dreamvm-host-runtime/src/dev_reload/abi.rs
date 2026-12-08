@@ -972,7 +972,7 @@ pub struct DreamDevHostVtable {
     /// Registers a `CoreBifRegistration` (`#[bif]` or lowered `#[rustler::nif]`) under `crate_name`.
     pub submit_bif:
         extern "C" fn(ctx: *mut c_void, crate_name: DevStaticStr, reg: *const CoreBifRegistration),
-    /// Registers a same-pid BEAM-reentrant `#[bif(typed)]` 3-op C-ABI descriptor under `crate_name`.
+    /// Registers a same-pid BEAM-reentrant `#[bif]` 3-op C-ABI descriptor under `crate_name`.
     ///
     /// # Safety
     ///

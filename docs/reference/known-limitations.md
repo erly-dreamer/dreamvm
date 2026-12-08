@@ -114,7 +114,7 @@ shared library compiled against Erlang's C NIF ABI cannot be loaded with
 DREAM provides native implementations for common operations including crypto,
 password hashing, JSON, regular expressions, zlib, and zstd. For your own Rust
 code, a synchronous `#[bif]` can borrow its arguments for the duration of the
-call. Use a reentrant `#[bif(typed)]` when you need to call BEAM on the same
+call. Use a reentrant `#[bif]` when you need to call BEAM on the same
 pid, as shown in [Calling Rust from BEAM](../guides/calling-rust-from-beam.md).
 
 Reentrant callbacks (`async fn`, `schedule = "fiber"`, or

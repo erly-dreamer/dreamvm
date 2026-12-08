@@ -2255,6 +2255,27 @@ impl<T: ResourceState> CoreResource<T> {
         }
     }
 
+    /// Borrows a linked SDK resource's value while its table slot is locked.
+    /// A busy, closed or poisoned value is unavailable to the callback.
+    #[doc(hidden)]
+    pub fn try_with_shared_value<R>(
+        table: &SharedColdResourceTable,
+        id: ColdHandleId,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        table.with_resource_checked_layout(
+            id,
+            Self::expected_dev_layout(),
+            |inner: &CoreResourceInner<T>| {
+                let guard = inner.value.try_lock().ok()?;
+                if inner.poisoned.load(Ordering::Acquire) {
+                    return None;
+                }
+                guard.as_ref().map(f)
+            },
+        )?
+    }
+
     /// Decode a 2-word `HDR_COLD_HANDLE` word from `heap` and resolve it in `table`.
     ///
     /// # Errors

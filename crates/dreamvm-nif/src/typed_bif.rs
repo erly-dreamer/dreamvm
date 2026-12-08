@@ -1,4 +1,4 @@
-//! Zero-ceremony `#[bif(typed)]` runtime helpers: zero-alloc `TurnDecoder` argument
+//! Zero-ceremony `#[bif]` runtime helpers: zero-alloc `TurnDecoder` argument
 //! projection, autoref return lowering (`BeamEncode`, `Result<T, E>`, `CallbackResult<T>`,
 //! `BifRet<'call>`), and `SPACE_DETACHED` `dirty_cpu` / `dirty_io` worker-pool offload.
 //!
@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, mpsc};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::term_ops::alloc_tuple_in_heap;
 use dreamvm_core_bif::yielding::{ExcClass, await_dirty_bif_ret, raise_cold_raw, trap_to};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_heap::TurnRead;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_word::{
@@ -29,7 +29,7 @@ use crate::core_codec::{
     encode_to_detached_slab_with_node, write_foreign_slab_to_sink,
 };
 
-/// Stack-held `(local_node, creation)` resolved from `atoms.node_table()` for a `#[bif(typed)]` turn.
+/// Stack-held `(local_node, creation)` resolved from `atoms.node_table()` for a `#[bif]` turn.
 #[doc(hidden)]
 pub struct TypedBifNodeCtx {
     local: Option<(Atom, u32)>,
@@ -86,11 +86,12 @@ pub fn decode_typed_bif_arg<'a, 'turn, T: BeamDecode<'a>>(
     dec: &TurnDecoder<'a, 'turn>,
     arg: BifVal<'turn>,
 ) -> Result<T, BifErr> {
-    T::decode_beam(dec, BrandWord::from_raw_unchecked_brand(arg.raw())).map_err(|_| BifErr::BadArg)
+    T::decode_beam(dec, BrandWord::from_raw_unchecked_brand(arg.raw(BIF_RAW)))
+        .map_err(|_| BifErr::BadArg)
 }
 
 /// Error types that raise a BEAM BIF exception (`BifErr`) when returned inside `Result<T, E>`
-/// from a `#[bif(typed)]` function (as opposed to domain `BeamEncode` errors, which encode
+/// from a `#[bif]` function (as opposed to domain `BeamEncode` errors, which encode
 /// as `{error, E}`).
 ///
 /// `Result<T, BifErr>` raises a BEAM exception.
@@ -99,7 +100,7 @@ pub fn decode_typed_bif_arg<'a, 'turn, T: BeamDecode<'a>>(
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not implement `TypedBifRaiseError`",
     label = "this error type does not raise a BEAM exception",
-    note = "use `BifErr` to raise a BEAM exception from #[bif(typed)]",
+    note = "use `BifErr` to raise a BEAM exception from #[bif]",
     note = "`Result<T, E>` where `E: Encode` returns `{{ok, T}} | {{error, E}}` instead of raising; `.map_err(...)` changes which BEAM contract applies"
 )]
 pub trait TypedBifRaiseError {
@@ -128,7 +129,7 @@ impl TypedBifRaiseError for CoreEncodeError {
     }
 }
 
-/// Single-use wrapper enabling zero-overlap autoref dispatch in `#[bif(typed)]` return lowering.
+/// Single-use wrapper enabling zero-overlap autoref dispatch in `#[bif]` return lowering.
 #[doc(hidden)]
 pub struct TypedBifOut<R>(Cell<Option<R>>);
 
@@ -188,7 +189,7 @@ where
 /// `Result<T, BifErr>` raises a BEAM exception instead.
 /// Changing `.map_err(...)` between these changes the BEAM contract.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be returned from a `#[bif(typed)]` function",
+    message = "`{Self}` cannot be returned from a `#[bif]` function",
     label = "this return type is not encodable as a BEAM term",
     note = "the return type must implement `Encode` (add `#[derive(Encode)]`)",
     note = "`Result<T, E: Encode>` returns `{{ok, T}} | {{error, E}}`; `Result<T, BifErr>` raises a BEAM exception. `.map_err(...)` changes which BEAM contract applies",
@@ -213,25 +214,17 @@ fn encode_value_to_bif_ret<'call, T: BeamEncode>(
     val: &T,
     env: &mut CoreBifEnv<'_, 'call, '_>,
 ) -> BifRet<'call> {
-    let local_info = env.atoms.node_table().and_then(NodeIdentityTable::local);
-    let mut sink = BifCtxSink::new(env.ctx, env.atoms).with_shared_cold_table(env.resources);
-    if let Some(nodes) = env.atoms.node_table() {
-        sink = sink.with_node_table(nodes);
-    }
-    if let Some((ref local_name, creation)) = local_info {
-        sink = sink.with_local_node(local_name.as_str(), creation);
-    }
-    match val.encode_beam(&mut sink) {
-        Ok(raw) => BifRet::ok(BifVal::from_raw_unchecked_call(raw)),
+    match crate::BifEnv::from_core(env).encode(val) {
+        Ok(value) => BifRet::ok(value),
         Err(err) => BifRet::err(err.into_bif_err()),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Dirty `#[bif(typed, schedule = "dirty_cpu" | "dirty_io")]` Off-Scheduler Pool
+// Dirty `#[bif(schedule = "dirty_cpu" | "dirty_io")]` Off-Scheduler Pool
 // ---------------------------------------------------------------------------
 
-/// Off-scheduler worker pool class for `#[bif(typed, schedule = "...")]`.
+/// Off-scheduler worker pool class for `#[bif(schedule = "...")]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypedDirtySchedule {
     /// CPU-bound off-scheduler worker pool.
@@ -240,7 +233,7 @@ pub enum TypedDirtySchedule {
     Io,
 }
 
-/// Detached outcome produced by a dirty `#[bif(typed)]` worker closure.
+/// Detached outcome produced by a dirty `#[bif]` worker closure.
 pub enum DirtyTypedOutcome {
     /// Successfully encoded return value in a `SPACE_DETACHED` slab.
     Value(DetachedTermSlab),
@@ -443,7 +436,7 @@ impl FinishDirtyJob for PanickedJob {
 fn raise_rust_panic<'call>(env: &CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
     raise_cold_raw(
         ExcClass::Error,
-        RawWord::atom(env.atoms.intern("rust_panic")),
+        RawWord::atom(env.meta.atoms.intern("rust_panic")),
     )
 }
 
@@ -622,8 +615,8 @@ pub fn has_registered_vm(resources_key: usize) -> bool {
 /// Returns the calling actor's reusable [`ActorDirtySlot`], hitting the cached
 /// handle on `env.ctx.dirty_slot` (`0` global locks, `0` map lookups) when live.
 fn resolve_actor_dirty_slot(env: &mut CoreBifEnv<'_, '_, '_>) -> Option<Arc<ActorDirtySlot>> {
-    let res_key = env.resources.table_id();
-    let pid = env.self_pid;
+    let res_key = env.meta.resources.table_id();
+    let pid = env.meta.self_pid;
     if let Some(cached) = env.ctx.dirty_slot.as_ref()
         && let Some(slot) = cached.downcast_ref::<ActorDirtySlot>()
         && slot.vm.resources_key == res_key
@@ -655,7 +648,7 @@ fn resolve_actor_dirty_slot(env: &mut CoreBifEnv<'_, '_, '_>) -> Option<Arc<Acto
     Some(slot)
 }
 
-/// RAII guard unregistering a VM's dirty `#[bif(typed)]` waker on teardown.
+/// RAII guard unregistering a VM's dirty `#[bif]` waker on teardown.
 pub struct DirtyBifWakerGuard {
     resources_key: usize,
     entry: Arc<RegisteredDirtyVm>,
@@ -750,7 +743,7 @@ pub fn register_dirty_bif_waker(
     }
 }
 
-/// Clean up any in-flight or completed dirty `#[bif(typed)]` call slots belonging to
+/// Clean up any in-flight or completed dirty `#[bif]` call slots belonging to
 /// `dead_pid` when an actor exits (for example via `exit(Pid, kill)` while parked in
 /// `AwaitDirty`).
 pub fn on_actor_exit_dirty_bif(resources_key: usize, dead_pid: RawWord) {
@@ -772,7 +765,7 @@ pub fn on_actor_exit_dirty_bif(resources_key: usize, dead_pid: RawWord) {
     }
 }
 
-/// Number of `in_flight` dirty `#[bif(typed)]` call slots currently tracked for `resources_key`.
+/// Number of `in_flight` dirty `#[bif]` call slots currently tracked for `resources_key`.
 #[doc(hidden)]
 #[must_use]
 pub fn in_flight_dirty_bif_count(resources_key: usize) -> usize {
@@ -1202,7 +1195,7 @@ fn pool_for(schedule: TypedDirtySchedule) -> &'static DirtyPool {
     }
 }
 
-/// Module of the NIF stub that parks `#[bif(typed, schedule = "dirty_...")]` callers on
+/// Module of the NIF stub that parks `#[bif(schedule = "dirty_...")]` callers on
 /// `DIRTY_NIF_WAIT_TRAP` without blocking BEAM scheduler threads; the host runtime loads it
 /// as a compiled `.beam`, so it answers `module_info/0,1` like any other loaded module.
 #[doc(hidden)]
@@ -1212,7 +1205,7 @@ pub const DIRTY_TYPED_PARK_MOD: &str = "__dreamvm_dirty_typed_park";
 #[doc(hidden)]
 pub const DIRTY_TYPED_PARK_FUN: &str = "await_slot";
 
-/// Stateless worker entry registered once per `#[bif(typed, schedule = "dirty_...")]` callsite.
+/// Stateless worker entry registered once per `#[bif(schedule = "dirty_...")]` callsite.
 #[doc(hidden)]
 pub type TypedDirtyWorkerFn =
     fn(&[DetachedTermSlab], &Arc<AtomTable>, &Arc<SharedColdResourceTable>) -> DirtyTypedOutcome;
@@ -1227,7 +1220,7 @@ struct DirtyCallsiteEntry {
 static DIRTY_CALLSITES: LazyLock<RwLock<Vec<DirtyCallsiteEntry>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
 
-/// Register a `#[bif(typed, schedule = "dirty_...")]` callsite once and return its 1-based ID.
+/// Register a `#[bif(schedule = "dirty_...")]` callsite once and return its 1-based ID.
 #[doc(hidden)]
 pub fn register_dirty_callsite(
     schedule: TypedDirtySchedule,
@@ -1281,8 +1274,10 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
     if args.len() != 3 {
         return BifRet::err(BifErr::BadArity);
     }
-    let (Some(cid_i64), Some(jid_i64)) = (args[0].raw().as_small(), args[1].raw().as_small())
-    else {
+    let (Some(cid_i64), Some(jid_i64)) = (
+        args[0].raw(BIF_RAW).as_small(),
+        args[1].raw(BIF_RAW).as_small(),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let (Ok(callsite_id), Ok(job_id)) = (u64::try_from(cid_i64), u64::try_from(jid_i64)) else {
@@ -1360,7 +1355,7 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
             );
         }
         (Some(DirtyCallSlot::FinishedNative(done)), _) => {
-            return with_park_args(env, args[2].raw(), None, |env, call_args| {
+            return with_park_args(env, args[2].raw(BIF_RAW), None, |env, call_args| {
                 done.finish(env, call_args)
             })
             .unwrap_or_else(|| BifRet::err(BifErr::BadArg));
@@ -1368,12 +1363,12 @@ fn dirty_typed_park_await_slot_with_pool<'ctx, 'call, 'vm, 'p>(
         (None, Some(entry)) => {
             let Some(slabs_res) = with_park_args(
                 env,
-                args[2].raw(),
+                args[2].raw(BIF_RAW),
                 Some(entry.expected_arity),
                 |env, elem_words| {
                     let mut slabs = Vec::with_capacity(entry.expected_arity);
                     for val in elem_words {
-                        match DetachedTermSlab::from_heap(&env.ctx.heap, val.raw()) {
+                        match DetachedTermSlab::from_heap(&env.ctx.heap, val.raw(BIF_RAW)) {
                             Ok(s) => slabs.push(s),
                             Err(_) => return Err(BifErr::SystemLimit),
                         }
@@ -1434,11 +1429,11 @@ fn alloc_args_tuple<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'
     if args.len() <= 6 {
         let mut stack_buf = [RawWord::NIL; 6];
         for (dst, src) in stack_buf.iter_mut().zip(args.iter()) {
-            *dst = src.raw();
+            *dst = src.raw(BIF_RAW);
         }
         alloc_tuple_in_heap(&mut env.ctx.heap, &stack_buf[..args.len()])
     } else {
-        let raw_args: Vec<RawWord> = args.iter().map(|v| v.raw()).collect();
+        let raw_args: Vec<RawWord> = args.iter().map(|v| v.raw(BIF_RAW)).collect();
         alloc_tuple_in_heap(&mut env.ctx.heap, &raw_args)
     }
 }
@@ -1470,13 +1465,13 @@ fn with_park_args<'ctx, 'call, 'vm, R>(
     if len <= 6 {
         let mut stack_buf = [BifVal::nil(); 6];
         for (dst, &raw) in stack_buf.iter_mut().zip(elems.iter()) {
-            *dst = BifVal::from_raw_unchecked_call(raw);
+            *dst = BifVal::from_raw_unchecked_call(BIF_RAW, raw);
         }
         Some(f(env, &stack_buf[..len]))
     } else {
         let heap_buf: Vec<BifVal<'call>> = elems
             .iter()
-            .map(|&raw| BifVal::from_raw_unchecked_call(raw))
+            .map(|&raw| BifVal::from_raw_unchecked_call(BIF_RAW, raw))
             .collect();
         Some(f(env, &heap_buf))
     }
@@ -1666,15 +1661,15 @@ pub fn run_dirty_job<'ctx, 'call, 'vm, T: Send + 'static>(
     finish: DirtyJobFinish<T>,
 ) -> BifRet<'call> {
     if !env.can_park() {
-        if env.self_pid.as_pid().is_some()
-            && (env.ctx.dirty_slot.is_some() || has_registered_vm(env.resources.table_id()))
+        if env.meta.self_pid.as_pid().is_some()
+            && (env.ctx.dirty_slot.is_some() || has_registered_vm(env.meta.resources.table_id()))
         {
             return dreamvm_core_bif::yielding::decline_call();
         }
         let output = job();
         return finish(env, args, output);
     }
-    let actor_slot = if env.self_pid.as_pid().is_some() {
+    let actor_slot = if env.meta.self_pid.as_pid().is_some() {
         resolve_actor_dirty_slot(env)
     } else {
         None
@@ -1761,13 +1756,13 @@ pub fn run_typed_dirty_bif<'ctx, 'call, 'vm>(
     }
 
     if !env.can_park()
-        && env.self_pid.as_pid().is_some()
-        && (env.ctx.dirty_slot.is_some() || has_registered_vm(env.resources.table_id()))
+        && env.meta.self_pid.as_pid().is_some()
+        && (env.ctx.dirty_slot.is_some() || has_registered_vm(env.meta.resources.table_id()))
     {
         return dreamvm_core_bif::yielding::decline_call();
     }
 
-    let actor_slot = if env.self_pid.as_pid().is_some() {
+    let actor_slot = if env.meta.self_pid.as_pid().is_some() {
         resolve_actor_dirty_slot(env)
     } else {
         None
@@ -1785,7 +1780,7 @@ pub fn run_typed_dirty_bif<'ctx, 'call, 'vm>(
         };
         let mut slabs = Vec::with_capacity(entry.expected_arity);
         for val in args {
-            match DetachedTermSlab::from_heap(&env.ctx.heap, val.raw()) {
+            match DetachedTermSlab::from_heap(&env.ctx.heap, val.raw(BIF_RAW)) {
                 Ok(s) => slabs.push(s),
                 Err(_) => return BifRet::err(BifErr::SystemLimit),
             }
@@ -1836,13 +1831,13 @@ fn run_typed_dirty_bif_standalone_on<'ctx, 'call, 'vm>(
     // and remap any newly interned atoms or node slots back onto `env` on completion.
     let mut slabs = Vec::with_capacity(args.len());
     for a in args {
-        let Ok(s) = DetachedTermSlab::from_heap(&env.ctx.heap, a.raw()) else {
+        let Ok(s) = DetachedTermSlab::from_heap(&env.ctx.heap, a.raw(BIF_RAW)) else {
             return BifRet::err(BifErr::SystemLimit);
         };
         slabs.push(s);
     }
-    let atoms_arc = copy_atom_table_for_standalone(env.atoms);
-    let res_arc = Arc::new(env.resources.clone());
+    let atoms_arc = copy_atom_table_for_standalone(env.meta.atoms);
+    let res_arc = Arc::new(env.meta.resources.clone());
     let atoms_bg = Arc::clone(&atoms_arc);
     let res_bg = Arc::clone(&res_arc);
     let worker = entry.worker;
@@ -1914,17 +1909,21 @@ fn materialize_dirty_outcome<'call>(
 ) -> BifRet<'call> {
     match outcome {
         DirtyWorkerResult::Outcome(DirtyTypedOutcome::Value(slab)) => {
-            let local_info = env.atoms.node_table().and_then(NodeIdentityTable::local);
+            let local_info = env
+                .meta
+                .atoms
+                .node_table()
+                .and_then(NodeIdentityTable::local);
             let mut sink =
-                BifCtxSink::new(env.ctx, env.atoms).with_shared_cold_table(env.resources);
-            if let Some(nodes) = env.atoms.node_table() {
+                BifCtxSink::new(env.ctx, env.meta.atoms).with_shared_cold_table(env.meta.resources);
+            if let Some(nodes) = env.meta.atoms.node_table() {
                 sink = sink.with_node_table(nodes);
             }
             if let Some((ref local_name, creation)) = local_info {
                 sink = sink.with_local_node(local_name.as_str(), creation);
             }
             match write_foreign_slab_to_sink(&slab, src_atoms, src_resources, &mut sink) {
-                Ok(raw) => BifRet::ok(BifVal::from_raw_unchecked_call(raw)),
+                Ok(raw) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, raw)),
                 Err(err) => BifRet::err(err.into_bif_err()),
             }
         }
@@ -2082,7 +2081,7 @@ mod tests {
         resources: &'vm SharedColdResourceTable,
     ) -> CoreBifEnv<'ctx, 'call, 'vm> {
         let mut env = CoreBifEnv::with_defaults(ctx, self_pid, atoms, fallback_ets_registry());
-        env.resources = resources;
+        env.meta.resources = resources;
         env
     }
 
@@ -2186,9 +2185,9 @@ mod tests {
             .with_bif_ctx(|ctx| {
                 let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
                 let args = [
-                    BifVal::from_raw_unchecked_call(RawWord::small(callsite as i64)),
-                    BifVal::from_raw_unchecked_call(RawWord::small(job_id as i64)),
-                    BifVal::from_raw_unchecked_call(RawWord::NIL),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(callsite as i64)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(job_id as i64)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::NIL),
                 ];
                 dirty_typed_park_await_slot(&mut env, &args).err_code()
             })
@@ -2342,9 +2341,9 @@ mod tests {
             .with_bif_ctx(|ctx| {
                 let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
                 let args = [
-                    BifVal::from_raw_unchecked_call(RawWord::small(callsite as i64)),
-                    BifVal::from_raw_unchecked_call(RawWord::small(1)),
-                    BifVal::from_raw_unchecked_call(RawWord::NIL),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(callsite as i64)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(1)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::NIL),
                 ];
                 dirty_typed_park_await_slot_with_pool(&mut env, &args, |_| &pool).err_code()
             })
@@ -2449,9 +2448,9 @@ mod tests {
             .with_bif_ctx(|ctx| {
                 let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
                 let args = [
-                    BifVal::from_raw_unchecked_call(RawWord::small(callsite as i64)),
-                    BifVal::from_raw_unchecked_call(RawWord::small(job_id)),
-                    BifVal::from_raw_unchecked_call(RawWord::NIL),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(callsite as i64)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(job_id)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::NIL),
                 ];
                 let ret = dirty_typed_park_await_slot(&mut env, &args);
                 let stash = take_pending_cold_outcome();
@@ -2472,9 +2471,9 @@ mod tests {
             .with_bif_ctx(|ctx| {
                 let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
                 let args = [
-                    BifVal::from_raw_unchecked_call(RawWord::small(callsite as i64)),
-                    BifVal::from_raw_unchecked_call(RawWord::small(job_id)),
-                    BifVal::from_raw_unchecked_call(RawWord::NIL),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(callsite as i64)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(job_id)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::NIL),
                 ];
                 let ret = dirty_typed_park_await_slot(&mut env, &args);
                 let stash = take_pending_cold_outcome();
@@ -2573,10 +2572,14 @@ mod tests {
         args: &[BifVal<'call>],
         output: i64,
     ) -> BifRet<'call> {
-        let base = args[0].raw().as_small().expect("small argument");
-        BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(
-            base + output,
-        )))
+        let base = args[0]
+            .raw(dreamvm_core_bif::BIF_RAW)
+            .as_small()
+            .expect("small argument");
+        BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord::small(base + output),
+        ))
     }
 
     /// Calls the park for native job `job_id` with the native function's
@@ -2594,9 +2597,9 @@ mod tests {
                 let tuple = alloc_tuple_in_heap(&mut ctx.heap, &[RawWord::small(base)]);
                 let mut env = make_env_with_resources(ctx, pid, atoms, resources);
                 let args = [
-                    BifVal::from_raw_unchecked_call(RawWord::small(0)),
-                    BifVal::from_raw_unchecked_call(RawWord::small(job_id)),
-                    BifVal::from_raw_unchecked_call(tuple),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(0)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(job_id)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, tuple),
                 ];
                 let ret = dirty_typed_park_await_slot(&mut env, &args);
                 if ret.is_cold_outcome() {
@@ -2604,7 +2607,11 @@ mod tests {
                     assert!(matches!(stash.as_deref(), Some(BifColdOutcome::AwaitDirty)));
                     return None;
                 }
-                Some(ret.into_result().map(|v| v.raw()).map_err(|e| e as u8))
+                Some(
+                    ret.into_result()
+                        .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
+                        .map_err(|e| e as u8),
+                )
             })
             .expect("bif ctx");
         out
@@ -2638,7 +2645,7 @@ mod tests {
         let (job_id, _) = region
             .with_bif_ctx(|ctx| {
                 let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
-                let args = [BifVal::from_raw_unchecked_call(RawWord::small(2))];
+                let args = [BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(2))];
                 let ret = run_dirty_job(
                     &mut env,
                     &args,
@@ -2754,7 +2761,7 @@ mod tests {
             .with_bif_ctx(|ctx| {
                 ctx.can_park = false;
                 let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
-                let args = [BifVal::from_raw_unchecked_call(RawWord::small(2))];
+                let args = [BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(2))];
                 let ret = run_dirty_job(
                     &mut env,
                     &args,
@@ -2776,7 +2783,7 @@ mod tests {
         let (trap_job_id, _) = region
             .with_bif_ctx(|ctx| {
                 let mut env = make_env_with_resources(ctx, pid, &atoms, &resources);
-                let args = [BifVal::from_raw_unchecked_call(RawWord::small(2))];
+                let args = [BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(2))];
                 let ret = run_dirty_job(
                     &mut env,
                     &args,
@@ -2893,7 +2900,7 @@ mod tests {
                     &atoms,
                     fallback_ets_registry(),
                 );
-                let args = [BifVal::from_raw_unchecked_call(RawWord::small(1))];
+                let args = [BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(1))];
                 let caller = std::thread::current().id();
                 let ret = run_dirty_job(
                     &mut env,
@@ -2905,7 +2912,9 @@ mod tests {
                     },
                     finish_sum,
                 );
-                ret.into_result().map(|v| v.raw()).ok()
+                ret.into_result()
+                    .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
+                    .ok()
             })
             .expect("bif ctx");
         assert_eq!(out, Some(RawWord::small(7)));
@@ -2998,7 +3007,7 @@ mod tests {
                 .with_bif_ctx(|ctx| {
                     let mut env =
                         CoreBifEnv::with_defaults(ctx, pid, &atoms, fallback_ets_registry());
-                    env.resources = &resources;
+                    env.meta.resources = &resources;
                     let ret = run_dirty_job(
                         &mut env,
                         &[],
@@ -3027,7 +3036,7 @@ mod tests {
                     ];
                     let mut probe_env =
                         CoreBifEnv::with_defaults(ctx, pid, &atoms, fallback_ets_registry());
-                    probe_env.resources = &resources;
+                    probe_env.meta.resources = &resources;
                     let probe_ret = dirty_typed_park_await_slot(&mut probe_env, &vals);
                     assert!(probe_ret.is_cold_outcome());
                     assert!(matches!(
@@ -3038,7 +3047,7 @@ mod tests {
                     ctx.can_park = true;
                     let mut env =
                         CoreBifEnv::with_defaults(ctx, pid, &atoms, fallback_ets_registry());
-                    env.resources = &resources;
+                    env.meta.resources = &resources;
                     let ret = dirty_typed_park_await_slot(&mut env, &vals);
                     assert!(ret.into_result().is_ok());
                 })

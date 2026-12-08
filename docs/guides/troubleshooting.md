@@ -52,25 +52,22 @@ Every `#[bif]` function needs a target BEAM module name. Either place the
 statement form `bif_module!("my_mod");` at the crate root (`src/lib.rs`, where
 `#[bif]` resolves `crate::__BIF_MODULE`), wrap declarations in the block form
 `bif_module! { module: "my_mod", ... }`, or pass `module = "my_mod"` directly on
-functions in nested modules (`#[bif(module = "my_mod", typed)]`).
+functions in nested modules (`#[bif(module = "my_mod")]`).
 
 ### `#[bif]` reports an unknown key or rejects `schedule`
 
-`#[bif(...)]` accepts `module`, `name`, `arity`, `typed`, `schedule`,
+`#[bif(...)]` accepts `module`, `elixir`, `raw_module`, `name`, `arity`, `raw`, `schedule`,
 `capability`, `visibility`, `wants_process`, and `charge_owner` (DREAM uses
 automatic adaptive reduction accounting rather than static `cost = ...`
 annotations).
 
-`schedule = "dirty_cpu"` and `schedule = "dirty_io"` require `typed`:
+With `schedule = "dirty_cpu"` or `schedule = "dirty_io"`, use owned
+arguments such as `Bytes` or `String`. A dirty BIF runs on a worker pool
+outside the calling scheduler, so it cannot borrow the caller's heap.
 
-- **Typed dirty BIFs (`#[bif(module = "...", typed, schedule = "dirty_cpu")]`):**
-  run on the dirty pool using owned argument types (`Bytes`, `String`,
-  `Vec<u8>`); borrowed `&str`, `&[u8]`, `&mut BifCtx`, and `&mut BifEnv`
-  parameters are rejected at compile time.
-- **Untyped `#[bif]` callbacks:** run synchronously on normal scheduler threads
-  with `&mut BifCtx` or `&mut BifEnv` and return `BifRet`. They cannot suspend
-  mid-call; move blocking or async work to a `typed` dirty BIF, a `ProcessSpec`
-  actor, or a `TypedGenServer` service instead.
+A `#[bif(raw, arity = N)]` callback runs on the calling scheduler with
+`&mut BifEnv<'_, 'call>`. Use a dirty BIF for bounded blocking work.
+Use an async BIF or a native process when the function needs to suspend.
 
 ### A protocol struct fails to encode or decode
 

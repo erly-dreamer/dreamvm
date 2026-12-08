@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use dreamvm_core_bif::registry::CoreBifEnv;
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::region::{TrackedBinBox, alloc_tracked_bin_box};
 use dreamvm_core_word::RawWord;
 
@@ -252,7 +252,9 @@ pub(crate) fn impl_prim_buffer_size_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    match with_queue(env, args.first().map(|v| v.raw()), |queue| queue.size()) {
+    match with_queue(env, args.first().map(|v| v.raw(BIF_RAW)), |queue| {
+        queue.size()
+    }) {
         Some(size) => {
             let w = env.alloc_u64(size as u64);
             env.ret_raw(w)
@@ -265,7 +267,7 @@ pub(crate) fn impl_prim_buffer_peek_head_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let head = with_queue(env, args.first().map(|v| v.raw()), |queue| {
+    let head = with_queue(env, args.first().map(|v| v.raw(BIF_RAW)), |queue| {
         queue.flush_accumulator();
         queue
             .segments
@@ -285,12 +287,12 @@ pub(crate) fn impl_prim_buffer_copying_read_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(count) = byte_count(env, args.get(1).map(|v| v.raw())) else {
+    let Some(count) = byte_count(env, args.get(1).map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(buffer) = args
         .first()
-        .and_then(|v| env.get_resource_arc::<PrimBuffer>(v.raw()))
+        .and_then(|v| env.get_resource_arc::<PrimBuffer>(v.raw(BIF_RAW)))
     else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -318,8 +320,10 @@ pub(crate) fn impl_prim_buffer_write_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(buffer), Some(list)) = (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-    else {
+    let (Some(buffer), Some(list)) = (
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(iovec) = inspect_iovec(env, list) else {
@@ -335,10 +339,10 @@ pub(crate) fn impl_prim_buffer_skip_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(count) = byte_count(env, args.get(1).map(|v| v.raw())) else {
+    let Some(count) = byte_count(env, args.get(1).map(|v| v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let skipped = with_queue(env, args.first().map(|v| v.raw()), |queue| {
+    let skipped = with_queue(env, args.first().map(|v| v.raw(BIF_RAW)), |queue| {
         let fits = count <= queue.size();
         if fits {
             queue.dequeue(count);
@@ -358,12 +362,12 @@ pub(crate) fn impl_prim_buffer_find_byte_index_2<'call>(
 ) -> BifRet<'call> {
     let Some(needle) = args
         .get(1)
-        .and_then(|t| env.as_i64(t.raw()))
+        .and_then(|t| env.as_i64(t.raw(BIF_RAW)))
         .and_then(|v| i32::try_from(v).ok())
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    let found = with_queue(env, args.first().map(|v| v.raw()), |queue| {
+    let found = with_queue(env, args.first().map(|v| v.raw(BIF_RAW)), |queue| {
         u8::try_from(needle).ok().map(|needle| queue.find(needle))
     });
     match found {
@@ -382,7 +386,7 @@ pub(crate) fn impl_prim_buffer_try_lock_1<'call>(
 ) -> BifRet<'call> {
     let acquired = args
         .first()
-        .and_then(|t| env.get_resource_arc::<PrimBuffer>(t.raw()))
+        .and_then(|t| env.get_resource_arc::<PrimBuffer>(t.raw(BIF_RAW)))
         .map(|buffer| {
             buffer
                 .external_lock
@@ -402,7 +406,7 @@ pub(crate) fn impl_prim_buffer_unlock_1<'call>(
 ) -> BifRet<'call> {
     let released = args
         .first()
-        .and_then(|t| env.get_resource_arc::<PrimBuffer>(t.raw()))
+        .and_then(|t| env.get_resource_arc::<PrimBuffer>(t.raw(BIF_RAW)))
         .map(|buffer| {
             buffer
                 .external_lock
@@ -413,7 +417,7 @@ pub(crate) fn impl_prim_buffer_unlock_1<'call>(
         Some(true) => env.ret_atom_str("ok"),
         Some(false) => raise_cold_raw(
             ExcClass::Error,
-            RawWord::atom(env.atoms.intern("lock_order_violation")),
+            RawWord::atom(env.meta.atoms.intern("lock_order_violation")),
         ),
         None => BifRet::err(BifErr::BadArg),
     }
@@ -474,8 +478,8 @@ mod tests {
             let buffer = new_buffer(env, &[7; 4096]);
             let arc = env.get_resource_arc::<PrimBuffer>(buffer).unwrap();
             let args = [
-                BifVal::from_raw_unchecked_call(buffer),
-                BifVal::from_raw_unchecked_call(RawWord::small(4096)),
+                BifVal::from_raw_unchecked_call(BIF_RAW, buffer),
+                BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(4096)),
             ];
             let tight = Arc::new(IsolateQuotaAccount::new(IsolateMemoryQuota {
                 max_binary_bytes: 1024,

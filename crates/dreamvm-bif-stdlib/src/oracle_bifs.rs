@@ -25,7 +25,7 @@ use dreamvm_core_word::{
 };
 
 use dreamvm_core_bif::registry::{CoreBifEntry, CoreBifEnv};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 
 use crate::inet_strict::{INVALID, ipv4_strict, ipv6_strict};
 
@@ -608,13 +608,16 @@ fn cbif_unicode_bin_is_7bit_1<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let seven_bit = env
-        .as_aligned_bytes(args[0].raw())
+        .as_aligned_bytes(args[0].raw(BIF_RAW))
         .is_some_and(|bytes| is_ascii_simd(&bytes));
-    BifRet::ok(BifVal::atom(if seven_bit {
-        dreamvm_core_word::ATOM_TRUE
-    } else {
-        dreamvm_core_word::ATOM_FALSE
-    }))
+    BifRet::ok(BifVal::atom(
+        BIF_RAW,
+        if seven_bit {
+            dreamvm_core_word::ATOM_TRUE
+        } else {
+            dreamvm_core_word::ATOM_FALSE
+        },
+    ))
 }
 
 /// Copies a whole-byte binary at any bit offset.
@@ -720,7 +723,7 @@ fn cbif_erlang_split_binary_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let bin = args[0].raw();
+    let bin = args[0].raw(BIF_RAW);
     let Some(pos) = args[1].as_small() else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -745,7 +748,7 @@ fn cbif_erlang_split_binary_2<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let tup = env.ctx.heap.alloc_tuple2(prefix, suffix);
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
 }
 
 fn cbif_erlang_make_tuple_2<'call>(
@@ -760,11 +763,14 @@ fn cbif_erlang_make_tuple_2<'call>(
     }
     let n = arity as usize;
     if n == 0 {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord(EMPTY_TUPLE_RAW)));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord(EMPTY_TUPLE_RAW),
+        ));
     }
-    let elems = vec![args[1].raw(); n];
+    let elems = vec![args[1].raw(BIF_RAW); n];
     let tup = env.ctx.heap.alloc_tuple(&elems);
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
 }
 
 fn cbif_erlang_make_tuple_3<'call>(
@@ -778,10 +784,10 @@ fn cbif_erlang_make_tuple_3<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     let n = arity as usize;
-    let Some(inits) = read_proper_list_words(&env.ctx.heap, args[2].raw()) else {
+    let Some(inits) = read_proper_list_words(&env.ctx.heap, args[2].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let mut elems = vec![args[1].raw(); n];
+    let mut elems = vec![args[1].raw(BIF_RAW); n];
     for item in inits {
         let Some(t_slice) = env.ctx.heap.object_tail(item, TAG_TUPLE) else {
             return BifRet::err(BifErr::BadArg);
@@ -800,17 +806,20 @@ fn cbif_erlang_make_tuple_3<'call>(
         elems[(pos as usize) - 1] = t_slice[2];
     }
     if n == 0 {
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord(EMPTY_TUPLE_RAW)));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord(EMPTY_TUPLE_RAW),
+        ));
     }
     let tup = env.ctx.heap.alloc_tuple(&elems);
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
 }
 
 fn cbif_erlang_list_to_binary_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let root = args[0].raw();
+    let root = args[0].raw(BIF_RAW);
     if !root.is_nil() && (root.0 & TAG_MASK) != TAG_CONS {
         return BifRet::err(BifErr::BadArg);
     }
@@ -837,17 +846,17 @@ fn cbif_erlang_atom_to_binary_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    atom_to_binary_impl(env, args[0].raw(), AtomEnc::Utf8)
+    atom_to_binary_impl(env, args[0].raw(BIF_RAW), AtomEnc::Utf8)
 }
 
 fn cbif_erlang_atom_to_binary_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(enc) = parse_atom_enc(env.atoms, args[1].raw()) else {
+    let Some(enc) = parse_atom_enc(env.meta.atoms, args[1].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    atom_to_binary_impl(env, args[0].raw(), enc)
+    atom_to_binary_impl(env, args[0].raw(BIF_RAW), enc)
 }
 
 fn atom_to_binary_impl<'call>(
@@ -858,7 +867,7 @@ fn atom_to_binary_impl<'call>(
     let Some(id) = atom_w.as_atom() else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(s) = env.atoms.resolve(id) else {
+    let Some(s) = env.meta.atoms.resolve(id) else {
         return BifRet::err(BifErr::BadArg);
     };
     let bytes: Vec<u8> = match enc {
@@ -875,22 +884,22 @@ fn atom_to_binary_impl<'call>(
         }
     };
     let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin))
 }
 
 fn cbif_erlang_atom_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(id) = args[0].as_atom() else {
+    let Some(id) = args[0].as_atom(BIF_RAW) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(s) = env.atoms.resolve(id) else {
+    let Some(s) = env.meta.atoms.resolve(id) else {
         return BifRet::err(BifErr::BadArg);
     };
     let cps: Vec<u32> = s.chars().map(|c| c as u32).collect();
     let list = alloc_codepoint_list_in_heap(&mut env.ctx.heap, &cps);
-    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, list))
 }
 
 fn binary_to_atom_impl<'call>(
@@ -942,13 +951,13 @@ fn binary_to_atom_impl<'call>(
         }
     };
     if existing_only {
-        match env.atoms.lookup(&s) {
-            Some(id) => BifRet::ok(BifVal::atom(id)),
+        match env.meta.atoms.lookup(&s) {
+            Some(id) => BifRet::ok(BifVal::atom(BIF_RAW, id)),
             None => BifRet::err(BifErr::BadArg),
         }
     } else {
-        match env.atoms.try_intern(&s) {
-            Ok(id) => BifRet::ok(BifVal::atom(id)),
+        match env.meta.atoms.try_intern(&s) {
+            Ok(id) => BifRet::ok(BifVal::atom(BIF_RAW, id)),
             Err(_) => BifRet::err(BifErr::SystemLimit),
         }
     }
@@ -958,34 +967,34 @@ fn cbif_erlang_binary_to_atom_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    binary_to_atom_impl(env, args[0].raw(), AtomEnc::Utf8, false)
+    binary_to_atom_impl(env, args[0].raw(BIF_RAW), AtomEnc::Utf8, false)
 }
 
 fn cbif_erlang_binary_to_atom_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(enc) = parse_atom_enc(env.atoms, args[1].raw()) else {
+    let Some(enc) = parse_atom_enc(env.meta.atoms, args[1].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    binary_to_atom_impl(env, args[0].raw(), enc, false)
+    binary_to_atom_impl(env, args[0].raw(BIF_RAW), enc, false)
 }
 
 fn cbif_erlang_binary_to_existing_atom_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    binary_to_atom_impl(env, args[0].raw(), AtomEnc::Utf8, true)
+    binary_to_atom_impl(env, args[0].raw(BIF_RAW), AtomEnc::Utf8, true)
 }
 
 fn cbif_erlang_binary_to_existing_atom_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(enc) = parse_atom_enc(env.atoms, args[1].raw()) else {
+    let Some(enc) = parse_atom_enc(env.meta.atoms, args[1].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    binary_to_atom_impl(env, args[0].raw(), enc, true)
+    binary_to_atom_impl(env, args[0].raw(BIF_RAW), enc, true)
 }
 
 fn list_to_atom_impl<'call>(
@@ -1029,13 +1038,13 @@ fn list_to_atom_impl<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     if existing_only {
-        match env.atoms.lookup(&s) {
-            Some(id) => BifRet::ok(BifVal::atom(id)),
+        match env.meta.atoms.lookup(&s) {
+            Some(id) => BifRet::ok(BifVal::atom(BIF_RAW, id)),
             None => BifRet::err(BifErr::BadArg),
         }
     } else {
-        match env.atoms.try_intern(&s) {
-            Ok(id) => BifRet::ok(BifVal::atom(id)),
+        match env.meta.atoms.try_intern(&s) {
+            Ok(id) => BifRet::ok(BifVal::atom(BIF_RAW, id)),
             Err(_) => BifRet::err(BifErr::SystemLimit),
         }
     }
@@ -1045,14 +1054,14 @@ fn cbif_erlang_list_to_atom_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    list_to_atom_impl(env, args[0].raw(), false)
+    list_to_atom_impl(env, args[0].raw(BIF_RAW), false)
 }
 
 fn cbif_erlang_list_to_existing_atom_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    list_to_atom_impl(env, args[0].raw(), true)
+    list_to_atom_impl(env, args[0].raw(BIF_RAW), true)
 }
 
 fn format_float_with_opts(
@@ -1226,56 +1235,60 @@ fn cbif_erlang_float_to_binary_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw()) else {
+    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(s) = format_float_with_opts(&env.ctx.heap, env.atoms, f, None) else {
+    let Some(s) = format_float_with_opts(&env.ctx.heap, env.meta.atoms, f, None) else {
         return BifRet::err(BifErr::BadArg);
     };
     let bin = alloc_binary_raw(&mut env.ctx.heap, s.as_bytes());
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin))
 }
 
 fn cbif_erlang_float_to_binary_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw()) else {
+    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(s) = format_float_with_opts(&env.ctx.heap, env.atoms, f, Some(args[1].raw())) else {
+    let Some(s) =
+        format_float_with_opts(&env.ctx.heap, env.meta.atoms, f, Some(args[1].raw(BIF_RAW)))
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     let bin = alloc_binary_raw(&mut env.ctx.heap, s.as_bytes());
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin))
 }
 
 fn cbif_erlang_float_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw()) else {
+    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(s) = format_float_with_opts(&env.ctx.heap, env.atoms, f, None) else {
+    let Some(s) = format_float_with_opts(&env.ctx.heap, env.meta.atoms, f, None) else {
         return BifRet::err(BifErr::BadArg);
     };
     let list = alloc_byte_list_in_heap(&mut env.ctx.heap, s.as_bytes());
-    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, list))
 }
 
 fn cbif_erlang_float_to_list_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw()) else {
+    let Some(f) = read_exact_f64_in_heap(&env.ctx.heap, args[0].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(s) = format_float_with_opts(&env.ctx.heap, env.atoms, f, Some(args[1].raw())) else {
+    let Some(s) =
+        format_float_with_opts(&env.ctx.heap, env.meta.atoms, f, Some(args[1].raw(BIF_RAW)))
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     let list = alloc_byte_list_in_heap(&mut env.ctx.heap, s.as_bytes());
-    BifRet::ok(BifVal::from_raw_unchecked_call(list))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, list))
 }
 
 /// OTP `binary_to_float/1` & `list_to_float/1` strict syntax check:
@@ -1333,21 +1346,21 @@ fn cbif_erlang_binary_to_float_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(bytes) = copy_binary_bytes(&env.ctx.heap, args[0].raw()) else {
+    let Some(bytes) = copy_binary_bytes(&env.ctx.heap, args[0].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(f) = parse_otp_float_bytes(&bytes) else {
         return BifRet::err(BifErr::BadArg);
     };
     let fw = alloc_float_in_heap(&mut env.ctx.heap, f);
-    BifRet::ok(BifVal::from_raw_unchecked_call(fw))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, fw))
 }
 
 fn cbif_erlang_list_to_float_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(items) = read_proper_list_words(&env.ctx.heap, args[0].raw()) else {
+    let Some(items) = read_proper_list_words(&env.ctx.heap, args[0].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let mut bytes = Vec::with_capacity(items.len());
@@ -1361,7 +1374,7 @@ fn cbif_erlang_list_to_float_1<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let fw = alloc_float_in_heap(&mut env.ctx.heap, f);
-    BifRet::ok(BifVal::from_raw_unchecked_call(fw))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, fw))
 }
 
 // ============================================================================
@@ -1383,12 +1396,12 @@ fn cbif_erts_internal_binary_to_integer_2<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let atom = |env: &CoreBifEnv<'_, 'call, '_>, name: &str| {
-        BifRet::ok(BifVal::atom(env.atoms.intern(name)))
+        BifRet::ok(BifVal::atom(BIF_RAW, env.meta.atoms.intern(name)))
     };
     let Some(base) = args[1].as_small().filter(|b| (2..=36).contains(b)) else {
         return atom(env, "badarg");
     };
-    let Some(bytes) = copy_binary_bytes(&env.ctx.heap, args[0].raw()) else {
+    let Some(bytes) = copy_binary_bytes(&env.ctx.heap, args[0].raw(BIF_RAW)) else {
         return atom(env, "badarg");
     };
     let (neg, digits) = match bytes.split_first() {
@@ -1401,7 +1414,7 @@ fn cbif_erts_internal_binary_to_integer_2<'call>(
         return atom(env, "badarg");
     }
     let digits = match digits.iter().position(|&b| b != b'0') {
-        None => return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(0))),
+        None => return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(0))),
         Some(first) => &digits[first..],
     };
     if digits.len() > usize::from(DIGITS_PER_SMALL[(base - 2) as usize]) {
@@ -1415,7 +1428,10 @@ fn cbif_erts_internal_binary_to_integer_2<'call>(
         value = value * base + i64::from(d);
     }
     let value = if neg { -value } else { value };
-    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(value)))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        RawWord::small(value),
+    ))
 }
 
 /// `erts_internal:list_to_integer/2` (`big.c`): `{Integer, Rest}` for a sign, leading
@@ -1428,7 +1444,7 @@ fn cbif_erts_internal_list_to_integer_2<'call>(
 ) -> BifRet<'call> {
     let heap = &env.ctx.heap;
     let atom = |env: &mut CoreBifEnv<'_, 'call, '_>, name: &str| {
-        BifRet::ok(BifVal::atom(env.atoms.intern(name)))
+        BifRet::ok(BifVal::atom(BIF_RAW, env.meta.atoms.intern(name)))
     };
     let cell = |w: RawWord| -> Option<(RawWord, RawWord)> {
         heap.object_tail(w, TAG_CONS)
@@ -1436,7 +1452,7 @@ fn cbif_erts_internal_list_to_integer_2<'call>(
             .map(|p| (p[0], p[1]))
     };
     let is_list = |w: RawWord| (w.0 & TAG_MASK) == TAG_CONS;
-    let mut list = args[0].raw();
+    let mut list = args[0].raw(BIF_RAW);
     if list.is_nil() {
         return atom(env, "no_integer");
     }
@@ -1469,7 +1485,7 @@ fn cbif_erts_internal_list_to_integer_2<'call>(
                     return atom(env, "no_integer");
                 }
                 let t = env.ctx.heap.alloc_tuple2(RawWord::small(0), list);
-                return BifRet::ok(BifVal::from_raw_unchecked_call(t));
+                return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, t));
             }
             break;
         }
@@ -1481,7 +1497,7 @@ fn cbif_erts_internal_list_to_integer_2<'call>(
             return atom(env, "no_integer");
         }
         let t = env.ctx.heap.alloc_tuple2(RawWord::small(0), list);
-        return BifRet::ok(BifVal::from_raw_unchecked_call(t));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, t));
     }
     let digits_per_small = usize::from(DIGITS_PER_SMALL[(base - 2) as usize]);
     let mut value: u64 = 0;
@@ -1513,7 +1529,7 @@ fn cbif_erts_internal_list_to_integer_2<'call>(
         .ctx
         .heap
         .alloc_tuple2(RawWord::small(if neg { -v } else { v }), list);
-    BifRet::ok(BifVal::from_raw_unchecked_call(t))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, t))
 }
 
 fn cbif_string_list_to_integer_1<'call>(
@@ -1521,11 +1537,11 @@ fn cbif_string_list_to_integer_1<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let err_tup = |env: &mut CoreBifEnv<'_, 'call, '_>, name: &str| {
-        let rsn = RawWord::atom(env.atoms.intern(name));
+        let rsn = RawWord::atom(env.meta.atoms.intern(name));
         let t = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_ERROR), rsn);
-        BifRet::ok(BifVal::from_raw_unchecked_call(t))
+        BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, t))
     };
-    let mut cur = args[0].raw();
+    let mut cur = args[0].raw(BIF_RAW);
     if cur.is_nil() {
         return err_tup(env, "no_integer");
     }
@@ -1578,7 +1594,7 @@ fn cbif_string_list_to_integer_1<'call>(
     };
     let int_w = from_sign_and_limbs(&mut env.ctx.heap, is_neg, &limbs);
     let tup = env.ctx.heap.alloc_tuple2(int_w, cur);
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
 }
 
 /// Significant digits `string:list_to_float/1` keeps of a token. The midpoint between two
@@ -1694,11 +1710,11 @@ fn cbif_string_list_to_float_1<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let err_tup = |env: &mut CoreBifEnv<'_, 'call, '_>, name: &str| {
-        let rsn = RawWord::atom(env.atoms.intern(name));
+        let rsn = RawWord::atom(env.meta.atoms.intern(name));
         let t = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_ERROR), rsn);
-        BifRet::ok(BifVal::from_raw_unchecked_call(t))
+        BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, t))
     };
-    let start = args[0].raw();
+    let start = args[0].raw(BIF_RAW);
     if start.is_nil() {
         return err_tup(env, "no_float");
     }
@@ -1749,7 +1765,7 @@ fn cbif_string_list_to_float_1<'call>(
     };
     let fw = alloc_float_in_heap(&mut env.ctx.heap, f);
     let tup = env.ctx.heap.alloc_tuple2(fw, rest);
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
 }
 
 // ============================================================================
@@ -1760,8 +1776,8 @@ fn cbif_binary_referenced_byte_size_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    match bitstring_referenced_byte_size_raw(&env.ctx.heap, args[0].raw()) {
-        Ok(sz) => BifRet::ok(BifVal::small(sz as i64)),
+    match bitstring_referenced_byte_size_raw(&env.ctx.heap, args[0].raw(BIF_RAW)) {
+        Ok(sz) => BifRet::ok(BifVal::small(BIF_RAW, sz as i64)),
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
 }
@@ -1770,10 +1786,10 @@ fn cbif_binary_first_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(b) = binary_byte_at(&env.ctx.heap, args[0].raw(), 0) else {
+    let Some(b) = binary_byte_at(&env.ctx.heap, args[0].raw(BIF_RAW), 0) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::ok(BifVal::small(b as i64))
+    BifRet::ok(BifVal::small(BIF_RAW, b as i64))
 }
 
 fn cbif_binary_last_1<'call>(
@@ -1781,26 +1797,26 @@ fn cbif_binary_last_1<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let heap = &env.ctx.heap;
-    let Some(b) = read_whole_byte_len_in_heap(heap, args[0].raw())
-        .and_then(|len| binary_byte_at(heap, args[0].raw(), len.checked_sub(1)?))
+    let Some(b) = read_whole_byte_len_in_heap(heap, args[0].raw(BIF_RAW))
+        .and_then(|len| binary_byte_at(heap, args[0].raw(BIF_RAW), len.checked_sub(1)?))
     else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::ok(BifVal::small(b as i64))
+    BifRet::ok(BifVal::small(BIF_RAW, b as i64))
 }
 
 fn cbif_binary_longest_common_prefix_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    longest_common_impl(env, args[0].raw(), false)
+    longest_common_impl(env, args[0].raw(BIF_RAW), false)
 }
 
 fn cbif_binary_longest_common_suffix_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    longest_common_impl(env, args[0].raw(), true)
+    longest_common_impl(env, args[0].raw(BIF_RAW), true)
 }
 
 /// OTP's `MAX_ARITYVAL`: the most elements a tuple, and so a `longest_common_*` operand
@@ -1879,7 +1895,7 @@ fn longest_common_impl<'call>(
     if extra > 0 {
         env.ctx.charge_work(extra);
     }
-    BifRet::ok(BifVal::small(common as i64))
+    BifRet::ok(BifVal::small(BIF_RAW, common as i64))
 }
 
 fn cbif_binary_at_2<'call>(
@@ -1892,10 +1908,10 @@ fn cbif_binary_at_2<'call>(
     if pos < 0 {
         return BifRet::err(BifErr::BadArg);
     }
-    let Some(b) = binary_byte_at(&env.ctx.heap, args[0].raw(), pos as usize) else {
+    let Some(b) = binary_byte_at(&env.ctx.heap, args[0].raw(BIF_RAW), pos as usize) else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::ok(BifVal::small(b as i64))
+    BifRet::ok(BifVal::small(BIF_RAW, b as i64))
 }
 
 fn parse_endian(atoms: &AtomTable, w: RawWord) -> Option<bool> {
@@ -1916,7 +1932,7 @@ fn decode_unsigned_impl<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     if bytes.is_empty() {
-        return BifRet::ok(BifVal::small(0));
+        return BifRet::ok(BifVal::small(BIF_RAW, 0));
     }
     if !little {
         bytes.reverse();
@@ -1925,13 +1941,13 @@ fn decode_unsigned_impl<'call>(
         bytes.pop();
     }
     if bytes.is_empty() {
-        return BifRet::ok(BifVal::small(0));
+        return BifRet::ok(BifVal::small(BIF_RAW, 0));
     }
     if bytes.len() <= 8 {
         let mut buf = [0u8; 8];
         buf[..bytes.len()].copy_from_slice(&bytes);
         let w = from_u64(&mut env.ctx.heap, u64::from_le_bytes(buf));
-        return BifRet::ok(BifVal::from_raw_unchecked_call(w));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w));
     }
     let mut limbs = Vec::with_capacity(bytes.len().div_ceil(8));
     for chunk in bytes.chunks(8) {
@@ -1940,24 +1956,24 @@ fn decode_unsigned_impl<'call>(
         limbs.push(u64::from_le_bytes(buf));
     }
     let w = from_sign_and_limbs(&mut env.ctx.heap, false, &limbs);
-    BifRet::ok(BifVal::from_raw_unchecked_call(w))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w))
 }
 
 fn cbif_binary_decode_unsigned_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    decode_unsigned_impl(env, args[0].raw(), false)
+    decode_unsigned_impl(env, args[0].raw(BIF_RAW), false)
 }
 
 fn cbif_binary_decode_unsigned_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(little) = parse_endian(env.atoms, args[1].raw()) else {
+    let Some(little) = parse_endian(env.meta.atoms, args[1].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    decode_unsigned_impl(env, args[0].raw(), little)
+    decode_unsigned_impl(env, args[0].raw(BIF_RAW), little)
 }
 
 fn encode_unsigned_impl<'call>(
@@ -2002,24 +2018,24 @@ fn encode_unsigned_impl<'call>(
         le_bytes.reverse();
     }
     let bin = alloc_binary_raw(&mut env.ctx.heap, &le_bytes);
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin))
 }
 
 fn cbif_binary_encode_unsigned_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    encode_unsigned_impl(env, args[0].raw(), false)
+    encode_unsigned_impl(env, args[0].raw(BIF_RAW), false)
 }
 
 fn cbif_binary_encode_unsigned_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(little) = parse_endian(env.atoms, args[1].raw()) else {
+    let Some(little) = parse_endian(env.meta.atoms, args[1].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    encode_unsigned_impl(env, args[0].raw(), little)
+    encode_unsigned_impl(env, args[0].raw(BIF_RAW), little)
 }
 
 /// The program of a `binary:compile_pattern/1` result's magic reference: the patterns
@@ -2168,21 +2184,21 @@ fn cbif_binary_compile_pattern_1<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     ensure_compiled_pattern_serializer_registered();
-    let Some(patterns) = extract_raw_patterns(&env.ctx.heap, args[0].raw()) else {
+    let Some(patterns) = extract_raw_patterns(&env.ctx.heap, args[0].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(pattern) = CompiledPattern::new(patterns) else {
         return BifRet::err(BifErr::BadArg);
     };
     let tag = pattern.tag;
-    let cold = env.resources.alloc_magic_ref(MagicRefPayload::Custom {
+    let cold = env.meta.resources.alloc_magic_ref(MagicRefPayload::Custom {
         kind_tag: COMPILED_PATTERN_KIND,
         data: std::sync::Arc::new(pattern),
     });
     let reference = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
-    let tag_atom = RawWord::atom(env.atoms.intern(tag));
+    let tag_atom = RawWord::atom(env.meta.atoms.intern(tag));
     let pair = env.ctx.heap.alloc_tuple2(tag_atom, reference);
-    BifRet::ok(BifVal::from_raw_unchecked_call(pair))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, pair))
 }
 
 fn parse_scope_bounds(
@@ -2360,12 +2376,13 @@ fn match_compiled_or_raw<'call>(
         if (ts.first()?.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(ts[0].0) != 2 {
             return None;
         }
-        let tag = env.atoms.resolve(ts[1].as_atom()?)?;
+        let tag = env.meta.atoms.resolve(ts[1].as_atom()?)?;
         let id = read_cold_handle_in_heap(&env.ctx.heap, ts[2])?;
         if id.kind != ColdKind::MagicRef {
             return None;
         }
         return env
+            .meta
             .resources
             .with_magic_ref(id.slot_idx, id.generation, |payload| match payload {
                 MagicRefPayload::Custom { kind_tag, data }
@@ -2407,7 +2424,8 @@ fn binary_match_impl<'call>(
     let Some(subj) = env.as_aligned_bytes(subj_w) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some((start, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj.len(), opts_opt)
+    let Some((start, end)) =
+        parse_scope_bounds(&env.ctx.heap, env.meta.atoms, subj.len(), opts_opt)
     else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -2420,9 +2438,9 @@ fn binary_match_impl<'call>(
                 .ctx
                 .heap
                 .alloc_tuple2(RawWord::small(pos as i64), RawWord::small(len as i64));
-            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
         }
-        None => BifRet::ok(BifVal::atom(env.atoms.intern("nomatch"))),
+        None => BifRet::ok(BifVal::atom(BIF_RAW, env.meta.atoms.intern("nomatch"))),
     }
 }
 
@@ -2430,14 +2448,19 @@ fn cbif_binary_match_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    binary_match_impl(env, args[0].raw(), args[1].raw(), None)
+    binary_match_impl(env, args[0].raw(BIF_RAW), args[1].raw(BIF_RAW), None)
 }
 
 fn cbif_binary_match_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    binary_match_impl(env, args[0].raw(), args[1].raw(), Some(args[2].raw()))
+    binary_match_impl(
+        env,
+        args[0].raw(BIF_RAW),
+        args[1].raw(BIF_RAW),
+        Some(args[2].raw(BIF_RAW)),
+    )
 }
 
 fn binary_matches_impl<'call>(
@@ -2449,10 +2472,11 @@ fn binary_matches_impl<'call>(
     let Some(subj_len) = read_whole_byte_len_in_heap(&env.ctx.heap, subj_w) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
+    let Some(pats) = extract_patterns(&env.ctx.heap, env.meta.atoms, env.meta.resources, pat_w)
+    else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some((start, end)) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj_len, opts_opt)
+    let Some((start, end)) = parse_scope_bounds(&env.ctx.heap, env.meta.atoms, subj_len, opts_opt)
     else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -2470,14 +2494,19 @@ fn cbif_binary_matches_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    binary_matches_impl(env, args[0].raw(), args[1].raw(), None)
+    binary_matches_impl(env, args[0].raw(BIF_RAW), args[1].raw(BIF_RAW), None)
 }
 
 fn cbif_binary_matches_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    binary_matches_impl(env, args[0].raw(), args[1].raw(), Some(args[2].raw()))
+    binary_matches_impl(
+        env,
+        args[0].raw(BIF_RAW),
+        args[1].raw(BIF_RAW),
+        Some(args[2].raw(BIF_RAW)),
+    )
 }
 
 fn binary_split_impl<'call>(
@@ -2489,7 +2518,8 @@ fn binary_split_impl<'call>(
     let Some(subj_len) = read_whole_byte_len_in_heap(&env.ctx.heap, subj_w) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(pats) = extract_patterns(&env.ctx.heap, env.atoms, env.resources, pat_w) else {
+    let Some(pats) = extract_patterns(&env.ctx.heap, env.meta.atoms, env.meta.resources, pat_w)
+    else {
         return BifRet::err(BifErr::BadArg);
     };
     let mut global = false;
@@ -2502,7 +2532,7 @@ fn binary_split_impl<'call>(
         };
         for opt in opts {
             if let Some(aid) = opt.as_atom() {
-                let Some(s) = env.atoms.resolve(aid) else {
+                let Some(s) = env.meta.atoms.resolve(aid) else {
                     return BifRet::err(BifErr::BadArg);
                 };
                 match s.as_str() {
@@ -2513,7 +2543,8 @@ fn binary_split_impl<'call>(
                 }
             } else {
                 let single = env.ctx.heap.alloc_cons(opt, RawWord::nil());
-                let Some(b) = parse_scope_bounds(&env.ctx.heap, env.atoms, subj_len, Some(single))
+                let Some(b) =
+                    parse_scope_bounds(&env.ctx.heap, env.meta.atoms, subj_len, Some(single))
                 else {
                     return BifRet::err(BifErr::BadArg);
                 };
@@ -2539,14 +2570,19 @@ fn cbif_binary_split_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    binary_split_impl(env, args[0].raw(), args[1].raw(), None)
+    binary_split_impl(env, args[0].raw(BIF_RAW), args[1].raw(BIF_RAW), None)
 }
 
 fn cbif_binary_split_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    binary_split_impl(env, args[0].raw(), args[1].raw(), Some(args[2].raw()))
+    binary_split_impl(
+        env,
+        args[0].raw(BIF_RAW),
+        args[1].raw(BIF_RAW),
+        Some(args[2].raw(BIF_RAW)),
+    )
 }
 
 // ============================================================================
@@ -2567,10 +2603,10 @@ fn eval_math1<'call>(
     if !y.is_finite() {
         return BifRet::err(BifErr::BadArith);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(alloc_float_in_heap(
-        &mut env.ctx.heap,
-        y,
-    )))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        alloc_float_in_heap(&mut env.ctx.heap, y),
+    ))
 }
 
 #[inline]
@@ -2592,157 +2628,157 @@ fn eval_math2<'call>(
     if !y.is_finite() {
         return BifRet::err(BifErr::BadArith);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(alloc_float_in_heap(
-        &mut env.ctx.heap,
-        y,
-    )))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        alloc_float_in_heap(&mut env.ctx.heap, y),
+    ))
 }
 
 fn cbif_math_pi_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    BifRet::ok(BifVal::from_raw_unchecked_call(alloc_float_in_heap(
-        &mut env.ctx.heap,
-        core::f64::consts::PI,
-    )))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        alloc_float_in_heap(&mut env.ctx.heap, core::f64::consts::PI),
+    ))
 }
 
 fn cbif_math_tau_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    BifRet::ok(BifVal::from_raw_unchecked_call(alloc_float_in_heap(
-        &mut env.ctx.heap,
-        core::f64::consts::TAU,
-    )))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        alloc_float_in_heap(&mut env.ctx.heap, core::f64::consts::TAU),
+    ))
 }
 
 fn cbif_math_sin_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::sin)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::sin)
 }
 fn cbif_math_cos_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::cos)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::cos)
 }
 fn cbif_math_tan_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::tan)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::tan)
 }
 fn cbif_math_asin_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::asin)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::asin)
 }
 fn cbif_math_acos_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::acos)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::acos)
 }
 fn cbif_math_atan_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::atan)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::atan)
 }
 fn cbif_math_atan2_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math2(env, args[0].raw(), args[1].raw(), f64::atan2)
+    eval_math2(env, args[0].raw(BIF_RAW), args[1].raw(BIF_RAW), f64::atan2)
 }
 fn cbif_math_sinh_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::sinh)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::sinh)
 }
 fn cbif_math_cosh_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::cosh)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::cosh)
 }
 fn cbif_math_tanh_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::tanh)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::tanh)
 }
 fn cbif_math_asinh_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::asinh)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::asinh)
 }
 fn cbif_math_acosh_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::acosh)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::acosh)
 }
 fn cbif_math_atanh_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::atanh)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::atanh)
 }
 fn cbif_math_exp_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::exp)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::exp)
 }
 fn cbif_math_log_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::ln)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::ln)
 }
 fn cbif_math_log2_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::log2)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::log2)
 }
 fn cbif_math_log10_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::log10)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::log10)
 }
 fn cbif_math_pow_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math2(env, args[0].raw(), args[1].raw(), f64::powf)
+    eval_math2(env, args[0].raw(BIF_RAW), args[1].raw(BIF_RAW), f64::powf)
 }
 fn cbif_math_sqrt_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::sqrt)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::sqrt)
 }
 fn cbif_math_erf_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), libm::erf)
+    eval_math1(env, args[0].raw(BIF_RAW), libm::erf)
 }
 fn cbif_math_erfc_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), cr_erfc)
+    eval_math1(env, args[0].raw(BIF_RAW), cr_erfc)
 }
 
 // --- 106-bit Double-Double (`(hi, lo)` `f64`) IEEE-754 Correctly-Rounded `erfc` ---
@@ -2906,19 +2942,21 @@ fn cbif_math_floor_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::floor)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::floor)
 }
 fn cbif_math_ceil_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math1(env, args[0].raw(), f64::ceil)
+    eval_math1(env, args[0].raw(BIF_RAW), f64::ceil)
 }
 fn cbif_math_fmod_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    eval_math2(env, args[0].raw(), args[1].raw(), |a, b| a % b)
+    eval_math2(env, args[0].raw(BIF_RAW), args[1].raw(BIF_RAW), |a, b| {
+        a % b
+    })
 }
 
 // ============================================================================
@@ -2943,16 +2981,16 @@ fn read_charlist(heap: &HeapMut<'_>, w: RawWord) -> Option<Vec<u8>> {
 }
 
 fn inet_einval<'call>(env: &mut CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
-    let einval = RawWord::atom(env.atoms.intern("einval"));
+    let einval = RawWord::atom(env.meta.atoms.intern("einval"));
     let tup = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_ERROR), einval);
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
 }
 
 fn cbif_inet_parse_ipv4strict_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(chars) = read_charlist(&env.ctx.heap, args[0].raw()) else {
+    let Some(chars) = read_charlist(&env.ctx.heap, args[0].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(octets) = ipv4_strict(&chars) else {
@@ -2961,14 +2999,14 @@ fn cbif_inet_parse_ipv4strict_1<'call>(
     let groups = octets.map(|octet| RawWord::small(i64::from(octet)));
     let addr = env.ctx.heap.alloc_tuple(&groups);
     let ok = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_OK), addr);
-    BifRet::ok(BifVal::from_raw_unchecked_call(ok))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, ok))
 }
 
 fn cbif_inet_parse_ipv6strict_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(chars) = read_charlist(&env.ctx.heap, args[0].raw()) else {
+    let Some(chars) = read_charlist(&env.ctx.heap, args[0].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(segments) = ipv6_strict(&chars) else {
@@ -2977,7 +3015,7 @@ fn cbif_inet_parse_ipv6strict_1<'call>(
     let groups = segments.map(|segment| RawWord::small(i64::from(segment)));
     let addr = env.ctx.heap.alloc_tuple(&groups);
     let ok = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_OK), addr);
-    BifRet::ok(BifVal::from_raw_unchecked_call(ok))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, ok))
 }
 
 // ============================================================================
@@ -4290,7 +4328,7 @@ where
     let (step, processed) = advance(
         &mut work,
         &mut env.ctx.heap,
-        env.atoms,
+        env.meta.atoms,
         &mut roots,
         INLINE_UNICODE_ELEMENTS,
     );
@@ -4299,7 +4337,7 @@ where
         env.ctx.charge_work(extra);
     }
     match step {
-        UniAdvance::Done(result) => BifRet::ok(BifVal::from_raw_unchecked_call(result)),
+        UniAdvance::Done(result) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, result)),
         UniAdvance::BadArg => BifRet::err(BifErr::BadArg),
         UniAdvance::SystemLimit => BifRet::err(BifErr::SystemLimit),
         UniAdvance::Decline => dreamvm_core_bif::yielding::decline_call(),
@@ -4376,17 +4414,17 @@ fn cbif_unicode_characters_to_binary_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    characters_to_binary_streamed(env, args[0].raw(), UniEnc::Utf8, UniEnc::Utf8, false)
+    characters_to_binary_streamed(env, args[0].raw(BIF_RAW), UniEnc::Utf8, UniEnc::Utf8, false)
 }
 
 fn cbif_unicode_characters_to_binary_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[1].raw()) else {
+    let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.meta.atoms, args[1].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    characters_to_binary_streamed(env, args[0].raw(), in_enc, UniEnc::Utf8, false)
+    characters_to_binary_streamed(env, args[0].raw(BIF_RAW), in_enc, UniEnc::Utf8, false)
 }
 
 /// `unicode:characters_to_binary` in one pass: completes inline up to
@@ -4422,12 +4460,12 @@ fn cbif_unicode_characters_to_binary_3<'call>(
 ) -> BifRet<'call> {
     let heap = &env.ctx.heap;
     let (Some(in_enc), Some(out_enc)) = (
-        parse_uni_enc(heap, env.atoms, args[1].raw()),
-        parse_uni_enc(heap, env.atoms, args[2].raw()),
+        parse_uni_enc(heap, env.meta.atoms, args[1].raw(BIF_RAW)),
+        parse_uni_enc(heap, env.meta.atoms, args[2].raw(BIF_RAW)),
     ) else {
         return dreamvm_core_bif::yielding::decline_call();
     };
-    characters_to_binary_streamed(env, args[0].raw(), in_enc, out_enc, true)
+    characters_to_binary_streamed(env, args[0].raw(BIF_RAW), in_enc, out_enc, true)
 }
 
 fn characters_to_list_impl<'call>(
@@ -4446,37 +4484,45 @@ fn cbif_unicode_characters_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    characters_to_list_impl(env, args[0].raw(), UniEnc::Utf8)
+    characters_to_list_impl(env, args[0].raw(BIF_RAW), UniEnc::Utf8)
 }
 
 fn cbif_unicode_characters_to_list_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[1].raw()) else {
+    let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.meta.atoms, args[1].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    characters_to_list_impl(env, args[0].raw(), in_enc)
+    characters_to_list_impl(env, args[0].raw(BIF_RAW), in_enc)
 }
 
 fn cbif_erts_debug_same_2<'call>(
     _env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let same = args[0].raw() == args[1].raw();
-    BifRet::ok(BifVal::atom(if same {
-        dreamvm_core_word::ATOM_TRUE
-    } else {
-        dreamvm_core_word::ATOM_FALSE
-    }))
+    let same = args[0].raw(BIF_RAW) == args[1].raw(BIF_RAW);
+    BifRet::ok(BifVal::atom(
+        BIF_RAW,
+        if same {
+            dreamvm_core_word::ATOM_TRUE
+        } else {
+            dreamvm_core_word::ATOM_FALSE
+        },
+    ))
 }
 
 fn cbif_erts_debug_flat_size_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let words = dream_term_words(&env.ctx.heap, args[0].raw(), TermWords::Flat, usize::MAX);
-    BifRet::ok(BifVal::small(words as i64))
+    let words = dream_term_words(
+        &env.ctx.heap,
+        args[0].raw(BIF_RAW),
+        TermWords::Flat,
+        usize::MAX,
+    );
+    BifRet::ok(BifVal::small(BIF_RAW, words as i64))
 }
 
 /// `erts_debug:size_shared/1` (`erl_debug.c`): the words of `Term` counting each
@@ -4485,8 +4531,13 @@ fn cbif_erts_debug_size_shared_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let words = dream_term_words(&env.ctx.heap, args[0].raw(), TermWords::Shared, usize::MAX);
-    BifRet::ok(BifVal::small(words as i64))
+    let words = dream_term_words(
+        &env.ctx.heap,
+        args[0].raw(BIF_RAW),
+        TermWords::Shared,
+        usize::MAX,
+    );
+    BifRet::ok(BifVal::small(BIF_RAW, words as i64))
 }
 
 #[cfg(test)]
@@ -4648,16 +4699,16 @@ mod otp_argument_order_tests {
     fn float_precision_is_judged_for_the_last_format_option_only() {
         with_env(|env| {
             let key = |env: &mut CoreBifEnv<'_, '_, '_>, name: &str, n: i64| {
-                let name = RawWord::atom(env.atoms.intern(name));
+                let name = RawWord::atom(env.meta.atoms.intern(name));
                 env.ctx.heap.alloc_tuple2(name, RawWord::small(n))
             };
-            let short = RawWord::atom(env.atoms.intern("short"));
+            let short = RawWord::atom(env.meta.atoms.intern("short"));
             let format = |env: &mut CoreBifEnv<'_, '_, '_>, options: &[RawWord]| {
                 let list = options
                     .iter()
                     .rev()
                     .fold(RawWord::nil(), |acc, &o| env.ctx.heap.alloc_cons(o, acc));
-                format_float_with_opts(&env.ctx.heap, env.atoms, 1.25, Some(list))
+                format_float_with_opts(&env.ctx.heap, env.meta.atoms, 1.25, Some(list))
             };
             let negative_decimals = key(env, "decimals", -1);
             let scientific = key(env, "scientific", 3);
@@ -4709,15 +4760,15 @@ mod otp_argument_order_tests {
             let filler = RawWord::small(0);
             for arity in [1_i64 << 24, (1 << 24) + 1, -1] {
                 let args2 = [
-                    BifVal::from_raw_unchecked_call(RawWord::small(arity)),
-                    BifVal::from_raw_unchecked_call(filler),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(arity)),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, filler),
                 ];
                 let r2 = cbif_erlang_make_tuple_2(env, &args2).into_result();
                 assert_eq!(r2.map(|_| ()), Err(BifErr::BadArg), "make_tuple/2 {arity}");
                 let args3 = [
                     args2[0],
                     args2[1],
-                    BifVal::from_raw_unchecked_call(RawWord::nil()),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::nil()),
                 ];
                 let r3 = cbif_erlang_make_tuple_3(env, &args3).into_result();
                 assert_eq!(r3.map(|_| ()), Err(BifErr::BadArg), "make_tuple/3 {arity}");
@@ -4740,10 +4791,11 @@ mod otp_argument_order_tests {
             let list = text.iter().rev().fold(tail, |acc, &c| {
                 env.ctx.heap.alloc_cons(RawWord::small(i64::from(c)), acc)
             });
-            let result = cbif_string_list_to_float_1(env, &[BifVal::from_raw_unchecked_call(list)])
-                .into_result()
-                .unwrap()
-                .raw();
+            let result =
+                cbif_string_list_to_float_1(env, &[BifVal::from_raw_unchecked_call(BIF_RAW, list)])
+                    .into_result()
+                    .unwrap()
+                    .raw(BIF_RAW);
             let parts = env.tuple_elements(result).unwrap().to_vec();
             assert_eq!(read_exact_f64_in_heap(&env.ctx.heap, parts[0]), Some(1.0));
             assert_eq!(parts[1], tail);
@@ -4754,10 +4806,11 @@ mod otp_argument_order_tests {
             let list = text.iter().rev().fold(tail, |acc, &c| {
                 env.ctx.heap.alloc_cons(RawWord::small(i64::from(c)), acc)
             });
-            let result = cbif_string_list_to_float_1(env, &[BifVal::from_raw_unchecked_call(list)])
-                .into_result()
-                .unwrap()
-                .raw();
+            let result =
+                cbif_string_list_to_float_1(env, &[BifVal::from_raw_unchecked_call(BIF_RAW, list)])
+                    .into_result()
+                    .unwrap()
+                    .raw(BIF_RAW);
             let parts = env.tuple_elements(result).unwrap().to_vec();
             assert_eq!(read_exact_f64_in_heap(&env.ctx.heap, parts[0]), Some(200.0));
             assert_eq!(parts[1], tail);
@@ -4803,11 +4856,13 @@ mod otp_argument_order_tests {
                 let list = token.iter().rev().fold(tail, |acc, &c| {
                     env.ctx.heap.alloc_cons(RawWord::small(i64::from(c)), acc)
                 });
-                let result =
-                    cbif_string_list_to_float_1(env, &[BifVal::from_raw_unchecked_call(list)])
-                        .into_result()
-                        .unwrap()
-                        .raw();
+                let result = cbif_string_list_to_float_1(
+                    env,
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, list)],
+                )
+                .into_result()
+                .unwrap()
+                .raw(BIF_RAW);
                 let parts = env.tuple_elements(result).unwrap().to_vec();
                 let expected = std::str::from_utf8(&token)
                     .unwrap()
@@ -4849,11 +4904,13 @@ mod otp_argument_order_tests {
             };
             let read = |env: &mut CoreBifEnv<'_, '_, '_>, list: RawWord| {
                 let reds = env.ctx.extra_reds;
-                let result =
-                    cbif_string_list_to_float_1(env, &[BifVal::from_raw_unchecked_call(list)])
-                        .into_result()
-                        .unwrap()
-                        .raw();
+                let result = cbif_string_list_to_float_1(
+                    env,
+                    &[BifVal::from_raw_unchecked_call(BIF_RAW, list)],
+                )
+                .into_result()
+                .unwrap()
+                .raw(BIF_RAW);
                 (
                     env.tuple_elements(result).unwrap().to_vec(),
                     env.ctx.extra_reds - reds,
@@ -4896,16 +4953,16 @@ mod otp_argument_order_tests {
             let chars = items.iter().rev().fold(RawWord::nil(), |acc, &n| {
                 env.ctx.heap.alloc_cons(RawWord::small(n), acc)
             });
-            let result = parser(env, &[BifVal::from_raw_unchecked_call(chars)])
+            let result = parser(env, &[BifVal::from_raw_unchecked_call(BIF_RAW, chars)])
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(BIF_RAW);
             env.tuple_elements(result).unwrap().to_vec()
         }
         with_env(|env| {
             let einval = vec![
                 RawWord::atom(ATOM_ERROR),
-                RawWord::atom(env.atoms.intern("einval")),
+                RawWord::atom(env.meta.atoms.intern("einval")),
             ];
             let v4 = [49, 46, 50, 46, 51, 46, 200];
             assert_eq!(parse(cbif_inet_parse_ipv4strict_1, env, &v4), einval);

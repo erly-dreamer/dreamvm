@@ -15,7 +15,7 @@ use dreamvm_bif_stdlib::{
     bif_maps_values, bif_tuple_to_list,
 };
 use dreamvm_core_bif::registry::CORE_BIF_TABLE;
-use dreamvm_core_bif::{BifErr, BifVal, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifVal, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, alloc_writable_bin_raw, read_binary, read_bits_be_u64,
     sub_bitstring_slice_raw,
@@ -168,15 +168,20 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
     owner
         .with_bif_ctx(|ctx| {
             // integer_to_binary /1, /2 across bases 2..=36
-            let b0 = bif_integer_to_binary_10(ctx, BifVal::small(0))
+            let b0 = bif_integer_to_binary_10(ctx, BifVal::small(BIF_RAW, 0))
                 .into_result()
                 .unwrap();
-            let bm42 = bif_integer_to_binary(ctx, BifVal::small(-42), BifVal::small(16))
-                .into_result()
-                .unwrap();
-            let b36 = bif_integer_to_binary(ctx, BifVal::small(1295), BifVal::small(36))
-                .into_result()
-                .unwrap();
+            let bm42 =
+                bif_integer_to_binary(ctx, BifVal::small(BIF_RAW, -42), BifVal::small(BIF_RAW, 16))
+                    .into_result()
+                    .unwrap();
+            let b36 = bif_integer_to_binary(
+                ctx,
+                BifVal::small(BIF_RAW, 1295),
+                BifVal::small(BIF_RAW, 36),
+            )
+            .into_result()
+            .unwrap();
 
             assert_eq!(
                 bif_binary_to_integer(ctx, b0)
@@ -186,14 +191,14 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
                 Some(0)
             );
             assert_eq!(
-                bif_binary_to_integer_base(ctx, bm42, BifVal::small(16))
+                bif_binary_to_integer_base(ctx, bm42, BifVal::small(BIF_RAW, 16))
                     .into_result()
                     .unwrap()
                     .as_small(),
                 Some(-42)
             );
             assert_eq!(
-                bif_binary_to_integer_base(ctx, b36, BifVal::small(36))
+                bif_binary_to_integer_base(ctx, b36, BifVal::small(BIF_RAW, 36))
                     .into_result()
                     .unwrap()
                     .as_small(),
@@ -203,18 +208,26 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
             // Test every base 2..=36 roundtrip + SMALL_MIN / SMALL_MAX!
             for base in 2..=36i64 {
                 for &v in &[0i64, 1, -1, 123456, -987654, SMALL_MIN, SMALL_MAX] {
-                    let bin = bif_integer_to_binary(ctx, BifVal::small(v), BifVal::small(base))
-                        .into_result()
-                        .unwrap();
-                    let parsed = bif_binary_to_integer_base(ctx, bin, BifVal::small(base))
+                    let bin = bif_integer_to_binary(
+                        ctx,
+                        BifVal::small(BIF_RAW, v),
+                        BifVal::small(BIF_RAW, base),
+                    )
+                    .into_result()
+                    .unwrap();
+                    let parsed = bif_binary_to_integer_base(ctx, bin, BifVal::small(BIF_RAW, base))
                         .into_result()
                         .unwrap();
                     assert_eq!(parsed.as_small(), Some(v), "base={base} v={v}");
 
-                    let lst = bif_integer_to_list(ctx, BifVal::small(v), BifVal::small(base))
-                        .into_result()
-                        .unwrap();
-                    let parsed_l = bif_list_to_integer_base(ctx, lst, BifVal::small(base))
+                    let lst = bif_integer_to_list(
+                        ctx,
+                        BifVal::small(BIF_RAW, v),
+                        BifVal::small(BIF_RAW, base),
+                    )
+                    .into_result()
+                    .unwrap();
+                    let parsed_l = bif_list_to_integer_base(ctx, lst, BifVal::small(BIF_RAW, base))
                         .into_result()
                         .unwrap();
                     assert_eq!(parsed_l.as_small(), Some(v), "list base={base} v={v}");
@@ -224,7 +237,7 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
             // OTP binary_to_integer edge cases: +ff, -0, bad base, empty, whitespace
             let b_plus_ff = ctx.binary(b"+ff");
             assert_eq!(
-                bif_binary_to_integer_base(ctx, b_plus_ff, BifVal::small(16))
+                bif_binary_to_integer_base(ctx, b_plus_ff, BifVal::small(BIF_RAW, 16))
                     .into_result()
                     .unwrap()
                     .as_small(),
@@ -249,16 +262,18 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
                 Err(BifErr::BadArg)
             );
             assert_eq!(
-                bif_integer_to_binary(ctx, BifVal::small(10), BifVal::small(1)).into_result(),
+                bif_integer_to_binary(ctx, BifVal::small(BIF_RAW, 10), BifVal::small(BIF_RAW, 1))
+                    .into_result(),
                 Err(BifErr::BadArg)
             );
             assert_eq!(
-                bif_integer_to_binary(ctx, BifVal::small(10), BifVal::small(37)).into_result(),
+                bif_integer_to_binary(ctx, BifVal::small(BIF_RAW, 10), BifVal::small(BIF_RAW, 37))
+                    .into_result(),
                 Err(BifErr::BadArg)
             );
 
             // integer_to_list_10 / list_to_integer
-            let l10 = bif_integer_to_list_10(ctx, BifVal::small(-2026))
+            let l10 = bif_integer_to_list_10(ctx, BifVal::small(BIF_RAW, -2026))
                 .into_result()
                 .unwrap();
             assert_eq!(
@@ -273,7 +288,7 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
             let b_m42_bytes = {
                 let s = dreamvm_core_heap::bs_match::extract_aligned_bytes_in_heap(
                     &ctx.heap,
-                    bm42.raw(),
+                    bm42.raw(dreamvm_core_bif::BIF_RAW),
                 )
                 .unwrap();
                 String::from_utf8(s).unwrap()
@@ -282,7 +297,7 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
             let b_36_bytes = {
                 let s = dreamvm_core_heap::bs_match::extract_aligned_bytes_in_heap(
                     &ctx.heap,
-                    b36.raw(),
+                    b36.raw(dreamvm_core_bif::BIF_RAW),
                 )
                 .unwrap();
                 String::from_utf8(s).unwrap()
@@ -290,49 +305,67 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
             assert_eq!(b_36_bytes, otp["i2b_36"]);
 
             // tuple_to_list / list_to_tuple
-            let t0 = BifVal::from_raw_unchecked_call(RawWord::EMPTY_TUPLE);
+            let t0 = BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::EMPTY_TUPLE);
             assert!(
                 bif_tuple_to_list(ctx, t0)
                     .into_result()
                     .unwrap()
-                    .raw()
+                    .raw(dreamvm_core_bif::BIF_RAW)
                     .is_nil()
             );
             assert_eq!(
                 bif_list_to_tuple(ctx, BifVal::nil())
                     .into_result()
                     .unwrap()
-                    .raw(),
+                    .raw(dreamvm_core_bif::BIF_RAW),
                 RawWord::EMPTY_TUPLE
             );
             let t4 = ctx.tuple(&[
-                BifVal::small(10),
-                BifVal::small(20),
-                BifVal::small(30),
-                BifVal::small(40),
+                BifVal::small(BIF_RAW, 10),
+                BifVal::small(BIF_RAW, 20),
+                BifVal::small(BIF_RAW, 30),
+                BifVal::small(BIF_RAW, 40),
             ]);
             let l4 = bif_tuple_to_list(ctx, t4).into_result().unwrap();
             let t4_rt = bif_list_to_tuple(ctx, l4).into_result().unwrap();
-            assert_ne!(t4_rt.raw(), RawWord::EMPTY_TUPLE);
-            assert_eq!(t4_rt.raw().tag(), dreamvm_core_word::TAG_TUPLE);
+            assert_ne!(t4_rt.raw(dreamvm_core_bif::BIF_RAW), RawWord::EMPTY_TUPLE);
+            assert_eq!(
+                t4_rt.raw(dreamvm_core_bif::BIF_RAW).tag(),
+                dreamvm_core_word::TAG_TUPLE
+            );
 
             // binary_to_list/1,3
             let b_abcdef = ctx.binary(b"abcdef");
             let l_full = bif_binary_to_list(ctx, b_abcdef).into_result().unwrap();
-            assert_eq!(l_full.raw().tag(), TAG_CONS);
-            let l_sub = bif_binary_to_list_range(ctx, b_abcdef, BifVal::small(2), BifVal::small(5))
-                .into_result()
-                .unwrap();
+            assert_eq!(l_full.raw(dreamvm_core_bif::BIF_RAW).tag(), TAG_CONS);
+            let l_sub = bif_binary_to_list_range(
+                ctx,
+                b_abcdef,
+                BifVal::small(BIF_RAW, 2),
+                BifVal::small(BIF_RAW, 5),
+            )
+            .into_result()
+            .unwrap();
             let tup_sub = bif_list_to_tuple(ctx, l_sub).into_result().unwrap();
-            assert_eq!(tup_sub.raw().tag(), TAG_TUPLE);
+            assert_eq!(tup_sub.raw(dreamvm_core_bif::BIF_RAW).tag(), TAG_TUPLE);
             assert_eq!(
-                bif_binary_to_list_range(ctx, b_abcdef, BifVal::small(4), BifVal::small(2))
-                    .into_result(),
+                bif_binary_to_list_range(
+                    ctx,
+                    b_abcdef,
+                    BifVal::small(BIF_RAW, 4),
+                    BifVal::small(BIF_RAW, 2)
+                )
+                .into_result(),
                 Err(BifErr::BadArg)
             );
             assert_eq!(
-                bif_binary_to_list_range(ctx, b_abcdef, BifVal::small(1), BifVal::small(0))
-                    .into_result(),
+                bif_binary_to_list_range(
+                    ctx,
+                    b_abcdef,
+                    BifVal::small(BIF_RAW, 1),
+                    BifVal::small(BIF_RAW, 0)
+                )
+                .into_result(),
                 Err(BifErr::BadArg)
             );
 
@@ -340,9 +373,9 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
             let ab = ctx.binary(b"ab");
             let cd = ctx.binary(b"cd");
             let inner = ctx.cons(ab, cd);
-            let c3 = ctx.cons(BifVal::small(255), BifVal::nil());
+            let c3 = ctx.cons(BifVal::small(BIF_RAW, 255), BifVal::nil());
             let c2 = ctx.cons(inner, c3);
-            let iolist = ctx.cons(BifVal::small(1), c2);
+            let iolist = ctx.cons(BifVal::small(BIF_RAW, 1), c2);
             assert_eq!(
                 bif_iolist_size(ctx, iolist)
                     .into_result()
@@ -352,7 +385,9 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
             );
             // Bitstring in iolist -> BadArg
             let bit3 = BifVal::from_raw_unchecked_call(
-                sub_bitstring_slice_raw(&mut ctx.heap, ab.raw(), 0, 3).unwrap(),
+                BIF_RAW,
+                sub_bitstring_slice_raw(&mut ctx.heap, ab.raw(dreamvm_core_bif::BIF_RAW), 0, 3)
+                    .unwrap(),
             );
             assert_eq!(
                 bif_iolist_size(ctx, bit3).into_result(),
@@ -361,13 +396,13 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
 
             // lists:append/2
             assert_eq!(
-                bif_lists_append(ctx, BifVal::nil(), BifVal::small(42))
+                bif_lists_append(ctx, BifVal::nil(), BifVal::small(BIF_RAW, 42))
                     .into_result()
                     .unwrap()
                     .as_small(),
                 Some(42)
             );
-            let improper_lhs = ctx.cons(BifVal::small(1), BifVal::small(2));
+            let improper_lhs = ctx.cons(BifVal::small(BIF_RAW, 1), BifVal::small(BIF_RAW, 2));
             assert_eq!(
                 bif_lists_append(ctx, improper_lhs, BifVal::nil()).into_result(),
                 Err(BifErr::BadArg)
@@ -379,28 +414,36 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
     let (flat_l, b2l_l) = owner
         .with_bif_ctx(|ctx| {
             let l34 = {
-                let c4 = ctx.cons(BifVal::small(4), BifVal::nil());
-                ctx.cons(BifVal::small(3), c4)
+                let c4 = ctx.cons(BifVal::small(BIF_RAW, 4), BifVal::nil());
+                ctx.cons(BifVal::small(BIF_RAW, 3), c4)
             };
             let l234 = {
                 let cl = ctx.cons(l34, BifVal::nil());
-                ctx.cons(BifVal::small(2), cl)
+                ctx.cons(BifVal::small(BIF_RAW, 2), cl)
             };
             let l1e = {
                 let ce = ctx.cons(BifVal::nil(), BifVal::nil());
-                ctx.cons(BifVal::small(1), ce)
+                ctx.cons(BifVal::small(BIF_RAW, 1), ce)
             };
             let nested = {
-                let c5 = ctx.cons(BifVal::small(5), BifVal::nil());
+                let c5 = ctx.cons(BifVal::small(BIF_RAW, 5), BifVal::nil());
                 let c_l234 = ctx.cons(l234, c5);
                 ctx.cons(l1e, c_l234)
             };
-            let flat_l = bif_lists_flatten(ctx, nested).into_result().unwrap().raw();
-            let b_abcdef = ctx.binary(b"abcdef");
-            let b2l_l = bif_binary_to_list_range(ctx, b_abcdef, BifVal::small(2), BifVal::small(5))
+            let flat_l = bif_lists_flatten(ctx, nested)
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let b_abcdef = ctx.binary(b"abcdef");
+            let b2l_l = bif_binary_to_list_range(
+                ctx,
+                b_abcdef,
+                BifVal::small(BIF_RAW, 2),
+                BifVal::small(BIF_RAW, 5),
+            )
+            .into_result()
+            .unwrap()
+            .raw(dreamvm_core_bif::BIF_RAW);
             (flat_l, b2l_l)
         })
         .unwrap()
@@ -437,10 +480,19 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
             let m = bif_maps_from_list(ctx, Some(&atoms), ctx.brand_raw(list10))
                 .into_result()
                 .unwrap();
-            let ks = bif_maps_keys(ctx, m).into_result().unwrap().raw();
-            let vs = bif_maps_values(ctx, m).into_result().unwrap().raw();
-            let tl = bif_maps_to_list(ctx, m).into_result().unwrap().raw();
-            (m.raw(), ks, vs, tl)
+            let ks = bif_maps_keys(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let vs = bif_maps_values(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let tl = bif_maps_to_list(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
+            (m.raw(dreamvm_core_bif::BIF_RAW), ks, vs, tl)
         })
         .unwrap()
         .0;
@@ -480,9 +532,15 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
             let m = bif_maps_from_list(ctx, Some(&atoms), ctx.brand_raw(list50))
                 .into_result()
                 .unwrap();
-            let ks = bif_maps_keys(ctx, m).into_result().unwrap().raw();
-            let vs = bif_maps_values(ctx, m).into_result().unwrap().raw();
-            (m.raw(), ks, vs)
+            let ks = bif_maps_keys(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let vs = bif_maps_values(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
+            (m.raw(dreamvm_core_bif::BIF_RAW), ks, vs)
         })
         .unwrap()
         .0;
@@ -506,15 +564,15 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
             bif_erts_internal_map_next(
                 ctx,
                 None,
-                BifVal::small(0),
+                BifVal::small(BIF_RAW, 0),
                 ctx.brand_raw(map50),
-                BifVal::atom(iterator_atom),
+                BifVal::atom(BIF_RAW, iterator_atom),
                 iterator_atom,
                 none_atom,
             )
             .into_result()
             .unwrap()
-            .raw()
+            .raw(dreamvm_core_bif::BIF_RAW)
         })
         .unwrap()
         .0;
@@ -561,15 +619,15 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
                         bif_erts_internal_map_next(
                             ctx,
                             None,
-                            BifVal::small(pos),
+                            BifVal::small(BIF_RAW, pos),
                             ctx.brand_raw(m),
-                            BifVal::atom(iterator_atom),
+                            BifVal::atom(BIF_RAW, iterator_atom),
                             iterator_atom,
                             none_atom,
                         )
                         .into_result()
                         .unwrap()
-                        .raw()
+                        .raw(dreamvm_core_bif::BIF_RAW)
                     })
                     .unwrap()
                     .0;
@@ -608,14 +666,14 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
     let slot_append = ExtStdlibBifRegistry::resolve_by_names("lists", "append", 2).unwrap();
     let append_res = owner
         .with_bif_ctx(|ctx| {
-            let c2 = ctx.cons(BifVal::small(2), BifVal::nil());
-            let lhs = ctx.cons(BifVal::small(1), c2);
-            let rhs = ctx.cons(BifVal::small(3), BifVal::nil());
+            let c2 = ctx.cons(BifVal::small(BIF_RAW, 2), BifVal::nil());
+            let lhs = ctx.cons(BifVal::small(BIF_RAW, 1), c2);
+            let rhs = ctx.cons(BifVal::small(BIF_RAW, 3), BifVal::nil());
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
             ExtStdlibBifRegistry::call(slot_append, &mut env, &[lhs, rhs])
                 .into_result()
                 .unwrap()
-                .raw()
+                .raw(dreamvm_core_bif::BIF_RAW)
         })
         .unwrap()
         .0;
@@ -705,17 +763,23 @@ fn bs_create_and_stdlib_overflow_scratch_and_self_append() {
             let k2 = ctx.binary(b"key_b");
             let k1 = ctx.binary(b"key_a");
             let k1_dup = ctx.binary(b"key_a");
-            let p1 = ctx.tuple2(k1, BifVal::small(1));
-            let p2 = ctx.tuple2(k2, BifVal::small(2));
-            let p3 = ctx.tuple2(k1_dup, BifVal::small(99));
+            let p1 = ctx.tuple2(k1, BifVal::small(BIF_RAW, 1));
+            let p2 = ctx.tuple2(k2, BifVal::small(BIF_RAW, 2));
+            let p3 = ctx.tuple2(k1_dup, BifVal::small(BIF_RAW, 99));
             let l3 = ctx.cons(p3, BifVal::nil());
             let l2 = ctx.cons(p2, l3);
             let l1 = ctx.cons(p1, l2);
             let m = bif_maps_from_list(ctx, Some(&atoms), l1)
                 .into_result()
                 .unwrap();
-            let ks = bif_maps_keys(ctx, m).into_result().unwrap().raw();
-            let vs = bif_maps_values(ctx, m).into_result().unwrap().raw();
+            let ks = bif_maps_keys(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let vs = bif_maps_values(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
             (sz, ks, vs)
         })
         .unwrap();
@@ -778,7 +842,7 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
             let m59_1 = bif_binary_to_integer(ctx, b_m60_1).into_result().unwrap();
 
             let b_u64 = ctx.binary(b"FFFFFFFFFFFFFFFF");
-            let u64_max = bif_binary_to_integer_base(ctx, b_u64, BifVal::small(16))
+            let u64_max = bif_binary_to_integer_base(ctx, b_u64, BifVal::small(BIF_RAW, 16))
                 .into_result()
                 .unwrap();
 
@@ -788,37 +852,37 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
             let big128_b10 = bif_integer_to_binary_10(ctx, big128)
                 .into_result()
                 .unwrap()
-                .raw();
-            let big128_l36 = bif_integer_to_list(ctx, big128, BifVal::small(36))
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let big128_l36 = bif_integer_to_list(ctx, big128, BifVal::small(BIF_RAW, 36))
                 .into_result()
                 .unwrap();
-            let big128_rt = bif_list_to_integer_base(ctx, big128_l36, BifVal::small(36))
+            let big128_rt = bif_list_to_integer_base(ctx, big128_l36, BifVal::small(BIF_RAW, 36))
                 .into_result()
                 .unwrap();
             let big128_rt_b10 = bif_integer_to_binary_10(ctx, big128_rt)
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
 
             // -(1 << 100) = -1267650600228229401496703205376 -> "-10000000000000000000000000" in base 16
             let b_neg100 = ctx.binary(b"-1267650600228229401496703205376");
             let neg100 = bif_binary_to_integer(ctx, b_neg100).into_result().unwrap();
-            let neg100_b16 = bif_integer_to_binary(ctx, neg100, BifVal::small(16))
+            let neg100_b16 = bif_integer_to_binary(ctx, neg100, BifVal::small(BIF_RAW, 16))
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
 
             // Invalid trailing syntax after overflowing u64 MUST return BadArg, not SystemLimit!
             let b_bad = ctx.binary(b"99999999999999999999999999999xyz");
             let bad_res = bif_binary_to_integer(ctx, b_bad)
                 .into_result()
-                .map(BifVal::raw);
+                .map(|w| w.raw(BIF_RAW));
 
             (
-                smin.raw(),
-                p59.raw(),
-                m59_1.raw(),
-                u64_max.raw(),
+                smin.raw(dreamvm_core_bif::BIF_RAW),
+                p59.raw(dreamvm_core_bif::BIF_RAW),
+                m59_1.raw(dreamvm_core_bif::BIF_RAW),
+                u64_max.raw(dreamvm_core_bif::BIF_RAW),
                 big128_b10,
                 big128_rt_b10,
                 neg100_b16,
@@ -877,28 +941,29 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
     let (b1_w, b2_w, b3_w, b4_w, b5_w, err_pos_sz, err_neg_sz, err_float_ovf) = owner
         .with_bif_ctx(|ctx| {
             let bin_68 = ctx.binary(b"F123456789ABCDEF0");
-            let v_68 = bif_binary_to_integer_base(ctx, bin_68, BifVal::small(16))
+            let v_68 = bif_binary_to_integer_base(ctx, bin_68, BifVal::small(BIF_RAW, 16))
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
             let bin_neg80 = ctx.binary(b"-1208925819614629174706176");
             let v_neg80 = bif_binary_to_integer(ctx, bin_neg80)
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
             let bin_pos70 = ctx.binary(b"1180591620717411303424");
             let v_pos70 = bif_binary_to_integer(ctx, bin_pos70)
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
             let mut big_1024_hex = Vec::with_capacity(260);
             big_1024_hex.push(b'1');
             big_1024_hex.resize(257, b'0');
             let bin_pos1024 = ctx.binary(&big_1024_hex);
-            let v_pos1024 = bif_binary_to_integer_base(ctx, bin_pos1024, BifVal::small(16))
-                .into_result()
-                .unwrap()
-                .raw();
+            let v_pos1024 =
+                bif_binary_to_integer_base(ctx, bin_pos1024, BifVal::small(BIF_RAW, 16))
+                    .into_result()
+                    .unwrap()
+                    .raw(dreamvm_core_bif::BIF_RAW);
 
             let b1 = bs_create_bin_raw(
                 &mut ctx.heap,
@@ -1101,37 +1166,43 @@ fn remediation_h2_d3_maps_from_list_overflow_floats_bitstrings_and_atom_order_ot
         .with_bif_ctx(|ctx| {
             let f1_raw = ctx.heap.alloc_float(1.0);
             let f1 = ctx.brand_raw(f1_raw);
-            let p_a = ctx.tuple2(BifVal::atom(aaa), BifVal::small(11));
-            let p_z = ctx.tuple2(BifVal::atom(zzz), BifVal::small(22));
-            let p_f = ctx.tuple2(f1, BifVal::small(33));
+            let p_a = ctx.tuple2(BifVal::atom(BIF_RAW, aaa), BifVal::small(BIF_RAW, 11));
+            let p_z = ctx.tuple2(BifVal::atom(BIF_RAW, zzz), BifVal::small(BIF_RAW, 22));
+            let p_f = ctx.tuple2(f1, BifVal::small(BIF_RAW, 33));
             let l_zf = ctx.cons(p_z, BifVal::nil());
             let l_azf = ctx.cons(p_a, l_zf);
             let l = ctx.cons(p_f, l_azf);
             let m = bif_maps_from_list(ctx, Some(&atoms), l)
                 .into_result()
                 .unwrap();
-            let ks = bif_maps_keys(ctx, m).into_result().unwrap().raw();
-            let vz = dreamvm_core_bif::bif_map_get(ctx, None, BifVal::atom(zzz), m)
+            let ks = bif_maps_keys(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let vz = dreamvm_core_bif::bif_map_get(ctx, None, BifVal::atom(BIF_RAW, zzz), m)
                 .into_result()
                 .unwrap()
                 .as_small()
                 .unwrap();
-            let va = dreamvm_core_bif::bif_map_get(ctx, None, BifVal::atom(aaa), m)
+            let va = dreamvm_core_bif::bif_map_get(ctx, None, BifVal::atom(BIF_RAW, aaa), m)
                 .into_result()
                 .unwrap()
                 .as_small()
                 .unwrap();
 
-            let kt_a = ctx.tuple2(BifVal::atom(aaa), BifVal::small(1));
-            let kt_z = ctx.tuple2(BifVal::atom(zzz), BifVal::small(1));
-            let cp_z = ctx.tuple2(kt_z, BifVal::small(100));
-            let cp_a = ctx.tuple2(kt_a, BifVal::small(200));
+            let kt_a = ctx.tuple2(BifVal::atom(BIF_RAW, aaa), BifVal::small(BIF_RAW, 1));
+            let kt_z = ctx.tuple2(BifVal::atom(BIF_RAW, zzz), BifVal::small(BIF_RAW, 1));
+            let cp_z = ctx.tuple2(kt_z, BifVal::small(BIF_RAW, 100));
+            let cp_a = ctx.tuple2(kt_a, BifVal::small(BIF_RAW, 200));
             let cl_a = ctx.cons(cp_a, BifVal::nil());
             let cl = ctx.cons(cp_z, cl_a);
             let cm = bif_maps_from_list(ctx, Some(&atoms), cl)
                 .into_result()
                 .unwrap();
-            let cks = bif_maps_keys(ctx, cm).into_result().unwrap().raw();
+            let cks = bif_maps_keys(ctx, cm)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
             (ks, vz, va, cks)
         })
         .unwrap()
@@ -1223,20 +1294,26 @@ fn remediation_h2_d3_maps_from_list_overflow_floats_bitstrings_and_atom_order_ot
                 (f_one_a, 30),
                 (f_pos0, 20),
                 (f_neg0, 10),
-                (BifVal::small(0), 1),
+                (BifVal::small(BIF_RAW, 0), 1),
                 (f_one_b, 31),
                 (bs_1_3_b, 41),
             ];
             let mut list = BifVal::nil();
             for &(k, v) in items.iter().rev() {
-                let p = ctx.tuple2(k, BifVal::small(v));
+                let p = ctx.tuple2(k, BifVal::small(BIF_RAW, v));
                 list = ctx.cons(p, list);
             }
             let m = bif_maps_from_list(ctx, Some(&atoms), list)
                 .into_result()
                 .unwrap();
-            let ks = bif_maps_keys(ctx, m).into_result().unwrap().raw();
-            let vs = bif_maps_values(ctx, m).into_result().unwrap().raw();
+            let ks = bif_maps_keys(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let vs = bif_maps_values(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
             (ks, vs)
         })
         .unwrap();
@@ -1270,31 +1347,37 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
             let e1 = bif_erts_internal_map_next(
                 ctx,
                 None,
-                BifVal::small(0),
-                BifVal::atom(sentinel_atom),
-                BifVal::atom(iterator_atom),
+                BifVal::small(BIF_RAW, 0),
+                BifVal::atom(BIF_RAW, sentinel_atom),
+                BifVal::atom(BIF_RAW, iterator_atom),
                 iterator_atom,
                 none_atom,
             )
             .into_result()
-            .map(BifVal::raw);
+            .map(|w| w.raw(BIF_RAW));
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
             let e2 = ExtStdlibBifRegistry::call(
                 slot_mn,
                 &mut env,
-                &[BifVal::small(0), BifVal::atom(sentinel_atom), BifVal::nil()],
+                &[
+                    BifVal::small(BIF_RAW, 0),
+                    BifVal::atom(BIF_RAW, sentinel_atom),
+                    BifVal::nil(),
+                ],
             )
             .into_result()
-            .map(BifVal::raw);
+            .map(|w| w.raw(BIF_RAW));
             let culprit = env.bad_culprit;
             let empty_map = bif_maps_from_list(env.ctx, Some(&atoms), BifVal::nil())
                 .into_result()
                 .unwrap();
-            let sentinel_list = env.ctx.cons(BifVal::atom(sentinel_atom), BifVal::nil());
+            let sentinel_list = env
+                .ctx
+                .cons(BifVal::atom(BIF_RAW, sentinel_atom), BifVal::nil());
             let m0_res = bif_erts_internal_map_next(
                 env.ctx,
                 None,
-                BifVal::small(0),
+                BifVal::small(BIF_RAW, 0),
                 empty_map,
                 sentinel_list,
                 iterator_atom,
@@ -1302,7 +1385,7 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
             )
             .into_result()
             .unwrap()
-            .raw();
+            .raw(dreamvm_core_bif::BIF_RAW);
             (e1, e2, culprit, m0_res)
         })
         .unwrap()
@@ -1319,17 +1402,17 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
         .with_bif_ctx(|ctx| {
             let mut l = BifVal::nil();
             for i in (1..=45i64).rev() {
-                let p = ctx.tuple2(BifVal::small(i), BifVal::small(i * 10));
+                let p = ctx.tuple2(BifVal::small(BIF_RAW, i), BifVal::small(BIF_RAW, i * 10));
                 l = ctx.cons(p, l);
             }
             let m = bif_maps_from_list(ctx, Some(&atoms), l)
                 .into_result()
                 .unwrap();
-            let init_acc = ctx.cons(BifVal::atom(sentinel_atom), BifVal::nil());
+            let init_acc = ctx.cons(BifVal::atom(BIF_RAW, sentinel_atom), BifVal::nil());
             let first = bif_erts_internal_map_next(
                 ctx,
                 None,
-                BifVal::small(0),
+                BifVal::small(BIF_RAW, 0),
                 m,
                 init_acc,
                 iterator_atom,
@@ -1337,8 +1420,8 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
             )
             .into_result()
             .unwrap()
-            .raw();
-            (m.raw(), first)
+            .raw(dreamvm_core_bif::BIF_RAW);
+            (m.raw(dreamvm_core_bif::BIF_RAW), first)
         })
         .unwrap()
         .0;
@@ -1366,7 +1449,7 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
                 bif_erts_internal_map_next(
                     ctx,
                     None,
-                    BifVal::small(pos),
+                    BifVal::small(BIF_RAW, pos),
                     m_bv,
                     r_bv,
                     iterator_atom,
@@ -1374,7 +1457,7 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
                 )
                 .into_result()
                 .unwrap()
-                .raw()
+                .raw(dreamvm_core_bif::BIF_RAW)
             })
             .unwrap()
             .0;
@@ -1456,10 +1539,10 @@ fn remediation_h2_d5_d6_malformed_subbin_empty_args_and_deep_10k_traversal() {
             let bad_sub_bv = ctx.brand_raw(bad_sub);
             let r2 = bif_iolist_size(ctx, bad_sub_bv)
                 .into_result()
-                .map(BifVal::raw);
+                .map(|w| w.raw(BIF_RAW));
             let r3 = bif_binary_to_list(ctx, bad_sub_bv)
                 .into_result()
-                .map(BifVal::raw);
+                .map(|w| w.raw(BIF_RAW));
             (r1, r2, r3)
         })
         .unwrap()
@@ -1483,7 +1566,7 @@ fn remediation_h2_d5_d6_malformed_subbin_empty_args_and_deep_10k_traversal() {
         .with_bif_ctx(|ctx| {
             let mut deep = BifVal::nil();
             for _ in 0..10_000 {
-                let tail = ctx.cons(BifVal::small(65), BifVal::nil());
+                let tail = ctx.cons(BifVal::small(BIF_RAW, 65), BifVal::nil());
                 deep = ctx.cons(deep, tail);
             }
             let io_sz = bif_iolist_size(ctx, deep)
@@ -1491,7 +1574,10 @@ fn remediation_h2_d5_d6_malformed_subbin_empty_args_and_deep_10k_traversal() {
                 .unwrap()
                 .as_small()
                 .unwrap();
-            let flat = bif_lists_flatten(ctx, deep).into_result().unwrap().raw();
+            let flat = bif_lists_flatten(ctx, deep)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
             (flat, io_sz)
         })
         .unwrap()
@@ -1514,8 +1600,8 @@ fn maps_from_list_nested_map_key_uses_atom_table_comparator() {
             // Build two structurally equal flatmaps whose two keys are late-interned atoms
             // constructed in opposite input orders so `heap_term_eq_exact` sorts both maps'
             // keys via `beam_cmp_in_heap`.
-            let p1 = ctx.tuple2(BifVal::atom(zz_atom), BifVal::small(1));
-            let p2 = ctx.tuple2(BifVal::atom(aa_atom), BifVal::small(2));
+            let p1 = ctx.tuple2(BifVal::atom(BIF_RAW, zz_atom), BifVal::small(BIF_RAW, 1));
+            let p2 = ctx.tuple2(BifVal::atom(BIF_RAW, aa_atom), BifVal::small(BIF_RAW, 2));
             let t1 = ctx.cons(p2, BifVal::nil());
             let l1 = ctx.cons(p1, t1);
             let t2 = ctx.cons(p1, BifVal::nil());
@@ -1526,8 +1612,8 @@ fn maps_from_list_nested_map_key_uses_atom_table_comparator() {
             let km2 = bif_maps_from_list(ctx, Some(&atoms), l2)
                 .into_result()
                 .unwrap();
-            let outer_1 = ctx.tuple2(km1, BifVal::small(100));
-            let outer_2 = ctx.tuple2(km2, BifVal::small(200));
+            let outer_1 = ctx.tuple2(km1, BifVal::small(BIF_RAW, 100));
+            let outer_2 = ctx.tuple2(km2, BifVal::small(BIF_RAW, 200));
             let outer_tail = ctx.cons(outer_2, BifVal::nil());
             let outer_list = ctx.cons(outer_1, outer_tail);
             let outer_map = bif_maps_from_list(ctx, Some(&atoms), outer_list)
@@ -1536,8 +1622,11 @@ fn maps_from_list_nested_map_key_uses_atom_table_comparator() {
             let pairs = bif_maps_to_list(ctx, outer_map)
                 .into_result()
                 .unwrap()
-                .raw();
-            let vals = bif_maps_values(ctx, outer_map).into_result().unwrap().raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let vals = bif_maps_values(ctx, outer_map)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
             (pairs, vals)
         })
         .unwrap()
@@ -1562,15 +1651,21 @@ fn maps_from_list_nested_map_key_uses_atom_table_comparator() {
                 &cold_ref,
             );
             assert_ne!(h1.0, h2.0, "distinct heap words for same ColdRef");
-            let p1 = ctx.tuple2(ctx.brand_raw(h1), BifVal::small(11));
-            let p2 = ctx.tuple2(ctx.brand_raw(h2), BifVal::small(22));
+            let p1 = ctx.tuple2(ctx.brand_raw(h1), BifVal::small(BIF_RAW, 11));
+            let p2 = ctx.tuple2(ctx.brand_raw(h2), BifVal::small(BIF_RAW, 22));
             let tail = ctx.cons(p2, BifVal::nil());
             let lst = ctx.cons(p1, tail);
             let m = bif_maps_from_list(ctx, Some(&atoms), lst)
                 .into_result()
                 .unwrap();
-            let ps = bif_maps_to_list(ctx, m).into_result().unwrap().raw();
-            let vs = bif_maps_values(ctx, m).into_result().unwrap().raw();
+            let ps = bif_maps_to_list(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let vs = bif_maps_values(ctx, m)
+                .into_result()
+                .unwrap()
+                .raw(dreamvm_core_bif::BIF_RAW);
             (ps, vs)
         })
         .unwrap()
@@ -1602,13 +1697,17 @@ fn lists_flatten_raises_function_clause_on_non_list_and_improper_tail() {
 
     owner
         .with_bif_ctx(|ctx| {
-            let improper = ctx.cons(BifVal::small(1), BifVal::small(2)).raw();
-            let nested_inner = ctx.cons(BifVal::small(1), BifVal::nil());
-            let nested_improper = ctx.cons(nested_inner, BifVal::small(2)).raw();
+            let improper = ctx
+                .cons(BifVal::small(BIF_RAW, 1), BifVal::small(BIF_RAW, 2))
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let nested_inner = ctx.cons(BifVal::small(BIF_RAW, 1), BifVal::nil());
+            let nested_improper = ctx
+                .cons(nested_inner, BifVal::small(BIF_RAW, 2))
+                .raw(dreamvm_core_bif::BIF_RAW);
 
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
             for bad in [bad_atom, improper, nested_improper] {
-                let ret = (entry.func)(&mut env, &[BifVal::from_raw_unchecked_call(bad)]);
+                let ret = (entry.func)(&mut env, &[BifVal::from_raw_unchecked_call(BIF_RAW, bad)]);
                 assert!(ret.into_result().is_err());
                 let outcome = take_pending_cold_outcome().map(|b| *b);
                 assert!(
@@ -1664,7 +1763,7 @@ fn shifted_whole_byte_binary_to_list_uses_work_selection_and_yields() {
 
     let shifted_w = owner
         .with_bif_ctx(|ctx| {
-            let p = ctx.binary(&parent).raw();
+            let p = ctx.binary(&parent).raw(dreamvm_core_bif::BIF_RAW);
             sub_bitstring_slice_raw(&mut ctx.heap, p, 3, len * 8).expect("shifted sub-binary")
         })
         .unwrap()
@@ -1674,7 +1773,10 @@ fn shifted_whole_byte_binary_to_list_uses_work_selection_and_yields() {
     let result_w = owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
-            let ret = (b2l_1.func)(&mut env, &[BifVal::from_raw_unchecked_call(shifted_w)]);
+            let ret = (b2l_1.func)(
+                &mut env,
+                &[BifVal::from_raw_unchecked_call(BIF_RAW, shifted_w)],
+            );
             assert!(
                 ret.into_result().is_err(),
                 "20_000-byte shifted binary must yield instead of bypassing work selection"
@@ -1687,7 +1789,7 @@ fn shifted_whole_byte_binary_to_list_uses_work_selection_and_yields() {
                 panic!("expected Yield continuation for large shifted binary");
             };
             loop {
-                match work.step(env.ctx, env.atoms, &mut cold, &mut roots, 32) {
+                match work.step(env.ctx, env.meta.atoms, &mut cold, &mut roots, 32) {
                     CoreYieldStep::Complete { result, .. } => return result,
                     CoreYieldStep::BudgetExhausted { .. } => {}
                     _ => panic!("unexpected yield step"),
@@ -1706,9 +1808,9 @@ fn shifted_whole_byte_binary_to_list_uses_work_selection_and_yields() {
             let ret = (b2l_3.func)(
                 &mut env,
                 &[
-                    BifVal::from_raw_unchecked_call(shifted_w),
-                    BifVal::small(101),
-                    BifVal::small(18_100),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, shifted_w),
+                    BifVal::small(BIF_RAW, 101),
+                    BifVal::small(BIF_RAW, 18_100),
                 ],
             );
             assert!(ret.into_result().is_err());
@@ -1720,7 +1822,7 @@ fn shifted_whole_byte_binary_to_list_uses_work_selection_and_yields() {
                 panic!("expected Yield continuation for large shifted binary range");
             };
             loop {
-                match work.step(env.ctx, env.atoms, &mut cold, &mut roots, 32) {
+                match work.step(env.ctx, env.meta.atoms, &mut cold, &mut roots, 32) {
                     CoreYieldStep::Complete { result, .. } => return result,
                     CoreYieldStep::BudgetExhausted { .. } => {}
                     _ => panic!("unexpected yield step"),
@@ -1756,13 +1858,13 @@ fn maps_to_list_accepts_boxed_bigint_iterator_cursor() {
         .with_bif_ctx(|ctx| {
             let mut pairs_list = BifVal::nil();
             for i in 0..48i64 {
-                let p = ctx.tuple2(BifVal::small(i), BifVal::small(i * 10));
+                let p = ctx.tuple2(BifVal::small(BIF_RAW, i), BifVal::small(BIF_RAW, i * 10));
                 pairs_list = ctx.cons(p, pairs_list);
             }
             let map = bif_maps_from_list(ctx, Some(&atoms), pairs_list)
                 .into_result()
                 .unwrap()
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
 
             // Allocate a boxed positive HDR_BIG_INT holding limb 0 so
             // `as_small()` is `None` while `otp_map_path` reads `Some(0)`.
@@ -1775,10 +1877,10 @@ fn maps_to_list_accepts_boxed_bigint_iterator_cursor() {
             let iter = ctx.heap.alloc_cons(boxed_zero, map);
 
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
-            let res = (to_list.func)(&mut env, &[BifVal::from_raw_unchecked_call(iter)])
+            let res = (to_list.func)(&mut env, &[BifVal::from_raw_unchecked_call(BIF_RAW, iter)])
                 .into_result()
                 .expect("maps:to_list/1 must accept boxed bigint cursor")
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
 
             // A > 128-bit bignum cursor (3 limbs) must be rejected as BadMap.
             let wide = dreamvm_core_heap::bigint::from_sign_and_limbs(
@@ -1787,9 +1889,12 @@ fn maps_to_list_accepts_boxed_bigint_iterator_cursor() {
                 &[0, 0, 1],
             );
             let bad_iter = env.ctx.heap.alloc_cons(wide, map);
-            let bad_res = (to_list.func)(&mut env, &[BifVal::from_raw_unchecked_call(bad_iter)])
-                .into_result()
-                .err();
+            let bad_res = (to_list.func)(
+                &mut env,
+                &[BifVal::from_raw_unchecked_call(BIF_RAW, bad_iter)],
+            )
+            .into_result()
+            .err();
             (res, bad_res)
         })
         .unwrap()

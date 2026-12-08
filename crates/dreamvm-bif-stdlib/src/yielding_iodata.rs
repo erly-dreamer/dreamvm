@@ -13,7 +13,7 @@ use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, RawWord, TAG_CONS};
 
 use dreamvm_core_bif::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifErr, BifRet};
 
 /// Iolist work units per reduction (`>> 4`).
 const IOLIST_UNITS_PER_RED_SHIFT: u32 = 4;
@@ -378,6 +378,7 @@ impl CoreYieldingBif for IolistToBinary {
 pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'call> {
     if list.is_nil() {
         return BifRet::ok(dreamvm_core_bif::BifVal::from_raw_unchecked_call(
+            BIF_RAW,
             alloc_binary_raw(&mut ctx.heap, &[]),
         ));
     }
@@ -388,7 +389,9 @@ pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'
         && tail.is_nil()
         && is_whole_byte_bitstring(&ctx.heap, head)
     {
-        return BifRet::ok(dreamvm_core_bif::BifVal::from_raw_unchecked_call(head));
+        return BifRet::ok(dreamvm_core_bif::BifVal::from_raw_unchecked_call(
+            BIF_RAW, head,
+        ));
     }
     let quota_cap = if dreamvm_core_heap::quota::has_active_isolate_quota() {
         dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
@@ -447,7 +450,9 @@ pub fn list_to_binary<'call>(ctx: &mut BifCtx<'call>, list: RawWord) -> BifRet<'
         }
         Walked::Done => {
             match dreamvm_core_heap::binary::try_alloc_binary_raw(&mut ctx.heap, &buffer) {
-                Ok(raw) => BifRet::ok(dreamvm_core_bif::BifVal::from_raw_unchecked_call(raw)),
+                Ok(raw) => BifRet::ok(dreamvm_core_bif::BifVal::from_raw_unchecked_call(
+                    BIF_RAW, raw,
+                )),
                 Err(_) => BifRet::err(BifErr::SystemLimit),
             }
         }
@@ -524,6 +529,7 @@ pub fn checksum_bif<'call, C: Checksum>(
     }
     match walked {
         Walked::Done => BifRet::ok(dreamvm_core_bif::BifVal::from_raw_unchecked_call(
+            BIF_RAW,
             sum.finish(&mut ctx.heap),
         )),
         Walked::NotIodata => BifRet::err(BifErr::BadArg),

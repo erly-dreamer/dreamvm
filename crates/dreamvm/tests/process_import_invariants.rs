@@ -9,11 +9,12 @@
 #![cfg(all(feature = "actors", feature = "beam-core"))]
 #![forbid(unsafe_code)]
 
+use dreamvm_core_bif::BIF_RAW;
 use std::io;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use dreamvm::bif::{BifCtx, BifErr, BifRet, BifVal, bif};
+use dreamvm::bif::{BifEnv, BifErr, BifRet, BifVal, bif};
 use dreamvm::codec::ExceptionClass;
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
@@ -59,10 +60,15 @@ struct ServiceDiscount {
     service_fee: u64,
 }
 
-#[bif(module = "process_import_order_rules", name = "service_fee", arity = 1)]
-fn service_fee<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+#[bif(
+    raw,
+    module = "process_import_order_rules",
+    name = "service_fee",
+    arity = 1
+)]
+fn service_fee<'call>(_env: &mut BifEnv<'_, 'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     match args[0].as_small() {
-        Some(net) if net >= 0 => BifRet::ok(BifVal::small(net / 10)),
+        Some(net) if net >= 0 => BifRet::ok(BifVal::small(BIF_RAW, net / 10)),
         _ => BifRet::err(BifErr::BadArg),
     }
 }

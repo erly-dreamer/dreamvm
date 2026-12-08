@@ -26,7 +26,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 struct Gate(Mutex<Sender<()>>);
 
 /// `load_gate_native:started()` tells the test that `on_load` runs.
-#[bif(module = "load_gate_native", name = "started", arity = 0)]
+#[bif(raw, module = "load_gate_native", name = "started", arity = 0)]
 fn started<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     _args: &[BifVal<'call>],

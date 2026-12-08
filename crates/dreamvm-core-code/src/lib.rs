@@ -6259,7 +6259,7 @@ impl CodeServer {
         self.shared.sandbox_is_trusted.load(Ordering::Acquire)
     }
 
-    /// Fast `O(1)` check returning `true` when same-pid reentrant `#[bif(typed)]` calls
+    /// Fast `O(1)` check returning `true` when same-pid reentrant `#[bif]` calls
     /// (`Async` / `Fiber`) and reentrant native callables are permitted by the active
     /// [`dreamvm_core_bif::SandboxPolicy`].
     #[inline]

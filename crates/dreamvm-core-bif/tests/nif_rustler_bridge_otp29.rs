@@ -15,7 +15,7 @@ use dreamvm_core_bif::nif_rustler_bridge::{
     RegionOwnerNifExt, ResourceTableRef, TermType, Truthy, invoke_rustler_nif,
     invoke_rustler_nif_with_exception, is_immediate_word, nif_add_i64_probe, with_nif_env,
 };
-use dreamvm_core_bif::{BifErr, BifRet, BifVal, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal, RegionOwnerBifExt};
 use dreamvm_core_heap::binary::offheap_buffer_ptr;
 use dreamvm_core_heap::cold_resources::{ResourceArc, SharedColdResourceTable};
 use dreamvm_core_heap::{AllocCategory, Binary, Processes, RegionOwner};
@@ -80,8 +80,10 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
     // Probe: valid i64 sum
     let (ret_ok, ov) = owner
         .with_bif_ctx(|ctx| {
-            let args = [BifVal::small(19), BifVal::small(23)];
-            nif_add_i64_probe(ctx, &args).into_result().map(|v| v.raw())
+            let args = [BifVal::small(BIF_RAW, 19), BifVal::small(BIF_RAW, 23)];
+            nif_add_i64_probe(ctx, &args)
+                .into_result()
+                .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
         })
         .unwrap();
     assert!(ov.is_none());
@@ -92,8 +94,10 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
         .with_bif_ctx(|ctx| {
             let max_raw = dreamvm_core_heap::bigint::from_i64(&mut ctx.heap, i64::MAX);
             let max_w = ctx.brand_raw(max_raw);
-            let args = [max_w, BifVal::small(1)];
-            nif_add_i64_probe(ctx, &args).into_result().map(|v| v.raw())
+            let args = [max_w, BifVal::small(BIF_RAW, 1)];
+            nif_add_i64_probe(ctx, &args)
+                .into_result()
+                .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
         })
         .unwrap();
     assert_eq!(ret_ovf, Err(BifErr::BadArg));
@@ -127,7 +131,7 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
         .with_bif_ctx(|ctx| {
             invoke_rustler_nif(ctx, &atoms, ResourceTableRef::None, &[], nif_atom_ret)
                 .into_result()
-                .map(|v| v.raw())
+                .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
         })
         .unwrap();
     assert_eq!(r_atom.unwrap().as_atom(), Some(atoms.intern("not_found")));
@@ -136,7 +140,7 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
         .with_bif_ctx(|ctx| {
             invoke_rustler_nif(ctx, &atoms, ResourceTableRef::None, &[], nif_badarg_ret)
                 .into_result()
-                .map(|v| v.raw())
+                .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
         })
         .unwrap();
     assert_eq!(r_badarg, Err(BifErr::BadArg));
@@ -145,7 +149,7 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
         .with_bif_ctx(|ctx| {
             invoke_rustler_nif(ctx, &atoms, ResourceTableRef::None, &[], nif_term_ret)
                 .into_result()
-                .map(|v| v.raw())
+                .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
         })
         .unwrap();
     let err_tup_raw = r_term.unwrap();
@@ -170,7 +174,7 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
                 nif_raise_atom,
             )
             .into_result()
-            .map(|v| v.raw())
+            .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
         })
         .unwrap();
     assert_eq!(r_raise_atom, Err(BifErr::BadMap));
@@ -188,7 +192,7 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
                 nif_raise_term,
             )
             .into_result()
-            .map(|v| v.raw())
+            .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
         })
         .unwrap();
     assert_eq!(r_raise_term, Err(BifErr::BadArg));
@@ -206,7 +210,7 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
         .with_bif_ctx(|ctx| {
             invoke_rustler_nif(ctx, &atoms, ResourceTableRef::None, &[], nif_badarg_sticky)
                 .into_result()
-                .map(|v| v.raw())
+                .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
         })
         .unwrap();
     assert_eq!(r_sticky, Err(BifErr::BadArg));
@@ -223,7 +227,7 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
                 nif_panics,
             )
             .into_result()
-            .map(|v| v.raw())
+            .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
         })
         .unwrap();
     assert_eq!(r_panic, Err(BifErr::BadArg));
@@ -1145,11 +1149,11 @@ fn adversarial_boxed_hamt_gc_relocation_dedup_utf8_improper_list_and_pin_stabili
     // 8. Improper list `[1, 2 | 3]` + `serde_badarg_then_raise` + `> 255`-char atom checks + `Slab::copy_into_env` keep-ref
     owner
         .with_bif_ctx(|ctx| {
-            let tail = BifVal::small(3);
-            let c2 = ctx.cons(BifVal::small(2), tail);
-            let improper = ctx.cons(BifVal::small(1), c2);
+            let tail = BifVal::small(BIF_RAW, 3);
+            let c2 = ctx.cons(BifVal::small(BIF_RAW, 2), tail);
+            let improper = ctx.cons(BifVal::small(BIF_RAW, 1), c2);
             with_nif_env(ctx, &atoms, ResourceTableRef::None, None, |env| {
-                let imp_t = env.brand_raw(improper.raw());
+                let imp_t = env.brand_raw(improper.raw(dreamvm_core_bif::BIF_RAW));
                 assert_eq!(imp_t.get_type(), TermType::List);
                 assert!(imp_t.list_length().is_err());
                 assert!(imp_t.list_reverse().is_err());
@@ -1515,7 +1519,7 @@ fn invoke_rustler_nif_catches_panicking_error_encoders() {
                     nif_fn,
                 )
                 .into_result()
-                .map(|v| v.raw())
+                .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
             })
             .unwrap();
         assert_eq!(ret, Err(BifErr::BadArg));

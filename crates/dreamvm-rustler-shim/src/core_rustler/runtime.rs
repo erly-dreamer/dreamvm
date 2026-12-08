@@ -12,7 +12,7 @@ use dreamvm_core_bif::nif_rustler_bridge::{
     ActiveExportFn, DetachedArena, DetachedTermSlab, MakeExportStubFn, NifError, ResourceTableRef,
     with_nif_env,
 };
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_heap::cold_resources::{
     ResourceArc as ColdResourceArc, ResourceLayoutMeta, ResourceMonitor, SharedColdResourceTable,
 };
@@ -1974,12 +1974,12 @@ impl<'ctx, 'call, 'vm> NifCallCtx<'ctx, 'call, 'vm> {
     #[inline(always)]
     #[must_use]
     pub fn from_core_bif_env(env: &'ctx mut CoreBifEnv<'_, 'call, 'vm>) -> Self {
-        let caller_pid = env.self_pid.as_pid().map(|_| env.self_pid);
+        let caller_pid = env.meta.self_pid.as_pid().map(|_| env.meta.self_pid);
         Self {
             ctx: env.ctx,
-            atoms: env.atoms,
-            resources: env.resources,
-            ets: Some(env.ets),
+            atoms: env.meta.atoms,
+            resources: env.meta.resources,
+            ets: Some(env.meta.ets),
             caller_pid,
         }
     }
@@ -2111,26 +2111,62 @@ pub(crate) fn run_core_nif_on_ctx_with_host_ops<'ctx, 'call, 'vm>(
             let _caught = CaughtDispatch::new();
             let res = catch_unwind(AssertUnwindSafe(|| match args {
                 [] => nif_fn(env, &[]),
-                [a0] => nif_fn(env, &[Term { env, raw: a0.raw() }]),
+                [a0] => nif_fn(
+                    env,
+                    &[Term {
+                        env,
+                        raw: a0.raw(dreamvm_core_bif::BIF_RAW),
+                    }],
+                ),
                 [a0, a1] => nif_fn(
                     env,
-                    &[Term { env, raw: a0.raw() }, Term { env, raw: a1.raw() }],
+                    &[
+                        Term {
+                            env,
+                            raw: a0.raw(dreamvm_core_bif::BIF_RAW),
+                        },
+                        Term {
+                            env,
+                            raw: a1.raw(dreamvm_core_bif::BIF_RAW),
+                        },
+                    ],
                 ),
                 [a0, a1, a2] => nif_fn(
                     env,
                     &[
-                        Term { env, raw: a0.raw() },
-                        Term { env, raw: a1.raw() },
-                        Term { env, raw: a2.raw() },
+                        Term {
+                            env,
+                            raw: a0.raw(dreamvm_core_bif::BIF_RAW),
+                        },
+                        Term {
+                            env,
+                            raw: a1.raw(dreamvm_core_bif::BIF_RAW),
+                        },
+                        Term {
+                            env,
+                            raw: a2.raw(dreamvm_core_bif::BIF_RAW),
+                        },
                     ],
                 ),
                 [a0, a1, a2, a3] => nif_fn(
                     env,
                     &[
-                        Term { env, raw: a0.raw() },
-                        Term { env, raw: a1.raw() },
-                        Term { env, raw: a2.raw() },
-                        Term { env, raw: a3.raw() },
+                        Term {
+                            env,
+                            raw: a0.raw(dreamvm_core_bif::BIF_RAW),
+                        },
+                        Term {
+                            env,
+                            raw: a1.raw(dreamvm_core_bif::BIF_RAW),
+                        },
+                        Term {
+                            env,
+                            raw: a2.raw(dreamvm_core_bif::BIF_RAW),
+                        },
+                        Term {
+                            env,
+                            raw: a3.raw(dreamvm_core_bif::BIF_RAW),
+                        },
                     ],
                 ),
                 _ if args.len() <= 8 => {
@@ -2139,14 +2175,19 @@ pub(crate) fn run_core_nif_on_ctx_with_host_ops<'ctx, 'call, 'vm>(
                         raw: RawWord::nil(),
                     }; 8];
                     for (dst, src) in stack.iter_mut().zip(args.iter()) {
-                        dst.raw = src.raw();
+                        dst.raw = src.raw(dreamvm_core_bif::BIF_RAW);
                     }
                     let slice = stack.get(..args.len()).unwrap_or(&[]);
                     nif_fn(env, slice)
                 }
                 _ => {
-                    let vec_args: Vec<Term<'_>> =
-                        args.iter().map(|a| Term { env, raw: a.raw() }).collect();
+                    let vec_args: Vec<Term<'_>> = args
+                        .iter()
+                        .map(|a| Term {
+                            env,
+                            raw: a.raw(dreamvm_core_bif::BIF_RAW),
+                        })
+                        .collect();
                     nif_fn(env, &vec_args)
                 }
             }));
@@ -2156,7 +2197,7 @@ pub(crate) fn run_core_nif_on_ctx_with_host_ops<'ctx, 'call, 'vm>(
                     if direct.is_badarg_marked() {
                         lower_marked_refusal(env)
                     } else {
-                        BifRet::ok(BifVal::from_raw_unchecked_call(term.raw))
+                        BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, term.raw))
                     }
                 }
                 Ok(Err(Error::BadArg)) => BifRet::err(BifErr::BadArg),
@@ -2217,7 +2258,7 @@ fn lower_core_nif_err<'call>(
                 lower_marked_refusal(env)
             } else {
                 match bridge.intern_atom(name) {
-                    Ok(id) => BifRet::ok(BifVal::atom(id)),
+                    Ok(id) => BifRet::ok(BifVal::atom(BIF_RAW, id)),
                     Err(refusal) => lower_atom_refusal(&refusal),
                 }
             }
@@ -2228,7 +2269,7 @@ fn lower_core_nif_err<'call>(
                     lower_marked_refusal(env)
                 } else {
                     let tup = bridge.tuple2_raw(RawWord::atom(ATOM_ERROR), payload_raw);
-                    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+                    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
                 }
             }
             Err(()) => lower_core_nif_panic(atoms, raised_out),
@@ -2632,7 +2673,7 @@ where
                     Arc::clone(&domain.table),
                 );
                 let saved = staging
-                    .save(bridge_env.brand_raw(arg.raw()))
+                    .save(bridge_env.brand_raw(arg.raw(dreamvm_core_bif::BIF_RAW)))
                     .map_err(|_| ())?;
                 let slab = staging.extract_detached(&saved).map_err(|_| ())?;
                 slabs.push(slab);
@@ -2855,7 +2896,7 @@ pub fn resume_dirty_core_nif_on_caller<'call>(
             ResourceTableRef::Shared(&domain.table),
             None,
             |bridge_env| match slab.copy_into_env(bridge_env) {
-                Ok(term) => BifRet::ok(BifVal::from_raw_unchecked_call(term.raw())),
+                Ok(term) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, term.raw())),
                 Err(_) => BifRet::err(BifErr::BadArg),
             },
         ),

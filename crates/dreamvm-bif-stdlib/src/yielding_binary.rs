@@ -13,7 +13,7 @@ use dreamvm_core_heap::{OriginAlloc, ProcWordVec, Processes};
 use dreamvm_core_word::{AtomTable, RawWord};
 
 use dreamvm_core_bif::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifErr, BifRet};
 
 /// Search bytes scanned per reduction (`>> 8`).
 const BYTES_PER_RED_SHIFT: u32 = 8;
@@ -221,7 +221,7 @@ impl BinarySearch {
                             ctx.charge_work(extra);
                         }
                         return BifRet::ok(dreamvm_core_bif::BifVal::from_raw_unchecked_call(
-                            result,
+                            BIF_RAW, result,
                         ));
                     }
                     CoreYieldStep::Yielded { reductions: r }

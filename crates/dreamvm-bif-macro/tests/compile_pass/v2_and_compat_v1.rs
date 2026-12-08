@@ -9,7 +9,7 @@ use r#type::{BifCtx, BifDeclaration, BifRet, BifVal, CoreBifEnv, CoreBifFn};
 
 bif_module!("default_mod");
 
-#[bif(name = "stmt_default", arity = 1)]
+#[bif(raw, name = "stmt_default", arity = 1)]
 fn stmt_default<'call>(ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     ctx.charge_bytes(256);
     ctx.charge_items(32);
@@ -22,7 +22,7 @@ mod inventory {
     pub const MOD: &str = "inv_mod";
 }
 
-#[bif(module = crate::inventory::MOD, name = "inv_default", arity = 1)]
+#[bif(raw, module = crate::inventory::MOD, name = "inv_default", arity = 1)]
 fn inv_default<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }
@@ -31,33 +31,33 @@ bif_module! {
     module: "grouped_mod",
     capability: "demo_cap",
 
-    #[bif(arity = 1)]
+    #[bif(raw, arity = 1)]
     fn grouped_id<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
         BifRet::ok(args[0])
     }
 }
 
-#[bif(module = "erlang", name = "v2_id", arity = 1)]
+#[bif(raw, module = "erlang", name = "v2_id", arity = 1)]
 fn v2_id<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }
 
-#[bif(module = "erlang", name = "v2_self", arity = 0, wants_process = true)]
+#[bif(raw, module = "erlang", name = "v2_self", arity = 0, wants_process = true)]
 fn v2_self<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let _ = env.self_pid;
+    let _ = env.meta.self_pid;
     BifRet::ok(BifVal::nil())
 }
 
 // Authored names that match the generated shim's own parameters.
-#[bif(module = "erlang", name = "named_env", arity = 1)]
+#[bif(raw, module = "erlang", name = "named_env", arity = 1)]
 fn env<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     BifRet::ok(args[0])
 }
 
-#[bif(module = "erlang", name = "named_args", arity = 0, wants_process = true)]
+#[bif(raw, module = "erlang", name = "named_args", arity = 0, wants_process = true)]
 fn args<'ctx, 'call, 'vm>(
     _env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     _args: &[BifVal<'call>],

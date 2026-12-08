@@ -26,7 +26,7 @@ fn generate(kind: &str, name: &str) -> (tempfile::TempDir, PathBuf) {
     assert!(String::from_utf8_lossy(&output.stdout).contains(&next));
     assert_contains(
         &project.join("native/service/src/lib.rs"),
-        "#[bif(module = \"dreamvm_math\", typed)]",
+        "#[bif(module = \"dreamvm_math\")]",
     );
     (temp, project)
 }

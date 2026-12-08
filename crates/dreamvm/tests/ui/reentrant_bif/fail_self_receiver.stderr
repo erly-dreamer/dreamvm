@@ -1,4 +1,4 @@
-error: reentrant #[bif(typed)] callbacks cannot take a `self` receiver; define a free function taking the context as its first parameter
+error: reentrant #[bif] callbacks cannot take a `self` receiver; define a free function taking the context as its first parameter
  --> tests/ui/reentrant_bif/fail_self_receiver.rs:7:20
   |
 7 |     pub async fn f(&self, cx: &mut BifAsyncCtx<'_>) -> u64 {

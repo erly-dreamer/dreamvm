@@ -17,10 +17,10 @@ rather than of individual loops. For synchronous Rust functions registered with
 from observed thread CPU time and shallow input byte size:
 
 ```rust
-use dreamvm::bif::{BifCtx, BifRet, BifVal, bif};
+use dreamvm::bif::{BifEnv, BifRet, BifVal, bif};
 
-#[bif(module = "my_codec", arity = 1)]
-fn transform<'call>(ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+#[bif(raw, module = "my_codec", arity = 1)]
+fn transform<'call>(ctx: &mut BifEnv<'_, 'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     // Optional: when output or internal work grows faster than input size
     // (for example, decompressing a small header into a large payload),
     // report the extra work explicitly:
@@ -43,7 +43,7 @@ routinely exceeds `1 ms`. Work that cannot stay sub-millisecond belongs off the
 normal scheduler thread: use an `Async` process home for non-blocking async
 I/O that awaits and yields, or move
 synchronous blocking CPU or syscall work to a `Thread` process home, a blocking
-pool, a `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]` function, or
+pool, a `#[bif(..., schedule = "dirty_cpu" | "dirty_io")]` function, or
 a `#[rustler::nif(schedule = "DirtyCpu" | "DirtyIo")]` NIF. See
 [Process homes](process-homes.md).
 

@@ -1,6 +1,6 @@
 use dreamvm::bif::{BifAsyncCtx, bif};
 
-#[bif(module = "m", typed)]
+#[bif(module = "m")]
 pub async unsafe fn f(cx: &mut BifAsyncCtx<'_>) -> u64 {
     let _ = cx;
     0

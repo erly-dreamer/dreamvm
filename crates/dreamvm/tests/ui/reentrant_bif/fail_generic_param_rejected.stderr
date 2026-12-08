@@ -1,4 +1,4 @@
-error: reentrant #[bif(typed)] callbacks cannot declare generic type, lifetime, or const parameters; use concrete owned argument types and an elided context lifetime (`&mut BifAsyncCtx<'_>`)
+error: reentrant #[bif] callbacks cannot declare generic type, lifetime, or const parameters; use concrete owned argument types and an elided context lifetime (`&mut BifAsyncCtx<'_>`)
  --> tests/ui/reentrant_bif/fail_generic_param_rejected.rs:4:15
   |
 4 | pub async fn f<T>(cx: &mut BifAsyncCtx<'_>, x: T) -> u64 {

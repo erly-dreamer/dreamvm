@@ -15,7 +15,7 @@ use std::sync::Arc;
 use dreamvm_bif_macro::bif;
 use dreamvm_core_actor::LingeringCodeProcess;
 use dreamvm_core_bif::registry::{CoreBifRegistry, DevCrateBifSummary};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal, CoreBifEnv};
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_word::RawWord;
 use dreamvm_nif::imports::registered_beam_module_imports;
@@ -37,11 +37,11 @@ fn collect_dangling_imports(
     let mut out = Vec::new();
     for import in registered_beam_module_imports() {
         let Some(loaded) =
-            lookup_atom_existing(env.atoms, import.module).and_then(|m| code.get_active(m))
+            lookup_atom_existing(env.meta.atoms, import.module).and_then(|m| code.get_active(m))
         else {
             continue;
         };
-        let exported = lookup_atom_existing(env.atoms, import.function)
+        let exported = lookup_atom_existing(env.meta.atoms, import.function)
             .zip(u8::try_from(import.arity).ok())
             .is_some_and(|(function, arity)| loaded.find_export(function, arity).is_some());
         if !exported {
@@ -54,11 +54,11 @@ fn collect_dangling_imports(
     }
     for (mod_name, fun_name, arity) in dev_dynamic_beam_imports_snapshot() {
         let Some(loaded) =
-            lookup_atom_existing(env.atoms, &mod_name).and_then(|m| code.get_active(m))
+            lookup_atom_existing(env.meta.atoms, &mod_name).and_then(|m| code.get_active(m))
         else {
             continue;
         };
-        let exported = lookup_atom_existing(env.atoms, &fun_name)
+        let exported = lookup_atom_existing(env.meta.atoms, &fun_name)
             .zip(u8::try_from(arity).ok())
             .is_some_and(|(function, a)| loaded.find_export(function, a).is_some());
         let triple = (mod_name, fun_name, arity);
@@ -153,7 +153,7 @@ fn unpack_cur_mfa(packed: u64) -> Option<(u32, u32, u8)> {
 }
 
 fn build_code_info_all(env: &mut CoreBifEnv<'_, '_, '_>) -> Result<RawWord, BifErr> {
-    let host = NativeChildHost::for_vm(env.atoms);
+    let host = NativeChildHost::for_vm(env.meta.atoms);
     let code = host
         .as_ref()
         .and_then(|h| h.node.core().current_code_server());
@@ -167,7 +167,7 @@ fn build_code_info_all(env: &mut CoreBifEnv<'_, '_, '_>) -> Result<RawWord, BifE
         Some(cs) => cs
             .modules_with_old_code()
             .into_iter()
-            .filter_map(|(mod_atom, _)| env.atoms.resolve(mod_atom))
+            .filter_map(|(mod_atom, _)| env.meta.atoms.resolve(mod_atom))
             .collect(),
         None => Vec::new(),
     };
@@ -258,7 +258,7 @@ fn build_code_info_all(env: &mut CoreBifEnv<'_, '_, '_>) -> Result<RawWord, BifE
 /// resource layouts, stale handles, and dangling imports.
 ///
 /// stability: experimental
-#[bif(module = "dreamvm", name = "code_info", arity = 0)]
+#[bif(raw, module = "dreamvm", name = "code_info", arity = 0)]
 fn dreamvm_code_info_all<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -359,12 +359,12 @@ fn build_code_info_crate(
 /// no loaded module or dev crate matches.
 ///
 /// stability: experimental
-#[bif(module = "dreamvm", name = "code_info", arity = 1)]
+#[bif(raw, module = "dreamvm", name = "code_info", arity = 1)]
 fn dreamvm_code_info_one<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(arg) = args.first().map(|v| v.raw()) else {
+    let Some(arg) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let target_str = if let Some(a) = env.atom_str(arg) {
@@ -378,11 +378,11 @@ fn dreamvm_code_info_one<'call>(
         return BifRet::err(BifErr::BadArg);
     };
 
-    let host = NativeChildHost::for_vm(env.atoms);
+    let host = NativeChildHost::for_vm(env.meta.atoms);
     if let Some(host_ref) = host.as_ref()
         && let Some(cs) = host_ref.node.core().current_code_server()
     {
-        let mod_lookup = lookup_atom_existing(env.atoms, &target_str).and_then(|mod_atom| {
+        let mod_lookup = lookup_atom_existing(env.meta.atoms, &target_str).and_then(|mod_atom| {
             let (curr_id, old_id) = cs.module_versions_info(mod_atom)?;
             let lingering: Vec<LingeringCodeProcess> = match old_id {
                 Some(oid) => host_ref
@@ -396,8 +396,9 @@ fn dreamvm_code_info_one<'call>(
             let old_mod = old_id.and_then(|oid| cs.get_arc_by_id(oid).cloned());
             let mut sites = Vec::with_capacity(lingering.len());
             for proc_entry in lingering {
-                let mfa = unpack_cur_mfa(proc_entry.cur_mfa_packed)
-                    .and_then(|(m, f, a)| Some((env.atoms.resolve(m)?, env.atoms.resolve(f)?, a)));
+                let mfa = unpack_cur_mfa(proc_entry.cur_mfa_packed).and_then(|(m, f, a)| {
+                    Some((env.meta.atoms.resolve(m)?, env.meta.atoms.resolve(f)?, a))
+                });
                 let (file, line) = match old_mod.as_ref() {
                     Some(m) if proc_entry.pc > 0 => match m.source_location(proc_entry.pc) {
                         Some((fb, ln)) => ((!fb.is_empty()).then(|| fb.to_vec()), ln),

@@ -1,4 +1,4 @@
-error: reentrant #[bif(typed)] callbacks cannot borrow `&str` or `&[u8]` from the caller's heap; use `String` or `dreamvm::codec::Bytes` instead
+error: reentrant #[bif] callbacks cannot borrow `&str` or `&[u8]` from the caller's heap; use `String` or `dreamvm::codec::Bytes` instead
  --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:4:45
   |
 4 | pub async fn f(cx: &mut BifAsyncCtx<'_>, s: &str) -> u64 {

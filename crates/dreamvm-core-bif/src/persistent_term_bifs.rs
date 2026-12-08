@@ -1,5 +1,5 @@
 //! Direct `CoreBifRegistration` entries for `persistent_term:*` backed by
-//! `CoreBifEnv::persistent_terms` (`CorePersistentTermTable`). Lookups return the
+//! `CoreBifMeta::persistent_terms` (`CorePersistentTermTable`). Lookups return the
 //! stored literal itself; a caller whose literal snapshot does not yet resolve it
 //! adopts a covering one when the BIF's heap scope ends. An environment without a
 //! table, which only a test harness builds, raises `error(notsup)`.
@@ -9,11 +9,14 @@ use dreamvm_core_word::{ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord};
 
 use crate::registry::{CoreBifEnv, CoreBifRegistration};
 use crate::yielding::{ExcClass, raise_cold_raw};
-use crate::{BifErr, BifRet, BifVal};
+use crate::{BIF_RAW, BifErr, BifRet, BifVal};
 
 /// `error(notsup)`: the environment has no `persistent_term` table.
 fn notsup<'call>(env: &CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
-    raise_cold_raw(ExcClass::Error, RawWord::atom(env.atoms.intern("notsup")))
+    raise_cold_raw(
+        ExcClass::Error,
+        RawWord::atom(env.meta.atoms.intern("notsup")),
+    )
 }
 
 fn cbif_pt_get_0<'call>(
@@ -23,11 +26,11 @@ fn cbif_pt_get_0<'call>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    let Some(table) = env.persistent_terms else {
+    let Some(table) = env.meta.persistent_terms else {
         return notsup(env);
     };
     match table.get_all(&mut env.ctx.heap) {
-        Ok(list) => BifRet::ok(BifVal::from_raw_unchecked_call(list)),
+        Ok(list) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, list)),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }
 }
@@ -39,11 +42,11 @@ fn cbif_pt_get_1<'call>(
     let [key] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(table) = env.persistent_terms else {
+    let Some(table) = env.meta.persistent_terms else {
         return notsup(env);
     };
-    match table.get(&mut env.ctx.heap, env.atoms, key.raw()) {
-        Some(v) => BifRet::ok(BifVal::from_raw_unchecked_call(v)),
+    match table.get(&mut env.ctx.heap, env.meta.atoms, key.raw(BIF_RAW)) {
+        Some(v) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, v)),
         None => BifRet::err(BifErr::BadArg),
     }
 }
@@ -55,11 +58,11 @@ fn cbif_pt_get_2<'call>(
     let [key, default] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(table) = env.persistent_terms else {
+    let Some(table) = env.meta.persistent_terms else {
         return notsup(env);
     };
-    match table.get(&mut env.ctx.heap, env.atoms, key.raw()) {
-        Some(v) => BifRet::ok(BifVal::from_raw_unchecked_call(v)),
+    match table.get(&mut env.ctx.heap, env.meta.atoms, key.raw(BIF_RAW)) {
+        Some(v) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, v)),
         None => BifRet::ok(*default),
     }
 }
@@ -71,11 +74,16 @@ fn cbif_pt_put_2<'call>(
     let [key, val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(table) = env.persistent_terms else {
+    let Some(table) = env.meta.persistent_terms else {
         return notsup(env);
     };
-    match table.put(&mut env.ctx.heap, env.atoms, key.raw(), val.raw()) {
-        Ok(ok_w) => BifRet::ok(BifVal::from_raw_unchecked_call(ok_w)),
+    match table.put(
+        &mut env.ctx.heap,
+        env.meta.atoms,
+        key.raw(BIF_RAW),
+        val.raw(BIF_RAW),
+    ) {
+        Ok(ok_w) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, ok_w)),
         Err(_) => BifRet::err(BifErr::BadArg),
     }
 }
@@ -87,13 +95,19 @@ fn cbif_pt_put_new_2<'call>(
     let [key, val] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(table) = env.persistent_terms else {
+    let Some(table) = env.meta.persistent_terms else {
         return notsup(env);
     };
-    match table.put_new(&mut env.ctx.heap, env.atoms, key.raw(), val.raw()) {
-        Ok(PersistentPutNewResult::Ok) => {
-            BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK)))
-        }
+    match table.put_new(
+        &mut env.ctx.heap,
+        env.meta.atoms,
+        key.raw(BIF_RAW),
+        val.raw(BIF_RAW),
+    ) {
+        Ok(PersistentPutNewResult::Ok) => BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord::atom(ATOM_OK),
+        )),
         Ok(PersistentPutNewResult::Conflict) | Err(_) => BifRet::err(BifErr::BadArg),
     }
 }
@@ -105,12 +119,15 @@ fn cbif_pt_erase_1<'call>(
     let [key] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(table) = env.persistent_terms else {
+    let Some(table) = env.meta.persistent_terms else {
         return notsup(env);
     };
-    let erased = table.erase(&mut env.ctx.heap, env.atoms, key.raw());
+    let erased = table.erase(&mut env.ctx.heap, env.meta.atoms, key.raw(BIF_RAW));
     let atom = if erased { ATOM_TRUE } else { ATOM_FALSE };
-    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(atom)))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        RawWord::atom(atom),
+    ))
 }
 
 fn cbif_pt_info_0<'call>(
@@ -120,11 +137,11 @@ fn cbif_pt_info_0<'call>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArity);
     }
-    let Some(table) = env.persistent_terms else {
+    let Some(table) = env.meta.persistent_terms else {
         return notsup(env);
     };
-    match table.info_map(&mut env.ctx.heap, env.atoms) {
-        Ok(map_w) => BifRet::ok(BifVal::from_raw_unchecked_call(map_w)),
+    match table.info_map(&mut env.ctx.heap, env.meta.atoms) {
+        Ok(map_w) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, map_w)),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }
 }

@@ -1,4 +1,4 @@
-//! Stage 3A conformance matrix for same-pid BEAM-reentrant `#[bif(typed)]`
+//! Stage 3A conformance matrix for same-pid BEAM-reentrant `#[bif]`
 //! (`Async`, `Fiber`, and `Thread`), unified cross-language `ActivationStack`,
 //! one-shot `BeamDecode`, all 6 non-guard call sites across interpreter & warm
 //! JIT, dev hot-reload dispatch races, `ThreadTierPool` saturation, mailbox &
@@ -475,6 +475,7 @@ const SITES_ERL: &str = r#"-module(reent_conf_sites).
     priv_fiber/1,
     priv_thread/1,
     warmup_loop/2,
+    catch_raw_bif/2,
     run_all_sites/2
 ]).
 -nifs([priv_async/1, priv_fiber/1, priv_thread/1]).
@@ -527,6 +528,13 @@ site6_undef_lambda(StaleFun) ->
         StaleFun(77)
     after
         erlang:process_flag(error_handler, Old)
+    end.
+
+catch_raw_bif(Class, Reason) ->
+    try raw_bif_conformance:fail(Class, Reason) of
+        Value -> {returned, Value}
+    catch
+        RaisedClass:RaisedReason -> {RaisedClass, RaisedReason}
     end.
 
 warmup_loop(0, Acc) -> Acc;
@@ -729,7 +737,7 @@ impl CoreJitBackend for ConformanceJitBackend {
 }
 
 // ============================================================================
-// Shared Request, `#[import(process)]`, & Reentrant `#[bif(typed)]` Definitions
+// Shared Request, `#[import(process)]`, & Reentrant `#[bif]` Definitions
 // ============================================================================
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
@@ -753,7 +761,7 @@ type RaiiCaseOut = (Atom, (Atom, Atom), Vec<(Atom, Atom, OwnedTerm)>);
 type NestInnerOut = (Pid, Vec<Atom>, Vec<(Atom, Atom)>);
 type NestCaseOut = (Pid, NestInnerOut);
 
-#[bif(module = "reent_conf_surface", name = "async_surface", typed)]
+#[bif(module = "reent_conf_surface", name = "async_surface")]
 pub async fn reent_conf_async_surface(
     cx: &mut BifAsyncCtx<'_>,
     srv: Pid,
@@ -863,7 +871,6 @@ pub async fn reent_conf_async_surface(
 #[bif(
     module = "reent_conf_surface",
     name = "fiber_surface",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_fiber_surface(
@@ -953,7 +960,6 @@ pub fn reent_conf_fiber_surface(
 #[bif(
     module = "reent_conf_surface",
     name = "thread_surface",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_thread_surface(
@@ -1053,7 +1059,7 @@ static RAII_DROP_ASYNC: AtomicUsize = AtomicUsize::new(0);
 static RAII_DROP_FIBER: AtomicUsize = AtomicUsize::new(0);
 static RAII_DROP_THREAD: AtomicUsize = AtomicUsize::new(0);
 
-#[bif(module = "reent_conf_raii", name = "raii_async", typed)]
+#[bif(module = "reent_conf_raii", name = "raii_async")]
 pub async fn reent_conf_raii_async(
     cx: &mut BifAsyncCtx<'_>,
     tag: Atom,
@@ -1063,12 +1069,7 @@ pub async fn reent_conf_raii_async(
     Ok(val)
 }
 
-#[bif(
-    module = "reent_conf_raii",
-    name = "raii_fiber",
-    typed,
-    schedule = "fiber"
-)]
+#[bif(module = "reent_conf_raii", name = "raii_fiber", schedule = "fiber")]
 pub fn reent_conf_raii_fiber(
     cx: &mut BifFiberCtx<'_>,
     tag: Atom,
@@ -1078,12 +1079,7 @@ pub fn reent_conf_raii_fiber(
     Ok(val)
 }
 
-#[bif(
-    module = "reent_conf_raii",
-    name = "raii_thread",
-    typed,
-    schedule = "thread"
-)]
+#[bif(module = "reent_conf_raii", name = "raii_thread", schedule = "thread")]
 pub fn reent_conf_raii_thread(
     cx: &mut BifThreadCtx<'_>,
     tag: Atom,
@@ -1093,7 +1089,7 @@ pub fn reent_conf_raii_thread(
     Ok(val)
 }
 
-#[bif(module = "reent_conf_raii", name = "empty_trace_async", typed)]
+#[bif(module = "reent_conf_raii", name = "empty_trace_async")]
 pub async fn reent_conf_empty_trace_async(
     cx: &mut BifAsyncCtx<'_>,
 ) -> Result<OwnedTerm, BifCallError> {
@@ -1104,7 +1100,6 @@ pub async fn reent_conf_empty_trace_async(
 #[bif(
     module = "reent_conf_raii",
     name = "empty_trace_fiber",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_empty_trace_fiber(cx: &mut BifFiberCtx<'_>) -> Result<OwnedTerm, BifCallError> {
@@ -1114,7 +1109,6 @@ pub fn reent_conf_empty_trace_fiber(cx: &mut BifFiberCtx<'_>) -> Result<OwnedTer
 #[bif(
     module = "reent_conf_raii",
     name = "empty_trace_thread",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_empty_trace_thread(cx: &mut BifThreadCtx<'_>) -> Result<OwnedTerm, BifCallError> {
@@ -1124,8 +1118,7 @@ pub fn reent_conf_empty_trace_thread(cx: &mut BifThreadCtx<'_>) -> Result<OwnedT
 #[bif(
     module = "reent_conf_err",
     name = "fail_bif_async",
-    error_info = "reent_conf_err_info",
-    typed
+    error_info = "reent_conf_err_info"
 )]
 pub async fn reent_conf_fail_bif_async(
     _cx: &mut BifAsyncCtx<'_>,
@@ -1138,7 +1131,6 @@ pub async fn reent_conf_fail_bif_async(
     module = "reent_conf_err",
     name = "fail_bif_fiber",
     error_info = "reent_conf_err_info",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_fail_bif_fiber(_cx: &mut BifFiberCtx<'_>, _x: i64) -> Result<i64, BifCallError> {
@@ -1149,7 +1141,6 @@ pub fn reent_conf_fail_bif_fiber(_cx: &mut BifFiberCtx<'_>, _x: i64) -> Result<i
     module = "reent_conf_err",
     name = "fail_bif_thread",
     error_info = "reent_conf_err_info",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_fail_bif_thread(
@@ -1162,8 +1153,7 @@ pub fn reent_conf_fail_bif_thread(
 #[bif(
     module = "reent_conf_err",
     name = "fail_codec_async",
-    error_info = "reent_conf_err_info",
-    typed
+    error_info = "reent_conf_err_info"
 )]
 pub async fn reent_conf_fail_codec_async(
     _cx: &mut BifAsyncCtx<'_>,
@@ -1178,8 +1168,7 @@ pub async fn reent_conf_fail_codec_async(
 #[bif(
     module = "reent_conf_err",
     name = "fail_panic_async",
-    error_info = "reent_conf_err_info",
-    typed
+    error_info = "reent_conf_err_info"
 )]
 pub async fn reent_conf_fail_panic_async(_cx: &mut BifAsyncCtx<'_>, _x: i64) -> i64 {
     panic!("panic_from_async")
@@ -1189,7 +1178,6 @@ pub async fn reent_conf_fail_panic_async(_cx: &mut BifAsyncCtx<'_>, _x: i64) -> 
     module = "reent_conf_err",
     name = "fail_panic_fiber",
     error_info = "reent_conf_err_info",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_fail_panic_fiber(_cx: &mut BifFiberCtx<'_>, _x: i64) -> i64 {
@@ -1200,7 +1188,6 @@ pub fn reent_conf_fail_panic_fiber(_cx: &mut BifFiberCtx<'_>, _x: i64) -> i64 {
     module = "reent_conf_err",
     name = "fail_panic_thread",
     error_info = "reent_conf_err_info",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_fail_panic_thread(_cx: &mut BifThreadCtx<'_>, _x: i64) -> i64 {
@@ -1210,8 +1197,7 @@ pub fn reent_conf_fail_panic_thread(_cx: &mut BifThreadCtx<'_>, _x: i64) -> i64 
 #[bif(
     module = "reent_conf_beam",
     name = "priv_err_stub_async",
-    visibility = "private_nif",
-    typed
+    visibility = "private_nif"
 )]
 pub async fn reent_conf_priv_err_async(
     _cx: &mut BifAsyncCtx<'_>,
@@ -1224,7 +1210,6 @@ pub async fn reent_conf_priv_err_async(
     module = "reent_conf_beam",
     name = "priv_err_stub_fiber",
     visibility = "private_nif",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_priv_err_fiber(_cx: &mut BifFiberCtx<'_>, _x: i64) -> Result<i64, BifCallError> {
@@ -1235,7 +1220,6 @@ pub fn reent_conf_priv_err_fiber(_cx: &mut BifFiberCtx<'_>, _x: i64) -> Result<i
     module = "reent_conf_beam",
     name = "priv_err_stub_thread",
     visibility = "private_nif",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_priv_err_thread(
@@ -1272,7 +1256,7 @@ define_counted_arg!(CountedDepthArg, DECODE_CNT_DEPTH);
 define_counted_arg!(CountedSatArg, DECODE_CNT_SAT);
 define_counted_arg!(CountedBareArg, DECODE_CNT_BARE);
 
-#[bif(module = "reent_conf_iso_probe", name = "async_plus1", typed)]
+#[bif(module = "reent_conf_iso_probe", name = "async_plus1")]
 pub async fn reent_conf_iso_probe_async(_cx: &mut BifAsyncCtx<'_>, x: i64) -> i64 {
     x + 1
 }
@@ -1280,14 +1264,13 @@ pub async fn reent_conf_iso_probe_async(_cx: &mut BifAsyncCtx<'_>, x: i64) -> i6
 #[bif(
     module = "reent_conf_iso_probe",
     name = "thread_plus1",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_iso_probe_thread(_cx: &mut BifThreadCtx<'_>, x: i64) -> i64 {
     x + 1
 }
 
-#[bif(module = "reent_conf_decode", name = "async_one_shot", typed)]
+#[bif(module = "reent_conf_decode", name = "async_one_shot")]
 pub async fn reent_conf_decode_async(_cx: &mut BifAsyncCtx<'_>, x: CountedAsyncArg) -> i64 {
     x.0 + 1
 }
@@ -1295,7 +1278,6 @@ pub async fn reent_conf_decode_async(_cx: &mut BifAsyncCtx<'_>, x: CountedAsyncA
 #[bif(
     module = "reent_conf_decode",
     name = "fiber_one_shot",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_decode_fiber(_cx: &mut BifFiberCtx<'_>, x: CountedFiberArg) -> i64 {
@@ -1305,14 +1287,13 @@ pub fn reent_conf_decode_fiber(_cx: &mut BifFiberCtx<'_>, x: CountedFiberArg) ->
 #[bif(
     module = "reent_conf_decode",
     name = "thread_one_shot",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_decode_thread(_cx: &mut BifThreadCtx<'_>, x: CountedThreadArg) -> i64 {
     x.0 + 1
 }
 
-#[bif(module = "reent_conf_decode", name = "sandbox_counted_async", typed)]
+#[bif(module = "reent_conf_decode", name = "sandbox_counted_async")]
 pub async fn reent_conf_sandbox_counted_async(
     _cx: &mut BifAsyncCtx<'_>,
     x: CountedSandboxArg,
@@ -1323,19 +1304,18 @@ pub async fn reent_conf_sandbox_counted_async(
 #[bif(
     module = "reent_conf_decode",
     name = "sandbox_counted_thread",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_sandbox_counted_thread(_cx: &mut BifThreadCtx<'_>, x: CountedSandboxArg) -> i64 {
     x.0
 }
 
-#[bif(module = "reent_conf_decode", name = "guard_counted", typed)]
+#[bif(module = "reent_conf_decode", name = "guard_counted")]
 pub async fn reent_conf_guard_counted(_cx: &mut BifAsyncCtx<'_>, x: CountedGuardArg) -> bool {
     x.0 > 0
 }
 
-#[bif(module = "reent_conf_decode", name = "bare_counted_async", typed)]
+#[bif(module = "reent_conf_decode", name = "bare_counted_async")]
 pub async fn reent_conf_bare_counted_async(_cx: &mut BifAsyncCtx<'_>, x: CountedBareArg) -> i64 {
     x.0
 }
@@ -1343,7 +1323,6 @@ pub async fn reent_conf_bare_counted_async(_cx: &mut BifAsyncCtx<'_>, x: Counted
 #[bif(
     module = "reent_conf_decode",
     name = "bare_counted_fiber",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_bare_counted_fiber(_cx: &mut BifFiberCtx<'_>, x: CountedBareArg) -> i64 {
@@ -1353,7 +1332,6 @@ pub fn reent_conf_bare_counted_fiber(_cx: &mut BifFiberCtx<'_>, x: CountedBareAr
 #[bif(
     module = "reent_conf_decode",
     name = "bare_counted_thread",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_bare_counted_thread(_cx: &mut BifThreadCtx<'_>, x: CountedBareArg) -> i64 {
@@ -1362,7 +1340,7 @@ pub fn reent_conf_bare_counted_thread(_cx: &mut BifThreadCtx<'_>, x: CountedBare
 
 // --- Section 3: All 6 call sites + native-only `error_handler:undefined_lambda/3` + bad tracers ---
 
-#[bif(module = "reent_conf_sites_bif", name = "pub_async", typed)]
+#[bif(module = "reent_conf_sites_bif", name = "pub_async")]
 pub async fn reent_conf_sites_pub_async(
     cx: &mut BifAsyncCtx<'_>,
     x: i64,
@@ -1376,7 +1354,6 @@ pub async fn reent_conf_sites_pub_async(
 #[bif(
     module = "reent_conf_sites_bif",
     name = "pub_fiber",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_sites_pub_fiber(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<i64, BifCallError> {
@@ -1387,7 +1364,6 @@ pub fn reent_conf_sites_pub_fiber(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<i6
 #[bif(
     module = "reent_conf_sites_bif",
     name = "pub_thread",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_sites_pub_thread(cx: &mut BifThreadCtx<'_>, x: i64) -> Result<i64, BifCallError> {
@@ -1398,8 +1374,7 @@ pub fn reent_conf_sites_pub_thread(cx: &mut BifThreadCtx<'_>, x: i64) -> Result<
 #[bif(
     module = "reent_conf_sites",
     name = "priv_async",
-    visibility = "private_nif",
-    typed
+    visibility = "private_nif"
 )]
 pub async fn reent_conf_sites_priv_async(
     cx: &mut BifAsyncCtx<'_>,
@@ -1415,7 +1390,6 @@ pub async fn reent_conf_sites_priv_async(
     module = "reent_conf_sites",
     name = "priv_fiber",
     visibility = "private_nif",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_sites_priv_fiber(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<i64, BifCallError> {
@@ -1427,7 +1401,6 @@ pub fn reent_conf_sites_priv_fiber(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<i
     module = "reent_conf_sites",
     name = "priv_thread",
     visibility = "private_nif",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_sites_priv_thread(
@@ -1439,7 +1412,7 @@ pub fn reent_conf_sites_priv_thread(
 }
 
 /// Native-only custom `error_handler:undefined_lambda/3` (zero `.beam` loaded for this module!).
-#[bif(module = "reent_conf_err_handler", name = "undefined_lambda", typed)]
+#[bif(module = "reent_conf_err_handler", name = "undefined_lambda")]
 pub async fn reent_conf_undef_lambda_handler(
     cx: &mut BifAsyncCtx<'_>,
     mod_name: Atom,
@@ -1456,8 +1429,7 @@ pub async fn reent_conf_undef_lambda_handler(
 #[bif(
     module = "reent_conf_bad_tracer",
     name = "enabled",
-    visibility = "private_nif",
-    typed
+    visibility = "private_nif"
 )]
 pub async fn reent_conf_bad_tracer_enabled(
     _cx: &mut BifAsyncCtx<'_>,
@@ -1471,8 +1443,7 @@ pub async fn reent_conf_bad_tracer_enabled(
 #[bif(
     module = "reent_conf_bad_tracer",
     name = "trace",
-    visibility = "private_nif",
-    typed
+    visibility = "private_nif"
 )]
 pub async fn reent_conf_bad_tracer_trace(
     _cx: &mut BifAsyncCtx<'_>,
@@ -1488,8 +1459,7 @@ pub async fn reent_conf_bad_tracer_trace(
 #[bif(
     module = "reent_conf_bad_family_tracer",
     name = "enabled",
-    visibility = "private_nif",
-    typed
+    visibility = "private_nif"
 )]
 pub fn reent_conf_bad_family_enabled(
     _tag: OwnedTerm,
@@ -1502,8 +1472,7 @@ pub fn reent_conf_bad_family_enabled(
 #[bif(
     module = "reent_conf_bad_family_tracer",
     name = "trace",
-    visibility = "private_nif",
-    typed
+    visibility = "private_nif"
 )]
 pub fn reent_conf_bad_family_trace(
     _tag: OwnedTerm,
@@ -1518,8 +1487,7 @@ pub fn reent_conf_bad_family_trace(
 #[bif(
     module = "reent_conf_bad_family_tracer",
     name = "enabled_send",
-    visibility = "private_nif",
-    typed
+    visibility = "private_nif"
 )]
 pub async fn reent_conf_bad_family_enabled_send(
     _cx: &mut BifAsyncCtx<'_>,
@@ -1532,7 +1500,7 @@ pub async fn reent_conf_bad_family_enabled_send(
 
 // --- Section 5: Deep nesting & `MAX_ACTIVATION_DEPTH = 64` ---
 
-#[bif(module = "reent_conf_nest", name = "nest_async", typed)]
+#[bif(module = "reent_conf_nest", name = "nest_async")]
 pub async fn reent_conf_nest_async(
     cx: &mut BifAsyncCtx<'_>,
     expected_pid: Pid,
@@ -1545,12 +1513,7 @@ pub async fn reent_conf_nest_async(
         .await
 }
 
-#[bif(
-    module = "reent_conf_nest",
-    name = "nest_fiber",
-    typed,
-    schedule = "fiber"
-)]
+#[bif(module = "reent_conf_nest", name = "nest_fiber", schedule = "fiber")]
 pub fn reent_conf_nest_fiber(
     cx: &mut BifFiberCtx<'_>,
     expected_pid: Pid,
@@ -1562,12 +1525,7 @@ pub fn reent_conf_nest_fiber(
     cx.apply("reent_conf_beam", "nest_mid2", &[] as &[i64])
 }
 
-#[bif(
-    module = "reent_conf_nest",
-    name = "nest_thread",
-    typed,
-    schedule = "thread"
-)]
+#[bif(module = "reent_conf_nest", name = "nest_thread", schedule = "thread")]
 pub fn reent_conf_nest_thread(
     cx: &mut BifThreadCtx<'_>,
     expected_pid: Pid,
@@ -1579,7 +1537,7 @@ pub fn reent_conf_nest_thread(
     cx.apply("reent_conf_beam", "nest_leaf", &[] as &[i64])
 }
 
-#[bif(module = "reent_conf_depth", name = "hop_async", typed)]
+#[bif(module = "reent_conf_depth", name = "hop_async")]
 pub async fn reent_conf_depth_hop_async(
     cx: &mut BifAsyncCtx<'_>,
     rem: CountedDepthArg,
@@ -1598,12 +1556,7 @@ pub async fn reent_conf_depth_hop_async(
     .await
 }
 
-#[bif(
-    module = "reent_conf_depth",
-    name = "hop_fiber",
-    typed,
-    schedule = "fiber"
-)]
+#[bif(module = "reent_conf_depth", name = "hop_fiber", schedule = "fiber")]
 pub fn reent_conf_depth_hop_fiber(
     cx: &mut BifFiberCtx<'_>,
     rem: CountedDepthArg,
@@ -1630,12 +1583,7 @@ fn sat_gate() -> &'static Arc<(Mutex<bool>, Condvar)> {
     SAT_RELEASE.get_or_init(|| Arc::new((Mutex::new(false), Condvar::new())))
 }
 
-#[bif(
-    module = "reent_conf_sat",
-    name = "block_thread",
-    typed,
-    schedule = "thread"
-)]
+#[bif(module = "reent_conf_sat", name = "block_thread", schedule = "thread")]
 pub fn reent_conf_sat_block_thread(cx: &mut BifThreadCtx<'_>, id: i64) -> i64 {
     SAT_ENTERED.fetch_add(1, Ordering::SeqCst);
     let gate = sat_gate();
@@ -1654,14 +1602,13 @@ pub fn reent_conf_sat_block_thread(cx: &mut BifThreadCtx<'_>, id: i64) -> i64 {
 #[bif(
     module = "reent_conf_sat",
     name = "counted_thread",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_sat_counted_thread(_cx: &mut BifThreadCtx<'_>, x: CountedSatArg) -> i64 {
     x.0 + 100
 }
 
-#[bif(module = "reent_conf_quota", name = "big_return_async", typed)]
+#[bif(module = "reent_conf_quota", name = "big_return_async")]
 pub async fn reent_conf_quota_big_return_async(_cx: &mut BifAsyncCtx<'_>, bytes: i64) -> Bytes {
     Bytes::from(vec![0xCD_u8; bytes.max(0) as usize])
 }
@@ -1669,7 +1616,6 @@ pub async fn reent_conf_quota_big_return_async(_cx: &mut BifAsyncCtx<'_>, bytes:
 #[bif(
     module = "reent_conf_quota",
     name = "thread_check_quota_and_alloc",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_quota_thread_alloc(
@@ -1683,7 +1629,6 @@ pub fn reent_conf_quota_thread_alloc(
 #[bif(
     module = "reent_conf_quota",
     name = "fiber_nested_quota",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_quota_fiber_nested(
@@ -1697,7 +1642,7 @@ pub fn reent_conf_quota_fiber_nested(
     Ok(child + 1)
 }
 
-#[bif(module = "reent_conf_quota", name = "pure_script_ops", typed)]
+#[bif(module = "reent_conf_quota", name = "pure_script_ops")]
 pub async fn reent_conf_pure_script_ops(
     cx: &mut BifAsyncCtx<'_>,
     op: Atom,
@@ -1732,7 +1677,7 @@ pub async fn reent_conf_pure_script_ops(
 
 // --- Section 7: Mailbox & `receive` `save_cursor` preservation ---
 
-#[bif(module = "reent_conf_recv", name = "recv_park_async", typed)]
+#[bif(module = "reent_conf_recv", name = "recv_park_async")]
 pub async fn reent_conf_recv_park_async(
     cx: &mut BifAsyncCtx<'_>,
     srv: Pid,
@@ -1756,7 +1701,6 @@ pub async fn reent_conf_recv_park_async(
 #[bif(
     module = "reent_conf_recv",
     name = "recv_park_fiber",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_recv_park_fiber(
@@ -1778,7 +1722,6 @@ pub fn reent_conf_recv_park_fiber(
 #[bif(
     module = "reent_conf_recv",
     name = "recv_park_thread",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_recv_park_thread(
@@ -1797,7 +1740,7 @@ pub fn reent_conf_recv_park_thread(
     Ok(a + b)
 }
 
-#[bif(module = "reent_conf_recv", name = "pre_rm_park_async", typed)]
+#[bif(module = "reent_conf_recv", name = "pre_rm_park_async")]
 pub async fn reent_conf_pre_rm_park_async(cx: &mut BifAsyncCtx<'_>) -> Result<Atom, BifCallError> {
     cx.sleep(Duration::from_millis(5)).await?;
     let (_p, v): (Pid, i64) = cx
@@ -1810,7 +1753,6 @@ pub async fn reent_conf_pre_rm_park_async(cx: &mut BifAsyncCtx<'_>) -> Result<At
 #[bif(
     module = "reent_conf_recv",
     name = "pre_rm_park_fiber",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_pre_rm_park_fiber(cx: &mut BifFiberCtx<'_>) -> Result<Atom, BifCallError> {
@@ -1823,7 +1765,6 @@ pub fn reent_conf_pre_rm_park_fiber(cx: &mut BifFiberCtx<'_>) -> Result<Atom, Bi
 #[bif(
     module = "reent_conf_recv",
     name = "pre_rm_park_thread",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_pre_rm_park_thread(cx: &mut BifThreadCtx<'_>) -> Result<Atom, BifCallError> {
@@ -1835,7 +1776,7 @@ pub fn reent_conf_pre_rm_park_thread(cx: &mut BifThreadCtx<'_>) -> Result<Atom, 
 
 // --- Section 8: `$gen_call` parity & spurious sleep wake BIFs ---
 
-#[bif(module = "reent_conf_call", name = "call_async", typed)]
+#[bif(module = "reent_conf_call", name = "call_async")]
 pub async fn reent_conf_call_async(
     cx: &mut BifAsyncCtx<'_>,
     srv: Pid,
@@ -1849,12 +1790,7 @@ pub async fn reent_conf_call_async(
     .await
 }
 
-#[bif(
-    module = "reent_conf_call",
-    name = "call_fiber",
-    typed,
-    schedule = "fiber"
-)]
+#[bif(module = "reent_conf_call", name = "call_fiber", schedule = "fiber")]
 pub fn reent_conf_call_fiber(
     cx: &mut BifFiberCtx<'_>,
     srv: Pid,
@@ -1867,12 +1803,7 @@ pub fn reent_conf_call_fiber(
     )
 }
 
-#[bif(
-    module = "reent_conf_call",
-    name = "call_thread",
-    typed,
-    schedule = "thread"
-)]
+#[bif(module = "reent_conf_call", name = "call_thread", schedule = "thread")]
 pub fn reent_conf_call_thread(
     cx: &mut BifThreadCtx<'_>,
     srv: Pid,
@@ -1885,7 +1816,7 @@ pub fn reent_conf_call_thread(
     )
 }
 
-#[bif(module = "reent_conf_sleep", name = "sleep50_async", typed)]
+#[bif(module = "reent_conf_sleep", name = "sleep50_async")]
 pub async fn reent_conf_sleep50_async(cx: &mut BifAsyncCtx<'_>) -> Result<i64, BifCallError> {
     cx.sleep(Duration::from_millis(50)).await?;
     Ok(501)
@@ -1894,7 +1825,6 @@ pub async fn reent_conf_sleep50_async(cx: &mut BifAsyncCtx<'_>) -> Result<i64, B
 #[bif(
     module = "reent_conf_sleep",
     name = "sleep50_fiber",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_sleep50_fiber(cx: &mut BifFiberCtx<'_>) -> Result<i64, BifCallError> {
@@ -1909,7 +1839,7 @@ static HIB3_DROPS_FIBER: AtomicUsize = AtomicUsize::new(0);
 static HIB3_DROPS_THREAD: AtomicUsize = AtomicUsize::new(0);
 static HIB3_THREAD_CANCELLED: AtomicBool = AtomicBool::new(false);
 
-#[bif(module = "reent_conf_hib", name = "hib0_async", typed)]
+#[bif(module = "reent_conf_hib", name = "hib0_async")]
 pub async fn reent_conf_hib0_async(
     cx: &mut BifAsyncCtx<'_>,
     obs: Pid,
@@ -1918,29 +1848,19 @@ pub async fn reent_conf_hib0_async(
     Ok(v + 1)
 }
 
-#[bif(
-    module = "reent_conf_hib",
-    name = "hib0_fiber",
-    typed,
-    schedule = "fiber"
-)]
+#[bif(module = "reent_conf_hib", name = "hib0_fiber", schedule = "fiber")]
 pub fn reent_conf_hib0_fiber(cx: &mut BifFiberCtx<'_>, obs: Pid) -> Result<i64, BifCallError> {
     let v: i64 = cx.apply("reent_conf_beam", "hib0_child", &[obs])?;
     Ok(v + 2)
 }
 
-#[bif(
-    module = "reent_conf_hib",
-    name = "hib0_thread",
-    typed,
-    schedule = "thread"
-)]
+#[bif(module = "reent_conf_hib", name = "hib0_thread", schedule = "thread")]
 pub fn reent_conf_hib0_thread(cx: &mut BifThreadCtx<'_>, obs: Pid) -> Result<i64, BifCallError> {
     let v: i64 = cx.apply("reent_conf_beam", "hib0_child", &[obs])?;
     Ok(v + 3)
 }
 
-#[bif(module = "reent_conf_hib", name = "hib3_async", typed)]
+#[bif(module = "reent_conf_hib", name = "hib3_async")]
 pub async fn reent_conf_hib3_async(
     cx: &mut BifAsyncCtx<'_>,
     obs: Pid,
@@ -1954,12 +1874,7 @@ pub async fn reent_conf_hib3_async(
     }
 }
 
-#[bif(
-    module = "reent_conf_hib",
-    name = "hib3_fiber",
-    typed,
-    schedule = "fiber"
-)]
+#[bif(module = "reent_conf_hib", name = "hib3_fiber", schedule = "fiber")]
 pub fn reent_conf_hib3_fiber(
     cx: &mut BifFiberCtx<'_>,
     obs: Pid,
@@ -1973,12 +1888,7 @@ pub fn reent_conf_hib3_fiber(
     }
 }
 
-#[bif(
-    module = "reent_conf_hib",
-    name = "hib3_thread",
-    typed,
-    schedule = "thread"
-)]
+#[bif(module = "reent_conf_hib", name = "hib3_thread", schedule = "thread")]
 pub fn reent_conf_hib3_thread(
     cx: &mut BifThreadCtx<'_>,
     obs: Pid,
@@ -1996,7 +1906,7 @@ pub fn reent_conf_hib3_thread(
     }
 }
 
-#[bif(module = "reent_conf_hib", name = "hib3_invalid_async", typed)]
+#[bif(module = "reent_conf_hib", name = "hib3_invalid_async")]
 pub async fn reent_conf_hib3_invalid_async(
     cx: &mut BifAsyncCtx<'_>,
     kind: Atom,
@@ -2013,7 +1923,6 @@ static WEDGE_VM_FINISHED: AtomicBool = AtomicBool::new(false);
 #[bif(
     module = "reent_conf_wedge",
     name = "wedged_vm_thread",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_wedged_vm_thread(_cx: &mut BifThreadCtx<'_>) -> Atom {
@@ -2029,7 +1938,6 @@ static WEDGE_ISO_FINISHED: AtomicBool = AtomicBool::new(false);
 #[bif(
     module = "reent_conf_wedge",
     name = "wedged_iso_thread",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_wedged_iso_thread(_cx: &mut BifThreadCtx<'_>) -> Atom {
@@ -2041,7 +1949,7 @@ pub fn reent_conf_wedged_iso_thread(_cx: &mut BifThreadCtx<'_>) -> Atom {
 
 // --- Section 11: `ScriptSandbox` virtual-clock sleep & external wait ---
 
-#[bif(module = "reent_conf_script", name = "sleep60_async", typed)]
+#[bif(module = "reent_conf_script", name = "sleep60_async")]
 pub async fn reent_conf_script_sleep60_async(
     cx: &mut BifAsyncCtx<'_>,
 ) -> Result<i64, BifCallError> {
@@ -2052,7 +1960,6 @@ pub async fn reent_conf_script_sleep60_async(
 #[bif(
     module = "reent_conf_script",
     name = "sleep60_fiber",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_script_sleep60_fiber(cx: &mut BifFiberCtx<'_>) -> Result<i64, BifCallError> {
@@ -2076,7 +1983,7 @@ impl Request for StalledCalc {
     type Reply = i64;
 }
 
-#[bif(module = "reent_conf_script", name = "stalled_call_async", typed)]
+#[bif(module = "reent_conf_script", name = "stalled_call_async")]
 pub async fn reent_conf_script_stalled_call_async(
     cx: &mut BifAsyncCtx<'_>,
     srv: Pid,
@@ -2088,7 +1995,6 @@ pub async fn reent_conf_script_stalled_call_async(
 #[bif(
     module = "reent_conf_script",
     name = "stalled_call_fiber",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_script_stalled_call_fiber(
@@ -2098,7 +2004,7 @@ pub fn reent_conf_script_stalled_call_fiber(
     cx.call(ProcessDest::from(srv), StalledCalc(2), STALLED_CALL_TIMEOUT)
 }
 
-#[bif(module = "reent_conf_script", name = "pending_external_async", typed)]
+#[bif(module = "reent_conf_script", name = "pending_external_async")]
 pub async fn reent_conf_script_pending_async(
     _cx: &mut BifAsyncCtx<'_>,
 ) -> Result<i64, BifCallError> {
@@ -2109,7 +2015,6 @@ pub async fn reent_conf_script_pending_async(
 #[bif(
     module = "reent_conf_script",
     name = "thread_rejected",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_script_thread_rejected(_cx: &mut BifThreadCtx<'_>) -> i64 {
@@ -2154,17 +2059,12 @@ fn stash_owned_lease(owner: &dreamvm_resources::ResourceOwner) -> Result<Atom, B
     Ok(atom("ok"))
 }
 
-#[bif(module = "reent_conf_owner", name = "alloc_async", typed)]
+#[bif(module = "reent_conf_owner", name = "alloc_async")]
 pub async fn reent_conf_owner_alloc_async(cx: &mut BifAsyncCtx<'_>) -> Result<Atom, BifCallError> {
     stash_owned_lease(cx.resource_owner())
 }
 
-#[bif(
-    module = "reent_conf_owner",
-    name = "alloc_fiber",
-    typed,
-    schedule = "fiber"
-)]
+#[bif(module = "reent_conf_owner", name = "alloc_fiber", schedule = "fiber")]
 pub fn reent_conf_owner_alloc_fiber(cx: &mut BifFiberCtx<'_>) -> Result<Atom, BifCallError> {
     stash_owned_lease(cx.resource_owner())
 }
@@ -2172,14 +2072,13 @@ pub fn reent_conf_owner_alloc_fiber(cx: &mut BifFiberCtx<'_>) -> Result<Atom, Bi
 #[bif(
     module = "reent_conf_owner",
     name = "alloc_thread",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_owner_alloc_thread(cx: &mut BifThreadCtx<'_>) -> Result<Atom, BifCallError> {
     stash_owned_lease(cx.resource_owner())
 }
 
-#[bif(module = "reent_conf_dbg", name = "dbg_async", typed)]
+#[bif(module = "reent_conf_dbg", name = "dbg_async")]
 pub async fn reent_conf_dbg_async(
     cx: &mut BifAsyncCtx<'_>,
     notify: Pid,
@@ -2192,12 +2091,7 @@ pub async fn reent_conf_dbg_async(
     Ok(val)
 }
 
-#[bif(
-    module = "reent_conf_dbg",
-    name = "dbg_fiber",
-    typed,
-    schedule = "fiber"
-)]
+#[bif(module = "reent_conf_dbg", name = "dbg_fiber", schedule = "fiber")]
 pub fn reent_conf_dbg_fiber(cx: &mut BifFiberCtx<'_>, notify: Pid) -> Result<i64, BifCallError> {
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("inner_dbg_park"), 2);
     let (_tag, val): (Atom, i64) = cx
@@ -2206,12 +2100,7 @@ pub fn reent_conf_dbg_fiber(cx: &mut BifFiberCtx<'_>, notify: Pid) -> Result<i64
     Ok(val)
 }
 
-#[bif(
-    module = "reent_conf_dbg",
-    name = "dbg_thread",
-    typed,
-    schedule = "thread"
-)]
+#[bif(module = "reent_conf_dbg", name = "dbg_thread", schedule = "thread")]
 pub fn reent_conf_dbg_thread(cx: &mut BifThreadCtx<'_>, notify: Pid) -> Result<i64, BifCallError> {
     let mfa = Mfa::new(atom("reent_conf_beam"), atom("inner_dbg_park"), 2);
     let (_tag, val): (Atom, i64) = cx
@@ -2220,7 +2109,7 @@ pub fn reent_conf_dbg_thread(cx: &mut BifThreadCtx<'_>, notify: Pid) -> Result<i
     Ok(val)
 }
 
-#[bif(module = "reent_conf_quiesce", name = "quiesce_async", typed)]
+#[bif(module = "reent_conf_quiesce", name = "quiesce_async")]
 pub async fn reent_conf_quiesce_async(
     cx: &mut BifAsyncCtx<'_>,
     x: i64,
@@ -2235,7 +2124,6 @@ pub async fn reent_conf_quiesce_async(
 #[bif(
     module = "reent_conf_quiesce",
     name = "quiesce_fiber",
-    typed,
     schedule = "fiber"
 )]
 pub fn reent_conf_quiesce_fiber(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<i64, BifCallError> {
@@ -2244,7 +2132,7 @@ pub fn reent_conf_quiesce_fiber(cx: &mut BifFiberCtx<'_>, x: i64) -> Result<i64,
     Ok(v)
 }
 
-#[bif(module = "reent_conf_snap", name = "park_inside_beam", typed)]
+#[bif(module = "reent_conf_snap", name = "park_inside_beam")]
 pub async fn reent_conf_snap_park(cx: &mut BifAsyncCtx<'_>) -> Result<Atom, BifCallError> {
     cx.apply("reent_conf_beam", "wait_stop_only", &[] as &[i64])
         .await
@@ -2753,8 +2641,36 @@ fn test_02c_one_shot_beam_decode_counter_and_rollbacks() {
 // TEST 3a: All 6 Non-Guard Call Sites × (Interpreter, Warm JIT)
 // ============================================================================
 
+#[bif(raw, module = "raw_bif_conformance", arity = 2)]
+fn fail<'call>(
+    env: &mut dreamvm_nif::BifEnv<'_, 'call>,
+    args: &[BifVal<'call>],
+) -> Result<BifVal<'call>, dreamvm_nif::BifFailure<'call>> {
+    use dreamvm_nif::{BifFailure, ExceptionClass};
+    let [kind, reason] = *args else {
+        return Err(BifErr::BadArity.into());
+    };
+    let kind: Atom = env.decode(kind)?;
+    let class = match kind.as_str() {
+        "error" => ExceptionClass::Error,
+        "exit" => ExceptionClass::Exit,
+        "throw" => ExceptionClass::Throw,
+        "badmap" => return Err(BifFailure::BadMap(reason)),
+        "badkey" => return Err(BifFailure::BadKey(reason)),
+        "ignore" => {
+            let _discarded = BifFailure::Raise {
+                class: ExceptionClass::Throw,
+                reason,
+            };
+            return Ok(reason);
+        }
+        _ => return Err(BifErr::BadArg.into()),
+    };
+    Err(BifFailure::Raise { class, reason })
+}
+
 #[test]
-fn test_03a_all_six_call_sites_interp_and_jit() {
+fn test_03a_all_six_call_sites_and_raw_bif_failures_interp_and_jit() {
     let otp = OtpInstallation::discover().expect("discover OTP");
     let fx = compiled_fixtures();
 
@@ -2809,6 +2725,29 @@ fn test_03a_all_six_call_sites_interp_and_jit() {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             }
+        }
+
+        let reason = EtfTerm::Tuple(vec![etf_atom("details"), etf_int(42)]);
+        for kind in ["error", "exit", "throw", "badmap", "badkey", "ignore"] {
+            let (class, expected_reason) = match kind {
+                "badmap" | "badkey" => (
+                    "error",
+                    EtfTerm::Tuple(vec![etf_atom(kind), reason.clone()]),
+                ),
+                "ignore" => ("returned", reason.clone()),
+                _ => (kind, reason.clone()),
+            };
+            let caught = vm
+                .run_scheduled_etf(
+                    "reent_conf_sites",
+                    "catch_raw_bif",
+                    &[etf_atom(kind), reason.clone()],
+                )
+                .expect("run raw BIF");
+            assert_eq!(
+                caught,
+                ExecOutcome::Value(EtfTerm::Tuple(vec![etf_atom(class), expected_reason]))
+            );
         }
 
         // Sites 1..5 across Async, Fiber, Thread (run twice to also exercise warm JIT + BifIC):
@@ -2999,7 +2938,10 @@ fn dev_lex_plus_100<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let x = args[0].raw().as_small().unwrap_or(0);
+    let x = args[0]
+        .raw(dreamvm_core_bif::BIF_RAW)
+        .as_small()
+        .unwrap_or(0);
     BifRet::ok(env.ctx.brand_raw(RawWord::small(x + 100)))
 }
 
@@ -3007,7 +2949,10 @@ fn dev_lex_plus_300<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let x = args[0].raw().as_small().unwrap_or(0);
+    let x = args[0]
+        .raw(dreamvm_core_bif::BIF_RAW)
+        .as_small()
+        .unwrap_or(0);
     BifRet::ok(env.ctx.brand_raw(RawWord::small(x + 300)))
 }
 
@@ -3019,12 +2964,12 @@ fn dev_reent_start_helper<'ctx, 'call, 'vm>(
     _dev_entry_id: u64,
 ) -> Result<PreparedReentrantBox, ReentrantStartErr> {
     let scratch = dreamvm_nif::core_codec::TurnByteScratch::new();
-    let node_ctx = dreamvm_nif::typed_bif::TypedBifNodeCtx::from_atoms(env.atoms);
+    let node_ctx = dreamvm_nif::typed_bif::TypedBifNodeCtx::from_atoms(env.meta.atoms);
     let read = env.turn_read();
     let dec = dreamvm_nif::typed_bif::make_typed_bif_decoder(
         &read,
-        env.atoms,
-        env.resources,
+        env.meta.atoms,
+        env.meta.resources,
         &scratch,
         &node_ctx,
     );
@@ -3053,7 +2998,10 @@ fn dev_reent_start_patched<'ctx, 'call, 'vm>(
     _dylib_gen: u32,
     _dev_entry_id: u64,
 ) -> Result<PreparedReentrantBox, ReentrantStartErr> {
-    let x = args[0].raw().as_small().unwrap_or(0);
+    let x = args[0]
+        .raw(dreamvm_core_bif::BIF_RAW)
+        .as_small()
+        .unwrap_or(0);
     let _ = env;
     Ok(box_async_task(move |start_args| {
         Box::pin(async move {
@@ -5221,7 +5169,6 @@ static WEDGE_GATE: (Mutex<(bool, bool)>, Condvar) = (Mutex::new((false, false)),
 #[bif(
     module = "reent_conf_wedge",
     name = "wait_for_gate",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_wait_for_gate(_cx: &mut BifThreadCtx<'_>) -> Atom {
@@ -5288,7 +5235,6 @@ fn wedged_reentrant_bif_detaches_without_extending_deadline() {
 #[bif(
     module = "reent_conf_slow_registry",
     name = "whereis_name",
-    typed,
     schedule = "thread"
 )]
 pub fn reent_conf_slow_whereis_name(_cx: &mut BifThreadCtx<'_>, _name: Atom) -> Atom {

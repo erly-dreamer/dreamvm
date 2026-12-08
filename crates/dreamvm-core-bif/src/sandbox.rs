@@ -360,10 +360,10 @@ pub struct SandboxPolicy {
     pub bif_mask: BifVisibilityMask,
     pub allowed_modules: AllowedModules,
     pub max_fuel: Option<u64>,
-    /// Permits same-pid reentrant `#[bif(typed)]` (`Async` / `Fiber`) and reentrant native
+    /// Permits same-pid reentrant `#[bif]` (`Async` / `Fiber`) and reentrant native
     /// callables. Defaults to `false` below [`SandboxSurface::TrustedNode`].
     pub allow_reentrant_bifs: bool,
-    /// Permits `schedule = "thread"` reentrant `#[bif(typed)]` functions (which spawn bounded
+    /// Permits `schedule = "thread"` reentrant `#[bif]` functions (which spawn bounded
     /// OS worker threads). [`Self::allows_reentrant_schedule`] requires both
     /// `allow_reentrant_bifs` and `allow_reentrant_thread_bifs` for
     /// [`ReentrantBifSchedule::Thread`]. Defaults to `false` below [`SandboxSurface::TrustedNode`].
@@ -443,7 +443,7 @@ impl SandboxPolicy {
         self
     }
 
-    /// Enables or disables same-pid reentrant `#[bif(typed)]` calls (`Async` / `Fiber`)
+    /// Enables or disables same-pid reentrant `#[bif]` calls (`Async` / `Fiber`)
     /// and acts as the master kill-switch for [`ReentrantBifSchedule::Thread`].
     #[must_use]
     pub const fn with_allow_reentrant_bifs(mut self, allow: bool) -> Self {
@@ -451,7 +451,7 @@ impl SandboxPolicy {
         self
     }
 
-    /// Enables or disables `schedule = "thread"` reentrant `#[bif(typed)]` calls.
+    /// Enables or disables `schedule = "thread"` reentrant `#[bif]` calls.
     ///
     /// [`Self::allows_reentrant_schedule`] checks
     /// `self.allow_reentrant_bifs && self.allow_reentrant_thread_bifs` for

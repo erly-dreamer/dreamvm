@@ -6,9 +6,10 @@
 
 use super::*;
 use crate::net::raw_sockopt::{ReceivedMessage, SendControl, received_control_header};
+use dreamvm_core_bif::BIF_RAW;
 
 fn atom(env: &CoreBifEnv<'_, '_, '_>, name: &str) -> RawWord {
-    RawWord::atom(env.atoms.intern(name))
+    RawWord::atom(env.meta.atoms.intern(name))
 }
 
 /// OTP's ancillary type name for a received `(level, type)` pair.
@@ -118,11 +119,11 @@ pub(super) fn alloc_native_sockaddr(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u
                 ne_u32(&bytes[24..28]),
             )))
         }
-        libc::AF_UNIX => return super::encode_local_sockaddr(env.ctx, env.atoms, &bytes[2..]),
+        libc::AF_UNIX => return super::encode_local_sockaddr(env.ctx, env.meta.atoms, &bytes[2..]),
         _ => None,
     };
     if let Some(address) = address {
-        return encode_sockaddr(env.ctx, env.atoms, &address);
+        return encode_sockaddr(env.ctx, env.meta.atoms, &address);
     }
     let family = match family {
         libc::AF_INET => atom(env, "inet"),
@@ -203,7 +204,7 @@ fn control_value(
 ) -> Option<RawWord> {
     Some(match (level, name?) {
         (libc::IPPROTO_IP, "tos" | "recvtos") if !data.is_empty() => {
-            alloc_ip_tos_map(env.ctx, env.atoms, i32::from(data[0]))
+            alloc_ip_tos_map(env.ctx, env.meta.atoms, i32::from(data[0]))
         }
         (libc::IPPROTO_IP, "recvttl") if !data.is_empty() => RawWord::small(i64::from(data[0])),
         (libc::IPPROTO_IP, "ttl")
@@ -235,7 +236,7 @@ fn control_value(
                         ]))))
                 })
                 .collect();
-            let addr = env.ctx.tuple(&segments).raw();
+            let addr = env.ctx.tuple(&segments).raw(BIF_RAW);
             let ifindex = alloc_u64_word(&mut env.ctx.heap, u64::from(ne_u32(&data[16..20])));
             map(env, &[("addr", addr), ("ifindex", ifindex)])
         }
@@ -385,7 +386,7 @@ fn send_payload(
             Some(number.to_ne_bytes().to_vec())
         }
         (None, Some(value)) => {
-            let name = atom_name_owned(env.atoms, kind_w)?;
+            let name = atom_name_owned(env.meta.atoms, kind_w)?;
             match (level, name.as_str()) {
                 (libc::IPPROTO_IP, "ttl") | (libc::IPPROTO_IPV6, "hoplimit" | "tclass") => {
                     Some(scalar_int(env, value)?.to_ne_bytes().to_vec())
@@ -421,9 +422,9 @@ pub(super) fn encode_send_controls(
     let mut controls = Vec::new();
     let mut cur = list_w;
     while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
-        let control_w = hd.raw();
+        let control_w = hd.raw(BIF_RAW);
         let level_w = map_field(env, control_w, "level")?;
-        let level = match atom_name_owned(env.atoms, level_w).as_deref() {
+        let level = match atom_name_owned(env.meta.atoms, level_w).as_deref() {
             Some("socket") => libc::SOL_SOCKET,
             Some("ip") => libc::IPPROTO_IP,
             Some("ipv6") => libc::IPPROTO_IPV6,
@@ -431,13 +432,13 @@ pub(super) fn encode_send_controls(
             None => scalar_int(env, level_w)?,
         };
         let kind_w = map_field(env, control_w, "type")?;
-        let kind = match atom_name_owned(env.atoms, kind_w) {
+        let kind = match atom_name_owned(env.meta.atoms, kind_w) {
             Some(name) => control_kind(level, &name)?,
             None => scalar_int(env, kind_w)?,
         };
         let data = send_payload(env, level, kind_w, control_w)?;
         controls.push(SendControl { level, kind, data });
-        cur = tl.raw();
+        cur = tl.raw(BIF_RAW);
     }
     if cur != RawWord::NIL {
         return None;

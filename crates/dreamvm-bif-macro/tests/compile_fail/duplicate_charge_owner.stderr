@@ -1,8 +1,8 @@
 error: duplicate #[bif] key `charge_owner`
- --> tests/compile_fail/duplicate_charge_owner.rs:6:58
+ --> tests/compile_fail/duplicate_charge_owner.rs:6:63
   |
-6 | #[bif(module = "test", arity = 1, charge_owner = "body", charge_owner = "continuation")]
-  |                                                          ^^^^^^^^^^^^
+6 | #[bif(raw, module = "test", arity = 1, charge_owner = "body", charge_owner = "continuation")]
+  |                                                               ^^^^^^^^^^^^
 
 warning: unused imports: `BifCtx`, `BifRet`, and `BifVal`
  --> tests/compile_fail/duplicate_charge_owner.rs:4:14

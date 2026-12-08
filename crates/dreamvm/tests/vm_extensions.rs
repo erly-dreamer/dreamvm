@@ -25,26 +25,23 @@ fn add(offset: Option<Arc<Offset>>, n: i64) -> Option<i64> {
     offset.map(|offset| n + offset.0)
 }
 
-#[bif(module = "vm_extensions", typed)]
+#[bif(module = "vm_extensions")]
 async fn add_async(cx: &mut BifAsyncCtx<'_>, n: i64) -> Result<Option<i64>, BifCallError> {
     Ok(add(cx.extension(), n))
 }
 
-#[bif(module = "vm_extensions", typed, schedule = "fiber")]
+#[bif(module = "vm_extensions", schedule = "fiber")]
 fn add_fiber(cx: &mut BifFiberCtx<'_>, n: i64) -> Result<Option<i64>, BifCallError> {
     Ok(add(cx.extension(), n))
 }
 
-#[bif(module = "vm_extensions", typed, schedule = "thread")]
+#[bif(module = "vm_extensions", schedule = "thread")]
 fn add_thread(cx: &mut BifThreadCtx<'_>, n: i64) -> Result<Option<i64>, BifCallError> {
     Ok(add(cx.extension(), n))
 }
 
-#[bif(module = "vm_extensions", arity = 2)]
-fn point<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
+#[bif(raw, module = "vm_extensions", arity = 2)]
+fn point<'call>(env: &mut BifEnv<'_, 'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     let Some(point) = env.extension::<Point>() else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -58,23 +55,20 @@ fn point<'ctx, 'call, 'vm>(
 struct ClockSamples(Mutex<Vec<i64>>);
 
 /// Records what both public clock interfaces read in this call.
-#[bif(module = "vm_extensions", arity = 0)]
-fn sample_clocks<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
+#[bif(raw, module = "vm_extensions", arity = 0)]
+fn sample_clocks<'call>(env: &mut BifEnv<'_, 'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     let Some(samples) = env.extension::<ClockSamples>() else {
         return BifRet::err(BifErr::BadArg);
     };
     samples.0.lock().expect("samples").extend([
-        env.ctx.monotonic_ns(),
+        env.monotonic_ns(),
         dreamvm::time::monotonic_ns(),
-        env.ctx.system_time_ns(),
+        env.system_time_ns(),
         dreamvm::time::system_time_ns(),
-        i64::try_from(env.ctx.elapsed_monotonic_ns()).expect("elapsed"),
+        i64::try_from(env.elapsed_monotonic_ns()).expect("elapsed"),
         i64::try_from(dreamvm::time::elapsed_monotonic_ns()).expect("elapsed"),
     ]);
-    match env.alloc_tuple_val(args) {
+    match env.tuple(args) {
         Ok(empty) => BifRet::ok(empty),
         Err(err) => BifRet::err(err),
     }

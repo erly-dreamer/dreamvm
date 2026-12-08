@@ -1,6 +1,6 @@
 use dreamvm::bif::{BifAsyncCtx, bif};
 
-#[bif(module = "m", typed)]
+#[bif(module = "m")]
 pub async fn f<T>(cx: &mut BifAsyncCtx<'_>, x: T) -> u64 {
     let _ = (cx, x);
     0

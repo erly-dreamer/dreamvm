@@ -289,10 +289,12 @@ impl BifExportCollector {
             {
                 continue;
             }
-            let syn::Meta::List(list) = &attr.meta else {
-                continue;
+            let tokens = match &attr.meta {
+                syn::Meta::List(list) => list.tokens.clone(),
+                syn::Meta::Path(_) => TokenStream::new(),
+                syn::Meta::NameValue(_) => continue,
             };
-            match parse_bif_attr(list.tokens.clone(), item_fn, self.scoped_module.as_deref()) {
+            match parse_bif_attr(tokens, item_fn, self.scoped_module.as_deref()) {
                 Some(Ok(exp)) => self.exports.push(exp),
                 Some(Err(expr)) => self.unresolved_module.push(expr),
                 None => {}
@@ -304,15 +306,26 @@ impl BifExportCollector {
     /// `bif_module! { module: "name", capability: "cap", <items> }`, where each header key may
     /// use `:` or `=` as in the macro's own grammar.
     fn handle_bif_module_tokens(&mut self, tokens: TokenStream) {
-        let statement = |input: ParseStream| -> syn::Result<LitStr> {
-            let module: LitStr = input.parse()?;
+        let statement = |input: ParseStream| -> syn::Result<String> {
+            let key = if input.peek(LitStr) {
+                "module".to_owned()
+            } else {
+                let key: syn::Ident = input.parse()?;
+                if input.peek(Token![:]) {
+                    input.parse::<Token![:]>()?;
+                } else {
+                    input.parse::<Token![=]>()?;
+                }
+                key.to_string()
+            };
+            let value: LitStr = input.parse()?;
             if input.peek(Token![,]) {
                 input.parse::<Token![,]>()?;
             }
-            Ok(module)
+            module_name(&key, &value).ok_or_else(|| input.error("expected a module name"))
         };
         if let Ok(module) = syn::parse::Parser::parse2(statement, tokens.clone()) {
-            self.stmt_module = Some(module.value());
+            self.stmt_module = Some(module);
             return;
         }
         let block = |input: ParseStream| -> syn::Result<(Option<String>, Vec<Item>)> {
@@ -326,8 +339,8 @@ impl BifExportCollector {
                 }
                 let value: LitStr = input.parse()?;
                 input.parse::<Token![,]>()?;
-                if key == "module" {
-                    module = Some(value.value());
+                if let Some(name) = module_name(&key.to_string(), &value) {
+                    module = Some(name);
                 }
             }
             let mut items = Vec::new();
@@ -357,13 +370,14 @@ fn parse_bif_attr(
     let mut module = default_module.map(str::to_owned);
     let mut name: Option<String> = None;
     let mut arity: Option<u32> = None;
-    let mut typed = false;
+    let mut raw = false;
+    let mut reentrant = item_fn.sig.asyncness.is_some();
     let mut private_nif = false;
     let mut unresolved_module: Option<String> = None;
 
     for meta in &metas {
         match meta {
-            Meta::Path(p) if p.is_ident("typed") => typed = true,
+            Meta::Path(p) if p.is_ident("raw") => raw = true,
             Meta::NameValue(MetaNameValue {
                 path, value: expr, ..
             }) if path.is_ident("module") && !matches!(expr, Expr::Lit(_)) => {
@@ -376,9 +390,9 @@ fn parse_bif_attr(
             }) => {
                 let key = path.get_ident()?.to_string();
                 match key.as_str() {
-                    "module" => {
+                    "module" | "elixir" | "raw_module" => {
                         if let Lit::Str(s) = lit {
-                            module = Some(s.value());
+                            module = module_name(&key, s);
                         }
                     }
                     "name" => {
@@ -391,9 +405,9 @@ fn parse_bif_attr(
                             arity = n.base10_parse::<u32>().ok();
                         }
                     }
-                    "typed" => {
-                        if let Lit::Bool(b) = lit {
-                            typed = b.value();
+                    "schedule" => {
+                        if let Lit::Str(s) = lit {
+                            reentrant |= matches!(s.value().as_str(), "async" | "fiber" | "thread");
                         }
                     }
                     "visibility" => {
@@ -418,17 +432,12 @@ fn parse_bif_attr(
     }
 
     let arity = arity.or_else(|| {
-        if !typed {
+        if raw {
             return None;
         }
-        // For `#[bif(typed)]`, parameters after optional `BifCtx` / `ProcessHandle` map 1:1 to BEAM args.
-        let count = item_fn
-            .sig
-            .inputs
-            .iter()
-            .filter(|arg| !is_context_fn_arg(arg))
-            .count();
-        u32::try_from(count).ok()
+        let params = &item_fn.sig.inputs;
+        let has_context = reentrant || params.first().is_some_and(is_context_fn_arg);
+        u32::try_from(params.len().checked_sub(usize::from(has_context))?).ok()
     })?;
 
     Some(Ok(DiscoveredBifExport {
@@ -451,6 +460,14 @@ fn quote_expr(expr: &Expr) -> String {
     }
 }
 
+fn module_name(key: &str, value: &LitStr) -> Option<String> {
+    match key {
+        "module" | "raw_module" => Some(value.value()),
+        "elixir" => Some(format!("Elixir.{}", value.value())),
+        _ => None,
+    }
+}
+
 fn is_context_fn_arg(arg: &syn::FnArg) -> bool {
     let syn::FnArg::Typed(pat_ty) = arg else {
         return true;
@@ -461,7 +478,7 @@ fn is_context_fn_arg(arg: &syn::FnArg) -> bool {
             syn::Type::Path(p) => p.path.segments.last().is_some_and(|s| {
                 matches!(
                     s.ident.to_string().as_str(),
-                    "BifCtx" | "CoreBifEnv" | "ProcessHandle"
+                    "BifCtx" | "CoreBifEnv" | "BifEnv"
                 )
             }),
             _ => false,
@@ -480,15 +497,15 @@ mod tests {
         std::fs::write(
             dir.path().join("lib.rs"),
             r#"
-            #[bif(module = "native_math", arity = 2)]
+            #[bif(raw, module = "native_math", arity = 2)]
             fn add_i64(_ctx: &mut BifCtx<'_>, _args: &[BifVal<'_>]) -> BifRet<'_> { todo!() }
 
-            #[bif(module = "native_math", name = "scale", typed)]
+            #[bif(module = "native_math", name = "scale")]
             fn scale_impl(_ctx: &mut BifCtx<'_>, x: i64) -> i64 { x * 2 }
 
             bif_module! {
                 module: "native_math",
-                #[bif(arity = 1)]
+                #[bif(raw, arity = 1)]
                 fn ping(_ctx: &mut BifCtx<'_>, _args: &[BifVal<'_>]) -> BifRet<'_> { todo!() }
             }
             "#,
@@ -511,6 +528,36 @@ mod tests {
         assert_eq!(exports, vec![("add_i64", 2), ("ping", 1), ("scale", 1)]);
         assert_eq!(modules[1].module, "empty_companion");
         assert!(modules[1].exports.is_empty());
+    }
+
+    #[test]
+    fn discovers_elixir_groups_and_explicit_raw_module_spellings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            r#"
+            #[bif(elixir = "Demo.Native")]
+            async fn call(_ctx: &mut ContextAlias<'_>, input: String) -> String { input }
+
+            bif_module! {
+                elixir: "Demo.Native",
+                #[bif]
+                fn shared(_env: &BifEnv<'_, '_>, text: &str) -> usize { text.len() }
+
+                #[bif(raw_module = "Quoted.Erlang")]
+                fn preserved() {}
+            }
+            "#,
+        )
+        .expect("write module source");
+        assert_eq!(
+            discover(dir.path(), "Elixir.Demo.Native").expect("discover Elixir module"),
+            [("call".to_owned(), 1), ("shared".to_owned(), 1)],
+        );
+        assert_eq!(
+            discover(dir.path(), "Quoted.Erlang").expect("discover exact atom"),
+            [("preserved".to_owned(), 0)],
+        );
     }
 
     fn discover(dir: &Path, module: &str) -> Result<Vec<(String, u8)>, String> {
@@ -538,7 +585,7 @@ mod tests {
             bif_module! {
                 module = "block_mod",
                 capability: "net",
-                #[bif(arity = 1)]
+                #[bif(raw, arity = 1)]
                 fn one(_ctx: &mut BifCtx<'_>, _args: &[BifVal<'_>]) -> BifRet<'_> { todo!() }
             }
             "#,

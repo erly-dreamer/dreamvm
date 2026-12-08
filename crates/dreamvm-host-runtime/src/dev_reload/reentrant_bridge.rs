@@ -34,7 +34,8 @@ use dreamvm_core_bif::dev_abi::{
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::{
-    BifErr, BifVal, CoreBifEnv, PreparedReentrantBox, ReentrantBifSchedule, ReentrantStartErr,
+    BIF_RAW, BifErr, BifVal, CoreBifEnv, PreparedReentrantBox, ReentrantBifSchedule,
+    ReentrantStartErr,
 };
 use dreamvm_core_heap::binary::alloc_binary_raw;
 use dreamvm_core_heap::cold_resources::{ColdHandleId, ColdKind, SharedColdResourceTable};
@@ -2534,10 +2535,10 @@ fn detach_start_args<'call>(
     env: &CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> Result<Vec<PinnedDevSlab>, ReentrantStartErr> {
-    let vm_table_id = env.resources.table_id() as u64;
+    let vm_table_id = env.meta.resources.table_id() as u64;
     let mut slabs = Vec::with_capacity(args.len());
     for &arg in args {
-        let raw = arg.raw();
+        let raw = arg.raw(BIF_RAW);
         if !raw.is_direct_ptr() && raw.tag() != TAG_OVERFLOW {
             slabs.push(PinnedDevSlab::immediate(raw, vm_table_id));
         } else {
@@ -2567,7 +2568,7 @@ pub(crate) fn host_dev_reentrant_start<'ctx, 'call, 'vm>(
     let start_args = match record.start_mode {
         DevStartMode::DetachedSlabs => HostStartArgs::Slabs(detach_start_args(env, args)?),
         DevStartMode::ScopedTurn => {
-            raw_args = args.iter().map(|arg| arg.raw()).collect();
+            raw_args = args.iter().map(|arg| arg.raw(BIF_RAW)).collect();
             HostStartArgs::Turn(HostTurnView::new(env, &raw_args))
         }
     };
@@ -2583,9 +2584,9 @@ pub(crate) fn host_dev_reentrant_start<'ctx, 'call, 'vm>(
         dylib_gen: effective_gen,
         caller_pid: caller_pid.0,
         mode: HostOpsMode::Start {
-            atoms: env.atoms,
-            nodes: env.atoms.node_table(),
-            resources: env.resources,
+            atoms: env.meta.atoms,
+            nodes: env.meta.atoms.node_table(),
+            resources: env.meta.resources,
         },
     };
     let HostInvokeOut::Start(mut out) = ffi::invoke_host(
@@ -2624,7 +2625,7 @@ pub(crate) fn host_dev_reentrant_start<'ctx, 'call, 'vm>(
             Err(ReentrantStartErr::Fast(BifErr::SystemLimit))
         }
         Some(DevStatus::Panicked) => {
-            let msg = take_panic_detail_msg(&mut out.detail, env.atoms, env.resources);
+            let msg = take_panic_detail_msg(&mut out.detail, env.meta.atoms, env.meta.resources);
             Err(ReentrantStartErr::Panicked(msg))
         }
         _ => {
@@ -3887,7 +3888,7 @@ pub(crate) fn map_call_resume<Reply: for<'de> BeamDecode<'de>>(
 // Safe Public Macro Support (Zero Raw-Pointer Functions Exported!)
 // ============================================================================
 
-/// Static registration metadata supplied by `#[bif(typed)]` to [`make_async_reg`],
+/// Static registration metadata supplied by `#[bif]` to [`make_async_reg`],
 /// [`make_fiber_reg`], and [`make_thread_reg`].
 #[doc(hidden)]
 #[derive(Clone, Copy)]
@@ -3910,7 +3911,7 @@ pub struct DevLeafBifMeta {
     pub origin: &'static str,
 }
 
-/// Safe macro-implemented entry trait for dev-reloaded `#[bif(typed)] async fn` items.
+/// Safe macro-implemented entry trait for dev-reloaded `#[bif] async fn` items.
 #[doc(hidden)]
 pub trait DevLeafAsyncEntry: 'static {
     /// Expected BEAM argument count.
@@ -3923,7 +3924,7 @@ pub trait DevLeafAsyncEntry: 'static {
     fn start(dec: &DevLeafArgDecoder<'_>) -> Result<DevLeafAsyncFactory, ReentrantStartErr>;
 }
 
-/// Safe macro-implemented entry trait for dev-reloaded `schedule = "fiber"` `#[bif(typed)]` items.
+/// Safe macro-implemented entry trait for dev-reloaded `schedule = "fiber"` `#[bif]` items.
 #[cfg(feature = "fiber")]
 #[doc(hidden)]
 pub trait DevLeafFiberEntry: 'static {
@@ -3937,7 +3938,7 @@ pub trait DevLeafFiberEntry: 'static {
     fn start(dec: &DevLeafArgDecoder<'_>) -> Result<DevLeafFiberFn, ReentrantStartErr>;
 }
 
-/// Safe macro-implemented entry trait for dev-reloaded `schedule = "thread"` `#[bif(typed)]` items.
+/// Safe macro-implemented entry trait for dev-reloaded `schedule = "thread"` `#[bif]` items.
 #[doc(hidden)]
 pub trait DevLeafThreadEntry: 'static {
     /// Expected BEAM argument count.

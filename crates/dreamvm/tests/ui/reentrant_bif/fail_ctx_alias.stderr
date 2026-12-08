@@ -1,0 +1,34 @@
+error[E0277]: this BIF schedule requires `&mut BifFiberCtx<'_>` as the first parameter
+ --> tests/ui/reentrant_bif/fail_ctx_alias.rs:6:18
+  |
+6 | fn invalid(_ctx: &mut Alias<'_>) {}
+  |                  ^^^^^^^^^^^^^^ the trait `__DreamvmBifContext` is not implemented for `&mut BifAsyncCtx<'_>`
+  |
+help: the trait `__DreamvmBifContext` is implemented for `&mut BifFiberCtx<'_>`
+ --> tests/ui/reentrant_bif/fail_ctx_alias.rs:5:1
+  |
+5 | #[bif(module = "native_probe", schedule = "fiber")]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `__dreamvm_assert_reentrant_ctx`
+ --> tests/ui/reentrant_bif/fail_ctx_alias.rs:5:1
+  |
+5 | #[bif(module = "native_probe", schedule = "fiber")]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `__dreamvm_assert_reentrant_ctx`
+  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0308]: mismatched types
+ --> tests/ui/reentrant_bif/fail_ctx_alias.rs:5:1
+  |
+5 | #[bif(module = "native_probe", schedule = "fiber")]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `&mut BifAsyncCtx<'_>`, found `&mut BifFiberCtx<'_>`
+6 | fn invalid(_ctx: &mut Alias<'_>) {}
+  |    ------- arguments to this function are incorrect
+  |
+  = note: expected mutable reference `&mut BifAsyncCtx<'_>`
+             found mutable reference `&mut BifFiberCtx<'_>`
+note: function defined here
+ --> tests/ui/reentrant_bif/fail_ctx_alias.rs:6:4
+  |
+6 | fn invalid(_ctx: &mut Alias<'_>) {}
+  |    ^^^^^^^ --------------------
+  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -670,10 +670,15 @@ fn bif_attr(
         return Ok(None);
     };
 
+    if !matches!(attr.meta, syn::Meta::List(_)) {
+        return Ok(None);
+    }
+
     let (mut module, mut name, mut arity) = (None, None, None);
-    let mut is_typed = false;
+    let mut raw = false;
+    let mut reentrant = sig.asyncness.is_some();
     let mut visibility = SurfaceVisibility::Public;
-    // Parse every key so unknown ones (`cost_fn = path`, `wants_process = true`, `typed`)
+    // Parse every key so unknown ones (`cost_fn = path`, `wants_process = true`, `raw`)
     // are consumed rather than aborting the parse; keep only the fields we need.
     attr.parse_nested_meta(|meta| {
         let key = meta
@@ -682,8 +687,8 @@ fn bif_attr(
             .map(|i| i.to_string())
             .unwrap_or_default();
         if !meta.input.peek(syn::Token![=]) {
-            if key == "typed" {
-                is_typed = true;
+            if key == "raw" {
+                raw = true;
             }
             return Ok(());
         }
@@ -691,10 +696,13 @@ fn bif_attr(
         let expr: syn::Expr = value.parse()?;
         if let syn::Expr::Lit(lit) = expr {
             match (key.as_str(), &lit.lit) {
-                ("module", syn::Lit::Str(s)) => module = Some(s.value()),
+                ("module" | "raw_module", syn::Lit::Str(s)) => module = Some(s.value()),
+                ("elixir", syn::Lit::Str(s)) => module = Some(format!("Elixir.{}", s.value())),
                 ("name", syn::Lit::Str(s)) => name = Some(s.value()),
                 ("arity", syn::Lit::Int(i)) => arity = i.base10_parse::<u32>().ok(),
-                ("typed", syn::Lit::Bool(b)) => is_typed = b.value,
+                ("schedule", syn::Lit::Str(s)) => {
+                    reentrant |= matches!(s.value().as_str(), "async" | "fiber" | "thread");
+                }
                 ("visibility", syn::Lit::Str(s)) if s.value() == "private_nif" => {
                     visibility = SurfaceVisibility::PrivateNif;
                 }
@@ -705,19 +713,21 @@ fn bif_attr(
     })?;
 
     let resolved_name = name.unwrap_or_else(|| sig.ident.to_string());
-    let resolved_arity = arity.or_else(|| is_typed.then(|| infer_typed_bif_arity(sig)));
+    let resolved_arity = arity.or_else(|| (!raw).then(|| infer_typed_bif_arity(sig, reentrant)));
     Ok(resolved_arity
         .zip(module)
         .map(|(arity, module)| (module, resolved_name, arity, visibility)))
 }
 
-fn infer_typed_bif_arity(sig: &syn::Signature) -> u32 {
+fn infer_typed_bif_arity(sig: &syn::Signature, reentrant: bool) -> u32 {
+    if reentrant {
+        return sig.inputs.len().saturating_sub(1) as u32;
+    }
     let mut count = 0u32;
     for (idx, arg) in sig.inputs.iter().enumerate() {
         if idx == 0
             && let syn::FnArg::Typed(pt) = arg
             && let syn::Type::Reference(r) = pt.ty.as_ref()
-            && r.mutability.is_some()
             && let syn::Type::Path(p) = r.elem.as_ref()
             && p.path.segments.last().is_some_and(|s| {
                 matches!(
@@ -1699,7 +1709,7 @@ mod tests {
     #[test]
     fn bif_attr_infers_typed_arity_and_name() {
         let f: syn::ItemFn = syn::parse_quote! {
-            #[bif(module = "dreamvm", typed)]
+            #[bif(module = "dreamvm")]
             fn sum_pair(ctx: &mut CoreBifEnv<'_, '_, '_>, a: i64, b: i64) -> i64 {
                 let _ = ctx;
                 a + b

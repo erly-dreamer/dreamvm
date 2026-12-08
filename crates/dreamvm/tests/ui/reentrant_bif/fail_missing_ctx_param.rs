@@ -1,6 +1,6 @@
 use dreamvm::bif::bif;
 
-#[bif(module = "m", typed)]
+#[bif(module = "m")]
 pub async fn f(x: u64) -> u64 {
     x
 }

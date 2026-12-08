@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use dreamvm_core_bif::yielding::{BifColdOutcome, CoreYieldStep, take_pending_cold_outcome};
-use dreamvm_core_bif::{BifVal, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
 use dreamvm_core_heap::ets::EtsRegistry;
@@ -52,11 +52,11 @@ fn call_uni_steps(
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), atoms, ets);
             let bv: Vec<BifVal<'_>> = args
                 .iter()
-                .map(|&w| BifVal::from_raw_unchecked_call(w))
+                .map(|&w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
                 .collect();
             let ret = (entry.func)(&mut env, &bv);
             if let Ok(val) = ret.into_result() {
-                return (val.raw(), 0);
+                return (val.raw(BIF_RAW), 0);
             }
             match take_pending_cold_outcome().map(|b| *b) {
                 Some(BifColdOutcome::Yield {
@@ -66,7 +66,7 @@ fn call_uni_steps(
                     let mut steps = 0;
                     loop {
                         steps += 1;
-                        match work.step(env.ctx, env.atoms, &mut cold, &mut roots, budget) {
+                        match work.step(env.ctx, env.meta.atoms, &mut cold, &mut roots, budget) {
                             CoreYieldStep::Complete { result, .. } => return (result, steps),
                             CoreYieldStep::BudgetExhausted { .. } => {}
                             _ => panic!("unexpected yield step"),

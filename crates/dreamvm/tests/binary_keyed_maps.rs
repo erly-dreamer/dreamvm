@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use dreamvm::bif::{BifEnv, BifErr, BifRet, BifVal, TermView, bif};
+use dreamvm::bif::{BifEnv, BifErr, BifVal, TermView, bif};
 use dreamvm::prelude::*;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,11 +31,12 @@ enum BinEvent {
     },
 }
 
-fn inspect_config_impl<'call>(
-    env: &mut BifEnv<'_, 'call, '_>,
-    term: BifVal<'call>,
+#[bif(raw, module = "binary_keyed_maps_bif", arity = 1)]
+fn inspect_config<'call>(
+    env: &mut BifEnv<'_, 'call>,
+    args: &[BifVal<'call>],
 ) -> Result<BifVal<'call>, BifErr> {
-    let TermView::Map(view) = env.view(term) else {
+    let TermView::Map(view) = env.view(args[0]) else {
         return Err(BifErr::BadMap);
     };
     let host = view.get_binary(b"host").ok_or(BifErr::BadArg)?;
@@ -43,21 +44,10 @@ fn inspect_config_impl<'call>(
     if view.get_str("missing").is_some() {
         return Err(BifErr::BadArg);
     }
-    env.ctx.try_tuple(&[host, port])
+    env.tuple2(host, port)
 }
 
-#[bif(module = "binary_keyed_maps_bif", arity = 1)]
-fn inspect_config<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    match inspect_config_impl(env, args[0]) {
-        Ok(term) => BifRet::ok(term),
-        Err(err) => BifRet::err(err),
-    }
-}
-
-#[bif(module = "binary_keyed_maps_bif", typed)]
+#[bif(module = "binary_keyed_maps_bif")]
 fn echo_event(ev: BinEvent) -> BinEvent {
     ev
 }

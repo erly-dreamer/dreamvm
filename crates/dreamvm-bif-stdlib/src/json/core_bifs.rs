@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_sign_and_limbs, read_bigint_limbs};
 use dreamvm_core_heap::binary::{
     BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary_any_offset,
@@ -126,7 +126,7 @@ fn build_map_from_pairs(
 ) -> Option<RawWord> {
     let unique_len = {
         let read = env.turn_read();
-        sort_and_dedup_pairs(&read, env.atoms, &mut pairs)
+        sort_and_dedup_pairs(&read, env.meta.atoms, &mut pairs)
     };
     pairs.truncate(unique_len);
     if pairs.len() <= MAX_FLATMAP_ARITY {
@@ -135,7 +135,7 @@ fn build_map_from_pairs(
         let heap = &mut env.ctx.heap;
         let mut acc = alloc_empty_hamt_raw(heap);
         for (k, v) in pairs {
-            acc = hamt_insert_raw(heap, Some(env.atoms), acc, k, v).ok()?;
+            acc = hamt_insert_raw(heap, Some(env.meta.atoms), acc, k, v).ok()?;
         }
         Some(acc)
     }
@@ -148,7 +148,7 @@ fn parse_encode_opts(env: &CoreBifEnv<'_, '_, '_>, mut cur: RawWord) -> Option<C
         let (h, t) = read.as_cons(read.brand(cur))?;
         let hw = h.raw();
         if let Some(aid) = hw.as_atom() {
-            match env.atoms.resolve(aid)?.as_str() {
+            match env.meta.atoms.resolve(aid)?.as_str() {
                 "uescape" => opts.uescape = true,
                 "pretty" => opts.pretty = true,
                 "force_utf8" => opts.force_utf8 = true,
@@ -158,7 +158,7 @@ fn parse_encode_opts(env: &CoreBifEnv<'_, '_, '_>, mut cur: RawWord) -> Option<C
             }
         } else if hw.tag() == TAG_TUPLE && read.tuple_arity(h)? == 2 {
             let k_aid = read.tuple_element_1based(h, 1)?.as_atom()?;
-            let k_str = env.atoms.resolve(k_aid)?;
+            let k_str = env.meta.atoms.resolve(k_aid)?;
             if !matches!(k_str.as_str(), "bytes_per_red" | "bytes_per_iter") {
                 return None;
             }
@@ -189,7 +189,7 @@ fn parse_decode_opts(
         return_maps: false,
         return_trailer: false,
         dedupe_keys: false,
-        null_atom: env.atoms.intern("null"),
+        null_atom: env.meta.atoms.intern("null"),
     };
     while cur.tag() == TAG_CONS {
         let (h, t) = read
@@ -197,10 +197,14 @@ fn parse_decode_opts(
             .ok_or(DecodeOptParseErr::BadArg)?;
         let hw = h.raw();
         if let Some(aid) = hw.as_atom() {
-            let name = env.atoms.resolve(aid).ok_or(DecodeOptParseErr::BadArg)?;
+            let name = env
+                .meta
+                .atoms
+                .resolve(aid)
+                .ok_or(DecodeOptParseErr::BadArg)?;
             match name.as_str() {
                 "return_maps" => opts.return_maps = true,
-                "use_nil" => opts.null_atom = env.atoms.intern("nil"),
+                "use_nil" => opts.null_atom = env.meta.atoms.intern("nil"),
                 "return_trailer" => opts.return_trailer = true,
                 "dedupe_keys" => opts.dedupe_keys = true,
                 "copy_strings" => {}
@@ -211,7 +215,11 @@ fn parse_decode_opts(
                 .tuple_element_1based(h, 1)
                 .and_then(|w| w.as_atom())
                 .ok_or(DecodeOptParseErr::BadArg)?;
-            let k_str = env.atoms.resolve(k_aid).ok_or(DecodeOptParseErr::BadArg)?;
+            let k_str = env
+                .meta
+                .atoms
+                .resolve(k_aid)
+                .ok_or(DecodeOptParseErr::BadArg)?;
             let val_bw = read
                 .tuple_element_1based(h, 2)
                 .ok_or(DecodeOptParseErr::BadArg)?;
@@ -522,7 +530,7 @@ fn encode_key_bytes(
         return Ok(());
     }
     if let Some(aid) = kw.as_atom() {
-        let s = env.atoms.resolve(aid).ok_or(BadJson::MemberKey(kw))?;
+        let s = env.meta.atoms.resolve(aid).ok_or(BadJson::MemberKey(kw))?;
         return write_json_str(out, opts, s.as_bytes()).map_err(|()| BadJson::String(kw));
     }
     if let Some(bv) = read_binary_any_offset(read, read.brand(kw)) {
@@ -655,7 +663,7 @@ fn run_encode_ejson(
                 } else if word.is_nil() {
                     out.extend_from_slice(b"[]");
                 } else if let Some(aid) = word.as_atom() {
-                    let s = env.atoms.resolve(aid).ok_or(BadJson::Ejson(word))?;
+                    let s = env.meta.atoms.resolve(aid).ok_or(BadJson::Ejson(word))?;
                     match s.as_str() {
                         "true" | "false" | "null" => out.extend_from_slice(s.as_bytes()),
                         "nil" if opts.use_nil => out.extend_from_slice(b"null"),
@@ -776,7 +784,7 @@ fn encode_impl<'call>(
     match run_encode_ejson(env, doc_w, &opts) {
         Ok(bytes) => {
             let bin_w = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-            BifRet::ok(BifVal::from_raw_unchecked_call(bin_w))
+            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin_w))
         }
         Err(err) => {
             let (tag_str, offender) = match err {
@@ -784,7 +792,7 @@ fn encode_impl<'call>(
                 BadJson::String(w) => ("invalid_string", w),
                 BadJson::MemberKey(w) => ("invalid_object_member_key", w),
             };
-            let tag = RawWord::atom(env.atoms.intern(tag_str));
+            let tag = RawWord::atom(env.meta.atoms.intern(tag_str));
             let reason = alloc_tuple(env, &[tag, offender]);
             raise_cold_raw(ExcClass::Error, reason)
         }
@@ -799,7 +807,7 @@ fn decode_impl<'call>(
     let input_buf = match flatten_iodata_jiffy(env, input_w) {
         Ok(b) => b,
         Err(false) => {
-            let fc = RawWord::atom(env.atoms.intern("function_clause"));
+            let fc = RawWord::atom(env.meta.atoms.intern("function_clause"));
             return raise_cold_raw(ExcClass::Error, fc);
         }
         Err(true) => return BifRet::err(BifErr::BadArg),
@@ -879,7 +887,7 @@ fn decode_impl<'call>(
                         if opts.return_maps {
                             let unique_len = {
                                 let read = env.turn_read();
-                                sort_and_dedup_pairs(&read, env.atoms, &mut kv_buf[..n])
+                                sort_and_dedup_pairs(&read, env.meta.atoms, &mut kv_buf[..n])
                             };
                             let Some(mw) =
                                 build_flatmap_stack(&mut env.ctx.heap, &kv_buf[..unique_len])
@@ -925,7 +933,7 @@ fn decode_impl<'call>(
             },
             Err(Failure::Syntax { position, kind }) => {
                 let pos_w = from_i64(&mut env.ctx.heap, position as i64);
-                let kind_w = RawWord::atom(env.atoms.intern(kind));
+                let kind_w = RawWord::atom(env.meta.atoms.intern(kind));
                 let reason = alloc_tuple(env, &[pos_w, kind_w]);
                 return raise_cold_raw(ExcClass::Error, reason);
             }
@@ -937,7 +945,7 @@ fn decode_impl<'call>(
         Ok(tp) => tp,
         Err(Failure::Syntax { position, kind }) => {
             let pos_w = from_i64(&mut env.ctx.heap, position as i64);
-            let kind_w = RawWord::atom(env.atoms.intern(kind));
+            let kind_w = RawWord::atom(env.meta.atoms.intern(kind));
             let reason = alloc_tuple(env, &[pos_w, kind_w]);
             return raise_cold_raw(ExcClass::Error, reason);
         }
@@ -950,18 +958,18 @@ fn decode_impl<'call>(
     if !out_of_range.is_empty()
         && let Some(text) = first_out_of_range(env, res_w, &out_of_range)
     {
-        let tag = RawWord::atom(env.atoms.intern("range"));
+        let tag = RawWord::atom(env.meta.atoms.intern("range"));
         let txt = alloc_binary_raw(&mut env.ctx.heap, &text);
         let reason = alloc_tuple(env, &[tag, txt]);
         return raise_cold_raw(ExcClass::Error, reason);
     }
     if let Some(pos) = trailer_pos {
-        let tag = RawWord::atom(env.atoms.intern("has_trailer"));
+        let tag = RawWord::atom(env.meta.atoms.intern("has_trailer"));
         let tr = alloc_binary_raw(&mut env.ctx.heap, &bytes[pos..]);
         let tup = alloc_tuple(env, &[tag, res_w, tr]);
-        BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+        BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
     } else {
-        BifRet::ok(BifVal::from_raw_unchecked_call(res_w))
+        BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, res_w))
     }
 }
 
@@ -1028,7 +1036,7 @@ fn cbif_jiffy_encode_1<'call>(
     let [doc] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    encode_impl(env, doc.raw(), CoreEncodeOpts::default())
+    encode_impl(env, doc.raw(BIF_RAW), CoreEncodeOpts::default())
 }
 
 fn cbif_jiffy_encode_2<'call>(
@@ -1038,10 +1046,10 @@ fn cbif_jiffy_encode_2<'call>(
     let [doc, opts_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(opts) = parse_encode_opts(env, opts_v.raw()) else {
+    let Some(opts) = parse_encode_opts(env, opts_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    encode_impl(env, doc.raw(), opts)
+    encode_impl(env, doc.raw(BIF_RAW), opts)
 }
 
 fn cbif_jiffy_decode_1<'call>(
@@ -1055,9 +1063,9 @@ fn cbif_jiffy_decode_1<'call>(
         return_maps: false,
         return_trailer: false,
         dedupe_keys: false,
-        null_atom: env.atoms.intern("null"),
+        null_atom: env.meta.atoms.intern("null"),
     };
-    decode_impl(env, input.raw(), opts)
+    decode_impl(env, input.raw(BIF_RAW), opts)
 }
 
 fn cbif_jiffy_decode_2<'call>(
@@ -1067,15 +1075,15 @@ fn cbif_jiffy_decode_2<'call>(
     let [input, opts_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let opts = match parse_decode_opts(env, opts_v.raw()) {
+    let opts = match parse_decode_opts(env, opts_v.raw(BIF_RAW)) {
         Ok(o) => o,
         Err(DecodeOptParseErr::NotAList) => {
-            let fc = RawWord::atom(env.atoms.intern("function_clause"));
+            let fc = RawWord::atom(env.meta.atoms.intern("function_clause"));
             return raise_cold_raw(ExcClass::Error, fc);
         }
         Err(DecodeOptParseErr::BadArg) => return BifRet::err(BifErr::BadArg),
     };
-    decode_impl(env, input.raw(), opts)
+    decode_impl(env, input.raw(BIF_RAW), opts)
 }
 
 macro_rules! submit_jiffy {

@@ -1812,6 +1812,30 @@ impl ColdResourceTable {
         ),
         ColdResourceLookupError,
     > {
+        let res = self.resource_entry_checked(slot_idx, generation, expected)?;
+        res.lifecycle.keep_count.fetch_add(1, AtomicOrd::Relaxed);
+        let guard = KeepGuard(Arc::clone(&res.lifecycle));
+        Ok((
+            ResourceArc {
+                inner: Arc::clone(&res.arc),
+                handle: Some(ColdHandleId {
+                    slot_idx,
+                    generation,
+                    kind: ColdKind::Resource,
+                }),
+                keep_guard: Some(guard),
+                custody: None,
+            },
+            res.layout,
+        ))
+    }
+
+    fn resource_entry_checked(
+        &self,
+        slot_idx: u32,
+        generation: u32,
+        expected: ResourceLayoutMeta,
+    ) -> Result<&ResourceEntry, ColdResourceLookupError> {
         let slot = self
             .slots
             .get(slot_idx as usize)
@@ -1853,21 +1877,7 @@ impl ColdResourceTable {
                 });
             }
         }
-        res.lifecycle.keep_count.fetch_add(1, AtomicOrd::Relaxed);
-        let guard = KeepGuard(Arc::clone(&res.lifecycle));
-        Ok((
-            ResourceArc {
-                inner: Arc::clone(&res.arc),
-                handle: Some(ColdHandleId {
-                    slot_idx,
-                    generation,
-                    kind: ColdKind::Resource,
-                }),
-                keep_guard: Some(guard),
-                custody: None,
-            },
-            res.layout,
-        ))
+        Ok(res)
     }
 
     /// Layout-checked `ResourceArc<T>` lookup (`ADR 0066`): verifies `layout_hash` before
@@ -2516,6 +2526,28 @@ impl SharedColdResourceTable {
         let (shard_idx, local_slot) = Self::decode_slot(slot_idx);
         let guard = self.inner.shards[shard_idx].read();
         let val = guard.get::<T>(local_slot, generation)?;
+        let _scope = CallbackScope::enter();
+        Some(f(val))
+    }
+
+    /// Runs a short read after checking the resource's generation, layout and Rust type.
+    /// The callback runs under the shard read lock and must leave resource custody intact.
+    #[doc(hidden)]
+    pub fn with_resource_checked_layout<T: Any + Send + Sync, R>(
+        &self,
+        id: ColdHandleId,
+        expected: ResourceLayoutMeta,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        if id.kind != ColdKind::Resource {
+            return None;
+        }
+        let (shard_idx, local_slot) = Self::decode_slot(id.slot_idx);
+        let guard = self.inner.shards[shard_idx].read();
+        let entry = guard
+            .resource_entry_checked(local_slot, id.generation, expected)
+            .ok()?;
+        let val = entry.arc.downcast_ref::<T>()?;
         let _scope = CallbackScope::enter();
         Some(f(val))
     }

@@ -41,7 +41,7 @@ use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::registry::CoreBifEnv;
 use dreamvm_core_bif::yielding::trap_to;
 use dreamvm_core_bif::{
-    BifErr, BifRet, BifVal, CoreBifContinuation, CoreBifParksCaller, CoreBifRegistration,
+    BIF_RAW, BifErr, BifRet, BifVal, CoreBifContinuation, CoreBifParksCaller, CoreBifRegistration,
     PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
 };
 use dreamvm_core_code::CodeServer;
@@ -1472,7 +1472,8 @@ fn encode_word_to_etf(
     word: RawWord,
 ) -> Result<Vec<u8>, BifErr> {
     let slab = DetachedTermSlab::from_heap(&env.ctx.heap, word).map_err(|_| BifErr::SystemLimit)?;
-    encode_slab_to_etf(&slab, env.atoms, nodes, node_name, creation).map_err(|_| BifErr::BadArg)
+    encode_slab_to_etf(&slab, env.meta.atoms, nodes, node_name, creation)
+        .map_err(|_| BifErr::BadArg)
 }
 
 fn encode_slab_to_etf(
@@ -1506,11 +1507,11 @@ fn decode_etf_into_bif<'call>(
     creation: u32,
     etf_bytes: &[u8],
 ) -> Result<RawWord, GrainError> {
-    let local_id = VmIdentity::new(env.atoms, node_name, creation);
+    let local_id = VmIdentity::new(env.meta.atoms, node_name, creation);
     decode_etf_v131_to_heap(
         etf_bytes,
         &mut env.ctx.heap,
-        env.atoms,
+        env.meta.atoms,
         nodes,
         &local_id,
         None,
@@ -1942,7 +1943,7 @@ fn suspend_for_io_on<'call>(
     job: impl FnOnce(IoReply) + Send + 'static,
     spawn: fn(&GrainHost, Box<dyn FnOnce() + Send>),
 ) -> BifRet<'call> {
-    let caller_pid = env.self_pid;
+    let caller_pid = env.meta.self_pid;
     let note_refused = || {
         if let Some(actor) = host.beam.actor_for_pid(caller_pid) {
             actor.refused_io.store(true, Ordering::Release);
@@ -1965,7 +1966,7 @@ fn suspend_for_io_on<'call>(
         answered
     });
     // The exit of this process frees the job even if no grain process ever started here.
-    host.beam.attach_exit_watch(host, env.atoms);
+    host.beam.attach_exit_watch(host, env.meta.atoms);
     let unstarted = host
         .beam
         .put_pending_io(caller_pid, PendingIo { id, start });
@@ -2001,10 +2002,10 @@ fn start_await_io<'ctx, 'call, 'vm>(
     _dylib_gen: u32,
     _dev_entry_id: u64,
 ) -> Result<PreparedReentrantBox, ReentrantStartErr> {
-    let host = GrainHost::for_atoms(env.atoms);
+    let host = GrainHost::for_atoms(env.meta.atoms);
     let pending = args
         .first()
-        .and_then(|id| env.as_u64(id.raw()))
+        .and_then(|id| env.as_u64(id.raw(BIF_RAW)))
         .zip(host)
         .filter(|(id, host)| host.beam.has_pending_io(caller, *id));
     let (id, host) = pending.ok_or(ReentrantStartErr::Fast(BifErr::BadArg))?;
@@ -3863,7 +3864,7 @@ fn parse_beam_grain_options(
                     match a.as_str() {
                         "single" => is_stateless = None,
                         "stateless_worker" => {
-                            is_stateless = Some((env.schedulers.max(1)) as u32);
+                            is_stateless = Some((env.meta.schedulers.max(1)) as u32);
                         }
                         _ => return Err(BifErr::BadArg),
                     }
@@ -4004,8 +4005,8 @@ type HostAndBeamVmHandles = (
 );
 
 fn host_and_vm_for_bif(env: &CoreBifEnv<'_, '_, '_>) -> Option<HostAndBeamVmHandles> {
-    let host = GrainHost::for_atoms(env.atoms)?;
-    let (atoms, dir, cs_view, nodes) = lookup_beam_vm_attachment(env.atoms)?;
+    let host = GrainHost::for_atoms(env.meta.atoms)?;
+    let (atoms, dir, cs_view, nodes) = lookup_beam_vm_attachment(env.meta.atoms)?;
     host.beam.bind_atoms(&atoms);
     host.beam.attach_exit_watch(&host, &atoms);
     Some((host, atoms, dir, cs_view, nodes))
@@ -4038,15 +4039,20 @@ fn publish_beam_type(
 /// Register a BEAM grain type on the VM's [`GrainHost`].
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_register_type__", arity = 3)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__bif_register_type__",
+    arity = 3
+)]
 fn impl_bif_register_type<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(gt_raw), Some(mod_raw), Some(opts_raw)) = (
-        args.first().map(|v| v.raw()),
-        args.get(1).map(|v| v.raw()),
-        args.get(2).map(|v| v.raw()),
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -4124,6 +4130,7 @@ fn impl_bif_register_type<'call>(
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__bif_pre_outbound_call__",
     arity = 0
@@ -4135,7 +4142,7 @@ fn impl_bif_pre_outbound_call<'call>(
     let Some((host, _, _, _, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("not_replaying");
     };
-    let Some(actor) = host.beam.actor_for_pid(env.self_pid) else {
+    let Some(actor) = host.beam.actor_for_pid(env.meta.self_pid) else {
         return env.ret_atom_str("not_replaying");
     };
 
@@ -4251,6 +4258,7 @@ fn build_wait_ctx_word<'call>(
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__bif_ensure_grain_host_loaded__",
     arity = 0
@@ -4259,7 +4267,7 @@ fn impl_bif_ensure_grain_host_loaded<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    match ensure_grain_host_loaded_for_atoms(env.atoms) {
+    match ensure_grain_host_loaded_for_atoms(env.meta.atoms) {
         Some(true) | None => env.ret_atom_str("ok"),
         Some(false) => env.ret_atom_str("pending"),
     }
@@ -4269,12 +4277,17 @@ fn impl_bif_ensure_grain_host_loaded<'call>(
 /// and spawned async dispatch tasks abort cleanly.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_cancel_reply__", arity = 1)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__bif_cancel_reply__",
+    arity = 1
+)]
 fn impl_bif_cancel_reply<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(token) = args.first().and_then(|v| env.as_u64(v.raw())) else {
+    let Some(token) = args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))) else {
         return env.ret_atom_str("ok");
     };
     if let Some((host, _, _, _, _)) = host_and_vm_for_bif(env) {
@@ -4286,16 +4299,21 @@ fn impl_bif_cancel_reply<'call>(
 /// Dispatch an outbound `dreamvm_grain:call/2,3` to a local or remote BEAM/Rust grain.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_dispatch_call__", arity = 4)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__bif_dispatch_call__",
+    arity = 4
+)]
 fn impl_bif_dispatch_call<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(target_raw), Some(req_raw), Some(opts_raw), Some(ref_raw)) = (
-        args.first().map(|v| v.raw()),
-        args.get(1).map(|v| v.raw()),
-        args.get(2).map(|v| v.raw()),
-        args.get(3).map(|v| v.raw()),
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
+        args.get(3).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -4322,7 +4340,7 @@ fn impl_bif_dispatch_call<'call>(
     };
     let reply_ref_arc = Arc::new(reply_ref_slab);
 
-    let caller_actor = host.beam.actor_for_pid(env.self_pid);
+    let caller_actor = host.beam.actor_for_pid(env.meta.self_pid);
     // A grain passivating calls its own key from `passivate/1`: the call would wait in its
     // own freeze buffer while the freeze waits for the callback. Refuse it, as `gen_server`
     // refuses a call to itself.
@@ -4375,7 +4393,7 @@ fn impl_bif_dispatch_call<'call>(
     let cancel_token = host.next_seq();
     let cancel_tok_w = env.alloc_u64(cancel_token);
     let wait = Arc::new(CallerWait::default());
-    let caller_pid = env.self_pid;
+    let caller_pid = env.meta.self_pid;
     let caller = PendingCaller::Beam {
         caller_pid,
         reply_ref: reply_ref_arc,
@@ -4673,14 +4691,20 @@ fn enqueue_beam_call_to_actor(
 /// Dispatch a fire-and-forget `dreamvm_grain:cast/2` to a local or remote BEAM/Rust grain.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_dispatch_cast__", arity = 2)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__bif_dispatch_cast__",
+    arity = 2
+)]
 fn impl_bif_dispatch_cast<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(target_raw), Some(msg_raw)) =
-        (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-    else {
+    let (Some(target_raw), Some(msg_raw)) = (
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((host, atoms, dir, _, nodes)) = host_and_vm_for_bif(env) else {
@@ -4699,7 +4723,7 @@ fn impl_bif_dispatch_cast<'call>(
     };
     // A cast's outcome is a journaled effect of the sending turn: a replayed turn gets the
     // recorded outcome back and sends nothing.
-    let sender = host.beam.actor_for_pid(env.self_pid);
+    let sender = host.beam.actor_for_pid(env.meta.self_pid);
     let (inherited_chain, step, should_record_effect) = match &sender {
         Some(actor) => {
             let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -4980,7 +5004,7 @@ fn send_grain_cast(
 /// Read the latest in-cell BEAM grain state and refresh `observed_rev = state_rev`.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_state__", arity = 0)]
+#[bif(raw, module = "__dreamvm_host", name = "__bif_state__", arity = 0)]
 fn impl_bif_state<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -4988,7 +5012,7 @@ fn impl_bif_state<'call>(
     let Some((host, _, _, _, _)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("bad_context");
     };
-    let Some(actor) = host.beam.actor_for_pid(env.self_pid) else {
+    let Some(actor) = host.beam.actor_for_pid(env.meta.self_pid) else {
         return env.ret_atom_str("bad_context");
     };
     let (slab_opt, rev) = {
@@ -5026,18 +5050,18 @@ fn impl_bif_state<'call>(
 /// Update the in-cell BEAM grain state mid-turn and advance `state_rev += 1`.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_put_state__", arity = 1)]
+#[bif(raw, module = "__dreamvm_host", name = "__bif_put_state__", arity = 1)]
 fn impl_bif_put_state<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(new_s) = args.first().map(|v| v.raw()) else {
+    let Some(new_s) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((host, atoms, dir, _, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("bad_context");
     };
-    let Some(actor) = host.beam.actor_for_pid(env.self_pid) else {
+    let Some(actor) = host.beam.actor_for_pid(env.meta.self_pid) else {
         return env.ret_atom_str("bad_context");
     };
     let Ok(slab) = DetachedTermSlab::from_heap(&env.ctx.heap, new_s) else {
@@ -5088,12 +5112,12 @@ struct PersistFailure {
 /// replayed turn returns its recorded result.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_persist__", arity = 1)]
+#[bif(raw, module = "__dreamvm_host", name = "__bif_persist__", arity = 1)]
 fn impl_bif_persist<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(arg_raw) = args.first().map(|v| v.raw()) else {
+    let Some(arg_raw) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let new_state = match tuple2(env, arg_raw) {
@@ -5109,7 +5133,7 @@ fn impl_bif_persist<'call>(
     let Some((host, atoms, dir, cs_view, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("bad_context");
     };
-    let Some(actor) = host.beam.actor_for_pid(env.self_pid) else {
+    let Some(actor) = host.beam.actor_for_pid(env.meta.self_pid) else {
         return env.ret_atom_str("bad_context");
     };
 
@@ -5464,6 +5488,7 @@ fn record_live_effect_bytes(
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__bif_try_replay_effect__",
     arity = 1
@@ -5475,7 +5500,7 @@ fn impl_bif_try_replay_effect<'call>(
     let Some((host, _, _, _, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("bad_context");
     };
-    let Some(actor) = host.beam.actor_for_pid(env.self_pid) else {
+    let Some(actor) = host.beam.actor_for_pid(env.meta.self_pid) else {
         return env.ret_atom_str("bad_context");
     };
 
@@ -5518,13 +5543,18 @@ fn impl_bif_try_replay_effect<'call>(
 /// or raised.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_leave_effect__", arity = 0)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__bif_leave_effect__",
+    arity = 0
+)]
 fn impl_bif_leave_effect<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     if let Some((host, _, _, _, _)) = host_and_vm_for_bif(env)
-        && let Some(actor) = host.beam.actor_for_pid(env.self_pid)
+        && let Some(actor) = host.beam.actor_for_pid(env.meta.self_pid)
     {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(top) = cell.turn_stack.last_mut() {
@@ -5537,18 +5567,23 @@ fn impl_bif_leave_effect<'call>(
 /// Record an `EffectCompletion` entry in the durable grain journal.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_record_effect__", arity = 1)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__bif_record_effect__",
+    arity = 1
+)]
 fn impl_bif_record_effect<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(val_raw) = args.first().map(|v| v.raw()) else {
+    let Some(val_raw) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((host, atoms, dir, _, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("bad_context");
     };
-    let Some(actor) = host.beam.actor_for_pid(env.self_pid) else {
+    let Some(actor) = host.beam.actor_for_pid(env.meta.self_pid) else {
         return env.ret_atom_str("bad_context");
     };
     let bytes = match encode_word_to_etf(
@@ -5627,6 +5662,7 @@ fn parse_reminder_schedule(
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__bif_schedule_reminder__",
     arity = 3
@@ -5636,16 +5672,16 @@ fn impl_bif_schedule_reminder<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(name_raw), Some(sched_raw), Some(payload_raw)) = (
-        args.first().map(|v| v.raw()),
-        args.get(1).map(|v| v.raw()),
-        args.get(2).map(|v| v.raw()),
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((host, atoms, dir, _, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("bad_context");
     };
-    let Some(actor) = host.beam.actor_for_pid(env.self_pid) else {
+    let Some(actor) = host.beam.actor_for_pid(env.meta.self_pid) else {
         return env.ret_atom_str("bad_context");
     };
 
@@ -5848,18 +5884,23 @@ fn cancel_turn_reminder(
 /// Cancel a durable `ReminderId` from inside a BEAM grain turn.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_cancel_reminder__", arity = 1)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__bif_cancel_reminder__",
+    arity = 1
+)]
 fn impl_bif_cancel_reminder<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(id_raw) = args.first().map(|v| v.raw()) else {
+    let Some(id_raw) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((host, atoms, dir, _, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("bad_context");
     };
-    let Some(actor) = host.beam.actor_for_pid(env.self_pid) else {
+    let Some(actor) = host.beam.actor_for_pid(env.meta.self_pid) else {
         return env.ret_atom_str("bad_context");
     };
     let Some(id_u128) = parse_u128_from_bif(env, id_raw) else {
@@ -5955,6 +5996,7 @@ fn impl_bif_cancel_reminder<'call>(
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__bif_request_passivate__",
     arity = 0
@@ -5966,7 +6008,7 @@ fn impl_bif_request_passivate<'call>(
     let Some((host, _, _, _, _)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("bad_context");
     };
-    let Some(actor) = host.beam.actor_for_pid(env.self_pid) else {
+    let Some(actor) = host.beam.actor_for_pid(env.meta.self_pid) else {
         return env.ret_atom_str("bad_context");
     };
     actor.deactivate_requested.store(true, Ordering::Release);
@@ -5980,14 +6022,15 @@ const DRAIN_WAIT_MS: i64 = if cfg!(test) { 50 } else { 15_000 };
 /// Drain local active grains to `TargetNode` via live cluster teleportation.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_drain__", arity = 2)]
+#[bif(raw, module = "__dreamvm_host", name = "__bif_drain__", arity = 2)]
 fn impl_bif_drain<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(target_raw), Some(ref_raw)) =
-        (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-    else {
+    let (Some(target_raw), Some(ref_raw)) = (
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let target_str = if let Some(s) = env.atom_str(target_raw) {
@@ -6030,7 +6073,7 @@ fn impl_bif_drain<'call>(
                 },
             );
             let caller = PendingCaller::Beam {
-                caller_pid: env.self_pid,
+                caller_pid: env.meta.self_pid,
                 reply_ref: Arc::new(reply_ref_slab),
                 wait,
                 cancel_token,
@@ -6499,14 +6542,20 @@ fn commit_rewrite(
 /// the first page, and then the one the page before it returned.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_rewrite_page__", arity = 2)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__bif_rewrite_page__",
+    arity = 2
+)]
 fn impl_bif_rewrite_page<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(gt_raw), Some(cursor_raw)) =
-        (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-    else {
+    let (Some(gt_raw), Some(cursor_raw)) = (
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(gt_str) = env.atom_str(gt_raw) else {
@@ -6609,6 +6658,7 @@ fn impl_bif_rewrite_page<'call>(
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__bif_rewrite_commit_item__",
     arity = 3
@@ -6618,9 +6668,9 @@ fn impl_bif_rewrite_commit_item<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(capture_raw), Some(snap_raw), Some(journal_raw)) = (
-        args.first().map(|v| v.raw()),
-        args.get(1).map(|v| v.raw()),
-        args.get(2).map(|v| v.raw()),
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -6884,7 +6934,7 @@ pub(crate) fn alloc_grain_info_map_on_bif<'call>(
 /// `dreamvm_grain:info/0` implementation returning live grain host counters and hot grains.
 ///
 /// stability: experimental
-#[bif(module = "dreamvm_grain", name = "info", arity = 0)]
+#[bif(raw, module = "dreamvm_grain", name = "info", arity = 0)]
 fn impl_bif_info_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -6901,12 +6951,12 @@ fn impl_bif_info_0<'call>(
 /// `dreamvm_grain:info/1` implementation inspecting a grain type or `{GrainType, Id}` instance.
 ///
 /// stability: experimental
-#[bif(module = "dreamvm_grain", name = "info", arity = 1)]
+#[bif(raw, module = "dreamvm_grain", name = "info", arity = 1)]
 fn impl_bif_info_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(target_raw) = args.first().map(|v| v.raw()) else {
+    let Some(target_raw) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((host, _, _, _, nodes)) = host_and_vm_for_bif(env) else {
@@ -7035,12 +7085,17 @@ fn impl_bif_info_1<'call>(
 /// Claim boot specification for a newly spawned BEAM grain actor process.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__actor_claim_boot__", arity = 1)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__actor_claim_boot__",
+    arity = 1
+)]
 fn impl_actor_claim_boot<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(token) = args.first().and_then(|v| env.as_u64(v.raw())) else {
+    let Some(token) = args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((host, atoms, dir, cs_view, nodes)) = host_and_vm_for_bif(env) else {
@@ -7050,7 +7105,7 @@ fn impl_actor_claim_boot<'call>(
         return env.ret_error_atom("not_found");
     };
     // Only the activation's own process boots it.
-    if env.self_pid != actor.pid {
+    if env.meta.self_pid != actor.pid {
         return env.ret_error_atom("not_owner");
     }
 
@@ -7386,14 +7441,19 @@ const MAX_FAIL_REASON_ETF_LEN: usize = 4096;
 /// Report activation failure during BEAM grain actor boot.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__actor_fail_boot__", arity = 2)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__actor_fail_boot__",
+    arity = 2
+)]
 fn impl_actor_fail_boot<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(reason_raw)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).map(|v| v.raw()),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -7430,6 +7490,7 @@ fn collect_binary_list(env: &mut CoreBifEnv<'_, '_, '_>, list: RawWord) -> Optio
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__actor_set_branch_replay__",
     arity = 3
@@ -7439,9 +7500,9 @@ fn impl_actor_set_branch_replay<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(turn_seq), Some(eff_raw)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).and_then(|v| env.as_u64(v.raw())),
-        args.get(2).map(|v| v.raw()),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -7538,14 +7599,19 @@ fn alloc_branch_specs_on_bif(
 /// was fenced.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__actor_begin_merge__", arity = 2)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__actor_begin_merge__",
+    arity = 2
+)]
 fn impl_actor_begin_merge<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(env_id)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).and_then(|v| env.as_u64(v.raw())),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).and_then(|v| env.as_u64(v.raw(BIF_RAW))),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -7695,14 +7761,19 @@ fn impl_actor_begin_merge<'call>(
 /// the commit found the activation fenced.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__actor_finish_merge__", arity = 2)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__actor_finish_merge__",
+    arity = 2
+)]
 fn impl_actor_finish_merge<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(folded_raw)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).map(|v| v.raw()),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -7972,14 +8043,19 @@ fn commit_merged_branches(
 /// Initialize the BEAM grain actor's host state cell after `activate/2` and `merge/3`.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__actor_init_state__", arity = 2)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__actor_init_state__",
+    arity = 2
+)]
 fn impl_actor_init_state<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(st_raw)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).map(|v| v.raw()),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -8003,6 +8079,7 @@ fn impl_actor_init_state<'call>(
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__actor_begin_replay_turn__",
     arity = 2
@@ -8012,8 +8089,8 @@ fn impl_actor_begin_replay_turn<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(seq)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).and_then(|v| env.as_u64(v.raw())),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).and_then(|v| env.as_u64(v.raw(BIF_RAW))),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -8113,6 +8190,7 @@ fn impl_actor_begin_replay_turn<'call>(
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__actor_finish_replay_turn__",
     arity = 4
@@ -8122,10 +8200,10 @@ fn impl_actor_finish_replay_turn<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(tag_raw), Some(st_raw), Some(reply_raw)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).map(|v| v.raw()),
-        args.get(2).map(|v| v.raw()),
-        args.get(3).map(|v| v.raw()),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
+        args.get(3).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -8362,12 +8440,17 @@ fn is_last_replayed(actor: &BeamGrainActor) -> bool {
 /// the activation is gone (aborted while it booted), so its process exits.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__actor_mark_ready__", arity = 1)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__actor_mark_ready__",
+    arity = 1
+)]
 fn impl_actor_mark_ready<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(token) = args.first().and_then(|v| env.as_u64(v.raw())) else {
+    let Some(token) = args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((host, atoms, dir, _, _)) = host_and_vm_for_bif(env) else {
@@ -8452,14 +8535,19 @@ impl JournaledReminder {
 /// Admit an inbound envelope, check lease/quorum and `RequestId` dedup, and push a `state_rev` frame.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__actor_begin_turn__", arity = 2)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__actor_begin_turn__",
+    arity = 2
+)]
 fn impl_actor_begin_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(env_id)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).and_then(|v| env.as_u64(v.raw())),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).and_then(|v| env.as_u64(v.raw(BIF_RAW))),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -9339,15 +9427,20 @@ impl Drop for TurnAnswer {
 /// `skip` once a failed restore has failed the envelope.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__actor_enter_branch__", arity = 3)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__actor_enter_branch__",
+    arity = 3
+)]
 fn impl_actor_enter_branch<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(env_id), Some(entered_raw)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).and_then(|v| env.as_u64(v.raw())),
-        args.get(2).map(|v| v.raw()),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -9448,17 +9541,22 @@ fn resolve_completed_callers(
 /// Commit a completed BEAM grain turn, enforcing `state_rev` lost-update protection and WAL writes.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__actor_commit_turn__", arity = 5)]
+#[bif(
+    raw,
+    module = "__dreamvm_host",
+    name = "__actor_commit_turn__",
+    arity = 5
+)]
 fn impl_actor_commit_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(env_id), Some(kind_raw), Some(reply_raw), Some(state_raw)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).and_then(|v| env.as_u64(v.raw())),
-        args.get(2).map(|v| v.raw()),
-        args.get(3).map(|v| v.raw()),
-        args.get(4).map(|v| v.raw()),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
+        args.get(3).map(|v| v.raw(BIF_RAW)),
+        args.get(4).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -10096,6 +10194,7 @@ const fn is_too_large_error(err: &GrainError) -> bool {
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__actor_check_idle_passivate__",
     arity = 4
@@ -10105,10 +10204,10 @@ fn impl_actor_check_idle_passivate<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(force_raw), Some(now_ms), Some(done_token)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).map(|v| v.raw()),
-        args.get(2).and_then(|v| env.as_u64(v.raw())),
-        args.get(3).and_then(|v| env.as_u64(v.raw())),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+        args.get(2).and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(3).and_then(|v| env.as_u64(v.raw(BIF_RAW))),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -10248,6 +10347,7 @@ fn resume_after_freeze(
 ///
 /// stability: internal
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__actor_finalize_passivate__",
     arity = 4
@@ -10257,10 +10357,10 @@ fn impl_actor_finalize_passivate<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(outcome_raw), Some(drained_raw), Some(done_token)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).map(|v| v.raw()),
-        args.get(2).map(|v| v.raw()),
-        args.get(3).and_then(|v| env.as_u64(v.raw())),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
+        args.get(3).and_then(|v| env.as_u64(v.raw(BIF_RAW))),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -10486,6 +10586,7 @@ fn finish_beam_passivation_io(
 /// stability: internal
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 #[bif(
+    raw,
     module = "__dreamvm_host",
     name = "__actor_complete_handoff_freeze__",
     arity = 3
@@ -10495,9 +10596,9 @@ fn impl_actor_complete_handoff_freeze<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(token), Some(htoken), Some(drained_raw)) = (
-        args.first().and_then(|v| env.as_u64(v.raw())),
-        args.get(1).and_then(|v| env.as_u64(v.raw())),
-        args.get(2).map(|v| v.raw()),
+        args.first().and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(1).and_then(|v| env.as_u64(v.raw(BIF_RAW))),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };

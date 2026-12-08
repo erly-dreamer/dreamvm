@@ -1,4 +1,4 @@
-error: reentrant #[bif(typed)] callbacks cannot borrow `&str` or `&[u8]` from the caller's heap; use `String` or `dreamvm::codec::Bytes` instead
+error: reentrant #[bif] callbacks cannot borrow `&str` or `&[u8]` from the caller's heap; use `String` or `dreamvm::codec::Bytes` instead
  --> tests/ui/reentrant_bif/fail_borrowed_slice_arg.rs:4:39
   |
 4 | pub fn f(cx: &mut BifFiberCtx<'_>, b: &[u8]) -> u64 {

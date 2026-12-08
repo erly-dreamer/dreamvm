@@ -4,7 +4,7 @@
 use argon2::{Argon2, Block, Params, Version};
 use base64::Engine as _;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::to_i64_in_heap;
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
 use dreamvm_core_word::{RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
@@ -106,16 +106,16 @@ fn cbif_bcrypt_gensalt<'call>(
     let [csalt_v, rounds_v, minor_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(csalt) = read_bin(env, csalt_v.raw()) else {
+    let Some(csalt) = read_bin(env, csalt_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if csalt.len() != 16 {
         return BifRet::err(BifErr::BadArg);
     }
-    let Some(log_rounds) = read_u32(env, rounds_v.raw()) else {
+    let Some(log_rounds) = read_u32(env, rounds_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(minor) = read_u32(env, minor_v.raw()) else {
+    let Some(minor) = read_u32(env, minor_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let logr = log_rounds.clamp(4, 31);
@@ -126,7 +126,7 @@ fn cbif_bcrypt_gensalt<'call>(
     salt.extend_from_slice(format!("${logr:02}$").as_bytes());
     salt.extend_from_slice(b64.as_bytes());
     let bin_w = alloc_binary_raw(&mut env.ctx.heap, &salt);
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin_w))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin_w))
 }
 
 fn cbif_bcrypt_hash<'call>(
@@ -136,10 +136,10 @@ fn cbif_bcrypt_hash<'call>(
     let [pw_v, salt_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(password) = read_fixed_c_string(env, pw_v.raw(), 256) else {
+    let Some(password) = read_fixed_c_string(env, pw_v.raw(BIF_RAW), 256) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(salt) = read_fixed_c_string(env, salt_v.raw(), 30) else {
+    let Some(salt) = read_fixed_c_string(env, salt_v.raw(BIF_RAW), 30) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Ok(salt_str) = std::str::from_utf8(&salt) else {
@@ -158,7 +158,7 @@ fn cbif_bcrypt_hash<'call>(
     };
     let formatted = parts.format_for_version(version);
     let bin_w = alloc_binary_raw(&mut env.ctx.heap, formatted.as_bytes());
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin_w))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, bin_w))
 }
 
 fn cbif_bcrypt_checkpass<'call>(
@@ -168,17 +168,17 @@ fn cbif_bcrypt_checkpass<'call>(
     let [pw_v, stored_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(password) = read_fixed_c_string(env, pw_v.raw(), 256) else {
+    let Some(password) = read_fixed_c_string(env, pw_v.raw(BIF_RAW), 256) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(stored) = read_fixed_c_string(env, stored_v.raw(), 61) else {
+    let Some(stored) = read_fixed_c_string(env, stored_v.raw(BIF_RAW), 61) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Ok(stored_str) = std::str::from_utf8(&stored) else {
         return BifRet::err(BifErr::BadArg);
     };
     let matched = super::verify_bcrypt(&password, stored_str).unwrap_or(false);
-    BifRet::ok(BifVal::small(if matched { 0 } else { -1 }))
+    BifRet::ok(BifVal::small(BIF_RAW, if matched { 0 } else { -1 }))
 }
 
 fn cbif_argon2_hash<'call>(
@@ -190,7 +190,7 @@ fn cbif_argon2_hash<'call>(
     }
     let mut nums = [0u32; 8];
     for (slot, idx) in [0usize, 1, 2, 5, 6, 7, 8, 9].into_iter().enumerate() {
-        let Some(v) = read_u32(env, args[idx].raw()) else {
+        let Some(v) = read_u32(env, args[idx].raw(BIF_RAW)) else {
             return BifRet::err(BifErr::BadArg);
         };
         nums[slot] = v;
@@ -205,27 +205,27 @@ fn cbif_argon2_hash<'call>(
         type_int,
         version,
     ] = nums;
-    let Some(password) = read_bin(env, args[3].raw()) else {
+    let Some(password) = read_bin(env, args[3].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(salt) = read_bin(env, args[4].raw()) else {
+    let Some(salt) = read_bin(env, args[4].raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
 
     let Some(m_cost) = argon2_m_cost_from_exp(m) else {
-        return BifRet::ok(BifVal::small(ARGON2_MEMORY_TOO_MUCH));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_MEMORY_TOO_MUCH));
     };
     let effective_version = if version == 0 { 0x13 } else { version };
     if !matches!(effective_version, 0x10 | 0x13) {
-        return BifRet::ok(BifVal::small(ARGON2_INCORRECT_TYPE));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_INCORRECT_TYPE));
     }
     if let Some(code) =
         validate_argon2_hash(t_cost, m_cost, parallelism, salt.len(), hashlen, type_int)
     {
-        return BifRet::ok(BifVal::small(code));
+        return BifRet::ok(BifVal::small(BIF_RAW, code));
     }
     let Some(algo) = argon2_algo(type_int) else {
-        return BifRet::ok(BifVal::small(ARGON2_INCORRECT_TYPE));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_INCORRECT_TYPE));
     };
     let ver = if effective_version == 0x10 {
         Version::V0x10
@@ -233,17 +233,17 @@ fn cbif_argon2_hash<'call>(
         Version::V0x13
     };
     let Ok(params) = Params::new(m_cost, t_cost, parallelism, Some(hashlen as usize)) else {
-        return BifRet::ok(BifVal::small(ARGON2_MEMORY_ALLOCATION_ERROR));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_MEMORY_ALLOCATION_ERROR));
     };
     let block_count = params.block_count();
     let mut raw_out = Vec::new();
     if raw_out.try_reserve_exact(hashlen as usize).is_err() {
-        return BifRet::ok(BifVal::small(ARGON2_MEMORY_ALLOCATION_ERROR));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_MEMORY_ALLOCATION_ERROR));
     }
     raw_out.resize(hashlen as usize, 0u8);
     let mut memory: Vec<Block> = Vec::new();
     if memory.try_reserve_exact(block_count).is_err() {
-        return BifRet::ok(BifVal::small(ARGON2_MEMORY_ALLOCATION_ERROR));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_MEMORY_ALLOCATION_ERROR));
     }
     memory.resize(block_count, Block::default());
 
@@ -251,7 +251,7 @@ fn cbif_argon2_hash<'call>(
     if let Err(err) =
         hasher.hash_password_into_with_memory(&password, &salt, &mut raw_out, &mut memory)
     {
-        return BifRet::ok(BifVal::small(argon2_compute_error(err)));
+        return BifRet::ok(BifVal::small(BIF_RAW, argon2_compute_error(err)));
     }
 
     let encoded = if encodedlen == 0 {
@@ -259,11 +259,11 @@ fn cbif_argon2_hash<'call>(
     } else {
         let salt_b64 = match encode_argon2_base64(&salt) {
             Ok(b) => b,
-            Err(c) => return BifRet::ok(BifVal::small(c)),
+            Err(c) => return BifRet::ok(BifVal::small(BIF_RAW, c)),
         };
         let hash_b64 = match encode_argon2_base64(&raw_out) {
             Ok(b) => b,
-            Err(c) => return BifRet::ok(BifVal::small(c)),
+            Err(c) => return BifRet::ok(BifVal::small(BIF_RAW, c)),
         };
         let prefix = format!(
             "${}$v={}$m={},t={},p={}$",
@@ -280,7 +280,7 @@ fn cbif_argon2_hash<'call>(
             .saturating_add(hash_b64.len())
             .saturating_add(1);
         if required > encodedlen as usize {
-            return BifRet::ok(BifVal::small(ARGON2_ENCODING_FAIL));
+            return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_ENCODING_FAIL));
         }
         let mut enc = Vec::with_capacity(required);
         enc.extend_from_slice(prefix.as_bytes());
@@ -292,7 +292,7 @@ fn cbif_argon2_hash<'call>(
 
     let raw_hex_w = if raw != 0 {
         let Ok(hex) = hex_lower(&raw_out) else {
-            return BifRet::ok(BifVal::small(ARGON2_MEMORY_ALLOCATION_ERROR));
+            return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_MEMORY_ALLOCATION_ERROR));
         };
         alloc_charlist(env, &hex)
     } else {
@@ -300,7 +300,7 @@ fn cbif_argon2_hash<'call>(
     };
     let enc_w = alloc_charlist(env, &encoded);
     let pair = alloc_pair(env, raw_hex_w, enc_w);
-    BifRet::ok(BifVal::from_raw_unchecked_call(pair))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, pair))
 }
 
 fn cbif_argon2_verify<'call>(
@@ -310,24 +310,24 @@ fn cbif_argon2_verify<'call>(
     let [stored_v, pw_v, type_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(stored) = read_fixed_c_string(env, stored_v.raw(), 1024) else {
+    let Some(stored) = read_fixed_c_string(env, stored_v.raw(BIF_RAW), 1024) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(password) = read_bin(env, pw_v.raw()) else {
+    let Some(password) = read_bin(env, pw_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(type_int) = read_u32(env, type_v.raw()) else {
+    let Some(type_int) = read_u32(env, type_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(algo) = argon2_algo(type_int) else {
-        return BifRet::ok(BifVal::small(ARGON2_INCORRECT_TYPE));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_INCORRECT_TYPE));
     };
     let Ok(stored_str) = std::str::from_utf8(&stored) else {
-        return BifRet::ok(BifVal::small(ARGON2_DECODING_FAIL));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_DECODING_FAIL));
     };
     let parsed = match parse_argon2_phc(stored_str, algo, password.len()) {
         Ok(p) => p,
-        Err(code) => return BifRet::ok(BifVal::small(code)),
+        Err(code) => return BifRet::ok(BifVal::small(BIF_RAW, code)),
     };
     let Ok(params) = Params::new(
         parsed.m_cost,
@@ -335,7 +335,7 @@ fn cbif_argon2_verify<'call>(
         parsed.parallelism,
         Some(parsed.expected.len()),
     ) else {
-        return BifRet::ok(BifVal::small(ARGON2_MEMORY_ALLOCATION_ERROR));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_MEMORY_ALLOCATION_ERROR));
     };
     let block_count = params.block_count();
     let ver = if parsed.version == 0x10 {
@@ -345,12 +345,12 @@ fn cbif_argon2_verify<'call>(
     };
     let mut computed = Vec::new();
     if computed.try_reserve_exact(parsed.expected.len()).is_err() {
-        return BifRet::ok(BifVal::small(ARGON2_MEMORY_ALLOCATION_ERROR));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_MEMORY_ALLOCATION_ERROR));
     }
     computed.resize(parsed.expected.len(), 0u8);
     let mut memory: Vec<Block> = Vec::new();
     if memory.try_reserve_exact(block_count).is_err() {
-        return BifRet::ok(BifVal::small(ARGON2_MEMORY_ALLOCATION_ERROR));
+        return BifRet::ok(BifVal::small(BIF_RAW, ARGON2_MEMORY_ALLOCATION_ERROR));
     }
     memory.resize(block_count, Block::default());
 
@@ -358,14 +358,14 @@ fn cbif_argon2_verify<'call>(
     if let Err(err) =
         hasher.hash_password_into_with_memory(&password, &parsed.salt, &mut computed, &mut memory)
     {
-        return BifRet::ok(BifVal::small(argon2_compute_error(err)));
+        return BifRet::ok(BifVal::small(BIF_RAW, argon2_compute_error(err)));
     }
     let code = if constant_time_eq(&computed, &parsed.expected) {
         0
     } else {
         ARGON2_VERIFY_MISMATCH
     };
-    BifRet::ok(BifVal::small(code))
+    BifRet::ok(BifVal::small(BIF_RAW, code))
 }
 
 fn cbif_argon2_error<'call>(
@@ -375,12 +375,12 @@ fn cbif_argon2_error<'call>(
     let [code_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(code) = read_i32(env, code_v.raw()) else {
+    let Some(code) = read_i32(env, code_v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let msg = argon2_error_message(i64::from(code)).as_bytes();
     let cl = alloc_charlist(env, msg);
-    BifRet::ok(BifVal::from_raw_unchecked_call(cl))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, cl))
 }
 
 fn cbif_argon2_encodedlen<'call>(
@@ -392,7 +392,7 @@ fn cbif_argon2_encodedlen<'call>(
     }
     let mut vals = [0u32; 6];
     for (i, slot) in vals.iter_mut().enumerate() {
-        let Some(v) = read_u32(env, args[i].raw()) else {
+        let Some(v) = read_u32(env, args[i].raw(BIF_RAW)) else {
             return BifRet::err(BifErr::BadArg);
         };
         *slot = v;
@@ -402,7 +402,7 @@ fn cbif_argon2_encodedlen<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let len = argon2_encodedlen(t_cost, m_cost, parallelism, saltlen, hashlen, type_int);
-    BifRet::ok(BifVal::small(len))
+    BifRet::ok(BifVal::small(BIF_RAW, len))
 }
 
 macro_rules! submit_pw {
@@ -487,32 +487,34 @@ mod tests {
         let ets = EtsRegistry::new();
         let (raw_ret, _) = owner
             .with_bif_ctx(|ctx: &mut BifCtx<'_>| {
-                let pw =
-                    BifVal::from_raw_unchecked_call(alloc_binary_raw(&mut ctx.heap, b"password"));
-                let salt = BifVal::from_raw_unchecked_call(alloc_binary_raw(
-                    &mut ctx.heap,
-                    b"saltsalt12345678",
-                ));
+                let pw = BifVal::from_raw_unchecked_call(
+                    BIF_RAW,
+                    alloc_binary_raw(&mut ctx.heap, b"password"),
+                );
+                let salt = BifVal::from_raw_unchecked_call(
+                    BIF_RAW,
+                    alloc_binary_raw(&mut ctx.heap, b"saltsalt12345678"),
+                );
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
                 let args = [
-                    BifVal::small(1),
-                    BifVal::small(m),
-                    BifVal::small(1),
+                    BifVal::small(BIF_RAW, 1),
+                    BifVal::small(BIF_RAW, m),
+                    BifVal::small(BIF_RAW, 1),
                     pw,
                     salt,
-                    BifVal::small(0),
-                    BifVal::small(32),
-                    BifVal::small(128),
-                    BifVal::small(2),
-                    BifVal::small(0x13),
+                    BifVal::small(BIF_RAW, 0),
+                    BifVal::small(BIF_RAW, 32),
+                    BifVal::small(BIF_RAW, 128),
+                    BifVal::small(BIF_RAW, 2),
+                    BifVal::small(BIF_RAW, 0x13),
                 ];
                 cbif_argon2_hash(&mut env, &args)
                     .into_result()
-                    .map(|v| v.raw())
+                    .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
             })
             .unwrap();
         match raw_ret {
-            Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+            Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, w)),
             Err(e) => BifRet::err(e),
         }
     }
@@ -536,16 +538,16 @@ mod tests {
                 .with_bif_ctx(|ctx| {
                     let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
                     let args = [
-                        BifVal::small(1),
-                        BifVal::small(m),
-                        BifVal::small(1),
-                        BifVal::small(16),
-                        BifVal::small(32),
-                        BifVal::small(2),
+                        BifVal::small(BIF_RAW, 1),
+                        BifVal::small(BIF_RAW, m),
+                        BifVal::small(BIF_RAW, 1),
+                        BifVal::small(BIF_RAW, 16),
+                        BifVal::small(BIF_RAW, 32),
+                        BifVal::small(BIF_RAW, 2),
                     ];
                     cbif_argon2_encodedlen(&mut env, &args)
                         .into_result()
-                        .map(|v| v.raw())
+                        .map(|v| v.raw(dreamvm_core_bif::BIF_RAW))
                 })
                 .unwrap();
             assert_eq!(enc_res, Err(BifErr::BadArg));

@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use dreamvm_core_bif::{BifVal, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifVal, RegionOwnerBifExt};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_word::RawWord;
 use rustler::core_rustler::runtime::{
@@ -50,7 +50,9 @@ fn resource_arc_survives_unchanged_layout_hash_and_raises_stale_dev_resource_on_
                 });
                 Ok(arc.encode(env))
             });
-            ret.into_result().expect("encode gen 1 resource").raw()
+            ret.into_result()
+                .expect("encode gen 1 resource")
+                .raw(dreamvm_core_bif::BIF_RAW)
         })
         .expect("alloc gen 1 resource");
 
@@ -64,7 +66,7 @@ fn resource_arc_survives_unchanged_layout_hash_and_raises_stale_dev_resource_on_
 
     let (gen2_sum, _) = owner
         .with_bif_ctx(|ctx| {
-            let arg = BifVal::from_raw_unchecked_call(res_term_raw);
+            let arg = BifVal::from_raw_unchecked_call(BIF_RAW, res_term_raw);
             let ret = run_core_nif(ctx, &domain, Some(&mut host), &[arg], |env, args| {
                 let arc: ResourceArc<DevBucketRes> = args[0].decode()?;
                 let mut g = arc.count.lock().unwrap();
@@ -73,7 +75,7 @@ fn resource_arc_survives_unchanged_layout_hash_and_raises_stale_dev_resource_on_
             });
             ret.into_result()
                 .expect("ResourceArc survives unchanged LAYOUT_HASH")
-                .raw()
+                .raw(dreamvm_core_bif::BIF_RAW)
                 .as_small()
                 .unwrap()
         })
@@ -86,7 +88,7 @@ fn resource_arc_survives_unchanged_layout_hash_and_raises_stale_dev_resource_on_
     let mut raised = None;
     let (was_err, _) = owner
         .with_bif_ctx(|ctx| {
-            let arg = BifVal::from_raw_unchecked_call(res_term_raw);
+            let arg = BifVal::from_raw_unchecked_call(BIF_RAW, res_term_raw);
             let ret = run_core_nif_with_exception(
                 ctx,
                 &domain,
@@ -112,15 +114,18 @@ fn resource_arc_survives_unchanged_layout_hash_and_raises_stale_dev_resource_on_
     // Decode the raised 4-tuple `{stale_dev_resource, TypeNameAtom, 1, 3}`!
     let (decoded_tuple, _) = owner
         .with_bif_ctx(|ctx| {
-            let arg = BifVal::from_raw_unchecked_call(raised_raw);
+            let arg = BifVal::from_raw_unchecked_call(BIF_RAW, raised_raw);
             let ret = run_core_nif(ctx, &domain, Some(&mut host), &[arg], |env, args| {
                 let (tag, ty_name, old_g, new_g): (Atom, Atom, u32, u32) = args[0].decode()?;
                 assert_eq!(tag, Atom::from_str(env, "stale_dev_resource")?);
                 assert_eq!(ty_name, Atom::from_str(env, DevBucketRes::TYPE_NAME)?);
                 Ok((old_g, new_g).encode(env))
             });
-            let ok_raw = ret.into_result().expect("decode raised tuple").raw();
-            let arg2 = BifVal::from_raw_unchecked_call(ok_raw);
+            let ok_raw = ret
+                .into_result()
+                .expect("decode raised tuple")
+                .raw(dreamvm_core_bif::BIF_RAW);
+            let arg2 = BifVal::from_raw_unchecked_call(BIF_RAW, ok_raw);
             let mut pair = (0u32, 0u32);
             let _ = run_core_nif(ctx, &domain, None, &[arg2], |env, args| {
                 pair = args[0].decode()?;

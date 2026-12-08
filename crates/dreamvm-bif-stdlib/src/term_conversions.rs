@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use dreamvm_core_bif::registry::CoreBifEnv;
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::etf_wire::alloc_local_ref_from_numbers;
 use dreamvm_core_heap::ets_full::hash_term_exact;
 use dreamvm_core_heap::term_cmp::term_eq_exact;
@@ -19,8 +19,10 @@ fn impl_erlang_append_element_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(tuple), Some(term)) = (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-    else {
+    let (Some(tuple), Some(term)) = (
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(elems) = env
@@ -45,9 +47,9 @@ fn impl_erlang_insert_element_3<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(index), Some(tuple), Some(term)) = (
-        args.first().map(|v| v.raw()),
-        args.get(1).map(|v| v.raw()),
-        args.get(2).map(|v| v.raw()),
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+        args.get(2).map(|v| v.raw(BIF_RAW)),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -75,8 +77,10 @@ fn impl_erlang_delete_element_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(index), Some(tuple)) = (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-    else {
+    let (Some(index), Some(tuple)) = (
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let (Some(index), Some(elems)) = (env.as_i64(index), env.tuple_elements(tuple)) else {
@@ -114,8 +118,10 @@ fn impl_erlang_append_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(front), Some(tail)) = (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-    else {
+    let (Some(front), Some(tail)) = (
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(elements) = proper_list_elements(env, front) else {
@@ -138,9 +144,10 @@ fn impl_erlang_subtract_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(minuend), Some(subtrahend)) =
-        (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-    else {
+    let (Some(minuend), Some(subtrahend)) = (
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let (Some(elements), Some(removals)) = (
@@ -151,14 +158,14 @@ fn impl_erlang_subtract_2<'call>(
     };
     // Hash buckets of (value, how many are still to remove).
     let read = env.turn_read();
-    let funs = env.atoms.fun_table();
+    let funs = env.meta.atoms.fun_table();
     let mut pending: HashMap<u64, Vec<(RawWord, usize)>> = HashMap::new();
     for removal in removals {
         let h = hash_term_exact(&read, removal, funs);
         let bucket = pending.entry(h).or_default();
         match bucket
             .iter_mut()
-            .find(|(value, _)| term_eq_exact(&read, Some(env.atoms), *value, removal))
+            .find(|(value, _)| term_eq_exact(&read, Some(env.meta.atoms), *value, removal))
         {
             Some((_, count)) => *count += 1,
             None => bucket.push((removal, 1)),
@@ -172,7 +179,7 @@ fn impl_erlang_subtract_2<'call>(
             .and_then(|bucket| {
                 bucket
                     .iter_mut()
-                    .find(|(value, _)| term_eq_exact(&read, Some(env.atoms), *value, element))
+                    .find(|(value, _)| term_eq_exact(&read, Some(env.meta.atoms), *value, element))
             })
             .filter(|(_, count)| *count > 0);
         match hit {
@@ -225,7 +232,7 @@ fn impl_erlang_list_to_ref_1<'call>(
     // `list_to_ref_1`'s buffer: `#Ref<`, six 10-digit numbers with separators, `>`.
     const MAX_BYTES: usize = 5 + 6 * 11;
     let bytes = args.first().and_then(|list| {
-        env.try_fold_list(list.raw(), Vec::new(), |mut bytes, element| {
+        env.try_fold_list(list.raw(BIF_RAW), Vec::new(), |mut bytes, element| {
             let byte = env
                 .as_i64(element)
                 .and_then(|value| u8::try_from(value).ok())
@@ -252,7 +259,8 @@ fn impl_erlang_list_to_ref_1<'call>(
     let Some(numbers) = numbers else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(raw) = alloc_local_ref_from_numbers(&mut env.ctx.heap, numbers, Some(env.resources))
+    let Some(raw) =
+        alloc_local_ref_from_numbers(&mut env.ctx.heap, numbers, Some(env.meta.resources))
     else {
         return BifRet::err(BifErr::BadArg);
     };

@@ -1,8 +1,8 @@
 error: charge_owner must be "descriptor", "body", "continuation", or "intercept", got "callback"
- --> tests/compile_fail/invalid_charge_owner.rs:6:50
+ --> tests/compile_fail/invalid_charge_owner.rs:6:55
   |
-6 | #[bif(module = "test", arity = 1, charge_owner = "callback")]
-  |                                                  ^^^^^^^^^^
+6 | #[bif(raw, module = "test", arity = 1, charge_owner = "callback")]
+  |                                                       ^^^^^^^^^^
 
 warning: unused imports: `BifCtx`, `BifRet`, and `BifVal`
  --> tests/compile_fail/invalid_charge_owner.rs:4:14

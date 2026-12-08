@@ -143,9 +143,9 @@ modules and `#[beam_module]` imports of each crate's current generation.
 When a reload leaves a resource handle stale, use the type name and the old
 and new generation numbers in the error to identify the affected resource.
 
-### Reentrant `#[bif(typed)]` functions across generations
+### Reentrant `#[bif]` functions across generations
 
-Same-pid reentrant `#[bif(typed)]` functions (`Async`, `Fiber`, and `Thread`)
+Same-pid reentrant `#[bif]` functions (`Async`, `Fiber`, and `Thread`)
 reload across `dylib_gen` generations under the same development-only rules:
 
 - **Latest dispatch with pinned in-flight execution:** New BEAM calls
@@ -153,7 +153,7 @@ reload across `dylib_gen` generations under the same development-only rules:
   `N + 1`, while already-running `Async`, `Fiber`, and `Thread` invocations
   from generation `N` stay pinned to generation `N` and finish cleanly on its
   permanently mapped code.
-- **Retirement back to Erlang fallback:** Removing a reentrant `#[bif(typed)]`
+- **Retirement back to Erlang fallback:** Removing a reentrant `#[bif]`
   function in generation `N + 1` retires its native entry and restores
   dispatch to the module's Erlang implementation (when the BEAM module was
   loaded with an Erlang definition rather than replaced at load time).
@@ -171,7 +171,7 @@ reload across `dylib_gen` generations under the same development-only rules:
 | Condition across `dylib_gen` `N -> N + 1` | `ResourceReloadAction` | Caller observation |
 | --- | --- | --- |
 | No prior generation recorded for the label, or the reload reused the current generation | `Preserved { label, layout_hash, new_gen }` | Handles from the recorded generation borrow `&T` directly without copying or restarting, subject to the usual per-access type and reborrow checks. |
-| A prior generation differs from the loaded generation (a real `cdylib` reload quarantines even an unchanged layout, because new `TypeId`s across `dlopen` images must not be cross-cast) | `QuarantinedStale { label, old_gen, new_gen, old_hash, new_hash }` | Downcast is refused before `Any::downcast_ref`. Rust callers receive `ResourceError::StaleDevResource { type_name, old_gen, new_gen }` (or `DecodeError::Resource(ResourceError::StaleDevResource { .. })` from `OwnedTerm::decode`); reentrant `#[bif(typed)]` arguments raise `error:badarg`, and BEAM/NIF callers raise `error:{stale_dev_resource, TypeNameAtom, OldGen, NewGen}`. |
+| A prior generation differs from the loaded generation (a real `cdylib` reload quarantines even an unchanged layout, because new `TypeId`s across `dlopen` images must not be cross-cast) | `QuarantinedStale { label, old_gen, new_gen, old_hash, new_hash }` | Downcast is refused before `Any::downcast_ref`. Rust callers receive `ResourceError::StaleDevResource { type_name, old_gen, new_gen }` (or `DecodeError::Resource(ResourceError::StaleDevResource { .. })` from `OwnedTerm::decode`); reentrant `#[bif]` arguments raise `error:badarg`, and BEAM/NIF callers raise `error:{stale_dev_resource, TypeNameAtom, OldGen, NewGen}`. |
 
 ### Service transition matrix
 

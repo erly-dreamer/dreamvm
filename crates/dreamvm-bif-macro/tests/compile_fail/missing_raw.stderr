@@ -1,0 +1,13 @@
+error: `&[BifVal]` requires `#[bif(raw, arity = N)]`
+ --> tests/compile_fail/missing_raw.rs:5:52
+  |
+5 | fn missing_raw<'call>(_: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+  |                                                    ^^^^^^^^^^^^^^^^
+
+warning: unused imports: `BifCtx`, `BifRet`, and `BifVal`
+ --> tests/compile_fail/missing_raw.rs:1:14
+  |
+1 | use r#type::{BifCtx, BifRet, BifVal};
+  |              ^^^^^^  ^^^^^^  ^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

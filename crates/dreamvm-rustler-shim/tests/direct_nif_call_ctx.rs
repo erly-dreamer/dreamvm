@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use dreamvm_core_bif::{BifVal, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_word::{SPACE_YOUNG, TAG_MASK, TAG_TUPLE};
@@ -36,7 +36,7 @@ fn normal_nif_on_ctx_allocates_directly_in_space_young_without_detached_slabs() 
             let call_ctx = NifCallCtx::from_core_bif_env(&mut env);
             assert!(call_ctx.ets.is_some());
 
-            let arg0 = BifVal::small(99);
+            let arg0 = BifVal::small(BIF_RAW, 99);
             let ret = run_core_nif_on_ctx(call_ctx, &domain, None, &[arg0], |nif_env, args| {
                 let n: i64 = args[0].decode()?;
                 assert_eq!(n, 99);
@@ -80,7 +80,7 @@ fn normal_nif_on_ctx_allocates_directly_in_space_young_without_detached_slabs() 
                 Ok((proper, improper, sub.to_term(nif_env)).encode(nif_env))
             });
             let val = ret.into_result().expect("NIF succeeded");
-            let raw = val.raw();
+            let raw = val.raw(dreamvm_core_bif::BIF_RAW);
             assert_eq!(raw.0 & TAG_MASK, TAG_TUPLE);
             assert_eq!(
                 raw.ptr_space(),

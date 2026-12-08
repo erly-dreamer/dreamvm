@@ -5,13 +5,13 @@
 
 use std::collections::BTreeMap;
 
-use dreamvm_core_bif::{BifErr, BifVal, CoreBifEnv, RegionOwnerBifExt, TermView};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifVal, CoreBifEnv, RegionOwnerBifExt, TermView};
 use dreamvm_core_heap::binary::{alloc_binary_raw, alloc_sub_bin_raw};
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::{IsolateMemoryQuota, IsolateQuotaAccount, RegionOwner, with_isolate_quota};
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_nif::typed_bif::{TypedBifEncodeReturn, TypedBifOut};
-use dreamvm_nif::{BifEnvDecode, Bytes, DecodeError, EncodeError, Json};
+use dreamvm_nif::{BifEnv, Bytes, DecodeError, EncodeError, Json};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,12 +49,20 @@ fn values_round_trip_as_json_text_on_and_off_the_heap() {
             tags: vec!["tag".to_owned(); tags],
         };
         with_env(young, |env| {
-            let val = env.encode(&Json(profile.clone())).unwrap();
+            let val = BifEnv::from_core(env)
+                .encode(&Json(profile.clone()))
+                .unwrap();
             let TermView::Bytes(text) = env.view(val) else {
                 panic!("binary");
             };
             assert_eq!(text.as_slice(), serde_json::to_vec(&profile).unwrap());
-            assert_eq!(env.decode::<Json<Profile>>(val).unwrap().0, profile);
+            assert_eq!(
+                BifEnv::from_core(env)
+                    .decode::<Json<Profile>>(val)
+                    .unwrap()
+                    .0,
+                profile
+            );
         });
     }
 }
@@ -62,18 +70,23 @@ fn values_round_trip_as_json_text_on_and_off_the_heap() {
 #[test]
 fn failures_name_their_cause() {
     with_env(64, |env| {
-        let atom = env.encode(&true).unwrap();
+        let atom = BifEnv::from_core(env).encode(&true).unwrap();
         assert!(matches!(
-            env.decode::<Json<bool>>(atom),
+            BifEnv::from_core(env).decode::<Json<bool>>(atom),
             Err(DecodeError::WrongType { .. })
         ));
         for text in ["", "{", "[1] 2", "\"text\""] {
-            let val = env.encode(&Bytes::from(text.as_bytes())).unwrap();
-            assert_eq!(env.decode::<Json<u8>>(val), Err(DecodeError::InvalidJson));
+            let val = BifEnv::from_core(env)
+                .encode(&Bytes::from(text.as_bytes()))
+                .unwrap();
+            assert_eq!(
+                BifEnv::from_core(env).decode::<Json<u8>>(val),
+                Err(DecodeError::InvalidJson)
+            );
         }
         let keyed_by_list = BTreeMap::from([(vec![1], 1)]);
         assert_eq!(
-            env.encode(&Json(keyed_by_list)),
+            BifEnv::from_core(env).encode(&Json(keyed_by_list)),
             Err(EncodeError::JsonEncode)
         );
     });
@@ -104,8 +117,11 @@ fn json_decodes_from_a_binary_that_starts_mid_byte() {
             let heap = &mut env.ctx.heap;
             let whole = alloc_binary_raw(heap, &shifted);
             let part = alloc_sub_bin_raw(heap, 0, 4, whole, 0, text.len()).unwrap();
-            let part = BifVal::from_raw_unchecked_call(part);
-            assert_eq!(env.decode::<Json<Vec<u32>>>(part), Ok(Json(want)));
+            let part = BifVal::from_raw_unchecked_call(BIF_RAW, part);
+            assert_eq!(
+                BifEnv::from_core(env).decode::<Json<Vec<u32>>>(part),
+                Ok(Json(want))
+            );
         });
     }
 }
@@ -128,7 +144,10 @@ fn text_over_the_memory_quota_is_a_system_limit() {
         let account = IsolateQuotaAccount::new(quota);
         with_env(64, |env| {
             with_isolate_quota(Some(&account), || {
-                assert_eq!(env.encode(&text()), Err(EncodeError::SystemLimit));
+                assert_eq!(
+                    BifEnv::from_core(env).encode(&text()),
+                    Err(EncodeError::SystemLimit)
+                );
                 let returned = TypedBifOut::new(text()).lower_typed_bif_ret(env);
                 assert_eq!(returned.into_result(), Err(BifErr::SystemLimit));
             });

@@ -16,7 +16,7 @@ use dreamvm_core_actor::{
     Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm, LocalTimerWheel,
     PidSlotDirectory, SignalEnvelope, fold_signal_into_actor,
 };
-use dreamvm_core_bif::{BifCtx, BifVal, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary, sub_bitstring_slice_raw};
 use dreamvm_core_heap::cold_resources::read_cold_handle_in_heap;
@@ -78,7 +78,7 @@ fn call_inet(
             if ret.is_cold_outcome() {
                 (true, RawWord::NIL)
             } else {
-                (false, ret.into_result().unwrap().raw())
+                (false, ret.into_result().unwrap().raw(BIF_RAW))
             }
         })
         .unwrap();
@@ -578,7 +578,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
                 if ret.is_cold_outcome() {
                     (true, RawWord::NIL)
                 } else {
-                    (false, ret.into_result().unwrap().raw())
+                    (false, ret.into_result().unwrap().raw(BIF_RAW))
                 }
             })
             .unwrap();
@@ -1119,7 +1119,7 @@ fn closed_socket_snapshots_retire_on_gc_across_1000_sockets() {
                     if ret.is_cold_outcome() {
                         (true, RawWord::NIL)
                     } else {
-                        (false, ret.into_result().unwrap().raw())
+                        (false, ret.into_result().unwrap().raw(BIF_RAW))
                     }
                 })
                 .unwrap();

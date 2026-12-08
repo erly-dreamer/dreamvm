@@ -3,7 +3,7 @@
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, lists_key_search};
 use dreamvm_core_bif::yielding::decline_call;
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
 };
@@ -25,9 +25,15 @@ fn cbif_lists_keymember<'call>(
     let [key, pos, list] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    match lists_key_search(env, key.raw(), pos.raw(), list.raw()) {
-        Ok(Some(_)) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_TRUE))),
-        Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE))),
+    match lists_key_search(env, key.raw(BIF_RAW), pos.raw(BIF_RAW), list.raw(BIF_RAW)) {
+        Ok(Some(_)) => BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord::atom(ATOM_TRUE),
+        )),
+        Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord::atom(ATOM_FALSE),
+        )),
         Err(e) => BifRet::err(e),
     }
 }
@@ -39,9 +45,9 @@ fn cbif_lists_keysearch<'call>(
     let [key, pos, list] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    match lists_key_search(env, key.raw(), pos.raw(), list.raw()) {
+    match lists_key_search(env, key.raw(BIF_RAW), pos.raw(BIF_RAW), list.raw(BIF_RAW)) {
         Ok(Some(found)) => {
-            let value_atom = RawWord::atom(env.atoms.intern("value"));
+            let value_atom = RawWord::atom(env.meta.atoms.intern("value"));
             let top = env.ctx.heap.young_top;
             let tup = if let Some(dst) = env.ctx.heap.young.get_mut(top..top + 3) {
                 dst[0] = RawWord::tuple_header(2);
@@ -55,9 +61,12 @@ fn cbif_lists_keysearch<'call>(
                     .overflow_mut()
                     .alloc_tuple(&[value_atom, found])
             };
-            BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+            BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup))
         }
-        Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_FALSE))),
+        Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord::atom(ATOM_FALSE),
+        )),
         Err(e) => BifRet::err(e),
     }
 }
@@ -94,11 +103,10 @@ fn build_seq_inline<'call>(
             val = val.wrapping_add(step);
         }
         env.ctx.heap.young_top = end;
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-            TAG_CONS,
-            SPACE_YOUNG,
-            top,
-        )));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord::direct(TAG_CONS, SPACE_YOUNG, top),
+        ));
     }
 
     if dreamvm_core_heap::quota::has_active_isolate_quota() {
@@ -125,9 +133,10 @@ fn build_seq_inline<'call>(
         });
         val = val.wrapping_add(step);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::overflow_ref(
-        TAG_CONS, start,
-    )))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        RawWord::overflow_ref(TAG_CONS, start),
+    ))
 }
 
 /// Native zero-`Vec` `lists:seq/2` fast path (`First - 1 =< Last`, small-int
@@ -223,7 +232,7 @@ fn cbif_lists_reverse_1<'call>(
     let [list_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let head_root = list_v.raw();
+    let head_root = list_v.raw(BIF_RAW);
     if head_root.is_nil() {
         return BifRet::ok(BifVal::nil());
     }
@@ -285,11 +294,10 @@ fn cbif_lists_reverse_1<'call>(
                 };
             }
             env.ctx.heap.young_top = end;
-            return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-                TAG_CONS,
-                SPACE_YOUNG,
-                top,
-            )));
+            return BifRet::ok(BifVal::from_raw_unchecked_call(
+                BIF_RAW,
+                RawWord::direct(TAG_CONS, SPACE_YOUNG, top),
+            ));
         }
         let ov = env.ctx.heap.overflow_mut();
         let start = ov.words.len();
@@ -302,9 +310,10 @@ fn cbif_lists_reverse_1<'call>(
                 RawWord::nil()
             });
         }
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::overflow_ref(
-            TAG_CONS, start,
-        )));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord::overflow_ref(TAG_CONS, start),
+        ));
     }
 
     crate::yielding_lists::reverse(env.ctx, head_root, RawWord::nil())
@@ -317,7 +326,7 @@ fn cbif_lists_subtract<'call>(
     let [lhs, rhs] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    crate::yielding_lists::subtract(env.ctx, env.atoms, lhs.raw(), rhs.raw())
+    crate::yielding_lists::subtract(env.ctx, env.meta.atoms, lhs.raw(BIF_RAW), rhs.raw(BIF_RAW))
 }
 
 inventory::submit! {
@@ -474,9 +483,11 @@ mod tests {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
                 let branded: Vec<BifVal<'_>> = args
                     .iter()
-                    .map(|&w| BifVal::from_raw_unchecked_call(w))
+                    .map(|&w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
                     .collect();
-                func(&mut env, &branded).into_result().map(|v| v.raw())
+                func(&mut env, &branded)
+                    .into_result()
+                    .map(|v| v.raw(BIF_RAW))
             })
             .expect("bif ctx");
         match res {
@@ -596,9 +607,12 @@ mod tests {
                             list = ctx.heap.alloc_cons(RawWord::small(v), list);
                         }
                         let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
-                        cbif_lists_reverse_1(&mut env, &[BifVal::from_raw_unchecked_call(list)])
-                            .into_result()
-                            .map(|v| v.raw())
+                        cbif_lists_reverse_1(
+                            &mut env,
+                            &[BifVal::from_raw_unchecked_call(BIF_RAW, list)],
+                        )
+                        .into_result()
+                        .map(|v| v.raw(BIF_RAW))
                     })
                     .unwrap();
                 let mut root = res.unwrap();
@@ -674,12 +688,12 @@ mod tests {
                 let ret = cbif_lists_subtract(
                     &mut env,
                     &[
-                        BifVal::from_raw_unchecked_call(lhs_w),
-                        BifVal::from_raw_unchecked_call(rhs_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, lhs_w),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, rhs_w),
                     ],
                 );
                 let outcome = match ret.into_result() {
-                    Ok(v) => Ok(v.raw()),
+                    Ok(v) => Ok(v.raw(BIF_RAW)),
                     Err(_) => match take_pending_cold_outcome().map(|b| *b) {
                         Some(BifColdOutcome::Yield {
                             mut work,
@@ -688,7 +702,13 @@ mod tests {
                             let mut cold = ColdResourceTable::new();
                             loop {
                                 slices += 1;
-                                match work.step(env.ctx, env.atoms, &mut cold, &mut roots, budget) {
+                                match work.step(
+                                    env.ctx,
+                                    env.meta.atoms,
+                                    &mut cold,
+                                    &mut roots,
+                                    budget,
+                                ) {
                                     CoreYieldStep::Complete { result, .. } => break Ok(result),
                                     CoreYieldStep::BudgetExhausted { .. } => {}
                                     CoreYieldStep::Failed { .. } => break Err(()),

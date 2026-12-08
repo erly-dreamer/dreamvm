@@ -91,7 +91,7 @@ For a quick tour of every capability with runnable excerpts, start at the
 - [Call BEAM code from Rust](calling-beam-from-rust.md): call Erlang, Elixir,
   and Gleam functions with `#[beam_module]` / `#[import]`, `Node::eval`, and
   `apply`.
-- [Call Rust from BEAM code](calling-rust-from-beam.md): write `#[bif(typed)]`
+- [Call Rust from BEAM code](calling-rust-from-beam.md): write `#[bif]`
   functions, offload work to `dirty_cpu` / `dirty_io`, and declare
   `companion_modules`.
 - [Migrating Rustler NIFs](migrating-nifs.md): compile existing Rustler `0.37.4`

@@ -7609,7 +7609,7 @@ fn beam_storage_waits_resume_compiled_code() {
     assert!(resumed >= 5000, "entered compiled code {resumed} times");
 }
 
-#[dreamvm_bif_macro::bif(module = "commit_probe_nest", name = "hop", typed)]
+#[dreamvm_bif_macro::bif(module = "commit_probe_nest", name = "hop")]
 async fn commit_probe_hop(
     cx: &mut dreamvm_host_runtime::reentrant_bif::BifAsyncCtx<'_>,
     what: OwnedTerm,

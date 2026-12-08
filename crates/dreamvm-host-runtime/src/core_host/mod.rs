@@ -10,7 +10,7 @@ pub mod homes;
 pub mod native_pool;
 
 pub use dreamvm_core_actor::GenCallFrom;
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifCtx, BifErr, BifRet, BifVal};
 use dreamvm_core_heap::region::TurnRead;
 use dreamvm_core_word::{
     BrandWord, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
@@ -63,13 +63,12 @@ pub fn core_host_encode_gen_call_probe<'call>(
         dst[5] = RawWord::tuple_header(3);
         dst[6] = RawWord::atom(gen_call_atom);
         dst[7] = from_w;
-        dst[8] = req_payload.raw();
+        dst[8] = req_payload.raw(BIF_RAW);
         ctx.heap.young_top = end;
-        return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
-            TAG_TUPLE,
-            SPACE_YOUNG,
-            top + 5,
-        )));
+        return BifRet::ok(BifVal::from_raw_unchecked_call(
+            BIF_RAW,
+            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 5),
+        ));
     }
     BifRet::err(BifErr::SystemLimit)
 }
@@ -112,5 +111,5 @@ pub fn core_host_decode_gen_reply_probe<'a, 'call>(
     {
         return BifRet::err(BifErr::BadKey);
     }
-    BifRet::ok(BifVal::from_raw_unchecked_call(tup[2]))
+    BifRet::ok(BifVal::from_raw_unchecked_call(BIF_RAW, tup[2]))
 }

@@ -36,7 +36,7 @@ pub enum SignatureError {
 ///
 /// The header and payload sizes are checked before any decoding or hashing,
 /// so every call is short, bounded work that runs on the normal scheduler.
-#[bif(module = "webhook_fast_bif", typed)]
+#[bif(module = "webhook_fast_bif")]
 pub fn verify_signature(
     secret: &[u8],
     header: &str,
@@ -64,7 +64,7 @@ pub fn verify_signature(
 /// runs it on DREAM's dirty CPU threads. Normal schedulers keep running other
 /// processes meanwhile. Dirty functions take owned arguments (`Bytes`, not
 /// `&[u8]`) because the call leaves the calling process's heap.
-#[bif(module = "webhook_fast_bif", typed, schedule = "dirty_cpu")]
+#[bif(module = "webhook_fast_bif", schedule = "dirty_cpu")]
 pub fn digest_batch(payloads: Vec<Bytes>) -> Vec<String> {
     payloads
         .iter()
@@ -93,7 +93,10 @@ mod tests {
         let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
         mac.update(format!("{timestamp}.").as_bytes());
         mac.update(payload);
-        format!("t={timestamp},v1={}", hex::encode(mac.finalize().into_bytes()))
+        format!(
+            "t={timestamp},v1={}",
+            hex::encode(mac.finalize().into_bytes())
+        )
     }
 
     #[test]

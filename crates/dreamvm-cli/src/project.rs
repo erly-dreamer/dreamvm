@@ -1683,7 +1683,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write(
             &tmp.path().join("src/lib.rs"),
-            "#[bif(module = \"shared\", typed)]\nfn a() -> i64 { 1 }\n",
+            "#[bif(module = \"shared\")]\nfn a() -> i64 { 1 }\n",
         );
         let mut inputs = NativeInputs::new(tmp.path(), Vec::new());
         inputs.rust_dir = Some(tmp.path().to_path_buf());

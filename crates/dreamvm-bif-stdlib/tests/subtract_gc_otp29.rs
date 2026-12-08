@@ -11,7 +11,9 @@ use std::process::{Command, Stdio};
 use dreamvm_core_bif::yielding::{
     BifColdOutcome, CoreYieldStep, CoreYieldingBif, take_pending_cold_outcome,
 };
-use dreamvm_core_bif::{BifCtx, BifErr, BifVal, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
+use dreamvm_core_bif::{
+    BIF_RAW, BifCtx, BifErr, BifVal, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt,
+};
 use dreamvm_core_heap::ProcWordVec;
 use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary_any_offset_in_heap};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
@@ -89,14 +91,14 @@ impl Vm {
                 let (lhs, rhs) = build(ctx);
                 let slot = CoreBifRegistry::resolve_by_names(module, function, 2).unwrap();
                 let ets = EtsRegistry::new();
-                let args = [lhs, rhs].map(BifVal::from_raw_unchecked_call);
+                let args = [lhs, rhs].map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
                 let ret = CoreBifRegistry::call(
                     slot,
                     &mut CoreBifEnv::with_defaults(ctx, RawWord::nil(), atoms, &ets),
                     &args,
                 );
                 if !ret.is_cold_outcome() {
-                    return Ok(ret.into_result().expect("subtract").raw());
+                    return Ok(ret.into_result().expect("subtract").raw(BIF_RAW));
                 }
                 let Some(BifColdOutcome::Yield { work, roots }) =
                     take_pending_cold_outcome().map(|boxed| *boxed)

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Same-pid BEAM-reentrant `#[bif(typed)]` branded contexts, error lowering,
+//! Same-pid BEAM-reentrant `#[bif]` branded contexts, error lowering,
 //! admission host (`ReentrantBifHost`), and macro runtime entry helpers.
 //!
 //! Three execution models share a uniform, capability-scoped API on the caller's
@@ -35,8 +35,8 @@ use dreamvm_core_actor::{
 use dreamvm_core_actor::{BoundaryOutcome, FiberCoroutine, FiberCtx, FiberHome, FiberStep};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::{
-    BifErr, BifRet, BifVal, CoreBifEnv, ExtensionError, PreparedReentrantBox, ReentrantBifSchedule,
-    ReentrantStartErr, SandboxSurface,
+    BIF_RAW, BifErr, BifRet, BifVal, CoreBifEnv, ExtensionError, PreparedReentrantBox,
+    ReentrantBifSchedule, ReentrantStartErr, SandboxSurface,
 };
 use dreamvm_core_exec::CodeServerView;
 use dreamvm_core_heap::binary::alloc_binary_raw;
@@ -109,7 +109,7 @@ use crate::dev_reload::reentrant_bridge::{DevLeafFiberBridge, DevLeafFiberStartA
 use crate::errors::{CallError, NodeDestError, SendError};
 use crate::sdk::EvalError;
 
-/// Safe macro-support helpers for same-pid reentrant `#[bif(typed)]` inside `dreamvm dev` leaves.
+/// Safe macro-support helpers for same-pid reentrant `#[bif]` inside `dreamvm dev` leaves.
 ///
 /// Populated only on Unix when `dev-reload` / `dev-reload-leaf` is enabled in debug or
 /// `force-dev-reload` builds; zero raw-pointer entrypoints are exposed here.
@@ -139,7 +139,7 @@ pub mod dev_leaf {
 }
 
 /// Maximum UTF-8 byte length kept in `{rust_panic, MsgBin}` emitted by a
-/// reentrant `#[bif(typed)]` decode, poll, coroutine, or worker panic.
+/// reentrant `#[bif]` decode, poll, coroutine, or worker panic.
 pub(crate) const MAX_REENTRANT_PANIC_MSG_BYTES: usize = 4096;
 
 /// Default bounded OS-thread worker pool ceiling installed on [`crate::core_vm::VmIsolate`].
@@ -792,7 +792,7 @@ where
 /// `Result<T, BifErr>` or `Result<T, BifCallError>` raises a BEAM exception instead.
 /// Changing `.map_err(...)` between these changes the BEAM contract.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be returned from a reentrant `#[bif(typed)]` function",
+    message = "`{Self}` cannot be returned from a reentrant `#[bif]` function",
     label = "this return type is not encodable as a BEAM term",
     note = "the return type must implement `Encode` (add `#[derive(Encode)]`)",
     note = "`Result<T, E: Encode>` returns `{{ok, T}} | {{error, E}}`; `Result<T, BifErr>` or `Result<T, BifCallError>` raises a BEAM exception. `.map_err(...)` changes which BEAM contract applies"
@@ -917,7 +917,7 @@ pub fn decode_reentrant_arg_caught<'a, 'turn, T: BeamDecode<'a>>(
 ) -> Result<T, ReentrantStartErr> {
     let _caught = CaughtDispatch::new();
     match catch_unwind(AssertUnwindSafe(|| {
-        T::decode_beam(dec, BrandWord::from_raw_unchecked_brand(arg.raw()))
+        T::decode_beam(dec, BrandWord::from_raw_unchecked_brand(arg.raw(BIF_RAW)))
     })) {
         Ok(Ok(val)) => Ok(val),
         Ok(Err(_)) => Err(ReentrantStartErr::Fast(BifErr::BadArg)),
@@ -2611,7 +2611,7 @@ enum AsyncCallPrep {
     },
 }
 
-/// Branded, non-cloneable context passed to `#[bif(typed)] async fn` functions.
+/// Branded, non-cloneable context passed to `#[bif] async fn` functions.
 ///
 /// Executes on the calling BEAM process's own `Pid` and scheduler shard.
 /// `Send + !Sync + !Clone + !Copy`, invariant in `'inv` so it cannot be unified
@@ -3603,7 +3603,7 @@ enum BifFiberBackend<'inv> {
 }
 
 /// Branded, non-cloneable, thread-pinned context passed to
-/// `#[bif(typed, schedule = "fiber")] fn` functions.
+/// `#[bif(schedule = "fiber")] fn` functions.
 ///
 /// `!Send + !Sync + !Clone + !Copy`, invariant in `'inv` so it cannot escape
 /// its coroutine stack or be unified with `'static`.
@@ -4644,7 +4644,7 @@ enum BifThreadBackend {
 }
 
 /// Branded, non-cloneable, thread-affine context passed to
-/// `#[bif(typed, schedule = "thread")] fn` functions.
+/// `#[bif(schedule = "thread")] fn` functions.
 ///
 /// Runs on a dedicated OS worker thread guarded by `ThreadTierPool` while keeping
 /// the caller's exact `Pid`, process dictionary, and mailbox intact.

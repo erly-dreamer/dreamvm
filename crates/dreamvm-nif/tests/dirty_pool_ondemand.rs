@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use dreamvm_core_bif::registry::fallback_ets_registry;
 use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
-use dreamvm_core_bif::{BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_bif::{BIF_RAW, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, RawWord};
@@ -37,7 +37,10 @@ fn finish_identity<'call>(
     _args: &[BifVal<'call>],
     output: i64,
 ) -> BifRet<'call> {
-    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::small(output)))
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        BIF_RAW,
+        RawWord::small(output),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -79,7 +82,7 @@ fn dirty_io_pool_spawns_zero_threads_before_first_job_and_one_on_first_job() {
     let (trapped, _) = region
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, pid, &atoms, fallback_ets_registry());
-            env.resources = &resources;
+            env.meta.resources = &resources;
             let ret = run_dirty_job(
                 &mut env,
                 &[],

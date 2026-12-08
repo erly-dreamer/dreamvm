@@ -41,7 +41,7 @@ status messages directly.
 ## Call between Erlang and Rust
 
 - **Erlang calling Rust:** mark short functions with
-  `#[bif(module = "catalog_native", typed)]` (or add `schedule = "dirty_cpu"` /
+  `#[bif(module = "catalog_native")]` (or add `schedule = "dirty_cpu"` /
   `"dirty_io"` for heavier bounded work) and list `"catalog_native"` in
   `dreamvm.toml` under `[rust] companion_modules` so `code:which/1` and
   `erlang:function_exported/3` discover the module. See

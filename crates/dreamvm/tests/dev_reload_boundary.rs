@@ -272,8 +272,8 @@ rustler = {{ path = {:?} }}
 
 use std::sync::atomic::{{AtomicI64, Ordering}};
 
-use dreamvm::bif::{{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif}};
-use dreamvm::codec::raw::{{TermSink, encode_to_bif_ctx}};
+use dreamvm::bif::{{BifEnv, BifErr, BifFailure, BifRet, BifVal, ExceptionClass, bif}};
+use dreamvm::codec::raw::TermSink;
 use dreamvm::codec::{{Decode, DecodeError, Encode}};
 use dreamvm::dev::ReloadableService;
 use dreamvm::resources::{{Resource, ResourceError, resource}};
@@ -325,9 +325,9 @@ fn rl_deserialize<'a>(env: rustler::Env<'a>, etf: rustler::Binary<'a>) -> Option
 
 rustler::init!("Elixir.DevProbeRustlerNif");
 
-#[bif(module = "dev_probe_mod", name = "make_counter", arity = 1)]
-fn make_counter<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+#[bif(raw, module = "dev_probe_mod", name = "make_counter", arity = 1)]
+fn make_counter<'call>(
+    env: &mut BifEnv<'_, 'call>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {{
     let Ok(init) = env.decode::<i64>(args[0]) else {{
@@ -342,9 +342,9 @@ fn make_counter<'ctx, 'call, 'vm>(
     BifRet::ok(val)
 }}
 
-#[bif(module = "dev_probe_mod", name = "bump_counter", arity = 1)]
-fn bump_counter<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+#[bif(raw, module = "dev_probe_mod", name = "bump_counter", arity = 1)]
+fn bump_counter<'call>(
+    env: &mut BifEnv<'_, 'call>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {{
     match env.decode::<Resource<DevProbeCounter>>(args[0]) {{
@@ -352,7 +352,7 @@ fn bump_counter<'ctx, 'call, 'vm>(
             let updated = res
                 .with_value(|c| c.count.fetch_add({delta}, Ordering::SeqCst) + {delta})
                 .unwrap_or(-999);
-            let val = encode_to_bif_ctx(&updated, env.ctx, env.atoms).expect("encode int");
+            let val = env.encode(&updated).expect("encode int");
             BifRet::ok(val)
         }}
         Err(DecodeError::Resource(ResourceError::StaleDevResource {{
@@ -362,16 +362,25 @@ fn bump_counter<'ctx, 'call, 'vm>(
         }})) => {{
             // Encode negative sentinel -(old_gen * 100 + new_gen) proving StaleDevResource fired cleanly!
             let code = -(i64::from(old_gen) * 100 + i64::from(new_gen));
-            let val = encode_to_bif_ctx(&code, env.ctx, env.atoms).expect("encode stale code");
+            let val = env.encode(&code).expect("encode stale code");
             BifRet::ok(val)
         }}
         Err(_) => BifRet::err(BifErr::BadArg),
     }}
 }}
 
-#[bif(module = "dev_probe_mod", name = "compute", arity = 0)]
-fn compute<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+#[bif(raw, module = "dev_probe_mod", arity = 2)]
+fn raise<'call>(
+    env: &mut BifEnv<'_, 'call>,
+    args: &[BifVal<'call>],
+) -> Result<BifVal<'call>, BifFailure<'call>> {{
+    let class: String = env.decode(args[0])?;
+    Err(BifFailure::Raise {{ class: ExceptionClass::from_class_str(&class), reason: args[1] }})
+}}
+
+#[bif(raw, module = "dev_probe_mod", name = "compute", arity = 0)]
+fn compute<'call>(
+    env: &mut BifEnv<'_, 'call>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {{
     // Exercise alloc, alloc_zeroed, realloc, and dealloc through DevHostProxyAlloc!
@@ -383,7 +392,7 @@ fn compute<'ctx, 'call, 'vm>(
     }}
     let bonus = if heap_vec.len() == 64 {{ 0_i64 }} else {{ -1_i64 }};
     let answer: i64 = {ret_val} + bonus;
-    let val = encode_to_bif_ctx(&answer, env.ctx, env.atoms).expect("encode small int");
+    let val = env.encode(&answer).expect("encode small int");
     BifRet::ok(val)
 }}
 "#
@@ -415,11 +424,11 @@ fn compute<'ctx, 'call, 'vm>(
         let (val, _) = owner
             .with_bif_ctx(|ctx| {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-                env.resources = &shared_cold;
+                env.meta.resources = &shared_cold;
                 let ret = CoreBifRegistry::call(slot, &mut env, &[]);
                 ret.into_result()
                     .expect("BIF returned ok")
-                    .raw()
+                    .raw(dreamvm_core_bif::BIF_RAW)
                     .as_small()
                     .expect("small integer")
             })
@@ -447,27 +456,46 @@ fn compute<'ctx, 'call, 'vm>(
             .expect("bump_counter/1 registered");
     assert_eq!(call_compute(slot, &mut persistent_owner), 101);
 
+    let raise_slot = CoreBifRegistry::resolve_by_names_checked("dev_probe_mod", "raise", 2, true)
+        .expect("raise/2 registered");
+    use dreamvm_core_bif::yielding::{BifColdOutcome, ExcClass, take_pending_cold_outcome};
+    for (name, expected) in [
+        ("error", ExcClass::Error),
+        ("exit", ExcClass::Exit),
+        ("throw", ExcClass::Throw),
+    ] {
+        persistent_owner.with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+            let name = env.ctx.try_binary(name.as_bytes()).expect("encode class");
+            let reason = env.ctx.brand_raw(RawWord::small(42));
+            assert!(CoreBifRegistry::call(raise_slot, &mut env, &[name, reason]).is_cold_outcome());
+            let cold = take_pending_cold_outcome().expect("host received the leaf exception");
+            assert!(matches!(*cold, BifColdOutcome::Exception { class, reason_raw, is_nif_error: false }
+                if class == expected && reason_raw.as_small() == Some(42)));
+        }).expect("BIF context");
+    }
+
     // Mint a live `CoreResource<DevProbeCounter>` handle on `persistent_owner` + `shared_cold` in Gen 1!
     let (live_sdk_handle_raw, _) = persistent_owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            env.resources = &shared_cold;
+            env.meta.resources = &shared_cold;
             let init_arg = [env.ctx.brand_raw(RawWord::small(41))];
             CoreBifRegistry::call(make_slot, &mut env, &init_arg)
                 .into_result()
                 .expect("make_counter(41) ok")
-                .raw()
+                .raw(dreamvm_core_bif::BIF_RAW)
         })
         .expect("with_bif_ctx");
     let read_g1 = persistent_owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            env.resources = &shared_cold;
+            env.meta.resources = &shared_cold;
             let arg = [env.ctx.brand_raw(live_sdk_handle_raw)];
             CoreBifRegistry::call(bump_slot, &mut env, &arg)
                 .into_result()
                 .expect("bump_counter in gen 1")
-                .raw()
+                .raw(dreamvm_core_bif::BIF_RAW)
                 .as_small()
                 .unwrap()
         })
@@ -521,12 +549,12 @@ fn compute<'ctx, 'call, 'vm>(
     let (live_rl_handle_raw, _) = persistent_owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            env.resources = &shared_cold;
+            env.meta.resources = &shared_cold;
             let init_arg = [env.ctx.brand_raw(RawWord::small(41))];
             CoreBifRegistry::call(rl_make_slot, &mut env, &init_arg)
                 .into_result()
                 .expect("rl_make_counter(41) ok")
-                .raw()
+                .raw(dreamvm_core_bif::BIF_RAW)
         })
         .unwrap();
 
@@ -584,12 +612,12 @@ fn compute<'ctx, 'call, 'vm>(
     let stale_sdk_g2 = persistent_owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            env.resources = &shared_cold;
+            env.meta.resources = &shared_cold;
             let arg = [env.ctx.brand_raw(live_sdk_handle_raw)];
             CoreBifRegistry::call(bump_slot, &mut env, &arg)
                 .into_result()
                 .expect("bump_counter returns sentinel for StaleDevResource")
-                .raw()
+                .raw(dreamvm_core_bif::BIF_RAW)
                 .as_small()
                 .unwrap()
         })
@@ -603,7 +631,7 @@ fn compute<'ctx, 'call, 'vm>(
     let rl_stale_g2 = persistent_owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            env.resources = &shared_cold;
+            env.meta.resources = &shared_cold;
             let arg = [env.ctx.brand_raw(live_rl_handle_raw)];
             CoreBifRegistry::call(rl_bump_slot, &mut env, &arg).is_err()
         })
@@ -648,12 +676,12 @@ fn compute<'ctx, 'call, 'vm>(
     let stale_sdk_g3 = persistent_owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            env.resources = &shared_cold;
+            env.meta.resources = &shared_cold;
             let arg = [env.ctx.brand_raw(live_sdk_handle_raw)];
             CoreBifRegistry::call(bump_slot, &mut env, &arg)
                 .into_result()
                 .expect("bump_counter returns sentinel for StaleDevResource")
-                .raw()
+                .raw(dreamvm_core_bif::BIF_RAW)
                 .as_small()
                 .unwrap()
         })
@@ -667,7 +695,7 @@ fn compute<'ctx, 'call, 'vm>(
     let rl_stale_err = persistent_owner
         .with_bif_ctx(|ctx| {
             let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            env.resources = &shared_cold;
+            env.meta.resources = &shared_cold;
             let arg = [env.ctx.brand_raw(live_rl_handle_raw)];
             CoreBifRegistry::call(rl_bump_slot, &mut env, &arg).is_err()
         })

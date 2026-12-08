@@ -63,7 +63,7 @@ What you can build with DREAM:
   side-effect replay, and live cluster migration.
 - **Two-way Rust, Elixir, Erlang, and Gleam interop.** Call BEAM modules from
   Rust with checked `#[beam_module]` wrappers, call statically linked Rust
-  `#[bif(typed)]` functions from BEAM, compile and link Rustler 0.37.4 crates
+  `#[bif]` functions from BEAM, compile and link Rustler 0.37.4 crates
   using supported APIs without source changes (see the
   [Rustler compatibility report](docs/reference/rustler-compatibility-report.md)),
   and supervise Rust services from OTP via `DreamVM.Native.spawn_link/2,3`.
@@ -237,7 +237,7 @@ to your project:
 | Pure Rust | [04-rust-durable-grains](examples/04-rust-durable-grains/) | Keyed virtual actors with `FsWalGrainStore`, `RequestId` deduplication, `effect` replay, reminders, and schema upcasting. |
 | Sandboxing | [05-sandboxed-tenant-rules](examples/05-sandboxed-tenant-rules/) | Synchronous `ScriptSandbox` evaluation with `PureScript` allowlists, reduction fuel, memory quotas, and audit sinks. |
 | Polyglot | [06-rust-and-elixir-services](examples/06-rust-and-elixir-services/) | Two-way Rust and Elixir interop, `#[beam_module]` imports, `Resource<T>`, `#[derive(Inspect)]`, and `dreamvm dev` live reload. |
-| Polyglot | [07-rust-bifs-and-rustler-nifs](examples/07-rust-bifs-and-rustler-nifs/) | Statically linked `#[bif(typed)]` functions and an unchanged Rustler 0.37.4 NIF running on both DREAM and stock OTP. |
+| Polyglot | [07-rust-bifs-and-rustler-nifs](examples/07-rust-bifs-and-rustler-nifs/) | Statically linked `#[bif]` functions and an unchanged Rustler 0.37.4 NIF running on both DREAM and stock OTP. |
 | Polyglot | [08-elixir-durable-grains](examples/08-elixir-durable-grains/) | Persisted Elixir virtual actors with `use DreamVM.Grain`, `storage_dir`, and recorded effect replay. |
 | Polyglot | [09-gleam-and-rust-workers](examples/09-gleam-and-rust-workers/) | Gleam OTP application starting and calling a supervised Rust worker via `#[term(tuple)]` and `dreamvm_native:spawn_link/3`. |
 | Sandboxing | [10-multi-tenant-isolates](examples/10-multi-tenant-isolates/) | Two `VmIsolate` tenants with independent fuel and memory caps, resumable calls, and an ETF message bridge. |

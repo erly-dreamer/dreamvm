@@ -773,10 +773,10 @@ where
 {
     // A VM that never attached a Rustler lease never ran this module's load,
     // so its NIFs are not loaded, as in OTP.
-    let vm_state = match lookup_attached_vm_for_call(env.resources.table_id(), module) {
+    let vm_state = match lookup_attached_vm_for_call(env.meta.resources.table_id(), module) {
         CallVmAdmission::Admitted(vm_state) => vm_state,
         CallVmAdmission::NotLoaded => {
-            let not_loaded = RawWord::atom(env.atoms.intern("nif_not_loaded"));
+            let not_loaded = RawWord::atom(env.meta.atoms.intern("nif_not_loaded"));
             return raise_cold_raw(ExcClass::Error, not_loaded);
         }
     };
@@ -786,12 +786,12 @@ where
     let mut raised_out = None;
     let ret = match schedule {
         SchedulerFlags::Normal => {
-            let host = VmProcessHost::new(vm_state, env.self_pid, env.reductions_remaining());
+            let host = VmProcessHost::new(vm_state, env.meta.self_pid, env.reductions_remaining());
             let call_ctx = NifCallCtx::new(
                 env.ctx,
                 &domain.atoms,
                 &domain.table,
-                Some(env.ets),
+                Some(env.meta.ets),
                 host.caller_pid,
             );
             let ret = run_core_nif_on_ctx_with_host_ops(
@@ -808,14 +808,14 @@ where
             }
             ret
         }
-        SchedulerFlags::DirtyCpu | SchedulerFlags::DirtyIo => match env.self_pid.as_pid() {
+        SchedulerFlags::DirtyCpu | SchedulerFlags::DirtyIo => match env.meta.self_pid.as_pid() {
             // The caller parks while its job runs off the scheduler, and the stub
             // re-runs on completion to take the result.
             Some(_) => {
                 if !env.can_park() {
                     return dreamvm_core_bif::yielding::decline_call();
                 }
-                let caller = env.self_pid;
+                let caller = env.meta.self_pid;
                 let finished = {
                     let mut calls = vm_state
                         .dirty_calls
@@ -1248,22 +1248,25 @@ mod tests {
         let _ = owner.with_bif_ctx(|ctx| {
             let mut core_env = CoreBifEnv {
                 ctx,
-                self_pid: caller,
-                atoms,
-                ets: &ets,
-                resources,
-                persistent_terms: None,
-                regex_cache: None,
-                extensions: None,
-                is_dev_leaf: false,
-                schedulers: 1,
-                sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
-                bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+                meta: dreamvm_core_bif::CoreBifMeta {
+                    raise_term: dreamvm_core_bif::yielding::raise_bif_term,
+                    self_pid: caller,
+                    atoms,
+                    ets: &ets,
+                    resources,
+                    persistent_terms: None,
+                    regex_cache: None,
+                    extensions: None,
+                    is_dev_leaf: false,
+                    schedulers: 1,
+                    sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
+                    bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+                },
                 bad_culprit: RawWord::nil(),
             };
             let bif_args: Vec<BifVal<'_>> = args
                 .iter()
-                .map(|&w| BifVal::from_raw_unchecked_call(w))
+                .map(|&w| BifVal::from_raw_unchecked_call(dreamvm_core_bif::BIF_RAW, w))
                 .collect();
             let ret = invoke_core_nif_on_env(
                 &mut core_env,
@@ -1273,7 +1276,7 @@ mod tests {
                 "test_native_impl",
                 body,
             );
-            out = ret.into_result().map(BifVal::raw);
+            out = ret.into_result().map(|w| w.raw(dreamvm_core_bif::BIF_RAW));
         });
         out
     }
@@ -1480,17 +1483,20 @@ mod tests {
         let _ = owner.with_bif_ctx(|ctx| {
             let mut core_env = CoreBifEnv {
                 ctx,
-                self_pid: RawWord::pid(1, 0),
-                atoms: &atoms,
-                ets: &ets,
-                resources: &resources,
-                persistent_terms: None,
-                regex_cache: None,
-                extensions: None,
-                is_dev_leaf: false,
-                schedulers: 1,
-                sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
-                bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+                meta: dreamvm_core_bif::CoreBifMeta {
+                    raise_term: dreamvm_core_bif::yielding::raise_bif_term,
+                    self_pid: RawWord::pid(1, 0),
+                    atoms: &atoms,
+                    ets: &ets,
+                    resources: &resources,
+                    persistent_terms: None,
+                    regex_cache: None,
+                    extensions: None,
+                    is_dev_leaf: false,
+                    schedulers: 1,
+                    sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
+                    bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+                },
                 bad_culprit: RawWord::nil(),
             };
             let ret = invoke_core_nif_on_env(
@@ -1514,17 +1520,20 @@ mod tests {
             ctx.reductions_remaining = 500;
             let mut core_env = CoreBifEnv {
                 ctx,
-                self_pid: RawWord::pid(1, 0),
-                atoms: &atoms,
-                ets: &ets,
-                resources: &resources,
-                persistent_terms: None,
-                regex_cache: None,
-                extensions: None,
-                is_dev_leaf: false,
-                schedulers: 1,
-                sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
-                bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+                meta: dreamvm_core_bif::CoreBifMeta {
+                    raise_term: dreamvm_core_bif::yielding::raise_bif_term,
+                    self_pid: RawWord::pid(1, 0),
+                    atoms: &atoms,
+                    ets: &ets,
+                    resources: &resources,
+                    persistent_terms: None,
+                    regex_cache: None,
+                    extensions: None,
+                    is_dev_leaf: false,
+                    schedulers: 1,
+                    sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
+                    bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
+                },
                 bad_culprit: RawWord::nil(),
             };
             let ret = invoke_core_nif_on_env(

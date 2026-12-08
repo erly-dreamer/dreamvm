@@ -9,6 +9,7 @@ use crate::net::socket_ioctl::{
     IOCTL_FLAGS, IOCTL_REQUESTS, IoctlRead, IoctlShape, IoctlWrite, hardware_family,
     ioctl_by_index, ioctl_by_name, ioctl_nullary, ioctl_set, ioctl_set_flags,
 };
+use dreamvm_core_bif::BIF_RAW;
 
 /// The request named by argument 1 among `shapes`: `Ok(None)` for a number
 /// this host does not serve, `Err` (badarg) for anything that is not an
@@ -51,12 +52,12 @@ fn interface_name(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Result<Vec<u8>, B
             return Err(BifErr::SystemLimit);
         }
         let byte = hd
-            .raw()
+            .raw(BIF_RAW)
             .as_small()
             .and_then(|v| u8::try_from(v).ok())
             .ok_or(BifErr::BadArg)?;
         bytes.push(byte);
-        cur = tl.raw();
+        cur = tl.raw(BIF_RAW);
     }
     if cur != RawWord::NIL {
         return Err(BifErr::BadArg);
@@ -69,7 +70,7 @@ fn charlist(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8]) -> RawWord {
 }
 
 fn atom(env: &CoreBifEnv<'_, '_, '_>, name: &str) -> RawWord {
-    RawWord::atom(env.atoms.intern(name))
+    RawWord::atom(env.meta.atoms.intern(name))
 }
 
 fn map(env: &mut CoreBifEnv<'_, '_, '_>, pairs: &[(&str, RawWord)]) -> RawWord {
@@ -102,7 +103,7 @@ fn sockaddr(env: &mut CoreBifEnv<'_, '_, '_>, raw: [u8; 16]) -> RawWord {
                         .brand_raw(RawWord::small(i64::from(u16::from_be_bytes(*pair))))
                 })
                 .collect();
-            let addr = env.ctx.tuple(&segments).raw();
+            let addr = env.ctx.tuple(&segments).raw(BIF_RAW);
             let family = atom(env, "inet6");
             let zero = RawWord::small(0);
             map(
@@ -200,7 +201,7 @@ fn read_result<'call>(
             let value = alloc_read(env, read);
             alloc_ok_tuple(env.ctx, value)
         }
-        Err(reason) => alloc_error_atom(env.ctx, env.atoms, reason),
+        Err(reason) => alloc_error_atom(env.ctx, env.meta.atoms, reason),
     }
 }
 
@@ -212,16 +213,16 @@ pub fn cbif_prim_socket_nif_ioctl_2<'ctx, 'call, 'vm>(
     let [sock_v, req_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let request = match request(env, req_v.raw(), &[IoctlShape::Nullary]) {
+    let request = match request(env, req_v.raw(BIF_RAW), &[IoctlShape::Nullary]) {
         Ok(request) => request,
         Err(e) => return BifRet::err(e),
     };
-    let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+    let (_id, res) = match resolve_socket_resource(env.ctx, env.meta.atoms, sock_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(ret) => return ret,
     };
     let Some((name, code)) = request else {
-        return alloc_error_atom(env.ctx, env.atoms, "enotsup");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "enotsup");
     };
     let result = with_fd(&res, |fd| ioctl_nullary(fd, name, code));
     read_result(env, result)
@@ -235,24 +236,32 @@ pub fn cbif_prim_socket_nif_ioctl_3<'ctx, 'call, 'vm>(
     let [sock_v, req_v, arg_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let request = match request(env, req_v.raw(), &[IoctlShape::Index, IoctlShape::Name]) {
+    let request = match request(
+        env,
+        req_v.raw(BIF_RAW),
+        &[IoctlShape::Index, IoctlShape::Name],
+    ) {
         Ok(request) => request,
         Err(e) => return BifRet::err(e),
     };
-    let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+    let (_id, res) = match resolve_socket_resource(env.ctx, env.meta.atoms, sock_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(ret) => return ret,
     };
     let Some((name, code)) = request else {
-        return alloc_error_atom(env.ctx, env.atoms, "enotsup");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "enotsup");
     };
     let result = if name == "gifname" {
-        let Some(index) = arg_v.raw().as_small().and_then(|v| i32::try_from(v).ok()) else {
+        let Some(index) = arg_v
+            .raw(BIF_RAW)
+            .as_small()
+            .and_then(|v| i32::try_from(v).ok())
+        else {
             return BifRet::err(BifErr::BadArg);
         };
         with_fd(&res, |fd| ioctl_by_index(fd, code, index))
     } else {
-        let interface = match interface_name(env, arg_v.raw()) {
+        let interface = match interface_name(env, arg_v.raw(BIF_RAW)) {
             Ok(interface) => interface,
             Err(e) => return BifRet::err(e),
         };
@@ -270,7 +279,7 @@ fn decode_sockaddr_field(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<[u8
             .and_then(RawWord::as_small)
     };
     let family_w = map_field(env, w, "family")?;
-    let (family, native) = match atom_name_owned(env.atoms, family_w).as_deref() {
+    let (family, native) = match atom_name_owned(env.meta.atoms, family_w).as_deref() {
         Some("inet") => (libc::AF_INET, false),
         Some("inet6") => (libc::AF_INET6, false),
         Some("local") => (libc::AF_UNIX, false),
@@ -300,7 +309,8 @@ fn decode_sockaddr_field(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<[u8
             // no room for it.
             u32::try_from(small("scope_id")?).ok()?;
             let addr = map_field(env, w, "addr")?;
-            if !(atom_eq(env.atoms, addr, "any") || atom_eq(env.atoms, addr, "loopback")) {
+            if !(atom_eq(env.meta.atoms, addr, "any") || atom_eq(env.meta.atoms, addr, "loopback"))
+            {
                 // Only the first half fits Linux's ifreq sockaddr field.
                 let parts = read_tuple(&env.ctx.heap, addr)?;
                 if parts.len() != 8 {
@@ -360,7 +370,7 @@ fn flag_changes(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Result<Vec<(i32, bo
 fn encoded_flag_error(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> bool {
     let tagged = |w: RawWord, tag: &str| -> Option<RawWord> {
         match read_tuple(&env.ctx.heap, w)? {
-            [t, inner] if atom_eq(env.atoms, *t, tag) => Some(*inner),
+            [t, inner] if atom_eq(env.meta.atoms, *t, tag) => Some(*inner),
             _ => None,
         }
     };
@@ -378,22 +388,22 @@ pub fn cbif_prim_socket_nif_ioctl_4<'ctx, 'call, 'vm>(
     let [sock_v, req_v, name_v, value_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let request = match request(env, req_v.raw(), &[IoctlShape::Set]) {
+    let request = match request(env, req_v.raw(BIF_RAW), &[IoctlShape::Set]) {
         Ok(request) => request,
         Err(e) => return BifRet::err(e),
     };
-    let (_id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
+    let (_id, res) = match resolve_socket_resource(env.ctx, env.meta.atoms, sock_v.raw(BIF_RAW)) {
         Ok(p) => p,
         Err(ret) => return ret,
     };
     let Some((name, code)) = request else {
-        return alloc_error_atom(env.ctx, env.atoms, "enotsup");
+        return alloc_error_atom(env.ctx, env.meta.atoms, "enotsup");
     };
-    let interface = match interface_name(env, name_v.raw()) {
+    let interface = match interface_name(env, name_v.raw(BIF_RAW)) {
         Ok(interface) => interface,
         Err(e) => return BifRet::err(e),
     };
-    let value_w = value_v.raw();
+    let value_w = value_v.raw(BIF_RAW);
     if name == "sifflags" {
         if encoded_flag_error(env, value_w) {
             return BifRet::ok(*value_v);
@@ -405,7 +415,7 @@ pub fn cbif_prim_socket_nif_ioctl_4<'ctx, 'call, 'vm>(
         return match result {
             Ok(Ok(())) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
             Ok(Err(e)) => BifRet::err(e),
-            Err(reason) => alloc_error_atom(env.ctx, env.atoms, reason),
+            Err(reason) => alloc_error_atom(env.ctx, env.meta.atoms, reason),
         };
     }
     let value = match name {
@@ -428,6 +438,6 @@ pub fn cbif_prim_socket_nif_ioctl_4<'ctx, 'call, 'vm>(
     };
     match with_fd(&res, |fd| ioctl_set(fd, code, &interface, value)) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
-        Err(reason) => alloc_error_atom(env.ctx, env.atoms, reason),
+        Err(reason) => alloc_error_atom(env.ctx, env.meta.atoms, reason),
     }
 }

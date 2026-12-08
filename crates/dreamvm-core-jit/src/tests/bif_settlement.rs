@@ -54,31 +54,34 @@ fn fail_big<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> 
 fn raise<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
     dreamvm_core_bif::registry::set_error_cause("probe_raise");
-    raise_cold_raw(ExcClass::Error, args[0].raw())
+    raise_cold_raw(ExcClass::Error, args[0].raw(dreamvm_core_bif::BIF_RAW))
 }
 
 /// Raises a term it allocated outside the nursery.
 fn raise_big<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
     let _ = env.ctx.heap.alloc_tuple(&[RawWord::small(1); 2_000]);
-    let reason = env.ctx.heap.alloc_tuple(&[args[0].raw()]);
+    let reason = env
+        .ctx
+        .heap
+        .alloc_tuple(&[args[0].raw(dreamvm_core_bif::BIF_RAW)]);
     dreamvm_core_bif::registry::set_error_cause("probe_raise");
     raise_cold_raw(ExcClass::Error, reason)
 }
 
 fn exit<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
-    raise_cold_raw(ExcClass::Exit, args[0].raw())
+    raise_cold_raw(ExcClass::Exit, args[0].raw(dreamvm_core_bif::BIF_RAW))
 }
 
 fn throw<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
-    raise_cold_raw(ExcClass::Throw, args[0].raw())
+    raise_cold_raw(ExcClass::Throw, args[0].raw(dreamvm_core_bif::BIF_RAW))
 }
 
 fn nif_error<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
-    raise_nif_error_raw(args[0].raw())
+    raise_nif_error_raw(args[0].raw(dreamvm_core_bif::BIF_RAW))
 }
 
 fn decline<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> BifRet<'call> {
@@ -88,7 +91,11 @@ fn decline<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> Bif
 
 fn trap<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
-    trap_to("bif_probe_calls", "trapped", &[args[0].raw()])
+    trap_to(
+        "bif_probe_calls",
+        "trapped",
+        &[args[0].raw(dreamvm_core_bif::BIF_RAW)],
+    )
 }
 
 fn await_dirty<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> BifRet<'call> {
@@ -141,7 +148,7 @@ impl CoreYieldingBif for Doubled {
 fn yields<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
     count_call();
     let mut roots = ProcWordVec::new_in(OriginAlloc::new());
-    roots.push(args[0].raw());
+    roots.push(args[0].raw(dreamvm_core_bif::BIF_RAW));
     yield_core_bif(Box::new(Doubled), roots)
 }
 

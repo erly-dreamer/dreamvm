@@ -1,23 +1,20 @@
 //! Declare a Rust BIF callback callable from BEAM code.
 //!
-//! `#[bif]` registers a direct v2 (`BifCtx` / `CoreBifEnv` -> `BifRet`) or
-//! `#[bif(typed)]` callback into the canonical `CoreBifRegistration` and
-//! `BifDeclaration` link-time registries. Declare the BEAM arity explicitly: the Rust parameters describe the call
-//! context and argument slice rather than repeating one parameter per BEAM
-//! argument.
+//! `#[bif]` registers a typed Rust function callable from BEAM. The macro
+//! infers the BEAM arity from the value parameters and uses DREAM's term
+//! codec to pass arguments and results across the call.
 //!
 //! ```ignore
-//! use dreamvm_core_bif::{BifCtx, BifRet, BifVal};
-//! use dreamvm_bif_macro::bif;
+//! use dreamvm::bif::bif;
 //!
-//! #[bif(module = "Elixir.Example.Native", arity = 1)]
-//! fn identity<'call>(
-//!     _ctx: &mut BifCtx<'call>,
-//!     args: &[BifVal<'call>],
-//! ) -> BifRet<'call> {
-//!     BifRet::ok(args[0])
+//! #[bif(elixir = "Example.Native")]
+//! fn add(a: i64, b: i64) -> i128 {
+//!     i128::from(a) + i128::from(b)
 //! }
 //! ```
+//!
+//! Add `raw, arity = N` to take a BIF environment and a slice of branded
+//! BEAM values directly.
 //!
 //! The runtime owns reduction accounting and panic isolation. Generated code
 //! interpolates runtime paths resolved from the consumer's dependency graph at
@@ -48,10 +45,10 @@ pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Register a direct v2 (`BifCtx` / `CoreBifEnv`), lexical/dirty `#[bif(typed)]`,
-/// or same-pid reentrant `#[bif(typed)]` callback into `CoreBifRegistration`.
+/// Register a direct v2 (`BifCtx` / `CoreBifEnv`), lexical/dirty `#[bif]`,
+/// or same-pid reentrant `#[bif]` callback into `CoreBifRegistration`.
 ///
-/// Untyped callbacks require explicit `arity = N`. `#[bif(typed)]` callbacks
+/// Raw callbacks require explicit `arity = N`. Typed callbacks
 /// infer arity from their value parameters (excluding any leading context
 /// parameter); when `arity = N` is also supplied it must match the inferred
 /// count. `module` is a BEAM module literal or constant path; when omitted it
@@ -60,7 +57,7 @@ pub(crate) const NATIVE_BIF_MODULE_CONST: &str = "__BIF_MODULE";
 /// runtime (`BifCtx::charge_bytes`, `charge_items`, and `charge_work` remain
 /// available for explicit per-call billing).
 ///
-/// Same-pid reentrant `#[bif(typed)]` forms take an owned, `Send + 'static`
+/// Same-pid reentrant `#[bif]` forms take an owned, `Send + 'static`
 /// argument list after a leading `&mut` branded context parameter:
 /// - `async fn f(cx: &mut BifAsyncCtx<'_>, ...)` (with omitted `schedule` or
 ///   `schedule = "async"`),
@@ -103,7 +100,7 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// bif_module! {
 ///     module: "Elixir.MyApp.Native",
 ///
-///     #[bif(arity = 1)]
+///     #[bif(raw, arity = 1)]
 ///     fn identity<'call>(
 ///         _ctx: &mut BifCtx<'call>,
 ///         args: &[BifVal<'call>],
@@ -127,7 +124,7 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```ignore
 /// bif_module!("prim_socket");
 ///
-/// #[bif(arity = 1)]
+/// #[bif(raw, arity = 1)]
 /// fn echo<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
 ///     BifRet::ok(args[0])
 /// }
@@ -137,18 +134,45 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// defaults to `module = crate::__BIF_MODULE`.
 #[proc_macro]
 pub fn bif_module(item: TokenStream) -> TokenStream {
-    let is_statement = matches!(
+    if let Ok(statement) = syn::parse::<module::StatementModule>(item.clone()) {
+        return statement.expand().into();
+    }
+    if matches!(
         TokenStream2::from(item.clone()).into_iter().next(),
         Some(TokenTree::Literal(_))
-    );
-    if is_statement {
-        return match syn::parse::<module::StatementModule>(item) {
-            Ok(sm) => sm.expand().into(),
-            Err(e) => e.to_compile_error().into(),
-        };
+    ) {
+        return syn::parse::<module::StatementModule>(item)
+            .unwrap_err()
+            .into_compile_error()
+            .into();
     }
     let parsed = parse_macro_input!(item as module::BifModule);
     parsed.expand().into()
+}
+
+/// Generate typed Rust imports for a BEAM module, accepting an Erlang module
+/// atom or `elixir = "MyApp.Native"` for an Elixir module.
+#[proc_macro_attribute]
+pub fn beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let sdk = resolved_crate_path("dreamvm", "dreamvm");
+    expand_beam_module_name(attr, item, quote!(#sdk::__private::native_beam_module))
+}
+
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn component_beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let nif = resolved_crate_path("dreamvm-nif", "dreamvm_nif");
+    expand_beam_module_name(attr, item, quote!(#nif::__component_beam_module))
+}
+
+fn expand_beam_module_name(
+    attr: TokenStream,
+    item: TokenStream,
+    derive: TokenStream2,
+) -> TokenStream {
+    let module::ModuleLiteral(name) = parse_macro_input!(attr as module::ModuleLiteral);
+    let item = TokenStream2::from(item);
+    quote!(#[#derive(#name)] #item).into()
 }
 
 /// The absolute runtime paths generated code references, resolved through the
@@ -157,6 +181,7 @@ pub fn bif_module(item: TokenStream) -> TokenStream {
 /// or rewritten.
 #[derive(Clone)]
 struct RuntimePaths {
+    internal: bool,
     bif: TokenStream2,
     nif: TokenStream2,
     word: TokenStream2,
@@ -208,6 +233,7 @@ fn resolved_runtime_paths() -> RuntimePaths {
             Err(_) => quote!(::dreamvm::__private::reentrant),
         };
         return RuntimePaths {
+            internal: true,
             bif: resolved_crate_path("dreamvm-core-bif", "dreamvm_core_bif"),
             nif: resolved_crate_path("dreamvm-nif", "dreamvm_nif"),
             word: resolved_crate_path("dreamvm-core-word", "dreamvm_core_word"),
@@ -222,6 +248,7 @@ fn resolved_runtime_paths() -> RuntimePaths {
         if let Ok(FoundCrate::Name(name)) = crate_name(facade_pkg) {
             let facade = dependency_ident(&name);
             return RuntimePaths {
+                internal: false,
                 bif: quote!(::#facade::__private::core_bif),
                 nif: quote!(::#facade::__private::nif),
                 word: quote!(::#facade::__private::core_word),
@@ -232,6 +259,7 @@ fn resolved_runtime_paths() -> RuntimePaths {
     }
 
     RuntimePaths {
+        internal: true,
         bif: quote!(::dreamvm_core_bif),
         nif: quote!(::dreamvm_nif),
         word: quote!(::dreamvm_core_word),
@@ -251,7 +279,7 @@ struct BifArgs {
     wants_process: Option<bool>,
     capability: Option<(Lit, String)>,
     visibility: Visibility,
-    typed: bool,
+    raw: bool,
     schedule: Option<(Lit, ParsedSchedule)>,
     error_info: Option<(Lit, String)>,
 }
@@ -332,25 +360,26 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut arity: Option<u32> = None;
     let mut wants_process: Option<bool> = None;
     let mut seen_charge_owner = false;
-    let mut seen_typed = false;
     let mut seen_visibility = false;
     let mut capability: Option<(Lit, String)> = None;
     let mut visibility = Visibility::Public;
-    let mut typed = false;
+    let mut raw = false;
     let mut schedule_raw: Option<(Lit, String)> = None;
     let mut error_info: Option<(Lit, String)> = None;
 
     for meta in &metas {
         match meta {
-            Meta::Path(path) if path.is_ident("typed") => {
-                if seen_typed {
-                    return Err(syn::Error::new_spanned(
-                        path,
-                        "duplicate #[bif] key `typed`",
-                    ));
+            Meta::Path(path) if path.is_ident("raw") => {
+                if raw {
+                    return Err(syn::Error::new_spanned(path, "duplicate #[bif] key `raw`"));
                 }
-                seen_typed = true;
-                typed = true;
+                raw = true;
+            }
+            meta if meta.path().is_ident("typed") => {
+                return Err(syn::Error::new_spanned(
+                    meta,
+                    "typed BIFs are the default; remove `typed`, or use `raw` for a `&[BifVal]` callback",
+                ));
             }
             Meta::NameValue(MetaNameValue { path, .. }) if path.is_ident("cost") => {
                 return Err(syn::Error::new_spanned(path, COST_REMOVED_MSG));
@@ -366,7 +395,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                     .to_string();
 
                 match key.as_str() {
-                    "module" => {
+                    "module" | "elixir" | "raw_module" => {
                         if module.is_some() {
                             return Err(syn::Error::new_spanned(
                                 path,
@@ -374,7 +403,9 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                             ));
                         }
                         if let Lit::Str(s) = lit {
-                            module = Some(ModuleName::Literal(s.value()));
+                            module = Some(ModuleName::Literal(
+                                module::normalize_module(&key, s)?.value(),
+                            ));
                         } else {
                             return Err(syn::Error::new_spanned(
                                 lit,
@@ -411,23 +442,6 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                             return Err(syn::Error::new_spanned(
                                 lit,
                                 "arity must be an integer literal",
-                            ));
-                        }
-                    }
-                    "typed" => {
-                        if seen_typed {
-                            return Err(syn::Error::new_spanned(
-                                path,
-                                "duplicate #[bif] key `typed`",
-                            ));
-                        }
-                        seen_typed = true;
-                        if let Lit::Bool(b) = lit {
-                            typed = b.value();
-                        } else {
-                            return Err(syn::Error::new_spanned(
-                                lit,
-                                "typed must be a bare flag (`typed`) or bool literal",
                             ));
                         }
                     }
@@ -596,12 +610,6 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                 "fiber" => ParsedSchedule::Reentrant(ReentrantSchedule::Fiber),
                 "thread" => ParsedSchedule::Reentrant(ReentrantSchedule::Thread),
                 other => {
-                    if !typed {
-                        return Err(syn::Error::new_spanned(
-                            lit,
-                            "`schedule = \"...\"` is only supported with `#[bif(..., typed)]`",
-                        ));
-                    }
                     return Err(syn::Error::new_spanned(
                         lit,
                         format!(
@@ -611,16 +619,11 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                     ));
                 }
             };
-            if !typed {
-                let msg = match parsed {
-                    ParsedSchedule::Reentrant(_) => {
-                        "reentrant #[bif] requires `typed`; add `typed` to `#[bif(..., typed)]`"
-                    }
-                    ParsedSchedule::Typed(_) => {
-                        "`schedule = \"...\"` is only supported with `#[bif(..., typed)]`"
-                    }
-                };
-                return Err(syn::Error::new_spanned(lit, msg));
+            if raw && !matches!(parsed, ParsedSchedule::Typed(TypedSchedule::Normal)) {
+                return Err(syn::Error::new_spanned(
+                    lit,
+                    "raw BIFs run on the caller's scheduler; use a typed BIF for this schedule",
+                ));
             }
             Some((lit, parsed))
         }
@@ -638,7 +641,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         wants_process,
         capability,
         visibility,
-        typed,
+        raw,
         schedule,
         error_info,
     })
@@ -652,12 +655,12 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 enum TypedLeadingCtx {
     BifCtx,
     CoreBifEnv,
+    PublicEnv { mutable: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CallbackShape {
-    V2Stateless,
-    V2Env,
+    Raw(TypedLeadingCtx),
     Typed {
         leading_ctx: Option<TypedLeadingCtx>,
         schedule: TypedSchedule,
@@ -692,32 +695,18 @@ fn expand_bif(
     let bif = &paths.bif;
     let inventory = &paths.inventory;
     let args = parse_bif_args(attr)?;
-    if !args.typed
-        && let Some(asyncness) = &user_fn.sig.asyncness
-    {
-        return Err(syn::Error::new_spanned(
-            asyncness,
-            "reentrant #[bif] requires `typed`; add `typed` to `#[bif(..., typed)]`",
-        ));
-    }
-    let shape = if args.typed {
-        classify_typed_callback(&user_fn, args.schedule.as_ref())?
+    validate_value_types(&user_fn, args.raw)?;
+    let shape = if args.raw {
+        CallbackShape::Raw(classify_raw_callback(&user_fn, paths.internal)?)
     } else {
-        let Some(shape) = classify_callback_shape(&user_fn, args.wants_process.unwrap_or(false))
-        else {
-            return Err(syn::Error::new_spanned(
-                &user_fn.sig,
-                "#[bif] requires a BifCtx/CoreBifEnv -> BifRet callback",
-            ));
-        };
-        shape
+        classify_typed_callback(&user_fn, args.schedule.as_ref(), paths.internal)?
     };
     match shape {
         CallbackShape::Reentrant { .. } => {
             if let Some((lit, _)) = &args.capability {
                 return Err(syn::Error::new_spanned(
                     lit,
-                    "reentrant #[bif(typed)] callbacks do not support `capability = \"...\"`; \
+                    "reentrant #[bif] callbacks do not support `capability = \"...\"`; \
                      use `SandboxPolicy::{allow_reentrant_bifs, allow_reentrant_thread_bifs}` \
                      to control runtime admission",
                 ));
@@ -725,7 +714,7 @@ fn expand_bif(
             if args.wants_process == Some(false) {
                 return Err(syn::Error::new_spanned(
                     &user_fn.sig,
-                    "reentrant #[bif(typed)] callbacks always run with live process context \
+                    "reentrant #[bif] callbacks always run with live process context \
                      (`wants_process = true`); omit `wants_process = false`",
                 ));
             }
@@ -734,7 +723,7 @@ fn expand_bif(
             if let Some((lit, _)) = &args.error_info {
                 return Err(syn::Error::new_spanned(
                     lit,
-                    "`error_info = \"...\"` is only supported on reentrant #[bif(typed)] \
+                    "`error_info = \"...\"` is only supported on reentrant #[bif] \
                      callbacks (`async fn`, `schedule = \"fiber\"`, or `schedule = \"thread\"`)",
                 ));
             }
@@ -785,7 +774,7 @@ fn expand_bif(
                     &user_fn.sig,
                     format!(
                         "explicit `arity = {explicit}` does not match inferred BEAM arity \
-                         {inferred_arity} (reentrant #[bif(typed)] excludes the leading \
+                         {inferred_arity} (reentrant #[bif] excludes the leading \
                          `&mut {}<'_>` context parameter)",
                         schedule.ctx_type_name(),
                     ),
@@ -794,7 +783,7 @@ fn expand_bif(
             Some(explicit) => explicit,
             None => inferred_arity,
         },
-        CallbackShape::V2Stateless | CallbackShape::V2Env => {
+        CallbackShape::Raw(_) => {
             let arity = args.arity.ok_or_else(|| {
                 syn::Error::new_spanned(
                     &user_fn.sig,
@@ -822,15 +811,8 @@ fn expand_bif(
     let orig_name = &user_fn.sig.ident;
     let shim_name = format_ident!("{}_shim", orig_name);
     let (shim_fn, func_expr, reentrant_expr, wants_process_lit, reentrant_schedule) = match shape {
-        CallbackShape::V2Stateless => (
-            build_v2_stateless_shim_fn(&shim_name, orig_name, arity, paths),
-            quote!(#shim_name),
-            quote!(::core::option::Option::None),
-            args.wants_process.unwrap_or(false),
-            None,
-        ),
-        CallbackShape::V2Env => (
-            build_v2_env_shim_fn(&shim_name, orig_name, arity, paths),
+        CallbackShape::Raw(ctx) => (
+            build_raw_shim(&user_fn, &shim_name, arity, ctx, paths),
             quote!(#shim_name),
             quote!(::core::option::Option::None),
             args.wants_process.unwrap_or(false),
@@ -996,52 +978,43 @@ fn expand_bif(
     })
 }
 
-fn build_v2_stateless_shim_fn(
+fn build_raw_shim(
+    user_fn: &ItemFn,
     shim_name: &Ident,
-    user_fn_name: &Ident,
     arity: u32,
+    ctx: TypedLeadingCtx,
     paths: &RuntimePaths,
 ) -> TokenStream2 {
     let bif = &paths.bif;
-    quote! {
-        /// Direct v2 stateless-BIF shim generated by `#[bif]`.
-        #[doc(hidden)]
-        pub fn #shim_name<'ctx, 'call, 'vm>(
-            __env: &mut #bif :: CoreBifEnv<'ctx, 'call, 'vm>,
-            __args: &[#bif :: BifVal<'call>],
-        ) -> #bif :: BifRet<'call> {
-            debug_assert_eq!(
-                __args.len(),
-                #arity as usize,
-                "v2 BIF {} called with wrong argument count",
-                stringify!(#shim_name),
-            );
-            #user_fn_name(__env.ctx, __args)
+    let nif = &paths.nif;
+    let callback = &user_fn.sig.ident;
+    let call = match ctx {
+        TypedLeadingCtx::BifCtx => quote!(#callback(__env.ctx, __args)),
+        TypedLeadingCtx::CoreBifEnv if matches!(&user_fn.sig.output, ReturnType::Type(_, ty) if type_path_ends_with(ty, "BifRet")) =>
+        {
+            quote!(#callback(__env, __args))
         }
-    }
-}
-
-fn build_v2_env_shim_fn(
-    shim_name: &Ident,
-    user_fn_name: &Ident,
-    arity: u32,
-    paths: &RuntimePaths,
-) -> TokenStream2 {
-    let bif = &paths.bif;
+        TypedLeadingCtx::CoreBifEnv => quote! {
+            let __out = #callback(__env, __args);
+            #nif::RawBifReturn::lower(__out, __env)
+        },
+        TypedLeadingCtx::PublicEnv { .. } => quote! {
+            let mut __public_env = #nif::BifEnv::from_core(__env);
+            let __out = #callback(&mut __public_env, __args);
+            #nif::RawBifReturn::lower(__out, __env)
+        },
+    };
     quote! {
-        /// Direct v2 `CoreBifEnv` shim generated by `#[bif]`.
+        /// Entry point generated by `#[bif(raw)]`.
         #[doc(hidden)]
         pub fn #shim_name<'ctx, 'call, 'vm>(
-            __env: &mut #bif :: CoreBifEnv<'ctx, 'call, 'vm>,
-            __args: &[#bif :: BifVal<'call>],
-        ) -> #bif :: BifRet<'call> {
-            debug_assert_eq!(
-                __args.len(),
-                #arity as usize,
-                "v2 env BIF {} called with wrong argument count",
-                stringify!(#shim_name),
-            );
-            #user_fn_name(__env, __args)
+            __env: &mut #bif::CoreBifEnv<'ctx, 'call, 'vm>,
+            __args: &[#bif::BifVal<'call>],
+        ) -> #bif::BifRet<'call> {
+            if __args.len() != #arity as usize {
+                return #bif::BifRet::err(#bif::BifErr::BadArity);
+            }
+            #call
         }
     }
 }
@@ -1049,6 +1022,7 @@ fn build_v2_env_shim_fn(
 fn classify_typed_callback(
     user_fn: &ItemFn,
     schedule: Option<&(Lit, ParsedSchedule)>,
+    internal: bool,
 ) -> syn::Result<CallbackShape> {
     let is_async = user_fn.sig.asyncness.is_some();
     let schedule = match (is_async, schedule) {
@@ -1059,7 +1033,7 @@ fn classify_typed_callback(
             return Err(syn::Error::new_spanned(
                 lit,
                 format!(
-                    "`async fn` reentrant #[bif(typed)] cannot use `schedule = {:?}`; \
+                    "`async fn` reentrant #[bif] cannot use `schedule = {:?}`; \
                      omit `schedule` or use `schedule = \"async\"`, or drop `async` for \
                      synchronous schedules",
                     other.as_str(),
@@ -1085,36 +1059,57 @@ fn classify_typed_callback(
         let FnArg::Typed(pat_ty) = input else {
             return Err(syn::Error::new_spanned(
                 input,
-                "#[bif(typed)] functions cannot take `self`",
+                "#[bif] functions cannot take `self`",
             ));
         };
         if idx == 0
             && let Some(kind) = detect_leading_ctx_kind(&pat_ty.ty)
         {
+            if !internal && matches!(kind, TypedLeadingCtx::BifCtx | TypedLeadingCtx::CoreBifEnv) {
+                return Err(syn::Error::new_spanned(
+                    pat_ty,
+                    "use `BifEnv<'_, 'call>` for the BIF context",
+                ));
+            }
             if schedule != TypedSchedule::Normal {
                 return Err(syn::Error::new_spanned(
                     pat_ty,
-                    "#[bif(typed, schedule = \"dirty_...\")] runs off the scheduler and cannot borrow `&mut BifCtx` or `&mut CoreBifEnv`",
+                    "dirty BIFs run off the scheduler and cannot borrow a BIF environment",
                 ));
             }
             leading_ctx = Some(kind);
             continue;
         }
-        if schedule != TypedSchedule::Normal && type_contains_borrowed_str_or_bytes(&pat_ty.ty) {
-            return Err(syn::Error::new_spanned(
-                &pat_ty.ty,
-                "#[bif(typed, schedule = \"dirty_...\")] cannot borrow `&[u8]` or `&str` across off-scheduler `SPACE_DETACHED` staging; use `Bytes` or `Vec<u8>` instead",
-            ));
+        if type_contains_borrowed_str_or_bytes(&pat_ty.ty) {
+            if schedule != TypedSchedule::Normal {
+                return Err(syn::Error::new_spanned(
+                    &pat_ty.ty,
+                    "dirty BIFs cannot borrow `&[u8]` or `&str`; use `Bytes` or `String`",
+                ));
+            }
+            if matches!(
+                leading_ctx,
+                Some(
+                    TypedLeadingCtx::BifCtx
+                        | TypedLeadingCtx::CoreBifEnv
+                        | TypedLeadingCtx::PublicEnv { mutable: true }
+                )
+            ) {
+                return Err(syn::Error::new_spanned(
+                    &pat_ty.ty,
+                    "a BIF with `&mut BifEnv` cannot borrow `&str` or `&[u8]` arguments; use `&BifEnv`, `String`, or `Bytes`",
+                ));
+            }
         }
         beam_params.push(pat_ty);
     }
     let inferred_arity = u32::try_from(beam_params.len()).map_err(|_| {
-        syn::Error::new_spanned(&user_fn.sig, "#[bif(typed)] supports at most 255 arguments")
+        syn::Error::new_spanned(&user_fn.sig, "#[bif] supports at most 255 arguments")
     })?;
     if inferred_arity > 255 {
         return Err(syn::Error::new_spanned(
             &user_fn.sig,
-            "#[bif(typed)] supports at most 255 arguments",
+            "#[bif] supports at most 255 arguments",
         ));
     }
     Ok(CallbackShape::Typed {
@@ -1134,7 +1129,7 @@ fn classify_reentrant_callback(
         if !is_rust {
             return Err(syn::Error::new_spanned(
                 abi,
-                "reentrant #[bif(typed)] callbacks must use the default Rust ABI so panics can \
+                "reentrant #[bif] callbacks must use the default Rust ABI so panics can \
                  be caught instead of aborting across `extern` boundaries",
             ));
         }
@@ -1143,7 +1138,7 @@ fn classify_reentrant_callback(
         return Err(syn::Error::new_spanned(
             &user_fn.sig.generics,
             format!(
-                "reentrant #[bif(typed)] callbacks cannot declare generic type, lifetime, \
+                "reentrant #[bif] callbacks cannot declare generic type, lifetime, \
                  or const parameters; use concrete owned argument types and an elided context \
                  lifetime (`&mut {ctx_name}<'_>`)"
             ),
@@ -1152,7 +1147,7 @@ fn classify_reentrant_callback(
     if let Some(where_clause) = &user_fn.sig.generics.where_clause {
         return Err(syn::Error::new_spanned(
             where_clause,
-            "reentrant #[bif(typed)] callbacks cannot declare a `where` clause; \
+            "reentrant #[bif] callbacks cannot declare a `where` clause; \
              use a concrete monomorphic signature",
         ));
     }
@@ -1160,7 +1155,7 @@ fn classify_reentrant_callback(
         return Err(syn::Error::new_spanned(
             &user_fn.sig,
             format!(
-                "reentrant #[bif(typed)] callback is missing its context parameter; \
+                "reentrant #[bif] callback is missing its context parameter; \
                  the first parameter must be `&mut {ctx_name}<'_>`"
             ),
         ));
@@ -1169,27 +1164,46 @@ fn classify_reentrant_callback(
         let FnArg::Typed(pat_ty) = input else {
             return Err(syn::Error::new_spanned(
                 input,
-                "reentrant #[bif(typed)] callbacks cannot take a `self` receiver; \
+                "reentrant #[bif] callbacks cannot take a `self` receiver; \
                  define a free function taking the context as its first parameter",
             ));
         };
-        if type_contains_impl_trait(&pat_ty.ty) {
+        if type_contains(&pat_ty.ty, &|ty| matches!(ty, Type::ImplTrait(_))) {
             let msg = if idx == 0 {
                 format!(
-                    "reentrant #[bif(typed)] context parameter cannot use `impl Trait`; \
+                    "reentrant #[bif] context parameter cannot use `impl Trait`; \
                      use `&mut {ctx_name}<'_>`"
                 )
             } else {
-                "reentrant #[bif(typed)] value parameters cannot use `impl Trait`; \
+                "reentrant #[bif] value parameters cannot use `impl Trait`; \
                  use a concrete owned `BeamDecode + Send + 'static` type"
                     .to_owned()
             };
             return Err(syn::Error::new_spanned(&pat_ty.ty, msg));
         }
+        if idx == 0 {
+            let candidate = match pat_ty.ty.as_ref() {
+                Type::Reference(r) => r.elem.as_ref(),
+                other => other,
+            };
+            if ["BifAsyncCtx", "BifFiberCtx", "BifThreadCtx"]
+                .iter()
+                .any(|name| type_path_ends_with(candidate, name))
+                && !matches!(pat_ty.ty.as_ref(), Type::Reference(r)
+                    if r.mutability.is_some() && type_path_ends_with(&r.elem, ctx_name))
+            {
+                return Err(syn::Error::new_spanned(
+                    &pat_ty.ty,
+                    format!(
+                        "this BIF schedule requires `&mut {ctx_name}<'_>` as the first parameter"
+                    ),
+                ));
+            }
+        }
         if idx > 0 && type_contains_borrowed_str_or_bytes(&pat_ty.ty) {
             return Err(syn::Error::new_spanned(
                 &pat_ty.ty,
-                "reentrant #[bif(typed)] callbacks cannot borrow `&str` or `&[u8]` from the \
+                "reentrant #[bif] callbacks cannot borrow `&str` or `&[u8]` from the \
                  caller's heap; use `String` or `dreamvm::codec::Bytes` instead",
             ));
         }
@@ -1200,7 +1214,7 @@ fn classify_reentrant_callback(
     let inferred_arity = u32::try_from(value_count).map_err(|_| {
         syn::Error::new_spanned(
             &user_fn.sig,
-            "reentrant #[bif(typed)] supports at most 255 arguments",
+            "reentrant #[bif] supports at most 255 arguments",
         )
     })?;
     if inferred_arity > 255 {
@@ -1218,33 +1232,35 @@ fn classify_reentrant_callback(
     })
 }
 
-fn type_contains_impl_trait(ty: &Type) -> bool {
+fn type_contains(ty: &Type, predicate: &impl Fn(&Type) -> bool) -> bool {
+    if predicate(ty) {
+        return true;
+    }
     match ty {
-        Type::ImplTrait(_) => true,
-        Type::Reference(r) => type_contains_impl_trait(&r.elem),
-        Type::Ptr(p) => type_contains_impl_trait(&p.elem),
-        Type::Tuple(tup) => tup.elems.iter().any(type_contains_impl_trait),
-        Type::Array(arr) => type_contains_impl_trait(&arr.elem),
-        Type::Slice(sl) => type_contains_impl_trait(&sl.elem),
-        Type::Paren(p) => type_contains_impl_trait(&p.elem),
-        Type::Group(g) => type_contains_impl_trait(&g.elem),
+        Type::Reference(r) => type_contains(&r.elem, predicate),
+        Type::Ptr(p) => type_contains(&p.elem, predicate),
+        Type::Tuple(tup) => tup.elems.iter().any(|ty| type_contains(ty, predicate)),
+        Type::Array(arr) => type_contains(&arr.elem, predicate),
+        Type::Slice(sl) => type_contains(&sl.elem, predicate),
+        Type::Paren(p) => type_contains(&p.elem, predicate),
+        Type::Group(g) => type_contains(&g.elem, predicate),
         Type::Path(p) => {
             p.qself
                 .as_ref()
-                .is_some_and(|qs| type_contains_impl_trait(&qs.ty))
+                .is_some_and(|qs| type_contains(&qs.ty, predicate))
                 || p.path.segments.iter().any(|seg| match &seg.arguments {
                     syn::PathArguments::AngleBracketed(ab) => ab.args.iter().any(|arg| match arg {
-                        syn::GenericArgument::Type(inner) => type_contains_impl_trait(inner),
+                        syn::GenericArgument::Type(inner) => type_contains(inner, predicate),
                         syn::GenericArgument::AssocType(assoc) => {
-                            type_contains_impl_trait(&assoc.ty)
+                            type_contains(&assoc.ty, predicate)
                         }
                         _ => false,
                     }),
                     syn::PathArguments::Parenthesized(par) => {
-                        par.inputs.iter().any(type_contains_impl_trait)
+                        par.inputs.iter().any(|ty| type_contains(ty, predicate))
                             || matches!(
                                 &par.output,
-                                ReturnType::Type(_, out) if type_contains_impl_trait(out)
+                                ReturnType::Type(_, out) if type_contains(out, predicate)
                             )
                     }
                     syn::PathArguments::None => false,
@@ -1258,10 +1274,13 @@ fn detect_leading_ctx_kind(ty: &Type) -> Option<TypedLeadingCtx> {
     let Type::Reference(r) = ty else {
         return None;
     };
-    r.mutability?;
-    if type_path_ends_with(&r.elem, "BifCtx") {
+    if type_path_ends_with(&r.elem, "BifEnv") {
+        Some(TypedLeadingCtx::PublicEnv {
+            mutable: r.mutability.is_some(),
+        })
+    } else if r.mutability.is_some() && type_path_ends_with(&r.elem, "BifCtx") {
         Some(TypedLeadingCtx::BifCtx)
-    } else if type_path_ends_with(&r.elem, "CoreBifEnv") || type_path_ends_with(&r.elem, "BifEnv") {
+    } else if r.mutability.is_some() && type_path_ends_with(&r.elem, "CoreBifEnv") {
         Some(TypedLeadingCtx::CoreBifEnv)
     } else {
         None
@@ -1269,27 +1288,10 @@ fn detect_leading_ctx_kind(ty: &Type) -> Option<TypedLeadingCtx> {
 }
 
 fn type_contains_borrowed_str_or_bytes(ty: &Type) -> bool {
-    match ty {
-        Type::Reference(r) => {
-            if is_str_or_u8_slice(&r.elem) {
-                return true;
-            }
-            type_contains_borrowed_str_or_bytes(&r.elem)
-        }
-        Type::Tuple(tup) => tup.elems.iter().any(type_contains_borrowed_str_or_bytes),
-        Type::Array(arr) => type_contains_borrowed_str_or_bytes(&arr.elem),
-        Type::Slice(sl) => type_contains_borrowed_str_or_bytes(&sl.elem),
-        Type::Paren(p) => type_contains_borrowed_str_or_bytes(&p.elem),
-        Type::Group(g) => type_contains_borrowed_str_or_bytes(&g.elem),
-        Type::Path(p) => p.path.segments.iter().any(|seg| match &seg.arguments {
-            syn::PathArguments::AngleBracketed(ab) => ab.args.iter().any(|arg| match arg {
-                syn::GenericArgument::Type(inner) => type_contains_borrowed_str_or_bytes(inner),
-                _ => false,
-            }),
-            _ => false,
-        }),
-        _ => false,
-    }
+    type_contains(
+        ty,
+        &|ty| matches!(ty, Type::Reference(r) if is_str_or_u8_slice(&r.elem)),
+    )
 }
 
 fn is_str_or_u8_slice(ty: &Type) -> bool {
@@ -1352,7 +1354,7 @@ fn build_typed_shim_fn(
             call_args.push(ident);
         }
         return quote! {
-            /// Dirty `SPACE_DETACHED` typed-BIF shim generated by `#[bif(typed)]`.
+            /// Dirty `SPACE_DETACHED` typed-BIF shim generated by `#[bif]`.
             #[doc(hidden)]
             pub fn #shim_name<'ctx, 'call, 'vm>(
                 __env: &mut #bif :: CoreBifEnv<'ctx, 'call, 'vm>,
@@ -1396,64 +1398,60 @@ fn build_typed_shim_fn(
         call_args.push(ident);
     }
 
+    let decoder = quote! {
+        let __scratch = #nif::core_codec::TurnByteScratch::new();
+        let __node_ctx = #nif::typed_bif::TypedBifNodeCtx::from_atoms(__atoms);
+        let __dec = #nif::typed_bif::make_typed_bif_decoder(
+            &__read, __atoms, __resources, &__scratch, &__node_ctx,
+        );
+        #(#decodes)*
+    };
+    let ctx_arg = match leading_ctx {
+        None => quote!(),
+        Some(TypedLeadingCtx::BifCtx) => quote!(&mut *__env.ctx,),
+        Some(TypedLeadingCtx::CoreBifEnv) => quote!(&mut *__env,),
+        Some(TypedLeadingCtx::PublicEnv { mutable: true }) => {
+            quote!(&mut #nif::BifEnv::from_core(__env),)
+        }
+        Some(TypedLeadingCtx::PublicEnv { mutable: false }) => quote!(&__public_env,),
+    };
+    let call = quote!(#user_fn_name(#ctx_arg #(#call_args),*));
     let body = match leading_ctx {
-        None => {
-            if beam_params.is_empty() {
+        Some(TypedLeadingCtx::PublicEnv { mutable: false }) => {
+            let decode = (!beam_params.is_empty()).then(|| {
                 quote! {
-                    let __out = #user_fn_name();
+                    let (__read, __atoms, __resources) = __public_env.decoder_parts();
+                    #decoder
                 }
-            } else {
-                quote! {
-                    let __scratch = #nif :: core_codec::TurnByteScratch::new();
-                    let __node_ctx = #nif :: typed_bif::TypedBifNodeCtx::from_atoms(__env.atoms);
-                    let __out = {
-                        let __read = __env.turn_read();
-                        let __dec = #nif :: typed_bif::make_typed_bif_decoder(
-                            &__read,
-                            __env.atoms,
-                            __env.resources,
-                            &__scratch,
-                            &__node_ctx,
-                        );
-                        #(#decodes)*
-                        #user_fn_name(#(#call_args),*)
-                    };
-                }
+            });
+            quote! {
+                let __out = {
+                    let __public_env = #nif::BifEnv::from_core(__env);
+                    #decode
+                    #call
+                };
             }
         }
-        Some(ctx_kind) => {
-            let ctx_arg = match ctx_kind {
-                TypedLeadingCtx::BifCtx => quote!(&mut *__env.ctx),
-                TypedLeadingCtx::CoreBifEnv => quote!(&mut *__env),
+        _ if beam_params.is_empty() => quote!(let __out = #call;),
+        None => quote! {
+            let __out = {
+                let (__read, __atoms, __resources) = (__env.turn_read(), __env.meta.atoms, __env.meta.resources);
+                #decoder
+                #call
             };
-            if beam_params.is_empty() {
-                quote! {
-                    let __out = #user_fn_name(#ctx_arg);
-                }
-            } else {
-                quote! {
-                    let __scratch = #nif :: core_codec::TurnByteScratch::new();
-                    let __node_ctx = #nif :: typed_bif::TypedBifNodeCtx::from_atoms(__env.atoms);
-                    let (#(#call_args,)*) = {
-                        let __read = __env.turn_read();
-                        let __dec = #nif :: typed_bif::make_typed_bif_decoder(
-                            &__read,
-                            __env.atoms,
-                            __env.resources,
-                            &__scratch,
-                            &__node_ctx,
-                        );
-                        #(#decodes)*
-                        (#(#call_args,)*)
-                    };
-                    let __out = #user_fn_name(#ctx_arg, #(#call_args),*);
-                }
-            }
-        }
+        },
+        Some(_) => quote! {
+            let (#(#call_args,)*) = {
+                let (__read, __atoms, __resources) = (__env.turn_read(), __env.meta.atoms, __env.meta.resources);
+                #decoder
+                (#(#call_args,)*)
+            };
+            let __out = #call;
+        },
     };
 
     quote! {
-        /// Direct zero-alloc typed-BIF shim generated by `#[bif(typed)]`.
+        /// Direct zero-alloc typed-BIF shim generated by `#[bif]`.
         #[doc(hidden)]
         pub fn #shim_name<'ctx, 'call, 'vm>(
             __env: &mut #bif :: CoreBifEnv<'ctx, 'call, 'vm>,
@@ -1497,6 +1495,10 @@ fn build_reentrant_start_fn(
         .ty;
     let value_params: Vec<&syn::PatType> = inputs.collect();
 
+    let ctx_diagnostic = format!(
+        "this BIF schedule requires `&mut {}<'_>` as the first parameter",
+        schedule.ctx_type_name()
+    );
     let ctx_path = match schedule {
         ReentrantSchedule::Async => quote!(#reentrant :: BifAsyncCtx),
         ReentrantSchedule::Fiber => quote!(#reentrant :: BifFiberCtx),
@@ -1585,12 +1587,12 @@ fn build_reentrant_start_fn(
             let __decode_res: ::core::result::Result<(), #bif :: ReentrantStartErr> =
                 '__dreamvm_decode: {
                     let __scratch = #nif :: core_codec::TurnByteScratch::new();
-                    let __node_ctx = #nif :: typed_bif::TypedBifNodeCtx::from_atoms(__env.atoms);
+                    let __node_ctx = #nif :: typed_bif::TypedBifNodeCtx::from_atoms(__env.meta.atoms);
                     let __read = __env.turn_read();
                     let __dec = #nif :: typed_bif::make_typed_bif_decoder(
                         &__read,
-                        __env.atoms,
-                        __env.resources,
+                        __env.meta.atoms,
+                        __env.meta.resources,
                         &__scratch,
                         &__node_ctx,
                     );
@@ -1673,7 +1675,7 @@ fn build_reentrant_start_fn(
     };
 
     quote! {
-        /// Reentrant typed-BIF one-shot start trampoline generated by `#[bif(typed)]`.
+        /// Reentrant typed-BIF one-shot start trampoline generated by `#[bif]`.
         #[doc(hidden)]
         #[allow(
             clippy::items_after_statements,
@@ -1694,16 +1696,11 @@ fn build_reentrant_start_fn(
             _dylib_gen: u32,
             _dev_entry_id: u64,
         ) -> ::core::result::Result<#bif :: PreparedReentrantBox, #bif :: ReentrantStartErr> {
-            // Exact non-coercing context type check (rejects `&Bif*Ctx<'_>` shared refs
-            // and mismatched context types while accepting type aliases).
-            #[inline(always)]
-            fn __dreamvm_assert_reentrant_ctx<'__a, '__inv>(
-                _: ::core::marker::PhantomData<&'__a mut #ctx_path<'__inv>>,
-            ) where
-                '__inv: '__a,
-            {
-            }
-            __dreamvm_assert_reentrant_ctx(::core::marker::PhantomData::<#ctx_param_ty>);
+            #[diagnostic::on_unimplemented(message = #ctx_diagnostic)]
+            trait __DreamvmBifContext {}
+            impl __DreamvmBifContext for &mut #ctx_path<'_> {}
+            fn __dreamvm_assert_reentrant_ctx<T: __DreamvmBifContext>() {}
+            __dreamvm_assert_reentrant_ctx::<#ctx_param_ty>();
             #arity_check
             #decode_section
             ::core::result::Result::Ok(#prepared_expr)
@@ -1964,79 +1961,72 @@ fn elide_anonymous_ref_lifetimes(ty: &Type) -> Type {
     cloned
 }
 
-fn classify_callback_shape(user_fn: &ItemFn, wants_process: bool) -> Option<CallbackShape> {
-    if has_v2_env_signature(user_fn) {
-        return Some(CallbackShape::V2Env);
+fn classify_raw_callback(user_fn: &ItemFn, internal: bool) -> syn::Result<TypedLeadingCtx> {
+    let mut inputs = user_fn.sig.inputs.iter();
+    let context = match inputs.next() {
+        Some(FnArg::Typed(ctx)) => detect_leading_ctx_kind(&ctx.ty),
+        _ => None,
+    };
+    let has_args = matches!(inputs.next(), Some(FnArg::Typed(args))
+        if matches!(args.ty.as_ref(), Type::Reference(r) if r.mutability.is_none() && type_slice_elem_ends_with(&r.elem, "BifVal")));
+    if user_fn.sig.asyncness.is_none() && has_args && inputs.next().is_none() {
+        match context {
+            Some(kind @ TypedLeadingCtx::PublicEnv { mutable: true }) => return Ok(kind),
+            Some(kind @ (TypedLeadingCtx::BifCtx | TypedLeadingCtx::CoreBifEnv)) if internal => {
+                return Ok(kind);
+            }
+            _ => {}
+        }
     }
-    if !wants_process && has_v2_stateless_signature(user_fn) {
-        return Some(CallbackShape::V2Stateless);
-    }
-    None
+    Err(syn::Error::new_spanned(
+        &user_fn.sig,
+        "raw BIFs take `&mut BifEnv<'_, 'call>` and `&[BifVal<'call>]` in a synchronous function",
+    ))
 }
 
-fn has_v2_stateless_signature(user_fn: &ItemFn) -> bool {
-    let mut inputs = user_fn.sig.inputs.iter();
-    let Some(FnArg::Typed(ctx)) = inputs.next() else {
-        return false;
-    };
-    let Type::Reference(ctx_ref) = ctx.ty.as_ref() else {
-        return false;
-    };
-    if ctx_ref.mutability.is_none() || !type_path_ends_with(&ctx_ref.elem, "BifCtx") {
-        return false;
+fn validate_value_types(user_fn: &ItemFn, raw: bool) -> syn::Result<()> {
+    for input in &user_fn.sig.inputs {
+        if let FnArg::Typed(arg) = input {
+            if !raw
+                && matches!(arg.ty.as_ref(), Type::Reference(r) if type_slice_elem_ends_with(&r.elem, "BifVal"))
+            {
+                return Err(syn::Error::new_spanned(
+                    &arg.ty,
+                    "`&[BifVal]` requires `#[bif(raw, arity = N)]`",
+                ));
+            }
+            reject_vec_u8(&arg.ty)?;
+        }
     }
-
-    let Some(FnArg::Typed(args)) = inputs.next() else {
-        return false;
-    };
-    let Type::Reference(args_ref) = args.ty.as_ref() else {
-        return false;
-    };
-    if args_ref.mutability.is_some()
-        || !type_slice_elem_ends_with(&args_ref.elem, "BifVal")
-        || inputs.next().is_some()
-    {
-        return false;
+    if let ReturnType::Type(_, output) = &user_fn.sig.output {
+        reject_vec_u8(output)?;
+        if !raw
+            && type_contains(output, &|ty| {
+                matches!(ty, Type::Reference(r)
+            if r.lifetime.as_ref().is_none_or(|lt| lt.ident != "static"))
+            })
+        {
+            return Err(syn::Error::new_spanned(
+                output,
+                "BIF return values cannot borrow from the caller's heap; return an owned value or a branded `BifVal` from a raw BIF",
+            ));
+        }
     }
-
-    let ReturnType::Type(_, output) = &user_fn.sig.output else {
-        return false;
-    };
-    type_path_ends_with(output, "BifRet")
+    Ok(())
 }
 
-fn has_v2_env_signature(user_fn: &ItemFn) -> bool {
-    let mut inputs = user_fn.sig.inputs.iter();
-    let Some(FnArg::Typed(env)) = inputs.next() else {
-        return false;
-    };
-    let Type::Reference(env_ref) = env.ty.as_ref() else {
-        return false;
-    };
-    if env_ref.mutability.is_none()
-        || !(type_path_ends_with(&env_ref.elem, "CoreBifEnv")
-            || type_path_ends_with(&env_ref.elem, "BifEnv"))
-    {
-        return false;
+fn reject_vec_u8(ty: &Type) -> syn::Result<()> {
+    if type_contains(ty, &|ty| {
+        matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|seg|
+        seg.ident == "Vec" && matches!(&seg.arguments, syn::PathArguments::AngleBracketed(args)
+            if matches!(args.args.first(), Some(syn::GenericArgument::Type(inner)) if type_path_ends_with(inner, "u8")))))
+    }) {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "`Vec<u8>` is ambiguous in a BIF; use `dreamvm::codec::Bytes` for a binary or `dreamvm::codec::ByteList` for a list",
+        ));
     }
-
-    let Some(FnArg::Typed(args)) = inputs.next() else {
-        return false;
-    };
-    let Type::Reference(args_ref) = args.ty.as_ref() else {
-        return false;
-    };
-    if args_ref.mutability.is_some()
-        || !type_slice_elem_ends_with(&args_ref.elem, "BifVal")
-        || inputs.next().is_some()
-    {
-        return false;
-    }
-
-    let ReturnType::Type(_, output) = &user_fn.sig.output else {
-        return false;
-    };
-    type_path_ends_with(output, "BifRet")
+    Ok(())
 }
 
 fn type_slice_elem_ends_with(ty: &Type, expected: &str) -> bool {
@@ -2078,6 +2068,7 @@ mod tests {
     fn synthetic_paths(bif: &str) -> RuntimePaths {
         let bif: TokenStream2 = bif.parse().expect("synthetic path parses");
         RuntimePaths {
+            internal: true,
             bif,
             nif: quote!(::kit_nif),
             word: quote!(::kit_word),
@@ -2089,7 +2080,7 @@ mod tests {
     #[test]
     fn generated_quotes_interpolate_resolved_runtime_paths() {
         let output = expand_with(
-            quote! { module = "erlang", arity = 1 },
+            quote! { raw, module = "erlang", arity = 1 },
             syn::parse_quote! {
                 fn probe<'call>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -2129,7 +2120,7 @@ mod tests {
     #[test]
     fn authored_callback_tokens_are_never_scanned() {
         let output = expand(
-            quote! { module = "erlang", arity = 1 },
+            quote! { raw, module = "erlang", arity = 1 },
             syn::parse_quote! {
                 fn probe<'call>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -2173,7 +2164,7 @@ mod tests {
     #[test]
     fn authored_signature_qualifiers_and_where_clause_are_preserved() {
         let expanded = expand(
-            quote! { module = "erlang", arity = 2 },
+            quote! { raw, module = "erlang", arity = 2 },
             syn::parse_quote! {
                 const extern "C" fn probe<'call, T: Copy>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -2197,7 +2188,7 @@ mod tests {
     #[test]
     fn unsafe_bif_callbacks_are_rejected() {
         let error = expand_bif(
-            quote! { module = "erlang", arity = 1 },
+            quote! { raw, module = "erlang", arity = 1 },
             syn::parse_quote! {
                 unsafe fn probe<'call>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -2234,7 +2225,7 @@ mod tests {
         };
         user_fn.sig.variadic = variadic_sig.variadic;
         let error = expand_bif(
-            quote! { module = "erlang", arity = 2 },
+            quote! { raw, module = "erlang", arity = 2 },
             user_fn,
             &synthetic_paths("::bif_kit"),
         )
@@ -2248,7 +2239,7 @@ mod tests {
     #[test]
     fn untyped_arity_is_bounded_by_the_beam_registry_domain() {
         let error = expand_bif(
-            quote! { module = "erlang", arity = 256 },
+            quote! { raw, module = "erlang", arity = 256 },
             syn::parse_quote! {
                 fn probe<'call>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -2263,7 +2254,7 @@ mod tests {
         assert!(error.to_string().contains("at most 255"), "got: {error}");
 
         let expanded = expand(
-            quote! { module = "erlang", arity = 255 },
+            quote! { raw, module = "erlang", arity = 255 },
             syn::parse_quote! {
                 fn probe<'call>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -2282,18 +2273,18 @@ mod tests {
     #[test]
     fn unsupported_signature_is_rejected() {
         let error = expand_bif(
-            quote! { module = "erlang", arity = 1 },
+            quote! { raw, module = "erlang", arity = 1 },
             syn::parse_quote! { fn old(value: u32) -> u32 { value } },
             &synthetic_paths("::bif_kit"),
         )
         .expect_err("unsupported callback signature must be rejected");
-        assert!(error.to_string().contains("requires a BifCtx/CoreBifEnv"));
+        assert!(error.to_string().contains("raw BIFs take"));
     }
 
     #[test]
     fn v2_direct_stateless_and_env_signatures_emit_core_bif_registration() {
         let stateless = expand(
-            quote! { module = "erlang", name = "hd", arity = 1 },
+            quote! { raw, module = "erlang", name = "hd", arity = 1 },
             syn::parse_quote! {
                 fn v2_hd<'call>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -2307,7 +2298,7 @@ mod tests {
         assert!(stateless.contains("v2_hd (__env . ctx , __args)"));
 
         let env_aware = expand(
-            quote! { module = "erlang", name = "self", arity = 0, wants_process = true },
+            quote! { raw, module = "erlang", name = "self", arity = 0, wants_process = true },
             syn::parse_quote! {
                 fn v2_self<'ctx, 'call, 'vm>(
                     _env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
@@ -2333,19 +2324,18 @@ mod tests {
             }
         };
         let repeated = [
-            quote! { module = "erlang", arity = 1, module = "other" },
-            quote! { module = "erlang", arity = 1, module = crate::CONFIG, module = other::MOD },
-            quote! { module = "erlang", arity = 1, name = "a", name = "b" },
-            quote! { module = "erlang", arity = 1, arity = 2 },
-            quote! { module = "erlang", arity = 1, typed, typed = true },
-            quote! { module = "erlang", arity = 1, typed = true, typed },
-            quote! { module = "erlang", arity = 1, wants_process = true, wants_process = false },
+            quote! { raw, module = "erlang", arity = 1, module = "other" },
+            quote! { raw, module = "erlang", arity = 1, module = crate::CONFIG, module = other::MOD },
+            quote! { raw, module = "erlang", arity = 1, name = "a", name = "b" },
+            quote! { raw, module = "erlang", arity = 1, arity = 2 },
+            quote! { module = "erlang", arity = 1, raw, raw },
+            quote! { raw, module = "erlang", arity = 1, wants_process = true, wants_process = false },
             quote! {
-                module = "erlang", arity = 1, typed,
+                module = "erlang", arity = 1,
                 schedule = "normal", schedule = "dirty_cpu"
             },
-            quote! { module = "erlang", arity = 1, capability = "a", capability = "b" },
-            quote! { module = "erlang", arity = 1, error_info = "a", error_info = "b" },
+            quote! { raw, module = "erlang", arity = 1, capability = "a", capability = "b" },
+            quote! { raw, module = "erlang", arity = 1, error_info = "a", error_info = "b" },
             quote! {
                 module = "erlang", arity = 1,
                 visibility = "public", visibility = "private_nif"
@@ -2375,7 +2365,7 @@ mod tests {
     #[test]
     fn missing_arity_and_invalid_keys_are_rejected() {
         let missing_arity = expand_bif(
-            quote! { module = "erlang" },
+            quote! { raw, module = "erlang" },
             syn::parse_quote! {
                 fn v2_probe<'call>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -2394,7 +2384,7 @@ mod tests {
         );
 
         let unknown_key = expand_bif(
-            quote! { module = "erlang", arity = 1, wants_env = true },
+            quote! { raw, module = "erlang", arity = 1, wants_env = true },
             syn::parse_quote! {
                 fn v2_probe<'call>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -2409,7 +2399,7 @@ mod tests {
         assert!(unknown_key.to_string().contains("unknown #[bif] key"));
 
         let cost_rejected = expand_bif(
-            quote! { module = "erlang", arity = 1, cost = 10 },
+            quote! { raw, module = "erlang", arity = 1, cost = 10 },
             syn::parse_quote! {
                 fn v2_probe<'call>(
                     _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
@@ -2431,7 +2421,7 @@ mod tests {
     #[test]
     fn typed_bif_infers_arity_and_supports_dirty_schedules() {
         let pure_typed = expand(
-            quote! { module = "order_rules", typed },
+            quote! { module = "order_rules" },
             syn::parse_quote! {
                 pub fn service_fee(net: u64, tier: u32) -> Result<u64, u32> {
                     Ok(net + u64::from(tier))
@@ -2443,7 +2433,7 @@ mod tests {
         assert!(pure_typed.contains("lower_typed_bif_ret"));
 
         let ctx_typed = expand(
-            quote! { module = "order_rules", typed },
+            quote! { module = "order_rules" },
             syn::parse_quote! {
                 pub fn make_adder(ctx: &mut ::dreamvm_core_bif::BifCtx<'_>, base: i64) -> i64 {
                     let _ = ctx;
@@ -2455,9 +2445,9 @@ mod tests {
         assert!(ctx_typed.contains("make_adder (& mut * __env . ctx , __arg_0)"));
 
         let dirty_typed = expand(
-            quote! { module = "order_rules", typed, schedule = "dirty_cpu" },
+            quote! { module = "order_rules", schedule = "dirty_cpu" },
             syn::parse_quote! {
-                pub fn crunch(payload: Vec<u8>) -> u64 {
+                pub fn crunch(payload: Bytes) -> u64 {
                     payload.len() as u64
                 }
             },
@@ -2467,7 +2457,7 @@ mod tests {
         assert!(dirty_typed.contains("run_typed_dirty_bif"));
 
         let borrowed_dirty = expand_bif(
-            quote! { module = "order_rules", typed, schedule = "dirty_io" },
+            quote! { module = "order_rules", schedule = "dirty_io" },
             syn::parse_quote! {
                 pub fn bad_slice(input: &str) -> usize {
                     input.len()
@@ -2502,8 +2492,7 @@ mod tests {
                 name = "quote",
                 arity = 2,
                 visibility = "private_nif",
-                error_info = "pricing_err",
-                typed
+                error_info = "pricing_err"
             },
             syn::parse_quote! {
                 pub async fn quote_async(
@@ -2538,7 +2527,7 @@ mod tests {
         assert!(async_out.contains("lower_reentrant_bif_ret"));
 
         let async_explicit = expand_with(
-            quote! { module = "pricing", typed, schedule = "async" },
+            quote! { module = "pricing", schedule = "async" },
             syn::parse_quote! {
                 pub async fn ping(cx: &mut BifAsyncCtx<'_>) -> u64 {
                     let _ = cx;
@@ -2552,9 +2541,9 @@ mod tests {
         assert!(async_explicit.contains("ping (& mut __cx) . await"));
 
         let fiber_out = expand_with(
-            quote! { module = "pricing", typed, schedule = "fiber" },
+            quote! { module = "pricing", schedule = "fiber" },
             syn::parse_quote! {
-                pub fn walk(cx: &mut BifFiberCtx<'_>, a: u64, b: String, c: Vec<u8>) -> u64 {
+                pub fn walk(cx: &mut BifFiberCtx<'_>, a: u64, b: String, c: Bytes) -> u64 {
                     let _ = (cx, b, c);
                     a
                 }
@@ -2577,7 +2566,7 @@ mod tests {
         assert!(!fiber_out.contains("drop_reentrant_arg_caught (& mut __arg_2)"));
 
         let thread_out = expand_with(
-            quote! { module = "pricing", typed, schedule = "thread" },
+            quote! { module = "pricing", schedule = "thread" },
             syn::parse_quote! {
                 pub fn block(cx: &mut BifThreadCtx<'_>, input: String) -> u64 {
                     let _ = cx;
@@ -2598,112 +2587,97 @@ mod tests {
 
         let cases: Vec<(TokenStream2, ItemFn, &str)> = vec![
             (
-                quote! { module = "m" },
-                syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
-                "reentrant #[bif] requires `typed`",
+                quote! { module = "m", schedule = "fiber" },
+                syn::parse_quote! { fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
+                "requires `&mut BifFiberCtx<'_>`",
             ),
             (
                 quote! { module = "m", schedule = "fiber" },
-                syn::parse_quote! { fn f(cx: &mut BifFiberCtx<'_>) -> u64 { 0 } },
-                "reentrant #[bif] requires `typed`",
-            ),
-            (
-                quote! { module = "m", schedule = "thread" },
-                syn::parse_quote! { fn f(cx: &mut BifThreadCtx<'_>) -> u64 { 0 } },
-                "reentrant #[bif] requires `typed`",
-            ),
-            (
-                quote! { module = "m", schedule = "async" },
-                syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
-                "reentrant #[bif] requires `typed`",
-            ),
-            (
-                quote! { module = "m", typed, schedule = "fiber" },
                 syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
                 "cannot use `schedule = \"fiber\"`",
             ),
             (
-                quote! { module = "m", typed, schedule = "dirty_io" },
+                quote! { module = "m", schedule = "dirty_io" },
                 syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
                 "cannot use `schedule = \"dirty_io\"`",
             ),
             (
-                quote! { module = "m", typed, schedule = "normal" },
+                quote! { module = "m", schedule = "normal" },
                 syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
                 "cannot use `schedule = \"normal\"`",
             ),
             (
-                quote! { module = "m", typed, schedule = "async" },
+                quote! { module = "m", schedule = "async" },
                 syn::parse_quote! { fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
                 "requires an `async fn`",
             ),
             (
-                quote! { module = "m", typed },
+                quote! { module = "m" },
                 syn::parse_quote! { async unsafe fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
                 "cannot be `unsafe fn`",
             ),
             (
-                quote! { module = "m", typed, schedule = "thread" },
+                quote! { module = "m", schedule = "thread" },
                 syn::parse_quote! { extern "C" fn f(cx: &mut BifThreadCtx<'_>) -> u64 { 0 } },
                 "default Rust ABI",
             ),
             (
-                quote! { module = "m", typed, schedule = "fiber" },
+                quote! { module = "m", schedule = "fiber" },
                 syn::parse_quote! { extern "C" fn f(cx: &mut BifFiberCtx<'_>) -> u64 { 0 } },
                 "default Rust ABI",
             ),
             (
-                quote! { module = "m", typed },
+                quote! { module = "m" },
                 syn::parse_quote! { async fn f(&self, cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
                 "cannot take a `self` receiver",
             ),
             (
-                quote! { module = "m", typed },
+                quote! { module = "m" },
                 syn::parse_quote! { async fn f<T>(cx: &mut BifAsyncCtx<'_>, x: T) -> u64 { 0 } },
                 "cannot declare generic",
             ),
             (
-                quote! { module = "m", typed },
+                quote! { module = "m" },
                 syn::parse_quote! { async fn f<'a>(cx: &mut BifAsyncCtx<'a>) -> u64 { 0 } },
                 "cannot declare generic",
             ),
             (
-                quote! { module = "m", typed },
+                quote! { module = "m" },
                 syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>) -> u64 where u64: Send { 0 } },
                 "cannot declare a `where` clause",
             ),
             (
-                quote! { module = "m", typed },
+                quote! { module = "m" },
                 syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>, x: impl Send) -> u64 { 0 } },
                 "cannot use `impl Trait`",
             ),
             (
-                quote! { module = "m", typed },
+                quote! { module = "m" },
                 syn::parse_quote! { async fn f() -> u64 { 0 } },
                 "missing its context parameter",
             ),
             (
-                quote! { module = "m", typed, capability = "net" },
+                quote! { module = "m", capability = "net" },
                 syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
                 "SandboxPolicy::{allow_reentrant_bifs, allow_reentrant_thread_bifs}",
             ),
             (
-                quote! { module = "m", typed, arity = 2 },
+                quote! { module = "m", arity = 2 },
                 syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>, x: u64) -> u64 { x } },
                 "excludes the leading `&mut BifAsyncCtx<'_>` context parameter",
             ),
             (
-                quote! { module = "m", typed, arity = 256 },
+                quote! { module = "m", arity = 256 },
                 syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
                 "at most 255",
             ),
             (
-                quote! { module = "m", typed, error_info = "bad_mod" },
+                quote! { module = "m", error_info = "bad_mod" },
                 syn::parse_quote! { fn f(x: u64) -> u64 { x } },
-                "only supported on reentrant #[bif(typed)]",
+                "only supported on reentrant #[bif]",
             ),
             (
-                quote! { module = "m", typed, wants_process = false },
+                quote! { module = "m", wants_process = false },
                 syn::parse_quote! { async fn f(cx: &mut BifAsyncCtx<'_>) -> u64 { 0 } },
                 "wants_process = true",
             ),

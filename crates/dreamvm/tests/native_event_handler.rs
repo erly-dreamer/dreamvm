@@ -1,5 +1,5 @@
 //! Rust callbacks running inside OTP's real `gen_event` process via
-//! `BifEnv`, differentially verified against the committed stock OTP
+//! `CoreBifEnv`, differentially verified against the committed stock OTP
 //! `native_event_handler.beam` fixture.
 
 #![cfg(all(feature = "actors", feature = "beam-core"))]
@@ -9,11 +9,12 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use dreamvm::bif::{BifEnv, BifErr, BifRet, BifVal, bif, bif_module};
+use dreamvm::bif::{BifErr, BifRet, BifVal, bif, bif_module};
 use dreamvm::codec::Encode;
 use dreamvm::codec::raw::{RawWord, encode_to_bif_ctx};
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
+use dreamvm_core_bif::CoreBifEnv;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const EXPECTED: &[&str] = &[
@@ -29,23 +30,28 @@ fn count(args: &[BifVal<'_>], index: usize) -> Option<i64> {
     args[index].as_small().filter(|value| *value >= 0)
 }
 
-fn is_atom(env: &BifEnv<'_, '_, '_>, args: &[BifVal<'_>], index: usize, expected: &str) -> bool {
+fn is_atom(
+    env: &CoreBifEnv<'_, '_, '_>,
+    args: &[BifVal<'_>],
+    index: usize,
+    expected: &str,
+) -> bool {
     args[index]
-        .as_atom()
-        .and_then(|id| env.atoms.with_str(id, |name| name == expected))
+        .as_atom(dreamvm_core_bif::BIF_RAW)
+        .and_then(|id| env.meta.atoms.with_str(id, |name| name == expected))
         .unwrap_or(false)
 }
 
-fn reply<'call, T: Encode>(env: &mut BifEnv<'_, 'call, '_>, value: &T) -> BifRet<'call> {
-    match encode_to_bif_ctx(value, env.ctx, env.atoms) {
+fn reply<'call, T: Encode>(env: &mut CoreBifEnv<'_, 'call, '_>, value: &T) -> BifRet<'call> {
+    match encode_to_bif_ctx(value, env.ctx, env.meta.atoms) {
         Ok(term) => BifRet::ok(term),
         Err(_) => BifRet::err(BifErr::SystemLimit),
     }
 }
 
-#[bif(arity = 1)]
+#[bif(raw, arity = 1)]
 fn init<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(state) = count(args, 0) else {
@@ -54,9 +60,9 @@ fn init<'ctx, 'call, 'vm>(
     reply(env, &(atom("ok"), state))
 }
 
-#[bif(arity = 2)]
+#[bif(raw, arity = 2)]
 fn handle_event<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(next) = count(args, 1).and_then(|value| value.checked_add(1)) else {
@@ -68,9 +74,9 @@ fn handle_event<'ctx, 'call, 'vm>(
     reply(env, &(atom("ok"), next))
 }
 
-#[bif(arity = 2)]
+#[bif(raw, arity = 2)]
 fn handle_call<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(state) = count(args, 1) else {
@@ -79,13 +85,13 @@ fn handle_call<'ctx, 'call, 'vm>(
     if !is_atom(env, args, 0, "inspect") {
         return BifRet::err(BifErr::BadArg);
     }
-    let manager: RawWord = env.self_pid;
+    let manager: RawWord = env.meta.self_pid;
     reply(env, &(atom("ok"), (manager, state), state))
 }
 
-#[bif(arity = 2)]
+#[bif(raw, arity = 2)]
 fn handle_info<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(state) = count(args, 1) else {
@@ -94,13 +100,14 @@ fn handle_info<'ctx, 'call, 'vm>(
     reply(env, &(atom("ok"), state))
 }
 
-#[bif(arity = 2)]
+#[bif(raw, arity = 2)]
 fn terminate<'ctx, 'call, 'vm>(
-    env: &mut BifEnv<'ctx, 'call, 'vm>,
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let normal = is_atom(env, args, 0, "normal");
-    let caught_error = args[0].as_atom().is_none() && args[0].as_small().is_none();
+    let caught_error =
+        args[0].as_atom(dreamvm_core_bif::BIF_RAW).is_none() && args[0].as_small().is_none();
     let Some(state) = count(args, 1) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -110,7 +117,7 @@ fn terminate<'ctx, 'call, 'vm>(
     if caught_error {
         ERROR_TERMINATIONS.fetch_add(1, Ordering::SeqCst);
     }
-    let manager: RawWord = env.self_pid;
+    let manager: RawWord = env.meta.self_pid;
     reply(env, &(manager, state))
 }
 
@@ -175,7 +182,7 @@ fn rust_gen_event_callbacks_match_stock_otp_handler_ownership() {
     let stock_lines = stock_observations(&stock);
     assert_eq!(stock_lines, EXPECTED);
 
-    // 2. Run the linked Rust `BifEnv` callbacks inside DREAM's OTP `gen_event`
+    // 2. Run the linked Rust `CoreBifEnv` callbacks inside DREAM's OTP `gen_event`
     // process without putting `native_event_handler.beam` on DREAM's code path.
     ERROR_TERMINATIONS.store(0, Ordering::SeqCst);
     let vm = Vm::start_blocking(

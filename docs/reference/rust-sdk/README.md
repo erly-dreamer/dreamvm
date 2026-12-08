@@ -20,7 +20,7 @@ see [Examples](../../../examples/README.md).
 | `ProcessSpec::async_task` | Receive loop that awaits Tokio timers, sockets, or async Rust libraries | [Process homes](process-homes.md) |
 | `ProcessSpec::thread` | Blocking, thread-affine, or synchronous FFI receive loop under `thread_ceiling` | [Process homes](process-homes.md) |
 | `ProcessSpec::fiber` | Sequential receive loop running on a scheduler coroutine stack | [Process homes](process-homes.md) |
-| `#[bif(typed)]` / `#[bif]` | Short operation running inside the calling BEAM process (or offloaded via `schedule = "dirty_cpu"` / `"dirty_io"`) | [Native functions](native-functions.md) |
+| `#[bif]` | Short operation running inside the calling BEAM process (or offloaded via `schedule = "dirty_cpu"` / `"dirty_io"`) | [Native functions](native-functions.md) |
 | `ScriptSandbox` / `VmIsolate` | Synchronous on-thread BEAM rule evaluation or multi-process capability-gated isolates under fuel and memory quotas | [Script sandbox and isolates](sandbox.md) |
 
 BEAM callers start registered Rust services with

@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use dreamvm_core_bif::{
-    AtomMapSchema, BifErr, BifVal, CoreBifEnv, RegionOwnerBifExt, TermView, term_ops,
+    AtomMapSchema, BIF_RAW, BifErr, BifVal, CoreBifEnv, RegionOwnerBifExt, TermView, term_ops,
 };
 use dreamvm_core_heap::bigint::{BigInt, from_i128, from_sign_and_limbs};
 use dreamvm_core_heap::binary::{BinBytes, alloc_sub_bin_raw};
@@ -42,7 +42,7 @@ impl Vm {
             .with_bif_ctx(|ctx| {
                 let mut env =
                     CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &self.atoms, &self.ets);
-                env.persistent_terms = Some(&self.terms);
+                env.meta.persistent_terms = Some(&self.terms);
                 f(&mut env)
             })
             .unwrap()
@@ -60,7 +60,7 @@ impl Vm {
             let val = build(env);
             assert!(!env.ctx.has_overflow());
             check(env, val);
-            val.raw()
+            val.raw(dreamvm_core_bif::BIF_RAW)
         });
         for _ in 0..3 {
             owner.collect_minor(core::slice::from_mut(&mut root), None);
@@ -68,7 +68,7 @@ impl Vm {
         assert_eq!(root.ptr_space(), SPACE_OLD);
         let key = RawWord::small(1);
         self.call(&mut owner, |env| {
-            check(env, BifVal::from_raw_unchecked_call(root));
+            check(env, BifVal::from_raw_unchecked_call(BIF_RAW, root));
             self.terms
                 .put(&mut env.ctx.heap, &self.atoms, key, root)
                 .unwrap();
@@ -76,19 +76,19 @@ impl Vm {
         self.call(&mut owner, |env| {
             let literal = self.terms.get(&mut env.ctx.heap, &self.atoms, key).unwrap();
             assert_eq!(literal.ptr_space(), SPACE_LITERAL);
-            check(env, BifVal::from_raw_unchecked_call(literal));
+            check(env, BifVal::from_raw_unchecked_call(BIF_RAW, literal));
         });
         self.call(&mut RegionOwner::with_capacity(1, 0), |env| {
             env.ctx.heap.young_top = 1;
             let val = build(env);
-            assert_eq!(val.raw().tag(), TAG_OVERFLOW);
+            assert_eq!(val.raw(dreamvm_core_bif::BIF_RAW).tag(), TAG_OVERFLOW);
             check(env, val);
         });
     }
 }
 
 const fn small<'call>(v: i64) -> BifVal<'call> {
-    BifVal::small(v)
+    BifVal::small(BIF_RAW, v)
 }
 
 fn ints<'call>(vals: impl Iterator<Item = BifVal<'call>>) -> Vec<i64> {
@@ -155,7 +155,11 @@ fn integers_read_at_every_size() {
         let three_limbs = from_sign_and_limbs(&mut env.ctx.heap, true, &[1, 2, 3]);
         let limb = BigInt::from(1u128 << 64);
         let want = BigInt::from(-1) - BigInt::from(2) * &limb - BigInt::from(3) * &limb * &limb;
-        check_int(env, BifVal::from_raw_unchecked_call(three_limbs), &want);
+        check_int(
+            env,
+            BifVal::from_raw_unchecked_call(BIF_RAW, three_limbs),
+            &want,
+        );
     });
     for v in [
         i128::MAX,
@@ -165,7 +169,7 @@ fn integers_read_at_every_size() {
         i128::from(u64::MAX),
     ] {
         vm.in_each_space(
-            |env| BifVal::from_raw_unchecked_call(from_i128(&mut env.ctx.heap, v)),
+            |env| BifVal::from_raw_unchecked_call(BIF_RAW, from_i128(&mut env.ctx.heap, v)),
             |env, val| check_int(env, val, &BigInt::from(v)),
         );
     }
@@ -187,7 +191,8 @@ fn binaries_read_in_place() {
                 assert_eq!(bytes.as_slice(), &data[..len]);
                 assert_eq!(bytes.is_zero_copy(), bytes.borrowed().is_some());
                 // Literals keep every binary on the heap.
-                let literal = val.raw().is_direct_ptr() && val.raw().ptr_space() == SPACE_LITERAL;
+                let literal = val.raw(dreamvm_core_bif::BIF_RAW).is_direct_ptr()
+                    && val.raw(dreamvm_core_bif::BIF_RAW).ptr_space() == SPACE_LITERAL;
                 assert!(literal || bytes.is_zero_copy() == (len > 64));
                 assert_eq!(bytes.into_vec(), &data[..len]);
             },
@@ -196,8 +201,24 @@ fn binaries_read_in_place() {
     vm.call(&mut RegionOwner::with_capacity(64, 0), |env| {
         let bin = env.alloc_binary(&data).unwrap();
         let part = env.alloc_sub_binary(bin, 10, 100).unwrap();
-        let shifted = alloc_sub_bin_raw(&mut env.ctx.heap, 0, 4, bin.raw(), 1, 2).unwrap();
-        let bits = alloc_sub_bin_raw(&mut env.ctx.heap, 3, 0, bin.raw(), 0, 1).unwrap();
+        let shifted = alloc_sub_bin_raw(
+            &mut env.ctx.heap,
+            0,
+            4,
+            bin.raw(dreamvm_core_bif::BIF_RAW),
+            1,
+            2,
+        )
+        .unwrap();
+        let bits = alloc_sub_bin_raw(
+            &mut env.ctx.heap,
+            3,
+            0,
+            bin.raw(dreamvm_core_bif::BIF_RAW),
+            0,
+            1,
+        )
+        .unwrap();
         for (offset, len) in [(150, 1), (0, 151), (usize::MAX, 1), (1, usize::MAX)] {
             assert_eq!(env.alloc_sub_binary(bin, offset, len), Err(BifErr::BadArg));
         }
@@ -206,14 +227,15 @@ fn binaries_read_in_place() {
             panic!("binary");
         };
         assert_eq!(part.borrowed(), Some(&data[10..110]));
-        let TermView::Bytes(shifted) = env.view(BifVal::from_raw_unchecked_call(shifted)) else {
+        let TermView::Bytes(shifted) = env.view(BifVal::from_raw_unchecked_call(BIF_RAW, shifted))
+        else {
             panic!("binary");
         };
         assert!(!shifted.is_zero_copy());
         assert_eq!((shifted.get(0), shifted.get(2)), (Some(0x10), None));
         assert_eq!(shifted.as_str(), Ok("\u{10} "));
         assert!(matches!(
-            env.view(BifVal::from_raw_unchecked_call(bits)),
+            env.view(BifVal::from_raw_unchecked_call(BIF_RAW, bits)),
             TermView::Bitstring(_)
         ));
     });
@@ -256,8 +278,11 @@ fn tuples_and_lists_read_in_every_space() {
     vm.call(&mut RegionOwner::with_capacity(16, 0), |env| {
         let empty = env.alloc_tuple_val(&[]).unwrap();
         assert!(matches!(env.view(empty), TermView::Tuple(t) if t.is_empty()));
-        assert!(matches!(env.view(BifVal::pid(1, 0)), TermView::Pid(_)));
-        let resource = BifVal::from_raw_unchecked_call(env.alloc_resource(5u8));
+        assert!(matches!(
+            env.view(BifVal::pid(BIF_RAW, 1, 0)),
+            TermView::Pid(_)
+        ));
+        let resource = BifVal::from_raw_unchecked_call(BIF_RAW, env.alloc_resource(5u8));
         assert!(matches!(env.view(resource), TermView::Resource(_)));
         for bad in [f64::NAN, f64::INFINITY] {
             assert_eq!(env.alloc_float(bad), Err(BifErr::BadArg));
@@ -364,7 +389,8 @@ fn a_schema_works_in_the_call_that_pins_it_and_in_every_space() {
             assert_eq!(map.get_atom("y").unwrap().as_small(), Some(2));
             let shares_keys = map.values_for_descriptor(&schema).is_some();
             // `persistent_term` stores its own copy of the keys.
-            let literal = val.raw().is_direct_ptr() && val.raw().ptr_space() == SPACE_LITERAL;
+            let literal = val.raw(dreamvm_core_bif::BIF_RAW).is_direct_ptr()
+                && val.raw(dreamvm_core_bif::BIF_RAW).ptr_space() == SPACE_LITERAL;
             assert_eq!(shares_keys, !literal);
             let mut out = [None; 3];
             assert_eq!(env.extract_schema_values(val, &schema, &mut out), Ok(true));
@@ -393,7 +419,7 @@ fn extraction_requires_exactly_the_schema_keys() {
     let vm = Vm::new();
     vm.call(&mut RegionOwner::with_capacity(4096, 0), |env| {
         let schema = point_schema(env);
-        let key = |name: &str| BifVal::atom(vm.atoms.intern(name));
+        let key = |name: &str| BifVal::atom(BIF_RAW, vm.atoms.intern(name));
         let pairs = [
             (key("label"), small(3)),
             (key("x"), small(1)),
@@ -459,12 +485,12 @@ fn schemas_refuse_bad_keys_and_other_vms() {
             Some(BifErr::SystemLimit)
         );
         assert_eq!(a.atoms.lookup("k0"), None);
-        let terms = env.persistent_terms.take();
+        let terms = env.meta.persistent_terms.take();
         assert_eq!(
             env.pin_atom_map_schema(&many[..1]).err(),
             Some(BifErr::BadArg)
         );
-        env.persistent_terms = terms;
+        env.meta.persistent_terms = terms;
         point_schema(env)
     });
     b.call(&mut RegionOwner::with_capacity(64, 0), |env| {
@@ -589,7 +615,7 @@ fn a_large_map_is_admitted_by_the_nodes_its_hashes_need() {
                 // Forty entries for two keys make a small map, which fits.
                 let repeats: Vec<_> = (0..40).map(|i| (small(i % 2), small(i))).collect();
                 let map = env.alloc_map_from_pairs_val(&repeats).unwrap();
-                assert_eq!(env.map_len(map.raw()), Some(2));
+                assert_eq!(env.map_len(map.raw(dreamvm_core_bif::BIF_RAW)), Some(2));
             });
         });
     }
@@ -606,14 +632,28 @@ fn a_sub_binary_shares_storage_and_checks_its_range_first() {
             bytes.borrowed().unwrap().as_ptr() as usize
         };
         let part = env.alloc_sub_binary(bin, 7, 5).unwrap();
-        assert_eq!(start(env, part.raw()), start(env, bin.raw()) + 7);
+        assert_eq!(
+            start(env, part.raw(dreamvm_core_bif::BIF_RAW)),
+            start(env, bin.raw(dreamvm_core_bif::BIF_RAW)) + 7
+        );
         // A part of a part, and a whole-byte part of a binary that starts mid-byte.
         let nested = env.alloc_sub_binary(part, 1, 4).unwrap();
-        assert_eq!(start(env, nested.raw()), start(env, bin.raw()) + 8);
-        let shifted = alloc_sub_bin_raw(&mut env.ctx.heap, 0, 4, bin.raw(), 0, 100).unwrap();
-        let shifted = BifVal::from_raw_unchecked_call(shifted);
+        assert_eq!(
+            start(env, nested.raw(dreamvm_core_bif::BIF_RAW)),
+            start(env, bin.raw(dreamvm_core_bif::BIF_RAW)) + 8
+        );
+        let shifted = alloc_sub_bin_raw(
+            &mut env.ctx.heap,
+            0,
+            4,
+            bin.raw(dreamvm_core_bif::BIF_RAW),
+            0,
+            100,
+        )
+        .unwrap();
+        let shifted = BifVal::from_raw_unchecked_call(BIF_RAW, shifted);
         let part = env.alloc_sub_binary(shifted, 16, 2).unwrap();
-        let bytes = BinBytes::in_heap(&env.ctx.heap, part.raw()).unwrap();
+        let bytes = BinBytes::in_heap(&env.ctx.heap, part.raw(dreamvm_core_bif::BIF_RAW)).unwrap();
         assert_eq!(bytes.read().unwrap().as_slice(), [0x01, 0x11]);
 
         env.ctx.heap.young_top = env.ctx.heap.young.len();
@@ -651,9 +691,12 @@ fn turn_read_sees_terms_this_call_spilled_or_pinned() {
         let schema = point_schema(env);
         let vals = [small(1), small(2), small(3)];
         let map = env.alloc_map_with_schema(&schema, &vals).unwrap();
-        assert_eq!(map.raw().tag(), TAG_OVERFLOW);
+        assert_eq!(map.raw(dreamvm_core_bif::BIF_RAW).tag(), TAG_OVERFLOW);
         let read = env.turn_read();
-        let object = read.object_slice(map.raw(), dreamvm_core_word::TAG_BOXED);
+        let object = read.object_slice(
+            map.raw(dreamvm_core_bif::BIF_RAW),
+            dreamvm_core_word::TAG_BOXED,
+        );
         let keys = object.unwrap()[1];
         assert_eq!(keys.ptr_space(), SPACE_LITERAL);
         assert_eq!(read.tuple_arity(read.brand(keys)), Some(3));
@@ -670,7 +713,7 @@ fn map_view_get_binary_flatmap() {
     vm.in_each_space(
         |env| {
             let k = env.alloc_binary(b"name").unwrap();
-            let v = BifVal::small(42);
+            let v = BifVal::small(BIF_RAW, 42);
             env.alloc_map_from_pairs_val(&[(k, v)]).unwrap()
         },
         |env, map_val| {
@@ -692,7 +735,7 @@ fn map_view_get_binary_hamt() {
         let mut pairs = Vec::new();
         for i in 0..40u32 {
             let key = env.alloc_binary(format!("k{i}").as_bytes()).unwrap();
-            pairs.push((key, BifVal::small(i as i64)));
+            pairs.push((key, BifVal::small(BIF_RAW, i as i64)));
         }
         let map = env.alloc_map_from_pairs_val(&pairs).unwrap();
         let TermView::Map(mv) = env.view(map) else {
@@ -715,10 +758,10 @@ fn map_view_get_binary_overflow() {
     vm.call(&mut RegionOwner::with_capacity(1, 0), |env| {
         env.ctx.heap.young_top = 1;
         let k = env.alloc_binary(b"x").unwrap();
-        assert_eq!(k.raw().tag(), TAG_OVERFLOW);
-        let v = BifVal::small(7);
+        assert_eq!(k.raw(dreamvm_core_bif::BIF_RAW).tag(), TAG_OVERFLOW);
+        let v = BifVal::small(BIF_RAW, 7);
         let map = env.alloc_map_from_pairs_val(&[(k, v)]).unwrap();
-        assert_eq!(map.raw().tag(), TAG_OVERFLOW);
+        assert_eq!(map.raw(dreamvm_core_bif::BIF_RAW).tag(), TAG_OVERFLOW);
         let TermView::Map(mv) = env.view(map) else {
             panic!("expected map");
         };
@@ -731,9 +774,17 @@ fn map_view_get_binary_shifted_sub_bin() {
     let vm = Vm::new();
     vm.call(&mut RegionOwner::with_capacity(4096, 256), |env| {
         let root = env.alloc_binary(&[0xFF, 0x0F, 0xF0]).unwrap();
-        let sub_raw = alloc_sub_bin_raw(&mut env.ctx.heap, 0, 4, root.raw(), 0, 2).unwrap();
-        let sub = BifVal::from_raw_unchecked_call(sub_raw);
-        let v = BifVal::small(99);
+        let sub_raw = alloc_sub_bin_raw(
+            &mut env.ctx.heap,
+            0,
+            4,
+            root.raw(dreamvm_core_bif::BIF_RAW),
+            0,
+            2,
+        )
+        .unwrap();
+        let sub = BifVal::from_raw_unchecked_call(BIF_RAW, sub_raw);
+        let v = BifVal::small(BIF_RAW, 99);
         let map = env.alloc_map_from_pairs_val(&[(sub, v)]).unwrap();
         let TermView::Map(mv) = env.view(map) else {
             panic!("expected map");
@@ -751,9 +802,17 @@ fn map_view_get_binary_non_byte_bitstring_key() {
     let vm = Vm::new();
     vm.call(&mut RegionOwner::with_capacity(4096, 256), |env| {
         let root = env.alloc_binary(b"abc").unwrap();
-        let sub_raw = alloc_sub_bin_raw(&mut env.ctx.heap, 4, 0, root.raw(), 0, 2).unwrap();
-        let sub = BifVal::from_raw_unchecked_call(sub_raw);
-        let v = BifVal::small(1);
+        let sub_raw = alloc_sub_bin_raw(
+            &mut env.ctx.heap,
+            4,
+            0,
+            root.raw(dreamvm_core_bif::BIF_RAW),
+            0,
+            2,
+        )
+        .unwrap();
+        let sub = BifVal::from_raw_unchecked_call(BIF_RAW, sub_raw);
+        let v = BifVal::small(BIF_RAW, 1);
         let map = env.alloc_map_from_pairs_val(&[(sub, v)]).unwrap();
         let TermView::Map(mv) = env.view(map) else {
             panic!("expected map");

@@ -1,4 +1,4 @@
-//! Compile-time UI contracts for same-pid reentrant `#[bif(typed)]` callbacks.
+//! Compile-time UI contracts for same-pid reentrant `#[bif]` callbacks.
 
 #![cfg(all(feature = "beam-core", feature = "fiber"))]
 

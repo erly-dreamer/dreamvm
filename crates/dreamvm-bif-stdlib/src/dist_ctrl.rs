@@ -25,7 +25,7 @@
 use dreamvm_core_bif::dist_entries::{self, DhandleEntry};
 use dreamvm_core_bif::registry::CoreBifEnv;
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_word::RawWord;
 
 /// Resolves a dist handle `{ConnId, Ref}` against this VM's dist entries.
@@ -36,11 +36,14 @@ fn resolve_dhandle(env: &CoreBifEnv<'_, '_, '_>, handle: RawWord) -> Option<Dhan
     };
     let conn_id = u32::try_from(env.as_i64(conn_w)?).ok()?;
     let ref_id = env.local_ref_id(ref_w)?;
-    dist_entries::resolve_dhandle(env.atoms, conn_id, ref_id)
+    dist_entries::resolve_dhandle(env.meta.atoms, conn_id, ref_id)
 }
 
 fn raise_notsup<'call>(env: &CoreBifEnv<'_, 'call, '_>) -> BifRet<'call> {
-    raise_cold_raw(ExcClass::Error, RawWord::atom(env.atoms.intern("notsup")))
+    raise_cold_raw(
+        ExcClass::Error,
+        RawWord::atom(env.meta.atoms.intern("notsup")),
+    )
 }
 
 /// Declares one `erlang:$name/$arity` BIF that raises `notsup` for every call.
@@ -76,7 +79,7 @@ mod input_handler {
     fn run<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
         let resolves = args
             .first()
-            .is_some_and(|handle| resolve_dhandle(env, handle.raw()).is_some());
+            .is_some_and(|handle| resolve_dhandle(env, handle.raw(BIF_RAW)).is_some());
         if resolves {
             BifRet::err(BifErr::BadArg)
         } else {
@@ -96,9 +99,10 @@ mod put_data {
     use crate::core_bifs::flatten_iodata_ref;
 
     fn run<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
-        let (Some(handle), Some(data)) =
-            (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-        else {
+        let (Some(handle), Some(data)) = (
+            args.first().map(|v| v.raw(BIF_RAW)),
+            args.get(1).map(|v| v.raw(BIF_RAW)),
+        ) else {
             return BifRet::err(BifErr::BadArg);
         };
         // A list is flattened first; only an iolist reaches the handle check.
@@ -125,7 +129,7 @@ mod get_stat {
     fn run<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, args: &[BifVal<'call>]) -> BifRet<'call> {
         let current = args
             .first()
-            .and_then(|handle| resolve_dhandle(env, handle.raw()))
+            .and_then(|handle| resolve_dhandle(env, handle.raw(BIF_RAW)))
             .is_some_and(|entry| entry.current);
         if !current {
             return BifRet::err(BifErr::BadArg);

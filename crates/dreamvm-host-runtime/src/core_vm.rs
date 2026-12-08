@@ -4641,7 +4641,7 @@ pub(crate) fn install_socket_notification_sink(
 }
 
 /// Lets a process parked on an off-scheduler native job (a dirty
-/// `#[bif(typed)]` function, or a file or socket call that can wait on the
+/// `#[bif]` function, or a file or socket call that can wait on the
 /// host) resume when the job finishes.
 fn register_core_vm_dirty_waker(
     res_key: usize,
@@ -4954,7 +4954,7 @@ struct CoreVmSubsystems {
     charged_atom_bytes: core::sync::atomic::AtomicUsize,
     /// Where `prim_tty:write_nif/2` sends this VM's output: its host writer.
     tty_output: dreamvm_bif_stdlib::prim_tty_nif::TtyOutput,
-    /// Shared same-pid reentrant `#[bif(typed)]` admission and commit authority.
+    /// Shared same-pid reentrant `#[bif]` admission and commit authority.
     reentrant_host: Arc<crate::reentrant_bif::ReentrantBifHost>,
 }
 

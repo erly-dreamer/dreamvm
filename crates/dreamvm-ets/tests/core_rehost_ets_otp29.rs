@@ -8,7 +8,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use dreamvm_core_bif::{BifCtx, BifErr, BifVal, CoreBifEntry, CoreBifEnv, RegionOwnerBifExt};
+use dreamvm_core_bif::{
+    BIF_RAW, BifCtx, BifErr, BifVal, CoreBifEntry, CoreBifEnv, RegionOwnerBifExt,
+};
 use dreamvm_core_heap::bigint::{from_i128, to_i128_in_heap};
 use dreamvm_core_heap::ets::EtsRegistry as CoreHeapStubRegistry;
 use dreamvm_core_heap::ets_full::term_eq_exact_cross;
@@ -338,7 +340,7 @@ impl TestVm {
                 let raw_args = build_args(&mut ctx.heap, atoms);
                 let val_args: Vec<BifVal<'_>> = raw_args
                     .into_iter()
-                    .map(BifVal::from_raw_unchecked_call)
+                    .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
                     .collect();
                 let alive_oracle = |p: RawWord| !dead.contains(&p.0);
                 let mut transfer_cb = |tr: CoreEtsOwnerTransfer| {
@@ -358,7 +360,9 @@ impl TestVm {
                     on_self_message: Some(&mut self_msg_cb),
                     scheduler_count: sched_cnt,
                 };
-                func(&mut env, &val_args).into_result().map(BifVal::raw)
+                func(&mut env, &val_args)
+                    .into_result()
+                    .map(|w| w.raw(BIF_RAW))
             })
             .expect("bif ctx");
         assert!(overflow.is_none(), "unexpected heap overflow in test");
@@ -1248,7 +1252,7 @@ fn pagination_select_reverse_match_navigation_and_info_contract() {
                 let list_w = (compat_all.func)(&mut cenv, &[])
                     .into_result()
                     .expect("compat ets:all/0")
-                    .raw();
+                    .raw(dreamvm_core_bif::BIF_RAW);
                 collect_list(&cenv.ctx.heap, list_w).len()
             })
             .expect("bif ctx")
@@ -2270,8 +2274,8 @@ fn guardrails_overflow_deep_terms_and_per_table_memory_isolation() {
             insert_fn(
                 &mut env,
                 &[
-                    BifVal::from_raw_unchecked_call(spilled_tab),
-                    BifVal::from_raw_unchecked_call(spilled_row),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, spilled_tab),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, spilled_row),
                 ],
             )
             .into_result()
@@ -2280,13 +2284,13 @@ fn guardrails_overflow_deep_terms_and_per_table_memory_isolation() {
             let found = lookup_fn(
                 &mut env,
                 &[
-                    BifVal::from_raw_unchecked_call(spilled_tab),
-                    BifVal::from_raw_unchecked_call(spilled_key),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, spilled_tab),
+                    BifVal::from_raw_unchecked_call(BIF_RAW, spilled_key),
                 ],
             )
             .into_result()
             .expect("lookup TAG_OVERFLOW key")
-            .raw();
+            .raw(dreamvm_core_bif::BIF_RAW);
             !found.is_nil()
         })
         .expect("tiny bif ctx");
@@ -2434,25 +2438,25 @@ fn assert_info_resolves_through_vm_atoms(
     let tab = (lookup_compat_bif("new", 2).func)(
         env,
         &[
-            BifVal::from_raw_unchecked_call(atom(atoms, "local_probe")),
-            BifVal::from_raw_unchecked_call(opts),
+            BifVal::from_raw_unchecked_call(BIF_RAW, atom(atoms, "local_probe")),
+            BifVal::from_raw_unchecked_call(BIF_RAW, opts),
         ],
     )
     .into_result()
     .expect("new in the current VM")
-    .raw();
+    .raw(dreamvm_core_bif::BIF_RAW);
     let got = (lookup_compat_bif("info", 2).func)(
         env,
         &[
-            BifVal::from_raw_unchecked_call(tab),
-            BifVal::from_raw_unchecked_call(RawWord::atom(keypos)),
+            BifVal::from_raw_unchecked_call(BIF_RAW, tab),
+            BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::atom(keypos)),
         ],
     )
     .into_result()
     .expect("info(Tab, keypos) in the current VM")
-    .raw();
+    .raw(dreamvm_core_bif::BIF_RAW);
     assert_eq!(got, RawWord::small(2));
-    (lookup_compat_bif("delete", 1).func)(env, &[BifVal::from_raw_unchecked_call(tab)])
+    (lookup_compat_bif("delete", 1).func)(env, &[BifVal::from_raw_unchecked_call(BIF_RAW, tab)])
         .into_result()
         .expect("delete in the current VM");
 }
@@ -2516,13 +2520,13 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                 let tab_a = (compat_new.func)(
                     &mut env_a,
                     &[
-                        BifVal::from_raw_unchecked_call(atom(&atoms, "t_a")),
-                        BifVal::from_raw_unchecked_call(opts_a),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, atom(&atoms, "t_a")),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, opts_a),
                     ],
                 )
                 .into_result()
                 .expect("new in A")
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 let row_a = env_a
                     .ctx
                     .heap
@@ -2530,8 +2534,8 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                 (compat_insert.func)(
                     &mut env_a,
                     &[
-                        BifVal::from_raw_unchecked_call(tab_a),
-                        BifVal::from_raw_unchecked_call(row_a),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, tab_a),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, row_a),
                     ],
                 )
                 .into_result()
@@ -2539,13 +2543,13 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                 let got_a = (compat_lookup.func)(
                     &mut env_a,
                     &[
-                        BifVal::from_raw_unchecked_call(tab_a),
-                        BifVal::from_raw_unchecked_call(RawWord::small(1)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, tab_a),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(1)),
                     ],
                 )
                 .into_result()
                 .expect("lookup in A")
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
                 // The compatibility lookup must return exactly the inserted
                 // row -- a mere non-nil result could not distinguish a wrong
                 // table's payload or a stale entry.
@@ -2565,9 +2569,9 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                 (compat_give_away.func)(
                     &mut env_a,
                     &[
-                        BifVal::from_raw_unchecked_call(tab_a),
-                        BifVal::from_raw_unchecked_call(recipient),
-                        BifVal::from_raw_unchecked_call(RawWord::small(42)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, tab_a),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, recipient),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(42)),
                     ],
                 )
                 .into_result()
@@ -2582,7 +2586,7 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                 let all_b = (compat_all.func)(&mut env_b, &[])
                     .into_result()
                     .expect("all in B")
-                    .raw();
+                    .raw(dreamvm_core_bif::BIF_RAW);
                 assert!(all_b.is_nil(), "VM B must not see VM A's tables");
                 // The identity-sensitive fast route must refuse A's table handle
                 // too: the TLS slot carries the creating registry's identity, so
@@ -2590,8 +2594,8 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                 let stale_b = (compat_lookup.func)(
                     &mut env_b,
                     &[
-                        BifVal::from_raw_unchecked_call(tab_a),
-                        BifVal::from_raw_unchecked_call(RawWord::small(1)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, tab_a),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(1)),
                     ],
                 )
                 .into_result();
@@ -2633,15 +2637,15 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                 let all_c = (compat_all.func)(&mut env_c, &[])
                     .into_result()
                     .expect("all in C")
-                    .raw();
+                    .raw(dreamvm_core_bif::BIF_RAW);
                 assert!(all_c.is_nil(), "rebound VM C must start empty");
                 // Even while `reg_a`'s table remains allocated, the rebound
                 // registry's identity/epoch must reject `tab_a` on the fast route.
                 let stale_c = (compat_lookup.func)(
                     &mut env_c,
                     &[
-                        BifVal::from_raw_unchecked_call(tab_a),
-                        BifVal::from_raw_unchecked_call(RawWord::small(1)),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, tab_a),
+                        BifVal::from_raw_unchecked_call(BIF_RAW, RawWord::small(1)),
                     ],
                 )
                 .into_result();
@@ -3469,10 +3473,12 @@ fn call_compat_with_cause(
             let raw_args = build_args(&mut ctx.heap, atoms);
             let args: Vec<BifVal<'_>> = raw_args
                 .into_iter()
-                .map(BifVal::from_raw_unchecked_call)
+                .map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w))
                 .collect();
             let mut env = CoreBifEnv::with_defaults(ctx, caller, atoms, stub_ets);
-            (entry.func)(&mut env, &args).into_result().map(BifVal::raw)
+            (entry.func)(&mut env, &args)
+                .into_result()
+                .map(|w| w.raw(BIF_RAW))
         })
         .expect("bif ctx");
     let cause = dreamvm_core_bif::registry::take_error_cause();
@@ -6579,7 +6585,8 @@ fn ordered_select_with_a_sparse_match_yields_between_rounds() {
             let body = list(&mut ctx.heap, &[atom(&atoms, "$_")]);
             let clause = ctx.heap.alloc_tuple(&[head, RawWord::nil(), body]);
             let spec = list(&mut ctx.heap, &[clause]);
-            let args = [tab, spec, RawWord::small(1)].map(BifVal::from_raw_unchecked_call);
+            let args =
+                [tab, spec, RawWord::small(1)].map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
             let mut env = CoreEtsBifEnv {
                 ctx,
                 self_pid: owner,
@@ -6685,7 +6692,8 @@ fn a_parked_ordered_scan_rechecks_read_access_on_every_slice() {
             let body = list(&mut ctx.heap, &[atom(&atoms, "$_")]);
             let clause = ctx.heap.alloc_tuple(&[head, RawWord::nil(), body]);
             let spec = list(&mut ctx.heap, &[clause]);
-            let args = [tab, spec, RawWord::small(1)].map(BifVal::from_raw_unchecked_call);
+            let args =
+                [tab, spec, RawWord::small(1)].map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
             let mut env = CoreEtsBifEnv {
                 ctx,
                 self_pid: reader,
@@ -6716,7 +6724,7 @@ fn a_parked_ordered_scan_rechecks_read_access_on_every_slice() {
                 let protection = atom(&atoms, "protection");
                 let private = atom(&atoms, "private");
                 let opt = env.ctx.heap.alloc_tuple2(protection, private);
-                let args = [tab, opt].map(BifVal::from_raw_unchecked_call);
+                let args = [tab, opt].map(|w| BifVal::from_raw_unchecked_call(BIF_RAW, w));
                 let mut owner_env = CoreEtsBifEnv {
                     ctx: &mut *env.ctx,
                     self_pid: owner,

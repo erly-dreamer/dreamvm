@@ -217,7 +217,7 @@ VM.
 
 **BIF** (built-in function) is a function the VM provides to BEAM code.
 Erlang's `self()` is a BIF. In DREAM, Rust can expose a function with
-`#[bif]` or `#[bif(typed)]`. The call runs with the caller's process
+`#[bif]` or `#[bif]`. The call runs with the caller's process
 identity.
 
 **NIF** (Native Implemented Function) is a function in a native library that

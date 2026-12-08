@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use dreamvm_core_actor::{NativeKind, NativePending, NativeProcess};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::{BIF_RAW, BifErr, BifRet, BifVal};
 use dreamvm_core_exec::snapshot_cbor::{
     SnapshotOptions, encode_live_snapshot_cbor, format_pid_for_dump,
 };
@@ -31,10 +31,10 @@ fn crate_banner(kind: NativeKind) -> String {
 
 fn home_atom(env: &CoreBifEnv<'_, '_, '_>, np: &NativeProcess) -> &'static str {
     if matches!(np.kind, NativeKind::RustFuture) {
-        let is_with_proc = NativeChildHost::for_vm(env.atoms)
+        let is_with_proc = NativeChildHost::for_vm(env.meta.atoms)
             .and_then(|host| host.node.core().inner.dir.slot_for_pid(np.pid))
             .and_then(|s| s.initial_call())
-            .and_then(|(_, f, _)| env.atoms.resolve(f))
+            .and_then(|(_, f, _)| env.meta.atoms.resolve(f))
             .as_deref()
             == Some("with_process");
         if is_with_proc {
@@ -60,6 +60,7 @@ const fn suspend_point_atom(pending: NativePending) -> &'static str {
 fn type_label(env: &CoreBifEnv<'_, '_, '_>, np: &NativeProcess) -> String {
     match np.type_name {
         Some(atom) => env
+            .meta
             .atoms
             .resolve(atom)
             .unwrap_or_else(|| "unknown".to_string()),
@@ -80,7 +81,7 @@ fn impl_dreamvm_native_info_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let procs: Vec<NativeProcess> = NativeChildHost::for_vm(env.atoms)
+    let procs: Vec<NativeProcess> = NativeChildHost::for_vm(env.meta.atoms)
         .map(|host| host.node.core().inner.dir.native_processes())
         .unwrap_or_default();
 
@@ -150,13 +151,13 @@ fn impl_dreamvm_native_info_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(arg) = args.first().map(|v| v.raw()) else {
+    let Some(arg) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     if !env.is_pid(arg) {
         return BifRet::err(BifErr::BadArg);
     }
-    let Some(np) = NativeChildHost::for_vm(env.atoms)
+    let Some(np) = NativeChildHost::for_vm(env.meta.atoms)
         .and_then(|host| host.node.core().inner.dir.native_process(arg))
     else {
         return env.ret_atom_str("undefined");
@@ -165,7 +166,7 @@ fn impl_dreamvm_native_info_1<'call>(
     let home = home_atom(env, &np);
     let krate = crate_banner(np.kind);
     let rust_bytes = dreamvm_alloc::origin_live_bytes(np.origin_slot) as u64;
-    let held: Vec<(&'static str, usize)> = NativeChildHost::for_vm(env.atoms)
+    let held: Vec<(&'static str, usize)> = NativeChildHost::for_vm(env.meta.atoms)
         .zip(CorePid::from_raw(np.pid))
         .map(|(host, cpid)| host.node.core().inner.owners.held_resources_for(cpid))
         .unwrap_or_default();
@@ -249,7 +250,7 @@ fn impl_dreamvm_native_resource_info_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(arg) = args.first().map(|v| v.raw()) else {
+    let Some(arg) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some(label) = env.atom_str(arg) else {
@@ -297,7 +298,7 @@ fn impl_dreamvm_snapshot_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(opts_arg) = args.first().map(|v| v.raw()) else {
+    let Some(opts_arg) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let is_map = env.is_map(opts_arg);
@@ -396,7 +397,7 @@ fn impl_dreamvm_snapshot_1<'call>(
         }
     }
 
-    let Some(host) = NativeChildHost::for_vm(env.atoms) else {
+    let Some(host) = NativeChildHost::for_vm(env.meta.atoms) else {
         return env.ret_error_atom("notsup");
     };
     let inner = &host.node.core().inner;
@@ -665,7 +666,7 @@ fn impl_dreamvm_top_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(arg) = args.first().map(|v| v.raw()) else {
+    let Some(arg) = args.first().map(|v| v.raw(BIF_RAW)) else {
         return BifRet::err(BifErr::BadArg);
     };
     let opts = match parse_top_options(env, arg) {
@@ -679,7 +680,7 @@ fn impl_dreamvm_top_1<'call>(
 fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions) -> BifRet<'call> {
     use std::sync::atomic::Ordering;
 
-    let Some(host) = NativeChildHost::for_vm(env.atoms) else {
+    let Some(host) = NativeChildHost::for_vm(env.meta.atoms) else {
         return env.ret_error_atom("notsup");
     };
     let inner = &host.node.core().inner;
