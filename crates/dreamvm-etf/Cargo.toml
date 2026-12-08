@@ -7,6 +7,9 @@ publish = true
 license.workspace = true
 repository.workspace = true
 description = "Erlang external term format encoding and decoding for DREAM terms"
+documentation = "https://docs.rs/dreamvm-etf"
+categories = ["encoding"]
+keywords = ["beam", "erlang", "etf", "serialization"]
 
 [dependencies]
 dreamvm-core-heap = { workspace = true }

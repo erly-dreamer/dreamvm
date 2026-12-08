@@ -11,6 +11,10 @@ documentation = "https://docs.rs/erly-etf"
 categories = ["encoding"]
 keywords = ["beam", "erlang", "etf", "serialization"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 # Layer 1: format readers and codecs (see crates/xtask/src/check_layers.rs).
 # Core wire codec is `#![no_std]` + `alloc` with default `std` feature.
 # Sans-io per ADR 0002. Identity types come from `erly-symbols` per ADR 0004.

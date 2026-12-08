@@ -11,6 +11,10 @@ documentation = "https://docs.rs/erly-release"
 categories = ["development-tools"]
 keywords = ["beam", "erlang", "otp", "release"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 # Layer 2: pure-Rust OTP release artifacts and Mix/rebar3/Gleam project discovery
 # (see crates/xtask/src/check_layers.rs).
 # Surface documented in crate rustdoc.

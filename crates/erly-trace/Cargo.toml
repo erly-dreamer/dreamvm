@@ -11,6 +11,10 @@ documentation = "https://docs.rs/erly-trace"
 categories = ["development-tools::profiling"]
 keywords = ["beam", "erlang", "trace", "profiler"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["events"]
 events = []

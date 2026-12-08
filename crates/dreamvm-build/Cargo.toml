@@ -6,7 +6,13 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Build-time helpers for packaging BEAM applications for DREAM"
+description = "Compile and package Erlang, Elixir, and Gleam applications from Cargo build scripts"
+documentation = "https://docs.rs/dreamvm-build"
+categories = ["development-tools::build-utils"]
+keywords = ["beam", "erlang", "elixir", "gleam", "build"]
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []

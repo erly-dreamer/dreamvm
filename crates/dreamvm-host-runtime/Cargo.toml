@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Unified DREAM VM assembly, configuration, logging, dev hot-reload, sandboxed isolates, and native actor runtime"
+description = "DREAM runtime for hosting BEAM code, native Rust actors, and sandboxed isolates"
+documentation = "https://docs.rs/dreamvm-host-runtime"
+categories = ["virtualization", "concurrency"]
+keywords = ["beam", "erlang", "elixir", "actors", "runtime"]
 
 [features]
 default = ["full"]

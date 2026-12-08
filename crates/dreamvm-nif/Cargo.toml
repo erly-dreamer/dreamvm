@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Typed owned and turn-borrowed value codec for the native BEAM boundary"
+description = "Typed Rust codecs for BEAM terms and native functions in DREAM"
+documentation = "https://docs.rs/dreamvm-nif"
+categories = ["development-tools::ffi", "encoding"]
+keywords = ["beam", "erlang", "elixir", "nif", "ffi"]
 
 [features]
 default = ["derive"]

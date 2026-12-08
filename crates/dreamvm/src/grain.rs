@@ -1,24 +1,24 @@
 //! Durable, location-transparent virtual actors ("grains").
 //!
 //! Grains are identity-addressed (`{GrainType, GrainId}`) virtual actors that activate on first
-//! message arrival, fence storage mutations with monotonic [`GrainEpoch`](crate::grain::GrainEpoch)s,
-//! deduplicate retries by [`RequestId`](crate::grain::RequestId), replay deterministic external
-//! effects via [`DurabilityMode::Journal`](crate::grain::DurabilityMode::Journal), and passivate
+//! message arrival, fence storage mutations with monotonic [`GrainEpoch`]s,
+//! deduplicate retries by [`RequestId`], replay deterministic external
+//! effects via [`DurabilityMode::Journal`], and passivate
 //! cleanly when idle.
 //!
 //! When the `tokio` feature is enabled (on in `actors`, `cluster`, and default `full` profiles),
-//! [`GrainSpec`](crate::grain::GrainSpec) and [`GrainCtx`](crate::grain::GrainCtx) provide async
+//! [`GrainSpec`] and [`GrainCtx`] provide async
 //! handlers whose state is borrowed exclusively via synchronous `ctx.state(|s| ...)` and
 //! `ctx.update(|s| ...)` closures so `&State` and `&mut State` never cross `.await` points,
 //! keeping `ReentrancyPolicy::CallChain` (`A -> B -> A`) and `ReentrancyPolicy::Interleave` sound
 //! in `#![forbid(unsafe_code)]` Rust.
 //!
 //! On Tokio-free embedded builds (`--no-default-features --features beam-core,grains`),
-//! [`SyncGrainSpec`](crate::grain::SyncGrainSpec), [`SyncGrainCtx`](crate::grain::SyncGrainCtx),
-//! and [`SyncGrainRef`](crate::grain::SyncGrainRef) remain available with zero `tokio`
+//! [`SyncGrainSpec`], [`SyncGrainCtx`],
+//! and [`SyncGrainRef`] remain available with zero `tokio`
 //! dependencies.
 //!
-//! Custom storage backends and fault-injection hooks live under [`storage`](crate::grain::storage).
+//! Custom storage backends and fault-injection hooks live under [`storage`].
 //!
 //! Stability: experimental; may change before 1.0.
 

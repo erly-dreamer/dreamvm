@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Lean deployed runtime entrypoint, OTP/Elixir launcher, config resolver, and daemon runner for assembled DREAM executables"
+description = "Runtime entry point and Erlang and Elixir tool launcher for assembled DREAM executables"
+documentation = "https://docs.rs/dreamvm-runner"
+categories = ["virtualization"]
+keywords = ["beam", "erlang", "otp", "elixir", "runtime"]
 
 [lib]
 name = "dreamvm_runner"

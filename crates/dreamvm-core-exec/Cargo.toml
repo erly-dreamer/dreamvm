@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Single-loop BEAM interpreter and multi-scheduler polyglot actor runtime"
+description = "BEAM bytecode interpreter and actor scheduler for DREAM"
+documentation = "https://docs.rs/dreamvm-core-exec"
+categories = ["virtualization", "concurrency"]
+keywords = ["beam", "erlang", "bytecode", "interpreter", "actors"]
 
 [dependencies]
 tracing = { workspace = true }

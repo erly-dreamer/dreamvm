@@ -6,10 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = true
-description = "Read-only live BEAM node and cluster inspection codecs, remote trace/profiler sessions, and nanny-lease anchors"
+description = "Inspect live Erlang and Elixir nodes and collect trace, profiling, and coverage data"
 documentation = "https://docs.rs/erly-inspect"
 categories = ["development-tools"]
 keywords = ["beam", "erlang", "inspection", "trace"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []

@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Cache-line-split unified actor record, mailbox, timer wheel, port driver, and Rust process homes"
+description = "Actor state, mailboxes, timers, and port drivers for the DREAM runtime"
+documentation = "https://docs.rs/dreamvm-core-actor"
+categories = ["concurrency", "virtualization"]
+keywords = ["beam", "erlang", "actors", "scheduler"]
 
 [features]
 default = ["beam"]

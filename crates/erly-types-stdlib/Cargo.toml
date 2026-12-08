@@ -11,6 +11,10 @@ documentation = "https://docs.rs/erly-types-stdlib"
 categories = ["development-tools"]
 keywords = ["beam", "erlang", "types", "stdlib"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 # Layer 2: analysis-tier data crate.
 
 [features]

@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Exact allocation-origin observation for DREAM"
+description = "Track memory allocations by runtime component in DREAM"
+documentation = "https://docs.rs/dreamvm-alloc"
+categories = ["memory-management", "development-tools::profiling"]
+keywords = ["allocator", "allocation", "memory", "profiling"]
 
 [lints.rust]
 unsafe_code = "deny"

@@ -5,7 +5,7 @@
 //!
 //! ## Synchronous script sandbox (`ScriptSandbox`)
 //!
-//! [`ScriptSandbox`](crate::sandbox::ScriptSandbox) evaluates pure or capability-gated `.beam` modules synchronously on the
+//! [`ScriptSandbox`] evaluates pure or capability-gated `.beam` modules synchronously on the
 //! calling Rust thread under the minimal `beam-core` feature profile (zero Tokio runtime, zero
 //! background scheduler threads):
 //!
@@ -25,21 +25,21 @@
 //!
 //! ## Capability-gated VM isolates (`VmIsolate`)
 //!
-//! A [`VmIsolate`](crate::sandbox::VmIsolate) configured with [`IsolateConfig`](crate::sandbox::IsolateConfig) runs multi-process
+//! A [`VmIsolate`] configured with [`IsolateConfig`] runs multi-process
 //! BEAM workloads under capability-gated isolation:
-//! - **Immutable shared boot state:** multiple isolates share one [`PrevalidatedBootImage`](crate::sandbox::PrevalidatedBootImage)
-//!   zero-copy via [`VmIsolate::from_snapshot`](crate::sandbox::VmIsolate::from_snapshot) while keeping private inline-cache tables and a
+//! - **Immutable shared boot state:** multiple isolates share one [`PrevalidatedBootImage`]
+//!   zero-copy via [`VmIsolate::from_snapshot`] while keeping private inline-cache tables and a
 //!   bounded per-isolate atom delta.
-//! - **Hard memory and CPU fuel bounds:** [`IsolateMemoryQuota`](crate::sandbox::IsolateMemoryQuota) bounds heap, off-heap
+//! - **Hard memory and CPU fuel bounds:** [`IsolateMemoryQuota`] bounds heap, off-heap
 //!   binaries, ETS tables/bytes, live processes, and mailbox depth without aborting the
-//!   host process, and [`IsolateFuelBudget`](crate::sandbox::IsolateFuelBudget) / [`IsolateSchedulerPool`](crate::sandbox::IsolateSchedulerPool) preempt execution at
-//!   reduction boundaries ([`IsolateOutcome::FuelExhausted`](crate::sandbox::IsolateOutcome::FuelExhausted)).
-//! - **Default-deny I/O realm:** [`VirtualIoRealm`](crate::sandbox::VirtualIoRealm) blocks host filesystem, network, OS
-//!   subprocess ports, and dynamic NIF loading unless explicitly granted via [`VfsProvider`](crate::sandbox::VfsProvider),
-//!   [`SocketProvider`](crate::sandbox::SocketProvider), [`PortCapability`](crate::sandbox::PortCapability), [`ClockEntropyProvider`](crate::sandbox::ClockEntropyProvider), and [`CodeLoadPolicy`](crate::sandbox::CodeLoadPolicy),
-//!   recording structured CBOR events to an [`AuditSink`](crate::sandbox::AuditSink).
-//! - **Cross-isolate value channels:** [`IsolateBridge`](crate::sandbox::IsolateBridge) transfers terms strictly by value
-//!   between [`IsolateEndpoint`](crate::sandbox::IsolateEndpoint) handles under an explicit byte ceiling, resolving private
+//!   host process, and [`IsolateFuelBudget`] / [`IsolateSchedulerPool`] preempt execution at
+//!   reduction boundaries ([`IsolateOutcome::FuelExhausted`]).
+//! - **Default-deny I/O realm:** [`VirtualIoRealm`] blocks host filesystem, network, OS
+//!   subprocess ports, and dynamic NIF loading unless explicitly granted via [`VfsProvider`],
+//!   [`SocketProvider`], [`PortCapability`], [`ClockEntropyProvider`], and [`CodeLoadPolicy`],
+//!   recording structured CBOR events to an [`AuditSink`].
+//! - **Cross-isolate value channels:** [`IsolateBridge`] transfers terms strictly by value
+//!   between [`IsolateEndpoint`] handles under an explicit byte ceiling, resolving private
 //!   delta atoms by UTF-8 name on the receiver.
 //!
 //! ```

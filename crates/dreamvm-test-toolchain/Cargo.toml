@@ -7,6 +7,9 @@ publish = true
 license.workspace = true
 repository.workspace = true
 description = "Locate the pinned OTP and Elixir toolchains and run bounded child processes for DREAM tests"
+documentation = "https://docs.rs/dreamvm-test-toolchain"
+categories = ["development-tools::testing"]
+keywords = ["beam", "erlang", "otp", "elixir", "testing"]
 
 [dependencies]
 rustix = { workspace = true }

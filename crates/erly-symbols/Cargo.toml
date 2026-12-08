@@ -6,10 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = true
-description = "Cross-cutting BEAM identity types and portable term hashing for the erly toolbox."
+description = "BEAM identity types for atoms, processes, ports, references, and nodes, with portable term hashing"
 documentation = "https://docs.rs/erly-symbols"
 categories = ["data-structures"]
 keywords = ["beam", "erlang", "atoms", "identity"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 # Layer 0: identity and portable-hash foundation (see xtask layer map).
 # Pure `#![no_std]` + `alloc` core with default `std` feature. Identity types

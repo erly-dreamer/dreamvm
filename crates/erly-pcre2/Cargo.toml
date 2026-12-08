@@ -11,6 +11,9 @@ documentation = "https://docs.rs/erly-pcre2"
 categories = ["text-processing"]
 keywords = ["regex", "pcre2", "erlang"]
 
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
+
 # Layer 1: standalone format/engine crate with zero workspace dependencies
 # (see crates/xtask/src/check_layers.rs). Pure safe Rust (`#![forbid(unsafe_code)]`).
 

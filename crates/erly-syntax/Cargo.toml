@@ -11,6 +11,10 @@ documentation = "https://docs.rs/erly-syntax"
 categories = ["parser-implementations"]
 keywords = ["beam", "erlang", "ast", "core-erlang"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 # Layer 2: sans-I/O format/syntax analysis crate (zero C dependencies, zero
 # tree-sitter, zero filesystem probing).
 

@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Register-pinned Cranelift JIT compiler, Tier-1 AOT emitter, and W^X / linked-.text native loader"
+description = "Cranelift just-in-time and ahead-of-time BEAM compilation for DREAM"
+documentation = "https://docs.rs/dreamvm-core-jit"
+categories = ["compilers", "virtualization"]
+keywords = ["beam", "erlang", "jit", "aot", "cranelift"]
 
 [features]
 default = ["jit", "aot-emit"]

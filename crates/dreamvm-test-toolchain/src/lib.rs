@@ -69,7 +69,8 @@ fn ebin_dirs_cache() -> &'static Mutex<HashMap<EbinCacheKey, Vec<PathBuf>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The OTP release this workspace pins, read from `mise.toml` at compile time.
+/// The pinned OTP release, read from `mise.toml` or the Cargo package's release
+/// pin at compile time.
 ///
 /// Discovery rejects any other release: a differential run against a different
 /// OTP does not measure what it claims to, and silently passing is worse than

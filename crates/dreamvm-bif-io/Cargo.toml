@@ -7,6 +7,9 @@ publish = true
 license.workspace = true
 repository.workspace = true
 description = "Filesystem, networking, os_mon, and Erlang port BIF implementations for DREAM"
+documentation = "https://docs.rs/dreamvm-bif-io"
+categories = ["filesystem", "network-programming"]
+keywords = ["beam", "erlang", "filesystem", "networking"]
 
 [features]
 default = ["fs", "net", "os-mon", "ports"]

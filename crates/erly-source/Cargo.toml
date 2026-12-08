@@ -11,6 +11,10 @@ documentation = "https://docs.rs/erly-source"
 categories = ["parser-implementations"]
 keywords = ["beam", "erlang", "elixir", "gleam"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 # Layer 2: isolates C tree-sitter grammars and rowan lossless CSTs.
 
 [features]

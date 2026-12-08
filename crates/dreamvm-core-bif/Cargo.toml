@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Single-register BIF ABI, core BIF registry, yielding BIFs, and NIF/Rustler bridge"
+description = "Registration and execution interface for BEAM built-in and native functions in DREAM"
+documentation = "https://docs.rs/dreamvm-core-bif"
+categories = ["virtualization"]
+keywords = ["beam", "erlang", "bif", "nif"]
 
 [dependencies]
 dreamvm-core-word = { workspace = true }

@@ -7,6 +7,9 @@ publish = true
 license.workspace = true
 repository.workspace = true
 description = "Build-time embedded OTP and Elixir runtime archives and pinned toolchain metadata for DREAM"
+documentation = "https://docs.rs/dreamvm-embedded-bundles"
+categories = ["development-tools::build-utils", "virtualization"]
+keywords = ["beam", "erlang", "otp", "elixir", "embedded"]
 
 [features]
 # Default-off so SDK consumers and examples never pull embedded archives unless
@@ -32,7 +35,6 @@ zip = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["beam-core"] }
 dreamvm-test-toolchain = { workspace = true }
 erly-beam = { workspace = true }
 erly-etf = { workspace = true }

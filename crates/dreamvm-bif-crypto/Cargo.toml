@@ -7,6 +7,9 @@ publish = true
 license.workspace = true
 repository.workspace = true
 description = "DREAM's native crypto, public_key, password-hashing, and zstd BIF implementations"
+documentation = "https://docs.rs/dreamvm-bif-crypto"
+categories = ["cryptography", "compression"]
+keywords = ["beam", "erlang", "cryptography", "compression"]
 
 [features]
 default = ["crypto", "password", "zstd"]

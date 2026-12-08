@@ -7,6 +7,9 @@ publish = true
 license.workspace = true
 repository.workspace = true
 description = "Erlang, stdlib, lists, maps, binary, unicode, math, re, zlib, asn1, and JSON BIF implementations for DREAM"
+documentation = "https://docs.rs/dreamvm-bif-stdlib"
+categories = ["virtualization"]
+keywords = ["beam", "erlang", "otp", "stdlib"]
 
 [features]
 default = ["asn1", "json"]

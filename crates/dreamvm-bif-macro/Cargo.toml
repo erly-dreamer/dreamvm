@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Attribute macro for declaring DREAM BIFs"
+description = "Attribute macro for declaring BEAM built-in functions in DREAM"
+documentation = "https://docs.rs/dreamvm-bif-macro"
+categories = ["development-tools::procedural-macro-helpers"]
+keywords = ["beam", "erlang", "macros", "bif"]
 
 [lib]
 proc-macro = true

@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Generational per-actor memory regions, origin-accounted allocation, maps, binaries, ETS, and streaming ETF"
+description = "Process heaps, garbage collection, and term storage for DREAM"
+documentation = "https://docs.rs/dreamvm-core-heap"
+categories = ["memory-management", "virtualization"]
+keywords = ["beam", "erlang", "heap", "garbage-collection"]
 
 [lints.rust]
 unsafe_code = "deny"

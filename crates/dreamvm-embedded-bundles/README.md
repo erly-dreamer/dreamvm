@@ -9,6 +9,19 @@ bundles can load the libraries without an installation on the target host.
 It records archive digests and shares the parsed archive directory across
 VM boots within the same process.
 
+## Build from crates.io
+
+The default build needs only the Rust toolchain. Enable `embedded-otp` to
+pack Erlang/OTP, or `embedded-elixir` to pack both Erlang/OTP and Elixir.
+Install the versions pinned for the DREAM release you're building and set
+`DREAMVM_EMBED_OTP_ROOT` and, for Elixir, `DREAMVM_EMBED_ELIXIR_ROOT` to their
+installation directories. The Elixir installation must include `elixirc`.
+
+The Cargo package contains the licenses, Elixir wrapper sources, and
+release pins needed to build outside the DREAM checkout. You can also use
+prepacked DREAM bundles by setting `DREAMVM_EMBED_OTP_ARCHIVE` and, when
+embedding Elixir, `DREAMVM_EMBED_ELIXIR_ARCHIVE`.
+
 ## Further reading
 
 - [Application assembly][guide] shows how to package a runtime and an application's own assets together.

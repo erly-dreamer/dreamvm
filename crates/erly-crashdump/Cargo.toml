@@ -11,6 +11,10 @@ documentation = "https://docs.rs/erly-crashdump"
 categories = ["parser-implementations"]
 keywords = ["beam", "erlang", "crashdump"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 # Layer 2: text crashdump reader and encoder, and structured CBOR schemas.
 # Uses erly-symbols for the typed identities.
 

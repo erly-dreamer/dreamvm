@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "Canonical 64-bit tagged word, space identifiers, atom table, and erly-symbols identity bridge"
+description = "Tagged BEAM values, atom tables, and memory space identifiers for DREAM"
+documentation = "https://docs.rs/dreamvm-core-word"
+categories = ["data-structures", "virtualization"]
+keywords = ["beam", "erlang", "tagged-word", "atoms"]
 
 [dependencies]
 erly-symbols = { workspace = true }

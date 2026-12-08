@@ -7,6 +7,9 @@ publish = true
 license.workspace = true
 repository.workspace = true
 description = "Test attribute for running Rust tests inside a fresh DREAM VM"
+documentation = "https://docs.rs/dreamvm-test-macro"
+categories = ["development-tools::testing", "development-tools::procedural-macro-helpers"]
+keywords = ["beam", "erlang", "testing", "macros"]
 
 [lib]
 proc-macro = true

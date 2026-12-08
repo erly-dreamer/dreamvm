@@ -7,6 +7,9 @@ publish = true
 license.workspace = true
 repository.workspace = true
 description = "Plaintext, TLS, and multi-stream QUIC Erlang distribution, node coordination, and EPMD leasing for DREAM"
+documentation = "https://docs.rs/dreamvm-cluster"
+categories = ["network-programming"]
+keywords = ["beam", "erlang", "distribution", "epmd", "quic"]
 
 [features]
 default = ["distribution", "tls", "grains"]

@@ -11,6 +11,10 @@ documentation = "https://docs.rs/erly-epmd"
 categories = ["network-programming"]
 keywords = ["beam", "erlang", "epmd"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 # Layer 3 per ADR 0001 / 0009. Surface documented in crate rustdoc.
 
 [features]

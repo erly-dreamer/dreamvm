@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish = true
 license.workspace = true
 repository.workspace = true
-description = "64-bit bytecode instruction stream, inline-cache descriptors, BEAM loader, and transactional code server"
+description = "BEAM bytecode loading and module version management for DREAM"
+documentation = "https://docs.rs/dreamvm-core-code"
+categories = ["virtualization"]
+keywords = ["beam", "erlang", "bytecode", "loader"]
 
 [features]
 default = ["loader"]

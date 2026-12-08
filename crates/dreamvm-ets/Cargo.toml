@@ -7,6 +7,9 @@ publish = true
 license.workspace = true
 repository.workspace = true
 description = "Erlang Term Storage tables, match specifications, and ownership lifecycle for DREAM"
+documentation = "https://docs.rs/dreamvm-ets"
+categories = ["database-implementations", "data-structures"]
+keywords = ["beam", "erlang", "ets", "database"]
 
 [features]
 default = []

@@ -464,6 +464,11 @@ fn real_build_script_artifacts_are_exact_and_reproducible() {
 fn packaged_bundle_licenses_and_fallback_pins_match_workspace_sources() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ws_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let mise_toml = match std::fs::read_to_string(ws_root.join("mise.toml")) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("cannot read workspace mise.toml: {error}"),
+    };
 
     for rel in [
         "licenses/otp/LICENSE.txt",
@@ -472,6 +477,13 @@ fn packaged_bundle_licenses_and_fallback_pins_match_workspace_sources() {
     ] {
         let pkg_bytes = std::fs::read(manifest_dir.join(rel))
             .unwrap_or_else(|e| panic!("missing packaged {rel}: {e}"));
+        assert!(
+            !pkg_bytes.trim_ascii_end().is_empty(),
+            "empty packaged {rel}"
+        );
+        if mise_toml.is_none() {
+            continue;
+        }
         let ws_bytes = std::fs::read(ws_root.join(rel))
             .unwrap_or_else(|e| panic!("missing workspace {rel}: {e}"));
         assert_eq!(
@@ -481,8 +493,10 @@ fn packaged_bundle_licenses_and_fallback_pins_match_workspace_sources() {
         );
     }
 
+    let Some(mise_toml) = mise_toml else {
+        return;
+    };
     let build_rs = std::fs::read_to_string(manifest_dir.join("build.rs")).unwrap();
-    let mise_toml = std::fs::read_to_string(ws_root.join("mise.toml")).unwrap();
     for (const_name, mise_key) in [
         ("FALLBACK_OTP_PIN", "erlang"),
         ("FALLBACK_ELIXIR_PIN", "elixir"),

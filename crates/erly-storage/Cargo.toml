@@ -11,6 +11,10 @@ documentation = "https://docs.rs/erly-storage"
 categories = ["database-implementations"]
 keywords = ["beam", "erlang", "ets", "dets", "mnesia"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["ets"]
 ets = ["disk-log", "dep:erly-symbols"]
