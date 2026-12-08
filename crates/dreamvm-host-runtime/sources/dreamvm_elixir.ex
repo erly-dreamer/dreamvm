@@ -50,9 +50,10 @@ defmodule DreamVM do
   def incident_info(incident_id), do: :dreamvm.incident_info(incident_id)
 
   @doc """
-  Tags the calling process's causal request context with `metadata`.
+  Tags the calling process's causal request context with `metadata` (keyword list or map).
   """
-  @spec context(term()) :: term()
+  @spec context(keyword() | map() | term()) :: term()
+  def context(metadata) when is_list(metadata), do: :dreamvm.context(Map.new(metadata))
   def context(metadata), do: :dreamvm.context(metadata)
 
   @doc """
@@ -168,14 +169,22 @@ defmodule DreamVM.Native do
 
   @doc """
   Inspects native process state for `pid`.
+
+  Returns `{:ok, state}`, `{:opaque, type}`, `{:busy, timeout}`, `:noproc`,
+  or `{:error, reason}`.
   """
-  @spec inspect_state(pid()) :: term()
+  @spec inspect_state(pid()) ::
+          {:ok, term()} | {:opaque, atom()} | {:busy, timeout()} | :noproc | {:error, term()}
   def inspect_state(pid), do: :dreamvm_native.inspect_state(pid)
 
   @doc """
   Inspects native process state for `pid` with timeout.
+
+  Returns `{:ok, state}`, `{:opaque, type}`, `{:busy, timeout}`, `:noproc`,
+  or `{:error, reason}`.
   """
-  @spec inspect_state(pid(), timeout()) :: term()
+  @spec inspect_state(pid(), timeout()) ::
+          {:ok, term()} | {:opaque, atom()} | {:busy, timeout()} | :noproc | {:error, term()}
   def inspect_state(pid, timeout), do: :dreamvm_native.inspect_state(pid, timeout)
 
   @doc """
@@ -231,11 +240,23 @@ defmodule DreamVM.Sim do
   def partition(side_a, side_b), do: :dreamvm_sim.partition(side_a, side_b)
 
   @doc """
-  Partitions links between `side_a` and `side_b` with options (keyword list, map, or atom).
+  Partitions links between `side_a` and `side_b` with options.
+
+  Accepts a keyword list, map, or the atom `:asymmetric`.  The keyword
+  `one_way:` is normalized to the `:asymmetric` key that the runtime reads.
   """
   @spec partition(term(), term(), keyword() | map() | atom()) :: :ok | {:error, term()}
-  def partition(side_a, side_b, opts) when is_list(opts),
-    do: :dreamvm_sim.partition(side_a, side_b, Map.new(opts))
+  def partition(side_a, side_b, opts) when is_list(opts) do
+    map = Map.new(opts)
+
+    map =
+      case Map.pop(map, :one_way) do
+        {nil, m} -> m
+        {val, m} -> Map.put_new(m, :asymmetric, val)
+      end
+
+    :dreamvm_sim.partition(side_a, side_b, map)
+  end
 
   def partition(side_a, side_b, opts), do: :dreamvm_sim.partition(side_a, side_b, opts)
 
@@ -265,10 +286,11 @@ defmodule DreamVM.Sim do
   def advance_time(ms), do: :dreamvm_sim.advance_time(ms)
 
   @doc """
-  Injects a simulated filesystem fault.
+  Injects a simulated filesystem fault on `node` for paths under `path_prefix`.
   """
-  @spec inject_fs_fault(term(), term(), term()) :: :ok | {:error, term()}
-  def inject_fs_fault(target, op, action), do: :dreamvm_sim.inject_fs_fault(target, op, action)
+  @spec inject_fs_fault(node(), binary() | String.t(), atom()) :: :ok | {:error, term()}
+  def inject_fs_fault(node, path_prefix, fault),
+    do: :dreamvm_sim.inject_fs_fault(node, path_prefix, fault)
 
   @doc """
   Checks simulated filesystem fault state for `target`.
@@ -297,7 +319,10 @@ defmodule DreamVM.Debug do
   def shadow_stack(target), do: :dreamvm_debug.shadow_stack(target)
 
   @doc """
-  Arms or disarms tail-call frame capture on `target` with `opts` (keyword list, map, or boolean).
+  Arms or disarms tail-call frame capture on `target` with `opts`.
+
+  Pass `true` to arm with defaults, `false` to disarm, or a map/keyword with
+  `:head` (1..256) and/or `:tail` (2..512) frame caps.
   """
   @spec shadow_stack(term(), keyword() | map() | boolean()) :: term()
   def shadow_stack(target, opts) when is_list(opts),
@@ -360,9 +385,12 @@ defmodule DreamVM.Debug do
   def lineage(target), do: :dreamvm_debug.lineage(target)
 
   @doc """
-  Arms causal context propagation on `target_or_rule` with `metadata`.
+  Arms causal context propagation on `target_or_rule` with `metadata` (keyword list or map).
   """
-  @spec arm_context(term(), term()) :: term()
+  @spec arm_context(term(), keyword() | map() | term()) :: term()
+  def arm_context(target_or_rule, metadata) when is_list(metadata),
+    do: :dreamvm_debug.arm_context(target_or_rule, Map.new(metadata))
+
   def arm_context(target_or_rule, metadata),
     do: :dreamvm_debug.arm_context(target_or_rule, metadata)
 end

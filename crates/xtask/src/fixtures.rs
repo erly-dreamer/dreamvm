@@ -954,6 +954,17 @@ fn parse_otp_module_locations(
 ///   produce identical bytes regardless of where they were compiled.
 const ERLC_FIXTURE_OPTS: &[&str] = &["+deterministic"];
 
+/// Public user-facing Erlang modules that additionally get `+debug_info` so
+/// `h(Module)`, `Code.fetch_docs/1`, and `Code.Typespec.fetch_specs/1` work
+/// from the BEAM shell and Elixir tooling.
+const ERLC_PUBLIC_DEBUG_INFO_MODULES: &[&str] = &[
+    "dreamvm",
+    "dreamvm_native",
+    "dreamvm_grain",
+    "dreamvm_sim",
+    "dreamvm_debug",
+];
+
 /// Environment variables scrubbed from the erlc subprocess before every
 /// fixture compilation. They are honoured by `erlc` and would silently perturb
 /// output across machines if set, so removing them is part of the deterministic
@@ -1135,27 +1146,61 @@ fn compile_erl_batch(
         );
     }
 
-    let mut cmd = Command::new("mise");
-    cmd.arg("exec")
-        .arg("--")
-        .arg("erlc")
-        .args(ERLC_FIXTURE_OPTS)
-        .arg("-o")
-        .arg(tmp.path())
-        .args(file_names)
-        .current_dir(sources_dir);
-    for var in ERLC_SCRUBBED_ENV {
-        cmd.env_remove(var);
+    let (pub_names, priv_names): (Vec<_>, Vec<_>) = file_names
+        .iter()
+        .zip(stems.iter())
+        .partition(|(_, stem)| ERLC_PUBLIC_DEBUG_INFO_MODULES.contains(stem));
+
+    // Compile public modules with +debug_info for Docs/Dbgi chunks.
+    if !pub_names.is_empty() {
+        let mut pub_cmd = Command::new("mise");
+        pub_cmd
+            .arg("exec")
+            .arg("--")
+            .arg("erlc")
+            .args(ERLC_FIXTURE_OPTS)
+            .arg("+debug_info")
+            .arg("-o")
+            .arg(tmp.path())
+            .args(pub_names.iter().map(|(f, _)| f))
+            .current_dir(sources_dir);
+        for var in ERLC_SCRUBBED_ENV {
+            pub_cmd.env_remove(var);
+        }
+        let pub_out = pub_cmd
+            .output()
+            .map_err(|e| format!("spawning erlc batch (public +debug_info): {e}"))?;
+        if !pub_out.status.success() {
+            return Err(format!(
+                "erlc batch (public +debug_info) failed:\n{}",
+                String::from_utf8_lossy(&pub_out.stderr)
+            ));
+        }
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("spawning erlc batch: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "erlc batch failed for {} source(s):\n{}",
-            source_paths.len(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+
+    if !priv_names.is_empty() {
+        let mut cmd = Command::new("mise");
+        cmd.arg("exec")
+            .arg("--")
+            .arg("erlc")
+            .args(ERLC_FIXTURE_OPTS)
+            .arg("-o")
+            .arg(tmp.path())
+            .args(priv_names.iter().map(|(f, _)| f))
+            .current_dir(sources_dir);
+        for var in ERLC_SCRUBBED_ENV {
+            cmd.env_remove(var);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("spawning erlc batch: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "erlc batch failed for {} source(s):\n{}",
+                source_paths.len(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
     }
 
     for stem in stems {
@@ -1305,8 +1350,11 @@ fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result
     cmd.arg("exec")
         .arg("--")
         .arg("erlc")
-        .args(ERLC_FIXTURE_OPTS)
-        .arg("-o")
+        .args(ERLC_FIXTURE_OPTS);
+    if ERLC_PUBLIC_DEBUG_INFO_MODULES.contains(&stem) {
+        cmd.arg("+debug_info");
+    }
+    cmd.arg("-o")
         .arg(tmp.path())
         .arg(file_name)
         .current_dir(sources_dir);

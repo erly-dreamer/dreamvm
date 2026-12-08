@@ -1,26 +1,20 @@
-%% `dreamvm_native`: supervision and diagnostic introspection for native Rust
-%% processes and `sys`-compatible services.
-%%
-%% `spawn_link/2,3` starts a registered Rust child by its type atom via
-%% `'__dreamvm_host':start_native_child/6`. Raising here keeps
-%% `dreamvm_native:spawn_link(...)` as the top stack frame, and the child starts
-%% with this process's group leader and `'$ancestors'` naming this process first.
-%%
-%% `get_state/1,2` reads the diagnostic state of a process that answers the
-%% `{system, From, get_state}` protocol (returning rendered `#[derive(Inspect)]`
-%% maps for inspectable Rust services, `'$redacted'` when sensitive, `'$opaque'`
-%% when opaque, `'$busy'` on timeout, `undefined` when `noproc` or `normal`, and
-%% `{error, {down, Reason}}` when the target exits abnormally before replying).
-%%
-%% `inspect_state/1,2` returns the tagged operator form:
-%%   * `{ok, StateMap}` when inspectable (or `{ok, '$redacted'}` when sensitive),
-%%   * `{opaque, TypeName}` when the target state does not derive `Inspect`,
-%%   * `{busy, TimeoutMs}` when no reply arrives within `TimeoutMs`,
-%%   * `noproc` when the target is dead or exits `normal`,
-%%   * `{error, {down, Reason}}` when the target exits abnormally before replying.
-%%
-%% `info/0,1` and `resource_info/0,1` are supplied by the VM runtime.
 -module(dreamvm_native).
+-moduledoc """
+Supervision and diagnostic introspection for native Rust processes and
+`sys`-compatible services.
+
+`spawn_link/2,3` starts a registered Rust child by its type atom.
+`get_state/1,2` reads the diagnostic state via the `{system, From, get_state}`
+protocol.  `inspect_state/1,2` returns a tagged operator form:
+
+* `{ok, StateMap}` - inspectable (or `{ok, '$redacted'}` when sensitive)
+* `{opaque, TypeName}` - state does not derive `Inspect`
+* `{busy, TimeoutMs}` - no reply within `TimeoutMs`
+* `noproc` - target is dead or exited `normal`
+* `{error, {down, Reason}}` - target exited abnormally before replying
+
+`info/0,1` and `resource_info/0,1` are supplied by the VM runtime.
+""".
 -export([spawn_link/2, spawn_link/3,
          get_state/1, get_state/2,
          inspect_state/1, inspect_state/2,
@@ -29,6 +23,7 @@
 
 -define(DEFAULT_TIMEOUT, 5000).
 
+-doc "Spawns and links a registered native Rust child of `Type` with `Arguments`.".
 -spec spawn_link(atom(), term()) -> {ok, pid()} | {error, term()}.
 spawn_link(Type, Arguments) ->
     case start(Type, Arguments, Type) of
@@ -36,6 +31,7 @@ spawn_link(Type, Arguments) ->
         Result -> Result
     end.
 
+-doc "Spawns and links a native Rust child registered as `Name`.".
 -spec spawn_link(atom(), term(), atom()) -> {ok, pid()} | {error, term()}.
 spawn_link(Type, Arguments, Name) ->
     case start(Type, Arguments, Name) of
@@ -68,10 +64,12 @@ ancestors() ->
         _ -> [Parent]
     end.
 
+-doc "Reads diagnostic state from native process `Target` with default timeout.".
 -spec get_state(pid()) -> term().
 get_state(Target) ->
     get_state(Target, ?DEFAULT_TIMEOUT, [Target]).
 
+-doc "Reads diagnostic state from native process `Target` with `Timeout`.".
 -spec get_state(pid(), timeout()) -> term().
 get_state(Target, Timeout) ->
     get_state(Target, Timeout, [Target, Timeout]).
@@ -85,11 +83,13 @@ get_state(Target, Timeout, Args) when is_pid(Target), Timeout =:= infinity;
 get_state(_, _, Args) ->
     erlang:error(badarg, Args).
 
+-doc "Returns tagged inspection result for native process `Target`.".
 -spec inspect_state(pid()) ->
     {ok, term()} | {opaque, atom()} | {busy, timeout()} | noproc | {error, term()}.
 inspect_state(Target) ->
     inspect_state(Target, ?DEFAULT_TIMEOUT, [Target]).
 
+-doc "Returns tagged inspection result for `Target` with `Timeout`.".
 -spec inspect_state(pid(), timeout()) ->
     {ok, term()} | {opaque, atom()} | {busy, timeout()} | noproc | {error, term()}.
 inspect_state(Target, Timeout) ->
@@ -175,18 +175,22 @@ answer(_Tag, {ok, State}) -> State;
 answer(_Tag, {error, _} = Error) -> Error;
 answer(Tag, Reply) -> {error, {invalid_reply, {Tag, Reply}}}.
 
+-doc "Returns grouped cohort metadata for all native processes.".
 -spec info() -> [map()].
 info() ->
     erlang:nif_error(undef).
 
+-doc "Returns metadata for native process `Pid`, or `undefined`.".
 -spec info(pid()) -> map() | undefined.
 info(_Pid) ->
     erlang:nif_error(undef).
 
+-doc "Returns native resource counters across all registered types.".
 -spec resource_info() -> map().
 resource_info() ->
     erlang:nif_error(undef).
 
+-doc "Returns live and leaked-destructor counts for resource `Label`.".
 -spec resource_info(atom()) ->
     #{live => non_neg_integer(), leaked_destructors => non_neg_integer()} | undefined.
 resource_info(_Label) ->
