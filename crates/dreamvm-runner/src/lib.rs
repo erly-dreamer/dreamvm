@@ -36,6 +36,7 @@ static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::All
 
 #[cfg(feature = "beam-std")]
 use std::path::{Path, PathBuf};
+#[cfg(any(feature = "cli", feature = "beam-std"))]
 use std::process::ExitCode;
 
 /// `dreamvm config {check, effective}` validation and 8-rung provenance display.

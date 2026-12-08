@@ -12631,6 +12631,9 @@ impl VmConfig {
             }
         }
 
+        #[cfg(not(feature = "beam-core"))]
+        let _ = mix_build;
+
         #[cfg(feature = "beam-core")]
         if eff.runtime != ProjectRuntime::None {
             for cp in &eff.code_paths {
