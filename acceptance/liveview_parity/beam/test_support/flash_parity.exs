@@ -5,31 +5,31 @@ Code.ensure_loaded!(DreamVM.LiveView.Adapter)
 # against real Phoenix.LiveView without a running VM.
 defmodule :dreamvm_liveview do
   def mount(_key, _params, _session, _connect, _assigns, _connected) do
-    {:ready, nil, %{}, [], nil, 1, []}
+    {:ready, nil, %{}, [], nil, 1, [], []}
   end
 
   def handle_event(_key, event, _payload, _assigns) do
     case event do
       "put_flash" ->
-        {:ready, nil, %{}, [], nil, 1, [{"info", "hello"}]}
+        {:ready, nil, %{}, [], nil, 1, [{"info", "hello"}], []}
 
       "keyed_clear" ->
-        {:ready, nil, %{}, [], nil, 1, [{:clear, "error"}]}
+        {:ready, nil, %{}, [], nil, 1, [{:clear, "error"}], []}
 
       "clear_all" ->
-        {:ready, nil, %{}, [], nil, 1, [:clear]}
+        {:ready, nil, %{}, [], nil, 1, [:clear], []}
 
       "put_clear_put" ->
         {:ready, nil, %{}, [], {:navigate, "/next", false}, 1,
-         [{"info", "first"}, :clear, {"info", "final"}]}
+         [{"info", "first"}, :clear, {"info", "final"}], []}
 
       _ ->
-        {:ready, nil, %{}, [], nil, 1, []}
+        {:ready, nil, %{}, [], nil, 1, [], []}
     end
   end
 
   def handle_info(_key, _message, _assigns) do
-    {:ready, nil, %{}, [], nil, 1, [{"info", "from_info"}]}
+    {:ready, nil, %{}, [], nil, 1, [{"info", "from_info"}], []}
   end
 
   def template_paired(_key, _gen), do: {[""], 0, false}

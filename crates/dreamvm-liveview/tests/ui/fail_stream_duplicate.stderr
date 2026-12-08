@@ -1,0 +1,25 @@
+error[E0080]: evaluation panicked: the same LiveStream field must not be placed more than once in a template
+  --> tests/ui/fail_stream_duplicate.rs:16:13
+   |
+16 |     let _ = heex!(Page, r#"<ul id="items" phx-update="stream">{@items}{@items}</ul>"#);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `main::{constant#0}` failed inside this call
+   |
+note: inside `dreamvm_liveview::Template::<Page>::__new`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/render.rs
+   |
+   | /                     panic!(
+   | |                         "the same LiveStream field must not be placed more than once in a template"
+   | |                     );
+   | |_____________________- in this macro invocation
+
+note: erroneous constant encountered
+  --> tests/ui/fail_stream_duplicate.rs:16:13
+   |
+16 |     let _ = heex!(Page, r#"<ul id="items" phx-update="stream">{@items}{@items}</ul>"#);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this note originates in the macro `heex` (in Nightly builds, run with -Z macro-backtrace for more info)

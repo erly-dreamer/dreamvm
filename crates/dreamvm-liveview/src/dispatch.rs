@@ -5,8 +5,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::render::{ContentContext, DynamicValue as D, Prepared};
-use crate::view::{FlashOp, Navigation, Step, StepFn, StepFuture};
+use crate::render::{ContentContext, DynamicValue as D, Prepared, admit_dynamics};
+use crate::view::{
+    FlashOp, Navigation, Step, StepFn, StepFuture, StreamInsert, StreamOp, admit_stream_name,
+    insert_option_nodes,
+};
 use crate::{
     Assigns, Dynamic, EventOutcome, InternalRoute, LiveEvent, LiveView, LiveViewError, MountCtx,
     Payload, ProjectionBudget, RowKey, Value, ViewCtx, ViewError, ViewReady, ViewStep,
@@ -36,12 +39,24 @@ static ATOM_RENDERED: CachedAtomKey = CachedAtomKey::new("rendered");
 static ATOM_ROWS: CachedAtomKey = CachedAtomKey::new("rows");
 static ATOM_STATIC_ROWS: CachedAtomKey = CachedAtomKey::new("static_rows");
 static ATOM_CLEAR: CachedAtomKey = CachedAtomKey::new("clear");
+static ATOM_STREAM: CachedAtomKey = CachedAtomKey::new("stream");
+static ATOM_INSERT: CachedAtomKey = CachedAtomKey::new("insert");
+static ATOM_DELETE: CachedAtomKey = CachedAtomKey::new("delete");
+static ATOM_AT: CachedAtomKey = CachedAtomKey::new("at");
+static ATOM_LIMIT: CachedAtomKey = CachedAtomKey::new("limit");
+static ATOM_UPDATE_ONLY: CachedAtomKey = CachedAtomKey::new("update_only");
+static ATOM_RESET: CachedAtomKey = CachedAtomKey::new("reset");
 
 pub const FLASH_PUT_NODES: usize = 4;
 pub const FLASH_CLEAR_NODES: usize = 1;
 pub const FLASH_CLEAR_KEY_NODES: usize = 2;
 
-const RESERVED_ASSIGN_KEYS: &[&str] = &["flash", "live_action"];
+pub(crate) const STREAM_NODES: usize = 7;
+pub(crate) const STREAM_ROW_NODES: usize = 4;
+pub(crate) const STREAM_INSERT_NODES: usize = 8;
+pub(crate) const STREAM_DELETE_NODES: usize = 5;
+
+const RESERVED_ASSIGN_KEYS: &[&str] = &["flash", "live_action", "streams"];
 
 static VIEW_INDEX: OnceLock<HashMap<&'static str, Option<&'static Registration>>> = OnceLock::new();
 
@@ -78,7 +93,7 @@ type Pushes = Vec<(String, Vec<(String, Value)>)>;
 type Reply = Option<Vec<(String, Value)>>;
 
 /// Completed callback, encoded as
-/// `{ready, Reply, Assigns, Pushes, Navigation, RenderGen, Flashes}`.
+/// `{ready, Reply, Assigns, Pushes, Navigation, RenderGen, Flashes, Streams}`.
 #[derive(Default)]
 struct Action {
     reply: Reply,
@@ -89,6 +104,7 @@ struct Action {
     /// Generation of the code that produced `fields`, which alone knows how to
     /// render them. `None` (`nil`) when the callback left the assigns alone.
     render_gen: Option<u64>,
+    streams: Vec<StreamOp>,
 }
 
 impl Encode for Action {
@@ -330,10 +346,18 @@ impl Registration {
                         .try_reserve(template.slots.len())
                         .map_err(|_| ViewError::AllocationRefused)?;
                     for slot in template.slots {
-                        dynamics.push(if track && !source.changed(slot.field)? {
+                        let changed = match (track, slot.stream) {
+                            (false, _) => true,
+                            (true, Some(_)) => source.stream_field_changed(slot.field)?,
+                            (true, None) => source.changed(slot.field)?,
+                        };
+                        dynamics.push(if !changed {
                             Dynamic::unchanged()
                         } else {
-                            (slot.project)(source, b)?
+                            match slot.stream {
+                                Some(stream) => stream.prepare(slot.field, b)?,
+                                None => (slot.project)(source, b)?,
+                            }
                         });
                     }
                     Ok(dynamics)
@@ -429,7 +453,7 @@ fn ready<A: Assigns>(
     if discarded_flash.1 > 0 {
         b.bytes(discarded_flash.1)?;
     }
-    b.nodes(7)?;
+    b.nodes(8)?;
     let mut fields = result.assigns.fields(&b)?;
     fields.retain(|(key, _)| !RESERVED_ASSIGN_KEYS.contains(key));
     let reply = match result.event_reply {
@@ -461,6 +485,9 @@ fn ready<A: Assigns>(
             }
         }
     }
+    for op in &result.effects.streams {
+        admit_stream_op(op, &b)?;
+    }
     if let Some(ref navigation) = result.effects.navigation {
         let route = match navigation {
             Navigation::Patch(route, _) | Navigation::Navigate(route, _) => route,
@@ -475,7 +502,49 @@ fn ready<A: Assigns>(
         flash_ops: result.effects.flash_ops,
         navigation: result.effects.navigation,
         render_gen: None,
+        streams: result.effects.streams,
     })
+}
+
+fn admit_stream_op(op: &StreamOp, b: &ProjectionBudget) -> Result<(), ViewError> {
+    match op {
+        StreamOp::Stream {
+            name,
+            rows,
+            insert,
+            reset,
+            ..
+        } => {
+            b.nodes(STREAM_NODES + insert_option_nodes(*insert, *reset))?;
+            admit_stream_name(name, b)?;
+            if rows.len() > b.row_limit() {
+                return Err(ViewError::LimitExceeded);
+            }
+            for (dom_id, row) in rows {
+                b.nodes(STREAM_ROW_NODES)?;
+                admit_text(dom_id, b)?;
+                admit_dynamics(row, b)?;
+            }
+            Ok(())
+        }
+        StreamOp::Insert {
+            name,
+            dom_id,
+            row,
+            insert,
+            ..
+        } => {
+            b.nodes(STREAM_INSERT_NODES + insert_option_nodes(*insert, false))?;
+            admit_stream_name(name, b)?;
+            admit_text(dom_id, b)?;
+            b.nested(|| admit_dynamics(row, b))
+        }
+        StreamOp::Delete { name, dom_id } => {
+            b.nodes(STREAM_DELETE_NODES)?;
+            admit_stream_name(name, b)?;
+            admit_text(dom_id, b)
+        }
+    }
 }
 
 pub(crate) fn admit_text(text: &str, b: &ProjectionBudget) -> Result<(), ViewError> {
@@ -804,7 +873,89 @@ fn encode_action<S: TermSink>(sink: &mut S, action: &Action) -> Result<RawWord, 
         };
         flashes = sink.write_cons(item, flashes)?;
     }
-    sink.write_tuple(&[tag, reply, fields, pushes, navigation, render_gen, flashes])
+    let mut streams = RawWord::nil();
+    for op in action.streams.iter().rev() {
+        let item = encode_stream_op(sink, op)?;
+        streams = sink.write_cons(item, streams)?;
+    }
+    sink.write_tuple(&[
+        tag, reply, fields, pushes, navigation, render_gen, flashes, streams,
+    ])
+}
+
+fn encode_stream_op<S: TermSink>(sink: &mut S, op: &StreamOp) -> Result<RawWord, EncodeError> {
+    match op {
+        StreamOp::Stream {
+            name,
+            fingerprint,
+            rows,
+            insert,
+            reset,
+        } => {
+            let tag = sink.intern_cached_atom(&ATOM_STREAM)?;
+            let name = intern_static_key(sink, name)?;
+            let fingerprint = sink.write_i64(*fingerprint as i64)?;
+            let mut rows_tail = RawWord::nil();
+            for (dom_id, row) in rows.iter().rev() {
+                let dom_id = sink.write_binary(dom_id.as_bytes())?;
+                let row = encode_dynamics_ref(sink, row)?;
+                let pair = sink.write_tuple(&[dom_id, row])?;
+                rows_tail = sink.write_cons(pair, rows_tail)?;
+            }
+            let options = encode_insert_options(sink, *insert, *reset)?;
+            sink.write_tuple(&[tag, name, fingerprint, rows_tail, options])
+        }
+        StreamOp::Insert {
+            name,
+            fingerprint,
+            dom_id,
+            row,
+            insert,
+        } => {
+            let tag = sink.intern_cached_atom(&ATOM_INSERT)?;
+            let name = intern_static_key(sink, name)?;
+            let fingerprint = sink.write_i64(*fingerprint as i64)?;
+            let dom_id = sink.write_binary(dom_id.as_bytes())?;
+            let row = encode_dynamics_ref(sink, row)?;
+            let options = encode_insert_options(sink, *insert, false)?;
+            sink.write_tuple(&[tag, name, fingerprint, dom_id, row, options])
+        }
+        StreamOp::Delete { name, dom_id } => {
+            let tag = sink.intern_cached_atom(&ATOM_DELETE)?;
+            let name = intern_static_key(sink, name)?;
+            let dom_id = sink.write_binary(dom_id.as_bytes())?;
+            sink.write_tuple(&[tag, name, dom_id])
+        }
+    }
+}
+
+fn encode_insert_options<S: TermSink>(
+    sink: &mut S,
+    insert: StreamInsert,
+    reset: bool,
+) -> Result<RawWord, EncodeError> {
+    let mut options = RawWord::nil();
+    let mut option = |sink: &mut S, key: &CachedAtomKey, value: RawWord| {
+        let key = sink.intern_cached_atom(key)?;
+        let pair = sink.write_tuple(&[key, value])?;
+        options = sink.write_cons(pair, options)?;
+        Ok::<_, EncodeError>(())
+    };
+    if reset {
+        option(sink, &ATOM_RESET, RawWord::atom(ATOM_TRUE))?;
+    }
+    if insert.update_only {
+        option(sink, &ATOM_UPDATE_ONLY, RawWord::atom(ATOM_TRUE))?;
+    }
+    if let Some(limit) = insert.limit {
+        let limit = sink.write_i64(limit)?;
+        option(sink, &ATOM_LIMIT, limit)?;
+    }
+    if insert.at != -1 {
+        let at = sink.write_i64(insert.at)?;
+        option(sink, &ATOM_AT, at)?;
+    }
+    Ok(options)
 }
 
 fn encode_statics<S: TermSink>(sink: &mut S, segments: &[&str]) -> Result<RawWord, EncodeError> {
@@ -823,6 +974,18 @@ fn encode_dynamics<S: TermSink>(
     let mut tail = RawWord::nil();
     for v in values.into_iter().rev() {
         let head = encode_dynamic(sink, v)?;
+        tail = sink.write_cons(head, tail)?;
+    }
+    Ok(tail)
+}
+
+fn encode_dynamics_ref<S: TermSink>(
+    sink: &mut S,
+    values: &[Dynamic],
+) -> Result<RawWord, EncodeError> {
+    let mut tail = RawWord::nil();
+    for v in values.iter().rev() {
+        let head = encode_dynamic_ref(sink, v)?;
         tail = sink.write_cons(head, tail)?;
     }
     Ok(tail)
@@ -871,6 +1034,67 @@ fn encode_dynamic<S: TermSink>(sink: &mut S, v: Dynamic) -> Result<RawWord, Enco
                 rows_tail = sink.write_cons(dyns, rows_tail)?;
             }
             sink.write_tuple(&[tag, statics, fingerprint, rows_tail])
+        }
+        D::Stream(stream) => {
+            let tag = sink.intern_cached_atom(&ATOM_STREAM)?;
+            let name = intern_static_key(sink, stream.name)?;
+            let statics = encode_statics(sink, stream.statics)?;
+            let fingerprint = sink.write_i64(stream.fingerprint as i64)?;
+            let id_slot = sink.write_i64(stream.id_slot as i64)?;
+            sink.write_tuple(&[tag, name, statics, fingerprint, id_slot])
+        }
+    }
+}
+
+fn encode_dynamic_ref<S: TermSink>(sink: &mut S, v: &Dynamic) -> Result<RawWord, EncodeError> {
+    match &v.0 {
+        D::Unchanged => sink.intern_cached_atom(&ATOM_NIL),
+        D::Empty => sink.write_binary(&[]),
+        D::InlineAscii { buf, len } => sink.write_binary(&buf[..usize::from(*len)]),
+        D::Text(s) => sink.write_binary(s.as_bytes()),
+        D::Rendered(p) => {
+            let tag = sink.intern_cached_atom(&ATOM_RENDERED)?;
+            let statics = encode_statics(sink, p.statics)?;
+            let fingerprint = sink.write_i64(p.fingerprint as i64)?;
+            let root = RawWord::atom(if p.root { ATOM_TRUE } else { ATOM_FALSE });
+            let dynamics = encode_dynamics_ref(sink, &p.dynamics)?;
+            sink.write_tuple(&[tag, statics, fingerprint, root, dynamics])
+        }
+        D::Rows(rows) => {
+            let tag = sink.intern_cached_atom(&ATOM_ROWS)?;
+            let statics = encode_statics(sink, rows.statics)?;
+            let fingerprint = sink.write_i64(rows.fingerprint as i64)?;
+            let mut entries_tail = RawWord::nil();
+            for (key, snapshot, dyns) in rows.entries.iter().rev() {
+                let key = match key {
+                    RowKey::Integer(v) => sink.write_i64(*v)?,
+                    RowKey::Text(v) => sink.write_binary(v.as_bytes())?,
+                };
+                let snapshot = encode_value(sink, snapshot)?;
+                let dyns = encode_dynamics_ref(sink, dyns)?;
+                let tup = sink.write_tuple(&[key, snapshot, dyns])?;
+                entries_tail = sink.write_cons(tup, entries_tail)?;
+            }
+            sink.write_tuple(&[tag, statics, fingerprint, entries_tail])
+        }
+        D::StaticRows(rows) => {
+            let tag = sink.intern_cached_atom(&ATOM_STATIC_ROWS)?;
+            let statics = encode_statics(sink, rows.statics)?;
+            let fingerprint = sink.write_i64(rows.fingerprint as i64)?;
+            let mut rows_tail = RawWord::nil();
+            for dyns in rows.rows.iter().rev() {
+                let dyns = encode_dynamics_ref(sink, dyns)?;
+                rows_tail = sink.write_cons(dyns, rows_tail)?;
+            }
+            sink.write_tuple(&[tag, statics, fingerprint, rows_tail])
+        }
+        D::Stream(stream) => {
+            let tag = sink.intern_cached_atom(&ATOM_STREAM)?;
+            let name = intern_static_key(sink, stream.name)?;
+            let statics = encode_statics(sink, stream.statics)?;
+            let fingerprint = sink.write_i64(stream.fingerprint as i64)?;
+            let id_slot = sink.write_i64(stream.id_slot as i64)?;
+            sink.write_tuple(&[tag, name, statics, fingerprint, id_slot])
         }
     }
 }
@@ -1308,6 +1532,10 @@ mod leaf {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/streams/budget.rs"]
+mod stream_budget_tests;
 
 #[cfg(test)]
 mod tests {

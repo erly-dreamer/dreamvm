@@ -60,7 +60,9 @@ defmodule DreamVM.LiveView.Adapter do
   `DreamVM.LiveView.Adapter` directly in the router with
   `session: %{"dreamvm_view" => "my_view"}` remains supported as a fallback.
   """
-  @compile {:no_warn_undefined, [:dreamvm_liveview, Phoenix.LiveView, Phoenix.Component]}
+  @compile {:no_warn_undefined,
+            [:dreamvm_liveview, Phoenix.LiveView, Phoenix.Component, Phoenix.HTML,
+             Phoenix.LiveView.LiveStream]}
 
   # Phoenix remains the sole socket, callback-process and diff owner.
   @doc false
@@ -91,8 +93,14 @@ defmodule DreamVM.LiveView.Adapter do
     reloaded = is_map_key(assigns[:__changed__] || %{}, :__dreamvm_render_gen__)
     rendered(statics, fingerprint, root, fn track ->
       # One native preparation owns every selected nested subtree and row.
-      :dreamvm_liveview.render_dynamics_paired(key, assigns, track and not reloaded, render_gen)
-      |> Enum.map(&prepare_dynamic(&1, reloaded))
+      effective_track = track and not reloaded
+      :dreamvm_liveview.render_dynamics_paired(key, assigns, effective_track, render_gen)
+      |> Enum.map(fn
+        {:stream, name, row_statics, row_fingerprint, id_slot} ->
+          stream_comprehension(assigns, name, row_statics, row_fingerprint, id_slot, reloaded)
+        dynamic ->
+          prepare_dynamic(dynamic, reloaded)
+      end)
     end)
   end
 
@@ -125,15 +133,29 @@ defmodule DreamVM.LiveView.Adapter do
     {:noreply, socket}
   end
 
-  defp finish(socket, {:ready, reply, updates, pushes, navigation, render_gen, flashes})
-       when is_map(updates) and is_list(pushes) and is_list(flashes) do
-    updates = Map.drop(updates, [:flash, :live_action,
+  defp finish(socket, {:ready, reply, updates, pushes, navigation, render_gen, flashes, streams})
+       when is_map(updates) and is_list(pushes) and is_list(flashes) and is_list(streams) do
+    updates = Map.drop(updates, [:flash, :live_action, :streams,
                                   :__dreamvm_view__, :__dreamvm_connected__, :__dreamvm_render_gen__])
     socket = Phoenix.Component.assign(socket, updates)
     socket =
       if render_gen,
         do: Phoenix.Component.assign(socket, :__dreamvm_render_gen__, render_gen),
         else: socket
+    socket = Enum.reduce(streams, socket, fn
+      {:stream, name, fingerprint, rows, opts}, socket ->
+        reject_incompatible_stream_configure(socket, name)
+        rows = for {dom_id, dynamics} <- rows, do: stream_row(dom_id, fingerprint, dynamics)
+        Phoenix.LiveView.stream(socket, name, rows,
+          [dom_id: &__MODULE__.__stream_dom_id__/1] ++ opts)
+      {:insert, name, fingerprint, dom_id, dynamics, opts}, socket ->
+        reject_incompatible_stream_configure(socket, name)
+        Phoenix.LiveView.stream_insert(socket, name,
+          stream_row(dom_id, fingerprint, dynamics), opts)
+      {:delete, name, dom_id}, socket ->
+        reject_incompatible_stream_configure(socket, name)
+        Phoenix.LiveView.stream_delete_by_dom_id(socket, name, dom_id)
+    end)
     socket = Enum.reduce(pushes, socket, fn {event, payload}, socket ->
       Phoenix.LiveView.push_event(socket, event, Map.new(payload))
     end)
@@ -199,6 +221,65 @@ defmodule DreamVM.LiveView.Adapter do
 
     keys = Map.keys(assign_flash) ++ Map.keys(temp_flash)
     keys |> Enum.uniq() |> Enum.reduce(socket, &Phoenix.LiveView.clear_flash(&2, &1))
+  end
+
+  defp reject_incompatible_stream_configure(socket, name) do
+    our_dom_id = &__MODULE__.__stream_dom_id__/1
+    streams = socket.assigns[:streams] || %{}
+    configured = get_in(streams, [:__configured__, name])
+    configured_ok? =
+      case configured do
+        nil -> true
+        opts when is_list(opts) -> Keyword.fetch(opts, :dom_id) in [:error, {:ok, our_dom_id}]
+        _ -> false
+      end
+    stream_ok? =
+      case Map.fetch(streams, name) do
+        :error -> true
+        {:ok, %{__struct__: Phoenix.LiveView.LiveStream, dom_id: ^our_dom_id}} -> true
+        _ -> false
+      end
+
+    unless configured_ok? and stream_ok? do
+      raise ArgumentError,
+        "stream #{inspect(name)} has an incompatible :dom_id; " <>
+        "DREAM owns the DOM ID mapping and stream_configure must not override it"
+    end
+  end
+
+  defp stream_row(dom_id, fingerprint, dynamics),
+    do: %{id: dom_id, fingerprint: fingerprint, dynamics: dynamics}
+
+  @doc false
+  def __stream_dom_id__(%{id: dom_id}), do: dom_id
+
+  defp stream_comprehension(assigns, name, statics, fingerprint, id_slot, reloaded) do
+    stream =
+      case assigns do
+        %{streams: %{^name => %{__struct__: Phoenix.LiveView.LiveStream} = stream}} -> stream
+        %{streams: %{^name => other}} ->
+          raise ArgumentError,
+            "expected a Phoenix.LiveView.LiveStream for stream #{inspect(name)}, " <>
+            "got: #{inspect(other)}"
+        _ -> raise ArgumentError, "no stream with name #{inspect(name)} previously defined"
+      end
+    stream = Phoenix.LiveView.LiveStream.mark_consumable(stream)
+    entries = for {dom_id, row} <- stream do
+      prepared = case row do
+        %{fingerprint: ^fingerprint, dynamics: dynamics} ->
+          escaped_id = dom_id |> Phoenix.HTML.html_escape() |> Phoenix.HTML.safe_to_string()
+          dynamics
+          |> Enum.map(&prepare_dynamic(&1, reloaded))
+          |> List.insert_at(id_slot, " id=\"" <> escaped_id <> "\"")
+        _ -> raise ArgumentError,
+               "stream #{inspect(name)} row #{inspect(dom_id)} was not rendered by its row template"
+      end
+      {nil, %{}, fn _vars_changed, _track -> prepared end}
+    end
+    Phoenix.LiveView.LiveStream.annotate_comprehension(
+      %{__struct__: Phoenix.LiveView.Comprehension, static: statics, fingerprint: fingerprint,
+        has_key?: false, entries: entries, stream: nil},
+      stream)
   end
 
   defp rendered(statics, fingerprint, root, dynamic) do

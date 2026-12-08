@@ -1,0 +1,5 @@
+error: a stream row must have a single direct root element
+ --> tests/ui/fail_stream_row_roots.rs:8:21
+  |
+8 |         heex!(Self, "<li id={@stream_dom_id}></li><li></li>");
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

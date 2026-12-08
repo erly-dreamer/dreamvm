@@ -1,0 +1,5 @@
+error: `:streams` is owned by Phoenix LiveView; declare a `LiveStream<Row>` field named after the stream and queue rows with `ViewReady::stream` or `ViewEffects::stream`
+ --> tests/ui/fail_assigns_reserved_streams.rs:9:9
+  |
+9 |     pub streams: Vec<String>,
+  |         ^^^^^^^

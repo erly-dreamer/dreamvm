@@ -2,7 +2,8 @@
 //!
 //! Phoenix owns assigns, lifecycle, navigation and DOM diffs. Rust callbacks
 //! decode bounded declared fields and prepare escaped structural dynamics.
-//! Stateless components and keyed rows are ordinary Phoenix render values;
+//! Stateless components and keyed rows are ordinary Phoenix render values, and
+//! a [`LiveStream`] hands rows rendered once in Rust to Phoenix's own streams;
 //! no Rust state registry or second DOM protocol is created.
 //!
 //! ```
@@ -58,10 +59,13 @@ pub use html::{
 };
 #[doc(hidden)]
 pub use inventory;
-pub use render::{Component, ComponentAssigns, Dynamic, KeyedRows, RenderField, RowKey, Template};
+pub use render::{
+    Component, ComponentAssigns, Dynamic, KeyedRows, LiveStream, RenderField, RowKey, StreamKey,
+    StreamRow, Template,
+};
 pub use view::{
-    EventOutcome, FlashOp, HostAssign, LiveView, LiveViewError, MountCtx, Never, NoEvent, NoInfo,
-    ViewCtx, ViewEffects, ViewReady, ViewStep,
+    EventOutcome, FlashOp, HostAssign, LiveView, LiveViewError, MAX_STREAM_DOM_ID_BYTES, MountCtx,
+    Never, NoEvent, NoInfo, StreamInsert, ViewCtx, ViewEffects, ViewReady, ViewStep,
 };
 
 use dreamvm::__private::core_heap::binary::ON_HEAP_BIN_LIMIT;
@@ -704,12 +708,17 @@ impl<'call> Payload<'call> {
     }
 
     pub(crate) fn changed(self, key: &'static str) -> Result<bool, ViewError> {
+        self.tracked_change(key)
+            .map(|changed| changed.unwrap_or(true))
+    }
+
+    fn tracked_change(self, key: &'static str) -> Result<Option<bool>, ViewError> {
         let b = self.budget;
         b.nodes(1)?;
         self.value
             .with_atom_map_value_budgeted(&atom("__changed__"), &b.lookups, |changes| {
                 if changes.as_atom()?.is_some_and(|a| a.as_str() == "nil") {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 if !changes.is_map()? {
                     return Err(ViewError::InvalidField);
@@ -717,9 +726,35 @@ impl<'call> Payload<'call> {
                 b.nodes(1)?;
                 changes
                     .with_atom_map_value_budgeted(&atom(key), &b.lookups, |_| true)
-                    .map(|v| v.unwrap_or(false))
+                    .map(|v| Some(v.is_some()))
             })?
-            .unwrap_or(Ok(true))
+            .unwrap_or(Ok(None))
+    }
+
+    pub(crate) fn stream_field_changed(self, name: &'static str) -> Result<bool, ViewError> {
+        let b = self.budget;
+        match self.tracked_change("streams")? {
+            None => return Ok(true),
+            Some(false) => return Ok(false),
+            Some(true) => {}
+        }
+        b.nodes(4)?;
+        let name_atom = atom(name);
+        self.value
+            .with_atom_map_value_budgeted(&atom("streams"), &b.lookups, |streams| {
+                streams
+                    .with_atom_map_value_budgeted(&atom("__changed__"), &b.lookups, |changed| {
+                        changed
+                            .with_atom_map_value_budgeted(&atom("map"), &b.lookups, |inner| {
+                                inner
+                                    .with_atom_map_value_budgeted(&name_atom, &b.lookups, |_| true)
+                                    .map(|v| v.unwrap_or(false))
+                            })?
+                            .unwrap_or(Ok(false))
+                    })?
+                    .unwrap_or(Ok(false))
+            })?
+            .unwrap_or(Ok(false))
     }
 
     pub(crate) fn connected_flag(self) -> Result<Option<bool>, ViewError> {
@@ -775,9 +810,10 @@ pub mod prelude {
     pub use crate::{
         Assigns, AttributeHref, AttributeNumber, AttributeText, Component, ComponentAssigns,
         Dynamic, EventOutcome, ExternalUrl, Field, FlashOp, HostAssign, Href, InternalRoute,
-        KeyedRows, Limits, LiveEvent, LiveView, LiveViewError, MountCtx, Never, NoEvent, NoInfo,
-        Payload, ProjectionBudget, RowKey, SvgNumber, SvgPath, Template, Translate, Value, ViewBox,
-        ViewCtx, ViewEffects, ViewError, ViewReady, ViewStep, heex, heex_svg, register_live_view,
+        KeyedRows, Limits, LiveEvent, LiveStream, LiveView, LiveViewError, MountCtx, Never,
+        NoEvent, NoInfo, Payload, ProjectionBudget, RowKey, StreamInsert, StreamKey, StreamRow,
+        SvgNumber, SvgPath, Template, Translate, Value, ViewBox, ViewCtx, ViewEffects, ViewError,
+        ViewReady, ViewStep, heex, heex_svg, register_live_view,
     };
 }
 
@@ -831,7 +867,10 @@ pub mod __private {
         attribute_boolean, attribute_href, attribute_number, attribute_route, attribute_svg_path,
         attribute_text, attribute_translate, attribute_view_box,
     };
-    pub use crate::render::{ContentContext, Slot, project_slot, render_content, render_text};
+    pub use crate::render::{
+        ContentContext, Slot, StreamKey, StreamRows, StreamSlot, project_slot, render_content,
+        render_text, stream_slot,
+    };
     pub use dreamvm::__private::core_bif::dev_abi::{DevLiveViewSpec, HostStaticLiveViewName};
 }
 
@@ -1216,10 +1255,46 @@ mod doc_pages {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    use dreamvm::__private::core_bif::RegionOwnerBifExt;
+    use dreamvm::__private::core_heap::RegionOwner;
+    use dreamvm::__private::core_heap::flatmap::alloc_flatmap_pairs_raw;
     use dreamvm::__private::core_heap::hamt::{
         HamtNodeView, champ_header, champ_meta_word, decode_hamt_node,
     };
     use dreamvm::__private::core_word::{SPACE_YOUNG, TAG_BOXED};
+
+    #[test]
+    fn full_render_includes_streams_with_an_empty_change_set() {
+        let atoms = AtomTable::with_bootstrap();
+        let atom_word = |name| RawWord::atom(atoms.intern(name));
+        let changed = atom_word("__changed__");
+        let mut owner = RegionOwner::with_capacity(128, 16);
+        let (raw, overflow) = owner
+            .with_bif_ctx(|ctx| {
+                let empty = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+                let set =
+                    alloc_flatmap_pairs_raw(&mut ctx.heap, &[(atom_word("map"), empty)]).unwrap();
+                let streams = alloc_flatmap_pairs_raw(&mut ctx.heap, &[(changed, set)]).unwrap();
+                let mut fields = [(changed, atom_word("nil")), (atom_word("streams"), streams)];
+                fields.sort_unstable_by_key(|(key, _)| key.0);
+                alloc_flatmap_pairs_raw(&mut ctx.heap, &fields).unwrap()
+            })
+            .unwrap();
+        let b = ProjectionBudget::default();
+        let value = MapValueRef {
+            spaces: [&owner.young[..owner.young_top], &[], &[], &[]],
+            overflow: overflow
+                .as_ref()
+                .map_or(&[], |scratch| scratch.words.as_slice()),
+            bins: &owner.bins,
+            atoms: &atoms,
+            raw,
+        };
+        assert_eq!(
+            Payload { value, budget: &b }.stream_field_changed("items"),
+            Ok(true)
+        );
+    }
 
     #[test]
     fn hamt_lookup_rejects_excessive_depth_instead_of_returning_none() {
@@ -1331,6 +1406,7 @@ mod unit_tests {
             statics: &["<a>", "</a>"],
             fingerprint: 1,
             root: false,
+            stream_id_slot: None,
             slots: &[],
         };
         assert_eq!(

@@ -107,6 +107,7 @@ mod view {
         Atom,
         u64,
         Vec<OwnedTerm>,
+        Vec<OwnedTerm>,
     );
 }
 
@@ -170,6 +171,7 @@ mod long_view {
         Atom,
         u64,
         Vec<OwnedTerm>,
+        Vec<OwnedTerm>,
     );
 }
 
@@ -183,7 +185,7 @@ fn host_assign_reads_present_absent_and_nil_keys() {
         ),
         (atom("nil_key"), OwnedTerm::encode(&atom("nil")).unwrap()),
     ]);
-    let (tag, _, result, _, _, _, _) = view::mount_blocking(
+    let (tag, _, result, _, _, _, _, _) = view::mount_blocking(
         vm.node(),
         "host_assigns_view".into(),
         HashMap::new(),
@@ -208,7 +210,7 @@ fn host_assign_reads_present_absent_and_nil_keys() {
 fn host_assign_rejects_oversized_key() {
     let vm = Vm::start_blocking(VmConfig::new()).unwrap();
     let long_key = "k".repeat(256);
-    let (tag, _, result, _, _, _, _) = long_view::mount_blocking(
+    let (tag, _, result, _, _, _, _, _) = long_view::mount_blocking(
         vm.node(),
         "long_key_view".into(),
         HashMap::from([("key".to_owned(), long_key)]),

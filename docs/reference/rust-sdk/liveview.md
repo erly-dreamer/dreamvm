@@ -30,6 +30,9 @@ vulnerabilities. Applications pinning a different Phoenix or LiveView graph
 should qualify their locked graph against their target browser and transport
 behavior.
 
+`just liveview-flash-parity` and `just liveview-stream-parity` check the
+adapter's flash and stream behavior on LiveView 1.1.30 and 1.2.14.
+
 ## Default phase admission budgets
 
 Every projection and render phase is bounded by `dreamvm_liveview::Limits`
@@ -139,11 +142,45 @@ authority, `#fragment`, and `?query` forms. Both reject `javascript:`, `data:`,
 protocol-relative `//`, and other unsafe schemes. This catches entity-encoded
 XSS vectors like `&#106;avascript:alert(1)` at expansion time.
 
+### LiveStream fields
+
+A `LiveStream<Row>` field declares a Phoenix-owned stream collection.
+`#[derive(Assigns)]` generates a `StreamKey<Row>` constant for that field,
+such as `Chat::MESSAGES`. Pass the key to `ViewReady::stream`,
+`stream_reset`, `stream_insert`, `stream_clear`, or
+`stream_delete_by_dom_id`, or to the same methods on `ViewEffects`.
+Phoenix applies the operations and prunes pending rows after each render.
+
+Each `LiveStream<Row>` field occupies a content slot in `heex!`. The field
+name becomes the stream name in `@streams`. The template validates at
+compile time that the stream slot's immediate parent has a non-empty static `id` and
+`phx-update="stream"`, and that no stream field is placed more than once.
+The row type implements `StreamRow` with a `heex!` template containing
+one direct root element with `id={@stream_dom_id}`. The adapter escapes and
+inserts the operation's DOM ID in that slot. Row assigns provide the other
+template fields.
+
+`StreamInsert` controls row placement: `StreamInsert::append()` (default,
+`at: -1`), `prepend()` (`at: 0`), `.with_limit(n)` (cap the collection),
+and `.update_only()` (skip if the DOM ID is not already present).
+`stream_reset` replaces the entire collection; `stream_clear` removes all
+rows without inserting any.
+
+For deletion, derive the stream-scoped DOM ID from an application key on
+the server. Empty IDs, IDs longer than 65,536 bytes, and IDs containing
+Unicode whitespace or control characters return `ViewError::InvalidField`.
+
+| Container | Rows owned by | Rust access | Use when |
+|---|---|---|---|
+| `KeyedRows<R>` | Rust assigns | `get`, `iter`, `get_mut` | The view inspects or sorts rows |
+| `LiveStream<R>` | Phoenix socket | None (pending ops only) | Large or append-only lists |
+
 ### Reserved assign field names
 
-`#[derive(Assigns)]` rejects the field names `flash` and `live_action` with
-a diagnostic pointing to `ctx.put_flash(...)` and `ctx.live_action()`
-respectively, since Phoenix owns those socket assigns.
+`#[derive(Assigns)]` rejects the field names `flash`, `live_action`, and
+`streams` with diagnostics pointing to their typed alternatives
+(`ctx.put_flash(...)`, `ctx.live_action()`, and `LiveStream<Row>`
+respectively), since Phoenix owns those socket assigns.
 
 ### Allowed and disallowed elements
 
@@ -222,14 +259,15 @@ Additional rules:
 ## Native term decode diagnostics
 
 The native codecs behind `Decode` (`RowKey`, `KeyedRows<A>`, and the text
-wrappers `InternalRoute`, `ExternalUrl`, `Href`, `SvgNumber`, `ViewBox`,
-`Translate`) report malformed BEAM terms as `dreamvm::codec::DecodeError` and
-never return partial values. Text wrappers name themselves on failure:
-`WrongType` with `expected` set to `"validated internal route"`, `"validated
-external URL"`, `"validated href"`, `"validated SVG number"`, `"validated SVG
-viewBox"`, or `"validated SVG translate"`, and `actual` of `"invalid text"` (or
-`"oversized binary"` for a route/URL past its 65,536-byte cap). `RowKey` keeps the
-integer decoder's diagnostics: an integer past `i64` reports
+wrappers `InternalRoute`, `ExternalUrl`, `Href`, `SvgNumber`, `SvgPath`,
+`ViewBox`, `Translate`) report malformed BEAM terms as
+`dreamvm::codec::DecodeError` and never return partial values. Text wrappers
+name themselves on failure: `WrongType` with `expected` set to `"validated
+internal route"`, `"validated external URL"`, `"validated href"`, `"validated
+SVG number"`, `"validated SVG path"`, `"validated SVG viewBox"`, or `"validated
+SVG translate"`, and `actual` of `"invalid text"` (or `"oversized binary"` for
+a route/URL/path past its 65,536-byte cap). `RowKey` keeps the integer
+decoder's diagnostics: an integer past `i64` reports
 `OutOfRange { target: "i64" }`, non-UTF-8 key bytes report `InvalidUtf8`, and
 any other shape reports a generic `WrongType`.
 

@@ -26,21 +26,35 @@ use dreamvm_host_runtime::dev_reload::{DevCrateReloadReport, DevReloadError};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 type Header = (Vec<String>, i64, bool);
-/// `{ready, Reply, Assigns, Pushes, Navigation, RenderGen}`.
 type Ready = (
     Atom,
     Atom,
-    HashMap<Atom, i64>,
+    HashMap<Atom, OwnedTerm>,
     Vec<u64>,
     Atom,
     u64,
     Vec<u64>,
+    Vec<OwnedTerm>,
 );
+
+type StreamOp = (Atom, Atom, i64, Vec<(String, Vec<String>)>, Vec<OwnedTerm>);
+type StreamDescriptor = (Atom, Atom, Vec<String>, i64, i64);
 
 #[derive(Encode, Clone, Copy)]
 struct Counts {
     count: i64,
     total: i64,
+}
+
+#[beam_module("dreamvm_liveview")]
+mod stream_view {
+    #[import]
+    pub(super) fn render_dynamics_paired(
+        key: String,
+        assigns: HashMap<Atom, OwnedTerm>,
+        track: bool,
+        render_gen: u64,
+    ) -> Vec<OwnedTerm>;
 }
 
 #[beam_module("dreamvm_liveview")]
@@ -107,17 +121,23 @@ register_live_view!(View{index});
     source
 }
 
-/// A view whose only assign is `field`. Its `add` event asks the `gate` service
-/// how much to add, and stays suspended until that answers.
+/// A view that inserts a row after its suspended `add` event receives a reply.
 fn gated_view(field: &str) -> String {
+    let tag = if field == "count" { "li" } else { "article" };
     format!(
-        r#"use dreamvm::prelude::*;
+        r##"use dreamvm::prelude::*;
 use dreamvm_liveview::prelude::*;
 #[derive(Encode, Decode, Request)]
 #[reply(i64)]
 pub enum Gate {{ Amount }}
 #[derive(Assigns)]
-pub struct Page {{ pub {field}: i64 }}
+pub struct Row {{ pub value: i64 }}
+impl StreamRow for Row {{
+    const TEMPLATE: &'static Template<Self> =
+        heex!(Self, "<{tag} id={{@stream_dom_id}}>{{@value}}</{tag}>");
+}}
+#[derive(Assigns)]
+pub struct Page {{ pub {field}: i64, pub items: LiveStream<Row> }}
 #[derive(LiveEvent)]
 pub enum Event {{ Add }}
 pub struct Gated;
@@ -127,11 +147,13 @@ impl LiveView for Gated {{
     type Event = Event;
     type Info = NoInfo;
     fn template() -> &'static Template<Page> {{
-        heex!(Page, "<p id=\"{field}\">{{@{field}}}</p>")
+        heex!(Page, r#"<div id="{field}" phx-update="stream">{{@items}}</div>"#)
     }}
-    fn mount(_: Payload<'_>, _: Payload<'_>, _: Payload<'_>, ctx: &MountCtx<'_>)
+    fn mount(_: Payload<'_>, _: Payload<'_>, _: Payload<'_>, _: &MountCtx<'_>)
         -> Result<ViewStep<Page>, ViewError> {{
-        Ok(ctx.ready(Page {{ {field}: 1 }}))
+        Ok(ViewReady::new(Page {{ {field}: 1, items: LiveStream::new() }})
+            .stream(Page::ITEMS, [("row-1", Row {{ value: 1 }})], StreamInsert::default())?
+            .into())
     }}
     async fn handle_event(event: Event, mut page: Page, ctx: &mut ViewCtx<'_>)
         -> Result<ViewReady<Page>, LiveViewError> {{
@@ -139,11 +161,13 @@ impl LiveView for Gated {{
         page.{field} += ctx
             .call(atom("gate"), Gate::Amount, std::time::Duration::from_secs(120))
             .await?;
-        Ok(ViewReady::new(page))
+        let value = page.{field};
+        Ok(ViewReady::new(page)
+            .stream_insert(Page::ITEMS, "row-2", Row {{ value }}, StreamInsert::default())?)
     }}
 }}
 register_live_view!(Gated);
-"#
+"##
     )
 }
 
@@ -277,8 +301,8 @@ fn leaf_views_reload_independently_and_keep_old_render_closures() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
-/// A reload renames the view's only assign while a callback of the old code
-/// waits. Its result has the old field, which only the old code can render.
+/// A suspended callback queues a row using the same template generation
+/// that mounted its stream, even after a new row template is published.
 fn suspended_callback_keeps_its_generation(vm: &Vm, leaves: &leaf::Leaves) {
     let (callers, waiting) = mpsc::channel();
     vm.node()
@@ -289,7 +313,10 @@ fn suspended_callback_keeps_its_generation(vm: &Vm, leaves: &leaf::Leaves) {
         leaves.load("lv_gated", &[("lib.rs", &source)]).unwrap();
     };
     load("count");
-    let (_, _, _, _, _, old, _) = mount(vm, "gated").unwrap();
+    let (_, _, old_assigns, _, _, old, _, initial) = mount(vm, "gated").unwrap();
+    let (tag, name, old_fp, rows, _) = initial[0].decode::<StreamOp>().unwrap();
+    assert_eq!((tag, name), (atom("stream"), atom("items")));
+    assert_eq!(rows, [("row-1".into(), vec!["1".into()])]);
     std::thread::scope(|scope| {
         let callback = scope.spawn(|| {
             view::handle_event_blocking(
@@ -303,17 +330,56 @@ fn suspended_callback_keeps_its_generation(vm: &Vm, leaves: &leaf::Leaves) {
         });
         let reply_to = waiting.recv_timeout(TIMEOUT).unwrap();
         load("total");
-        let (_, _, assigns, _, _, new, _) = mount(vm, "gated").unwrap();
-        assert_eq!(assigns, HashMap::from([(atom("total"), 1)]));
+        let (_, _, new_assigns, _, _, new, _, new_ops) = mount(vm, "gated").unwrap();
+        assert_eq!(new_assigns[&atom("total")].as_i64(), Some(1));
         assert_ne!(old, new);
-        assert_eq!(header(vm, "gated", new).0[0], "<p id=\"total\">");
+        let (_, _, new_fp, rows, _) = new_ops[0].decode::<StreamOp>().unwrap();
+        assert_ne!(old_fp, new_fp);
+        assert_eq!(rows, [("row-1".into(), vec!["1".into()])]);
 
         vm.node().reply(reply_to, 6_i64).unwrap();
-        let (_, _, assigns, _, _, finished, _) = callback.join().unwrap().unwrap();
-        assert_eq!(assigns, HashMap::from([(atom("count"), 7)]));
+        let (_, _, assigns, _, _, finished, _, ops) = callback.join().unwrap().unwrap();
+        assert_eq!(assigns[&atom("count")].as_i64(), Some(7));
         assert_eq!(finished, old);
-        assert_eq!(header(vm, "gated", finished).0[0], "<p id=\"count\">");
-        assert_eq!(paired(vm, "gated", finished), ["1"]);
+        type Insert = (Atom, Atom, i64, String, Vec<String>, Vec<OwnedTerm>);
+        let insert = ops[0].decode::<Insert>().unwrap();
+        assert_eq!(
+            insert,
+            (
+                atom("insert"),
+                atom("items"),
+                old_fp,
+                "row-2".into(),
+                vec!["7".into()],
+                vec![]
+            )
+        );
+
+        for (generation, assigns, fp, tag) in [
+            (old, old_assigns, old_fp, "li"),
+            (new, new_assigns, new_fp, "article"),
+        ] {
+            let dynamics = stream_view::render_dynamics_paired_blocking(
+                vm.node(),
+                "gated".into(),
+                assigns,
+                false,
+                generation,
+                TIMEOUT,
+            )
+            .unwrap();
+            let descriptor = dynamics[0].decode::<StreamDescriptor>().unwrap();
+            assert_eq!(
+                descriptor,
+                (
+                    atom("stream"),
+                    atom("items"),
+                    vec![format!("<{tag}"), ">".into(), format!("</{tag}>")],
+                    fp,
+                    0
+                )
+            );
+        }
     });
 }
 

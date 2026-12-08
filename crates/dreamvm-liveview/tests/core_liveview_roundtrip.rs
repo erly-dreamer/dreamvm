@@ -5,7 +5,7 @@
 //! - `> 32`-key `HDR_HAMT_NODE` fallback for both atom-keyed assigns and binary-keyed client payloads,
 //! - Full signed `i64` range (`i64::MIN..=i64::MAX`) asserting both the decoded value and its
 //!   `TAG_SMALL` or boxed `HDR_BIG_INT` representation,
-//! - The `:ready` 7-tuple (including reply, push, navigation, and flash shapes),
+//! - The `:ready` 8-tuple (including reply, push, navigation, and flash shapes),
 //!   `EventOutcome::NoReply` (`nil`), and `EventOutcome::Reply` pairs,
 //! - HTML-escaped `render_dynamics` with `__changed__` map tracking and `[]` rejection
 //!   (the tracked `nil`-atom input is covered separately by `scalar_roundtrip.rs`),
@@ -481,7 +481,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
             .0;
 
         let ready_tup = read_tuple_elems(&turn, mounted_action);
-        assert_eq!(ready_tup.len(), 7);
+        assert_eq!(ready_tup.len(), 8);
         assert_eq!(ready_tup[0], RawWord::atom(atoms.intern("ready")));
         assert_eq!(ready_tup[1], RawWord::atom(atoms.intern("nil")));
         let assigns_map = ready_tup[2];
@@ -508,6 +508,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         assert_eq!(ready_tup[5], RawWord::small(0), "linked into the host");
         let flashes = read_list_elems(&turn, ready_tup[6]);
         assert!(flashes.is_empty(), "no flash ops from mount");
+        assert!(ready_tup[7].is_nil(), "no stream ops from mount");
 
         // Atom keys sit in atom-index order, as in OTP; compare them as a set.
         let kv = read_flatmap_atom_keys_and_vals(&turn, &atoms, assigns_map);
@@ -608,7 +609,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         .expect("bif ctx")
         .0;
     let bump_tup = read_tuple_elems(&owner, bump_out);
-    assert_eq!(bump_tup.len(), 7);
+    assert_eq!(bump_tup.len(), 8);
     assert_eq!(bump_tup[0], RawWord::atom(atoms.intern("ready")));
     assert_eq!(bump_tup[1], RawWord::atom(atoms.intern("nil")));
     let fields_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, bump_tup[2]);
@@ -620,6 +621,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
     assert_eq!(bump_pairs, vec![("zebra".to_owned(), RawWord::small(125))]);
     let bump_flashes = read_list_elems(&owner, bump_tup[6]);
     assert!(bump_flashes.is_empty(), "no flash ops from bump event");
+    assert!(bump_tup[7].is_nil(), "no stream ops from bump event");
 
     let reply_out = owner
         .with_bif_ctx(|ctx| {
@@ -662,7 +664,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         "next & title"
     );
 
-    // `handle_info`: known `toggle_flag` mutates `flag`; unknown atom returns `{:ready, nil, %{}, [], nil, nil}`!
+    // `handle_info`: known `toggle_flag` mutates `flag`; unknown atom returns `{:ready, nil, %{}, [], nil, nil, [], []}`.
     let info_known = owner
         .with_bif_ctx(|ctx| {
             let key_w = alloc_binary_raw(&mut ctx.heap, b"core_dashboard_v2");
@@ -722,7 +724,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         .expect("bif ctx")
         .0;
     let info_unk_tup = read_tuple_elems(&owner, info_unknown);
-    assert_eq!(info_unk_tup.len(), 7);
+    assert_eq!(info_unk_tup.len(), 8);
     assert_eq!(info_unk_tup[0], RawWord::atom(atoms.intern("ready")));
     assert_eq!(info_unk_tup[1], RawWord::atom(atoms.intern("nil")));
     assert!(read_flatmap_atom_keys_and_vals(&owner, &atoms, info_unk_tup[2]).is_empty());
@@ -731,6 +733,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
     assert_eq!(info_unk_tup[5], RawWord::atom(atoms.intern("nil")));
     let info_flashes = read_list_elems(&owner, info_unk_tup[6]);
     assert!(info_flashes.is_empty(), "no flash ops from unknown info");
+    assert!(info_unk_tup[7].is_nil(), "no stream ops from unknown info");
 }
 
 #[test]
@@ -890,7 +893,7 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
         .expect("bif ctx")
         .0;
     let hamt_tup = read_tuple_elems(&owner, hamt_event_res);
-    assert_eq!(hamt_tup.len(), 7);
+    assert_eq!(hamt_tup.len(), 8);
     assert_eq!(hamt_tup[0], RawWord::atom(atoms.intern("ready")));
     assert_eq!(hamt_tup[1], RawWord::atom(atoms.intern("nil")));
     let hamt_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, hamt_tup[2]);
@@ -905,6 +908,7 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
     );
     let hamt_flashes = read_list_elems(&owner, hamt_tup[6]);
     assert!(hamt_flashes.is_empty(), "no flash ops from hamt event");
+    assert!(hamt_tup[7].is_nil(), "no stream ops from hamt event");
 }
 
 #[derive(Assigns, Clone, Debug, PartialEq, Eq)]
@@ -2039,11 +2043,15 @@ fn url_types_decode_shifted_sub_bin_and_overflow() {
 fn svg_path_accepts_empty_and_common_paths() {
     assert_eq!(dreamvm_liveview::SvgPath::parse("").unwrap().as_str(), "");
     assert_eq!(
-        dreamvm_liveview::SvgPath::parse("M0 0L10 20").unwrap().as_str(),
+        dreamvm_liveview::SvgPath::parse("M0 0L10 20")
+            .unwrap()
+            .as_str(),
         "M0 0L10 20",
     );
     assert_eq!(
-        dreamvm_liveview::SvgPath::parse("M 10,20 L 30,40 Z").unwrap().as_str(),
+        dreamvm_liveview::SvgPath::parse("M 10,20 L 30,40 Z")
+            .unwrap()
+            .as_str(),
         "M 10,20 L 30,40 Z",
     );
 }
@@ -2077,7 +2085,10 @@ fn svg_path_max_bytes_boundary() {
 
     let over = format!("M0 0{}", "L1 2".repeat(16_384));
     assert!(over.len() > dreamvm_liveview::html::MAX_SVG_PATH_BYTES);
-    assert!(dreamvm_liveview::SvgPath::parse(&over).is_err(), "over limit must be rejected");
+    assert!(
+        dreamvm_liveview::SvgPath::parse(&over).is_err(),
+        "over limit must be rejected"
+    );
 }
 
 #[test]
@@ -2093,4 +2104,235 @@ fn svg_path_from_str_and_try_from() {
     assert_eq!(p.as_str(), "M0 0");
     let p2 = dreamvm_liveview::SvgPath::try_from("M10 20".to_string()).unwrap();
     assert_eq!(p2.as_str(), "M10 20");
+}
+
+#[test]
+fn svg_path_decode_beam_boundary() {
+    use dreamvm::__private::core_heap::binary::alloc_sub_bin_raw;
+    use dreamvm::codec::DecodeError;
+
+    let atoms = AtomTable::with_bootstrap();
+
+    // Build a valid SVG path that is exactly MAX_SVG_PATH_BYTES (65_536) bytes.
+    let prefix = "M0 0";
+    let segment = "L1 2";
+    let repeats = (dreamvm_liveview::html::MAX_SVG_PATH_BYTES - prefix.len()) / segment.len();
+    let at_cap = format!("{prefix}{}", segment.repeat(repeats));
+    assert_eq!(at_cap.len(), dreamvm_liveview::html::MAX_SVG_PATH_BYTES);
+
+    // 1. Normal heap binary at exactly the cap: must succeed.
+    {
+        let mut owner = RegionOwner::with_capacity(70_000, 64);
+        let raw = owner
+            .with_bif_ctx(|ctx| alloc_binary_raw(&mut ctx.heap, at_cap.as_bytes()))
+            .unwrap()
+            .0;
+        let read = TurnRead::new(
+            [
+                &owner.young[..owner.young_top],
+                &owner.old[..owner.old_top],
+                &owner.lit,
+                &[],
+            ],
+            &owner.bins,
+        );
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(&read, &atoms, &scratch);
+        let svg = dreamvm_liveview::SvgPath::decode_beam(&dec, read.brand(raw))
+            .expect("at-cap path must decode");
+        assert_eq!(svg.as_str(), at_cap);
+    }
+
+    // 2. Normal heap binary one byte over the cap: must fail with "oversized binary".
+    let over_cap = format!("{at_cap}0");
+    assert_eq!(
+        over_cap.len(),
+        dreamvm_liveview::html::MAX_SVG_PATH_BYTES + 1
+    );
+    {
+        let mut owner = RegionOwner::with_capacity(70_000, 64);
+        let raw = owner
+            .with_bif_ctx(|ctx| alloc_binary_raw(&mut ctx.heap, over_cap.as_bytes()))
+            .unwrap()
+            .0;
+        let read = TurnRead::new(
+            [
+                &owner.young[..owner.young_top],
+                &owner.old[..owner.old_top],
+                &owner.lit,
+                &[],
+            ],
+            &owner.bins,
+        );
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(&read, &atoms, &scratch);
+        let err = dreamvm_liveview::SvgPath::decode_beam(&dec, read.brand(raw)).unwrap_err();
+        assert_eq!(
+            err,
+            DecodeError::WrongType {
+                expected: "validated SVG path",
+                actual: "oversized binary",
+            },
+        );
+    }
+
+    // 3. Shifted sub-binary at exactly the cap: must succeed.
+    for spill_overflow in [false, true] {
+        let shifted_backing = shift_bytes_right(at_cap.as_bytes(), 3);
+        let mut owner = RegionOwner::with_capacity(70_000, 64);
+        let (raw, overflow) = owner
+            .with_bif_ctx(|ctx| {
+                let orig = alloc_binary_raw(&mut ctx.heap, &shifted_backing);
+                let saved_top = ctx.heap.young_top;
+                if spill_overflow {
+                    ctx.heap.young_top = ctx.heap.young.len();
+                }
+                let sub = alloc_sub_bin_raw(&mut ctx.heap, 0, 3, orig, 0, at_cap.len())
+                    .expect("shifted sub_bin at cap");
+                if spill_overflow {
+                    ctx.heap.young_top = saved_top;
+                }
+                sub
+            })
+            .unwrap();
+        let read = TurnRead::new(
+            [
+                &owner.young[..owner.young_top],
+                &owner.old[..owner.old_top],
+                &owner.lit,
+                &[],
+            ],
+            &owner.bins,
+        )
+        .with_overflow(overflow.as_ref().map(|o| o.words.as_slice()));
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(&read, &atoms, &scratch);
+        let svg = dreamvm_liveview::SvgPath::decode_beam(&dec, read.brand(raw))
+            .expect("shifted at-cap path must decode");
+        assert_eq!(svg.as_str(), at_cap);
+    }
+
+    // 4. Shifted sub-binary one byte over the cap: must fail.
+    for spill_overflow in [false, true] {
+        let shifted_backing = shift_bytes_right(over_cap.as_bytes(), 3);
+        let mut owner = RegionOwner::with_capacity(70_000, 64);
+        let (raw, overflow) = owner
+            .with_bif_ctx(|ctx| {
+                let orig = alloc_binary_raw(&mut ctx.heap, &shifted_backing);
+                let saved_top = ctx.heap.young_top;
+                if spill_overflow {
+                    ctx.heap.young_top = ctx.heap.young.len();
+                }
+                let sub = alloc_sub_bin_raw(&mut ctx.heap, 0, 3, orig, 0, over_cap.len())
+                    .expect("shifted sub_bin over cap");
+                if spill_overflow {
+                    ctx.heap.young_top = saved_top;
+                }
+                sub
+            })
+            .unwrap();
+        let read = TurnRead::new(
+            [
+                &owner.young[..owner.young_top],
+                &owner.old[..owner.old_top],
+                &owner.lit,
+                &[],
+            ],
+            &owner.bins,
+        )
+        .with_overflow(overflow.as_ref().map(|o| o.words.as_slice()));
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(&read, &atoms, &scratch);
+        let err = dreamvm_liveview::SvgPath::decode_beam(&dec, read.brand(raw)).unwrap_err();
+        assert_eq!(
+            err,
+            DecodeError::WrongType {
+                expected: "validated SVG path",
+                actual: "oversized binary",
+            },
+        );
+    }
+
+    // 5. Non-UTF-8 binary (at cap): must fail with InvalidUtf8.
+    {
+        let mut non_utf8 = vec![0xFFu8; dreamvm_liveview::html::MAX_SVG_PATH_BYTES];
+        non_utf8[0] = b'M';
+        let mut owner = RegionOwner::with_capacity(70_000, 64);
+        let raw = owner
+            .with_bif_ctx(|ctx| alloc_binary_raw(&mut ctx.heap, &non_utf8))
+            .unwrap()
+            .0;
+        let read = TurnRead::new(
+            [
+                &owner.young[..owner.young_top],
+                &owner.old[..owner.old_top],
+                &owner.lit,
+                &[],
+            ],
+            &owner.bins,
+        );
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(&read, &atoms, &scratch);
+        let err = dreamvm_liveview::SvgPath::decode_beam(&dec, read.brand(raw)).unwrap_err();
+        assert_eq!(err, DecodeError::InvalidUtf8);
+    }
+
+    // 6. Invalid UTF-8 at cap via shifted sub-binary.
+    {
+        let non_utf8 = vec![0xFFu8; dreamvm_liveview::html::MAX_SVG_PATH_BYTES];
+        let shifted = shift_bytes_right(&non_utf8, 3);
+        let mut owner = RegionOwner::with_capacity(70_000, 64);
+        let (raw, overflow) = owner
+            .with_bif_ctx(|ctx| {
+                let orig = alloc_binary_raw(&mut ctx.heap, &shifted);
+                alloc_sub_bin_raw(&mut ctx.heap, 0, 3, orig, 0, non_utf8.len())
+                    .expect("shifted non-UTF-8")
+            })
+            .unwrap();
+        let read = TurnRead::new(
+            [
+                &owner.young[..owner.young_top],
+                &owner.old[..owner.old_top],
+                &owner.lit,
+                &[],
+            ],
+            &owner.bins,
+        )
+        .with_overflow(overflow.as_ref().map(|o| o.words.as_slice()));
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(&read, &atoms, &scratch);
+        let err = dreamvm_liveview::SvgPath::decode_beam(&dec, read.brand(raw)).unwrap_err();
+        assert_eq!(err, DecodeError::InvalidUtf8);
+    }
+
+    // 7. Partial-bit (non-byte-aligned bitstring) must be rejected.
+    {
+        let mut owner = RegionOwner::with_capacity(4096, 64);
+        let raw = owner
+            .with_bif_ctx(|ctx| {
+                let orig = alloc_binary_raw(&mut ctx.heap, b"M0 0L1 2");
+                alloc_sub_bin_raw(&mut ctx.heap, 3, 0, orig, 0, 7).expect("bitstring sub_bin")
+            })
+            .unwrap()
+            .0;
+        let read = TurnRead::new(
+            [
+                &owner.young[..owner.young_top],
+                &owner.old[..owner.old_top],
+                &owner.lit,
+                &[],
+            ],
+            &owner.bins,
+        );
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(&read, &atoms, &scratch);
+        let err = dreamvm_liveview::SvgPath::decode_beam(&dec, read.brand(raw)).unwrap_err();
+        assert_eq!(
+            err,
+            DecodeError::WrongType {
+                expected: "UTF-8 binary",
+                actual: "bitstring",
+            },
+        );
+    }
 }

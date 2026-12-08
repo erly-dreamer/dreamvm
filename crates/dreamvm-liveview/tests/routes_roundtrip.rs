@@ -55,7 +55,7 @@ mod view {
         event: String,
         payload: HashMap<String, String>,
         assigns: Routes,
-    ) -> (Atom, Atom, Routes, Vec<u64>, Atom, u64, Vec<u64>);
+    ) -> (Atom, Atom, Routes, Vec<u64>, Atom, u64, Vec<u64>, Vec<u64>);
     #[import]
     pub(super) fn render_dynamics(key: String, assigns: Routes, track: bool) -> Vec<String>;
 }
@@ -70,7 +70,7 @@ fn actual_native_callback_roundtrips_query_key_value_and_fragment_without_reenco
         let original = Routes {
             destination: InternalRoute::parse(source).unwrap(),
         };
-        let (tag, reply, assigns, pushes, navigation, _, _) = view::handle_event_blocking(
+        let (tag, reply, assigns, pushes, navigation, _, _, _) = view::handle_event_blocking(
             vm.node(),
             "opaque_route_contract".into(),
             "noop".into(),

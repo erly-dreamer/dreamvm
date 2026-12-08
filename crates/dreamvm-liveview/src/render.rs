@@ -1,6 +1,7 @@
 //! Eager typed render preparation; the companion's nested closures only read it.
 
 use std::collections::HashSet;
+use std::marker::PhantomData;
 
 use crate::{
     Assigns, Field, ListVisitError, MapValueRef, Payload, ProjectionBudget, Value, ViewError,
@@ -21,18 +22,39 @@ pub enum ContentContext {
 pub struct Template<A: 'static> {
     /// Required outer insertion context, selected by the template macro.
     pub(crate) context: ContentContext,
-    /// One more static segment than dynamic slots.
+    /// Static segments interleaved with assign slots and the stream ID, if any.
     pub(crate) statics: &'static [&'static str],
     /// Deterministic identity of the static shape and slot contexts.
     pub(crate) fingerprint: u64,
     /// True only for a checked single static element root.
     pub(crate) root: bool,
+    pub(crate) stream_id_slot: Option<usize>,
     /// Slots with both owned-assign and scoped socket projection.
     pub(crate) slots: &'static [Slot<A>],
 }
 
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 impl<A: 'static> Template<A> {
-    /// Construct a compiled template, enforcing `statics.len() == slots.len() + 1` at compile time.
+    pub(crate) const fn require_stream_id(&self) -> usize {
+        self.stream_id_slot
+            .expect("a stream row root must declare id={@stream_dom_id}")
+    }
+
+    /// Construct a compiled template and check its slot layout at compile time.
     #[doc(hidden)]
     #[must_use]
     pub const fn __new(
@@ -40,22 +62,50 @@ impl<A: 'static> Template<A> {
         statics: &'static [&'static str],
         fingerprint: u64,
         root: bool,
+        stream_id_slot: Option<usize>,
         slots: &'static [Slot<A>],
     ) -> Self {
         assert!(
-            statics.len() == slots.len() + 1,
-            "Template invariant violated: statics.len() must equal slots.len() + 1"
+            statics.len() == slots.len() + 1 + stream_id_slot.is_some() as usize,
+            "template statics must surround every slot"
         );
+        let mut i = 0;
+        while i < slots.len() {
+            if slots[i].stream.is_some() && !slots[i].in_stream_container {
+                panic!(
+                    "LiveStream slot must be placed inside an element with id and phx-update=\"stream\""
+                );
+            }
+            if slots[i].stream.is_none() && slots[i].in_stream_container {
+                panic!(
+                    "only a LiveStream field may be placed inside a phx-update=\"stream\" container"
+                );
+            }
+            let mut j = i + 1;
+            while j < slots.len() {
+                if slots[i].stream.is_some()
+                    && slots[j].stream.is_some()
+                    && const_str_eq(slots[i].field, slots[j].field)
+                {
+                    panic!(
+                        "the same LiveStream field must not be placed more than once in a template"
+                    );
+                }
+                j += 1;
+            }
+            i += 1;
+        }
         Self {
             context,
             statics,
             fingerprint,
             root,
+            stream_id_slot,
             slots,
         }
     }
 
-    /// Compiled static HTML/SVG segments (`statics().len() == slot_count() + 1`).
+    /// Compiled static HTML/SVG segments surrounding the slots.
     #[must_use]
     pub const fn statics(&self) -> &'static [&'static str] {
         self.statics
@@ -97,11 +147,14 @@ impl<A: 'static> Template<A> {
     /// `heex_svg!` subtrees, and [`KeyedRows`] comprehensions) into a complete escaped HTML/SVG
     /// string under `budget`.
     ///
+    /// A [`LiveStream`] slot renders as empty content: its rows exist only in
+    /// Phoenix's `@streams`, so the stream container is written without them.
+    ///
     /// # Errors
     /// Returns [`ViewError::InvalidContext`], [`ViewError::LimitExceeded`], or [`ViewError::AllocationRefused`]
     /// if any slot or nested component exceeds `budget` or violates insertion context.
     pub fn render_html(&self, assigns: &A, budget: &ProjectionBudget) -> Result<String, ViewError> {
-        let prepared = budget.with_ssr_static(true, || prepare(self, assigns, budget))?;
+        let prepared = budget.with_ssr_static(true, || prepare(self, assigns, budget, true))?;
         let mut out = String::new();
         write_prepared_html(&prepared, &mut out, budget)?;
         Ok(out)
@@ -128,7 +181,7 @@ fn write_interleaved_html(
     for (idx, dyn_val) in dynamics.iter().enumerate() {
         append_checked_str(out, statics[idx])?;
         match &dyn_val.0 {
-            DynamicValue::Unchanged | DynamicValue::Empty => {}
+            DynamicValue::Unchanged | DynamicValue::Empty | DynamicValue::Stream(_) => {}
             DynamicValue::InlineAscii { buf, len } => {
                 let s = core::str::from_utf8(&buf[..usize::from(*len)])
                     .map_err(|_| ViewError::ProjectionRefused)?;
@@ -177,6 +230,10 @@ fn append_checked_str(out: &mut String, s: &str) -> Result<(), ViewError> {
 pub struct Slot<A> {
     /// Its declared top-level assign dependency.
     pub field: &'static str,
+    #[doc(hidden)]
+    pub stream: Option<StreamSlot>,
+    #[doc(hidden)]
+    pub in_stream_container: bool,
     /// Prepare from already decoded typed component assigns.
     pub render: fn(&A, &ProjectionBudget) -> Result<Dynamic, ViewError>,
     /// Project only this field from the original socket.
@@ -259,6 +316,210 @@ impl Dynamic {
     }
 }
 
+/// Typed handle identifying a declared [`LiveStream`] field.
+///
+/// Generated by `#[derive(Assigns)]` for each `LiveStream<R>` field. Use
+/// this key with `ViewEffects::stream`, `ViewReady::stream`, and their
+/// siblings to bind stream operations to their declared field at compile time.
+pub struct StreamKey<R> {
+    name: &'static str,
+    _row: PhantomData<fn() -> R>,
+}
+
+impl<R> Copy for StreamKey<R> {}
+
+impl<R> Clone for StreamKey<R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R> StreamKey<R> {
+    /// Create a stream key for the given field name.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            _row: PhantomData,
+        }
+    }
+
+    /// The stream's field name as declared in the assigns struct.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+impl<R> std::fmt::Debug for StreamKey<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StreamKey").field(&self.name).finish()
+    }
+}
+
+/// A Phoenix LiveView stream placed in a view template.
+///
+/// Declare one as an assigns field and place it as the only content of a
+/// container with `phx-update="stream"` and an `id`. The field name is the
+/// stream name, the `items` in Phoenix's `@streams.items`:
+///
+/// ```
+/// use dreamvm_liveview::{Assigns, LiveStream, StreamRow, Template, heex};
+///
+/// #[derive(Assigns)]
+/// struct Message {
+///     body: String,
+/// }
+/// impl StreamRow for Message {
+///     const TEMPLATE: &'static Template<Self> =
+///         heex!(Message, "<li id={@stream_dom_id}>{@body}</li>");
+/// }
+///
+/// #[derive(Assigns)]
+/// struct Chat {
+///     messages: LiveStream<Message>,
+/// }
+/// let template = heex!(Chat, r#"<ul id="messages" phx-update="stream">{@messages}</ul>"#);
+/// ```
+///
+/// Rows are queued with [`ViewReady::stream`](crate::ViewReady::stream) and
+/// its siblings, which render each row through `R`'s template once, when it is
+/// queued. Phoenix keeps the queued rows only until they are sent, so neither
+/// the socket nor the typed assigns retain them; the field itself holds no
+/// data and is stored as `nil`. An unchanged stream costs nothing to
+/// re-render.
+///
+/// A stream renders only from its LiveView's own template: inside a
+/// [`Component`] or [`KeyedRows`] row it fails with
+/// [`ViewError::InvalidContext`], and [`Template::render_html`] writes the
+/// container empty.
+pub struct LiveStream<R>(PhantomData<fn() -> R>);
+
+impl<R> LiveStream<R> {
+    /// The stream slot marker.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<R> Default for LiveStream<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<R> Clone for LiveStream<R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R> Copy for LiveStream<R> {}
+
+impl<R> PartialEq for LiveStream<R> {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl<R> Eq for LiveStream<R> {}
+
+impl<R> std::fmt::Debug for LiveStream<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveStream")
+    }
+}
+
+impl<R> Field for LiveStream<R> {
+    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+        b.nodes(1)?;
+        if v.as_atom()?.is_some_and(|a| a.as_str() == "nil") {
+            Ok(Self::new())
+        } else {
+            Err(ViewError::InvalidField)
+        }
+    }
+    fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
+        b.nodes(1)?;
+        Ok(Value::Nil)
+    }
+    fn missing() -> Result<Self, ViewError> {
+        Ok(Self::new())
+    }
+}
+
+impl<R: StreamRow> RenderField for LiveStream<R> {
+    const STREAM_ROWS: Option<StreamRows> = Some({
+        let template = R::TEMPLATE;
+        StreamRows {
+            context: template.context,
+            statics: template.statics,
+            fingerprint: template.fingerprint,
+            id_slot: template.require_stream_id(),
+        }
+    });
+
+    fn render(&self, _: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+        Err(ViewError::InvalidContext)
+    }
+}
+
+/// A streamed row template's checked layout.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct StreamRows {
+    context: ContentContext,
+    statics: &'static [&'static str],
+    fingerprint: u64,
+    id_slot: usize,
+}
+
+/// A [`LiveStream`] slot's insertion context and erased row template.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct StreamSlot {
+    context: ContentContext,
+    rows: StreamRows,
+}
+
+impl StreamSlot {
+    pub(crate) fn prepare(
+        self,
+        name: &'static str,
+        b: &ProjectionBudget,
+    ) -> Result<Dynamic, ViewError> {
+        if self.context == ContentContext::TextOnly || self.rows.context != self.context {
+            return Err(ViewError::InvalidContext);
+        }
+        b.nested(|| {
+            metadata(self.rows.statics, b)?;
+            b.nodes(1)?;
+            b.bytes(name.len())?;
+            Ok(Dynamic(DynamicValue::Stream(PreparedStream {
+                name,
+                statics: self.rows.statics,
+                fingerprint: self.rows.fingerprint,
+                id_slot: self.rows.id_slot,
+            })))
+        })
+    }
+}
+
+/// Select a content slot's stream metadata from its field type.
+#[doc(hidden)]
+#[must_use]
+pub const fn stream_slot<A, F: RenderField>(
+    _selector: fn(&A) -> &F,
+    context: ContentContext,
+) -> Option<StreamSlot> {
+    match F::STREAM_ROWS {
+        Some(rows) => Some(StreamSlot { context, rows }),
+        None => None,
+    }
+}
+
 #[inline]
 pub(crate) fn format_i64_ascii(n: i64) -> ([u8; 23], usize) {
     let mut buf = [0u8; 23];
@@ -322,6 +583,8 @@ pub(crate) enum DynamicValue {
     Rows(PreparedRows),
     /// Static SSR comprehension input without diff-baseline key/snapshot clones.
     StaticRows(PreparedStaticRows),
+    /// A stream whose pending rows Phoenix renders from `@streams`.
+    Stream(PreparedStream),
 }
 
 /// Immutable static metadata and complete prepared dynamics.
@@ -363,6 +626,27 @@ pub(crate) struct PreparedStaticRows {
     pub fingerprint: u64,
     /// Prepared row dynamics in collection order.
     pub rows: Vec<Vec<Dynamic>>,
+}
+
+/// A [`LiveStream`] slot: Phoenix supplies the rows, Rust the row template.
+#[derive(Debug)]
+pub(crate) struct PreparedStream {
+    /// Stream name, the atom key in Phoenix's `@streams`.
+    pub name: &'static str,
+    /// Row static segments.
+    pub statics: &'static [&'static str],
+    /// Row template identity, also carried by every queued row.
+    pub fingerprint: u64,
+    /// Position of the root ID among the prepared assign dynamics.
+    pub id_slot: usize,
+}
+
+/// Assigns for a stream row with a single element root and `id={@stream_dom_id}`.
+///
+/// The adapter fills the root ID from the stream operation's DOM ID.
+pub trait StreamRow: Assigns {
+    /// The compiled template for each row in the stream.
+    const TEMPLATE: &'static Template<Self>;
 }
 
 /// A stateless component's assign type selects its immutable compiled template.
@@ -530,6 +814,10 @@ impl<A: Assigns> Field for KeyedRows<A> {
 
 /// Renderable text or structural field. Templates choose this typed boundary.
 pub trait RenderField: Field {
+    /// Row template when this field is a [`LiveStream`].
+    #[doc(hidden)]
+    const STREAM_ROWS: Option<StreamRows> = None;
+
     /// Prepare dynamic output with the existing ledger, without authorizing insertion.
     /// Use [`render_content`] to check the parent's insertion context.
     ///
@@ -631,7 +919,7 @@ impl RenderField for bool {
 }
 impl<A: ComponentAssigns> RenderField for Component<A> {
     fn render(&self, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
-        prepare(A::template(), &self.0, b).map(Dynamic::rendered)
+        prepare(A::template(), &self.0, b, false).map(Dynamic::rendered)
     }
 }
 impl<T: RenderField> RenderField for Option<T> {
@@ -668,7 +956,7 @@ impl<A: ComponentAssigns> RenderField for KeyedRows<A> {
                         }
                         b.bytes(text.len())?;
                     }
-                    let dynamics = prepare_dynamics(template, row, b)?;
+                    let dynamics = prepare_dynamics(template, row, b, false)?;
                     rows.push(dynamics);
                 }
                 return Ok(Dynamic::static_rows(PreparedStaticRows {
@@ -691,7 +979,7 @@ impl<A: ComponentAssigns> RenderField for KeyedRows<A> {
                     b.bytes(text.len())?;
                 }
                 let snapshot = row.write(b)?;
-                let dynamics = prepare_dynamics(template, row, b)?;
+                let dynamics = prepare_dynamics(template, row, b, false)?;
                 entries.push((key.clone(), snapshot, dynamics));
             }
             Ok(Dynamic::rows(PreparedRows {
@@ -715,7 +1003,12 @@ pub(crate) fn metadata(statics: &[&str], b: &ProjectionBudget) -> Result<(), Vie
     Ok(())
 }
 
-fn prepare<A>(template: &Template<A>, a: &A, b: &ProjectionBudget) -> Result<Prepared, ViewError> {
+fn prepare<A>(
+    template: &Template<A>,
+    a: &A,
+    b: &ProjectionBudget,
+    view_root: bool,
+) -> Result<Prepared, ViewError> {
     if template.statics.len() != template.slots.len() + 1 {
         return Err(ViewError::InvalidContext);
     }
@@ -726,32 +1019,89 @@ fn prepare<A>(template: &Template<A>, a: &A, b: &ProjectionBudget) -> Result<Pre
             statics: template.statics,
             fingerprint: template.fingerprint,
             root: template.root,
-            dynamics: prepare_dynamics(template, a, b)?,
+            dynamics: prepare_dynamics(template, a, b, view_root)?,
         })
     })
 }
 
-fn prepare_dynamics<A>(
+pub(crate) fn prepare_dynamics<A>(
     template: &Template<A>,
     a: &A,
     b: &ProjectionBudget,
+    view_root: bool,
 ) -> Result<Vec<Dynamic>, ViewError> {
-    if template.statics.len() != template.slots.len() + 1 {
-        return Err(ViewError::InvalidContext);
-    }
     b.nodes(template.slots.len())?;
     let mut result = Vec::new();
     result
         .try_reserve(template.slots.len())
         .map_err(|_| ViewError::AllocationRefused)?;
     for slot in template.slots {
-        result.push((slot.render)(a, b)?);
+        result.push(match (view_root, slot.stream) {
+            (true, Some(stream)) => {
+                if stream.context == ContentContext::TextOnly
+                    || stream.rows.context != stream.context
+                {
+                    return Err(ViewError::InvalidContext);
+                }
+                b.nodes(1)?;
+                Dynamic::empty()
+            }
+            _ => (slot.render)(a, b)?,
+        });
     }
     Ok(result)
 }
 
 /// Prepare a field for ordinary HTML content.
 ///
+/// Charge already prepared dynamics again for publication in another phase.
+pub(crate) fn admit_dynamics(dynamics: &[Dynamic], b: &ProjectionBudget) -> Result<(), ViewError> {
+    for dynamic in dynamics {
+        b.nodes(1)?;
+        match &dynamic.0 {
+            DynamicValue::Unchanged | DynamicValue::Empty => b.nodes(1)?,
+            DynamicValue::InlineAscii { len, .. } => {
+                b.nodes(1)?;
+                b.bytes(usize::from(*len))?;
+            }
+            DynamicValue::Text(text) => {
+                b.nodes(1)?;
+                crate::dispatch::admit_text(text, b)?;
+            }
+            DynamicValue::Rendered(child) => b.nested(|| {
+                metadata(child.statics, b)?;
+                admit_dynamics(&child.dynamics, b)
+            })?,
+            DynamicValue::Rows(rows) => b.nested(|| {
+                metadata(rows.statics, b)?;
+                for (key, snapshot, dynamics) in &rows.entries {
+                    b.nodes(5)?;
+                    if let RowKey::Text(text) = key {
+                        crate::dispatch::admit_text(text, b)?;
+                    }
+                    crate::dispatch::admit_value(snapshot, b)?;
+                    admit_dynamics(dynamics, b)?;
+                }
+                Ok(())
+            })?,
+            DynamicValue::StaticRows(rows) => b.nested(|| {
+                metadata(rows.statics, b)?;
+                for dynamics in &rows.rows {
+                    b.nodes(5)?;
+                    admit_dynamics(dynamics, b)?;
+                }
+                Ok(())
+            })?,
+            DynamicValue::Stream(stream) => b.nested(|| {
+                metadata(stream.statics, b)?;
+                b.nodes(1)?;
+                b.bytes(stream.name.len())
+            })?,
+        }
+    }
+    Ok(())
+}
+
 /// # Errors
 /// Returns [`ViewError::InvalidContext`] for SVG fragments, or the field's render/admission error.
 #[doc(hidden)]

@@ -2,7 +2,8 @@ defmodule Tokenboard.MixProject do
   use Mix.Project
 
   def project do
-    [app: :tokenboard, version: "0.1.0", elixir: "~> 1.19", elixirc_paths: paths(), deps: deps()]
+    [app: :tokenboard, version: "0.1.0", elixir: "~> 1.19", elixirc_paths: paths(),
+     lockfile: System.get_env("DREAMVM_LIVEVIEW_PARITY_LOCK", "mix.lock"), deps: deps()]
   end
 
   def application do

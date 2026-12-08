@@ -37,6 +37,7 @@ impl Parse for TemplateInput {
 /// Script/style and legacy raw-text elements are rejected even when static; load
 /// assets in the application layout. SVG uses an explicit geometry/text element
 /// set; title/desc support text only and foreignObject is unsupported.
+/// A stream row declares `id={@stream_dom_id}` on its single root element.
 #[proc_macro]
 pub fn heex(input: TokenStream) -> TokenStream {
     compile_template(parse_macro_input!(input as TemplateInput))
@@ -102,11 +103,13 @@ struct TemplateSlot {
     field: syn::Ident,
     context: Context,
     attribute: String,
+    in_stream_container: bool,
 }
 struct ParsedTemplate<'a> {
     statics: Vec<&'a str>,
     slots: Vec<TemplateSlot>,
     root: bool,
+    stream_id_slot: Option<usize>,
 }
 
 fn compile_template(input: TemplateInput) -> syn::Result<proc_macro2::TokenStream> {
@@ -120,6 +123,10 @@ fn compile_template_in(input: TemplateInput, svg: bool) -> syn::Result<proc_macr
     let context = if svg { quote!(Svg) } else { quote!(Html) };
     let statics = parsed.statics;
     let root = parsed.root;
+    let stream_id_slot = match parsed.stream_id_slot {
+        Some(index) => quote!(Some(#index)),
+        None => quote!(None),
+    };
     // Frame segments and slot contexts: distinct attribute encoders are distinct
     // static trees even when their surrounding source segments happen to match.
     let mut fingerprint = 0xcbf29ce484222325u64;
@@ -133,6 +140,10 @@ fn compile_template_in(input: TemplateInput, svg: bool) -> syn::Result<proc_macr
     }
     hash(&[u8::from(root)]);
     hash(&[u8::from(svg)]);
+    if let Some(index) = parsed.stream_id_slot {
+        hash(b"stream_dom_id");
+        hash(&(index as u64).to_le_bytes());
+    }
     let slots = parsed
         .slots
         .iter()
@@ -141,27 +152,41 @@ fn compile_template_in(input: TemplateInput, svg: bool) -> syn::Result<proc_macr
             let key = field.unraw().to_string().to_snake_case();
             let attribute = &slot.attribute;
             hash(format!("{:?}:{}", slot.context, attribute).as_bytes());
-            let render = if let Some(helper) = slot.context.content_helper() {
+            let (render, stream) = if let Some(helper) = slot.context.content_helper() {
                 let context = match slot.context {
                     Context::Text => quote!(Html),
                     Context::Svg => quote!(Svg),
                     Context::TextOnly => quote!(TextOnly),
                     _ => unreachable!(),
                 };
-                quote!(::dreamvm_liveview::__private::#helper(
-                    value, ::dreamvm_liveview::__private::ContentContext::#context, budget,
-                ))
+                (
+                    quote!(::dreamvm_liveview::__private::#helper(
+                        value, ::dreamvm_liveview::__private::ContentContext::#context, budget,
+                    )),
+                    quote!(const {
+                        ::dreamvm_liveview::__private::stream_slot(
+                            |assigns: &#assigns| &assigns.#field,
+                            ::dreamvm_liveview::__private::ContentContext::#context,
+                        )
+                    }),
+                )
             } else {
                 let kind = slot.context.presence_kind().expect("attribute context");
-                quote!(
-                    <_ as ::dreamvm_liveview::__private::presence::Present<
-                        ::dreamvm_liveview::__private::presence::#kind
-                    >>::present(value, #attribute, budget)
+                (
+                    quote!(
+                        <_ as ::dreamvm_liveview::__private::presence::Present<
+                            ::dreamvm_liveview::__private::presence::#kind
+                        >>::present(value, #attribute, budget)
+                    ),
+                    quote!(::core::option::Option::None),
                 )
             };
+            let in_stream_container = slot.in_stream_container;
             quote! {
                 ::dreamvm_liveview::__private::Slot {
                     field: #key,
+                    stream: #stream,
+                    in_stream_container: #in_stream_container,
                     render: |assigns: &#assigns, budget| {
                         let value = &assigns.#field;
                         #render
@@ -187,6 +212,7 @@ fn compile_template_in(input: TemplateInput, svg: bool) -> syn::Result<proc_macr
                 &[#(#statics),*],
                 #fingerprint,
                 #root,
+                #stream_id_slot,
                 &[#(#slots),*],
             )
         }
@@ -198,6 +224,9 @@ struct Element {
     name: String,
     svg: bool,
     raw_text: bool,
+    has_id: bool,
+    has_phx_update_stream: bool,
+    _start_pos: usize,
 }
 fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':')
@@ -235,6 +264,7 @@ fn parse_slot(
     context: Context,
     attribute: String,
     slot_start: usize,
+    in_stream_container: bool,
 ) -> Result<TemplateSlot, String> {
     let at = || format!(" at {}", position(text, start));
     let end = text[start..]
@@ -260,6 +290,7 @@ fn parse_slot(
         field,
         context,
         attribute,
+        in_stream_container,
     })
 }
 fn whatwg_numeric_replacement(cp: u32) -> char {
@@ -736,6 +767,9 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
     let mut index = 0;
     let mut stack: Vec<Element> = Vec::new();
     let mut slots = Vec::new();
+    let mut stream_id_slot = None;
+    let mut direct_elements = 0;
+    let mut direct_content = false;
     while index < bytes.len() {
         if let Some(element) = stack.last().filter(|element| element.raw_text) {
             let end =
@@ -835,6 +869,9 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                     ));
                 }
                 continue;
+            }
+            if stack.is_empty() {
+                direct_elements += 1;
             }
             let svg = name == "svg" || stack.last().map_or(outer_svg, |element| element.svg);
             if stack.last().is_some_and(|element| {
@@ -960,6 +997,9 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                 ));
             }
             let mut self_closing = false;
+            let mut has_id = false;
+            let mut seen_id = false;
+            let mut has_phx_update_stream = false;
             loop {
                 let whitespace_start = index;
                 while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
@@ -1000,6 +1040,16 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                     ));
                 }
                 let attribute = &text[attribute_start..index];
+                let attr_lower = attribute.to_ascii_lowercase();
+                if attr_lower == "id" {
+                    if seen_id {
+                        return Err(format!(
+                            "duplicate id attribute at {}",
+                            position(text, index)
+                        ));
+                    }
+                    seen_id = true;
+                }
                 let after_name = index;
                 while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
                     index += 1;
@@ -1022,8 +1072,17 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                             context,
                             attribute.to_owned(),
                             whitespace_start,
+                            false,
                         )?;
                         index = slot.end;
+                        if attr_lower == "id" && slot.field == "stream_dom_id" {
+                            if !stack.is_empty() {
+                                return Err(
+                                    "the stream DOM ID must be on the row's root element".into()
+                                );
+                            }
+                            stream_id_slot = Some(slots.len());
+                        }
                         slots.push(slot);
                     }
                     Some(quote @ (b'\'' | b'"')) => {
@@ -1048,11 +1107,14 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                                 position(text, brace_pos)
                             ));
                         }
-                        let attr_lower = attribute.to_ascii_lowercase();
                         if attr_lower == "href" || attr_lower == "action" {
                             let raw_value = &text[value_start..index];
                             validate_static_url(raw_value, &attr_lower, text, value_start)?;
                         }
+                        if attr_lower == "phx-update" && &text[value_start..index] == "stream" {
+                            has_phx_update_stream = true;
+                        }
+                        has_id |= attr_lower == "id" && !text[value_start..index].trim().is_empty();
                         index += 1;
                     }
                     Some(_) => {
@@ -1078,11 +1140,14 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                                 position(text, brace_pos)
                             ));
                         }
-                        let attr_lower = attribute.to_ascii_lowercase();
                         if attr_lower == "href" || attr_lower == "action" {
                             let raw_value = &text[value_start..index];
                             validate_static_url(raw_value, &attr_lower, text, value_start)?;
                         }
+                        if attr_lower == "phx-update" && &text[value_start..index] == "stream" {
+                            has_phx_update_stream = true;
+                        }
+                        has_id |= attr_lower == "id";
                     }
                     None => {
                         return Err(format!(
@@ -1103,9 +1168,13 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                     raw_text: raw_text(&name, svg),
                     name,
                     svg,
+                    has_id,
+                    has_phx_update_stream,
+                    _start_pos: element_start,
                 });
             }
         } else if bytes[index] == b'{' {
+            direct_content |= stack.is_empty();
             let context = match stack.last() {
                 Some(element)
                     if element.svg && matches!(element.name.as_str(), "title" | "desc") =>
@@ -1116,7 +1185,10 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                 None if outer_svg => Context::Svg,
                 _ => Context::Text,
             };
-            let slot = parse_slot(text, index, context, String::new(), index)?;
+            let in_stream = stack
+                .last()
+                .is_some_and(|el| el.has_id && el.has_phx_update_stream);
+            let slot = parse_slot(text, index, context, String::new(), index, in_stream)?;
             index = slot.end;
             slots.push(slot);
         } else if bytes[index] == b'}' {
@@ -1127,11 +1199,9 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
         } else {
             // Keep the next scanner position at a UTF-8 boundary. Attribute
             // scans stop at ASCII delimiters, so their slices are also valid.
-            index += text[index..]
-                .chars()
-                .next()
-                .expect("index is within text")
-                .len_utf8();
+            let ch = text[index..].chars().next().expect("index is within text");
+            direct_content |= stack.is_empty() && !ch.is_whitespace();
+            index += ch.len_utf8();
         }
     }
     if let Some(element) = stack.last() {
@@ -1147,11 +1217,18 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
         previous = slot.end;
     }
     statics.push(&text[previous..]);
+    if let Some(index) = stream_id_slot {
+        if direct_elements != 1 || direct_content {
+            return Err("a stream row must have a single direct root element".into());
+        }
+        slots.remove(index);
+    }
     Ok(ParsedTemplate {
         statics,
         slots,
         // Lexical balance cannot prove HTML browser tree shape (implicit closing).
         root: false,
+        stream_id_slot,
     })
 }
 
@@ -1193,6 +1270,23 @@ fn record_keys(fields: &syn::FieldsNamed) -> syn::Result<Vec<String>> {
     Ok(keys)
 }
 
+fn live_stream_row_type(ty: &syn::Type) -> Option<&syn::Type> {
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
+    let last = type_path.path.segments.last()?;
+    if last.ident != "LiveStream" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    let syn::GenericArgument::Type(row_ty) = args.args.first()? else {
+        return None;
+    };
+    Some(row_ty)
+}
+
 fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let name = input.ident;
     let Data::Struct(data) = input.data else {
@@ -1228,6 +1322,26 @@ fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 "`:live_action` is reserved by Phoenix; use `ctx.live_action()` instead",
             ));
         }
+        if key == "streams" {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "`:streams` is owned by Phoenix LiveView; declare a `LiveStream<Row>` field \
+                 named after the stream and queue rows with `ViewReady::stream` or \
+                 `ViewEffects::stream`",
+            ));
+        }
+    }
+    let mut stream_keys = Vec::new();
+    for (field, key) in fields.named.iter().zip(keys.iter()) {
+        if let Some(row_ty) = live_stream_row_type(&field.ty) {
+            let ident = field.ident.as_ref().unwrap();
+            let const_name =
+                syn::Ident::new(&ident.unraw().to_string().to_uppercase(), ident.span());
+            stream_keys.push(quote! {
+                pub const #const_name: ::dreamvm_liveview::StreamKey<#row_ty> =
+                    ::dreamvm_liveview::StreamKey::new(#key);
+            });
+        }
     }
     let fields = fields
         .named
@@ -1235,6 +1349,9 @@ fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         .map(|field| field.ident.as_ref().unwrap())
         .collect::<Vec<_>>();
     Ok(quote! {
+        impl #name {
+            #(#stream_keys)*
+        }
         impl ::dreamvm_liveview::Assigns for #name {
             fn decode(payload: ::dreamvm_liveview::Payload<'_>, budget: &::dreamvm_liveview::ProjectionBudget) -> Result<Self, ::dreamvm_liveview::ViewError> {
                 payload.ensure_map()?;
@@ -2261,6 +2378,18 @@ mod tests {
             live_action_err.contains("reserved by Phoenix")
                 && live_action_err.contains("live_action()"),
             "got {live_action_err:?}"
+        );
+
+        let streams_err = derive_assigns(syn::parse_quote!(
+            struct Bad {
+                streams: Vec<String>,
+            }
+        ))
+        .expect_err("streams field must be rejected")
+        .to_string();
+        assert!(
+            streams_err.contains("owned by Phoenix LiveView") && streams_err.contains("LiveStream"),
+            "got {streams_err:?}"
         );
     }
 }

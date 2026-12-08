@@ -205,11 +205,12 @@ mod view {
         Atom,
         u64,
         Vec<OwnedTerm>,
+        Vec<OwnedTerm>,
     );
 }
 
 fn mount_with_action(vm: &Vm, action: &str) -> Vec<OwnedTerm> {
-    let (tag, _, _, _, _, _, flash_ops) = view::mount_blocking(
+    let (tag, _, _, _, _, _, flash_ops, _) = view::mount_blocking(
         vm.node(),
         "flash_view".into(),
         HashMap::from([("action".to_owned(), action.to_owned())]),
@@ -462,6 +463,7 @@ mod action_view_bif {
         Atom,
         u64,
         Vec<OwnedTerm>,
+        Vec<OwnedTerm>,
     );
 
     #[import]
@@ -479,6 +481,7 @@ mod action_view_bif {
         Atom,
         u64,
         Vec<OwnedTerm>,
+        Vec<OwnedTerm>,
     );
 
     #[import]
@@ -495,6 +498,7 @@ mod action_view_bif {
         Atom,
         u64,
         Vec<OwnedTerm>,
+        Vec<OwnedTerm>,
     );
 
     #[import]
@@ -509,6 +513,7 @@ mod action_view_bif {
         Vec<OwnedTerm>,
         Atom,
         u64,
+        Vec<OwnedTerm>,
         Vec<OwnedTerm>,
     );
 }
@@ -529,6 +534,7 @@ mod action_view_raw_bif {
         Atom,
         u64,
         Vec<OwnedTerm>,
+        Vec<OwnedTerm>,
     );
 }
 
@@ -539,7 +545,7 @@ fn live_action_propagated_from_host_assigns() {
         atom("live_action"),
         OwnedTerm::encode(&atom("edit")).unwrap(),
     )]);
-    let (tag, _, result, _, _, _, _) = action_view_bif::mount_blocking(
+    let (tag, _, result, _, _, _, _, _) = action_view_bif::mount_blocking(
         vm.node(),
         "action_view".into(),
         HashMap::new(),
@@ -558,7 +564,7 @@ fn live_action_propagated_from_host_assigns() {
 #[test]
 fn live_action_absent_when_not_set() {
     let vm = Vm::start_blocking(VmConfig::new()).unwrap();
-    let (tag, _, result, _, _, _, _) = action_view_bif::mount_blocking(
+    let (tag, _, result, _, _, _, _, _) = action_view_bif::mount_blocking(
         vm.node(),
         "action_view".into(),
         HashMap::new(),
@@ -581,7 +587,7 @@ fn live_action_transitions_through_handle_params() {
         atom("live_action"),
         OwnedTerm::encode(&atom("edit")).unwrap(),
     )]);
-    let (tag, _, result, _, _, _, _) = action_view_bif::mount_blocking(
+    let (tag, _, result, _, _, _, _, _) = action_view_bif::mount_blocking(
         vm.node(),
         "action_view".into(),
         HashMap::new(),
@@ -606,7 +612,7 @@ fn live_action_transitions_through_handle_params() {
             OwnedTerm::encode(&"edit".to_owned()).unwrap(),
         ),
     ]);
-    let (tag, _, result, _, _, _, _) = action_view_bif::handle_params_blocking(
+    let (tag, _, result, _, _, _, _, _) = action_view_bif::handle_params_blocking(
         vm.node(),
         "action_view".into(),
         HashMap::new(),
@@ -624,7 +630,7 @@ fn live_action_transitions_through_handle_params() {
         atom("action_name"),
         OwnedTerm::encode(&"show".to_owned()).unwrap(),
     )]);
-    let (tag, _, result, _, _, _, _) = action_view_bif::handle_params_blocking(
+    let (tag, _, result, _, _, _, _, _) = action_view_bif::handle_params_blocking(
         vm.node(),
         "action_view".into(),
         HashMap::new(),
@@ -643,7 +649,7 @@ fn live_action_transitions_through_handle_params() {
 #[test]
 fn live_action_propagated_through_handle_event() {
     let vm = Vm::start_blocking(VmConfig::new()).unwrap();
-    let (tag, _, result, _, _, _, _) = action_view_bif::handle_event_blocking(
+    let (tag, _, result, _, _, _, _, _) = action_view_bif::handle_event_blocking(
         vm.node(),
         "action_view".into(),
         "noop".into(),
@@ -677,7 +683,7 @@ fn live_action_show_and_nil_in_handle_info() {
         atom("__dreamvm_value__"),
         OwnedTerm::encode(&atom("noop")).unwrap(),
     )]);
-    let (tag, _, result, _, _, _, _) = action_view_bif::handle_info_blocking(
+    let (tag, _, result, _, _, _, _, _) = action_view_bif::handle_info_blocking(
         vm.node(),
         "action_view".into(),
         info_msg,
@@ -703,7 +709,7 @@ fn live_action_show_and_nil_in_handle_info() {
         atom("__dreamvm_value__"),
         OwnedTerm::encode(&atom("noop")).unwrap(),
     )]);
-    let (tag, _, result, _, _, _, _) = action_view_bif::handle_info_blocking(
+    let (tag, _, result, _, _, _, _, _) = action_view_bif::handle_info_blocking(
         vm.node(),
         "action_view".into(),
         info_msg2,
@@ -730,7 +736,7 @@ fn live_action_show_and_nil_in_handle_event() {
             OwnedTerm::encode(&"placeholder".to_owned()).unwrap(),
         ),
     ]);
-    let (tag, _, result, _, _, _, _) = action_view_raw_bif::handle_event_blocking(
+    let (tag, _, result, _, _, _, _, _) = action_view_raw_bif::handle_event_blocking(
         vm.node(),
         "action_view".into(),
         "noop".into(),
@@ -752,7 +758,7 @@ fn live_action_show_and_nil_in_handle_event() {
             OwnedTerm::encode(&"placeholder".to_owned()).unwrap(),
         ),
     ]);
-    let (tag, _, result, _, _, _, _) = action_view_raw_bif::handle_event_blocking(
+    let (tag, _, result, _, _, _, _, _) = action_view_raw_bif::handle_event_blocking(
         vm.node(),
         "action_view".into(),
         "noop".into(),
@@ -778,7 +784,7 @@ impl dreamvm_liveview::Assigns for ManualAssigns {
         &self,
         b: &dreamvm_liveview::ProjectionBudget,
     ) -> Result<Vec<(&'static str, dreamvm_liveview::Value)>, dreamvm_liveview::ViewError> {
-        b.nodes(3)?;
+        b.nodes(4)?;
         Ok(vec![
             (
                 "real_field",
@@ -789,6 +795,7 @@ impl dreamvm_liveview::Assigns for ManualAssigns {
                 "live_action",
                 dreamvm_liveview::Value::Text("smuggled".into()),
             ),
+            ("streams", dreamvm_liveview::Value::Text("smuggled".into())),
         ])
     }
 
@@ -875,13 +882,14 @@ mod manual_view_bif {
         Atom,
         u64,
         Vec<OwnedTerm>,
+        Vec<OwnedTerm>,
     );
 }
 
 #[test]
 fn manual_assigns_reserved_fields_stripped_by_publication_guard() {
     let vm = Vm::start_blocking(VmConfig::new()).unwrap();
-    let (tag, _, assigns, _, _, _, _) = manual_view_bif::mount_blocking(
+    let (tag, _, assigns, _, _, _, _, _) = manual_view_bif::mount_blocking(
         vm.node(),
         "manual_assigns_view".into(),
         HashMap::new(),
@@ -901,6 +909,10 @@ fn manual_assigns_reserved_fields_stripped_by_publication_guard() {
     assert!(
         !assigns.contains_key(&atom("live_action")),
         "live_action should be stripped"
+    );
+    assert!(
+        !assigns.contains_key(&atom("streams")),
+        "streams should be stripped"
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

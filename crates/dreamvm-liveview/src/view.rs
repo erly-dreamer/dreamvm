@@ -7,7 +7,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::{
-    Assigns, Field, InternalRoute, LiveEvent, Payload, ProjectionBudget, Template, Value, ViewError,
+    Assigns, Dynamic, Field, InternalRoute, LiveEvent, Payload, ProjectionBudget, StreamKey,
+    StreamRow, Template, Value, ViewError,
 };
 use dreamvm::__private::imports::{
     AsyncProcessImportHost, BeamModuleImportDeclaration, DetachedTermSlab, ImportArgBuilder,
@@ -34,6 +35,81 @@ pub enum FlashOp {
     ClearKey(String),
 }
 
+/// Where and how stream methods place rows on the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamInsert {
+    /// Client index for new rows: `-1` (the default) appends, `0` prepends.
+    pub at: i64,
+    /// Rows the client keeps after inserting. `None` keeps every row.
+    pub limit: Option<i64>,
+    /// Only update rows already on the client; never insert new ones.
+    pub update_only: bool,
+}
+
+impl Default for StreamInsert {
+    fn default() -> Self {
+        Self {
+            at: -1,
+            limit: None,
+            update_only: false,
+        }
+    }
+}
+
+impl StreamInsert {
+    /// Append rows at the end of the client list (default).
+    #[must_use]
+    pub fn append() -> Self {
+        Self::default()
+    }
+
+    /// Prepend rows at the start of the client list.
+    #[must_use]
+    pub fn prepend() -> Self {
+        Self {
+            at: 0,
+            ..Self::default()
+        }
+    }
+
+    /// Keep at most `limit` rows on the client after inserting.
+    /// A negative limit trims from the opposite end.
+    #[must_use]
+    pub fn with_limit(mut self, limit: i64) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Only update existing rows; never insert new ones.
+    #[must_use]
+    pub fn update_only(mut self) -> Self {
+        self.update_only = true;
+        self
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum StreamOp {
+    Stream {
+        name: &'static str,
+        fingerprint: u64,
+        rows: Vec<(String, Vec<Dynamic>)>,
+        insert: StreamInsert,
+        reset: bool,
+    },
+    Insert {
+        name: &'static str,
+        fingerprint: u64,
+        dom_id: String,
+        row: Vec<Dynamic>,
+        insert: StreamInsert,
+    },
+    Delete {
+        name: &'static str,
+        dom_id: String,
+    },
+}
+
 /// Optional acknowledgement of a client event.
 #[derive(Debug)]
 pub enum EventOutcome {
@@ -49,9 +125,10 @@ pub enum EventOutcome {
 pub struct ViewEffects {
     pub(crate) pushes: Vec<(String, Vec<(String, Value)>)>,
     pub(crate) flash_ops: Vec<FlashOp>,
+    pub(crate) streams: Vec<StreamOp>,
     pub(crate) navigation: Option<Navigation>,
     pub(crate) discarded_flash_cost: (usize, usize),
-    budget: ProjectionBudget,
+    pub(crate) budget: ProjectionBudget,
 }
 
 #[derive(Debug)]
@@ -189,6 +266,188 @@ impl ViewEffects {
         self.navigation = Some(navigation);
         Ok(())
     }
+
+    /// Queue rows for the [`LiveStream`](crate::LiveStream) field identified by `key`.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] for an empty name, `insert.at < -1`,
+    /// a typed size/work limit, a row render error, or
+    /// [`ViewError::AllocationRefused`].
+    pub fn stream<R: StreamRow>(
+        &mut self,
+        key: StreamKey<R>,
+        rows: impl IntoIterator<Item = (impl AsRef<str>, R)>,
+        insert: StreamInsert,
+    ) -> Result<(), ViewError> {
+        self.queue_stream(key.name(), rows, insert, false)
+    }
+
+    /// Queue rows with `reset: true`: the client removes every row of stream
+    /// `key` before inserting `rows`. See [`ViewEffects::stream`].
+    ///
+    /// # Errors
+    /// The same as [`ViewEffects::stream`].
+    pub fn stream_reset<R: StreamRow>(
+        &mut self,
+        key: StreamKey<R>,
+        rows: impl IntoIterator<Item = (impl AsRef<str>, R)>,
+        insert: StreamInsert,
+    ) -> Result<(), ViewError> {
+        self.queue_stream(key.name(), rows, insert, true)
+    }
+
+    /// Insert or update one stream row. See [`ViewEffects::stream`].
+    ///
+    /// # Errors
+    /// The same as [`ViewEffects::stream`].
+    pub fn stream_insert<R: StreamRow>(
+        &mut self,
+        key: StreamKey<R>,
+        dom_id: impl AsRef<str>,
+        row: R,
+        insert: StreamInsert,
+    ) -> Result<(), ViewError> {
+        if insert.at < -1 {
+            return Err(ViewError::InvalidField);
+        }
+        let b = &self.budget;
+        b.nodes(crate::dispatch::STREAM_INSERT_NODES + insert_option_nodes(insert, false))?;
+        let name = key.name();
+        admit_stream_name(name, b)?;
+        let dom_id = copy_dom_id(dom_id.as_ref(), b)?;
+        let template = R::TEMPLATE;
+        let _ = const { R::TEMPLATE.require_stream_id() };
+        let row = b.nested(|| crate::render::prepare_dynamics(template, &row, b, false))?;
+        self.streams
+            .try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        self.streams.push(StreamOp::Insert {
+            name,
+            fingerprint: template.fingerprint,
+            dom_id,
+            row,
+            insert,
+        });
+        Ok(())
+    }
+
+    /// Reset stream `key` with an empty row list, clearing all rows on the
+    /// client.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] for an invalid name, a typed
+    /// size/work limit, or [`ViewError::AllocationRefused`].
+    pub fn stream_clear<R: StreamRow>(&mut self, key: StreamKey<R>) -> Result<(), ViewError> {
+        self.queue_stream(
+            key.name(),
+            [] as [(&str, R); 0],
+            StreamInsert::default(),
+            true,
+        )
+    }
+
+    /// Remove the row with `dom_id` from stream `key` on the client.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] for an invalid name or empty
+    /// `dom_id`, a typed size/work limit, or [`ViewError::AllocationRefused`].
+    pub fn stream_delete_by_dom_id<R: StreamRow>(
+        &mut self,
+        key: StreamKey<R>,
+        dom_id: impl AsRef<str>,
+    ) -> Result<(), ViewError> {
+        let b = &self.budget;
+        b.nodes(crate::dispatch::STREAM_DELETE_NODES)?;
+        let name = key.name();
+        admit_stream_name(name, b)?;
+        let dom_id = copy_dom_id(dom_id.as_ref(), b)?;
+        self.streams
+            .try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        self.streams.push(StreamOp::Delete { name, dom_id });
+        Ok(())
+    }
+
+    fn queue_stream<R: StreamRow>(
+        &mut self,
+        name: &'static str,
+        rows: impl IntoIterator<Item = (impl AsRef<str>, R)>,
+        insert: StreamInsert,
+        reset: bool,
+    ) -> Result<(), ViewError> {
+        if insert.at < -1 {
+            return Err(ViewError::InvalidField);
+        }
+        let b = &self.budget;
+        b.nodes(crate::dispatch::STREAM_NODES + insert_option_nodes(insert, reset))?;
+        admit_stream_name(name, b)?;
+        let template = R::TEMPLATE;
+        let _ = const { R::TEMPLATE.require_stream_id() };
+        let mut prepared = Vec::new();
+        for (dom_id, row) in rows {
+            if prepared.len() == b.row_limit() {
+                return Err(ViewError::LimitExceeded);
+            }
+            b.nodes(crate::dispatch::STREAM_ROW_NODES)?;
+            let dom_id = copy_dom_id(dom_id.as_ref(), b)?;
+            let row = crate::render::prepare_dynamics(template, &row, b, false)?;
+            prepared
+                .try_reserve(1)
+                .map_err(|_| ViewError::AllocationRefused)?;
+            prepared.push((dom_id, row));
+        }
+        let rows = prepared;
+        self.streams
+            .try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        self.streams.push(StreamOp::Stream {
+            name,
+            fingerprint: template.fingerprint,
+            rows,
+            insert,
+            reset,
+        });
+        Ok(())
+    }
+}
+
+pub(crate) fn insert_option_nodes(insert: StreamInsert, reset: bool) -> usize {
+    let options = [
+        insert.at != -1,
+        insert.limit.is_some(),
+        insert.update_only,
+        reset,
+    ];
+    4 * options.into_iter().filter(|set| *set).count()
+}
+
+/// Maximum byte length for a stream row's DOM ID.
+pub const MAX_STREAM_DOM_ID_BYTES: usize = 65_536;
+
+pub(crate) fn admit_stream_name(name: &str, b: &ProjectionBudget) -> Result<(), ViewError> {
+    if name.is_empty()
+        || name.starts_with("__")
+        || name.chars().count() > 255
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ViewError::InvalidField);
+    }
+    b.bytes(name.len())
+}
+
+fn copy_dom_id(dom_id: &str, b: &ProjectionBudget) -> Result<String, ViewError> {
+    if dom_id.is_empty()
+        || dom_id.len() > MAX_STREAM_DOM_ID_BYTES
+        || dom_id.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ViewError::InvalidField);
+    }
+    crate::dispatch::admit_text(dom_id, b)?;
+    let mut copy = String::new();
+    copy.try_reserve(dom_id.len())
+        .map_err(|_| ViewError::AllocationRefused)?;
+    copy.push_str(dom_id);
+    Ok(copy)
 }
 
 /// Final callback result. Phoenix sees nothing until the callback returns it.
@@ -271,6 +530,71 @@ impl<A> ViewReady<A> {
     /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before queueing.
     pub fn clear_flash_key(mut self, kind: impl AsRef<str>) -> Result<Self, ViewError> {
         self.effects.clear_flash_key(kind)?;
+        Ok(self)
+    }
+
+    /// Queue rows for a stream; see [`ViewEffects::stream`].
+    ///
+    /// # Errors
+    /// The same as [`ViewEffects::stream`].
+    pub fn stream<R: StreamRow>(
+        mut self,
+        key: StreamKey<R>,
+        rows: impl IntoIterator<Item = (impl AsRef<str>, R)>,
+        insert: StreamInsert,
+    ) -> Result<Self, ViewError> {
+        self.effects.stream(key, rows, insert)?;
+        Ok(self)
+    }
+
+    /// Replace a stream's rows on the client; see [`ViewEffects::stream_reset`].
+    ///
+    /// # Errors
+    /// The same as [`ViewEffects::stream`].
+    pub fn stream_reset<R: StreamRow>(
+        mut self,
+        key: StreamKey<R>,
+        rows: impl IntoIterator<Item = (impl AsRef<str>, R)>,
+        insert: StreamInsert,
+    ) -> Result<Self, ViewError> {
+        self.effects.stream_reset(key, rows, insert)?;
+        Ok(self)
+    }
+
+    /// Insert or update one stream row; see [`ViewEffects::stream_insert`].
+    ///
+    /// # Errors
+    /// The same as [`ViewEffects::stream`].
+    pub fn stream_insert<R: StreamRow>(
+        mut self,
+        key: StreamKey<R>,
+        dom_id: impl AsRef<str>,
+        row: R,
+        insert: StreamInsert,
+    ) -> Result<Self, ViewError> {
+        self.effects.stream_insert(key, dom_id, row, insert)?;
+        Ok(self)
+    }
+
+    /// Clear all rows from a stream; see [`ViewEffects::stream_clear`].
+    ///
+    /// # Errors
+    /// The same as [`ViewEffects::stream_clear`].
+    pub fn stream_clear<R: StreamRow>(mut self, key: StreamKey<R>) -> Result<Self, ViewError> {
+        self.effects.stream_clear(key)?;
+        Ok(self)
+    }
+
+    /// Remove one stream row; see [`ViewEffects::stream_delete_by_dom_id`].
+    ///
+    /// # Errors
+    /// The same as [`ViewEffects::stream_delete_by_dom_id`].
+    pub fn stream_delete_by_dom_id<R: StreamRow>(
+        mut self,
+        key: StreamKey<R>,
+        dom_id: impl AsRef<str>,
+    ) -> Result<Self, ViewError> {
+        self.effects.stream_delete_by_dom_id(key, dom_id)?;
         Ok(self)
     }
 

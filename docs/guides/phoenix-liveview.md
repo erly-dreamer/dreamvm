@@ -310,7 +310,51 @@ with `InternalRoute::parse` or `Href::parse` for external links, and finite
 `action` values are validated after HTML entity decoding, rejecting `javascript:`,
 `data:`, and protocol-relative `//` schemes at expansion time. `<time datetime>`
 accepts dynamic text only on `<time>` elements. The reserved field names
-`flash` and `live_action` are rejected by `#[derive(Assigns)]`.
+`flash`, `live_action`, and `streams` are rejected by `#[derive(Assigns)]`.
+
+A `LiveStream<Row>` field declares a Phoenix-owned stream collection for
+large or append-only lists. Put the stream field directly inside an element
+with a non-empty static `id` and `phx-update="stream"`.
+
+```rust
+use dreamvm_liveview::prelude::*;
+
+#[derive(Assigns)]
+struct Message {
+    body: String,
+}
+
+impl StreamRow for Message {
+    const TEMPLATE: &'static Template<Self> =
+        heex!(Self, "<li id={@stream_dom_id}>{@body}</li>");
+}
+
+#[derive(Assigns)]
+struct Chat {
+    messages: LiveStream<Message>,
+}
+
+let template = heex!(Chat, r#"<ul id="messages" phx-update="stream">{@messages}</ul>"#);
+let ready = ViewReady::new(Chat { messages: LiveStream::new() }).stream(
+    Chat::MESSAGES,
+    [("message-42", Message { body: "Hello!".into() })],
+    StreamInsert::append(),
+).expect("stream rows fit the view budget");
+```
+
+`#[derive(Assigns)]` generates `Chat::MESSAGES` as a `StreamKey<Message>`.
+Use that key with `stream` to queue a batch, `stream_insert` to queue one
+row, and `stream_delete_by_dom_id` or `stream_clear` to remove rows. The
+adapter fills `id={@stream_dom_id}` from the operation's DOM ID. Phoenix
+applies the operations and prunes pending rows after each render.
+
+For deletions, derive the stream-scoped DOM ID on the server from the
+application key.
+
+| Container | Rows owned by | Rust access | Use when |
+|---|---|---|---|
+| `KeyedRows<R>` | Rust assigns | `get`, `iter`, `get_mut` | The view inspects or sorts rows |
+| `LiveStream<R>` | Phoenix socket | None (pending ops only) | Large or append-only lists |
 
 Use `ctx.host_assign::<T>("key")` to read host-side socket assigns in `mount`
 and `handle_params`, and `ctx.try_host_assign::<T>("key")` for three-state

@@ -224,6 +224,7 @@ mod liveview_bif {
         Atom,
         u64,
         Vec<OwnedTerm>,
+        Vec<OwnedTerm>,
     );
 
     #[import]
@@ -240,6 +241,7 @@ mod liveview_bif {
         Atom,
         u64,
         Vec<OwnedTerm>,
+        Vec<OwnedTerm>,
     );
 
     #[import]
@@ -254,6 +256,7 @@ mod liveview_bif {
         Vec<OwnedTerm>,
         Atom,
         u64,
+        Vec<OwnedTerm>,
         Vec<OwnedTerm>,
     );
 
@@ -366,7 +369,7 @@ fn primitives_vec_and_reply_eager_budget_work_in_render_and_vm_roundtrip() {
 
     // Verify full VM roundtrip of all new primitives, Vec<T>, #[derive(Field)], and SSR fast path.
     let vm = Vm::start_blocking(VmConfig::new()).unwrap();
-    let (tag, _reply, mounted, _pushes, _nav, _, _) = liveview_bif::mount_blocking(
+    let (tag, _reply, mounted, _pushes, _nav, _, _, _) = liveview_bif::mount_blocking(
         vm.node(),
         "primitive_front_door_view".into(),
         HashMap::from([("tag".to_owned(), "hello".to_owned())]),
@@ -400,7 +403,7 @@ fn primitives_vec_and_reply_eager_budget_work_in_render_and_vm_roundtrip() {
     );
 
     // Verify handle_event with ViewReady::reply + push_event using Into<Value>.
-    let (tag, reply, after_ack, pushes, _nav, _, _) = liveview_bif::handle_event_blocking(
+    let (tag, reply, after_ack, pushes, _nav, _, _, _) = liveview_bif::handle_event_blocking(
         vm.node(),
         "primitive_front_door_view".into(),
         "ack".into(),
@@ -426,7 +429,7 @@ fn primitives_vec_and_reply_eager_budget_work_in_render_and_vm_roundtrip() {
         ]),
     ))
     .unwrap();
-    let (tag, _, after_info, _, _, _, _) = liveview_bif::handle_info_blocking(
+    let (tag, _, after_info, _, _, _, _, _) = liveview_bif::handle_info_blocking(
         vm.node(),
         "primitive_front_door_view".into(),
         HashMap::from([(atom("__dreamvm_value__"), batch_msg)]),

@@ -1,0 +1,26 @@
+error[E0080]: evaluation panicked: a stream row root must declare id={@stream_dom_id}
+ --> src/render.rs
+  |
+  |             id_slot: template.require_stream_id(),
+  |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `<dreamvm_liveview::LiveStream<Row> as dreamvm_liveview::RenderField>::STREAM_ROWS` failed inside this call
+  |
+note: inside `dreamvm_liveview::Template::<Row>::require_stream_id`
+ --> src/render.rs
+  |
+  | /         self.stream_id_slot
+  | |             .expect("a stream row root must declare id={@stream_dom_id}")
+  | |_________________________________________________________________________^ the failure occurred here
+
+note: erroneous constant encountered
+ --> src/render.rs
+  |
+  |     match F::STREAM_ROWS {
+  |           ^^^^^^^^^^^^^^
+
+note: erroneous constant encountered
+  --> tests/ui/fail_stream_row_id.rs:16:13
+   |
+16 |     let _ = heex!(Page, r#"<ul id="items" phx-update="stream">{@items}</ul>"#);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this note originates in the macro `heex` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -132,16 +132,19 @@ impl Encode for Key {
         }
     }
 }
+type Ready = (
+    Atom,
+    Atom,
+    State,
+    Vec<OwnedTerm>,
+    Atom,
+    u64,
+    Vec<OwnedTerm>,
+    Vec<OwnedTerm>,
+);
 fn decode_state(term: OwnedTerm) -> State {
-    let (tag, reply, state, pushes, navigation, _, _): (
-        Atom,
-        Atom,
-        State,
-        Vec<OwnedTerm>,
-        Atom,
-        u64,
-        Vec<OwnedTerm>,
-    ) = term.decode().expect("actual typed Ready result");
+    let (tag, reply, state, pushes, navigation, _, _, _): Ready =
+        term.decode().expect("actual typed Ready result");
     assert_eq!(tag, atom("ready"));
     assert_eq!(reply, atom("nil"), "fixture callbacks never reply");
     assert!(
