@@ -208,6 +208,14 @@ impl ReentrantBifSchedule {
 /// Type-erased, decoded reentrant invocation ready to be committed into a `ReadyHome`.
 pub type PreparedReentrantBox = Box<dyn core::any::Any + Send>;
 
+/// Successful result of the one-shot reentrant BIF start.
+pub enum ReentrantStartOutcome {
+    /// Park the caller and run the prepared async, fiber, or thread task.
+    Parked(PreparedReentrantBox),
+    /// Return a term encoded on the caller's heap without parking or building a task.
+    SyncReady(RawWord),
+}
+
 /// Error returned by a one-shot [`ReentrantStartFn`] argument decode.
 #[derive(Debug)]
 pub enum ReentrantStartErr {
@@ -217,7 +225,7 @@ pub enum ReentrantStartErr {
     Panicked(String),
 }
 
-/// One-shot argument decoder and task builder invoked strictly after admission checks pass
+/// One-shot argument decoder and synchronous return or task builder invoked after admission checks pass
 /// and never replayed under provisional-quota GC retry.
 ///
 /// Arguments: `(env, args, caller_pid, dylib_gen, dev_entry_id)`.
@@ -228,14 +236,14 @@ pub type ReentrantStartFn =
         caller_pid: RawWord,
         dylib_gen: u32,
         dev_entry_id: u64,
-    ) -> Result<PreparedReentrantBox, ReentrantStartErr>;
+    ) -> Result<ReentrantStartOutcome, ReentrantStartErr>;
 
 /// Metadata for a same-pid BEAM-reentrant `#[bif]` function.
 #[derive(Clone, Copy)]
 pub struct ReentrantBifEntry {
     /// Execution model (`Async`, `Fiber`, or `Thread`).
     pub schedule: ReentrantBifSchedule,
-    /// One-shot argument decoder and task builder.
+    /// One-shot argument decoder that returns a value or prepares a task.
     pub start: ReentrantStartFn,
     /// Optional `error_info` companion module name (`None` by default).
     pub error_info_module: Option<&'static str>,
@@ -4274,7 +4282,7 @@ mod adaptive_cost_tests {
         _caller_pid: RawWord,
         _dylib_gen: u32,
         _dev_entry_id: u64,
-    ) -> Result<PreparedReentrantBox, ReentrantStartErr> {
+    ) -> Result<ReentrantStartOutcome, ReentrantStartErr> {
         Err(ReentrantStartErr::Fast(BifErr::BadArg))
     }
 

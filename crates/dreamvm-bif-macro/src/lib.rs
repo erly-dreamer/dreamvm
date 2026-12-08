@@ -1657,7 +1657,7 @@ fn build_reentrant_start_fn(
             _caller_pid: #word :: RawWord,
             _dylib_gen: u32,
             _dev_entry_id: u64,
-        ) -> ::core::result::Result<#bif :: PreparedReentrantBox, #bif :: ReentrantStartErr> {
+        ) -> ::core::result::Result<#bif :: ReentrantStartOutcome, #bif :: ReentrantStartErr> {
             #[diagnostic::on_unimplemented(message = #ctx_diagnostic)]
             trait __DreamvmBifContext {}
             impl __DreamvmBifContext for &mut #ctx_path<'_> {}
@@ -1665,7 +1665,7 @@ fn build_reentrant_start_fn(
             __dreamvm_assert_reentrant_ctx::<#ctx_param_ty>();
             #arity_check
             #decode_section
-            ::core::result::Result::Ok(#prepared_expr)
+            ::core::result::Result::Ok(#bif :: ReentrantStartOutcome::Parked(#prepared_expr))
         }
     }
 }

@@ -188,7 +188,7 @@ pub mod __private {
         pub use dreamvm_core_bif::{
             BifDeclaration, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifFn, CoreBifRegistration,
             PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
-            RegionOwnerBifExt, dev_abi,
+            ReentrantStartOutcome, RegionOwnerBifExt, dev_abi,
         };
     }
     pub use dreamvm_core_heap as core_heap;

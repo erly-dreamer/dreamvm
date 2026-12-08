@@ -16,8 +16,8 @@ use dreamvm_core_bif::dev_abi::{
 };
 use dreamvm_core_bif::registry::CoreBifRegistry;
 use dreamvm_core_bif::{
-    BIF_RAW, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifFn, CoreBifRegistration,
-    PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
+    BIF_RAW, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifFn, CoreBifRegistration, ReentrantBifEntry,
+    ReentrantBifSchedule, ReentrantStartErr, ReentrantStartOutcome,
 };
 use dreamvm_core_heap::binary::binary_byte_size_raw;
 use dreamvm_core_word::RawWord;
@@ -338,7 +338,7 @@ fn start<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
     caller_pid: RawWord,
-) -> Result<PreparedReentrantBox, ReentrantStartErr> {
+) -> Result<ReentrantStartOutcome, ReentrantStartErr> {
     let slot = current(env, args).map_err(ReentrantStartErr::Fast)?;
     let render_gen = RawWord::small(slot.render_gen as i64);
     let mut leaf_args = args.to_vec();
@@ -354,6 +354,6 @@ fn start_row<'ctx, 'call, 'vm, const CALLBACK: usize>(
     caller_pid: RawWord,
     _dylib_gen: u32,
     _dev_entry_id: u64,
-) -> Result<PreparedReentrantBox, ReentrantStartErr> {
+) -> Result<ReentrantStartOutcome, ReentrantStartErr> {
     start(DevLiveViewCallback::ALL[CALLBACK], env, args, caller_pid)
 }

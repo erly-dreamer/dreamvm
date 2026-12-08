@@ -34,8 +34,8 @@ pub use registry::{
     CoreBifMeta, CoreBifParksCaller, CoreBifRegistration, CoreBifRegistry, CoreBifRowSnapshot,
     CoreBifTableContribution, CoreYieldingHooks, FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS,
     PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
-    ReentrantStartFn, SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED, WARMUP_STAGE_WARMED,
-    register_core_yielding_hooks,
+    ReentrantStartFn, ReentrantStartOutcome, SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED,
+    WARMUP_STAGE_WARMED, register_core_yielding_hooks,
 };
 pub use sandbox::{
     AllowedModules, BIF_VISIBILITY_DYNAMIC_BIT, BIF_VISIBILITY_MAX_STATIC_SLOTS, BifVisibilityMask,

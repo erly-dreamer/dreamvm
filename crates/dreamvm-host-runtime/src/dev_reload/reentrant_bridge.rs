@@ -35,7 +35,7 @@ use dreamvm_core_bif::dev_abi::{
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::{
     BIF_RAW, BifErr, BifVal, CoreBifEnv, PreparedReentrantBox, ReentrantBifSchedule,
-    ReentrantStartErr,
+    ReentrantStartErr, ReentrantStartOutcome,
 };
 use dreamvm_core_heap::binary::alloc_binary_raw;
 use dreamvm_core_heap::cold_resources::{ColdHandleId, ColdKind, SharedColdResourceTable};
@@ -2555,13 +2555,15 @@ fn detach_start_args<'call>(
 }
 
 /// Canonical host `ReentrantStartFn` wired into every dev-reloaded reentrant `CoreBifRegistration`.
+/// Leaf decoders borrow arguments without access to the caller's mutable heap.
+/// Their results still pass through the leaf resume and finish protocol.
 pub(crate) fn host_dev_reentrant_start<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
     caller_pid: RawWord,
     dylib_gen: u32,
     dev_entry_id: u64,
-) -> Result<PreparedReentrantBox, ReentrantStartErr> {
+) -> Result<ReentrantStartOutcome, ReentrantStartErr> {
     let record =
         get_dev_reentrant_gen(dev_entry_id).ok_or(ReentrantStartErr::Fast(BifErr::BadArg))?;
     let raw_args: Vec<RawWord>;
@@ -2603,12 +2605,18 @@ pub(crate) fn host_dev_reentrant_start<'ctx, 'call, 'vm>(
             let schedule = record.schedule;
             let owned = DevOwnedState::new(out.state.addr(), record);
             match schedule {
-                ReentrantBifSchedule::Async => Ok(build_host_async_task(owned)),
+                ReentrantBifSchedule::Async => {
+                    Ok(ReentrantStartOutcome::Parked(build_host_async_task(owned)))
+                }
                 #[cfg(feature = "fiber")]
-                ReentrantBifSchedule::Fiber => Ok(build_host_fiber_task(owned)),
+                ReentrantBifSchedule::Fiber => {
+                    Ok(ReentrantStartOutcome::Parked(build_host_fiber_task(owned)))
+                }
                 #[cfg(not(feature = "fiber"))]
                 ReentrantBifSchedule::Fiber => Err(ReentrantStartErr::Fast(BifErr::BadArg)),
-                ReentrantBifSchedule::Thread => Ok(build_host_thread_task(owned)),
+                ReentrantBifSchedule::Thread => {
+                    Ok(ReentrantStartOutcome::Parked(build_host_thread_task(owned)))
+                }
             }
         }
         Some(DevStatus::BadArg) => {

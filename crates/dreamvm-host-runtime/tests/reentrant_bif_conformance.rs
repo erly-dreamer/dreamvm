@@ -20,12 +20,14 @@ use std::time::{Duration, Instant};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_core_actor::{
-    ActorColdExec, ActorHot, AsyncFunOutcome, CallDeadline, DetachedTerm, MAX_ACTIVATION_DEPTH,
-    SignalEnvelope, TIMER_KIND_CALL_DEADLINE, TurnOutcome, gate_bits,
+    ActorColdExec, ActorHot, AsyncFunOutcome, CallDeadline, CoreSubsystemHooks, DetachedTerm,
+    ExecutionHome, MAX_ACTIVATION_DEPTH, NativeEntryPayload, ReentrantBifReserveErr,
+    ReentrantReservationGuard, SignalEnvelope, TIMER_KIND_CALL_DEADLINE, TurnOutcome, gate_bits,
 };
 use dreamvm_core_bif::{
-    BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration, CoreBifRegistry, PreparedReentrantBox,
-    ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr, SandboxPolicy, SandboxSurface,
+    BIF_RAW, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration, CoreBifRegistry,
+    PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
+    ReentrantStartOutcome, SandboxPolicy, SandboxSurface,
 };
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{CodeServer, InlineBifKind, Opcode};
@@ -35,7 +37,7 @@ use dreamvm_core_heap::cold_resources::{
     NativeCallableObj, NativeCallableResult, SharedColdResourceTable, cold_handle_header,
 };
 use dreamvm_core_word::{
-    AtomTable, BrandWord, CLOSURE_FLAG_NATIVE_FUN, RawWord, SPACE_YOUNG, TAG_BOXED,
+    AtomTable, BrandWord, CLOSURE_FLAG_NATIVE_FUN, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_OVERFLOW,
 };
 use dreamvm_host_runtime::core_vm::{
     CodePath, CoreJitBackend, ExecOutcome, ExhaustionPolicy, IsolateConfig, IsolateId,
@@ -2836,6 +2838,174 @@ fn test_03a_all_six_call_sites_and_raw_bif_failures_interp_and_jit() {
     }
 }
 
+static SYNC_READY_TASK_BOXES: AtomicUsize = AtomicUsize::new(0);
+
+fn sync_ready_start<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    _caller_pid: RawWord,
+    _dylib_gen: u32,
+    _dev_entry_id: u64,
+) -> Result<ReentrantStartOutcome, ReentrantStartErr> {
+    let mode = args[0].raw(BIF_RAW).as_small();
+    if mode == Some(2) {
+        SYNC_READY_TASK_BOXES.fetch_add(1, Ordering::Relaxed);
+        return Ok(ReentrantStartOutcome::Parked(box_async_task(|_| {
+            Box::pin(async {
+                AsyncFunOutcome::Returned(DetachedTerm::immediate(RawWord::small(42)))
+            })
+        })));
+    }
+
+    let bytes = env.ctx.binary(b"sync ready");
+    let spill = mode == Some(1);
+    if spill {
+        // Keep the binary in young space and force its enclosing tuple into overflow.
+        let heap = &mut env.ctx.heap;
+        while heap.young.len() - heap.young_top >= 3 {
+            heap.alloc_cons(RawWord::nil(), RawWord::nil());
+        }
+    }
+    let val = env
+        .ctx
+        .tuple2(bytes, BifVal::small(BIF_RAW, 42))
+        .raw(BIF_RAW);
+    assert_eq!(val.tag() == TAG_OVERFLOW, spill);
+    Ok(ReentrantStartOutcome::SyncReady(val))
+}
+
+inventory::submit! {
+    CoreBifRegistration {
+        module: "reentrant_sync_ready_native",
+        function: "result",
+        arity: 1,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: true,
+        func: unreachable_reentrant_bif_stub,
+        reentrant: Some(ReentrantBifEntry {
+            schedule: ReentrantBifSchedule::Async,
+            start: sync_ready_start,
+            error_info_module: None,
+            dev_entry_id: 0,
+        }),
+        native_impl: "sync_ready_start",
+        origin: "reentrant_bif_conformance",
+    }
+}
+
+struct SyncReadyHooks {
+    host: Arc<dyn CoreSubsystemHooks>,
+    homes: AtomicUsize,
+}
+
+impl CoreSubsystemHooks for SyncReadyHooks {
+    fn reserve_reentrant_bif(
+        &self,
+        caller: RawWord,
+        schedule: ReentrantBifSchedule,
+    ) -> Result<ReentrantReservationGuard, ReentrantBifReserveErr> {
+        self.host.reserve_reentrant_bif(caller, schedule)
+    }
+
+    fn commit_reentrant_bif(
+        &self,
+        caller: RawWord,
+        activation: u64,
+        schedule: ReentrantBifSchedule,
+        reservation: ReentrantReservationGuard,
+        task: PreparedReentrantBox,
+        mfa: (u32, u32, u8),
+    ) -> Result<NativeEntryPayload, ReentrantBifReserveErr> {
+        let payload =
+            self.host
+                .commit_reentrant_bif(caller, activation, schedule, reservation, task, mfa)?;
+        assert!(matches!(
+            payload,
+            NativeEntryPayload::ReadyHome {
+                home: ExecutionHome::RustFuture(_),
+                ..
+            }
+        ));
+        self.homes.fetch_add(1, Ordering::Relaxed);
+        Ok(payload)
+    }
+}
+
+#[test]
+fn sync_ready_reentrant_bif_returns_through_gc_without_async_allocations() {
+    let module = "reentrant_sync_ready";
+    let expected = EtfTerm::Tuple(vec![EtfTerm::Binary(b"sync ready".to_vec()), etf_int(42)]);
+    for use_jit in [false, true]
+        .into_iter()
+        .filter(|jit| !jit || cfg!(feature = "jit"))
+    {
+        let mut vm = VmIsolate::new();
+        vm.load_bytes(
+            include_bytes!("../fixtures/reentrant_sync_ready.beam"),
+            module,
+        )
+        .expect("load reentrant SyncReady fixture");
+        let hooks = Arc::new(SyncReadyHooks {
+            host: vm.dir().subsystems().expect("isolate subsystem hooks"),
+            homes: AtomicUsize::new(0),
+        });
+        vm.dir().set_subsystems(Some(hooks.clone()));
+
+        #[cfg(feature = "jit")]
+        let jit = use_jit.then(|| {
+            let engine = dreamvm_core_jit::SharedJitEngine::new(false).expect("JIT engine");
+            vm.set_jit_backend(Some(Box::new(ConformanceJitBackend {
+                engine: engine.clone(),
+            })));
+            let warmup = vm.run_scheduled_etf(module, "warmup", &[etf_int(5000), etf_int(0)]);
+            assert_eq!(
+                warmup.expect("warm up fixture"),
+                ExecOutcome::Value(etf_int(5000))
+            );
+            assert!(engine.compiled_module_count() > 0);
+            engine
+        });
+
+        let boxes_before = SYNC_READY_TASK_BOXES.load(Ordering::Relaxed);
+        for mode in [0, 1, 2] {
+            #[cfg(feature = "jit")]
+            let native_before = jit.as_ref().map(|engine| engine.native_entry_count());
+            let collections_before = vm.code_server().garbage_collection_stats().0;
+            let out = vm
+                .run_scheduled_etf(module, "run", &[etf_int(mode)])
+                .expect("run fixture");
+            let (value, homes) = if mode == 2 {
+                (etf_int(42), 1)
+            } else {
+                (expected.clone(), 0)
+            };
+            assert_eq!(out, ExecOutcome::Value(value), "JIT={use_jit}, mode={mode}");
+            // The Erlang function forces a collection after the result is in a live Y register.
+            let expected_collections = if mode == 1 { 2 } else { 1 };
+            assert!(
+                vm.code_server().garbage_collection_stats().0
+                    >= collections_before + expected_collections
+            );
+            assert_eq!(
+                SYNC_READY_TASK_BOXES.load(Ordering::Relaxed) - boxes_before,
+                homes
+            );
+            assert_eq!(hooks.homes.load(Ordering::Relaxed), homes);
+            #[cfg(feature = "jit")]
+            if let Some((engine, before)) = jit.as_ref().zip(native_before) {
+                assert!(
+                    engine.native_entry_count() > before,
+                    "mode={mode} must run natively"
+                );
+            }
+        }
+        vm.dir().set_subsystems(Some(hooks.host.clone()));
+        assert_eq!(vm.stop(), VmIsolateShutdownOutcome::Drained);
+    }
+}
+
 // ============================================================================
 // TEST 3b: Guard Rejection (Focused VM Fixture) & `tracer_module` Rejection
 // ============================================================================
@@ -2962,7 +3132,7 @@ fn dev_reent_start_helper<'ctx, 'call, 'vm>(
     _caller_pid: RawWord,
     _dylib_gen: u32,
     _dev_entry_id: u64,
-) -> Result<PreparedReentrantBox, ReentrantStartErr> {
+) -> Result<ReentrantStartOutcome, ReentrantStartErr> {
     let scratch = dreamvm_nif::core_codec::TurnByteScratch::new();
     let node_ctx = dreamvm_nif::typed_bif::TypedBifNodeCtx::from_atoms(env.meta.atoms);
     let read = env.turn_read();
@@ -2974,7 +3144,7 @@ fn dev_reent_start_helper<'ctx, 'call, 'vm>(
         &node_ctx,
     );
     let x: i64 = decode_reentrant_arg_caught(&dec, args[0])?;
-    Ok(box_async_task(move |start_args| {
+    let task = box_async_task(move |start_args| {
         Box::pin(async move {
             let atoms = start_args.atoms();
             let resources = start_args.resources();
@@ -2988,7 +3158,8 @@ fn dev_reent_start_helper<'ctx, 'call, 'vm>(
                 Err(err) => err.into_async_fun_outcome(&atoms, &resources, None),
             }
         })
-    }))
+    });
+    Ok(ReentrantStartOutcome::Parked(task))
 }
 
 fn dev_reent_start_patched<'ctx, 'call, 'vm>(
@@ -2997,13 +3168,13 @@ fn dev_reent_start_patched<'ctx, 'call, 'vm>(
     _caller_pid: RawWord,
     _dylib_gen: u32,
     _dev_entry_id: u64,
-) -> Result<PreparedReentrantBox, ReentrantStartErr> {
+) -> Result<ReentrantStartOutcome, ReentrantStartErr> {
     let x = args[0]
         .raw(dreamvm_core_bif::BIF_RAW)
         .as_small()
         .unwrap_or(0);
     let _ = env;
-    Ok(box_async_task(move |start_args| {
+    let task = box_async_task(move |start_args| {
         Box::pin(async move {
             let atoms = start_args.atoms();
             let resources = start_args.resources();
@@ -3017,7 +3188,8 @@ fn dev_reent_start_patched<'ctx, 'call, 'vm>(
                 Err(err) => err.into_async_fun_outcome(&atoms, &resources, None),
             }
         })
-    }))
+    });
+    Ok(ReentrantStartOutcome::Parked(task))
 }
 
 #[test]

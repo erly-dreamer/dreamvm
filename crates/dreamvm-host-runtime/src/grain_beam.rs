@@ -42,7 +42,7 @@ use dreamvm_core_bif::registry::CoreBifEnv;
 use dreamvm_core_bif::yielding::trap_to;
 use dreamvm_core_bif::{
     BIF_RAW, BifErr, BifRet, BifVal, CoreBifContinuation, CoreBifParksCaller, CoreBifRegistration,
-    PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
+    ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr, ReentrantStartOutcome,
 };
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_exec::CodeServerView;
@@ -2001,7 +2001,7 @@ fn start_await_io<'ctx, 'call, 'vm>(
     caller: RawWord,
     _dylib_gen: u32,
     _dev_entry_id: u64,
-) -> Result<PreparedReentrantBox, ReentrantStartErr> {
+) -> Result<ReentrantStartOutcome, ReentrantStartErr> {
     let host = GrainHost::for_atoms(env.meta.atoms);
     let pending = args
         .first()
@@ -2010,7 +2010,7 @@ fn start_await_io<'ctx, 'call, 'vm>(
         .filter(|(id, host)| host.beam.has_pending_io(caller, *id));
     let (id, host) = pending.ok_or(ReentrantStartErr::Fast(BifErr::BadArg))?;
     // The VM can still refuse the suspension, so the job stays with the host until it runs.
-    Ok(box_async_task(move |_| {
+    let task = box_async_task(move |_| {
         let answered = host
             .beam
             .take_pending_io(caller, Some(id))
@@ -2024,7 +2024,8 @@ fn start_await_io<'ctx, 'call, 'vm>(
             // Unanswered only once the host or the VM has stopped, and this process with it.
             core::future::pending().await
         })
-    }))
+    });
+    Ok(ReentrantStartOutcome::Parked(task))
 }
 
 inventory::submit! {

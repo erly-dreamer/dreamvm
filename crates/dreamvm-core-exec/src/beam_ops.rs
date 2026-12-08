@@ -9,7 +9,7 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_bif::{
     BIF_RAW, BifErr, CoreBifEnv, CoreBifRegistry, CoreBifRowSnapshot, ReentrantBifEntry,
-    ReentrantStartErr, RegionOwnerBifExt,
+    ReentrantStartErr, ReentrantStartOutcome, RegionOwnerBifExt,
 };
 use dreamvm_core_code::{
     BIF_IC_HOST_INTERCEPT, BIF_IC_NOT_FOUND, BIF_IC_PURE_BEAM, BIF_IC_UNRESOLVED,
@@ -1768,80 +1768,9 @@ fn eval_core_bif_inner(
     }
 
     match outcome {
-        Ok(mut val) => {
-            let gc_delayed = env
-                .cold_suspended
-                .as_ref()
-                .is_some_and(|cold| cold.gc_delayed);
-            if let Some(ov) = overflow {
-                if gc_delayed {
-                    env.heap
-                        .absorb_overflow(ov, heap_start, core::slice::from_mut(&mut val));
-                } else {
-                    let base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(args_raw);
-                    env.saved_words.push(val);
-                    gc_turn_roots(env, Some(&ov), 0);
-                    val = env.saved_words.pop().unwrap_or(val);
-                    args_raw.copy_from_slice(&env.saved_words[base..]);
-                    env.saved_words.truncate(base);
-                }
-            } else if env.heap.needs_gc && !gc_delayed {
-                let base = env.saved_words.len();
-                env.saved_words.extend_from_slice(args_raw);
-                env.saved_words.push(val);
-                gc_turn_roots(env, None, 0);
-                val = env.saved_words.pop().unwrap_or(val);
-                args_raw.copy_from_slice(&env.saved_words[base..]);
-                env.saved_words.truncate(base);
-            }
-            if crate::interp::take_isolate_quota_refusal(env) {
-                let _ = val;
-                collect_full_with_args(env, args_raw);
-                return Some(Err(CoreBifFailure::Fast(
-                    BifErr::SystemLimit,
-                    RawWord::nil(),
-                )));
-            }
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let over = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    acct.binary_live_bytes() > acct.quota().max_binary_bytes
-                        || acct.total_live_bytes() > acct.quota().max_total_bytes
-                })
-                .unwrap_or(false);
-                if over {
-                    let base = env.saved_words.len();
-                    env.saved_words.extend_from_slice(args_raw);
-                    env.saved_words.push(val);
-                    gc_turn_roots_full(env, 0, true);
-                    val = env.saved_words.pop().unwrap_or(val);
-                    args_raw.copy_from_slice(&env.saved_words[base..]);
-                    env.saved_words.truncate(base);
-                    let _ = crate::interp::take_isolate_quota_refusal(env);
-                    let still_over = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                        if acct.binary_live_bytes() > acct.quota().max_binary_bytes {
-                            let _ = acct.enforce_binary_bytes(1);
-                            true
-                        } else if acct.total_live_bytes() > acct.quota().max_total_bytes {
-                            let _ = acct.check_total_bytes(1);
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                    if still_over {
-                        let _ = val;
-                        collect_full_with_args(env, args_raw);
-                        return Some(Err(CoreBifFailure::Fast(
-                            BifErr::SystemLimit,
-                            RawWord::nil(),
-                        )));
-                    }
-                }
-            }
-            Some(Ok(val))
-        }
+        Ok(val) => Some(settle_slow_bif_success(
+            env, heap_start, overflow, args_raw, val,
+        )),
         Err(mut failure) => {
             let refused =
                 settle_slow_bif_failure(env, mark, heap_start, overflow, args_raw, &mut failure);
@@ -1856,6 +1785,81 @@ fn eval_core_bif_inner(
             Some(Err(failure))
         }
     }
+}
+
+/// Settles a synchronous result with the value and original arguments rooted.
+#[inline]
+fn settle_slow_bif_success(
+    env: &mut InterpTurnEnv<'_, '_>,
+    heap_start: usize,
+    overflow: Option<dreamvm_core_heap::OverflowScratch>,
+    args_raw: &mut [RawWord],
+    mut val: RawWord,
+) -> Result<RawWord, CoreBifFailure> {
+    let gc_delayed = env
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|cold| cold.gc_delayed);
+    if let Some(ov) = overflow {
+        if gc_delayed {
+            env.heap
+                .absorb_overflow(ov, heap_start, core::slice::from_mut(&mut val));
+        } else {
+            let base = env.saved_words.len();
+            env.saved_words.extend_from_slice(args_raw);
+            env.saved_words.push(val);
+            gc_turn_roots(env, Some(&ov), 0);
+            val = env.saved_words.pop().unwrap_or(val);
+            args_raw.copy_from_slice(&env.saved_words[base..]);
+            env.saved_words.truncate(base);
+        }
+    } else if env.heap.needs_gc && !gc_delayed {
+        let base = env.saved_words.len();
+        env.saved_words.extend_from_slice(args_raw);
+        env.saved_words.push(val);
+        gc_turn_roots(env, None, 0);
+        val = env.saved_words.pop().unwrap_or(val);
+        args_raw.copy_from_slice(&env.saved_words[base..]);
+        env.saved_words.truncate(base);
+    }
+    if crate::interp::take_isolate_quota_refusal(env) {
+        collect_full_with_args(env, args_raw);
+        return Err(CoreBifFailure::Fast(BifErr::SystemLimit, RawWord::nil()));
+    }
+    if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        let over = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+            acct.binary_live_bytes() > acct.quota().max_binary_bytes
+                || acct.total_live_bytes() > acct.quota().max_total_bytes
+        })
+        .unwrap_or(false);
+        if over {
+            let base = env.saved_words.len();
+            env.saved_words.extend_from_slice(args_raw);
+            env.saved_words.push(val);
+            gc_turn_roots_full(env, 0, true);
+            val = env.saved_words.pop().unwrap_or(val);
+            args_raw.copy_from_slice(&env.saved_words[base..]);
+            env.saved_words.truncate(base);
+            let _ = crate::interp::take_isolate_quota_refusal(env);
+            let still_over = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                if acct.binary_live_bytes() > acct.quota().max_binary_bytes {
+                    let _ = acct.enforce_binary_bytes(1);
+                    true
+                } else if acct.total_live_bytes() > acct.quota().max_total_bytes {
+                    let _ = acct.check_total_bytes(1);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if still_over {
+                collect_full_with_args(env, args_raw);
+                return Err(CoreBifFailure::Fast(BifErr::SystemLimit, RawWord::nil()));
+            }
+        }
+    }
+    Ok(val)
 }
 
 /// A shrinking full sweep that keeps a call's arguments, for memory a quota refused.
@@ -7327,6 +7331,7 @@ fn stage_reentrant_bif_call(
             &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,
         ),
     };
+    let heap_start = env.heap.young_top;
     let decode_attempt = env.heap.with_bif_ctx(|ctx| {
         let n = orig_args.len().min(MAX_ARG);
         let mut small_args = [dreamvm_core_bif::BifVal::nil(); 6];
@@ -7381,7 +7386,7 @@ fn stage_reentrant_bif_call(
     take_turn_signals(kctx.as_deref_mut().map(|k| &mut *k.events));
     let _ = take_bif_extra_reductions();
 
-    let Some(((call_res, mut bad_culprit), overflow)) = decode_attempt else {
+    let Some(((call_res, mut bad_culprit), mut overflow)) = decode_attempt else {
         drop(reservation);
         dreamvm_core_bif::registry::clear_bif_call_meta();
         *reds = reds.saturating_sub(1);
@@ -7401,7 +7406,9 @@ fn stage_reentrant_bif_call(
         );
     };
 
-    if let Some(ov) = overflow {
+    if !matches!(call_res, Ok(Ok(ReentrantStartOutcome::SyncReady(_))))
+        && let Some(ov) = overflow.take()
+    {
         let base = env.saved_words.len();
         env.saved_words.extend_from_slice(&orig_args);
         env.saved_words.push(bad_culprit);
@@ -7412,7 +7419,24 @@ fn stage_reentrant_bif_call(
     }
 
     let prepared = match call_res {
-        Ok(Ok(prepared)) => {
+        Ok(Ok(ReentrantStartOutcome::SyncReady(val))) => {
+            dreamvm_core_bif::registry::clear_bif_call_meta();
+            drop(reservation);
+            let result = settle_slow_bif_success(env, heap_start, overflow, &mut orig_args, val);
+            return finish_dispatched_core_bif_result(
+                env,
+                pc,
+                reds,
+                mfa,
+                is_tail,
+                &mut orig_args,
+                arity_u,
+                result,
+                None,
+                kctx,
+            );
+        }
+        Ok(Ok(ReentrantStartOutcome::Parked(prepared))) => {
             dreamvm_core_bif::registry::clear_bif_call_meta();
             prepared
         }

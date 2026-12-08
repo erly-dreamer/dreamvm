@@ -32,7 +32,7 @@ use std::sync::OnceLock;
 use dreamvm_core_word::RawWord;
 
 use crate::registry::{
-    CoreBifEnv, CoreBifFn, PreparedReentrantBox, ReentrantBifSchedule, ReentrantStartErr,
+    CoreBifEnv, CoreBifFn, ReentrantBifSchedule, ReentrantStartErr, ReentrantStartOutcome,
 };
 use crate::{BifErr, BifVal};
 
@@ -767,7 +767,7 @@ pub struct LiveViewRouter {
         env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
         args: &[BifVal<'call>],
         caller_pid: RawWord,
-    ) -> Result<PreparedReentrantBox, ReentrantStartErr>,
+    ) -> Result<ReentrantStartOutcome, ReentrantStartErr>,
 }
 
 static LIVEVIEW_ROUTER: OnceLock<&'static LiveViewRouter> = OnceLock::new();
