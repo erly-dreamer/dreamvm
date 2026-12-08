@@ -64,6 +64,9 @@ For a quick tour of every capability with runnable excerpts, start at the
   (`-behaviour(dreamvm_grain)`) with request deduplication, recording external
   side effects once across replays, durable reminders, and evolving persisted
   grain state across versions.
+- [Durable grains](grains/README.md): build keyed virtual actors, choose
+  in-memory, disk WAL, or custom persistence, and evolve grain schemas across
+  deployments.
 - [Shared state](shared-state.md): owner processes, ETS and `persistent_term`
   via typed imports, and atomic shared Rust memory.
 
