@@ -1,96 +1,66 @@
 # Known limitations
 
-DREAM is pre-1.0. This page lists the current user-visible gaps and
-incompatibilities. For what DREAM can do today, including BEAM-only Phoenix
-LiveView, distributed clusters, and Rust-driven BEAM applications, see
-[DREAM features](../features.md).
+Check the constraints that affect your dependencies, deployment, and choice of
+Rust SDK features. Compatibility here is measured against Erlang/OTP 29.1.2.
+The [feature overview](../features.md) covers supported workloads.
 
-Compatibility statements below use the OTP version pinned in `mise.toml`
-(currently OTP 29.1.2). Pre-1.0 releases may refine public APIs and
-configuration schemas; stability guarantees begin at 1.0.
+- [Common constraints](#the-five-most-likely-to-affect-you) and [installation](#availability)
+- [BEAM compatibility gaps](#beam-compatibility-gaps) and [native extensions](#native-extension-compatibility)
+- [Rust interoperability](#rust-interoperability) and [durable grains](#durable-grains)
+- [Upgrades](#upgrades-and-acceptance) and [performance](#performance)
+- [Unsupported features](#not-currently-supported) and [reporting a discrepancy](#reporting-a-discrepancy)
 
 ## The five most likely to affect you
 
-The rest of this page is exhaustive and ordered by subsystem. These five stop
-the most people, so check them against your plans first.
-
-1. **You build DREAM from source.** Nothing is published to crates.io and there
-   are no prebuilt archives, so you need the source workspace (containing both
-   `crates/dreamvm-*` and `crates/erly-*`). See [Availability](#availability).
-2. **Existing C NIF binaries will not load.** DREAM implements no general C NIF
-   ABI, so a dependency that ships a compiled `.so` needs a DREAM-native
-   implementation or a curated Rust backend. Crypto, password hashing, JSON,
-   regex, zlib, and zstd already have first-party surfaces. See
-   [Native extension compatibility](#native-extension-compatibility).
-3. **Same-pid reentrant `#[bif(typed)]` callbacks require owned arguments and
-   leave mailbox reads to BEAM.** Lexical `#[bif]` functions run synchronously
-   on the calling scheduler without re-entering BEAM; when Rust needs to call
-   back into BEAM, run `$gen_call`, sleep, or access the process dictionary on
-   the caller's own `Pid`, use a reentrant `#[bif(typed)]` (`async fn`,
-   `schedule = "fiber"`, or `schedule = "thread"`). Reentrant BIFs accept only
-   owned `Send + 'static` decoded arguments (no borrowed `&str` or `&[u8]`),
-   omit `recv()`, `try_recv()`, and `node()` so BEAM owns mailbox demand, and
-   cannot run in guards or `tracer_module` callbacks. Use a native `Service` or
-   `Process` actor when Rust should own the mailbox receive loop. See
-   [Calling Rust from BEAM](../guides/calling-rust-from-beam.md) and
-   [Native functions](rust-sdk/native-functions.md).
-4. **Pure-Rust `actors` profiles drop the BEAM engine.** Turning off default
-   features (`actors` or `actors` + `cluster`) to get a Rust-only runtime also
-   removes ETS, ports, code loading, and bytecode execution (use `beam-core`
-   for a minimal embedded/sandboxed BEAM interpreter, or default `full` for
-   complete OTP and Elixir). Budget for that before choosing a profile. See
-   [Rust interoperability](#rust-interoperability).
-5. **The Rust API will change before 1.0.** Pin a commit for anything you
-   depend on, and expect to update. See
-   [Upgrades and acceptance](#upgrades-and-acceptance).
+1. **Installing the CLI and adding the SDK are separate steps.** A Cargo
+   dependency gives your Rust program the SDK. For the `dreamvm` command, use
+   a release binary or build it from source as described under [Availability](#availability).
+2. **Check dependencies that ship a native library.** A compiled Erlang NIF
+   needs a supported backend or a port from source. Check the
+   [native extension options](#native-extension-compatibility) before packaging it.
+3. **Rust callbacks that re-enter BEAM need owned arguments.** A callback
+   that runs on the caller's pid can call back into BEAM or sleep, while BEAM
+   retains control of that process's mailbox. Use a
+   [native process](../guides/process-homes.md) when Rust needs to receive messages itself.
+4. **Choose the SDK features your code needs.** With default features off,
+   `actors` runs Rust processes and `cluster` adds distribution. Running a
+   compiled Erlang or Elixir module requires the BEAM engine. Check the
+   [feature presets](configuration.md#composable-cargo-features-and-presets) for ETS and ports too.
+5. **Allow for API and configuration changes before 1.0.** Test your
+   application with the SDK and executable versions you plan to deploy,
+   including the [upgrade path](#upgrades-and-acceptance).
 
 ## Availability
 
-- DREAM is built from source. Crates are not published to crates.io and there
-  are no supported prebuilt archives.
-- The source workspace includes both `erly-*` and `dreamvm-*` crates under
-  `crates/` and uses `mise.toml` for the tested Rust, Erlang, Elixir, and Gleam
-  toolchains.
-- **Assembly hermeticity:** `dreamvm build --locked` enforces committed
-  `Cargo.lock` and BEAM lockfiles (`mix.lock`, `rebar.lock`, `manifest.toml`),
-  and `--package-cache` redirects Hex, rebar3, and Gleam caches, while offline
-  toolchain and cache seeding remains the build host's responsibility.
+Install the CLI from GitHub Releases or build it from source. The
+[installation guide](../guides/install.md) also shows how to add the public
+`dreamvm` crate to a Rust application. On the deployment host, `dreamvm doctor`
+can check the copied executable without a source checkout or BEAM toolchain.
 
-See [Installing DREAM](../guides/install.md) for the current supported path.
-
-`dreamvm doctor` runs from a copied or assembled executable without the source
-checkout or external BEAM tools. Its optional `--mise-toml FILE` check is for
-contributors validating a source-development toolchain.
+For offline builds, provision the toolchains and cached packages on the build
+host. `dreamvm build --locked` requires the relevant lockfiles (`Cargo.lock`,
+`mix.lock`, `rebar.lock`, or `manifest.toml`). Use `--package-cache DIR` to
+choose where the BEAM build tools look for cached packages.
 
 ## BEAM compatibility gaps
 
 ### Deep debugger inspection
 
-Debugger attachment, breakpoints, suspension, resume, breakpoint enumeration
-(`breakpoints/1,3`), `breakpoint/3` verdicts (including per-module load-time
-`{unsupported, Module}` snapshots via `toggle_instrumentations/1`), and
-suspended-process register and stack inspection (`stack_frames/2`,
-`peek_stack_frame_slot/4`, `xregs_count/1`, and `peek_xreg/3`) are available
-when booted with `+D`. A process stopped before the body of a BIF it calls in
-tail position has already released its frame, where OTP still shows that
-frame's slots.
+With `+D`, the debugger can attach, set breakpoints, suspend a process, and
+inspect its registers and stack. One difference matters when inspecting a
+tail call to a built-in function. At a stop just before the function body,
+DREAM has already released the caller's frame, so slots still visible in OTP
+are unavailable. The [compatibility matrix](beam-compat-matrix.md) lists the
+supported debugger operations.
 
 ### Optional OpenSSL crypto tail
 
-Regular expressions (`re`) run in every BEAM profile, including `beam-core` and
-`PureScript`, via DREAM's pure-Rust, cooperatively yielding `erly-pcre2` engine
-with Unicode 16.0.0 tables and no C toolchain requirement.
-
-The exotic crypto tail (Ed448, brainpool and binary elliptic curves, DSS, and
-RSA-X9.31) remains gated behind the additive default-off `--features c-openssl`
-Cargo feature, which requires OpenSSL 3.x and a C compiler. Leaving `c-openssl`
-off keeps the ordinary build single-binary without a host OpenSSL dependency.
-`dreamvm doctor --compat` reports which capabilities (`pcre2`, `c_openssl`,
-`jit`, `aot`, `distribution`, `rustler`) the running executable has.
-
-Enabling `c-openssl` does **not** make DREAM OTP-parity-complete: SLH-DSA, wx,
-and the other deferred rows in [OTP parity gaps](otp-parity-gaps.md) stay open.
-`c-openssl` is forwarded by the `dreamvm` CLI strictly as an opt-in.
+Ed448, brainpool and binary elliptic curves, DSS, and RSA-X9.31 require a
+build with the `c-openssl` Cargo feature, OpenSSL 3.x, and a C compiler.
+Use `dreamvm doctor --compat` to check the running executable for
+`c_openssl`. Regular expressions already run in the default build and in
+`beam-core`. SLH-DSA remains unavailable even with OpenSSL enabled, as
+listed in the [OTP parity gaps](otp-parity-gaps.md).
 
 ### SSL compatibility awaits end-to-end verification
 
@@ -110,12 +80,15 @@ are not yet portable to DREAM's other targets. In particular, Elixir
 
 ### Socket introspection edges
 
-- Classic `inet:info/1` omits ERTS C-port-internal `memory`, `input`, and
-  `output` fields; use `inet:getstat/1,2` for traffic counters.
+Classic `inet:info/1` includes the port's `input`, `output`, and `memory`
+fields. The memory figure is a fixed value, so it cannot tell you how much
+memory the socket uses. Use `inet:getstat/1,2` for traffic counters. The
+averages can differ from OTP's, as described in the
+[implementation differences](otp-implementation-differences.md).
 
 ### Network namespace paths
 
-A `netns` option makes the runtime open the namespace path. `gen_tcp`,
+On Linux, a `netns` option makes the runtime open the namespace path. `gen_tcp`,
 `gen_udp`, `inet:getifaddrs/1`, `socket:open/4`, and `prim_net:getifaddrs/1` do
 that off the scheduler. A path whose `open(2)` blocks, such as a FIFO, holds up
 the calling process and one dirty I/O worker until the open returns. In a
@@ -127,194 +100,135 @@ DREAM puts an `elixir` compatibility link first on the VM's `PATH`, so Mix's
 parallel dependency compiler finds the right child executable without extra
 configuration. If an application explicitly sets
 `MIX_OS_DEPS_COMPILE_PARTITION_ELIXIR_EXECUTABLE`, it must point to that
-`elixir` link, not directly to the `dreamvm` multi-call binary. Tool selection
-uses the invoked basename.
+`elixir` link because DREAM selects the tool by its invoked name.
 
 ## Native extension compatibility
 
-DREAM does not implement the general C NIF ABI used by `erlang:load_nif/2`.
-This is a permanent v0.x boundary, not a queued drop-in compatibility layer;
-see [Rustler compatibility report](rustler-compatibility-report.md),
-[Rustler shim compatibility ledger](rustler-shim-ledger.md), and
-[Migrating NIFs](../guides/migrating-nifs.md).
+DREAM can run supported Rustler callbacks rebuilt from source. An existing
+shared library compiled against Erlang's C NIF ABI cannot be loaded with
+`erlang:load_nif/2`. For a dependency that uses one, check the
+[Rustler compatibility report](rustler-compatibility-report.md) and
+[shim API coverage](rustler-shim-ledger.md) before following the
+[NIF migration guide](../guides/migrating-nifs.md).
 
-Common native packages require a DREAM-native implementation or curated Rust/C
-backend. Crypto, password hashing, JSON, regex, zlib, and zstd have first-party
-surfaces, but that does not imply arbitrary third-party NIF binaries can load.
+DREAM provides native implementations for common operations including crypto,
+password hashing, JSON, regular expressions, zlib, and zstd. For your own Rust
+code, a synchronous `#[bif]` can borrow its arguments for the duration of the
+call. Use a reentrant `#[bif(typed)]` when you need to call BEAM on the same
+pid, as shown in [Calling Rust from BEAM](../guides/calling-rust-from-beam.md).
 
-Linked lexical `#[bif]` functions, dirty `#[bif(typed)]` functions, same-pid
-reentrant `#[bif(typed)]` functions (`async fn`, `schedule = "fiber"`, and
-`schedule = "thread"`), and supported Rustler normal/dirty callbacks execute
-directly inside DREAM. External consumer tests load a real wrapper through the
-public VM builder and check return values, exceptions, resource identity,
-reload rejection, and independent VM activation. Borrowed lexical values remain
-confined to synchronous lexical callbacks. The stock OTP Rustler oracle
-(`acceptance/rustler_oracle/`) exercises a broader compatibility corpus; see
-[Native functions](rust-sdk/native-functions.md) for the supported callback
-boundary.
+Reentrant callbacks (`async fn`, `schedule = "fiber"`, or
+`schedule = "thread"`) have the following constraints.
 
-Remaining boundaries for same-pid reentrant `#[bif(typed)]` callbacks:
+- Value arguments must implement `Decode` and be `Send + 'static`. Decode
+  strings and bytes into owned Rust values. Borrowed `&str` and `&[u8]`
+  arguments fail at compile time.
+- BEAM retains the mailbox and its receive scan position. The Rust callback
+  contexts omit `recv()`, `try_recv()`, and `node()`.
+- Guards and `tracer_module` callbacks cannot invoke reentrant BIFs.
+  `VmIsolate::capture_boot_image` also rejects a snapshot while an actor
+  has an active cross-language call frame.
 
-- **Owned arguments only:** reentrant `#[bif(typed)]` value parameters must be
-  owned, `'static + Send` `Decode` values; borrowed parameters such as `&str`
-  or `&[u8]` are rejected at compile time.
-- **BEAM-owned mailbox and scoped context:** `BifAsyncCtx`, `BifFiberCtx`, and
-  `BifThreadCtx` intentionally omit `recv()`, `try_recv()`, and `node()` so
-  mailbox demand stays owned by BEAM and unread messages plus the `receive`
-  scan position remain untouched across reentrant calls.
-- **Guard and tracer call sites:** guard expressions (`when m:f(X)`) and
-  `tracer_module` callbacks cannot invoke reentrant BIFs.
-- **Snapshot capture boundary:** VM and isolate boot snapshots
-  (`VmIsolate::capture_boot_image`) reject actors that currently have active
-  cross-language frames on their call stack.
-- **Non-terminating synchronous Rust code:** a stuck synchronous Rust loop or
-  blocked C FFI call (including inside a `schedule = "thread"` BIF) cannot be
-  preempted forcibly in-process, so hostile untrusted workloads require a
-  separate OS process boundary. `Vm::stop` runs supervisor and application
-  shutdown before the core starts its bounded drain deadline, and both
-  `Vm::stop` and `VmIsolate::shutdown` perform scheduler thread joins and
-  resource cleanup outside that drain deadline. Timed-out worker threads are
-  detached cleanly, and each worker releases its pool permit only when the
-  worker body and its Rust guards finish (before OS thread-local destructors
-  run).
+A synchronous Rust loop or blocking C call can outlive VM shutdown, even on
+a dedicated worker thread. `Vm::stop` shares a deadline across supervisors,
+applications, and the final drain. Scheduler joins and resource cleanup can
+outlast the deadline in both `Vm::stop` and `VmIsolate::shutdown`. A timed-out
+worker keeps its thread permit until its Rust work finishes.
 
 ## Rust interoperability
 
-The Rust SDK is active pre-1.0 work. Important current limits include:
-
-- the default `full` profile links the BEAM engine. Pure-Rust applications
-  may disable default features and enable `actors` (local supervised actors) or
-  `actors` + `cluster` (TCP Erlang distribution) to omit bytecode execution,
-  BIF implementations, ETS, ports, and code loading, while
-  `beam-core` enables a synchronous embedded BEAM interpreter. See
-  [Rust SDK reference](rust-sdk/README.md) and
-  [Composable Cargo features and presets](configuration.md#composable-cargo-features-and-presets)
-  for the exact dependency and runtime contract;
-- pure-Rust `actors` VMs do not expose a BEAM scheduler-topology builder;
-- `VmCluster` connects named embedded VMs in one process. Its default topology
-  is a full mesh. Use `VmClusterConfig::hub_tier` for a mesh of core nodes
-  with worker connections to those cores. Membership is configured at startup.
-  Production discovery and automatic reconnect are outside this helper's scope;
-- multiple embedded VMs share one OS process, allocator, native code, and
-  process-wide host facilities. Configuring a VM with `VmIsolate`
-  enforces per-isolate memory quotas, atom-delta caps, reduction fuel, and
-  default-deny virtual I/O, while hardware side-channel or crash isolation
-  against actively hostile native workloads still requires a separate OS
-  process/VM boundary;
-- terms that leave a process inside an isolate are copied term by term, as
-  in OTP, so a term built from many references to the same subterm is
-  expanded in full. A raised reason is kept in a few expanded copies on its
-  way to the caller. When they do not fit in what the memory quota has left,
-  copying stops at the quota: the call fails with `MemoryQuotaExceeded`, and
-  processes linked to or monitoring the script see it exit with `killed`. A
-  raised reason can therefore use only about a third of the remaining quota.
-  Messages sent between
-  processes inside the isolate, exit signals sent with `exit/2`, and a
-  script's return value are still copied in full without that stop, and
-  decoding a result into Rust values copies every reference to the same
-  binary separately. Treat scripts that can build such terms as untrusted
-  input for host memory, or run them in a separate OS process;
-- filesystem code paths and minimal bundles are load-only unless the embedder
-  names applications with `VmConfig::start_application`; OTP and Elixir
-  runtime profiles start their base applications automatically;
-- graceful shutdown stops the applications `start_application` booted, in
-  reverse order, and supervision trees started from Rust, but detached and
-  unsupervised processes remain the host application's responsibility;
-- Fiber sends and calls support remote pids and `{Name, Node}`, including
-  distribution monitor cleanup on replies, cancellation, and node loss.
-  With the BEAM engine enabled, `global` and `via` run their normal resolver
-  callbacks before the operation resumes. A native-only runtime has no BEAM
-  resolver and reports those destinations as unroutable;
-- under `dreamvm dev`, a Rust crate that is first built when its module calls
-  `:erlang.load_nif/2` (for example a dependency's crate without
-  `--force-build`) compiles during that call, which holds the scheduler running
-  it until the build finishes. The project's own crates, and dependencies under
-  `--force-build`, are built at startup instead;
-- `dreamvm dev` checks resource layouts across reloads from the crate's source
-  as written: a layout change inside a type that a user macro generates is not
-  detected, so restart `dreamvm dev` after changing one. See
+- **Runtime features.** Both the Rust-only `actors` profile and BEAM-enabled
+  profiles expose `VmConfig::scheduler_topology`. The default `full` profile
+  includes the BEAM engine. With default features off, add `beam-core` for
+  bytecode, `ets` for tables, or `ports` for external programs. See the
+  [SDK feature presets](configuration.md#composable-cargo-features-and-presets).
+- **Embedded clusters.** `VmCluster` connects named VMs in one OS process
+  with membership configured at startup. The default connects every pair.
+  `VmClusterConfig::hub_tier` connects workers through a core mesh. Plan
+  production peer discovery and reconnects separately from this helper.
+- **Isolate quotas.** Embedded VMs share the host process, allocator, and
+  native code. `VmIsolate` can limit memory, atom growth, and execution fuel
+  and confine I/O. A native crash can still affect every VM in the process.
+- **Copying large terms.** A term can refer to the same subterm many times.
+  Copying it across a process boundary can expand each reference into a
+  separate copy. A raised reason that exceeds the remaining isolate copy
+  budget fails with `MemoryQuotaExceeded`, and linked processes and monitors
+  see the script exit with `killed`. Messages within the isolate, explicit
+  `exit/2` signals, and return values can still expand beyond that budget.
+  Decoding a term into Rust can also copy the same binary repeatedly.
+- **Application lifecycle.** Adding a filesystem code path or minimal bundle
+  makes modules available to load. Use `VmConfig::start_application` to start
+  an application. The OTP and Elixir runtime profiles start their base
+  applications automatically. At graceful shutdown the VM stops supervision
+  trees and signals tracked standalone processes. Put work that requires
+  ordered cleanup under supervision.
+- **Fiber destinations.** Fibers can send and call remote pids and
+  `{Name, Node}` destinations. Resolving a `global` or `via` name runs BEAM
+  callbacks, so a native-only runtime reports those destinations as unroutable.
+- **Development reloads.** Under `dreamvm dev`, a dependency's first
+  `load_nif/2` call can trigger a build on the calling scheduler. Use
+  `--force-build` to build dependency crates at startup. Restart the dev VM
+  after changing a resource layout generated by a user macro because the
+  reload check reads the source before macro expansion. See
   [Dev reload and listener handoff](rust-sdk/dev-reload.md).
-
-The public Rust SDK surface remains subject to redesign before 1.0.
 
 ## Durable grains
 
-Purging a grain (`Node::evict_and_purge_grain`) fences ordinary writers, but it
-does not stop a turn that is already running on a minority branch under
-`PartitionPolicy::Availability`. That turn can still write its branch record
-after the purge returns. Grain types that need a purge to be final should keep
-the default `PartitionPolicy::Consistency`, which rejects minority turns.
+The default `PartitionPolicy::Consistency` rejects turns on the minority side
+of a network split. The experimental `PartitionPolicy::Availability` lets
+those nodes keep serving requests on a branch, with these consequences:
 
-`PartitionPolicy::Availability` (`partition => availability`) is experimental.
-The default `PartitionPolicy::Consistency` is the recommended policy. With
-`Availability`, these cases can count an update twice or lose one:
-
-- A call or cast that a cut-off node accepted just before the network healed
-  runs on its branch. If it commits after the branch was already merged, which
-  the healed node starts doing as soon as it is back in the majority, it fails
-  with `StorageError::BranchSealed` instead of being merged.
-- A Rust `GrainSpec` main copy cut off from the majority with
-  `ReentrancyPolicy::Interleave` can run a branch turn that suspends while
-  another branch turn fails to save the branch. The suspended turn can then
-  save the failed turn's change.
+- A purge advances the storage epoch. The built-in stores reject writes from
+  an older epoch, including branches they had never seen before the purge.
+  Purging one node cannot cancel a turn already executing on a disconnected
+  node.
+- After the network heals, a turn that tries to commit to a branch already
+  merged into the main copy fails with `StorageError::BranchSealed`.
+- On a Rust `GrainSpec` main copy using `ReentrancyPolicy::Interleave`, a
+  branch turn can suspend while another turn changes the state and fails to
+  save it. The suspended turn can then save that change.
 
 ## Upgrades and acceptance
 
-Same-ERTS release handling and code change paths are implemented. Replacing the
-emulator across ERTS versions is not supported. Current three-node acceptance
-covers BEAM-only Phoenix and distribution behavior; see
-[Testing from BEAM](../guides/testing-from-beam.md). Multi-node native rollout
-is not yet covered by the acceptance suite.
+A single node can apply an OTP release upgrade plan (`relup`) that keeps the
+same Erlang runtime (ERTS) version, including a live application's
+`code_change` callback. A plan that changes the ERTS version returns
+`{error, no_erts_upgrade_path}`. Deploy a replacement executable for that
+change. The [Mix release reference](operations/mix-releases.md#upgrades-and-rolling-replacement)
+explains how to drain a node before replacing it.
 
-`just preflight` fails before the suite when the pinned toolchains,
-`cargo-nextest`, or Unix PTY support are unavailable. Direct Cargo runs of a
-few network acceptance tests can still print `SKIP` when the host cannot
-provide loopback or EPMD behavior. The strict `just acceptance` recipes reject
-that output, so a skipped scenario cannot become release evidence.
+Three-node acceptance tests exercise distribution and rolling BEAM code
+reloads with live Phoenix sessions. A rollout that replaces executables
+containing native Rust code still needs an application-level deployment test.
 
 ## Performance
 
-Compatibility and performance are separate questions. For performance guidance,
-boundary costs, and profiling workflows, see
-[Performance and scheduling](../guides/performance.md),
-[Rust SDK performance](rust-sdk/performance.md), and
-[Profiling](operations/profiling.md). Do not use an old milestone ratio or a
-microbenchmark as a general workload claim.
+Some filesystem calls can hold the calling scheduler on a slow disk. On Linux,
+ordinary host reads and writes can use cached data immediately and send the
+remaining work to a dirty I/O worker. Opening or reading a whole regular file
+can also take this fast path. Closing a read-only regular file runs on the
+scheduler. Host operations such as sync, truncation, and directory listings
+can park the caller while a worker handles the I/O.
 
-A file read or write first takes what it can without waiting on the disk,
-so data already in the operating system's page cache is read or written on
-the scheduler at the cost of an ordinary read or write. A read or write that
-would wait on the disk, and opens, closes, syncs, truncation, whole-file
-reads, path-based file information (`file:read_file_info/1,2` and
-`file:read_link_info/1,2` on a file name), directory listings, and
-`socket:sendfile/2,3,4,5` from a disk file run off the scheduler while the
-calling process waits, as OTP runs them on its dirty I/O schedulers. A
-deterministic simulation (`dreamvm test --sim`) runs them on the scheduler so
-its schedule stays reproducible. The other `file` operations OTP runs on its
-dirty I/O schedulers run on the asking process's scheduler: `file:position/2`,
-`file:allocate/3`, `file:advise/4`, information about an open file,
-renaming, linking, deleting, making directories, reading links, changing
-permissions, owners, or times, and the working directory calls. In an
-isolate whose files are confined to a host directory
-(`VfsProvider::PreopenDir`), opens, whole-file reads, file information, and
-listings also stay on the scheduler. On a slow filesystem, one of these that
-waits on the disk can delay the other processes on that scheduler until it
-returns.
+Operations such as `file:position/2`, `file:allocate/3`, renaming, and
+changing permissions still run on the calling scheduler. In an isolate
+confined to a host directory (`VfsProvider::PreopenDir`), opens, whole-file
+reads, path information, and listings also run there. Deterministic
+simulation runs file I/O inline to keep the schedule reproducible. To measure
+the effect on your application, see [Performance and scheduling](../guides/performance.md)
+and [Profiling](operations/profiling.md).
 
 ## Not currently supported
 
 - General C NIF ABI compatibility.
-- Hardware/OS-level hostile-tenant isolation inside one OS process (`VmIsolate`
-  provides memory quotas, fuel preemption, atom-delta bounds, and virtual I/O
-  confinement within one process; untrusted side-channel or crash boundaries
-  still require an OS or hypervisor sandbox).
+- Containing hostile native code inside one OS process. An OS process or
+  hypervisor boundary is needed for crash isolation.
 - wxErlang and GUI runtime integration.
 
-WebAssembly guest plugins, live mid-flight process checkpoint/restore, and bare-metal
-unikernels are not currently supported features (build-time `.rodata` boot snapshots via
-`dreamvm build --snapshot`, `.text` AOT compilation via `--codegen aot|aot-only|aot-closed`,
-and `.beam` tree-shaking via `--shake=modules|deep` are supported; see
-[CLI reference](dreamvm-cli.md)).
+WebAssembly guest plugins, checkpointing and restoring a live process, and
+bare-metal unikernels are also unsupported. For faster startup, the
+[build command](dreamvm-cli.md) can embed a boot snapshot, compile BEAM code
+ahead of time, and remove unreachable modules.
 
 ## Reporting a discrepancy
 
