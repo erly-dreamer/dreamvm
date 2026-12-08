@@ -9789,6 +9789,25 @@ impl Node {
         self.grain_host().register_sync_grain::<G>(store)
     }
 
+    /// Registers a synchronous [`crate::grain_host::SyncGrainSpec`] with per-registration
+    /// typed configuration (`feature = "grains"`).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::register_sync_grain`].
+    #[cfg(feature = "grains")]
+    pub fn register_sync_grain_with<
+        G: crate::grain_host::SyncGrainSpec,
+        C: Send + Sync + 'static,
+    >(
+        &self,
+        store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
+        config: C,
+    ) -> Result<(), crate::grain_host::GrainError> {
+        self.grain_host()
+            .register_sync_grain_with::<G, C>(store, config)
+    }
+
     /// Returns a typed [`crate::grain_host::SyncGrainRef`] for `id` (`feature = "grains"`).
     ///
     /// # Panics
@@ -9826,6 +9845,21 @@ impl Node {
         store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
     ) -> Result<(), crate::grain_host::GrainError> {
         self.grain_host().register_grain::<G>(store)
+    }
+
+    /// Registers an asynchronous [`crate::grain_host::GrainSpec`] with per-registration
+    /// typed configuration (`features = ["grains", "tokio"]`).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::register_grain`].
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub fn register_grain_with<G: crate::grain_host::GrainSpec, C: Send + Sync + 'static>(
+        &self,
+        store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
+        config: C,
+    ) -> Result<(), crate::grain_host::GrainError> {
+        self.grain_host().register_grain_with::<G, C>(store, config)
     }
 
     /// Registers an asynchronous [`crate::grain_host::GrainSpec`] backed by a fresh
@@ -9945,8 +9979,72 @@ impl Node {
             .cast_dynamic_grain::<K, Msg>(grain_type, id, msg)
     }
 
-    /// Evicts any live local activation for `key` and purges its persisted state and reminders
-    /// synchronously (`feature = "grains"`).
+    /// Force passivation of `key` and return the barrier outcome
+    /// (`feature = "grains"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError::CallTimedOut`] if passivation does not
+    /// complete within `timeout`.
+    #[cfg(feature = "grains")]
+    pub fn passivate_grain_barrier_blocking(
+        &self,
+        key: &crate::grain_host::GrainKey,
+        timeout: Duration,
+    ) -> Result<crate::grain_host::PassivationOutcome, crate::grain_host::GrainError> {
+        self.grain_host()
+            .passivate_grain_barrier_blocking(key, timeout)
+    }
+
+    /// Force passivation of `key` and return the barrier outcome
+    /// (`features = ["grains", "tokio"]`).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::passivate_grain_barrier_blocking`].
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub async fn passivate_grain_barrier(
+        &self,
+        key: &crate::grain_host::GrainKey,
+        timeout: Duration,
+    ) -> Result<crate::grain_host::PassivationOutcome, crate::grain_host::GrainError> {
+        self.grain_host()
+            .passivate_grain_barrier(key, timeout)
+            .await
+    }
+
+    /// Force immediate passivation of all idle grains, blocking until they
+    /// complete or `timeout` elapses (`feature = "grains"`).
+    #[cfg(feature = "grains")]
+    pub fn sweep_idle_grains_now(&self, timeout: Duration) -> crate::grain_host::SweepOutcome {
+        self.grain_host().sweep_idle_grains_now(timeout)
+    }
+
+    /// Async sweep of all idle grains (`features = ["grains", "tokio"]`).
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub async fn sweep_idle_grains_now_async(
+        &self,
+        timeout: Duration,
+    ) -> crate::grain_host::SweepOutcome {
+        self.grain_host().sweep_idle_grains_now_async(timeout).await
+    }
+
+    /// Observe the passivation of `key` without triggering it, blocking until
+    /// it reaches a terminal state or `timeout` elapses (`feature = "grains"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError::CallTimedOut`] if `timeout` elapses.
+    #[cfg(feature = "grains")]
+    pub fn await_grain_passivation(
+        &self,
+        key: &crate::grain_host::GrainKey,
+        timeout: Duration,
+    ) -> Result<crate::grain_host::PassivationOutcome, crate::grain_host::GrainError> {
+        self.grain_host().await_passivation_blocking(key, timeout)
+    }
+
+    /// Evict and purge a grain's storage synchronously (`feature = "grains"`).
     ///
     /// # Errors
     ///

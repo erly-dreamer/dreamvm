@@ -24,13 +24,22 @@
 
 pub use dreamvm_host_runtime::grain_host::{
     ActivationMode, DurabilityMode, FsWalConfig, FsWalGrainStore, GrainCodec, GrainEpoch,
-    GrainError, GrainHost, GrainHostInfo, GrainId, GrainKey, GrainOptions, HotGrainSnapshot,
-    InMemoryGrainStore, JournalFilter, MergeFn, PartitionPolicy, ReconcileRefusal,
-    ReentrancyPolicy, ReminderDelivery, ReminderId, ReminderSchedule, RequestId, StorageError,
-    SyncGrainCtx, SyncGrainRef, SyncGrainSpec,
+    GrainError, GrainHost, GrainHostInfo, GrainId, GrainInitContext, GrainKey, GrainOptions,
+    HotGrainSnapshot, InMemoryGrainStore, JournalFilter, MergeFn, PartitionPolicy,
+    PassivationOutcome, ReconcileRefusal, ReentrancyPolicy, ReminderDelivery, ReminderId,
+    ReminderSchedule, RequestId, StorageError, SweepOutcome, SyncGrainCtx, SyncGrainRef,
+    SyncGrainSpec,
 };
 #[cfg(feature = "tokio")]
 pub use dreamvm_host_runtime::grain_host::{GrainCall, GrainCtx, GrainRef, GrainSpec};
+
+/// Grain state wrapper that serializes `T` as JSON via serde.
+///
+/// An alias for [`crate::codec::Json<T>`] with grain-friendly naming: a
+/// `GrainSpec` whose `State = JsonState<MyState>` stores and restores its
+/// state as JSON text.
+#[cfg(feature = "serde")]
+pub type JsonState<T> = crate::codec::Json<T>;
 
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 pub use dreamvm_cluster::grain_dist::{ClusterGrainCoordinator, ClusterGrainResidence};

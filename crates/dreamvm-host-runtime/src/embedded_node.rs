@@ -466,6 +466,44 @@ impl NamedVm {
             .await
     }
 
+    /// Expire the quorum lease and wait for local Consistency grains to leave (test hook).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if clustering is disabled or an eviction cannot be observed by
+    /// `timeout`.
+    #[cfg(all(
+        feature = "grains",
+        feature = "cluster",
+        feature = "tokio",
+        feature = "test-observability"
+    ))]
+    pub fn expire_grain_lease_now(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<
+        Vec<(
+            dreamvm_core_actor::grain::GrainKey,
+            dreamvm_core_actor::grain::GrainEpoch,
+        )>,
+        dreamvm_core_actor::grain::GrainError,
+    > {
+        self.node()
+            .grain_host()
+            .expire_cluster_lease_now_and_wait(timeout)
+    }
+
+    /// Resume heartbeat renewals after [`Self::expire_grain_lease_now`].
+    #[cfg(all(
+        feature = "grains",
+        feature = "cluster",
+        feature = "tokio",
+        feature = "test-observability"
+    ))]
+    pub fn restore_grain_lease_heartbeats(&self) {
+        self.node().grain_host().restore_grain_lease_heartbeats();
+    }
+
     /// Borrows the underlying [`CoreDreamNode`].
     #[doc(hidden)]
     #[must_use]

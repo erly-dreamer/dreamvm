@@ -74,11 +74,11 @@ use crate::grain_host::slot_table::{
 };
 use crate::grain_host::turn::{OwnedLiveEffectGuard, ReminderIds, snapshot_with_receipt};
 use crate::grain_host::{
-    GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, ProvisionedActivation,
-    ReminderDelivery, ReminderDispatch, ReplyResponder, WorkerPools, abort_envelope,
-    activation_turn_mode, current_epoch_ms, current_monotonic_ms, defer_failed_snapshot,
-    encode_grain_bytes, is_fence_error, is_idle, lock, mint_128_token, read_lock,
-    wait_sync_reply_for, wait_sync_slot, write_lock,
+    GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, PassivationOutcome,
+    ProvisionedActivation, ReminderDelivery, ReminderDispatch, ReplyResponder, WorkerPools,
+    abort_envelope, activation_turn_mode, current_epoch_ms, current_monotonic_ms,
+    defer_failed_snapshot, encode_grain_bytes, eviction_outcome, is_fence_error, is_idle, lock,
+    mint_128_token, read_lock, wait_sync_reply_for, wait_sync_slot, write_lock,
 };
 use crate::oneshot::{self, OneshotReceiver, OneshotSender};
 use crate::reentrant_bif::{box_async_task, unreachable_reentrant_bif_stub};
@@ -111,6 +111,7 @@ pub(crate) struct BeamVmAttachment {
     pub dir: Weak<PidSlotDirectory>,
     pub code_view: CodeServerView,
     pub nodes: Weak<NodeIdentityTable>,
+    pub extensions: Weak<dreamvm_core_bif::VmExtensions>,
     pub exit_watch: Arc<GrainExitWatch>,
     pub grain_host_load_mu: Arc<Mutex<Option<Weak<CodeServer>>>>,
 }
@@ -125,7 +126,7 @@ impl BeamVmAttachment {
 
 /// The grain host that a VM's process exits report to.
 ///
-/// `live` counts grain processes and storage calls waiting to start. While it is 0,
+/// `live` counts grain processes, pending storage calls and caller cancellation tokens. While it is 0,
 /// `on_process_exit` returns after one relaxed atomic load without touching any lock (zero
 /// exit-path tax on non-grain workloads). Uses `RwLock`
 /// so recreating a `GrainHost` on the same `AtomTable` re-attaches cleanly.
@@ -158,16 +159,13 @@ impl GrainExitWatch {
         if self.live.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let host_opt = self
-            .host
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .upgrade();
-        if let Some(host) = host_opt {
+        let host = read_lock(&self.host).upgrade();
+        if let Some(host) = host {
             if let Some(actor) = host.beam.actor_for_pid(pid) {
                 host.retire_exited_beam_actor(&actor);
             }
             drop(host.beam.take_pending_io(pid, None));
+            host.beam.cancel_tokens_for_caller(&host, pid.0);
         }
     }
 }
@@ -191,6 +189,7 @@ pub(crate) fn register_beam_vm_attachment(
     dir: &Arc<PidSlotDirectory>,
     code_view: CodeServerView,
     nodes: &Arc<NodeIdentityTable>,
+    extensions: &Arc<dreamvm_core_bif::VmExtensions>,
 ) -> Arc<GrainExitWatch> {
     let exit_watch = Arc::new(GrainExitWatch::default());
     let key = core::ptr::from_ref(atoms.as_ref()) as usize;
@@ -205,6 +204,7 @@ pub(crate) fn register_beam_vm_attachment(
                 dir: Arc::downgrade(dir),
                 code_view,
                 nodes: Arc::downgrade(nodes),
+                extensions: Arc::downgrade(extensions),
                 exit_watch: Arc::clone(&exit_watch),
                 grain_host_load_mu: Arc::new(Mutex::new(None)),
             },
@@ -223,6 +223,15 @@ pub(crate) fn unregister_beam_vm_attachment(atoms: &AtomTable) {
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&key);
     drop(removed);
+}
+
+pub(crate) fn isolate_grain_attachment(
+    atoms: &AtomTable,
+) -> Option<(Arc<AtomTable>, Arc<dreamvm_core_bif::VmExtensions>)> {
+    let key = core::ptr::from_ref(atoms) as usize;
+    let attachments = read_lock(&BEAM_VM_ATTACHMENTS);
+    let entry = attachments.get(&key)?;
+    Some((entry.atoms.upgrade()?, entry.extensions.upgrade()?))
 }
 
 pub(crate) type BeamVmHandles = (
@@ -319,24 +328,28 @@ pub(crate) struct BeamGrainType {
 /// either in the process's mailbox already or never sent.
 #[derive(Default)]
 struct CallerWait {
-    cancelled: Arc<AtomicBool>,
+    settled: Arc<AtomicBool>,
     delivering: Mutex<()>,
 }
 
 impl CallerWait {
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.settled.load(Ordering::Acquire)
     }
 
     fn cancel(&self) {
-        let _delivered = lock(&self.delivering);
-        self.cancelled.store(true, Ordering::Release);
+        let _sending = lock(&self.delivering);
+        self.settled.store(true, Ordering::Release);
     }
 
-    /// Send the reply with `send` unless the process stopped waiting.
+    fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.settled)
+    }
+
+    /// Keep cancellation behind a reply already being submitted to the mailbox.
     fn deliver(&self, send: impl FnOnce()) {
-        let _delivering = lock(&self.delivering);
-        if !self.is_cancelled() {
+        let _sending = lock(&self.delivering);
+        if !self.settled.swap(true, Ordering::AcqRel) {
             send();
         }
     }
@@ -391,11 +404,32 @@ impl PendingCaller {
 
 struct PendingCallCancel {
     wait: Arc<CallerWait>,
+    caller_pid: u64,
     /// The reply a worker thread waits for on the caller's behalf, answered when the caller
     /// stops waiting or the host shuts down.
     awaited: Option<ReplyResponder>,
+    passivation: Option<(GrainKey, u64)>,
     #[cfg(feature = "tokio")]
     abort_handle: Option<tokio::task::AbortHandle>,
+}
+
+#[derive(Default)]
+struct PendingCancelTable {
+    by_token: HashMap<u64, PendingCallCancel>,
+    by_caller: HashMap<u64, Vec<u64>>,
+}
+
+impl PendingCancelTable {
+    fn remove(&mut self, token: u64) -> Option<PendingCallCancel> {
+        let entry = self.by_token.remove(&token)?;
+        if let Some(tokens) = self.by_caller.get_mut(&entry.caller_pid) {
+            tokens.retain(|&id| id != token);
+            if tokens.is_empty() {
+                self.by_caller.remove(&entry.caller_pid);
+            }
+        }
+        Some(entry)
+    }
 }
 
 struct CancelTokenGuard {
@@ -673,7 +707,7 @@ impl BeamActorCell {
     }
 }
 
-fn resolve_all(waiters: Vec<ReplyResponder>, res: &Result<(), GrainError>) {
+fn resolve_all(waiters: impl IntoIterator<Item = ReplyResponder>, res: &Result<(), GrainError>) {
     for waiter in waiters {
         waiter.resolve(res.clone().map(|()| Vec::new()));
     }
@@ -797,6 +831,20 @@ pub(crate) struct BeamGrainActor {
 type BootSignal = tokio::sync::oneshot::Sender<Result<(), GrainError>>;
 
 impl BeamGrainActor {
+    pub(crate) fn is_idle_at(&self, now_mono_ms: u64) -> bool {
+        let cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        let busy = !cell.turn_stack.is_empty()
+            || cell.storing.caller.is_some()
+            || cell.storing.ack.is_some();
+        drop(cell);
+        !busy
+            && crate::grain_host::is_idle(
+                self.options,
+                self.last_active_mono_ms.load(Ordering::Acquire),
+                now_mono_ms,
+            )
+    }
+
     /// Whether `cell` holds as many queued requests as this grain may have.
     fn is_full(&self, cell: &BeamActorCell) -> bool {
         cell.envelopes.len() + cell.forwarding.buffered_len() + cell.handoff_mail
@@ -926,7 +974,13 @@ pub(crate) struct PendingBeamActor<'a> {
 impl Drop for PendingBeamActor<'_> {
     fn drop(&mut self) {
         if self.pid.reserved.is_some() {
-            self.host.beam.unregister_actor(self.host, &self.actor);
+            self.host.beam.unregister_actor(
+                self.host,
+                &self.actor,
+                Ok(PassivationOutcome::Evicted {
+                    epoch: self.actor.epoch,
+                }),
+            );
         }
     }
 }
@@ -953,7 +1007,7 @@ pub(crate) struct BeamGrainState {
     actors_by_pid: Box<[BeamActorPidShard; SLOT_SHARDS]>,
     live_beam_grain_pids: AtomicUsize,
     actors_by_token: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
-    pending_call_cancels: Mutex<HashMap<u64, PendingCallCancel>>,
+    pending_call_cancels: Mutex<PendingCancelTable>,
     /// Storage calls whose process has yet to suspend, by its PID. See [`suspend_for_io`].
     pending_io: Mutex<HashMap<u64, PendingIo>>,
 }
@@ -979,7 +1033,7 @@ impl BeamGrainState {
             actors_by_pid,
             live_beam_grain_pids: AtomicUsize::new(0),
             actors_by_token: Mutex::new(HashMap::new()),
-            pending_call_cancels: Mutex::new(HashMap::new()),
+            pending_call_cancels: Mutex::default(),
             pending_io: Mutex::new(HashMap::new()),
         }
     }
@@ -1089,43 +1143,49 @@ impl BeamGrainState {
                     let stopped = GrainError::GrainNotFound;
                     abort_beam_actor_as_zombie(host, actor, atoms, dir, nodes, &stopped);
                 }
-                None => self.unregister_actor(host, actor),
+                None => self.unregister_actor(host, actor, Ok(PassivationOutcome::Shutdown)),
             }
         }
         actors.values().map(|actor| actor.pid).collect()
     }
 
-    fn register_cancel_token(&self, token: u64, entry: PendingCallCancel) {
-        self.pending_call_cancels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(token, entry);
+    fn register_cancel_token(&self, token: u64, caller_pid: u64, mut entry: PendingCallCancel) {
+        entry.caller_pid = caller_pid;
+        let mut table = lock(&self.pending_call_cancels);
+        self.with_exit_watch(GrainExitWatch::inc_live);
+        let replaced = table.by_token.insert(token, entry);
+        debug_assert!(replaced.is_none());
+        if caller_pid != 0 {
+            table.by_caller.entry(caller_pid).or_default().push(token);
+        }
+        drop(table);
+        drop(replaced);
     }
 
-    fn cancel_call_token(&self, token: u64) {
-        let entry = self
-            .pending_call_cancels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&token);
-        if let Some(entry) = entry {
-            entry.wait.cancel();
-            if let Some(reply) = entry.awaited {
-                reply.resolve(Err(GrainError::CallTimedOut));
-            }
-            #[cfg(feature = "tokio")]
-            if let Some(handle) = entry.abort_handle {
-                handle.abort();
-            }
+    fn cancel_call_token(&self, host: &GrainHost, token: u64) {
+        if let Some(entry) = self.take_cancel_token(token) {
+            Self::cancel_pending_call(host, entry);
+        }
+    }
+
+    fn cancel_pending_call(host: &GrainHost, entry: PendingCallCancel) {
+        entry.wait.cancel();
+        if let Some((key, id)) = entry.passivation {
+            host.slots.unregister_passivation_waiter(&key, id);
+        }
+        if let Some(reply) = entry.awaited {
+            reply.resolve(Err(GrainError::CallTimedOut));
+        }
+        #[cfg(feature = "tokio")]
+        if let Some(handle) = entry.abort_handle {
+            handle.abort();
         }
     }
 
     /// Answer every call a worker thread still waits on, as the host shuts down.
     pub(crate) fn release_awaited_calls(&self) {
-        let awaited: Vec<ReplyResponder> = self
-            .pending_call_cancels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let awaited: Vec<_> = lock(&self.pending_call_cancels)
+            .by_token
             .values_mut()
             .filter_map(|entry| entry.awaited.take())
             .collect();
@@ -1134,12 +1194,34 @@ impl BeamGrainState {
         }
     }
 
+    fn take_cancel_token(&self, token: u64) -> Option<PendingCallCancel> {
+        let entry = lock(&self.pending_call_cancels).remove(token);
+        if entry.is_some() {
+            self.with_exit_watch(GrainExitWatch::dec_live);
+        }
+        entry
+    }
+
     fn remove_cancel_token(&self, token: u64) {
         if token != 0 {
-            self.pending_call_cancels
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&token);
+            drop(self.take_cancel_token(token));
+        }
+    }
+
+    fn cancel_tokens_for_caller(&self, host: &GrainHost, caller_pid: u64) {
+        let entries = {
+            let mut table = lock(&self.pending_call_cancels);
+            table
+                .by_caller
+                .remove(&caller_pid)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|token| table.by_token.remove(&token))
+                .collect::<Vec<_>>()
+        };
+        for entry in entries {
+            self.with_exit_watch(GrainExitWatch::dec_live);
+            Self::cancel_pending_call(host, entry);
         }
     }
 
@@ -1166,9 +1248,7 @@ impl BeamGrainState {
         };
         while dir.is_alive(actor.pid) {
             if std::time::Instant::now() >= deadline {
-                return Err(GrainError::HandoffFailed(
-                    "the evicted BEAM grain process did not exit".into(),
-                ));
+                return Err(GrainError::CallTimedOut);
             }
             std::thread::sleep(Duration::from_micros(250));
         }
@@ -1299,17 +1379,26 @@ impl BeamGrainState {
             .cloned()
     }
 
-    fn unregister_actor(&self, host: &GrainHost, actor: &BeamGrainActor) {
+    fn unregister_actor(
+        &self,
+        host: &GrainHost,
+        actor: &BeamGrainActor,
+        settlement: crate::grain_host::slot_table::PassivationResult,
+    ) {
         actor.end_boot(&Err(GrainError::GrainNotFound));
         let _ = self.remove_actor_pid(actor.pid);
         self.actors_by_token
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&actor.init_token);
-        let _ = host.slots.remove_resident_if(&actor.key, |_, h| match h {
-            ResidentHandle::Beam(cur) => cur.init_token == actor.init_token,
-            _ => false,
-        });
+        let _ = host.slots.remove_resident_if(
+            &actor.key,
+            |_, h| match h {
+                ResidentHandle::Beam(cur) => cur.init_token == actor.init_token,
+                _ => false,
+            },
+            |_| settlement,
+        );
     }
 
     pub(crate) fn push_hot_grain_snapshot(
@@ -1714,6 +1803,7 @@ pub(crate) fn alloc_grain_error_term<'call>(
             env.alloc_tuple(&[tag, id_w])?
         }
         GrainError::CallTimedOut => env.intern_atom("timeout")?,
+        GrainError::PassivationRefused => env.intern_atom("passivation_refused")?,
         GrainError::HandoffFailed(msg) => {
             let tag = env.intern_atom("handoff_failed")?;
             let bin = env.alloc_bytes(msg.as_bytes())?;
@@ -2281,6 +2371,7 @@ fn alloc_error_on_heap_mut(heap: &mut HeapMut<'_>, atoms: &AtomTable, err: &Grai
             heap.alloc_tuple(&[t, n])
         }
         GrainError::CallTimedOut => RawWord::atom(atoms.intern("timeout")),
+        GrainError::PassivationRefused => RawWord::atom(atoms.intern("passivation_refused")),
         GrainError::HandoffFailed(msg) => {
             let t = RawWord::atom(atoms.intern("handoff_failed"));
             let b = dreamvm_core_heap::binary::alloc_binary_raw(heap, msg.as_bytes());
@@ -2506,13 +2597,20 @@ impl GrainHost {
                 &atoms,
                 &dir,
                 &nodes,
-                &GrainError::HandoffFailed(
-                    "the BEAM grain activation exited during the turn".into(),
+                (
+                    &GrainError::HandoffFailed(
+                        "the BEAM grain activation exited during the turn".into(),
+                    ),
+                    &GrainError::GrainNotFound,
                 ),
-                &GrainError::GrainNotFound,
+                Ok(PassivationOutcome::Evicted { epoch: actor.epoch }),
             );
         } else {
-            self.beam.unregister_actor(self, actor);
+            self.beam.unregister_actor(
+                self,
+                actor,
+                Ok(PassivationOutcome::Evicted { epoch: actor.epoch }),
+            );
         }
         if actor.is_stateless_worker {
             self.beam
@@ -2527,10 +2625,14 @@ impl GrainHost {
     /// work goes to the main copy, while the activation finishes the turns it accepted and
     /// then passivates.
     pub(crate) fn retire_healed_beam_branch(self: &Arc<Self>, branch: &Arc<BeamGrainActor>) {
-        let _ = self.slots.remove_resident_if(&branch.key, |_, h| match h {
-            ResidentHandle::Beam(cur) => cur.init_token == branch.init_token,
-            _ => false,
-        });
+        let _ = self.slots.remove_resident_if(
+            &branch.key,
+            |_, h| match h {
+                ResidentHandle::Beam(cur) => cur.init_token == branch.init_token,
+                _ => false,
+            },
+            |epoch| Ok(PassivationOutcome::Passivated { epoch }),
+        );
         if let Some(branch_id) = branch.branch {
             self.clear_local_branch_pub(&branch.key, branch_id);
         }
@@ -2541,6 +2643,7 @@ impl GrainHost {
             GrainEnvelope::PassivateIfIdle {
                 force: true,
                 now_mono_ms: current_monotonic_ms(),
+                expected_epoch: None,
                 done: None,
             },
         );
@@ -2720,7 +2823,7 @@ impl GrainHost {
                 Err(beam_type) => beam_type,
             };
             let mut wait_pair: Option<Arc<(Mutex<bool>, Condvar)>> = None;
-            let (probe, _retired) = self.slots.probe_or_claim(
+            let (probe, _retired, _pw) = self.slots.probe_or_claim(
                 key,
                 |_| false,
                 || {
@@ -2748,10 +2851,14 @@ impl GrainHost {
                     if existing.owns_grain() {
                         return Ok(existing);
                     }
-                    let _ = self.slots.remove_resident_if(key, |_, h| match h {
-                        ResidentHandle::Beam(cur) => cur.init_token == existing.init_token,
-                        _ => false,
-                    });
+                    let _ = self.slots.remove_resident_if(
+                        key,
+                        |_, h| match h {
+                            ResidentHandle::Beam(cur) => cur.init_token == existing.init_token,
+                            _ => false,
+                        },
+                        |epoch| Ok(PassivationOutcome::Passivated { epoch }),
+                    );
                     self.directory()
                         .invalidate_if_epoch_at_most(key, existing.epoch);
                     continue;
@@ -2909,6 +3016,7 @@ impl GrainHost {
             GrainEnvelope::PassivateIfIdle {
                 force: true,
                 now_mono_ms: current_monotonic_ms(),
+                expected_epoch: None,
                 done: Some(ReplyResponder::detached()),
             },
         );
@@ -2942,6 +3050,7 @@ impl GrainHost {
             GrainEnvelope::PassivateIfIdle {
                 force: false,
                 now_mono_ms,
+                expected_epoch: None,
                 done: None,
             },
         );
@@ -3087,8 +3196,15 @@ impl GrainHost {
             GrainEnvelope::PassivateIfIdle {
                 force,
                 now_mono_ms,
+                expected_epoch,
                 done,
             } => {
+                if expected_epoch.is_some_and(|e| e != actor.epoch) {
+                    if let Some(d) = done {
+                        d.resolve(Ok(Vec::new()));
+                    }
+                    return;
+                }
                 let done_token = if let Some(done) = done {
                     let mut cell = lock(&actor.cell);
                     // A stopped activation reads no request: it has passivated, or cannot.
@@ -3348,11 +3464,11 @@ impl GrainHost {
     pub(crate) fn finish_beam_handoff(
         &self,
         actor: &BeamGrainActor,
-        moved: Option<MoveQueue>,
+        moved: Option<(MoveQueue, Option<erly_symbols::NodeName>)>,
     ) -> (Vec<GrainEnvelope>, Vec<ReplyResponder>) {
         // First, so that no caller finds the slot free once the activation refuses mail.
-        let replaced = moved.and_then(|queue| {
-            self.slots.start_moving_out(&actor.key, queue, |resident| {
+        let replaced = moved.and_then(|(queue, dest)| {
+            self.slots.start_moving_out(&actor.key, queue, dest, |resident| {
                 matches!(resident, ResidentHandle::Beam(cur) if cur.init_token == actor.init_token)
             })
         });
@@ -3365,7 +3481,11 @@ impl GrainHost {
                 cell.take_all_passivation_waiters(),
             )
         };
-        self.beam.unregister_actor(self, actor);
+        self.beam.unregister_actor(
+            self,
+            actor,
+            Ok(PassivationOutcome::Evicted { epoch: actor.epoch }),
+        );
         drop(replaced);
         ended
     }
@@ -3463,15 +3583,15 @@ fn abort_beam_actor_as_zombie(
     nodes: &NodeIdentityTable,
     err: &GrainError,
 ) {
-    if !actor.zombie_killed.swap(true, Ordering::AcqRel)
-        && matches!(
-            err,
-            GrainError::StaleEpoch(_) | GrainError::MinorityPartition | GrainError::LeaseExpired
-        )
-    {
+    if !actor.zombie_killed.swap(true, Ordering::AcqRel) && is_fence_error(err) {
         host.record_stale_epoch_kill_pub(&actor.key, actor.epoch);
     }
-    settle_stopped_beam_actor(host, actor, atoms, dir, nodes, err, err);
+    let settlement = if host.is_stopped() {
+        Ok(PassivationOutcome::Shutdown)
+    } else {
+        eviction_outcome(actor.epoch, err)
+    };
+    settle_stopped_beam_actor(host, actor, atoms, dir, nodes, (err, err), settlement);
     let evict = DetachedTerm::immediate(RawWord::atom(atoms.intern("evict_zombie")));
     send_ctrl_to_actor(atoms, dir, actor.pid, evict);
 }
@@ -3486,11 +3606,10 @@ fn settle_stopped_beam_actor(
     atoms: &AtomTable,
     dir: &PidSlotDirectory,
     nodes: &NodeIdentityTable,
-    turn_err: &GrainError,
-    queued_err: &GrainError,
+    (turn_err, queued_err): (&GrainError, &GrainError),
+    settlement: crate::grain_host::slot_table::PassivationResult,
 ) {
     actor.end_boot(&Err(queued_err.clone()));
-    host.beam.unregister_actor(host, actor);
 
     let (storing, drained_frames, drained_envs, drained_forwarding, live_merge, passivations) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3514,6 +3633,9 @@ fn settle_stopped_beam_actor(
             passivations,
         )
     };
+    host.directory()
+        .invalidate_if_epoch_at_most(&actor.key, actor.epoch);
+    host.beam.unregister_actor(host, actor, settlement);
     // Answered here, not on a worker: the write may hold up every one.
     storing.fail_unknown(host, atoms, dir, nodes);
     resolve_all(passivations, &Err(queued_err.clone()));
@@ -3670,26 +3792,30 @@ fn create_forwarding_responder(host: &GrainHost, caller: Option<PendingCaller>) 
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            ReplyResponder::from_cancellable_callback(Arc::clone(&wait.cancelled), move |res| {
-                if let Some(aw) = atoms_w
-                    && let Some(at) = aw.upgrade()
-                    && let Some((_, d, _, n)) = lookup_beam_vm_attachment(&at)
-                {
-                    wait.deliver(|| {
-                        let _ = deliver_reply_to_beam_caller_with_node(
-                            &host_name, creation, &at, &d, &n, caller_pid, &reply_ref, &res,
-                        );
-                    });
-                }
-                if let Some(host_arc) = watch_opt.as_ref().and_then(|w| {
-                    w.host
-                        .read()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .upgrade()
-                }) {
-                    host_arc.beam.remove_cancel_token(cancel_token);
-                }
-            })
+            let cancelled = wait.cancelled_flag();
+            ReplyResponder::from_cancellable_callback(
+                move |res| {
+                    if let Some(aw) = atoms_w
+                        && let Some(at) = aw.upgrade()
+                        && let Some((_, d, _, n)) = lookup_beam_vm_attachment(&at)
+                    {
+                        wait.deliver(|| {
+                            let _ = deliver_reply_to_beam_caller_with_node(
+                                &host_name, creation, &at, &d, &n, caller_pid, &reply_ref, &res,
+                            );
+                        });
+                    }
+                    if let Some(host_arc) = watch_opt.as_ref().and_then(|w| {
+                        w.host
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .upgrade()
+                    }) {
+                        host_arc.beam.remove_cancel_token(cancel_token);
+                    }
+                },
+                cancelled,
+            )
         }
         None => ReplyResponder::detached(),
     }
@@ -3881,6 +4007,7 @@ fn host_and_vm_for_bif(env: &CoreBifEnv<'_, '_, '_>) -> Option<HostAndBeamVmHand
     let host = GrainHost::for_atoms(env.atoms)?;
     let (atoms, dir, cs_view, nodes) = lookup_beam_vm_attachment(env.atoms)?;
     host.beam.bind_atoms(&atoms);
+    host.beam.attach_exit_watch(&host, &atoms);
     Some((host, atoms, dir, cs_view, nodes))
 }
 
@@ -4151,7 +4278,7 @@ fn impl_bif_cancel_reply<'call>(
         return env.ret_atom_str("ok");
     };
     if let Some((host, _, _, _, _)) = host_and_vm_for_bif(env) {
-        host.beam.cancel_call_token(token);
+        host.beam.cancel_call_token(&host, token);
     }
     env.ret_atom_str("ok")
 }
@@ -4262,9 +4389,12 @@ fn impl_bif_dispatch_call<'call>(
         let (reply, slot) = ReplyResponder::new_sync();
         host.beam.register_cancel_token(
             cancel_token,
+            caller_pid.0,
             PendingCallCancel {
                 wait,
+                caller_pid: caller_pid.0,
                 awaited: Some(reply.clone()),
+                passivation: None,
                 #[cfg(feature = "tokio")]
                 abort_handle: None,
             },
@@ -4313,6 +4443,17 @@ fn impl_bif_dispatch_call<'call>(
     if (host.is_cluster_active() || host.has_async_type(&key.grain_type))
         && let Some(th) = host.tokio_handle_opt()
     {
+        host.beam.register_cancel_token(
+            cancel_token,
+            caller_pid.0,
+            PendingCallCancel {
+                wait,
+                caller_pid: caller_pid.0,
+                awaited: None,
+                passivation: None,
+                abort_handle: None,
+            },
+        );
         let host_spawn = Arc::clone(&host);
         let key_spawn = key.clone();
         let join = th.spawn(async move {
@@ -4333,14 +4474,13 @@ fn impl_bif_dispatch_call<'call>(
                 caller.resolve_bytes(&host_spawn, &at, &d, &n, res);
             }
         });
-        host.beam.register_cancel_token(
-            cancel_token,
-            PendingCallCancel {
-                wait,
-                awaited: None,
-                abort_handle: Some(join.abort_handle()),
-            },
-        );
+        let mut table = lock(&host.beam.pending_call_cancels);
+        if let Some(entry) = table.by_token.get_mut(&cancel_token) {
+            entry.abort_handle = Some(join.abort_handle());
+        } else {
+            join.abort();
+        }
+        drop(table);
         let wait_res = (|| -> Result<RawWord, BifErr> {
             let wait_a = env.intern_atom("wait")?;
             env.alloc_tuple(&[
@@ -4368,9 +4508,12 @@ fn impl_bif_dispatch_call<'call>(
         .is_some_and(|_| !host.slots.is_live_resident(&key));
     host.beam.register_cancel_token(
         cancel_token,
+        caller_pid.0,
         PendingCallCancel {
             wait,
+            caller_pid: caller_pid.0,
             awaited: None,
+            passivation: None,
             #[cfg(feature = "tokio")]
             abort_handle: None,
         },
@@ -5877,9 +6020,12 @@ fn impl_bif_drain<'call>(
             // that stops waiting gets no late answer, and the moves go on.
             host.beam.register_cancel_token(
                 cancel_token,
+                env.self_pid.0,
                 PendingCallCancel {
                     wait: Arc::clone(&wait),
+                    caller_pid: env.self_pid.0,
                     awaited: None,
+                    passivation: None,
                     abort_handle: None,
                 },
             );
@@ -5924,6 +6070,208 @@ fn impl_bif_drain<'call>(
     match res {
         Ok(w) => env.ret_raw(w),
         Err(e) => BifRet::err(e),
+    }
+}
+
+fn encode_passivation_outcome(outcome: &PassivationOutcome) -> Result<Vec<u8>, GrainError> {
+    match outcome {
+        PassivationOutcome::Passivated { epoch } => crate::grain_host::encode_grain_bytes(&(
+            Atom::known("ok"),
+            (Atom::known("passivated"), epoch.0),
+        )),
+        PassivationOutcome::AlreadyCold => {
+            crate::grain_host::encode_grain_bytes(&(Atom::known("ok"), Atom::known("already_cold")))
+        }
+        PassivationOutcome::Shutdown => {
+            crate::grain_host::encode_grain_bytes(&(Atom::known("error"), Atom::known("shutdown")))
+        }
+        PassivationOutcome::Fenced(err) => match err {
+            GrainError::LeaseExpired => crate::grain_host::encode_grain_bytes(&(
+                Atom::known("ok"),
+                (Atom::known("fenced"), Atom::known("lease_expired")),
+            )),
+            GrainError::MinorityPartition => crate::grain_host::encode_grain_bytes(&(
+                Atom::known("ok"),
+                (Atom::known("fenced"), Atom::known("minority_partition")),
+            )),
+            GrainError::StaleEpoch(s) => crate::grain_host::encode_grain_bytes(&(
+                Atom::known("ok"),
+                (
+                    Atom::known("fenced"),
+                    (
+                        Atom::known("stale_epoch"),
+                        s.attempted_epoch,
+                        s.current_epoch,
+                    ),
+                ),
+            )),
+            GrainError::GrainNotFound => crate::grain_host::encode_grain_bytes(&(
+                Atom::known("ok"),
+                (Atom::known("fenced"), Atom::known("not_found")),
+            )),
+            other => crate::grain_host::encode_grain_bytes(&(
+                Atom::known("ok"),
+                (
+                    Atom::known("fenced"),
+                    (Atom::known("unknown"), format!("{other}")),
+                ),
+            )),
+        },
+        PassivationOutcome::Migrated { destination, .. } => {
+            let dest_atom = destination
+                .as_ref()
+                .map_or_else(|| Atom::known("undefined"), |n| n.as_atom().clone());
+            crate::grain_host::encode_grain_bytes(&(
+                Atom::known("ok"),
+                (Atom::known("migrated"), dest_atom),
+            ))
+        }
+        PassivationOutcome::Evicted { .. } => {
+            crate::grain_host::encode_grain_bytes(&(Atom::known("ok"), Atom::known("evicted")))
+        }
+    }
+}
+
+/// Force-passivate a specific grain by key and return the barrier outcome.
+///
+/// stability: internal
+#[bif(module = "__dreamvm_host", name = "__bif_passivate_grain__", arity = 2)]
+fn impl_bif_passivate_grain<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    bif_passivation_barrier(env, args, true)
+}
+
+/// Wait for a grain to passivate without forcing it.
+///
+/// stability: internal
+#[bif(
+    module = "__dreamvm_host",
+    name = "__bif_await_grain_passivation__",
+    arity = 2
+)]
+fn impl_bif_await_grain_passivation<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    bif_passivation_barrier(env, args, false)
+}
+
+fn bif_passivation_barrier<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    force: bool,
+) -> BifRet<'call> {
+    use crate::grain_host::slot_table::{ObserveOrAttach, PassivationWaiter};
+
+    let (Some(target), Some(reply_ref)) =
+        (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some((host, _, _, _, nodes)) = host_and_vm_for_bif(env) else {
+        return env.ret_error_atom("notsup");
+    };
+    let key = match encode_beam_grain_key(
+        env,
+        &nodes,
+        &host.node_name_str(),
+        host.local_creation(),
+        target,
+    ) {
+        Ok(key) => key,
+        Err(err) => return BifRet::err(err),
+    };
+    let Ok(slab) = DetachedTermSlab::from_heap(&env.ctx.heap, reply_ref) else {
+        return BifRet::err(BifErr::SystemLimit);
+    };
+    let token = host.next_seq();
+    let wait_result = (|| {
+        let waiting = env.intern_atom("wait")?;
+        let token_word = env.alloc_u64(token);
+        env.alloc_tuple(&[waiting, reply_ref, token_word])
+    })();
+    let wait_word = match wait_result {
+        Ok(word) => word,
+        Err(err) => return BifRet::err(err),
+    };
+    let wait = Arc::new(CallerWait::default());
+    let caller = PendingCaller::Beam {
+        caller_pid: env.self_pid,
+        reply_ref: Arc::new(slab),
+        wait: Arc::clone(&wait),
+        cancel_token: token,
+    };
+    // Put the token in place before the slot can settle and send its reply.
+    host.beam.register_cancel_token(
+        token,
+        env.self_pid.0,
+        PendingCallCancel {
+            wait,
+            caller_pid: env.self_pid.0,
+            awaited: None,
+            passivation: None,
+            #[cfg(feature = "tokio")]
+            abort_handle: None,
+        },
+    );
+    let host_cb = Arc::downgrade(&host);
+    let waiter = PassivationWaiter::Callback(Box::new(move |result| {
+        if let Some(host) = host_cb.upgrade() {
+            if let Some((atoms, dir, _, nodes)) = host.beam.vm_handles() {
+                caller.resolve_bytes(
+                    &host,
+                    &atoms,
+                    &dir,
+                    &nodes,
+                    result.and_then(|outcome| encode_passivation_outcome(&outcome)),
+                );
+            } else {
+                host.beam.remove_cancel_token(token);
+            }
+        }
+    }));
+    let on_resident = force.then(|| host.force_when_resident(&key, None));
+    match host
+        .slots
+        .observe_or_attach_passivation_waiter(&key, waiter, None, on_resident)
+    {
+        ObserveOrAttach::AlreadyCold(_) => {
+            host.beam.remove_cancel_token(token);
+            let result = (|| {
+                let ok = env.intern_atom("ok")?;
+                let cold = env.intern_atom("already_cold")?;
+                env.alloc_tuple(&[ok, cold])
+            })();
+            match result {
+                Ok(word) => env.ret_raw(word),
+                Err(err) => BifRet::err(err),
+            }
+        }
+        ObserveOrAttach::QueueFull(_) => {
+            host.beam.remove_cancel_token(token);
+            env.ret_error_atom("queue_full")
+        }
+        ObserveOrAttach::Attached {
+            waiter_id,
+            epoch,
+            handle,
+        } => {
+            {
+                let mut table = lock(&host.beam.pending_call_cancels);
+                if let Some(entry) = table.by_token.get_mut(&token) {
+                    entry.passivation = Some((key.clone(), waiter_id));
+                } else {
+                    drop(table);
+                    host.slots.unregister_passivation_waiter(&key, waiter_id);
+                }
+            }
+            if force && let Some(handle) = handle {
+                host.dispatch_force_passivate(&key, epoch, &handle, waiter_id, None);
+            }
+            env.ret_raw(wait_word)
+        }
     }
 }
 
@@ -6933,7 +7281,15 @@ fn abort_beam_actor_on_boot_error(
     // A later activation's residence stays: only this epoch's entry is cleared.
     host.directory()
         .invalidate_if_epoch_at_most(&actor.key, actor.epoch);
-    settle_stopped_beam_actor(host, actor, atoms, dir, nodes, err, err);
+    settle_stopped_beam_actor(
+        host,
+        actor,
+        atoms,
+        dir,
+        nodes,
+        (err, err),
+        eviction_outcome(actor.epoch, err),
+    );
 }
 
 /// Map the reason a BEAM grain's `what` (its activation or a merge) failed with to its
@@ -9766,20 +10122,27 @@ fn impl_actor_check_idle_passivate<'call>(
 
     actor.sweeping.store(false, Ordering::Release);
 
+    if let Err(err) =
+        host.minority_generation(&actor.key, actor.options.partition, current_epoch_ms())
+    {
+        let done = lock(&actor.cell).take_passivation_waiters(done_token);
+        resolve_all(done, &Err(err));
+        return env.ret_atom_str("not_idle");
+    }
+
     let slab = {
         let last_active = actor.last_active_mono_ms.load(Ordering::Acquire);
-        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        if !force && !is_idle(actor.options, last_active, now_ms) {
-            return env.ret_atom_str("not_idle");
-        }
-        // A requested passivation needs only the running turn to finish: the mail queued
-        // behind it goes to the next activation, so steady traffic cannot hold it off. Any
-        // other one waits until the grain has no work left.
+        let mut cell = lock(&actor.cell);
         let requested = force && (done_token != 0 || !cell.pending_force_passivate.is_empty());
-        if !cell.turn_stack.is_empty() || (!requested && !cell.envelopes.is_empty()) {
-            if let Some(done) = cell.freeze_done_tokens.remove(&done_token) {
-                cell.pending_force_passivate.push(done);
+        let busy = !cell.turn_stack.is_empty() || (!requested && !cell.envelopes.is_empty());
+        if (!force && !is_idle(actor.options, last_active, now_ms)) || busy {
+            let done = cell.freeze_done_tokens.remove(&done_token);
+            if requested && busy {
+                cell.pending_force_passivate.extend(done);
                 actor.deactivate_requested.store(true, Ordering::Release);
+            } else {
+                drop(cell);
+                resolve_all(done, &Err(GrainError::PassivationRefused));
             }
             return env.ret_atom_str("not_idle");
         }
@@ -9792,6 +10155,9 @@ fn impl_actor_check_idle_passivate<'call>(
         }
         // A stopped activation has no state to save and does not freeze.
         let Some(slab) = cell.state.clone() else {
+            let done = cell.take_passivation_waiters(done_token);
+            drop(cell);
+            resolve_all(done, &Err(GrainError::GrainNotFound));
             return env.ret_atom_str("not_idle");
         };
         // This passivation answers a request from a turn.
@@ -10076,6 +10442,7 @@ fn finish_beam_passivation_io(
         abort_envelope(merge, &GrainError::GrainNotFound);
     }
 
+    host.record_passivation_pub(&actor.key, actor.epoch);
     // Claimed before the actor leaves its slot, so no other mail gets ahead of this mail.
     let successor = if pre_envs.is_empty() {
         None
@@ -10086,9 +10453,11 @@ fn finish_beam_passivation_io(
                 _ => false,
             })
     };
-    host.beam.unregister_actor(host, actor);
-
-    host.record_passivation_pub(&actor.key, actor.epoch);
+    host.beam.unregister_actor(
+        host,
+        actor,
+        Ok(PassivationOutcome::Passivated { epoch: actor.epoch }),
+    );
 
     if pre_envs.is_empty() {
         host.slots.mark_passivated_stub(&actor.key, expires_at_ms);
@@ -10263,6 +10632,11 @@ pub(crate) fn link_anchor() -> usize {
         core::hint::black_box([impl_actor_complete_handoff_freeze_shim as *const ()]).len();
     #[cfg(not(all(feature = "cluster", feature = "tokio")))]
     let handoff = 0;
+    let passivation_barriers = core::hint::black_box([
+        impl_bif_passivate_grain_shim as *const (),
+        impl_bif_await_grain_passivation_shim as *const (),
+    ])
+    .len();
     core::hint::black_box([
         impl_bif_register_type_shim as *const (),
         impl_bif_pre_outbound_call_shim as *const (),
@@ -10299,6 +10673,7 @@ pub(crate) fn link_anchor() -> usize {
     ])
     .len()
         + handoff
+        + passivation_barriers
 }
 
 #[cfg(test)]
@@ -10371,13 +10746,25 @@ pub(crate) mod test_vm {
 
     /// Compile `source` as `module`, load it, and run `module:run/0`, which must return `ok`.
     pub(crate) fn boot_probe(module: &str, source: &str) -> VmIsolate {
+        boot_probe_with(
+            module,
+            source,
+            VmIsolateConfig {
+                schedulers: 2,
+                multi_threaded: true,
+                ..VmIsolateConfig::default()
+            },
+        )
+    }
+
+    pub(crate) fn boot_probe_with(
+        module: &str,
+        source: &str,
+        config: VmIsolateConfig,
+    ) -> VmIsolate {
         let beam = compile_probe(module, source);
         let otp = OtpInstallation::discover().expect("pinned OTP");
-        let mut vm = VmIsolate::with_config(VmIsolateConfig {
-            schedulers: 2,
-            multi_threaded: true,
-            ..VmIsolateConfig::default()
-        });
+        let mut vm = VmIsolate::with_config(config);
         vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().expect("OTP ebin dirs")));
         vm.preload_boot_support_modules()
             .expect("preload boot support modules");
@@ -10797,7 +11184,7 @@ kill_worker() ->
         let full = || Err(GrainError::ActivationQueueFull);
         host.passivate_grain_blocking(&key, std::time::Duration::from_secs(10))
             .expect("passivate");
-        let (claimed, _) =
+        let (claimed, _, _pw) =
             host.slots
                 .probe_or_claim(&key, |_| false, || super::SlotWaiter::Sync(Arc::default()));
         assert!(matches!(claimed, super::SlotProbe::Claimed(_)));
@@ -11739,8 +12126,6 @@ run() ->
 #[cfg(test)]
 mod awaited_call_tests {
     use std::sync::Arc;
-    use std::sync::mpsc;
-    use std::time::Duration;
 
     use dreamvm_core_actor::grain::GrainError;
     use dreamvm_core_word::AtomTable;
@@ -11759,9 +12144,12 @@ mod awaited_call_tests {
             let wait = Arc::new(CallerWait::default());
             host.beam.register_cancel_token(
                 9,
+                0,
                 PendingCallCancel {
                     wait: Arc::clone(&wait),
+                    caller_pid: 0,
                     awaited: Some(reply),
+                    passivation: None,
                     #[cfg(feature = "tokio")]
                     abort_handle: None,
                 },
@@ -11771,7 +12159,7 @@ mod awaited_call_tests {
                 host.beam.release_awaited_calls();
                 GrainError::GrainNotFound
             } else {
-                host.beam.cancel_call_token(9);
+                host.beam.cancel_call_token(&host, 9);
                 GrainError::CallTimedOut
             };
             assert_eq!(waiting.join().expect("join"), Err(released));
@@ -11779,37 +12167,53 @@ mod awaited_call_tests {
         }
     }
 
-    /// A caller that gives up while its reply is being sent goes on once the reply is in its
-    /// mailbox, where it can discard it. Nothing is sent to it after that.
     #[test]
     fn no_reply_is_sent_once_its_caller_gave_up() {
+        use std::{sync::mpsc, time::Duration};
+
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let host = GrainHost::get_or_init_for_atoms(&atoms);
         let wait = Arc::new(CallerWait::default());
         host.beam.register_cancel_token(
             9,
+            0,
             PendingCallCancel {
                 wait: Arc::clone(&wait),
+                caller_pid: 0,
                 awaited: None,
+                passivation: None,
                 #[cfg(feature = "tokio")]
                 abort_handle: None,
             },
         );
-        let (gave_up_tx, gave_up) = mpsc::channel();
-        let mut canceller = None;
-        wait.deliver(|| {
-            canceller = Some(std::thread::spawn(move || {
-                host.beam.cancel_call_token(9);
-                gave_up_tx.send(()).expect("test waits");
-            }));
-            assert_eq!(
-                gave_up.recv_timeout(Duration::from_millis(50)),
-                Err(mpsc::RecvTimeoutError::Timeout),
-                "the caller waits for the reply being sent"
-            );
+        let (cancel_started, started) = mpsc::channel();
+        let (cancel_done, done) = mpsc::channel();
+        std::thread::scope(|scope| {
+            wait.deliver(|| {
+                scope.spawn(|| {
+                    cancel_started.send(()).expect("receiver");
+                    host.beam.cancel_call_token(&host, 9);
+                    cancel_done.send(()).expect("receiver");
+                });
+                started
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("cancel started");
+                assert_eq!(
+                    done.recv_timeout(Duration::from_millis(50)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "cancel waits until the in-progress send finishes",
+                );
+            });
+            done.recv_timeout(Duration::from_secs(2))
+                .expect("cancel finished");
         });
-        canceller.expect("sent").join().expect("gave up");
-        wait.deliver(|| panic!("the caller no longer waits"));
+        wait.deliver(|| panic!("send already finished"));
+
+        let cancelled = CallerWait::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| cancelled.cancel()).join().expect("cancel");
+            cancelled.deliver(|| panic!("the caller already gave up"));
+        });
     }
 }
 
@@ -11990,5 +12394,279 @@ start() ->
         assert!(acked.is_err());
         let heard = heard.try_recv();
         assert_eq!(heard, Ok((true, false)), "failed, after it stopped");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod passivation_barrier_tests {
+    use super::*;
+    use crate::core_vm::{ExecOutcome, VmIsolate};
+
+    const PROBE: &str = r#"
+-module(grain_barrier_probe).
+-export([activate/2, handle_call/3, passivate/1, run/0, zero/0,
+         hold/0, release/0, force/0, forever/0, idle/0, await_modes/0, force_pending/0, pending_result/0, ping/0]).
+activate(Id, _) -> {ok, Id}.
+handle_call(get, _, Id) -> {reply, Id}.
+passivate(<<"refuse">>) -> {error, denied};
+passivate(Id) -> {ok, Id}.
+run() ->
+    ok = dreamvm_grain:register_type(?MODULE, #{durability => none, idle_timeout => 0}),
+    {ok, already_cold} = dreamvm_grain:await_passivation({?MODULE, <<"cold">>}),
+    {ok, already_cold} = dreamvm_grain:await_passivation({?MODULE, <<"cold">>}, infinity),
+    ok.
+zero() ->
+    Key = {?MODULE, <<"wait">>},
+    <<"wait">> = dreamvm_grain:call(Key, get, infinity),
+    %% Every timed-out caller cancels an actual attached waiter.
+    [{error, timeout} = dreamvm_grain:await_passivation(Key, 0) || _ <- lists:seq(1, 1030)],
+    ForceKey = {?MODULE, <<"force_zero">>},
+    <<"force_zero">> = dreamvm_grain:call(ForceKey, get, infinity),
+    {error, timeout} = dreamvm_grain:passivate(ForceKey, 0),
+    ok.
+hold() ->
+    Parent = self(),
+    Child = spawn(fun() ->
+        Ref = make_ref(),
+        {wait, Ref, _} = '__dreamvm_host':'__bif_await_grain_passivation__'({?MODULE, <<"wait">>}, Ref),
+        Parent ! {attached, self()},
+        receive stop -> ok end
+    end),
+    receive {attached, Child} -> ok end,
+    persistent_term:put({?MODULE, caller}, Child),
+    ok.
+release() ->
+    Child = persistent_term:get({?MODULE, caller}),
+    Mon = monitor(process, Child),
+    Child ! stop,
+    receive {'DOWN', Mon, process, Child, normal} -> ok end.
+force() ->
+    {ok, {passivated, Epoch}} = dreamvm_grain:passivate({?MODULE, <<"wait">>}, 60000),
+    true = Epoch > 0,
+    Key = {?MODULE, <<"refuse">>},
+    <<"refuse">> = dreamvm_grain:call(Key, get, infinity),
+    {error, {handoff_failed, _}} = dreamvm_grain:passivate(Key, infinity),
+    <<"refuse">> = dreamvm_grain:call(Key, get, infinity),
+    ok.
+forever() ->
+    Key = {?MODULE, <<"forever">>},
+    <<"forever">> = dreamvm_grain:call(Key, get, infinity),
+    {ok, {passivated, Epoch}} = dreamvm_grain:passivate(Key, infinity),
+    true = Epoch > 0,
+    ok.
+force_pending() ->
+    Parent = self(),
+    Child = spawn(fun() ->
+        Ref = make_ref(),
+        Target = {pending_passivation_sync, <<"k">>},
+        {wait, Ref, _} = '__dreamvm_host':'__bif_passivate_grain__'(Target, Ref),
+        Parent ! {attached, self()},
+        Result = receive {'$dreamvm_grain_reply', Ref, Value} -> Value end,
+        receive {collect, To} -> To ! Result end
+    end),
+    receive {attached, Child} -> ok end,
+    persistent_term:put({?MODULE, pending}, Child),
+    ok.
+pending_result() ->
+    persistent_term:get({?MODULE, pending}) ! {collect, self()},
+    receive {ok, {passivated, Epoch}} when Epoch > 0 -> ok end.
+ping() -> ok.
+idle() -> <<"idle">> = dreamvm_grain:call({?MODULE, <<"idle">>}, get), ok.
+await_modes() ->
+    Key = {?MODULE, <<"await">>},
+    <<"await">> = dreamvm_grain:call(Key, get, infinity),
+    Parent = self(),
+    Waiters = [spawn(fun() ->
+        receive go -> ok end,
+        Result = case Mode of
+            default -> dreamvm_grain:await_passivation(Key);
+            _ -> dreamvm_grain:await_passivation(Key, Mode)
+        end,
+        Parent ! {self(), Result}
+    end) || Mode <- [default, 60000, infinity]],
+    [begin
+        1 = erlang:trace(Waiter, true, [running]),
+        Waiter ! go,
+        receive
+            {trace, Waiter, out, {dreamvm_grain, await_passivation, 2}} -> ok
+        after 2000 -> erlang:error(barrier_did_not_attach)
+        end
+    end || Waiter <- Waiters],
+    Result = {ok, {passivated, _}} = dreamvm_grain:passivate(Key, infinity),
+    [receive {Waiter, Result} -> ok end || Waiter <- Waiters],
+    ok.
+"#;
+
+    fn run(vm: &mut VmIsolate, name: &str) {
+        let outcome = vm.run_scheduled_etf_bounded(
+            "grain_barrier_probe",
+            name,
+            &[],
+            crate::core_vm::EntryBudget {
+                max_reductions: 2_000_000,
+                max_idle: Duration::from_secs(5),
+            },
+        );
+        assert!(
+            matches!(&outcome, Ok(ExecOutcome::Value(erly_etf::Term::Atom(atom))) if atom.as_str() == "ok"),
+            "{name}: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn beam_grain_passivation_barriers_cancel_and_settle() {
+        let mut vm = test_vm::boot_probe_with(
+            "grain_barrier_probe",
+            PROBE,
+            crate::core_vm::VmIsolateConfig {
+                schedulers: 1,
+                multi_threaded: false,
+                ..crate::core_vm::VmIsolateConfig::default()
+            },
+        );
+        vm.enable_real_time_clock();
+        let host = vm.grain_host();
+        let key = GrainKey::from_static("grain_barrier_probe", "wait");
+        run(&mut vm, "zero");
+        assert_eq!(host.slots.passivation_waiter_count(&key), 0);
+        let forced = GrainKey::from_static("grain_barrier_probe", "force_zero");
+        assert_eq!(host.slots.passivation_waiter_count(&forced), 0);
+        run(&mut vm, "hold");
+        assert_eq!(host.slots.passivation_waiter_count(&key), 1);
+        run(&mut vm, "release");
+        assert_eq!(host.slots.passivation_waiter_count(&key), 0);
+        assert!(lock(&host.beam.pending_call_cancels).by_token.is_empty());
+        run(&mut vm, "force");
+        run(&mut vm, "forever");
+        run(&mut vm, "await_modes");
+    }
+
+    #[test]
+    fn beam_grain_passivation_dispatches_after_sync_activation_off_scheduler() {
+        use crate::grain_host::{SyncGrainCtx, SyncGrainSpec};
+        use dreamvm_core_actor::grain::InMemoryGrainStore;
+        use std::sync::mpsc;
+
+        struct Gates {
+            started: AtomicBool,
+            activation_entered: mpsc::Sender<()>,
+            activation_release: Mutex<mpsc::Receiver<()>>,
+            passivation_entered: mpsc::Sender<()>,
+            passivation_release: Mutex<mpsc::Receiver<()>>,
+        }
+        struct PendingSync;
+        impl SyncGrainSpec for PendingSync {
+            const GRAIN_TYPE: &'static str = "pending_passivation_sync";
+            type Key = String;
+            type State = ();
+            type Call = ();
+            type Reply = ();
+            type Cast = crate::NoMessage;
+
+            fn initial_state(_: &String) {}
+
+            fn on_activate(ctx: &SyncGrainCtx<Self>, _: bool) -> Result<(), GrainError> {
+                let gates = ctx.extension::<Gates>().expect("gates");
+                if !gates.started.swap(true, Ordering::AcqRel) {
+                    gates.activation_entered.send(()).expect("starting");
+                    lock(&gates.activation_release)
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release activation");
+                }
+                Ok(())
+            }
+
+            fn handle_call((): (), _: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+                Ok(())
+            }
+
+            fn on_passivate(ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+                let gates = ctx.extension::<Gates>().expect("gates");
+                gates.passivation_entered.send(()).expect("passivating");
+                lock(&gates.passivation_release)
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release passivation");
+                Ok(())
+            }
+        }
+
+        let mut vm = test_vm::boot_probe("grain_barrier_probe", PROBE);
+        let host = vm.grain_host();
+        host.register_sync_grain::<PendingSync>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let (activation_entered, activating) = mpsc::channel();
+        let (activate, activation_release) = mpsc::channel();
+        let (passivation_entered, passivating) = mpsc::channel();
+        let (passivate, passivation_release) = mpsc::channel();
+        host.insert_extension(Arc::new(Gates {
+            started: AtomicBool::new(false),
+            activation_entered,
+            activation_release: Mutex::new(activation_release),
+            passivation_entered,
+            passivation_release: Mutex::new(passivation_release),
+        }));
+        let grain = host.sync_grain::<PendingSync>("k").expect("ref");
+        let key = grain.key().clone();
+        let initial = {
+            let grain = grain.clone();
+            std::thread::spawn(move || grain.call_blocking((), Duration::from_secs(5)))
+        };
+        activating
+            .recv_timeout(Duration::from_secs(5))
+            .expect("activation entered");
+        run(&mut vm, "force_pending");
+        assert_eq!(host.slots.passivation_waiter_count(&key), 1);
+        activate.send(()).expect("release activation");
+        passivating
+            .recv_timeout(Duration::from_secs(5))
+            .expect("passivation dispatched");
+        run(&mut vm, "ping");
+        passivate.send(()).expect("release passivation");
+        run(&mut vm, "pending_result");
+        assert_eq!(host.slots.passivation_waiter_count(&key), 0);
+        initial.join().expect("call thread").expect("initial call");
+        grain
+            .call_blocking((), Duration::from_secs(5))
+            .expect("resident");
+        run(&mut vm, "force_pending");
+        passivating
+            .recv_timeout(Duration::from_secs(5))
+            .expect("resident passivation entered");
+        run(&mut vm, "ping");
+        passivate.send(()).expect("release resident passivation");
+        run(&mut vm, "pending_result");
+        assert_eq!(host.slots.passivation_waiter_count(&key), 0);
+        vm.stop();
+    }
+
+    #[test]
+    fn beam_first_and_rust_first_grain_hosts_share_isolate_extensions() {
+        for beam_first in [true, false] {
+            let vm = if beam_first {
+                test_vm::boot_probe("grain_barrier_probe", PROBE)
+            } else {
+                VmIsolate::with_config(crate::core_vm::VmIsolateConfig::default())
+            };
+            vm.insert_extension(31_u32).expect("VM extension");
+            let host = vm.grain_host();
+            let from_beam = GrainHost::for_atoms(vm.atoms()).expect("BEAM host");
+            assert!(Arc::ptr_eq(&host, &from_beam));
+            assert_eq!(host.extension::<u32>().as_deref(), Some(&31));
+            host.insert_extension(Arc::new(47_u64));
+            assert_eq!(vm.extension::<u64>().as_deref(), Some(&47));
+            GrainHost::shutdown_standalone_for_atoms(Arc::as_ptr(vm.atoms()), None);
+            assert_eq!(vm.extension::<u64>().as_deref(), Some(&47));
+            vm.insert_extension(53_u64)
+                .expect("VM still owns extensions");
+            vm.stop();
+            assert!(host.extension::<u64>().is_none());
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) fn idle_vm() -> VmIsolate {
+        let mut vm = test_vm::boot_probe("grain_barrier_probe", PROBE);
+        run(&mut vm, "idle");
+        vm
     }
 }

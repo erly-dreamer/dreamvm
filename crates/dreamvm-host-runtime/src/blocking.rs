@@ -73,6 +73,7 @@ pub fn run<R>(operation: impl FnOnce() -> R) -> R {
 mod tests {
     use super::run;
 
+    #[cfg(feature = "tokio")]
     fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         match payload.downcast::<String>() {
             Ok(message) => *message,

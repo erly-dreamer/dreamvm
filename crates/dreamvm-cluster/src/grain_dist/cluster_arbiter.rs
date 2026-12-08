@@ -540,6 +540,11 @@ impl ClusterGrainCoordinator {
     /// establish a distinct majority.
     pub fn record_lease_acks(&self, acks: &[LeaseHeartbeatAck], now_ms: u64) -> bool {
         let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        // When renewals are paused (test lease-expiry hold), return early without
+        // bumping partition_generation or reporting false renewal success.
+        if self.quorum.is_renewals_paused() {
+            return false;
+        }
         let mut round = self
             .lease_round
             .lock()
@@ -599,10 +604,6 @@ impl ClusterGrainCoordinator {
         now_ms: u64,
     ) -> Result<TurnExecutionMode, GrainError> {
         let _ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.configured_voters.len() <= 1 {
-            return Ok(TurnExecutionMode::Primary);
-        }
-
         match policy {
             PartitionPolicy::Consistency { .. } => {
                 self.check_consistency(key, policy, now_ms)?;
@@ -788,5 +789,24 @@ impl ClusterGrainCoordinator {
                 }
             }
         }
+    }
+
+    /// Force the quorum lease to expire immediately under the coordinator's ring
+    /// lock, atomically pausing renewals and clearing the renewal timestamp.
+    ///
+    /// Test-only: makes `PartitionPolicy::Consistency` turns return `LeaseExpired`
+    /// until [`restore_lease_heartbeats`](Self::restore_lease_heartbeats) is called.
+    #[cfg(feature = "test-observability")]
+    pub fn force_expire_lease_now(&self) {
+        let _ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        self.quorum.pause_and_expire_lease();
+    }
+
+    /// Resume heartbeat renewals after [`Self::force_expire_lease_now`].
+    /// The lease stays expired until a heartbeat round renews it.
+    #[cfg(feature = "test-observability")]
+    pub fn restore_lease_heartbeats(&self) {
+        let _ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+        self.quorum.resume_renewals();
     }
 }

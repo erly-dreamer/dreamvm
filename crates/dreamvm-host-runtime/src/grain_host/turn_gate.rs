@@ -69,6 +69,11 @@ impl TurnGate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn is_idle(&self) -> bool {
+        let state = self.lock();
+        !state.running && state.requests == 0
+    }
+
     /// Wait for a request's turn, or refuse it while as many as allowed wait or run.
     pub(crate) fn enter_request(&self) -> Result<TurnGuard<'_>, GrainError> {
         let mut state = self.lock();
@@ -107,10 +112,11 @@ impl TurnGate {
             if left.is_zero() {
                 break;
             }
-            (state, _) = self
-                .control_ready
-                .wait_timeout(state, left)
-                .unwrap_or_else(PoisonError::into_inner);
+            (state, _) = super::storage_exec::blocking(|| {
+                self.control_ready
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+            });
         }
         state.controls_waiting -= 1;
         if state.running {

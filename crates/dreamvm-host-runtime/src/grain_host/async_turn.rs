@@ -98,6 +98,7 @@ pub(super) struct AsyncActivation<G: GrainSpec + ?Sized> {
     typed_key: G::Key,
     pub(super) epoch: GrainEpoch,
     pub(super) options: GrainOptions,
+    pub(super) config: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// The branch this activation started on in a minority partition.
     branch: Option<BranchId>,
     main: StateCell<G::State>,
@@ -161,6 +162,7 @@ impl<G: GrainSpec> AsyncActivation<G> {
         key: GrainKey,
         typed_key: G::Key,
         epoch: GrainEpoch,
+        config: Option<Arc<dyn std::any::Any + Send + Sync>>,
         branch: Option<BranchId>,
         rehydrated: RehydratedGrain<G::State>,
         journal_records: usize,
@@ -174,6 +176,7 @@ impl<G: GrainSpec> AsyncActivation<G> {
             typed_key,
             epoch,
             options: G::options(),
+            config,
             branch,
             main: StateCell::new(rehydrated.state),
             branch_side: Mutex::new(None),
@@ -259,10 +262,21 @@ impl<G: GrainSpec> AsyncActivation<G> {
             .find(|b| b.branch_id == branch_id);
         let state = match stored {
             Some(b) => decode_grain_bytes(
-                &hydrate_and_replay_isolated_async::<G>(&self.host, &self.key, &branch_loaded(&b))
-                    .await?,
+                &hydrate_and_replay_isolated_async::<G>(
+                    &self.host,
+                    &self.key,
+                    &branch_loaded(&b),
+                    &self.config,
+                )
+                .await?,
             )?,
-            None => G::initial_state(&self.typed_key),
+            None => {
+                let init_ctx = super::GrainInitContext {
+                    config: &self.config,
+                    extensions: &self.host.extensions,
+                };
+                G::initial_state_with(&self.typed_key, &init_ctx)
+            }
         };
         let cell = StateCell::new(state);
         *lock(&self.branch_side) = Some((branch_id, cell.clone()));
@@ -1283,6 +1297,13 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
             *guard = restored;
             self.cell.rev.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    /// Retrieve per-registration typed configuration set via
+    /// [`GrainHost::register_grain_with`] or [`crate::Node::register_grain_with`].
+    #[must_use]
+    pub fn config<C: Send + Sync + 'static>(&self) -> Option<&C> {
+        self.act.config.as_ref().and_then(|c| c.downcast_ref::<C>())
     }
 
     /// Look up a VM-scoped typed capability registered on this VM's [`GrainHost`] via

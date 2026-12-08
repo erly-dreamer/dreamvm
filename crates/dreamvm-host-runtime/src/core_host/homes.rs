@@ -9851,6 +9851,7 @@ impl CoreVm {
                 &dir,
                 pool.code_server_view(),
                 &cs_arc.nodes,
+                &cs_arc.extensions,
             );
 
             // ETS host hooks (`give_away` / `heir` transfer messages).

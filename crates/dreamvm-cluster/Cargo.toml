@@ -23,6 +23,7 @@ quic = [
 grains = [
     "dep:erly-etf",
 ]
+test-observability = ["grains"]
 # Compatibility aliases for feature forwarding across workspace consumers.
 dist-tls = ["tls"]
 dist-quic = ["quic"]

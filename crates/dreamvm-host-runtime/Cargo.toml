@@ -165,7 +165,7 @@ full = [
 ]
 
 # C-backed optional backends and test observability
-test-observability = ["beam-core"]
+test-observability = ["beam-core", "dreamvm-cluster?/test-observability"]
 c-openssl = ["crypto", "dreamvm-bif-crypto/c-openssl"]
 
 [dependencies]

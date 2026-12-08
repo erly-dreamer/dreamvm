@@ -6219,7 +6219,7 @@ fn registering_a_type_lets_its_store_register_another() {
 }
 
 #[test]
-fn dreamvm_grain_exports_only_seventeen_public_functions() {
+fn dreamvm_grain_exports_its_documented_functions() {
     let source = r#"
 -module(grain_exports_probe).
 -export([run/0]).
@@ -6227,6 +6227,8 @@ fn dreamvm_grain_exports_only_seventeen_public_functions() {
 run() ->
     Exports = lists:sort(dreamvm_grain:module_info(exports)),
     Expected = lists:sort([
+        {await_passivation, 1},
+        {await_passivation, 2},
         {register_type, 1},
         {register_type, 2},
         {call, 2},
@@ -6240,6 +6242,7 @@ run() ->
         {schedule_reminder, 3},
         {cancel_reminder, 1},
         {passivate, 0},
+        {passivate, 2},
         {drain, 1},
         {rewrite, 1},
         {info, 0},

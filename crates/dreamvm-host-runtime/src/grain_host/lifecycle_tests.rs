@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
-    ChainId, DurabilityMode, GrainError, GrainKey, GrainOptions, InMemoryGrainStore,
-    ReentrancyPolicy,
+    ChainId, DurabilityMode, GrainError, GrainKey, GrainOptions, GrainStorageAdapter,
+    InMemoryGrainStore, ReentrancyPolicy,
 };
 use dreamvm_core_word::AtomTable;
 use tokio::sync::Semaphore;
@@ -118,6 +118,9 @@ async fn a_full_grain_passivates_on_request() {
     let atoms = Arc::new(AtomTable::with_bootstrap());
     let (host, key, [first, second]) = full_grain::<0>(&atoms).await;
     let handle = host.resolve_or_activate_async(&key).await.expect("handle");
+    let departure = host.await_passivation(&key, HANG);
+    tokio::pin!(departure);
+    assert!(futures_util::poll!(&mut departure).is_pending());
     let (done, passivated) = ReplyResponder::new_async();
     handle
         .mail
@@ -125,6 +128,7 @@ async fn a_full_grain_passivates_on_request() {
             force: true,
             now_mono_ms: 0,
             done: Some(done),
+            expected_epoch: None,
         })
         .expect("a full mailbox takes control");
 
@@ -138,6 +142,12 @@ async fn a_full_grain_passivates_on_request() {
     assert_eq!(
         passivated.expect("the later call does not hold it off"),
         Ok(Ok(Vec::new()))
+    );
+    assert_eq!(
+        departure.await,
+        Ok(super::PassivationOutcome::Passivated {
+            epoch: handle.epoch
+        })
     );
     RELEASED[0].add_permits(1);
     assert_eq!(late_answer.await.expect("answer"), value(7));
@@ -358,11 +368,11 @@ fn a_stuck_synchronous_grain_is_left_at_the_deadline() {
         call("idle").1.join().expect("join").expect("idle grain");
 
         let passivated = keeps_to(timeout, || host.passivate_grain_blocking(&stuck, timeout));
-        assert!(matches!(passivated, Err(GrainError::HandoffFailed(_))));
+        assert!(matches!(passivated, Err(GrainError::CallTimedOut)));
         let stopped = keeps_to(timeout, || {
             host.evict_without_passivate_blocking(&evicted, timeout)
         });
-        assert!(matches!(stopped, Err(GrainError::HandoffFailed(_))));
+        assert!(matches!(stopped, Err(GrainError::CallTimedOut)));
         keeps_to(timeout, || {
             host.shutdown_and_release(None, true, timeout);
         });
@@ -477,7 +487,7 @@ fn a_timed_out_eviction_admits_no_second_synchronous_activation() {
         };
         let gives_up = |key: &GrainKey| {
             let evicted = keeps_to(timeout, || evict(&runtime, &host, key, timeout));
-            assert!(matches!(evicted, Err(GrainError::HandoffFailed(_))));
+            assert!(matches!(evicted, Err(GrainError::CallTimedOut)));
         };
         let key = host.sync_grain::<Lone>("k").expect("ref").key().clone();
 
@@ -556,9 +566,11 @@ fn a_new_registration_never_uses_an_old_worker_pool() {
     {
         let mut types = host.sync_types.write().expect("types");
         let replaced = types.get(&key.grain_type).map(|old| old.registration());
-        let registration = TypeRegistration::new::<Worker>(&host, Worker::OPTIONS, store, replaced);
+        let registration =
+            TypeRegistration::new::<Worker>(&host, Worker::OPTIONS, store, false, replaced);
         let entry = SyncTypeEntry::<Worker> {
             registration,
+            config: None,
             _marker: PhantomData,
         };
         types.insert(key.grain_type.clone(), Arc::new(entry));
@@ -618,6 +630,7 @@ async fn pending_control_lets_interleaved_calls_in() {
         force: true,
         now_mono_ms: 0,
         done: Some(done),
+        expected_epoch: None,
     };
     for control in [merge as fn(ReplyResponder) -> GrainEnvelope, passivate] {
         let handle = host.resolve_or_activate_async(&key).await.expect("start");
@@ -819,4 +832,606 @@ late() ->
             let _ = vm.stop().await.expect("stop");
         }
     }
+}
+
+/// A passivation waiter registered on a live resident is settled with the actual epoch.
+#[tokio::test]
+async fn passivation_waiter_settles_with_epoch() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_grain::<Held<0>>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let key = GrainKey::from_static(Held::<0>::GRAIN_TYPE, "pw_epoch");
+    let handle = host.resolve_or_activate_async(&key).await.expect("start");
+
+    let (epoch, _) = host.slots.lookup_resident(&key).expect("resident");
+
+    let waiter = host.await_passivation(&key, HANG);
+    tokio::pin!(waiter);
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    assert_eq!(host.slots.passivation_waiter_count(&key), 1);
+
+    let (done, settled) = ReplyResponder::new_async();
+    handle
+        .mail
+        .deliver(GrainEnvelope::PassivateIfIdle {
+            force: true,
+            now_mono_ms: 0,
+            done: Some(done),
+            expected_epoch: None,
+        })
+        .expect("running");
+    let _ = tokio::time::timeout(HANG, settled).await;
+
+    let outcome = waiter.await.expect("outcome");
+    assert_eq!(outcome, super::PassivationOutcome::Passivated { epoch });
+}
+
+/// An already-cold grain returns AlreadyCold without blocking.
+#[tokio::test]
+async fn passivation_waiter_already_cold() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    let key = GrainKey::from_static("nonexistent_type", "ghost");
+    let outcome = host
+        .await_passivation(&key, Duration::from_millis(100))
+        .await;
+    assert_eq!(outcome, Ok(super::PassivationOutcome::AlreadyCold));
+}
+
+/// The sweep correctly counts passivated and already-cold grains.
+#[tokio::test]
+async fn sweep_counts_are_accurate() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_grain::<Held<0>>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+
+    let keys: Vec<_> = (0..3)
+        .map(|i| GrainKey::from_static(Held::<0>::GRAIN_TYPE, format!("sweep_{i}")))
+        .collect();
+    for key in &keys {
+        let _ = host.resolve_or_activate_async(key).await.expect("start");
+    }
+
+    // Held<0> has idle_timeout(None), so the sweep finds no idle-eligible residents.
+    let outcome = host.sweep_idle_grains_now_async(HANG).await;
+    assert_eq!(
+        outcome.passivated, 0,
+        "grains without idle_timeout are not swept: {:?}",
+        outcome
+    );
+    assert_eq!(outcome.failed.len(), 0, "no grains should fail");
+}
+
+/// Config change bumps the factory generation so new activations use updated config.
+#[test]
+fn config_change_bumps_factory_gen() {
+    use erly_symbols::Atom;
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    let store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<Worker>(Arc::clone(&store))
+        .expect("register");
+    let type_atom = Atom::from_static(Worker::GRAIN_TYPE);
+    let gen_before = host
+        .sync_types
+        .read()
+        .expect("read")
+        .get(&type_atom)
+        .expect("type")
+        .registration()
+        .number;
+
+    host.register_sync_grain_with::<Worker, u32>(Arc::clone(&store), 42u32)
+        .expect("register with config");
+    let gen_after = host
+        .sync_types
+        .read()
+        .expect("read")
+        .get(&type_atom)
+        .expect("type")
+        .registration()
+        .number;
+    assert_ne!(gen_before, gen_after, "config change must bump generation");
+}
+
+/// A callback waiter fires synchronously when the passivation settles.
+#[cfg(feature = "beam-core")]
+#[tokio::test(flavor = "current_thread")]
+async fn callback_waiter_fires_on_settlement() {
+    use super::slot_table::{ObserveOrAttach, PassivationWaiter};
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_grain::<Held<0>>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let key = GrainKey::from_static(Held::<0>::GRAIN_TYPE, "cb_waiter");
+    let handle = host.resolve_or_activate_async(&key).await.expect("start");
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let waiter = PassivationWaiter::Callback(Box::new(move |result| {
+        let _ = tx.send(result);
+    }));
+    let result = host
+        .slots
+        .observe_or_attach_passivation_waiter(&key, waiter, None, None);
+    let waiter_id = match result {
+        ObserveOrAttach::Attached { waiter_id, .. } => waiter_id,
+        ObserveOrAttach::AlreadyCold(_) => panic!("expected Attached, got AlreadyCold"),
+        ObserveOrAttach::QueueFull(_) => panic!("expected Attached, got QueueFull"),
+    };
+    assert!(waiter_id > 0);
+
+    let (done, settled) = ReplyResponder::new_async();
+    handle
+        .mail
+        .deliver(GrainEnvelope::PassivateIfIdle {
+            force: true,
+            now_mono_ms: 0,
+            done: Some(done),
+            expected_epoch: None,
+        })
+        .expect("running");
+    let _ = tokio::time::timeout(HANG, settled).await;
+
+    let outcome = tokio::time::timeout(HANG, rx)
+        .await
+        .expect("no hang")
+        .expect("callback fired");
+    assert!(
+        matches!(outcome, Ok(super::PassivationOutcome::Passivated { .. })),
+        "expected Passivated, got {outcome:?}"
+    );
+}
+
+/// Epoch enforcement: a PassivateIfIdle with a mismatched expected_epoch is a no-op.
+#[tokio::test(flavor = "current_thread")]
+async fn epoch_mismatch_skips_passivation() {
+    use dreamvm_core_actor::grain::GrainEpoch;
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_grain::<Held<0>>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let key = GrainKey::from_static(Held::<0>::GRAIN_TYPE, "epoch_mismatch");
+    let handle = host.resolve_or_activate_async(&key).await.expect("start");
+
+    let (epoch, _) = host.slots.lookup_resident(&key).expect("resident");
+    let wrong_epoch = GrainEpoch(epoch.0.wrapping_add(999));
+
+    let (done, settled) = ReplyResponder::new_async();
+    handle
+        .mail
+        .deliver(GrainEnvelope::PassivateIfIdle {
+            force: true,
+            now_mono_ms: 0,
+            done: Some(done),
+            expected_epoch: Some(wrong_epoch),
+        })
+        .expect("running");
+    let _ = tokio::time::timeout(HANG, settled).await;
+
+    assert!(
+        host.slots.lookup_resident(&key).is_some(),
+        "grain should still be resident after epoch-mismatched passivation"
+    );
+}
+
+/// The RAII PassivationWaiterGuard unregisters the waiter on drop.
+#[tokio::test(flavor = "current_thread")]
+async fn waiter_guard_unregisters_on_drop() {
+    use super::slot_table::{ObserveOrAttach, PassivationWaiter};
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_grain::<Held<0>>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let key = GrainKey::from_static(Held::<0>::GRAIN_TYPE, "guard_drop");
+    let _handle = host.resolve_or_activate_async(&key).await.expect("start");
+
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let waiter = PassivationWaiter::Async(tx);
+    let result = host
+        .slots
+        .observe_or_attach_passivation_waiter(&key, waiter, None, None);
+    let waiter_id = match result {
+        ObserveOrAttach::Attached { waiter_id, .. } => waiter_id,
+        ObserveOrAttach::AlreadyCold(_) => panic!("expected Attached, got AlreadyCold"),
+        ObserveOrAttach::QueueFull(_) => panic!("expected Attached, got QueueFull"),
+    };
+    assert_eq!(host.slots.passivation_waiter_count(&key), 1);
+
+    {
+        let guard = super::PassivationWaiterGuard::new(&host.slots, &key, waiter_id);
+        assert_eq!(host.slots.passivation_waiter_count(&key), 1);
+        drop(guard);
+    }
+    assert_eq!(
+        host.slots.passivation_waiter_count(&key),
+        0,
+        "guard drop must unregister the waiter"
+    );
+}
+
+/// A minimal async grain for barrier tests (no semaphores).
+struct BarrierGrain;
+
+impl GrainSpec for BarrierGrain {
+    const GRAIN_TYPE: &'static str = "barrier_grain";
+    const OPTIONS: GrainOptions = GrainOptions::single()
+        .durability(DurabilityMode::None)
+        .idle_timeout(Some(Duration::ZERO));
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    async fn handle_call((): (), _ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+        Ok(())
+    }
+    async fn on_passivate(ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+        match ctx.id().as_str() {
+            "refuse" => return Err(GrainError::HandoffFailed("refused by async hook".into())),
+            "late" => {
+                let gate = ctx.extension::<AsyncPassivationGate>().expect("gate");
+                gate.entered.add_permits(1);
+                gate.release.acquire().await.expect("release").forget();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Force-passivation barrier returns the correct outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_passivation_barrier_returns_outcome() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_grain::<BarrierGrain>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let key = GrainKey::from_static(BarrierGrain::GRAIN_TYPE, "barrier_async");
+    let _handle = host.resolve_or_activate_async(&key).await.expect("start");
+
+    let outcome = host
+        .passivate_grain_barrier(&key, HANG)
+        .await
+        .expect("passivation");
+    assert!(
+        matches!(outcome, super::PassivationOutcome::Passivated { .. }),
+        "expected Passivated, got {outcome:?}"
+    );
+    assert!(
+        host.slots.lookup_resident(&key).is_none(),
+        "grain should be cold after passivation"
+    );
+}
+
+/// Queue-full returns an error when too many waiters are attached.
+#[tokio::test(flavor = "current_thread")]
+async fn queue_full_rejects_excess_waiters() {
+    use super::slot_table::{ObserveOrAttach, PassivationWaiter};
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_grain::<Held<0>>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let key = GrainKey::from_static(Held::<0>::GRAIN_TYPE, "queue_full");
+    let _handle = host.resolve_or_activate_async(&key).await.expect("start");
+
+    let mut _guards = Vec::new();
+    for _ in 0..1024 {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let waiter = PassivationWaiter::Async(tx);
+        let result = host
+            .slots
+            .observe_or_attach_passivation_waiter(&key, waiter, None, None);
+        match result {
+            ObserveOrAttach::Attached { .. } => _guards.push(rx),
+            ObserveOrAttach::AlreadyCold(_) => {
+                panic!(
+                    "expected Attached at count {}, got AlreadyCold",
+                    _guards.len()
+                )
+            }
+            ObserveOrAttach::QueueFull(_) => {
+                panic!(
+                    "expected Attached at count {}, got QueueFull",
+                    _guards.len()
+                )
+            }
+        }
+    }
+
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let waiter = PassivationWaiter::Async(tx);
+    let result = host
+        .slots
+        .observe_or_attach_passivation_waiter(&key, waiter, None, None);
+    assert!(
+        matches!(result, ObserveOrAttach::QueueFull(_)),
+        "1025th waiter should be rejected"
+    );
+}
+
+struct BlockedCallback {
+    entered: Semaphore,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl BlockedCallback {
+    fn new() -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (send, receive) = std::sync::mpsc::channel();
+        (
+            Arc::new(Self {
+                entered: Semaphore::new(0),
+                release: std::sync::Mutex::new(receive),
+            }),
+            send,
+        )
+    }
+
+    fn hold(&self) {
+        self.entered.add_permits(1);
+        self.release
+            .lock()
+            .expect("lock")
+            .recv_timeout(HANG)
+            .expect("release callback");
+    }
+
+    async fn wait_until_entered(&self) {
+        tokio::time::timeout(HANG, self.entered.acquire())
+            .await
+            .expect("callback entered")
+            .expect("open")
+            .forget();
+    }
+}
+
+struct SweepSync;
+
+impl SyncGrainSpec for SweepSync {
+    const GRAIN_TYPE: &'static str = "sweep_sync";
+    const OPTIONS: GrainOptions = GrainOptions::single().idle_timeout(Some(Duration::ZERO));
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = ();
+    type Cast = NoMessage;
+
+    fn initial_state(_: &String) {}
+
+    fn handle_call((): (), ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        if ctx.id() == "busy" {
+            ctx.extension::<BlockedCallback>().expect("gate").hold();
+        }
+        Ok(())
+    }
+
+    fn on_passivate(ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        match ctx.id().as_str() {
+            "hold" => ctx.extension::<BlockedCallback>().expect("gate").hold(),
+            "refuse" => return Err(GrainError::HandoffFailed("refused by hook".into())),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn synchronous_grain_passivation_barriers_bound_a_blocked_hook() {
+    for asynchronous in [false, true] {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.register_sync_grain::<SweepSync>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let (gate, release) = BlockedCallback::new();
+        host.insert_extension(Arc::clone(&gate));
+        let grain = host.sync_grain::<SweepSync>("hold").expect("ref");
+        grain.call_blocking((), HANG).expect("activate");
+        let key = grain.key();
+        let departed = host.await_passivation(key, HANG);
+        tokio::pin!(departed);
+        assert!(futures_util::poll!(&mut departed).is_pending());
+        let timeout = Duration::from_millis(100);
+        let barrier = {
+            let host = Arc::clone(&host);
+            let key = key.clone();
+            tokio::spawn(async move {
+                if asynchronous {
+                    host.passivate_grain_barrier(&key, timeout).await
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        host.passivate_grain_barrier_blocking(&key, timeout)
+                    })
+                    .await
+                    .expect("blocking barrier")
+                }
+            })
+        };
+        gate.wait_until_entered().await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), barrier)
+                .await
+                .expect("barrier respects deadline")
+                .expect("join"),
+            Err(GrainError::CallTimedOut)
+        );
+        assert_eq!(host.slots.passivation_waiter_count(key), 1);
+        release.send(()).expect("release");
+        assert!(matches!(
+            departed.await,
+            Ok(super::PassivationOutcome::Passivated { .. })
+        ));
+
+        let refusing = host.sync_grain::<SweepSync>("refuse").expect("ref");
+        refusing.call_blocking((), HANG).expect("activate");
+        let err = Err(GrainError::HandoffFailed("refused by hook".into()));
+        assert_eq!(
+            host.passivate_grain_barrier_blocking(refusing.key(), HANG),
+            err
+        );
+        assert_eq!(
+            host.passivate_grain_barrier(refusing.key(), HANG).await,
+            err
+        );
+        assert!(host.slots.lookup_resident(refusing.key()).is_some());
+    }
+}
+
+#[cfg(feature = "beam-core")]
+#[test]
+fn grain_idle_sweep_dispatches_each_home_before_waiting() {
+    use super::PassivationOutcome;
+    use crate::grain_beam::passivation_barrier_tests::idle_vm;
+
+    for asynchronous in [false, true] {
+        let vm = idle_vm();
+        let host = vm.grain_host();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        // The explicit sweep owns this test's idle passivation.
+        host.tokio_handle
+            .set(runtime.handle().clone())
+            .expect("first runtime");
+        runtime.block_on(async {
+            let store = Arc::new(InMemoryGrainStore::new());
+            host.register_sync_grain::<SweepSync>(store.clone())
+                .expect("sync");
+            host.register_grain::<BarrierGrain>(store.clone())
+                .expect("async");
+            host.register_grain::<Held<0>>(store).expect("no timeout");
+
+            let sync = host.sync_grain::<SweepSync>("hold").expect("ref");
+            sync.call_blocking((), HANG).expect("activate sync");
+            let rust_async = GrainKey::from_static(BarrierGrain::GRAIN_TYPE, "idle");
+            let no_idle = GrainKey::from_static(Held::<0>::GRAIN_TYPE, "never");
+            host.resolve_or_activate_async(&rust_async)
+                .await
+                .expect("activate async");
+            host.resolve_or_activate_async(&no_idle)
+                .await
+                .expect("activate never");
+
+            let (gate, release_callback) = BlockedCallback::new();
+            host.insert_extension(Arc::clone(&gate));
+            let busy = host.sync_grain::<SweepSync>("busy").expect("ref");
+            let busy_key = busy.key().clone();
+            let busy_turn = tokio::task::spawn_blocking(move || busy.call_blocking((), HANG));
+            gate.wait_until_entered().await;
+            // Keep the busy turn held while the idle activation enters its own hook.
+            let (passivation, release_passivation) = BlockedCallback::new();
+            host.insert_extension(Arc::clone(&passivation));
+
+            let beam = GrainKey::from_static("grain_barrier_probe", "idle");
+            let beam_departed = host.await_passivation(&beam, HANG);
+            let async_departed = host.await_passivation(&rust_async, HANG);
+            tokio::pin!(beam_departed, async_departed);
+            assert!(futures_util::poll!(&mut beam_departed).is_pending());
+            assert!(futures_util::poll!(&mut async_departed).is_pending());
+            let sweep = {
+                let host = Arc::clone(&host);
+                tokio::spawn(async move {
+                    if asynchronous {
+                        host.sweep_idle_grains_now_async(HANG).await
+                    } else {
+                        tokio::task::spawn_blocking(move || host.sweep_idle_grains_now(HANG))
+                            .await
+                            .expect("blocking sweep")
+                    }
+                })
+            };
+            passivation.wait_until_entered().await;
+            let (a, b) = tokio::join!(&mut beam_departed, &mut async_departed);
+            assert!(
+                matches!(a, Ok(PassivationOutcome::Passivated { .. })),
+                "{a:?}"
+            );
+            assert!(
+                matches!(b, Ok(PassivationOutcome::Passivated { .. })),
+                "{b:?}"
+            );
+            release_passivation.send(()).expect("release passivation");
+            let outcome = sweep.await.expect("join");
+            assert_eq!(outcome.passivated, 3, "{outcome:?}");
+            assert_eq!(outcome.already_cold, 0, "{outcome:?}");
+            assert_eq!(outcome.timed_out, 0, "{outcome:?}");
+            assert!(outcome.failed.is_empty(), "{outcome:?}");
+            assert!(host.slots.lookup_resident(&busy_key).is_some());
+            assert!(host.slots.lookup_resident(&no_idle).is_some());
+            release_callback.send(()).expect("release turn");
+            busy_turn.await.expect("join").expect("call");
+        });
+        vm.stop();
+    }
+}
+
+struct AsyncPassivationGate {
+    entered: Semaphore,
+    release: Semaphore,
+}
+
+#[tokio::test]
+async fn async_grain_passivation_reports_hook_error_and_late_mail() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_grain::<BarrierGrain>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+
+    let refusing = GrainKey::from_static(BarrierGrain::GRAIN_TYPE, "refuse");
+    host.resolve_or_activate_async(&refusing)
+        .await
+        .expect("activate");
+    assert_eq!(
+        host.passivate_grain_barrier(&refusing, HANG).await,
+        Err(GrainError::HandoffFailed("refused by async hook".into())),
+    );
+    assert!(host.slots.lookup_resident(&refusing).is_some());
+
+    let key = GrainKey::from_static(BarrierGrain::GRAIN_TYPE, "late");
+    let handle = host
+        .resolve_or_activate_async(&key)
+        .await
+        .expect("activate");
+    let gate = Arc::new(AsyncPassivationGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    host.insert_extension(Arc::clone(&gate));
+    let attempt = host.passivate_grain_barrier(&key, HANG);
+    tokio::pin!(attempt);
+    assert!(futures_util::poll!(&mut attempt).is_pending());
+    tokio::time::timeout(HANG, gate.entered.acquire())
+        .await
+        .expect("hook entered")
+        .expect("open")
+        .forget();
+    handle
+        .mail
+        .deliver(GrainEnvelope::Cast {
+            chain_id: None,
+            payload: encode_grain_bytes(&()).expect("encode"),
+        })
+        .expect("late cast");
+    gate.release.add_permits(1);
+    assert_eq!(attempt.await, Err(GrainError::PassivationRefused));
+    assert_eq!(
+        host.slots.lookup_resident(&key).expect("same activation").0,
+        handle.epoch
+    );
+    host.quorum.pause_and_expire_lease();
+    assert_eq!(
+        host.passivate_grain_barrier(&key, HANG).await,
+        Err(GrainError::LeaseExpired)
+    );
+    assert_eq!(
+        host.slots.lookup_resident(&key).expect("resident").0,
+        handle.epoch
+    );
 }

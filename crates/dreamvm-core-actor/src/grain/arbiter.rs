@@ -144,6 +144,9 @@ struct LeaseState {
     live_voters: u32,
     /// `None` once the majority was lost, until the next renewal.
     last_renewed_ms: Option<u64>,
+    /// When `true`, `renew` calls are ignored. Used by test hooks to hold
+    /// lease expiry against in-flight heartbeats.
+    renewals_paused: bool,
 }
 
 impl LeaseState {
@@ -167,6 +170,7 @@ impl QuorumLease {
                 configured_voters: configured_voters.max(1),
                 live_voters,
                 last_renewed_ms: Some(now_ms),
+                renewals_paused: false,
             }),
         }
     }
@@ -189,8 +193,12 @@ impl QuorumLease {
     }
 
     /// Publish live voters and the renewal timestamp after confirmed majority contact.
+    /// No-op when renewals are paused (test-only lease-expiry hold).
     pub fn renew(&self, live_voters: u32, now_ms: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.renewals_paused {
+            return;
+        }
         state.live_voters = live_voters;
         state.last_renewed_ms = Some(now_ms);
     }
@@ -211,16 +219,45 @@ impl QuorumLease {
             .is_ok()
     }
 
+    /// Atomically pause renewals and expire the lease under one lock acquisition.
+    /// Future `renew` calls are silently ignored until
+    /// [`resume_renewals`](Self::resume_renewals) is called.
+    pub fn pause_and_expire_lease(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.renewals_paused = true;
+        state.last_renewed_ms = None;
+    }
+
+    /// Whether renewals are currently paused by [`pause_and_expire_lease`](Self::pause_and_expire_lease).
+    #[must_use]
+    pub fn is_renewals_paused(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .renewals_paused
+    }
+
+    /// Resume renewals paused by [`pause_and_expire_lease`](Self::pause_and_expire_lease).
+    /// Only clears the paused flag; does not fabricate voters or renew the lease.
+    pub fn resume_renewals(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .renewals_paused = false;
+    }
+
     /// Enforce `PartitionPolicy` at `now_ms`, returning `MinorityPartition` or `LeaseExpired`.
     pub fn check_policy(&self, policy: PartitionPolicy, now_ms: u64) -> Result<(), GrainError> {
         let PartitionPolicy::Consistency { lease_ttl } = policy else {
             return Ok(());
         };
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.configured_voters <= 1 {
+        // Even a 1-voter cluster must respect an explicitly paused/expired lease.
+        if state.configured_voters <= 1 && !state.renewals_paused && state.last_renewed_ms.is_some()
+        {
             return Ok(());
         }
-        if !state.has_quorum() {
+        if state.configured_voters > 1 && !state.has_quorum() {
             return Err(GrainError::MinorityPartition);
         }
         let elapsed = state

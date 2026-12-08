@@ -20,6 +20,9 @@
     schedule_reminder/3,
     cancel_reminder/1,
     passivate/0,
+    passivate/2,
+    await_passivation/1,
+    await_passivation/2,
     drain/1,
     rewrite/1,
     info/0,
@@ -33,6 +36,13 @@
 %% nothing, `snapshot` writes a fenced snapshot before returning, and `journal` records
 %% the call and writes the snapshot when the turn commits.
 -type call_opts() :: timeout() | map().
+-type passivation_outcome() ::
+    {passivated, non_neg_integer()}
+    | already_cold
+    | evicted
+    | {fenced, term()}
+    | {migrated, atom()}.
+-type passivation_result() :: {ok, passivation_outcome()} | {error, term()}.
 %% A call whose handler returns `noreply` or `{noreply, NewState}` replies `ok`. `From` only
 %% identifies the caller: no reply can be sent to it later.
 -type call_reply() ::
@@ -102,6 +112,9 @@
 -spec schedule_reminder(term(), term(), term()) -> {ok, non_neg_integer()} | {error, term()}.
 -spec cancel_reminder(term()) -> {ok, boolean()} | {error, term()}.
 -spec passivate() -> ok.
+-spec passivate(grain_key(), timeout()) -> passivation_result().
+-spec await_passivation(grain_key()) -> passivation_result().
+-spec await_passivation(grain_key(), timeout()) -> passivation_result().
 -spec drain(atom() | binary()) -> {ok, non_neg_integer()} | {error, term()}.
 -spec rewrite(atom()) -> {ok, non_neg_integer()} | {error, term()}.
 -spec info() -> map().
@@ -418,6 +431,49 @@ passivate() ->
         ok -> ok;
         bad_context -> erlang:error({bad_grain_context, passivate})
     end.
+
+passivate({GrainType, _Id} = Target, Timeout)
+  when is_atom(GrainType),
+       ((is_integer(Timeout) andalso Timeout >= 0) orelse Timeout =:= infinity) ->
+    ensure_grain_host_loaded(),
+    Ref = erlang:make_ref(),
+    case '__dreamvm_host':'__bif_passivate_grain__'(Target, Ref) of
+        {ok, Outcome} ->
+            {ok, Outcome};
+        {wait, Ref, CancelToken} ->
+            receive
+                {'$dreamvm_grain_reply', Ref, Result} -> Result
+            after Timeout ->
+                cancel_and_flush_reply(Ref, CancelToken)
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end;
+passivate(_Target, _Timeout) ->
+    erlang:error(badarg).
+
+await_passivation(Target) ->
+    await_passivation(Target, 5000).
+
+await_passivation({GrainType, _Id} = Target, Timeout)
+  when is_atom(GrainType),
+       ((is_integer(Timeout) andalso Timeout >= 0) orelse Timeout =:= infinity) ->
+    ensure_grain_host_loaded(),
+    Ref = erlang:make_ref(),
+    case '__dreamvm_host':'__bif_await_grain_passivation__'(Target, Ref) of
+        {ok, Outcome} ->
+            {ok, Outcome};
+        {wait, Ref, CancelToken} ->
+            receive
+                {'$dreamvm_grain_reply', Ref, Result} -> Result
+            after Timeout ->
+                cancel_and_flush_reply(Ref, CancelToken)
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end;
+await_passivation(_Target, _Timeout) ->
+    erlang:error(badarg).
 
 drain(TargetNode) when is_atom(TargetNode); is_binary(TargetNode) ->
     ReplyRef = erlang:make_ref(),

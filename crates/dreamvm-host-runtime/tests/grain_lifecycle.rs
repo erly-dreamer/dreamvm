@@ -24,6 +24,7 @@ use dreamvm_host_runtime::grain_host::{
 use dreamvm_host_runtime::home::AsyncTask;
 use dreamvm_host_runtime::{NoMessage, ProcessLimit, ProcessSpec, SpawnError, Vm, VmConfig};
 use dreamvm_nif::core_codec::OwnedTerm;
+#[cfg(feature = "beam-core")]
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::Atom;
 use tokio::sync::Semaphore;
@@ -547,6 +548,7 @@ async fn a_rust_grain_at_the_process_limit_leaves_its_store_alone() {
 
 /// The PID of a resident Rust grain answers like any process, so inspecting every process,
 /// or asking each for old code as a purge does, does not wait on it.
+#[cfg(feature = "beam-core")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resident_rust_grain_answers_process_info_and_code_checks() {
     let otp = OtpInstallation::discover().expect("pinned OTP");
@@ -913,6 +915,7 @@ async fn every_blocking_wait_takes_the_longest_timeout() {
         .expect("no wait overflows");
 }
 
+#[cfg(feature = "beam-core")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn self_stop_shuts_down_grains_before_extensions_close() {
     let otp = OtpInstallation::discover().expect("pinned OTP");

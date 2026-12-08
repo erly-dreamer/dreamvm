@@ -1464,6 +1464,7 @@ impl VmIsolate {
             &dir,
             code_view.clone(),
             &shared_cs.nodes,
+            &shared_cs.extensions,
         );
         #[cfg(feature = "ports")]
         let port_host = {
@@ -1652,6 +1653,7 @@ impl VmIsolate {
             &dir,
             code_view.clone(),
             &shared_cs.nodes,
+            &shared_cs.extensions,
         );
         #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
@@ -1890,7 +1892,10 @@ impl VmIsolate {
     #[cfg(feature = "grains")]
     #[must_use]
     pub fn grain_host(&self) -> Arc<crate::grain_host::GrainHost> {
-        crate::grain_host::GrainHost::get_or_init_for_atoms(&self.atoms)
+        crate::grain_host::GrainHost::get_or_init_for_isolate(
+            &self.atoms,
+            Arc::clone(&self.shared_cs.extensions),
+        )
     }
 
     /// Returns the attached Rustler runtime lease, if installed.

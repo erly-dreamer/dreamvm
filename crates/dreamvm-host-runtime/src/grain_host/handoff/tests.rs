@@ -471,6 +471,10 @@ async fn a_failed_state_transfer_leaves_the_fence() {
     let pair = Pair::start().await;
     let (key, handle) = pair.started::<DURABLE>("k").await;
     let held = fence(&pair.store, &key);
+    let host = Arc::clone(&pair.hosts[0]);
+    let waiter = host.await_passivation(&key, HANG);
+    tokio::pin!(waiter);
+    assert!(futures_util::poll!(&mut waiter).is_pending());
     for lose_begin in [true, false] {
         pair.on_frame(move |frame| match frame {
             HandoffFrame::BeginHandoff { .. } if lose_begin => Fate::Lost,
@@ -479,12 +483,39 @@ async fn a_failed_state_transfer_leaves_the_fence() {
         });
         pair.move_over(&key).await.expect_err("the frame was lost");
         assert_eq!(fence(&pair.store, &key), held);
+        assert!(
+            futures_util::poll!(&mut waiter).is_pending(),
+            "rollback preserves the waiter"
+        );
     }
     let Some((_, ResidentHandle::Async(now))) = pair.hosts[0].slots.lookup_resident(&key) else {
         panic!("the grain still runs");
     };
     assert_eq!(now.activation, handle.activation);
     assert_eq!(pair.call(0, &key, 2).await, Ok(vec![1, 2]));
+    let (epoch, resident) = host.slots.lookup_resident(&key).expect("resident");
+    drop(
+        host.slots
+            .start_moving_out(&key, MoveQueue::new(1), Some(pair.names[1].clone()), |_| {
+                true
+            })
+            .expect("hold the outgoing slot"),
+    );
+    drop(host.slots.install_resident(&key, epoch, resident));
+    assert!(
+        futures_util::poll!(&mut waiter).is_pending(),
+        "reinstalling the same epoch preserves the waiter"
+    );
+
+    pair.on_frame(|_| Fate::Arrives);
+    pair.move_over(&key).await.expect("commit the move");
+    assert_eq!(
+        waiter.await,
+        Ok(crate::grain_host::PassivationOutcome::Migrated {
+            epoch: GrainEpoch(held),
+            destination: Some(pair.names[1].clone()),
+        })
+    );
     pair.stop().await;
 }
 
@@ -529,6 +560,7 @@ async fn an_unknown_outcome_never_runs_a_grain_or_cast_twice() {
                 force: true,
                 now_mono_ms: 0,
                 done: lock(&done).take(),
+                expected_epoch: None,
             };
             handle.mail.deliver(passivate).expect("frozen");
             Fate::Arrives
@@ -576,6 +608,7 @@ async fn a_cast_the_target_may_have_run_is_not_sent_again() {
             force: true,
             now_mono_ms: 0,
             done: Some(done),
+            expected_epoch: None,
         };
         let casts = outgoing.settle_unmoved(vec![cast(2), passivate], &err, left);
         assert_eq!(casts.len(), again);
@@ -1351,6 +1384,7 @@ async fn a_lost_tail_frame_fails_the_move() {
                 force: true,
                 now_mono_ms: 0,
                 done: lock(&done).take(),
+                expected_epoch: None,
             };
             handle.mail.deliver(passivate).expect("frozen");
             Fate::Arrives
@@ -1691,6 +1725,83 @@ async fn a_lease_round_does_not_wait_for_stragglers() {
         .await;
     assert_eq!(unanswered.len(), 1);
     pair.stop().await;
+}
+
+#[cfg(feature = "test-observability")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_lease_fences_grains_in_single_and_multi_voter_clusters() {
+    use crate::grain_host::PassivationOutcome;
+
+    struct Consistent;
+    impl GrainSpec for Consistent {
+        const GRAIN_TYPE: &'static str = "lease_consistency_probe";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .partition(PartitionPolicy::Consistency {
+                lease_ttl: Duration::from_secs(10),
+            })
+            .idle_timeout(None);
+        type Key = String;
+        type State = ();
+        type Call = ();
+        type Reply = ();
+        type Cast = crate::NoMessage;
+
+        fn initial_state(_: &String) {}
+
+        async fn handle_call((): (), _: &GrainCtx<Self>) -> Result<(), GrainError> {
+            Ok(())
+        }
+
+        async fn on_passivate(ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            ctx.extension::<AtomicBool>()
+                .expect("hook witness")
+                .store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    for voters in [1, 2] {
+        let pair = Pair::start_with(None, voters).await;
+        let host = Arc::clone(&pair.hosts[0]);
+        let cs = pair.cluster(0);
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        host.insert_extension(Arc::clone(&hook_ran));
+        host.register_grain::<Consistent>(pair.store.clone())
+            .expect("register");
+        let ring = cs.coord.current_ring();
+        let grain = (0..100)
+            .map(|id| host.grain::<Consistent>(&id.to_string()).expect("ref"))
+            .find(|grain| ring.owner_for(grain.key()).expect("owner").node == pair.names[0])
+            .expect("local grain");
+        let key = grain.key();
+        grain.call(()).await.expect("lease valid");
+        let (epoch, _) = host.slots.lookup_resident(key).expect("resident");
+        assert_eq!(
+            host.directory().lookup(key).expect("directory").epoch,
+            epoch
+        );
+
+        let observer = host.await_passivation(key, HANG);
+        tokio::pin!(observer);
+        assert!(futures_util::poll!(&mut observer).is_pending());
+        let departed = tokio::task::block_in_place(|| pair.vms[0].expire_grain_lease_now(HANG))
+            .expect("expire lease and wait");
+        assert_eq!(departed, [(key.clone(), epoch)]);
+        assert_eq!(
+            observer.await,
+            Ok(PassivationOutcome::Fenced(GrainError::LeaseExpired))
+        );
+        assert!(host.slots.lookup_resident(key).is_none());
+        assert!(host.directory().lookup(key).is_none());
+        assert!(!hook_ran.load(Ordering::Acquire));
+        assert_eq!(grain.call(()).await, Err(GrainError::LeaseExpired));
+
+        pair.vms[0].restore_grain_lease_heartbeats();
+        host.refresh_connected_ring_members().await;
+        grain.call(()).await.expect("heartbeat renewed the lease");
+        assert!(host.directory().lookup(key).expect("new residence").epoch > epoch);
+        pair.stop().await;
+    }
 }
 
 /// A cast that its arbiter passes on reports what the grain's node said.

@@ -1516,6 +1516,7 @@ impl<'a> Outgoing<'a> {
             GrainEnvelope::PassivateIfIdle {
                 force,
                 now_mono_ms,
+                expected_epoch: _,
                 done,
             } => {
                 self.passivations
@@ -1828,6 +1829,7 @@ impl<'a> Outgoing<'a> {
                 GrainEnvelope::PassivateIfIdle {
                     force,
                     now_mono_ms,
+                    expected_epoch: _,
                     done: Some(done),
                 } => self.passivations.push((force, now_mono_ms, done)),
                 env => abort_envelope(env, err),
@@ -2132,7 +2134,7 @@ impl GrainHost {
             Ok(residence) => {
                 lock(&self.reminders).clear_for_key(key);
                 let queue = MoveQueue::new(frozen.options.max_queued_requests);
-                let replaced = self.slots.start_moving_out(key, queue, |resident| {
+                let replaced = self.slots.start_moving_out(key, queue, Some(outgoing.target.clone()), |resident| {
                     matches!(resident, ResidentHandle::Async(h) if h.activation == handle.activation)
                 });
                 drop(replaced);
@@ -2152,6 +2154,7 @@ impl GrainHost {
                             env: GrainEnvelope::PassivateIfIdle {
                                 force,
                                 now_mono_ms,
+                                expected_epoch: None,
                                 done: Some(done),
                             },
                             slot: None,
@@ -2167,10 +2170,16 @@ impl GrainHost {
                 }
                 // The next activation gets the casts before any other mail.
                 let successor = (left == Unmoved::Stored)
-                    .then(|| self.succeed_async_resident(key, handle.activation))
+                    .then(|| {
+                        self.succeed_async_resident(key, handle.activation, |epoch| {
+                            super::eviction_outcome(epoch, &err)
+                        })
+                    })
                     .flatten()
                     .inspect(SlotActivationClaim::keep_callers);
-                self.remove_async_resident(key, frozen.from_epoch, handle.activation);
+                self.remove_async_resident(key, frozen.from_epoch, handle.activation, |epoch| {
+                    super::eviction_outcome(epoch, &err)
+                });
                 rx.close();
                 while let Some(late) = rx.next().await {
                     mail.push(late);
@@ -2299,7 +2308,8 @@ impl GrainHost {
             Ok(residence) => {
                 lock(&self.reminders).clear_for_key(key);
                 let queue = MoveQueue::new(frozen.options.max_queued_requests);
-                let (held, passivations) = self.finish_beam_handoff(actor, Some(queue));
+                let (held, passivations) =
+                    self.finish_beam_handoff(actor, Some((queue, Some(outgoing.target.clone()))));
                 drained.extend(held);
                 outgoing.hold_passivations(passivations);
                 outgoing.finish(drained, &residence).await?;
@@ -2314,10 +2324,14 @@ impl GrainHost {
                 mail.append(&mut drained);
                 // The grain's slot stays closed until its next activation has its mail.
                 let mut successor = if matches!(left, Unmoved::Held | Unmoved::Stored) {
-                    self.slots.succeed_resident(key, |_, resident| {
-                        matches!(resident, ResidentHandle::Beam(cur)
+                    self.slots.succeed_resident(
+                        key,
+                        |_, resident| {
+                            matches!(resident, ResidentHandle::Beam(cur)
                             if cur.init_token == actor.init_token)
-                    })
+                        },
+                        |epoch| super::eviction_outcome(epoch, &err),
+                    )
                 } else {
                     None
                 };
