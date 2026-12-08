@@ -1120,7 +1120,7 @@ pub mod introspection {
     pub use dreamvm_nif_derive::NativeInspect as Inspect;
 }
 
-/// Compiles the Rust snippets in the SDK reference pages and guides.
+/// Compiles the Rust snippets in the project README, SDK reference, and guides.
 ///
 /// Each page becomes one item whose documentation is the page, so rustdoc runs
 /// every `rust` block as a doctest. Filter one page with, for example,
@@ -1157,6 +1157,7 @@ mod doc_pages {
     );
     #[cfg(feature = "full")]
     mod guides {
+        page!(Readme, "README.md");
         page!(GuideInstall, "docs/guides/start/01-install.md");
         page!(
             GuideStartFromRust,
