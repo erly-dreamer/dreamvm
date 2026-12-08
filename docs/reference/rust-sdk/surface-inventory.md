@@ -158,7 +158,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (371 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (379 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -228,7 +228,7 @@ The named modules below remain the complete facade.
 - `calls`
 - `mfa`
 
-### `dreamvm::grain` (tier `experimental`, 36 items)
+### `dreamvm::grain` (tier `experimental`, 39 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -253,6 +253,7 @@ The named modules below remain the complete facade.
 | `GrainSpec` | `dreamvm-host-runtime` |
 | `HotGrainSnapshot` | `dreamvm-host-runtime` |
 | `InMemoryGrainStore` | `dreamvm-host-runtime` |
+| `IntoGrainStore` | `dreamvm-host-runtime` |
 | `JournalFilter` | `dreamvm-host-runtime` |
 | `MergeFn` | `dreamvm-host-runtime` |
 | `PartitionPolicy` | `dreamvm-host-runtime` |
@@ -263,6 +264,8 @@ The named modules below remain the complete facade.
 | `ReminderId` | `dreamvm-host-runtime` |
 | `ReminderSchedule` | `dreamvm-host-runtime` |
 | `RequestId` | `dreamvm-host-runtime` |
+| `ScopedGrainRef` | `dreamvm-host-runtime` |
+| `ScopedSyncGrainRef` | `dreamvm-host-runtime` |
 | `StorageError` | `dreamvm-host-runtime` |
 | `SweepOutcome` | `dreamvm-host-runtime` |
 | `SyncGrainCtx` | `dreamvm-host-runtime` |
@@ -497,7 +500,7 @@ The named modules below remain the complete facade.
 | `VmClusterError` | `dreamvm-host-runtime` |
 | `VmNodeExt` | `dreamvm-host-runtime` |
 
-### `dreamvm::process` (tier `experimental`, 99 items)
+### `dreamvm::process` (tier `experimental`, 104 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -535,6 +538,8 @@ The named modules below remain the complete facade.
 | `FunControl` | `dreamvm-host-runtime` |
 | `HandleCall` | `dreamvm-host-runtime` |
 | `HibernateAfter` | `dreamvm-host-runtime` |
+| `InitExpired` | `dreamvm-host-runtime` |
+| `IntoAtomName` | `dreamvm-host-runtime` |
 | `IntoCallbackReturn` | `dreamvm-host-runtime` |
 | `IntoNodeDest` | `dreamvm-host-runtime` |
 | `IntoServiceInit` | `dreamvm-host-runtime` |
@@ -548,6 +553,7 @@ The named modules below remain the complete facade.
 | `NodeDest` | `dreamvm-host-runtime` |
 | `NodeDestError` | `dreamvm-host-runtime` |
 | `NodeName` | `erly-symbols` |
+| `OnceServiceOptions` | `dreamvm-host-runtime` |
 | `OsSignal` | `dreamvm-host-runtime` |
 | `Pid` | `erly-symbols` |
 | `PidScopeError` | `dreamvm-host-runtime` |
@@ -561,6 +567,7 @@ The named modules below remain the complete facade.
 | `ProcessScopeError` | `dreamvm-host-runtime` |
 | `ProcessSpec` | `dreamvm-host-runtime` |
 | `RESOLVE_TIMEOUT` | `dreamvm-host-runtime` |
+| `RawServiceBuilder` | `dreamvm-host-runtime` |
 | `RecvTimeout` | `dreamvm-host-runtime` |
 | `Ref` | `erly-symbols` |
 | `ReferenceMintError` | `dreamvm-host-runtime` |
@@ -569,6 +576,7 @@ The named modules below remain the complete facade.
 | `RestartType` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
 | `SerializedServiceContext` | `dreamvm-host-runtime` |
+| `ServiceBuilder` | `dreamvm-host-runtime` |
 | `ServiceContext` | `dreamvm-host-runtime` |
 | `ServiceInitContext` | `dreamvm-host-runtime` |
 | `ServiceSpec` | `dreamvm-host-runtime` |
