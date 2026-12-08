@@ -1092,7 +1092,7 @@ impl Rpc {
     /// 6. `DistEvent::Closed`: drains all pending state internally.
     ///
     /// Also handles one inbound shape that has no pending entry: a peer
-    /// `MONITOR_P` targeting a *synthesised* [`Rpc::self_pid`]. The
+    /// `MONITOR_P` targeting a *synthesised* `self_pid`. The
     /// synthesised `self_pid`
     /// has no real mailbox or monitor table on our side, so the state
     /// machine mirrors OTP's runtime behaviour for a monitor against a
