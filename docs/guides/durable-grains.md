@@ -82,6 +82,7 @@ use dreamvm::grain::{
     DurabilityMode, FsWalGrainStore, GrainCtx, GrainError, GrainOptions, GrainSpec,
     ReentrancyPolicy, ReminderDelivery, ReminderSchedule, RequestId,
 };
+use dreamvm::process::NoMessage;
 
 #[derive(Clone, Debug, Encode, Decode, PartialEq, Eq)]
 struct WalletStateV1 {
@@ -355,6 +356,7 @@ use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
 use dreamvm::grain::{
     DurabilityMode, GrainError, GrainOptions, InMemoryGrainStore, SyncGrainCtx, SyncGrainSpec,
 };
+use dreamvm::process::NoMessage;
 
 struct CounterGrain;
 
