@@ -794,7 +794,7 @@ where
     message = "`{Self}` cannot be returned from a reentrant `#[bif(typed)]` function",
     label = "this return type is not encodable as a BEAM term",
     note = "the return type must implement `Encode` (add `#[derive(Encode)]`)",
-    note = "`Result<T, E: Encode>` returns `{{ok, T}} | {{error, E}}`; `Result<T, BifErr>` raises a BEAM exception"
+    note = "`Result<T, E: Encode>` returns `{{ok, T}} | {{error, E}}`; `Result<T, BifErr>` or `Result<T, BifCallError>` raises a BEAM exception. `.map_err(...)` changes which BEAM contract applies"
 )]
 #[doc(hidden)]
 pub trait ReentrantLowerEncode {

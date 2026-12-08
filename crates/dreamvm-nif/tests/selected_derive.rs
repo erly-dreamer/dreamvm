@@ -40,6 +40,7 @@ fn selected_derives_choose_the_dependency_owned_backend() {
     cases.compile_fail("tests/ui-selected/term_keys_on_tuple_variant.rs");
     cases.compile_fail("tests/ui-selected/term_keys_on_tuple_named_variant.rs");
     cases.compile_fail("tests/ui-selected/inspect_duplicate_visible_tag.rs");
+    cases.compile_fail("tests/ui-selected/inspect_duplicate_redacted_tag.rs");
 }
 
 #[derive(Debug, PartialEq, Encode, Decode)]

@@ -12,6 +12,7 @@ use dreamvm::grain::{
     DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec, ReentrancyPolicy,
     ReminderDelivery, ReminderSchedule,
 };
+use dreamvm::process::NoMessage;
 
 use crate::{audit_gateway, schema_migration};
 

@@ -137,8 +137,7 @@ pub enum HarnessError {
     #[error("oracle parse error: {0}")]
     OracleParse(#[from] OracleParseError),
 
-    /// An oracle entry has contradictory expectations (e.g. both
-    /// `expected_value` and `expected_exception`).
+    /// An oracle entry has invalid expectations.
     #[error("oracle entry {entry:?}: {reason}")]
     ContradictoryExpectation {
         /// The entry name.
@@ -392,15 +391,13 @@ pub struct OracleEntry {
 
 /// Load an oracle TOML file from `path` and return the parsed [`OracleFile`].
 ///
-/// Validates that no entry carries contradictory expectations (e.g.
-/// `expected_value` alongside `expected_exception`).
+/// Requires each entry to declare exactly one expected value or exception.
 ///
 /// # Errors
 ///
 /// - [`HarnessError::OracleIo`]: filesystem read failure.
 /// - [`HarnessError::OracleParse`]: TOML parse failure.
-/// - [`HarnessError::ContradictoryExpectation`]: an entry has both
-///   `expected_value` and `expected_exception` set.
+/// - [`HarnessError::ContradictoryExpectation`]: an entry has invalid expectations.
 pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
     let text = std::fs::read_to_string(path)?;
     let oracle: OracleFile = toml::from_str(&text)?;
@@ -408,13 +405,13 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
     Ok(oracle)
 }
 
-/// Validate that oracle entries do not carry contradictory expectations.
+/// Validate that oracle entries each declare exactly one expected value or exception.
 ///
 /// # Errors
 ///
-/// Returns [`HarnessError::ContradictoryExpectation`] when an entry has both
-/// `expected_value` and `expected_exception`, or `expected_reason` without
-/// `expected_exception`.
+/// Returns [`HarnessError::ContradictoryExpectation`] when an entry specifies both
+/// or neither of `expected_value` and `expected_exception`, or when it specifies
+/// `expected_reason` without `expected_exception`.
 pub fn validate_oracle_entries(entries: &[OracleEntry]) -> Result<(), HarnessError> {
     for entry in entries {
         if entry.expected_value.is_some() && entry.expected_exception.is_some() {
@@ -433,6 +430,12 @@ pub fn validate_oracle_entries(entries: &[OracleEntry]) -> Result<(), HarnessErr
             return Err(HarnessError::ContradictoryExpectation {
                 entry: entry.name.clone(),
                 reason: "expected_reason requires expected_exception",
+            });
+        }
+        if entry.expected_value.is_none() && entry.expected_exception.is_none() {
+            return Err(HarnessError::ContradictoryExpectation {
+                entry: entry.name.clone(),
+                reason: "set expected_value or expected_exception",
             });
         }
     }
@@ -1645,6 +1648,30 @@ expected_exception = "error"
         assert!(
             err.is_err(),
             "contradictory expected_value + expected_exception must be rejected"
+        );
+    }
+
+    #[test]
+    fn loading_an_oracle_rejects_an_entry_without_an_expectation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oracle.toml");
+        std::fs::write(
+            &path,
+            r#"
+[provenance]
+otp_version = "29.1.2"
+generated_at = "2026-01-01T00:00:00Z"
+xtask_command = "test"
+
+[[entries]]
+name = "missing_expectation"
+args = []
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_oracle(path).unwrap_err().to_string(),
+            "oracle entry \"missing_expectation\": set expected_value or expected_exception",
         );
     }
 

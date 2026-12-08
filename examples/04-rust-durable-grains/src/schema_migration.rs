@@ -8,6 +8,7 @@
 use dreamvm::codec::{Decode, Encode};
 use dreamvm::grain::storage::{decode_grain_bytes, encode_grain_bytes};
 use dreamvm::grain::{DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec};
+use dreamvm::process::NoMessage;
 
 use crate::ledger_grain::{LedgerCall, LedgerState, VIP_BALANCE_CENTS};
 

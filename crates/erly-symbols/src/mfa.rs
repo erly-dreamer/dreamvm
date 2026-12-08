@@ -63,7 +63,7 @@ impl Mfa {
     ///
     /// Returns [`MfaParseError::InvalidAtom`] when either name exceeds OTP's
     /// 255-character cap or is not valid UTF-8, and
-    /// [`MfaParseError::InvalidArity`] when `arity` exceeds 255.
+    /// [`MfaParseError::ArityTooLarge`] when `arity` exceeds 255.
     ///
     /// ```
     /// use erly_symbols::Mfa;
@@ -71,13 +71,12 @@ impl Mfa {
     /// let mfa = Mfa::try_new("lists", "reverse", 1).unwrap();
     /// assert_eq!(mfa.to_string(), "lists:reverse/1");
     ///
-    /// assert!(Mfa::try_new("lists", "reverse", 256).is_err());
+    /// let error = Mfa::try_new("lists", "reverse", 256).unwrap_err();
+    /// assert_eq!(error.to_string(), "arity 256 exceeds the maximum of 255");
     /// ```
     pub fn try_new(module: &str, function: &str, arity: u32) -> Result<Self, MfaParseError> {
         if arity > 255 {
-            return Err(MfaParseError::InvalidArity(
-                "256".parse::<u8>().unwrap_err(),
-            ));
+            return Err(MfaParseError::ArityTooLarge(arity));
         }
         let module: Atom = module.parse().map_err(MfaParseError::InvalidAtom)?;
         let function: Atom = function.parse().map_err(MfaParseError::InvalidAtom)?;
@@ -113,6 +112,8 @@ pub enum MfaParseError {
     InvalidAtom(AtomError),
     /// The arity field is not a valid `u32`.
     InvalidArity(core::num::ParseIntError),
+    /// A callable MFA cannot have more than 255 arguments.
+    ArityTooLarge(u32),
 }
 
 impl fmt::Display for MfaParseError {
@@ -121,6 +122,7 @@ impl fmt::Display for MfaParseError {
             Self::Format => f.write_str("mfa string must have the form `module:function/arity`"),
             Self::InvalidAtom(e) => write!(f, "invalid atom: {e}"),
             Self::InvalidArity(e) => write!(f, "arity field is not a valid u32: {e}"),
+            Self::ArityTooLarge(arity) => write!(f, "arity {arity} exceeds the maximum of 255"),
         }
     }
 }
@@ -130,7 +132,7 @@ impl core::error::Error for MfaParseError {
         match self {
             Self::InvalidAtom(e) => Some(e),
             Self::InvalidArity(e) => Some(e),
-            Self::Format => None,
+            Self::Format | Self::ArityTooLarge(_) => None,
         }
     }
 }

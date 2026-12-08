@@ -1,6 +1,6 @@
 %% Multi-node deterministic simulation probe for `dreamvm_test::SimCluster`.
 -module(sim_cluster_contract).
--export([start_responder/0, ping_peer/2, wait_virtual_timer/1]).
+-export([start_responder/0, ping_peer/2, wait_virtual_timer/1, identity/0, echo_pid/1]).
 
 start_responder() ->
     Pid = spawn(fun responder_loop/0),
@@ -30,3 +30,9 @@ wait_virtual_timer(DelayMs) ->
     receive
         fired -> elapsed
     end.
+
+identity() ->
+    {node(), self()}.
+
+echo_pid(Pid) ->
+    {node(Pid), Pid}.

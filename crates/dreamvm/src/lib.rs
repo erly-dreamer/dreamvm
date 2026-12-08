@@ -274,6 +274,7 @@ pub mod __private {
 /// dreamvm::register_service!("counter", counter);
 /// ```
 #[cfg(feature = "beam-core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "beam-core")))]
 #[macro_export]
 macro_rules! register_service {
     ($type_name:literal, $constructor:path) => {
@@ -364,6 +365,7 @@ pub mod codec {
     //! # let _ = Upload { name: String::new(), body: Bytes::from(vec![1, 2, 3]) };
     //! ```
     #[cfg(feature = "serde")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
     pub use dreamvm_nif::Json;
     pub use dreamvm_nif::core_codec::{
         BeamDecode as Decode, BeamEncode as Encode, CoreDecodeError as DecodeError,
@@ -556,6 +558,7 @@ pub mod bif {
     };
     pub use dreamvm_core_code::register_nif_interception;
     #[cfg(feature = "fiber")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "fiber")))]
     pub use dreamvm_host_runtime::reentrant_bif::BifFiberCtx;
     pub use dreamvm_host_runtime::reentrant_bif::{
         BeamRaised, BifAsyncCtx, BifCallError, BifThreadCtx,
@@ -639,6 +642,7 @@ pub mod embed {
     /// Why the `kernel` application's keys could not be loaded, from
     /// [`BeamBootError::as_kernel_application_source`].
     #[cfg(feature = "beam-core")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "beam-core")))]
     pub use dreamvm_core_code::AppKeysLoadError;
     pub use dreamvm_host_runtime::boot_error::{BootExecError, SchedulerRuntimeError};
     /// Where Mix builds a project, shared by
@@ -646,8 +650,10 @@ pub mod embed {
     /// [`VmConfig::from_project_dir_with_mix_build`], and the `toolchain`
     /// feature's Mix functions so a VM loads what Mix built.
     #[cfg(feature = "config")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "config")))]
     pub use dreamvm_host_runtime::config::MixBuild;
     #[cfg(feature = "beam-core")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "beam-core")))]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, EmbeddedApplication, EmbeddedArchive,
         EmbeddedFileType, PrevalidatedBootImage, RuntimeArchiveError, RuntimeBundle,
@@ -797,8 +803,10 @@ pub mod distribution {
     //! whose view of the cluster did not converge before the mesh deadline.
     pub use dreamvm_cluster::{DistNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy};
     #[cfg(feature = "quic")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "quic")))]
     pub use dreamvm_cluster::{NodeQuicConfig, QuicDistStats, QuicTransportTuning};
     #[cfg(feature = "tls")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
     pub use dreamvm_cluster::{NodeTlsConfig, TlsVerifyMode};
     pub use dreamvm_host_runtime::embedded_node::{
         NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError,
@@ -945,10 +953,13 @@ pub mod process {
     pub use crate::fixed_atom::atom;
     pub use crate::mfa;
     #[cfg(feature = "beam-core")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "beam-core")))]
     pub use crate::register_service;
     #[cfg(feature = "fiber")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "fiber")))]
     pub use dreamvm_host_runtime::Fiber;
     #[cfg(feature = "tokio")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
     pub use dreamvm_host_runtime::SignalStream;
     pub use dreamvm_host_runtime::{
         AsyncCall, AsyncCtx, AsyncHandleCall, AtomInternError, AutoShutdown, BirthMonitorReceipt,
@@ -977,6 +988,7 @@ pub mod process {
 
     /// A reusable specification for a process hosted on a VM-owned fiber stack.
     #[cfg(feature = "fiber")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "fiber")))]
     pub type FiberProcessSpec = ProcessSpec<dreamvm_host_runtime::home::Fiber>;
 
     pub mod raw {

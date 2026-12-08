@@ -7,8 +7,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::{
-    Assigns, Dynamic, Field, InternalRoute, LiveEvent, Payload, ProjectionBudget, StreamKey,
-    StreamRow, Template, Value, ViewError,
+    Assigns, Dynamic, Field, InternalRoute, LiveEvent, MapValueRef, Payload, ProjectionBudget,
+    StreamKey, StreamRow, Template, Value, ViewError,
 };
 use dreamvm::__private::imports::{
     AsyncProcessImportHost, BeamModuleImportDeclaration, DetachedTermSlab, ImportArgBuilder,
@@ -16,12 +16,11 @@ use dreamvm::__private::imports::{
 };
 use dreamvm::__private::nif::core_codec::BeamCohortEncode;
 use dreamvm::bif::{BeamRaised, BifAsyncCtx, BifCallError};
-use dreamvm::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder};
-use dreamvm::codec::{Decode, DecodeError, Encode, EncodeError};
+use dreamvm::codec::{Decode, Encode};
 use dreamvm::imports::ImportError;
 use dreamvm::messaging::Request;
 use dreamvm::prelude::Atom;
-use dreamvm::process::{Mfa, Pid, ProcessDest};
+use dreamvm::process::{Mfa, NoMessage, Pid, ProcessDest};
 use dreamvm::resources::ResourceOwner;
 
 /// Ordered flash operations applied before navigation in `dreamvm_liveview_adapter.ex`.
@@ -692,36 +691,30 @@ impl<A> From<ViewReady<A>> for ViewStep<A> {
     }
 }
 
-/// Uninhabited message type for views with no server info or client events.
-#[derive(crate::LiveEvent)]
-pub enum Never {}
+/// Uninhabited message type for unused LiveView channels.
+pub use dreamvm::process::NoMessage as Never;
 
-/// Type alias for [`Never`] for views that receive no server `handle_info` messages.
-pub type NoInfo = Never;
+/// Use [`NoMessage`] when a view receives no server `handle_info` messages.
+pub type NoInfo = NoMessage;
 
-/// Type alias for [`Never`] for views that handle no client `handle_event` events.
-pub type NoEvent = Never;
+/// Use [`NoMessage`] when a view handles no client `handle_event` events.
+pub type NoEvent = NoMessage;
 
-impl Encode for Never {
-    fn encode_beam<S: TermSink>(&self, _: &mut S) -> Result<RawWord, EncodeError> {
+impl Field for NoMessage {
+    fn read(value: MapValueRef<'_>, budget: &ProjectionBudget) -> Result<Self, ViewError> {
+        crate::__private::enum_tag(&value, budget)?;
+        Err(ViewError::UnknownEvent)
+    }
+
+    fn write(&self, _: &ProjectionBudget) -> Result<Value, ViewError> {
         match *self {}
     }
 }
 
-impl<'a> Decode<'a> for Never {
-    fn decode_beam<'turn>(
-        _: &TurnDecoder<'a, 'turn>,
-        _: BrandWord<'turn>,
-    ) -> Result<Self, DecodeError> {
-        Err(DecodeError::WrongType {
-            expected: "no message",
-            actual: "term",
-        })
+impl LiveEvent for NoMessage {
+    fn decode(_: &str, _: Payload<'_>, _: &ProjectionBudget) -> Result<Self, ViewError> {
+        Err(ViewError::UnknownEvent)
     }
-}
-
-impl Request for Never {
-    type Reply = Never;
 }
 
 /// Three-state host assign representation distinguishing absence from an

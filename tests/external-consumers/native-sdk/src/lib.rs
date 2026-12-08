@@ -1082,6 +1082,7 @@ pub fn compile_error_terms(error: &CompileError) -> Vec<&OwnedTerm> {
             let _: &EvalError = source;
             Vec::new()
         }
+        CompileError::Worker { .. } => Vec::new(),
         CompileError::Scan { reply }
         | CompileError::Parse { reply }
         | CompileError::Load { reply }

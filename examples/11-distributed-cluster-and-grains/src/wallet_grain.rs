@@ -14,6 +14,7 @@ use dreamvm::codec::{Decode, Encode};
 use dreamvm::grain::{
     DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec, PartitionPolicy,
 };
+use dreamvm::process::NoMessage;
 
 /// How long a node may keep serving wallet calls after it last heard from a
 /// majority of the cluster. Short here so the walkthrough sees the effect

@@ -349,12 +349,11 @@ fn inspect_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
     if data.variants.is_empty() {
         return Ok(quote!(match *self {}));
     }
-    // Detect duplicate visible (non-redacted) enum tags at compile time.
     let mut visible_tags: std::collections::HashMap<String, &syn::Ident> =
         std::collections::HashMap::new();
     for variant in &data.variants {
         let v_attrs = parse_inspect_variant_attrs(&variant.attrs, &variant.fields)?;
-        if v_attrs.redact {
+        if v_attrs.redact && matches!(variant.fields, Fields::Unit) {
             continue;
         }
         let tag = match v_attrs.rename {
@@ -366,7 +365,7 @@ fn inspect_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
                 &variant.ident,
                 format!(
                     "duplicate Inspect tag {:?}: variant `{}` and `{}` both produce the same visible tag; \
-                     use `#[inspect(rename = \"...\")]` on one or `#[inspect(redact)]` to hide it",
+                     use `#[inspect(rename = \"...\")]` on one",
                     tag, prev, variant.ident,
                 ),
             ));

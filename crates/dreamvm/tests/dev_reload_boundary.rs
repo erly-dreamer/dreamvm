@@ -284,7 +284,7 @@ pub struct DevProbeCounter {{
 {extra_decl}}}
 
 #[derive(Encode, Decode, ReloadableService)]
-#[service(name = "dev_probe_svc", migrate = true)]
+#[reload_service(name = "dev_probe_svc", migrate = true)]
 pub struct DevProbeSvc {{
     pub base: i64,
 {extra_decl}}}

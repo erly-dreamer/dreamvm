@@ -61,11 +61,12 @@ let counter = Resource::new(HitCounter(AtomicU64::new(0)));
 counter.with_value(|c| c.0.fetch_add(1, Ordering::Relaxed)).unwrap();
 ```
 
-`Resource::new` creates an unowned resource that lives until every `Resource<T>`
-handle pointing to it is dropped. When a resource should be cleaned up with a
-specific process, use `Resource::new_owned(value, cx.resource_owner())?` instead:
-this binds the resource to the calling process, and `on_owner_down` runs when
-that process exits. `new_owned` returns `Err` when the resource table is full.
+`Resource::new` creates a reference-counted resource and attempts to bind it to
+the current process owner when one is available. It still returns the resource
+if binding fails. Use `Resource::new_owned(value, cx.resource_owner())?` when
+the resource must belong to a specific process. The call propagates binding
+errors, and a successfully bound resource's `on_owner_down` hook runs when
+the owner exits.
 
 See [`06-rust-and-elixir-services`](../../examples/06-rust-and-elixir-services/)
 for passing a `Resource<CatalogIndex>` across Rust and Elixir.

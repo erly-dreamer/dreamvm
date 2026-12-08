@@ -672,13 +672,14 @@ impl DecodeFailure {
     /// Call `fallback_decode` to try a broader type:
     ///
     /// ```rust,ignore
-    /// match node.eval_blocking::<SpecificType>("m", "f", (), timeout) {
+    /// match node.eval_blocking::<_, String>("text", "title", (), timeout) {
+    ///     Ok(title) => println!("{title}"),
     ///     Err(EvalError::ResultDecode(failure)) => {
-    ///         // Try decoding as a more general type instead.
-    ///         let raw: OwnedTerm = failure.into_raw_term();
-    ///         eprintln!("unexpected return: {}", raw.display_limited(200));
+    ///         // The function may have returned a Unicode charlist.
+    ///         let codepoints = failure.fallback_decode::<Vec<u32>>()?;
+    ///         println!("{codepoints:?}");
     ///     }
-    ///     other => { /* ... */ }
+    ///     Err(error) => return Err(error.into()),
     /// }
     /// ```
     ///
@@ -703,10 +704,11 @@ impl fmt::Display for DecodeFailure {
                     self.observed.as_str()
                 };
                 if self.path.is_empty() {
-                    write!(f, "expected {expected}, got {got}")
+                    write!(f, "expected {expected}, got {got}")?;
                 } else {
-                    write!(f, "expected {expected} at {}, got {got}", self.path)
+                    write!(f, "expected {expected} at {}, got {got}", self.path)?;
                 }
+                write_wrong_type_hint(f, expected, actual)
             }
             CoreDecodeError::MissingField { field } => {
                 if self.path.is_empty() {
@@ -6632,3 +6634,25 @@ impl_inspect_tuples!(
     (0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4),
     (0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5),
 );
+
+#[cfg(test)]
+mod decode_failure_tests {
+    use super::{CoreDecodeError, DecodeFailure, OwnedTerm};
+
+    #[test]
+    fn wrong_type_keeps_the_charlist_hint_and_field_path() {
+        let failure = DecodeFailure {
+            raw_term: OwnedTerm::nil(),
+            path: ".name".to_owned(),
+            observed: "list [104, 105]".to_owned(),
+            error: CoreDecodeError::WrongType {
+                expected: "UTF-8 binary",
+                actual: "list",
+            },
+        };
+        let message = failure.to_string();
+        assert!(message.starts_with("expected UTF-8 binary at .name, got list [104, 105]"));
+        assert!(message.contains("charlist"));
+        assert!(message.contains("Vec<u32>"));
+    }
+}

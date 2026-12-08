@@ -165,6 +165,17 @@ fn load_beam_bytes_needs_no_tokio_runtime_of_its_own() {
 }
 
 #[test]
+#[should_panic(expected = "cannot call a DREAM *_blocking API directly")]
+fn load_beam_bytes_blocking_rejects_current_thread_runtime() {
+    let (vm, _gate) = gated_vm();
+    let node = vm.node();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let _ = runtime.block_on(async { node.load_beam_bytes_blocking(&HELD) });
+}
+
+#[test]
 fn load_beam_bytes_reports_old_code_in_use() {
     let (vm, _gate) = gated_vm();
     let node = vm.node();

@@ -189,12 +189,11 @@ from `()` through 16 elements (`BeamCohortEncode`):
 | `extension::<T>(&self) -> Option<Arc<T>>` | Returns the VM's `T`, see [Use a value the VM holds](#use-a-value-the-vm-holds). `try_extension` also says why extensions are out of reach |
 | `resource_owner(&self) -> &ResourceOwner` | Borrows the calling `Pid`'s `ResourceOwner` for `Resource::new_owned`; `on_owner_down` hooks fire when the calling `Pid` terminates (or on forced VM teardown), never when the reentrant BIF returns |
 
-**`Fun` vs `OwnedTerm` for BEAM closures.** When BEAM code passes a fun/closure
-to Rust, you can decode it as a typed `Fun<Args, Out>` (which checks arity at
-decode time and provides a strongly-typed `call` method) or receive it as a raw
-`OwnedTerm` and invoke it via `cx.call_fun(&term, args)`. Use `Fun` when the
-callback's arity and return type are known at compile time. Use `OwnedTerm` when
-the fun's shape varies or when you are forwarding it without calling it.
+Decode a closure supplied by ordinary BEAM code as `OwnedTerm` and invoke it with
+`cx.call_fun(&term, args)` inside a reentrant BIF. `Fun<Args, Out>` decodes
+callbacks created by DREAM's native capture API and checks the arity when
+`Args` has a fixed arity. Invoke a captured callback with
+`cx.call_fun(&fun, args)` as well.
 
 #### Error types, 3-tier return lowering, and OTP exception mapping
 

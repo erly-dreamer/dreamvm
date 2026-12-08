@@ -2326,24 +2326,52 @@ impl CoreNodeInner {
         {
             return true;
         }
-        if let CorePoolBackend::Beam(pool) = &self.backend
-            && let (Some(m), Some(f), Ok(arity)) = (
-                lookup_atom_existing(&self.atoms, module),
-                lookup_atom_existing(&self.atoms, function),
-                u8::try_from(arity),
-            )
-        {
-            let cs = pool
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                // The latest view: a module autoloaded after boot exports too.
-                .map(|pool| pool.latest_code_server().clone())
-                .or_else(|| self.attached_code_view.as_ref().map(|v| v.current()))
-                .or_else(|| self.code_server.clone());
-            return cs.is_some_and(|cs| cs.resolve_export(m, f, arity).is_some());
+        if let (Some(m), Some(f), Ok(arity)) = (
+            lookup_atom_existing(&self.atoms, module),
+            lookup_atom_existing(&self.atoms, function),
+            u8::try_from(arity),
+        ) {
+            return self
+                .current_code_server()
+                .is_some_and(|cs| cs.resolve_export(m, f, arity).is_some());
         }
         false
+    }
+
+    #[cfg(feature = "beam-core")]
+    fn eval_undef(&self, module: &str, function: &str, arity: usize) -> EvalError {
+        let hint = (|| {
+            let code = self.current_code_server()?;
+            if let Some(loaded) =
+                lookup_atom_existing(&self.atoms, module).and_then(|atom| code.get_active(atom))
+            {
+                let function = lookup_atom_existing(&self.atoms, function)?;
+                let mut arities: Vec<_> = loaded
+                    .exports
+                    .keys()
+                    .filter(|&&(name, n)| name == function && usize::from(n) != arity)
+                    .map(|&(_, n)| n)
+                    .collect();
+                arities.sort_unstable();
+                return (!arities.is_empty()).then(|| {
+                    let arities: Vec<_> = arities.iter().map(u8::to_string).collect();
+                    format!("available arities: {}", arities.join(", "))
+                });
+            }
+            if module.starts_with("Elixir.") {
+                return None;
+            }
+            let elixir = format!("Elixir.{module}");
+            lookup_atom_existing(&self.atoms, &elixir)
+                .and_then(|atom| code.get_active(atom))
+                .map(|_| format!("did you mean '{elixir}'?"))
+        })();
+        EvalError::Undef {
+            module: module.to_owned(),
+            function: function.to_owned(),
+            arity: arity as u32,
+            hint,
+        }
     }
 
     /// Builds the `[Mod, Fun, Arity]` argument list for `__dreamvm_host:ensure_exported/3`
@@ -7843,12 +7871,7 @@ impl CoreNode {
             return Err(EvalError::VmStopped);
         }
         if !self.ensure_eval_target_loaded(module, function, det_args.len(), deadline)? {
-            return Err(EvalError::Undef {
-                module: module.to_owned(),
-                function: function.to_owned(),
-                arity: det_args.len() as u32,
-                hint: None,
-            });
+            return Err(self.inner.eval_undef(module, function, det_args.len()));
         }
         if Instant::now() >= deadline {
             return Err(EvalError::Timeout);
@@ -7863,12 +7886,7 @@ impl CoreNode {
                     return detached_term_to_slab(&ret_det).map_err(EvalError::from);
                 }
                 if CoreNodeInner::is_spawn_refused_undef(&done) {
-                    return Err(EvalError::Undef {
-                        module: module.to_owned(),
-                        function: function.to_owned(),
-                        arity: det_args.len() as u32,
-                        hint: None,
-                    });
+                    return Err(self.inner.eval_undef(module, function, det_args.len()));
                 }
                 return Err(self.inner.raise_completed(done));
             }
@@ -8010,12 +8028,11 @@ impl CoreNode {
                 .inner
                 .ensure_exported_args(module, function, args.len())
             else {
-                return Err(BoundedEvalError::Eval(EvalError::Undef {
-                    module: module.to_owned(),
-                    function: function.to_owned(),
-                    arity: args.len() as u32,
-                    hint: None,
-                }));
+                return Err(BoundedEvalError::Eval(self.inner.eval_undef(
+                    module,
+                    function,
+                    args.len(),
+                )));
             };
             let phase_turns = total_turns();
             let Some(loader_pid) =
@@ -8030,12 +8047,11 @@ impl CoreNode {
                 .as_ref()
                 .is_some_and(|w| w.as_atom() == Some(ATOM_TRUE));
             if !exported {
-                return Err(BoundedEvalError::Eval(EvalError::Undef {
-                    module: module.to_owned(),
-                    function: function.to_owned(),
-                    arity: args.len() as u32,
-                    hint: None,
-                }));
+                return Err(BoundedEvalError::Eval(self.inner.eval_undef(
+                    module,
+                    function,
+                    args.len(),
+                )));
             }
         }
 
@@ -8048,12 +8064,11 @@ impl CoreNode {
             return Ok(detached_term_to_slab(&ret_det).map_err(EvalError::from)?);
         }
         if CoreNodeInner::is_spawn_refused_undef(&done) {
-            return Err(BoundedEvalError::Eval(EvalError::Undef {
-                module: module.to_owned(),
-                function: function.to_owned(),
-                arity: args.len() as u32,
-                hint: None,
-            }));
+            return Err(BoundedEvalError::Eval(self.inner.eval_undef(
+                module,
+                function,
+                args.len(),
+            )));
         }
         Err(BoundedEvalError::Eval(self.inner.raise_completed(done)))
     }
@@ -10965,6 +10980,52 @@ mod stopped_eval_tests {
             matches!(result, Err(EvalError::VmStopped)),
             "a stopped VM must answer VmStopped, got {result:?}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "beam-core"))]
+mod undef_tests {
+    use std::time::Duration;
+
+    use crate::{EvalError, Vm, VmConfig};
+    use dreamvm_nif::core_codec::OwnedTerm;
+    use dreamvm_test_support::fixtures::fixture_bytes;
+
+    #[test]
+    fn undef_suggests_only_loaded_elixir_module() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+        let node = vm.node();
+        let bytes = fixture_bytes("Elixir.PortedNif.Native");
+        let eval = || {
+            node.eval_blocking::<_, OwnedTerm>(
+                "PortedNif.Native",
+                "load",
+                (),
+                Duration::from_secs(1),
+            )
+        };
+        assert!(matches!(eval(), Err(EvalError::Undef { hint: None, .. })));
+        node.load_beam_bytes_blocking(bytes)
+            .expect("load Elixir fixture");
+        assert!(matches!(
+            eval(),
+            Err(EvalError::Undef { hint: Some(hint), .. })
+                if hint == "did you mean 'Elixir.PortedNif.Native'?"
+        ));
+    }
+
+    #[test]
+    fn undef_lists_exported_arities() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+        let node = vm.node();
+        node.load_beam_bytes_blocking(fixture_bytes("arith"))
+            .expect("load arith");
+        let result: Result<OwnedTerm, _> =
+            node.eval_blocking("arith", "add", (), Duration::from_secs(1));
+        assert!(matches!(
+            result,
+            Err(EvalError::Undef { hint: Some(hint), .. }) if hint == "available arities: 2"
+        ));
     }
 }
 

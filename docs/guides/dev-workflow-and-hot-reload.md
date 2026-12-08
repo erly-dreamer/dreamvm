@@ -106,8 +106,8 @@ live instances:
 | What changed | Runtime action |
 | --- | --- |
 | Function body changed, struct fields unchanged | Live `Resource` / `ResourceArc` handles and running `TypedGenServer` instances stay in place with zero state loss. |
-| `Service` struct fields changed (`#[service(migrate = true)]`) | State encodes at the next quiescent turn boundary and decodes into the new generation. |
-| Opaque `Service` struct fields changed | Only that supervised child terminates and restarts cleanly under its supervisor. |
+| `ReloadableService` struct fields changed (`#[reload_service(migrate = true)]`) | State encodes at the next quiescent turn boundary and decodes into the new generation. |
+| Opaque `ReloadableService` struct fields changed | Only that supervised child terminates and restarts cleanly under its supervisor. |
 | `Resource` struct fields changed | Existing handles from the old generation are quarantined and raise `{:stale_dev_resource, TypeName, OldGen, NewGen}` instead of reading mismatched memory. |
 
 To opt a `dreamvm` service or resource into compile-time layout tracking:
@@ -124,7 +124,7 @@ struct RateCounter {
 }
 
 #[derive(Encode, Decode, ReloadableService)]
-#[service(name = "quote_cache", migrate = true)]
+#[reload_service(name = "quote_cache", migrate = true)]
 struct QuoteCache {
     version: u32,
     default_cents: i64,

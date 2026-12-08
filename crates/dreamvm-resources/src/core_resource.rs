@@ -1848,9 +1848,10 @@ impl<T: ResourceState> ColdResourceArc<T> {
 
 impl<T: NifResource> CoreResource<T> {
     /// Construct a counted [`CoreResource<T>`] registered in `resource_info_all`
-    /// / `resource_info_one`. If an ambient [`CoreResourceOwner::current`] is active,
-    /// binds per-process resource tracking (and any `#[resource(on_owner_down = ...)]` hook)
-    /// automatically.
+    /// / `resource_info_one`. When [`CoreResourceOwner::current`] exists,
+    /// this attempts to bind process ownership and any `on_owner_down` hook.
+    /// The resource is still returned if binding fails. Use [`Self::new_owned`]
+    /// to choose an owner explicitly and handle binding errors.
     #[must_use]
     pub fn new(value: T) -> Self {
         let res = Self::new_counted(value);

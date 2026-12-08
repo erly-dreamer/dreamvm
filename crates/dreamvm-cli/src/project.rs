@@ -211,13 +211,23 @@ impl Project {
         };
         let (dir, resolved) = (loaded.dir, loaded.resolved);
         let runtime_config_path = resolved.runtime_config_path.clone();
-        Ok(Some(Self {
+        let project = Self {
             manifest_path,
             runtime_config_path,
             dir,
             resolved,
             locked: cli.locked,
-        }))
+        };
+        if let Some(manifest) = &project.config().rust_manifest {
+            let path = project.path(manifest);
+            if !path.is_file() {
+                return Err(format!(
+                    "configured [rust] manifest {} is missing or is not a file",
+                    path.display()
+                ));
+            }
+        }
+        Ok(Some(project))
     }
 
     pub(crate) fn config(&self) -> &EffectiveDreamConfig {
@@ -409,7 +419,7 @@ impl Project {
         }
         // Only `[rust] manifest` may lead out of the project through a link.
         let manifest = match self.config().rust_manifest {
-            Some(_) => self.rust_manifest(),
+            Some(ref manifest) => Some(self.path(manifest)),
             None => manifest_inside(&self.dir, &self.dir),
         };
         if let Some(manifest) = manifest {
@@ -1615,6 +1625,28 @@ mod tests {
             error.contains("both define the BEAM module `shared`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn missing_configured_rust_manifest_is_rejected_for_native_and_mixed_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("native/service/Cargo.toml");
+        for project in [
+            "runtime = 'none'\n",
+            "runtime = 'otp'\nbeam = { kind = 'rebar3' }\n",
+        ] {
+            write(
+                &tmp.path().join("dreamvm.toml"),
+                &format!(
+                    "[project]\nname = 'app'\n{project}[rust]\nmanifest = 'native/service/Cargo.toml'\n"
+                ),
+            );
+            let error = Project::discover_with(tmp.path(), SubcommandKind::Test, false, |_| None)
+                .err()
+                .expect("missing Rust manifest must fail discovery");
+            assert!(error.contains("configured [rust] manifest"), "{error}");
+            assert!(error.contains(missing.to_str().unwrap()), "{error}");
+        }
     }
 
     #[cfg(unix)]

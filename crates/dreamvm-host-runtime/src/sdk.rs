@@ -496,9 +496,15 @@ pub enum RegisteredNameOwner {
 #[derive(Debug, thiserror::Error)]
 pub enum EvalError {
     /// Runtime was built or booted without `.beam` execution.
-    #[error(
-        "BEAM execution engine is unavailable (enable the `beam-core` Cargo feature, \
-         or use `VmConfig::with_beam()` instead of `native_only()`)"
+    #[cfg_attr(
+        not(feature = "beam-core"),
+        error("BEAM execution is unavailable. Enable the `beam-core` Cargo feature")
+    )]
+    #[cfg_attr(
+        feature = "beam-core",
+        error(
+            "BEAM execution is unavailable in this VM. For BEAM applications, omit `VmConfig::native_only()` and configure a `RuntimeBundle` or code paths with `VmConfig::library_dir()`"
+        )
     )]
     Unavailable,
     /// Target VM has stopped.
@@ -11188,11 +11194,20 @@ impl Node {
     ///   is not undone, so the module can still become current later.
     /// - [`EvalError::VmStopped`] if the VM stops first.
     /// - [`EvalError::Unavailable`] without BEAM execution.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a DREAM scheduler or fiber, or when called directly on a
+    /// single-threaded Tokio runtime. Use [`Self::load_beam_bytes`] in async
+    /// code.
     #[cfg(feature = "beam-core")]
+    #[track_caller]
     pub fn load_beam_bytes_blocking(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
-        let (watch, wait) = dreamvm_core_code::CodeOpWait::new();
-        let load = self.start_load(bytes, watch)?;
-        load.finish(wait.wait(BEAM_LOAD_TIMEOUT))
+        crate::blocking::run(|| {
+            let (watch, wait) = dreamvm_core_code::CodeOpWait::new();
+            let load = self.start_load(bytes, watch)?;
+            load.finish(wait.wait(BEAM_LOAD_TIMEOUT))
+        })
     }
 
     /// Async twin of [`Self::load_beam_bytes_blocking`], for any async executor.
@@ -11823,7 +11838,7 @@ pub struct TupleEvalArgs;
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be used as BEAM eval arguments",
     label = "not a valid eval argument list",
-    note = "`()` = 0 args, `(value,)` = 1 arg (note trailing comma), `((x, y),)` = 1 tuple arg, `&[OwnedTerm]` = dynamic args"
+    note = "`()` = 0 args, `(value,)` = 1 arg (note trailing comma), `((x, y),)` = 1 tuple arg, `(items,)` = 1 list arg, `&[OwnedTerm]` = dynamic args"
 )]
 pub trait EvalArgs<Marker: ?Sized = Self> {
     /// Number of arguments supplied by this value.

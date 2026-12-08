@@ -88,9 +88,17 @@ fn receive_reports_timeout_and_decode_failures_without_panicking() {
     let decode_failure = vm
         .receive::<i64>(Duration::from_secs(1))
         .expect_err("a mismatched value must decode-fail, not panic");
-    let TestVmError::Decode(error) = &decode_failure else {
-        panic!("expected TestVmError::Decode, got {decode_failure:?}")
+    let TestVmError::ReceiveMismatch {
+        term,
+        source: error,
+    } = &decode_failure
+    else {
+        panic!("expected TestVmError::ReceiveMismatch, got {decode_failure:?}");
     };
+    assert_eq!(
+        term.decode::<String>().expect("original term"),
+        "not an integer"
+    );
     assert!(
         matches!(error, DecodeError::WrongType { expected, actual }
             if *expected == "i64" && *actual == "binary"),
@@ -155,6 +163,15 @@ fn kill_removes_a_process_so_messages_no_longer_reach_it() {
             other => panic!("the killed sink must report SinkStopped, got {other:?}"),
         }
     }
+
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        vm.assert_no_message(Duration::from_secs(1));
+    }))
+    .expect_err("a stopped sink must fail the quiet assertion");
+    assert_eq!(
+        stopped.downcast_ref::<String>(),
+        Some(&TestVmError::SinkStopped.to_string())
+    );
 
     // The registered name is gone, so a later send cannot revive or deliver to
     // the dead sink.

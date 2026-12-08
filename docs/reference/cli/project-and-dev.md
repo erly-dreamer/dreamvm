@@ -33,13 +33,21 @@ beside its Rust service:
 ```console
 $ dreamvm new --elixir sample-service
 $ cd sample-service
-$ dreamvm build
-$ ./build/sample_service elixir -e 'IO.inspect(SampleService.run())'
-{:count, 42}
+$ dreamvm test
+$ dreamvm dev
 ```
 
-The assembled Elixir module reached its Rust service and returned the count as
-an Elixir tuple. The executable contains both sides of that call.
+The generated language test calls the typed Rust BIF `dreamvm_math:add/2`.
+After leaving the development session, build and run the standalone executable:
+
+```console
+$ dreamvm build
+$ ./build/sample_service run
+```
+
+The executable invokes its configured `[project] entry` and exits when that
+function returns. The starter entry calls the Rust counter through the
+language's ordinary `gen_server` protocol.
 
 The Erlang starter uses rebar3, the Elixir starter uses Mix, and the Gleam
 starter uses Gleam's build tool. In a mixed starter, hyphens in the project

@@ -75,7 +75,7 @@ use dreamvm_nif::Bytes;
 use dreamvm_nif::OwnedTerm;
 use dreamvm_nif::core_codec::{BeamDecode, BeamEncode};
 use erly_symbols::Atom;
-#[cfg(all(feature = "cluster", feature = "tokio"))]
+#[cfg(feature = "tokio")]
 use erly_symbols::NodeName;
 #[cfg(feature = "tokio")]
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -1480,7 +1480,7 @@ pub trait SyncGrainSpec: Send + Sync + 'static {
     type Call: GrainCodec;
     /// Outbound reply message type.
     type Reply: GrainCodec;
-    /// Fire-and-forget cast message type (`()` when unused).
+    /// Fire-and-forget cast message type (`NoMessage` when unused).
     type Cast: GrainCodec;
 
     /// Effective [`GrainOptions`] for this grain type.
@@ -2163,7 +2163,7 @@ pub trait GrainSpec: Send + Sync + 'static {
     type Call: GrainCodec;
     /// Outbound reply message type.
     type Reply: GrainCodec;
-    /// Fire-and-forget cast message type (`()` when unused).
+    /// Fire-and-forget cast message type (`NoMessage` when unused).
     type Cast: GrainCodec;
 
     /// Effective [`GrainOptions`] for this grain type.

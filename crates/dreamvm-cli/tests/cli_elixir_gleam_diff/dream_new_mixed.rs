@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 #[allow(unused_imports)]
 use crate::support;
@@ -20,6 +21,13 @@ fn generate(kind: &str, name: &str) -> (tempfile::TempDir, PathBuf) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let app = name.replace('-', "_");
+    let next = format!("  dreamvm test\n  dreamvm dev\n  dreamvm build\n  ./build/{app} run\n");
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&next));
+    assert_contains(
+        &project.join("native/service/src/lib.rs"),
+        "#[bif(module = \"dreamvm_math\", typed)]",
+    );
     (temp, project)
 }
 
@@ -29,6 +37,10 @@ fn erlang_starter_is_an_ordinary_rebar3_and_rust_project() {
 
     assert_contains(&project.join("dreamvm.toml"), "kind = \"rebar3\"");
     assert_contains(&project.join("dreamvm.toml"), "runtime = \"otp\"");
+    assert_contains(
+        &project.join("dreamvm.toml"),
+        "entry = \"sample_service:run/0\"",
+    );
     assert!(!project.join("dream.build.toml").exists());
     assert_contains(
         &project.join("native/service/Cargo.toml"),
@@ -42,6 +54,10 @@ fn erlang_starter_is_an_ordinary_rebar3_and_rust_project() {
     );
     assert!(project.join("src/sample_service.app.src").is_file());
     assert!(project.join("rebar.config").is_file());
+    assert_contains(
+        &project.join("test/sample_service_tests.erl"),
+        "?assertEqual(42, dreamvm_math:add(20, 22))",
+    );
 }
 
 #[test]
@@ -50,11 +66,19 @@ fn elixir_starter_is_an_ordinary_mix_and_rust_project() {
 
     assert_contains(&project.join("dreamvm.toml"), "kind = \"mix\"");
     assert_contains(&project.join("dreamvm.toml"), "runtime = \"elixir\"");
+    assert_contains(
+        &project.join("dreamvm.toml"),
+        "entry = \"Elixir.SampleService:run/0\"",
+    );
     assert!(!project.join("dream.build.toml").exists());
     assert_contains(&project.join("mix.exs"), "SampleService.MixProject");
     assert_contains(
         &project.join("lib/sample_service.ex"),
-        ":dreamvm_native.spawn_link(:dreamvm_counter",
+        "DreamVM.Native.spawn_link(:dreamvm_counter",
+    );
+    assert_contains(
+        &project.join("test/sample_service_test.exs"),
+        "assert :dreamvm_math.add(20, 22) == 42",
     );
     assert!(project.join("native/service/src/lib.rs").is_file());
     assert!(project.join("native/service/.cargo/config.toml").is_file());
@@ -87,6 +111,10 @@ fn gleam_starter_is_an_ordinary_gleam_and_rust_project() {
 
     assert_contains(&project.join("dreamvm.toml"), "kind = \"gleam\"");
     assert_contains(&project.join("dreamvm.toml"), "runtime = \"otp\"");
+    assert_contains(
+        &project.join("dreamvm.toml"),
+        "entry = \"sample_service:run/0\"",
+    );
     assert!(!project.join("dream.build.toml").exists());
     assert_contains(&project.join("gleam.toml"), "name = \"sample_service\"");
     assert_contains(
@@ -96,6 +124,10 @@ fn gleam_starter_is_an_ordinary_gleam_and_rust_project() {
     assert!(project.join("manifest.toml").is_file());
     assert!(project.join("native/service/src/lib.rs").is_file());
     assert!(project.join("native/service/.cargo/config.toml").is_file());
+    assert_contains(
+        &project.join("test/sample_service_test.gleam"),
+        "assert add(20, 22) == 42",
+    );
 }
 
 #[test]
@@ -113,84 +145,53 @@ fn mixed_modes_are_mutually_exclusive() {
 
 #[test]
 #[ignore = "builds a complete application executable"]
-fn elixir_starter_builds_and_runs_outside_its_source_tree() {
-    let (_temp, project) = generate("--elixir", "sample-service");
-    let deployed = assemble_and_deploy(&project);
-    let clean = deployed.parent().expect("deployed binary has a parent");
-    let output = Command::new(&deployed)
-        .args(["elixir", "-e", "IO.inspect(SampleService.run())"])
-        .current_dir(clean)
-        .env_clear()
-        .output()
-        .expect("run assembled starter");
-    assert!(
-        output.status.success(),
-        "application failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "{:count, 42}\n");
+fn elixir_starter_tests_and_runs_outside_its_source_tree() {
+    test_and_run_starter("--elixir");
 }
 
 #[test]
 #[ignore = "builds a complete application executable"]
-fn erlang_starter_builds_and_runs_outside_its_source_tree() {
-    erlang_runtime_starter_builds_and_runs("--erlang");
+fn erlang_starter_tests_and_runs_outside_its_source_tree() {
+    test_and_run_starter("--erlang");
 }
 
 #[test]
 #[ignore = "builds a complete application executable"]
-fn gleam_starter_builds_and_runs_outside_its_source_tree() {
-    erlang_runtime_starter_builds_and_runs("--gleam");
+fn gleam_starter_tests_and_runs_outside_its_source_tree() {
+    test_and_run_starter("--gleam");
 }
 
-fn erlang_runtime_starter_builds_and_runs(kind: &str) {
+fn test_and_run_starter(kind: &str) {
     let (_temp, project) = generate(kind, "sample-service");
-    let deployed = assemble_and_deploy(&project);
-    let clean = deployed.parent().expect("deployed binary has a parent");
-    let output = Command::new(&deployed)
-        .args([
-            "erl",
-            "-noshell",
-            "-eval",
-            "io:format(\"~p~n\", [sample_service:run()]), halt(0).",
-        ])
-        .current_dir(clean)
+    let mut test = Command::new(support::dream_bin());
+    test.arg("test").current_dir(&project);
+    assert_success(test, Duration::from_secs(900), "dreamvm test");
+
+    let mut build = Command::new(support::dream_bin());
+    build.arg("build").current_dir(&project);
+    assert_success(build, Duration::from_secs(1800), "dreamvm build");
+
+    let clean = support::tempdir("mixed-starter-runtime");
+    let deployed = clean.join("sample_service");
+    std::fs::copy(project.join("build/sample_service"), &deployed)
+        .expect("copy assembled executable");
+    let mut run = Command::new(deployed);
+    run.arg("run")
+        .current_dir(&*clean)
         .env_clear()
-        .output()
-        .expect("run assembled starter");
-    assert!(
-        output.status.success(),
-        "application failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "{count,42}\n");
+        .env("TMPDIR", std::env::temp_dir())
+        .env("ERL_CRASH_DUMP", "/dev/null");
+    assert_success(run, Duration::from_secs(30), "deployed starter run");
 }
 
-fn assemble_and_deploy(project: &Path) -> PathBuf {
-    let binary = project.join("build/sample-service");
-    let assembled = project.join("build/assembled");
-    let output = Command::new(support::dream_bin())
-        .args(["build", "--eject"])
-        .arg(&assembled)
-        .arg("--output")
-        .arg(&binary)
-        .current_dir(project)
-        .output()
-        .expect("assemble generated project");
+fn assert_success(mut command: Command, timeout: Duration, label: &str) {
+    let output = support::output_bounded(&mut command, timeout);
     assert!(
         output.status.success(),
-        "assembly failed:\nstdout:\n{}\nstderr:\n{}",
+        "{label} failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-
-    let clean = project.join("clean-runtime");
-    std::fs::create_dir(&clean).expect("create clean runtime directory");
-    let deployed = clean.join("sample-service");
-    std::fs::copy(&binary, &deployed).expect("copy assembled executable");
-    deployed
 }
 
 fn assert_contains(path: &Path, expected: &str) {

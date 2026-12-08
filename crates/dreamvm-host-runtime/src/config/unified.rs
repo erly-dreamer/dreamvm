@@ -1118,8 +1118,19 @@ pub struct RedactedTomlError {
     pub kind: TomlErrorClass,
     /// Schema key at the location, when it is one `dreamvm.toml` defines.
     pub classified_field: Option<&'static str>,
-    /// For unknown fields: the closest schema key within edit distance 3.
-    pub did_you_mean: Option<&'static str>,
+    /// For unknown fields: the enclosing schema table and its accepted keys.
+    pub unknown_field: Option<Box<UnknownTomlField>>,
+}
+
+/// Schema context for an unknown TOML field. Profile and target names are redacted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownTomlField {
+    /// Schema table path, with placeholders for user-supplied names.
+    pub table: String,
+    /// Available keys declared by that table.
+    pub valid_keys: Vec<String>,
+    /// Closest available key within edit distance 3.
+    pub did_you_mean: Option<String>,
 }
 
 /// Schema keys a TOML diagnostic may name, with their accepted values when a
@@ -1217,21 +1228,20 @@ impl RedactedTomlError {
         let before = src.get(..start).unwrap_or("");
         let line_start = before.rfind('\n').map_or(0, |at| at + 1);
         let kind = Self::classify(src, error.message());
-        let classified_field =
-            Self::schema_field(&before[line_start..], src.get(start..).unwrap_or(""));
-        let did_you_mean =
-            if matches!(kind, TomlErrorClass::UnknownField) && classified_field.is_none() {
-                Self::closest_schema_key(&before[line_start..], src.get(start..).unwrap_or(""))
-            } else {
-                None
-            };
+        let classified_field = (kind != TomlErrorClass::UnknownField)
+            .then(|| Self::schema_field(&before[line_start..], src.get(start..).unwrap_or("")))
+            .flatten();
+        let unknown_field = (kind == TomlErrorClass::UnknownField)
+            .then(|| Self::unknown_field(src, start, error.message()))
+            .flatten()
+            .map(Box::new);
         Self {
             path: None,
             line: before.matches('\n').count() + 1,
             col: before[line_start..].chars().count() + 1,
             kind,
             classified_field,
-            did_you_mean,
+            unknown_field,
         }
     }
 
@@ -1283,27 +1293,84 @@ impl RedactedTomlError {
             .find(|name| *name == word)
     }
 
-    fn closest_schema_key(before: &str, after: &str) -> Option<&'static str> {
-        let is_key = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        let word = match before.trim_end().strip_suffix('=') {
-            Some(key) => {
-                let key = key.trim_end();
-                &key[key.trim_end_matches(is_key).len()..]
-            }
-            None => &after[..after.find(|c| !is_key(c)).unwrap_or(after.len())],
+    fn unknown_field(src: &str, start: usize, message: &str) -> Option<UnknownTomlField> {
+        // Serde appends its declared field names after the offending key.
+        // Take only that final suffix, never the unknown key or file content.
+        let (_, expected) = message.rsplit_once(", expected ")?;
+        let valid_keys: Vec<_> = match expected.strip_prefix("one of ") {
+            Some(list) => list.split(", ").collect::<Vec<_>>(),
+            None => expected.split(" or ").collect::<Vec<_>>(),
+        }
+        .into_iter()
+        .map(|key| key.strip_prefix('`')?.strip_suffix('`').map(str::to_owned))
+        .collect::<Option<_>>()?;
+
+        let doc = toml_edit::ImDocument::parse(src).ok()?;
+        let mut path = Vec::new();
+        let key = unknown_toml_key(doc.as_table(), start, &mut path)?;
+        let did_you_mean = valid_keys
+            .iter()
+            .map(|candidate| (edit_distance(key, candidate), candidate))
+            .min_by_key(|(distance, _)| *distance)
+            .filter(|(distance, _)| *distance <= 3)
+            .map(|(_, key)| key.clone());
+
+        if matches!(path.first(), Some(&("profiles" | "targets"))) && path.len() > 1 {
+            path[1] = if path[0] == "profiles" {
+                "<name>"
+            } else {
+                "<target>"
+            };
+        }
+        let table = if path.is_empty() {
+            "the top level".to_owned()
+        } else {
+            format!("[{}]", path.join("."))
         };
-        if word.is_empty() {
-            return None;
-        }
-        let mut best: Option<(&str, usize)> = None;
-        for &(name, _) in DIAGNOSTIC_FIELDS {
-            let d = edit_distance(word, name);
-            if d <= 3 && best.as_ref().is_none_or(|&(_, prev)| d < prev) {
-                best = Some((name, d));
-            }
-        }
-        best.map(|(name, _)| name)
+        Some(UnknownTomlField {
+            table,
+            valid_keys,
+            did_you_mean,
+        })
     }
+}
+
+/// Find the offending key by its parser span. Its ancestors are schema keys,
+/// except for the dynamic profile/target names redacted by the caller.
+fn unknown_toml_key<'a>(
+    table: &'a dyn toml_edit::TableLike,
+    start: usize,
+    path: &mut Vec<&'a str>,
+) -> Option<&'a str> {
+    for (name, value) in table.iter() {
+        if table
+            .key(name)?
+            .span()
+            .is_some_and(|span| span.contains(&start))
+        {
+            return Some(name);
+        }
+        path.push(name);
+        let found = if let Some(table) = value.as_table_like() {
+            unknown_toml_key(table, start, path)
+        } else if let Some(tables) = value.as_array_of_tables() {
+            tables
+                .iter()
+                .find_map(|table| unknown_toml_key(table, start, path))
+        } else if let Some(values) = value.as_array() {
+            values
+                .iter()
+                .filter_map(toml_edit::Value::as_inline_table)
+                .find_map(|table| unknown_toml_key(table, start, path))
+        } else {
+            None
+        };
+        if found.is_some() {
+            return found;
+        }
+        path.pop();
+    }
+    None
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -1340,8 +1407,16 @@ impl fmt::Display for RedactedTomlError {
         if let Some(field) = self.classified_field {
             write!(f, " at `{field}`")?;
         }
-        if let Some(suggestion) = self.did_you_mean {
-            write!(f, " (did you mean `{suggestion}`?)")?;
+        if let Some(unknown) = &self.unknown_field {
+            write!(
+                f,
+                " in {}. Valid keys: {}",
+                unknown.table,
+                unknown.valid_keys.join(", ")
+            )?;
+            if let Some(suggestion) = &unknown.did_you_mean {
+                write!(f, " (did you mean `{suggestion}`?)")?;
+            }
         }
         let accepted = self.classified_field.and_then(|field| {
             DIAGNOSTIC_FIELDS
@@ -7564,6 +7639,69 @@ mod tests {
             "invalid dreamvm.toml: line 2, column 9: wrong value type at `level`: \
              expected a string"
         );
+    }
+
+    #[test]
+    fn unknown_toml_field_names_only_its_table_and_valid_keys() {
+        for (src, table, suggestion) in [
+            ("[rust]\nmainfest = 'secret-value'", "[rust]", "manifest"),
+            (
+                "[profiles.'secret-profile'.rust]\nmainfest = 'secret-value'",
+                "[profiles.<name>.rust]",
+                "manifest",
+            ),
+            (
+                "[project]\nbeam = { kind = 'mix', profiel = 'secret-value' }",
+                "[project.beam]",
+                "profile",
+            ),
+            (
+                "[[project.beam_projects]]\nkind = 'mix'\nprofiel = 'secret-value'",
+                "[project.beam_projects]",
+                "profile",
+            ),
+            (
+                "[toolchain]\notp_roto = 'secret-value'",
+                "[toolchain]",
+                "otp_root",
+            ),
+        ] {
+            let error = UnifiedDreamToml::parse(src).unwrap_err();
+            let shown = rendered(&error);
+            assert!(!shown.contains("secret-"), "{shown}");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("in {table}. Valid keys:")),
+                "{shown}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("did you mean `{suggestion}`?")),
+                "{shown}"
+            );
+        }
+
+        let error = UnifiedDreamToml::parse("[toolchain]\notp_roto = 'secret-value'").unwrap_err();
+        let shown = rendered(&error);
+        assert!(
+            error
+                .to_string()
+                .contains("Valid keys: otp_root, elixir_root"),
+            "{shown}"
+        );
+        assert!(!shown.contains("secret-"), "{shown}");
+
+        let error = UnifiedDreamToml::parse("[logging]\ncookie = 'secret-value'").unwrap_err();
+        let shown = rendered(&error);
+        assert!(
+            error.to_string().contains(
+                "Valid keys: level, format, ring_capacity, file, rotate_bytes, rotate_files"
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("cookie"), "{shown}");
     }
 
     #[test]

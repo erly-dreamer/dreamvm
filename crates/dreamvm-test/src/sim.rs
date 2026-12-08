@@ -743,6 +743,44 @@ mod tests {
     }
 
     #[test]
+    fn simulated_calls_roundtrip_local_pids() {
+        use erly_symbols::Pid;
+
+        let bytes = dreamvm_test_support::fixtures::fixture_bytes("sim_cluster_contract");
+        let mut sim = SimVm::new(1, 0xCAFE);
+        let module = sim.load_beam(bytes).expect("load identity fixture");
+        let module = module.as_str();
+        let identity: (Atom, Pid) = sim.call(module, "identity", (), 100).unwrap();
+        let (node, pid) = &identity;
+        let local = sim.sim.cluster.code_server.local_vm_identity();
+        assert_eq!(node.as_str(), local.node_name.as_str());
+        assert_eq!(pid.node(), node);
+        assert_eq!(pid.creation(), local.creation);
+        let roundtrip: (Atom, Pid) = sim.call(module, "echo_pid", (pid,), 100).unwrap();
+        assert_eq!(roundtrip, identity);
+
+        let mut cluster = SimCluster::new(&["a", "b"], 1, 0xCAFE);
+        cluster
+            .load_beam(bytes)
+            .expect("load identity fixture on both members");
+        let identity: (Atom, Pid) = cluster.call_on("b", module, "identity", (), 100).unwrap();
+        let (node, pid) = &identity;
+        assert_eq!(node.as_str(), "b@sim");
+        assert_eq!(pid.node(), node);
+        assert_eq!(
+            pid.creation(),
+            cluster.inner.nodes[1]
+                .code_server
+                .local_vm_identity()
+                .creation
+        );
+        let roundtrip: (Atom, Pid) = cluster
+            .call_on("b", module, "echo_pid", (pid,), 100)
+            .unwrap();
+        assert_eq!(roundtrip, identity);
+    }
+
+    #[test]
     fn call_on_and_sim_vm_call_consume_completed_records_and_reap_timed_out_calls() {
         let mut cluster = SimCluster::new(&["a"], 1, 0xCAFE);
         let node_out: Atom = cluster

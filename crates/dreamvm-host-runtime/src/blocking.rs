@@ -184,7 +184,7 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[test]
-    fn user_panic_propagates_untouched() {
+    fn multi_thread_user_panic_propagates_untouched() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -195,6 +195,21 @@ mod tests {
             runtime.block_on(async { run(|| panic!("user error")) })
         }))
         .expect_err("user panic must propagate");
+        assert_eq!(panic_message(panic), "user error");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn current_thread_spawn_blocking_user_panic_propagates_untouched() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+
+        let panic = runtime
+            .block_on(async { tokio::task::spawn_blocking(|| run(|| panic!("user error"))).await })
+            .expect_err("user panic must propagate")
+            .into_panic();
         let msg = panic_message(panic);
         assert_eq!(msg, "user error", "user panic must propagate untouched");
     }

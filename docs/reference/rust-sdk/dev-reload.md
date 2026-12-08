@@ -178,7 +178,7 @@ reload across `dylib_gen` generations under the same development-only rules:
 | Condition across `dylib_gen` `N -> N + 1` | `ServiceReloadAction` |
 | --- | --- |
 | `old_hash == new_hash` | `KeepInPlace { service_name, layout_hash, new_gen }` |
-| `old_hash != new_hash` and `#[service(migrate = true)]` | `MigrateAtTurnBoundary { service_name, old_gen, new_gen, old_hash, new_hash }` |
+| `old_hash != new_hash` and `#[reload_service(migrate = true)]` | `MigrateAtTurnBoundary { service_name, old_gen, new_gen, old_hash, new_hash }` |
 | `old_hash != new_hash` without migration | `RestartSupervisedChild { service_name, old_gen, new_gen }` |
 
 ## Pinned shared-library safety invariants

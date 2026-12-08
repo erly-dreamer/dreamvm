@@ -17,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (141 verbs)
+## The BEAM-visible surface (143 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -31,6 +31,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `DreamVM.code_info/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.compat_report/0` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.context/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.context/2` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.context_info/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.incident_info/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.snapshot/0` | `experimental` | `dreamvm-embedded-bundles` |
@@ -39,6 +40,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `DreamVM.top/1` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Debug.arm_break/2` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Debug.arm_context/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.arm_context/5` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Debug.arm_lineage/2` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Debug.breakpoint/3` | `experimental` | `dreamvm-embedded-bundles` |
 | `DreamVM.Debug.breakpoints/1` | `experimental` | `dreamvm-embedded-bundles` |

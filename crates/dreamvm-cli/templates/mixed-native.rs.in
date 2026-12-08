@@ -1,0 +1,52 @@
+//! A typed Rust service called by the BEAM application.
+
+use dreamvm::bif::bif;
+use dreamvm::prelude::*;
+
+/// Add two integers from BEAM.
+#[bif(module = "dreamvm_math", typed)]
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+#[derive(Clone, Decode, Encode, Request)]
+#[reply(CounterReply)]
+enum CounterCall {
+    Increment(i64),
+}
+
+#[derive(Clone, Decode, Encode)]
+enum CounterReply {
+    Count(i64),
+    /// The count would not fit in an `i64`; the count is left as it was.
+    Overflow,
+}
+
+struct Counter(i64);
+
+fn counter(_args: &Vec<OwnedTerm>) -> ServiceSpec {
+    ServiceSpec::typed(|| Counter(0))
+}
+
+impl TypedGenServer for Counter {
+    type Calls = CounterCall;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<CounterCall> for Counter {
+    fn handle_call(
+        &mut self,
+        request: CounterCall,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<CounterReply, Self> {
+        let CounterCall::Increment(by) = request;
+        let Some(total) = self.0.checked_add(by) else {
+            return TypedCallReply::Reply(CounterReply::Overflow);
+        };
+        self.0 = total;
+        TypedCallReply::Reply(CounterReply::Count(total))
+    }
+}
+
+dreamvm::register_service!("dreamvm_counter", counter);

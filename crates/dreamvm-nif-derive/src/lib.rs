@@ -1165,8 +1165,8 @@ fn expand_derive_resource(
 }
 
 /// Derive compile-time `SERVICE_LAYOUT_HASH` and `dreamvm dev` hot-reload metadata for a
-/// stateful `TypedGenServer` service (`#[service(name = "...", migrate = true)]`).
-#[proc_macro_derive(Service, attributes(service))]
+/// stateful `TypedGenServer` service (`#[reload_service(name = "...", migrate = true)]`).
+#[proc_macro_derive(Service, attributes(reload_service))]
 pub fn derive_service(item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
     expand_service(input, ExpansionTarget::Component)
@@ -1175,7 +1175,7 @@ pub fn derive_service(item: TokenStream) -> TokenStream {
 }
 
 #[doc(hidden)]
-#[proc_macro_derive(NativeService, attributes(service))]
+#[proc_macro_derive(NativeService, attributes(reload_service))]
 pub fn derive_native_service(item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
     expand_service(input, ExpansionTarget::NativeFacade)
@@ -1197,7 +1197,7 @@ fn expand_service(
     let mut svc_name: Option<String> = None;
     let mut migrate: Option<bool> = None;
     for attr in &input.attrs {
-        if !attr.path().is_ident("service") {
+        if !attr.path().is_ident("reload_service") {
             continue;
         }
         attr.parse_nested_meta(|meta| {
@@ -1215,7 +1215,7 @@ fn expand_service(
                 Ok(())
             } else {
                 Err(meta.error(
-                    "unknown #[service(...)] option; expected `name = \"...\"` or `migrate = true|false`",
+                    "unknown #[reload_service(...)] option; expected `name = \"...\"` or `migrate = true|false`",
                 ))
             }
         })?;
@@ -3304,7 +3304,7 @@ mod tests {
     #[test]
     fn service_migrate_option_must_be_decided_once() {
         let input: DeriveInput = syn::parse_quote! {
-            #[service(migrate = true, migrate = false)]
+            #[reload_service(migrate = true, migrate = false)]
             struct ProbeService;
         };
         let error = expand_service(input, ExpansionTarget::Component)
@@ -3315,8 +3315,8 @@ mod tests {
         );
 
         let input: DeriveInput = syn::parse_quote! {
-            #[service(migrate = true)]
-            #[service(migrate = false)]
+            #[reload_service(migrate = true)]
+            #[reload_service(migrate = false)]
             struct ProbeService;
         };
         let error = expand_service(input, ExpansionTarget::Component)

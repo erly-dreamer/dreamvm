@@ -13,6 +13,7 @@ use dreamvm::grain::storage::BranchMeta;
 use dreamvm::grain::{
     DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec, MergeFn, PartitionPolicy,
 };
+use dreamvm::process::NoMessage;
 
 /// Hits per ingress node, for example `{"alpha": 3, "beta": 2}`.
 pub type HitsByNode = BTreeMap<String, u64>;

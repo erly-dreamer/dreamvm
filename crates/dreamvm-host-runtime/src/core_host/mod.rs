@@ -30,9 +30,9 @@ pub use homes::{
     CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, DEFAULT_SLICE_REDUCTIONS, ProcessDest,
     SliceBudgetHandle, SlicePolicy, SlicePolicyError, decode_from_detached, encode_to_detached,
 };
+pub(crate) use homes::{CoreNodeInner, ProcessDestRepr, RemoteDest, ReplyRoute, SendRoute};
 #[cfg(feature = "beam-core")]
 pub use homes::{decode_from_detached_for_node, encode_to_detached_for_node};
-pub(crate) use homes::{CoreNodeInner, ProcessDestRepr, RemoteDest, ReplyRoute, SendRoute};
 pub use native_pool::{NativeActorPool, NativeCompletedRecord};
 
 /// Non-generic `--emit=asm` probe encoding an OTP `{'$gen_call', {SelfPid, AliasRef}, Payload}`

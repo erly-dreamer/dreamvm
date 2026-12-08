@@ -393,7 +393,8 @@ impl LiveVm {
     ///
     /// [`TestVmError::ReceiveTimeout`] when nothing arrives in time,
     /// [`TestVmError::SinkStopped`] when the sink process has exited, and
-    /// [`TestVmError::Decode`] when the message does not match `T`.
+    /// [`TestVmError::ReceiveMismatch`] with the original term and decode error
+    /// when the message does not match `T`.
     pub fn receive<T>(&self, timeout: Duration) -> Result<T, TestVmError>
     where
         T: for<'a> Decode<'a>,
@@ -412,7 +413,8 @@ impl LiveVm {
     /// # Errors
     ///
     /// [`TestVmError::SinkStopped`] when the sink process has exited and
-    /// [`TestVmError::Decode`] when the message does not match `T`.
+    /// [`TestVmError::ReceiveMismatch`] with the original term and decode error
+    /// when the message does not match `T`.
     pub fn try_receive<T>(&self) -> Result<Option<T>, TestVmError>
     where
         T: for<'a> Decode<'a>,
@@ -455,20 +457,23 @@ impl LiveVm {
 
     /// Assert that no sink message arrives during `window`.
     ///
-    /// A stopped sink counts as quiet. Choose a window long enough for any
-    /// delivery the test expects to rule out.
+    /// Choose a window long enough for any delivery the test expects to rule out.
     ///
     /// # Panics
     ///
-    /// Panics when a message arrives before `window` elapses.
+    /// Panics when a message arrives or the sink stops before `window` elapses.
     pub fn assert_no_message(&self, window: Duration) {
-        if let Ok(message) = self.sink_rx.recv_timeout(window) {
-            let term =
-                dreamvm_host_runtime::internal_seams::detached_to_owned(&self.node, &message);
-            panic!(
-                "a sink message arrived during the {window:?} quiet window: {}",
-                term.display_limited(200),
-            );
+        match self.sink_rx.recv_timeout(window) {
+            Ok(message) => {
+                let term =
+                    dreamvm_host_runtime::internal_seams::detached_to_owned(&self.node, &message);
+                panic!(
+                    "a sink message arrived during the {window:?} quiet window: {}",
+                    term.display_limited(200),
+                );
+            }
+            Err(RecvTimeoutError::Disconnected) => panic!("{}", TestVmError::SinkStopped),
+            Err(RecvTimeoutError::Timeout) => {}
         }
     }
 
