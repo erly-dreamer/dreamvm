@@ -54,7 +54,7 @@ pub use dreamvm_liveview_macro::{Assigns, Field, LiveEvent, heex, heex_svg};
 pub use field::{Field, Value};
 pub use html::{
     AttributeHref, AttributeNumber, AttributeText, ExternalUrl, Href, InternalRoute, SvgNumber,
-    Translate, ViewBox,
+    SvgPath, SvgPathError, Translate, ViewBox,
 };
 #[doc(hidden)]
 pub use inventory;
@@ -776,8 +776,8 @@ pub mod prelude {
         Assigns, AttributeHref, AttributeNumber, AttributeText, Component, ComponentAssigns,
         Dynamic, EventOutcome, ExternalUrl, Field, FlashOp, HostAssign, Href, InternalRoute,
         KeyedRows, Limits, LiveEvent, LiveView, LiveViewError, MountCtx, Never, NoEvent, NoInfo,
-        Payload, ProjectionBudget, RowKey, SvgNumber, Template, Translate, Value, ViewBox, ViewCtx,
-        ViewEffects, ViewError, ViewReady, ViewStep, heex, heex_svg, register_live_view,
+        Payload, ProjectionBudget, RowKey, SvgNumber, SvgPath, Template, Translate, Value, ViewBox,
+        ViewCtx, ViewEffects, ViewError, ViewReady, ViewStep, heex, heex_svg, register_live_view,
     };
 }
 
@@ -828,8 +828,8 @@ pub mod __private {
     };
     pub use crate::html::presence;
     pub use crate::html::{
-        attribute_boolean, attribute_href, attribute_number, attribute_route, attribute_text,
-        attribute_translate, attribute_view_box,
+        attribute_boolean, attribute_href, attribute_number, attribute_route, attribute_svg_path,
+        attribute_text, attribute_translate, attribute_view_box,
     };
     pub use crate::render::{ContentContext, Slot, project_slot, render_content, render_text};
     pub use dreamvm::__private::core_bif::dev_abi::{DevLiveViewSpec, HostStaticLiveViewName};

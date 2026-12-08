@@ -515,6 +515,7 @@ pub mod presence {
         impl<T: AttributeNumber> SealedPresent<Number> for T {}
         impl SealedPresent<ViewBoxKind> for ViewBox {}
         impl SealedPresent<TranslateKind> for Translate {}
+        impl SealedPresent<SvgPathKind> for SvgPath {}
 
         impl<T: AttributeText> SealedPresent<Text> for Option<T> {}
         impl SealedPresent<Boolean> for Option<bool> {}
@@ -523,6 +524,7 @@ pub mod presence {
         impl<T: AttributeNumber> SealedPresent<Number> for Option<T> {}
         impl SealedPresent<ViewBoxKind> for Option<ViewBox> {}
         impl SealedPresent<TranslateKind> for Option<Translate> {}
+        impl SealedPresent<SvgPathKind> for Option<SvgPath> {}
     }
 
     /// Encode an attribute value: direct types render normally, `Option`
@@ -549,6 +551,8 @@ pub mod presence {
     pub struct ViewBoxKind;
     /// Translate attribute kind marker.
     pub struct TranslateKind;
+    /// SVG path attribute kind marker.
+    pub struct SvgPathKind;
 
     fn omitted(b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
         b.nodes(1)?;
@@ -596,6 +600,12 @@ pub mod presence {
     impl Present<TranslateKind> for Translate {
         fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
             attribute_translate(self, name, b)
+        }
+    }
+
+    impl Present<SvgPathKind> for SvgPath {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            attribute_svg_path(self, name, b)
         }
     }
 
@@ -659,6 +669,15 @@ pub mod presence {
         fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
             match self {
                 Some(v) => attribute_translate(v, name, b),
+                None => omitted(b),
+            }
+        }
+    }
+
+    impl Present<SvgPathKind> for Option<SvgPath> {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            match self {
+                Some(v) => attribute_svg_path(v, name, b),
                 None => omitted(b),
             }
         }
@@ -820,6 +839,334 @@ impl Field for Translate {
     }
     fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
         self.to_string().write(b)
+    }
+}
+
+/// Maximum byte length of an SVG path data string accepted by [`SvgPath::parse`].
+pub const MAX_SVG_PATH_BYTES: usize = 65_536;
+
+/// Validated SVG path data string for `<path d={@d}>`.
+///
+/// Accepts a bounded SVG 1.1 path-data grammar with finite floats: an ASCII
+/// string starting with an `M` or `m` command, followed by drawing commands
+/// (`L`, `H`, `V`, `C`, `S`, `Q`, `T`, `A`, `Z` and lowercase variants)
+/// with the correct number of finite numeric arguments per command. Arc radii
+/// must be nonnegative per SVG 1.1. Empty `""` path data is valid (disables
+/// drawing), distinct from omitting `d` entirely with `None`.
+///
+/// ```
+/// use dreamvm_liveview::SvgPath;
+/// let p = SvgPath::parse("M 0 0 L 10 10 Z").unwrap();
+/// assert_eq!(p.as_str(), "M 0 0 L 10 10 Z");
+/// assert!(SvgPath::parse("").is_ok());
+/// assert!(SvgPath::parse("L 0 0").is_err());
+/// ```
+///
+/// Untyped strings cannot be placed in a `<path d={@d}>` attribute:
+/// ```compile_fail
+/// use dreamvm_liveview::{Assigns, heex};
+/// #[derive(Assigns)]
+/// struct Bad { line: String }
+/// let _ = heex!(Bad, "<svg><path d={@line}/></svg>");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SvgPath(std::borrow::Cow<'static, str>);
+
+/// Byte-offset diagnostic for SVG path parse failures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SvgPathError {
+    offset: usize,
+    message: &'static str,
+}
+
+impl std::fmt::Display for SvgPathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid SVG path data at byte {}: {}",
+            self.offset, self.message
+        )
+    }
+}
+
+impl SvgPathError {
+    /// Byte offset where the error was detected.
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Short description of the parse failure.
+    #[must_use]
+    pub fn message(&self) -> &'static str {
+        self.message
+    }
+}
+
+impl std::error::Error for SvgPathError {}
+
+impl SvgPath {
+    /// Parse and validate an SVG path data string.
+    ///
+    /// Empty `""` is accepted (disables drawing per SVG 1.1 and SVG 2).
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] for non-ASCII, malformed,
+    /// or spec-violating path data.
+    pub fn parse<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Result<Self, ViewError> {
+        let cow = text.into();
+        validate_svg_path(&cow).map_err(|_| ViewError::InvalidField)?;
+        Ok(Self(match cow {
+            std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Owned(cow.into_owned()),
+            std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s),
+        }))
+    }
+
+    /// Parse with byte-offset diagnostics.
+    ///
+    /// # Errors
+    /// Returns [`SvgPathError`] with the byte offset and reason on failure.
+    pub fn parse_strict<'a>(
+        text: impl Into<std::borrow::Cow<'a, str>>,
+    ) -> Result<Self, SvgPathError> {
+        let cow = text.into();
+        validate_svg_path(&cow)?;
+        Ok(Self(std::borrow::Cow::Owned(cow.into_owned())))
+    }
+
+    /// Borrow the validated path data.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SvgPath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for SvgPath {
+    type Err = SvgPathError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_strict(s)
+    }
+}
+
+impl TryFrom<String> for SvgPath {
+    type Error = SvgPathError;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        validate_svg_path(&s)?;
+        Ok(Self(std::borrow::Cow::Owned(s)))
+    }
+}
+
+impl Display for SvgPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Field for SvgPath {
+    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+        b.nodes(1)?;
+        let max_bytes = MAX_SVG_PATH_BYTES
+            .min(b.limits.binary_bytes)
+            .min(b.remaining_bytes());
+        v.with_binary_bytes_bounded(max_bytes, |bytes| {
+            b.bytes(bytes.len())?;
+            let text = std::str::from_utf8(bytes).map_err(|_| ViewError::InvalidField)?;
+            validate_svg_path(text).map_err(|_| ViewError::InvalidField)?;
+            let mut path = String::new();
+            path.try_reserve(text.len())
+                .map_err(|_| ViewError::AllocationRefused)?;
+            path.push_str(text);
+            Ok(Self(std::borrow::Cow::Owned(path)))
+        })?
+        .ok_or(ViewError::InvalidField)?
+    }
+    fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
+        self.0.as_ref().to_owned().write(b)
+    }
+}
+
+fn validate_svg_path(s: &str) -> Result<(), SvgPathError> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    if s.len() > MAX_SVG_PATH_BYTES {
+        return Err(SvgPathError {
+            offset: 0,
+            message: "exceeds maximum length",
+        });
+    }
+    if let Some(pos) = s.bytes().position(|b| !b.is_ascii()) {
+        return Err(SvgPathError {
+            offset: pos,
+            message: "non-ASCII content",
+        });
+    }
+    let bytes = s.as_bytes();
+    let mut pos = skip_wsp(bytes, 0);
+    if pos >= bytes.len() {
+        return Ok(());
+    }
+    if !matches!(bytes[pos], b'M' | b'm') {
+        return Err(SvgPathError {
+            offset: pos,
+            message: "path must start with M or m",
+        });
+    }
+
+    while pos < bytes.len() {
+        pos = skip_wsp(bytes, pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        let cmd = bytes[pos];
+        let cmd_pos = pos;
+        let arity = match cmd {
+            b'M' | b'm' | b'L' | b'l' | b'T' | b't' => 2,
+            b'H' | b'h' | b'V' | b'v' => 1,
+            b'C' | b'c' => 6,
+            b'S' | b's' | b'Q' | b'q' => 4,
+            b'A' | b'a' => 7,
+            b'Z' | b'z' => 0,
+            _ => {
+                return Err(SvgPathError {
+                    offset: pos,
+                    message: "unknown command",
+                });
+            }
+        };
+        pos += 1;
+        if arity == 0 {
+            continue;
+        }
+        let is_arc = matches!(cmd, b'A' | b'a');
+        let mut parsed_one_group = false;
+        loop {
+            let saved = pos;
+            pos = if parsed_one_group {
+                skip_wsp_comma(bytes, pos)
+            } else {
+                skip_wsp(bytes, pos)
+            };
+            let mut ok = true;
+            for i in 0..arity {
+                if i > 0 {
+                    pos = skip_wsp_comma(bytes, pos);
+                }
+                if is_arc && (i == 3 || i == 4) {
+                    if pos >= bytes.len() || (bytes[pos] != b'0' && bytes[pos] != b'1') {
+                        ok = false;
+                        break;
+                    }
+                    pos += 1;
+                } else if is_arc && (i == 0 || i == 1) {
+                    let n = consume_svg_nonneg_number(bytes, pos);
+                    if n == pos {
+                        ok = false;
+                        break;
+                    }
+                    pos = n;
+                } else {
+                    let n = consume_svg_number(bytes, pos);
+                    if n == pos {
+                        ok = false;
+                        break;
+                    }
+                    pos = n;
+                }
+            }
+            if !ok {
+                if parsed_one_group {
+                    pos = saved;
+                    break;
+                }
+                return Err(SvgPathError {
+                    offset: pos,
+                    message: "wrong number of arguments",
+                });
+            }
+            parsed_one_group = true;
+            if pos >= bytes.len() || bytes[pos].is_ascii_alphabetic() {
+                break;
+            }
+        }
+        let _ = cmd_pos;
+    }
+
+    Ok(())
+}
+
+fn skip_wsp(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_wsp_comma(bytes: &[u8], mut pos: usize) -> usize {
+    pos = skip_wsp(bytes, pos);
+    if pos < bytes.len() && bytes[pos] == b',' {
+        pos += 1;
+        pos = skip_wsp(bytes, pos);
+    }
+    pos
+}
+
+fn consume_svg_number(bytes: &[u8], start: usize) -> usize {
+    let mut pos = start;
+    if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
+        pos += 1;
+    }
+    consume_svg_unsigned(bytes, start, pos)
+}
+
+fn consume_svg_nonneg_number(bytes: &[u8], start: usize) -> usize {
+    consume_svg_unsigned(bytes, start, start)
+}
+
+fn consume_svg_unsigned(bytes: &[u8], start: usize, mut pos: usize) -> usize {
+    let int_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    let mut has_digits = pos > int_start;
+    if pos < bytes.len() && bytes[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        has_digits |= pos > frac_start;
+    }
+    if !has_digits {
+        return start;
+    }
+    if pos < bytes.len() && matches!(bytes[pos], b'e' | b'E') {
+        let exp_start = pos;
+        pos += 1;
+        if pos < bytes.len() && matches!(bytes[pos], b'+' | b'-') {
+            pos += 1;
+        }
+        let exp_digit_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == exp_digit_start {
+            pos = exp_start;
+        }
+    }
+    let text = core::str::from_utf8(&bytes[start..pos]).unwrap_or("");
+    if text.parse::<f64>().is_ok_and(f64::is_finite) {
+        pos
+    } else {
+        start
     }
 }
 
@@ -1120,4 +1467,81 @@ pub fn attribute_translate(
         return Err(ViewError::InvalidField);
     }
     attribute(&v.to_string(), name, b)
+}
+
+/// Validated SVG path data attribute (`d` on `<path>` only).
+///
+/// # Errors
+/// Returns [`ViewError::InvalidField`] for a name other than `d`, or
+/// [`ViewError::LimitExceeded`]/[`ViewError::AllocationRefused`] before
+/// constructing the encoded attribute.
+#[doc(hidden)]
+pub fn attribute_svg_path(
+    v: &SvgPath,
+    name: &'static str,
+    b: &ProjectionBudget,
+) -> Result<Dynamic, ViewError> {
+    if name != "d" {
+        return Err(ViewError::InvalidField);
+    }
+    attribute(v.as_str(), name, b)
+}
+
+#[cfg(test)]
+mod svg_path_tests {
+    use super::*;
+    use crate::Limits;
+    use dreamvm::__private::core_bif::RegionOwnerBifExt;
+    use dreamvm::__private::core_heap::RegionOwner;
+    use dreamvm::__private::core_heap::binary::alloc_binary_raw;
+    use dreamvm::__private::core_word::AtomTable;
+
+    #[test]
+    fn svg_path_field_caps_binary_before_utf8_validation() {
+        let atoms = AtomTable::with_bootstrap();
+        let max = MAX_SVG_PATH_BYTES;
+        let mut path = vec![b' '; max];
+        path[..4].copy_from_slice(b"M0 0");
+        let mut oversized = path.clone();
+        oversized.push(b' ');
+        let invalid = vec![0xff; max + 1];
+        for (bytes, result) in [
+            (&path, Ok(max)),
+            (&oversized, Err(ViewError::LimitExceeded)),
+            (&invalid, Err(ViewError::LimitExceeded)),
+        ] {
+            let mut owner = RegionOwner::with_capacity(128, 16);
+            let (raw, overflow) = owner
+                .with_bif_ctx(|ctx| alloc_binary_raw(&mut ctx.heap, bytes))
+                .unwrap();
+            let value = MapValueRef {
+                spaces: [&owner.young[..owner.young_top], &[], &[], &[]],
+                overflow: overflow
+                    .as_ref()
+                    .map_or(&[], |scratch| scratch.words.as_slice()),
+                bins: &owner.bins,
+                atoms: &atoms,
+                raw,
+            };
+            let b = ProjectionBudget::new(Limits {
+                binary_bytes: max + 1,
+                ..Limits::default()
+            });
+            assert_eq!(
+                SvgPath::read(value, &b).map(|path| path.as_str().len()),
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn svg_path_accepts_whitespace_only() {
+        assert_eq!(SvgPath::parse("   ").unwrap().as_str(), "   ");
+    }
+
+    #[test]
+    fn svg_path_reports_first_non_ascii_byte() {
+        let path = "M0 0L\u{e9}";
+        assert_eq!(SvgPath::parse_strict(path).unwrap_err().offset(), 5);
+    }
 }

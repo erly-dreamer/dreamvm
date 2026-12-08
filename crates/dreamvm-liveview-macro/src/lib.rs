@@ -68,6 +68,7 @@ enum Context {
     Number,
     ViewBox,
     Translate,
+    Path,
 }
 impl Context {
     fn content_helper(self) -> Option<proc_macro2::Ident> {
@@ -89,6 +90,7 @@ impl Context {
             Self::Number => "Number",
             Self::ViewBox => "ViewBoxKind",
             Self::Translate => "TranslateKind",
+            Self::Path => "SvgPathKind",
             _ => return None,
         };
         Some(syn::Ident::new(name, proc_macro2::Span::call_site()))
@@ -674,6 +676,7 @@ fn attribute_context(element: &str, name: &str, svg: bool) -> Result<Context, St
             | "rx" | "ry" => Ok(Context::Number),
             "viewBox" => Ok(Context::ViewBox),
             "transform" => Ok(Context::Translate),
+            "d" if element == "path" => Ok(Context::Path),
             _ => Err(format!(
                 "dynamic SVG attribute {name:?} is unsupported; use a reviewed typed geometry context or static palette classes"
             )),
@@ -1543,7 +1546,7 @@ mod tests {
     #[test]
     fn text_attributes_structural_slots_and_svg_have_distinct_contexts() {
         let template = parsed(
-            r#"<main><a href={@route} class={@class}>{@title}</a><button disabled={@busy}>Go</button>{@detail}<svg viewBox={@bounds}><title>{@tip}</title><g transform={@position}><rect x={@x} rx={@radius}/></g></svg>{@rows}</main>"#,
+            r#"<main><a href={@route} class={@class}>{@title}</a><button disabled={@busy}>Go</button>{@detail}<svg viewBox={@bounds}><title>{@tip}</title><g transform={@position}><rect x={@x} rx={@radius}/></g><path d={@line}/></svg>{@rows}</main>"#,
         );
         assert!(!template.root);
         assert_eq!(
@@ -1563,6 +1566,7 @@ mod tests {
                 Context::Translate,
                 Context::Number,
                 Context::Number,
+                Context::Path,
                 Context::Text
             ]
         );
@@ -1584,7 +1588,8 @@ mod tests {
                 "</title><g",
                 "><rect",
                 "",
-                "/></g></svg>",
+                "/></g><path",
+                "/></svg>",
                 "</main>",
             ]
         );
@@ -1596,7 +1601,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "route", "class", "title", "busy", "detail", "bounds", "tip", "position", "x",
-                "radius", "rows",
+                "radius", "line", "rows",
             ]
         );
     }
@@ -1638,6 +1643,18 @@ mod tests {
         ] {
             assert!(tokenize_in(source, true).is_err(), "SVG accepted {source}");
         }
+    }
+
+    #[test]
+    fn svg_path_d_attribute_selects_path_context() {
+        let template = parsed("<svg><path d={@line}/></svg>");
+        assert_eq!(template.slots.len(), 1);
+        assert_eq!(template.slots[0].context, Context::Path);
+        assert_eq!(template.slots[0].attribute, "d");
+        let fragment = tokenize_in("<path d={@line}/>", true).unwrap();
+        assert_eq!(fragment.slots[0].context, Context::Path);
+        assert!(tokenize("<div d={@data}></div>").is_err());
+        assert!(tokenize("<svg><polygon points={@pts}/></svg>").is_err());
     }
 
     #[test]
@@ -1745,8 +1762,12 @@ mod tests {
                 "dynamic SVG attribute \"fill\" is unsupported; use a reviewed typed geometry context or static palette classes at line 1, column 17",
             ),
             (
-                "<svg><path d={@path}/></svg>",
+                "<svg><rect d={@line}/></svg>",
                 "dynamic SVG attribute \"d\" is unsupported; use a reviewed typed geometry context or static palette classes at line 1, column 14",
+            ),
+            (
+                "<svg d={@line}></svg>",
+                "dynamic SVG attribute \"d\" is unsupported; use a reviewed typed geometry context or static palette classes at line 1, column 8",
             ),
             (
                 "<svg><g transform=\"translate({@x} 0)\"></g></svg>",

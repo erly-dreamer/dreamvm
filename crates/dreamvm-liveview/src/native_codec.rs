@@ -1,7 +1,8 @@
 //! Native SDK codecs preserve the same structural wire values as `Field`.
 
 use crate::{
-    Component, ExternalUrl, Href, InternalRoute, KeyedRows, RowKey, SvgNumber, Translate, ViewBox,
+    Component, ExternalUrl, Href, InternalRoute, KeyedRows, RowKey, SvgNumber, SvgPath, Translate,
+    ViewBox,
 };
 use dreamvm::__private::core_heap::binary::read_binary_any_offset;
 use dreamvm::__private::core_word::{
@@ -211,6 +212,12 @@ impl Encode for SvgNumber {
     }
 }
 
+impl Encode for SvgPath {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
+        self.as_str().encode_beam(sink)
+    }
+}
+
 impl Encode for ViewBox {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
         self.to_string().encode_beam(sink)
@@ -246,6 +253,12 @@ text_codec!(
     None,
     |s: &str| SvgNumber::new(s.parse().map_err(|_| crate::ViewError::InvalidField)?),
     "validated SVG number"
+);
+text_codec!(
+    SvgPath,
+    Some(crate::html::MAX_SVG_PATH_BYTES),
+    |s: &str| SvgPath::parse(s),
+    "validated SVG path"
 );
 // Compound geometry stays an ordinary canonical binary in both codec families;
 // `parse_str` keeps the two grammars aligned.

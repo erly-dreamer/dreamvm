@@ -306,7 +306,7 @@ impl ComponentAssigns for DiagramNode {
 `heex!` and `heex_svg!` validate elements, attributes, and `{@field}` slots at
 compile time (for example, `disabled={@busy}` for HTML booleans, `href={@destination}`
 with `InternalRoute::parse` or `Href::parse` for external links, and finite
-`SvgNumber` / `ViewBox` / `Translate` for SVG geometry). Static `href` and
+`SvgNumber` / `SvgPath` / `ViewBox` / `Translate` for SVG geometry). Static `href` and
 `action` values are validated after HTML entity decoding, rejecting `javascript:`,
 `data:`, and protocol-relative `//` schemes at expansion time. `<time datetime>`
 accepts dynamic text only on `<time>` elements. The reserved field names

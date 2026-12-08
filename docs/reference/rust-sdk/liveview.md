@@ -112,6 +112,7 @@ time, reject unsupported constructs during macro expansion, and produce a
 | SVG numeric geometry attributes (SVG context only): `x`, `y`, `x1`, `y1`, `x2`, `y2`, `width`, `height`, `cx`, `cy`, `r`, `rx`, `ry` | Any `AttributeNumber` (`SvgNumber`, signed/unsigned integers, or finite `f64`; rejects `NaN` and infinities). |
 | SVG `viewBox` (SVG context only) | `ViewBox { x, y, width, height }` (four finite `SvgNumber` values). |
 | SVG `transform` (SVG context only) | `Translate { x, y }` (emits `translate(x y)` only; no arbitrary transform strings). |
+| SVG `<path d>` (SVG context only) | `SvgPath` (bounded SVG 1.1 path-data grammar, max 65 536 bytes; validates commands, argument counts, finite floats, nonneg arc radii; empty `""` disables drawing). `SvgPath::parse_strict` returns `SvgPathError` with byte offset. |
 
 Every attribute type above also accepts `Option<T>`: `Some(value)` renders
 normally, `None` omits the entire attribute (emitting an empty binary in the

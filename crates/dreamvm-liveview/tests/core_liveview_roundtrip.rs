@@ -1832,6 +1832,10 @@ fn native_codecs_enforce_row_and_route_limits_before_materialization() {
             "validated SVG translate",
             Translate::decode_beam(&dec, read.brand(bogus_raw)).unwrap_err(),
         ),
+        (
+            "validated SVG path",
+            dreamvm_liveview::SvgPath::decode_beam(&dec, read.brand(bogus_raw)).unwrap_err(),
+        ),
     ];
     for (expected, err) in bogus_checks {
         assert_eq!(
@@ -1965,6 +1969,39 @@ fn url_types_decode_shifted_sub_bin_and_overflow() {
         let href = dreamvm_liveview::Href::decode_beam(&dec, read.brand(route_raw))
             .expect("Href from shifted sub_bin (route)");
         assert_eq!(href.as_str(), "/page?q=1");
+
+        let svg_text = b"M0 0L10 20";
+        let shifted_svg_backing = shift_bytes_right(svg_text, 3);
+        let (svg_raw, svg_overflow) = owner
+            .with_bif_ctx(|ctx| {
+                let orig = alloc_binary_raw(&mut ctx.heap, &shifted_svg_backing);
+                let saved_top = ctx.heap.young_top;
+                if spill_overflow {
+                    ctx.heap.young_top = ctx.heap.young.len();
+                }
+                let sub = alloc_sub_bin_raw(&mut ctx.heap, 0, 3, orig, 0, svg_text.len())
+                    .expect("svg sub_bin");
+                if spill_overflow {
+                    ctx.heap.young_top = saved_top;
+                }
+                sub
+            })
+            .unwrap();
+        let read = TurnRead::new(
+            [
+                &owner.young[..owner.young_top],
+                &owner.old[..owner.old_top],
+                &owner.lit,
+                &[],
+            ],
+            &owner.bins,
+        )
+        .with_overflow(svg_overflow.as_ref().map(|o| o.words.as_slice()));
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(&read, &atoms, &scratch);
+        let svg = dreamvm_liveview::SvgPath::decode_beam(&dec, read.brand(svg_raw))
+            .expect("SvgPath from shifted sub_bin");
+        assert_eq!(svg.as_str(), "M0 0L10 20");
     }
 
     // Non-whole-byte bitstring must be rejected.
@@ -1994,4 +2031,66 @@ fn url_types_decode_shifted_sub_bin_and_overflow() {
     assert!(err.is_err(), "bitstring must be rejected");
     let err = dreamvm_liveview::Href::decode_beam(&dec, read.brand(bitstring_raw));
     assert!(err.is_err(), "bitstring must be rejected");
+    let err = dreamvm_liveview::SvgPath::decode_beam(&dec, read.brand(bitstring_raw));
+    assert!(err.is_err(), "bitstring must be rejected for SvgPath");
+}
+
+#[test]
+fn svg_path_accepts_empty_and_common_paths() {
+    assert_eq!(dreamvm_liveview::SvgPath::parse("").unwrap().as_str(), "");
+    assert_eq!(
+        dreamvm_liveview::SvgPath::parse("M0 0L10 20").unwrap().as_str(),
+        "M0 0L10 20",
+    );
+    assert_eq!(
+        dreamvm_liveview::SvgPath::parse("M 10,20 L 30,40 Z").unwrap().as_str(),
+        "M 10,20 L 30,40 Z",
+    );
+}
+
+#[test]
+fn svg_path_compact_arc_flags() {
+    let path = dreamvm_liveview::SvgPath::parse("M0 0a25,25 0 0150,0").unwrap();
+    assert_eq!(path.as_str(), "M0 0a25,25 0 0150,0");
+}
+
+#[test]
+fn svg_path_rejects_negative_arc_radii() {
+    let err = dreamvm_liveview::SvgPath::parse("M0 0a-25,25 0 01 50,0");
+    assert!(err.is_err(), "negative rx must be rejected");
+    let err = dreamvm_liveview::SvgPath::parse("M0 0a25,-25 0 01 50,0");
+    assert!(err.is_err(), "negative ry must be rejected");
+}
+
+#[test]
+fn svg_path_rejects_non_ascii() {
+    let s = String::from_utf8(b"M0 0L\xC3\xA9".to_vec()).unwrap();
+    let err = dreamvm_liveview::SvgPath::parse(&s);
+    assert!(err.is_err(), "non-ASCII must be rejected");
+}
+
+#[test]
+fn svg_path_max_bytes_boundary() {
+    let big = format!("M0 0{}", "L1 2".repeat(16_383));
+    assert!(big.len() <= dreamvm_liveview::html::MAX_SVG_PATH_BYTES);
+    dreamvm_liveview::SvgPath::parse(&big).expect("at limit should succeed");
+
+    let over = format!("M0 0{}", "L1 2".repeat(16_384));
+    assert!(over.len() > dreamvm_liveview::html::MAX_SVG_PATH_BYTES);
+    assert!(dreamvm_liveview::SvgPath::parse(&over).is_err(), "over limit must be rejected");
+}
+
+#[test]
+fn svg_path_strict_gives_byte_offset() {
+    let err = dreamvm_liveview::SvgPath::parse_strict("M0 0X5").unwrap_err();
+    assert_eq!(err.offset(), 4);
+}
+
+#[test]
+fn svg_path_from_str_and_try_from() {
+    use std::str::FromStr;
+    let p = dreamvm_liveview::SvgPath::from_str("M0 0").unwrap();
+    assert_eq!(p.as_str(), "M0 0");
+    let p2 = dreamvm_liveview::SvgPath::try_from("M10 20".to_string()).unwrap();
+    assert_eq!(p2.as_str(), "M10 20");
 }
