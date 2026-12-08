@@ -7,7 +7,7 @@ workers, add a BEAM caller when you need one, and ship both in one executable.
 ## BEAM runtime and OTP compatibility
 
 A compiled `.beam` module can exchange messages with Rust processes using
-BEAM values such as atoms, tuples, and maps. DREAM checks observable behavior
+BEAM values such as atoms (symbolic names), tuples, and maps. DREAM checks observable behavior
 against Erlang/OTP 29.1.2, including function results, exceptions, and the
 ordering of messages from a sender. For a pre-1.0 deployment, check the
 [per-module compatibility matrix](reference/beam-compat-matrix.md) and
@@ -28,10 +28,10 @@ choose a restart policy, and keep blocking work off scheduler threads.
 
 ## Rust, Elixir, Erlang, and Gleam together
 
-Export a Rust function with `#[bif]`, use `#[beam_module]` to give BEAM
+Export a Rust built-in function with the `#[bif]` attribute, use `#[beam_module]` to give BEAM
 functions typed Rust callers, or register a Rust service for an OTP
 supervisor to start. For an existing native implemented function (NIF), the
-Rustler shim can statically link crates that use its supported APIs. Follow the
+Rustler (a Rust NIF framework for Erlang/Elixir) shim can statically link Rust crates (packages) that use its supported APIs. Follow the
 [polyglot guides](guides/polyglot/README.md) to wire up either direction and
 use the [Rustler compatibility report](reference/rustler-compatibility-report.md)
 to see which native functions your executable contains.
@@ -39,8 +39,8 @@ to see which native functions your executable contains.
 ## Durable grains
 
 Address an account by type and key even when it has no running worker.
-A grain starts on demand and can save a snapshot on passivation or journal
-each committed turn. Rust, Erlang, and Elixir handlers can recover state on
+A grain starts on demand and can save a snapshot on passivation (when an idle
+worker stops) or journal each committed turn (each handled message). Rust, Erlang, and Elixir handlers can recover state on
 the next call, record an external receipt for replay, and schedule a reminder
 that wakes the account. The [grain chapters](guides/grains/README.md) take a
 counter from memory to disk and test an upgrade against its old records.
@@ -92,8 +92,8 @@ also show how to run a daemon and check readiness while its applications start.
 ## Standalone erly crates
 
 A Rust release-inspection tool can read a module's export table with
-`erly-beam = "0.1"` and decode serialized Erlang terms with `erly-etf`.
-These crates work without starting a VM. The [standalone crate guide](guides/standalone-erly-crates.md)
+`erly-beam = "0.1"` and decode serialized BEAM values (Erlang terms) with `erly-etf`.
+These standalone crates work without starting a VM. The [standalone crate guide](guides/standalone-erly-crates.md)
 compares a report produced in Rust with the bytes produced by Erlang.
 
 ## Phoenix and Rust LiveView

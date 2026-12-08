@@ -101,9 +101,10 @@ end
 
 ## Register the type and issue a receipt
 
-Use DREAM's full runtime for these calls. In Erlang, run
-`dreamvm erlc ledger_grain.erl`, then start `dreamvm erl -pa .` in the same
-directory. Register the type once on this node. Its journal lives under
+With the `dreamvm` CLI installed ([installation guide](../start/01-install.md)),
+compile the Erlang module with `dreamvm erlc ledger_grain.erl`, then start
+`dreamvm erl -pa .` (`-pa .` adds the current directory to Erlang's code search
+path). Register the type once on this node. Its journal lives under
 `ledger-data`, so a new VM can find it when you register with the same path.
 
 ```erlang
@@ -224,11 +225,11 @@ To convert cold accounts before anyone calls them, register version 2,
 pause other writers, and run a rewrite for the **type**, in either language.
 
 ```erlang
-{ok, RewrittenKeys} = dreamvm_grain:rewrite(ledger_grain).
+{ok, RewrittenCount} = dreamvm_grain:rewrite(ledger_grain).
 ```
 
 ```elixir
-{:ok, rewritten_keys} = DreamVM.Grain.rewrite(:ledger_grain)
+{:ok, rewritten_count} = DreamVM.Grain.rewrite(:ledger_grain)
 ```
 
 A fresh version 2 store returns zero because its records already have the

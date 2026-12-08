@@ -16,7 +16,7 @@ To keep snapshots across runs, leave the counter in `DurabilityMode::Snapshot`
 and replace the in-memory store import and setup with the following.
 Registration accepts an owned store through `IntoGrainStore`. If another
 node in the same process needs to share it, you can also pass an `Arc<S>`
-directly, where `S` is your store type.
+(a reference-counted shared handle to your store type `S`) directly.
 
 ```rust,ignore
 use dreamvm::grain::FsWalGrainStore;

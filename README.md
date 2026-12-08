@@ -40,8 +40,9 @@ Erlang application to install for this example.
 
 Get the `dreamvm` CLI from [GitHub Releases](https://github.com/erly-dreamer/dreamvm/releases)
 or build it from a source checkout using the [installation guide](docs/guides/start/01-install.md).
-With Cargo and your language's build tools installed, try the Elixir starter
-on Unix. Use `--erlang` for rebar3 or `--gleam` for Gleam in the first command.
+With Cargo (Rust's build tool) and your language's build tools installed, try
+the Elixir starter on Unix. Use `--erlang` for rebar3 (Erlang's build tool) or
+`--gleam` for Gleam in the first command.
 
 ```sh
 dreamvm new --elixir parcel

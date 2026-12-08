@@ -21,7 +21,7 @@ to run a test that calls Rust from your language.
 | Call between languages and bring an existing Rustler extension | [Combine Rust and BEAM](guides/polyglot/README.md) |
 | Save state by key and recover it on the next call | [Durable grains](guides/grains/README.md) |
 | Connect nodes, choose a transport, and move a grain | [Distribution](guides/distribution/README.md) |
-| Compare results with OTP and replay failures | [Testing and simulation](guides/testing-and-sim/README.md) |
+| Compare results with stock Erlang/OTP and replay failures | [Testing and simulation](guides/testing-and-sim/README.md) |
 | Find a slow worker or trace the messages behind a crash | [Observability and debugging](guides/observability-and-debugging/README.md) |
 | Package an executable, test its startup, and run a release | [Build and operations](guides/build-and-ops/README.md) |
 | Run a tenant's rules under resource limits | [Sandboxing](guides/sandboxing.md) |

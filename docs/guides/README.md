@@ -11,7 +11,7 @@ matches what you need it to do next.
 | [Combine Rust and BEAM](polyglot/README.md) | Export functions, supervise Rust services from BEAM, and reload mixed projects during development. |
 | [Durable grains](grains/README.md) | Address a worker by key, put its state on disk, and recover it after a restart. |
 | [Distribution](distribution/README.md) | Connect to a peer, secure the connection, and move a stateful worker between nodes. |
-| [Testing and simulation](testing-and-sim/README.md) | Compare a result with stock OTP, advance virtual time, and replay a failing schedule. |
+| [Testing and simulation](testing-and-sim/README.md) | Compare a result with stock Erlang/OTP, advance virtual time, and replay a failing schedule. |
 | [Observability and debugging](observability-and-debugging/README.md) | Inspect a mailbox, profile a slow request, or step back through a recorded failure. |
 | [Build and operations](build-and-ops/README.md) | Assemble a single executable, measure boot snapshots, and check readiness during deployment. |
 
